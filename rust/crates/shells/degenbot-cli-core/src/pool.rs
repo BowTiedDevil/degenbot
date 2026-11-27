@@ -25,7 +25,7 @@ use degenbot_pool_updater::{
 };
 use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
 
-use crate::block::{parse_to_block, resolve_to_block};
+use crate::block::{resolve_block_target, BlockTargetRequest};
 use crate::cancel::CancelHandle;
 use crate::context::CliContext;
 use crate::error::{CliError, ExchangeResumeState, PoolUpdateFailure};
@@ -65,8 +65,10 @@ pub enum PoolCommand {
         /// The widest block range a single `eth_getLogs` request may
         /// span (independent of `chunk_size`).
         max_block_range: u64,
-        /// The raw `--to-block` identifier (tag / tag:offset / integer).
-        to_block: String,
+        /// The raw `--to-block` identifier (tag / tag:offset / integer);
+        /// `None` when the operator supplied none, which selects the
+        /// finalized-bounded default target.
+        to_block: Option<String>,
         /// Run the pre-commit market-wide verification at the interval + completion.
         verify_all: bool,
         /// The block interval for the `--verify-all` gate.
@@ -119,7 +121,7 @@ pub(crate) fn execute(
             cancel,
             *chunk_size,
             *max_block_range,
-            to_block,
+            to_block.as_deref(),
             *verify_all,
             *verify_all_interval,
         ),
@@ -148,7 +150,7 @@ fn update(
     cancel: &CancelHandle,
     chunk_size: u64,
     max_block_range: u64,
-    to_block: &str,
+    to_block: Option<&str>,
     verify_all: bool,
     verify_all_interval: u64,
 ) -> Result<PoolReport, CliError> {
@@ -158,7 +160,8 @@ fn update(
     // Self-serve registration: every supported exchange pair not found in the
     // DB registers inactive, so the update never depends on prior CREATEs.
     crate::registrations::ensure_supported_registrations(&database_path)?;
-    let resolved = resolve_to_block(parse_to_block(to_block)?, &rpc_url)?;
+    let target = resolve_block_target(BlockTargetRequest::parse(to_block)?, &rpc_url)?;
+    let target_block = target.block;
     let chain = i64::try_from(chain_id)
         .map_err(|_| CliError::InvalidArgument(format!("chain id {chain_id} is out of range")))?;
     let interval = if verify_all {
@@ -172,7 +175,7 @@ fn update(
     // failed diagnostic read must not fail the run — it degrades to the
     // requested target.
     let cursors = read_exchange_cursors(database_path.as_path(), chain).unwrap_or_default();
-    let from_block = initial_run_start_block(&cursors, resolved);
+    let from_block = initial_run_start_block(&cursors, target_block);
     // The thin live-provider wrapper (ADR-068 D5): the CLI owns the transport
     // construction — ONE build per run on the shared runtime — and the core
     // only injects it. A build failure flows through the SAME
@@ -184,7 +187,7 @@ fn update(
         Ok(Ok(provider)) => run_pool_update(
             &database_path,
             chain,
-            resolved,
+            Some(target_block),
             chunk_size,
             max_block_range,
             provider,
@@ -209,7 +212,7 @@ fn update(
                 rpc_url: rpc_url.clone(),
                 chain_id: chain,
                 from_block,
-                to_block: resolved,
+                to_block: target_block,
                 resume,
             })))
         }
@@ -268,7 +271,7 @@ fn read_exchange_cursors(
 /// `initial_start_block`: the minimum `last_update_block + 1` across the
 /// active exchanges (a never-updated exchange starts at 1). An empty
 /// registration set falls back to the requested target.
-fn initial_run_start_block(cursors: &[ExchangeResumeState], to_block: Option<u64>) -> u64 {
+fn initial_run_start_block(cursors: &[ExchangeResumeState], to_block: u64) -> u64 {
     cursors
         .iter()
         .map(|row| {
@@ -276,7 +279,7 @@ fn initial_run_start_block(cursors: &[ExchangeResumeState], to_block: Option<u64
                 .map_or(1, |block| u64::try_from(block).unwrap_or(0) + 1)
         })
         .min()
-        .unwrap_or_else(|| to_block.unwrap_or(1))
+        .unwrap_or(to_block)
         .max(1)
 }
 
@@ -327,7 +330,7 @@ fn verify(
                     rpc_url: rpc_url.to_string(),
                     chain_id,
                     from_block: block_number,
-                    to_block: Some(block_number),
+                    to_block: block_number,
                     resume: None,
                 }))
             })

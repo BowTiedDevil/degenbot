@@ -543,7 +543,7 @@ fn update_without_active_markets_is_a_typed_failure() {
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());
     let e = env_with_rpc();
-    let outcome = run_aave(update_command("latest", false), &db, &e);
+    let outcome = run_aave(update_command(Some("latest"), false), &db, &e);
     assert_eq!(outcome.exit_code, ExitCode::Failure);
     assert!(matches!(
         outcome.error(),
@@ -552,12 +552,37 @@ fn update_without_active_markets_is_a_typed_failure() {
 }
 
 #[test]
+fn update_resolves_its_target_through_the_chain_before_the_run() {
+    // A bare tag and an absent `--to-block` are both resolved by the arm, so
+    // an unusable endpoint fails at target resolution instead of handing the
+    // core a "chain tip" target. The default request observes the finalized
+    // watermark first (that is the bound it selects with), the bare tag reads
+    // its own block first.
+    for (to_block, finalized_first) in [(None, true), (Some("latest"), false)] {
+        let dir = TempDir::new().unwrap();
+        let db = write_db(dir.path());
+        seed_market(&db, 1, "Aave Ethereum Market", true, Some(100));
+        let outcome = run_aave(update_command(to_block, true), &db, &env_with_rpc());
+        assert_eq!(
+            outcome.exit_code,
+            ExitCode::Failure,
+            "{to_block:?} must fail at resolution"
+        );
+        match outcome.error() {
+            Some(CliError::FinalizedObservationFailed(_)) if finalized_first => {}
+            Some(CliError::BlockResolution(_)) if !finalized_first => {}
+            other => panic!("{to_block:?}: unexpected failure {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn update_dry_run_previews_without_a_core_call() {
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());
     seed_market(&db, 1, "Aave Ethereum Market", true, Some(100));
     let e = env_with_rpc();
-    let outcome = run_aave(update_command("latest", true), &db, &e);
+    let outcome = run_aave(update_command(Some("1000"), true), &db, &e);
     assert_eq!(outcome.exit_code, ExitCode::Success);
     let Some(degenbot_cli_core::CommandReport::Aave(AaveReport::Updated { entries })) =
         outcome.report()
@@ -569,7 +594,7 @@ fn update_dry_run_previews_without_a_core_call() {
         entries[0].outcome,
         AaveUpdateOutcome::DryRun {
             last_update_block: 100,
-            to_block: None
+            to_block: 1000
         }
     ));
     assert!(entries[0].market_name.contains("Aave Ethereum Market"));
@@ -581,7 +606,7 @@ fn update_skips_a_market_needing_bootstrap() {
     let db = write_db(dir.path());
     seed_market(&db, 1, "Aave Ethereum Market", true, None);
     let e = env_with_rpc();
-    let outcome = run_aave(update_command("latest", false), &db, &e);
+    let outcome = run_aave(update_command(Some("1000"), false), &db, &e);
     assert_eq!(outcome.exit_code, ExitCode::Success);
     let Some(degenbot_cli_core::CommandReport::Aave(AaveReport::Updated { entries })) =
         outcome.report()
@@ -628,7 +653,7 @@ fn the_cli_refuses_a_market_another_writer_holds() {
     // The update arm resolves the chain's endpoint before it reaches the market
     // loop; the writer refusal still lands before the transport is built (the
     // endpoint here answers nothing).
-    let update = run_aave(update_command("latest", false), &db, &env_with_rpc());
+    let update = run_aave(update_command(Some("1000"), false), &db, &env_with_rpc());
     assert_eq!(update.exit_code, ExitCode::Failure);
     assert!(
         matches!(
@@ -802,11 +827,11 @@ fn reset_reinits_through_the_activate_seam_without_an_update() {
     );
 }
 
-fn update_command(to_block: &str, dry_run: bool) -> AaveCommand {
+fn update_command(to_block: Option<&str>, dry_run: bool) -> AaveCommand {
     AaveCommand::Update {
         chunk_size: 10_000,
         max_block_range: 10_000,
-        to_block: to_block.to_string(),
+        to_block: to_block.map(ToString::to_string),
         verify_chunk: true,
         verify_all: false,
         verify_all_interval: 1_000_000,

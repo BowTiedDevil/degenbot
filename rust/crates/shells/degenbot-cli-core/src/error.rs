@@ -91,8 +91,8 @@ pub struct PoolUpdateFailure {
     /// The first block the run intended to process (the earliest committed
     /// cursor + 1; mirrors the core's own `initial_start_block`).
     pub from_block: u64,
-    /// The requested upper bound; `None` when the run targeted the chain tip.
-    pub to_block: Option<u64>,
+    /// The resolved target block the run was advancing to.
+    pub to_block: u64,
     /// The post-failure per-exchange resume snapshot; `None` when the
     /// read-only cursor read itself failed (or a non-run failure carried no
     /// snapshot).
@@ -125,12 +125,9 @@ impl PoolUpdateFailure {
         lines.join("\n")
     }
 
-    /// The range half of the failure line: `A-B`, or `A onward` for a tip run.
+    /// The range half of the failure line: `A-B`.
     fn range_text(&self) -> String {
-        match self.to_block {
-            Some(to) => format!("{}-{to}", self.from_block),
-            None => format!("{} onward (the chain tip)", self.from_block),
-        }
+        format!("{}-{}", self.from_block, self.to_block)
     }
 
     /// Whether the core error is the RPC-connection class — a dropped or
@@ -167,22 +164,12 @@ impl PoolUpdateFailure {
         let mut current = Vec::new();
         let mut behind = Vec::new();
         let mut never_updated = Vec::new();
+        let to = i64::try_from(self.to_block).unwrap_or(i64::MAX);
         for row in rows {
-            match (row.last_update_block, self.to_block) {
-                (None, _) => never_updated.push(row.name.clone()),
-                // A run targeting the chain tip leaves unprocessed work in
-                // front of every cursor, so none is current at the target.
-                (Some(block), None) => {
-                    behind.push(format!("{} (block {block})", row.name));
-                }
-                (Some(block), Some(to)) => {
-                    let to = i64::try_from(to).unwrap_or(i64::MAX);
-                    if block >= to {
-                        current.push(row.name.clone());
-                    } else {
-                        behind.push(format!("{} (block {block})", row.name));
-                    }
-                }
+            match row.last_update_block {
+                None => never_updated.push(row.name.clone()),
+                Some(block) if block >= to => current.push(row.name.clone()),
+                Some(block) => behind.push(format!("{} (block {block})", row.name)),
             }
         }
         let mut lines = Vec::new();
@@ -247,8 +234,16 @@ pub enum CliError {
     /// A malformed block identifier — the exact `Invalid block tag: {tag}`
     /// refusal.
     InvalidBlockTag(String),
-    /// The RPC read that resolves a `tag:offset` block identifier failed.
+    /// The RPC read that resolves a block identifier failed, or the resolved
+    /// block number landed outside `u64`.
     BlockResolution(String),
+    /// The provider cannot answer the `finalized` block tag: invalid params,
+    /// method not found, or an unknown tag (ADR-111 D2).
+    FinalizedUnsupported(String),
+    /// The `finalized` watermark itself could not be observed: a transport,
+    /// timeout, decode, or null-result failure. There is no fallback target
+    /// (ADR-111 D2).
+    FinalizedObservationFailed(String),
     /// The supplied address does not parse (`aave position show`).
     InvalidAddress(String),
     /// A required command argument is missing or malformed (`--pool-manager`
@@ -300,6 +295,12 @@ impl CliError {
     #[must_use]
     pub fn message(&self) -> String {
         match self {
+            Self::FinalizedUnsupported(message) => {
+                format!("The RPC provider cannot answer the finalized block tag: {message}")
+            }
+            Self::FinalizedObservationFailed(message) => {
+                format!("The finalized block watermark could not be observed: {message}")
+            }
             Self::BootRefused(message)
             | Self::BlockResolution(message)
             | Self::InvalidArgument(message)
@@ -406,6 +407,8 @@ impl From<&CliError> for ExitCode {
             | CliError::UnknownDeployment { .. }
             | CliError::InvalidBlockTag(_)
             | CliError::BlockResolution(_)
+            | CliError::FinalizedUnsupported(_)
+            | CliError::FinalizedObservationFailed(_)
             | CliError::InvalidAddress(_)
             | CliError::InvalidArgument(_)
             | CliError::NoActiveAaveMarkets
@@ -440,7 +443,7 @@ mod tests {
             rpc_url: "http://reth.local:8545".to_string(),
             chain_id: 8453,
             from_block: 26_055_206,
-            to_block: Some(26_059_263),
+            to_block: 26_059_263,
             resume: None,
         };
         let message = failure.message();
@@ -455,28 +458,13 @@ mod tests {
     }
 
     #[test]
-    fn tip_run_reports_an_open_ended_range() {
-        let failure = PoolUpdateFailure {
-            error: PoolRunError::Db(DbError::MissingRow("tip".to_string())),
-            rpc_url: "http://reth.local:8545".to_string(),
-            chain_id: 1,
-            from_block: 5,
-            to_block: None,
-            resume: None,
-        };
-        assert!(failure
-            .message()
-            .contains("blocks 5 onward (the chain tip)"));
-    }
-
-    #[test]
     fn resume_groups_render_current_behind_and_never_updated() {
         let failure = PoolUpdateFailure {
             error: PoolRunError::Db(DbError::MissingRow("row".to_string())),
             rpc_url: "http://reth.local:8545".to_string(),
             chain_id: 8453,
             from_block: 1,
-            to_block: Some(100),
+            to_block: 100,
             resume: Some(vec![
                 ExchangeResumeState {
                     name: "uniswap_v2".to_string(),
@@ -505,37 +493,13 @@ mod tests {
     }
 
     #[test]
-    fn a_tip_run_leaves_no_exchange_current_at_the_target() {
-        let failure = PoolUpdateFailure {
-            error: PoolRunError::Db(DbError::MissingRow("row".to_string())),
-            rpc_url: "http://reth.local:8545".to_string(),
-            chain_id: 8453,
-            from_block: 1,
-            to_block: None,
-            resume: Some(vec![ExchangeResumeState {
-                name: "uniswap_v2".to_string(),
-                last_update_block: Some(26_059_263),
-            }]),
-        };
-        let message = failure.message();
-        assert!(
-            !message.contains("current at the requested target"),
-            "{message}"
-        );
-        assert!(
-            message.contains("behind (last committed block): uniswap_v2 (block 26059263)"),
-            "{message}"
-        );
-    }
-
-    #[test]
     fn an_unavailable_snapshot_is_said_so() {
         let failure = PoolUpdateFailure {
             error: PoolRunError::Db(DbError::MissingRow("row".to_string())),
             rpc_url: "http://reth.local:8545".to_string(),
             chain_id: 8453,
             from_block: 1,
-            to_block: Some(100),
+            to_block: 100,
             resume: None,
         };
         assert!(failure

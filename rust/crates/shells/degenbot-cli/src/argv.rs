@@ -39,7 +39,7 @@ use clap::{ArgAction, Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use degenbot_cli_core::{
     AaveCommand, CliContext, CliError, Command, ConfigCommand, DatabaseCommand, ExchangeCommand,
     FleetCommand, PathCommand, PathDirection, PoolCommand, PoolFamily, PosturePatchEntry,
-    StrategyCommand, StrategyFacet, DEFAULT_CHUNK_SIZE, DEFAULT_MAX_BLOCK_RANGE, DEFAULT_TO_BLOCK,
+    StrategyCommand, StrategyFacet, DEFAULT_CHUNK_SIZE, DEFAULT_MAX_BLOCK_RANGE,
     DEFAULT_VERIFY_ALL_INTERVAL,
 };
 use degenbot_config::{EnvVars, NodeTransport, ProcessEnv, DEFAULT_CHAIN_ID_ENV};
@@ -231,9 +231,10 @@ pub enum PoolSub {
         /// identifier: 'earliest', 'finalized', 'safe', 'latest', 'pending'.
         /// An identifier can be given with an optional offset, e.g. 'latest:-64'
         /// stops 64 blocks before the chain tip, 'safe:128' stops 128 blocks
-        /// after the last 'safe' block.
-        #[arg(long = "to-block", value_name = "BLOCK", default_value = DEFAULT_TO_BLOCK)]
-        to_block: String,
+        /// after the last 'safe' block. Omitted, the target is the lower of the
+        /// chain's finalized block and 64 blocks behind its tip.
+        #[arg(long = "to-block", value_name = "BLOCK")]
+        to_block: Option<String>,
         /// The pre-commit market-wide verification policy. (The per-chunk
         /// on-chain-truth gate has no flag: every chunk is verified.)
         #[command(flatten)]
@@ -403,9 +404,10 @@ pub enum AaveSub {
         /// identifier: 'earliest', 'finalized', 'safe', 'latest', 'pending'.
         /// An identifier can be given with an optional offset, e.g. 'latest:-64'
         /// stops 64 blocks before the chain tip, 'safe:128' stops 128 blocks
-        /// after the last 'safe' block.
-        #[arg(long = "to-block", value_name = "BLOCK", default_value = DEFAULT_TO_BLOCK)]
-        to_block: String,
+        /// after the last 'safe' block. Omitted, the target is the lower of the
+        /// chain's finalized block and 64 blocks behind its tip.
+        #[arg(long = "to-block", value_name = "BLOCK")]
+        to_block: Option<String>,
         /// The pre-commit verification gates.
         #[command(flatten)]
         verify: VerifyFlags,

@@ -30,7 +30,7 @@ use degenbot_db::{
 };
 use degenbot_rpc::provider::AlloyProvider;
 
-use crate::block::{parse_to_block, resolve_to_block};
+use crate::block::{resolve_block_target, BlockTargetRequest};
 use crate::cancel::CancelHandle;
 use crate::context::CliContext;
 use crate::error::CliError;
@@ -93,8 +93,9 @@ pub enum AaveCommand {
         /// The widest block range a single `eth_getLogs` request may
         /// span (independent of `chunk_size`).
         max_block_range: u64,
-        /// The raw `--to-block` identifier.
-        to_block: String,
+        /// The raw `--to-block` identifier; `None` when the operator supplied
+        /// none, which selects the finalized-bounded default target.
+        to_block: Option<String>,
         /// The per-chunk touched-position verify.
         verify_chunk: bool,
         /// The market-wide interval + completion verify.
@@ -193,7 +194,7 @@ pub(crate) fn execute(
             &UpdateArgs {
                 chunk_size: *chunk_size,
                 max_block_range: *max_block_range,
-                to_block,
+                to_block: to_block.as_deref(),
                 verify_chunk: *verify_chunk,
                 verify_all: *verify_all,
                 verify_all_interval: *verify_all_interval,
@@ -336,7 +337,7 @@ fn carried_drive(path: &std::path::Path) -> Result<CompletedMarketDrive, CliErro
 struct UpdateArgs<'a> {
     chunk_size: u64,
     max_block_range: u64,
-    to_block: &'a str,
+    to_block: Option<&'a str>,
     verify_chunk: bool,
     verify_all: bool,
     verify_all_interval: u64,
@@ -376,7 +377,7 @@ fn update(
     if markets.is_empty() {
         return Err(CliError::NoActiveAaveMarkets);
     }
-    let spec = parse_to_block(args.to_block)?;
+    let request = BlockTargetRequest::parse(args.to_block)?;
     let max_chunks = if args.stop_after_one_chunk {
         Some(1)
     } else {
@@ -397,7 +398,7 @@ fn update(
             CliError::InvalidArgument(format!("market chain id {chain} is out of range"))
         })?;
         let rpc_url = ctx.node_request_uri_for(chain_unsigned)?.value;
-        let resolved = resolve_to_block(spec, &rpc_url)?;
+        let target = resolve_block_target(request, &rpc_url)?;
         for market in markets.iter().filter(|m| m.chain_id == chain) {
             if cancel.is_cancelled() {
                 return Ok(AaveReport::Updated { entries });
@@ -418,7 +419,7 @@ fn update(
                     market_name: market.name.clone(),
                     outcome: AaveUpdateOutcome::DryRun {
                         last_update_block,
-                        to_block: resolved,
+                        to_block: target.block,
                     },
                 });
                 continue;
@@ -437,7 +438,7 @@ fn update(
                 Ok(Ok(provider)) => writer.update(RunSpec {
                     chain_id: chain,
                     market_id: market.id,
-                    to_block: resolved,
+                    to_block: Some(target.block),
                     chunk_size: args.chunk_size,
                     max_block_range: args.max_block_range,
                     provider,

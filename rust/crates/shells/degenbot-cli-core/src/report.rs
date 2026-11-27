@@ -753,8 +753,8 @@ pub enum AaveUpdateOutcome {
     /// `--dry-run`: the would-be advance, with nothing committed.
     DryRun {
         last_update_block: i64,
-        /// The resolved target (`None` = chain tip).
-        to_block: Option<u64>,
+        /// The resolved target block.
+        to_block: u64,
     },
 }
 
@@ -964,8 +964,7 @@ fn entry_lines(entry: &AaveUpdateEntry) -> Vec<String> {
             to_block,
         } => vec![format!(
             "Dry run: would advance chain {chain_id} market {market_id} ({market_name}) from \
-             block {last_update_block} to {} (no changes committed).",
-            render_opt_block(*to_block)
+             block {last_update_block} to {to_block} (no changes committed)."
         )],
     }
 }

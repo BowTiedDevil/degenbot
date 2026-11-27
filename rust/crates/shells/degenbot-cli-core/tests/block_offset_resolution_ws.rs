@@ -1,5 +1,5 @@
-//! WebSocket-transport regression for the block-tag resolution path
-//! (`block::resolve_to_block`).
+//! WebSocket-transport regression for the block-target resolution path
+//! (`block::resolve_block_target`).
 //!
 //! The HTTP-only stub in `block_offset_resolution.rs` cannot catch the defect
 //! class this file pins: a WS transport spawns a persistent connection task bound
@@ -7,23 +7,31 @@
 //! build-runtime/drive-runtime split the HTTP path tolerates fails over WS
 //! with alloy's `TransportErrorKind::BackendGone`
 //! ("backend connection task has stopped"). The contract pinned here: one
-//! `resolve_to_block(TagOffset)` call over `ws://` succeeds — which requires
-//! the provider build and the read to share one runtime.
+//! `resolve_block_target` call over `ws://` succeeds — which requires the
+//! provider build and every read it issues to share one runtime.
 //!
 //! The stub harness and the assertions construct results with `expect`: a
 //! local fixture failing to bind, spawn, or parse is an instant, loud test
 //! failure.
 #![expect(clippy::expect_used, clippy::unwrap_used)]
 
-use degenbot_cli_core::block::{parse_to_block, resolve_to_block};
+use degenbot_cli_core::block::{
+    resolve_block_target, BlockTargetRequest, TargetObservations, DEFAULT_REORG_HORIZON,
+};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Message;
 
 const TAG_BLOCK: u64 = 0x1337;
-/// The negative offset mirroring the `--to-block` default.
+/// A negative offset the operator may supply explicitly (`--to-block latest:-64`).
 const OFFSET: i64 = -64;
+/// The stub answers every tag with [`TAG_BLOCK`], so the head observation the
+/// resolution carries is that same height for `latest` and `finalized`.
+const STUB_HEAD: TargetObservations = TargetObservations {
+    latest: TAG_BLOCK,
+    finalized: TAG_BLOCK,
+};
 
 /// A minimal WS JSON-RPC stub answering `eth_getBlockByNumber` with a block
 /// whose number is [`TAG_BLOCK`], and everything else with a method error.
@@ -175,10 +183,23 @@ fn drop_shuts_down_serve_even_with_a_live_connection() {
 #[test]
 fn tag_with_offset_resolves_over_websocket() {
     let node = StubWsNode::spawn();
-    let spec = parse_to_block("latest:-64").expect("parse");
-    let resolved = resolve_to_block(spec, &node.url).expect("resolve");
+    let request = BlockTargetRequest::parse(Some("latest:-64")).expect("parse");
+    let resolved = resolve_block_target(request, &node.url).expect("resolve");
     assert_eq!(
-        resolved,
-        Some(u64::try_from(i128::from(TAG_BLOCK) + i128::from(OFFSET)).expect("positive"))
+        resolved.block,
+        u64::try_from(i128::from(TAG_BLOCK) + i128::from(OFFSET)).expect("positive")
     );
+    assert_eq!(resolved.observations, Some(STUB_HEAD));
+}
+
+#[test]
+fn the_default_target_reads_both_tags_over_one_websocket() {
+    let node = StubWsNode::spawn();
+    let resolved = resolve_block_target(BlockTargetRequest::Default, &node.url).expect("resolve");
+    assert_eq!(
+        resolved.block,
+        TAG_BLOCK - DEFAULT_REORG_HORIZON,
+        "the default target is the horizon-bounded tip when finality is at the tip"
+    );
+    assert_eq!(resolved.observations, Some(STUB_HEAD));
 }

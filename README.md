@@ -1371,9 +1371,13 @@ Commands accepting `--to-block` support the following formats:
 
 | Format | Example | Description |
 |--------|---------|-------------|
-| Tag | `latest` | One of the closed tag set: `earliest`, `finalized`, `safe`, `latest`, `pending` |
-| `<tag>:<signed offset>` | `latest:-64`, `safe:128` | The tag's block plus a negative or positive offset; the updaters default to `latest:-64` |
-| Number | `18900000` | Specific block number |
+| Tag | `latest` | One of the closed tag set: `earliest`, `finalized`, `safe`, `latest`, `pending`; each resolves to that tag's actual block |
+| `<tag>:<signed offset>` | `latest:-64`, `safe:128` | The tag's block plus a negative or positive offset. An explicit `latest:-64` is exactly 64 blocks behind the tip: neither the omitted default nor a finality guarantee |
+| Number | `18900000` | Specific block number; exact, and read from no tag |
+
+Omitting `--to-block` resolves the default target to the lower of the chain's
+actual finalized block and 64 blocks behind its tip: `min(finalized, latest - 64)`.
+The update is therefore both finalized-bounded and behind the reorg horizon.
 
 ## Configuration
 

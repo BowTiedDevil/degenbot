@@ -11,7 +11,7 @@ use degenbot_cli::argv::{resolve_with_env, Cli};
 use degenbot_cli_core::{
     AaveCommand, CliError, Command, ConfigCommand, DatabaseCommand, ExchangeCommand, FleetCommand,
     PathCommand, PathDirection, PoolCommand, PoolFamily, PosturePatchEntry, PosturePatchValue,
-    StrategyCommand, StrategyFacet, DEFAULT_CHUNK_SIZE, DEFAULT_MAX_BLOCK_RANGE, DEFAULT_TO_BLOCK,
+    StrategyCommand, StrategyFacet, DEFAULT_CHUNK_SIZE, DEFAULT_MAX_BLOCK_RANGE,
     DEFAULT_VERIFY_ALL_INTERVAL,
 };
 use degenbot_config::{MapEnv, NodeTransport};
@@ -130,7 +130,7 @@ fn pool_update_defaults_and_gates() {
         Command::Pool(PoolCommand::Update {
             chunk_size: DEFAULT_CHUNK_SIZE,
             max_block_range: DEFAULT_MAX_BLOCK_RANGE,
-            to_block: DEFAULT_TO_BLOCK.to_string(),
+            to_block: None,
             verify_all: false,
             verify_all_interval: DEFAULT_VERIFY_ALL_INTERVAL,
         })
@@ -151,7 +151,7 @@ fn pool_update_defaults_and_gates() {
         Command::Pool(PoolCommand::Update {
             chunk_size: 5,
             max_block_range: DEFAULT_MAX_BLOCK_RANGE,
-            to_block: "1000".to_string(),
+            to_block: Some("1000".to_string()),
             verify_all: true,
             verify_all_interval: 7,
         })
@@ -169,7 +169,7 @@ fn pool_update_defaults_and_gates() {
         Command::Pool(PoolCommand::Update {
             chunk_size: DEFAULT_CHUNK_SIZE,
             max_block_range: DEFAULT_MAX_BLOCK_RANGE,
-            to_block: DEFAULT_TO_BLOCK.to_string(),
+            to_block: None,
             verify_all: false,
             verify_all_interval: DEFAULT_VERIFY_ALL_INTERVAL,
         })
@@ -181,7 +181,7 @@ fn pool_update_defaults_and_gates() {
         Command::Pool(PoolCommand::Update {
             chunk_size: DEFAULT_CHUNK_SIZE,
             max_block_range: 250,
-            to_block: DEFAULT_TO_BLOCK.to_string(),
+            to_block: None,
             verify_all: false,
             verify_all_interval: DEFAULT_VERIFY_ALL_INTERVAL,
         })
@@ -299,7 +299,7 @@ fn aave_arms_round_trip() {
         Command::Aave(AaveCommand::Update {
             chunk_size: DEFAULT_CHUNK_SIZE,
             max_block_range: DEFAULT_MAX_BLOCK_RANGE,
-            to_block: DEFAULT_TO_BLOCK.to_string(),
+            to_block: None,
             verify_chunk: false,
             verify_all: false,
             verify_all_interval: DEFAULT_VERIFY_ALL_INTERVAL,
@@ -315,7 +315,7 @@ fn aave_arms_round_trip() {
         Command::Aave(AaveCommand::Update {
             chunk_size: DEFAULT_CHUNK_SIZE,
             max_block_range: 500,
-            to_block: DEFAULT_TO_BLOCK.to_string(),
+            to_block: None,
             verify_chunk: true,
             verify_all: false,
             verify_all_interval: DEFAULT_VERIFY_ALL_INTERVAL,

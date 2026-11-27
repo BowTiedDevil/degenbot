@@ -69,7 +69,7 @@ degenbot pool update [--chunk SIZE] [--max-block-range BLOCKS] [--to-block BLOCK
 |-----------|---------|-------------|
 | `--chunk` | 10,000 | Maximum number of blocks to process per database commit |
 | `--max-block-range` | 10,000 | Maximum block range a single `eth_getLogs` request may span, independent of `--chunk`. Lower it for RPC providers that cap the `eth_getLogs` block range |
-| `--to-block` | `latest:-64` | Last block in update range. Format: `TAG[:OFFSET]` |
+| `--to-block` | the finalized-bounded target (see below) | Last block in update range. Format: `TAG[:OFFSET]`. Omitted, the target is the lower of the chain's actual finalized block and 64 blocks behind its tip |
 
 #### Block Identifiers
 
@@ -77,9 +77,16 @@ Valid block tags: `earliest`, `finalized`, `safe`, `latest`, `pending`
 
 Examples:
 - `latest` - Latest block
-- `latest:-64` - 64 blocks before chain tip (default, ensures finality)
+- `latest:-64` - exactly 64 blocks before chain tip (an explicit request: neither the default nor a finality guarantee)
 - `safe:128` - 128 blocks after last safe block
 - `12345678` - Specific block number
+
+Omitting `--to-block` resolves the default target: the lower of the chain's
+actual finalized block and 64 blocks behind its tip (the operator reorg horizon).
+A bare tag resolves to that tag's actual block. A provider that cannot answer
+`finalized` refuses the run (`FinalizedUnsupported` when the tag is not
+supported, `FinalizedObservationFailed` when the observation itself fails)
+rather than falling back to a tip-relative target.
 
 #### Behavior
 

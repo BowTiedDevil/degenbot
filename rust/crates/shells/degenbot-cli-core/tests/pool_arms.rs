@@ -7,9 +7,8 @@ use std::path::Path;
 
 use alloy::primitives::Address;
 use degenbot_cli_core::{
-    ensure_supported_registrations, parse_to_block, resolve_to_block, run, run_with_cancel,
-    BlockTag, CancelHandle, CliContext, CliError, Command, CommandReport, ExitCode, PoolCommand,
-    PoolFamily, PoolReport, PromptPlan, Prompter, ToBlockSpec,
+    ensure_supported_registrations, run, run_with_cancel, CancelHandle, CliContext, CliError,
+    Command, CommandReport, ExitCode, PoolCommand, PoolFamily, PoolReport, PromptPlan, Prompter,
 };
 use degenbot_config::MapEnv;
 use degenbot_db::{ops, DegenbotDb};
@@ -51,66 +50,6 @@ fn env_with_rpc() -> MapEnv {
 }
 
 #[test]
-fn to_block_parses_tags_offsets_and_integers() {
-    assert_eq!(parse_to_block("latest").unwrap(), ToBlockSpec::Tip);
-    assert_eq!(parse_to_block("earliest").unwrap(), ToBlockSpec::Tip);
-    assert_eq!(parse_to_block("pending").unwrap(), ToBlockSpec::Tip);
-    assert_eq!(parse_to_block("safe").unwrap(), ToBlockSpec::Tip);
-    assert_eq!(parse_to_block("finalized").unwrap(), ToBlockSpec::Tip);
-    assert_eq!(parse_to_block("100").unwrap(), ToBlockSpec::Number(100));
-    assert_eq!(
-        parse_to_block("latest:-64").unwrap(),
-        ToBlockSpec::TagOffset {
-            tag: BlockTag::Latest,
-            offset: -64
-        }
-    );
-    assert_eq!(
-        parse_to_block("safe:128").unwrap(),
-        ToBlockSpec::TagOffset {
-            tag: BlockTag::Safe,
-            offset: 128
-        }
-    );
-    // A bare tag with an explicit zero offset still means "chain tip".
-    assert_eq!(parse_to_block("latest:0").unwrap(), ToBlockSpec::Tip);
-    assert_eq!(
-        parse_to_block("latest: 5 ").unwrap(),
-        ToBlockSpec::TagOffset {
-            tag: BlockTag::Latest,
-            offset: 5
-        }
-    );
-}
-
-#[test]
-fn to_block_rejects_malformed_identifiers() {
-    for raw in ["foo", "foo:1", "latest:x", "0x10", "-5", ":5"] {
-        let err = parse_to_block(raw).unwrap_err();
-        assert!(
-            matches!(err, CliError::InvalidBlockTag(_)),
-            "{raw} must be rejected, got {err:?}"
-        );
-    }
-    assert_eq!(
-        parse_to_block("foo").unwrap_err().message(),
-        "Invalid block tag: foo"
-    );
-}
-
-#[test]
-fn resolve_to_block_passes_numbers_and_tips_through_without_rpc() {
-    assert_eq!(
-        resolve_to_block(ToBlockSpec::Number(42), "http://127.0.0.1:1").unwrap(),
-        Some(42)
-    );
-    assert_eq!(
-        resolve_to_block(ToBlockSpec::Tip, "http://127.0.0.1:1").unwrap(),
-        None
-    );
-}
-
-#[test]
 fn pool_update_rejects_a_malformed_to_block_before_any_rpc() {
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());
@@ -121,7 +60,7 @@ fn pool_update_rejects_a_malformed_to_block_before_any_rpc() {
         &Command::Pool(PoolCommand::Update {
             chunk_size: 10_000,
             max_block_range: 10_000,
-            to_block: "bogus".to_string(),
+            to_block: Some("bogus".to_string()),
             verify_all: false,
             verify_all_interval: 1_000_000,
         }),
@@ -137,11 +76,53 @@ fn pool_update_rejects_a_malformed_to_block_before_any_rpc() {
 }
 
 #[test]
+fn pool_update_resolves_its_target_through_the_chain_before_the_run() {
+    // Neither a bare tag nor an absent `--to-block` is handed to the core as
+    // "the chain tip": the arm resolves both itself, so an unusable endpoint
+    // fails at target resolution, before a run starts.
+    for to_block in [None, Some("latest".to_string())] {
+        let dir = TempDir::new().unwrap();
+        let db = write_db(dir.path());
+        let mut map = BTreeMap::new();
+        map.insert("DEGENBOT_DEFAULT_CHAIN_ID".to_string(), "8453".to_string());
+        map.insert(
+            "DEGENBOT_RPC_HTTP_CHAINID_8453".to_string(),
+            DROP_ENDPOINT.to_string(),
+        );
+        let e = MapEnv::new(map);
+        let ctx = CliContext::new(&e).with_database(db.display().to_string());
+        let prompter = NoPrompt::new();
+        let outcome = run(
+            &Command::Pool(PoolCommand::Update {
+                chunk_size: 100,
+                max_block_range: 10_000,
+                to_block: to_block.clone(),
+                verify_all: false,
+                verify_all_interval: 1_000_000,
+            }),
+            &ctx,
+            &prompter,
+        );
+        assert_eq!(
+            outcome.exit_code,
+            ExitCode::Failure,
+            "{to_block:?} must fail at resolution"
+        );
+        assert!(
+            matches!(outcome.error(), Some(CliError::BlockResolution(_))),
+            "{to_block:?}: expected a block-resolution failure, got {:?}",
+            outcome.error()
+        );
+    }
+}
+
+#[test]
 fn pool_update_with_no_active_exchanges_is_a_noop_without_rpc() {
-    // The CLI's live-provider wrapper builds an HTTP transport WITHOUT
-    // dialing (connection-pool construction is lazy), and `run_pool_update`
-    // returns its trivial report before any fetch when no exchange is
-    // active, so this exercises the success path offline.
+    // A numeric target takes no chain read, the CLI's live-provider wrapper
+    // builds an HTTP transport WITHOUT dialing (connection-pool construction
+    // is lazy), and `run_pool_update` returns its trivial report before any
+    // fetch when no exchange is active, so this exercises the success path
+    // offline.
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());
     let e = env_with_rpc();
@@ -151,7 +132,7 @@ fn pool_update_with_no_active_exchanges_is_a_noop_without_rpc() {
         &Command::Pool(PoolCommand::Update {
             chunk_size: 10_000,
             max_block_range: 10_000,
-            to_block: "latest".to_string(),
+            to_block: Some("100".to_string()),
             verify_all: false,
             verify_all_interval: 1_000_000,
         }),
@@ -193,7 +174,7 @@ fn pool_update_cancel_returns_a_cancelled_report_carrying_the_report_counts() {
         &Command::Pool(PoolCommand::Update {
             chunk_size: 10,
             max_block_range: 10_000,
-            to_block: "100".to_string(),
+            to_block: Some("100".to_string()),
             verify_all: false,
             verify_all_interval: 1_000_000,
         }),
@@ -239,7 +220,7 @@ fn pool_update_without_a_chain_id_is_a_config_failure() {
         &Command::Pool(PoolCommand::Update {
             chunk_size: 10_000,
             max_block_range: 10_000,
-            to_block: "latest".to_string(),
+            to_block: None,
             verify_all: false,
             verify_all_interval: 1_000_000,
         }),
@@ -333,7 +314,7 @@ fn prompt_plans_are_none_for_both_pool_arms() {
         PoolCommand::Update {
             chunk_size: 10_000,
             max_block_range: 10_000,
-            to_block: "latest".to_string(),
+            to_block: None,
             verify_all: false,
             verify_all_interval: 1_000_000,
         }
@@ -415,7 +396,7 @@ fn drop_failure_message(db_path: &Path) -> String {
         &Command::Pool(PoolCommand::Update {
             chunk_size: 100,
             max_block_range: 10_000,
-            to_block: "100".to_string(),
+            to_block: Some("100".to_string()),
             verify_all: false,
             verify_all_interval: 1_000_000,
         }),

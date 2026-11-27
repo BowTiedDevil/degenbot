@@ -1,55 +1,101 @@
-//! Integration tests for the block-tag offset resolution path
-//! (`block::resolve_to_block` / `fetch_tag_block_number`).
+//! Integration tests for block-target resolution (`block::resolve_block_target`).
 //!
-//! The defect class pinned here: a transport-backed provider (an alloy
-//! `AlloyProvider` and the background connection tasks it spawns) constructed
-//! inside one `block_on` ad-hoc runtime and then used in another. The tag
-//! with an offset (`latest:-64` — also the `--to-block` default) reaches the
-//! RPC read; a provider built on runtime A, driven on runtime B, fails its
-//! first request with alloy's `TransportErrorKind::BackendGone`
-//! ("backend connection task has stopped").
+//! The stub answers `eth_getBlockByNumber` per requested tag and records every
+//! requested tag, so the load-bearing claims are pinned against the wire: a bare
+//! tag keeps its own identity and its own block, the default target reads the
+//! finalized watermark and selects `min(finalized, latest - 64)`, and a numeric
+//! target takes no chain read at all. The fault arms pin the two typed finality
+//! refusals: a provider that cannot answer the tag is `FinalizedUnsupported`, a
+//! failed observation is `FinalizedObservationFailed`, and neither falls back to
+//! `latest:-64`.
 
 #![expect(clippy::unwrap_used)]
 
 use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use degenbot_cli_core::block::{parse_to_block, resolve_to_block, ToBlockSpec};
+use degenbot_cli_core::block::{
+    parse_to_block, resolve_block_target, BlockTag, BlockTargetRequest, TargetObservations,
+    ToBlockSpec, DEFAULT_REORG_HORIZON,
+};
+use degenbot_cli_core::CliError;
 
-const TAG_BLOCK: u64 = 0x1337;
-/// A negative offset the tests add like `--to-block latest:-64` does.
-const OFFSET: i64 = -64;
+const LATEST: u64 = 20_000_000;
+const FINALIZED: u64 = LATEST - 100;
+const SAFE: u64 = LATEST - 10;
+const PENDING: u64 = LATEST + 1;
+const EARLIEST: u64 = 1;
+
+/// The node faults the finalized observation arms inject.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    /// JSON-RPC -32602, the "this node does not know the tag" refusal.
+    InvalidParams,
+    /// JSON-RPC -32601: the method itself is unavailable.
+    MethodNotFound,
+    /// A server-side error whose message names the unknown tag.
+    UnknownTagMessage,
+    /// A well-formed response carrying a null block.
+    NullResult,
+    /// A transport-level failure (HTTP 500).
+    ServerError,
+    /// A response body that is not JSON (a decode failure).
+    MalformedBody,
+}
+
+/// The stub's answers: the two head heights the default target reads, plus an
+/// optional fault injected for the `finalized` tag.
+#[derive(Debug, Clone, Copy)]
+struct StubPlan {
+    latest: u64,
+    finalized: u64,
+    fault: Option<Fault>,
+}
+
+impl StubPlan {
+    const fn healthy(latest: u64, finalized: u64) -> Self {
+        Self {
+            latest,
+            finalized,
+            fault: None,
+        }
+    }
+
+    const fn faulty(fault: Fault) -> Self {
+        Self {
+            latest: LATEST,
+            finalized: FINALIZED,
+            fault: Some(fault),
+        }
+    }
+}
 
 /// A minimal one-request-per-connection JSON-RPC stub answering
-/// `eth_getBlockByNumber` with a single block, and refusing everything else.
-/// Counts accepted HTTP connections so the bare-tag test can assert the stub
-/// was never dialed.
+/// `eth_getBlockByNumber`, recording every requested tag.
 struct StubNode {
     url: String,
-    connections: Arc<AtomicUsize>,
+    requests: Arc<Mutex<Vec<String>>>,
     shutdown: Arc<AtomicBool>,
 }
 
 impl StubNode {
-    fn spawn() -> Self {
+    fn spawn(plan: StubPlan) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        let connections = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let accepted = Arc::clone(&connections);
-        let shutdown_flag = Arc::clone(&shutdown);
+        let logged = Arc::clone(&requests);
+        let flag = Arc::clone(&shutdown);
         listener.set_nonblocking(true).unwrap();
         thread::spawn(move || {
-            while !shutdown_flag.load(Ordering::Acquire) {
+            while !flag.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _addr)) => {
-                        accepted.fetch_add(1, Ordering::AcqRel);
-                        let _ = answer(&mut stream);
+                        let _ = answer(&mut stream, plan, &logged);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
@@ -60,13 +106,13 @@ impl StubNode {
         });
         Self {
             url,
-            connections,
+            requests,
             shutdown,
         }
     }
 
-    fn connections(&self) -> usize {
-        self.connections.load(Ordering::Acquire)
+    fn requested_tags(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
     }
 }
 
@@ -76,14 +122,102 @@ impl Drop for StubNode {
     }
 }
 
-fn answer(stream: &mut TcpStream) -> std::io::Result<()> {
+fn answer(
+    stream: &mut TcpStream,
+    plan: StubPlan,
+    requests: &Mutex<Vec<String>>,
+) -> std::io::Result<()> {
+    let body = read_request_body(stream)?;
+    let request: serde_json::Value =
+        serde_json::from_str(body.trim()).unwrap_or(serde_json::Value::Null);
+    let id = request["id"].clone();
+    if request["method"].as_str() != Some("eth_getBlockByNumber") {
+        return write_json(
+            stream,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32601, "message": "method not found"},
+            }),
+        );
+    }
+    let tag = request["params"][0]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    requests.lock().unwrap().push(tag.clone());
+    if tag == "finalized" {
+        if let Some(fault) = plan.fault {
+            return write_fault(stream, &id, fault);
+        }
+    }
+    let number = match tag.as_str() {
+        "latest" => plan.latest,
+        "finalized" => plan.finalized,
+        "safe" => SAFE,
+        "pending" => PENDING,
+        "earliest" => EARLIEST,
+        other => u64::from_str_radix(other.trim_start_matches("0x"), 16).unwrap_or_default(),
+    };
+    write_json(
+        stream,
+        &serde_json::json!({"jsonrpc": "2.0", "id": id, "result": block(number)}),
+    )
+}
+
+fn write_fault(
+    stream: &mut TcpStream,
+    id: &serde_json::Value,
+    fault: Fault,
+) -> std::io::Result<()> {
+    match fault {
+        Fault::InvalidParams => write_json(
+            stream,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32602,
+                    "message": "invalid params: unknown block tag: finalized",
+                },
+            }),
+        ),
+        Fault::MethodNotFound => write_json(
+            stream,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32601,
+                    "message": "the method eth_getBlockByNumber does not exist/is not available",
+                },
+            }),
+        ),
+        Fault::UnknownTagMessage => write_json(
+            stream,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32000, "message": "unknown block tag: finalized"},
+            }),
+        ),
+        Fault::NullResult => write_json(
+            stream,
+            &serde_json::json!({"jsonrpc": "2.0", "id": id, "result": null}),
+        ),
+        Fault::ServerError => write_raw(stream, 500, "upstream unavailable"),
+        Fault::MalformedBody => write_raw(stream, 200, "not json"),
+    }
+}
+
+fn read_request_body(stream: &mut TcpStream) -> std::io::Result<String> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
         let n = stream.read(&mut chunk)?;
         if n == 0 {
-            return Ok(());
+            return Ok(String::new());
         }
         buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
@@ -107,23 +241,14 @@ fn answer(stream: &mut TcpStream) -> std::io::Result<()> {
         }
         buf.extend_from_slice(&chunk[..n]);
     }
-    let body = String::from_utf8_lossy(&buf[header_end..]);
-    let request: serde_json::Value =
-        serde_json::from_str(body.trim()).unwrap_or(serde_json::Value::Null);
-    let id = request["id"].clone();
-    let method = request["method"].as_str().unwrap_or("").to_string();
-    if method != "eth_getBlockByNumber" {
-        let response = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {"code": -32601, "message": "method not found"},
-        });
-        return write_response(stream, &response);
-    }
-    // A full block body: alloy's RPC header deserialization requires these
-    // fields present.
-    let block = serde_json::json!({
-        "number": format!("0x{TAG_BLOCK:x}"),
+    Ok(String::from_utf8_lossy(&buf[header_end..]).into_owned())
+}
+
+/// A full block body: alloy's RPC header deserialization requires these fields
+/// present.
+fn block(number: u64) -> serde_json::Value {
+    serde_json::json!({
+        "number": format!("0x{number:x}"),
         "hash": format!("0x{}", "ab".repeat(32)),
         "parentHash": format!("0x{}", "cd".repeat(32)),
         "sha3Uncles": format!("0x{}", "11".repeat(32)),
@@ -141,19 +266,16 @@ fn answer(stream: &mut TcpStream) -> std::io::Result<()> {
         "nonce": "0x0000000000000000",
         "totalDifficulty": "0x1",
         "size": "0x20a",
-    });
-    let response = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": block,
-    });
-    write_response(stream, &response)
+    })
 }
 
-fn write_response(stream: &mut TcpStream, response: &serde_json::Value) -> std::io::Result<()> {
-    let body = response.to_string();
+fn write_json(stream: &mut TcpStream, response: &serde_json::Value) -> std::io::Result<()> {
+    write_raw(stream, 200, &response.to_string())
+}
+
+fn write_raw(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result<()> {
     let head = format!(
-        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        "HTTP/1.1 {status} OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len(),
     );
     stream.write_all(head.as_bytes())?;
@@ -162,36 +284,340 @@ fn write_response(stream: &mut TcpStream, response: &serde_json::Value) -> std::
 }
 
 #[test]
-fn tag_with_offset_resolves_against_live_stub() {
-    let node = StubNode::spawn();
-    let spec = parse_to_block("latest:-64").unwrap();
-    assert!(
-        matches!(spec, ToBlockSpec::TagOffset { .. }),
-        "sanity: the default `--to-block` value must take the TagOffset path, got {spec:?}"
-    );
-    let resolved = resolve_to_block(spec, &node.url).unwrap();
+fn every_bare_tag_keeps_its_own_parsed_identity() {
     assert_eq!(
-        resolved,
-        Some(u64::try_from(i128::from(TAG_BLOCK) + i128::from(OFFSET)).unwrap())
+        parse_to_block("latest").unwrap(),
+        ToBlockSpec::Tag(BlockTag::Latest)
+    );
+    assert_eq!(
+        parse_to_block("safe").unwrap(),
+        ToBlockSpec::Tag(BlockTag::Safe)
+    );
+    assert_eq!(
+        parse_to_block("finalized").unwrap(),
+        ToBlockSpec::Tag(BlockTag::Finalized)
+    );
+    assert_eq!(
+        parse_to_block("pending").unwrap(),
+        ToBlockSpec::Tag(BlockTag::Pending)
+    );
+    assert_eq!(
+        parse_to_block("earliest").unwrap(),
+        ToBlockSpec::Tag(BlockTag::Earliest)
+    );
+    assert_eq!(parse_to_block("100").unwrap(), ToBlockSpec::Number(100));
+    assert_eq!(
+        parse_to_block("latest:-64").unwrap(),
+        ToBlockSpec::TagOffset {
+            tag: BlockTag::Latest,
+            offset: -64
+        }
+    );
+    assert_eq!(
+        parse_to_block("safe:128").unwrap(),
+        ToBlockSpec::TagOffset {
+            tag: BlockTag::Safe,
+            offset: 128
+        }
+    );
+    assert_eq!(
+        parse_to_block("latest: 5 ").unwrap(),
+        ToBlockSpec::TagOffset {
+            tag: BlockTag::Latest,
+            offset: 5
+        }
     );
 }
 
 #[test]
-fn bare_tag_resolves_without_dialing_the_node() {
-    let node = StubNode::spawn();
-    let resolved = resolve_to_block(parse_to_block("latest").unwrap(), &node.url).unwrap();
-    assert_eq!(resolved, None);
-    assert_eq!(node.connections(), 0, "a bare tag must not reach the node");
+fn an_explicit_zero_offset_is_not_the_bare_tag() {
+    assert_eq!(
+        parse_to_block("latest:0").unwrap(),
+        ToBlockSpec::TagOffset {
+            tag: BlockTag::Latest,
+            offset: 0
+        }
+    );
+    assert_ne!(
+        parse_to_block("latest:0").unwrap(),
+        parse_to_block("latest").unwrap()
+    );
+    assert_ne!(
+        parse_to_block("finalized:0").unwrap(),
+        parse_to_block("finalized").unwrap()
+    );
 }
 
 #[test]
-fn out_of_range_offset_is_refused() {
-    let node = StubNode::spawn();
-    let parsed = parse_to_block("latest:-999999999").unwrap();
-    let err = resolve_to_block(parsed, &node.url).unwrap_err();
-    let rendered = err.to_string();
+fn malformed_identifiers_are_refused() {
+    for raw in ["foo", "foo:1", "latest:x", "0x10", "-5", ":5"] {
+        let err = parse_to_block(raw).unwrap_err();
+        assert!(
+            matches!(err, CliError::InvalidBlockTag(_)),
+            "{raw} must be refused, got {err:?}"
+        );
+    }
+    assert_eq!(
+        parse_to_block("foo").unwrap_err().message(),
+        "Invalid block tag: foo"
+    );
+}
+
+#[test]
+fn an_absent_to_block_is_its_own_request() {
+    assert_eq!(
+        BlockTargetRequest::parse(None).unwrap(),
+        BlockTargetRequest::Default
+    );
+    assert_eq!(
+        BlockTargetRequest::parse(Some("latest")).unwrap(),
+        BlockTargetRequest::Explicit(ToBlockSpec::Tag(BlockTag::Latest))
+    );
+    assert_ne!(
+        BlockTargetRequest::parse(None).unwrap(),
+        BlockTargetRequest::parse(Some("latest")).unwrap(),
+        "the default target is not the bare latest tag"
+    );
+}
+
+#[test]
+fn a_numeric_target_is_exact_and_takes_no_chain_read() {
+    let node = StubNode::spawn(StubPlan::faulty(Fault::InvalidParams));
+    let resolved =
+        resolve_block_target(BlockTargetRequest::parse(Some("123")).unwrap(), &node.url).unwrap();
+    assert_eq!(resolved.block, 123);
+    assert_eq!(
+        resolved.observations, None,
+        "a numeric target needs no chain observation"
+    );
     assert!(
-        rendered.contains("out of range"),
-        "expected the range refusal, got: {rendered}"
+        node.requested_tags().is_empty(),
+        "a numeric target must not reach the node, got {:?}",
+        node.requested_tags()
     );
+}
+
+#[test]
+fn the_default_target_is_the_lower_of_the_finalized_watermark_and_the_horizon_bound_tip() {
+    let shallow_finality = StubNode::spawn(StubPlan::healthy(LATEST, LATEST - 100));
+    let resolved =
+        resolve_block_target(BlockTargetRequest::Default, &shallow_finality.url).unwrap();
+    assert_eq!(resolved.block, LATEST - 100, "the finalized watermark wins");
+    assert_eq!(
+        resolved.observations,
+        Some(TargetObservations {
+            latest: LATEST,
+            finalized: LATEST - 100
+        })
+    );
+    assert_eq!(
+        shallow_finality.requested_tags(),
+        vec!["finalized".to_string(), "latest".to_string()],
+        "the default target observes the finalized watermark and the tip"
+    );
+
+    let deep_finality = StubNode::spawn(StubPlan::healthy(LATEST, LATEST - 10));
+    let resolved = resolve_block_target(BlockTargetRequest::Default, &deep_finality.url).unwrap();
+    assert_eq!(
+        resolved.block,
+        LATEST - DEFAULT_REORG_HORIZON,
+        "the horizon-bounded tip wins when finality is nearer the tip"
+    );
+}
+
+#[test]
+fn an_explicit_latest_offset_is_never_rewritten_into_the_default() {
+    let node = StubNode::spawn(StubPlan::healthy(LATEST, LATEST - 100));
+    let default = resolve_block_target(BlockTargetRequest::Default, &node.url).unwrap();
+    let explicit = resolve_block_target(
+        BlockTargetRequest::parse(Some("latest:-64")).unwrap(),
+        &node.url,
+    )
+    .unwrap();
+    assert_eq!(default.block, LATEST - 100);
+    assert_eq!(explicit.block, LATEST - 64);
+    assert_ne!(
+        default.block, explicit.block,
+        "an explicit offset keeps its own arithmetic"
+    );
+}
+
+#[test]
+fn each_bare_tag_resolves_to_its_own_block_beside_the_head_observation() {
+    let node = StubNode::spawn(StubPlan::healthy(LATEST, FINALIZED));
+    for (raw, expected) in [
+        ("latest", LATEST),
+        ("finalized", FINALIZED),
+        ("safe", SAFE),
+        ("pending", PENDING),
+        ("earliest", EARLIEST),
+    ] {
+        let resolved =
+            resolve_block_target(BlockTargetRequest::parse(Some(raw)).unwrap(), &node.url).unwrap();
+        assert_eq!(resolved.block, expected, "{raw} resolved elsewhere");
+        assert_eq!(
+            resolved.observations,
+            Some(TargetObservations {
+                latest: LATEST,
+                finalized: FINALIZED
+            }),
+            "{raw} must carry the head observation"
+        );
+    }
+    let zero_offset = resolve_block_target(
+        BlockTargetRequest::parse(Some("latest:0")).unwrap(),
+        &node.url,
+    )
+    .unwrap();
+    assert_eq!(zero_offset.block, LATEST);
+}
+
+#[test]
+fn a_tag_offset_resolves_against_its_own_tag() {
+    let node = StubNode::spawn(StubPlan::healthy(LATEST, FINALIZED));
+    let resolved = resolve_block_target(
+        BlockTargetRequest::parse(Some("safe:128")).unwrap(),
+        &node.url,
+    )
+    .unwrap();
+    assert_eq!(resolved.block, SAFE + 128);
+    let backward = resolve_block_target(
+        BlockTargetRequest::parse(Some("finalized:-10")).unwrap(),
+        &node.url,
+    )
+    .unwrap();
+    assert_eq!(backward.block, FINALIZED - 10);
+}
+
+#[test]
+fn out_of_range_tag_offsets_are_refused() {
+    let node = StubNode::spawn(StubPlan::healthy(LATEST, FINALIZED));
+    // A chain height is far below `u64::MAX`, so an offset can only land out
+    // of range on the negative side; the upper bound is the unit test's
+    // `apply_offset(u64::MAX, 1)` case.
+    for raw in ["latest:-999999999", "earliest:-2"] {
+        let err = resolve_block_target(BlockTargetRequest::parse(Some(raw)).unwrap(), &node.url)
+            .unwrap_err();
+        assert!(
+            matches!(err, CliError::BlockResolution(_)),
+            "{raw} must be refused, got {err:?}"
+        );
+        assert!(
+            err.message().contains("out of range"),
+            "{raw}: {}",
+            err.message()
+        );
+    }
+}
+
+fn assert_finalized_unsupported(err: &CliError, fault: Fault) {
+    let message = err.message();
+    assert!(
+        matches!(err, CliError::FinalizedUnsupported(_)),
+        "{fault:?} must be an unsupported-finalized refusal, got {err:?}"
+    );
+    assert!(
+        message.contains("finalized"),
+        "{fault:?}: the refusal must name the tag: {message}"
+    );
+}
+
+fn assert_finalized_observation_failed(err: &CliError, fault: Fault) {
+    let message = err.message();
+    assert!(
+        matches!(err, CliError::FinalizedObservationFailed(_)),
+        "{fault:?} must be a failed finalized observation, got {err:?}"
+    );
+    assert!(
+        message.contains("finalized"),
+        "{fault:?}: the failure must name the tag: {message}"
+    );
+}
+
+#[test]
+fn finalized_tag_support_failures_are_typed_unsupported() {
+    for fault in [
+        Fault::InvalidParams,
+        Fault::MethodNotFound,
+        Fault::UnknownTagMessage,
+    ] {
+        let node = StubNode::spawn(StubPlan::faulty(fault));
+        let err = resolve_block_target(
+            BlockTargetRequest::parse(Some("finalized")).unwrap(),
+            &node.url,
+        )
+        .unwrap_err();
+        assert_finalized_unsupported(&err, fault);
+    }
+}
+
+#[test]
+fn finalized_tag_observation_failures_are_typed() {
+    for fault in [Fault::NullResult, Fault::ServerError, Fault::MalformedBody] {
+        let node = StubNode::spawn(StubPlan::faulty(fault));
+        let err = resolve_block_target(
+            BlockTargetRequest::parse(Some("finalized")).unwrap(),
+            &node.url,
+        )
+        .unwrap_err();
+        assert_finalized_observation_failed(&err, fault);
+    }
+}
+
+#[test]
+fn an_explicit_latest_target_is_refused_when_finalized_is_unsupported() {
+    for fault in [
+        Fault::InvalidParams,
+        Fault::MethodNotFound,
+        Fault::UnknownTagMessage,
+    ] {
+        for raw in ["latest", "latest:-64"] {
+            let node = StubNode::spawn(StubPlan::faulty(fault));
+            let err =
+                resolve_block_target(BlockTargetRequest::parse(Some(raw)).unwrap(), &node.url)
+                    .unwrap_err();
+            assert_finalized_unsupported(&err, fault);
+            assert_eq!(
+                node.requested_tags(),
+                vec!["latest".to_string(), "finalized".to_string()],
+                "{raw}: the tip was observed, then finality refused it"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_explicit_latest_target_is_refused_when_the_finalized_observation_fails() {
+    for fault in [Fault::NullResult, Fault::ServerError, Fault::MalformedBody] {
+        for raw in ["latest", "latest:-64"] {
+            let node = StubNode::spawn(StubPlan::faulty(fault));
+            let err =
+                resolve_block_target(BlockTargetRequest::parse(Some(raw)).unwrap(), &node.url)
+                    .unwrap_err();
+            assert_finalized_observation_failed(&err, fault);
+            assert_eq!(
+                node.requested_tags(),
+                vec!["latest".to_string(), "finalized".to_string()],
+                "{raw}: the tip was observed, then the finalized observation failed"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_default_target_never_falls_back_when_finalized_is_unavailable() {
+    for fault in [
+        Fault::InvalidParams,
+        Fault::MethodNotFound,
+        Fault::UnknownTagMessage,
+    ] {
+        let node = StubNode::spawn(StubPlan::faulty(fault));
+        let err = resolve_block_target(BlockTargetRequest::Default, &node.url).unwrap_err();
+        assert_finalized_unsupported(&err, fault);
+    }
+    for fault in [Fault::NullResult, Fault::ServerError, Fault::MalformedBody] {
+        let node = StubNode::spawn(StubPlan::faulty(fault));
+        let err = resolve_block_target(BlockTargetRequest::Default, &node.url).unwrap_err();
+        assert_finalized_observation_failed(&err, fault);
+    }
 }

@@ -86,11 +86,20 @@ one data-driven pair.
 
 | Command | Flags | Behaviour |
 |---|---|---|
-| `pool update` | `--chunk <BLOCKS>` (default `10000`), `--max-block-range <BLOCKS>` (default `10000`), `--to-block <BLOCK>` (default `latest:-64`), `--verify-all` / `--no-verify-all` (default: off), `--verify-all-interval <BLOCKS>` (default `1000000`) | Advance liquidity-pool state for every activated exchange, committing per chunk. Every chunk is verified against on-chain truth before its persist commits (no flag disables it). |
+| `pool update` | `--chunk <BLOCKS>` (default `10000`), `--max-block-range <BLOCKS>` (default `10000`), `--to-block <BLOCK>` (default: the finalized-bounded target below), `--verify-all` / `--no-verify-all` (default: off), `--verify-all-interval <BLOCKS>` (default `1000000`) | Advance liquidity-pool state for every activated exchange, committing per chunk. Every chunk is verified against on-chain truth before its persist commits (no flag disables it). |
 | `pool verify` | `--rpc-url <URL>`, `--chain <CHAIN_ID>`, `--block <BLOCK>`, `--pool <POOL>`, `--family <v3\|v4>` (all required), `--pool-manager <ADDRESS>` (V4 only) | Compare a pool's committed liquidity map against on-chain truth at `--block`; prints GREEN/RED with named divergences. |
 
 `BLOCK` is a block tag (`earliest`, `finalized`, `safe`, `latest`, `pending`,
 `<number>`) with an optional `:offset`, e.g. `latest:-64` or `safe:128`.
+`aave update` accepts the same vocabulary.
+
+Omitting `--to-block` resolves the default target: the lower of the chain's
+actual finalized block and 64 blocks behind its tip (the operator reorg horizon),
+so routine backfill is both finalized-bounded and behind the reorg horizon. An
+explicit `latest:-64` is exactly 64 blocks behind the tip — it is neither the
+default nor a finality guarantee — and a bare tag resolves to that tag's actual
+block. A provider that cannot answer `finalized` refuses the run instead of
+falling back to a tip-relative target.
 
 ### `degenbot aave`
 
