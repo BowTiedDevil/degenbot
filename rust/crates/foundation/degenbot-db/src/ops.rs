@@ -8,6 +8,14 @@
 //! [`backup_database`], [`compact_database`], [`inspect_schema_state`],
 //! [`convert_alembic_to_rust_owned`], and [`upgrade_database`].
 //!
+//! # Explicit, fenced schema application (ADR-112 D11)
+//!
+//! [`upgrade_database`] is the only operation that applies forward schema
+//! steps, and it holds the exclusive sibling `.maintenance.lock` fence for
+//! the whole run. An ordinary open refuses an unmigrated file with
+//! `DbError::MigrationRequired` and writes nothing, so no consumer migrates
+//! by merely opening.
+//!
 //! # Rust-owned from birth
 //!
 //! [`create_new_database`] stamps the private `_degenbot_db_schema_version`
@@ -22,6 +30,7 @@ use rusqlite::Connection;
 
 pub use crate::backup::{backup_database, BackupProgress, BackupReport};
 pub use crate::error::DbError;
+use crate::maintenance::MaintenanceGuard;
 use crate::migrate::{
     apply_fresh_standalone, classify_schema, convert_alembic_to_rust_owned as run_cutover_on_conn,
     stamp_rust_schema_version, SchemaState,
@@ -92,14 +101,20 @@ pub fn compact_database(path: &Path) -> Result<(), DbError> {
     Ok(())
 }
 
-/// Ensure `path` is at the current Rust schema.
+/// Ensure `path` is at the current Rust schema — the ONE operation that
+/// applies schema steps (ADR-112 D11/D13: an ordinary open refuses an
+/// unmigrated file instead of mutating it).
+///
+/// The whole operation runs under an exclusive sibling `.maintenance.lock`
+/// [`MaintenanceGuard`]: a concurrent maintenance holder is refused with
+/// [`DbError::MaintenanceHeld`] rather than queued, so two operations can
+/// never interleave on one file.
 ///
 /// - A Rust-owned DB at the current stamp → no-op
 ///   ([`UpgradeOutcome::AlreadyCurrent`]).
 /// - A Rust-owned DB stamped *behind* the binary → the pending steps are
-///   applied under the ADR-052 D2 forward version-lock
-///   ([`UpgradeOutcome::Migrated`]) — the same [`apply_rust_migrations`] the
-///   open path runs.
+///   applied in order under the ADR-052 D2 forward version-lock
+///   ([`UpgradeOutcome::Migrated`]).
 /// - An empty file (no tables, no legacy history) → applies the full head DDL
 ///   + the Rust stamp ([`UpgradeOutcome::CreatedFresh`]).
 /// - A legacy `alembic_version`-marked DB → healed out-of-place to Rust
@@ -113,6 +128,13 @@ pub fn compact_database(path: &Path) -> Result<(), DbError> {
 /// See above; [`DbError::Sqlite`] on any I/O / SQL failure.
 pub fn upgrade_database(path: &Path) -> Result<UpgradeOutcome, DbError> {
     crate::migrate::ensure_parent_dir(path)?;
+    // An in-memory database has no file identity to fence: no second process
+    // can reach it, so there is no sibling lock file to hold.
+    let _maintenance = if path == Path::new(":memory:") {
+        None
+    } else {
+        Some(MaintenanceGuard::acquire(path)?)
+    };
     let conn = open_raw(path)?;
     apply_open_pragmas(&conn)?;
 
@@ -576,6 +598,68 @@ mod tests {
             }
         );
     }
+    /// The sibling maintenance fence: held for the whole upgrade, never
+    /// unlinked, and acquirable again once the operation returns.
+    #[test]
+    fn upgrade_takes_and_keeps_the_sibling_maintenance_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("fenced.db");
+        create_new_database(&db_path).unwrap();
+
+        upgrade_database(&db_path).unwrap();
+
+        let lock_path = crate::maintenance::maintenance_lock_path(&db_path);
+        assert!(lock_path.exists(), "the fence file survives its holder");
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        probe.try_lock().unwrap();
+    }
+
+    /// A concurrent maintenance holder is refused with the typed contention
+    /// error instead of being waited out or raced: nothing is migrated.
+    #[test]
+    fn upgrade_refuses_while_another_holder_holds_the_maintenance_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("held.db");
+        create_new_database(&db_path).unwrap();
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute(
+            &format!("UPDATE {RUST_STAMP_TABLE} SET schema_version = 1"),
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let lock_path = crate::maintenance::maintenance_lock_path(&db_path);
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .unwrap();
+        holder.try_lock().unwrap();
+
+        let err = upgrade_database(&db_path).unwrap_err();
+        assert!(
+            matches!(err, DbError::MaintenanceHeld { ref lock_path } if lock_path == &crate::maintenance::maintenance_lock_path(&db_path).display().to_string()),
+            "a held fence refuses, got {err:?}"
+        );
+
+        let probe = Connection::open(&db_path).unwrap();
+        let stamp: i64 = probe
+            .query_row(
+                &format!("SELECT schema_version FROM {RUST_STAMP_TABLE}"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stamp, 1, "the refused upgrade migrated nothing");
+    }
+
     /// A Rust-owned DB stamped BEHIND the binary is brought forward under the
     /// ADR-052 D2 forward version-lock: `upgrade_database` must not report
     /// `AlreadyCurrent` for a stale Rust-owned file and leave it behind the

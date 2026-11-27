@@ -10,14 +10,15 @@
 //! # Open path
 //!
 //! [`DegenbotDb::open`] sets `PRAGMA journal_mode=WAL; busy_timeout=5000;
-//! synchronous=NORMAL;` (matching the Python open path), runs the schema gate +
-//! the ADR-052 D2 forward version-lock (`migrate::ensure_schema_at_open`) — a
-//! legacy DB carrying the `alembic_version` marker table opens
-//! `SchemaState::LegacyAlembic` read-only and unhealed (the out-of-place heal
-//! to `RustOwned` is opt-in: `open_with(path, auto_heal = true, …)` or
-//! `ops::upgrade_database`), a fresh standalone file gets the embedded DDL, an
-//! unrecognized file refuses, a Rust-owned DB behind the binary applies its
-//! pending steps, and a DB ahead of the binary refuses with
+//! synchronous=NORMAL;` (matching the Python open path), runs the schema gate
+//! (`migrate::ensure_schema_at_open`) — a legacy DB carrying the
+//! `alembic_version` marker table opens `SchemaState::LegacyAlembic`
+//! read-only and unhealed (the out-of-place heal to `RustOwned` is opt-in:
+//! `open_with(path, auto_heal = true, …)` or `ops::upgrade_database`), a
+//! fresh standalone file gets the embedded DDL, an unrecognized file refuses,
+//! a Rust-owned DB behind the binary refuses `DbError::MigrationRequired`
+//! (schema application belongs to the explicit, maintenance-fenced
+//! `ops::upgrade_database`), and a DB ahead of the binary refuses with
 //! `DbError::SchemaAhead` — then sets `PRAGMA query_only=on;`: the
 //! load-bearing guarantee that the returned Rust **reader** cannot mutate the
 //! DB (ADR-070 binding #2).
@@ -50,6 +51,7 @@ pub mod discovery_read;
 pub mod error;
 pub mod heal;
 pub mod liquidity_updater;
+pub mod maintenance;
 pub mod migrate;
 pub mod migrations;
 pub mod ops;
@@ -102,8 +104,9 @@ pub use liquidity_updater::{
     derive_liquidity_delta_from_computed, BlockLog, ComputedLiquidityUpdate, LiquidityDelta,
     LiquidityUpdateEvent, PoolUpdateState,
 };
+pub use maintenance::{maintenance_lock_path, MaintenanceGuard};
 pub use migrate::SchemaState;
-pub use migrations::{apply_rust_migrations, MigrationOutcome, MigrationStep, RUST_MIGRATIONS};
+pub use migrations::{MigrationOutcome, MigrationStep, RUST_MIGRATIONS};
 pub use ops::{
     backup_database, compact_database, convert_alembic_to_rust_owned, create_new_database,
     inspect_schema_state, upgrade_database, UpgradeOutcome,

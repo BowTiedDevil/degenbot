@@ -64,7 +64,7 @@ provenance, with the file the BASE layer. The pre-0.6 `[rpc]`/`[ws]`/
 |---|---|---|
 | `database backup` | — | Write the `.db.bak` sibling; prompts for confirmation only when the backup target already exists. |
 | `database reset` | `--force` | Remove and recreate the database at the current schema (prompts unless `--force`). |
-| `database upgrade` | `--force` | **RETIRED** (ADR-052 D4): prints `the database upgrades itself at open; for an explicit repair, run \`degenbot database heal\`` and exits 1. The flag is accepted for argv parity only. |
+| `database upgrade` | `--force` | Apply the pending Rust schema steps (ADR-112 D11) — the only operation that migrates, under an exclusive sibling `.maintenance.lock`. A current schema is a no-op, a stale Rust-owned schema applies the ordered steps, an empty file is created fresh, a legacy Alembic-marker file is healed, a foreign file is refused, and a concurrent maintenance holder is refused. Prompts unless `--force`. |
 | `database compact` | — | `VACUUM` the database; never prompts. |
 | `database cutover` | `--dry-run`, `--force` | One-way flip of an Alembic-marker DB into Rust schema ownership (ADR-010). Refuses foreign/no-history DBs; prompts unless `--force`. |
 | `database heal` | `--dry-run`, `--force` | Out-of-place dump-and-restore rebuild into Rust ownership (ADR-011); accepts a legacy Alembic-marker DB, refuses a foreign file; prompts unless `--force`. |
@@ -165,8 +165,9 @@ façade returns the code (`exit = "deny"` — a library never aborts the host).
 | Code | Meaning |
 |---|---|
 | `0` | Success — the command completed, including a `--dry-run` (writes nothing) and a cooperatively cancelled updater run (committed chunks stay durable). `--help`/`--version` also exit 0. |
-| `1` | A typed command failure: a declined confirmation prompt, a schema refusal (stale/foreign/nothing-to-do), a database op failure, or the retired `database upgrade`. |
+| `1` | A typed command failure: a declined confirmation prompt, a schema state refusal (foreign/nothing-to-do), a maintenance-contention refusal, or a database op failure. |
 | `2` | argv/usage error: unknown or missing subcommand (clap's usage exit), or a refused typed config at boot. |
+| `69` | `EX_UNAVAILABLE` (sysexits): the database needs an explicit action — an ordinary open of a file stamped behind the binary refuses `MigrationRequired` and names `degenbot database upgrade` (ADR-112 D11). |
 | `78` | `EX_CONFIG` (sysexits): the typed fleet boot refusal — the host cannot host the fleet configuration (FF-T1). |
 
 ## Interaction policy

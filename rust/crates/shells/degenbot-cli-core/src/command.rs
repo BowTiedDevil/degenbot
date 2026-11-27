@@ -110,10 +110,10 @@ pub enum DatabaseCommand {
         /// Skip the confirmation prompt.
         force: bool,
     },
-    /// Retired: the arm returns the typed retirement error (exit 1). The
-    /// database upgrades itself at open (ADR-052).
+    /// Apply the pending Rust schema steps explicitly, under the exclusive
+    /// maintenance fence (ADR-112 D11). Ordinary opens never migrate.
     Upgrade {
-        /// Accepted for argv parity; the retirement error fires before any prompt.
+        /// Skip the confirmation prompt.
         force: bool,
     },
     /// Compact the database (`VACUUM`); never prompts.
@@ -138,11 +138,7 @@ pub enum DatabaseCommand {
 
 impl DatabaseCommand {
     /// The arm's declared confirmation policy (backup: `backup-target-exists`;
-    /// reset/cutover/heal: unless-force; compact/inspect: none).
-    ///
-    /// `upgrade` reports [`PromptPlan::UnlessForce`] for argv parity with the
-    /// retired handler, but its arm returns [`CliError::DatabaseUpgradeRetired`]
-    /// before any prompt is reached.
+    /// reset/upgrade/cutover/heal: unless-force; compact/inspect: none).
     #[must_use]
     pub fn prompt_plan(&self, ctx: &CliContext<'_>) -> PromptPlan {
         match self {

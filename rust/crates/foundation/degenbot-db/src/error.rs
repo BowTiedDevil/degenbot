@@ -121,6 +121,28 @@ pub enum DbError {
         binary: u32,
     },
 
+    /// The DB is stamped BEHIND this binary's
+    /// [`crate::schema::RUST_SCHEMA_VERSION`] — an ordinary open refuses
+    /// rather than migrating (ADR-112 D11): schema application belongs to the
+    /// explicit, maintenance-fenced `upgrade` operation, so nothing is written
+    /// at open.
+    #[error("the database schema requires migration (current {current}, required {required})")]
+    MigrationRequired {
+        /// The schema version stamped in the DB.
+        current: u32,
+        /// The schema version this binary requires.
+        required: u32,
+    },
+
+    /// Another process holds the database's `.maintenance.lock` fence, so the
+    /// maintenance operation refuses instead of queueing behind it (ADR-112
+    /// D9/D10: a second maintenance holder is refused, not waited out).
+    #[error("another maintenance operation holds {lock_path}")]
+    MaintenanceHeld {
+        /// The held fence path.
+        lock_path: String,
+    },
+
     /// A projection-persistence refusal (ADR-105 D8): an unexpected parent, a
     /// broken parent link, a duplicate branch position, an invalid generation
     /// relationship, or a range claim that does not advance. The affected unit

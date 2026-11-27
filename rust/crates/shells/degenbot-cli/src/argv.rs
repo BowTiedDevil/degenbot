@@ -147,8 +147,8 @@ pub enum DatabaseSub {
         #[arg(long)]
         force: bool,
     },
-    /// Upgrade the database to the latest schema (RETIRED: the database
-    /// upgrades itself at open; `database heal` is the explicit repair).
+    /// Apply the pending Rust schema steps to the database (explicit and
+    /// maintenance-fenced; an ordinary open never migrates).
     Upgrade {
         /// Skip confirmation prompt.
         #[arg(long)]

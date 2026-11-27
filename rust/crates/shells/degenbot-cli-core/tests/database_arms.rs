@@ -11,10 +11,11 @@ use std::path::{Path, PathBuf};
 
 use degenbot_cli_core::{
     database_backup_path, run, CliContext, CliError, Command, CommandOutcome, CommandReport,
-    DatabaseCommand, DatabaseReport, DryRunKind, ExitCode, PromptPlan, Prompter,
+    DatabaseCommand, DatabaseReport, DryRunKind, ExchangeCommand, ExitCode, PromptPlan, Prompter,
 };
 use degenbot_config::MapEnv;
-use degenbot_db::ops;
+use degenbot_db::ops::{self, UpgradeOutcome};
+use degenbot_db::schema::RUST_SCHEMA_VERSION;
 use degenbot_db::SchemaState;
 use tempfile::TempDir;
 
@@ -63,6 +64,20 @@ fn legacy(dir: &Path) -> PathBuf {
         "DROP TABLE _degenbot_db_schema_version;\n\
          CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL);\n\
          INSERT INTO alembic_version (version_num) VALUES ('e0aaad8ad486');",
+    )
+    .unwrap();
+    drop(conn);
+    path
+}
+
+/// A Rust-owned DB stamped behind the running binary: the explicit upgrade's
+/// migration input, and the state an ordinary open refuses.
+fn stale_rust_owned(dir: &Path) -> PathBuf {
+    let path = rust_owned(dir);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE _degenbot_db_schema_version SET schema_version = 1",
+        [],
     )
     .unwrap();
     drop(conn);
@@ -518,11 +533,128 @@ fn heal_prompts_unless_force() {
     assert_eq!(inspect(&db), SchemaState::LegacyAlembic);
 }
 
+fn upgrade_outcome(outcome: &CommandOutcome) -> &UpgradeOutcome {
+    let CommandReport::Database(DatabaseReport::Upgraded { outcome, .. }) =
+        outcome.report().unwrap()
+    else {
+        panic!("expected Upgraded, got {:?}", outcome.report());
+    };
+    outcome
+}
+
 #[test]
-fn upgrade_is_retired_and_points_at_heal() {
+fn upgrade_migrates_a_stale_rust_owned_db() {
+    let dir = TempDir::new().unwrap();
+    let db = stale_rust_owned(dir.path());
+    let prompter = RecordingPrompter::new(true);
+
+    let outcome = run_db(
+        DatabaseCommand::Upgrade { force: true },
+        &db,
+        &prompter,
+        &env(),
+    );
+
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    assert!(prompter.calls().is_empty(), "--force skips the prompt");
+    assert_eq!(
+        upgrade_outcome(&outcome),
+        &UpgradeOutcome::Migrated {
+            from: 1,
+            to: RUST_SCHEMA_VERSION,
+        }
+    );
+    assert_eq!(
+        inspect(&db),
+        SchemaState::RustOwned {
+            schema_version: RUST_SCHEMA_VERSION,
+        }
+    );
+    let lines = outcome.report().unwrap().render_lines();
+    assert!(lines[0].contains("schema 1 to"), "{lines:?}");
+}
+
+#[test]
+fn upgrade_on_a_current_schema_is_a_noop() {
     let dir = TempDir::new().unwrap();
     let db = rust_owned(dir.path());
     let prompter = RecordingPrompter::new(true);
+
+    let outcome = run_db(
+        DatabaseCommand::Upgrade { force: true },
+        &db,
+        &prompter,
+        &env(),
+    );
+
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    assert_eq!(upgrade_outcome(&outcome), &UpgradeOutcome::AlreadyCurrent);
+    assert!(outcome.report().unwrap().render_lines()[0].contains("already at the current"));
+}
+
+#[test]
+fn upgrade_on_an_empty_file_creates_the_current_schema() {
+    let dir = TempDir::new().unwrap();
+    let db = empty(dir.path());
+    let prompter = RecordingPrompter::new(true);
+
+    let outcome = run_db(
+        DatabaseCommand::Upgrade { force: true },
+        &db,
+        &prompter,
+        &env(),
+    );
+
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    assert_eq!(upgrade_outcome(&outcome), &UpgradeOutcome::CreatedFresh);
+    assert_eq!(
+        inspect(&db),
+        SchemaState::RustOwned {
+            schema_version: RUST_SCHEMA_VERSION,
+        }
+    );
+}
+
+#[test]
+fn upgrade_heals_a_legacy_marker_db() {
+    let dir = TempDir::new().unwrap();
+    let db = legacy(dir.path());
+    let prompter = RecordingPrompter::new(true);
+
+    let outcome = run_db(
+        DatabaseCommand::Upgrade { force: true },
+        &db,
+        &prompter,
+        &env(),
+    );
+
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    assert_eq!(upgrade_outcome(&outcome), &UpgradeOutcome::HealedLegacy);
+    assert!(matches!(inspect(&db), SchemaState::RustOwned { .. }));
+}
+
+#[test]
+fn upgrade_refuses_a_foreign_file() {
+    let dir = TempDir::new().unwrap();
+    let db = foreign(dir.path());
+    let prompter = RecordingPrompter::new(true);
+
+    let outcome = run_db(
+        DatabaseCommand::Upgrade { force: true },
+        &db,
+        &prompter,
+        &env(),
+    );
+
+    assert_eq!(outcome.exit_code, ExitCode::Failure);
+    assert!(matches!(outcome.error(), Some(CliError::DatabaseForeign)));
+}
+
+#[test]
+fn upgrade_prompts_unless_force() {
+    let dir = TempDir::new().unwrap();
+    let db = stale_rust_owned(dir.path());
+    let prompter = RecordingPrompter::new(false);
 
     let outcome = run_db(
         DatabaseCommand::Upgrade { force: false },
@@ -532,15 +664,41 @@ fn upgrade_is_retired_and_points_at_heal() {
     );
 
     assert_eq!(outcome.exit_code, ExitCode::Failure);
-    assert!(matches!(
-        outcome.error(),
-        Some(CliError::DatabaseUpgradeRetired)
-    ));
-    assert!(prompter.calls().is_empty(), "retired: never prompts");
+    assert!(matches!(outcome.error(), Some(CliError::Aborted)));
+    let calls = prompter.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].0.contains("upgrade"), "{calls:?}");
+    assert_eq!(inspect(&db), SchemaState::RustOwned { schema_version: 1 });
+}
+
+#[test]
+fn open_of_an_unmigrated_db_exits_unavailable_69() {
+    let dir = TempDir::new().unwrap();
+    let db = stale_rust_owned(dir.path());
+    let prompter = RecordingPrompter::new(true);
+    let e = env();
+    let ctx = CliContext::new(&e).with_database(db.display().to_string());
+
+    let outcome = run(
+        &Command::Exchange(ExchangeCommand::List { chain: None }),
+        &ctx,
+        &prompter,
+    );
+
+    assert_eq!(outcome.exit_code, ExitCode::Unavailable);
+    assert_eq!(outcome.exit_code.code(), 69);
+    assert!(
+        matches!(
+            outcome.error(),
+            Some(CliError::MigrationRequired { current: 1, required })
+                if *required == RUST_SCHEMA_VERSION
+        ),
+        "got {:?}",
+        outcome.error()
+    );
     let message = outcome.error().unwrap().message();
-    assert!(message.contains("upgrades itself at open"));
-    assert!(message.contains("degenbot database heal"));
-    assert!(matches!(inspect(&db), SchemaState::RustOwned { .. }));
+    assert!(message.contains("degenbot database upgrade"), "{message}");
+    assert_eq!(inspect(&db), SchemaState::RustOwned { schema_version: 1 });
 }
 
 #[test]

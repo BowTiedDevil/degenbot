@@ -16,7 +16,7 @@ complexity: standard
 
 ## Overview
 
-The Database CLI provides commands for managing the SQLite database used by degenbot to store pool metadata, liquidity positions, Aave market data, and other blockchain-derived information. Commands are available for creating, backing up, compacting, inspecting, healing, and resetting the database. The argv vocabulary is Rust-owned (ADR-051) — see the [Rust CLI page](../rust-cli.md).
+The Database CLI provides commands for managing the SQLite database used by degenbot to store pool metadata, liquidity positions, Aave market data, and other blockchain-derived information. Commands are available for creating, upgrading, backing up, compacting, inspecting, healing, and resetting the database. The argv vocabulary is Rust-owned (ADR-051) — see the [Rust CLI page](../rust-cli.md).
 
 ## Background: Database Architecture
 
@@ -45,14 +45,23 @@ The Rust `degenbot-db` crate owns the schema and its typed row representations. 
 
 ### Schema ownership (Rust-owned)
 
-The database schema is **Rust-owned** (ADR-052). The current schema revision is
-stamped in `_degenbot_db_schema_version`; a legacy `alembic_version` table marks
-the file as Alembic-era, and `ensure_schema` **heals it at open** — an
-out-of-place rebuild to the current Rust `SCHEMA_HEAD`, preserving the old file
-as a `*.bak`. There is no in-tree migration-script directory and no step the
-user must apply by hand. See
-[ADR-052](../adr/ADR-052-db-auto-upgrade-alembic-retirement.md) for the
-forward version-lock and the heal-at-open contract.
+The database schema is **Rust-owned** (ADR-052, ADR-112). The current schema
+revision is stamped in `_degenbot_db_schema_version`; a legacy
+`alembic_version` table marks the file as Alembic-era. There is no in-tree
+migration-script directory and no step the user must apply by hand.
+
+**Ordinary opens never migrate.** An open of a Rust-owned file stamped behind
+the running binary refuses with `MigrationRequired` (exit 69) and writes
+nothing; a file stamped ahead of the binary refuses with `SchemaAhead`.
+Schema application is the one explicit operation,
+[`degenbot database upgrade`](#degenbot-database-upgrade), which runs under an
+exclusive sibling `.maintenance.lock` fence. A legacy Alembic-era file is
+healed out-of-place to the current Rust `SCHEMA_HEAD` (preserving the old file
+as a `*.bak`) by the explicit `database heal` / `database upgrade` arms, not by
+merely opening it. See
+[ADR-052](../adr/ADR-052-db-auto-upgrade-alembic-retirement.md) and
+[ADR-112](../adr/ADR-112-updater-aware-database-interface.md) for the
+supersession, refusal texts, and the maintenance fence.
 
 ## Commands
 
@@ -108,18 +117,34 @@ degenbot database reset
 degenbot database reset
 ```
 
-### `degenbot database upgrade` (RETIRED)
+### `degenbot database upgrade`
 
-The subcommand is **retired** (ADR-052 D4): the database upgrades itself at
-open. The Rust console still accepts the argv, but renders a pointed error and
-exits non-zero:
+Apply the pending Rust schema steps to the database — the one explicit schema
+application (ADR-112 D11/D13). Prompts unless `--force`.
 
+```bash
+degenbot database upgrade --force
 ```
-the database upgrades itself at open; for an explicit repair, run `degenbot database heal`
-```
 
-Use `degenbot database heal` for an explicit out-of-place repair, or
-`degenbot database inspect` to read the schema state without writing.
+#### Behavior
+
+1. **Acquire the maintenance fence**: takes the exclusive sibling
+   `[database_path].maintenance.lock`. A concurrent holder is refused with a
+   typed contention error (`another maintenance operation holds …`) rather
+   than waited out or raced; the lock file is created if absent and never
+   unlinked.
+2. **Classify** the file: a Rust-owned file at the current stamp is a no-op, a
+   Rust-owned file stamped behind the binary applies the pending steps in
+   order (each its own transaction; a failed step rolls back to the last-good
+   stamp), an empty file is created fresh at the current schema, and a legacy
+   `alembic_version`-marked file is healed out-of-place (preserving the old
+   file as `*.bak`).
+3. **Refuse a foreign file** — a `SQLite` file that is neither Rust-owned nor
+   legacy-marked is never adopted.
+
+Take a backup (`degenbot database backup`) first when the upgrade matters: the
+operation does not take one automatically, and rollback is restoring that
+backup.
 
 ### `degenbot database compact`
 
@@ -164,15 +189,18 @@ delegates to the same Rust ops over the `degenbot._ffi.db_*` seam.
 
 ## Database Schema Changes
 
-### Forward version-lock (Rust-owned)
+### Explicit, fenced schema application (Rust-owned)
 
-Schema changes are Rust-owned (ADR-052 D2). A binary whose
-`RUST_SCHEMA_VERSION` is ahead of the file's stamp applies the pending embedded
-`ALTER` steps strictly in order at open (each step in its own transaction; a
-failed step rolls back to the last-good stamp and refuses loudly). A file
-stamped **newer** than the running binary is refused (`schema N > binary M`), so
-an old reader never silently misreads a new database. There is no Alembic
-revision to generate and no user-applied migration step.
+Schema changes are Rust-owned (ADR-052 D2 as amended, ADR-112 D11/D12). A binary
+whose `RUST_SCHEMA_VERSION` is ahead of the file's stamp does **not** apply
+anything at open: the open refuses `MigrationRequired` carrying both versions
+and writes nothing. The pending embedded `ALTER` steps apply strictly in order
+under `degenbot database upgrade` (each step in its own transaction; a failed
+step rolls back to the last-good stamp and refuses loudly). A file stamped
+**newer** than the running binary is refused (`schema N > binary M`), so an old
+reader never silently misreads a new database. There is no Alembic revision to
+generate and no separate migration script to run: the console verb is the one
+entry point.
 
 ## Configuration
 
@@ -191,7 +219,17 @@ Default database location depends on the platform and configuration.
 
 **Schema newer than the binary**: The open refuses with "the binary is older
 than the database (schema N > binary M)" — upgrade the binary, never the file.
-A stale Alembic-era file is healed at open instead (ADR-052 D1).
+
+**Schema behind the binary** (`MigrationRequired`, exit 69): the open refuses and
+writes nothing. Run `degenbot database upgrade` — the explicit, fenced
+application.
+
+**Maintenance contention**: `database upgrade` refuses when another process
+holds `[database_path].maintenance.lock`, naming the held fence. Resolve the
+other operation and rerun; nothing was migrated.
+
+A stale Alembic-era file is healed by `database heal` or `database upgrade`
+(ADR-052 D1), never by an ordinary open.
 
 ## Related Functions
 
@@ -202,6 +240,8 @@ The stable Python mirror in [`src/degenbot/db/__init__.py`](../../src/degenbot/d
 - `db_backup_database(src, dst)` - Create an online backup of a database
 - `db_compact_database(path)` - Reclaim free space with `VACUUM`
 - `db_heal_database(path)` - Perform an out-of-place dump-and-restore rebuild (ADR-011)
+- `db_upgrade_database(path)` - The explicit, maintenance-fenced schema upgrade;
+  returns `"already_current"`, `"migrated"`, `"created_fresh"`, or `"healed_legacy"`
 - `db_inspect_schema_state(path)` - Inspect schema ownership without writing
 
 Database creation has no Python mirror entry: the Rust `degenbot-db` core
@@ -229,7 +269,7 @@ interface.
 
 - **Database**: SQLite 3.x
 - **Python interface**: stable `degenbot.db` typed mirror over Rust `degenbot-db`
-- **Schema**: Rust `degenbot-db` (`SCHEMA_HEAD`, heal-at-open, forward version-lock)
+- **Schema**: Rust `degenbot-db` (`SCHEMA_HEAD`, explicit fenced upgrade, explicit heal)
 - **CLI**: the Rust `degenbot` console (`degenbot-cli`)
 - **Logging**: degenbot logging module
 
@@ -239,4 +279,4 @@ interface.
 
 **Regular Maintenance**: Backup before updates, then compact if database grew significantly.
 
-**Schema Upgrade**: Nothing to run — the database upgrades itself at open (ADR-052). Use `degenbot database inspect` to read the schema state and `degenbot database heal` for an explicit repair.
+**Schema Upgrade**: An ordinary open refuses an unmigrated file, so run `degenbot database upgrade` (backup first). Use `degenbot database inspect` to read the schema state and `degenbot database heal` for an explicit out-of-place repair.

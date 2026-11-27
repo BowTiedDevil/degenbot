@@ -2,12 +2,13 @@
 //!
 //! The console's dry-run text, confirmation conditions and refusals are the
 //! contract here: a `--dry-run` prints what it would do and writes nothing.
-//! `database upgrade` is retired — the database upgrades itself at open
-//! (ADR-052); `database heal` is the explicit repair.
+//! `database upgrade` is the ONE operation that applies schema steps
+//! (ADR-112 D11), under the exclusive maintenance fence; ordinary opens refuse
+//! an unmigrated file instead of mutating it, and `database heal` remains the
+//! explicit out-of-place repair.
 //!
 //! These arms never call heal on another command's behalf; the open path
-//! (`ensure_schema_at_open`) owns the heal decision and the forward
-//! version-lock that upgrades a Rust-owned DB at open.
+//! (`ensure_schema_at_open`) owns the heal decision and the schema gate.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -26,8 +27,8 @@ use crate::report::{CutoverOutcome, DatabaseReport, DryRunKind};
 /// # Errors
 ///
 /// [`CliError`] for a declined prompt, a schema refusal
-/// ([`CliError::DatabaseForeign`] / [`CliError::DatabaseNothingToDo`]), the
-/// retired `upgrade` command, or a degenbot-db op failure.
+/// ([`CliError::DatabaseForeign`] / [`CliError::DatabaseNothingToDo`]), or a
+/// degenbot-db op failure.
 pub(crate) fn execute(
     command: &DatabaseCommand,
     ctx: &CliContext<'_>,
@@ -38,7 +39,7 @@ pub(crate) fn execute(
     match command {
         DatabaseCommand::Backup => backup(&path, plan, prompter),
         DatabaseCommand::Reset { force } => reset(&path, plan, *force, prompter),
-        DatabaseCommand::Upgrade { .. } => Err(CliError::DatabaseUpgradeRetired),
+        DatabaseCommand::Upgrade { force } => upgrade(&path, plan, *force, prompter),
         DatabaseCommand::Compact => compact(&path),
         DatabaseCommand::Cutover { dry_run, force } => {
             cutover(&path, plan, *dry_run, *force, prompter)
@@ -111,6 +112,27 @@ fn reset(
     tracing::info!(path = %path.display(), "initialized new SQLite database");
     Ok(DatabaseReport::Reset {
         path: path.to_path_buf(),
+    })
+}
+
+/// `upgrade`: the explicit, maintenance-fenced schema application (ADR-112
+/// D11). Confirms unless `--force`; a current schema is a no-op, a stale
+/// Rust-owned schema applies the ordered steps, an empty file is created
+/// fresh, a legacy Alembic file is healed, and a foreign file is refused.
+fn upgrade(
+    path: &Path,
+    plan: PromptPlan,
+    force: bool,
+    prompter: &dyn Prompter,
+) -> Result<DatabaseReport, CliError> {
+    if plan.asks(force) && !prompter.confirm(&upgrade_prompt(path), false) {
+        return Err(CliError::Aborted);
+    }
+    let outcome = ops::upgrade_database(path)?;
+    tracing::info!(path = %path.display(), outcome = ?outcome, "upgraded SQLite schema");
+    Ok(DatabaseReport::Upgraded {
+        path: path.to_path_buf(),
+        outcome,
     })
 }
 
@@ -229,6 +251,14 @@ fn reset_prompt(path: &Path) -> String {
          want to proceed?",
         path.display(),
         env!("CARGO_PKG_VERSION")
+    )
+}
+
+fn upgrade_prompt(path: &Path) -> String {
+    format!(
+        "The database at {} will be upgraded to the current Rust schema under an exclusive \
+         maintenance lock. A backup is not taken automatically. Proceed?",
+        path.display()
     )
 }
 

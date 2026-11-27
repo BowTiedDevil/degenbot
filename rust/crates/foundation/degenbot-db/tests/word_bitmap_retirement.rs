@@ -2,11 +2,12 @@
 //!
 //! An OLD database written at the previous Rust schema version (2) still
 //! carries `initialization_maps` / `managed_pool_initialization_maps`, both
-//! POPULATED. Opening it through the new binary must run the forward
-//! migration (step 3 drops the word-value tables) and land `RustOwned` at the
-//! current version WITHOUT a panic/unwrap/expect firing merely because the
-//! old tables exist, and WITHOUT losing data a live path still reads
-//! (`liquidity_positions`).
+//! POPULATED. The explicit upgrade must run the forward migration (step 3
+//! drops the word-value tables) and land `RustOwned` at the current version
+//! WITHOUT a panic/unwrap/expect firing merely because the old tables exist,
+//! and WITHOUT losing data a live path still reads (`liquidity_positions`).
+//! An ordinary open of the same file refuses `MigrationRequired` and writes
+//! nothing.
 //!
 //! Two cases:
 //!
@@ -27,7 +28,7 @@ use rusqlite::Connection;
 use tempfile::TempDir;
 
 use degenbot_db::schema::{RUST_SCHEMA_VERSION, SCHEMA_VERSION_TABLE};
-use degenbot_db::{DegenbotDb, SchemaState};
+use degenbot_db::{ops, DbError, DegenbotDb, SchemaState, UpgradeOutcome};
 
 /// The word-value tables the head schema no longer defines.
 const RETIRED: &[&str] = &["initialization_maps", "managed_pool_initialization_maps"];
@@ -134,15 +135,45 @@ fn run_case(word_tables: bool) {
         }
     }
 
-    // The open under test: no panic/unwrap/expect may fire merely because the
-    // old tables exist.
-    let (db, state) = DegenbotDb::open(&path).expect("old DB opens through migration");
+    // An ordinary open refuses the unmigrated file and writes nothing: no
+    // panic/unwrap/expect may fire merely because the old tables exist.
+    assert!(
+        matches!(
+            DegenbotDb::open(&path).err(),
+            Some(DbError::MigrationRequired { current: 2, required })
+                if required == RUST_SCHEMA_VERSION
+        ),
+        "an ordinary open must refuse the unmigrated file"
+    );
+    {
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(stamp(&conn), 2, "the refusing open wrote nothing");
+        for t in RETIRED {
+            assert_eq!(
+                has_table(&conn, t),
+                word_tables,
+                "the refusing open left {t} alone"
+            );
+        }
+    }
+
+    // The explicit upgrade under the maintenance fence applies the chain.
+    assert_eq!(
+        ops::upgrade_database(&path).expect("explicit upgrade migrates the old DB"),
+        UpgradeOutcome::Migrated {
+            from: 2,
+            to: RUST_SCHEMA_VERSION,
+        },
+        "migration advances the stamp to the current version",
+    );
+
+    let (db, state) = DegenbotDb::open(&path).expect("migrated DB opens");
     assert_eq!(
         state,
         SchemaState::RustOwned {
             schema_version: RUST_SCHEMA_VERSION,
         },
-        "migration advances the stamp to the current version",
+        "the migrated file opens at the current version",
     );
 
     let conn = db.lock();

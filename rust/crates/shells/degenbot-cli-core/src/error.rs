@@ -20,6 +20,10 @@ pub enum ExitCode {
     Success,
     /// `1`: a typed command failure, including a declined confirmation.
     Failure,
+    /// `69` (sysexits `EX_UNAVAILABLE`): the database is unusable as it stands
+    /// and the operator must run the explicit remedy (the schema needs an
+    /// explicit, fenced upgrade — ADR-112 D11).
+    Unavailable,
     /// `78` (sysexits `EX_CONFIG`): the typed fleet boot refusal — the host cannot
     /// host the fleet configuration.
     Config,
@@ -31,6 +35,7 @@ impl ExitCode {
         match self {
             Self::Success => 0,
             Self::Failure => 1,
+            Self::Unavailable => 69,
             Self::Config => 78,
         }
     }
@@ -203,9 +208,14 @@ pub enum CliError {
     BootRefused(String),
     /// The operator declined a confirmation prompt.
     Aborted,
-    /// The `database upgrade` subcommand is retired: the database upgrades itself
-    /// at open (ADR-052), and `database heal` is the explicit repair.
-    DatabaseUpgradeRetired,
+    /// The database is stamped behind this binary's schema: an ordinary open
+    /// refuses it (ADR-112 D11), and `database upgrade` is the explicit remedy.
+    MigrationRequired {
+        /// The schema version stamped in the database.
+        current: u32,
+        /// The schema version this binary requires.
+        required: u32,
+    },
     /// The file is a foreign `SQLite` database — the arm refuses to adopt it.
     DatabaseForeign,
     /// The schema state offers nothing for this arm (e.g. `cutover` on an empty
@@ -308,11 +318,10 @@ impl CliError {
             | Self::OperatorProtocol(message)
             | Self::OperatorHygiene(message) => message.clone(),
             Self::Aborted => "Aborted!".to_string(),
-            Self::DatabaseUpgradeRetired => {
-                "the database upgrades itself at open; for an explicit repair, run \
-                 `degenbot database heal`"
-                    .to_string()
-            }
+            Self::MigrationRequired { current, required } => format!(
+                "The database schema is at version {current} and this binary requires \
+                 {required}; run `degenbot database upgrade`."
+            ),
             Self::DatabaseForeign => {
                 "The database is unrecognized (a foreign SQLite file); refused.".to_string()
             }
@@ -379,6 +388,9 @@ impl From<DbError> for CliError {
     fn from(err: DbError) -> Self {
         match err {
             DbError::UnrecognizedSchema => Self::DatabaseForeign,
+            DbError::MigrationRequired { current, required } => {
+                Self::MigrationRequired { current, required }
+            }
             other => Self::Database(other),
         }
     }
@@ -396,8 +408,8 @@ impl From<&CliError> for ExitCode {
         match err {
             // The typed fleet boot refusal is the lone `EX_CONFIG` arm.
             CliError::BootRefused(_) => Self::Config,
+            CliError::MigrationRequired { .. } => Self::Unavailable,
             CliError::Aborted
-            | CliError::DatabaseUpgradeRetired
             | CliError::DatabaseForeign
             | CliError::DatabaseNothingToDo
             | CliError::Database(_)

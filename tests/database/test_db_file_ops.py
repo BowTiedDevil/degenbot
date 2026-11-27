@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import fcntl
 import filecmp
 import pathlib
 import subprocess  # ruff: ignore[suspicious-subprocess-import]
 import sys
+
+import pytest
 
 from degenbot.db import (
     db_backup_database,
@@ -41,6 +44,15 @@ def _rust_stamp(db_path: pathlib.Path) -> int:
         return int(
             connection.execute(f"SELECT schema_version FROM {RUST_STAMP_TABLE}").fetchone()[0]
         )
+
+
+def _roll_stamp_back(db_path: pathlib.Path, version: int) -> None:
+    with sqlite_connection(db_path) as connection:
+        connection.execute(f"UPDATE {RUST_STAMP_TABLE} SET schema_version = ?", (version,))
+
+
+def _maintenance_lock_path(db_path: pathlib.Path) -> pathlib.Path:
+    return db_path.with_name(f"{db_path.name}.maintenance.lock")
 
 
 def _mark_legacy(db_path: pathlib.Path) -> None:
@@ -110,6 +122,49 @@ def test_upgrade_on_legacy_marker_heals(tmp_path: pathlib.Path):
     assert RUST_STAMP_TABLE in _tables(db_path)
     assert "alembic_version" not in _tables(db_path)
     assert _rust_stamp(db_path) == CURRENT_RUST_SCHEMA_VERSION
+
+
+def test_upgrade_on_a_stale_rust_owned_db_migrates(tmp_path: pathlib.Path):
+    db_path = tmp_path / "stale.db"
+    db_upgrade_database(str(db_path))
+    _roll_stamp_back(db_path, 1)
+
+    assert db_upgrade_database(str(db_path)) == "migrated"
+    assert _rust_stamp(db_path) == CURRENT_RUST_SCHEMA_VERSION
+
+
+def test_open_of_a_stale_rust_owned_db_refuses_migration_required(
+    tmp_path: pathlib.Path,
+):
+    db_path = tmp_path / "refuse.db"
+    db_upgrade_database(str(db_path))
+    _roll_stamp_back(db_path, 1)
+
+    with pytest.raises(ValueError, match="requires migration"):
+        db_fetch_exchange_by_name(str(db_path), 1, "uniswap_v2")
+
+    assert _rust_stamp(db_path) == 1, "the refusing open wrote nothing"
+
+
+def test_upgrade_refuses_while_the_maintenance_fence_is_held(
+    tmp_path: pathlib.Path,
+):
+    db_path = tmp_path / "fenced.db"
+    db_upgrade_database(str(db_path))
+    _roll_stamp_back(db_path, 1)
+
+    lock_path = _maintenance_lock_path(db_path)
+    with lock_path.open("a") as holder:
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with pytest.raises(ValueError, match="another maintenance operation holds"):
+                db_upgrade_database(str(db_path))
+        finally:
+            fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+
+    assert _rust_stamp(db_path) == 1, "the refused upgrade migrated nothing"
+    assert db_upgrade_database(str(db_path)) == "migrated"
+    assert lock_path.exists(), "the fence file is never unlinked"
 
 
 def test_heal_round_trips_through_seam(tmp_path: pathlib.Path) -> None:

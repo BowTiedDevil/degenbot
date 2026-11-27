@@ -84,7 +84,7 @@ The load-bearing decisions behind the two-consumer architecture:
 | [049](ADR-049-engine-stage-driver-seam.md) | The engine's interface is one stage seam | accepted |
 | [050](ADR-050-rust-native-engine-driver.md) | A public `EngineDriver` is the Rust driver seam | accepted (partially superseded by [093](ADR-093-session-lifecycle-and-consumer.md) — consumer attachment, the driver-resident registration lifecycles, the synchronous stop mechanism) |
 | [051](ADR-051-rust-owned-console.md) | The degenbot console is a Rust binary | accepted |
-| [052](ADR-052-db-auto-upgrade-alembic-retirement.md) | The database upgrades itself at open — Alembic retires in-tree | accepted (executed; supersedes ADR-010/011) |
+| [052](ADR-052-db-auto-upgrade-alembic-retirement.md) | The database upgrades itself at open — Alembic retires in-tree | accepted (D2/D4 partially superseded by [ADR-112](ADR-112-updater-aware-database-interface.md) — schema application is the explicit fenced upgrade; executed; supersedes ADR-010/011) |
 | [054](ADR-054-strategy-plumbing-surface.md) | The strategy plumbing surface | accepted |
 | [055](ADR-055-pending-tx-strategy-seams.md) | Pending-transaction strategy seams | accepted |
 | [056](ADR-056-retire-gated-serving-seam.md) | Retire the gated serving seam | accepted |

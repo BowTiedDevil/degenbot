@@ -2,14 +2,20 @@
 
 A committed special-purpose DB stamped with an older
 ``_degenbot_db_schema_version`` than the running core's is drift: every consumer
-reads it against the current schema. There is no in-place migration for a
-rust-stamped fixture — ``db_upgrade_database`` / ``db_heal_database`` are no-ops
-on a ``rust_owned`` file — so a stale fixture must be regenerated via its own
-generator.
+reads it against the current schema, and reading it migrates nothing —
+production schema application is the explicit, maintenance-fenced
+``degenbot database upgrade`` (an ordinary open of a stale ``rust_owned`` file
+refuses ``MigrationRequired``).
 
-A stale fixture is a hard failure: the fix is to bring it forward, not to
-tolerate it. ``alembic_revs/*`` fixtures are intentionally-historical migration
-inputs and are excluded.
+The fixture suite therefore requires generator-owned refresh. A stale fixture is
+brought forward by re-running its own generator, never by letting a test upgrade
+the committed file in place: an in-test upgrade would dirty the tree, make this
+check pass while the repository still ships the stale bytes, and turn committed
+fixtures into mutable test state.
+
+A stale fixture is a hard failure: the fix is to regenerate it, not to tolerate
+it. ``alembic_revs/*`` fixtures are intentionally-historical migration inputs and
+are excluded.
 """
 
 from __future__ import annotations

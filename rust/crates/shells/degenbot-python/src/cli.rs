@@ -64,10 +64,17 @@ mod tests {
     }
 
     #[test]
-    fn retired_upgrade_points_at_heal() {
-        // ADR-052 D4: the dead subcommand renders the pointed retirement line.
-        let message = CliError::DatabaseUpgradeRetired.message();
-        assert!(message.contains("upgrades itself at open"));
-        assert!(message.contains("degenbot database heal"));
+    fn migration_required_maps_to_ex_unavailable_69() {
+        // ADR-112 D11: an ordinary open of an unmigrated database refuses, and
+        // the console points at the one explicit remedy. Pinned at the Python
+        // seam so the passthrough cannot silently regress the code.
+        let error = CliError::MigrationRequired {
+            current: 2,
+            required: 9,
+        };
+        assert_eq!(ExitCode::from(&error).code(), 69);
+        let message = error.message();
+        assert!(message.contains("version 2"), "{message}");
+        assert!(message.contains("degenbot database upgrade"), "{message}");
     }
 }

@@ -26,12 +26,13 @@ pub const SCHEMA_HEAD: &str = include_str!("schema_head.sql");
 ///    registry must stay contiguous from `1` — `apply_forward_migrations`
 ///    refuses a gap with [`crate::error::DbError::MissingMigrationStep`].
 /// 3. **Extend the release matrix** (ADR-052 D5): add the `N`-stamped fixture
-///    so the open → version-lock → current chain is proven for the prior
-///    release.
+///    so the explicit upgrade → current chain is proven for the prior release.
 ///
-/// The open path applies pending steps automatically (ADR-052 D2), so no
-/// consumer calls a migration verb; a binary older than the DB refuses with
-/// [`crate::error::DbError::SchemaAhead`] and never writes ahead.
+/// Only [`crate::ops::upgrade_database`] applies pending steps (ADR-112 D11),
+/// under its exclusive maintenance fence; an ordinary open of a file behind
+/// this constant refuses [`crate::error::DbError::MigrationRequired`], and a
+/// binary older than the DB refuses
+/// [`crate::error::DbError::SchemaAhead`], each writing nothing.
 pub const RUST_SCHEMA_VERSION: u32 = 8;
 
 /// Name of the private Rust-owned schema stamp table.

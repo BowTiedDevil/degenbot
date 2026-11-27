@@ -15,16 +15,17 @@
 //!    Rust read touches them. The switch is retried through fresh-open
 //!    contention, which SQLite's busy handler does NOT cover (see
 //!    [`crate::pragma`]).
-//! 4. the schema gate + the ADR-052 D2 forward version-lock
-//!    (`migrate::ensure_schema_at_open`) — an Alembic-stamped DB (head-stamped
-//!    OR stale) opens [`SchemaState::LegacyAlembic`], read-only and unhealed:
-//!    the heal is explicit, requested by `open_with(path, auto_heal = true, …)`
-//!    or by [`crate::ops::upgrade_database`] / [`crate::heal::heal_database`],
-//!    which rebuild the legacy DB out-of-place to `RustOwned`. A fresh
-//!    standalone file gets the embedded DDL; an unrecognized file refuses. A
-//!    Rust-owned DB behind the binary applies its pending steps at open; a DB
-//!    ahead of the binary refuses with `DbError::SchemaAhead`; a DB at current
-//!    is a no-op.
+//! 4. the schema gate (`migrate::ensure_schema_at_open`) — an Alembic-stamped
+//!    DB (head-stamped OR stale) opens [`SchemaState::LegacyAlembic`],
+//!    read-only and unhealed: the heal is explicit, requested by
+//!    `open_with(path, auto_heal = true, …)` or by
+//!    [`crate::ops::upgrade_database`] / [`crate::heal::heal_database`], which
+//!    rebuild the legacy DB out-of-place to `RustOwned`. A fresh standalone
+//!    file gets the embedded DDL; an unrecognized file refuses. A Rust-owned DB
+//!    behind the binary refuses `DbError::MigrationRequired` (nothing is
+//!    written — schema application belongs to the explicit, maintenance-fenced
+//!    upgrade); a DB ahead of the binary refuses `DbError::SchemaAhead`; a DB
+//!    at current is a no-op.
 //! 5. `PRAGMA query_only=on;` — ADR-070 binding #2: once `open()`
 //!    returns, every **read** connection is physically incapable of mutating
 //!    the DB.
@@ -151,11 +152,11 @@ impl DegenbotDb {
     ///
     /// Returns [`DbError::Sqlite`] on a connection/PRAGMA/DDL failure, or
     /// [`DbError::UnrecognizedSchema`] if the file is neither a legacy-marker
-    /// DB nor a fresh standalone file. With `auto_heal = true`, the heal and its
-    /// forward version-lock inside [`ensure_schema_at_open`] additionally
-    /// surface [`DbError::Io`], [`DbError::HealVerificationFailed`],
-    /// [`DbError::SchemaAhead`], [`DbError::MissingMigrationStep`], and
-    /// [`DbError::MigrationStepFailed`].
+    /// DB nor a fresh standalone file. With `auto_heal = true`, the heal inside
+    /// [`ensure_schema_at_open`] additionally surfaces [`DbError::Io`] and
+    /// [`DbError::HealVerificationFailed`]. The schema gate refuses an
+    /// unmigrated file with [`DbError::MigrationRequired`] and a file stamped
+    /// ahead of this binary with [`DbError::SchemaAhead`], writing nothing.
     pub fn open_with(
         path: &Path,
         auto_heal: bool,
@@ -188,9 +189,9 @@ impl DegenbotDb {
         Ok(conn)
     }
 
-    /// The full shared open tail: PRAGMAs + the ADR-052 D1 heal-at-open
-    /// ([`ensure_schema_at_open`]) + optional `query_only=on` + the
-    /// stale/unrecognized refuse check.
+    /// The full shared open tail: PRAGMAs + the schema gate
+    /// ([`ensure_schema_at_open`], ADR-052 D1 / ADR-112 D11) + optional
+    /// `query_only=on` + the stale/unrecognized refuse check.
     ///
     /// `query_only` is applied AFTER the schema step because the
     /// `FreshStandalone` branch applies the embedded DDL (a write) and the
@@ -415,6 +416,51 @@ mod tests {
             matches!(state, SchemaState::RustOwned { .. }),
             "divergent-legacy auto-heal must land RustOwned, got {state:?}"
         );
+    }
+
+    /// A Rust-owned DB stamped behind the binary: both the read and the write
+    /// open refuse with the typed `MigrationRequired` and write nothing — the
+    /// schema is advanced only by the explicit, maintenance-fenced upgrade.
+    #[test]
+    fn open_behind_the_binary_refuses_migration_required_for_both_roles() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("stale.db");
+        crate::ops::create_new_database(&db_path).unwrap();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE _degenbot_db_schema_version SET schema_version = 1",
+                [],
+            )
+            .unwrap();
+        }
+
+        assert!(
+            matches!(
+                DegenbotDb::open(&db_path).err(),
+                Some(DbError::MigrationRequired { current: 1, required })
+                    if required == crate::schema::RUST_SCHEMA_VERSION
+            ),
+            "the read open must refuse an unmigrated file"
+        );
+        assert!(
+            matches!(
+                DegenbotDb::open_for_writes(&db_path).err(),
+                Some(DbError::MigrationRequired { current: 1, required })
+                    if required == crate::schema::RUST_SCHEMA_VERSION
+            ),
+            "the write open must refuse an unmigrated file"
+        );
+
+        let probe = Connection::open(&db_path).unwrap();
+        let stamp: i64 = probe
+            .query_row(
+                "SELECT schema_version FROM _degenbot_db_schema_version",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stamp, 1, "a refusing open wrote nothing");
     }
 
     #[test]

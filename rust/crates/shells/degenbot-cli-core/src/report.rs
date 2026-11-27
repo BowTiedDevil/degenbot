@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use alloy::primitives::U256;
-use degenbot_db::ops::HealReport;
+use degenbot_db::ops::{HealReport, UpgradeOutcome};
 use degenbot_db::{
     render_completed_market_manifest, AaveMarketPurgeCount, BackupReport, CompletedMarketManifest,
     SchemaState,
@@ -246,6 +246,11 @@ pub enum DatabaseReport {
         path: PathBuf,
         state: SchemaState,
     },
+    Upgraded {
+        path: PathBuf,
+        /// What the explicit, maintenance-fenced upgrade did.
+        outcome: UpgradeOutcome,
+    },
     Cutover {
         path: PathBuf,
         /// The observed pre-cutover schema state.
@@ -303,6 +308,25 @@ impl DatabaseReport {
             Self::Inspected { state, .. } => {
                 vec![format!("Schema state: {}.", schema_state_label(state))]
             }
+            Self::Upgraded { path, outcome } => match outcome {
+                UpgradeOutcome::AlreadyCurrent => vec![format!(
+                    "The database at {} is already at the current schema; upgrade was a no-op.",
+                    path.display()
+                )],
+                UpgradeOutcome::CreatedFresh => vec![format!(
+                    "Created a fresh database at {} at the current schema.",
+                    path.display()
+                )],
+                UpgradeOutcome::HealedLegacy => vec![format!(
+                    "Healed the legacy Alembic database at {} into Rust schema ownership \
+                     (the prior file is preserved as *.bak).",
+                    path.display()
+                )],
+                UpgradeOutcome::Migrated { from, to } => vec![format!(
+                    "Migrated the database at {} from schema {from} to {to}.",
+                    path.display()
+                )],
+            },
             Self::Cutover { path, outcome, .. } => match outcome {
                 CutoverOutcome::Converted => vec![format!(
                     "Cut over database at {} from Alembic to Rust ownership (the \

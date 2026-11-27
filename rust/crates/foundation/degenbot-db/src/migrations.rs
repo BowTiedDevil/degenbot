@@ -2,11 +2,14 @@
 //! mechanism.
 //!
 //! The schema is Rust-owned (ADR-052). A [`RUST_SCHEMA_VERSION`] bump is
-//! advanced at open by applying the pending embedded steps strictly in order
-//! under the D2 forward version-lock: each step in its own transaction, a
-//! failed step rolls back to the last-good stamp and refuses loudly, a stamp
-//! NEWER than the binary refuses with the exact text below, and nothing is
-//! ever written ahead of the running binary.
+//! advanced by the explicit, maintenance-fenced
+//! [`crate::ops::upgrade_database`] (ADR-112 D11): the pending embedded steps
+//! apply strictly in order under the D2 forward version-lock: each step in its
+//! own transaction, a failed step rolls back to the last-good stamp and
+//! refuses loudly, a stamp NEWER than the binary refuses with the exact text
+//! below, and nothing is ever written ahead of the running binary. An ordinary
+//! open of a stamp behind the binary refuses `MigrationRequired` instead of
+//! applying them.
 //!
 //! The mechanical bump ritual (bump [`crate::schema::RUST_SCHEMA_VERSION`],
 //! append a [`MigrationStep`] to [`RUST_MIGRATIONS`], extend the
@@ -54,11 +57,14 @@
 //!
 //! # Precondition
 //!
-//! [`apply_forward_migrations`] assumes the caller has already classified the
-//! DB as Rust-owned (post-heal / post-cutover) and is authorized to write — it
-//! never sets `query_only`. Version `0` means "no stamp row" (a fresh
-//! Rust-owned file); the baseline step (version 1) applies
-//! [`SCHEMA_HEAD`].
+//! The step-application functions are crate-private on purpose: the ONLY
+//! public way to apply schema steps is [`crate::ops::upgrade_database`], which
+//! holds the exclusive maintenance fence (ADR-112 D5/D9). A public
+//! `apply_*` would let any consumer migrate a live file and bypass the fence.
+//! They assume the caller has already classified the DB as Rust-owned
+//! (post-heal / post-cutover) and is authorized to write — they never set
+//! `query_only`. Version `0` means "no stamp row" (a fresh Rust-owned file);
+//! the baseline step (version 1) applies [`SCHEMA_HEAD`].
 
 use rusqlite::{Connection, OptionalExtension};
 
@@ -450,7 +456,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS ix_aave_generations_seed ON aave_v3_generation
 CREATE INDEX IF NOT EXISTS ix_aave_transaction_anchors_block ON aave_v3_transaction_anchors (chain_id, block_hash);
 ";
 
-/// What [`apply_forward_migrations`] did.
+/// What the step application did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MigrationOutcome {
     /// The stamp already equaled the target — nothing was applied (idempotent
@@ -483,7 +489,7 @@ pub enum MigrationOutcome {
 /// - [`DbError::MissingMigrationStep`] when the registry has a gap;
 /// - [`DbError::MigrationStepFailed`] when a step's SQL fails;
 /// - [`DbError::Sqlite`] on a connection/query failure.
-pub fn apply_forward_migrations(
+pub(crate) fn apply_forward_migrations(
     conn: &Connection,
     steps: &[MigrationStep],
     target: u32,
@@ -530,14 +536,14 @@ pub fn apply_forward_migrations(
 }
 
 /// Apply the production [`RUST_MIGRATIONS`] registry up to
-/// [`RUST_SCHEMA_VERSION`]. The entry point the open path
-/// ([`crate::migrate::ensure_schema_at_open`]) calls: a genuine Rust-owned
-/// open and a post-heal reopen both run it.
+/// [`RUST_SCHEMA_VERSION`]. The entry point the explicit upgrade
+/// ([`crate::ops::upgrade_database`]) calls — its only caller — under the
+/// maintenance fence; an ordinary open never applies steps (ADR-112 D11).
 ///
 /// # Errors
 ///
 /// As [`apply_forward_migrations`].
-pub fn apply_rust_migrations(conn: &Connection) -> Result<MigrationOutcome, DbError> {
+pub(crate) fn apply_rust_migrations(conn: &Connection) -> Result<MigrationOutcome, DbError> {
     apply_forward_migrations(conn, RUST_MIGRATIONS, RUST_SCHEMA_VERSION)
 }
 
@@ -589,7 +595,8 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool, DbError> {
 #[expect(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::migrate::{ensure_schema_at_open_with, SchemaState};
+    use crate::migrate::{ensure_schema_at_open, SchemaState};
+    use crate::ops::{upgrade_database, UpgradeOutcome};
     use crate::schema::table;
     use std::path::Path;
 
@@ -790,7 +797,7 @@ mod tests {
         );
     }
 
-    // ── the D2 forward version-lock wired into the open entry ──────
+    // ── the open gate refuses an unmigrated file (ADR-112 D11) ──────
 
     /// The connection factory the open paths pass — mirrors
     /// `pragma::apply_open_pragmas`.
@@ -818,169 +825,146 @@ mod tests {
         read_schema_version(&conn).unwrap()
     }
 
-    /// A synthetic one-step bump: step 2 creates `bump_marker` WITHOUT
-    /// `IF NOT EXISTS`, so a second application would fail — the exactly-once
-    /// proof.
-    const BUMP: &[MigrationStep] = &[
-        MigrationStep {
-            version: 1,
-            name: "base",
-            sql: "CREATE TABLE IF NOT EXISTS base (x INTEGER);",
-        },
-        MigrationStep {
-            version: 2,
-            name: "bump",
-            sql: "CREATE TABLE bump_marker (x INTEGER);",
-        },
-    ];
-
     #[test]
-    fn open_applies_pending_bump_exactly_once() {
+    fn open_of_a_stale_rust_owned_db_refuses_migration_required() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bump.db");
-        rust_owned_file_at(&path, 1);
+        let path = dir.path().join("stale.db");
+        rust_owned_file_at(&path, RUST_SCHEMA_VERSION - 1);
 
-        let (conn, state) = ensure_schema_at_open_with(&path, true, primed, BUMP, 2).unwrap();
-        assert_eq!(state, SchemaState::RustOwned { schema_version: 2 });
-        assert!(table_exists(&conn, "bump_marker").unwrap());
-        drop(conn);
-        assert_eq!(stamp_in(&path), 2);
-
-        // Second open: AlreadyCurrent — step 2's non-idempotent CREATE TABLE
-        // must NOT run again (it would error).
-        let (conn2, state2) = ensure_schema_at_open_with(&path, true, primed, BUMP, 2).unwrap();
-        assert_eq!(state2, SchemaState::RustOwned { schema_version: 2 });
-        assert!(table_exists(&conn2, "bump_marker").unwrap());
-    }
-
-    /// Multi-step ordering: step 3 inserts into the table step 2 creates, so a
-    /// correct run proves step 2 preceded step 3.
-    const ORDER: &[MigrationStep] = &[
-        MigrationStep {
-            version: 1,
-            name: "base",
-            sql: "CREATE TABLE IF NOT EXISTS base (x INTEGER);",
-        },
-        MigrationStep {
-            version: 2,
-            name: "add_b",
-            sql: "CREATE TABLE b (x INTEGER);",
-        },
-        MigrationStep {
-            version: 3,
-            name: "seed_b",
-            sql: "INSERT INTO b (x) VALUES (42);",
-        },
-    ];
-
-    #[test]
-    fn open_applies_multi_step_registry_in_order() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("order.db");
-        rust_owned_file_at(&path, 1);
-
-        let (conn, state) = ensure_schema_at_open_with(&path, true, primed, ORDER, 3).unwrap();
-        assert_eq!(state, SchemaState::RustOwned { schema_version: 3 });
-        let seeded: i64 = conn
-            .query_row("SELECT COUNT(*) FROM b", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(seeded, 1, "step 3 ran after step 2 created b");
-    }
-
-    #[test]
-    fn open_failed_step_refuses_and_leaves_last_good_stamp() {
-        const POISON: &[MigrationStep] = &[
-            MigrationStep {
-                version: 1,
-                name: "base",
-                sql: "CREATE TABLE IF NOT EXISTS base (x INTEGER);",
-            },
-            MigrationStep {
-                version: 2,
-                name: "add_b",
-                sql: "CREATE TABLE b (x INTEGER);",
-            },
-            MigrationStep {
-                version: 3,
-                name: "poison",
-                sql: "SYNTAX ERROR;",
-            },
-        ];
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("poison.db");
-        rust_owned_file_at(&path, 1);
-
-        let err = ensure_schema_at_open_with(&path, true, primed, POISON, 3).unwrap_err();
-        match err {
-            DbError::MigrationStepFailed {
-                version, name, at, ..
-            } => {
-                assert_eq!(version, 3);
-                assert_eq!(name, "poison");
-                assert_eq!(at, 2, "error names the last-good stamp");
-            }
-            other => panic!("expected MigrationStepFailed, got {other:?}"),
-        }
-
-        // The file is usable at the last-good stamp: step 2 committed, step 3
-        // rolled back. A reopen re-attempts step 3 and refuses again.
-        assert_eq!(stamp_in(&path), 2);
-        let probe = Connection::open(&path).unwrap();
-        assert!(table_exists(&probe, "b").unwrap());
-        assert!(matches!(
-            ensure_schema_at_open_with(&path, true, primed, POISON, 3),
-            Err(DbError::MigrationStepFailed { version: 3, .. })
-        ));
+        let err = ensure_schema_at_open(&path, false, primed).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DbError::MigrationRequired { current, required }
+                    if current == RUST_SCHEMA_VERSION - 1 && required == RUST_SCHEMA_VERSION
+            ),
+            "an ordinary open must refuse an unmigrated file, got {err:?}"
+        );
+        assert_eq!(
+            stamp_in(&path),
+            RUST_SCHEMA_VERSION - 1,
+            "the refusing open wrote nothing"
+        );
     }
 
     #[test]
     fn open_ahead_stamp_refuses_with_exact_text_and_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ahead.db");
-        rust_owned_file_at(&path, 5);
+        rust_owned_file_at(&path, RUST_SCHEMA_VERSION + 1);
 
-        let err = ensure_schema_at_open_with(&path, true, primed, BUMP, 2).unwrap_err();
+        let err = ensure_schema_at_open(&path, false, primed).unwrap_err();
         assert_eq!(
             format!("{err}"),
-            "the binary is older than the database (schema 5 > binary 2)"
+            format!(
+                "the binary is older than the database (schema {} > binary {RUST_SCHEMA_VERSION})",
+                RUST_SCHEMA_VERSION + 1
+            )
         );
-        assert_eq!(stamp_in(&path), 5, "no silent write-ahead");
-        let probe = Connection::open(&path).unwrap();
-        assert!(!table_exists(&probe, "bump_marker").unwrap());
+        assert_eq!(
+            stamp_in(&path),
+            RUST_SCHEMA_VERSION + 1,
+            "no silent write-ahead"
+        );
     }
 
     #[test]
-    fn open_registry_gap_refuses() {
-        const GAPPY: &[MigrationStep] = &[
-            MigrationStep {
-                version: 1,
-                name: "base",
-                sql: "CREATE TABLE IF NOT EXISTS base (x INTEGER);",
-            },
-            MigrationStep {
-                version: 3,
-                name: "c",
-                sql: "CREATE TABLE c (x INTEGER);",
-            },
-        ];
+    fn open_at_the_current_stamp_is_the_steady_state() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("gap.db");
-        rust_owned_file_at(&path, 1);
+        let path = dir.path().join("current.db");
+        rust_owned_file_at(&path, RUST_SCHEMA_VERSION);
 
-        let err = ensure_schema_at_open_with(&path, true, primed, GAPPY, 3).unwrap_err();
-        assert!(matches!(err, DbError::MissingMigrationStep { version: 2 }));
-        assert_eq!(stamp_in(&path), 1);
+        let (_conn, state) = ensure_schema_at_open(&path, false, primed).unwrap();
+        assert_eq!(
+            state,
+            SchemaState::RustOwned {
+                schema_version: RUST_SCHEMA_VERSION
+            }
+        );
     }
 
     #[test]
-    fn healed_db_open_runs_lock_as_already_current() {
+    fn explicit_upgrade_migrates_the_stale_file_then_open_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("upgrade.db");
+        rust_owned_file_at(&path, RUST_SCHEMA_VERSION - 1);
+
+        assert_eq!(
+            upgrade_database(&path).unwrap(),
+            UpgradeOutcome::Migrated {
+                from: RUST_SCHEMA_VERSION - 1,
+                to: RUST_SCHEMA_VERSION,
+            }
+        );
+        assert_eq!(stamp_in(&path), RUST_SCHEMA_VERSION);
+
+        let (_conn, state) = ensure_schema_at_open(&path, false, primed).unwrap();
+        assert_eq!(
+            state,
+            SchemaState::RustOwned {
+                schema_version: RUST_SCHEMA_VERSION
+            }
+        );
+    }
+
+    #[test]
+    fn public_open_paths_refuse_ahead_and_serve_current() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let current = dir.path().join("current.db");
+        rust_owned_file_at(&current, RUST_SCHEMA_VERSION);
+        let (_db, state) = crate::connection::DegenbotDb::open(&current).unwrap();
+        assert_eq!(
+            state,
+            SchemaState::RustOwned {
+                schema_version: RUST_SCHEMA_VERSION
+            }
+        );
+        let (_snap, state) = crate::snapshot_db::SnapshotDb::open(&current).unwrap();
+        assert_eq!(
+            state,
+            SchemaState::RustOwned {
+                schema_version: RUST_SCHEMA_VERSION
+            }
+        );
+
+        // ahead → both public open paths refuse with SchemaAhead, never writing.
+        let ahead = dir.path().join("ahead.db");
+        rust_owned_file_at(&ahead, RUST_SCHEMA_VERSION + 1);
+        assert!(matches!(
+            crate::connection::DegenbotDb::open(&ahead),
+            Err(DbError::SchemaAhead { db, binary })
+                if db == RUST_SCHEMA_VERSION + 1 && binary == RUST_SCHEMA_VERSION
+        ));
+        assert!(matches!(
+            crate::snapshot_db::SnapshotDb::open(&ahead),
+            Err(DbError::SchemaAhead { .. })
+        ));
+        assert_eq!(stamp_in(&ahead), RUST_SCHEMA_VERSION + 1);
+
+        // behind → both public open paths refuse with MigrationRequired.
+        let behind = dir.path().join("behind.db");
+        rust_owned_file_at(&behind, RUST_SCHEMA_VERSION - 1);
+        assert!(matches!(
+            crate::connection::DegenbotDb::open(&behind),
+            Err(DbError::MigrationRequired { current, required })
+                if current == RUST_SCHEMA_VERSION - 1 && required == RUST_SCHEMA_VERSION
+        ));
+        assert!(matches!(
+            crate::snapshot_db::SnapshotDb::open(&behind),
+            Err(DbError::MigrationRequired { .. })
+        ));
+        assert_eq!(stamp_in(&behind), RUST_SCHEMA_VERSION - 1);
+    }
+
+    #[test]
+    fn healed_db_open_runs_the_gate_as_already_current() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("heal.db");
         crate::ops::create_new_database(&path).unwrap();
 
-        // Production target: the open entry heals, then the lock runs on the
-        // healed DB. The heal stamps RUST_SCHEMA_VERSION, so it is
-        // AlreadyCurrent and writes nothing.
+        // Production target: the open entry heals, then the gate runs on the
+        // healed DB. The heal stamps RUST_SCHEMA_VERSION, so it is a no-op.
         let (conn, state) = crate::migrate::ensure_schema_at_open(&path, true, primed).unwrap();
         assert_eq!(
             state,
@@ -1022,15 +1006,14 @@ mod tests {
         let path = dir.path().join("projection.db");
         v3_projectionless_file(&path);
 
-        let (conn, state) =
-            ensure_schema_at_open_with(&path, true, primed, RUST_MIGRATIONS, RUST_SCHEMA_VERSION)
-                .unwrap();
         assert_eq!(
-            state,
-            SchemaState::RustOwned {
-                schema_version: RUST_SCHEMA_VERSION
+            upgrade_database(&path).unwrap(),
+            UpgradeOutcome::Migrated {
+                from: 3,
+                to: RUST_SCHEMA_VERSION
             }
         );
+        let conn = Connection::open(&path).unwrap();
         for name in [
             table::AAVE_V3_BLOCK_ANCHORS,
             table::AAVE_V3_DELTA_JOURNAL,
@@ -1049,9 +1032,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mirror.db");
         v3_projectionless_file(&path);
-        let (migrated, _state) =
-            ensure_schema_at_open_with(&path, true, primed, RUST_MIGRATIONS, RUST_SCHEMA_VERSION)
-                .unwrap();
+        upgrade_database(&path).unwrap();
+        let migrated = Connection::open(&path).unwrap();
         let fresh = Connection::open_in_memory().unwrap();
         crate::migrate::ensure_schema(&fresh).unwrap();
         let sql_of = |conn: &Connection, name: &str| -> String {
@@ -1090,9 +1072,7 @@ mod tests {
         let conn = Connection::open(path).unwrap();
         crate::migrate::ensure_schema(&conn).unwrap();
         conn.execute_batch(
-            "DROP TABLE aave_v3_checkpoint_generations;
-             DROP TABLE aave_v3_checkpoint_positions;
-             DROP TABLE aave_v3_projection_checkpoints;",
+            "DROP TABLE aave_v3_checkpoint_generations;\n             DROP TABLE aave_v3_checkpoint_positions;\n             DROP TABLE aave_v3_projection_checkpoints;",
         )
         .unwrap();
         conn.execute_batch(&format!(
@@ -1107,15 +1087,14 @@ mod tests {
         let path = dir.path().join("checkpoints.db");
         v4_checkpointless_file(&path);
 
-        let (conn, state) =
-            ensure_schema_at_open_with(&path, true, primed, RUST_MIGRATIONS, RUST_SCHEMA_VERSION)
-                .unwrap();
         assert_eq!(
-            state,
-            SchemaState::RustOwned {
-                schema_version: RUST_SCHEMA_VERSION
+            upgrade_database(&path).unwrap(),
+            UpgradeOutcome::Migrated {
+                from: 4,
+                to: RUST_SCHEMA_VERSION
             }
         );
+        let conn = Connection::open(&path).unwrap();
         for name in [
             table::AAVE_V3_CHECKPOINT_ASSETS,
             table::AAVE_V3_CHECKPOINT_CONTRACTS,
@@ -1137,10 +1116,7 @@ mod tests {
         let conn = Connection::open(path).unwrap();
         crate::migrate::ensure_schema(&conn).unwrap();
         conn.execute_batch(
-            "DROP TABLE aave_v3_checkpoint_assets;
-             DROP TABLE aave_v3_checkpoint_contracts;
-             DROP TABLE aave_v3_checkpoint_gho;
-             DROP TABLE aave_v3_checkpoint_users;",
+            "DROP TABLE aave_v3_checkpoint_assets;\n             DROP TABLE aave_v3_checkpoint_contracts;\n             DROP TABLE aave_v3_checkpoint_gho;\n             DROP TABLE aave_v3_checkpoint_users;",
         )
         .unwrap();
         conn.execute_batch(&format!(
@@ -1155,15 +1131,14 @@ mod tests {
         let path = dir.path().join("resume.db");
         v5_resumeless_file(&path);
 
-        let (conn, state) =
-            ensure_schema_at_open_with(&path, true, primed, RUST_MIGRATIONS, RUST_SCHEMA_VERSION)
-                .unwrap();
         assert_eq!(
-            state,
-            SchemaState::RustOwned {
-                schema_version: RUST_SCHEMA_VERSION
+            upgrade_database(&path).unwrap(),
+            UpgradeOutcome::Migrated {
+                from: 5,
+                to: RUST_SCHEMA_VERSION
             }
         );
+        let conn = Connection::open(&path).unwrap();
         for name in [
             table::AAVE_V3_CHECKPOINT_ASSETS,
             table::AAVE_V3_CHECKPOINT_CONTRACTS,
@@ -1174,42 +1149,5 @@ mod tests {
         }
         drop(conn);
         assert_eq!(stamp_in(&path), RUST_SCHEMA_VERSION);
-    }
-
-    #[test]
-    fn public_open_paths_run_the_lock_and_refuse_ahead() {
-        let dir = tempfile::tempdir().unwrap();
-
-        // current → both public open paths return RustOwned at current.
-        let current = dir.path().join("current.db");
-        rust_owned_file_at(&current, RUST_SCHEMA_VERSION);
-        let (_db, state) = crate::connection::DegenbotDb::open(&current).unwrap();
-        assert_eq!(
-            state,
-            SchemaState::RustOwned {
-                schema_version: RUST_SCHEMA_VERSION
-            }
-        );
-        let (_snap, state) = crate::snapshot_db::SnapshotDb::open(&current).unwrap();
-        assert_eq!(
-            state,
-            SchemaState::RustOwned {
-                schema_version: RUST_SCHEMA_VERSION
-            }
-        );
-
-        // ahead → both public open paths refuse with SchemaAhead, never writing.
-        let ahead = dir.path().join("ahead.db");
-        rust_owned_file_at(&ahead, RUST_SCHEMA_VERSION + 1);
-        assert!(matches!(
-            crate::connection::DegenbotDb::open(&ahead),
-            Err(DbError::SchemaAhead { db, binary })
-                if db == RUST_SCHEMA_VERSION + 1 && binary == RUST_SCHEMA_VERSION
-        ));
-        assert!(matches!(
-            crate::snapshot_db::SnapshotDb::open(&ahead),
-            Err(DbError::SchemaAhead { .. })
-        ));
-        assert_eq!(stamp_in(&ahead), RUST_SCHEMA_VERSION + 1);
     }
 }
