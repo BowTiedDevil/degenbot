@@ -59,6 +59,7 @@ pub mod pathfinding;
 pub(crate) mod pragma;
 pub mod projection;
 pub mod read;
+pub mod read_session;
 pub mod rows;
 pub mod schema;
 pub mod snapshot;
@@ -128,6 +129,10 @@ pub use projection::{restore_projection_on_conn, write_projection_unit_on_conn};
 #[cfg(any(test, feature = "writer"))]
 pub use projection::{ProjectionRecovery, RecoveryRestore};
 pub use read::{ExchangeFamily, GraphEdition};
+pub use read_session::{
+    Observation, Observe, Policy, ReadError, ReadSession, Refusal, RequireCurrent, ScopeStatus,
+    StaleCause, OBSERVATION_MAX_AGE_MS,
+};
 pub use rows::{
     LfjPoolRow, LiquidityPoolRow, LiquidityPositionRow, ManagedLiquidityPoolRow,
     ManagedPoolLiquidityPositionRow, PoolKindRow, PoolManagerRow, V2PoolRow, V3PoolRow, V4PoolRow,

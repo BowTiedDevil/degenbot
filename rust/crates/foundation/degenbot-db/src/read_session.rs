@@ -1,0 +1,346 @@
+//! Closure-scoped typed read sessions (ADR-112 D3, D7).
+//!
+//! A read session is the only way a caller acquires a coherent multi-read view:
+//! it holds shared global maintenance participation and exactly one `SQLite`
+//! read transaction for its whole lifetime, and its policy decides what the
+//! scope must prove before any row reaches the closure.
+//!
+//! The two policies:
+//!
+//! - [`Observe`] returns coherent data and status without an availability
+//!   requirement. A missing or stale run is reported in the status, never
+//!   refused, and the evidence's age is displayed rather than enforced.
+//! - [`RequireCurrent`] admits only a `Following` lifecycle with derived `Live`
+//!   health, judged against evidence no older than
+//!   [`OBSERVATION_MAX_AGE_MS`]. It reads the scope's status first inside the
+//!   transaction and then validates the policy, so every refusal carries the
+//!   snapshot it judged. A scope without a status refuses
+//!   [`Refusal::NoStatus`]; it never downgrades to `Observe`.
+//!
+//! Policy markers have private constructors and cannot be forged, and the
+//! session has no public constructor of its own, so the doors below are the
+//! only way in.
+//!
+//! A marker outside this crate is not a policy:
+//!
+//! ```compile_fail
+//! struct Forged;
+//!
+//! impl degenbot_db::read_session::Policy for Forged {
+//!     type Admitted = ();
+//!     const MAX_OBSERVATION_AGE_MS: Option<i64> = None;
+//! }
+//! ```
+//!
+//! An `Observe` session is not a `RequireCurrent` session:
+//!
+//! ```compile_fail
+//! use degenbot_db::read_session::{Observe, ReadSession};
+//!
+//! fn admitted_status(session: &ReadSession<'_, Observe>) {
+//!     session.current_status();
+//! }
+//! ```
+
+mod error;
+mod observation;
+mod policy;
+mod status;
+
+#[cfg(test)]
+mod tests;
+
+pub use error::{ReadError, Refusal, StaleCause};
+pub use observation::Observation;
+pub use policy::{Observe, Policy, RequireCurrent};
+pub use status::ScopeStatus;
+
+use std::marker::PhantomData;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, Transaction};
+
+use crate::connection::DegenbotDb;
+use crate::maintenance::ParticipantGuard;
+use crate::sync::fence::probe;
+use crate::sync::identity::ProjectionId;
+use crate::sync::lifecycle::Health;
+use crate::sync::registry::RunRegistry;
+
+/// The oldest evidence a current read admits: 30 seconds. The evidence is
+/// acquired before the transaction opens and judged inside it, so an older
+/// observation is refused with [`ReadError::ObservationStale`] carrying the
+/// status that transaction read; an [`Observe`] session reports the same age
+/// instead.
+pub const OBSERVATION_MAX_AGE_MS: i64 = 30_000;
+
+/// One closure-scoped read over one projection scope.
+///
+/// The session is created by [`DegenbotDb::observe`] or
+/// [`DegenbotDb::require_current`], lives for exactly one closure, and hands
+/// out no connection, transaction, or guard: relational reads go through the
+/// doors on this type.
+pub struct ReadSession<'tx, P: Policy> {
+    transaction: Transaction<'tx>,
+    _participant: ParticipantGuard,
+    registry: RunRegistry,
+    scope: ProjectionId,
+    observation: Observation,
+    now_ms: i64,
+    admitted: P::Admitted,
+    _policy: PhantomData<P>,
+}
+
+impl<P: Policy> ReadSession<'_, P> {
+    /// The scope this session reads.
+    #[must_use]
+    pub fn scope(&self) -> &ProjectionId {
+        &self.scope
+    }
+
+    /// The evidence the door admitted this session against.
+    #[must_use]
+    pub fn observation(&self) -> Observation {
+        self.observation
+    }
+
+    /// How old the admitted evidence is at this session's clock.
+    #[must_use]
+    pub fn observation_age_ms(&self) -> i64 {
+        self.observation.age_ms(self.now_ms)
+    }
+
+    /// The coherent sync/status door: one read of the scope's current record
+    /// and the health derived from the same fence probe.
+    ///
+    /// The registry row is snapshot-stable inside the session's transaction, so
+    /// repeated calls see the same record. The fence probe is a live file lock,
+    /// not a snapshot: a second call may see the fence released, or replaced,
+    /// between them and will derive its health from that. Each single status is
+    /// internally coherent — its record and its probe belong to one judgment.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Sync`] when the registry read or the fence probe fails.
+    pub fn sync(&self) -> Result<ScopeStatus, ReadError> {
+        read_status(
+            &self.registry,
+            &self.transaction,
+            &self.scope,
+            self.observation,
+            self.now_ms,
+        )
+    }
+}
+
+impl ReadSession<'_, RequireCurrent> {
+    /// The status this session was admitted under, read once inside its own
+    /// transaction.
+    #[must_use]
+    pub fn current_status(&self) -> &ScopeStatus {
+        &self.admitted
+    }
+}
+
+impl DegenbotDb {
+    /// Run one [`Observe`] read session over `scope`.
+    ///
+    /// The closure receives the session and returns the value the door hands
+    /// back once the transaction has been rolled back and the participation
+    /// hold released.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Db`] when the maintenance participation or the read
+    /// transaction cannot be taken, [`ReadError::Sync`] when a read inside the
+    /// closure fails, and whatever the closure itself returns.
+    pub fn observe<R>(
+        &self,
+        scope: &ProjectionId,
+        observation: Observation,
+        read: impl FnOnce(&ReadSession<'_, Observe>) -> Result<R, ReadError>,
+    ) -> Result<R, ReadError> {
+        self.read_session(scope, observation, now_ms(), read)
+    }
+
+    /// Run one [`RequireCurrent`] read session over `scope`.
+    ///
+    /// The scope's status is read first, inside the transaction, and the
+    /// closure runs only when the status admits a current read; otherwise the
+    /// door returns the typed refusal carrying that status.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::ObservationStale`] when the evidence is older than
+    /// [`OBSERVATION_MAX_AGE_MS`], [`ReadError::Refused`] when the scope's
+    /// status does not admit a current read, and every
+    /// [`DegenbotDb::observe`] failure.
+    pub fn require_current<R>(
+        &self,
+        scope: &ProjectionId,
+        observation: Observation,
+        read: impl FnOnce(&ReadSession<'_, RequireCurrent>) -> Result<R, ReadError>,
+    ) -> Result<R, ReadError> {
+        self.read_session(scope, observation, now_ms(), read)
+    }
+
+    /// [`Self::observe`] against an explicit clock, so a test can place the
+    /// evidence and the heartbeat judgment at the same instant.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`Self::observe`].
+    #[cfg(test)]
+    pub(crate) fn observe_at<R>(
+        &self,
+        scope: &ProjectionId,
+        observation: Observation,
+        now_ms: i64,
+        read: impl FnOnce(&ReadSession<'_, Observe>) -> Result<R, ReadError>,
+    ) -> Result<R, ReadError> {
+        self.read_session(scope, observation, now_ms, read)
+    }
+
+    /// [`Self::require_current`] against an explicit clock.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`Self::require_current`].
+    #[cfg(test)]
+    pub(crate) fn require_current_at<R>(
+        &self,
+        scope: &ProjectionId,
+        observation: Observation,
+        now_ms: i64,
+        read: impl FnOnce(&ReadSession<'_, RequireCurrent>) -> Result<R, ReadError>,
+    ) -> Result<R, ReadError> {
+        self.read_session(scope, observation, now_ms, read)
+    }
+
+    fn read_session<P: Policy, R>(
+        &self,
+        scope: &ProjectionId,
+        observation: Observation,
+        now_ms: i64,
+        read: impl FnOnce(&ReadSession<'_, P>) -> Result<R, ReadError>,
+    ) -> Result<R, ReadError>
+    where
+        P::Admitted: Admission<P>,
+    {
+        let participant = ParticipantGuard::acquire(scope.database())?;
+        let guard = self.conn.lock();
+        let transaction = guard.unchecked_transaction()?;
+        let registry = RunRegistry::new(scope.database())?;
+        let admitted = P::Admitted::admit(&registry, &transaction, scope, observation, now_ms)?;
+        let session = ReadSession {
+            transaction,
+            _participant: participant,
+            registry,
+            scope: scope.clone(),
+            observation,
+            now_ms,
+            admitted,
+            _policy: PhantomData,
+        };
+        let outcome = read(&session);
+        drop(session);
+        outcome
+    }
+}
+
+/// What a door admits before it hands the session to its closure.
+trait Admission<P: Policy>: Sized {
+    fn admit(
+        registry: &RunRegistry,
+        connection: &Connection,
+        scope: &ProjectionId,
+        observation: Observation,
+        now_ms: i64,
+    ) -> Result<Self, ReadError>;
+}
+
+impl Admission<Observe> for () {
+    fn admit(
+        _registry: &RunRegistry,
+        _connection: &Connection,
+        _scope: &ProjectionId,
+        _observation: Observation,
+        _now_ms: i64,
+    ) -> Result<Self, ReadError> {
+        Ok(())
+    }
+}
+
+impl Admission<RequireCurrent> for ScopeStatus {
+    fn admit(
+        registry: &RunRegistry,
+        connection: &Connection,
+        scope: &ProjectionId,
+        observation: Observation,
+        now_ms: i64,
+    ) -> Result<Self, ReadError> {
+        let status = read_status(registry, connection, scope, observation, now_ms)?;
+        let status = refuse_stale_evidence::<RequireCurrent>(scope, status)?;
+        match status.refusal() {
+            None => Ok(status),
+            Some(refusal) => Err(ReadError::Refused {
+                projection: scope.clone(),
+                status: Box::new(status),
+                refusal,
+            }),
+        }
+    }
+}
+
+fn read_status(
+    registry: &RunRegistry,
+    connection: &Connection,
+    scope: &ProjectionId,
+    observation: Observation,
+    now_ms: i64,
+) -> Result<ScopeStatus, ReadError> {
+    let record = registry.load(connection, scope)?;
+    let fence = probe(&scope.lock_path())?;
+    let health = record.as_ref().map_or(Health::NotApplicable, |record| {
+        record.health(fence, Some(observation.chain_head()), now_ms)
+    });
+    let heartbeat_age_ms = record
+        .as_ref()
+        .and_then(|record| record.heartbeat_at_ms)
+        .map(|heartbeat| now_ms.saturating_sub(heartbeat));
+    Ok(ScopeStatus::new(
+        scope.clone(),
+        record,
+        fence,
+        health,
+        heartbeat_age_ms,
+        observation.age_ms(now_ms),
+    ))
+}
+
+fn refuse_stale_evidence<P: Policy>(
+    scope: &ProjectionId,
+    status: ScopeStatus,
+) -> Result<ScopeStatus, ReadError> {
+    let Some(bound_ms) = P::MAX_OBSERVATION_AGE_MS else {
+        return Ok(status);
+    };
+    let age_ms = status.observation_age_ms();
+    if age_ms > bound_ms {
+        return Err(ReadError::ObservationStale {
+            projection: scope.clone(),
+            age_ms,
+            bound_ms,
+            status: Box::new(status),
+        });
+    }
+    Ok(status)
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
+}
