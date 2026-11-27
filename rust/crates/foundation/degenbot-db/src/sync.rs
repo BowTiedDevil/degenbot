@@ -1,0 +1,43 @@
+//! Runtime coordination: the updater run registry and the runtime fence
+//! hierarchy (ADR-112 D5-D10).
+//!
+//! Three layers, each usable without the ones above it:
+//!
+//! - [`identity`] names a scope ([`ProjectionId`]), a run ([`RunId`]), and its
+//!   writer epoch ([`WriterEpoch`]) on one canonical database identity.
+//! - [`fence`] implements the exclusion hierarchy: shared global participation,
+//!   exclusive projection writer scopes acquired in sorted order with a bounded
+//!   retry, and the non-mutating probe a reader uses. Lock files are created
+//!   when absent and never unlinked, and a fence's device+inode is captured at
+//!   acquisition so a recreated file is detectable instead of silently adopted.
+//! - [`registry`] is the one current run record per projection: admission
+//!   (clear and pending-action gates, all-or-nothing across scopes), chunk and
+//!   heartbeat compare-and-swap on the run identity and epoch, terminal
+//!   outcomes, guarded clear acknowledgements pinned to a record version, and
+//!   run-less diagnostics that carry a predecessor instead of an epoch.
+//!
+//! [`lifecycle`] holds the vocabulary those layers share: modes, the two
+//! lifecycle machines, stop reasons and their dispositions, cursor origins,
+//! continuous eligibility, record origins, and the reader-time health judgment.
+
+pub mod error;
+pub mod fence;
+pub mod identity;
+pub mod lifecycle;
+pub mod registry;
+
+pub use error::SyncError;
+pub use fence::{
+    hold_shared, probe, FenceIdentity, FenceProbe, PreviewGuard, ProjectionScope,
+    ProjectionWriterGuard, SharedFenceHold, FENCE_ACQUIRE_RETRY,
+};
+pub use identity::{ProjectionFamily, ProjectionId, RunId, WriterEpoch};
+pub use lifecycle::{
+    require_current_admits, ContinuousEligibility, CursorOrigin, DeclaredClear, Health, Lifecycle,
+    Machine, Mode, PendingAction, RecordOrigin, StopReason, TerminalDisposition,
+};
+pub use registry::{
+    Acknowledge, ClearAck, ContinuousObservation, DiagnosticWrite, EvidenceUsage, RefusedRequest,
+    RunOutcome, RunRecord, RunRegistry, RunStart, StartedRun, StatusUpdate, HEARTBEAT_STALE_MS,
+    LAG_THRESHOLD_BLOCKS,
+};

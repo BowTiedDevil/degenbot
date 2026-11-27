@@ -1,0 +1,1178 @@
+use std::path::{Path, PathBuf};
+
+use rusqlite::{named_params, Connection, OptionalExtension};
+
+use crate::maintenance::MaintenanceGuard;
+use crate::schema::table;
+use crate::sync::error::SyncError;
+use crate::sync::fence::{
+    FenceIdentity, FenceProbe, PreviewGuard, ProjectionScope, ProjectionWriterGuard,
+};
+use crate::sync::identity::{ProjectionId, RunId, WriterEpoch};
+use crate::sync::lifecycle::{
+    ContinuousEligibility, CursorOrigin, DeclaredClear, Health, Lifecycle, Machine, Mode,
+    PendingAction, RecordOrigin, StopReason, TerminalDisposition,
+};
+
+/// A heartbeat older than this reports `Stale` health. The interval is an
+/// operator-tunable default, not an ADR invariant (ADR-112 D7).
+pub const HEARTBEAT_STALE_MS: i64 = 30_000;
+
+/// How far the cursor may trail the caller's head and still count as `Live`.
+pub const LAG_THRESHOLD_BLOCKS: i64 = 2;
+
+const REGISTRY_COLUMNS: &str = "projection_key, database_identity, run_id, writer_epoch, \
+process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, \
+cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, \
+evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, \
+continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, \
+predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, \
+clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, \
+refused_target_spec, refused_family";
+
+/// The recovery evidence one run has written: row and byte counts plus the
+/// latest checkpoint identity, mirrored for status and never authoritative.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EvidenceUsage {
+    /// Evidence rows written by this run.
+    pub rows: Option<i64>,
+    /// Evidence bytes written by this run.
+    pub bytes: Option<i64>,
+    /// The latest checkpoint identity this run wrote.
+    pub checkpoint: Option<String>,
+}
+
+/// Continuous eligibility and the finalized observation that produced it.
+/// Projection-persistent beside the Aave cursor, not run-owned (ADR-112 D8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContinuousObservation {
+    /// Whether continuous resume is possible.
+    pub eligibility: ContinuousEligibility,
+    /// The finalized watermark the evaluation observed.
+    pub observed_finalized: Option<i64>,
+    /// When that observation was taken.
+    pub observed_at_ms: Option<i64>,
+}
+
+impl Default for ContinuousObservation {
+    fn default() -> Self {
+        Self {
+            eligibility: ContinuousEligibility::NotEvaluated,
+            observed_finalized: None,
+            observed_at_ms: None,
+        }
+    }
+}
+
+/// The acknowledgement a guarded clear wrote, valid only for the
+/// `record_version` it pins (ADR-112 D10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClearAck {
+    /// When the clear ran.
+    pub cleared_at_ms: i64,
+    /// Why the operator cleared the record.
+    pub reason: String,
+    /// The record version this acknowledgement pins.
+    pub record_version: i64,
+    /// The run identity the acknowledgement names.
+    pub predecessor_run_id: Option<u64>,
+    /// The origin of the record that was acknowledged.
+    pub record_origin: RecordOrigin,
+}
+
+/// The request a record was admitted under. A record whose disposition is
+/// `OperatorActionRequired` names the refused request here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedRequest {
+    /// The raw target the request named.
+    pub target_spec: String,
+    /// The command family the request named.
+    pub family: String,
+}
+
+/// One current run record for one projection scope (ADR-112 D6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRecord {
+    /// The projection key this record belongs to.
+    pub projection: String,
+    /// The canonical database identity the record was written against.
+    pub database_identity: String,
+    /// The run identity; absent on a diagnostic.
+    pub run_id: Option<RunId>,
+    /// The writer epoch; absent on a diagnostic.
+    pub writer_epoch: Option<WriterEpoch>,
+    /// The writing process; absent on a diagnostic.
+    pub process_id: Option<u32>,
+    /// The write mode; absent on a diagnostic.
+    pub mode: Option<Mode>,
+    /// The fence device+inode captured at acquisition.
+    pub fence: Option<FenceIdentity>,
+    /// Where the run is in its lifecycle.
+    pub lifecycle: Lifecycle,
+    /// Why the run stopped, once it has.
+    pub stop_reason: Option<StopReason>,
+    /// The mirrored numeric cursor; the projection rows stay authoritative.
+    pub cursor: Option<i64>,
+    /// The mirrored terminal resume anchor or continuous branch hash.
+    pub cursor_hash: Option<String>,
+    /// The mirrored completeness claim.
+    pub cursor_origin: Option<CursorOrigin>,
+    /// The head the writer last observed.
+    pub observed_head: Option<i64>,
+    /// The finalized watermark the writer last observed.
+    pub observed_finalized: Option<i64>,
+    /// When the writer last heartbeated.
+    pub heartbeat_at_ms: Option<i64>,
+    /// When the run started.
+    pub started_at_ms: Option<i64>,
+    /// When the run stopped.
+    pub stopped_at_ms: Option<i64>,
+    /// The recovery evidence this run wrote.
+    pub evidence: EvidenceUsage,
+    /// Continuous eligibility and its observation.
+    pub continuous: ContinuousObservation,
+    /// The last error the run reported.
+    pub last_error: Option<String>,
+    /// The supervisor consequence of the record's outcome.
+    pub disposition: TerminalDisposition,
+    /// Whether a run or a run-less diagnostic wrote this record.
+    pub origin: RecordOrigin,
+    /// The latest run-owned predecessor this record superseded.
+    pub predecessor_run_id: Option<RunId>,
+    /// The origin of the immediately superseded record.
+    pub superseded_origin: Option<RecordOrigin>,
+    /// Monotonic per projection; every record write increments it.
+    pub record_version: i64,
+    /// The acknowledgement of an intervention, valid only for its pinned
+    /// version.
+    pub clear_ack: Option<ClearAck>,
+    /// The request this record was admitted under.
+    pub refused: Option<RefusedRequest>,
+}
+
+impl RunRecord {
+    /// Whether the record describes a run that has not reached a terminal
+    /// lifecycle. A diagnostic is never active: it never held a fence.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.origin == RecordOrigin::RunOwned && !self.lifecycle.is_terminal()
+    }
+
+    /// Whether automatic restart is admitted: an `InterventionRequired` record
+    /// needs an acknowledgement pinned to its current version.
+    #[must_use]
+    pub fn clear_satisfied(&self) -> bool {
+        self.disposition != TerminalDisposition::InterventionRequired
+            || self
+                .clear_ack
+                .as_ref()
+                .is_some_and(|ack| ack.record_version == self.record_version)
+    }
+
+    /// The reader-time health of this record's run (ADR-112 D7).
+    #[must_use]
+    pub fn health(&self, probe: FenceProbe, observed_head: Option<i64>, now_ms: i64) -> Health {
+        if !self.is_active() {
+            return Health::NotApplicable;
+        }
+        let (identity, held) = match probe {
+            FenceProbe::Missing => return Health::Compromised,
+            FenceProbe::Free(identity) => (identity, false),
+            FenceProbe::Held(identity) => (identity, true),
+        };
+        if self.fence.is_some_and(|recorded| recorded != identity) {
+            return Health::Compromised;
+        }
+        if !held {
+            return Health::Stale;
+        }
+        let Some(heartbeat) = self.heartbeat_at_ms else {
+            return Health::Stale;
+        };
+        if now_ms - heartbeat > HEARTBEAT_STALE_MS {
+            return Health::Stale;
+        }
+        match (self.cursor, observed_head) {
+            (Some(cursor), Some(known_head)) if known_head - cursor > LAG_THRESHOLD_BLOCKS => {
+                Health::Lagging
+            }
+            _ => Health::Live,
+        }
+    }
+
+    fn repeats(&self, request: &RunStart) -> bool {
+        let Some(refused) = self.refused.as_ref() else {
+            return false;
+        };
+        self.mode.is_none_or(|mode| mode == request.mode)
+            && refused.target_spec == request.target_spec.clone().unwrap_or_default()
+            && refused.family == request.family.clone().unwrap_or_default()
+    }
+
+    fn apply_status(&mut self, update: &StatusUpdate) {
+        if let Some(lifecycle) = update.lifecycle {
+            self.lifecycle = lifecycle;
+        }
+        if let Some(cursor) = update.cursor {
+            self.cursor = Some(cursor);
+        }
+        if let Some(hash) = update.cursor_hash.as_ref() {
+            self.cursor_hash = Some(hash.clone());
+        }
+        if let Some(origin) = update.cursor_origin {
+            self.cursor_origin = Some(origin);
+        }
+        if let Some(head) = update.observed_head {
+            self.observed_head = Some(head);
+        }
+        if let Some(finalized) = update.observed_finalized {
+            self.observed_finalized = Some(finalized);
+        }
+        if let Some(evidence) = update.evidence.as_ref() {
+            self.evidence = evidence.clone();
+        }
+        if let Some(continuous) = update.continuous.as_ref() {
+            self.continuous = continuous.clone();
+        }
+        if let Some(error) = update.last_error.as_ref() {
+            self.last_error = Some(error.clone());
+        }
+    }
+}
+
+/// What one acquisition asks for: its mode and the request its admission is
+/// compared against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunStart {
+    /// The write mode the acquisition intends.
+    pub mode: Mode,
+    /// The raw target the request names, when it names one.
+    pub target_spec: Option<String>,
+    /// The command family the request names, when it names one.
+    pub family: Option<String>,
+    /// When the acquisition happens.
+    pub now_ms: i64,
+}
+
+impl RunStart {
+    fn refused(&self) -> Option<RefusedRequest> {
+        match (self.target_spec.as_ref(), self.family.as_ref()) {
+            (Some(target_spec), Some(family)) => Some(RefusedRequest {
+                target_spec: target_spec.clone(),
+                family: family.clone(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// The records one admitted run created, sharing one `RunId` and epoch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartedRun {
+    run_id: RunId,
+    writer_epoch: WriterEpoch,
+    records: Vec<RunRecord>,
+}
+
+impl StartedRun {
+    /// The run identity every scoped record shares.
+    #[must_use]
+    pub const fn run_id(&self) -> RunId {
+        self.run_id
+    }
+
+    /// The writer epoch every scoped record shares.
+    #[must_use]
+    pub const fn writer_epoch(&self) -> WriterEpoch {
+        self.writer_epoch
+    }
+
+    /// The records this run created, one per scope.
+    #[must_use]
+    pub fn records(&self) -> &[RunRecord] {
+        &self.records
+    }
+}
+
+/// The chunk/status write a run performs inside its own compare-and-swap.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StatusUpdate {
+    /// The lifecycle the run moved to.
+    pub lifecycle: Option<Lifecycle>,
+    /// The mirrored numeric cursor after the unit.
+    pub cursor: Option<i64>,
+    /// The mirrored terminal resume anchor or branch hash.
+    pub cursor_hash: Option<String>,
+    /// The mirrored completeness claim.
+    pub cursor_origin: Option<CursorOrigin>,
+    /// The head the writer observed.
+    pub observed_head: Option<i64>,
+    /// The finalized watermark the writer observed.
+    pub observed_finalized: Option<i64>,
+    /// The recovery evidence this run wrote.
+    pub evidence: Option<EvidenceUsage>,
+    /// Continuous eligibility and its observation.
+    pub continuous: Option<ContinuousObservation>,
+    /// The last error to record.
+    pub last_error: Option<String>,
+}
+
+/// A run's terminal outcome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOutcome {
+    /// Why the run stopped.
+    pub reason: StopReason,
+    /// The error text the record carries.
+    pub last_error: Option<String>,
+}
+
+/// The acknowledgement a guarded clear writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Acknowledge {
+    /// The `record_version` the caller inspected; a moved record is refused.
+    pub expected_version: i64,
+    /// Why the operator cleared the record.
+    pub reason: String,
+    /// The administrative clear the record declares.
+    pub declared: DeclaredClear,
+    /// When the clear runs.
+    pub now_ms: i64,
+}
+
+/// The run-less diagnostic a preview-scope write records.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnosticWrite {
+    /// The projection whose record the diagnostic replaces.
+    pub projection: ProjectionId,
+    /// The predecessor `record_version` the caller revalidated; `None` when it
+    /// observed no predecessor.
+    pub expected_version: Option<i64>,
+    /// The failure the diagnostic records.
+    pub reason: StopReason,
+    /// The raw target the refused request named.
+    pub target_spec: String,
+    /// The command family the refused request named.
+    pub family: String,
+    /// The error text the record carries.
+    pub last_error: Option<String>,
+    /// When the diagnostic was observed.
+    pub now_ms: i64,
+}
+
+/// The run registry of one canonical database.
+#[derive(Debug, Clone)]
+pub struct RunRegistry {
+    database: PathBuf,
+    identity: String,
+}
+
+impl RunRegistry {
+    /// The registry over `database`.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::Db`] when the database's canonical identity cannot be
+    /// resolved.
+    pub fn new(database: &Path) -> Result<Self, SyncError> {
+        let database = crate::ops::canonical_database_path(database)?;
+        let identity = database.display().to_string();
+        Ok(Self { database, identity })
+    }
+
+    /// The canonical database this registry belongs to.
+    #[must_use]
+    pub fn database(&self) -> &Path {
+        &self.database
+    }
+
+    /// The current record of `projection`, when one exists.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::Db`] on a query or decode failure.
+    pub fn load(
+        &self,
+        conn: &Connection,
+        projection: &ProjectionId,
+    ) -> Result<Option<RunRecord>, SyncError> {
+        self.check_projection(projection)?;
+        load_on(conn, &projection.key())
+    }
+
+    /// Admit a run over every scope the guard holds, creating a new `RunId` and
+    /// writer epoch.
+    ///
+    /// A multi-scope admission is all-or-nothing: any blocking record refuses
+    /// the whole run, and nothing is written.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::ClearRequired`], [`SyncError::OperatorActionPending`],
+    /// [`SyncError::FenceCompromised`], [`SyncError::GuardMismatch`], or
+    /// [`SyncError::Db`].
+    #[expect(clippy::needless_pass_by_value)]
+    pub fn start(
+        &self,
+        conn: &mut Connection,
+        guard: &ProjectionWriterGuard,
+        request: RunStart,
+    ) -> Result<StartedRun, SyncError> {
+        self.check_guard(guard)?;
+        let run_id = RunId::mint();
+        let writer_epoch = WriterEpoch::next();
+        let transaction = conn.transaction()?;
+        let mut records = Vec::with_capacity(guard.scopes().len());
+        for scope in guard.scopes() {
+            let previous = load_on(&transaction, &scope.projection.key())?;
+            if let Some(previous) = previous.as_ref() {
+                admit(previous, &request, scope)?;
+            }
+            let record = started_record(
+                &self.identity,
+                scope,
+                previous.as_ref(),
+                run_id,
+                writer_epoch,
+                &request,
+            );
+            store_on(&transaction, &record)?;
+            records.push(record);
+        }
+        transaction.commit()?;
+        Ok(StartedRun {
+            run_id,
+            writer_epoch,
+            records,
+        })
+    }
+
+    /// Write one chunk's status into every scoped record, inside one
+    /// transaction, compare-and-swapping the run identity and epoch.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::StaleWriter`] when a successor superseded the run,
+    /// [`SyncError::RecordMissing`], or [`SyncError::Db`].
+    #[expect(clippy::needless_pass_by_value)]
+    pub fn record_status(
+        &self,
+        conn: &mut Connection,
+        run: &StartedRun,
+        update: StatusUpdate,
+        now_ms: i64,
+    ) -> Result<Vec<RunRecord>, SyncError> {
+        Self::write_scoped(conn, run, |record| {
+            if let Some(next) = update.lifecycle {
+                let machine = record.mode.map_or(Machine::Manual, Machine::for_mode);
+                machine.transition(record.lifecycle, next)?;
+            }
+            record.apply_status(&update);
+            record.heartbeat_at_ms = Some(now_ms);
+            Ok(())
+        })
+    }
+
+    /// Heartbeat every scoped record without moving a cursor.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`Self::record_status`].
+    pub fn heartbeat(
+        &self,
+        conn: &mut Connection,
+        run: &StartedRun,
+        now_ms: i64,
+    ) -> Result<Vec<RunRecord>, SyncError> {
+        Self::write_scoped(conn, run, |record| {
+            record.heartbeat_at_ms = Some(now_ms);
+            Ok(())
+        })
+    }
+
+    /// Record the run's terminal outcome on every scoped record.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`Self::record_status`].
+    #[expect(clippy::needless_pass_by_value)]
+    pub fn stop(
+        &self,
+        conn: &mut Connection,
+        run: &StartedRun,
+        outcome: RunOutcome,
+        now_ms: i64,
+    ) -> Result<Vec<RunRecord>, SyncError> {
+        Self::write_scoped(conn, run, |record| {
+            record.lifecycle = outcome.reason.terminal_lifecycle();
+            record.stop_reason = Some(outcome.reason);
+            record.disposition = outcome.reason.disposition();
+            record.stopped_at_ms = Some(now_ms);
+            record.heartbeat_at_ms = Some(now_ms);
+            record.last_error.clone_from(&outcome.last_error);
+            Ok(())
+        })
+    }
+
+    /// Acknowledge an `InterventionRequired` record under exclusive maintenance,
+    /// reconciling the fence first: a missing fence is recreated and a foreign
+    /// inode is re-recorded, never replaced.
+    ///
+    /// The hold, the projection, and the named clear must all describe this
+    /// registry and this record: an acknowledgement from another database, or
+    /// for a different declared clear, writes nothing.
+    ///
+    /// The acknowledgement pins the version the write produces; every later
+    /// record write increments that version and invalidates the
+    /// acknowledgement.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::DatabaseMismatch`], [`SyncError::RecordMissing`],
+    /// [`SyncError::NothingToClear`], [`SyncError::RecordChanged`],
+    /// [`SyncError::ClearMismatch`], [`SyncError::FenceCompromised`], or
+    /// [`SyncError::Db`].
+    pub fn acknowledge(
+        &self,
+        conn: &mut Connection,
+        maintenance: &MaintenanceGuard,
+        projection: &ProjectionId,
+        acknowledgement: Acknowledge,
+    ) -> Result<RunRecord, SyncError> {
+        if maintenance.database() != self.database {
+            return Err(SyncError::DatabaseMismatch {
+                subject: format!("maintenance hold on {}", maintenance.database().display()),
+                database: maintenance.database().display().to_string(),
+                registry: self.identity.clone(),
+            });
+        }
+        self.check_projection(projection)?;
+        let transaction = conn.transaction()?;
+        let mut record =
+            load_on(&transaction, &projection.key())?.ok_or_else(|| SyncError::RecordMissing {
+                projection: projection.key(),
+            })?;
+        if record.disposition != TerminalDisposition::InterventionRequired {
+            return Err(SyncError::NothingToClear {
+                projection: projection.key(),
+                disposition: record.disposition,
+            });
+        }
+        let expected_clear = record
+            .stop_reason
+            .map_or(DeclaredClear::ClearUpdater, StopReason::declared_clear);
+        if acknowledgement.declared != expected_clear {
+            return Err(SyncError::ClearMismatch {
+                projection: projection.key(),
+                declared: acknowledgement.declared,
+                expected: expected_clear,
+            });
+        }
+        if acknowledgement.expected_version != record.record_version {
+            return Err(SyncError::RecordChanged {
+                projection: projection.key(),
+                expected_version: Some(acknowledgement.expected_version),
+                current_version: Some(record.record_version),
+            });
+        }
+        record.fence = Some(FenceIdentity::capture(&projection.lock_path())?);
+        record.record_version += 1;
+        record.clear_ack = Some(ClearAck {
+            cleared_at_ms: acknowledgement.now_ms,
+            reason: acknowledgement.reason,
+            record_version: record.record_version,
+            predecessor_run_id: record.run_id.or(record.predecessor_run_id).map(RunId::get),
+            record_origin: record.origin,
+        });
+        store_on(&transaction, &record)?;
+        transaction.commit()?;
+        Ok(record)
+    }
+
+    /// Record one run-less diagnostic under the preview scope that authorizes
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`Self::record_diagnostics`].
+    pub fn record_diagnostic(
+        &self,
+        conn: &mut Connection,
+        guard: &PreviewGuard,
+        write: DiagnosticWrite,
+    ) -> Result<RunRecord, SyncError> {
+        let mut records = self.record_diagnostics(conn, guard, &[write])?;
+        records.pop().ok_or_else(|| SyncError::NoScopes)
+    }
+
+    /// Record a batch of run-less diagnostics in one transaction: every
+    /// guard coverage and predecessor revalidation must hold, or nothing is
+    /// written.
+    ///
+    /// Each diagnostic carries the predecessor identity, the refused request,
+    /// and no writer identity or epoch. The guard must hold this database and
+    /// every write's projection scope; the substrate never mints an epoch for a
+    /// diagnostic.
+    ///
+    /// A diagnostic replaces only a terminal record: an active run — even one
+    /// whose fence is provably free — is refused as [`SyncError::RunActive`],
+    /// because normal writer supersession owns that case.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::GuardMismatch`], [`SyncError::DatabaseMismatch`],
+    /// [`SyncError::ScopeNotHeld`], [`SyncError::RecordChanged`] when a
+    /// predecessor moved or vanished, or [`SyncError::Db`].
+    pub fn record_diagnostics(
+        &self,
+        conn: &mut Connection,
+        guard: &PreviewGuard,
+        writes: &[DiagnosticWrite],
+    ) -> Result<Vec<RunRecord>, SyncError> {
+        if guard.database() != self.database {
+            return Err(SyncError::GuardMismatch {
+                guard: guard.database().display().to_string(),
+                registry: self.identity.clone(),
+            });
+        }
+        if writes.is_empty() {
+            return Err(SyncError::NoScopes);
+        }
+        let transaction = conn.transaction()?;
+        let mut records = Vec::with_capacity(writes.len());
+        for write in writes {
+            self.check_projection(&write.projection)?;
+            if !guard
+                .scopes()
+                .iter()
+                .any(|scope| scope.projection == write.projection)
+            {
+                return Err(SyncError::ScopeNotHeld {
+                    projection: write.projection.key(),
+                });
+            }
+            let previous = load_on(&transaction, &write.projection.key())?;
+            if previous.as_ref().is_some_and(RunRecord::is_active) {
+                return Err(SyncError::RunActive {
+                    projection: write.projection.key(),
+                });
+            }
+            let current_version = previous.as_ref().map(|record| record.record_version);
+            if write.expected_version != current_version {
+                return Err(SyncError::RecordChanged {
+                    projection: write.projection.key(),
+                    expected_version: write.expected_version,
+                    current_version,
+                });
+            }
+            let record =
+                diagnostic_record(&self.identity, &write.projection, previous.as_ref(), write)?;
+            store_on(&transaction, &record)?;
+            records.push(record);
+        }
+        transaction.commit()?;
+        Ok(records)
+    }
+
+    fn check_projection(&self, projection: &ProjectionId) -> Result<(), SyncError> {
+        if projection.database() == self.database {
+            Ok(())
+        } else {
+            Err(SyncError::DatabaseMismatch {
+                subject: projection.key(),
+                database: projection.database().display().to_string(),
+                registry: self.identity.clone(),
+            })
+        }
+    }
+
+    fn check_guard(&self, guard: &ProjectionWriterGuard) -> Result<(), SyncError> {
+        if guard.database() == self.database {
+            Ok(())
+        } else {
+            Err(SyncError::GuardMismatch {
+                guard: guard.database().display().to_string(),
+                registry: self.identity.clone(),
+            })
+        }
+    }
+
+    fn write_scoped<F>(
+        conn: &mut Connection,
+        run: &StartedRun,
+        mutate: F,
+    ) -> Result<Vec<RunRecord>, SyncError>
+    where
+        F: Fn(&mut RunRecord) -> Result<(), SyncError>,
+    {
+        let transaction = conn.transaction()?;
+        let mut records = Vec::with_capacity(run.records.len());
+        for started in &run.records {
+            let mut current = load_on(&transaction, &started.projection)?.ok_or_else(|| {
+                SyncError::RecordMissing {
+                    projection: started.projection.clone(),
+                }
+            })?;
+            if current.run_id != Some(run.run_id) || current.writer_epoch != Some(run.writer_epoch)
+            {
+                return Err(SyncError::StaleWriter {
+                    projection: current.projection,
+                    expected_run: run.run_id.get(),
+                    expected_epoch: run.writer_epoch.get(),
+                });
+            }
+            mutate(&mut current)?;
+            current.record_version += 1;
+            current.clear_ack = None;
+            store_on(&transaction, &current)?;
+            records.push(current);
+        }
+        transaction.commit()?;
+        Ok(records)
+    }
+}
+
+fn admit(
+    previous: &RunRecord,
+    request: &RunStart,
+    scope: &ProjectionScope,
+) -> Result<(), SyncError> {
+    if previous.disposition == TerminalDisposition::InterventionRequired
+        && !previous.clear_satisfied()
+    {
+        return Err(SyncError::ClearRequired {
+            projection: previous.projection.clone(),
+            declared: previous
+                .stop_reason
+                .map_or(DeclaredClear::ClearUpdater, StopReason::declared_clear),
+        });
+    }
+    if previous.disposition == TerminalDisposition::OperatorActionRequired
+        && previous.repeats(request)
+    {
+        return Err(SyncError::OperatorActionPending {
+            projection: previous.projection.clone(),
+            pending: previous
+                .stop_reason
+                .map_or(PendingAction::TargetSelection, StopReason::pending_action),
+        });
+    }
+    if previous.is_active() {
+        if let Some(recorded) = previous.fence {
+            if recorded != scope.fence {
+                return Err(SyncError::FenceCompromised {
+                    projection: previous.projection.clone(),
+                    fault: format!(
+                        "the run recorded device {} inode {}, but its fence is now device {} inode {}",
+                        recorded.device, recorded.inode, scope.fence.device, scope.fence.inode
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn started_record(
+    identity: &str,
+    scope: &ProjectionScope,
+    previous: Option<&RunRecord>,
+    run_id: RunId,
+    writer_epoch: WriterEpoch,
+    request: &RunStart,
+) -> RunRecord {
+    RunRecord {
+        projection: scope.projection.key(),
+        database_identity: identity.to_string(),
+        run_id: Some(run_id),
+        writer_epoch: Some(writer_epoch),
+        process_id: Some(std::process::id()),
+        mode: Some(request.mode),
+        fence: Some(scope.fence),
+        lifecycle: Lifecycle::Starting,
+        stop_reason: None,
+        cursor: previous.and_then(|record| record.cursor),
+        cursor_hash: previous.and_then(|record| record.cursor_hash.clone()),
+        cursor_origin: previous.and_then(|record| record.cursor_origin),
+        observed_head: previous.and_then(|record| record.observed_head),
+        observed_finalized: previous.and_then(|record| record.observed_finalized),
+        heartbeat_at_ms: Some(request.now_ms),
+        started_at_ms: Some(request.now_ms),
+        stopped_at_ms: None,
+        evidence: EvidenceUsage::default(),
+        continuous: previous.map_or_else(ContinuousObservation::default, |record| {
+            record.continuous.clone()
+        }),
+        last_error: None,
+        disposition: TerminalDisposition::Clean,
+        origin: RecordOrigin::RunOwned,
+        predecessor_run_id: previous.and_then(|record| match record.origin {
+            RecordOrigin::Diagnostic => record.predecessor_run_id,
+            RecordOrigin::RunOwned => record.run_id,
+        }),
+        superseded_origin: previous.map(|record| record.origin),
+        record_version: previous.map_or(1, |record| record.record_version + 1),
+        clear_ack: None,
+        refused: request.refused(),
+    }
+}
+
+fn diagnostic_record(
+    identity: &str,
+    projection: &ProjectionId,
+    previous: Option<&RunRecord>,
+    write: &DiagnosticWrite,
+) -> Result<RunRecord, SyncError> {
+    Ok(RunRecord {
+        projection: projection.key(),
+        database_identity: identity.to_string(),
+        run_id: None,
+        writer_epoch: None,
+        process_id: None,
+        mode: None,
+        fence: FenceIdentity::stat(&projection.lock_path())?,
+        lifecycle: write.reason.terminal_lifecycle(),
+        stop_reason: Some(write.reason),
+        cursor: previous.and_then(|record| record.cursor),
+        cursor_hash: previous.and_then(|record| record.cursor_hash.clone()),
+        cursor_origin: previous.and_then(|record| record.cursor_origin),
+        observed_head: previous.and_then(|record| record.observed_head),
+        observed_finalized: previous.and_then(|record| record.observed_finalized),
+        heartbeat_at_ms: Some(write.now_ms),
+        started_at_ms: None,
+        stopped_at_ms: Some(write.now_ms),
+        evidence: previous.map_or_else(EvidenceUsage::default, |record| record.evidence.clone()),
+        continuous: previous.map_or_else(ContinuousObservation::default, |record| {
+            record.continuous.clone()
+        }),
+        last_error: write.last_error.clone(),
+        disposition: write.reason.disposition(),
+        origin: RecordOrigin::Diagnostic,
+        predecessor_run_id: previous.and_then(|record| match record.origin {
+            RecordOrigin::Diagnostic => record.predecessor_run_id,
+            RecordOrigin::RunOwned => record.run_id,
+        }),
+        superseded_origin: previous.map(|record| record.origin),
+        record_version: previous.map_or(1, |record| record.record_version + 1),
+        clear_ack: None,
+        refused: Some(RefusedRequest {
+            target_spec: write.target_spec.clone(),
+            family: write.family.clone(),
+        }),
+    })
+}
+
+fn load_on(conn: &Connection, projection_key: &str) -> Result<Option<RunRecord>, SyncError> {
+    let sql = format!(
+        "SELECT {REGISTRY_COLUMNS} FROM {} WHERE projection_key = ?1",
+        table::UPDATER_RUN_REGISTRY
+    );
+    let stored = conn
+        .query_row(&sql, rusqlite::params![projection_key], StoredRow::decode)
+        .optional()?;
+    stored.map(StoredRow::into_record).transpose()
+}
+
+fn store_on(conn: &Connection, record: &RunRecord) -> Result<(), SyncError> {
+    let placeholders: Vec<String> = REGISTRY_COLUMNS
+        .split(',')
+        .map(|column| format!(":{}", column.trim()))
+        .collect();
+    let sql = format!(
+        "INSERT OR REPLACE INTO {} ({REGISTRY_COLUMNS}) VALUES ({})",
+        table::UPDATER_RUN_REGISTRY,
+        placeholders.join(", ")
+    );
+    let run_id = record.run_id.map(|id| stored_id(id.get()));
+    let writer_epoch = record.writer_epoch.map(|epoch| stored_id(epoch.get()));
+    let process_id = record.process_id.map(i64::from);
+    let mode = record.mode.map(Mode::as_str);
+    let fence_device = record.fence.map(|fence| stored_id(fence.device));
+    let fence_inode = record.fence.map(|fence| stored_id(fence.inode));
+    let stop_reason = record.stop_reason.map(StopReason::as_str);
+    let cursor_origin = record.cursor_origin.map(CursorOrigin::as_str);
+    let continuous_eligibility = Some(record.continuous.eligibility.as_str());
+    let disposition = record.disposition.as_str();
+    let record_origin = record.origin.as_str();
+    let predecessor_run_id = record.predecessor_run_id.map(|id| stored_id(id.get()));
+    let superseded_origin = record.superseded_origin.map(RecordOrigin::as_str);
+    let clear_ack_at_ms = record.clear_ack.as_ref().map(|ack| ack.cleared_at_ms);
+    let clear_ack_reason = record.clear_ack.as_ref().map(|ack| ack.reason.clone());
+    let clear_ack_record_version = record.clear_ack.as_ref().map(|ack| ack.record_version);
+    let clear_ack_predecessor_run_id = record
+        .clear_ack
+        .as_ref()
+        .and_then(|ack| ack.predecessor_run_id)
+        .map(stored_id);
+    let clear_ack_record_origin = record
+        .clear_ack
+        .as_ref()
+        .map(|ack| ack.record_origin.as_str());
+    let refused_target_spec = record
+        .refused
+        .as_ref()
+        .map(|refused| refused.target_spec.clone());
+    let refused_family = record
+        .refused
+        .as_ref()
+        .map(|refused| refused.family.clone());
+
+    conn.execute(
+        &sql,
+        named_params! {
+            ":projection_key": record.projection,
+            ":database_identity": record.database_identity,
+            ":run_id": run_id,
+            ":writer_epoch": writer_epoch,
+            ":process_id": process_id,
+            ":mode": mode,
+            ":fence_device": fence_device,
+            ":fence_inode": fence_inode,
+            ":lifecycle": record.lifecycle.as_str(),
+            ":stop_reason": stop_reason,
+            ":cursor": record.cursor,
+            ":cursor_hash": record.cursor_hash,
+            ":cursor_origin": cursor_origin,
+            ":observed_head": record.observed_head,
+            ":observed_finalized": record.observed_finalized,
+            ":heartbeat_at_ms": record.heartbeat_at_ms,
+            ":started_at_ms": record.started_at_ms,
+            ":stopped_at_ms": record.stopped_at_ms,
+            ":evidence_rows": record.evidence.rows,
+            ":evidence_bytes": record.evidence.bytes,
+            ":checkpoint_identity": record.evidence.checkpoint,
+            ":continuous_eligibility": continuous_eligibility,
+            ":continuous_observed_finalized": record.continuous.observed_finalized,
+            ":continuous_observed_at_ms": record.continuous.observed_at_ms,
+            ":last_error": record.last_error,
+            ":disposition": disposition,
+            ":record_origin": record_origin,
+            ":predecessor_run_id": predecessor_run_id,
+            ":superseded_origin": superseded_origin,
+            ":record_version": record.record_version,
+            ":clear_ack_at_ms": clear_ack_at_ms,
+            ":clear_ack_reason": clear_ack_reason,
+            ":clear_ack_record_version": clear_ack_record_version,
+            ":clear_ack_predecessor_run_id": clear_ack_predecessor_run_id,
+            ":clear_ack_record_origin": clear_ack_record_origin,
+            ":refused_target_spec": refused_target_spec,
+            ":refused_family": refused_family,
+        },
+    )?;
+    Ok(())
+}
+
+fn stored_id(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn read_id(value: i64, field: &'static str) -> Result<u64, SyncError> {
+    u64::try_from(value).map_err(|_| SyncError::Unknown {
+        field,
+        value: value.to_string(),
+    })
+}
+
+struct StoredRow {
+    projection: String,
+    database_identity: String,
+    run_id: Option<i64>,
+    writer_epoch: Option<i64>,
+    process_id: Option<i64>,
+    mode: Option<String>,
+    fence_device: Option<i64>,
+    fence_inode: Option<i64>,
+    lifecycle: String,
+    stop_reason: Option<String>,
+    cursor: Option<i64>,
+    cursor_hash: Option<String>,
+    cursor_origin: Option<String>,
+    observed_head: Option<i64>,
+    observed_finalized: Option<i64>,
+    heartbeat_at_ms: Option<i64>,
+    started_at_ms: Option<i64>,
+    stopped_at_ms: Option<i64>,
+    evidence_rows: Option<i64>,
+    evidence_bytes: Option<i64>,
+    checkpoint_identity: Option<String>,
+    continuous_eligibility: Option<String>,
+    continuous_observed_finalized: Option<i64>,
+    continuous_observed_at_ms: Option<i64>,
+    last_error: Option<String>,
+    disposition: String,
+    record_origin: String,
+    predecessor_run_id: Option<i64>,
+    superseded_origin: Option<String>,
+    record_version: i64,
+    clear_ack_at_ms: Option<i64>,
+    clear_ack_reason: Option<String>,
+    clear_ack_record_version: Option<i64>,
+    clear_ack_predecessor_run_id: Option<i64>,
+    clear_ack_record_origin: Option<String>,
+    refused_target_spec: Option<String>,
+    refused_family: Option<String>,
+}
+
+impl StoredRow {
+    fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            projection: row.get(0)?,
+            database_identity: row.get(1)?,
+            run_id: row.get(2)?,
+            writer_epoch: row.get(3)?,
+            process_id: row.get(4)?,
+            mode: row.get(5)?,
+            fence_device: row.get(6)?,
+            fence_inode: row.get(7)?,
+            lifecycle: row.get(8)?,
+            stop_reason: row.get(9)?,
+            cursor: row.get(10)?,
+            cursor_hash: row.get(11)?,
+            cursor_origin: row.get(12)?,
+            observed_head: row.get(13)?,
+            observed_finalized: row.get(14)?,
+            heartbeat_at_ms: row.get(15)?,
+            started_at_ms: row.get(16)?,
+            stopped_at_ms: row.get(17)?,
+            evidence_rows: row.get(18)?,
+            evidence_bytes: row.get(19)?,
+            checkpoint_identity: row.get(20)?,
+            continuous_eligibility: row.get(21)?,
+            continuous_observed_finalized: row.get(22)?,
+            continuous_observed_at_ms: row.get(23)?,
+            last_error: row.get(24)?,
+            disposition: row.get(25)?,
+            record_origin: row.get(26)?,
+            predecessor_run_id: row.get(27)?,
+            superseded_origin: row.get(28)?,
+            record_version: row.get(29)?,
+            clear_ack_at_ms: row.get(30)?,
+            clear_ack_reason: row.get(31)?,
+            clear_ack_record_version: row.get(32)?,
+            clear_ack_predecessor_run_id: row.get(33)?,
+            clear_ack_record_origin: row.get(34)?,
+            refused_target_spec: row.get(35)?,
+            refused_family: row.get(36)?,
+        })
+    }
+
+    #[expect(clippy::too_many_lines)]
+    fn into_record(self) -> Result<RunRecord, SyncError> {
+        let run_id = self
+            .run_id
+            .map(|value| read_id(value, "run_id"))
+            .transpose()?
+            .map(RunId::from_raw);
+        let writer_epoch = self
+            .writer_epoch
+            .map(|value| read_id(value, "writer_epoch"))
+            .transpose()?
+            .map(WriterEpoch::from_raw);
+        let process_id = self
+            .process_id
+            .map(|value| {
+                u32::try_from(value).map_err(|_| SyncError::Unknown {
+                    field: "process_id",
+                    value: value.to_string(),
+                })
+            })
+            .transpose()?;
+        let fence = match (self.fence_device, self.fence_inode) {
+            (Some(device), Some(inode)) => Some(FenceIdentity {
+                device: read_id(device, "fence_device")?,
+                inode: read_id(inode, "fence_inode")?,
+            }),
+            _ => None,
+        };
+        let mode = self.mode.as_deref().map(Mode::parse).transpose()?;
+        let stop_reason = self
+            .stop_reason
+            .as_deref()
+            .map(StopReason::parse)
+            .transpose()?;
+        let cursor_origin = self
+            .cursor_origin
+            .as_deref()
+            .map(CursorOrigin::parse)
+            .transpose()?;
+        let eligibility = match self.continuous_eligibility.as_deref() {
+            Some(value) => ContinuousEligibility::parse(value)?,
+            None => ContinuousEligibility::NotEvaluated,
+        };
+        let disposition = TerminalDisposition::parse(&self.disposition)?;
+        let origin = RecordOrigin::parse(&self.record_origin)?;
+        let predecessor_run_id = self
+            .predecessor_run_id
+            .map(|value| read_id(value, "predecessor_run_id"))
+            .transpose()?
+            .map(RunId::from_raw);
+        let superseded_origin = self
+            .superseded_origin
+            .as_deref()
+            .map(RecordOrigin::parse)
+            .transpose()?;
+        let clear_ack = match (
+            self.clear_ack_at_ms,
+            self.clear_ack_reason,
+            self.clear_ack_record_version,
+            self.clear_ack_record_origin.as_deref(),
+        ) {
+            (Some(cleared_at_ms), Some(reason), Some(record_version), Some(record_origin)) => {
+                Some(ClearAck {
+                    cleared_at_ms,
+                    reason,
+                    record_version,
+                    predecessor_run_id: self
+                        .clear_ack_predecessor_run_id
+                        .map(|value| read_id(value, "clear_ack_predecessor_run_id"))
+                        .transpose()?,
+                    record_origin: RecordOrigin::parse(record_origin)?,
+                })
+            }
+            _ => None,
+        };
+        let refused = match (self.refused_target_spec, self.refused_family) {
+            (Some(target_spec), Some(family)) => Some(RefusedRequest {
+                target_spec,
+                family,
+            }),
+            _ => None,
+        };
+        Ok(RunRecord {
+            projection: self.projection,
+            database_identity: self.database_identity,
+            run_id,
+            writer_epoch,
+            process_id,
+            mode,
+            fence,
+            lifecycle: Lifecycle::parse(&self.lifecycle)?,
+            stop_reason,
+            cursor: self.cursor,
+            cursor_hash: self.cursor_hash,
+            cursor_origin,
+            observed_head: self.observed_head,
+            observed_finalized: self.observed_finalized,
+            heartbeat_at_ms: self.heartbeat_at_ms,
+            started_at_ms: self.started_at_ms,
+            stopped_at_ms: self.stopped_at_ms,
+            evidence: EvidenceUsage {
+                rows: self.evidence_rows,
+                bytes: self.evidence_bytes,
+                checkpoint: self.checkpoint_identity,
+            },
+            continuous: ContinuousObservation {
+                eligibility,
+                observed_finalized: self.continuous_observed_finalized,
+                observed_at_ms: self.continuous_observed_at_ms,
+            },
+            last_error: self.last_error,
+            disposition,
+            origin,
+            predecessor_run_id,
+            superseded_origin,
+            record_version: self.record_version,
+            clear_ack,
+            refused,
+        })
+    }
+}

@@ -33,7 +33,7 @@ pub const SCHEMA_HEAD: &str = include_str!("schema_head.sql");
 /// this constant refuses [`crate::error::DbError::MigrationRequired`], and a
 /// binary older than the DB refuses
 /// [`crate::error::DbError::SchemaAhead`], each writing nothing.
-pub const RUST_SCHEMA_VERSION: u32 = 8;
+pub const RUST_SCHEMA_VERSION: u32 = 9;
 
 /// Name of the private Rust-owned schema stamp table.
 pub const SCHEMA_VERSION_TABLE: &str = "_degenbot_db_schema_version";
@@ -154,6 +154,9 @@ pub mod table {
     /// the declared-but-unsupported `lfj_binned` family (ADR-059 D8): the table
     /// gives the persisted identity a home before any tier reads it.
     pub const LFJ_POOLS: &str = "lfj_pools";
+
+    /// One current run record per projection scope (ADR-112 D6).
+    pub const UPDATER_RUN_REGISTRY: &str = "updater_run_registry";
 
     /// The subclass table names the schema admits: every V2/V3 species plus
     /// the declared-but-unsupported LFJ binned family (`lfj_pools`). The

@@ -244,6 +244,7 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool, DbError> {
 /// newcomer re-creating the path hold locks on two different inodes. The kernel
 /// releases the lock with the holding process, so a crashed holder cannot wedge
 /// the next one.
+#[derive(Debug)]
 pub struct AdvisoryLock {
     /// Holding the descriptor is what holds the lock; the lifetime IS the lock.
     _file: std::fs::File,
@@ -252,7 +253,7 @@ pub struct AdvisoryLock {
 /// Open-or-create the lock file. Never `create_new`: a file surviving its
 /// holder is the expected crash case, and the flock — not the file's existence
 /// — is the exclusion.
-fn open_lock_file(path: &Path) -> Result<std::fs::File, DbError> {
+pub(crate) fn open_lock_file(path: &Path) -> Result<std::fs::File, DbError> {
     Ok(std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -301,6 +302,27 @@ impl AdvisoryLock {
             Err(std::fs::TryLockError::Error(error)) => Err(DbError::Io(error)),
         }
     }
+}
+
+/// Resolve a database's canonical identity, so every spelling of one file keys
+/// one lock path: the resolved file when it exists (symlink aliases and `..`
+/// segments included), and the resolved parent directory plus the file name
+/// when the file is not there yet.
+pub(crate) fn canonical_database_path(database: &Path) -> Result<PathBuf, DbError> {
+    if let Ok(resolved) = std::fs::canonicalize(database) {
+        return Ok(resolved);
+    }
+    let parent = match database.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let name = database.file_name().ok_or_else(|| {
+        DbError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} has no file name to canonicalize", database.display()),
+        ))
+    })?;
+    Ok(std::fs::canonicalize(parent)?.join(name))
 }
 
 /// `path` with `suffix` appended to its file name — a sibling in the same

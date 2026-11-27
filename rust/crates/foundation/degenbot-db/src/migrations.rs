@@ -134,6 +134,11 @@ pub const RUST_MIGRATIONS: &[MigrationStep] = &[
         name: "projection_checkpoint_collateral_and_emode_state",
         sql: PROJECTION_CHECKPOINT_COLLATERAL_EMODE_DDL,
     },
+    MigrationStep {
+        version: 9,
+        name: "updater_run_registry",
+        sql: RUN_REGISTRY_DDL,
+    },
 ];
 
 /// The v4 → v5 step: the per-market relational Projection checkpoint — the exact
@@ -350,6 +355,75 @@ CREATE TABLE IF NOT EXISTS aave_v3_checkpoint_emode_categories (
 	FOREIGN KEY(checkpoint_id) REFERENCES aave_v3_projection_checkpoints (id),
 	CHECK (category_id > 0)
 );";
+/// The v8 → v9 step: one current run record per projection scope — the
+/// cross-process updater registry of run identity, fence device+inode,
+/// lifecycle and stop reason, mirrored cursor and origin, heartbeat, evidence
+/// counters, continuous eligibility, terminal disposition, record origin and
+/// predecessor, monotonic `record_version`, clear acknowledgement, and refused
+/// request (ADR-112 D6).
+///
+/// The same DDL is carried by [`SCHEMA_HEAD`], so a fresh standalone file and a
+/// migrated v8 file converge on one schema; the mirror is asserted in this
+/// module's tests.
+const RUN_REGISTRY_DDL: &str = "\
+CREATE TABLE IF NOT EXISTS updater_run_registry (
+	projection_key TEXT NOT NULL,
+	database_identity TEXT NOT NULL,
+	run_id INTEGER,
+	writer_epoch INTEGER,
+	process_id INTEGER,
+	mode TEXT,
+	fence_device INTEGER,
+	fence_inode INTEGER,
+	lifecycle TEXT NOT NULL,
+	stop_reason TEXT,
+	cursor INTEGER,
+	cursor_hash TEXT,
+	cursor_origin TEXT,
+	observed_head INTEGER,
+	observed_finalized INTEGER,
+	heartbeat_at_ms INTEGER,
+	started_at_ms INTEGER,
+	stopped_at_ms INTEGER,
+	evidence_rows INTEGER,
+	evidence_bytes INTEGER,
+	checkpoint_identity TEXT,
+	continuous_eligibility TEXT,
+	continuous_observed_finalized INTEGER,
+	continuous_observed_at_ms INTEGER,
+	last_error TEXT,
+	disposition TEXT NOT NULL,
+	record_origin TEXT NOT NULL,
+	predecessor_run_id INTEGER,
+	superseded_origin TEXT,
+	record_version INTEGER NOT NULL,
+	clear_ack_at_ms INTEGER,
+	clear_ack_reason TEXT,
+	clear_ack_record_version INTEGER,
+	clear_ack_predecessor_run_id INTEGER,
+	clear_ack_record_origin TEXT,
+	refused_target_spec TEXT,
+	refused_family TEXT,
+	PRIMARY KEY (projection_key),
+	CHECK (length(projection_key) > 0 AND length(database_identity) > 0),
+	CHECK (mode IS NULL OR mode IN ('backfill', 'continuous')),
+	CHECK ((run_id IS NULL) = (writer_epoch IS NULL)),
+	CHECK (run_id IS NULL OR (process_id IS NOT NULL AND mode IS NOT NULL)),
+	CHECK ((fence_device IS NULL) = (fence_inode IS NULL)),
+	CHECK (record_origin IN ('run_owned', 'diagnostic')),
+	CHECK (record_origin = 'run_owned' OR (run_id IS NULL AND process_id IS NULL AND mode IS NULL)),
+	CHECK (lifecycle IN ('starting', 'catching_up', 'following', 'recovering', 'paused', 'stopping', 'stopped', 'failed')),
+	CHECK (stop_reason IS NULL OR stop_reason IN ('target_complete', 'already_advanced', 'administrative_stop', 'observation_exhausted', 'finalized_observation_failed', 'anchor_unavailable', 'continuous_reset_required', 'target_above_allowed_ceiling', 'mode_mismatch', 'reset_required', 'cursor_moved', 'finalized_unsupported', 'observation_unavailable', 'fence_compromised', 'internal_failure')),
+	CHECK (cursor_origin IS NULL OR cursor_origin IN ('cold_boot', 'forward', 'continuous', 'unknown')),
+	CHECK (continuous_eligibility IS NULL OR continuous_eligibility IN ('not_evaluated', 'eligible', 'continuous_reset_required')),
+	CHECK (disposition IN ('clean', 'retryable', 'operator_action_required', 'intervention_required')),
+	CHECK (superseded_origin IS NULL OR superseded_origin IN ('run_owned', 'diagnostic')),
+	CHECK (record_version >= 1),
+	CHECK ((clear_ack_at_ms IS NULL) = (clear_ack_reason IS NULL)),
+	CHECK ((clear_ack_at_ms IS NULL) = (clear_ack_record_version IS NULL)),
+	CHECK (clear_ack_record_origin IS NULL OR clear_ack_record_origin IN ('run_owned', 'diagnostic'))
+);";
+
 /// The v3 → v4 step: the per-market Projection cursor, the canonical delta
 /// journal, the generation relationships, and the block/transaction identities
 /// they reference (ADR-105 D7, D8).

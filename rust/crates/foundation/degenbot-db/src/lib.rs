@@ -69,6 +69,7 @@ pub mod species;
 /// OFF) — see [`sql_ledger`] for the structural zero-overhead argument.
 #[cfg(feature = "sql-ledger")]
 pub mod sql_ledger;
+pub mod sync;
 /// The write substrate; see this crate's writer-fence section (ADR-070).
 #[cfg(any(test, feature = "writer"))]
 pub mod write;
@@ -104,7 +105,7 @@ pub use liquidity_updater::{
     derive_liquidity_delta_from_computed, BlockLog, ComputedLiquidityUpdate, LiquidityDelta,
     LiquidityUpdateEvent, PoolUpdateState,
 };
-pub use maintenance::{maintenance_lock_path, MaintenanceGuard};
+pub use maintenance::{maintenance_lock_path, MaintenanceGuard, ParticipantGuard};
 pub use migrate::SchemaState;
 pub use migrations::{MigrationOutcome, MigrationStep, RUST_MIGRATIONS};
 pub use ops::{
@@ -134,6 +135,13 @@ pub use rows::{
 pub use schema::ScaledTokenPosition;
 pub use snapshot::{LiquidityAtTick, LiquidityMap, PoolKey};
 pub use species::{ChainIdentifiers, Family, Manifest, ManifestError, SlotLayout, Species};
+pub use sync::{
+    Acknowledge, ClearAck, ContinuousEligibility, ContinuousObservation, CursorOrigin,
+    DeclaredClear, DiagnosticWrite, EvidenceUsage, FenceIdentity, FenceProbe, Health, Lifecycle,
+    Machine, Mode, PendingAction, PreviewGuard, ProjectionFamily, ProjectionId, ProjectionScope,
+    ProjectionWriterGuard, RecordOrigin, RefusedRequest, RunId, RunOutcome, RunRecord, RunRegistry,
+    RunStart, StartedRun, StatusUpdate, StopReason, SyncError, TerminalDisposition, WriterEpoch,
+};
 #[cfg(any(test, feature = "writer"))]
 pub use write::{decode_reserve_configuration_bitmap, AssetRow, ReserveConfiguration};
 #[cfg(any(test, feature = "writer"))]
