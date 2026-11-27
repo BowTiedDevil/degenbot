@@ -1,0 +1,471 @@
+# ADR-112: The database interface is updater-aware — typed read policies, domain doors, and runtime fences
+
+**Status: proposed (design accepted through adversarial review; no production implementation).**
+(2026-11-27; ergo task `JKBOLA`.) This record authorizes no implementation work. Extends
+[ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) (updater-owned writes, read-only opens) and
+[ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup), records the read and runtime
+coordination half of [ADR-111](ADR-111-mode-scoped-updater-durability.md) (mode-scoped updater
+durability), and names its clause-level partial supersessions of ADR-052 and ADR-070 in D12.
+Existing ADR status lines and index rows move at the implementing cards named there.
+
+## Context
+
+The current database interface cannot express what a reader needs, and it leaks authority the
+caller should never hold.
+
+- `DegenbotDb::lock()` publicly exposes the connection. Every caller that names it becomes its own
+  coherence implementation.
+- A pool's liquidity stamp and liquidity map can be read independently, so their consistency
+  depends on which handle the caller happened to wire.
+- Aave startup reads the market row and the projection anchor in separate snapshots.
+- The bot receives write-capable DB authority for token metadata at construction.
+- Aave has a per-market file lock, pool update has only an optimistic cursor marker, and reset,
+  heal, compact, cutover, and schema-at-open share no global participant exclusion. Two unrelated
+  processes can therefore race a file-level operation against an active writer.
+- Existing status and heartbeat surfaces are process-local. No cross-process record says which run
+  owns a projection, what it last committed, or why it stopped.
+
+The consequence is that availability, coherence, and exclusion are caller conventions. A reader
+cannot state "I require healthy current state" or "I require finalized state" and receive a typed
+answer; a writer cannot be prevented by type from minting a recovery transaction; and maintenance
+cannot be prevented from running against live participants.
+
+## Decision
+
+### D1 — `degenbot-db` owns coherence
+
+The seam is implemented inside `degenbot-db` with internal modules for read sessions, policies,
+the run registry, fences, and transaction capabilities. No new crate is created: the tokens must
+wrap private connection and transaction state, and a new crate boundary could only expose it again.
+Protocol crates retain protocol mapping and semantics but name no SQL and hold no raw connection.
+
+SQLite is local-substitutable. Tests use real in-memory or temporary databases through the same
+public interface. No ports-and-adapters layer and no query DSL is introduced; internal
+query-only SQL stays inside `degenbot-db`.
+
+### D2 — Handle authority is role-specific
+
+- A **reader** handle exposes read sessions only and is physically `query_only=on` as a second
+  line of defense.
+- A **writer** handle exposes capability acquisition and observation while no write transaction is
+  active. It does not mint independent `Current` or `Finalized` proofs about its own uncommitted
+  run.
+- Updater reads needed for seeds and commits use the writer transaction's scoped read interface,
+  never `RequireCurrent` against the writer's own lifecycle.
+
+The role types are distinct nominal types (optionally aliases over a role-parameterized handle).
+A reader cannot reach a writer transaction, and the engine cannot request a write-capable handle
+for construction.
+
+### D3 — Reads declare one of three policies, and policy markers have private constructors
+
+The only public read constructors are equivalent to:
+
+```rust
+reader.observe(...)
+reader.require_current(scope, observation, ...)
+reader.require_finalized(scope, observation, ...)
+```
+
+There is no public generic `read_at::<P>()` through which a caller can mint a marker without
+validation. `ReadSession<P>`, the policy markers, and the finality witnesses have private
+constructors, so a forged policy is a compile error rather than a review finding.
+
+Policy meanings:
+
+| Policy | Requirement | Refusal |
+|---|---|---|
+| **Observe** | coherent data plus status, no availability requirement | none for state freshness; the displayed status is the caller's to judge |
+| **RequireCurrent** | lifecycle `Following` and derived health `Live`; the caller explicitly accepts unfinalized head state | `NoStatus` when no status row exists — never a silent downgrade to Observe |
+| **RequireFinalized** | state at or below the actual finalized watermark | typed refusal carrying the observed status |
+
+`Observation` carries the caller-acquired `observed_at`, chain head, and — when the policy needs
+it — the actual finalized watermark. Its age is checked with the status read: evidence older than
+30 seconds returns `ObservationStale` for `RequireCurrent` and `RequireFinalized`; `Observe`
+displays that age rather than hiding it. `degenbot-db` defines an injected `ObservationProvider`
+trait and private evidence constructors; `degenbot-aave` implements the production adapter over
+`AlloyProvider` while tests use local fakes. The host/facade constructs and injects that adapter
+into read sessions and bot construction, so the engine gains no integration-crate dependency, no
+`degenbot-db -> degenbot-rpc` edge is added, and the Python adapter is gated by `aave-updater`
+with `ObservationUnavailable` in no-default builds. Truth is relative to the injected provider.
+RPC and clock acquisition happen before the read transaction opens; no RPC runs inside a database
+transaction.
+
+Each decision read:
+
+1. Holds shared global maintenance participation for its lifetime.
+2. Opens one SQLite read transaction.
+3. Reads scope status first for `RequireCurrent`/`RequireFinalized`.
+4. Validates the policy. `RequireCurrent` additionally probes the projection writer fence without
+   mutating it using `LOCK_SH|LOCK_NB` take-and-release: an active run whose fence is free is
+   `Stale` immediately, even inside the heartbeat grace period. A missing lock file with an active
+   run is `Compromised`, not `Stale`. `RequireFinalized` does not require a live writer.
+5. Executes all relational reads through that transaction.
+6. Returns a policy-tagged result, or a typed refusal containing the observed status.
+
+A `FinalizedAt` witness is a two-phase proof relative to a typed RPC observation:
+
+1. A coherent cursor peek returns the scope's height and origin.
+2. The RPC door returns `FinalityEvidence { finalized_watermark, cursor_height,
+   canonical_cursor_hash }` with a private constructor and hash-pinned lineage.
+3. `require_finalized` opens the proof transaction and requires an unchanged cursor height, a
+   matching stored hash, origin `Forward` or `Continuous`, and a height at or below the watermark.
+
+A changed height returns `CursorAdvanced`. Missing or noncanonical evidence fails closed.
+`Unknown` and `ColdBoot` receive typed refusals. Pool standalone verification uses coherent
+`Observe` plus its exact target and does not mint this Aave finalized witness: the session marker
+alone never certifies arbitrary rows.
+
+### D4 — Reads are domain-family doors, and unsafe separations are coherent aggregates
+
+One read session exposes domain-family doors:
+
+```text
+read.aave()
+read.pools()
+read.tokens()
+read.discovery()
+read.sync()
+read.inspection()
+```
+
+Simple lookups stay simple. Related facts whose separation would be unsafe return decision-shaped
+aggregates: `PoolSnapshot` (liquidity map and its update stamp), `MarketSnapshot<P>` (market rows,
+cursor, sync status), `MarketSeedFacts` (complete writer-scoped resolution input), `Inspection`
+(coherent operator report), `Audit<FinalizedAt>` (settled export with an unforgeable witness),
+`TokenCatalog`, `PathGraph`, and `PoolConstructionInput`.
+
+Bot construction uses closure-scoped one-shot reads and a policy-marked held read. The held form
+generalizes `RetainedSnapshotTx`: all assembler handles share one frozen cut, new holders are
+refused once closing starts, and close uses the existing bounded tracked-holder drain. Concurrent
+holder ownership is retained, and the obsolete "advancement is an operator discipline violation"
+canary is removed because advancement is expected. No public generic query trait is required.
+
+### D5 — Writes are typed capabilities
+
+```text
+BackfillWriter   -> BackfillChunkTx   -> relational apply only
+ContinuousWriter -> ContinuousChunkTx -> relational apply + frames/deltas/checkpoints
+StartingWriter::catch_up -> BackfillChunkTx -> journal-free baseline catch-up only
+StartingWriter::finish_baseline/resume -> ContinuousWriter (consumed on success)
+MetadataWriter   -> token metadata only
+MaintenanceGuard -> reset/heal/compact/cutover/upgrade/clear only
+PreviewGuard     -> pending-ceiling diagnostic write only
+BackupGuard      -> pinned backup only
+```
+
+Every writer acquisition creates a new `RunId` and writer epoch in the run registry, after checking
+previous terminal dispositions. An `InterventionRequired` record whose `clear_ack` does not match
+its current `record_version` refuses as `ClearRequired` (69), naming the `ProjectionId` and the
+declared clear. An `OperatorActionRequired` record refuses as `OperatorActionPending` (64) only
+while the incoming request repeats the refused target/mode and the current comparison still fails;
+an identical target proceeds once finality makes it eligible, and a corrected spec or compatible
+mode supersedes without a clear. Pending ceiling actions take one lock-free pre-fence
+latest/finalized preview, advisory only, and a fresh authoritative post-fence recheck that wins any
+disagreement; preview failure writes its diagnostic under `PreviewGuard` instead of proceeding
+blind.
+
+A multi-scope acquisition is all-or-nothing: any blocking record refuses the whole run, and clean or
+retryable scopes proceed only when every pending action is resolved. Preview diagnostics follow the
+same rule — evaluate every observation, take sorted `PreviewGuard`s only for
+diagnostic-producing scopes, revalidate predecessor identities, then commit every diagnostic
+atomically or none. An all-eligible preview takes no preview guard and therefore cannot fail from
+the preview phase.
+
+`RunId`s are never derived from a cursor. Every semantic chunk transaction carries the `RunId`,
+epoch, expected parent cursor, and scope; a multi-exchange pool run uses one `RunId`/epoch across N
+per-exchange records, each with its own expected parent. `commit(self)` compare-and-swaps every
+active run identity and epoch, expected parent, and fence device plus inode inside that
+transaction, reconciled with `stat(path)` so `NotFound` is compromised (`fstat(fd)` would only
+report the originally held inode). Any mismatch rolls the whole chunk back.
+
+Conflict outcomes are distinct:
+
+- `StaleWriter` — superseded run identity or epoch. The run exits locally through
+  `Stopping -> Stopped` with a last error but writes no terminal record: the successor row is
+  authoritative and logs the predecessor.
+- `CursorMoved` — expected-parent mismatch inside a valid epoch. Aave backfill re-reads and
+  verifies canonicity; continuous enters `Recovering` only for a noncanonical cursor. A canonical
+  but unexpectedly moved cursor enters `Failed`/`FenceCompromised` with no adoption and no
+  mandatory history deletion. Pools re-plan up to the existing four-retry cap, then exit
+  `Stopped`.
+- Fence replacement while held returns `Failed`/`FenceCompromised`.
+
+Only a successful compare-and-swap advances relational state, cursor, evidence, and the run record
+atomically.
+
+Authority is expressed by type, not by convention. Backfill and `StartingWriter` catch-up cannot
+call recovery persistence at all. `StartingWriter` is the only phase exposing `catch_up`/resume,
+and finishing either consumes it into `ContinuousWriter`, so `Following` cannot mint a
+journal-free transaction or skip its required frame. Metadata writers cannot reach projection
+methods. Maintenance and backup functions require their guards in the signature.
+
+### D6 — The run registry is the cross-process run record
+
+One current record per projection scope, not an unbounded heartbeat log. A record carries:
+
+- canonical DB identity and `ProjectionId`;
+- `RunId`, writer epoch, process identity, and mode (`Backfill | Continuous`);
+- fence device and inode captured at acquisition and reconciled on probes and commits;
+- lifecycle and pause/failure reason;
+- the mirrored numeric cursor, terminal resume-anchor hash, or continuous branch cursor — the
+  projection rows remain authoritative;
+- mirrored cursor origin (`ColdBoot | Forward | Continuous | Unknown`);
+- observed head and finalized watermark;
+- heartbeat and writer start/stop timestamps;
+- recovery-evidence rows and bytes, and checkpoint identities;
+- continuous eligibility (`NotEvaluated | Eligible | ContinuousResetRequired`) with the finalized
+  observation that produced it and that observation's timestamp;
+- last error;
+- terminal disposition (`Clean | Retryable | OperatorActionRequired | InterventionRequired`);
+- record origin (`RunOwned | Diagnostic`), where a run-less preview-failure diagnostic records
+  predecessor identity and is authorized only by `PreviewGuard`, never by a fabricated epoch;
+- predecessor `RunId` and `superseded_record_origin`, preserving both the latest RunOwned
+  ancestor and the immediate superseded record kind;
+- a monotonic per-projection `record_version`, incremented by every diagnostic, administrative,
+  reset, or run write;
+- an optional `clear_ack` (`cleared_at`, reason, `record_version`, predecessor identity, record
+  origin), written only by `MaintenanceGuard` after record and fence revalidation;
+- the refused raw target spec and command family when the disposition is `OperatorActionRequired`.
+
+Continuous eligibility and its finalized observation are projection-persistent beside the Aave
+cursor (`continuous_eligibility`, `continuous_observed_finalized`, observation timestamp), not
+run-owned state: run supersession never alters the cursor, the hash, the origin, or that evidence.
+
+Logs, traces, and metrics hold history. Every chunk updates status in the same transaction. An idle
+heartbeat uses the same writer fence and `RunId`/epoch compare-and-swap without moving the cursor;
+heartbeat, status, and evidence-counter writes all fail on mismatch, including after a clear. One
+pool `RunId`/epoch spans all per-exchange records and a status write compare-and-swaps every scoped
+record. A `MetadataWriter` is a maintenance participant, not a projection updater run, and receives
+no lifecycle or health row.
+
+Every later record write increments `record_version` and invalidates an existing `clear_ack`. A
+reset writes `ColdBoot`, clears the hash, resets continuous eligibility to `NotEvaluated`,
+increments the version, and writes a matching acknowledgement in the same guarded operation, so a
+reset cannot leave a post-reset `ClearRequired` wedge. A `Clean` or `Retryable` `Stopped` outcome
+restarts without an administrative step. `OperatorActionRequired` also proceeds without a clear,
+but only once its authoritative comparison changes: an identical above-ceiling target proceeds when
+finality makes it eligible, and a corrected target spec or compatible mode supersedes the record.
+Every `InterventionRequired` outcome keeps its gate — automatic restart is refused until the
+declared clear acknowledges the current `record_version`.
+
+### D7 — Lifecycle is explicit and health is derived
+
+```text
+Starting -> CatchingUp | Following | Paused | Stopping | Failed
+CatchingUp -> Following | Recovering | Paused | Stopping | Failed
+Following -> CatchingUp | Recovering | Paused | Stopping | Failed
+Recovering -> CatchingUp | Paused | Failed | Stopping
+Paused -> CatchingUp | Following | Recovering | Stopping | Failed
+Stopping -> Stopped | Failed
+```
+
+`Failed` and `Stopped` are terminal for one `RunId`; a restart creates a new one. `CatchingUp`
+means more than two blocks behind the observed head or a baseline/recovery replay in progress.
+`Following` means within two blocks and performing normal operation. `Paused` means a healthy
+process intentionally refusing new commits (evidence cap, stalled finality, administrative pause,
+retryable observation failure) while continuing its 5-second heartbeat; status displays lifecycle
+before health, so a fresh `Paused (Live)` run is not mistaken for a dead writer and is still
+rejected by `RequireCurrent`. `Stopping` takes no new unit, heartbeats until the current unit
+reaches its atomic boundary, then reaches `Stopped`.
+
+Health is a reader-time judgment, never a persisted lifecycle state:
+
+| Health | Derivation | RequireCurrent |
+|---|---|---|
+| `Compromised` | the projection lock file is missing while a run is active, or its identity cannot be reconciled with the registry | refuses |
+| `Stale` | heartbeat older than 30 seconds, or a present projection writer fence is free | refuses |
+| `Lagging` | fence held and heartbeat fresh, but the cursor is more than two blocks behind the caller's fresh `Observation` head (the registry head is diagnostic only) | refuses |
+| `Live` | fence held, heartbeat fresh, and within the lag threshold | admits only with `Following` |
+
+Heartbeat age alone never authorizes takeover. The deliberate availability choice is recorded here:
+Aave strategies remain blocked throughout `CatchingUp` rather than reading an incomplete current
+snapshot, because a partially caught-up market is not a coherent current world state. Milestone one
+exposes `RequireCurrent` and its `NoStatus` behaviour but does not activate the Aave strategy
+dependency; activation arrives with continuous `Following`. Pool strategies keep coherent
+`Observe` construction snapshots plus their live chain feed and pinned anchors. Idle heartbeat
+interval (5 seconds) and the lag threshold are operator-tunable defaults, not ADR invariants.
+
+### D8 — `ContinuousResetRequired`, `ResetRequired`, and `AlreadyAdvanced` are three different things
+
+The names are close and the remedies are not interchangeable:
+
+| Term | Kind | Persisted where | Disposition | Remedy | It never means |
+|---|---|---|---|---|---|
+| `ContinuousResetRequired` | continuous **eligibility** value | projection-persistent beside the Aave cursor with the finalized observation that produced it | `Retryable` | wait for finality to pass the cursor, then resume or backfill normally; an explicit reset is the alternative, not the requirement | that stored state is untrusted; that the eligibility row should be cleared by an ordinary restart |
+| `ResetRequired` | updater **stop reason** | run record last error, after `Stopping -> Stopped` | `InterventionRequired` | the declared administrative clear (`aave reset`, which is also the administrative clear for this outcome) before any new `RunId` | a failed invariant; an automatic reset; a `Paused(ResetRequired)` state |
+| `AlreadyAdvanced` | **outcome** of a target comparison | the run's terminal record | `Clean` | nothing: the target is at or below the numeric cursor | a refusal; a resettable state; a reason to rewind |
+
+`ContinuousResetRequired` is produced when a `Forward` cursor is above the finalized watermark
+observed at startup. It is evaluated per startup attempt, records the watermark that produced it,
+and is not a claim that the numeric cursor is wrong. `ResetRequired` is produced for untrusted or
+unusable state: `Unknown` origin, a noncanonical stored parent, malformed or incomplete continuous
+evidence, or a reorg at or below the finalized watermark. `AlreadyAdvanced` is produced after the
+origin and anchor checks pass and the target comparison fails only because the cursor already
+covers it.
+
+For pools, `AlreadyAdvanced` is a per-exchange exclusion inside a multi-exchange run: each excluded
+exchange is reported, and a run whose every exchange is excluded is an overall no-op. `ResetRequired`
+has no pool owner in this epic: pools retain range-end cursor semantics and re-plan on conflict.
+
+### D9 — Runtime exclusion is one fence hierarchy with ordered acquisition
+
+`ProjectionId` identifies an Aave market or a pool exchange on one canonical DB identity. Every
+lock path derives from that identity and uses the existing sibling-file `flock` idiom, extended
+with shared holds and a non-mutating take/release probe.
+
+| Participant | Global maintenance | Projection scope | Backup exclusion |
+|---|---|---|---|
+| read session | shared | — | — |
+| projection writer | shared | exclusive | — |
+| metadata writer | shared | — | — |
+| backup | shared | — | exclusive |
+| preview diagnostic write | shared | exclusive, short | — |
+| reset/heal/compact/cutover/upgrade/clear | exclusive | — | — |
+
+A multi-exchange pool run acquires all selected projection fences in deterministic sorted order
+after its shared global hold; failure releases the complete set. Metadata writes hold shared global
+participation but no projection fence and never move a projection cursor. Acquisition is ordered
+global then sorted projection scopes. Maintenance refuses while any participant is active;
+participants refuse while maintenance is active. The `RequireCurrent` probe is
+`LOCK_SH|LOCK_NB` take-and-release without truncating or writing the lock file. Writer and preview
+exclusive acquisition retry `WouldBlock` for a bounded 250 ms before refusing `MarketHeld` (75),
+which covers probe/acquire interleaving. No forced takeover exists in the prototype.
+
+### D10 — Lock identity: holders never unlink, and recreation is detected
+
+Lock files are created if absent, and holders never unlink or replace them. A missing lock file
+with any active registered run is `FenceCompromised` for every acquirer and produces
+`Compromised` health for readers — never an automatic stale-run supersession, and never proof that
+the old process is gone. Supersession requires a present lock whose exclusive hold is provably
+free, or an explicit administrative compromised-run clear after the operator has stopped the old
+process.
+
+`clear-updater` therefore has three cases, each requiring exclusive maintenance and a revalidation
+of the exact record and fence:
+
+1. recreate a missing lock;
+2. re-record a foreign inode identity;
+3. acknowledge an intact-fence `InterventionRequired` record — `RunOwned` or `Diagnostic` —
+   without touching the file.
+
+Every case writes `clear_ack` with timestamp, reason, record identity, origin, and the current
+`record_version`, and fabricates no writer `RunId` or epoch. The acknowledgement is valid only for
+that version: every later record write of either origin increments `record_version` and invalidates
+it. A subsequent acquisition therefore stops returning `ClearRequired` only until the next record
+write. A `StaleWriter` never writes such a record itself: the successor is authoritative and logs the
+predecessor, so a guarded clear is needed only when the successor is also `InterventionRequired`.
+
+Held-file deletion and unexpected recreation are both detectable: a chunk commit compare-and-swaps
+the fence device and inode reconciled against `stat(path)`, and a replacement while held returns
+`Failed`/`FenceCompromised`.
+
+### D11 — The console surface is one command model with one exit-code mapping
+
+- `degenbot database status` — all registered updater runs, cursors, health, evidence, terminal
+  dispositions, refused raw target specs and pending actions, offending `ProjectionId`s, declared
+  administrative clears, predecessor `RunId`, `superseded_record_origin`, `record_version`, and
+  `clear_ack`. Read-only, and independent of the optional operator socket.
+- `degenbot database upgrade` — explicit schema migration under exclusive global maintenance.
+  Ordinary opens against an unmigrated schema refuse with `MigrationRequired`; an old binary
+  against a newer schema keeps `SchemaAhead` behaviour. The Python `db_upgrade_database` and
+  `degenbot.db` mirror adopt the same fenced operation, and the retired-command error path is
+  deleted in the same change.
+- `degenbot database clear-updater --projection <id>` — explicit intervention after the operator
+  stops the old process, with the three cases in D10. It is never an automatic takeover.
+- `degenbot aave sync` — milestone-two foreground continuous process. An external supervisor owns
+  restart; no self-daemonization or PID-file supervisor is added.
+
+Supervisors consume `database status` and these exit codes: `0` Clean, `75` Retryable
+(`EX_TEMPFAIL`, including `RecordChanged`), `64` `OperatorActionRequired` (`EX_USAGE`), and
+`69` `InterventionRequired` (`EX_UNAVAILABLE`). `MarketHeld` and `StaleWriter` map to 75;
+`ClearRequired` to 69; `OperatorActionPending` to 64; `MigrationRequired` and acquisition
+`FenceCompromised` to 69. `BootRefused` remains 78, the lone `EX_CONFIG` arm, for configuration
+repair. Generic `Failure` remains 1 and requires diagnosis rather than automatic retry, and the
+pre-existing invocation errors (`InvalidBlockTag`, `InvalidArgument`, `OperatorRefused`) stay at
+1: `OperatorActionRequired` is an updater disposition, not a general argv verdict. The rule is
+console-wide through the one `CliError -> ExitCode` mapping site.
+
+### D12 — Clause-level supersession and coordination
+
+This record does not retire any ADR. It replaces named clauses, and the owning ADR's status line
+and index row move at the implementing card.
+
+| Related ADR | Preserved | Replaced or coordinated, and when |
+|---|---|---|
+| [ADR-052](ADR-052-db-auto-upgrade-alembic-retirement.md) **D2** | The `SchemaAhead` refusal verbatim — a stamp above the running binary's constant refuses with "the binary is older than the database (schema N > binary M)" — and fresh-file creation at the current schema | "DB stamp < `RUST_SCHEMA_VERSION` → apply the pending embedded `ALTER` steps strictly in order at open". Application moves out of open into the explicit guarded upgrade; an ordinary open against an older stamp refuses with `MigrationRequired` instead of mutating. Effective at **M1.1**. |
+| ADR-052 **D4** | `database heal` and `database cutover` remain the explicit repair entry points, now under `MaintenanceGuard` | "`database upgrade` becomes a dead subcommand": reversed. The verb is the explicit upgrade path, and the pointed error text plus the Python retired-command error path are deleted. Effective at **M1.1**. |
+| ADR-052 **D1**, **D3**, **D5**, **D7** | Unaffected: explicit heal-at-open, the migration mechanism choice, the released-schema fixture matrix, and the completed SQLAlchemy retirement note stand | — |
+| [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) **D5** | Pool `ExchangeTable.last_update_block` advances only over a complete `PoolCreated` range | The Aave numeric mirror is not a D5 `ExchangeTable` claim: it is paired with `cursor_origin` and a terminal resume anchor (ADR-111 D3), and continuous progress uses the exact branch cursor. |
+| ADR-070 **D6** | Through the migration, the source allowlist fence keeps gating write-capable constructors | "Updaters are the sole writers" as a universal claim: a `MetadataWriter` is a legitimate non-updater writer class for token metadata, and once the raw write API is deleted the allowlist fence is replaced by typed capability acquisition. Effective at **M1.6** for the metadata class and **M1.8** for the fence. |
+| ADR-070 **D7** | The engine still never opens the database for writing | "The shell opens the write-capable handle for `attach_construction_io`": construction receives a metadata-only capability instead, so no write-capable handle exists to open. Effective at **M1.6**. |
+| ADR-070 **D8** | The holder-never-unlinks invariant — every opener flocks the same inode, and a held `flock` is never unlinked — extended to every fence file; kernel-released locks leave no stale lock | The heal-specific lock file identity `<db>.heal.lock`: heal joins the global `.maintenance.lock` fence. D8's blocking-wait-then-no-op healer semantics are replaced by participant exclusion with a typed refusal naming the blocking registered participants; the second healer is refused, not queued. Fence recreation and missing files become `FenceCompromised` rather than assumed impossible. Effective at the `.maintenance.lock` cutover in **M1.7**; ADR-070's status line and index row move with that card. |
+| ADR-070 **D1**, **D2**, **D3**, **D4** | Unaffected as build-level and read-side fences: the `writer` feature gate, the owner set, `query_only=on` reads (strengthened: reader handles are physically query-only), and path-only schema init | — |
+| [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) **D1-D4** | The pinned-backup identity in full: one page-image copy at one committed snapshot, sibling `.db.bak` artifact, temp build plus verified atomic rename, unconditional destination `integrity_check`, zero knobs, disk preflight, and the `<db>.backup.lock` exclusion whose identity this ADR does not replace | Coordinated only: backup also holds shared global maintenance participation through `BackupGuard`, so exclusive maintenance cannot start under a running copy, and a backup refuses (rather than races) an active maintenance operation. The artifact and its verification contract are unchanged. |
+| [ADR-051](ADR-051-rust-owned-console.md) **D1** | One clap-free command crate, one execution entry, and the single `CliError -> ExitCode` mapping site | The mapping's value set is extended with `TempFail=75`, `Usage=64`, and `Unavailable=69` as described in D11; `BootRefused=78` and `Failure=1` keep their roles. ADR-051 D1 and its index row move with the console change at **M1.1**. |
+
+### D13 — Migration is explicit and one-way
+
+The migration is a named, operator-driven operation, designed in
+[`docs/architecture/updater-durability-migration.md`](../architecture/updater-durability-migration.md):
+backup first, exclusive upgrade, stored-evidence-only classification, preserved live relational
+state, the fifteen retired projection-persistence tables dropped, forward cursor repair, no
+downgrade, and compaction as a separate explicit step. The schema version assignment belongs to the
+implementation, and the continuous evidence schema is a later forward step rather than speculative
+milestone-one DDL.
+
+No dual read/write API and no compatibility layer survives the cutover: raw production
+`lock()`, `_on_conn` doors, `SnapshotDb`, and raw `TickMapDb` adapters are deleted, and
+production commands, examples, benches, and fixture tools use typed capabilities. Explicit test-only
+fixtures may use gated test support; a fixture executable gets no production raw-write escape hatch.
+
+### D14 — Not claimed here
+
+- No query DSL, method-per-column repository translation, or ports-and-adapters layer.
+- No public generic policy-marker constructor, and no `read_at::<P>()` escape hatch.
+- No self-daemonizing CLI, required operator socket, or internal process supervisor.
+- No automatic writer takeover and no PID-file or heartbeat-based arbitration.
+- No indefinite heartbeat history and no second definition of a run's state in logs.
+- No Python-side projection, policy, registry, or recovery implementation.
+
+## Consequences
+
+Readers state a policy and receive a typed answer. A strategy that declares a current-state
+dependency fails closed without a healthy updater instead of reading an incoherent cut; a settled
+export cannot be assembled from unfinalized rows without a witness that a private constructor
+guards. Writers cannot reach authority their phase does not own, and the compiler enforces the
+phase boundaries that prose used to.
+
+Cross-process coordination becomes observable and conservative. One registry row per projection
+names the run, its fence, its cursor mirror, its evidence usage, and its terminal disposition, so a
+supervisor reads a decision instead of inferring one. Exclusion is a typed refusal naming the
+blocking participant, not a hang and not a race. The cost is operational: a compromised or failed
+scope requires an explicit clear, and a backup or maintenance operation can now refuse because a
+participant is active.
+
+The migration is deliberately one-way and requires a coordinated stop of old participants, because
+old binaries do not know the new fence. Rollback is restoring the backup, not a schema
+down-migration, and post-migration writes are lost by that restoration. Ordinary opens refuse an
+unmigrated database instead of mutating it, which trades a first-run convenience for one explicit,
+supervised step.
+
+## Alternatives considered
+
+- **Keep the public connection and document the rules.** Rejected: coherence, policy, and exclusion
+  become review conventions again, which is the defect this record exists to remove.
+- **A new crate for the typed interface.** Rejected: the tokens must wrap private connection and
+  transaction state; a crate boundary either exposes that state or forces a re-exported internal
+  API, which is the same leak with more code.
+- **Caller-constructed policy markers with validation at use.** Rejected: a marker that can be
+  forged is a runtime check standing in for a type, and the failure mode is a silent stale read.
+- **A ports-and-adapters or query-DSL layer over SQLite.** Rejected: SQLite is already
+  local-substitutable in tests, so the layer buys testability the interface already has while
+  costing every consumer a translation.
+- **Keep applying migrations at open.** Rejected: an implicit file-level mutation cannot hold a
+  maintenance exclusion, and it makes schema state a function of whichever process opened first.
+- **Automatic takeover by heartbeat age or PID file.** Rejected: both cannot distinguish a live
+  holder from a crashed one without relying on the fence, and both can hand one projection to two
+  writers.
+- **A second, backup-specific global lock instead of shared participation.** Rejected: it would
+  coordinate backup with maintenance only, leaving readers and writers outside the exclusion the
+  copy actually needs.

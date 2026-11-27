@@ -1,0 +1,315 @@
+# ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
+
+**Status: proposed (design accepted through adversarial review; no production implementation).**
+(2026-11-27; ergo task `JKBOLA`.) This record authorizes no implementation work. Builds on
+[ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
+projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
+(updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
+coherence), and [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup). The
+clause-level partial supersession of ADR-105 in D10 takes effect only at the implementation
+cards named there; until then ADR-105 remains the live decision for the shipped projection
+updater, and this record describes the target architecture.
+
+## Context
+
+ADR-105 made every projection unit durable in one shape: a per-market exact cursor, a canonical
+delta journal, and relational checkpoints, all committed atomically. That shape is correct for a
+process that follows the chain tip, because only retained evidence can restore a common ancestor
+after a branch change. Applied unconditionally, it also charges rollback storage to work whose
+targets cannot be reorged in the first place.
+
+The measured operator state shows the cost:
+
+- The operator DB is 3,913,641,984 bytes. Read-only `dbstat` measurement found 3,577,270,272
+  bytes in block/transaction anchor tables and indexes, holding 2,756,375 block anchors and
+  4,143,719 transaction anchors. No code deletes those rows, and Aave reset omits both tables.
+- The checkpoint predicate is `journaled_entries > 0`, so a checkpoint is written at whatever
+  block the cursor reached. Pruning deletes checkpoints below the oldest in-window journal
+  sequence while recovery requires one at or before the ancestor. One observed database held a
+  single checkpoint at the current cursor and two journal rows at that same block, so any
+  replacement of that cursor refuses rather than restores.
+- Backfill defaults to `latest:-64` in 10,000-block chunks. Both the default lag and the chunk
+  geometry put the only recovery point outside the retained window, so useful recovery is
+  unreachable by construction.
+- Bare `finalized`, `safe`, `latest`, `pending`, and `earliest` all collapse to
+  `ToBlockSpec::Tip`. A continuous follower therefore has no finalized watermark to bound its
+  recovery, and backfill has no way to state a target that finality actually protects.
+
+Two defects follow. First, storage grows without a bound tied to any correctness claim: the
+anchor families are global identity tables that no projection-owned operation retires. Second,
+the existing recovery path is not merely expensive but unreachable for routine targets, so its
+storage buys a guarantee that cannot be exercised.
+
+The reorg exposure of a backfill target is zero with respect to the claim being made. A target at
+or below both the chain-reported finalized watermark and the operator's reorg horizon cannot be
+replaced by a branch change that changes what "complete through this height" means for that
+target. Paying retained rollback evidence for such a target is waste. A follower of the
+unfinalized tail is the opposite case: exact one-block progress and bounded recovery evidence are
+the only way a branch change becomes recoverable rather than a reset.
+
+## Decision
+
+### D1 — Durability follows the target's reorg exposure
+
+Two modes, one forward pipeline:
+
+- **Backfill** — a manual, forward-only update to a target at or below
+  `min(finalized watermark, latest - reorg horizon)`. It commits a numeric cursor, a cursor
+  origin, and one terminal resume anchor, and writes no delta journal, checkpoint, or global
+  block/transaction anchor row.
+- **Continuous sync** — an externally supervised, foreground, CLI-accessible process that follows
+  the tip. It commits exact one-block progress and bounded recovery evidence for the unfinalized
+  tail only.
+
+Both modes fetch, resolve, verify, reduce, and apply through the same forward pipeline. They
+differ in the evidence they commit, never in protocol semantics. Mode is a property of the
+requested target and the stored cursor origin, not of a protocol crate: a protocol that gains a
+continuous follower later reuses the same pipeline and the same registry.
+
+### D2 — Backfill targets are finalized-bounded and origin-first
+
+Before the writer is acquired, a pending above-ceiling record takes one advisory latest/finalized
+preview with no guard held. The writer then reads the cursor origin, validates the stored Aave
+resume anchor, and performs an authoritative fresh ceiling check that wins any preview
+disagreement. Only after that detection may target and chain observations be compared:
+
+| Cursor origin | Result before any target comparison |
+|---|---|
+| `Continuous` | typed `ModeMismatch` directing to continuous sync; never an implicit reset |
+| `Unknown` | typed `ResetRequired`; ambiguous legacy state is not silently adopted |
+| `ColdBoot` | ordinary bootstrap path; no resume anchor is required |
+| `Forward` | the forward target table below |
+
+| Forward target condition | Aave | Pool (evaluated independently per exchange) |
+|---|---|---|
+| `target <= numeric cursor` | `AlreadyAdvanced`, a no-op | exclude and report `AlreadyAdvanced` for that exchange |
+| `cursor < target <= min(finalized, latest - reorg horizon)` | forward update | forward update for each eligible exchange |
+| target above that ceiling | typed refusal | typed refusal |
+
+A NULL cursor is always `ColdBoot`, including a never-updated pool exchange; `Forward` requires
+a non-NULL numeric cursor. A pool run reports each excluded exchange and is an overall no-op when
+every exchange is excluded.
+
+Operator-visible target rules:
+
+- The reorg horizon is operator policy, initial default 64 blocks. It is not a claim of protocol
+  finality.
+- The default target is the lower of the actual finalized watermark and `latest - 64`. Routine
+  backfill is therefore both behind the reorg horizon and eligible for continuous startup without
+  a rebase.
+- Bare `latest` cannot silently select forward-only backfill. Bare `finalized` resolves to the
+  actual finalized block, never to latest. An explicitly requested target above the finalized
+  watermark is refused even when it is inside the 64-block horizon.
+- Invalid-params, method-not-found, and unknown-tag responses return `FinalizedUnsupported`;
+  transport, timeout, decode, and null-result responses return `FinalizedObservationFailed`.
+  There is no `latest:-64` fallback.
+- Backfill and pools gain these rules in milestone one. Until continuous sync exists, the
+  above-ceiling refusal says to choose a finalized target; milestone two adds
+  `degenbot aave sync` to the same message.
+
+### D3 — Backfill commits a numeric cursor, an origin, and one terminal resume anchor
+
+- `aave_v3_markets.last_update_block` remains the sole authoritative Aave backfill cursor. It is
+  persisted beside `last_update_block_hash` and `cursor_origin`; the run registry mirrors all
+  three for status but is never their authority.
+- The height/hash pair is the committed chunk **range end**, never the last event position.
+- Pool `exchanges.last_update_block` remains the authoritative range-end cursor and is committed
+  with every in-scope chunk. Per-pool `liquidity_update_block`/`log_index` is last-event state,
+  not a resume cursor. Pools receive no new hash or adoption protocol.
+- `BackfillChunkTx` commits relational state, the cursor, the origin, and the resume anchor in one
+  transaction, and exposes no recovery-evidence method.
+- Crash recovery resumes after the last committed numeric cursor. Nothing else must be replayed.
+
+### D4 — Backfill recovery is detect-and-reset, never rollback
+
+Startup from `Forward` resolves the stored cursor header against canonical chain state.
+A height/hash that is not canonical raises `ResetRequired` and transitions `Stopping -> Stopped`
+without moving state. At every chunk boundary the next chunk's first-block parent hash must equal
+the stored range-end hash, so a mid-run replacement is detected before apply, not after commit.
+
+`ColdBoot` needs no anchor. `Unknown` refuses toward reset. `Continuous` returns
+`ModeMismatch`. Reset writes `ColdBoot`, clears the hash, and resets continuous eligibility in
+the same `MaintenanceGuard` operation, so a reset never leaves a reset/refusal wedge behind.
+Existing exact-cursor hashes migrate beside the numeric cursor (see the migration design).
+
+Detect-and-reset is the complete backfill recovery contract. Backfill never replays, never
+rewinds state, and keeps no journal with which it could do either.
+
+### D5 — Continuous sync commits exact one-block progress with bounded evidence
+
+A block frame is the continuous unit's durable progress record:
+
+```text
+BlockFrame {
+    exact block anchor,
+    previous frame identity,
+    first/last delta sequence for the frame (possibly empty),
+    optional checkpoint identity
+}
+```
+
+Frames exist because a delta-only journal cannot name an ancestor at an empty block. Frames,
+deltas, checkpoints, the branch cursor, and run status share one commit. Frame history is bounded
+by the recovery base and the evidence caps; it is not a second global anchor family, and its exact
+identities are inline.
+
+Every continuous commit applies relational deltas, appends one frame (including when the frame has
+zero deltas), appends the frame's canonical deltas, advances the branch cursor to the frame's
+terminal anchor, captures a checkpoint at a checkpoint boundary, mirrors
+`last_update_block`/`last_update_block_hash`/`cursor_origin = Continuous` for existing numeric
+readers, updates watermark, lifecycle, heartbeat, and evidence usage, runs the safe reaper, and
+commits atomically.
+
+Startup acquires `StartingWriter` and its fence, then classifies existing state: a valid
+continuous state resumes and performs a canonical fence check; `Forward` state resolves the
+initial finalized watermark `F0` outside the DB transaction, checks the resume anchor, catches up
+to `F0` journal-free when below it, and writes the baseline there; `Unknown` and malformed or
+incomplete continuous evidence stop with `ResetRequired`; `ColdBoot` follows the same catch-up
+path and claims no completeness through its numeric marker. The baseline or resume commit records
+continuous eligibility `Eligible` with its finalized observation in the same transaction. A
+`Forward` cursor above `F0` records `ContinuousResetRequired` with the observed watermark and
+stops, which the next section's taxonomy distinguishes from reset.
+
+### D6 — Recovery evidence is bounded by the finalized watermark
+
+- The recovery base is the newest checkpoint at or below the finalized watermark from which all
+  later frames and deltas are retained.
+- The reaper retains the recovery base and the newest overall checkpoint (at most two), plus every
+  frame and delta after the recovery base, and deletes everything older.
+- Coverage is proved from the recovery base through the current branch cursor. If it cannot be
+  proved, the reaper prunes nothing and the run enters `Failed` naming the invariant defect.
+  Evidence-cap pressure is instead `Paused` before commit.
+- Recovery is finality-bounded: a branch change whose replacement reaches at or below the finalized
+  watermark stops with `ResetRequired` without moving state; a deeper change is explicit
+  recovery, never unbounded history.
+- Checkpoint cadence, unfinalized-block cap, per-market byte cap, and checkpoint count are
+  provisional hypotheses (32 blocks, 256 blocks, 256 MiB, two checkpoints). The implementation
+  card that measures market-scale capture, restore, replay, prune, and write amplification derives
+  the production values; a 12-second restore-plus-replay SLO is likewise provisional until
+  measured.
+
+### D7 — Cursor origins select startup mode before any comparison
+
+| Origin | Writer and meaning |
+|---|---|
+| `ColdBoot` | Reset/activation establishes a bootstrap start with no completeness claim and no hash. |
+| `Forward` | `BackfillChunkTx` commits numeric range-end height plus terminal hash, including partial target progress; migration assigns it from an existing exact cursor. Pool chunks commit only their existing numeric range-end marker. |
+| `Continuous` | Baseline creation and every `ContinuousChunkTx` commit install exact branch progress and mirror its height/hash. |
+| `Unknown` | Migration-only ambiguous Aave numeric state with no exact anchor; reset is required. Non-NULL pool markers migrate to `Forward` without a new hash requirement; NULL markers become `ColdBoot`. |
+
+Origin is read before anchor validation and before target evaluation, so a mode decision is never
+inferred from a numeric cursor alone. Continuous sync performs the same canonical check before
+adopting `Forward` state and owns automatic branch recovery thereafter.
+
+### D8 — Lifecycle and terminal dispositions are mode-scoped
+
+Backfill uses the manual subset `Starting | CatchingUp | Stopping | Failed | Stopped`:
+
+```text
+Starting -> CatchingUp | Failed | Stopping | Stopped
+CatchingUp -> CatchingUp | Failed | Stopping | Stopped
+Stopping -> Stopped | Failed
+```
+
+Target completion, `AlreadyAdvanced`, and mid-target administrative stops enter `Stopped`
+directly. `Failed` and `Stopped` are terminal for one `RunId`; a restart creates a new one.
+Backfill health is `NotApplicable`: a finalized target does not make a manual run `Lagging`.
+
+Continuous sync uses the full lifecycle and derived health recorded in
+[ADR-112](ADR-112-updater-aware-database-interface.md) D7. Its transitions are
+`Starting -> CatchingUp | Following | Paused | Stopping | Failed`, with `Recovering` reachable
+from `CatchingUp`/`Following` and the same exits, and `Stopping -> Stopped | Failed`.
+
+Every terminal outcome maps to one disposition that a supervisor acts on:
+
+| Outcome | Disposition | Supervisor consequence |
+|---|---|---|
+| Target completed, `AlreadyAdvanced`, mid-target administrative stop | `Clean` | Restart or resume is harmless. |
+| Observation/provider exhaustion | `Retryable` | Restart after fixing transport or provider availability. |
+| Above-ceiling target, `ModeMismatch` | `OperatorActionRequired` | Select an eligible target or the compatible mode; no clear is needed. |
+| `ContinuousResetRequired` | `Retryable` | Re-refuses harmlessly until finality passes or the operator resets. |
+| `ResetRequired`, `CursorMoved` exhaustion, `FenceCompromised` | `InterventionRequired` | No automatic restart; the declared administrative clear is required first. |
+| `FinalizedUnsupported`, `ObservationUnavailable` | `InterventionRequired` | Correct configuration, then clear. |
+| `StaleWriter` | none — successor-governed | Exit locally to stderr/trace with no DB record. |
+
+`ResetRequired` is a stop reason, not a failed state: the run reaches `Stopped` and releases its
+fence, then an explicit reset and a new `RunId` may proceed. `ContinuousResetRequired` is the
+retryable eligibility refusal, not a demand to reset stored state. `AlreadyAdvanced` is a no-op
+outcome, not a refusal and not a reset. ADR-112 D8 owns the authoritative distinction between
+these three.
+
+### D9 — Per-market ownership and atomic cursor commit survive
+
+`ProjectionId` identifies an Aave market or a pool exchange on one canonical DB identity. Each
+market owns its cursor, origin, resume anchor, eligibility evidence, and (in continuous mode) its
+frames, deltas, and checkpoints. One market's recovery cannot rewrite another market's rows.
+Cursor, origin, evidence, and relational state commit in one transaction against the expected
+parent; a failed compare-and-swap rolls the whole chunk back. Disjoint projections advance
+concurrently. There is no whole-database rollback.
+
+### D10 — Clause-level partial supersession of ADR-105
+
+This record does not retire ADR-105. It replaces named persistence clauses and preserves the rest.
+The ADR-105 status line and its README row change at the implementing card, not here.
+
+| ADR-105 clause | Preserved | Replaced, and when |
+|---|---|---|
+| **D8** — projection persistence is per market and hash-aware | Per-market ownership; cursor terminal-anchor identity; atomic current-state/journal/cursor commit against the expected parent; one market cannot rewrite another | The clause that each market persists "canonical delta journal, and relational checkpoints" unconditionally: backfill persists none. The clause that number-only `last_update_block` "ceases to be the canonical completeness claim" is rescoped: it is the authoritative backfill completeness claim, paired with `cursor_origin` and a terminal resume anchor, while continuous sync keeps the exact branch cursor. Effective at the Aave forward-only cutover (**M1.4**). |
+| **D9** — reorgs restore a common ancestor and replay forward | Common-ancestor restore and forward replay for continuous state; rejection of an unexpected-parent commit; no inverse protocol arithmetic; a deeper reorg requires explicit recovery or reset | "Journals are mandatory at every committed projection unit" and the unconditional alignment of retention with the session reorg window. Backfill has no journal and no restore: it detects and resets. Effective at **M1.4** for backfill and at the continuous reorg-recovery card (**M2.5**) for the replay clause. |
+| **D7** — the recovery paragraph | Canonical deltas remain the only projection write product; replay acceptance still resolves and reduces facts and requires byte-identical deltas; no inverse SQL semantics | "Recovery applies retained validated deltas forward" as a universal statement. Backfill retains no deltas, so its recovery is detect-and-reset rather than forward apply. Effective at **M1.4**. |
+| **D13** — journal acceptance | Red-first case per commit; evolving cassettes; budgets derived from a baseline; the replay-surface authority | Journal and checkpoint storage as unconditional acceptance surfaces measured for every projection unit. Backfill acceptance instead asserts that zero journal, checkpoint, or global-anchor evidence was written; continuous acceptance asserts bounded evidence, rehearsed restore, and measured caps. Effective at **M1.4**. |
+| **Appendix B** — the closing paragraph ("Aave has no equivalent of the pool branch journal: its durable recovery is numeric resume or explicit market reset. The per-market hash cursor, journal, and checkpoint fill that gap.") | The observation that numeric resume and reset are the pre-existing alternatives | The claim that the gap is filled by a per-market hash cursor, journal, and checkpoint as one unconditional mechanism. The gap is filled mode-scoped: origin plus terminal resume anchor for backfill, exact branch cursor with bounded frames, deltas, and checkpoints for continuous sync. Effective at **M1.4**. |
+
+ADR-105's non-goals, invariant ownership rows, read-position classification, receipt ownership,
+and delta semantics are untouched by this record.
+
+### D11 — Not claimed here
+
+- No pool continuous sync, and no generic event-sourcing framework or shared recovery storage:
+  shared scopes, status, fences, and read policies are generic, recovery storage is Aave-specific
+  until a second real consumer exists.
+- No physical before-image undo log, copy-on-write overlay, dirty-row checkpoint, or
+  resolution-seed-only checkpoint.
+- No permanent dual-mode API or compatibility toggle; each family hard-cuts over.
+- No RPC inside a DB read or write transaction.
+- No unbounded heartbeat history, full chain-event history, global anchor tables, or unbounded
+  checkpoints.
+- No automatic repair of a reorg that reaches a backfill prefix, and no claim that the 64-block
+  reorg horizon equals the finalized watermark.
+- No production signoff from small synthetic fixtures: 32-block cadence, 256 MiB caps, and a
+  12-second recovery target are unmeasured hypotheses.
+
+## Consequences
+
+Durability cost becomes proportional to reorg exposure. A backfill target that finality protects
+carries one hash and one origin column; only the unfinalized tail carries frames, deltas, and
+checkpoints. The storage defect dissolves with the global anchor families, and the reachability
+defect dissolves because backfill no longer has a recovery path whose evidence it cannot retain.
+
+The cost is that backfill cannot repair a branch change over its processed prefix: it stops and
+requires an explicit reset, and the operator pays a re-backfill. Continuous sync carries the
+opposite cost — bounded evidence, a reaper, and cap pressure that pauses rather than prunes
+unsafely. Finalized-tag availability becomes a hard dependency: a provider that cannot answer
+`finalized` makes backfill and continuous startup refuse rather than silently degrade to latest.
+
+Concurrent operation becomes a contract rather than an accident: a continuous updater, a running
+strategy bot, disjoint protocol updaters, readers, and backups coexist through scoped fences and
+policy-marked coherent reads, while file and schema maintenance stays exclusive. The fence, read,
+and registry machinery is [ADR-112](ADR-112-updater-aware-database-interface.md) and the
+[migration design](../architecture/updater-durability-migration.md).
+
+## Alternatives considered
+
+- **Keep journal and checkpoint for every projection.** Rejected: the measured anchor cost is 3.58
+  GB and the retained evidence is unreachable for default targets, so the storage buys no
+  exercisable guarantee.
+- **Keep a global anchor family and delete rows by age.** Rejected: row lifetime is not the
+  defect. A global identity table shared by unrelated projections has no owner that can retire it,
+  and exact identities belong inline in the unit that needs them.
+- **Reset-only everywhere.** Rejected: a tip follower would rebaseline on every ordinary branch
+  change, which converts a bounded recovery into a full market reconstruction.
+- **Verify-and-rebase numeric state.** Rejected after the existing verifier was confirmed to assert
+  four position facts, not the relational trust boundary. Rebase would adopt unproven state.
+- **One mode per protocol behind a flag.** Rejected: mode follows the target and the stored origin,
+  so a flag would let one process produce a cursor whose durability contract does not match the
+  next process's assumption.

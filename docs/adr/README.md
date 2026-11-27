@@ -141,6 +141,8 @@ The load-bearing decisions behind the two-consumer architecture:
 | [108](ADR-108-bound-certified-search-scope.md) | Bound-certified search is scoped to piecewise-Möbius classes | proposed (research complete; no production cutover) |
 | [109](ADR-109-mechanically-verified-feature-lanes.md) | Feature-gated test lanes are mechanically inventoried and filtered | accepted (implemented) |
 | [110](ADR-110-env-surface-scan-shared-python-ast.md) | The environment surface is scanned once, as a syntax tree | accepted (implemented) |
+| [111](ADR-111-mode-scoped-updater-durability.md) | Mode-scoped updater durability — forward-only backfill, finality-bounded continuous recovery | proposed |
+| [112](ADR-112-updater-aware-database-interface.md) | The updater-aware database interface — typed read policies, domain doors, runtime fences | proposed |
 
 ## Historical — provenance only
 
