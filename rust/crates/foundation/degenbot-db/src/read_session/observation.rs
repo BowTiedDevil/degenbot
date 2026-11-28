@@ -1,41 +1,53 @@
 //! The caller-acquired chain evidence a read policy is judged against.
 
-/// When a chain observation was taken, the head it saw, and the finalized
-/// watermark when the caller needed one.
+use crate::read_session::provider::{ObservationError, ObservationProvider};
+
+/// When a chain observation was taken, the head it saw, and the actual
+/// finalized watermark when one was needed.
 ///
-/// Acquisition is not public yet: the M1.2b observation provider mints these
-/// against a live chain, so nothing outside this crate can fabricate the
-/// evidence a `RequireCurrent` read is judged against. It is acquired before
-/// the read transaction opens, so no RPC runs inside one; the staleness
-/// judgment itself belongs to the policy's admission, inside the transaction.
+/// There is no public constructor: [`Observation::acquire`] validates a
+/// provider's raw facts and mints this evidence, so nothing outside this crate
+/// can fabricate the observation a `RequireCurrent` or `RequireFinalized` read
+/// is judged against. Acquisition is a provider call the caller drives, before
+/// the read transaction opens; no door below calls the provider itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Observation {
     observed_at_ms: i64,
     chain_head: i64,
-    finalized: Option<i64>,
+    finalized: Option<u64>,
 }
 
 impl Observation {
-    /// Evidence at an explicit clock, with no finalized watermark. Test-only
-    /// until the observation provider can mint real evidence.
-    #[cfg(test)]
-    pub(crate) const fn at(observed_at_ms: i64, chain_head: i64) -> Self {
+    /// The evidence one injected provider observation mints.
+    ///
+    /// # Errors
+    ///
+    /// [`ObservationError::Provider`] when the provider cannot answer, and
+    /// [`ObservationError::InvalidFact`] when the facts it reports are not
+    /// chain facts.
+    pub async fn acquire<P: ObservationProvider>(provider: &P) -> Result<Self, ObservationError> {
+        provider.observe().await?.mint()
+    }
+
+    pub(super) const fn new(observed_at_ms: i64, chain_head: i64, finalized: Option<u64>) -> Self {
         Self {
             observed_at_ms,
             chain_head,
-            finalized: None,
+            finalized,
         }
     }
 
-    /// Evidence carrying the finalized watermark a `RequireFinalized` read will
-    /// require (M1.2b). Test-only for the same reason.
+    /// Evidence at an explicit clock, with no finalized watermark.
     #[cfg(test)]
-    pub(crate) const fn finalized_at(observed_at_ms: i64, chain_head: i64, finalized: i64) -> Self {
-        Self {
-            observed_at_ms,
-            chain_head,
-            finalized: Some(finalized),
-        }
+    pub(crate) const fn at(observed_at_ms: i64, chain_head: i64) -> Self {
+        Self::new(observed_at_ms, chain_head, None)
+    }
+
+    /// Evidence carrying the finalized watermark a `RequireFinalized` read
+    /// requires.
+    #[cfg(test)]
+    pub(crate) const fn finalized_at(observed_at_ms: i64, chain_head: i64, finalized: u64) -> Self {
+        Self::new(observed_at_ms, chain_head, Some(finalized))
     }
 
     /// When the caller took this evidence.
@@ -51,9 +63,10 @@ impl Observation {
         self.chain_head
     }
 
-    /// The finalized watermark this evidence carries, when it carries one.
+    /// The actual finalized watermark this evidence carries, when the provider
+    /// reported one.
     #[must_use]
-    pub const fn finalized(self) -> Option<i64> {
+    pub const fn finalized(self) -> Option<u64> {
         self.finalized
     }
 

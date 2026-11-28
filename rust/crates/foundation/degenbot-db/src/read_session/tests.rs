@@ -3,6 +3,7 @@
 
 #![expect(clippy::unwrap_used, clippy::panic)]
 
+mod finalized;
 mod multiprocess;
 
 use std::path::{Path, PathBuf};
@@ -538,8 +539,8 @@ fn a_session_returns_its_closure_result_after_transaction_cleanup() {
 
 #[test]
 fn evidence_carries_the_finalized_watermark_reserved_for_the_finalized_policy() {
-    let observation = Observation::finalized_at(NOW_MS, CURSOR, CURSOR - 64);
-    assert_eq!(observation.finalized(), Some(CURSOR - 64));
+    let observation = Observation::finalized_at(NOW_MS, CURSOR, 36);
+    assert_eq!(observation.finalized(), Some(36));
     assert_eq!(observation.chain_head(), CURSOR);
     assert_eq!(observation.observed_at_ms(), NOW_MS);
     assert_eq!(Observation::at(NOW_MS, CURSOR).finalized(), None);
