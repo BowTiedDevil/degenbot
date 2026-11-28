@@ -41,19 +41,23 @@ use std::sync::{Arc, Mutex};
 use alloy::primitives::{keccak256, I256};
 use degenbot_aave::projection::JournaledDelta;
 use degenbot_aave::updater::{
-    apply_aave_chunk_writes_on_conn, journal_entries, AaveChunkProgress, AaveUpdateReport,
-    CanonicalDelta, DeltaEffect, ProgressSink, RunError, RunSpec, VerifyPolicy,
-    CHECKPOINT_ENCODING_VERSION, DELTA_ENCODING_VERSION,
+    apply_aave_chunk_writes_on_conn, journal_entries, run_aave_backfill_on_db, AaveBackfillReport,
+    AaveChunkProgress, AaveUpdateReport, BackfillSpec, CanonicalDelta, DeltaEffect, ProgressSink,
+    RunError, RunSpec, VerifyPolicy, CHECKPOINT_ENCODING_VERSION, DELTA_ENCODING_VERSION,
 };
 use degenbot_aave::AaveMarketWriter;
 use degenbot_core::canonical_head::{ChainAnchor, LogRef, TxRef};
 use degenbot_db::sql_ledger::{dump_tables_golden_json, restore_aave_seed_json};
+use degenbot_db::sync::{
+    CursorOrigin, Lifecycle, ProjectionId, RunRecord, RunRegistry, StopReason, TerminalDisposition,
+};
 use degenbot_db::{
     digest_encoded_rows, encode_field, read_journal_on_conn, read_latest_checkpoint_on_conn,
     write_projection_unit_on_conn, CheckpointContract, CheckpointGho, CursorAnchor, DbError,
     DegenbotDb, DeltaJournalEntry, ProjectionCheckpoint, ProjectionCheckpointRow, ProjectionUnit,
     TableDigest, NATURAL_KEY_SERIALIZATION,
 };
+use degenbot_rpc::block_target::{BlockTargetRequest, DEFAULT_REORG_HORIZON};
 use degenbot_rpc::cassette::{
     entry_digest, entry_key, read_artifact, verify_cassette_bytes, Cassette, CassetteEntry,
     CassetteResponse,
@@ -2673,6 +2677,365 @@ fn the_synthetic_two_refresh_fixture_matches_its_committed_natural_key_oracle() 
     assert_one_chunk_matches_the_committed_oracle(Fixture::Synthetic);
 }
 
+// ── the forward-only driver's one-chunk oracle ───────────────────────────
+//
+// The forward driver is the incremental arm's replacement. It keeps the same
+// resolution and the same relational apply, and it deliberately drops the
+// journal, the checkpoint, and the global anchor: its recovery contract is
+// detect-and-reset and its completeness claim is the numeric cursor plus one
+// terminal hash. These arms prove the DROP changes no chain-derived fact — the
+// raw delta stream and the natural-key landing are the committed old-pipeline
+// baseline's, byte for byte, with no golden regenerated.
+
+/// The post-cutover `aave_v3_markets` cursor columns the forward driver's triple
+/// needs, stated by the fixture itself: the production schema head is the
+/// cutover card's, not this one's.
+const FORWARD_CURSOR_DDL: &str =
+    "ALTER TABLE aave_v3_markets ADD COLUMN last_update_block_hash VARCHAR(66);
+ALTER TABLE aave_v3_markets ADD COLUMN cursor_origin TEXT NOT NULL DEFAULT 'unknown';
+ALTER TABLE aave_v3_markets ADD COLUMN continuous_eligibility TEXT NOT NULL DEFAULT 'not_evaluated';
+ALTER TABLE aave_v3_markets ADD COLUMN continuous_observed_finalized INTEGER;
+ALTER TABLE aave_v3_markets ADD COLUMN continuous_observed_at_ms INTEGER;";
+
+/// The journaled pipeline's evidence tables: a forward chunk writes none of them
+/// (its own commit carries the cursor triple and the run registry instead).
+const JOURNALED_EVIDENCE: [&str; 5] = [
+    "aave_v3_block_anchors",
+    "aave_v3_delta_journal",
+    "aave_v3_projection_checkpoints",
+    "aave_v3_projection_cursors",
+    "aave_v3_transaction_anchors",
+];
+
+/// One forward arm's seed: the fixture's copied substrate with the post-cutover
+/// cursor columns, before the arm states its own cursor.
+fn forward_seed(seed: &Path, dir: &Path, name: &str) -> (DegenbotDb, PathBuf) {
+    let path = copied_seed(seed, dir, name);
+    let db = open_seeded(&path);
+    let conn = db.lock();
+    conn.execute_batch(FORWARD_CURSOR_DDL)
+        .expect("the arm's seed carries the post-cutover cursor columns");
+    drop(conn);
+    (db, path)
+}
+
+/// Point a forward arm's seed at `height` as a Forward claim, with the exact
+/// terminal hash the arm's OWN ledger states there: a recorded header where the
+/// corpus carries one, the suite's deliberate synthesized identity where it
+/// cannot (the same evidence the resume artifact states for its pre-span cursor).
+/// The returned hash is the claim the driver must prove canonical before it
+/// compares any target.
+fn point_seed_forward(db: &DegenbotDb, cassette: &Cassette, height: u64) -> String {
+    let header = pre_span_header(cassette, height).unwrap_or_else(|| {
+        panic!(
+            "the arm's ledger states a header at {height}: its cursor triple has no other evidence"
+        )
+    });
+    let hash = header["hash"]
+        .as_str()
+        .expect("a stated header names its hash")
+        .to_string();
+    let conn = db.lock();
+    let changed = conn
+        .execute(
+            "UPDATE aave_v3_markets SET last_update_block = ?1, last_update_block_hash = ?2, \
+             cursor_origin = 'forward' WHERE id = ?3",
+            rusqlite::params![i64::try_from(height).unwrap(), hash, MARKET_ID],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "the arm's seed states its own cursor");
+    hash
+}
+
+/// The tagged ceiling an arm's typed numeric target is validated against. The
+/// committed captures record no `latest`/`finalized` read — the legacy numeric
+/// driver never made one — so the forward arm states those two observations
+/// itself: a complete block body per tag, above the arm's target and the reorg
+/// horizon. Only the two observations the typed target contract requires are
+/// added; no recorded answer and no expected golden changes.
+fn with_tagged_ceiling(fixture: Fixture, cassette: &Cassette, target: u64) -> Cassette {
+    let mut out = cassette.clone();
+    for (tag, number) in [
+        ("finalized", target + 10),
+        ("latest", target + DEFAULT_REORG_HORIZON + 10),
+    ] {
+        let response = CassetteResponse::Success {
+            result: tagged_block(fixture, number),
+        };
+        out.entries.insert(
+            entry_key("eth_getBlockByNumber", &json!([tag, false])),
+            CassetteEntry {
+                digest: entry_digest(&response),
+                response,
+            },
+        );
+    }
+    out
+}
+
+/// A complete block body for a tag's height: alloy's RPC block deserialization
+/// requires every header field, while a numeric height read needs only its
+/// identity. The tag reads are the only full-body reads in this suite.
+fn tagged_block(fixture: Fixture, number: u64) -> Value {
+    let hash = |height: u64| hex_of(keccak256(format!("{}:tag-block:{height}", fixture.id())));
+    json!({
+        "number": format!("0x{number:x}"),
+        "hash": hash(number),
+        "parentHash": hash(number.saturating_sub(1)),
+        "sha3Uncles": format!("0x{}", "11".repeat(32)),
+        "miner": format!("0x{}", "ee".repeat(20)),
+        "stateRoot": format!("0x{}", "22".repeat(32)),
+        "transactionsRoot": format!("0x{}", "33".repeat(32)),
+        "receiptsRoot": format!("0x{}", "44".repeat(32)),
+        "logsBloom": format!("0x{}", "00".repeat(256)),
+        "difficulty": "0x0",
+        "gasLimit": "0x1c9c380",
+        "gasUsed": "0x0",
+        "timestamp": "0x64",
+        "extraData": "0x",
+        "mixHash": format!("0x{}", "55".repeat(32)),
+        "nonce": "0x0000000000000000",
+        "totalDifficulty": "0x1",
+        "size": "0x20a",
+    })
+}
+
+/// One forward-only driver arm: the committed cassette as its erased provider
+/// (exactly what the console builds), the in-memory chunk observer, and the
+/// numeric target its old counterpart ran. `max_chunks` is the reopened arm's
+/// first half.
+fn run_forward_span(
+    db: &DegenbotDb,
+    cassette: &Cassette,
+    target: u64,
+    chunk_size: u64,
+    max_chunks: Option<usize>,
+) -> (
+    Result<AaveBackfillReport, RunError>,
+    Vec<AaveChunkProgress>,
+    CassetteReplayTransport,
+) {
+    let transport = CassetteReplayTransport::new(cassette.clone());
+    let sink = Arc::new(Collector::default());
+    let result = run_aave_backfill_on_db(
+        db,
+        BackfillSpec {
+            chain_id: CHAIN_ID,
+            market_id: MARKET_ID,
+            target: BlockTargetRequest::parse(Some(&target.to_string()))
+                .expect("a numeric arm target parses"),
+            target_text: Some(target.to_string()),
+            chunk_size,
+            max_block_range: 10_000,
+            max_chunks,
+            verify: VerifyPolicy::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: sink.clone(),
+            provider: transport.as_alloy_provider().provider_arc(),
+            now_ms: 1_000,
+        },
+    );
+    let chunks = sink.take();
+    (result, chunks, transport)
+}
+
+/// The market's committed forward cursor triple: the numeric range end, its
+/// terminal hash, and the origin, which the chunk's ONE commit writes together.
+fn forward_triple(db: &DegenbotDb) -> (Option<i64>, Option<String>, String) {
+    let conn = db.lock();
+    conn.query_row(
+        "SELECT last_update_block, last_update_block_hash, cursor_origin \
+         FROM aave_v3_markets WHERE id = ?1",
+        rusqlite::params![MARKET_ID],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .unwrap()
+}
+
+/// The run registry's terminal record for the market.
+fn run_record(db: &DegenbotDb, path: &Path) -> RunRecord {
+    let registry = RunRegistry::new(path).unwrap();
+    let projection = ProjectionId::aave_market(path, MARKET_ID).unwrap();
+    let conn = db.lock();
+    registry
+        .load(&conn, &projection)
+        .unwrap()
+        .expect("the forward run records its terminal outcome")
+}
+
+/// The forward path's committed evidence: the journaled pipeline's tables stay
+/// empty while the numeric/hash/Forward triple is committed and the registry
+/// states the run's terminal outcome.
+fn assert_forward_landing_evidence(
+    db: &DegenbotDb,
+    path: &Path,
+    anchor: &TerminalAnchor,
+    reason: StopReason,
+) {
+    {
+        let conn = db.lock();
+        for table in JOURNALED_EVIDENCE {
+            let rows: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(
+                rows, 0,
+                "{table} is the journaled pipeline's evidence: a forward chunk writes none"
+            );
+        }
+    }
+    assert_eq!(
+        forward_triple(db),
+        (
+            Some(i64::try_from(anchor.number).unwrap()),
+            Some(anchor.hash.clone()),
+            CursorOrigin::Forward.as_str().to_string(),
+        ),
+        "the forward chunk commits the numeric/hash/Forward triple atomically"
+    );
+    let record = run_record(db, path);
+    assert_eq!(record.cursor, Some(i64::try_from(anchor.number).unwrap()));
+    assert_eq!(record.cursor_hash.as_deref(), Some(anchor.hash.as_str()));
+    assert_eq!(record.cursor_origin, Some(CursorOrigin::Forward));
+    assert_eq!(record.stop_reason, Some(reason));
+    assert_eq!(record.lifecycle, Lifecycle::Stopped);
+    assert_eq!(record.disposition, TerminalDisposition::Clean);
+}
+
+/// One forward-only driver arm over a fixture's whole span, on a fresh copy of
+/// the fixture's seed.
+struct ForwardOneChunk {
+    db: DegenbotDb,
+    path: PathBuf,
+    /// The stored cursor's terminal hash, which the run proves canonical first.
+    claimed: String,
+    report: AaveBackfillReport,
+    terminal: ChainAnchor,
+    landing: Landing,
+}
+
+fn forward_one_chunk(dir: &Path, fixture: Fixture) -> ForwardOneChunk {
+    let (from, to) = fixture.span();
+    let seed = {
+        let (db, path) = fixture.prepare(dir, "forward-seed");
+        drop(db);
+        path
+    };
+    let (headers, _synthesized) = resliced_cassette(fixture, &fixture.cassette(), &[(from, to)]);
+    let cassette = with_tagged_ceiling(fixture, &headers, to);
+    let (db, path) = forward_seed(&seed, dir, "forward-one-chunk");
+    let claimed = point_seed_forward(&db, &cassette, from - 1);
+    let (result, chunks, _transport) = run_forward_span(&db, &cassette, to, to - from + 1, None);
+    let report = result.unwrap_or_else(|error| {
+        panic!(
+            "{}: the forward one-chunk run commits: {error}",
+            fixture.id()
+        )
+    });
+    let terminal = report.terminal.unwrap_or_else(|| {
+        panic!(
+            "{}: a forward run that committed a chunk reports the anchor it committed",
+            fixture.id()
+        )
+    });
+    let landing = landing_of(&db, &chunks, fixture, terminal);
+    ForwardOneChunk {
+        db,
+        path,
+        claimed,
+        report,
+        terminal,
+        landing,
+    }
+}
+
+/// One fixture's ONE-CHUNK landing through the forward driver IS the committed
+/// old-pipeline baseline: first the encoded delta stream, then the relational
+/// rows, with the market stamp and the terminal anchor the run itself resolved.
+fn assert_forward_driver_matches_the_committed_oracle(fixture: Fixture) {
+    let dir = TempDir::new().unwrap();
+    let (from, to) = fixture.span();
+    let arm = forward_one_chunk(dir.path(), fixture);
+
+    assert_eq!(
+        arm.report.from_block,
+        from,
+        "{}: the arm opens on the span's first block",
+        fixture.id()
+    );
+    assert_eq!(arm.report.to_block, to);
+    assert_eq!(
+        arm.report.chunks_committed,
+        1,
+        "{}: the baseline is one chunk over the whole span",
+        fixture.id()
+    );
+    assert_eq!(arm.report.outcome, StopReason::TargetComplete);
+    assert_eq!(arm.report.total_events_applied, arm.landing.deltas.len());
+
+    // The produced anchor is the run's own resolution of the chain it read —
+    // never the stored claim, and never a copy of the committed oracle's.
+    let reached = terminal_anchor(arm.terminal);
+    assert_eq!(
+        reached.number,
+        to,
+        "{}: the produced terminal anchor is the span's last block",
+        fixture.id()
+    );
+    assert_ne!(
+        reached.hash,
+        arm.claimed,
+        "{}: the terminal anchor is the run's own resolution, not the seed's claim",
+        fixture.id()
+    );
+    assert_eq!(reached, arm.landing.oracle.terminal);
+
+    // 4. The encoded canonical delta stream, before any relational state.
+    assert_eq!(
+        arm.landing.stream,
+        committed_delta_stream(fixture),
+        "{}: the forward driver's RAW stream must be the committed canonical delta stream",
+        fixture.id()
+    );
+
+    // 5-7. The relational rows, the carried stamp, and the anchor.
+    assert_eq!(
+        arm.landing.oracle,
+        NaturalKeyOracle::load(&oracle_path(fixture)),
+        "{}: the forward one-chunk landing must be the committed natural-key oracle",
+        fixture.id()
+    );
+    assert_eq!(
+        arm.landing.oracle.market.last_update_block,
+        Some(i64::try_from(to).unwrap()),
+        "{}: the forward run advances the market stamp to the span end",
+        fixture.id()
+    );
+    assert_forward_landing_evidence(&arm.db, &arm.path, &reached, StopReason::TargetComplete);
+}
+
+#[test]
+fn the_update_cassette_matches_its_committed_oracle_through_the_forward_driver() {
+    assert_forward_driver_matches_the_committed_oracle(Fixture::Update);
+}
+
+#[test]
+fn the_config_cassette_matches_its_committed_oracle_through_the_forward_driver() {
+    assert_forward_driver_matches_the_committed_oracle(Fixture::Config);
+}
+
+#[test]
+fn the_first_mint_cassette_matches_its_committed_oracle_through_the_forward_driver() {
+    assert_forward_driver_matches_the_committed_oracle(Fixture::FirstMint);
+}
+
+#[test]
+fn the_synthetic_two_refresh_fixture_matches_its_committed_oracle_through_the_forward_driver() {
+    assert_forward_driver_matches_the_committed_oracle(Fixture::Synthetic);
+}
+
 /// Every projection must state HOW its rows are keyed and WHAT they carry: the
 /// natural key orders by natural identities, no surrogate row id reaches either
 /// the content or the ordering, and every declared column is either projected or
@@ -3345,6 +3708,194 @@ fn assert_event_bearing_reduced_span_landing(fixture: Fixture) {
             arm.name
         );
     }
+
+    // ── the forward-only driver at the SAME commit boundaries ────────────
+    //
+    // Same copied seed, same re-sliced corpus, same one-block granularity: a
+    // forward arm's ONLY difference from its old counterpart is which driver
+    // runs, and the cursor form it starts from (the old arm's numeric stamp
+    // versus the forward triple the ledger's own header states at that height).
+    let forward_cassette = with_tagged_ceiling(fixture, &chunked_cassette, to);
+    let mut forward_arms: Vec<Arm> = Vec::new();
+
+    // (4) One block per chunk over the event-bearing reduced span.
+    {
+        let (db, path) = forward_seed(&seed, dir.path(), "forward-reduced-span");
+        let claimed = point_seed_forward(&db, &forward_cassette, arm_cursor);
+        let (result, chunks, _) = run_forward_span(&db, &forward_cassette, to, 1, None);
+        let report = result.unwrap_or_else(|error| {
+            panic!("{}: the forward several-chunk arm: {error}", fixture.id())
+        });
+        assert_eq!(report.chunks_committed, ranges.len());
+        assert_eq!(report.outcome, StopReason::TargetComplete);
+        let terminal = report.terminal.unwrap_or_else(|| {
+            panic!(
+                "{}: the forward run reports the anchor it committed",
+                fixture.id()
+            )
+        });
+        assert_ne!(
+            hex_of(*terminal.hash()),
+            claimed,
+            "{}: the terminal anchor is the run's own resolution, not the seed's claim",
+            fixture.id()
+        );
+        let landing = landing_of(&db, &chunks, fixture, terminal);
+        let landed = landing.oracle.terminal.clone();
+        forward_arms.push(Arm {
+            name: "the forward driver, one block per chunk over the event-bearing reduced span",
+            chunks_committed: report.chunks_committed,
+            landing,
+        });
+        assert_forward_landing_evidence(&db, &path, &landed, StopReason::TargetComplete);
+    }
+
+    // (5) The same reduced span, stopped after one committed chunk and reopened.
+    {
+        let (db, path) = forward_seed(&seed, dir.path(), "forward-reopened");
+        point_seed_forward(&db, &forward_cassette, arm_cursor);
+        let (partial, partial_chunks, _) = run_forward_span(&db, &forward_cassette, to, 1, Some(1));
+        let partial_report = partial
+            .unwrap_or_else(|error| panic!("{}: the forward stopped run: {error}", fixture.id()));
+        assert_eq!(partial_report.chunks_committed, 1);
+        assert_eq!(
+            partial_report.outcome,
+            StopReason::AdministrativeStop,
+            "{}: a cap below the target stops administratively",
+            fixture.id()
+        );
+        let partial_anchor = partial_report.terminal.unwrap_or_else(|| {
+            panic!(
+                "{}: the stopped forward run reports the anchor it committed",
+                fixture.id()
+            )
+        });
+        assert_eq!(
+            partial_anchor.number(),
+            ranges[0].1,
+            "{}: the stopped run's terminal anchor is the boundary it committed",
+            fixture.id()
+        );
+        assert_forward_landing_evidence(
+            &db,
+            &path,
+            &terminal_anchor(partial_anchor),
+            StopReason::AdministrativeStop,
+        );
+        drop(db);
+        let db = open_seeded(&path);
+        let (result, rest_chunks, _) = run_forward_span(&db, &forward_cassette, to, 1, None);
+        let report =
+            result.unwrap_or_else(|error| panic!("{}: the forward reopen: {error}", fixture.id()));
+        assert_eq!(
+            report.chunks_committed + 1,
+            ranges.len(),
+            "{}: the reopened forward run commits the remaining chunks",
+            fixture.id()
+        );
+        assert_eq!(report.outcome, StopReason::TargetComplete);
+        let terminal = report.terminal.unwrap_or_else(|| {
+            panic!(
+                "{}: the reopened forward run reports the anchor it committed",
+                fixture.id()
+            )
+        });
+        let chunks: Vec<AaveChunkProgress> =
+            partial_chunks.into_iter().chain(rest_chunks).collect();
+        let landing = landing_of(&db, &chunks, fixture, terminal);
+        let landed = landing.oracle.terminal.clone();
+        forward_arms.push(Arm {
+            name: "the forward driver, event-bearing reduced span, stopped and reopened",
+            chunks_committed: partial_report.chunks_committed + report.chunks_committed,
+            landing,
+        });
+        assert_forward_landing_evidence(&db, &path, &landed, StopReason::TargetComplete);
+    }
+
+    // ── the forward driver's stream and landing claims ───────────────────
+    //
+    // Each forward arm is compared to the OLD arm that committed at the same
+    // boundaries: the raw streams and the delta counts byte for byte, then the
+    // natural-key relational landing, the carried market stamp, and the terminal
+    // anchor. The reopen claim is the same one the old pipeline makes — the two
+    // halves' streams concatenate into the several-chunk arm's.
+    for (index, forward) in forward_arms.iter().enumerate() {
+        let old = &arms[index + 1];
+        assert_eq!(
+            forward.chunks_committed,
+            old.chunks_committed,
+            "{}: {} commits at {}'s boundaries",
+            fixture.id(),
+            forward.name,
+            old.name
+        );
+        assert_eq!(
+            forward.landing.stream,
+            old.landing.stream,
+            "{}: {} must journal {}'s RAW byte-identical stream at identical commit boundaries",
+            fixture.id(),
+            forward.name,
+            old.name
+        );
+        assert_eq!(
+            forward.landing.deltas.len(),
+            old.landing.deltas.len(),
+            "{}: {} reduces {}'s delta count",
+            fixture.id(),
+            forward.name,
+            old.name
+        );
+        for (expected, produced) in old.landing.deltas.iter().zip(&forward.landing.deltas) {
+            assert_eq!(
+                expected.source(),
+                produced.source(),
+                "{}: {} journals the same source positions as {}",
+                fixture.id(),
+                forward.name,
+                old.name
+            );
+        }
+        assert_eq!(
+            forward.landing.oracle.tables,
+            old.landing.oracle.tables,
+            "{}: {} settles the same natural-key row counts and digests",
+            fixture.id(),
+            forward.name
+        );
+        assert_eq!(
+            forward.landing.oracle.market,
+            old.landing.oracle.market,
+            "{}: {} carries the same market stamp",
+            fixture.id(),
+            forward.name
+        );
+        assert_eq!(
+            forward.landing.oracle.terminal,
+            old.landing.oracle.terminal,
+            "{}: {} returns the same terminal anchor",
+            fixture.id(),
+            forward.name
+        );
+        assert_eq!(
+            forward.landing.oracle,
+            old.landing.oracle,
+            "{}: {} lands {}'s relational oracle",
+            fixture.id(),
+            forward.name,
+            old.name
+        );
+    }
+    assert_eq!(
+        forward_arms[1].landing.stream, forward_arms[0].landing.stream,
+        "{}: the forward reopen reproduces the several-chunk arm's RAW stream — the same commit boundaries across a reopen",
+        fixture.id()
+    );
+    assert_eq!(
+        forward_arms[1].landing.oracle,
+        forward_arms[0].landing.oracle,
+        "{}: the forward reopen lands the several-chunk arm's oracle",
+        fixture.id()
+    );
 }
 
 #[test]
@@ -3621,4 +4172,117 @@ fn a_stamp_only_change_moves_only_the_carried_market_stamp() {
     );
     assert_ne!(mutated.market, baseline.market);
     assert_eq!(mutated.terminal, baseline.terminal);
+}
+
+// ── the forward arm's own mutation probes ─────────────────────────────────
+
+/// The forward arm's stream comparison detects a DELTA mutation and attributes it
+/// to the exact source position: the mutated delta's transaction, block, and
+/// block-wide log index. The deltas compared here are the forward driver's own
+/// landed observer stream, not a fixture stand-in.
+#[test]
+fn a_forward_arm_delta_mutation_is_detected_at_its_source_position() {
+    let dir = TempDir::new().unwrap();
+    let fixture = Fixture::Update;
+    let arm = forward_one_chunk(dir.path(), fixture);
+    assert_eq!(
+        arm.landing.stream,
+        committed_delta_stream(fixture),
+        "{}: the unmutated forward stream is the committed one",
+        fixture.id()
+    );
+
+    let deltas = arm.landing.deltas.clone();
+    let target = deltas
+        .iter()
+        .position(|delta| matches!(delta.effect(), DeltaEffect::ScaledBalance { .. }))
+        .expect("the span reduces a scaled-balance delta");
+    let source = deltas[target].source();
+    let DeltaEffect::ScaledBalance {
+        subject,
+        balance_delta,
+        index,
+    } = deltas[target].effect().clone()
+    else {
+        unreachable!("selected above");
+    };
+    let mut mutated = deltas.clone();
+    mutated[target] = CanonicalDelta::new(
+        source,
+        deltas[target].generation(),
+        DeltaEffect::ScaledBalance {
+            subject,
+            balance_delta: balance_delta + I256::try_from(1_i64).unwrap(),
+            index,
+        },
+    );
+
+    let mismatch = compare_streams(&deltas, &mutated)
+        .expect_err("a forward stream with one mutated delta cannot agree");
+    assert_eq!(
+        mismatch.index, target,
+        "the refusal names the delta's ordinal"
+    );
+    assert_eq!(
+        mismatch.expected_source, mismatch.produced_source,
+        "the mutation moved the effect, not the position"
+    );
+    assert!(
+        mismatch
+            .produced_source
+            .contains(&hex_of(*source.tx().hash())),
+        "the refusal names the mutated delta's transaction: {mismatch}"
+    );
+    assert!(
+        mismatch
+            .produced_source
+            .contains(&format!("block {} ", source.tx().anchor().number())),
+        "the refusal names the mutated delta's block: {mismatch}"
+    );
+    assert!(
+        mismatch
+            .produced_source
+            .contains(&format!("log {}", source.index())),
+        "the refusal names the mutated delta's log index: {mismatch}"
+    );
+}
+
+/// The forward arm's natural-key landing detects a RELATIONAL mutation exactly as
+/// the old pipeline's does: a discount column move touches the users family and
+/// nothing else, while the row counts, the carried stamp, and the terminal anchor
+/// stay put.
+#[test]
+fn a_forward_arm_relational_mutation_moves_its_natural_digest() {
+    let dir = TempDir::new().unwrap();
+    let fixture = Fixture::Update;
+    let arm = forward_one_chunk(dir.path(), fixture);
+    let baseline = arm.landing.oracle.clone();
+    assert_eq!(
+        baseline,
+        NaturalKeyOracle::load(&oracle_path(fixture)),
+        "{}: the probe's baseline is the committed oracle",
+        fixture.id()
+    );
+
+    {
+        let conn = arm.db.lock();
+        let changed = conn
+            .execute(
+                "UPDATE aave_v3_users SET gho_discount = gho_discount + 1 \
+                 WHERE id = (SELECT MIN(id) FROM aave_v3_users)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1, "the fixture settles at least one user");
+    }
+    let mutated = natural_key_oracle(&arm.db, fixture, arm.terminal);
+    assert_eq!(
+        moved_tables(&baseline, &mutated),
+        vec!["aave_v3_users"],
+        "{}: the discount column moves the users family and nothing else",
+        fixture.id()
+    );
+    assert_eq!(mutated.market, baseline.market);
+    assert_eq!(mutated.terminal, baseline.terminal);
+    assert_ne!(mutated, baseline);
 }

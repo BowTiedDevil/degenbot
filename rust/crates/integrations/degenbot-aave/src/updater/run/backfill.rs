@@ -16,8 +16,11 @@
 //! detect-and-reset (ADR-111 D4), and its completeness claim is the numeric
 //! cursor plus one terminal hash (ADR-111 D3).
 //!
-//! The module is crate-internal and production-unenabled: the legacy driver is
-//! still the production pipeline until the cutover card switches callers.
+//! The module is a SUPPORTED Rust entry point ([`BackfillSpec`],
+//! [`AaveBackfillReport`], [`run_aave_backfill_on_db`]) and still
+//! production-unenabled: the legacy driver remains the production pipeline until
+//! the cutover card switches callers, and the cross-chunk equivalence oracle
+//! drives this surface directly instead of a test-only hook.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,52 +67,62 @@ const BACKFILL_FAMILY: &str = "aave-backfill";
 /// The target travels in both forms on purpose. [`BlockTargetRequest`] is what
 /// resolution reads; the raw text is what the run registry records, so a
 /// refused request is recognized as the same request on the next attempt.
-pub(crate) struct BackfillSpec {
+pub struct BackfillSpec {
     /// The chain the market lives on (`aave_v3_markets.chain_id`).
-    pub(crate) chain_id: i64,
+    pub chain_id: i64,
     /// The market row's id (`aave_v3_markets.id`).
-    pub(crate) market_id: i64,
+    pub market_id: i64,
     /// The parsed target request.
-    pub(crate) target: BlockTargetRequest,
+    pub target: BlockTargetRequest,
     /// The raw `--to-block` text the request came from, when it came from one.
-    pub(crate) target_text: Option<String>,
+    pub target_text: Option<String>,
     /// The chunk width in blocks. Must be non-zero.
-    pub(crate) chunk_size: u64,
+    pub chunk_size: u64,
     /// The widest block range a single `eth_getLogs` request may span. Must be
     /// non-zero.
-    pub(crate) max_block_range: u64,
+    pub max_block_range: u64,
     /// Stop after committing this many chunks; `None` runs through the target.
-    pub(crate) max_chunks: Option<usize>,
+    pub max_chunks: Option<usize>,
     /// The run's pre-commit verification policy.
-    pub(crate) verify: VerifyPolicy,
+    pub verify: VerifyPolicy,
     /// The cooperative cancel flag, checked at each chunk boundary.
-    pub(crate) cancel: Arc<AtomicBool>,
+    pub cancel: Arc<AtomicBool>,
     /// The per-chunk progress sink.
-    pub(crate) progress: Arc<dyn ProgressSink>,
+    pub progress: Arc<dyn ProgressSink>,
     /// The injected provider (ADR-068 D5). It is the ERASED provider the target
     /// API resolves over — the same shape the console and cassette replay build —
     /// and the run wraps it for its own fetches.
-    pub(crate) provider: Arc<dyn Provider<Ethereum>>,
+    pub provider: Arc<dyn Provider<Ethereum>>,
     /// When the run's acquisition happens, in Unix milliseconds. Later registry
     /// writes are stated relative to it, so a run's timestamps hold still under
     /// a test clock.
-    pub(crate) now_ms: i64,
+    pub now_ms: i64,
 }
 
 /// The final report from one forward-only backfill run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct AaveBackfillReport {
-    pub(crate) chain_id: i64,
-    pub(crate) market_id: i64,
+pub struct AaveBackfillReport {
+    /// The chain the run processed.
+    pub chain_id: i64,
+    /// The market the run processed (`aave_v3_markets.id`).
+    pub market_id: i64,
     /// The first block the run would process: the stored cursor's next block, or
     /// the market's deployment block on a cold boot.
-    pub(crate) from_block: u64,
+    pub from_block: u64,
     /// The concrete target the run resolved.
-    pub(crate) to_block: u64,
-    pub(crate) chunks_committed: usize,
-    pub(crate) total_events_applied: usize,
+    pub to_block: u64,
+    /// The exact anchor of the run's LAST COMMITTED chunk, which is the block its
+    /// committed cursor triple names. `None` when the run committed no chunk: a
+    /// clean no-op, an administrative stop before the first chunk, or a refusal.
+    /// It is the anchor this run resolved from the chain it read, never a claim
+    /// copied from the request.
+    pub terminal: Option<ChainAnchor>,
+    /// The chunks this run committed.
+    pub chunks_committed: usize,
+    /// The canonical deltas this run applied.
+    pub total_events_applied: usize,
     /// The terminal disposition the run recorded in the registry.
-    pub(crate) outcome: StopReason,
+    pub outcome: StopReason,
 }
 
 /// Run one forward-only backfill over an already-open handle. The sync entry
@@ -120,7 +133,7 @@ pub(crate) struct AaveBackfillReport {
 /// # Errors
 ///
 /// See [`run_aave_backfill_driver`].
-pub(crate) fn run_aave_backfill_on_db(
+pub fn run_aave_backfill_on_db(
     db: &DegenbotDb,
     spec: BackfillSpec,
 ) -> Result<AaveBackfillReport, RunError> {
@@ -452,6 +465,7 @@ impl BackfillFlow<'_> {
                 .await?;
             report.chunks_committed += 1;
             report.total_events_applied += outcome.events_applied;
+            report.terminal = Some(outcome.terminal);
             endpoints_dirty = outcome.endpoints_dirty;
 
             if last_progress_log.elapsed() >= super::PROGRESS_LOG_INTERVAL || outcome.end >= target
@@ -597,6 +611,7 @@ impl BackfillFlow<'_> {
         );
         Ok(ChunkOutcome {
             end: chunk_end,
+            terminal,
             events_applied: core.events_applied,
             endpoints_dirty: observed_replacements,
         })
@@ -659,6 +674,7 @@ impl BackfillFlow<'_> {
             market_id: self.market_id,
             from_block,
             to_block,
+            terminal: None,
             chunks_committed: 0,
             total_events_applied: 0,
             outcome,
@@ -669,6 +685,9 @@ impl BackfillFlow<'_> {
 /// What one committed chunk reports back to the loop.
 struct ChunkOutcome {
     end: u64,
+    /// The exact anchor of the committed range end, which the committed cursor
+    /// triple names.
+    terminal: ChainAnchor,
     events_applied: usize,
     endpoints_dirty: bool,
 }

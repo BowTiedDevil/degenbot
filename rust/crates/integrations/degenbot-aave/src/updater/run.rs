@@ -11,14 +11,7 @@
 
 mod activate;
 mod apply;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "consumed by the M1.4f cross-chunk oracle and the M1.4g production cutover"
-    )
-)]
-pub(crate) mod backfill;
+pub mod backfill;
 mod evidence;
 mod fetch;
 mod process;
@@ -38,6 +31,7 @@ pub use apply::{
     apply_aave_chunk_writes_on_conn, apply_canonical_deltas_on_conn, CanonicalDeltaWriteReport,
     ChunkWriteReport,
 };
+pub use backfill::{run_aave_backfill_on_db, AaveBackfillReport, BackfillSpec};
 pub use evidence::EvidenceAcquisitionError;
 use fetch::{bootstrap_pool_contracts, build_fetch_spec};
 pub(crate) use reset::reset_market_to_cold_boot;

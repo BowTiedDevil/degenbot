@@ -19,6 +19,7 @@ use alloy::primitives::{Address, Bytes, B256, U256};
 use alloy::providers::{Provider, ProviderBuilder};
 use alloy::rpc::client::ClientBuilder;
 use degenbot_core::address_utils::address_to_checksum_string;
+use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_db::sync::{
     CursorOrigin, Lifecycle, ProjectionId, RecordOrigin, RefusedRequest, RunRecord, RunRegistry,
     StopReason, SyncError, TerminalDisposition,
@@ -340,6 +341,22 @@ fn a_two_chunk_cold_boot_run_commits_only_the_range_end_triple_and_its_mirror() 
     assert_eq!(report.to_block, end);
     assert_eq!(report.chunks_committed, 2, "two five-block chunks");
     assert_eq!(report.outcome, StopReason::TargetComplete);
+    let terminal = report
+        .terminal
+        .unwrap_or_else(|| panic!("a run that committed a chunk reports the anchor it committed"));
+    assert_eq!(terminal.number(), end);
+    assert_eq!(*terminal.hash(), hash_at(end));
+    assert_eq!(*terminal.parent_hash(), hash_at(end - 1));
+    assert_eq!(
+        terminal,
+        ChainAnchor::new(
+            u64::try_from(CHAIN).unwrap(),
+            end,
+            hash_at(end),
+            hash_at(end - 1)
+        )
+        .unwrap()
+    );
     assert_eq!(fixture.cursor_row(), triple(end));
 
     let record = fixture.record().unwrap();
@@ -409,6 +426,10 @@ fn an_already_advanced_target_acquires_no_chunk_evidence() {
 
     assert_eq!(report.outcome, StopReason::AlreadyAdvanced);
     assert_eq!(report.chunks_committed, 0);
+    assert!(
+        report.terminal.is_none(),
+        "a no-op acquires no chunk evidence, so it reports no terminal anchor"
+    );
     assert_eq!(
         fixture.cursor_row().0,
         Some(i64::try_from(height).unwrap()),
@@ -642,6 +663,10 @@ fn an_administrative_cancel_stops_before_the_first_chunk() {
 
     assert_eq!(report.outcome, StopReason::AdministrativeStop);
     assert_eq!(report.chunks_committed, 0);
+    assert!(
+        report.terminal.is_none(),
+        "a stop before the first chunk committed no anchor to report"
+    );
     assert!(chain.issued().is_empty(), "a cancelled run starts no chunk");
     let record = fixture.record().unwrap();
     assert_eq!(record.stop_reason, Some(StopReason::AdministrativeStop));
@@ -665,6 +690,11 @@ fn a_max_chunks_cap_below_the_target_stops_administratively() {
         StopReason::AdministrativeStop,
         "a cap that lands short of the request is not a completion"
     );
+    assert_eq!(
+        report.terminal.map(|anchor| anchor.number()),
+        Some(DEPLOY_BLOCK + 4),
+        "the reported anchor is the last chunk this run actually committed"
+    );
     assert_eq!(fixture.cursor_row(), triple(DEPLOY_BLOCK + 4));
 }
 
@@ -685,6 +715,7 @@ fn a_max_chunks_cap_exactly_on_target_completes() {
         StopReason::TargetComplete,
         "the cap landing exactly on the target completes the request"
     );
+    assert_eq!(report.terminal.map(|anchor| anchor.number()), Some(end));
     assert_eq!(fixture.cursor_row(), triple(end));
 }
 
