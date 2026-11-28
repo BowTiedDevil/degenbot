@@ -550,6 +550,60 @@ There is no standalone stamp and no raw pool-upsert door beside these: a cursor
 can only move as part of a chunk, and a chunk's rows can only land with its
 cursor.
 
+### Exchange and pool-manager configuration is one capability
+
+The rows a pool projection is scoped to — the `exchanges` row, its `active`
+flag, and a V4 `pool_managers` row — are written through one capability,
+`ExchangeConfigWriter(database_path)`. No free function writes them:
+
+| Method | What one transaction covers |
+| --- | --- |
+| `upsert_exchange(chain_id, name, factory, deployer)` | the `(chain_id, name)` lookup and the insert: a new row is `active=False`, `last_update_block=NULL`, `cursor_origin='cold_boot'`; an existing row comes back unchanged |
+| `set_exchange_active(exchange_id, active)` | the stored-cursor read and the flag write |
+| `upsert_pool_manager(address, chain, kind, state_view, exchange_id)` | the exchange-on-this-chain check and the `ON CONFLICT(address, chain)` upsert; a missing or cross-chain exchange writes no manager row |
+
+```python
+from degenbot.db import ExchangeConfigWriter
+
+writer = ExchangeConfigWriter(str(path))
+exchange = writer.upsert_exchange(
+    chain_id=chain_id,
+    name="uniswap_v3",
+    factory=factory,
+    deployer=None,
+)
+writer.set_exchange_active(exchange_id=exchange.id, active=True)
+del writer  # the shared maintenance hold ends here
+```
+
+Creation states the bootstrap origin, so the exchange a driver or a fixture
+creates can be chunked from block 1 without any direct cursor write.
+
+The capability owns its database handle and the shared maintenance hold
+(ADR-112 D9) for its lifetime, and hands out neither: `degenbot database
+upgrade` / `heal` / `compact` — the exclusive operations — raise `ValueError`
+while a writer lives, and opening one raises `ValueError` while they run. No
+observation is involved: a configuration row is a fact about a deployment, not
+about a chain height.
+
+Activation is a cursor state machine, because the pair it reads is the resume
+claim the next chunk is validated against:
+
+| Stored `(last_update_block, cursor_origin)` | `set_exchange_active(..., True)` |
+| --- | --- |
+| `(NULL, NULL)` — a row that never claimed anything | stamps `cold_boot` beside the flag |
+| `(NULL, cold_boot)` — a bootstrap start | accepted unchanged |
+| `(marker, forward)` — exact forward progress | accepted unchanged |
+| `(marker, NULL)`, `(NULL, forward)`, `(marker, cold_boot)` | `ValueError`: an administrative reset is required |
+| `continuous`, `unknown`, any other origin | `ValueError`: an administrative reset is required |
+
+An absent `cursor_origin` is the schema's spelling of `unknown` — the chunk
+validation reads it that way — so a marker without an origin is ambiguous
+progress, not a bootstrap start. Nothing is guessed or erased: a refused
+activation writes neither the flag nor the cursor, and deactivation
+(`active=False`) changes the flag alone, keeping an ambiguous cursor for the
+operator's reset.
+
 ## Dependencies
 
 - **Database**: SQLite 3.x

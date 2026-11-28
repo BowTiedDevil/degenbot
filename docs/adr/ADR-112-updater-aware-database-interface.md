@@ -1,7 +1,7 @@
 # ADR-112: The database interface is updater-aware — typed read policies, domain doors, and runtime fences
 
-**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a-M1.7g; the remaining M1.7 exchange-configuration and fixture/bench writers, and M1.8, and M2, pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7g `BQMZ3Y`.) Extends
+**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a-M1.7h; the remaining M1.7 Aave fixture-tool and facade/bench writers, and M1.8, and M2, pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7h `JO7KI6`.) Extends
 [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) (updater-owned writes, read-only opens) and
 [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup), records the read and runtime
 coordination half of [ADR-111](ADR-111-mode-scoped-updater-durability.md) (mode-scoped updater
@@ -40,11 +40,19 @@ terminal record itself fails. The four raw pool-write PyO3 functions are retired
 `db_apply_v2_pool_chunk` / `db_apply_v3_pool_chunk` / `db_apply_v4_pool_chunk` (the V4 scope is
 an explicit `exchange_id`, never inferred from a manager address) and `db_advance_pool_cursor`
 for a range that produced no rows, so no cursor can move outside a chunk and no rows can land
-without one.
+without one. M1.7h made exchange and pool-manager configuration D9's shared-participation
+capability: `ExchangeConfigWriter` owns one write handle and the shared maintenance hold for its
+lifetime (exclusive maintenance is refused while it lives and it is refused while one runs),
+writes each operation in one transaction, creates a new exchange `cold_boot`/no-marker/inactive,
+accepts activation only for a resumable stored claim (repairing a row that claimed nothing,
+refusing ambiguous or inconsistent progress with a typed reset-required error), and requires a
+manager's exchange to live on the manager's chain. The three raw configuration functions are
+retired with no shims, and the fixtures state their cold-boot precondition through the capability
+rather than direct SQL.
 
-What remains of milestone one: the rest of **M1.7** converts the exchange and pool-manager
-configuration writers, the fixture tools its cards name, and the facade benches; **M1.8** deletes
-the raw production API and closes the milestone-one gates.
+What remains of milestone one: the rest of **M1.7** converts the Aave fixture tools its cards name
+and the facade benches; **M1.8** deletes the raw production API and closes the milestone-one
+gates.
 Continuous sync is **M2** work.
 
 The maintenance fence and the eligibility/status machinery are live decisions, not pending work:

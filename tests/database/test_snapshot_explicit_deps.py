@@ -11,7 +11,7 @@ from collections.abc import Callable, Iterator
 
 import pytest
 
-from degenbot.db import db_advance_pool_cursor, db_upgrade_database, db_upsert_exchange
+from degenbot.db import db_advance_pool_cursor, db_upgrade_database
 from degenbot.uniswap.v3_snapshot import DatabaseSnapshot as V3DatabaseSnapshot
 from degenbot.uniswap.v4_snapshot import DatabaseSnapshot as V4DatabaseSnapshot
 from tests.helpers.database import seed_active_exchange

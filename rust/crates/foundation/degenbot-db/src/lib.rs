@@ -42,6 +42,10 @@
 //! updater shells are the sole writers. `cfg(any(test, feature = "writer"))`
 //! keeps this crate's own unit tests exercising the writer.
 //!
+//! [`ExchangeConfigWriter`] is that substrate's configuration capability: one
+//! participant-guarded write handle over the `exchanges` / `pool_managers` rows,
+//! each operation in one transaction, no raw connection or transaction escaping.
+//!
 //! [`MetadataWriter`] is the one write capability outside that feature, and it
 //! is outside the substrate by construction rather than by exemption: one
 //! connection, shared maintenance participation, and a single token-metadata
@@ -54,6 +58,10 @@ pub mod digest;
 pub mod discovery;
 pub mod discovery_read;
 pub mod error;
+/// The exchange/pool-manager configuration capability; see [`exchange_config`]
+/// and this crate's writer-fence section (ADR-070).
+#[cfg(any(test, feature = "writer"))]
+pub mod exchange_config;
 pub mod heal;
 pub mod held_read;
 pub mod liquidity_updater;
@@ -108,6 +116,8 @@ pub use discovery_read::{
     DiscoveryV2Row, DiscoveryV3Row, DiscoveryV4Row,
 };
 pub use error::DbError;
+#[cfg(any(test, feature = "writer"))]
+pub use exchange_config::ExchangeConfigWriter;
 pub use heal::{heal_database, HealReport};
 pub use held_read::{HeldRead, HeldReadCloseError, HeldReadHolder, HOLDER_DRAIN_BUDGET};
 pub use liquidity_updater::{

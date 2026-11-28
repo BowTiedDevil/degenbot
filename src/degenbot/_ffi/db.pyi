@@ -27,6 +27,7 @@ __all__ = [
     "DatabaseSnapshot",
     "DebtPositionData",
     "DiscoveryPoolRow",
+    "ExchangeConfigWriter",
     "ExchangeRow",
     "LiquidityPoolRow",
     "PoolManagerRow",
@@ -44,10 +45,7 @@ __all__ = [
     "db_heal_database",
     "db_inspect_schema_state",
     "db_schema_version",
-    "db_set_exchange_active",
     "db_upgrade_database",
-    "db_upsert_exchange",
-    "db_upsert_pool_manager",
 ]
 
 @final
@@ -377,6 +375,60 @@ class DiscoveryPoolRow:
     def update_block(self, /) -> int | None:
         """
         The liquidity-update marker block (V3/V4); `None` for V2.
+        """
+
+@final
+class ExchangeConfigWriter:
+    """
+    `degenbot._ffi.db.ExchangeConfigWriter(database_path)`
+
+    The exchange/pool-manager configuration capability over one database file. It
+    holds shared maintenance participation for its lifetime: an exclusive
+    maintenance operation (reset, heal, compact, cutover, upgrade) raises
+    `ValueError` while it lives, and opening it raises `ValueError` while one runs.
+    Raises `ValueError` for a file this binary will not write.
+    """
+    def __new__(cls, /, database_path: str) -> ExchangeConfigWriter: ...
+    def set_exchange_active(self, /, exchange_id: SupportsIndex, active: bool) -> None:
+        """
+        `set_exchange_active(exchange_id, active) -> None`
+
+        Activate or deactivate an `exchanges` row by id. Activation leaves the
+        stored cursor resumable — accepting a `cold_boot` start or exact
+        `forward` progress, stamping `cold_boot` on a row that never claimed
+        anything — and raises `ValueError` for ambiguous or inconsistent progress
+        instead of resetting it. Deactivation clears the flag alone and preserves
+        every cursor. Raises `ValueError` for a missing id.
+        """
+    def upsert_exchange(
+        self, /, chain_id: SupportsIndex, name: str, factory: str, deployer: str | None
+    ) -> ExchangeRow:
+        """
+        `upsert_exchange(chain_id, name, factory, deployer) -> ExchangeRow`
+
+        Get-or-create an `exchanges` row by `(chain_id, name)`. A new row is
+        `active=False`, `last_update_block=None`, and `cursor_origin='cold_boot'`:
+        an exchange that processed nothing is resumable from block 1 by
+        construction. An existing row comes back unchanged. Raises `ValueError` on
+        a parse or database failure.
+        """
+    def upsert_pool_manager(
+        self,
+        /,
+        address: str,
+        chain: SupportsIndex,
+        kind: str,
+        state_view: str | None,
+        exchange_id: SupportsIndex,
+    ) -> PoolManagerRow:
+        """
+        `upsert_pool_manager(address, chain, kind, state_view, exchange_id) ->
+        PoolManagerRow`
+
+        Upsert a `pool_managers` row by `(address, chain)` — idempotent, updating
+        `kind` / `state_view` / `exchange_id` in place. `exchange_id` must name an
+        exchange on `chain`: a missing exchange or one on another chain raises
+        `ValueError` and writes no manager row.
         """
 
 @final
@@ -786,18 +838,6 @@ def db_schema_version() -> int:
     same constant the core writes instead of hardcoding it.
     """
 
-def db_set_exchange_active(database_path: str, exchange_id: SupportsIndex, active: bool) -> None:
-    """
-    `degenbot._ffi.db.db_set_exchange_active(database_path, exchange_id, active)
-    -> None`
-
-    Flip an `exchanges` row's `active` flag by id — the activate/deactivate
-    primitive the `exchange activate` / `exchange deactivate` CLI commands
-    delegate to (the Python trajectory's `exchange.active = True/False;
-    session.commit()`). Raises `ValueError` (a not-found error surfaced from
-    [`degenbot_db::DbError::MissingRow`]) if no row matches `exchange_id`.
-    """
-
 def db_upgrade_database(path: str) -> str:
     """
     `degenbot._ffi.db.db_upgrade_database(path: str) -> str`
@@ -812,45 +852,6 @@ def db_upgrade_database(path: str) -> str:
     hold. Raises `ValueError` for an unrecognized schema.
     """
 
-def db_upsert_exchange(
-    database_path: str, chain_id: SupportsIndex, name: str, factory: str, deployer: str | None
-) -> ExchangeRow:
-    """
-    `degenbot._ffi.db.db_upsert_exchange(database_path, chain_id, name, factory,
-    deployer) -> ExchangeRow`
-
-    Resolve an `exchanges` row by `(chain_id, name)`, inserting a new
-    `active=False`, `last_update_block=None` row if none exists (the substrate
-    the `exchange activate/deactivate` CLI delegates to for the get-or-create
-    step). If a row already exists it is returned UNCHANGED — `active` is NOT
-    touched here (flipping active is a separate concern, see
-    [`db_set_exchange_active`]). `exchanges` has no unique index on
-    `(chain_id, name)` so this uses an explicit SELECT-then-INSERT dedup. The
-    `factory` / `deployer` are stored EIP-55-checksummed. Raises `ValueError`
-    on a parse or DB failure.
-    """
-
-def db_upsert_pool_manager(
-    database_path: str,
-    address: str,
-    chain: SupportsIndex,
-    kind: str,
-    state_view: str | None,
-    exchange_id: SupportsIndex,
-) -> PoolManagerRow:
-    """
-    `degenbot._ffi.db.db_upsert_pool_manager(database_path, address, chain, kind,
-    state_view, exchange_id) -> PoolManagerRow`
-
-    Upsert a `pool_managers` row by `(address, chain)` (the get-or-create
-    substrate for the V4 manager row the `exchange activate uniswap_v4` CLI
-    creates). `pool_managers` HAS the unique index on `(address, chain)` so this
-    uses `INSERT … ON CONFLICT … RETURNING` — idempotent: re-calling with a
-    changed `state_view` updates the row in place (same id), re-calling
-    identical leaves it unchanged. `address` / `state_view` are stored
-    EIP-55-checksummed. Raises `ValueError` on a parse or DB failure.
-    """
-
 __all__ = [
     "CollateralPositionData",
     "DatabaseChainReader",
@@ -858,6 +859,7 @@ __all__ = [
     "DatabaseSnapshot",
     "DebtPositionData",
     "DiscoveryPoolRow",
+    "ExchangeConfigWriter",
     "ExchangeRow",
     "LiquidityPoolRow",
     "PoolManagerRow",
@@ -875,8 +877,5 @@ __all__ = [
     "db_heal_database",
     "db_inspect_schema_state",
     "db_schema_version",
-    "db_set_exchange_active",
     "db_upgrade_database",
-    "db_upsert_exchange",
-    "db_upsert_pool_manager",
 ]

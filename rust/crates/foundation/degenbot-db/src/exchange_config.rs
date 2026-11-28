@@ -1,0 +1,979 @@
+//! The exchange and pool-manager configuration writer: one participant-guarded
+//! capability over the rows that decide whether a pool projection can run.
+//!
+//! Configuration writes are not projection writes. They create the `exchanges`
+//! row a pool-exchange scope names, flip its `active` flag, and register a V4
+//! `pool_managers` row — none of them moves a cursor position, starts a run, or
+//! records lifecycle. They are not casual either: an exchange row's
+//! `(last_update_block, cursor_origin)` pair IS the resume claim
+//! [`crate::sync::pool_backfill`] validates every chunk against, so the writer
+//! that creates and activates an exchange decides whether its projection can
+//! resume at all.
+//!
+//! [`ExchangeConfigWriter`] is that capability. It holds one write-capable
+//! [`DegenbotDb`] and one [`ParticipantGuard`] (the ADR-112 D9 shared hold)
+//! for its lifetime: exclusive maintenance is refused while it lives, it is
+//! refused while maintenance is exclusive, and readers and other shared
+//! participants coexist with it. It owns both and hands out neither; each
+//! operation runs in one transaction, and no observation is involved — a
+//! configuration write facts about a deployment, not about a chain height.
+//!
+//! # The activation cursor state machine
+//!
+//! Activation (`active = true`) is the moment an exchange becomes eligible for
+//! a backfill run, so it must leave a cursor that run can continue from and must
+//! never invent one. The stored pair decides:
+//!
+//! | stored `(last_update_block, cursor_origin)` | activation |
+//! | --- | --- |
+//! | `(NULL, NULL)` — a legacy unwritten row | stamps `cold_boot` |
+//! | `(NULL, cold_boot)` — a bootstrap start | accepted unchanged |
+//! | `(marker, forward)` — exact forward progress | accepted unchanged |
+//! | `(marker, NULL)`, `(NULL, forward)`, `(marker, cold_boot)` | [`DbError::CursorResetRequired`] |
+//! | `continuous`, `unknown`, any other origin | [`DbError::CursorResetRequired`] |
+//!
+//! The refusal is the point. A stamped marker with no completeness claim, or a
+//! claim that contradicts its marker, is ambiguous progress: repairing it in
+//! either direction would guess whether rows were written, and erasing the
+//! marker would silently re-scan a processed range. Only an administrative reset
+//! resolves it, and deactivation changes `active` alone — it preserves every
+//! cursor, including an ambiguous one left for that reset.
+//!
+//! An absent `cursor_origin` is the schema's own spelling of `unknown`: the pool
+//! backfill reads a `NULL` origin as `CursorOrigin::Unknown`
+//! ([`crate::sync::pool_backfill`]), so a row carrying a marker with no origin is
+//! ambiguous rather than bootstrappable, and only a row that claimed nothing at
+//! all is repairable.
+//!
+//! # The legacy doors
+//!
+//! [`DegenbotDb::upsert_exchange`] / [`DegenbotDb::set_exchange_active`] /
+//! [`DegenbotDb::upsert_pool_manager`] remain as delegating doors over the same
+//! bodies until M1.8 retires the raw production API: one behavior, one SQL, one
+//! place to correct it.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use alloy::primitives::Address;
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::connection::DegenbotDb;
+use crate::error::DbError;
+use crate::maintenance::ParticipantGuard;
+use crate::ops::canonical_database_path;
+use crate::rows::{ExchangeRow, PoolManagerRow};
+use crate::sync::lifecycle::CursorOrigin;
+
+/// The stored resume claim of one exchange row: its numeric marker and its
+/// completeness origin, each as stored (an absent origin is an absent claim).
+const EXCHANGE_CURSOR_READ: &str =
+    "SELECT last_update_block, cursor_origin FROM exchanges WHERE id = ?1";
+
+/// Activation of an exchange that has never claimed a position: the flag and the
+/// bootstrap origin land together.
+const EXCHANGE_ACTIVATE_COLD_BOOT: &str =
+    "UPDATE exchanges SET active = 1, cursor_origin = ?2 WHERE id = ?1";
+
+/// Activation of an exchange whose stored cursor already resumes: the flag moves
+/// and the cursor is left exactly as it was.
+const EXCHANGE_SET_ACTIVE: &str = "UPDATE exchanges SET active = ?2 WHERE id = ?1";
+
+/// The configuration write capability: one write-capable handle plus the
+/// database's shared maintenance participation for its whole lifetime.
+///
+/// See this module's documentation for the activation state machine the
+/// capability enforces; the type is the boundary, not a convention.
+pub struct ExchangeConfigWriter {
+    handle: DegenbotDb,
+    database: PathBuf,
+    _participation: ParticipantGuard,
+}
+
+impl ExchangeConfigWriter {
+    /// Open the configuration capability over `path`.
+    ///
+    /// The shared participation hold is taken BEFORE the connection is opened,
+    /// so a database maintenance is reshaping is never opened for a write, and
+    /// the hold lives exactly as long as the capability does.
+    ///
+    /// The capability is file-backed by definition: the configuration it writes
+    /// is read by another process, so an in-memory target is refused rather than
+    /// handed a private database no one else can observe.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::MaintenanceHeld`] when exclusive maintenance holds the
+    /// database's fence, [`DbError::Io`] when the fence or the file cannot be
+    /// opened (including the in-memory refusal), [`DbError::Sqlite`] on a
+    /// PRAGMA/DDL failure, and [`DbError::UnrecognizedSchema`] /
+    /// [`DbError::MigrationRequired`] / [`DbError::SchemaAhead`] for a file this
+    /// binary will not write.
+    pub fn open(path: &Path) -> Result<Self, DbError> {
+        if path == Path::new(crate::maintenance::MaintenanceGuard::IN_MEMORY) {
+            return Err(DbError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "an exchange configuration writer needs a file-backed database: the rows it \
+                 writes are read by another process",
+            )));
+        }
+        let participation = ParticipantGuard::acquire(path)?;
+        let database = canonical_database_path(path)?;
+        let (handle, _state) = DegenbotDb::open_for_writes(&database)?;
+        Ok(Self {
+            handle,
+            database,
+            _participation: participation,
+        })
+    }
+
+    /// The canonical database this capability writes: a write through it reaches
+    /// that file and no other.
+    #[must_use]
+    pub fn database(&self) -> &Path {
+        &self.database
+    }
+
+    /// Get-or-create an `exchanges` row by `(chain_id, name)`.
+    ///
+    /// A new row is written `active = false`, `last_update_block = NULL`, and
+    /// `cursor_origin = 'cold_boot'`: an exchange that has processed nothing
+    /// claims no position, and the first chunk continues from block 1 through the
+    /// bootstrap origin instead of needing a reset. An existing row is returned
+    /// untouched — `active` and the stored cursor both belong to activation.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] on a query failure, or [`DbError::Decode`] when the
+    /// stored row does not decode.
+    pub fn upsert_exchange(
+        &self,
+        chain_id: i64,
+        name: &str,
+        factory: Address,
+        deployer: Option<Address>,
+    ) -> Result<ExchangeRow, DbError> {
+        let mut connection = self.handle.lock();
+        DegenbotDb::upsert_exchange_transaction(&mut connection, chain_id, name, factory, deployer)
+    }
+
+    /// Activate or deactivate an `exchanges` row by id.
+    ///
+    /// Activation leaves the row resumable or refuses; it never resets a cursor
+    /// it cannot prove. Deactivation only clears the flag.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::MissingRow`] when no `exchanges` row matches `exchange_id`,
+    /// [`DbError::CursorResetRequired`] when activation finds ambiguous or
+    /// inconsistent stored progress (nothing is written), or [`DbError::Sqlite`]
+    /// on a query failure.
+    pub fn set_exchange_active(&self, exchange_id: i64, active: bool) -> Result<(), DbError> {
+        let mut connection = self.handle.lock();
+        DegenbotDb::set_exchange_active_transaction(&mut connection, exchange_id, active)
+    }
+
+    /// Upsert a `pool_managers` row by `(address, chain)`.
+    ///
+    /// `exchange_id` must name an exchange on `chain`: a manager row is the
+    /// V4 family's per-chain singleton, and one that named an exchange on another
+    /// chain would join pools across chains. Validation runs before the row is
+    /// written, in the same transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::MissingRow`] when `exchange_id` names no exchange,
+    /// [`DbError::ExchangeChainMismatch`] when it names one on another chain
+    /// (neither writes a manager row), or [`DbError::Sqlite`] on a query
+    /// failure.
+    pub fn upsert_pool_manager(
+        &self,
+        address: Address,
+        chain: i64,
+        kind: &str,
+        state_view: Option<Address>,
+        exchange_id: i64,
+    ) -> Result<PoolManagerRow, DbError> {
+        let mut connection = self.handle.lock();
+        DegenbotDb::upsert_pool_manager_transaction(
+            &mut connection,
+            address,
+            chain,
+            kind,
+            state_view,
+            exchange_id,
+        )
+    }
+}
+
+/// What activation must do to leave an exchange's stored cursor resumable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Activation {
+    /// The stored pair already claims a resumable start; leave it alone.
+    Keep,
+    /// Nothing was ever claimed; stamp the bootstrap origin beside the flag.
+    StampColdBoot,
+}
+
+/// The stored progress activation cannot accept: only an administrative reset
+/// resolves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResetRequired {
+    marker: Option<i64>,
+    origin: Option<String>,
+}
+
+impl ResetRequired {
+    fn of(marker: Option<i64>, origin: Option<&str>) -> Self {
+        Self {
+            marker,
+            origin: origin.map(str::to_owned),
+        }
+    }
+}
+
+impl fmt::Display for ResetRequired {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let marker = self
+            .marker
+            .map_or_else(|| "NULL".to_owned(), |marker| marker.to_string());
+        let origin = self
+            .origin
+            .as_deref()
+            .map_or_else(|| "NULL".to_owned(), |origin| format!("{origin:?}"));
+        write!(
+            formatter,
+            "last_update_block={marker} cursor_origin={origin}"
+        )
+    }
+}
+
+/// Decide what activation does to a stored `(marker, origin)` pair.
+///
+/// This is the whole state machine in this module's documentation and its single
+/// decision point, so every stored shape — including the ones the schema cannot
+/// hold today — is decided without a database.
+fn activation(marker: Option<i64>, origin: Option<&str>) -> Result<Activation, ResetRequired> {
+    let Some(stored) = origin else {
+        return match marker {
+            None => Ok(Activation::StampColdBoot),
+            Some(_) => Err(ResetRequired::of(marker, None)),
+        };
+    };
+    let parsed =
+        CursorOrigin::parse(stored).map_err(|_| ResetRequired::of(marker, Some(stored)))?;
+    match (parsed, marker) {
+        (CursorOrigin::ColdBoot, None) | (CursorOrigin::Forward, Some(_)) => Ok(Activation::Keep),
+        _ => Err(ResetRequired::of(marker, Some(stored))),
+    }
+}
+
+impl DegenbotDb {
+    /// Get-or-create an `exchanges` row by `(chain_id, name)`, inserting a new
+    /// `active = false`, `last_update_block = NULL`, `cursor_origin =
+    /// 'cold_boot'` row when none exists.
+    ///
+    /// A row that already exists is returned **unchanged**, including its
+    /// `active` flag and stored cursor: flipping `active` is
+    /// [`Self::set_exchange_active`]'s concern.
+    ///
+    /// `exchanges` has no unique index on `(chain_id, name)` (see
+    /// [`crate::schema::SCHEMA_HEAD`]), so this uses the explicit
+    /// `SELECT … WHERE chain_id, name` → `INSERT` dedup rather than
+    /// `INSERT … ON CONFLICT`. One transaction covers both statements.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] on a query failure, or [`DbError::Decode`] when the
+    /// inserted or selected row fails to decode.
+    pub fn upsert_exchange(
+        &self,
+        chain_id: i64,
+        name: &str,
+        factory: Address,
+        deployer: Option<Address>,
+    ) -> Result<ExchangeRow, DbError> {
+        let mut connection = self.lock();
+        Self::upsert_exchange_transaction(&mut connection, chain_id, name, factory, deployer)
+    }
+
+    /// The body of [`Self::upsert_exchange`], shared with
+    /// [`ExchangeConfigWriter`] so the two doors cannot drift: one transaction
+    /// over the lookup and the insert.
+    fn upsert_exchange_transaction(
+        connection: &mut Connection,
+        chain_id: i64,
+        name: &str,
+        factory: Address,
+        deployer: Option<Address>,
+    ) -> Result<ExchangeRow, DbError> {
+        let transaction = connection.transaction()?;
+        let row = Self::upsert_exchange_on_conn(&transaction, chain_id, name, factory, deployer)?;
+        transaction.commit()?;
+        Ok(row)
+    }
+
+    /// The statements of [`Self::upsert_exchange`] on a borrowed connection, so
+    /// a caller that already owns a transaction can run them inside it.
+    fn upsert_exchange_on_conn(
+        connection: &Connection,
+        chain_id: i64,
+        name: &str,
+        factory: Address,
+        deployer: Option<Address>,
+    ) -> Result<ExchangeRow, DbError> {
+        let existing = connection
+            .query_row(
+                "SELECT id, chain_id, name, active, last_update_block, factory, deployer \
+                 FROM exchanges WHERE chain_id = ?1 AND name = ?2",
+                params![chain_id, name],
+                |row| ExchangeRow::from_row(row).map_err(rusqlite::Error::from),
+            )
+            .optional()?;
+        match existing {
+            Some(row) => Ok(row),
+            None => insert_exchange(connection, chain_id, name, factory, deployer),
+        }
+    }
+
+    /// Flip an `exchanges` row's `active` flag by id.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::MissingRow`] when no row matches `exchange_id`,
+    /// [`DbError::CursorResetRequired`] when activation finds ambiguous or
+    /// inconsistent stored progress, or [`DbError::Sqlite`] on a query failure.
+    pub fn set_exchange_active(&self, exchange_id: i64, active: bool) -> Result<(), DbError> {
+        let mut connection = self.lock();
+        Self::set_exchange_active_transaction(&mut connection, exchange_id, active)
+    }
+
+    /// The body of [`Self::set_exchange_active`], shared with
+    /// [`ExchangeConfigWriter`] so the two doors cannot drift: one transaction
+    /// over the stored-cursor read and the flag write.
+    fn set_exchange_active_transaction(
+        connection: &mut Connection,
+        exchange_id: i64,
+        active: bool,
+    ) -> Result<(), DbError> {
+        let transaction = connection.transaction()?;
+        Self::set_exchange_active_on_conn(&transaction, exchange_id, active)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// The statements of [`Self::set_exchange_active`] on a borrowed connection,
+    /// so a caller that already owns a transaction can run them inside it.
+    fn set_exchange_active_on_conn(
+        connection: &Connection,
+        exchange_id: i64,
+        active: bool,
+    ) -> Result<(), DbError> {
+        let decision = if active {
+            Some(activation_decision(connection, exchange_id)?)
+        } else {
+            None
+        };
+        let written = match decision {
+            Some(Activation::StampColdBoot) => connection.execute(
+                EXCHANGE_ACTIVATE_COLD_BOOT,
+                params![exchange_id, CursorOrigin::ColdBoot.as_str()],
+            )?,
+            Some(Activation::Keep) => {
+                connection.execute(EXCHANGE_SET_ACTIVE, params![exchange_id, true])?
+            }
+            None => connection.execute(EXCHANGE_SET_ACTIVE, params![exchange_id, false])?,
+        };
+        if written == 0 {
+            return Err(missing_exchange(exchange_id));
+        }
+        Ok(())
+    }
+
+    /// Upsert a `pool_managers` row by `(address, chain)`.
+    ///
+    /// `pool_managers` has the `ix_pool_manager_address_chain` unique index on
+    /// `(address, chain)` (see [`crate::schema::SCHEMA_HEAD`]), so this is an
+    /// `INSERT … ON CONFLICT(address, chain) DO UPDATE …` upsert: idempotent,
+    /// keeping the same `id` while `kind` / `state_view` / `exchange_id`
+    /// follow the caller.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::MissingRow`] or [`DbError::ExchangeChainMismatch`] when
+    /// `exchange_id` does not name an exchange on `chain` (nothing is written),
+    /// or [`DbError::Sqlite`] on a query failure.
+    pub fn upsert_pool_manager(
+        &self,
+        address: Address,
+        chain: i64,
+        kind: &str,
+        state_view: Option<Address>,
+        exchange_id: i64,
+    ) -> Result<PoolManagerRow, DbError> {
+        let mut connection = self.lock();
+        Self::upsert_pool_manager_transaction(
+            &mut connection,
+            address,
+            chain,
+            kind,
+            state_view,
+            exchange_id,
+        )
+    }
+
+    /// The body of [`Self::upsert_pool_manager`], shared with
+    /// [`ExchangeConfigWriter`] so the two doors cannot drift: one transaction
+    /// over the exchange-chain check and the upsert.
+    fn upsert_pool_manager_transaction(
+        connection: &mut Connection,
+        address: Address,
+        chain: i64,
+        kind: &str,
+        state_view: Option<Address>,
+        exchange_id: i64,
+    ) -> Result<PoolManagerRow, DbError> {
+        let transaction = connection.transaction()?;
+        let row = Self::upsert_pool_manager_on_conn(
+            &transaction,
+            address,
+            chain,
+            kind,
+            state_view,
+            exchange_id,
+        )?;
+        transaction.commit()?;
+        Ok(row)
+    }
+
+    /// The statements of [`Self::upsert_pool_manager`] on a borrowed connection,
+    /// so a caller that already owns a transaction can run them inside it.
+    fn upsert_pool_manager_on_conn(
+        connection: &Connection,
+        address: Address,
+        chain: i64,
+        kind: &str,
+        state_view: Option<Address>,
+        exchange_id: i64,
+    ) -> Result<PoolManagerRow, DbError> {
+        validate_manager_exchange(connection, address, chain, exchange_id)?;
+        write_pool_manager(connection, address, chain, kind, state_view, exchange_id)
+    }
+}
+
+/// The activation decision for one stored exchange row, as its transaction reads
+/// it: the missing row is a [`DbError::MissingRow`], and unrepairable stored
+/// progress is a [`DbError::CursorResetRequired`].
+fn activation_decision(connection: &Connection, exchange_id: i64) -> Result<Activation, DbError> {
+    let stored = connection
+        .query_row(EXCHANGE_CURSOR_READ, params![exchange_id], |row| {
+            Ok((
+                row.get::<_, Option<i64>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+            ))
+        })
+        .optional()?;
+    let Some((marker, origin)) = stored else {
+        return Err(missing_exchange(exchange_id));
+    };
+    activation(marker, origin.as_deref()).map_err(|refused| DbError::CursorResetRequired {
+        exchange_id,
+        state: refused.to_string(),
+    })
+}
+
+fn missing_exchange(exchange_id: i64) -> DbError {
+    DbError::MissingRow(format!("exchange id {exchange_id} not found"))
+}
+
+fn insert_exchange(
+    connection: &Connection,
+    chain_id: i64,
+    name: &str,
+    factory: Address,
+    deployer: Option<Address>,
+) -> Result<ExchangeRow, DbError> {
+    let mut statement = connection.prepare(
+        "INSERT INTO exchanges (chain_id, name, active, last_update_block, factory, deployer, \
+         cursor_origin) VALUES (?1, ?2, 0, NULL, ?3, ?4, ?5) \
+         RETURNING id, chain_id, name, active, last_update_block, factory, deployer",
+    )?;
+    let mut rows = statement.query(params![
+        chain_id,
+        name,
+        factory.to_checksum(None),
+        deployer.map(|address| address.to_checksum(None)),
+        CursorOrigin::ColdBoot.as_str(),
+    ])?;
+    let row = rows
+        .next()?
+        .ok_or_else(|| DbError::Sqlite(rusqlite::Error::QueryReturnedNoRows))?;
+    ExchangeRow::from_row(row)
+}
+
+/// Refuse a manager row whose exchange is missing or lives on another chain.
+fn validate_manager_exchange(
+    connection: &Connection,
+    address: Address,
+    chain: i64,
+    exchange_id: i64,
+) -> Result<(), DbError> {
+    let exchange_chain = connection
+        .query_row(
+            "SELECT chain_id FROM exchanges WHERE id = ?1",
+            params![exchange_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    match exchange_chain {
+        None => Err(missing_exchange(exchange_id)),
+        Some(found) if found != chain => Err(DbError::ExchangeChainMismatch {
+            address: address.to_checksum(None),
+            chain,
+            exchange_id,
+            exchange_chain: found,
+        }),
+        Some(_) => Ok(()),
+    }
+}
+
+fn write_pool_manager(
+    connection: &Connection,
+    address: Address,
+    chain: i64,
+    kind: &str,
+    state_view: Option<Address>,
+    exchange_id: i64,
+) -> Result<PoolManagerRow, DbError> {
+    let mut statement = connection.prepare(
+        "INSERT INTO pool_managers (address, chain, kind, state_view, exchange_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT(address, chain) DO UPDATE SET \
+           kind = excluded.kind, \
+           state_view = excluded.state_view, \
+           exchange_id = excluded.exchange_id \
+         RETURNING id, address, chain, kind, state_view, exchange_id",
+    )?;
+    let mut rows = statement.query(params![
+        address.to_checksum(None),
+        chain,
+        kind,
+        state_view.map(|address| address.to_checksum(None)),
+        exchange_id,
+    ])?;
+    let row = rows
+        .next()?
+        .ok_or_else(|| DbError::Sqlite(rusqlite::Error::QueryReturnedNoRows))?;
+    PoolManagerRow::from_row(row)
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::migrate::SchemaState;
+    use alloy::primitives::address;
+
+    const FACTORY: Address = address!("0x1F98431c8aD98523631AE4a59f267346ea31F984");
+    const DEPLOYER: Address = address!("0x02276A281287Fd86c88DD4a0B5F62Fde4Be243C6");
+    const MANAGER: Address = address!("0x00000000000444F6DC9C6A6Fc78Fa31c6a7C8e1d");
+    const STATE_VIEW: Address = address!("0x49aab6879414105c7D7C09d2Cb01414e2e9dE828");
+
+    fn write_db() -> DegenbotDb {
+        let (db, state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+        assert!(matches!(state, SchemaState::FreshStandalone { .. }));
+        db
+    }
+
+    /// The stored resume claim, read outside the capability so the assertions
+    /// state what the database holds rather than what a row type omits.
+    fn stored_cursor(db: &DegenbotDb, exchange_id: i64) -> (Option<i64>, Option<String>) {
+        let conn = db.lock();
+        conn.query_row(EXCHANGE_CURSOR_READ, params![exchange_id], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .unwrap()
+    }
+
+    /// Write a stored claim directly — the shape a pre-cutover or foreign row
+    /// carries, which no configuration door can produce.
+    fn store_cursor(db: &DegenbotDb, exchange_id: i64, marker: Option<i64>, origin: Option<&str>) {
+        let conn = db.lock();
+        conn.execute(
+            "UPDATE exchanges SET last_update_block = ?2, cursor_origin = ?3 WHERE id = ?1",
+            params![exchange_id, marker, origin],
+        )
+        .unwrap();
+    }
+
+    fn active(db: &DegenbotDb, exchange_id: i64) -> bool {
+        let conn = db.lock();
+        conn.query_row(
+            "SELECT active FROM exchanges WHERE id = ?1",
+            params![exchange_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn manager_rows(db: &DegenbotDb) -> i64 {
+        let conn = db.lock();
+        conn.query_row("SELECT COUNT(*) FROM pool_managers", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_new_exchange_is_born_resumable() {
+        let db = write_db();
+        let row = db
+            .upsert_exchange(8453, "uniswap_v3", FACTORY, Some(DEPLOYER))
+            .unwrap();
+
+        assert_eq!(row.chain_id, 8453);
+        assert_eq!(row.name, "uniswap_v3");
+        assert!(!row.active, "a configuration row starts inactive");
+        assert_eq!(row.last_update_block, None);
+        assert_eq!(row.factory, FACTORY);
+        assert_eq!(row.deployer, Some(DEPLOYER));
+        assert_eq!(
+            stored_cursor(&db, row.id),
+            (None, Some("cold_boot".to_string())),
+            "a row that processed nothing claims the bootstrap origin",
+        );
+    }
+
+    #[test]
+    fn an_existing_exchange_is_returned_with_its_cursor_untouched() {
+        let db = write_db();
+        let first = db
+            .upsert_exchange(8453, "uniswap_v3", FACTORY, Some(DEPLOYER))
+            .unwrap();
+        store_cursor(&db, first.id, Some(100), Some("forward"));
+
+        let second = db
+            .upsert_exchange(
+                8453,
+                "uniswap_v3",
+                address!("0x0000000000000000000000000000000000000001"),
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(second.id, first.id);
+        assert_eq!(
+            second.factory, FACTORY,
+            "the deployed factory is not re-stated"
+        );
+        assert_eq!(second.deployer, Some(DEPLOYER));
+        assert_eq!(
+            stored_cursor(&db, first.id),
+            (Some(100), Some("forward".to_string())),
+            "get-or-create never rewrites progress",
+        );
+    }
+
+    #[test]
+    fn the_factory_and_deployer_are_stored_checksummed() {
+        let db = write_db();
+        let row = db.upsert_exchange(1, "uniswap_v2", FACTORY, None).unwrap();
+        let conn = db.lock();
+        let (factory, deployer): (String, Option<String>) = conn
+            .query_row(
+                "SELECT factory, deployer FROM exchanges WHERE id = ?1",
+                params![row.id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(factory, FACTORY.to_checksum(None));
+        assert_eq!(deployer, None);
+    }
+
+    #[test]
+    fn activation_accepts_the_bootstrap_start_untouched() {
+        let db = write_db();
+        let row = db.upsert_exchange(1, "uniswap_v3", FACTORY, None).unwrap();
+
+        db.set_exchange_active(row.id, true).unwrap();
+
+        assert!(active(&db, row.id));
+        assert_eq!(
+            stored_cursor(&db, row.id),
+            (None, Some("cold_boot".to_string())),
+        );
+    }
+
+    #[test]
+    fn activation_keeps_exact_forward_progress() {
+        let db = write_db();
+        let row = db.upsert_exchange(1, "uniswap_v3", FACTORY, None).unwrap();
+        store_cursor(&db, row.id, Some(19_000_000), Some("forward"));
+
+        db.set_exchange_active(row.id, true).unwrap();
+
+        assert!(active(&db, row.id));
+        assert_eq!(
+            stored_cursor(&db, row.id),
+            (Some(19_000_000), Some("forward".to_string())),
+            "activation never erases a position it can resume",
+        );
+    }
+
+    #[test]
+    fn activation_makes_a_never_written_row_resumable() {
+        let db = write_db();
+        let row = db.upsert_exchange(1, "uniswap_v3", FACTORY, None).unwrap();
+        store_cursor(&db, row.id, None, None);
+
+        db.set_exchange_active(row.id, true).unwrap();
+
+        assert!(active(&db, row.id));
+        assert_eq!(
+            stored_cursor(&db, row.id),
+            (None, Some("cold_boot".to_string())),
+            "the one repairable state is a row that claimed nothing at all",
+        );
+    }
+
+    #[test]
+    fn activation_refuses_ambiguous_or_inconsistent_progress_without_writing() {
+        for (marker, origin) in [
+            (Some(100), None),
+            (None, Some("forward")),
+            (Some(100), Some("cold_boot")),
+        ] {
+            let db = write_db();
+            let row = db.upsert_exchange(1, "uniswap_v3", FACTORY, None).unwrap();
+            store_cursor(&db, row.id, marker, origin);
+
+            let error = db.set_exchange_active(row.id, true).unwrap_err();
+
+            assert!(
+                matches!(
+                    error,
+                    DbError::CursorResetRequired { exchange_id, .. } if exchange_id == row.id
+                ),
+                "expected CursorResetRequired for {marker:?}/{origin:?}, got {error:?}",
+            );
+            assert!(!active(&db, row.id), "a refused activation writes nothing");
+            assert_eq!(
+                stored_cursor(&db, row.id),
+                (marker, origin.map(str::to_owned)),
+                "a refused activation never touches the cursor",
+            );
+        }
+    }
+
+    #[test]
+    fn deactivation_preserves_an_ambiguous_cursor_for_the_reset() {
+        let db = write_db();
+        let row = db.upsert_exchange(1, "uniswap_v3", FACTORY, None).unwrap();
+        store_cursor(&db, row.id, Some(100), None);
+
+        db.set_exchange_active(row.id, false).unwrap();
+
+        assert!(!active(&db, row.id));
+        assert_eq!(
+            stored_cursor(&db, row.id),
+            (Some(100), None),
+            "deactivation moves the flag alone: the ambiguity stays for the operator",
+        );
+    }
+
+    #[test]
+    fn a_missing_exchange_id_is_a_missing_row_for_both_directions() {
+        let db = write_db();
+        for active in [true, false] {
+            let error = db.set_exchange_active(9999, active).unwrap_err();
+            assert!(
+                matches!(error, DbError::MissingRow(ref message) if message.contains("9999")),
+                "expected MissingRow, got {error:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn the_activation_machine_decides_every_stored_shape() {
+        assert_eq!(activation(None, None), Ok(Activation::StampColdBoot));
+        assert_eq!(activation(None, Some("cold_boot")), Ok(Activation::Keep),);
+        assert_eq!(
+            activation(Some(1_000), Some("forward")),
+            Ok(Activation::Keep),
+        );
+        for (marker, origin) in [
+            (Some(1_000), None),
+            (None, Some("forward")),
+            (Some(1_000), Some("cold_boot")),
+            (None, Some("continuous")),
+            (Some(1_000), Some("continuous")),
+            (None, Some("unknown")),
+            (Some(1_000), Some("unknown")),
+            (Some(1_000), Some("forwardish")),
+        ] {
+            assert!(
+                matches!(activation(marker, origin), Err(ResetRequired { .. })),
+                "{marker:?}/{origin:?} must require a reset",
+            );
+        }
+    }
+
+    #[test]
+    fn a_pool_manager_requires_an_exchange_on_its_own_chain() {
+        let db = write_db();
+        let elsewhere = db.upsert_exchange(1, "uniswap_v4", FACTORY, None).unwrap();
+
+        let error = db
+            .upsert_pool_manager(MANAGER, 8453, "uniswap_v4", Some(STATE_VIEW), elsewhere.id)
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                DbError::ExchangeChainMismatch { exchange_id, chain: 8453, exchange_chain: 1, .. }
+                    if exchange_id == elsewhere.id
+            ),
+            "expected ExchangeChainMismatch, got {error:?}",
+        );
+        assert_eq!(manager_rows(&db), 0, "a refused manager writes nothing");
+    }
+
+    #[test]
+    fn a_pool_manager_requires_an_existing_exchange() {
+        let db = write_db();
+        let error = db
+            .upsert_pool_manager(MANAGER, 8453, "uniswap_v4", Some(STATE_VIEW), 9999)
+            .unwrap_err();
+        assert!(
+            matches!(error, DbError::MissingRow(ref message) if message.contains("9999")),
+            "expected MissingRow, got {error:?}",
+        );
+        assert_eq!(manager_rows(&db), 0, "a refused manager writes nothing");
+    }
+
+    #[test]
+    fn a_pool_manager_upsert_stays_idempotent_and_updates_in_place() {
+        let db = write_db();
+        let exchange = db
+            .upsert_exchange(8453, "uniswap_v4", FACTORY, None)
+            .unwrap();
+        let other_state_view = address!("0x0000000000000000000000000000000000000002");
+
+        let first = db
+            .upsert_pool_manager(MANAGER, 8453, "uniswap_v4", Some(STATE_VIEW), exchange.id)
+            .unwrap();
+        let second = db
+            .upsert_pool_manager(
+                MANAGER,
+                8453,
+                "uniswap_v4",
+                Some(other_state_view),
+                exchange.id,
+            )
+            .unwrap();
+        let third = db
+            .upsert_pool_manager(
+                MANAGER,
+                8453,
+                "uniswap_v4",
+                Some(other_state_view),
+                exchange.id,
+            )
+            .unwrap();
+
+        assert_eq!(second.id, first.id, "the upsert keeps one row per identity");
+        assert_eq!(second.state_view, Some(other_state_view));
+        assert_eq!(first.address.to_checksum(None), MANAGER.to_checksum(None));
+        assert_eq!(first.kind, "uniswap_v4");
+        assert_eq!(third, second, "identical recall is a no-op");
+        assert_eq!(manager_rows(&db), 1);
+    }
+
+    /// Exclusive maintenance and the configuration capability exclude each
+    /// other in both acquisition orders: a maintenance reshaping a file never
+    /// has a configuration writer inside it, and a live writer refuses it.
+    #[test]
+    fn the_capability_and_exclusive_maintenance_exclude_each_other() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("config.db");
+        crate::ops::create_new_database(&database).unwrap();
+
+        let maintenance = crate::maintenance::MaintenanceGuard::acquire(&database).unwrap();
+        assert!(
+            matches!(
+                ExchangeConfigWriter::open(&database),
+                Err(DbError::MaintenanceHeld { .. })
+            ),
+            "a configuration writer is refused while maintenance is exclusive",
+        );
+        drop(maintenance);
+
+        let writer = ExchangeConfigWriter::open(&database).unwrap();
+        assert!(
+            matches!(
+                crate::maintenance::MaintenanceGuard::acquire(&database),
+                Err(DbError::MaintenanceHeld { .. })
+            ),
+            "maintenance is refused while a configuration writer holds",
+        );
+        let row = writer
+            .upsert_exchange(1, "uniswap_v3", FACTORY, None)
+            .unwrap();
+        assert_eq!(row.chain_id, 1);
+        drop(writer);
+        drop(crate::maintenance::MaintenanceGuard::acquire(&database).unwrap());
+    }
+
+    #[test]
+    fn an_in_memory_target_is_refused_at_the_boundary() {
+        let error = ExchangeConfigWriter::open(Path::new(":memory:"))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(
+                error,
+                DbError::Io(ref io) if io.kind() == std::io::ErrorKind::InvalidInput
+            ),
+            "expected the :memory: refusal, got {error:?}",
+        );
+        assert!(
+            !std::env::current_dir()
+                .unwrap()
+                .join(":memory:.maintenance.lock")
+                .exists(),
+            "a refused target leaves no fence artifact behind",
+        );
+    }
+
+    /// Every configuration operation reaches the file the capability names, and
+    /// a separate read handle observes the rows it committed.
+    #[test]
+    fn the_capability_writes_a_file_a_reader_observes() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("config.db");
+        crate::ops::create_new_database(&database).unwrap();
+        let writer = ExchangeConfigWriter::open(&database).unwrap();
+        assert_eq!(writer.database(), database.canonicalize().unwrap());
+
+        let exchange = writer
+            .upsert_exchange(8453, "uniswap_v4", FACTORY, Some(DEPLOYER))
+            .unwrap();
+        writer.set_exchange_active(exchange.id, true).unwrap();
+        let manager = writer
+            .upsert_pool_manager(MANAGER, 8453, "uniswap_v4", Some(STATE_VIEW), exchange.id)
+            .unwrap();
+        drop(writer);
+
+        let (reader, _state) = DegenbotDb::open(&database).unwrap();
+        let fetched = reader.fetch_exchange(exchange.id).unwrap().unwrap();
+        assert!(fetched.active, "activation reached the file");
+        assert_eq!(
+            stored_cursor(&reader, exchange.id),
+            (None, Some("cold_boot".to_string())),
+        );
+        assert_eq!(
+            reader
+                .fetch_pool_manager_id_by_address(8453, &MANAGER.to_checksum(None))
+                .unwrap(),
+            Some(manager.id),
+        );
+    }
+}

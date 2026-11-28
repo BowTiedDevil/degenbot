@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from degenbot.db import db_set_exchange_active, db_upgrade_database, db_upsert_exchange
+from degenbot.db import ExchangeConfigWriter, db_upgrade_database
 from degenbot.updater import CancelHandle, run_pool_update
 
 if TYPE_CHECKING:
@@ -32,14 +32,15 @@ UNROUTABLE_RPC = "http://127.0.0.1:1"
 def _db_with_pending_work(path: pathlib.Path) -> pathlib.Path:
     """A migrated DB holding one ACTIVE `uniswap_v3` exchange behind the target."""
     db_upgrade_database(str(path))
-    exchange = db_upsert_exchange(
-        database_path=str(path),
+    writer = ExchangeConfigWriter(str(path))
+    exchange = writer.upsert_exchange(
         chain_id=CHAIN_ID,
         name="uniswap_v3",
         factory=UNISWAP_V3_FACTORY,
         deployer=None,
     )
-    db_set_exchange_active(str(path), exchange_id=exchange.id, active=True)
+    writer.set_exchange_active(exchange_id=exchange.id, active=True)
+    del writer
     return path
 
 

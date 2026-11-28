@@ -1,7 +1,7 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a-M1.7g; the remaining M1.7 exchange-configuration and fixture/bench writers, and M1.8, and M2, pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7g `BQMZ3Y`.) Builds on
+**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a-M1.7h; the remaining M1.7 Aave fixture-tool and facade/bench writers, and M1.8, and M2, pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7h `JO7KI6`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
@@ -26,9 +26,14 @@ pool creation and cursor advancement to atomic backfill chunks (M1.7g): one requ
 chunk through `PoolBackfillWriter`, the rows a `PoolCreated` batch decoded and the range end it
 reached commit or roll back together, an empty batch advances through an empty chunk rather than
 returning without moving, and the raw pool-upsert and standalone exchange-stamp doors are retired
-with no shims. What remains of milestone one: the rest of **M1.7** converts the exchange and
-pool-manager configuration writers, the fixture tools its cards name, and the facade benches;
-**M1.8** deletes the raw production API and closes the milestone-one gates.
+with no shims. M1.7h moved exchange and pool-manager configuration to one typed capability:
+`ExchangeConfigWriter` owns a write handle and the shared maintenance hold, writes each operation
+in one transaction, creates exchanges at a `cold_boot` start with no marker, and activates them
+through a cursor state machine that keeps a resumable claim and refuses ambiguous or inconsistent
+progress instead of resetting it — with the three raw configuration functions retired and the
+fixtures' direct origin SQL gone. What remains of milestone one: the rest of **M1.7** converts the
+Aave fixture tools its cards name and the facade benches; **M1.8** deletes the raw production API
+and closes the milestone-one gates.
 
 Continuous sync is the only part of this record outside milestone one: D5 (exact one-block
 progress with bounded evidence), D6 (recovery evidence bounded by the finalized watermark), the

@@ -26,12 +26,10 @@ from contextlib import closing
 
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.db import (
+    ExchangeConfigWriter,
     db_apply_v3_pool_chunk,
     db_apply_v4_pool_chunk,
-    db_set_exchange_active,
     db_upgrade_database,
-    db_upsert_exchange,
-    db_upsert_pool_manager,
 )
 from degenbot.types.chain import ChecksummedAddress
 from degenbot.updater import V3PoolRowInput, V4PoolRowInput
@@ -64,15 +62,10 @@ def _checkpoint(path: pathlib.Path) -> None:
 
 def _seed_exchange(path: pathlib.Path, name: str, factory: str) -> int:
     """Get-or-create + activate an exchange row at its cold-boot cursor."""
-    exchange = db_upsert_exchange(str(path), CHAIN, name, factory, None)
-    db_set_exchange_active(str(path), exchange_id=exchange.id, active=True)
-    with closing(sqlite3.connect(path)) as connection:
-        connection.execute(
-            "UPDATE exchanges SET cursor_origin = 'cold_boot', last_update_block = NULL "
-            "WHERE id = ?",
-            (exchange.id,),
-        )
-        connection.commit()
+    writer = ExchangeConfigWriter(str(path))
+    exchange = writer.upsert_exchange(chain_id=CHAIN, name=name, factory=factory, deployer=None)
+    writer.set_exchange_active(exchange_id=exchange.id, active=True)
+    del writer
     return exchange.id
 
 
@@ -114,9 +107,15 @@ def _build_v4(path: pathlib.Path) -> None:
     path.unlink(missing_ok=True)
     db_upgrade_database(str(path))
     exchange_id = _seed_exchange(path, "uniswap_v4", V4_POOL_MANAGER_ADDRESS)
-    db_upsert_pool_manager(
-        str(path), V4_POOL_MANAGER_ADDRESS, CHAIN, "uniswap_v4", None, exchange_id
+    writer = ExchangeConfigWriter(str(path))
+    writer.upsert_pool_manager(
+        address=V4_POOL_MANAGER_ADDRESS,
+        chain=CHAIN,
+        kind="uniswap_v4",
+        state_view=None,
+        exchange_id=exchange_id,
     )
+    del writer
     db_apply_v4_pool_chunk(
         str(path),
         CHAIN,

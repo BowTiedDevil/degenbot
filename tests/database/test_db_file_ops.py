@@ -13,12 +13,12 @@ import pytest
 
 from degenbot.db import (
     DatabaseChainReader,
+    ExchangeConfigWriter,
     db_backup_database,
     db_compact_database,
     db_heal_database,
     db_schema_version,
     db_upgrade_database,
-    db_upsert_exchange,
 )
 from tests.helpers.database import sqlite_connection
 from tests.helpers.fake_head_node import FakeHeadNode
@@ -196,13 +196,14 @@ def test_heal_round_trips_through_seam(
     db_upgrade_database(str(db_path))
     _mark_legacy(db_path)
 
-    row = db_upsert_exchange(
-        database_path=str(db_path),
+    writer = ExchangeConfigWriter(str(db_path))
+    row = writer.upsert_exchange(
         chain_id=1,
         name="uniswap_v2",
         factory="0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f",
         deployer=None,
     )
+    del writer
     report = db_heal_database(str(db_path))
 
     assert report["old_state"] == "legacy_alembic"

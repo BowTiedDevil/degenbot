@@ -10,13 +10,11 @@ from contextlib import closing
 
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.db import (
+    ExchangeConfigWriter,
     db_apply_v2_pool_chunk,
     db_apply_v3_pool_chunk,
     db_apply_v4_pool_chunk,
-    db_set_exchange_active,
     db_upgrade_database,
-    db_upsert_exchange,
-    db_upsert_pool_manager,
 )
 from degenbot.pathfinding import PoolKind, build_path_graph
 from degenbot.updater import V2PoolRowInput, V3PoolRowInput, V4PoolRowInput
@@ -45,15 +43,10 @@ def _addr(value: str) -> str:
 
 def _seed_exchange(name: str, factory: str) -> int:
     """Get-or-create + activate an exchange row at its cold-boot cursor."""
-    exchange = db_upsert_exchange(str(DB_PATH), CHAIN, name, factory, None)
-    db_set_exchange_active(str(DB_PATH), exchange_id=exchange.id, active=True)
-    with closing(sqlite3.connect(DB_PATH)) as connection:
-        connection.execute(
-            "UPDATE exchanges SET cursor_origin = 'cold_boot', last_update_block = NULL "
-            "WHERE id = ?",
-            (exchange.id,),
-        )
-        connection.commit()
+    writer = ExchangeConfigWriter(str(DB_PATH))
+    exchange = writer.upsert_exchange(chain_id=CHAIN, name=name, factory=factory, deployer=None)
+    writer.set_exchange_active(exchange_id=exchange.id, active=True)
+    del writer
     return exchange.id
 
 
@@ -98,14 +91,15 @@ def _build_db() -> None:
             V3PoolRowInput(_addr("0xBbBb000000000000000000000000000000000007"), WETH, USDC, 3, 100),
         ],
     )
-    db_upsert_pool_manager(
-        str(DB_PATH),
-        V4_MANAGER,
-        CHAIN,
-        "uniswap_v4",
-        _addr("0x0000000000000000000000000000000000000001"),
-        exchanges["uniswap_v4"][0],
+    writer = ExchangeConfigWriter(str(DB_PATH))
+    writer.upsert_pool_manager(
+        address=V4_MANAGER,
+        chain=CHAIN,
+        kind="uniswap_v4",
+        state_view=_addr("0x0000000000000000000000000000000000000001"),
+        exchange_id=exchanges["uniswap_v4"][0],
     )
+    del writer
     db_apply_v4_pool_chunk(
         str(DB_PATH),
         CHAIN,

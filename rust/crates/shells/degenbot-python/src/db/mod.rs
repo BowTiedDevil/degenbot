@@ -15,6 +15,7 @@ pub mod aave_analysis;
 pub mod chain_reader;
 pub mod discovery;
 pub mod discovery_read;
+pub mod exchange_config;
 pub mod observation;
 pub mod pool_chunk;
 pub mod pool_read;
@@ -276,12 +277,14 @@ pub mod db {
     #[pymodule_export]
     use super::discovery_read::PyDiscoveryPoolRow;
 
-    // Discovery seam: the exchange configuration writers + the pool-row inputs.
+    // Discovery seam: the pool-row inputs.
     #[pymodule_export]
-    use super::discovery::{
-        db_set_exchange_active, db_upsert_exchange, db_upsert_pool_manager, PyV2PoolRowInput,
-        PyV3PoolRowInput, PyV4PoolRowInput,
-    };
+    use super::discovery::{PyV2PoolRowInput, PyV3PoolRowInput, PyV4PoolRowInput};
+
+    // Exchange/pool-manager configuration: the one participant-guarded write
+    // capability (ADR-111 D3, ADR-112 D9).
+    #[pymodule_export]
+    use super::exchange_config::PyExchangeConfigWriter;
 
     // Pool chunk seam: ONE forward chunk per door, rows and cursor committed
     // together (ADR-111 D3/D4, ADR-112 D5/D6).

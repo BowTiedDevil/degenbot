@@ -23,6 +23,12 @@ the rows a ``PoolCreated`` batch decoded and the range end it reached commit or
 roll back together, through the same ``PoolBackfillWriter`` capability the
 native pool updater uses (ADR-111 D3/D4, ADR-112 D5/D6).
 
+Exchange and pool-manager configuration goes through ``ExchangeConfigWriter``,
+the one participant-guarded write capability over those rows: it owns its database
+handle and the shared maintenance hold for its lifetime, writes each operation in
+one transaction, and leaves every exchange it creates or activates resumable
+(ADR-111 D3, ADR-112 D9).
+
 The classes are ADR-005 ``Py*`` aliases / ``*Row``/``*RowInput`` types.
 
 This is the sole Python database mirror: it owns the Rust-backed row types and
@@ -38,6 +44,7 @@ from degenbot._ffi.db import (
     DatabaseSnapshot,
     DebtPositionData,
     DiscoveryPoolRow,
+    ExchangeConfigWriter,
     ExchangeRow,
     LiquidityPoolRow,
     PoolManagerRow,
@@ -52,10 +59,7 @@ from degenbot._ffi.db import (
     db_heal_database,
     db_inspect_schema_state,
     db_schema_version,
-    db_set_exchange_active,
     db_upgrade_database,
-    db_upsert_exchange,
-    db_upsert_pool_manager,
 )
 
 __all__ = [
@@ -66,6 +70,7 @@ __all__ = [
     "DebtPositionData",
     "DiscoveryPoolRow",
     "Erc20TokenRow",
+    "ExchangeConfigWriter",
     "ExchangeRow",
     "LiquidityPoolRow",
     "PoolManagerRow",
@@ -80,8 +85,5 @@ __all__ = [
     "db_heal_database",
     "db_inspect_schema_state",
     "db_schema_version",
-    "db_set_exchange_active",
     "db_upgrade_database",
-    "db_upsert_exchange",
-    "db_upsert_pool_manager",
 ]

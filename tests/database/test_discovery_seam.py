@@ -26,13 +26,11 @@ from degenbot.abi import encode as abi_encode
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.db import (
     DatabaseChainReader,
+    ExchangeConfigWriter,
     ExchangeRow,
     db_advance_pool_cursor,
     db_apply_v2_pool_chunk,
-    db_set_exchange_active,
     db_upgrade_database,
-    db_upsert_exchange,
-    db_upsert_pool_manager,
 )
 from degenbot.types.rpc_types import LogReceipt
 from degenbot.updater import V2PoolRowInput, V3PoolRowInput, V4PoolRowInput
@@ -185,14 +183,15 @@ def _seed_db(db_path: pathlib.Path) -> tuple[int, int]:
         name="uniswap_v4",
         factory=V2_POOL_MANAGER_ADDRESS,
     )
-    pool_manager = db_upsert_pool_manager(
-        database_path=str(db_path),
+    writer = ExchangeConfigWriter(str(db_path))
+    pool_manager = writer.upsert_pool_manager(
         address=V2_POOL_MANAGER_ADDRESS,
         chain=CHAIN,
         kind="uniswap_v4",
         state_view=None,
         exchange_id=exchange_v4.id,
     )
+    del writer
     return exchange.id, pool_manager.id
 
 
@@ -639,11 +638,13 @@ def test_rows_and_range_end_land_together(seeded_db: pathlib.Path) -> None:
 
 
 # ---------------------------------------------------------------------
-# Exchange write substrate.
-# Round-trips the three PyO3 seams over a fresh Alembic-stamped DB:
-# `db_upsert_exchange` → `ExchangeRow` (`active=False`); `db_set_exchange_active`
-# flips active + a `DatabaseChainReader` reads it back; `db_upsert_pool_manager`
-# round-trips + is idempotent.
+# Exchange and pool-manager configuration.
+# Round-trips the one configuration capability over a fresh DB:
+# `ExchangeConfigWriter.upsert_exchange` → an `ExchangeRow` born `cold_boot`
+# and inactive; `set_exchange_active` leaving it resumable (or refusing an
+# ambiguous stored cursor) and a `DatabaseChainReader` reading the flag back;
+# `upsert_pool_manager` round-tripping, staying idempotent, and refusing an
+# exchange on another chain.
 
 FACTORY: ChecksummedAddress = get_checksum_address("0x" + "f" * 40)
 DEPLOYER: ChecksummedAddress = get_checksum_address("0x" + "d" * 40)
@@ -651,121 +652,206 @@ POOL_MANAGER: ChecksummedAddress = get_checksum_address("0x" + "b" * 40)
 STATE_VIEW: ChecksummedAddress = get_checksum_address("0x" + "e" * 40)
 
 
-def test_db_upsert_exchange_inserts_active_false_and_is_idempotent(
-    tmp_path: pathlib.Path,
-) -> None:
-    """`db_upsert_exchange` inserts a new row with `active=False`,
-    `last_update_block=None`, factory/deployer round-tripping; the second call
-    returns the SAME id (no new insert) with factory/deployer unchanged."""
-    db_path = tmp_path / "exchange.db"
+def _config_writer(db_path: pathlib.Path) -> ExchangeConfigWriter:
+    """A configuration capability over a fresh DB, its schema created first."""
     db_upgrade_database(str(db_path))
     db_path.chmod(0o644)
+    return ExchangeConfigWriter(str(db_path))
 
-    row = db_upsert_exchange(
-        database_path=str(db_path),
+
+def _active(db_path: pathlib.Path, exchange_id: int) -> bool:
+    """The exchange's stored `active` flag, read back raw."""
+    with sqlite_connection(db_path) as connection:
+        (active,) = connection.execute(
+            "SELECT active FROM exchanges WHERE id = ?",
+            (exchange_id,),
+        ).fetchone()
+    return bool(active)
+
+
+def _store_cursor(
+    db_path: pathlib.Path,
+    exchange_id: int,
+    marker: int | None,
+    origin: str | None,
+) -> None:
+    """Write a pre-cutover stored claim, which no configuration door produces."""
+    with sqlite_connection(db_path) as connection:
+        connection.execute(
+            "UPDATE exchanges SET last_update_block = ?, cursor_origin = ? WHERE id = ?",
+            (marker, origin, exchange_id),
+        )
+
+
+def _manager_count(db_path: pathlib.Path) -> int:
+    with sqlite_connection(db_path) as connection:
+        (count,) = connection.execute("SELECT COUNT(*) FROM pool_managers").fetchone()
+    return count
+
+
+def test_a_new_exchange_is_born_resumable(tmp_path: pathlib.Path) -> None:
+    """Creation states `active=False`, no marker, and the `cold_boot` origin:
+    the exchange a fixture or an operator creates can be chunked from block 1
+    without any direct cursor write."""
+    db_path = tmp_path / "exchange.db"
+    writer = _config_writer(db_path)
+
+    row = writer.upsert_exchange(
         chain_id=CHAIN,
         name="uniswap_v3",
         factory=FACTORY,
         deployer=DEPLOYER,
     )
+    del writer
+
     assert row.chain_id == CHAIN
     assert row.name == "uniswap_v3"
     assert row.active is False
     assert row.last_update_block is None
     assert row.factory == FACTORY
     assert row.deployer == DEPLOYER
+    assert _cursor(db_path, row.id) == (None, "cold_boot")
 
-    first_id = row.id
 
-    # second call — even with different factory/deployer args — must return the
-    # SAME id, factory/deployer UNCHANGED (no new insert; `active` not touched).
-    row2 = db_upsert_exchange(
-        database_path=str(db_path),
+def test_an_existing_exchange_keeps_its_cursor(tmp_path: pathlib.Path) -> None:
+    """The second call returns the SAME id — even with different factory and
+    deployer arguments — and never rewrites the stored resume claim."""
+    db_path = tmp_path / "exchange_idempotent.db"
+    writer = _config_writer(db_path)
+    first = writer.upsert_exchange(
+        chain_id=CHAIN,
+        name="uniswap_v3",
+        factory=FACTORY,
+        deployer=DEPLOYER,
+    )
+    _store_cursor(db_path, first.id, 19_000_000, "forward")
+
+    second = writer.upsert_exchange(
         chain_id=CHAIN,
         name="uniswap_v3",
         factory=get_checksum_address("0x" + "0" * 40),
         deployer=None,
     )
-    assert row2.id == first_id
-    assert row2.factory == FACTORY
-    assert row2.deployer == DEPLOYER
-    assert row2.active is False
+    del writer
+
+    assert second.id == first.id
+    assert second.factory == FACTORY
+    assert second.deployer == DEPLOYER
+    assert second.active is False
+    assert _cursor(db_path, first.id) == (19_000_000, "forward")
 
 
-def test_db_set_exchange_active_flips_and_a_reader_reads_it_back(
+def test_activation_flips_the_flag_for_a_reader(
     tmp_path: pathlib.Path,
     node: FakeHeadNode,
 ) -> None:
-    """`db_set_exchange_active` flips active false→true→false; every reader
-    read is a fresh session over a new WAL snapshot."""
+    """`set_exchange_active` flips active false→true→false; every reader read is
+    a fresh session over a new WAL snapshot, and the cold-boot cursor it accepts
+    is left exactly as it was."""
     db_path = tmp_path / "exchange_active.db"
-    db_upgrade_database(str(db_path))
-    db_path.chmod(0o644)
-
-    row = db_upsert_exchange(
-        database_path=str(db_path),
+    writer = _config_writer(db_path)
+    row = writer.upsert_exchange(
         chain_id=CHAIN,
         name="uniswap_v2",
         factory=FACTORY,
         deployer=None,
     )
-    assert row.active is False
 
-    db_set_exchange_active(
-        database_path=str(db_path),
-        exchange_id=row.id,
-        active=True,
-    )
+    writer.set_exchange_active(exchange_id=row.id, active=True)
     fetched = _reader(db_path, CHAIN, node).get_exchange(row.id)
     assert fetched is not None
     assert fetched.active is True
+    assert _cursor(db_path, row.id) == (None, "cold_boot")
 
-    db_set_exchange_active(
-        database_path=str(db_path),
-        exchange_id=row.id,
-        active=False,
-    )
+    writer.set_exchange_active(exchange_id=row.id, active=False)
+    del writer
     fetched = _reader(db_path, CHAIN, node).get_exchange(row.id)
     assert fetched is not None
     assert fetched.active is False
+    assert _cursor(db_path, row.id) == (None, "cold_boot")
 
 
-def test_db_set_exchange_active_missing_id_raises_value_error(
-    tmp_path: pathlib.Path,
-) -> None:
+def test_activation_makes_a_never_written_row_resumable(tmp_path: pathlib.Path) -> None:
+    """A legacy row that claimed nothing at all is REPAIRED: activation stamps
+    the `cold_boot` origin beside the flag, and the exchange's first chunk then
+    runs."""
+    db_path = tmp_path / "exchange_legacy.db"
+    writer = _config_writer(db_path)
+    row = writer.upsert_exchange(
+        chain_id=CHAIN,
+        name="uniswap_v3",
+        factory=FACTORY,
+        deployer=None,
+    )
+    _store_cursor(db_path, row.id, None, None)
+
+    writer.set_exchange_active(exchange_id=row.id, active=True)
+    del writer
+
+    assert _active(db_path, row.id) is True
+    assert _cursor(db_path, row.id) == (None, "cold_boot")
+    db_advance_pool_cursor(
+        database_path=str(db_path),
+        chain_id=CHAIN,
+        exchange_id=row.id,
+        first_block=1,
+        terminal_block=10,
+    )
+    assert _cursor(db_path, row.id) == (10, "forward")
+
+
+def test_activation_refuses_an_ambiguous_legacy_cursor(tmp_path: pathlib.Path) -> None:
+    """A stamped marker with no carried claim is ambiguous progress: activation
+    raises rather than guessing, and neither the flag nor the cursor moves.
+    Deactivation still succeeds and preserves the cursor for the reset."""
+    db_path = tmp_path / "exchange_ambiguous.db"
+    writer = _config_writer(db_path)
+    row = writer.upsert_exchange(
+        chain_id=CHAIN,
+        name="uniswap_v3",
+        factory=FACTORY,
+        deployer=None,
+    )
+    _store_cursor(db_path, row.id, 123, None)
+
+    with pytest.raises(ValueError, match="administrative cursor reset"):
+        writer.set_exchange_active(exchange_id=row.id, active=True)
+
+    assert _active(db_path, row.id) is False
+    assert _cursor(db_path, row.id) == (123, None)
+
+    writer.set_exchange_active(exchange_id=row.id, active=False)
+    del writer
+    assert _active(db_path, row.id) is False
+    assert _cursor(db_path, row.id) == (123, None)
+
+
+def test_activation_missing_id_raises_value_error(tmp_path: pathlib.Path) -> None:
     """A nonexistent `exchange_id` surfaces the `DbError::MissingRow` as a
     `ValueError`."""
     db_path = tmp_path / "exchange_missing.db"
-    db_upgrade_database(str(db_path))
-    db_path.chmod(0o644)
+    writer = _config_writer(db_path)
 
     with pytest.raises(ValueError, match="9999"):
-        db_set_exchange_active(
-            database_path=str(db_path),
-            exchange_id=9999,
-            active=True,
-        )
+        writer.set_exchange_active(exchange_id=9999, active=True)
+    with pytest.raises(ValueError, match="9999"):
+        writer.set_exchange_active(exchange_id=9999, active=False)
+    del writer
 
 
-def test_db_upsert_pool_manager_round_trips_and_is_idempotent(
-    tmp_path: pathlib.Path,
-) -> None:
-    """`db_upsert_pool_manager` inserts, updates `state_view` in place (same id),
+def test_a_pool_manager_round_trips_and_is_idempotent(tmp_path: pathlib.Path) -> None:
+    """`upsert_pool_manager` inserts, updates `state_view` in place (same id),
     and is a no-op on identical recall."""
     db_path = tmp_path / "pool_manager.db"
-    db_upgrade_database(str(db_path))
-    db_path.chmod(0o644)
-
-    exchange = db_upsert_exchange(
-        database_path=str(db_path),
+    writer = _config_writer(db_path)
+    exchange = writer.upsert_exchange(
         chain_id=CHAIN,
         name="uniswap_v4",
         factory=POOL_MANAGER,
         deployer=None,
     )
 
-    first = db_upsert_pool_manager(
-        database_path=str(db_path),
+    first = writer.upsert_pool_manager(
         address=POOL_MANAGER,
         chain=CHAIN,
         kind="uniswap_v4",
@@ -778,49 +864,69 @@ def test_db_upsert_pool_manager_round_trips_and_is_idempotent(
     assert first.state_view == STATE_VIEW
     assert first.exchange_id == exchange.id
 
-    # re-call with a changed state_view — same id, state_view updated.
     other_state_view: ChecksummedAddress = get_checksum_address("0x" + "a" * 40)
-    second = db_upsert_pool_manager(
-        database_path=str(db_path),
+    second = writer.upsert_pool_manager(
         address=POOL_MANAGER,
         chain=CHAIN,
         kind="uniswap_v4",
         state_view=other_state_view,
         exchange_id=exchange.id,
     )
+    third = writer.upsert_pool_manager(
+        address=POOL_MANAGER,
+        chain=CHAIN,
+        kind="uniswap_v4",
+        state_view=other_state_view,
+        exchange_id=exchange.id,
+    )
+    del writer
+
     assert second.id == first.id
     assert second.state_view == other_state_view
-
-    # identical recall — unchanged.
-    third = db_upsert_pool_manager(
-        database_path=str(db_path),
-        address=POOL_MANAGER,
-        chain=CHAIN,
-        kind="uniswap_v4",
-        state_view=other_state_view,
-        exchange_id=exchange.id,
-    )
     assert third.id == first.id
-    assert third.state_view == other_state_view
+    assert _manager_count(db_path) == 1
+
+
+def test_a_pool_manager_refuses_an_exchange_on_another_chain(tmp_path: pathlib.Path) -> None:
+    """A manager row names one chain's exchange: a cross-chain exchange raises
+    and writes no manager row."""
+    db_path = tmp_path / "pool_manager_cross_chain.db"
+    writer = _config_writer(db_path)
+    exchange = writer.upsert_exchange(
+        chain_id=CHAIN,
+        name="uniswap_v4",
+        factory=POOL_MANAGER,
+        deployer=None,
+    )
+
+    with pytest.raises(ValueError, match="belongs to chain"):
+        writer.upsert_pool_manager(
+            address=POOL_MANAGER,
+            chain=8453,
+            kind="uniswap_v4",
+            state_view=STATE_VIEW,
+            exchange_id=exchange.id,
+        )
+    del writer
+
+    assert _manager_count(db_path) == 0
 
 
 def test_get_exchange_by_name_returns_the_row_and_none_when_missing(
     tmp_path: pathlib.Path,
     node: FakeHeadNode,
 ) -> None:
-    """`db_upsert_exchange` then a reader's by-name lookup returns the row;
-    a missing name returns None; the lookup is scoped by chain_id."""
+    """A written exchange is readable by name; a missing name returns None; the
+    lookup is scoped by chain_id."""
     db_path = tmp_path / "exchange_by_name.db"
-    db_upgrade_database(str(db_path))
-    db_path.chmod(0o644)
-
-    inserted = db_upsert_exchange(
-        database_path=str(db_path),
+    writer = _config_writer(db_path)
+    inserted = writer.upsert_exchange(
         chain_id=CHAIN,
         name="uniswap_v2",
         factory=FACTORY,
         deployer=None,
     )
+    del writer
 
     fetched = _reader(db_path, CHAIN, node).get_exchange_by_name("uniswap_v2")
     assert fetched is not None

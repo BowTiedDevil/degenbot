@@ -30,6 +30,36 @@ pub enum DbError {
     #[error("required row not found: {0}")]
     MissingRow(String),
 
+    /// An exchange's stored cursor is ambiguous or inconsistent, so activation
+    /// would have to guess a position or erase recorded progress. The pair is
+    /// named in `state` (`last_update_block=… cursor_origin=…`) and nothing was
+    /// written: only an administrative reset may resolve it (ADR-111 D3).
+    #[error("exchange {exchange_id} requires an administrative cursor reset ({state})")]
+    CursorResetRequired {
+        /// The `exchanges.id` whose resume claim cannot be accepted.
+        exchange_id: i64,
+        /// The stored pair, rendered for the operator.
+        state: String,
+    },
+
+    /// A `pool_managers` write named an exchange on another chain. A manager row
+    /// is a per-chain singleton, so this would join pools across chains; nothing
+    /// was written.
+    #[error(
+        "pool manager {address} names exchange {exchange_id}, which belongs to chain \
+         {exchange_chain}, not chain {chain}"
+    )]
+    ExchangeChainMismatch {
+        /// The manager address as it would be stored (EIP-55 checksummed).
+        address: String,
+        /// The chain the manager row was being written for.
+        chain: i64,
+        /// The exchange the caller named.
+        exchange_id: i64,
+        /// The chain that exchange actually belongs to.
+        exchange_chain: i64,
+    },
+
     /// A `pools.kind` discriminator the unified-pools edge load cannot place —
     /// a V4 kind (V4 pools live in `managed_pools`, not `pools`), or a kind the
     /// pool-family taxonomy does not know. Refused instead of dropped so a

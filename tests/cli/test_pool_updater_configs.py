@@ -7,7 +7,7 @@ from typing import get_type_hints
 import pytest
 
 from degenbot.checksum_cache import get_checksum_address
-from degenbot.db import ExchangeRow, db_upsert_exchange, db_upsert_pool_manager
+from degenbot.db import ExchangeConfigWriter, ExchangeRow
 from degenbot.updater.pool_updater_configs import (
     PoolUpdateRequest,
     V2PoolUpdateConfig,
@@ -25,21 +25,21 @@ class _FakeProvider:
 
 
 def test_pool_updater_requests_accept_rust_backed_rows(tmp_path: Path) -> None:
-    exchange = db_upsert_exchange(
-        database_path=str(tmp_path / "updater.db"),
+    writer = ExchangeConfigWriter(str(tmp_path / "updater.db"))
+    exchange = writer.upsert_exchange(
         chain_id=1,
         name="test_exchange",
         factory=get_checksum_address("0x" + "f" * 40),
         deployer=None,
     )
-    manager = db_upsert_pool_manager(
-        database_path=str(tmp_path / "updater.db"),
+    manager = writer.upsert_pool_manager(
         address=get_checksum_address("0x" + "e" * 40),
         chain=1,
         kind="uniswap_v4",
         state_view=None,
         exchange_id=exchange.id,
     )
+    del writer
     request = PoolUpdateRequest(
         provider=_FakeProvider(),
         start_block=1,

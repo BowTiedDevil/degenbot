@@ -7,14 +7,12 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from degenbot.db import (
+    ExchangeConfigWriter,
     ExchangeRow,
     db_apply_v2_pool_chunk,
     db_apply_v3_pool_chunk,
     db_apply_v4_pool_chunk,
-    db_set_exchange_active,
     db_upgrade_database,
-    db_upsert_exchange,
-    db_upsert_pool_manager,
 )
 from degenbot.updater import V2PoolRowInput, V3PoolRowInput, V4PoolRowInput
 
@@ -43,33 +41,23 @@ def seed_active_exchange(
     name: str,
     factory: str = ZERO_ADDRESS,
 ) -> ExchangeRow:
-    """Get-or-create an exchange row, activate it, and state its cold-boot cursor.
+    """Get-or-create an exchange row and activate it at its cold-boot cursor.
 
-    A row with no processed range claims no position yet, so the fixture states
-    the `cold_boot` origin and the empty marker the first chunk continues from.
-    Exchange activation owns that write in production (the pool chunk doors only
-    ever advance a resumable cursor), so the fixture states the precondition
-    directly rather than through a write seam that no longer exists. Returns the
-    activated row.
+    Creation states the bootstrap origin and no position, and activation accepts
+    that pair: the exchange is resumable from block 1 by construction, so the
+    first chunk a fixture lands needs no direct cursor write. The capability's
+    hold is released before returning, because a later maintenance operation in
+    the same process is refused while it lives. Returns the activated row.
     """
-    exchange = db_upsert_exchange(
-        database_path=str(database_path),
+    writer = ExchangeConfigWriter(str(database_path))
+    exchange = writer.upsert_exchange(
         chain_id=chain_id,
         name=name,
         factory=factory,
         deployer=None,
     )
-    db_set_exchange_active(
-        database_path=str(database_path),
-        exchange_id=exchange.id,
-        active=True,
-    )
-    with sqlite_connection(database_path) as connection:
-        connection.execute(
-            "UPDATE exchanges SET cursor_origin = 'cold_boot', last_update_block = NULL "
-            "WHERE id = ?",
-            (exchange.id,),
-        )
+    writer.set_exchange_active(exchange_id=exchange.id, active=True)
+    del writer
     return exchange
 
 
@@ -173,14 +161,15 @@ def seed_v4_topology(
     """
     db_upgrade_database(str(database_path))
     exchange_id = seed_active_exchange(database_path, chain_id=chain_id, name=exchange_name).id
-    db_upsert_pool_manager(
-        database_path=str(database_path),
+    writer = ExchangeConfigWriter(str(database_path))
+    writer.upsert_pool_manager(
         address=pool_manager_address,
         chain=chain_id,
         kind="uniswap_v4",
         state_view=None,
         exchange_id=exchange_id,
     )
+    del writer
     db_apply_v4_pool_chunk(
         database_path=str(database_path),
         chain_id=chain_id,
