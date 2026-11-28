@@ -2,9 +2,10 @@
 //! span against the configured live node, or run the drift gate.
 //!
 //! The recorder wraps the live endpoint in the recording transport
-//! (`degenbot-rpc`'s `cassette` module) and drives the updaters' real fetch
-//! surface — one pool-updater chunk (the `PoolCreated` fetch plus the
-//! whole-chain V3 liquidity scan) or one Aave market chunk — plus the
+//! (`degenbot-rpc`'s `cassette` module) and drives the updaters' real forward
+//! backfill surface — one pool-updater run (the `PoolCreated` fetch, the
+//! whole-chain V3 liquidity scan, one run-scoped `eth_chainId` binding, and the
+//! authoritative latest/finalized pair) or one Aave market run — plus the
 //! ancillary `eth_chainId`/`eth_blockNumber` round trips. The
 //! cassette is flushed with the recorder's canonical writer; the same writer
 //! is what the drift gate (`--check`, and the `degenbot-rpc` corpus test)
@@ -42,11 +43,16 @@
 //!     ... --kind aave --pool 0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2 \
 //!         --from 26130440 --to 26130445 --out tests/fixtures/cassettes/…
 //!
-//! The `--kind pool` capture is the REAL `run_pool_update` chunk loop over a
-//! freshly seeded temp DB, so the cassette holds everything the run asks: the
-//! fetch surface PLUS the pre-commit gate's tick/bitmap reads at the chunk end
-//! (the gate runs on every chunk). Those gate entries are what the negative
-//! probes mutate.
+//! The `--kind pool` capture is the REAL forward backfill
+//! (`run_pool_backfill_on_db`) over a freshly seeded temp DB whose exchange
+//! states a `Forward` cursor at `from - 1`, so the cassette holds everything the
+//! run asks: the fetch surface, the pre-commit gate's tick/bitmap reads at the
+//! chunk end (the gate runs on every chunk), the run-scoped chain binding, and
+//! the numeric target's authoritative latest/finalized pair — whose two TAGS the
+//! recorder serves as the node's real headers at the capture's own ceiling
+//! (`degenbot_fixture_tools::forward::PinnedBlockTags`), so a numeric replay
+//! judges its target against the window it pins. Those entries are what the
+//! negative probes mutate.
 //!
 //! Extended capture modes (the replay-suite chunk):
 //!
@@ -114,7 +120,9 @@ use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_db::sql_ledger::{dump_aave_seed_json, restore_aave_seed_json};
 use degenbot_db::DegenbotDb;
 use degenbot_fixture_tools::forward;
-use degenbot_pool_updater::{run_pool_update, NoProgress as PoolNoProgress};
+use degenbot_pool_updater::{
+    run_pool_backfill_on_db, NoProgress as PoolNoProgress, PoolBackfillReport, PoolBackfillSpec,
+};
 use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::cassette::{
     read_artifact, rfc3339_utc, verify_cassette_bytes, write_artifact, Cassette,
@@ -591,9 +599,9 @@ async fn probe_source(node_uri: &str) -> String {
 }
 
 /// Seed the pool-update harness DB the replay suites use: one ACTIVE
-/// `uniswap_v3` exchange stamped at `from - 1`, so the run's fetch window is
-/// exactly the pinned span. Mirrors the `degenbot-pool-updater` replay
-/// suites' `seeded_db` (same rows, same stamp).
+/// `uniswap_v3` exchange stating a `Forward` cursor at `from - 1`, so the run's
+/// fetch window is exactly the pinned span. Mirrors the `degenbot-pool-updater`
+/// replay suites' `seeded_db` (same rows, same claim).
 fn seed_pool_update_db(
     database_path: &Path,
     chain_id: i64,
@@ -611,40 +619,60 @@ fn seed_pool_update_db(
         .ok_or("--from must be >= 1 for the pool-verify capture")?;
     let conn = rusqlite::Connection::open(database_path).map_err(|e| format!("db open: {e}"))?;
     conn.execute(
-        "UPDATE exchanges SET active = 1, last_update_block = ?1 WHERE id = ?2",
+        "UPDATE exchanges SET active = 1, last_update_block = ?1, cursor_origin = 'forward' \
+         WHERE id = ?2",
         rusqlite::params![stamp, exchange.id],
     )
     .map_err(|e| format!("exchange stamp: {e}"))?;
     Ok(())
 }
 
-/// `run_pool_update` on a plain OS thread - the run entry blocks on the
-/// shared runtime and MUST NOT run inside any tokio context (this example's
-/// `#[tokio::main]` is one), so the blocking call hops to a bare thread.
-fn run_pool_update_off_runtime(
+/// One pool forward run's spec: the RAW NUMERIC target (exact, so the advisory
+/// preview reads no tag) with its own text, the recorder's fixed clock, and a
+/// sink that reports nothing.
+fn pool_spec(
+    chain_id: i64,
+    to_block: u64,
+    chunk_size: u64,
+    provider: Arc<dyn alloy::providers::Provider<alloy::network::Ethereum>>,
+) -> Result<PoolBackfillSpec, String> {
+    let target_text = to_block.to_string();
+    Ok(PoolBackfillSpec {
+        chain_id,
+        target: BlockTargetRequest::parse(Some(target_text.as_str()))
+            .map_err(|e| format!("numeric target {target_text}: {e}"))?,
+        target_text: Some(target_text),
+        chunk_size,
+        max_block_range: 10_000,
+        max_chunks: None,
+        verify_all_interval: None,
+        verify_all_at_completion: false,
+        cancel: Arc::new(AtomicBool::new(false)),
+        progress: Arc::new(PoolNoProgress),
+        provider,
+        now_ms: RUN_NOW_MS,
+    })
+}
+
+/// `run_pool_backfill_on_db` on a plain OS thread - the driver blocks on the
+/// shared runtime for its RPC phases and MUST NOT run inside any tokio context
+/// (this example's `#[tokio::main]` is one), so the blocking call hops to a bare
+/// thread.
+fn run_pool_backfill_off_runtime(
     database_path: PathBuf,
     chain_id: i64,
     to_block: u64,
     chunk_size: u64,
-    provider: AlloyProvider,
-) -> Result<degenbot_pool_updater::UpdateReport, String> {
+    provider: Arc<dyn alloy::providers::Provider<alloy::network::Ethereum>>,
+) -> Result<PoolBackfillReport, String> {
     std::thread::spawn(move || {
-        run_pool_update(
-            &database_path,
-            chain_id,
-            Some(to_block),
-            chunk_size,
-            10_000,
-            provider,
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(PoolNoProgress),
-            None,
-            false,
-        )
+        let (db, _state) =
+            DegenbotDb::open_for_writes(&database_path).map_err(|e| format!("db open: {e}"))?;
+        let spec = pool_spec(chain_id, to_block, chunk_size, provider)?;
+        run_pool_backfill_on_db(&db, spec).map_err(|e| format!("run_pool_backfill_on_db: {e}"))
     })
     .join()
-    .map_err(|_| "run_pool_update worker thread panicked".to_string())?
-    .map_err(|e| format!("run_pool_update: {e}"))
+    .map_err(|_| "run_pool_backfill_on_db worker thread panicked".to_string())?
 }
 
 /// The capture parent every seeded substrate read is pinned to: the block
@@ -1273,20 +1301,23 @@ async fn record(args: RecordSpec) -> Result<usize, String> {
     let decoded = match &args.kind {
         Kind::Pool { factory } => {
             // The pool capture: seed the pool-update harness DB (one ACTIVE
-            // uniswap_v3 exchange stamped at from-1 - the same rows the replay
-            // suites seed) and run the REAL chunk loop. Everything the run
-            // asks lands in the recording ledger: the fetch passes PLUS the
-            // pre-commit verification gate's per-pool tick/bitmap reads (the
-            // gate runs on every chunk - it is not an option).
+            // uniswap_v3 exchange stating a Forward cursor at from-1 - the same
+            // rows the replay suites seed) and run the REAL forward backfill
+            // (`run_pool_backfill_on_db`, the supported entry point). Everything
+            // the run asks lands in the recording ledger: the fetch passes, the
+            // pre-commit verification gate's per-pool tick/bitmap reads (the gate
+            // runs on every chunk - it is not an option), the ONE run-scoped
+            // `eth_chainId` binding, and the authoritative latest/finalized pair a
+            // numeric target is judged against (ADR-111 D2).
             let dir = tempfile::TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
             let db_path = dir.path().join("pool-update.db");
             seed_pool_update_db(&db_path, chain_id_i64, *factory, args.from_block)?;
-            let report = run_pool_update_off_runtime(
+            let report = run_pool_backfill_off_runtime(
                 db_path,
                 chain_id_i64,
                 args.to_block,
                 args.to_block - args.from_block + 1,
-                recorder.as_alloy_provider(),
+                recorder.as_alloy_provider().provider_arc(),
             )?;
             report.total_pools_written + report.total_liquidity_applies
         }
@@ -1506,6 +1537,52 @@ mod tests {
             seed_block(0).is_err(),
             "a span starting at genesis has no capture parent"
         );
+    }
+
+    /// The pool lane's seed states the origin the forward driver resumes from,
+    /// so a recording starts where a replay does.
+    #[test]
+    fn the_pool_lane_seeds_a_forward_cursor() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("pool-seed.db");
+        seed_pool_update_db(&path, 1, POOL, FROM).unwrap();
+
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let (marker, origin, active): (Option<i64>, Option<String>, i64) = conn
+            .query_row(
+                "SELECT last_update_block, cursor_origin, active FROM exchanges",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(marker, Some(i64::try_from(PARENT).unwrap()));
+        assert_eq!(
+            origin.as_deref(),
+            Some("forward"),
+            "the recorded run resumes one block past a Forward claim"
+        );
+        assert_eq!(active, 1);
+    }
+
+    /// The pool lane's run is the numeric-target forward run the replay suites
+    /// drive: an exact target (so the preview reads no tag), the span as one
+    /// chunk, and the per-chunk gate policy the legacy loop also ran.
+    #[test]
+    fn the_pool_lane_states_a_numeric_forward_run() {
+        let spec = pool_spec(1, 12, 5, seed_provider().provider_arc()).unwrap();
+
+        assert_eq!(
+            spec.target.exact_without_chain(),
+            Some(12),
+            "a numeric target resolves exactly and reads nothing"
+        );
+        assert_eq!(spec.target_text.as_deref(), Some("12"));
+        assert_eq!(spec.chunk_size, 5);
+        assert_eq!(spec.max_block_range, 10_000);
+        assert!(spec.max_chunks.is_none());
+        assert!(spec.verify_all_interval.is_none());
+        assert!(!spec.verify_all_at_completion);
+        assert_eq!(spec.now_ms, RUN_NOW_MS);
     }
 
     #[test]

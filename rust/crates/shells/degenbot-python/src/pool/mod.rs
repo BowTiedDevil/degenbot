@@ -842,18 +842,30 @@ mod tests {
             "the applied liquidity count drifted from the replay-surface authority"
         );
 
+        // The authority states the FORWARD run's surface: the fetch passes plus
+        // the target evidence that driver reads itself (the run-scoped chain
+        // binding and the authoritative latest/finalized pair). The legacy entry
+        // under test reads the fetch passes alone, so its surface is a strict
+        // subset — every request it issues is still a served ledger entry.
         let served = transport.served_snapshot();
         assert_eq!(
             served.requests, served.served,
             "every request must be a served ledger entry — a fixture gap is loud, not silent"
         );
-        assert_eq!(
-            served.served, capture.rpc.round_trips,
-            "the replayed chunk's fetch surface drifted from the replay-surface authority"
+        assert!(
+            served.served < capture.rpc.round_trips,
+            "the legacy entry's fetch surface is a strict subset of the forward run's \
+             {} round trips, got {}",
+            capture.rpc.round_trips,
+            served.served
         );
         assert_eq!(
-            served.response_bytes, capture.rpc.response_bytes,
-            "the served response bytes drifted from the replay-surface authority"
+            served
+                .per_method
+                .get("eth_getBlockByNumber")
+                .map_or(0, |method| method.served),
+            0,
+            "the legacy entry reads no target evidence at all"
         );
     }
 

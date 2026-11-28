@@ -1,8 +1,8 @@
 //! The replay bench (GLOSSARY "replay bench", ADR-068 D6): the
 //! per-chunk baseline measurement the perf program re-ranks against.
 //!
-//! One fixed workload per committed golden capture: the REAL chunk loop
-//! (`run_pool_update_on_db` / `run_aave_backfill_on_db`) over the committed
+//! One fixed workload per committed golden capture: the REAL forward backfill
+//! (`run_pool_backfill_on_db` / `run_aave_backfill_on_db`) over the committed
 //! cassette through the replay transport (D5 injection, zero network),
 //! writing to a temp SQLite DB wrapped in the statement ledger ([`LedgerDb`]).
 //! Per chunk it reports:
@@ -65,7 +65,7 @@ use degenbot_db::sql_ledger::LedgerDb;
 use degenbot_db::sync::StopReason;
 use degenbot_db::DegenbotDb;
 use degenbot_pool_updater::{
-    run_pool_update_on_db, ChunkProgress, ProgressSink as PoolProgressSink,
+    run_pool_backfill_on_db, ChunkProgress, PoolBackfillSpec, ProgressSink as PoolProgressSink,
 };
 use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::cassette::{entry_key, verify_cassette_bytes, Cassette, CassetteResponse};
@@ -185,8 +185,8 @@ const POOL_UPDATE_WORKLOAD: PoolWorkload = PoolWorkload {
     touched_ticks: SEED_TOUCHED_TICKS,
 };
 
-/// A temp DB with one ACTIVE `uniswap_v3` exchange stamped at `from - 1`
-/// (mirrors `cassette_replay_run.rs`).
+/// A temp DB with one ACTIVE `uniswap_v3` exchange stating a `Forward` cursor at
+/// `from - 1` (mirrors `cassette_replay_run.rs`).
 fn seed_pool_db(dir: &Path, chain_id: i64, from: u64) -> std::path::PathBuf {
     let path = dir.join("bench.db");
     let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
@@ -196,7 +196,8 @@ fn seed_pool_db(dir: &Path, chain_id: i64, from: u64) -> std::path::PathBuf {
         .unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE exchanges SET active = 1, last_update_block = ?1 WHERE id = ?2",
+        "UPDATE exchanges SET active = 1, last_update_block = ?1, cursor_origin = 'forward' \
+         WHERE id = ?2",
         rusqlite::params![i64::try_from(from - 1).unwrap(), exchange.id],
     )
     .unwrap();
@@ -590,17 +591,24 @@ fn pool_iteration(
         // its Drop disarms the process-global capture session before the
         // next iteration arms it again.
         let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
-        let report = run_pool_update_on_db(
+        let target_text = to_block.to_string();
+        let report = run_pool_backfill_on_db(
             ledger.db(),
-            chain_id,
-            Some(to_block),
-            to_block - from_block + 1,
-            10_000,
-            provider,
-            Arc::new(AtomicBool::new(false)),
-            collector.clone(),
-            None,
-            false,
+            PoolBackfillSpec {
+                chain_id,
+                target: BlockTargetRequest::parse(Some(target_text.as_str()))
+                    .expect("the workload's numeric target parses"),
+                target_text: Some(target_text),
+                chunk_size: to_block - from_block + 1,
+                max_block_range: 10_000,
+                max_chunks: None,
+                verify_all_interval: None,
+                verify_all_at_completion: false,
+                cancel: Arc::new(AtomicBool::new(false)),
+                progress: collector.clone(),
+                provider: provider.provider_arc(),
+                now_ms: BENCH_NOW_MS,
+            },
         )
         .unwrap_or_else(|e| panic!("the replayed pool run must commit cleanly: {e}"));
         let records = ledger.records().expect("the capture session is armed");
@@ -620,6 +628,11 @@ fn pool_iteration(
     assert_eq!(
         report.chunks_committed, 1,
         "the whole recorded span is one chunk"
+    );
+    assert_eq!(
+        report.outcome,
+        StopReason::TargetComplete,
+        "the run reached its target"
     );
     let applied = capture.pool_applied().unwrap_or_else(|| {
         panic!(

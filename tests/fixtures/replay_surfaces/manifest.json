@@ -10,11 +10,11 @@
         "to_block": 26102626
       },
       "rpc": {
-        "round_trips": 7,
-        "response_bytes": 5510
+        "round_trips": 10,
+        "response_bytes": 39887
       },
       "sql": {
-        "statements": 16
+        "statements": 32
       },
       "applied": {
         "pools_written": 1,
