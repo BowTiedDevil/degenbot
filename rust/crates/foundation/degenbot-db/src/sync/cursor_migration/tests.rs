@@ -5,6 +5,8 @@
 
 #![expect(clippy::unwrap_used)]
 
+mod cutover;
+
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -571,12 +573,9 @@ fn pool_markers_classify_by_presence() {
     assert_eq!(plan.pools[1].evidence, PoolCursorEvidence::Forward);
     assert_eq!(plan.pools[1].last_update_block, Some(500));
     assert_eq!(plan.pools[1].origin(), CursorOrigin::Forward);
-    assert_eq!(
-        plan.pools[2].evidence,
-        PoolCursorEvidence::Unknown(UnknownReason::MalformedIdentity)
-    );
+    assert_eq!(plan.pools[2].evidence, PoolCursorEvidence::Forward);
     assert_eq!(plan.pools[2].last_update_block, Some(-1));
-    assert_eq!(plan.pools[2].origin(), CursorOrigin::Unknown);
+    assert_eq!(plan.pools[2].origin(), CursorOrigin::Forward);
 }
 
 #[test]

@@ -46,6 +46,15 @@
 //! per exchange. Every relational row and every run-registry row survives untouched —
 //! no run history is fabricated — and only then does the same transaction drop
 //! [`RETIRED_PROJECTION_TABLES`].
+//!
+//! # Applying the plan
+//!
+//! [`apply_cursor_cutover`] is that contract as one operation over a connection the
+//! caller already holds a transaction on — the shape the static step executor gives it.
+//! It reads and classifies the stored evidence first, adds the forward and
+//! continuous-observation columns, writes every classification, and only then drops the
+//! retired tables. It never commits, never opens a nested transaction, never writes the
+//! schema stamp or a registry row, and never performs RPC or `VACUUM`.
 
 use alloy::primitives::B256;
 use degenbot_core::canonical_head::ChainAnchor;
@@ -58,8 +67,8 @@ use crate::sync::{ContinuousObservation, CursorOrigin};
 mod tests;
 
 /// The fifteen legacy projection-persistence tables the cutover drops, in
-/// foreign-key-safe order (checkpoint children, checkpoint parent, cursor, journal,
-/// generations, then the two anchor families).
+/// foreign-key-safe order: checkpoint children, checkpoint parent, cursor, journal,
+/// generations, then the transaction anchors before the block anchors they reference.
 ///
 /// Two names have no `crate::schema::table` constant, so the list stays literal and
 /// the presence test pins every entry against the live v9 schema.
@@ -77,8 +86,8 @@ pub(crate) const RETIRED_PROJECTION_TABLES: [&str; 15] = [
     "aave_v3_projection_cursors",
     "aave_v3_delta_journal",
     "aave_v3_generations",
-    "aave_v3_block_anchors",
     "aave_v3_transaction_anchors",
+    "aave_v3_block_anchors",
 ];
 
 /// Why a market's stored evidence cannot name a completeness claim.
@@ -159,14 +168,16 @@ impl AaveMarketCursorUpdate {
 }
 
 /// The classification one exchange's stored marker supports.
+///
+/// Pool classification has no exception arm (ADR-111 D7): presence alone decides, so a
+/// legacy marker that is not a block height is still forward progress, because pools
+/// carry no hash to prove and no adoption protocol to fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PoolCursorEvidence {
     /// A NULL marker: a bootstrap start.
     ColdBoot,
     /// A non-NULL marker: forward progress with no hash requirement.
     Forward,
-    /// A marker that is not a block height.
-    Unknown(UnknownReason),
 }
 
 impl PoolCursorEvidence {
@@ -176,7 +187,6 @@ impl PoolCursorEvidence {
         match self {
             Self::ColdBoot => CursorOrigin::ColdBoot,
             Self::Forward => CursorOrigin::Forward,
-            Self::Unknown(_) => CursorOrigin::Unknown,
         }
     }
 }
@@ -384,8 +394,7 @@ fn evaluate_exchange(
 ) -> PoolExchangeCursorUpdate {
     let evidence = match marker {
         None => PoolCursorEvidence::ColdBoot,
-        Some(marker) if marker >= 0 => PoolCursorEvidence::Forward,
-        Some(_) => PoolCursorEvidence::Unknown(UnknownReason::MalformedIdentity),
+        Some(_) => PoolCursorEvidence::Forward,
     };
     PoolExchangeCursorUpdate {
         exchange_id,
@@ -583,4 +592,193 @@ fn asset_stamp_conflict(
         }
     }
     Ok(None)
+}
+
+/// Why the cutover could not apply the plan. Every variant is raised before the
+/// caller's commit, so the caller's rollback leaves the file at its pre-cutover shape.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CursorCutoverError {
+    /// The connection owns no transaction, so the cutover would autocommit partial writes.
+    #[error(
+        "the cursor cutover runs inside a caller-owned transaction, and this connection is in \
+         autocommit mode"
+    )]
+    Autocommit,
+    /// The evidence read failed, so no DDL and no write ran.
+    #[error(transparent)]
+    Evidence(#[from] ProjectionError),
+    /// A column addition failed.
+    #[error("cutover DDL failed: {ddl}")]
+    Schema {
+        /// The statement that failed.
+        ddl: &'static str,
+        /// The `SQLite` refusal.
+        #[source]
+        cause: rusqlite::Error,
+    },
+    /// The planned row was not there to write.
+    #[error("no {table} row {id} to write: the plan named an identity the table does not hold")]
+    MissingRow {
+        /// The written table.
+        table: &'static str,
+        /// The planned row's id.
+        id: i64,
+    },
+    /// A planned cursor write failed.
+    #[error("writing {table} row {id} failed")]
+    Write {
+        /// The written table.
+        table: &'static str,
+        /// The planned row's id.
+        id: i64,
+        /// The `SQLite` refusal.
+        #[source]
+        cause: rusqlite::Error,
+    },
+    /// Dropping a retired table failed.
+    #[error("dropping retired table {table} failed")]
+    Drop {
+        /// The retired table.
+        table: &'static str,
+        /// The `SQLite` refusal.
+        #[source]
+        cause: rusqlite::Error,
+    },
+}
+
+/// The `aave_v3_markets` columns the cutover adds, in the order it adds them: the
+/// terminal hash of the numeric claim, the origin, and the continuous-observation
+/// triple. The origin's migration default is `unknown` because it is the only value
+/// that claims nothing; a row the writer inserts before the cutover task lands is
+/// refused toward a reset instead of resuming from unproved progress.
+const MARKET_CURSOR_DDL: [&str; 5] = [
+    "ALTER TABLE aave_v3_markets ADD COLUMN last_update_block_hash VARCHAR(66) \
+     CHECK (last_update_block_hash IS NULL OR (substr(last_update_block_hash, 1, 2) = '0x' \
+     AND length(last_update_block_hash) = 66))",
+    "ALTER TABLE aave_v3_markets ADD COLUMN cursor_origin TEXT NOT NULL DEFAULT 'unknown' \
+     CHECK (cursor_origin IN ('cold_boot', 'forward', 'continuous', 'unknown'))",
+    "ALTER TABLE aave_v3_markets ADD COLUMN continuous_eligibility TEXT NOT NULL \
+     DEFAULT 'not_evaluated' \
+     CHECK (continuous_eligibility IN ('not_evaluated', 'eligible', 'continuous_reset_required'))",
+    "ALTER TABLE aave_v3_markets ADD COLUMN continuous_observed_finalized INTEGER",
+    "ALTER TABLE aave_v3_markets ADD COLUMN continuous_observed_at_ms INTEGER",
+];
+
+/// The `exchanges` column the cutover adds. Pools carry no adoption protocol in
+/// milestone one, so the pool column admits only the two pool meanings and its
+/// default is the bootstrap start a NULL marker already means.
+const EXCHANGE_CURSOR_DDL: &str =
+    "ALTER TABLE exchanges ADD COLUMN cursor_origin TEXT NOT NULL DEFAULT 'cold_boot' \
+     CHECK (cursor_origin IN ('cold_boot', 'forward'))";
+
+/// One market's complete cursor write: the numeric claim, its terminal hash, the
+/// origin, and the continuous-observation triple.
+const MARKET_CURSOR_WRITE: &str = "\
+UPDATE aave_v3_markets SET last_update_block = ?2, last_update_block_hash = ?3, \
+     cursor_origin = ?4, continuous_eligibility = ?5, \
+     continuous_observed_finalized = ?6, continuous_observed_at_ms = ?7 \
+WHERE id = ?1";
+
+/// One exchange's origin write, scoped by the chain the plan named beside the id.
+const EXCHANGE_CURSOR_WRITE: &str =
+    "UPDATE exchanges SET cursor_origin = ?2 WHERE id = ?1 AND chain_id = ?3";
+
+/// Apply the typed cursor plan and drop the retired projection tables, inside the
+/// caller's transaction.
+///
+/// The order is the migration contract: read and classify every market and exchange,
+/// add the forward and continuous-observation columns, write each classification, and
+/// only then drop [`RETIRED_PROJECTION_TABLES`] — so a failed drop is a rollback, never
+/// a file holding new columns without its legacy evidence. The stamp, the schema head,
+/// the run registry, and every relational row are the caller's and are left alone.
+///
+/// # Errors
+///
+/// [`CursorCutoverError::Autocommit`] when the connection owns no transaction;
+/// [`CursorCutoverError::Evidence`] when the stored evidence cannot be read;
+/// [`CursorCutoverError::Schema`] when a column addition fails;
+/// [`CursorCutoverError::Write`] or [`CursorCutoverError::MissingRow`] when a planned
+/// row refuses or ignores its write; and [`CursorCutoverError::Drop`] when a retired
+/// table cannot be dropped. Every failure leaves the outcome to the caller's rollback.
+pub(crate) fn apply_cursor_cutover(
+    conn: &Connection,
+) -> Result<CursorMigrationPlan, CursorCutoverError> {
+    if conn.is_autocommit() {
+        return Err(CursorCutoverError::Autocommit);
+    }
+    let plan = evaluate_cursor_migration(conn)?;
+    for ddl in MARKET_CURSOR_DDL {
+        conn.execute_batch(ddl)
+            .map_err(|cause| CursorCutoverError::Schema { ddl, cause })?;
+    }
+    conn.execute_batch(EXCHANGE_CURSOR_DDL)
+        .map_err(|cause| CursorCutoverError::Schema {
+            ddl: EXCHANGE_CURSOR_DDL,
+            cause,
+        })?;
+    for market in &plan.markets {
+        write_market_cursor(conn, market)?;
+    }
+    for pool in &plan.pools {
+        write_pool_cursor(conn, pool)?;
+    }
+    for table in RETIRED_PROJECTION_TABLES {
+        conn.execute(&format!("DROP TABLE {table}"), [])
+            .map_err(|cause| CursorCutoverError::Drop { table, cause })?;
+    }
+    Ok(plan)
+}
+
+fn write_market_cursor(
+    conn: &Connection,
+    update: &AaveMarketCursorUpdate,
+) -> Result<(), CursorCutoverError> {
+    let written = conn
+        .execute(
+            MARKET_CURSOR_WRITE,
+            params![
+                update.market_id,
+                update.last_update_block,
+                update.last_update_block_hash.map(rendered),
+                update.origin().as_str(),
+                update.observation.eligibility.as_str(),
+                update.observation.observed_finalized,
+                update.observation.observed_at_ms,
+            ],
+        )
+        .map_err(|cause| CursorCutoverError::Write {
+            table: "aave_v3_markets",
+            id: update.market_id,
+            cause,
+        })?;
+    one_row(written, "aave_v3_markets", update.market_id)
+}
+
+fn write_pool_cursor(
+    conn: &Connection,
+    update: &PoolExchangeCursorUpdate,
+) -> Result<(), CursorCutoverError> {
+    let written = conn
+        .execute(
+            EXCHANGE_CURSOR_WRITE,
+            params![
+                update.exchange_id,
+                update.origin().as_str(),
+                update.chain_id
+            ],
+        )
+        .map_err(|cause| CursorCutoverError::Write {
+            table: "exchanges",
+            id: update.exchange_id,
+            cause,
+        })?;
+    one_row(written, "exchanges", update.exchange_id)
+}
+
+fn one_row(written: usize, table: &'static str, id: i64) -> Result<(), CursorCutoverError> {
+    if written == 1 {
+        Ok(())
+    } else {
+        Err(CursorCutoverError::MissingRow { table, id })
+    }
 }
