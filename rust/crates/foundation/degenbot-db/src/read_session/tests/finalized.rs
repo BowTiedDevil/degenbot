@@ -1,6 +1,7 @@
 //! The typed finalized proof against real temporary `SQLite` and local
 //! immediate-future providers: two-phase acquisition, the proof transaction's
-//! checks, and its coherence under a writer that commits beside it.
+//! checks against the authoritative market cursor, and its coherence under a
+//! writer that commits beside it.
 
 #![expect(clippy::unwrap_used, clippy::panic)]
 
@@ -15,33 +16,28 @@ use rusqlite::Connection;
 use tempfile::TempDir;
 
 use crate::connection::DegenbotDb;
-use crate::projection::{
-    write_projection_unit_on_conn, CursorAnchor, DeltaJournalEntry, LogCoordinate,
-    ProjectionCursor, ProjectionError, ProjectionUnit,
-};
 use crate::read_session::{
-    CursorHashConflict, CursorPeek, FinalityEvidence, FinalityFacts, Observation, ObservationError,
-    ObservationFacts, ObservationProvider, Observe, ReadError, ReadSession, Refusal, ScopeStatus,
-    OBSERVATION_MAX_AGE_MS,
+    CursorError, CursorHashConflict, CursorPeek, CursorSource, FinalityEvidence, FinalityFacts,
+    Observation, ObservationError, ObservationFacts, ObservationProvider, Observe, ReadError,
+    ReadSession, Refusal, ScopeStatus, OBSERVATION_MAX_AGE_MS,
 };
 use crate::sync::fence::ProjectionWriterGuard;
 use crate::sync::identity::{ProjectionFamily, ProjectionId};
 use crate::sync::lifecycle::{CursorOrigin, Health, Lifecycle, Mode};
 use crate::sync::registry::{RunRegistry, RunStart, StartedRun, StatusUpdate};
-use degenbot_core::canonical_head::ChainAnchor;
 
 use super::{database, reader, scope, MARKET, NOW_MS};
 
-/// The prover's cursor sits well inside the finalized window, so a valid proof
-/// never depends on the head the provider happened to see.
+/// The cursor the writer commits sits well inside the finalized window, so a
+/// valid proof never depends on the head the provider happened to see.
 const HEIGHT: u64 = 100;
 const WATERMARK: u64 = HEIGHT + 20;
 const HEAD: i64 = 200;
-const NUMERIC_CURSOR: i64 = 99;
-/// A committed range end past the last journaled event: the trailing empty tail.
-const TRAIL_RANGE_END: u64 = HEIGHT + 15;
+/// A height the market commits after the mirror's last write: the mirror has to
+/// catch up before that position can be certified.
+const AHEAD_OF_MIRROR: u64 = HEIGHT + 15;
 
-/// The block hash the projection writer stores at `height`.
+/// The block hash the market stores at `height`.
 fn stored_hash(height: u64) -> B256 {
     B256::repeat_byte(u8::try_from(height % 256).unwrap())
 }
@@ -56,10 +52,9 @@ fn hex(value: B256) -> String {
     format!("{value:#x}")
 }
 
-/// A transaction hash unique to one unit's height: two positions must never
-/// share one transaction identity.
-fn tx_hash(height: u64) -> B256 {
-    B256::repeat_byte(u8::try_from(height % 256).unwrap() | 0x80)
+/// The stored form of a cursor height, for the columns a test writes directly.
+fn block(height: u64) -> i64 {
+    i64::try_from(height).unwrap()
 }
 
 /// A std-only driver for the immediate futures the test providers return: no
@@ -177,41 +172,21 @@ impl ObservationProvider for FakeProvider<'_> {
 }
 
 /// The writer the prover observes: it holds the fence, owns the run record, and
-/// commits authoritative exact cursors through the projection writer.
+/// commits authoritative market cursors that the registry mirrors.
 struct AaveWriter {
     fence: Option<ProjectionWriterGuard>,
     conn: Connection,
     registry: RunRegistry,
     run: StartedRun,
-    cursor: ProjectionCursor,
+    origin: CursorOrigin,
 }
 
 impl AaveWriter {
-    fn following(db: &Path, height: u64, origin: Option<CursorOrigin>) -> Self {
-        Self::range_ended(db, height, height, origin)
-    }
-
-    /// A run whose last journaled event is at `event_height` and whose committed
-    /// range ends at `range_end`: a trailing empty block range, where the
-    /// terminal hash is the range end's and no event names it.
-    fn range_ended(
-        db: &Path,
-        event_height: u64,
-        range_end: u64,
-        origin: Option<CursorOrigin>,
-    ) -> Self {
+    fn following(db: &Path, height: u64, origin: CursorOrigin) -> Self {
         let scope = scope(db);
         let guard = ProjectionWriterGuard::acquire(db, std::slice::from_ref(&scope)).unwrap();
         let mut conn = Connection::open(db).unwrap();
         seed_market(&conn);
-        let cursor = commit_unit(
-            &mut conn,
-            event_height,
-            range_end,
-            CursorAnchor::First {
-                replaces_numeric_cursor: Some(u64::try_from(NUMERIC_CURSOR).unwrap()),
-            },
-        );
         let registry = RunRegistry::new(db).unwrap();
         let run = registry
             .start(
@@ -231,13 +206,12 @@ impl AaveWriter {
             conn,
             registry,
             run,
-            cursor,
+            origin,
         };
-        writer.record_terminal(range_end);
+        writer.commit(height, origin);
         writer.record(
             StatusUpdate {
                 lifecycle: Some(Lifecycle::Following),
-                cursor_origin: origin,
                 observed_head: Some(HEAD),
                 ..StatusUpdate::default()
             },
@@ -246,30 +220,55 @@ impl AaveWriter {
         writer
     }
 
-    /// Move the registry's mirrored terminal cursor and its hash together.
-    fn record_terminal(&mut self, range_end: u64) {
-        self.record(
-            StatusUpdate {
-                cursor: Some(i64::try_from(range_end).unwrap()),
-                cursor_hash: Some(hex(stored_hash(range_end))),
-                ..StatusUpdate::default()
-            },
-            NOW_MS,
+    /// Commit one terminal cursor the way a chunk does: the market row is the
+    /// authority and the registry mirror restates it.
+    fn commit(&mut self, height: u64, origin: CursorOrigin) {
+        self.origin = origin;
+        self.store_market(Some(block(height)), Some(stored_hash(height)), origin);
+        self.store_mirror(
+            Some(block(height)),
+            Some(&hex(stored_hash(height))),
+            Some(origin),
         );
+    }
+
+    /// Advance the terminal cursor on both sides together.
+    fn advance(&mut self, height: u64) {
+        self.commit(height, self.origin);
+    }
+
+    /// Replace the authoritative `aave_v3_markets` triple outright, for a writer
+    /// that has not mirrored it, or does not agree with it.
+    fn store_market(&mut self, height: Option<i64>, hash: Option<B256>, origin: CursorOrigin) {
+        self.conn
+            .execute(
+                "UPDATE aave_v3_markets SET last_update_block = ?2, last_update_block_hash = ?3, \
+                 cursor_origin = ?4 WHERE id = ?1",
+                rusqlite::params![MARKET, height, hash.map(hex), origin.as_str()],
+            )
+            .unwrap();
+    }
+
+    /// Replace the registry's mirror with whatever the record should store,
+    /// including the nulls a record with no exact cursor carries.
+    fn store_mirror(
+        &mut self,
+        height: Option<i64>,
+        hash: Option<&str>,
+        origin: Option<CursorOrigin>,
+    ) {
+        self.conn
+            .execute(
+                "UPDATE updater_run_registry SET cursor = ?1, cursor_hash = ?2, cursor_origin = ?3",
+                rusqlite::params![height, hash, origin.map(CursorOrigin::as_str)],
+            )
+            .unwrap();
     }
 
     fn record(&mut self, update: StatusUpdate, now_ms: i64) {
         self.registry
             .record_status(&mut self.conn, &self.run, update, now_ms)
             .unwrap();
-    }
-
-    /// Advance the last event, the legacy range end, and the registry mirror
-    /// together, which is what a committed unit does.
-    fn advance(&mut self, height: u64) {
-        let anchor = self.cursor;
-        self.cursor = commit_unit(&mut self.conn, height, height, CursorAnchor::At(anchor));
-        self.record_terminal(height);
     }
 
     fn release_fence(&mut self) {
@@ -279,53 +278,10 @@ impl AaveWriter {
 
 fn seed_market(conn: &Connection) {
     conn.execute(
-        "INSERT INTO aave_v3_markets (id, chain_id, name, active, last_update_block) \
-         VALUES (?1, 1, 'market', 1, ?2)",
-        rusqlite::params![MARKET, NUMERIC_CURSOR],
+        "INSERT INTO aave_v3_markets (id, chain_id, name, active) VALUES (?1, 1, 'market', 1)",
+        rusqlite::params![MARKET],
     )
     .unwrap();
-}
-
-fn commit_unit(
-    conn: &mut Connection,
-    event_height: u64,
-    range_end: u64,
-    anchor: CursorAnchor,
-) -> ProjectionCursor {
-    let position = LogCoordinate::new(
-        ChainAnchor::new(
-            1,
-            event_height,
-            stored_hash(event_height),
-            stored_hash(event_height - 1),
-        )
-        .unwrap(),
-        tx_hash(event_height),
-        0,
-        0,
-    );
-    let entries = [DeltaJournalEntry {
-        position,
-        generation: None,
-        encoding: "test/v1".to_string(),
-    }];
-    let transaction = conn.unchecked_transaction().unwrap();
-    let committed = write_projection_unit_on_conn(
-        &transaction,
-        &ProjectionUnit {
-            market_id: MARKET,
-            chain_id: 1,
-            encoding_version: "test/v1",
-            entries: &entries,
-            range_end_block: range_end,
-            anchor,
-            checkpoint: None,
-        },
-    )
-    .unwrap()
-    .unwrap();
-    transaction.commit().unwrap();
-    committed
 }
 
 /// The `Observe` door's coherent peek, named so the door takes a function
@@ -345,6 +301,10 @@ fn peek_of(db_handle: &DegenbotDb, db: &Path) -> CursorPeek {
         .unwrap()
 }
 
+fn peek_with(db_handle: &DegenbotDb, projection: &ProjectionId) -> Result<CursorPeek, ReadError> {
+    db_handle.observe_at(projection, Observation::at(NOW_MS, HEAD), NOW_MS, peek_in)
+}
+
 fn finalized_evidence(peek: CursorPeek) -> FinalityEvidence {
     let provider = FakeProvider::new(peek, stored_hash(peek.height()));
     block_on(FinalityEvidence::acquire(&provider, peek)).unwrap()
@@ -358,12 +318,36 @@ fn prove(
     db_handle.require_finalized_at(scope, evidence, NOW_MS, |_session| Ok(()))
 }
 
-fn refusal_of(outcome: Result<(), ReadError>) -> (Refusal, crate::read_session::ScopeStatus) {
+fn refusal_of(outcome: Result<(), ReadError>) -> (Refusal, ScopeStatus) {
     match outcome {
         Err(ReadError::Refused {
             refusal, status, ..
         }) => (refusal, *status),
         other => panic!("expected a typed refusal, got {other:?}"),
+    }
+}
+
+fn cursor_error_of(outcome: Result<(), ReadError>) -> CursorError {
+    match outcome {
+        Err(ReadError::Cursor(error)) => error,
+        other => panic!("expected a typed cursor error, got {other:?}"),
+    }
+}
+
+fn peek_error(outcome: Result<CursorPeek, ReadError>) -> CursorError {
+    match outcome {
+        Err(ReadError::Cursor(error)) => error,
+        other => panic!("expected a typed cursor error, got {other:?}"),
+    }
+}
+
+fn missing_cursor_of(outcome: Result<CursorPeek, ReadError>) {
+    match outcome {
+        Err(ReadError::Refused {
+            refusal: Refusal::MissingCursor,
+            ..
+        }) => {}
+        other => panic!("a scope with no exact cursor refuses MissingCursor, got {other:?}"),
     }
 }
 
@@ -484,7 +468,7 @@ fn a_forward_cursor_at_or_below_the_watermark_proves_finalized() {
     let dir = TempDir::new().unwrap();
     let db = database(dir.path());
     let db_handle = reader(&db);
-    let _writer = AaveWriter::following(&db, HEIGHT, Some(CursorOrigin::Forward));
+    let _writer = AaveWriter::following(&db, HEIGHT, CursorOrigin::Forward);
 
     let proved = db_handle.require_finalized_at(
         &scope(&db),
@@ -524,7 +508,7 @@ fn a_continuous_cursor_proves_finalized() {
     let dir = TempDir::new().unwrap();
     let db = database(dir.path());
     let db_handle = reader(&db);
-    let _writer = AaveWriter::following(&db, HEIGHT, Some(CursorOrigin::Continuous));
+    let _writer = AaveWriter::following(&db, HEIGHT, CursorOrigin::Continuous);
 
     let proved = db_handle.require_finalized_at(
         &scope(&db),
@@ -546,7 +530,7 @@ fn a_stopped_record_with_a_valid_finalized_cursor_proves_finalized() {
     let dir = TempDir::new().unwrap();
     let db = database(dir.path());
     let db_handle = reader(&db);
-    let mut writer = AaveWriter::following(&db, HEIGHT, Some(CursorOrigin::Forward));
+    let mut writer = AaveWriter::following(&db, HEIGHT, CursorOrigin::Forward);
     for lifecycle in [Lifecycle::Stopping, Lifecycle::Stopped] {
         writer.record(
             StatusUpdate {
@@ -586,7 +570,7 @@ fn a_cursor_advanced_between_the_peek_and_the_proof_refuses() {
     let dir = TempDir::new().unwrap();
     let db = database(dir.path());
     let db_handle = reader(&db);
-    let mut writer = AaveWriter::following(&db, HEIGHT, Some(CursorOrigin::Forward));
+    let mut writer = AaveWriter::following(&db, HEIGHT, CursorOrigin::Forward);
     let evidence = finalized_evidence(peek_of(&db_handle, &db));
 
     writer.advance(HEIGHT + 1);
@@ -607,7 +591,7 @@ fn a_same_height_noncanonical_cursor_hash_refuses() {
     let dir = TempDir::new().unwrap();
     let db = database(dir.path());
     let db_handle = reader(&db);
-    let _writer = AaveWriter::following(&db, HEIGHT, Some(CursorOrigin::Forward));
+    let _writer = AaveWriter::following(&db, HEIGHT, CursorOrigin::Forward);
     let peek = peek_of(&db_handle, &db);
     let provider = FakeProvider::new(peek, other_hash());
     let evidence = block_on(FinalityEvidence::acquire(&provider, peek)).unwrap();
@@ -629,7 +613,7 @@ fn a_cursor_above_the_finalized_watermark_refuses() {
     let dir = TempDir::new().unwrap();
     let db = database(dir.path());
     let db_handle = reader(&db);
-    let _writer = AaveWriter::following(&db, HEIGHT, Some(CursorOrigin::Forward));
+    let _writer = AaveWriter::following(&db, HEIGHT, CursorOrigin::Forward);
     let peek = peek_of(&db_handle, &db);
     let mut provider = FakeProvider::new(peek, stored_hash(HEIGHT));
     provider.finality.observation.finalized = Some(HEIGHT - 1);
@@ -650,7 +634,7 @@ fn a_cold_boot_or_unknown_origin_refuses() {
     let dir = TempDir::new().unwrap();
     let db = database(dir.path());
     let db_handle = reader(&db);
-    let mut writer = AaveWriter::following(&db, HEIGHT, Some(CursorOrigin::ColdBoot));
+    let mut writer = AaveWriter::following(&db, HEIGHT, CursorOrigin::ColdBoot);
 
     let (cold_boot, status) = refusal_of(prove(
         &db_handle,
@@ -660,13 +644,7 @@ fn a_cold_boot_or_unknown_origin_refuses() {
     assert_eq!(cold_boot, Refusal::ColdBoot);
     assert_eq!(status.lifecycle(), Some(Lifecycle::Following));
 
-    writer.record(
-        StatusUpdate {
-            cursor_origin: Some(CursorOrigin::Unknown),
-            ..StatusUpdate::default()
-        },
-        NOW_MS,
-    );
+    writer.commit(HEIGHT, CursorOrigin::Unknown);
     let (unknown, _status) = refusal_of(prove(
         &db_handle,
         &scope(&db),
@@ -681,7 +659,7 @@ fn a_scope_without_a_status_or_an_exact_cursor_refuses() {
     let db = database(dir.path());
     let db_handle = reader(&db);
 
-    let peeked = db_handle.observe_at(&scope(&db), Observation::at(NOW_MS, HEAD), NOW_MS, peek_in);
+    let peeked = peek_with(&db_handle, &scope(&db));
     match peeked {
         Err(ReadError::Refused {
             refusal: Refusal::NoStatus,
@@ -697,15 +675,32 @@ fn a_scope_without_a_status_or_an_exact_cursor_refuses() {
     assert_eq!(missing_status, Refusal::NoStatus);
     assert!(status.record().is_none());
 
-    let writer = AaveWriter::following(&db, HEIGHT, Some(CursorOrigin::Forward));
+    let mut writer = AaveWriter::following(&db, HEIGHT, CursorOrigin::Forward);
+    let projection = scope(&db);
     let evidence = finalized_evidence(peek_of(&db_handle, &db));
-    writer
-        .conn
-        .execute("DELETE FROM aave_v3_projection_cursors", [])
-        .unwrap();
-    let (missing_cursor, status) = refusal_of(prove(&db_handle, &scope(&db), evidence));
+
+    writer.store_market(None, None, CursorOrigin::Forward);
+    writer.store_mirror(None, None, Some(CursorOrigin::Forward));
+    missing_cursor_of(peek_with(&db_handle, &projection));
+    let (missing_cursor, status) = refusal_of(prove(&db_handle, &projection, evidence));
     assert_eq!(missing_cursor, Refusal::MissingCursor);
     assert_eq!(status.lifecycle(), Some(Lifecycle::Following));
+
+    writer
+        .conn
+        .execute(
+            "DELETE FROM aave_v3_markets WHERE id = ?1",
+            rusqlite::params![MARKET],
+        )
+        .unwrap();
+    assert_eq!(
+        peek_error(peek_with(&db_handle, &projection)),
+        CursorError::MissingMarket { market_id: MARKET }
+    );
+    assert_eq!(
+        cursor_error_of(prove(&db_handle, &projection, evidence)),
+        CursorError::MissingMarket { market_id: MARKET }
+    );
 }
 
 #[test]
@@ -713,12 +708,10 @@ fn a_pool_scope_mints_no_finalized_witness() {
     let dir = TempDir::new().unwrap();
     let db = database(dir.path());
     let db_handle = reader(&db);
-    let _writer = AaveWriter::following(&db, HEIGHT, Some(CursorOrigin::Forward));
+    let _writer = AaveWriter::following(&db, HEIGHT, CursorOrigin::Forward);
     let pool = ProjectionId::pool_exchange(&db, 1, 1).unwrap();
 
-    let peeked = db_handle.observe_at(&pool, Observation::at(NOW_MS, HEAD), NOW_MS, |session| {
-        session.cursor_peek()
-    });
+    let peeked = peek_with(&db_handle, &pool);
     match peeked {
         Err(ReadError::Refused {
             refusal: Refusal::UnsupportedFamily { family },
@@ -751,7 +744,7 @@ fn evidence_older_than_the_thirty_second_bound_refuses_with_the_observed_status(
     let dir = TempDir::new().unwrap();
     let db = database(dir.path());
     let db_handle = reader(&db);
-    let _writer = AaveWriter::following(&db, HEIGHT, Some(CursorOrigin::Forward));
+    let _writer = AaveWriter::following(&db, HEIGHT, CursorOrigin::Forward);
     let peek = peek_of(&db_handle, &db);
     let mut provider = FakeProvider::new(peek, stored_hash(HEIGHT));
     provider.finality.observation.observed_at_ms = NOW_MS - OBSERVATION_MAX_AGE_MS - 1;
@@ -787,7 +780,7 @@ fn the_proof_transaction_is_coherent_under_a_concurrent_writer() {
     let dir = TempDir::new().unwrap();
     let db = database(dir.path());
     let db_handle = reader(&db);
-    let mut writer = AaveWriter::following(&db, HEIGHT, Some(CursorOrigin::Forward));
+    let mut writer = AaveWriter::following(&db, HEIGHT, CursorOrigin::Forward);
     let projection = scope(&db);
     let evidence = finalized_evidence(peek_of(&db_handle, &db));
 
@@ -837,7 +830,7 @@ fn no_provider_call_runs_inside_a_read_transaction() {
     let dir = TempDir::new().unwrap();
     let db = database(dir.path());
     let db_handle = reader(&db);
-    let _writer = AaveWriter::following(&db, HEIGHT, Some(CursorOrigin::Forward));
+    let _writer = AaveWriter::following(&db, HEIGHT, CursorOrigin::Forward);
     let peek = peek_of(&db_handle, &db);
     let provider = FakeProvider::probing(peek, stored_hash(HEIGHT), &db_handle);
 
@@ -855,143 +848,229 @@ fn no_provider_call_runs_inside_a_read_transaction() {
 }
 
 #[test]
-fn a_trailing_empty_range_certifies_the_range_end_not_the_last_event() {
+fn the_market_cursor_is_the_certified_height_and_a_lagging_mirror_refuses() {
     let dir = TempDir::new().unwrap();
     let db = database(dir.path());
     let db_handle = reader(&db);
-    let _writer =
-        AaveWriter::range_ended(&db, HEIGHT, TRAIL_RANGE_END, Some(CursorOrigin::Forward));
+    let mut writer = AaveWriter::following(&db, HEIGHT, CursorOrigin::Forward);
+    let projection = scope(&db);
 
+    writer.store_market(
+        Some(block(AHEAD_OF_MIRROR)),
+        Some(stored_hash(AHEAD_OF_MIRROR)),
+        CursorOrigin::Forward,
+    );
+    assert_eq!(
+        peek_error(peek_with(&db_handle, &projection)),
+        CursorError::HeightDisagreement {
+            registry: HEIGHT,
+            market: AHEAD_OF_MIRROR,
+        },
+        "a mirror that trails the market certifies nothing"
+    );
+
+    writer.store_mirror(
+        Some(block(AHEAD_OF_MIRROR)),
+        Some(&hex(stored_hash(AHEAD_OF_MIRROR))),
+        Some(CursorOrigin::Forward),
+    );
     let peek = peek_of(&db_handle, &db);
     assert_eq!(
         peek.height(),
-        TRAIL_RANGE_END,
-        "the peek names the committed range end, not the last event"
+        AHEAD_OF_MIRROR,
+        "the peek names the market's committed height"
     );
+    assert_eq!(peek.origin(), Some(CursorOrigin::Forward));
 
-    let mut inside = FakeProvider::new(peek, stored_hash(TRAIL_RANGE_END));
+    let mut inside = FakeProvider::new(peek, stored_hash(AHEAD_OF_MIRROR));
     inside.finality.observation.finalized = Some(HEIGHT + 1);
     let evidence = block_on(FinalityEvidence::acquire(&inside, peek)).unwrap();
-    let (above, _status) = refusal_of(prove(&db_handle, &scope(&db), evidence));
+    let (above, _status) = refusal_of(prove(&db_handle, &projection, evidence));
     assert_eq!(
         above,
         Refusal::AboveFinalized {
-            cursor_height: TRAIL_RANGE_END,
+            cursor_height: AHEAD_OF_MIRROR,
             watermark: HEIGHT + 1,
         },
-        "a watermark inside the empty tail does not finalize the range end"
+        "a watermark below the committed height does not finalize it"
     );
 
-    let mut at_end = FakeProvider::new(peek, stored_hash(TRAIL_RANGE_END));
-    at_end.finality.observation.finalized = Some(TRAIL_RANGE_END);
+    let mut at_end = FakeProvider::new(peek, stored_hash(AHEAD_OF_MIRROR));
+    at_end.finality.observation.finalized = Some(AHEAD_OF_MIRROR);
     let evidence = block_on(FinalityEvidence::acquire(&at_end, peek)).unwrap();
-    let proved = db_handle.require_finalized_at(&scope(&db), evidence, NOW_MS, |session| {
-        assert_eq!(session.proof().height(), TRAIL_RANGE_END);
-        assert_eq!(session.proof().hash(), stored_hash(TRAIL_RANGE_END));
+    let proved = db_handle.require_finalized_at(&projection, evidence, NOW_MS, |session| {
+        assert_eq!(session.proof().height(), AHEAD_OF_MIRROR);
+        assert_eq!(session.proof().hash(), stored_hash(AHEAD_OF_MIRROR));
         Ok(())
     });
     assert!(
         proved.is_ok(),
-        "a watermark at the range end proves, got {proved:?}"
+        "a watermark at the committed height proves, got {proved:?}"
     );
 
-    let mut last_event = FakeProvider::new(peek, stored_hash(HEIGHT));
-    last_event.finality.observation.finalized = Some(TRAIL_RANGE_END);
-    let evidence = block_on(FinalityEvidence::acquire(&last_event, peek)).unwrap();
-    let (noncanonical, _status) = refusal_of(prove(&db_handle, &scope(&db), evidence));
+    let mut other_block = FakeProvider::new(peek, stored_hash(HEIGHT));
+    other_block.finality.observation.finalized = Some(AHEAD_OF_MIRROR);
+    let evidence = block_on(FinalityEvidence::acquire(&other_block, peek)).unwrap();
+    let (noncanonical, _status) = refusal_of(prove(&db_handle, &projection, evidence));
     assert_eq!(
         noncanonical,
         Refusal::NoncanonicalCursor {
             conflict: Box::new(CursorHashConflict {
-                stored: stored_hash(TRAIL_RANGE_END),
+                stored: stored_hash(AHEAD_OF_MIRROR),
                 canonical: stored_hash(HEIGHT),
             }),
         },
-        "the last event's hash never certifies a later range end"
+        "a canonical hash naming another block at that height certifies nothing"
     );
 }
 
 #[test]
-fn a_disagreeing_mirror_or_malformed_cursor_data_fails_closed() {
+fn a_registry_hash_or_origin_disagreeing_with_the_market_fails_closed() {
     let dir = TempDir::new().unwrap();
     let db = database(dir.path());
     let db_handle = reader(&db);
-    let mut writer =
-        AaveWriter::range_ended(&db, HEIGHT, TRAIL_RANGE_END, Some(CursorOrigin::Forward));
+    let mut writer = AaveWriter::following(&db, HEIGHT, CursorOrigin::Forward);
+    let projection = scope(&db);
     let evidence = finalized_evidence(peek_of(&db_handle, &db));
 
-    writer.record(
-        StatusUpdate {
-            cursor: Some(i64::try_from(HEIGHT).unwrap()),
-            ..StatusUpdate::default()
-        },
-        NOW_MS,
+    writer.store_mirror(
+        Some(block(HEIGHT)),
+        Some(&hex(other_hash())),
+        Some(CursorOrigin::Forward),
     );
-    let disagreed =
-        db_handle.observe_at(&scope(&db), Observation::at(NOW_MS, HEAD), NOW_MS, peek_in);
-    assert!(
-        matches!(
-            disagreed,
-            Err(ReadError::Projection(ProjectionError::Decode(_)))
-        ),
-        "a mirror that disagrees with the legacy range end fails closed, got {disagreed:?}"
+    let hash_disagreement = CursorError::HashDisagreement {
+        registry: other_hash(),
+        market: stored_hash(HEIGHT),
+    };
+    assert_eq!(
+        peek_error(peek_with(&db_handle, &projection)),
+        hash_disagreement
     );
-    let refused = prove(&db_handle, &scope(&db), evidence);
-    assert!(
-        matches!(
-            refused,
-            Err(ReadError::Projection(ProjectionError::Decode(_)))
-        ),
-        "the proof fails closed too, got {refused:?}"
+    assert_eq!(
+        cursor_error_of(prove(&db_handle, &projection, evidence)),
+        hash_disagreement
     );
 
-    writer.record_terminal(TRAIL_RANGE_END);
-    writer.record(
-        StatusUpdate {
-            cursor_hash: Some("0xsorry, not a hash".to_string()),
-            ..StatusUpdate::default()
-        },
-        NOW_MS,
+    writer.commit(HEIGHT, CursorOrigin::Forward);
+    writer.store_market(
+        Some(block(HEIGHT)),
+        Some(stored_hash(HEIGHT)),
+        CursorOrigin::Continuous,
     );
-    let malformed =
-        db_handle.observe_at(&scope(&db), Observation::at(NOW_MS, HEAD), NOW_MS, peek_in);
-    assert!(
-        matches!(
-            malformed,
-            Err(ReadError::Projection(ProjectionError::Decode(_)))
-        ),
-        "a hash that is not 32 bytes of hex fails closed, got {malformed:?}"
+    let origin_disagreement = CursorError::OriginDisagreement {
+        registry: Some(CursorOrigin::Forward),
+        market: CursorOrigin::Continuous,
+    };
+    assert_eq!(
+        peek_error(peek_with(&db_handle, &projection)),
+        origin_disagreement
     );
-
-    writer.record_terminal(TRAIL_RANGE_END);
-    writer.record(
-        StatusUpdate {
-            cursor: Some(-1),
-            ..StatusUpdate::default()
-        },
-        NOW_MS,
-    );
-    let negative = prove(&db_handle, &scope(&db), evidence);
-    assert!(
-        matches!(
-            negative,
-            Err(ReadError::Projection(ProjectionError::Decode(_)))
-        ),
-        "a negative registry cursor fails closed, got {negative:?}"
+    assert_eq!(
+        cursor_error_of(prove(&db_handle, &projection, evidence)),
+        origin_disagreement
     );
 
-    writer
-        .conn
-        .execute(
-            "UPDATE updater_run_registry SET cursor = NULL, cursor_hash = NULL",
-            [],
-        )
-        .unwrap();
-    let (missing, _status) = refusal_of(prove(&db_handle, &scope(&db), evidence));
+    writer.store_market(
+        Some(block(HEIGHT)),
+        Some(stored_hash(HEIGHT)),
+        CursorOrigin::Forward,
+    );
+    writer.store_mirror(Some(block(HEIGHT)), Some(&hex(stored_hash(HEIGHT))), None);
+    assert_eq!(
+        peek_error(peek_with(&db_handle, &projection)),
+        CursorError::OriginDisagreement {
+            registry: None,
+            market: CursorOrigin::Forward,
+        },
+        "a record that mirrors no origin claim cannot certify one"
+    );
+}
+
+#[test]
+fn a_malformed_or_missing_mirror_cursor_fails_closed() {
+    let dir = TempDir::new().unwrap();
+    let db = database(dir.path());
+    let db_handle = reader(&db);
+    let mut writer = AaveWriter::following(&db, HEIGHT, CursorOrigin::Forward);
+    let projection = scope(&db);
+    let evidence = finalized_evidence(peek_of(&db_handle, &db));
+
+    writer.store_mirror(
+        Some(-1),
+        Some(&hex(stored_hash(HEIGHT))),
+        Some(CursorOrigin::Forward),
+    );
+    let negative = CursorError::Height {
+        side: CursorSource::Registry,
+        value: -1,
+    };
+    assert_eq!(peek_error(peek_with(&db_handle, &projection)), negative);
+    assert_eq!(
+        cursor_error_of(prove(&db_handle, &projection, evidence)),
+        negative
+    );
+
+    writer.store_mirror(
+        Some(block(HEIGHT)),
+        Some("0xsorry, not a hash"),
+        Some(CursorOrigin::Forward),
+    );
+    let malformed = CursorError::Hash {
+        side: CursorSource::Registry,
+        value: "0xsorry, not a hash".to_string(),
+    };
+    assert_eq!(peek_error(peek_with(&db_handle, &projection)), malformed);
+    assert_eq!(
+        cursor_error_of(prove(&db_handle, &projection, evidence)),
+        malformed
+    );
+
+    writer.store_mirror(
+        Some(block(HEIGHT)),
+        Some(&hex(B256::ZERO)),
+        Some(CursorOrigin::Forward),
+    );
+    assert_eq!(
+        peek_error(peek_with(&db_handle, &projection)),
+        CursorError::ZeroHash {
+            side: CursorSource::Registry,
+        }
+    );
+
+    writer.store_mirror(None, None, Some(CursorOrigin::Forward));
+    missing_cursor_of(peek_with(&db_handle, &projection));
+    let (missing, status) = refusal_of(prove(&db_handle, &projection, evidence));
     assert_eq!(
         missing,
         Refusal::MissingCursor,
         "a record with no mirrored cursor stores no terminal position"
+    );
+    assert_eq!(status.lifecycle(), Some(Lifecycle::Following));
+}
+
+#[test]
+fn a_malformed_market_cursor_fails_closed() {
+    let dir = TempDir::new().unwrap();
+    let db = database(dir.path());
+    let db_handle = reader(&db);
+    let mut writer = AaveWriter::following(&db, HEIGHT, CursorOrigin::Forward);
+    let projection = scope(&db);
+
+    writer.store_market(Some(-1), Some(stored_hash(HEIGHT)), CursorOrigin::Forward);
+    assert_eq!(
+        peek_error(peek_with(&db_handle, &projection)),
+        CursorError::Height {
+            side: CursorSource::Market,
+            value: -1,
+        }
+    );
+
+    writer.store_market(Some(block(HEIGHT)), Some(B256::ZERO), CursorOrigin::Forward);
+    assert_eq!(
+        peek_error(peek_with(&db_handle, &projection)),
+        CursorError::ZeroHash {
+            side: CursorSource::Market,
+        }
     );
 }
 
@@ -1000,40 +1079,26 @@ fn the_stored_origin_refusal_wins_over_missing_or_malformed_terminal_evidence() 
     let dir = TempDir::new().unwrap();
     let db = database(dir.path());
     let db_handle = reader(&db);
-    let mut writer = AaveWriter::following(&db, HEIGHT, Some(CursorOrigin::Forward));
+    let mut writer = AaveWriter::following(&db, HEIGHT, CursorOrigin::Forward);
+    let projection = scope(&db);
     let evidence = finalized_evidence(peek_of(&db_handle, &db));
 
-    writer.record(
-        StatusUpdate {
-            cursor_origin: Some(CursorOrigin::Unknown),
-            ..StatusUpdate::default()
-        },
-        NOW_MS,
-    );
-    writer
-        .conn
-        .execute(
-            "UPDATE updater_run_registry SET cursor = NULL, cursor_hash = NULL",
-            [],
-        )
-        .unwrap();
-    let (unknown, _status) = refusal_of(prove(&db_handle, &scope(&db), evidence));
+    writer.commit(HEIGHT, CursorOrigin::Unknown);
+    writer.store_mirror(None, None, Some(CursorOrigin::Unknown));
+    let (unknown, _status) = refusal_of(prove(&db_handle, &projection, evidence));
     assert_eq!(
         unknown,
         Refusal::Unknown,
         "the stored origin is judged before any terminal cursor is read"
     );
 
-    writer.record_terminal(HEIGHT);
-    writer.record(
-        StatusUpdate {
-            cursor_origin: Some(CursorOrigin::ColdBoot),
-            cursor_hash: Some("0xsorry, not a hash".to_string()),
-            ..StatusUpdate::default()
-        },
-        NOW_MS,
+    writer.commit(HEIGHT, CursorOrigin::ColdBoot);
+    writer.store_mirror(
+        Some(block(HEIGHT)),
+        Some("0xsorry, not a hash"),
+        Some(CursorOrigin::ColdBoot),
     );
-    let (cold_boot, _status) = refusal_of(prove(&db_handle, &scope(&db), evidence));
+    let (cold_boot, _status) = refusal_of(prove(&db_handle, &projection, evidence));
     assert_eq!(
         cold_boot,
         Refusal::ColdBoot,

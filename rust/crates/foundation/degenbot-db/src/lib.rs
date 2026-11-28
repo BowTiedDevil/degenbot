@@ -131,10 +131,10 @@ pub use projection::{restore_projection_on_conn, write_projection_unit_on_conn};
 pub use projection::{ProjectionRecovery, RecoveryRestore};
 pub use read::{ExchangeFamily, GraphEdition};
 pub use read_session::{
-    CursorHashConflict, CursorPeek, FinalityEvidence, FinalityFacts, FinalizedAt, FinalizedProof,
-    Observation, ObservationError, ObservationFacts, ObservationProvider, Observe, Policy,
-    ReadError, ReadSession, Refusal, RequireCurrent, RequireFinalized, ScopeStatus, StaleCause,
-    OBSERVATION_MAX_AGE_MS,
+    CursorError, CursorHashConflict, CursorPeek, CursorSource, FinalityEvidence, FinalityFacts,
+    FinalizedAt, FinalizedProof, Observation, ObservationError, ObservationFacts,
+    ObservationProvider, Observe, Policy, ReadError, ReadSession, Refusal, RequireCurrent,
+    RequireFinalized, ScopeStatus, StaleCause, OBSERVATION_MAX_AGE_MS,
 };
 pub use rows::{
     LfjPoolRow, LiquidityPoolRow, LiquidityPositionRow, ManagedLiquidityPoolRow,

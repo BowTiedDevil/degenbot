@@ -20,12 +20,12 @@
 //!   watermark. Its proof is two-phase: a coherent [`CursorPeek`] read inside an
 //!   [`Observe`] transaction, a provider's finalized read of that peek
 //!   ([`FinalityEvidence::acquire`]), and one proof transaction that re-reads
-//!   the scope's status first and requires the stored exact cursor to be
-//!   unchanged, hash-identical to the provider's canonical hash at the
-//!   committed range end (never the last journaled event), exactly positioned,
-//!   and at or below the watermark. It requires no following run, no
-//!   `Live` health, and no held writer fence, so a stopped record whose cursor is
-//!   settled still proves finalized state.
+//!   the scope's status first and requires the market's committed cursor and
+//!   the registry's mirror to agree on an unchanged height, hash-identical to
+//!   the provider's canonical hash at that height, exactly positioned, and at
+//!   or below the watermark. It requires no following run, no `Live` health,
+//!   and no held writer fence, so a stopped record whose cursor is settled still
+//!   proves finalized state.
 //!
 //! Evidence is minted from the injected [`ObservationProvider`]'s raw facts,
 //! never by a door: acquisition happens before a read transaction opens, so no
@@ -97,7 +97,7 @@ mod terminal;
 #[cfg(test)]
 mod tests;
 
-pub use error::{CursorHashConflict, ReadError, Refusal, StaleCause};
+pub use error::{CursorError, CursorHashConflict, CursorSource, ReadError, Refusal, StaleCause};
 pub use finalized::{FinalityEvidence, FinalizedAt, FinalizedProof};
 pub use observation::Observation;
 pub use peek::CursorPeek;

@@ -4,11 +4,10 @@ use alloy::primitives::B256;
 use thiserror::Error;
 
 use crate::error::DbError;
-use crate::projection::ProjectionError;
 use crate::read_session::status::ScopeStatus;
 use crate::sync::error::SyncError;
 use crate::sync::identity::{ProjectionFamily, ProjectionId};
-use crate::sync::lifecycle::{Health, Lifecycle};
+use crate::sync::lifecycle::{CursorOrigin, Health, Lifecycle};
 
 /// Why an active run's fence is stale, so the diagnostic names the cause
 /// without collapsing the policy class.
@@ -131,6 +130,97 @@ impl std::fmt::Display for CursorHashConflict {
     }
 }
 
+/// Which side of the cursor agreement a fault names: the authoritative
+/// `aave_v3_markets` row, or the run registry's mirror of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorSource {
+    /// The market row's cursor, the authority every read certifies against.
+    Market,
+    /// The run registry's mirrored copy of that cursor.
+    Registry,
+}
+
+impl std::fmt::Display for CursorSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Market => "the aave_v3_markets cursor",
+            Self::Registry => "the registry cursor",
+        })
+    }
+}
+
+/// Why a scope's committed cursor cannot be read as one exact position.
+///
+/// The authoritative market triple and the registry's mirror of it must name the
+/// same committed height, the same nonzero block hash, and the same completeness
+/// claim; anything less refuses, so no read can certify a position only one side
+/// names.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum CursorError {
+    /// The scope's market has no row, so it has no authoritative cursor.
+    #[error("no aave_v3_markets row {market_id} for the scope")]
+    MissingMarket {
+        /// The market the scope names.
+        market_id: i64,
+    },
+
+    /// A stored cursor height is not a block height.
+    #[error("{side} height {value} is not a block height")]
+    Height {
+        /// Which side stores the height.
+        side: CursorSource,
+        /// The stored value.
+        value: i64,
+    },
+
+    /// A stored cursor hash is not a 32-byte block hash.
+    #[error("{side} hash {value:?} is not a block hash")]
+    Hash {
+        /// Which side stores the hash.
+        side: CursorSource,
+        /// The stored value.
+        value: String,
+    },
+
+    /// A stored cursor hash names no block.
+    #[error("{side} hash is the zero hash, which names no block")]
+    ZeroHash {
+        /// Which side stores the hash.
+        side: CursorSource,
+    },
+
+    /// The mirror and the market name different heights.
+    #[error("the registry cursor {registry} disagrees with the market cursor {market}")]
+    HeightDisagreement {
+        /// The height the registry's mirror names.
+        registry: u64,
+        /// The height the market names.
+        market: u64,
+    },
+
+    /// The mirror and the market name different hashes.
+    #[error(
+        "the registry cursor hash {registry:#x} disagrees with the market cursor hash {market:#x}"
+    )]
+    HashDisagreement {
+        /// The hash the registry's mirror names.
+        registry: B256,
+        /// The hash the market names.
+        market: B256,
+    },
+
+    /// The mirror and the market claim different completeness.
+    #[error(
+        "the registry cursor origin {registry:?} disagrees with the market cursor origin {market:?}"
+    )]
+    OriginDisagreement {
+        /// The claim the registry's mirror stores.
+        registry: Option<CursorOrigin>,
+        /// The claim the market stores.
+        market: CursorOrigin,
+    },
+}
+
 /// A refused read session: the owning failure, evidence the policy has
 /// outlived, or the status that refused a current read.
 #[derive(Debug, Error)]
@@ -143,9 +233,9 @@ pub enum ReadError {
     #[error(transparent)]
     Sync(#[from] SyncError),
 
-    /// The exact projection cursor cannot be read as an exact identity.
+    /// The scope's committed cursor cannot be read as one exact position.
     #[error(transparent)]
-    Projection(#[from] ProjectionError),
+    Cursor(#[from] CursorError),
 
     /// The evidence is older than the policy's bound. The policy reads the
     /// scope's status first, so this refusal carries the snapshot the stale

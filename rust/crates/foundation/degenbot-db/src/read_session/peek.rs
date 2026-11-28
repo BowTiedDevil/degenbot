@@ -1,23 +1,22 @@
 //! The coherent Aave cursor peek: phase one of a finalized proof.
 
-use crate::projection::read_projection_cursor_on_conn;
 use crate::read_session::error::{ReadError, Refusal};
 use crate::read_session::terminal::read_terminal_cursor;
 use crate::read_session::{Observe, ReadSession};
 use crate::sync::identity::ProjectionFamily;
 use crate::sync::lifecycle::CursorOrigin;
 
-/// The scope's committed terminal cursor position as phase one of a finalized
-/// proof reports it to the observation provider: the range-end height and the
+/// The scope's committed cursor position as phase one of a finalized proof
+/// reports it to the observation provider: the market's committed height and the
 /// completeness claim, never the stored hash.
 ///
 /// The hash is withheld deliberately: the provider is asked to certify the
 /// canonical hash *at this height*, and handing it the stored one would let it
-/// echo the state the read layer is trying to verify. The height is the
-/// committed range end, not the last journaled event, so a range that ends after
-/// its last event is peeked at the block the projection actually finished. Only
-/// a coherent peek inside a read transaction can mint one, so the height and
-/// origin a proof later requires were read from one snapshot.
+/// echo the state the read layer is trying to verify. The height is the market's
+/// `last_update_block` — the position the committed state reaches — so the proof
+/// certifies where the market actually stands. Only a coherent peek inside a read
+/// transaction can mint one, so the height and origin a proof later requires were
+/// read from one snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CursorPeek {
     height: u64,
@@ -29,7 +28,7 @@ impl CursorPeek {
         Self { height, origin }
     }
 
-    /// The committed range-end height.
+    /// The market's committed height.
     #[must_use]
     pub const fn height(self) -> u64 {
         self.height
@@ -44,8 +43,9 @@ impl CursorPeek {
 }
 
 impl ReadSession<'_, Observe> {
-    /// The coherent Aave cursor peek this transaction reads: the committed
-    /// terminal cursor, cross-checked against the scope's current record.
+    /// The coherent Aave cursor peek this transaction reads: the market's
+    /// committed terminal cursor, cross-checked against the scope's current
+    /// record in the same transaction.
     ///
     /// # Errors
     ///
@@ -53,8 +53,9 @@ impl ReadSession<'_, Observe> {
     /// [`ReadError::Refused`] when the scope is not an Aave market
     /// ([`Refusal::UnsupportedFamily`]), has no status
     /// ([`Refusal::NoStatus`]), or stores no terminal cursor
-    /// ([`Refusal::MissingCursor`]), and [`ReadError::Projection`] when the
-    /// mirror and the legacy row disagree or store no exact position.
+    /// ([`Refusal::MissingCursor`]), and [`ReadError::Cursor`] when the market
+    /// triple and the registry's mirror disagree or either stores no exact
+    /// position.
     pub fn cursor_peek(&self) -> Result<CursorPeek, ReadError> {
         let status = self.sync()?;
         let family = self.scope().family();
@@ -68,14 +69,13 @@ impl ReadSession<'_, Observe> {
         let Some(record) = status.record() else {
             return Err(ReadError::refused(self.scope(), status, Refusal::NoStatus));
         };
-        let legacy = read_projection_cursor_on_conn(&self.transaction, market_id)?;
-        let Some(terminal) = read_terminal_cursor(record, legacy)? else {
+        let Some(terminal) = read_terminal_cursor(&self.transaction, market_id, record)? else {
             return Err(ReadError::refused(
                 self.scope(),
                 status,
                 Refusal::MissingCursor,
             ));
         };
-        Ok(CursorPeek::new(terminal.height(), terminal.origin()))
+        Ok(CursorPeek::new(terminal.height(), Some(terminal.origin())))
     }
 }

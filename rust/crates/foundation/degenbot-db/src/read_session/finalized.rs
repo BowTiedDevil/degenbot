@@ -12,17 +12,17 @@
 //! The proof does *not* require a following lifecycle, derived `Live` health, or
 //! a held writer fence: a stopped record whose committed cursor is at or below
 //! the actual finalized watermark still certifies settled state. What it does
-//! require is that the committed *terminal* cursor — the range end, never the
-//! last journaled event — has not moved, is hash-identical to the provider's
-//! canonical hash at that height, claims an exact origin, and sits at or below
-//! the watermark.
+//! require is that the market's committed cursor — the position the committed
+//! state reaches — has not moved, that the run registry's mirror names the same
+//! height, exact nonzero hash, and origin, that the hash is the provider's
+//! canonical hash at that height, that the origin claims an exact position, and
+//! that the height sits at or below the watermark.
 
 use std::marker::PhantomData;
 
 use alloy::primitives::B256;
 
 use crate::connection::DegenbotDb;
-use crate::projection::read_projection_cursor_on_conn;
 use crate::read_session::error::{CursorHashConflict, ReadError, Refusal};
 use crate::read_session::peek::CursorPeek;
 use crate::read_session::provider::{ObservationError, ObservationProvider};
@@ -145,14 +145,13 @@ impl FinalizedProof {
         &self.status
     }
 
-    /// The committed range-end height, unchanged since the peek.
+    /// The market's committed height, unchanged since the peek.
     #[must_use]
     pub const fn height(&self) -> u64 {
         self.height
     }
 
-    /// The committed range end's hash, identical to the certified canonical
-    /// one.
+    /// The committed height's hash, identical to the certified canonical one.
     #[must_use]
     pub const fn hash(&self) -> B256 {
         self.hash
@@ -164,7 +163,7 @@ impl FinalizedProof {
         self.origin
     }
 
-    /// The actual finalized watermark the range end sits at or below.
+    /// The actual finalized watermark the committed height sits at or below.
     #[must_use]
     pub const fn watermark(&self) -> u64 {
         self.watermark
@@ -209,12 +208,10 @@ impl Admission<RequireFinalized> for FinalizedProof {
         if let Err(refusal) = admit_origin(evidence.peek().origin()) {
             return Err(refuse(refusal));
         }
-        let stored_origin = match admit_origin(record.cursor_origin) {
-            Ok(origin) => origin,
-            Err(refusal) => return Err(refuse(refusal)),
-        };
-        let legacy = read_projection_cursor_on_conn(connection, market_id)?;
-        let Some(terminal) = read_terminal_cursor(record, legacy)? else {
+        if let Err(refusal) = admit_origin(record.cursor_origin) {
+            return Err(refuse(refusal));
+        }
+        let Some(terminal) = read_terminal_cursor(connection, market_id, record)? else {
             return Err(refuse(Refusal::MissingCursor));
         };
         if terminal.height() != evidence.peek().height() {
@@ -241,7 +238,7 @@ impl Admission<RequireFinalized> for FinalizedProof {
             status,
             height: terminal.height(),
             hash: terminal.hash(),
-            origin: stored_origin,
+            origin: terminal.origin(),
             watermark: evidence.watermark(),
             _witness: PhantomData,
         })
@@ -267,18 +264,18 @@ impl DegenbotDb {
     /// Run one [`RequireFinalized`] proof session over `scope`.
     ///
     /// The proof transaction reads the scope's status first and refuses
-    /// evidence older than thirty seconds, then requires an unchanged exact
-    /// cursor height, the provider's canonical hash, an exact origin, and a
-    /// height at or below the actual finalized watermark. The closure runs only
-    /// for an admitted proof.
+    /// evidence older than thirty seconds, then requires the market's cursor and
+    /// the registry's mirror to agree on an unchanged exact height, the
+    /// provider's canonical hash, an exact origin, and a height at or below the
+    /// actual finalized watermark. The closure runs only for an admitted proof.
     ///
     /// # Errors
     ///
     /// [`ReadError::ObservationStale`] when the evidence is older than
     /// [`OBSERVATION_MAX_AGE_MS`](crate::read_session::OBSERVATION_MAX_AGE_MS),
     /// [`ReadError::Refused`] when the scope's stored state does not prove
-    /// finalized, [`ReadError::Projection`] when the stored cursor cannot be
-    /// decoded, and every [`DegenbotDb::observe`] failure.
+    /// finalized, [`ReadError::Cursor`] when the stored cursor cannot be read as
+    /// one exact position, and every [`DegenbotDb::observe`] failure.
     pub fn require_finalized<R>(
         &self,
         scope: &ProjectionId,
