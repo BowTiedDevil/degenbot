@@ -66,6 +66,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use alloy::primitives::{keccak256, Address, Bytes, U256};
+use degenbot_db::exchange_config::{ExchangeConfigWriter, PoolForwardFixture};
 use degenbot_db::sql_ledger::LedgerDb;
 use degenbot_db::DegenbotDb;
 use degenbot_fixture_tools::{ledger, paths};
@@ -571,24 +572,24 @@ fn capture_harness_ctor_args(fee: u32, tick_spacing: i32) -> Vec<u8> {
 /// `Forward` cursor at `from - 1` (the replay-suite seeding shape; the factory
 /// is the harness — a deterministic address), so the run's fetch window is
 /// exactly the scenario's span.
+///
+/// The seed is the fixture-only forward seed's one transaction
+/// (`ExchangeConfigWriter::seed_forward_pool`, `sql-ledger` lane only): it
+/// get-or-creates the exchange, states the claim, and proves the stored
+/// `(height, forward, active)` triple by read-back, so this generator states no
+/// cursor SQL and opens no second connection.
 fn seeded_db(dir: &Path, harness: Address, from: u64, file_name: &str) -> std::path::PathBuf {
     let path = dir.join(file_name);
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
-    let exchange = db
-        .upsert_exchange(
-            i64::try_from(CHAIN_ID).unwrap(),
-            "uniswap_v3",
-            harness,
-            None,
-        )
+    let writer = ExchangeConfigWriter::open(&path).unwrap();
+    writer
+        .seed_forward_pool(&PoolForwardFixture {
+            chain_id: i64::try_from(CHAIN_ID).unwrap(),
+            name: "uniswap_v3",
+            factory: harness,
+            deployer: None,
+            cursor_height: from - 1,
+        })
         .unwrap();
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute(
-        "UPDATE exchanges SET active = 1, last_update_block = ?1, cursor_origin = 'forward' \
-         WHERE id = ?2",
-        rusqlite::params![i64::try_from(from - 1).unwrap(), exchange.id,],
-    )
-    .unwrap();
     path
 }
 

@@ -1,7 +1,7 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a-M1.7j; the remaining M1.7 work converts `generate_evm_oracle_captures` and the facade `updater_replay_bench`, and M1.8, and M2, pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7j `JGECLB`.) Builds on
+**Status: accepted (milestone-one scope implemented through M1.7 — M1.7a-M1.7k; M1.8 and M2 pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7k `63D26H`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
@@ -52,10 +52,20 @@ handles it opens supply the typed drivers and nothing else. Real backfill still 
 committed seed, cassette, and delta bytes are unchanged — an offline restore/re-export and
 cassette replay reproduce them, and a live re-record reproduces the committed seed byte-for-byte.
 None of this retires a production door: production activation and its raw `_on_conn` substrate,
-the seed codec functions, and the general raw production API remain **M1.8** work. What remains of
-milestone one: the rest of **M1.7** converts `generate_evm_oracle_captures` and the facade's
-`updater_replay_bench`; **M1.8** deletes the raw production API and closes the milestone-one
-gates.
+the seed codec functions, and the general raw production API remain **M1.8** work.
+
+M1.7k converted the last two fixture and bench writers. `generate_evm_oracle_captures` states its
+recorded exchange's exact `Forward` position through `ExchangeConfigWriter`'s fixture seed, whose one
+transaction creates the exchange, states the claim, and proves the stored triple. The facade
+`updater_replay_bench` states every harness market the same way the recorders do: the Aave corpus
+markets through `AaveCassetteSeedWriter`'s production activation substrate plus their reserves, GHO
+link, and exact `Forward` claim, and the pool corpus exchange through the forward seed — each claim
+anchored to the header the committed cassette records at `from - 1`. Neither file holds fixture SQL,
+a raw fixture connection, a lock, or a transaction; the write-capable handles they open supply the
+typed drivers and the statement ledger, and the progress collectors' own locks stay. The benchmark's
+deterministic counters, applied deltas, events, and replay-surface assertions are unchanged, as are
+the committed capture bytes and the generator's SQL goldens. What remains of milestone one:
+**M1.8** deletes the raw production API and closes the milestone-one gates.
 
 Continuous sync is the only part of this record outside milestone one: D5 (exact one-block
 progress with bounded evidence), D6 (recovery evidence bounded by the finalized watermark), the

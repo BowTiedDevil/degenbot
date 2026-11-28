@@ -1071,8 +1071,11 @@ test-timing top='30':
 # stage wall times, the write-lock hold, and chunks/sec. The table this
 # prints is the survey doc's Baseline section (docs/updater-rpc-sql-survey.md);
 # the Perf A–E tasks re-rank against it. Uses the bench profile (release-like).
+# The two features are the bench's declared `required-features`: `sql-ledger`
+# carries the statement ledger and `fixture-seed` the typed fixture capability
+# the harness markets are seeded through. Both are default OFF.
 bench-updaters:
-    cargo bench --locked --manifest-path rust/Cargo.toml -p degenbot --features degenbot/sql-ledger --bench updater_replay_bench
+    cargo bench --locked --manifest-path rust/Cargo.toml -p degenbot --features degenbot/sql-ledger,degenbot/fixture-seed --bench updater_replay_bench
 
 # The wave-2 EVM-oracle capture generator's gate: regenerate the
 # wave-2 cassettes + SQL goldens into a temp home and exit 1 on any byte

@@ -41,8 +41,12 @@
 //! the authoritative ceiling pair on the RPC side, the cursor triple and run
 //! registry record on the SQL side (ADR-111 D3/D4). The committed captures state
 //! every one of those chain facts (their recorders drive the same driver over the
-//! recording transport), so an iteration seeds only the cursor triple from the
-//! evidence the cassette carries.
+//! recording transport), so an iteration seeds its whole harness market from the
+//! evidence the cassette carries — through the same typed fixture capabilities
+//! the recorders seed with (`ExchangeConfigWriter::seed_forward_pool` for the
+//! pool lane, `AaveCassetteSeedWriter` for the Aave lanes), so this file states
+//! no fixture SQL, opens no raw fixture connection, and calls no `_on_conn`
+//! writer.
 
 #![expect(clippy::print_stdout)]
 // reason: the printed table IS the bench's interface (the recorder example's
@@ -56,14 +60,17 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, B256};
+use degenbot_aave::fixture_seed::{AaveCassetteMarket, AaveCassetteSeed, AaveCassetteSeedWriter};
 use degenbot_aave::updater::{
     run_aave_backfill_on_db, AaveChunkProgress, BackfillSpec, ProgressSink as AaveProgressSink,
     VerifyPolicy,
 };
+use degenbot_core::canonical_head::ChainAnchor;
+use degenbot_db::aave_seed::{AaveContractSeed, AaveForwardCursor, AaveReserveSeed};
+use degenbot_db::exchange_config::{ExchangeConfigWriter, PoolForwardFixture};
 use degenbot_db::sql_ledger::LedgerDb;
 use degenbot_db::sync::StopReason;
-use degenbot_db::DegenbotDb;
 use degenbot_pool_updater::{
     run_pool_backfill_on_db, ChunkProgress, PoolBackfillSpec, ProgressSink as PoolProgressSink,
 };
@@ -113,14 +120,17 @@ fn load_cassette(capture: &ReplayCapture) -> Cassette {
     Cassette::from_json_bytes(&bytes).unwrap()
 }
 
-// ── the seed an Aave iteration states from the capture's own evidence ───────
+// ── the seed every iteration states from the capture's own evidence ─────────
 
 /// The clock the benchmark's registry writes are stated against.
 const BENCH_NOW_MS: i64 = 1_000;
 
-/// State a seeded market's cursor triple — the numeric range end, its terminal
-/// hash, and the `Forward` origin — against the ledger's own header at `number`.
-fn point_market_forward(path: &Path, market_id: i64, cassette: &Cassette, number: u64) {
+/// The recorded header at `number` as the exact anchor a `Forward` claim states:
+/// the chain the capture was recorded on, the height, the terminal hash at it, and
+/// the parent link that identifies the block. A claim states the header's WHOLE
+/// identity (the fixture seed refuses an anchor from another chain and proves the
+/// stored triple by read-back), so the recording's own header is its evidence.
+fn recorded_anchor(cassette: &Cassette, number: u64) -> ChainAnchor {
     let key = entry_key(
         "eth_getBlockByNumber",
         &json!([format!("0x{number:x}"), false]),
@@ -132,22 +142,19 @@ fn point_market_forward(path: &Path, market_id: i64, cassette: &Cassette, number
     let CassetteResponse::Success { result } = &entry.response else {
         panic!("the recorded cursor header at {number} is an answer");
     };
-    let hash = result["hash"]
-        .as_str()
-        .expect("a stated header names its hash");
-    let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
-    let changed = db
-        .lock()
-        .execute(
-            "UPDATE aave_v3_markets SET last_update_block = ?1, last_update_block_hash = ?2, \
-             cursor_origin = 'forward' WHERE id = ?3",
-            rusqlite::params![i64::try_from(number).unwrap(), hash, market_id],
-        )
-        .unwrap();
-    assert_eq!(changed, 1, "the seed states its own cursor");
+    let word = |field: &str| -> B256 {
+        result[field]
+            .as_str()
+            .unwrap_or_else(|| panic!("the recorded header at {number} states {field}"))
+            .parse()
+            .unwrap_or_else(|e| panic!("the recorded header at {number} {field}: {e}"))
+    };
+    ChainAnchor::new(cassette.chain_id, number, word("hash"), word("parentHash"))
+        .expect("a recorded header states the anchor's whole identity")
 }
 
-// ── seeding (mirrors the replay suites' harness DBs row for row) ────────────
+// ── seeding (the recorders' harness markets, through the fixture
+//    capabilities) ──────────────────────────────────────────────────────────
 
 /// The Uniswap V3 factory the pool captures were recorded against.
 const V3_FACTORY: &str = "0x1F98431c8aD98523631AE4a59f267346ea31F984";
@@ -186,21 +193,22 @@ const POOL_UPDATE_WORKLOAD: PoolWorkload = PoolWorkload {
 };
 
 /// A temp DB with one ACTIVE `uniswap_v3` exchange stating a `Forward` cursor at
-/// `from - 1` (mirrors `cassette_replay_run.rs`).
+/// `from - 1` (mirrors `cassette_replay_run.rs`): the fixture-only forward seed's
+/// ONE transaction, which get-or-creates the exchange, states the claim, and
+/// proves the stored `(height, forward, active)` triple.
 fn seed_pool_db(dir: &Path, chain_id: i64, from: u64) -> std::path::PathBuf {
     let path = dir.join("bench.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
     let factory: Address = V3_FACTORY.parse().unwrap();
-    let exchange = db
-        .upsert_exchange(chain_id, "uniswap_v3", factory, None)
+    ExchangeConfigWriter::open(&path)
+        .unwrap()
+        .seed_forward_pool(&PoolForwardFixture {
+            chain_id,
+            name: "uniswap_v3",
+            factory,
+            deployer: None,
+            cursor_height: from - 1,
+        })
         .unwrap();
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.execute(
-        "UPDATE exchanges SET active = 1, last_update_block = ?1, cursor_origin = 'forward' \
-         WHERE id = ?2",
-        rusqlite::params![i64::try_from(from - 1).unwrap(), exchange.id],
-    )
-    .unwrap();
     path
 }
 
@@ -208,17 +216,21 @@ fn seed_pool_db(dir: &Path, chain_id: i64, from: u64) -> std::path::PathBuf {
 /// stamp; mirrors `aave_cassette_replay.rs`).
 const AAVE_BOOTSTRAP_BLOCK: i64 = 16_291_070;
 
+/// The on-chain market id the seeded market activates under
+/// (`POOL_ADDRESS_PROVIDER.getMarketId()`).
+const AAVE_MARKET_NAME: &str = "Aave Ethereum Market";
+
 const POOL_ADDRESS_PROVIDER: &str = "0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e";
 const POOL: &str = "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2";
-const POOL_REVISION: i64 = 11;
+const POOL_REVISION: u32 = 11;
 const POOL_CONFIGURATOR: &str = "0x64b761D848206f447Fe2dd461b0c635Ec39EbB27";
-const CONFIGURATOR_REVISION: i64 = 8;
+const CONFIGURATOR_REVISION: u32 = 8;
 const PRICE_ORACLE: &str = "0x54586bE62E3c3580375aE3723C145253060Ca0C2";
 const GHO: &str = "0x40D16FC0246aD3160Ccc09B8D0D3A2cD28aE6C2f";
 const GHO_NAME: &str = "Gho Token";
 const GHO_SYMBOL: &str = "GHO";
 const GHO_DECIMALS: i64 = 18;
-const SEED_TOKEN_REVISION: i64 = 1;
+const SEED_TOKEN_REVISION: u32 = 1;
 
 /// The span's reserve assets as `(underlying, a_token, v_token)`
 /// (address-ascending: USDC, WETH, USDT — mirrors `aave_cassette_replay.rs`).
@@ -240,107 +252,85 @@ const RESERVES: [(&str, &str, &str); 3] = [
     ),
 ];
 
-/// Seed the harness DB the recorder's `--kind aave-run` flow builds (mirrors
-/// `aave_cassette_replay.rs`'s `seeded_db` row for row).
-fn seed_aave_db(dir: &Path) -> (std::path::PathBuf, i64) {
-    let path = dir.join("bench.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
-    let market_id = {
-        let conn = db.lock();
-        conn.execute(
-            "INSERT INTO aave_v3_markets (chain_id, name, active, last_update_block) \
-             VALUES (?1, ?2, 1, ?3)",
-            rusqlite::params![1i64, "Aave Ethereum Market", AAVE_BOOTSTRAP_BLOCK],
-        )
-        .unwrap();
-        let market_id = conn.last_insert_rowid();
-
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
-            &conn,
-            market_id,
-            "POOL_ADDRESS_PROVIDER",
-            POOL_ADDRESS_PROVIDER,
-            None,
-        )
-        .unwrap();
-        DegenbotDb::get_or_create_erc20_token_on_conn(
-            &conn,
-            1,
-            GHO,
-            Some(GHO_NAME),
-            Some(GHO_SYMBOL),
-            Some(GHO_DECIMALS),
-        )
-        .unwrap();
-        DegenbotDb::get_or_create_gho_token_on_conn(&conn, 1, GHO).unwrap();
-
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
-            &conn,
-            market_id,
-            "POOL",
-            POOL,
-            Some(POOL_REVISION),
-        )
-        .unwrap();
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
-            &conn,
-            market_id,
-            "POOL_CONFIGURATOR",
-            POOL_CONFIGURATOR,
-            Some(CONFIGURATOR_REVISION),
-        )
-        .unwrap();
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
-            &conn,
-            market_id,
-            "PRICE_ORACLE",
-            PRICE_ORACLE,
-            None,
-        )
-        .unwrap();
-
-        let span_from = 26_130_440_u64;
-        DegenbotDb::set_market_last_update_block_on_conn(
-            &conn,
-            market_id,
-            i64::try_from(span_from - 1).unwrap(),
-        )
-        .unwrap();
-
-        for (underlying, a_token, v_token) in RESERVES {
-            let underlying_id = DegenbotDb::get_or_create_erc20_token_on_conn(
-                &conn, 1, underlying, None, None, None,
-            )
-            .unwrap();
-            let a_token_id =
-                DegenbotDb::get_or_create_erc20_token_on_conn(&conn, 1, a_token, None, None, None)
-                    .unwrap();
-            let v_token_id =
-                DegenbotDb::get_or_create_erc20_token_on_conn(&conn, 1, v_token, None, None, None)
-                    .unwrap();
-            DegenbotDb::apply_reserve_initialized_on_conn(
-                &conn,
-                market_id,
-                underlying_id,
-                a_token_id,
-                SEED_TOKEN_REVISION,
-                v_token_id,
-                SEED_TOKEN_REVISION,
-                None,
-                None,
-            )
-            .unwrap();
-        }
-        market_id
+/// Seed the harness market a recorded Aave capture replays against — the shape
+/// the recorder's `--kind aave-run` flow builds, seeded in ONE typed fixture
+/// transaction (`AaveCassetteSeedWriter`) instead of a raw connection.
+///
+/// The production activation's identity facts (the ACTIVE market row, the pool
+/// address provider, the GHO token with the metadata the chain answered), the
+/// warm-boot contract rows, the span's reserves with their revisions and GHO
+/// link, and the exact `Forward` claim the recording proved are ONE unit. The
+/// claim anchors the header the cassette records at `from_block - 1` — the
+/// position the recorded run proves before it reads any target — so the seed
+/// states the recording's own position rather than a hand-typed height.
+///
+/// `discount: None`: neither corpus's epoch needs the GHO discount facts, and
+/// the rows stay `NULL`, which is the market production reads from that parent.
+fn seed_aave_db(
+    dir: &Path,
+    cassette: &Cassette,
+    from_block: u64,
+    file_name: &str,
+    reserves: &[(&str, &str, &str)],
+) -> (std::path::PathBuf, i64) {
+    let path = dir.join(file_name);
+    let address = |value: &str| -> Address { value.parse().unwrap() };
+    let reserve_seeds = reserves
+        .iter()
+        .copied()
+        .map(|(underlying, a_token, v_token)| AaveReserveSeed {
+            underlying: address(underlying),
+            a_token: address(a_token),
+            v_token: address(v_token),
+            a_token_revision: SEED_TOKEN_REVISION,
+            v_token_revision: SEED_TOKEN_REVISION,
+            gho_link: underlying == GHO,
+            underlying_metadata: None,
+        })
+        .collect();
+    let seed = AaveCassetteSeed {
+        chain_id: i64::try_from(cassette.chain_id).unwrap(),
+        market: AaveCassetteMarket {
+            name: AAVE_MARKET_NAME,
+            address_provider: address(POOL_ADDRESS_PROVIDER),
+            gho: address(GHO),
+            gho_name: Some(GHO_NAME),
+            gho_symbol: Some(GHO_SYMBOL),
+            gho_decimals: Some(GHO_DECIMALS),
+            bootstrap_block: AAVE_BOOTSTRAP_BLOCK,
+        },
+        contracts: vec![
+            AaveContractSeed {
+                name: "POOL",
+                address: address(POOL),
+                revision: Some(POOL_REVISION),
+            },
+            AaveContractSeed {
+                name: "POOL_CONFIGURATOR",
+                address: address(POOL_CONFIGURATOR),
+                revision: Some(CONFIGURATOR_REVISION),
+            },
+            AaveContractSeed {
+                name: "PRICE_ORACLE",
+                address: address(PRICE_ORACLE),
+                revision: None,
+            },
+        ],
+        cursor: AaveForwardCursor::at(recorded_anchor(cassette, from_block - 1)),
+        reserves: reserve_seeds,
+        discount: None,
     };
+    let writer = AaveCassetteSeedWriter::open(&path).unwrap();
+    let market_id = writer.seed(&seed).unwrap();
     (path, market_id)
 }
 
 /// The config-era span's reserve assets as `(underlying, a_token, v_token)`,
 /// in the recorder's candidate order (address-ascending by underlying: GHO,
-/// WETH, USDT — mirrors `aave_config_cassette_replay.rs`). The GHO reserve
-/// seeds the GHO-vToken FK link (the recorder's `gho_link`), which is what
-/// makes the per-tx `build_discount_snapshot` resolve the GHO vToken at all.
+/// WETH, USDT — mirrors `aave_config_cassette_replay.rs`). The GHO reserve is
+/// the market's own discount asset, so the seed links its vToken (`gho_link`),
+/// which is what makes the per-tx `build_discount_snapshot` resolve the GHO
+/// vToken at all.
 const CONFIG_RESERVES: [(&str, &str, &str); 3] = [
     (
         "0x40D16FC0246aD3160Ccc09B8D0D3A2cD28aE6C2f",
@@ -358,109 +348,6 @@ const CONFIG_RESERVES: [(&str, &str, &str); 3] = [
         "0x6df1C1E379bC5a00a7b4C6e67A203333772f45A8",
     ),
 ];
-
-/// The config-era span's `--from` (the harness cursor stamp).
-const AAVE_CONFIG_SPAN_FROM: u64 = 19_091_050;
-
-/// Seed the config-era harness DB (mirrors `seed_aave_db` row for row except
-/// the span stamp, the reserve set, and the GHO-vToken FK link — the
-/// `aave_config_cassette_replay.rs` seed).
-fn seed_aave_config_db(dir: &Path) -> (std::path::PathBuf, i64) {
-    let path = dir.join("bench-config.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
-    let market_id = {
-        let conn = db.lock();
-        conn.execute(
-            "INSERT INTO aave_v3_markets (chain_id, name, active, last_update_block)              VALUES (?1, ?2, 1, ?3)",
-            rusqlite::params![1i64, "Aave Ethereum Market", AAVE_BOOTSTRAP_BLOCK],
-        )
-        .unwrap();
-        let market_id = conn.last_insert_rowid();
-
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
-            &conn,
-            market_id,
-            "POOL_ADDRESS_PROVIDER",
-            POOL_ADDRESS_PROVIDER,
-            None,
-        )
-        .unwrap();
-        DegenbotDb::get_or_create_erc20_token_on_conn(
-            &conn,
-            1,
-            GHO,
-            Some(GHO_NAME),
-            Some(GHO_SYMBOL),
-            Some(GHO_DECIMALS),
-        )
-        .unwrap();
-        let gho_token_id = DegenbotDb::get_or_create_gho_token_on_conn(&conn, 1, GHO).unwrap();
-
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
-            &conn,
-            market_id,
-            "POOL",
-            POOL,
-            Some(POOL_REVISION),
-        )
-        .unwrap();
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
-            &conn,
-            market_id,
-            "POOL_CONFIGURATOR",
-            POOL_CONFIGURATOR,
-            Some(CONFIGURATOR_REVISION),
-        )
-        .unwrap();
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
-            &conn,
-            market_id,
-            "PRICE_ORACLE",
-            PRICE_ORACLE,
-            None,
-        )
-        .unwrap();
-
-        DegenbotDb::set_market_last_update_block_on_conn(
-            &conn,
-            market_id,
-            i64::try_from(AAVE_CONFIG_SPAN_FROM - 1).unwrap(),
-        )
-        .unwrap();
-
-        for (underlying, a_token, v_token) in CONFIG_RESERVES {
-            let underlying_id = DegenbotDb::get_or_create_erc20_token_on_conn(
-                &conn, 1, underlying, None, None, None,
-            )
-            .unwrap();
-            let a_token_id =
-                DegenbotDb::get_or_create_erc20_token_on_conn(&conn, 1, a_token, None, None, None)
-                    .unwrap();
-            let v_token_id =
-                DegenbotDb::get_or_create_erc20_token_on_conn(&conn, 1, v_token, None, None, None)
-                    .unwrap();
-            let gho_link = if underlying == GHO {
-                Some(gho_token_id)
-            } else {
-                None
-            };
-            DegenbotDb::apply_reserve_initialized_on_conn(
-                &conn,
-                market_id,
-                underlying_id,
-                a_token_id,
-                SEED_TOKEN_REVISION,
-                v_token_id,
-                SEED_TOKEN_REVISION,
-                None,
-                gho_link,
-            )
-            .unwrap();
-        }
-        market_id
-    };
-    (path, market_id)
-}
 
 // ── the progress collectors (the stage spans' ride out of the run) ──────────
 
@@ -721,8 +608,7 @@ fn aave_iteration(
     to_block: u64,
 ) -> (u64, u64, usize, StageTimes) {
     let dir = TempDir::new().unwrap();
-    let (path, market_id) = seed_aave_db(dir.path());
-    point_market_forward(&path, market_id, cassette, from_block - 1);
+    let (path, market_id) = seed_aave_db(dir.path(), cassette, from_block, "bench.db", &RESERVES);
     let transport = CassetteReplayTransport::new(cassette.clone());
     let provider = transport.as_alloy_provider();
     let target_text = to_block.to_string();
@@ -810,7 +696,8 @@ fn aave_iteration(
 }
 
 /// One measured iteration of the config-era Aave workload (the
-/// `aave_config_iteration` twin of [`aave_iteration`]: the config-era seed).
+/// `aave_config_iteration` twin of [`aave_iteration`]: the config-era reserve
+/// set).
 /// The capture is the pre-lock fact-phase corpus: the GHO-discount era span
 /// 19,091,050..=19,091,059 — THREE variable-debt GHO `Burn`s by the SAME user
 /// in three different txs (the first takes the discount `eth_call`, the two
@@ -826,8 +713,13 @@ fn aave_config_iteration(
     to_block: u64,
 ) -> (u64, u64, usize, StageTimes) {
     let dir = TempDir::new().unwrap();
-    let (path, market_id) = seed_aave_config_db(dir.path());
-    point_market_forward(&path, market_id, cassette, from_block - 1);
+    let (path, market_id) = seed_aave_db(
+        dir.path(),
+        cassette,
+        from_block,
+        "bench-config.db",
+        &CONFIG_RESERVES,
+    );
     let transport = CassetteReplayTransport::new(cassette.clone());
     let provider = transport.as_alloy_provider();
     let target_text = to_block.to_string();

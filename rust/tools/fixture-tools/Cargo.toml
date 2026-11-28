@@ -22,7 +22,7 @@ workspace = true
 #
 # Consequence, stated plainly: the default tree is not the package alone. A
 # default `cargo check -p degenbot-fixture-tools --all-targets` links the concrete
-# product crates every program's source names (alloy, rusqlite, tempfile,
+# product crates every program's source names (alloy, tempfile,
 # serde_json, tokio, `degenbot-pools`, `degenbot-rpc`, `degenbot-db`,
 # `degenbot-aave`, `degenbot-pool-updater`, `degenbot-config`, `degenbot-core`,
 # `degenbot-simulation`) exactly as the
@@ -40,9 +40,7 @@ workspace = true
 # What each edge is for: `alloy` builds the scenario primitives/transports the
 # generators drive AND the recorders' `Address`/`keccak256` handling (plus the
 # recapture's `Address`/`B256` arguments and the capture generator's
-# `Address`/`B256`/`I256`/`U256` pool state), `rusqlite` states the pool seed
-# the ORACLE capture generator writes (the updater cassette recorder reaches its
-# harness DB only through the typed capabilities), `tempfile` owns
+# `Address`/`B256`/`I256`/`U256` pool state), `tempfile` owns
 # those throwaway homes, `serde_json` serializes the seed manifest the live span
 # recorders write beside each cassette (its KEY ORDER is part of the committed
 # bytes, so the edge carries `preserve_order` exactly as `degenbot-simulation`
@@ -114,7 +112,6 @@ hashbrown.workspace = true
 # (addresses/words/keccak), the `b256!`/`I256` aliases, and `alloy::transports` for the
 # recording seam's `boxed()` chain.
 alloy = { version = "^2.6", features = ["full"] }
-rusqlite = { version = "^0.43" }
 # The forward recording seam's transport decorator is a `tower::Service` over
 # alloy's JSON-RPC packets (the same shape `RecordingTransport` is), declared at
 # the version the RPC foundation already carries.

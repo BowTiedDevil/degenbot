@@ -1,7 +1,7 @@
 # ADR-112: The database interface is updater-aware — typed read policies, domain doors, and runtime fences
 
-**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a-M1.7j; the remaining M1.7 work converts `generate_evm_oracle_captures` and the facade `updater_replay_bench`, and M1.8, and M2, pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7j `JGECLB`.) Extends
+**Status: accepted (milestone-one scope implemented through M1.7 — M1.7a-M1.7k; M1.8 and M2 pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7k `63D26H`.) Extends
 [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) (updater-owned writes, read-only opens) and
 [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup), records the read and runtime
 coordination half of [ADR-111](ADR-111-mode-scoped-updater-durability.md) (mode-scoped updater
@@ -66,8 +66,21 @@ own entry points, unchanged and not retired before **M1.8**. Production authorit
 unchanged: the fixture capabilities compile only under the fixture lanes and add no
 production-default surface, and retiring the raw production API is **M1.8**.
 
-What remains of milestone one: the rest of **M1.7** converts `generate_evm_oracle_captures` and
-the facade's `updater_replay_bench`; **M1.8** deletes the raw production API and closes the
+M1.7k converted the last two fixture and bench writers. `generate_evm_oracle_captures` seeds its
+recorded pool exchange through `ExchangeConfigWriter::seed_forward_pool` — the get-or-create, the
+exact `(height, forward, active)` claim, and the read-back that proves it, in one transaction —
+instead of a second `Connection::open` and an `UPDATE`. The facade `updater_replay_bench` states
+every harness market through the same two capabilities: the pool lane through the forward seed, and
+the Aave lanes through `AaveCassetteSeedWriter`, whose activation substrate writes the market row,
+the GHO identity, and the warm-boot contracts, with the reserves, the GHO link, and the exact
+`Forward` claim beside them. Each Aave claim anchors the header the committed cassette records at
+`from - 1` — the position the recording proved — rather than a hand-typed height. Both programs
+therefore state no fixture SQL, hold no raw fixture connection, and call no `_on_conn` seed
+function; the write-capable handles they open supply the typed runners and the statement ledger,
+and the progress collectors' own locks stay. The generator's golden bytes and the benchmark's
+counters, applied deltas, events, and replay-surface assertions are unchanged.
+
+What remains of milestone one: **M1.8** deletes the raw production API and closes the
 milestone-one gates.
 Continuous sync is **M2** work.
 
@@ -518,7 +531,7 @@ and index row move at the implementing card.
 | [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) **D5** | Pool `ExchangeTable.last_update_block` advances only over a complete `PoolCreated` range | The Aave numeric mirror is not a D5 `ExchangeTable` claim: it is paired with `cursor_origin` and a terminal resume anchor (ADR-111 D3), and continuous progress uses the exact branch cursor. |
 | ADR-070 **D6** | Updaters remain the only writers of projection state through the migration | "Updaters are the sole writers" as a universal claim: a `MetadataWriter` is a legitimate non-updater writer class for token metadata. Effective at **M1.6**; the raw production API is deleted at **M1.8**. |
 | ADR-070 **D7** | The engine still never opens the database for writing | "The shell opens the write-capable handle for `attach_construction_io`": construction receives a metadata-only capability instead, so no write-capable handle exists to open. Effective at **M1.6**. |
-| ADR-070 **D8** | The holder-never-unlinks invariant — every opener flocks the same inode, and a held `flock` is never unlinked — extended to every fence file; kernel-released locks leave no stale lock | The heal-specific lock file identity `<db>.heal.lock`: heal joins the global `.maintenance.lock` fence. D8's blocking-wait-then-no-op healer semantics are replaced by participant exclusion with a typed refusal naming the blocking registered participants; the second healer is refused, not queued. Fence recreation and missing files become `FenceCompromised` rather than assumed impossible. Effective at **M1.7**: the maintenance and backup guards landed at M1.7b, which also moved ADR-070's status line and index row; the PyO3 row reads landed at M1.7f; the typed fixture capabilities landed at M1.7i-M1.7j; and the `generate_evm_oracle_captures` and facade `updater_replay_bench` conversions remain M1.7 work. |
+| ADR-070 **D8** | The holder-never-unlinks invariant — every opener flocks the same inode, and a held `flock` is never unlinked — extended to every fence file; kernel-released locks leave no stale lock | The heal-specific lock file identity `<db>.heal.lock`: heal joins the global `.maintenance.lock` fence. D8's blocking-wait-then-no-op healer semantics are replaced by participant exclusion with a typed refusal naming the blocking registered participants; the second healer is refused, not queued. Fence recreation and missing files become `FenceCompromised` rather than assumed impossible. Effective at **M1.7**: the maintenance and backup guards landed at M1.7b, which also moved ADR-070's status line and index row; the PyO3 row reads landed at M1.7f; the typed fixture capabilities landed at M1.7i-M1.7j; and the `generate_evm_oracle_captures` and facade `updater_replay_bench` conversions landed at M1.7k. |
 | ADR-070 **D1**, **D2**, **D3**, **D4** | Unaffected as build-level and read-side fences: the `writer` feature gate, the owner set, `query_only=on` reads (strengthened: reader handles are physically query-only), and path-only schema init | — |
 | [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) **D1-D4** | The pinned-backup identity in full: one page-image copy at one committed snapshot, sibling `.db.bak` artifact, temp build plus verified atomic rename, unconditional destination `integrity_check`, zero knobs, disk preflight, and the `<db>.backup.lock` exclusion whose identity this ADR does not replace | Coordinated only: backup also holds shared global maintenance participation through `BackupGuard`, so exclusive maintenance cannot start under a running copy, and a backup refuses (rather than races) an active maintenance operation. The artifact and its verification contract are unchanged. |
 | [ADR-051](ADR-051-rust-owned-console.md) **D1** | One clap-free command crate, one execution entry, and the single `CliError -> ExitCode` mapping site | The mapping's value set is extended with `TempFail=75`, `Usage=64`, and `Unavailable=69` as described in D11; `BootRefused=78` and `Failure=1` keep their roles. ADR-051 D1 and its index row move with the console change at **M1.1**. |
