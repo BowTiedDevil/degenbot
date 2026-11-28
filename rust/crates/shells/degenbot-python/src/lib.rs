@@ -18,6 +18,10 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// The Aave observation adapter a read door injects. Unconditional: the
+/// no-adapter arm is a runtime answer a build without `aave-updater` must
+/// still give, and `just test-rust-binding-no-default` executes it.
+pub mod aave_observation;
 /// PyO3 seam for the `degenbot-aave` chunk loop (`run_aave_update`).
 #[cfg(feature = "aave-updater")]
 pub mod aave_updater;

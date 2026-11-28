@@ -60,9 +60,9 @@ pub mod tx_evidence;
 pub mod txpool_feed;
 
 pub use block_target::{
-    observe_target_ceiling, parse_to_block, resolve_target, BlockTag, BlockTargetError,
-    BlockTargetRequest, ResolvedTarget, TargetObservations, ToBlockSpec, UnknownVariant,
-    DEFAULT_REORG_HORIZON,
+    observe_head, observe_target_ceiling, parse_to_block, resolve_target, BlockTag,
+    BlockTargetError, BlockTargetRequest, HeadObservation, ResolvedTarget, TargetObservations,
+    ToBlockSpec, UnknownVariant, DEFAULT_REORG_HORIZON,
 };
 pub use fees::{fetch_priority_fee_percentiles, BlockPriorityFees};
 pub use head_watch::{HeadWatch, HeadWatchConfig, HeadWatchError};

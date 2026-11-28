@@ -29,7 +29,9 @@
 //! The `finalized` tag's failures stay typed: a provider that cannot answer the
 //! tag is [`BlockTargetError::FinalizedUnsupported`], a failed observation is
 //! [`BlockTargetError::FinalizedObservationFailed`], and there is no fallback
-//! target.
+//! target. A null answer is not one of those failures: [`observe_head`] reports it
+//! as an absent watermark, and only the ceiling's own
+//! [`HeadObservation::target_observations`] refuses it.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -366,6 +368,67 @@ pub async fn resolve_target(
     }
 }
 
+/// The head one observation reports: the tip, and the finalized watermark when
+/// the endpoint answers one.
+///
+/// A null `finalized` result is an ANSWER — an endpoint that will not certify a
+/// watermark — so it stays [`None`] here. A reader may proceed without a
+/// watermark (the injected observation provider mints the facts and
+/// `degenbot-db`'s own `MissingFinalized` refusal owns the consequence), while a
+/// target ceiling cannot: it is bounded by the actual watermark, so
+/// [`Self::target_observations`] refuses the absence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeadObservation {
+    /// The latest block the endpoint served.
+    pub latest: u64,
+    /// The actual finalized watermark, when the endpoint served one.
+    pub finalized: Option<u64>,
+}
+
+impl HeadObservation {
+    /// The latest/finalized pair a target is judged against.
+    ///
+    /// # Errors
+    ///
+    /// [`BlockTargetError::FinalizedObservationFailed`] when the endpoint served
+    /// no finalized block: without the actual watermark there is no ceiling to
+    /// build, and no fallback target to stand in for it.
+    pub fn target_observations(self) -> Result<TargetObservations, BlockTargetError> {
+        let Some(finalized) = self.finalized else {
+            return Err(missing_block(BlockTag::Finalized));
+        };
+        Ok(TargetObservations {
+            latest: self.latest,
+            finalized,
+        })
+    }
+}
+
+/// Observe the head over an already-built provider: the tip, and the finalized
+/// watermark the endpoint can actually certify.
+///
+/// This is the RPC foundation's one head read. [`observe_target_ceiling`] is its
+/// finalized-requiring form for the target machinery, and a reader that may
+/// proceed without a watermark takes the pair exactly as reported.
+///
+/// # Errors
+///
+/// [`BlockTargetError::FinalizedUnsupported`] and
+/// [`BlockTargetError::FinalizedObservationFailed`] for the typed `finalized`
+/// failure classes, and [`BlockTargetError::BlockResolution`] when the tip read
+/// fails or answers no block.
+pub async fn observe_head(
+    provider: &Arc<dyn Provider<Ethereum>>,
+) -> Result<HeadObservation, BlockTargetError> {
+    // Finality is read first, as the target machinery always has: a transport
+    // failure is then charged to the watermark a ceiling depends on.
+    let finalized = read_tag_number_option(provider, BlockTag::Finalized).await?;
+    let latest = read_tag_number_option(provider, BlockTag::Latest)
+        .await?
+        .ok_or_else(|| missing_block(BlockTag::Latest))?;
+    Ok(HeadObservation { latest, finalized })
+}
+
 /// Observe the latest/finalized pair a writer rechecks its target against after
 /// acquiring its writer: ADR-111 D2's authoritative fresh ceiling check, which
 /// wins any disagreement with the advisory resolution-time preview.
@@ -374,8 +437,9 @@ pub async fn resolve_target(
 ///
 /// [`BlockTargetError::FinalizedUnsupported`] and
 /// [`BlockTargetError::FinalizedObservationFailed`] for the typed `finalized`
-/// failure classes, [`BlockTargetError::BlockResolution`] when the tip read
-/// fails.
+/// failure classes — including a null answer, which leaves a ceiling with no
+/// watermark to be bounded by — and [`BlockTargetError::BlockResolution`] when
+/// the tip read fails.
 pub async fn observe_target_ceiling(
     provider: &Arc<dyn Provider<Ethereum>>,
 ) -> Result<TargetObservations, BlockTargetError> {
@@ -408,8 +472,7 @@ fn resolution_tags(tag: BlockTag) -> Vec<BlockTag> {
 async fn read_head(
     provider: &Arc<dyn Provider<Ethereum>>,
 ) -> Result<TargetObservations, BlockTargetError> {
-    let read = read_block_numbers(provider, &[BlockTag::Finalized, BlockTag::Latest]).await?;
-    head_observations(&read)
+    observe_head(provider).await?.target_observations()
 }
 
 async fn observe_beside(
@@ -450,13 +513,22 @@ async fn read_tag_number(
     provider: &Arc<dyn Provider<Ethereum>>,
     tag: BlockTag,
 ) -> Result<u64, BlockTargetError> {
+    read_tag_number_option(provider, tag)
+        .await?
+        .ok_or_else(|| missing_block(tag))
+}
+
+/// The tag's block number, or [`None`] when the endpoint answered no block for
+/// it. A refusal keeps its typed class: only a null result is an answer.
+async fn read_tag_number_option(
+    provider: &Arc<dyn Provider<Ethereum>>,
+    tag: BlockTag,
+) -> Result<Option<u64>, BlockTargetError> {
     let block = provider
         .get_block_by_number(tag.to_alloy())
         .await
         .map_err(|err| tag_read_failure(tag, &err))?;
-    block
-        .map(|block| block.header.number)
-        .ok_or_else(|| missing_block(tag))
+    Ok(block.map(|block| block.header.number))
 }
 
 fn tag_read_failure(tag: BlockTag, err: &RpcError<TransportErrorKind>) -> BlockTargetError {
@@ -1085,6 +1157,85 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn the_head_observation_reports_a_missing_watermark_as_absent() {
+        let asserter = Asserter::new();
+        asserter.push_success(&serde_json::Value::Null);
+        push_block(&asserter, LATEST);
+        let provider = mock_provider(&asserter);
+        let head = observe_head(&provider)
+            .await
+            .expect("the tip alone is an observable head");
+        assert_eq!(
+            head,
+            HeadObservation {
+                latest: LATEST,
+                finalized: None,
+            },
+            "a null finalized answer is an absent watermark, not a failure"
+        );
+        assert_eq!(
+            requested_tags(&asserter),
+            vec!["finalized".to_string(), "latest".to_string()],
+            "an absent watermark still observes the tip"
+        );
+        assert!(
+            matches!(
+                head.target_observations(),
+                Err(BlockTargetError::FinalizedObservationFailed(_))
+            ),
+            "a ceiling has no form without the actual watermark"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_ceiling_observation_still_refuses_a_missing_watermark() {
+        let asserter = Asserter::new();
+        asserter.push_success(&serde_json::Value::Null);
+        push_block(&asserter, LATEST);
+        let provider = mock_provider(&asserter);
+        let err = observe_target_ceiling(&provider)
+            .await
+            .expect_err("a null finalized answer leaves no ceiling");
+        assert!(
+            matches!(err, BlockTargetError::FinalizedObservationFailed(_)),
+            "got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_head_observation_keeps_the_typed_finalized_failures() {
+        let unsupported = Asserter::new();
+        unsupported.push_failure(ErrorPayload {
+            code: -32602,
+            message: "invalid params: unknown block tag: finalized".into(),
+            data: None,
+        });
+        let provider = mock_provider(&unsupported);
+        let err = observe_head(&provider)
+            .await
+            .expect_err("an unanswerable tag is a failure");
+        assert!(
+            matches!(err, BlockTargetError::FinalizedUnsupported(_)),
+            "got {err:?}"
+        );
+
+        let unavailable = Asserter::new();
+        unavailable.push_failure(ErrorPayload {
+            code: -32000,
+            message: "upstream unavailable".into(),
+            data: None,
+        });
+        let provider = mock_provider(&unavailable);
+        let err = observe_head(&provider)
+            .await
+            .expect_err("a failed read is a failure");
+        assert!(
+            matches!(err, BlockTargetError::FinalizedObservationFailed(_)),
+            "got {err:?}"
+        );
+    }
+
     fn finalized_unsupported(error: ErrorPayload) -> BlockTargetError {
         let asserter = Asserter::new();
         asserter.push_failure(error);
@@ -1218,6 +1369,7 @@ mod tests {
 
         let unobserved = Asserter::new();
         unobserved.push_success(&serde_json::Value::Null);
+        push_block(&unobserved, LATEST);
         let provider = mock_provider(&unobserved);
         let err = resolve_target(&provider, BlockTargetRequest::Default)
             .await

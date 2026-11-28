@@ -100,15 +100,18 @@ Rust validation is split into named lanes, not one `--all-features` gate; each r
 - `just check-rust-consumer` — the pure-Rust umbrella and its examples, without the PyO3 binding crate.
 - `just check-rust-binding-default` — focused `degenbot_rs` default-domain diagnostic; the workspace default lint already covers this shape.
 - `just check-rust-binding-no-default` — the no-domain shape (`--no-default-features`): the module tree an explicit-domain consumer compiles, and the proof that every export carries the gate its module needs.
+- `just test-rust-binding-no-default` — the same no-domain shape **executed**: a no-domain build's answers are runtime behavior (the Aave observation factory reports its typed `ObservationUnavailable` arm rather than failing to compile), so the refusals run as tests instead of being inferred from a compile. CI runs it beside the golden replay.
 - `just check-rust-dev-features` — the canonical `dev-features` alias, intentionally outside package defaults.
 - `just check-rust-extension-release` / `just build-rust-extension` — the release-equivalent extension set.
 - `just check-rust-all-features` — on-demand diagnostic only, never a required local or CI gate.
 
-CI runs the default, consumer, dev-only, and release checks. Binding-default is covered by the default workspace lint; the no-default binding lane and the all-features diagnostic run on demand.
+CI runs the default, consumer, dev-only, and release checks, plus the no-default binding **test** lane. Binding-default is covered by the default workspace lint; the no-default binding *check* and the all-features diagnostic run on demand.
 
 ## Rust test scope
 
 Whole-workspace runs go through `just test-rust-nextest` — never a hand-typed `cargo test`; `just test-timing [top]` ranks slow tests from its JUnit report. `just test-rust` (cargo) remains the canonical gate before declaring work done: nextest skips doc-tests, and CI runs cargo. Narrowing goes through the recipe; re-run the whole workspace suite before declaring work done.
+
+A narrowed lane states its own configuration and refuses to be re-unified into another one: `just test-rust-binding-no-default` selects `-p degenbot_rs --no-default-features` outright, because resolver v3 unifies a `--workspace` build's features and every in-tree binding consumer enables its default domains.
 
 A failure that passes locally and fails in CI gets `just test-rust-ci` first. If it reproduces there, the bug is real; if not, the build config is the story, and the test asserts a layout-level fact it should not (ADR-072).
 

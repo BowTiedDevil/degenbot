@@ -441,6 +441,16 @@ jobs:
       - name: Run two-sided golden replay gate (offline, blocks merge)
         run: just test-golden-replay
 
+      # The binding's no-domain configuration, executed: the same shape
+      # `check-rust-binding-no-default` compiles, run as tests. Its answers are
+      # runtime behavior (a build with no `aave-updater` reports the typed
+      # `ObservationUnavailable` arm instead of failing to compile), so a compile
+      # lane cannot cover it. Narrowed to `-p degenbot_rs` by the recipe: a
+      # `--workspace` run unifies the default domains back on and never reaches
+      # this configuration.
+      - name: Run binding no-default tests (the no-domain shape, executed)
+        run: just test-rust-binding-no-default
+
       # The feature-gated lane: the canonical fixed features plus the
       # observability family (degenbot-bot/otel, degenbot_rs/otel,
       # degenbot-arbitrage/otel-replay). Its selection is GENERATED from

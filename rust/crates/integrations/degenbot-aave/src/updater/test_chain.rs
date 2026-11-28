@@ -81,6 +81,9 @@ pub(crate) enum TagAnswer {
     Null,
     /// The node rejects the tag's request shape.
     Unsupported,
+    /// The node fails the request outright (a transport-class failure, answered
+    /// with a generic server-error code rather than an unsupported-tag shape).
+    Failed,
 }
 
 #[derive(Clone)]
@@ -333,6 +336,7 @@ fn tag_reply(answer: TagAnswer) -> ResponsePayload {
             -32_602,
             String::from("invalid params: unknown block tag: finalized"),
         ),
+        TagAnswer::Failed => refusal(-32_000, String::from("scripted chain: tag read failed")),
     }
 }
 

@@ -79,6 +79,8 @@ pub mod analysis;
 // unknown-schema capture is a harness defect that must stop the test, never
 // shrink its coverage.
 pub(crate) mod fixtures;
+/// The production chain-observation adapter a read door injects.
+pub mod observation;
 pub mod percentage_math;
 pub mod positions;
 pub mod updater;
@@ -102,5 +104,6 @@ pub use wad_ray_math::{
 // standalone consumers resolve `degenbot_aave::run_aave_backfill_on_db` etc.
 // without the `updater::` prefix. The analysis surface is likewise
 // re-exported.
+pub use observation::AlloyObservationProvider;
 pub use positions::AavePositionObserver;
 pub use updater::*;

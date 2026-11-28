@@ -1706,6 +1706,7 @@ exhaustive build.
 | Pure-Rust consumer | `degenbot` and its examples, with the umbrella's defaults and no PyO3 binding | `just check-rust-consumer` |
 | Binding defaults | `degenbot_rs` with its broad default domain features, without `extension-module` | `just check-rust-binding-default` |
 | Binding no-default | `degenbot_rs` with no domain feature on (`--no-default-features`): the no-bot module tree, and the shape that proves every export carries the gate its module needs | `just check-rust-binding-no-default` |
+| Binding no-default tests | the same no-domain shape, executed: the build's runtime answers (the Aave observation factory's typed `ObservationUnavailable` arm) are proven by tests, not inferred from a compile | `just test-rust-binding-no-default` |
 | Development wheel | the binding's `dev-features` alias: `pyo3/extension-module`, `degenbot-bot/hotpath`, `degenbot-bot/hotpath-prometheus`, `degenbot-pools/hotpath`, and `otel`; `allocator-ctrl` and `mimalloc` stay explicit opt-ins for A/B probes | `just check-rust-dev-features` |
 | Release wheel | `extension-module` (forwards to `pyo3/extension-module`) plus `degenbot_rs` defaults; no dev-only profiling or telemetry features | `just check-rust-extension-release` or `just build-rust-extension` |
 | Diagnostic | Workspace `--all-features`, including test-only and mutually exclusive variants | `just check-rust-all-features` |

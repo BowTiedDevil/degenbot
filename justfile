@@ -532,6 +532,42 @@ test-rust-release: check-toolchain
         -p degenbot-substrate -p degenbot-simulation \
         --features degenbot-simulation/test-harness
 
+# Run the binding crate's tests with no domain feature on
+# (`--no-default-features`): the EXECUTABLE half of
+# `check-rust-binding-no-default`, which compiles the same shape and runs no
+# test out of it. A no-domain build's answers are runtime behavior -- the Aave
+# observation factory returns its typed `ObservationUnavailable` arm instead of
+# failing to compile -- so the refusal executes here, and a regression in that
+# arm is a red lane rather than a silently absent test.
+#
+# `-p degenbot_rs --no-default-features`: resolver v3 unifies features across a
+# `--workspace` build and every in-tree consumer of the binding enables its
+# default domains, so a workspace run cannot reach this configuration at all
+# (`test-rust-policy-lane` narrows for the same reason). LIBDIR is exported
+# exactly as `test-rust-nextest` exports it: the selection is not pyo3-free, so
+# its test binaries link libpython. The test targets that need a live
+# interpreter carry their own `required-features = ["auto-initialize"]`, so they
+# are skipped by construction rather than by a filter, and the lane's own unit
+# tests are the ones that run.
+#
+# `pyo3/auto-initialize` is not a domain, and the lane's claim is about domains:
+# the binding's older unit tests call Python APIs, and without interpreter
+# auto-initialization each one fails with pyo3's "interpreter is not initialized"
+# panic. The dependency-feature spelling is deliberate -- the crate's own
+# `auto-initialize` feature is a `required-features` gate on two `[[test]]`
+# targets that need domains this lane must not have, so naming it would build
+# test targets the no-domain shape cannot compile.
+# No `--features` forwarding: the recipe IS the configuration it claims, so a
+# caller cannot re-unify the domains on and get a green run of some other build.
+test-rust-binding-no-default: check-toolchain
+    #!/usr/bin/env bash
+    set -euo pipefail
+    python_libdir="$({{ py_run }} python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
+    export LD_LIBRARY_PATH="${python_libdir}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    cargo nextest run --locked --manifest-path rust/Cargo.toml \
+        -p degenbot_rs --no-default-features --features pyo3/auto-initialize \
+        --profile ci --no-fail-fast
+
 # Run the fork/RPC-gated suites — the legs every offline gate (test, pre-push,
 # CI) deliberately deselects:
 #   - the pytest live-RPC tiers (`online_rpc` / `base`, minus `slow`, minus the
