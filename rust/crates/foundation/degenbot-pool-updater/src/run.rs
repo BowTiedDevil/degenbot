@@ -436,17 +436,20 @@ pub fn map_pool_creation(
     }
 }
 
-/// The testable, pure-synchronous inner core: write a chunk's worth of
-/// decoded events (pool creations + V3/V4 liquidity) + stamp the in-scope
-/// exchanges' `last_update_block` - ALL under the ONE borrowed
-/// [`Connection`] (the chunk's `Transaction`).
+/// The relational half of one chunk: the pool-creation upserts and the V3/V4
+/// liquidity applies, written under the ONE borrowed [`Connection`] (the
+/// chunk's `Transaction`) with no stamp and no cursor write.
 ///
-/// This is the chunk-atomicity invariant's enforcement point: every write of
-/// the chunk goes through here on ONE connection, + the caller's `Transaction`
-/// commit/rollback is the single point of durability. Any `?` early-return
-/// (a `UNIQUE` violation, a decode failure, ...) leaves the caller's
-/// `Transaction` uncommitted → it drops → the whole chunk reverts →
-/// `last_update_block` unchanged → restart re-processes (restart-invariant).
+/// This is the chunk-atomicity invariant's enforcement point: every relational
+/// write of the chunk goes through here on ONE connection, and the caller's
+/// `Transaction` commit/rollback is the single point of durability. Any `?`
+/// early-return (a `UNIQUE` violation, a decode failure, ...) leaves the
+/// caller's `Transaction` uncommitted → it drops → the whole chunk reverts.
+///
+/// The cursor is the caller's: the legacy loop writes its optimistic
+/// `last_update_block` stamp after this returns ([`apply_chunk_writes_on_conn`]),
+/// while a capability-driven chunk writes every scope's cursor through
+/// [`degenbot_db::sync::PoolBackfillChunkTx`] after the same relational work.
 ///
 /// # The RPC and the map compute live OUTSIDE this fn
 ///
@@ -478,18 +481,14 @@ pub fn map_pool_creation(
 /// # Errors
 ///
 /// Returns [`DbError`](degenbot_db::DbError) on any write/query failure - the
-/// caller drops the `Transaction` (rollback) on `Err`. A stamp whose assumed
-/// marker no longer matches surfaces as [`RunError::MarkerMoved`] (also a
-/// rollback - the caller re-plans the chunk from refreshed specs).
-#[expect(clippy::too_many_lines)]
-pub fn apply_chunk_writes_on_conn(
+/// caller drops the `Transaction` (rollback) on `Err`.
+pub fn apply_chunk_relations_on_conn(
     conn: &Connection,
     chain_id: i64,
     specs_to_update: &[ExchangeSpec],
-    chunk_end: u64,
     inputs: &ChunkInputs,
     preverified: &PreVerifiedLiquidity,
-) -> Result<ChunkWriteReport, RunError> {
+) -> Result<ChunkWriteReport, degenbot_db::DbError> {
     let fn_started = Instant::now();
     let mut report = ChunkWriteReport::default();
 
@@ -620,15 +619,40 @@ pub fn apply_chunk_writes_on_conn(
         report.liquidity_apply_count += 1;
     }
 
-    // 4. Stamp `last_update_block` for each in-scope exchange - the LAST
-    //    write in the transaction (the section-1 restart-invariant: on
-    //    rollback the stamp does NOT advance, so a restart re-processes the
-    //    chunk). The stamp is OPTIMISTIC - it carries the marker the
-    //    read pass assumed, so a marker that moved under the chunk
-    //    (impossible under the bot's single-writer discipline; the check
-    //    makes the invariant structural rather than argued) changes ZERO rows
-    //    and surfaces `RunError::MarkerMoved` - the caller drops the tx and
-    //    re-plans the chunk.
+    report.apply_time = fn_started
+        .elapsed()
+        .saturating_sub(report.decode_compute_time);
+
+    Ok(report)
+}
+
+/// The legacy loop's whole-chunk write: [`apply_chunk_relations_on_conn`] plus
+/// the optimistic `last_update_block` stamp for every in-scope exchange.
+///
+/// The stamp is the LAST write in the transaction (on rollback it does NOT
+/// advance, so a restart re-processes the chunk), and it is OPTIMISTIC: the
+/// assumed marker rides the WHERE clause, so a marker that moved under the
+/// chunk (impossible under the bot's single-writer discipline; the check makes
+/// the invariant structural rather than argued) changes ZERO rows and surfaces
+/// [`RunError::MarkerMoved`] - the caller drops the transaction and re-plans.
+///
+/// # Errors
+///
+/// Returns [`DbError`](degenbot_db::DbError) on any write/query failure, which
+/// rolls the caller's transaction back, and [`RunError::MarkerMoved`] when the
+/// assumed marker no longer matches (also a rollback).
+pub fn apply_chunk_writes_on_conn(
+    conn: &Connection,
+    chain_id: i64,
+    specs_to_update: &[ExchangeSpec],
+    chunk_end: u64,
+    inputs: &ChunkInputs,
+    preverified: &PreVerifiedLiquidity,
+) -> Result<ChunkWriteReport, RunError> {
+    let fn_started = Instant::now();
+    let mut report =
+        apply_chunk_relations_on_conn(conn, chain_id, specs_to_update, inputs, preverified)?;
+
     let chunk_end_i64 = i64::try_from(chunk_end).unwrap_or(i64::MAX);
     for spec in specs_to_update {
         let fired = DegenbotDb::set_exchange_last_update_block_if_unchanged_on_conn(
@@ -645,15 +669,9 @@ pub fn apply_chunk_writes_on_conn(
         }
     }
     // Every stamp above fired (a zero-row stamp returned early), so the
-    // committed marker value is exactly `chunk_end_i64` for each chunk spec
-    // — carried out on the report so the caller never re-reads the DB for it
-    // (Perf E).
+    // committed marker value is exactly `chunk_end_i64` for each chunk spec —
+    // carried out on the report so the caller never re-reads the DB for it.
     report.stamped_last_update_block = chunk_end_i64;
-
-    // The remaining in-transaction wall time is the SQL apply (upserts, the
-    // planned persists, the fused-path computes, the stamp) - the fn's span
-    // minus the measured in-transaction compute spans (the read pass's
-    // compute time is reported by the driver separately).
     report.apply_time = fn_started
         .elapsed()
         .saturating_sub(report.decode_compute_time);
@@ -841,13 +859,13 @@ fn chunk_new_v3_pool_id(
     conn: &Connection,
     chain_id: i64,
     pool_address: Address,
-) -> Result<i64, RunError> {
+) -> Result<i64, degenbot_db::DbError> {
     DegenbotDb::fetch_pool_by_address_on_conn(conn, pool_address, chain_id)?
         .map(|row| row.id)
         .ok_or_else(|| {
-            RunError::Db(degenbot_db::DbError::Decode(format!(
+            degenbot_db::DbError::Decode(format!(
                 "chunk-new pool {pool_address} has no row after this chunk's upsert"
-            )))
+            ))
         })
 }
 
@@ -857,13 +875,13 @@ fn chunk_new_v4_pool_id(
     conn: &Connection,
     pool_hash: &str,
     pool_manager_chain: i64,
-) -> Result<i64, RunError> {
+) -> Result<i64, degenbot_db::DbError> {
     DegenbotDb::fetch_v4_pool_update_state_on_conn(conn, pool_hash, pool_manager_chain)?
         .map(|state| state.pool_id)
         .ok_or_else(|| {
-            RunError::Db(degenbot_db::DbError::Decode(format!(
+            degenbot_db::DbError::Decode(format!(
                 "chunk-new pool {pool_hash} has no managed-pool row after this chunk's upsert"
-            )))
+            ))
         })
 }
 
@@ -888,7 +906,7 @@ fn chunk_new_v4_pool_id(
 /// in-transaction path did - same SELECTs, moved out of the lock.
 /// Unknown/out-of-scope pools are dropped here (the apply skips them without
 /// re-fetching).
-fn compute_preverified_liquidity(
+pub(crate) fn compute_preverified_liquidity(
     db: &DegenbotDb,
     chain_id: i64,
     chunk_specs: &[ExchangeSpec],
@@ -1012,7 +1030,7 @@ fn compute_preverified_liquidity(
 /// so the observable RED contract (error raised, zero rows written, stamp
 /// unadvanced) holds with the RPC out of the lock. Per-pool order is the
 /// read pass's sorted order (the in-transaction gate's relative order).
-fn verify_precomputed_maps(
+pub(crate) fn verify_precomputed_maps(
     provider: &AlloyProvider,
     rt: &'static tokio::runtime::Runtime,
     block_number: u64,

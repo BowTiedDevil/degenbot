@@ -1,0 +1,1226 @@
+//! The forward-only pool backfill driver (ADR-111 D1-D4/D7, ADR-112 D5/D6).
+//!
+//! One run owns one chain's unprocessed exchange scopes. It takes the advisory
+//! target preview with no guard held, selects the exchanges that preview still
+//! leaves unprocessed, acquires their ONE sorted multi-scope
+//! [`ProjectionWriterGuard`] and [`PoolBackfillWriter`], classifies each stored
+//! cursor origin before any chain observation, takes the authoritative
+//! latest/finalized observation that wins any preview disagreement, and then
+//! drives the shared fetch/compute/verify pipeline chunk by chunk. Every chunk
+//! commits through [`degenbot_db::sync::PoolBackfillChunkTx`], whose one
+//! transaction carries the relational apply, every exchange row's
+//! marker/`forward` origin, every scope's registry mirror, and every held fence
+//! reconciliation.
+//!
+//! A pool cursor is origin-first and hash-free: `ColdBoot` claims no position
+//! and begins at block 1, `Forward` resumes at the stored marker plus one. There
+//! is no terminal hash, no continuous observation, and no reorg restore; the
+//! recovery contract is detect-and-reset, and the completeness claim is the
+//! numeric marker plus the origin (ADR-111 D3/D4).
+//!
+//! Two target rules are structural rather than conventional. A numeric target is
+//! exact and reads nothing; the default target is the finalized-bounded ceiling
+//! `min(finalized, latest - DEFAULT_REORG_HORIZON)`, never the bare tip. A
+//! preview refusal, an above-ceiling target, an unsupported `finalized` tag, and
+//! a failed `finalized` observation are all typed refusals with no fallback
+//! target. One run-scoped `eth_chainId` binding precedes every chunk, so an
+//! endpoint serving another chain is refused before any chain-local evidence is
+//! fetched and no chunk pays its own chain observation.
+//!
+//! This module is a conversion-stage parallel implementation: the legacy
+//! `run_pool_update` loop stays the public default until every caller is
+//! converted, and the shared relational apply
+//! ([`crate::run::apply_chunk_relations_on_conn`]) is the same one both drivers
+//! persist through. Chunk telemetry and operator progress lines stay with the
+//! legacy loop until that cutover.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use alloy::network::Ethereum;
+use alloy::providers::Provider;
+use degenbot_core::errors::ProviderError;
+use degenbot_core::runtime::get_runtime;
+use degenbot_db::sync::{
+    BackfillCommitError, ChunkRefusal, CursorOrigin, DiagnosticWrite, Mode, PoolBackfillWriter,
+    PoolChunkEvidence, PoolCursor, PreviewGuard, ProjectionFamily, ProjectionId,
+    ProjectionWriterGuard, RunOutcome, RunRecord, RunRegistry, RunStart, StopReason, SyncError,
+};
+use degenbot_db::{DbError, DegenbotDb};
+use degenbot_rpc::block_target::{
+    observe_target_ceiling, resolve_target, BlockTargetError, BlockTargetRequest, ResolvedTarget,
+    TargetObservations,
+};
+use degenbot_rpc::chain_evidence::ChainEvidenceError;
+use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
+
+use crate::fetch::{
+    fetch_pool_created_logs_for_spec, fetch_v3_liquidity_logs_grouped,
+    fetch_v4_liquidity_logs_grouped, PoolFamily,
+};
+use crate::run::{
+    apply_chunk_relations_on_conn, compute_preverified_liquidity, map_pool_creations,
+    verify_precomputed_maps, ChunkInputs, ChunkProgress, ProgressSink, RunError,
+};
+use crate::spec::{load_active_exchange_specs, ExchangeSpec};
+use crate::verify::{
+    should_run_full_verify_at_interval, verify_all_pools_pre_commit, PreCommitFullVerifyCtx,
+};
+
+/// The command family a pool backfill run's admission records: the registry
+/// compares a repeated refused request by (target text, family), so the family
+/// names the command rather than the crate.
+pub const POOL_BACKFILL_FAMILY: &str = "pool-backfill";
+
+/// The canonical token a request without a target records: the default request
+/// is one request, so it needs one identity rather than an absent one.
+const DEFAULT_TARGET_SPEC: &str = "default";
+
+/// The first block a cold-boot exchange is processed from: block 1, one past the
+/// genesis marker an `exchanges` row cannot state as "processed".
+const COLD_BOOT_START: u64 = 1;
+
+/// Every knob ONE forward-only pool backfill run is parameterized by: what to
+/// reach, how to chunk it, which market-wide verification policies to run, the
+/// cooperative cancel flag, the per-chunk progress sink, and the injected
+/// provider.
+///
+/// The target travels in both forms on purpose. [`BlockTargetRequest`] is what
+/// resolution reads; the raw text is what the run registry records, so a refused
+/// request is recognized as the same request on the next attempt.
+pub struct PoolBackfillSpec {
+    /// The chain whose exchanges this run advances.
+    pub chain_id: i64,
+    /// The parsed target request.
+    pub target: BlockTargetRequest,
+    /// The raw target text the request came from, when it came from one.
+    pub target_text: Option<String>,
+    /// The chunk width in blocks. Must be non-zero.
+    pub chunk_size: u64,
+    /// The widest block range a single `eth_getLogs` request may span. Must be
+    /// non-zero.
+    pub max_block_range: u64,
+    /// Stop after committing this many chunks; `None` runs through the target.
+    pub max_chunks: Option<usize>,
+    /// The additional market-wide verification interval gate, when enabled.
+    pub verify_all_interval: Option<u64>,
+    /// Whether the run's final chunk carries a market-wide verification.
+    pub verify_all_at_completion: bool,
+    /// The cooperative cancel flag, checked at each chunk boundary.
+    pub cancel: Arc<AtomicBool>,
+    /// The per-chunk progress sink.
+    pub progress: Arc<dyn ProgressSink>,
+    /// The injected provider (ADR-068 D5): the ERASED provider the target API
+    /// resolves over and the run wraps for its own fetches.
+    pub provider: Arc<dyn Provider<Ethereum>>,
+    /// When the run's acquisition happens, in Unix milliseconds.
+    pub now_ms: i64,
+}
+
+/// The final report from one forward-only pool backfill run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolBackfillReport {
+    /// The chain the run processed.
+    pub chain_id: i64,
+    /// The lowest block this run had to process: the coldest selected exchange's
+    /// next block.
+    pub from_block: u64,
+    /// The concrete target the run resolved, whether or not it reached it.
+    pub to_block: u64,
+    /// The common terminal height of the run's last committed chunk. `None` when
+    /// no chunk committed, and never an overstatement of durable progress.
+    pub committed_through: Option<u64>,
+    /// The chunks this run committed.
+    pub chunks_committed: usize,
+    /// The pool-creation rows this run wrote.
+    pub total_pools_written: usize,
+    /// The per-pool liquidity applies this run persisted.
+    pub total_liquidity_applies: usize,
+    /// The terminal disposition the run recorded in the registry.
+    pub outcome: StopReason,
+}
+
+/// A pool backfill refusal: a typed target refusal, a coordination refusal, or a
+/// shared-pipeline failure.
+#[derive(Debug, thiserror::Error)]
+pub enum PoolBackfillError {
+    /// The target was refused, and there is no fallback target.
+    #[error("block target: {0}")]
+    Target(#[from] BlockTargetError),
+    /// The run registry, the fence hierarchy, or the typed chunk capability
+    /// refused the run. The refused chunk rolled back, so nothing advanced.
+    #[error("backfill coordination: {0}")]
+    Sync(#[from] SyncError),
+    /// The injected endpoint is not the run's chain: the run-scoped binding
+    /// refused it before any chunk evidence, so nothing was fetched or written.
+    #[error("chain evidence: {0}")]
+    Chain(#[from] ChainEvidenceError),
+    /// The shared pipeline refused: a log fetch or decode, a verification
+    /// divergence, or the relational apply. The chunk's transaction rolled back.
+    #[error("{0}")]
+    Run(#[from] RunError),
+}
+
+impl From<ProviderError> for PoolBackfillError {
+    fn from(error: ProviderError) -> Self {
+        Self::Run(RunError::Provider(error))
+    }
+}
+
+impl From<DbError> for PoolBackfillError {
+    fn from(error: DbError) -> Self {
+        Self::Run(RunError::Db(error))
+    }
+}
+
+/// Run one forward-only pool backfill over an already-open handle. The sync entry
+/// point: the driver blocks on the process-wide shared runtime for its RPC
+/// phases, so it MUST NOT be called from within any tokio runtime context (the
+/// same constraint the legacy `run_pool_update` carries).
+///
+/// # Errors
+///
+/// See [`PoolBackfillError`].
+pub fn run_pool_backfill_on_db(
+    db: &DegenbotDb,
+    spec: PoolBackfillSpec,
+) -> Result<PoolBackfillReport, PoolBackfillError> {
+    if spec.chunk_size == 0 || spec.max_block_range == 0 {
+        return Err(RunError::Provider(ProviderError::InvalidBlockRange { from: 1, to: 0 }).into());
+    }
+    if db.main_database_file().is_none() {
+        return Err(no_database().into());
+    }
+    let specs = load_active_exchange_specs(db, spec.chain_id).map_err(RunError::from)?;
+    drive(db, specs, spec)
+}
+
+/// The driver body of [`run_pool_backfill_on_db`].
+///
+/// No database guard is held across an RPC: the preview and the fetch phases run
+/// with no connection, the read pass drops the guard it takes, and the chunk's
+/// commit takes its own synchronous window.
+#[expect(clippy::too_many_lines)]
+fn drive(
+    db: &DegenbotDb,
+    specs: Vec<ExchangeSpec>,
+    spec: PoolBackfillSpec,
+) -> Result<PoolBackfillReport, PoolBackfillError> {
+    let PoolBackfillSpec {
+        chain_id,
+        target,
+        target_text,
+        chunk_size,
+        max_block_range,
+        max_chunks,
+        verify_all_interval,
+        verify_all_at_completion,
+        cancel,
+        progress,
+        provider,
+        now_ms,
+    } = spec;
+    let database = db
+        .main_database_file()
+        .ok_or_else(|| PoolBackfillError::from(no_database()))?;
+    let rt = get_runtime();
+    let registry = RunRegistry::new(&database)?;
+    let request = RequestIdentity::new(target_text.as_deref());
+    let projections = specs
+        .iter()
+        .map(|exchange| ProjectionId::pool_exchange(&database, chain_id, exchange.id))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // ADR-111 D2: the advisory preview, taken BEFORE any fence is held. A numeric
+    // target resolves exactly and reads nothing. A preview that fails is still a
+    // registry event: a run-less diagnostic over the scopes the run had not yet
+    // ruled out.
+    let preview = match rt.block_on(resolve_target(&provider, target)) {
+        Ok(preview) => preview,
+        Err(error) => {
+            return Err(record_preview_refusal(
+                db,
+                &database,
+                &registry,
+                &projections,
+                chain_id,
+                &request,
+                &error,
+                now_ms,
+            ));
+        }
+    };
+
+    // The preview target bounds which exchanges are unprocessed: a scope at or
+    // beyond it is already covered and is excluded, so its fence is never taken.
+    let selected: Vec<ExchangeSpec> = specs
+        .into_iter()
+        .filter(|exchange| unprocessed_at(exchange.last_update_block, preview.block))
+        .collect();
+    if selected.is_empty() {
+        return Ok(PoolBackfillReport {
+            chain_id,
+            from_block: preview.block.saturating_add(1),
+            to_block: preview.block,
+            committed_through: None,
+            chunks_committed: 0,
+            total_pools_written: 0,
+            total_liquidity_applies: 0,
+            outcome: StopReason::AlreadyAdvanced,
+        });
+    }
+    let selected_projections = selected
+        .iter()
+        .map(|exchange| ProjectionId::pool_exchange(&database, chain_id, exchange.id))
+        .collect::<Result<Vec<_>, _>>()?;
+    let previous = previous_records(db, &registry, &selected_projections)?;
+    let pending_action_resolved = previous
+        .iter()
+        .any(|record| names_pending_action(record.as_ref(), &request));
+    if pending_action_resolved {
+        if let Err(error) = eligibility(&provider, target, preview) {
+            return Err(record_preview_refusal(
+                db,
+                &database,
+                &registry,
+                &projections,
+                chain_id,
+                &request,
+                &error,
+                now_ms,
+            ));
+        }
+    }
+
+    let guard = ProjectionWriterGuard::acquire(&database, &selected_projections)?;
+    let mut writer = {
+        let mut conn = db.lock();
+        PoolBackfillWriter::acquire(
+            &mut conn,
+            &registry,
+            guard,
+            &RunStart {
+                mode: Mode::Backfill,
+                target_spec: Some(request.target_spec.clone()),
+                family: Some(request.family.clone()),
+                pending_action_resolved,
+                now_ms,
+            },
+        )?
+    };
+
+    let alloy_provider = Arc::new(AlloyProvider::from_provider(Arc::clone(&provider)));
+    let fetcher = LogFetcher::new(Arc::clone(&alloy_provider), max_block_range);
+    let flow = BackfillFlow {
+        db,
+        provider: &provider,
+        alloy_provider: &alloy_provider,
+        fetcher: &fetcher,
+        chain_id,
+        target,
+        preview,
+        chunk_size,
+        max_chunks,
+        verify_all_interval,
+        verify_all_at_completion,
+        cancel: &cancel,
+        progress: &progress,
+        now_ms,
+        started: Instant::now(),
+    };
+
+    let outcome = flow.drive(&mut writer, &selected);
+    let reason = match &outcome {
+        Ok(report) => report.outcome,
+        Err(error) => stop_reason(error),
+    };
+    let last_error = outcome.as_ref().err().map(ToString::to_string);
+    let stopped = {
+        let mut conn = db.lock();
+        writer.stop(&mut conn, RunOutcome { reason, last_error }, flow.now_ms())
+    };
+    terminal_exit(outcome, stopped, chain_id)
+}
+
+fn no_database() -> RunError {
+    RunError::Db(DbError::Decode(
+        "a forward-only pool backfill needs a file-backed database: its fences name a path"
+            .to_string(),
+    ))
+}
+
+/// One run's flow: the chunk loop, its cursor classification, and the clock its
+/// registry writes are stated against.
+struct BackfillFlow<'a> {
+    db: &'a DegenbotDb,
+    /// The provider the target API resolves over.
+    provider: &'a Arc<dyn Provider<Ethereum>>,
+    alloy_provider: &'a Arc<AlloyProvider>,
+    fetcher: &'a LogFetcher,
+    chain_id: i64,
+    target: BlockTargetRequest,
+    preview: ResolvedTarget,
+    chunk_size: u64,
+    max_chunks: Option<usize>,
+    verify_all_interval: Option<u64>,
+    verify_all_at_completion: bool,
+    cancel: &'a AtomicBool,
+    progress: &'a Arc<dyn ProgressSink>,
+    now_ms: i64,
+    started: Instant,
+}
+
+impl BackfillFlow<'_> {
+    /// The run's clock: the acquisition time advanced by the run's own elapsed
+    /// time, so every registry write states a monotonic wall time.
+    fn now_ms(&self) -> i64 {
+        let elapsed = i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        self.now_ms.saturating_add(elapsed)
+    }
+
+    /// Drive one run to its target: classify every held cursor, resolve the
+    /// concrete target against the authoritative fresh observation, and then
+    /// commit chunk after chunk.
+    ///
+    /// The coverage judgment comes before any observation: a scope that reached
+    /// the preview target between selection and acquisition is already covered,
+    /// so an all-covered run pays no ceiling read at all. Only a run with real
+    /// work left resolves (and validates) the target it will reach.
+    fn drive(
+        &self,
+        writer: &mut PoolBackfillWriter,
+        specs: &[ExchangeSpec],
+    ) -> Result<PoolBackfillReport, PoolBackfillError> {
+        let scopes = Self::scopes(writer, specs)?;
+        let from_block = scopes
+            .iter()
+            .map(|scope| scope.start)
+            .min()
+            .unwrap_or(COLD_BOOT_START);
+        let mut report = self.report(from_block, self.preview.block, StopReason::TargetComplete);
+        if self.cancel.load(Ordering::Acquire) {
+            report.outcome = StopReason::AdministrativeStop;
+            return Ok(report);
+        }
+        if scopes.iter().all(|scope| scope.start > self.preview.block) {
+            report.outcome = StopReason::AlreadyAdvanced;
+            return Ok(report);
+        }
+        self.bind_chain(writer)?;
+        let (target, observations) = self.concrete_target()?;
+        report.to_block = target;
+        observations.validate(target)?;
+        if scopes.iter().all(|scope| scope.start > target) {
+            report.outcome = StopReason::AlreadyAdvanced;
+            return Ok(report);
+        }
+        self.drive_chunks(writer, specs, target, report)
+    }
+
+    /// Bind the endpoint to this run's chain ONCE, before any chunk work
+    /// (ADR-111 D2): the provider caches the verified id, so every chunk's fetch
+    /// inherits one `eth_chainId` observation instead of paying one per read, and
+    /// an endpoint serving another chain is refused before any chain-local
+    /// evidence is fetched. A covered run states no chain-local claim, so it owes
+    /// no binding.
+    fn bind_chain(&self, writer: &PoolBackfillWriter) -> Result<(), PoolBackfillError> {
+        get_runtime()
+            .block_on(self.alloy_provider.bind_to_chain(writer.chain_id()))
+            .map_err(|error| PoolBackfillError::Chain(ChainEvidenceError::from(error)))
+    }
+
+    /// The concrete block this run must reach, plus the observation it was judged
+    /// against. The fresh latest/finalized observation wins any disagreement with
+    /// the advisory preview: the default request IS the ceiling and is recomputed
+    /// from that pair, while every explicit form keeps its previewed block.
+    fn concrete_target(&self) -> Result<(u64, TargetObservations), PoolBackfillError> {
+        let observations = get_runtime().block_on(observe_target_ceiling(self.provider))?;
+        let target = match self.target {
+            BlockTargetRequest::Default => observations.ceiling(),
+            BlockTargetRequest::Explicit(_) => self.preview.block,
+        };
+        Ok((target, observations))
+    }
+
+    /// Every held scope's exchange spec, projection, and next block, in the
+    /// writer's sorted acquisition order. The stored origin decides the start
+    /// (ADR-111 D4/D7) before any chain observation, so a claim the driver cannot
+    /// continue forward is refused without RPC.
+    fn scopes(
+        writer: &PoolBackfillWriter,
+        specs: &[ExchangeSpec],
+    ) -> Result<Vec<ScopeStart>, PoolBackfillError> {
+        let mut scopes = Vec::with_capacity(writer.scopes().len());
+        for scope in writer.scopes() {
+            let projection = scope.projection();
+            let exchange_id = exchange_id_of(projection)?;
+            let spec = specs
+                .iter()
+                .find(|spec| spec.id == exchange_id)
+                .ok_or_else(|| {
+                    PoolBackfillError::from(DbError::MissingRow(format!(
+                        "no active exchange spec {exchange_id} for {}",
+                        projection.key()
+                    )))
+                })?;
+            scopes.push(ScopeStart {
+                spec: spec.clone(),
+                projection: projection.clone(),
+                start: resume_start(projection, scope.cursor())?,
+            });
+        }
+        Ok(scopes)
+    }
+
+    /// Commit every chunk from the scopes' next blocks through `target`, one
+    /// common terminal height per chunk.
+    fn drive_chunks(
+        &self,
+        writer: &mut PoolBackfillWriter,
+        specs: &[ExchangeSpec],
+        target: u64,
+        mut report: PoolBackfillReport,
+    ) -> Result<PoolBackfillReport, PoolBackfillError> {
+        loop {
+            if self.cancel.load(Ordering::Acquire) {
+                report.outcome = StopReason::AdministrativeStop;
+                return Ok(report);
+            }
+            let scopes = Self::scopes(writer, specs)?;
+            let starts: Vec<u64> = scopes.iter().map(|scope| scope.start).collect();
+            if starts.iter().all(|start| *start > target) {
+                return Ok(report);
+            }
+            let chunk_end = common_chunk_end(&starts, self.chunk_size, target);
+            let committed =
+                self.drive_chunk(writer, &scopes, chunk_end, target, report.chunks_committed)?;
+            report.chunks_committed += 1;
+            report.committed_through = Some(chunk_end);
+            report.total_pools_written += committed.pools_written;
+            report.total_liquidity_applies += committed.liquidity_apply_count;
+            if self
+                .max_chunks
+                .is_some_and(|limit| report.chunks_committed >= limit)
+            {
+                if chunk_end < target {
+                    report.outcome = StopReason::AdministrativeStop;
+                }
+                return Ok(report);
+            }
+        }
+    }
+
+    /// Commit ONE chunk: the shared fetch phase, the read pass, both verification
+    /// gates, and the typed capability's single transaction.
+    fn drive_chunk(
+        &self,
+        writer: &mut PoolBackfillWriter,
+        scopes: &[ScopeStart],
+        chunk_end: u64,
+        target: u64,
+        committed: usize,
+    ) -> Result<CommittedScope, PoolBackfillError> {
+        let chunk_start = scopes
+            .iter()
+            .map(|scope| scope.start)
+            .min()
+            .unwrap_or(chunk_end);
+        let fetch_started = Instant::now();
+        let inputs = self.fetch_chunk(scopes, chunk_end)?;
+        let fetch_time = fetch_started.elapsed();
+
+        let specs: Vec<ExchangeSpec> = scopes.iter().map(|scope| scope.spec.clone()).collect();
+        let compute_started = Instant::now();
+        let preverified = compute_preverified_liquidity(self.db, self.chain_id, &specs, &inputs)?;
+        let decode_compute_time = compute_started.elapsed();
+
+        let verify_started = Instant::now();
+        let rt = get_runtime();
+        verify_precomputed_maps(self.alloy_provider, rt, chunk_end, &preverified, &inputs)?;
+        let mut verify_time = verify_started.elapsed();
+        let run_full =
+            should_run_full_verify_at_interval(chunk_start, chunk_end, self.verify_all_interval)
+                || (self.verify_all_at_completion && chunk_end >= target);
+        if run_full {
+            let full_started = Instant::now();
+            verify_all_pools_pre_commit(&PreCommitFullVerifyCtx {
+                db: self.db,
+                chain_id: self.chain_id,
+                pool_manager_chain: self.chain_id,
+                block_number: chunk_end,
+                provider: self.alloy_provider,
+                rt,
+                preverified: &preverified,
+                v4_manager_addresses: &inputs.v4_manager_addresses,
+            })?;
+            verify_time += full_started.elapsed();
+        }
+
+        let mut evidence = PoolChunkEvidence::new(chunk_end);
+        for scope in scopes {
+            evidence = evidence.starting(scope.projection.clone(), scope.start);
+        }
+
+        let mut applied = None;
+        let mut conn = self.db.lock();
+        let lock_started = Instant::now();
+        let outcome = writer.chunk(evidence)?.commit_with(
+            &mut conn,
+            |transaction| {
+                applied = Some(apply_chunk_relations_on_conn(
+                    transaction,
+                    self.chain_id,
+                    &specs,
+                    &inputs,
+                    &preverified,
+                )?);
+                Ok(())
+            },
+            self.now_ms(),
+        );
+        let write_lock_hold_time = lock_started.elapsed();
+        drop(conn);
+
+        let applied = match outcome {
+            Ok(_) => applied.ok_or_else(|| PoolBackfillError::from(no_applied_report()))?,
+            Err(error) => {
+                self.progress.report_chunk(&ChunkProgress {
+                    chain_id: self.chain_id,
+                    chunk_start,
+                    chunk_end,
+                    pools_written: 0,
+                    liquidity_apply_count: 0,
+                    committed: false,
+                    is_final: false,
+                    fetch_time,
+                    decode_compute_time,
+                    verify_time,
+                    apply_time: std::time::Duration::ZERO,
+                    write_lock_hold_time,
+                });
+                return Err(commit_error(error));
+            }
+        };
+        self.progress.report_chunk(&ChunkProgress {
+            chain_id: self.chain_id,
+            chunk_start,
+            chunk_end,
+            pools_written: applied.pools_written,
+            liquidity_apply_count: applied.liquidity_apply_count,
+            committed: true,
+            is_final: chunk_end >= target || committed + 1 == self.max_chunks.unwrap_or(usize::MAX),
+            fetch_time,
+            decode_compute_time: decode_compute_time + applied.decode_compute_time,
+            verify_time,
+            apply_time: applied.apply_time,
+            write_lock_hold_time,
+        });
+        Ok(CommittedScope {
+            pools_written: applied.pools_written,
+            liquidity_apply_count: applied.liquidity_apply_count,
+        })
+    }
+
+    /// The chunk's fetch phase across every held scope: pool creations per
+    /// exchange from that exchange's own next block, ONE whole-chain V3 liquidity
+    /// scan from the lowest next block, and the V4 liquidity scans per
+    /// `PoolManager`.
+    fn fetch_chunk(
+        &self,
+        scopes: &[ScopeStart],
+        chunk_end: u64,
+    ) -> Result<ChunkInputs, PoolBackfillError> {
+        let v3_start = scopes
+            .iter()
+            .map(|scope| scope.start)
+            .min()
+            .unwrap_or(chunk_end);
+        let fetched = get_runtime().block_on(async {
+            let mut creations = Vec::new();
+            for scope in scopes {
+                let decoded = fetch_pool_created_logs_for_spec(
+                    self.fetcher,
+                    scope.start,
+                    chunk_end,
+                    &scope.spec,
+                )
+                .await?;
+                creations.extend(
+                    map_pool_creations(self.alloy_provider, &scope.spec, decoded, chunk_end)
+                        .await?,
+                );
+            }
+            let v3_liquidity =
+                fetch_v3_liquidity_logs_grouped(self.fetcher, v3_start, chunk_end, None).await?;
+            let mut v4_liquidity = std::collections::HashMap::new();
+            let mut v4_manager_addresses = std::collections::HashMap::new();
+            for scope in scopes {
+                if scope.spec.family != PoolFamily::V4 {
+                    continue;
+                }
+                let per_manager = fetch_v4_liquidity_logs_grouped(
+                    self.fetcher,
+                    scope.start,
+                    chunk_end,
+                    Some(scope.spec.factory),
+                )
+                .await?;
+                for (pool_hash, events) in per_manager {
+                    v4_manager_addresses
+                        .entry(pool_hash.clone())
+                        .or_insert(scope.spec.factory);
+                    v4_liquidity
+                        .entry(pool_hash)
+                        .or_insert_with(Vec::new)
+                        .extend(events);
+                }
+            }
+            Ok::<_, ProviderError>((creations, v3_liquidity, v4_liquidity, v4_manager_addresses))
+        })?;
+        let (pool_creations, v3_liquidity, v4_liquidity, v4_manager_addresses) = fetched;
+        Ok(ChunkInputs {
+            pool_creations,
+            v3_liquidity,
+            v4_liquidity,
+            v4_manager_addresses,
+            pool_manager_chain: self.chain_id,
+        })
+    }
+
+    /// The report skeleton every exit states: the run's identity, its span, and
+    /// its disposition.
+    fn report(&self, from_block: u64, to_block: u64, outcome: StopReason) -> PoolBackfillReport {
+        PoolBackfillReport {
+            chain_id: self.chain_id,
+            from_block,
+            to_block,
+            committed_through: None,
+            chunks_committed: 0,
+            total_pools_written: 0,
+            total_liquidity_applies: 0,
+            outcome,
+        }
+    }
+}
+
+fn no_applied_report() -> RunError {
+    RunError::Db(DbError::Decode(
+        "the committed chunk produced no apply report".to_string(),
+    ))
+}
+
+/// One accounted scope of the chunk loop: the exchange spec, its projection, and
+/// the next block it must process.
+struct ScopeStart {
+    spec: ExchangeSpec,
+    projection: ProjectionId,
+    start: u64,
+}
+
+/// What one committed chunk contributed to the run's totals.
+struct CommittedScope {
+    pools_written: usize,
+    liquidity_apply_count: usize,
+}
+
+/// The next block `projection` must process, from its stored origin. A claim the
+/// driver cannot continue forward is refused with the capability's own
+/// [`ChunkRefusal`], and the run records that refusal as its terminal outcome.
+fn resume_start(projection: &ProjectionId, cursor: &PoolCursor) -> Result<u64, PoolBackfillError> {
+    match (cursor.origin(), cursor.height()) {
+        (CursorOrigin::ColdBoot, None) => Ok(COLD_BOOT_START),
+        (CursorOrigin::Forward, Some(height)) => Ok(height.saturating_add(1)),
+        (CursorOrigin::Unknown, _) => Err(refused(projection, ChunkRefusal::ResetRequired)),
+        (CursorOrigin::Continuous, _) => Err(refused(projection, ChunkRefusal::ModeMismatch)),
+        (CursorOrigin::ColdBoot, Some(marker)) => Err(refused(
+            projection,
+            ChunkRefusal::PoolMarkerStamped { marker },
+        )),
+        (CursorOrigin::Forward, None) => Err(refused(projection, ChunkRefusal::PoolMarkerMissing)),
+    }
+}
+
+fn refused(projection: &ProjectionId, refusal: ChunkRefusal) -> PoolBackfillError {
+    PoolBackfillError::Sync(SyncError::Refused {
+        projection: projection.key(),
+        refusal,
+    })
+}
+
+fn exchange_id_of(projection: &ProjectionId) -> Result<i64, PoolBackfillError> {
+    let ProjectionFamily::PoolExchange { exchange_id, .. } = projection.family() else {
+        return Err(PoolBackfillError::Sync(SyncError::ScopeShape {
+            scopes: vec![projection.key()],
+        }));
+    };
+    Ok(exchange_id)
+}
+
+/// Whether the preview target still leaves `marker` unprocessed: a covered scope
+/// is excluded before any fence is taken, so an all-covered run acquires nothing.
+fn unprocessed_at(marker: Option<i64>, target: u64) -> bool {
+    start_hint(marker) <= target
+}
+
+/// The next block a stored marker implies, read without its origin: a row with no
+/// marker begins at block 1, and a malformed or negative marker is selected so
+/// the cursor classification refuses it loudly instead of skipping the exchange.
+fn start_hint(marker: Option<i64>) -> u64 {
+    match marker {
+        None => COLD_BOOT_START,
+        Some(marker) => u64::try_from(marker).map_or(0, |marker| marker.saturating_add(1)),
+    }
+}
+
+/// The common terminal height one chunk advances every scope to: the lowest next
+/// block's own chunk window, floored at the highest next block so no scope is
+/// named a terminal below its first block, and capped at the run's target.
+fn common_chunk_end(starts: &[u64], chunk_size: u64, target: u64) -> u64 {
+    let Some(lowest) = starts.iter().copied().min() else {
+        return target;
+    };
+    let highest = starts.iter().copied().max().unwrap_or(lowest);
+    let window = lowest.saturating_add(chunk_size.saturating_sub(1));
+    target.min(window.max(highest))
+}
+
+/// The registry identity of the request this run serves.
+struct RequestIdentity {
+    target_spec: String,
+    family: String,
+}
+
+impl RequestIdentity {
+    fn new(raw: Option<&str>) -> Self {
+        Self {
+            target_spec: raw.map_or_else(|| DEFAULT_TARGET_SPEC.to_string(), ToString::to_string),
+            family: POOL_BACKFILL_FAMILY.to_string(),
+        }
+    }
+}
+
+fn previous_records(
+    db: &DegenbotDb,
+    registry: &RunRegistry,
+    projections: &[ProjectionId],
+) -> Result<Vec<Option<RunRecord>>, SyncError> {
+    let conn = db.lock();
+    projections
+        .iter()
+        .map(|projection| registry.load(&conn, projection))
+        .collect()
+}
+
+/// Whether the predecessor record names the pending action THIS request repeats:
+/// the same request, refused for sitting above the ceiling, which finality
+/// advancing on its own can make admissible.
+fn names_pending_action(previous: Option<&RunRecord>, request: &RequestIdentity) -> bool {
+    previous.is_some_and(|previous| {
+        previous.disposition == degenbot_db::sync::TerminalDisposition::OperatorActionRequired
+            && previous.stop_reason == Some(StopReason::TargetAboveAllowedCeiling)
+            && previous.mode.is_none_or(|stored| stored == Mode::Backfill)
+            && previous.refused.as_ref().is_some_and(|refused| {
+                refused.target_spec == request.target_spec && refused.family == request.family
+            })
+    })
+}
+
+/// Whether a successful advisory preview proves the repeated request eligible. A
+/// tag-based or default preview validated itself against the ceiling it read; a
+/// numeric request resolves without a read, so its eligibility takes its own
+/// ceiling observation.
+fn eligibility(
+    provider: &Arc<dyn Provider<Ethereum>>,
+    request: BlockTargetRequest,
+    preview: ResolvedTarget,
+) -> Result<(), BlockTargetError> {
+    if request.exact_without_chain().is_some() {
+        get_runtime()
+            .block_on(observe_target_ceiling(provider))?
+            .validate(preview.block)?;
+    }
+    Ok(())
+}
+
+/// Record the run-less diagnostic a refused preview owes, and yield the refusal
+/// the caller reports: the preview's own error, even when the diagnostic cannot be
+/// written (ADR-112 D5). Every scope the run had not yet ruled out carries the
+/// refusal, so no exchange is left suggesting an untouched healthy run.
+#[expect(clippy::too_many_arguments)]
+fn record_preview_refusal(
+    db: &DegenbotDb,
+    database: &Path,
+    registry: &RunRegistry,
+    projections: &[ProjectionId],
+    chain_id: i64,
+    request: &RequestIdentity,
+    error: &BlockTargetError,
+    now_ms: i64,
+) -> PoolBackfillError {
+    let refusal = PoolBackfillError::Target(error.clone());
+    let recorded = previous_records(db, registry, projections).and_then(|previous| {
+        let writes: Vec<DiagnosticWrite> = previous
+            .into_iter()
+            .zip(projections)
+            .map(|(previous, projection)| DiagnosticWrite {
+                projection: projection.clone(),
+                expected_version: previous.map(|record| record.record_version),
+                reason: stop_reason(&refusal),
+                target_spec: request.target_spec.clone(),
+                family: request.family.clone(),
+                last_error: Some(error.to_string()),
+                now_ms,
+            })
+            .collect();
+        let guard = PreviewGuard::acquire(database, projections)?;
+        let mut conn = db.lock();
+        registry
+            .record_diagnostics(&mut conn, &guard, &writes)
+            .map(|_records| ())
+    });
+    if let Err(bookkeeping) = recorded {
+        degenbot_core::op_error!(
+            domain = ingest,
+            chain_id = chain_id,
+            err = %bookkeeping,
+            "POOL-BACKFILL-PREVIEW-DIAGNOSTIC-FAIL"
+        );
+    }
+    refusal
+}
+
+/// One run, one epilogue (ADR-111 D8): every path — completion, clean no-op,
+/// cancellation, and refusal — records its terminal disposition through the
+/// writer. A run that did its work but could not record its terminal outcome has
+/// no state a supervisor can trust, so it reports the bookkeeping failure.
+fn terminal_exit(
+    outcome: Result<PoolBackfillReport, PoolBackfillError>,
+    stopped: Result<Vec<RunRecord>, SyncError>,
+    chain_id: i64,
+) -> Result<PoolBackfillReport, PoolBackfillError> {
+    match (outcome, stopped) {
+        (Ok(report), Ok(_records)) => Ok(report),
+        (Ok(_report), Err(bookkeeping)) => {
+            degenbot_core::op_error!(
+                domain = ingest,
+                chain_id = chain_id,
+                err = %bookkeeping,
+                "POOL-BACKFILL-STOP-FAIL"
+            );
+            Err(PoolBackfillError::Sync(bookkeeping))
+        }
+        (Err(error), Ok(_records)) => Err(error),
+        (Err(error), Err(bookkeeping)) => {
+            degenbot_core::op_error!(
+                domain = ingest,
+                chain_id = chain_id,
+                err = %bookkeeping,
+                "POOL-BACKFILL-STOP-FAIL"
+            );
+            Err(error)
+        }
+    }
+}
+
+/// The error a failed chunk commit becomes: the capability's refusal stays the
+/// coordination error it is, and the apply's own failure keeps its protocol type.
+fn commit_error(error: BackfillCommitError<DbError>) -> PoolBackfillError {
+    match error {
+        BackfillCommitError::Sync(error) => PoolBackfillError::Sync(error),
+        BackfillCommitError::Apply(error) => PoolBackfillError::Run(RunError::Db(error)),
+    }
+}
+
+/// The terminal stop reason a refused run records (ADR-111 D8).
+fn stop_reason(error: &PoolBackfillError) -> StopReason {
+    match error {
+        PoolBackfillError::Target(error) => match error {
+            BlockTargetError::TargetAboveAllowedCeiling { .. } => {
+                StopReason::TargetAboveAllowedCeiling
+            }
+            BlockTargetError::FinalizedUnsupported(_) => StopReason::FinalizedUnsupported,
+            BlockTargetError::FinalizedObservationFailed(_) => {
+                StopReason::FinalizedObservationFailed
+            }
+            BlockTargetError::InvalidBlockTag(_) | BlockTargetError::BlockResolution(_) => {
+                StopReason::ObservationUnavailable
+            }
+        },
+        PoolBackfillError::Sync(error) => match error {
+            SyncError::FenceCompromised { .. } => StopReason::FenceCompromised,
+            SyncError::CursorMoved(_) => StopReason::CursorMoved,
+            SyncError::Refused { refusal, .. } => match refusal {
+                ChunkRefusal::ResetRequired => StopReason::ResetRequired,
+                ChunkRefusal::ModeMismatch => StopReason::ModeMismatch,
+                ChunkRefusal::AlreadyAdvanced { .. } => StopReason::AlreadyAdvanced,
+                _ => StopReason::InternalFailure,
+            },
+            SyncError::Unknown { .. } => StopReason::ResetRequired,
+            _ => StopReason::InternalFailure,
+        },
+        PoolBackfillError::Chain(error) => match error {
+            ChainEvidenceError::Provider(ProviderError::ChainMismatch { .. }) => {
+                StopReason::ObservationUnavailable
+            }
+            ChainEvidenceError::Provider(_) => StopReason::ObservationExhausted,
+            ChainEvidenceError::Header(_)
+            | ChainEvidenceError::Projection(_)
+            | ChainEvidenceError::UnboundedFilter
+            | ChainEvidenceError::CrossChainTerminal { .. } => StopReason::AnchorUnavailable,
+        },
+        PoolBackfillError::Run(error) => match error {
+            RunError::Provider(_) => StopReason::ObservationExhausted,
+            RunError::Db(_) | RunError::Runtime(_) | RunError::Verification { .. } => {
+                StopReason::InternalFailure
+            }
+            RunError::MarkerMoved { .. } => StopReason::CursorMoved,
+        },
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    use alloy::primitives::{Address, B256};
+    use alloy::providers::{Provider, ProviderBuilder};
+    use alloy::rpc::client::ClientBuilder;
+    use alloy::transports::mock::{Asserter, MockTransport};
+    use degenbot_db::sync::{Lifecycle, RunOutcome, RunRegistry, TerminalDisposition};
+    use tempfile::TempDir;
+
+    use crate::run::NoProgress;
+
+    const CHAIN: i64 = 1;
+    const EXCHANGE: i64 = 1;
+
+    #[test]
+    fn a_scope_with_no_marker_starts_at_block_one() {
+        assert_eq!(start_hint(None), 1);
+        assert_eq!(start_hint(Some(0)), 1);
+        assert_eq!(start_hint(Some(99)), 100);
+    }
+
+    #[test]
+    fn a_negative_marker_is_selected_so_the_classification_refuses_it() {
+        assert_eq!(start_hint(Some(-5)), 0);
+        assert!(unprocessed_at(Some(-5), 10));
+    }
+
+    #[test]
+    fn a_scope_at_or_beyond_the_target_is_already_covered() {
+        assert!(unprocessed_at(None, 1));
+        assert!(unprocessed_at(Some(9), 10));
+        assert!(!unprocessed_at(Some(10), 10));
+        assert!(!unprocessed_at(Some(11), 10));
+    }
+
+    #[test]
+    fn aligned_scopes_share_the_plain_chunk_window() {
+        assert_eq!(common_chunk_end(&[1, 1], 5, 100), 5);
+        assert_eq!(common_chunk_end(&[100, 100], 5, 101), 101);
+    }
+
+    #[test]
+    fn a_mixed_height_chunk_ends_on_one_common_height_at_or_past_the_highest_start() {
+        // The laggard's window would end below the ahead scope's first block, so
+        // the common end is floored at that first block.
+        assert_eq!(common_chunk_end(&[90, 100], 5, 200), 100);
+        // Past the divergence, the window and the ahead scope agree.
+        assert_eq!(common_chunk_end(&[101, 101], 5, 200), 105);
+    }
+
+    #[test]
+    fn the_target_caps_every_chunk_window() {
+        assert_eq!(common_chunk_end(&[1, 3], 10, 7), 7);
+    }
+
+    #[test]
+    fn target_refusals_map_to_their_own_stop_reasons() {
+        let reason = |error: BlockTargetError| stop_reason(&PoolBackfillError::Target(error));
+        assert_eq!(
+            reason(BlockTargetError::FinalizedUnsupported("x".to_string())),
+            StopReason::FinalizedUnsupported
+        );
+        assert_eq!(
+            reason(BlockTargetError::FinalizedObservationFailed(
+                "x".to_string()
+            )),
+            StopReason::FinalizedObservationFailed
+        );
+        assert_eq!(
+            reason(BlockTargetError::TargetAboveAllowedCeiling {
+                target: 10,
+                ceiling: 9
+            }),
+            StopReason::TargetAboveAllowedCeiling
+        );
+        assert_eq!(
+            reason(BlockTargetError::BlockResolution("x".to_string())),
+            StopReason::ObservationUnavailable
+        );
+    }
+
+    #[test]
+    fn a_malformed_marker_is_a_reset_required_outcome() {
+        let error = PoolBackfillError::Sync(SyncError::Unknown {
+            field: "exchanges.last_update_block",
+            value: "-5".to_string(),
+        });
+        assert_eq!(stop_reason(&error), StopReason::ResetRequired);
+    }
+
+    fn spec(last_update_block: Option<i64>) -> ExchangeSpec {
+        ExchangeSpec {
+            id: EXCHANGE,
+            chain_id: CHAIN,
+            name: "uniswap_v2".to_string(),
+            factory: Address::repeat_byte(0xf1),
+            family: PoolFamily::V2,
+            event_topic: B256::ZERO,
+            fee_denominator: 1000,
+            v2_fee_token: Some(3),
+            rpc_fee_call: None,
+            last_update_block,
+        }
+    }
+
+    /// An all-covered run takes the coverage judgment BEFORE the ceiling read: it
+    /// serves no RPC at all, reports the preview target, and its clean outcome is
+    /// still recorded through `writer.stop`.
+    ///
+    /// The scope reached the target between selection and acquisition (a peer
+    /// writer's commit), so the run's own pre-acquisition snapshot is stale and the
+    /// writer's authoritative cursor is the covered one.
+    #[test]
+    fn an_all_covered_run_reads_no_ceiling_and_records_its_clean_outcome() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("all-covered.db");
+        let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+        let exchange = db
+            .upsert_exchange(CHAIN, "uniswap_v2", Address::repeat_byte(0xf1), None)
+            .unwrap();
+        db.set_exchange_active(exchange.id, true).unwrap();
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE exchanges SET last_update_block = 10, cursor_origin = 'forward' \
+                 WHERE id = ?1",
+                rusqlite::params![exchange.id],
+            )
+            .unwrap();
+        }
+        let projection = ProjectionId::pool_exchange(&path, CHAIN, exchange.id).unwrap();
+        let registry = RunRegistry::new(&path).unwrap();
+        let mut writer = {
+            let guard =
+                ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection)).unwrap();
+            let mut conn = db.lock();
+            PoolBackfillWriter::acquire(
+                &mut conn,
+                &registry,
+                guard,
+                &RunStart {
+                    mode: Mode::Backfill,
+                    target_spec: Some("10".to_string()),
+                    family: Some(POOL_BACKFILL_FAMILY.to_string()),
+                    pending_action_resolved: false,
+                    now_ms: 1_000,
+                },
+            )
+            .unwrap()
+        };
+
+        // An empty asserter refuses every request, so any read is a failure: the
+        // guard's own negative probe.
+        let asserter = Asserter::new();
+        let client = ClientBuilder::default().transport(MockTransport::new(asserter.clone()), true);
+        let provider: Arc<dyn Provider<Ethereum>> =
+            Arc::new(ProviderBuilder::new().connect_client(client).erased());
+        let alloy_provider = Arc::new(AlloyProvider::from_provider(Arc::clone(&provider)));
+        let fetcher = LogFetcher::new(Arc::clone(&alloy_provider), 10);
+        let cancel = AtomicBool::new(false);
+        let progress: Arc<dyn ProgressSink> = Arc::new(NoProgress);
+        let flow = BackfillFlow {
+            db: &db,
+            provider: &provider,
+            alloy_provider: &alloy_provider,
+            fetcher: &fetcher,
+            chain_id: CHAIN,
+            target: BlockTargetRequest::parse(Some("10")).unwrap(),
+            preview: ResolvedTarget::numeric(10),
+            chunk_size: 5,
+            max_chunks: None,
+            verify_all_interval: None,
+            verify_all_at_completion: false,
+            cancel: &cancel,
+            progress: &progress,
+            now_ms: 1_000,
+            started: Instant::now(),
+        };
+
+        let report = flow
+            .drive(&mut writer, &[spec(Some(9))])
+            .expect("an all-covered run is a clean no-op");
+
+        assert_eq!(report.outcome, StopReason::AlreadyAdvanced);
+        assert_eq!(report.chunks_committed, 0);
+        assert_eq!(report.committed_through, None);
+        assert_eq!(
+            report.to_block, 10,
+            "the no-op keeps the preview target it judged coverage against"
+        );
+        assert_eq!(report.from_block, 11);
+        assert!(
+            asserter.requests().is_empty(),
+            "an all-covered run serves no ceiling read: {:?}",
+            asserter.requests().len()
+        );
+
+        let stopped = {
+            let mut conn = db.lock();
+            writer
+                .stop(
+                    &mut conn,
+                    RunOutcome {
+                        reason: report.outcome,
+                        last_error: None,
+                    },
+                    2_000,
+                )
+                .unwrap()
+        };
+        assert_eq!(stopped.len(), 1);
+        let record = {
+            let conn = db.lock();
+            registry.load(&conn, &projection).unwrap().unwrap()
+        };
+        assert_eq!(record.stop_reason, Some(StopReason::AlreadyAdvanced));
+        assert_eq!(record.lifecycle, Lifecycle::Stopped);
+        assert_eq!(record.disposition, TerminalDisposition::Clean);
+        assert_eq!(record.cursor, Some(10));
+    }
+
+    #[test]
+    fn cursor_refusals_map_to_their_own_stop_reasons() {
+        let reason = |refusal| {
+            stop_reason(&PoolBackfillError::Sync(SyncError::Refused {
+                projection: "pool-exchange:1:1".to_string(),
+                refusal,
+            }))
+        };
+        assert_eq!(
+            reason(ChunkRefusal::ResetRequired),
+            StopReason::ResetRequired
+        );
+        assert_eq!(reason(ChunkRefusal::ModeMismatch), StopReason::ModeMismatch);
+        assert_eq!(
+            reason(ChunkRefusal::PoolMarkerMissing),
+            StopReason::InternalFailure
+        );
+    }
+}

@@ -26,11 +26,16 @@
 //! No `pyo3` (enforced by `just check-no-pyo3-in-cores`). The `PyO3` seam will
 //! live in `degenbot-python` (a later task).
 
+pub mod backfill;
 pub mod fetch;
 pub mod run;
 pub mod spec;
 pub mod verify;
 
+pub use backfill::{
+    run_pool_backfill_on_db, PoolBackfillError, PoolBackfillReport, PoolBackfillSpec,
+    POOL_BACKFILL_FAMILY,
+};
 pub use fetch::{
     decode_pool_created_log, decode_v3_liquidity_log, decode_v3_liquidity_log_with_pool,
     decode_v4_liquidity_log, decode_v4_liquidity_log_with_identity,
@@ -40,9 +45,10 @@ pub use fetch::{
     DecodedPoolCreated, LiquidityLogSource, PoolFamily,
 };
 pub use run::{
-    apply_chunk_writes_on_conn, map_pool_creation, run_pool_update, run_pool_update_on_db,
-    ChunkInputs, ChunkProgress, ChunkWriteReport, MapError, NoProgress, PlannedLiquidityMap,
-    PoolCreationToWrite, PreVerifiedLiquidity, ProgressSink, RunError, RunTerminal, UpdateReport,
+    apply_chunk_relations_on_conn, apply_chunk_writes_on_conn, map_pool_creation, run_pool_update,
+    run_pool_update_on_db, ChunkInputs, ChunkProgress, ChunkWriteReport, MapError, NoProgress,
+    PlannedLiquidityMap, PoolCreationToWrite, PreVerifiedLiquidity, ProgressSink, RunError,
+    RunTerminal, UpdateReport,
 };
 pub use spec::{load_active_exchange_specs, ExchangeSpec, RpcFeeCall};
 pub use verify::{verify_liquidity_map_on_chain, LiquidityDivergence};
