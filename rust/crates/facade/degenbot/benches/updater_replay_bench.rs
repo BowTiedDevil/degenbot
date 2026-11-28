@@ -37,12 +37,12 @@
 //! replay suites assert, so a bench row and a test literal cannot drift into
 //! two independently maintained numbers. The Aave workloads drive the forward
 //! backfill driver, so their rows are the FORWARD surface: the stored `Forward`
-//! claim's proof and the authoritative ceiling pair on the RPC side, the cursor
-//! triple and run registry record on the SQL side (ADR-111 D3/D4). Each
-//! iteration states those chain facts itself (`forward_cassette` /
-//! `point_market_forward`) exactly as the console's `aave update` reads them
-//! from a live node — a bench-local statement of the seed, never a production
-//! test hook.
+//! claim's proof, the chunk boundary anchors, the run-scoped chain binding, and
+//! the authoritative ceiling pair on the RPC side, the cursor triple and run
+//! registry record on the SQL side (ADR-111 D3/D4). The committed captures state
+//! every one of those chain facts (their recorders drive the same driver over the
+//! recording transport), so an iteration seeds only the cursor triple from the
+//! evidence the cassette carries.
 
 #![expect(clippy::print_stdout)]
 // reason: the printed table IS the bench's interface (the recorder example's
@@ -67,10 +67,8 @@ use degenbot_db::DegenbotDb;
 use degenbot_pool_updater::{
     run_pool_update_on_db, ChunkProgress, ProgressSink as PoolProgressSink,
 };
-use degenbot_rpc::block_target::{BlockTargetRequest, DEFAULT_REORG_HORIZON};
-use degenbot_rpc::cassette::{
-    entry_digest, entry_key, verify_cassette_bytes, Cassette, CassetteEntry, CassetteResponse,
-};
+use degenbot_rpc::block_target::BlockTargetRequest;
+use degenbot_rpc::cassette::{entry_key, verify_cassette_bytes, Cassette, CassetteResponse};
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
 use degenbot_rpc::replay_surface::{
     ReplayCapture, ReplaySurface, AAVE_CONFIG_CAPTURE, AAVE_UPDATE_CAPTURE, POOL_UPDATE_CAPTURE,
@@ -115,136 +113,10 @@ fn load_cassette(capture: &ReplayCapture) -> Cassette {
     Cassette::from_json_bytes(&bytes).unwrap()
 }
 
-// ── the forward facts an Aave iteration states itself (ADR-111 D2/D4) ───────
-//
-// A recorded corpus was captured by the legacy numeric driver, which proved no
-// cursor and read no ceiling. The forward run reads both before it fetches a
-// single log, so each iteration states them: the stored `Forward` claim's header
-// proof, the chunk's first-block header, and the authoritative latest/finalized
-// pair above the target. The identities come from the corpus wherever it names
-// them and are otherwise the deterministic synthesis the committed resume
-// artifacts also state for a numeric-cursor pipeline's unread block.
+// ── the seed an Aave iteration states from the capture's own evidence ───────
 
 /// The clock the benchmark's registry writes are stated against.
 const BENCH_NOW_MS: i64 = 1_000;
-
-/// The ledger extended with the two chain facts a forward Aave run reads and the
-/// recording never carried.
-fn forward_cassette(cassette: &Cassette, domain: &str, cursor: u64, target: u64) -> Cassette {
-    let named = named_hashes(cassette);
-    let synthesized = |number: u64| {
-        format!(
-            "0x{}",
-            alloy::hex::encode(alloy::primitives::keccak256(format!(
-                "{domain}:derived-block:{number}"
-            )))
-        )
-    };
-    let hash_of = |number: u64| {
-        named
-            .get(&number)
-            .cloned()
-            .unwrap_or_else(|| synthesized(number))
-    };
-    let mut out = cassette.clone();
-    for number in [cursor, cursor + 1] {
-        let response = CassetteResponse::Success {
-            result: json!({
-                "number": format!("0x{number:x}"),
-                "hash": hash_of(number),
-                "parentHash": hash_of(number.saturating_sub(1)),
-            }),
-        };
-        out.entries
-            .entry(entry_key(
-                "eth_getBlockByNumber",
-                &json!([format!("0x{number:x}"), false]),
-            ))
-            .or_insert(CassetteEntry {
-                digest: entry_digest(&response),
-                response,
-            });
-    }
-    for (tag, number) in [
-        ("finalized", target + 10),
-        ("latest", target + DEFAULT_REORG_HORIZON + 10),
-    ] {
-        let response = CassetteResponse::Success {
-            result: tagged_block(domain, number),
-        };
-        out.entries.insert(
-            entry_key("eth_getBlockByNumber", &json!([tag, false])),
-            CassetteEntry {
-                digest: entry_digest(&response),
-                response,
-            },
-        );
-    }
-    out
-}
-
-/// Every height the corpus's recorded headers name: a header's own height, and
-/// the parent height its `parentHash` names.
-fn named_hashes(cassette: &Cassette) -> std::collections::BTreeMap<u64, String> {
-    let mut named = std::collections::BTreeMap::new();
-    for entry in cassette.entries.values() {
-        let CassetteResponse::Success { result } = &entry.response else {
-            continue;
-        };
-        let (Some(number), Some(hash), Some(parent_hash)) = (
-            result["number"].as_str().and_then(|text| {
-                text.strip_prefix("0x").map_or_else(
-                    || text.parse().ok(),
-                    |hex| u64::from_str_radix(hex, 16).ok(),
-                )
-            }),
-            result["hash"].as_str(),
-            result["parentHash"].as_str(),
-        ) else {
-            continue;
-        };
-        named.entry(number).or_insert_with(|| hash.to_string());
-        if let Some(parent) = number.checked_sub(1) {
-            named
-                .entry(parent)
-                .or_insert_with(|| parent_hash.to_string());
-        }
-    }
-    named
-}
-
-/// A COMPLETE block body for a tag's height (alloy's block deserialization needs
-/// every header field; a numeric height read needs only its identity).
-fn tagged_block(domain: &str, number: u64) -> serde_json::Value {
-    let hash = |height: u64| {
-        format!(
-            "0x{}",
-            alloy::hex::encode(alloy::primitives::keccak256(format!(
-                "{domain}:tag-block:{height}"
-            )))
-        )
-    };
-    json!({
-        "number": format!("0x{number:x}"),
-        "hash": hash(number),
-        "parentHash": hash(number.saturating_sub(1)),
-        "sha3Uncles": format!("0x{}", "11".repeat(32)),
-        "miner": format!("0x{}", "ee".repeat(20)),
-        "stateRoot": format!("0x{}", "22".repeat(32)),
-        "transactionsRoot": format!("0x{}", "33".repeat(32)),
-        "receiptsRoot": format!("0x{}", "44".repeat(32)),
-        "logsBloom": format!("0x{}", "00".repeat(256)),
-        "difficulty": "0x0",
-        "gasLimit": "0x1c9c380",
-        "gasUsed": "0x0",
-        "timestamp": "0x64",
-        "extraData": "0x",
-        "mixHash": format!("0x{}", "55".repeat(32)),
-        "nonce": "0x0000000000000000",
-        "totalDifficulty": "0x1",
-        "size": "0x20a",
-    })
-}
 
 /// State a seeded market's cursor triple — the numeric range end, its terminal
 /// hash, and the `Forward` origin — against the ledger's own header at `number`.
@@ -837,9 +709,8 @@ fn aave_iteration(
 ) -> (u64, u64, usize, StageTimes) {
     let dir = TempDir::new().unwrap();
     let (path, market_id) = seed_aave_db(dir.path());
-    let cassette = forward_cassette(cassette, capture.id.as_str(), from_block - 1, to_block);
-    point_market_forward(&path, market_id, &cassette, from_block - 1);
-    let transport = CassetteReplayTransport::new(cassette);
+    point_market_forward(&path, market_id, cassette, from_block - 1);
+    let transport = CassetteReplayTransport::new(cassette.clone());
     let provider = transport.as_alloy_provider();
     let target_text = to_block.to_string();
 
@@ -943,9 +814,8 @@ fn aave_config_iteration(
 ) -> (u64, u64, usize, StageTimes) {
     let dir = TempDir::new().unwrap();
     let (path, market_id) = seed_aave_config_db(dir.path());
-    let cassette = forward_cassette(cassette, capture.id.as_str(), from_block - 1, to_block);
-    point_market_forward(&path, market_id, &cassette, from_block - 1);
-    let transport = CassetteReplayTransport::new(cassette);
+    point_market_forward(&path, market_id, cassette, from_block - 1);
+    let transport = CassetteReplayTransport::new(cassette.clone());
     let provider = transport.as_alloy_provider();
     let target_text = to_block.to_string();
 

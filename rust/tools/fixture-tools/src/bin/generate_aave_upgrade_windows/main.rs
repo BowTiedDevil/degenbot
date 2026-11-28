@@ -1,16 +1,25 @@
 //! Record the wave-4 Aave upgrade-span cassettes against the live chain, or
 //! run the drift gate.
 //!
-//! Each window drives the REAL multi-chunk market update
-//! (`AaveMarketWriter::update`) over the
-//! recording transport (`degenbot_rpc::cassette::RecordingTransport`), so the
-//! cassette carries exactly the RPC surface an offline replay re-issues. The
-//! warm-boot substrate comes from the chain's current reserve set
-//! (`resolve_aave_substrate` reads the Pool's `getReservesList()`), not from a
-//! window's sparse Pool logs: an upgrade window's Pool pass carries almost no
-//! logs, and a span-log-derived reserve set would leave the harness DB empty.
+//! Each window drives the REAL multi-chunk forward backfill
+//! (`run_aave_backfill_on_db`, the supported entry point the console and the
+//! `PyO3` seam call) over the recording transport
+//! (`degenbot_rpc::cassette::RecordingTransport`), so the cassette carries
+//! exactly the RPC surface an offline replay re-issues: every getLogs pass and
+//! per-tx config-dispatch call, plus the chain facts the forward driver reads
+//! itself — the seeded `Forward` claim's own header proof, one exact anchor per
+//! chunk boundary, the ONE run-scoped chain binding, and the authoritative
+//! latest/finalized pair (ADR-111 D2/D4). The two ceiling TAGS are served by
+//! `degenbot_fixture_tools::forward::pinned_block_tags` as the node's real
+//! headers at the window's own ceiling, so a committed capture states a
+//! latest/finalized observation that is both a chain fact and deterministic
+//! across the two passes. The warm-boot substrate comes from the chain's current
+//! reserve set (`resolve_aave_substrate` reads the Pool's `getReservesList()`),
+//! not from a window's sparse Pool logs: an upgrade window's Pool pass carries
+//! almost no logs, and a span-log-derived reserve set would leave the harness DB
+//! empty.
 //!
-//! Per window: seed a throwaway harness DB, run the chunk loop over the
+//! Per window: seed a throwaway harness DB, run the forward backfill over the
 //! recorder, flush the cassette's canonical bytes; then replay those bytes
 //! through the statement-ledger wrapper to emit the per-chunk statement
 //! ledger + final canonical DB dump. Every window is recorded TWICE and the
@@ -22,7 +31,7 @@
 //! This program lives in `degenbot-fixture-tools` (`src/bin/<name>/main.rs`), not in the
 //! facade's `examples/`: it is fixture tooling, not a consumer starting point (the epic's
 //! taxonomy). Nothing about the recording is changed by that move — the windows, the real
-//! market update loops (`AaveMarketWriter::update`), the recorder writer, the
+//! forward backfill runs (`run_aave_backfill_on_db`), the recorder writer, the
 //! statement-ledger replay, the two-pass
 //! determinism gate, the chain id / block pins / addresses / provenance string, and the
 //! argv surface all travel with the source. What changed is the invocation and the *path
@@ -60,11 +69,11 @@ use std::sync::Arc;
 
 use alloy::primitives::Address;
 use degenbot_aave::updater::aave_fetch::resolve_aave_substrate;
-use degenbot_aave::updater::{NoProgress, RunSpec, VerifyPolicy};
-use degenbot_aave::AaveMarketWriter;
+use degenbot_aave::updater::{run_aave_backfill_on_db, BackfillSpec, NoProgress, VerifyPolicy};
 use degenbot_db::sql_ledger::LedgerDb;
 use degenbot_db::DegenbotDb;
-use degenbot_fixture_tools::{ledger, paths};
+use degenbot_fixture_tools::{forward, ledger, paths};
+use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::cassette::{
     rfc3339_utc, write_artifact, Cassette, CassetteProvenance, CassetteSpan, RecordingTransport,
 };
@@ -79,13 +88,19 @@ use tempfile::TempDir;
 const DEFAULT_NODE: &str = "http://localhost:8545/";
 /// The chain every window records (mainnet).
 const CHAIN_ID: i64 = 1;
-/// The provenance source string written into every cassette (fixed so
-/// regeneration is byte-identical; the recording node is the public gateway).
-const PROVENANCE_SOURCE: &str = "reth/v2.7.0-3d592ec/x86_64-unknown-linux-gnu";
+/// The provenance source string written into every cassette: the identity of the
+/// archive node the captures were recorded against, fixed so regeneration of the
+/// committed bytes is byte-identical.
+const PROVENANCE_SOURCE: &str = "reth/v2.11.0-b9abbcc/x86_64-unknown-linux-gnu";
 /// The market name the seed stamps (the on-chain `getMarketId()` return).
 const MARKET_NAME: &str = "Aave Ethereum Market";
 /// The Aave V3 Ethereum bootstrap block (the market row's seed stamp).
 const BOOTSTRAP_BLOCK: i64 = 16_291_070;
+
+/// The clock every run's registry writes are stated against: the same fixed
+/// instant the replay suites gate the committed statement-ledger goldens with, so
+/// a recorded run and its replayed twin state one clock.
+const RUN_NOW_MS: i64 = 1_000;
 /// The `PoolAddressesProvider` (the substrate resolver's entry point).
 const POOL_ADDRESS_PROVIDER: &str = "0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e";
 /// The chain's GHO token (the reserve whose underlying it is carries the
@@ -187,17 +202,20 @@ struct WindowArtifacts {
     seed: String,
 }
 
-/// Seed the harness DB the chunk loop bootstraps from: the market row (at the
+/// Seed the harness DB the forward run bootstraps from: the market row (at the
 /// bootstrap stamp), the `POOL_ADDRESS_PROVIDER` row, the warm-boot contract
-/// rows with their chain-resolved revisions, the cursor, and the chain-current
-/// reserve set (each reserve's erc20 rows + `aave_v3_assets` row). The GHO
-/// reserve carries the GHO-vToken FK link, so the discount pre-pass resolves
-/// the GHO vToken. Returns `(db path, market id)`.
+/// rows with their chain-resolved revisions, the `Forward` cursor triple
+/// (`cursor` and the exact hash the capture records for it, which the run proves
+/// before it compares any target), and the chain-current reserve set (each
+/// reserve's erc20 rows + `aave_v3_assets` row). The GHO reserve carries the
+/// GHO-vToken FK link, so the discount pre-pass resolves the GHO vToken. Returns
+/// `(db path, market id)`.
 fn seed_db(
     dir: &Path,
     file_name: &str,
     substrate: &degenbot_aave::updater::aave_fetch::AaveSubstrate,
     cursor: u64,
+    cursor_hash: &str,
 ) -> (PathBuf, i64) {
     let path = dir.join(file_name);
     let (db, _state) = DegenbotDb::open_for_writes(&path).expect("seed db opens");
@@ -238,12 +256,8 @@ fn seed_db(
             )
             .expect("contract row inserts");
         }
-        DegenbotDb::set_market_last_update_block_on_conn(
-            &conn,
-            market_id,
-            i64::try_from(cursor).expect("cursor fits i64"),
-        )
-        .expect("cursor stamps");
+        forward::set_forward_cursor(&conn, market_id, cursor, cursor_hash)
+            .expect("the Forward cursor triple stamps");
         for reserve in &substrate.reserves {
             let underlying_id = DegenbotDb::get_or_create_erc20_token_on_conn(
                 &conn,
@@ -306,54 +320,101 @@ fn seed_db(
     (path, market_id)
 }
 
-/// The recording pass: seed, resolve the substrate over a side channel, run
-/// the REAL chunk loop over the recording transport, flush the canonical
-/// cassette bytes, then replay those bytes through the ledger for the goldens.
+/// The window's forward run: the RAW NUMERIC target (exact, so the advisory
+/// preview reads no tag), its own text so a repeated request is recognized, the
+/// window's chunk width, and the run's fixed clock. The provider is the ERASED
+/// provider the target API resolves over — the recording transport's in the
+/// capture pass, the replay transport's in the golden pass.
+fn backfill_spec(
+    market_id: i64,
+    window: &Window,
+    provider: Arc<dyn alloy::providers::Provider<alloy::network::Ethereum>>,
+) -> BackfillSpec {
+    let target_text = window.to_block.to_string();
+    BackfillSpec {
+        chain_id: CHAIN_ID,
+        market_id,
+        target: BlockTargetRequest::parse(Some(target_text.as_str()))
+            .expect("a numeric target parses exactly"),
+        target_text: Some(target_text),
+        chunk_size: window.chunk_size,
+        max_block_range: 10_000,
+        max_chunks: None,
+        verify: VerifyPolicy::default(),
+        cancel: Arc::new(AtomicBool::new(false)),
+        progress: Arc::new(NoProgress),
+        provider,
+        now_ms: RUN_NOW_MS,
+    }
+}
+
+/// The recording pass: resolve the substrate and the cursor anchor over a side
+/// channel, seed, run the REAL forward backfill over the recording transport,
+/// flush the canonical cassette bytes, then replay those bytes through the ledger
+/// for the goldens.
 fn record_window(node_uri: &str, window: &Window) -> WindowArtifacts {
     let ap: Address = POOL_ADDRESS_PROVIDER.parse().expect("AP literal");
     let runtime = degenbot_core::runtime::get_runtime();
     // Side-channel substrate resolution (NOT recorded): the chain-current
-    // reserve set + the contract addresses + revisions.
-    let substrate = runtime.block_on(async {
+    // reserve set + the contract addresses + revisions, plus the exact anchor the
+    // `Forward` cursor claim states. The recorded run reads the same header itself,
+    // so the cassette carries the identity this seed proves.
+    let (substrate, cursor_anchor) = runtime.block_on(async {
         let side = AlloyProvider::new(node_uri, 3)
             .await
             .expect("side-channel provider");
         let anchor = degenbot_rpc::chain_evidence::resolve_anchor_at(&side, window.cursor)
             .await
             .expect("the substrate block resolves to an exact anchor");
-        resolve_aave_substrate(
+        let substrate = resolve_aave_substrate(
             &degenbot_rpc::chain_evidence::BlockReads::at(&side, anchor),
             ap,
         )
         .await
-        .expect("substrate resolution")
+        .expect("substrate resolution");
+        (substrate, anchor)
     });
     assert!(
         !substrate.reserves.is_empty(),
         "{}: the chain-current reserve set must be non-empty",
         window.name
     );
+    let cursor_hash = cursor_anchor.hash().to_string();
 
-    let recorder = runtime
-        .block_on(RecordingTransport::connect(node_uri))
-        .expect("recording transport");
+    // The recording seam: the live endpoint behind the pinned ceiling tags, so the
+    // ledger records the two tag reads the forward driver's authoritative ceiling
+    // check makes, answered with the node's real headers at this window's ceiling.
+    let (finalized, latest) = forward::capture_ceiling(window.to_block);
+    let recorder = RecordingTransport::new(
+        forward::PinnedBlockTags::new(
+            runtime
+                .block_on(forward::connect_transport(node_uri))
+                .expect("recording transport"),
+            finalized,
+            latest,
+        )
+        .boxed(),
+    );
     let dir = TempDir::new().expect("temp dir");
-    let (db_path, market_id) = seed_db(dir.path(), "record.db", &substrate, window.cursor);
-    let report = AaveMarketWriter::acquire(&db_path, market_id)
-        .expect("recording market writer")
-        .update(RunSpec {
-            chain_id: CHAIN_ID,
-            market_id,
-            to_block: Some(window.to_block),
-            chunk_size: window.chunk_size,
-            max_block_range: 10_000,
-            provider: recorder.as_alloy_provider(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: Arc::new(NoProgress),
-            verify: VerifyPolicy::default(),
-            max_chunks: None,
-        })
-        .unwrap_or_else(|e| panic!("{}: recording run must commit cleanly: {e}", window.name));
+    let (db_path, market_id) = seed_db(
+        dir.path(),
+        "record.db",
+        &substrate,
+        window.cursor,
+        &cursor_hash,
+    );
+    let report = {
+        let (db, _state) = DegenbotDb::open_for_writes(&db_path).expect("record db opens");
+        run_aave_backfill_on_db(
+            &db,
+            backfill_spec(
+                market_id,
+                window,
+                recorder.as_alloy_provider().provider_arc(),
+            ),
+        )
+    }
+    .unwrap_or_else(|e| panic!("{}: recording run must commit cleanly: {e}", window.name));
     println!(
         "  {}: {} events, {} chunks",
         window.name, report.total_events_applied, report.chunks_committed
@@ -378,26 +439,19 @@ fn record_window(node_uri: &str, window: &Window) -> WindowArtifacts {
     let parsed = Cassette::from_json_bytes(&cassette_bytes).expect("reparse");
     let replay = CassetteReplayTransport::new(parsed).as_alloy_provider();
     let dir2 = TempDir::new().expect("golden temp dir");
-    let (db2, market_id2) = seed_db(dir2.path(), "golden.db", &substrate, window.cursor);
+    let (db2, market_id2) = seed_db(
+        dir2.path(),
+        "golden.db",
+        &substrate,
+        window.cursor,
+        &cursor_hash,
+    );
     let (ledger, _state) = LedgerDb::open_for_writes(&db2).expect("ledger opens");
-    AaveMarketWriter::acquire(&db2, market_id2)
-        .expect("golden market writer")
-        .update_through(
-            ledger.db(),
-            RunSpec {
-                chain_id: CHAIN_ID,
-                market_id: market_id2,
-                to_block: Some(window.to_block),
-                chunk_size: window.chunk_size,
-                max_block_range: 10_000,
-                provider: replay,
-                cancel: Arc::new(AtomicBool::new(false)),
-                progress: Arc::new(NoProgress),
-                verify: VerifyPolicy::default(),
-                max_chunks: None,
-            },
-        )
-        .unwrap_or_else(|e| panic!("{}: golden replay must commit cleanly: {e}", window.name));
+    run_aave_backfill_on_db(
+        ledger.db(),
+        backfill_spec(market_id2, window, replay.provider_arc()),
+    )
+    .unwrap_or_else(|e| panic!("{}: golden replay must commit cleanly: {e}", window.name));
     let (ledger_json, dump_json) = ledger::goldens(&ledger, DUMP_TABLES).expect("goldens");
 
     WindowArtifacts {

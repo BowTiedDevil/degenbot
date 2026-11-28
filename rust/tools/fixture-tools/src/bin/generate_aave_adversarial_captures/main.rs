@@ -7,12 +7,15 @@
 //! ([`ScratchDriver`](degenbot_simulation::capture::ScratchDriver)) with the
 //! scripted actor contracts (`degenbot_simulation::capture::actor` — the aave
 //! sibling of the wave-2 `V3CaptureHarness` precedent). Each drives the REAL
-//! market update (`AaveMarketWriter::update`) over a recording transport — the
-//! flushed
+//! forward backfill (`run_aave_backfill_on_db`, the supported entry point the
+//! console and the `PyO3` seam call) over a recording transport — the flushed
 //! cassette is the recorder's canonical writer's bytes, exactly what a live
-//! recording produces — then replays the committed cassette bytes through the
-//! statement-ledger wrapper for the SQL goldens (the same writers
-//! `aave_config_cassette_replay.rs` gates with).
+//! recording produces, and it carries every chain fact that run reads: the
+//! scripted chain's own `Forward` claim header, one exact anchor per chunk
+//! boundary, the run-scoped chain binding, and the authoritative
+//! latest/finalized pair (ADR-111 D2/D4) — then replays the committed cassette
+//! bytes through the statement-ledger wrapper for the SQL goldens (the same
+//! writers `aave_config_cassette_replay.rs` gates with).
 //!
 //! # The scenarios
 //!
@@ -55,8 +58,8 @@
 //! This program lives in `degenbot-fixture-tools` (`src/bin/<name>/main.rs`), not in the
 //! facade's `examples/`: it is fixture tooling, not a consumer starting point (the epic's
 //! taxonomy). The generation is unchanged by that move — the scripted actors, the real
-//! chunk loop, the recorder writers, the two-pass determinism gate, the checked homes, and
-//! the argv surface. What changed is the invocation and the *path anchor*: the old source
+//! forward backfill, the recorder writers, the two-pass determinism gate, the checked
+//! homes, and the argv surface. What changed is the invocation and the *path anchor*: the old source
 //! resolved the corpus as `CARGO_MANIFEST_DIR/../../../..`, which named a different
 //! directory from `rust/tools/fixture-tools`, so the anchor is resolved once
 //! (`degenbot_fixture_tools::paths`) from the repository root's own markers.
@@ -101,18 +104,21 @@ use std::sync::Arc;
 
 use alloy::primitives::{keccak256, Address, Bytes, B256, U256};
 use alloy::transports::Transport as _;
-use degenbot_aave::updater::{AaveUpdateReport, NoProgress, RevisionChange, RunSpec, VerifyPolicy};
-use degenbot_aave::AaveMarketWriter;
+use degenbot_aave::updater::{
+    run_aave_backfill_on_db, AaveBackfillReport, BackfillSpec, NoProgress, RevisionChange,
+    VerifyPolicy,
+};
 use degenbot_db::sql_ledger::LedgerDb;
 use degenbot_db::DegenbotDb;
-use degenbot_fixture_tools::{ledger, paths};
+use degenbot_fixture_tools::{forward, ledger, paths};
+use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::cassette::{
     rfc3339_utc, write_artifact, Cassette, CassetteProvenance, CassetteSpan, RecordingTransport,
 };
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
 use degenbot_simulation::capture::{
     scripted_actor_creation_code, scripted_coordinator_creation_code, ActorBranch, ScratchDriver,
-    ScriptedLog,
+    ScriptedLog, FINALITY_LAG,
 };
 use tempfile::TempDir;
 
@@ -127,6 +133,11 @@ const DEPLOY_BLOCK: u64 = 1000;
 const FRAME_GAS: u64 = 16_700_000;
 /// The chunk span's end for every scenario (the frames land at 1001/1002).
 const SPAN_TO: u64 = 1002;
+
+/// The clock every run's registry writes are stated against: the same fixed
+/// instant the replay suite gates the committed goldens with, so a recorded run
+/// and its replayed twin state one clock.
+const RUN_NOW_MS: i64 = 1_000;
 
 // ── event topics (the decoder crate's constants are the source of truth;
 //    the actors' emitted topics must match the fetch filters + decoders
@@ -484,14 +495,16 @@ struct ReserveSeed {
 /// Seed the harness DB the recorder's `--kind aave-run` flow builds (the
 /// `aave_config_cassette_replay` seeding shape): the market row at the
 /// bootstrap block, the warm-boot contract rows with their revisions, the
-/// span cursor, and the reserve assets via the `ReserveInitialized`
-/// substrate. Returns `(db path, market id)`.
+/// `Forward` cursor triple (`span_from - 1` and the exact hash the recorded run
+/// proves), and the reserve assets via the `ReserveInitialized` substrate.
+/// Returns `(db path, market id)`.
 fn seeded_db(
     dir: &Path,
     file_name: &str,
     pool: &str,
     reserves: &[ReserveSeed],
     span_from: u64,
+    cursor_hash: &str,
 ) -> (PathBuf, i64) {
     let path = dir.join(file_name);
     let (db, _state) = DegenbotDb::open_for_writes(&path).expect("seed db opens");
@@ -524,12 +537,8 @@ fn seeded_db(
         }
 
         // The span cursor.
-        DegenbotDb::set_market_last_update_block_on_conn(
-            &conn,
-            market_id,
-            i64::try_from(span_from - 1).expect("span cursor fits i64"),
-        )
-        .expect("cursor stamps");
+        forward::set_forward_cursor(&conn, market_id, span_from - 1, cursor_hash)
+            .expect("the Forward cursor triple stamps");
 
         // The reserve assets (the GHO reserve carries the gho_link FK).
         for reserve in reserves {
@@ -622,28 +631,67 @@ struct ScenarioArtifacts {
     dump: String,
 }
 
-/// Run the REAL chunk loop over the recording transport, one chunk covering
-/// the whole span (the QR7QVT recording shape: the run resolves its window
-/// from the seeded cursor, so no ancillary block-tag re-issue).
+/// The scenario's forward run: the RAW NUMERIC target (exact, so the advisory
+/// preview reads no tag), its own text so a repeated request is recognized, one
+/// chunk covering the whole span, and the run's fixed clock.
+fn scenario_spec(
+    market_id: i64,
+    provider: Arc<dyn alloy::providers::Provider<alloy::network::Ethereum>>,
+) -> BackfillSpec {
+    let target_text = SPAN_TO.to_string();
+    BackfillSpec {
+        chain_id: 1,
+        market_id,
+        target: BlockTargetRequest::parse(Some(target_text.as_str()))
+            .expect("a numeric target parses exactly"),
+        target_text: Some(target_text),
+        chunk_size: SPAN_TO - DEPLOY_BLOCK + 1,
+        max_block_range: 10_000,
+        max_chunks: None,
+        verify: VerifyPolicy::default(),
+        cancel: Arc::new(AtomicBool::new(false)),
+        progress: Arc::new(NoProgress),
+        provider,
+        now_ms: RUN_NOW_MS,
+    }
+}
+
+/// The scenario's recording seam: the scripted chain itself, whose tag answers are
+/// the complete block bodies at its head (`latest`) and one finality lag below
+/// (`finalized`), so the ledger records the two reads the forward driver's
+/// authoritative ceiling check makes. Returns the recorder and the exact hash the
+/// seeded `Forward` claim names (the block below the first frame).
+fn scripted_recorder(driver: &mut ScratchDriver) -> (RecordingTransport, String) {
+    let chain = driver.chain().clone();
+    let cursor_hash = degenbot_core::runtime::get_runtime()
+        .block_on(forward::forward_cursor_anchor(
+            &chain.as_alloy_provider(),
+            DEPLOY_BLOCK - 1,
+        ))
+        .expect("the scripted chain serves the block below its first frame")
+        .hash()
+        .to_string();
+    // The fixture chain states the window's ceiling itself: it serves `latest` at
+    // its head and `finalized` one finality lag below, so advancing the head to the
+    // span end plus that lag makes the span end exactly the ceiling the capture
+    // records.
+    driver
+        .advance_to(SPAN_TO + FINALITY_LAG)
+        .expect("the served head advances to the window's ceiling");
+    let recorder = RecordingTransport::new(chain.boxed());
+    (recorder, cursor_hash)
+}
+
+/// Run the REAL forward backfill over the recording transport, one chunk
+/// covering the whole span (the QR7QVT recording shape: the run resolves its
+/// window from the seeded cursor, so no ancillary block-tag re-issue).
 fn run_recorded_chunk(
     db_path: &Path,
     market_id: i64,
     provider: degenbot_rpc::provider::AlloyProvider,
-) -> AaveUpdateReport {
-    AaveMarketWriter::acquire(db_path, market_id)
-        .expect("recording market writer")
-        .update(RunSpec {
-            chain_id: 1,
-            market_id,
-            to_block: Some(SPAN_TO),
-            chunk_size: SPAN_TO - DEPLOY_BLOCK + 1,
-            max_block_range: 10_000,
-            provider,
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: Arc::new(NoProgress),
-            verify: VerifyPolicy::default(),
-            max_chunks: None,
-        })
+) -> AaveBackfillReport {
+    let (db, _state) = DegenbotDb::open_for_writes(db_path).expect("record db opens");
+    run_aave_backfill_on_db(&db, scenario_spec(market_id, provider.provider_arc()))
         .expect("the recording run of the scenario chunk must commit cleanly")
 }
 
@@ -658,24 +706,11 @@ fn golden_pass(
     let dir = TempDir::new().expect("golden temp dir");
     let (db2, market_id) = seed(dir.path(), "golden.db");
     let (ledger, _state) = LedgerDb::open_for_writes(&db2).expect("ledger opens");
-    AaveMarketWriter::acquire(&db2, market_id)
-        .expect("golden market writer")
-        .update_through(
-            ledger.db(),
-            RunSpec {
-                chain_id: 1,
-                market_id,
-                to_block: Some(SPAN_TO),
-                chunk_size: SPAN_TO - DEPLOY_BLOCK + 1,
-                max_block_range: 10_000,
-                provider: replay_provider,
-                cancel: Arc::new(AtomicBool::new(false)),
-                progress: Arc::new(NoProgress),
-                verify: VerifyPolicy::default(),
-                max_chunks: None,
-            },
-        )
-        .expect("the golden replay of the scenario chunk must commit cleanly");
+    run_aave_backfill_on_db(
+        ledger.db(),
+        scenario_spec(market_id, replay_provider.provider_arc()),
+    )
+    .expect("the golden replay of the scenario chunk must commit cleanly");
     // The two goldens come from the shared ledger pattern
     // (`degenbot_fixture_tools::ledger::goldens`), so the wave-3 and wave-2 generators
     // (and every later one) dump the same shape from the same armed session.
@@ -754,14 +789,15 @@ fn generate_s1() -> ScenarioArtifacts {
             gho_link: true,
         }]
     };
+    let (recorder, cursor_hash) = scripted_recorder(&mut driver);
     let (db_path, market_id) = seeded_db(
         dir.path(),
         "record.db",
         &pool_actor.to_checksum(None),
         &reserves(&v_token_actor.to_checksum(None)),
         DEPLOY_BLOCK,
+        &cursor_hash,
     );
-    let recorder = RecordingTransport::new(driver.chain().clone().boxed());
     let provider = recorder.as_alloy_provider();
     let report = run_recorded_chunk(&db_path, market_id, provider);
     println!(
@@ -784,6 +820,7 @@ fn generate_s1() -> ScenarioArtifacts {
             &pool_actor.to_checksum(None),
             &reserves(&v_token_actor.to_checksum(None)),
             DEPLOY_BLOCK,
+            &cursor_hash,
         )
     });
     ScenarioArtifacts {
@@ -857,14 +894,15 @@ fn generate_s2() -> ScenarioArtifacts {
             },
         ]
     };
+    let (recorder, cursor_hash) = scripted_recorder(&mut driver);
     let (db_path, market_id) = seeded_db(
         dir.path(),
         "record.db",
         W3_S2_POOL,
         &reserves(&proxy_1.to_checksum(None), &proxy_2.to_checksum(None)),
         DEPLOY_BLOCK,
+        &cursor_hash,
     );
-    let recorder = RecordingTransport::new(driver.chain().clone().boxed());
     let provider = recorder.as_alloy_provider();
     let report = run_recorded_chunk(&db_path, market_id, provider);
     println!(
@@ -887,6 +925,7 @@ fn generate_s2() -> ScenarioArtifacts {
             W3_S2_POOL,
             &reserves(&proxy_1.to_checksum(None), &proxy_2.to_checksum(None)),
             DEPLOY_BLOCK,
+            &cursor_hash,
         )
     });
     ScenarioArtifacts {
@@ -955,14 +994,15 @@ fn generate_s3() -> ScenarioArtifacts {
             gho_link: true,
         }]
     };
+    let (recorder, cursor_hash) = scripted_recorder(&mut driver);
     let (db_path, market_id) = seeded_db(
         dir.path(),
         "record.db",
         &pool_actor.to_checksum(None),
         &reserves(&v_token_actor.to_checksum(None)),
         DEPLOY_BLOCK,
+        &cursor_hash,
     );
-    let recorder = RecordingTransport::new(driver.chain().clone().boxed());
     let provider = recorder.as_alloy_provider();
     let report = run_recorded_chunk(&db_path, market_id, provider);
     println!(
@@ -989,6 +1029,7 @@ fn generate_s3() -> ScenarioArtifacts {
             &pool_actor.to_checksum(None),
             &reserves(&v_token_actor.to_checksum(None)),
             DEPLOY_BLOCK,
+            &cursor_hash,
         )
     });
     ScenarioArtifacts {

@@ -31,7 +31,7 @@
       },
       "rpc": {
         "round_trips": 17,
-        "response_bytes": 45528
+        "response_bytes": 70004
       },
       "sql": {
         "statements": 42
@@ -50,7 +50,7 @@
       },
       "rpc": {
         "round_trips": 23,
-        "response_bytes": 206153
+        "response_bytes": 287920
       },
       "sql": {
         "statements": 68
@@ -69,7 +69,7 @@
       },
       "rpc": {
         "round_trips": 25,
-        "response_bytes": 283961
+        "response_bytes": 317230
       },
       "sql": {
         "statements": 70

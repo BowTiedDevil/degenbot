@@ -36,10 +36,10 @@
     "positions": []
   },
   "cursor": {
-    "hash": "0x41bc6c3d4c1131671dd5e63c787b3cde85ab6c1e6b79820cea4d6938e7a34f63",
+    "hash": "0x72339ee0c7d8b6216bacc79b53dcae37609a0bb2b75413e1adb32b76052e6def",
     "log_index": 0,
     "number": 26130439,
-    "parent_hash": "0x2ddf1e672e66fc920a8bcd1f2428251bac21a22d5ebb507c9a4794fc997d4eed",
+    "parent_hash": "0x1d4f1728d3895ad6158c3b045cc338c314b32945a34868badb3cd71492428d86",
     "tx_hash": "0x495859e3a84caf38cba38ca814487bb8c0924e1e491135051a53c728a57347b3",
     "tx_index": 0
   },
@@ -128,5 +128,5 @@
       }
     ]
   },
-  "provenance": "fixture-synthesized: the capture records no header at this height (the numeric-cursor run never read one)"
+  "provenance": "recorded: the capture's own pre-span header"
 }

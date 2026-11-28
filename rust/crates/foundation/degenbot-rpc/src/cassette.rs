@@ -61,8 +61,11 @@
 //!
 //! A capture's `eth_getBlockByNumber` answers are chain evidence rather than
 //! payload: a recorded run resolves its blocks through exactly the reads a live
-//! run does, and [`Cassette::recorded_headers`] reads them back as the linked
-//! [`ChainAnchor`] chain the capture proves (ADR-105 D1/D2).
+//! run does, and [`Cassette::recorded_headers`] reads the height-addressed ones
+//! back as the linked [`ChainAnchor`] chain the capture proves (ADR-105 D1/D2).
+//! The `latest`/`finalized` tags are the capture's authoritative ceiling
+//! observation instead (ADR-111 D2), read back as the pair
+//! [`Cassette::recorded_ceiling`] and required by [`verify_cassette_bytes`].
 //!
 //! The recorder that drives it is the non-publishable fixture tool
 //! `record_updater_cassette` in `degenbot-fixture-tools`
@@ -83,16 +86,27 @@ use alloy::rpc::client::RpcClient;
 use alloy::rpc::json_rpc::{
     RequestPacket, Response, ResponsePacket, ResponsePayload, SerializedRequest,
 };
+use alloy::rpc::types::Block as RpcBlock;
 use alloy::transports::{BoxTransport, Transport, TransportFut};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::block_target::TargetObservations;
 use crate::provider::AlloyProvider;
 use degenbot_core::canonical_head::ChainAnchor;
 
 /// The schema marker written into every v1 cassette.
 pub const CASSETTE_SCHEMA_V1: &str = "degenbot.cassette/v1";
+
+/// The two block tags whose recorded answers are the capture's authoritative
+/// latest/finalized observation (ADR-111 D2), not a height of its span.
+const CEILING_TAGS: [&str; 2] = ["finalized", "latest"];
+
+/// The ceiling tag a recorded `eth_getBlockByNumber` block id names, if any.
+fn ceiling_tag(block_id: &str) -> Option<&'static str> {
+    CEILING_TAGS.into_iter().find(|tag| *tag == block_id)
+}
 
 /// A golden-capture cassette (schema v1).
 ///
@@ -137,10 +151,30 @@ pub enum HeaderEvidenceError {
     /// writes, so the cassette cannot be read as evidence at all.
     #[error("cassette ledger key {0} is not a recorded request")]
     MalformedEntry(String),
-    /// The recorded header read names no block height (a tag such as `latest`):
-    /// a height-addressed capture cannot state which block it pinned.
+    /// The recorded header read names no block height and no ceiling tag: a
+    /// height-addressed capture cannot state which block it pinned.
     #[error("cassette records a header read for {0}, which names no block height")]
     HeaderWithoutHeight(String),
+    /// One half of the capture's authoritative latest/finalized observation is
+    /// recorded without the other, so the pair states no ceiling.
+    #[error("the cassette records one latest/finalized observation without the other")]
+    PartialCeiling,
+    /// The recorded tag observation is not a complete block body: a failure
+    /// answer, a null block, or a header a provider could not deserialize.
+    #[error("the cassette's recorded {tag} observation is not a complete block")]
+    IncompleteCeiling {
+        /// The tag whose observation the cassette records.
+        tag: &'static str,
+    },
+    /// The recorded pair names a finalized block ABOVE the latest block, which
+    /// is no ceiling any target can be judged against.
+    #[error("the cassette's finalized observation {finalized} is above its latest {latest}")]
+    InadmissibleCeiling {
+        /// The recorded finalized height.
+        finalized: u64,
+        /// The recorded latest height.
+        latest: u64,
+    },
     /// The recorded answer is not a complete header: a failure answer, a null
     /// block, or a header naming no block hash or parent.
     #[error("the cassette's recorded header at block {number} is not a complete header")]
@@ -290,11 +324,14 @@ impl Cassette {
     /// The exact anchors this capture's recorded header reads state, ascending
     /// by height — the block identities a recorded run resolved (ADR-105 D1/D2).
     ///
-    /// The ledger is the one source: every `eth_getBlockByNumber` entry is read
-    /// back as a header answer, its height comes from the request that produced
-    /// it, and consecutive records must name one branch. A capture that recorded
-    /// no header read has no header evidence (an empty list) — that is a capture
-    /// which resolved no block identity, not a broken one.
+    /// The ledger is the one source: every height-addressed
+    /// `eth_getBlockByNumber` entry is read back as a header answer, its height
+    /// comes from the request that produced it, and consecutive records must name
+    /// one branch. The `latest`/`finalized` tags are the capture's ceiling
+    /// observation rather than a span height ([`Cassette::recorded_ceiling`]), so
+    /// they contribute no lineage. A capture that recorded no header read has no
+    /// header evidence (an empty list) — that is a capture which resolved no block
+    /// identity, not a broken one.
     ///
     /// # Errors
     ///
@@ -315,12 +352,21 @@ impl Cassette {
             if parsed.first().and_then(Value::as_str) != Some("eth_getBlockByNumber") {
                 continue;
             }
-            let number = parsed
+            let block_id = parsed
                 .get(1)
                 .and_then(|params| params.get(0))
                 .and_then(Value::as_str)
-                .and_then(|height| height.parse::<u64>().ok())
                 .ok_or_else(|| HeaderEvidenceError::HeaderWithoutHeight(key.clone()))?;
+            // The latest/finalized pair is the capture's AUTHORITATIVE ceiling
+            // observation (ADR-111 D2), not a height of the span lineage: it is
+            // read back by [`Cassette::recorded_ceiling`], and the blocks it names
+            // sit above the span the capture claims.
+            if ceiling_tag(block_id).is_some() {
+                continue;
+            }
+            let number = block_id
+                .parse::<u64>()
+                .map_err(|_| HeaderEvidenceError::HeaderWithoutHeight(key.clone()))?;
             // ONE block below the span is admitted: it is the parent link of the
             // range's first block, which an intentional pre-block read (the
             // stkAAVE balance seed) resolves before any read of the range itself.
@@ -379,12 +425,64 @@ impl Cassette {
         }
         Ok(anchors)
     }
+
+    /// The authoritative latest/finalized observation this capture recorded
+    /// (ADR-111 D2), or `None` when it recorded no tag read.
+    ///
+    /// A numeric target's post-acquisition recheck reads exactly these two tags
+    /// through the provider, so a capture that states them is self-sufficient for
+    /// that check: both answers must be COMPLETE block bodies (the shape the
+    /// provider deserializes), both must be recorded together, and the pair must
+    /// name an admissible ceiling (`finalized <= latest`).
+    ///
+    /// # Errors
+    ///
+    /// [`HeaderEvidenceError::IncompleteCeiling`] for a tag answer that is not a
+    /// complete block, [`HeaderEvidenceError::PartialCeiling`] when only one tag
+    /// is recorded, and [`HeaderEvidenceError::InadmissibleCeiling`] for a
+    /// finalized observation above the latest one.
+    pub fn recorded_ceiling(&self) -> Result<Option<TargetObservations>, HeaderEvidenceError> {
+        let mut observed: BTreeMap<&'static str, u64> = BTreeMap::new();
+        for (key, entry) in &self.entries {
+            let Ok(parsed) = serde_json::from_str::<Vec<Value>>(key) else {
+                continue;
+            };
+            if parsed.first().and_then(Value::as_str) != Some("eth_getBlockByNumber") {
+                continue;
+            }
+            let Some(tag) = parsed
+                .get(1)
+                .and_then(|params| params.get(0))
+                .and_then(Value::as_str)
+                .and_then(ceiling_tag)
+            else {
+                continue;
+            };
+            let CassetteResponse::Success { result } = &entry.response else {
+                return Err(HeaderEvidenceError::IncompleteCeiling { tag });
+            };
+            let block = serde_json::from_value::<RpcBlock>(result.clone())
+                .map_err(|_| HeaderEvidenceError::IncompleteCeiling { tag })?;
+            observed.insert(tag, block.header.number);
+        }
+        match (observed.get("finalized"), observed.get("latest")) {
+            (None, None) => Ok(None),
+            (Some(&finalized), Some(&latest)) if finalized <= latest => {
+                Ok(Some(TargetObservations { latest, finalized }))
+            }
+            (Some(&finalized), Some(&latest)) => {
+                Err(HeaderEvidenceError::InadmissibleCeiling { finalized, latest })
+            }
+            _ => Err(HeaderEvidenceError::PartialCeiling),
+        }
+    }
 }
 
 /// The drift gate for a committed cassette (GLOSSARY "drift gate" +
 /// "negative probe"): parse, re-serialize through the recorder's own
 /// canonical writer, require byte-identity, and require the recorded header
-/// evidence to state a usable chain. Any hand edit or recorded byte mutation
+/// evidence to state a usable chain plus a usable latest/finalized ceiling. Any
+/// hand edit or recorded byte mutation
 /// diverges the canonical form and fails; a mutation that keeps the bytes
 /// canonical (a re-digested parent hash, say) is what the header check
 /// refuses.
@@ -425,6 +523,9 @@ pub fn verify_cassette_bytes(bytes: &[u8]) -> Result<(), String> {
     cassette
         .recorded_headers()
         .map_err(|error| format!("cassette header evidence fails: {error}"))?;
+    cassette
+        .recorded_ceiling()
+        .map_err(|error| format!("cassette ceiling evidence fails: {error}"))?;
     Ok(())
 }
 
@@ -1533,6 +1634,143 @@ mod tests {
                 HeaderEvidenceError::DuplicateHeaderHeight { number: 100 }
             ),
             "got {refusal:?}"
+        );
+    }
+
+    /// A COMPLETE recorded block body for one tag's answer — the shape a
+    /// provider deserializes from `eth_getBlockByNumber` (`fullTransactions =
+    /// false`), stated independently of the recorder.
+    fn tag_block(number: u64) -> Value {
+        let word = |fill: u8| format!("{}", alloy::primitives::B256::new([fill; 32]));
+        serde_json::json!({
+            "number": format!("0x{number:x}"),
+            "hash": word(0x11),
+            "parentHash": word(0x10),
+            "sha3Uncles": word(0x22),
+            "miner": "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "stateRoot": word(0x33),
+            "transactionsRoot": word(0x44),
+            "receiptsRoot": word(0x55),
+            "logsBloom": format!("0x{}", "00".repeat(256)),
+            "difficulty": "0x0",
+            "gasLimit": "0x1c9c380",
+            "gasUsed": "0x0",
+            "timestamp": "0x64",
+            "extraData": "0x",
+            "mixHash": word(0x66),
+            "nonce": "0x0000000000000000",
+        })
+    }
+
+    /// One recorded `eth_getBlockByNumber` tag answer, keyed the way the recorder
+    /// writes it.
+    fn tag_entry(tag: &str, body: Value) -> (String, CassetteEntry) {
+        let response = CassetteResponse::Success { result: body };
+        (
+            entry_key("eth_getBlockByNumber", &serde_json::json!([tag, false])),
+            CassetteEntry {
+                digest: entry_digest(&response),
+                response,
+            },
+        )
+    }
+
+    /// A capture whose ledger records one or both ceiling tags and no span
+    /// header, over a span the tags sit far above.
+    fn ceiling_capture(finalized: Option<Value>, latest: Option<Value>) -> Cassette {
+        let entries = finalized
+            .map(|body| tag_entry("finalized", body))
+            .into_iter()
+            .chain(latest.map(|body| tag_entry("latest", body)))
+            .collect();
+        Cassette {
+            schema: CASSETTE_SCHEMA_V1.to_string(),
+            chain_id: 1,
+            provenance: provenance_over(100, 102),
+            entries,
+        }
+    }
+
+    #[test]
+    fn a_recorded_tag_pair_is_the_capture_s_authoritative_ceiling() {
+        let cassette = ceiling_capture(Some(tag_block(102)), Some(tag_block(166)));
+
+        assert_eq!(
+            cassette
+                .recorded_ceiling()
+                .expect("both tags are complete blocks"),
+            Some(crate::block_target::TargetObservations {
+                latest: 166,
+                finalized: 102,
+            }),
+            "the pair a numeric target's post-acquisition recheck reads is the recorded pair"
+        );
+        assert!(
+            cassette
+                .recorded_headers()
+                .expect("a ceiling pair is not broken lineage")
+                .is_empty(),
+            "the tags are the ceiling observation, not a height of the span lineage"
+        );
+        verify_cassette_bytes(&cassette.canonical_bytes().expect("the cassette serializes"))
+            .expect("a complete recorded ceiling passes the drift gate");
+    }
+
+    #[test]
+    fn a_truncated_tag_answer_fails_the_drift_gate() {
+        // The identity fields alone are what a HEIGHT read needs; a tag read is
+        // deserialized as a block, so a truncated body is a body the replay
+        // cannot serve.
+        let cassette = ceiling_capture(
+            Some(tag_block(102)),
+            Some(serde_json::json!({
+                "number": "0xa6",
+                "hash": format!("{}", alloy::primitives::B256::new([0x11; 32])),
+                "parentHash": format!("{}", alloy::primitives::B256::new([0x10; 32])),
+            })),
+        );
+
+        let refusal = cassette
+            .recorded_ceiling()
+            .expect_err("a truncated tag answer is not a complete block");
+        assert!(
+            matches!(
+                refusal,
+                HeaderEvidenceError::IncompleteCeiling { tag: "latest" }
+            ),
+            "got {refusal:?}"
+        );
+        let verdict =
+            verify_cassette_bytes(&cassette.canonical_bytes().expect("the cassette serializes"));
+        assert!(
+            matches!(
+                verdict,
+                Err(ref reason) if reason.contains("latest observation is not a complete block")
+            ),
+            "the drift gate must refuse a truncated ceiling answer: {verdict:?}"
+        );
+    }
+
+    #[test]
+    fn one_ceiling_tag_without_its_twin_states_no_ceiling() {
+        let cassette = ceiling_capture(Some(tag_block(102)), None);
+        assert_eq!(
+            cassette.recorded_ceiling(),
+            Err(HeaderEvidenceError::PartialCeiling),
+            "the ceiling is a pair: one observation states none of it"
+        );
+    }
+
+    #[test]
+    fn a_finalized_observation_above_latest_is_refused() {
+        let cassette = ceiling_capture(Some(tag_block(200)), Some(tag_block(166)));
+        assert_eq!(
+            cassette.recorded_ceiling(),
+            Err(HeaderEvidenceError::InadmissibleCeiling {
+                finalized: 200,
+                latest: 166,
+            }),
+            "no target can be judged against a ceiling whose finalized block is ahead of its tip"
         );
     }
 

@@ -58,10 +58,6 @@ use tempfile::TempDir;
 mod common;
 use common::forward::{self, ForwardRun};
 
-/// The fixture's own identity domain: the block hashes a tag read or a cursor
-/// header synthesized outside the recorded logs are derived from.
-const FIXTURE: &str = "wave5";
-
 /// The chain the recorder captured against.
 const CHAIN_ID: i64 = 1;
 /// The Aave V3 Ethereum bootstrap block (the seed's market stamp).
@@ -373,20 +369,19 @@ struct ReplayRun {
 }
 
 /// The seeded market pointed at the span's cursor block as a `Forward` claim,
-/// over the ledger extended with the two chain facts a forward run reads and the
-/// recording never carried: the claim's own header proof and the authoritative
-/// latest/finalized pair.
+/// proved against the header the capture records for it. The recording states
+/// every chain fact the forward driver reads — the claim's own header proof, the
+/// chunk boundary anchors, the run-scoped chain binding, and the authoritative
+/// latest/finalized pair — so the replay states none of them.
 fn forward_cassette(
     path: &Path,
     market_id: i64,
     cassette: &Cassette,
     seed: &SeedManifest,
 ) -> Cassette {
-    let cassette = forward::with_block_chain(cassette, FIXTURE, seed.cursor + 1);
-    let cassette = forward::with_target_ceiling(&cassette, seed.to_block, FIXTURE);
     let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
-    forward::point_market_forward(&db, market_id, &cassette, seed.cursor);
-    cassette
+    forward::point_market_forward(&db, market_id, cassette, seed.cursor);
+    cassette.clone()
 }
 
 /// Replay one span's committed cassette through the chunk loop over the

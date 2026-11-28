@@ -3447,12 +3447,13 @@ fn assert_event_bearing_reduced_span_landing(fixture: Fixture) {
     // The only chain facts the committed corpus cannot name: no recorded header
     // and no recorded parentHash reaches them. Nothing an arm compares carries
     // them — no delta position (the blocks carry no logs), no table content, and
-    // not the terminal anchor.
+    // not the terminal anchor. The update capture's own `Forward` claim header is
+    // part of its recorded evidence, so only the config band's interior boundary
+    // is unnamed here.
     let mut unnamed: Vec<u64> = Vec::new();
     match fixture {
-        Fixture::Update => unnamed.push(from - 1),
+        Fixture::Update | Fixture::FirstMint | Fixture::Synthetic => {}
         Fixture::Config => unnamed.push(19_091_054),
-        Fixture::FirstMint | Fixture::Synthetic => {}
     }
     assert_eq!(
         synthesized,

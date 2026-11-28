@@ -58,10 +58,17 @@
 //!   (`POOL/POOL_CONFIGURATOR/PRICE_ORACLE` contract rows, the span's reserve
 //!   assets, and the GHO discount token/rate strategy) is resolved over an
 //!   UNRECORDED side channel, every getter pinned to that same parent block. The
-//!   REAL market update (`AaveMarketWriter::update`) then runs over the
+//!   REAL forward backfill (`run_aave_backfill_on_db`, the supported entry point
+//!   the console and the `PyO3` seam call) then runs over the
 //!   recording transport — every
-//!   getLogs pass and per-tx config-dispatch call the loop issues is recorded
-//!   (the old `--kind aave` seed captured only the Pool-contract pass).
+//!   getLogs pass and per-tx config-dispatch call it issues is recorded, plus the
+//!   chain facts the forward driver reads itself: the seeded `Forward` claim's
+//!   own header proof, one exact anchor per chunk boundary, the ONE run-scoped
+//!   chain binding, and the authoritative latest/finalized pair (ADR-111 D2/D4),
+//!   whose two TAGS the recorder serves as the node's real headers at the
+//!   capture's ceiling (`degenbot_fixture_tools::forward::pinned_block_tags`) so
+//!   the committed capture is self-sufficient and deterministic (the old
+//!   `--kind aave` seed captured only the Pool-contract pass).
 //!
 //! `--seed-out <seed.json>` dumps that seeded substrate through degenbot-db's
 //! case-preserving `degenbot.aave-seed/v1` codec, AFTER the substrate rows are
@@ -99,15 +106,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use degenbot_aave::updater::aave_fetch::fetch_pool_logs;
 use degenbot_aave::updater::{
-    activate_aave_market_on_conn, fetch_activation_metadata_at, AaveChunkProgress,
-    ActivationMetadata, CanonicalDelta, ProgressSink, RunSpec, VerifyPolicy,
-    ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
+    activate_aave_market_on_conn, fetch_activation_metadata_at, run_aave_backfill_on_db,
+    AaveChunkProgress, ActivationMetadata, BackfillSpec, CanonicalDelta, NoProgress, ProgressSink,
+    RevisionChange, VerifyPolicy, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
 };
-use degenbot_aave::AaveMarketWriter;
 use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_db::sql_ledger::{dump_aave_seed_json, restore_aave_seed_json};
 use degenbot_db::DegenbotDb;
+use degenbot_fixture_tools::forward;
 use degenbot_pool_updater::{run_pool_update, NoProgress as PoolNoProgress};
+use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::cassette::{
     read_artifact, rfc3339_utc, verify_cassette_bytes, write_artifact, Cassette,
     CassetteProvenance, CassetteSpan, RecordingTransport,
@@ -115,6 +123,39 @@ use degenbot_rpc::cassette::{
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
 use degenbot_rpc::chain_evidence::resolve_terminal_anchor;
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
+
+/// The clock every recorded run's registry writes are stated against: a capture
+/// commits no run registry, so the instant only has to be stable, not live.
+const RUN_NOW_MS: i64 = 1_000;
+
+/// One recorded run's knobs: the RAW NUMERIC target (exact, so the advisory
+/// preview reads no tag), its own text so a repeated request is recognized, the
+/// span's chunk width, and the recorder's fixed clock.
+fn run_spec(
+    chain_id: i64,
+    market_id: i64,
+    to_block: u64,
+    chunk_size: u64,
+    provider: Arc<dyn alloy::providers::Provider<alloy::network::Ethereum>>,
+) -> Result<BackfillSpec, String> {
+    let target_text = to_block.to_string();
+    let target = BlockTargetRequest::parse(Some(target_text.as_str()))
+        .map_err(|e| format!("numeric target {target_text}: {e}"))?;
+    Ok(BackfillSpec {
+        chain_id,
+        market_id,
+        target,
+        target_text: Some(target_text),
+        chunk_size,
+        max_block_range: 10_000,
+        max_chunks: None,
+        verify: VerifyPolicy::default(),
+        cancel: Arc::new(AtomicBool::new(false)),
+        progress: Arc::new(NoProgress),
+        provider,
+        now_ms: RUN_NOW_MS,
+    })
+}
 
 /// Raw CLI flags for record mode, validated into a [`RecordSpec`].
 #[derive(Default)]
@@ -156,8 +197,8 @@ enum Kind {
     Aave {
         pool: alloy::primitives::Address,
     },
-    /// `--kind aave-run`: the full Aave chunk-loop capture (the real
-    /// `run_aave_update` over the recording transport).
+    /// `--kind aave-run`: the full Aave forward-backfill capture (the real
+    /// `run_aave_backfill_on_db` over the recording transport).
     AaveRun {
         address_provider: alloy::primitives::Address,
         gho: alloy::primitives::Address,
@@ -437,24 +478,46 @@ fn check_seed_replay(path: &Path, replay: &SeedReplay) -> Result<String, String>
         Cassette::from_json_bytes(&bytes).map_err(|e| format!("cassette decode: {e}"))?;
     let chain_id = i64::try_from(cassette.chain_id).map_err(|e| format!("chain id: {e}"))?;
     let span = cassette.provenance.span;
-    let transport = CassetteReplayTransport::new(cassette);
+    let cursor = span
+        .from_block
+        .checked_sub(1)
+        .ok_or("the capture's span starts at genesis: a span has no parent to prove")?;
 
+    // The capture records the header its `Forward` claim is proved against, so the
+    // restored seed states that exact claim: the arm reads the identity out of the
+    // cassette instead of inventing one.
+    let cursor_hash = cassette
+        .recorded_headers()
+        .map_err(|e| format!("cassette header evidence: {e}"))?
+        .into_iter()
+        .find(|anchor| anchor.number() == cursor)
+        .map(|anchor| anchor.hash().to_string())
+        .ok_or_else(|| {
+            format!("the capture records no header at {cursor}, so its cursor claim has no proof")
+        })?;
+
+    let transport = CassetteReplayTransport::new(cassette);
     let sink = Arc::new(DeltaSink::default());
     let collector = Arc::clone(&sink);
-    std::thread::spawn(move || {
-        let writer = AaveMarketWriter::acquire(&db_path, market_id)?;
-        writer.update(RunSpec {
+    std::thread::spawn(move || -> Result<(), String> {
+        let (db, _state) =
+            DegenbotDb::open_for_writes(&db_path).map_err(|e| format!("db open: {e}"))?;
+        {
+            let conn = db.lock();
+            forward::set_forward_cursor(&conn, market_id, cursor, &cursor_hash)?;
+        }
+        let mut spec = run_spec(
             chain_id,
             market_id,
-            to_block: Some(span.to_block),
-            chunk_size: span.to_block - span.from_block + 1,
-            max_block_range: 10_000,
-            provider: transport.as_alloy_provider(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: collector,
-            verify: VerifyPolicy::default(),
-            max_chunks: None,
-        })
+            span.to_block,
+            span.to_block - span.from_block + 1,
+            transport.as_alloy_provider().provider_arc(),
+        )?;
+        spec.progress = collector;
+        run_aave_backfill_on_db(&db, spec)
+            .map(|_report| ())
+            .map_err(|e| format!("replay: {e}"))?;
+        Ok(())
     })
     .join()
     .map_err(|_| "replay worker thread panicked".to_string())?
@@ -694,8 +757,8 @@ struct AaveSubstrate {
     price_oracle: alloy::primitives::Address,
     pool_revision: i64,
     configurator_revision: i64,
-    discount_token: alloy::primitives::Address,
-    discount_rate_strategy: alloy::primitives::Address,
+    discount_token: Option<alloy::primitives::Address>,
+    discount_rate_strategy: Option<alloy::primitives::Address>,
     reserves: Vec<SeededReserve>,
 }
 
@@ -759,15 +822,24 @@ async fn read_reserve_revisions(
 }
 
 /// The GHO discount facts a refresh resolves against, read on the GHO vToken at
-/// the capture parent.
+/// the capture parent — or `None` once the vToken's own revision carries the
+/// GHO-discount retirement, whose implementations no longer expose the getters
+/// (the chain then has no discount facts to record, and a capture that invented
+/// some would seed a market production never sees).
 async fn read_gho_discount(
     reads: &SeedReads<'_>,
     v_gho: alloy::primitives::Address,
-) -> Result<(alloy::primitives::Address, alloy::primitives::Address), String> {
-    Ok((
+    v_gho_revision: i64,
+) -> Result<Option<(alloy::primitives::Address, alloy::primitives::Address)>, String> {
+    if u32::try_from(v_gho_revision)
+        .is_ok_and(|revision| revision >= RevisionChange::GhoDiscountRetirement.introduced_at())
+    {
+        return Ok(None);
+    }
+    Ok(Some((
         reads.address(v_gho, "getDiscountToken()").await?,
         reads.address(v_gho, "getDiscountRateStrategy()").await?,
-    ))
+    )))
 }
 
 /// Resolve the warm-boot substrate on the UNRECORDED side channel — these are
@@ -805,7 +877,6 @@ async fn resolve_aave_substrate(
     candidates.dedup();
 
     let mut reserves = Vec::new();
-    let mut gho_v_token = None;
     for candidate in candidates {
         let Some((a_token, v_token)) =
             read_reserve_tokens(reads, contracts.pool, candidate).await?
@@ -814,9 +885,6 @@ async fn resolve_aave_substrate(
         };
         let (a_token_revision, v_token_revision) =
             read_reserve_revisions(reads, a_token, v_token).await?;
-        if candidate == gho {
-            gho_v_token = Some(v_token);
-        }
         reserves.push(SeededReserve {
             underlying: candidate,
             a_token,
@@ -828,16 +896,22 @@ async fn resolve_aave_substrate(
     if reserves.is_empty() {
         return Err("no market reserves found in the span's Pool logs".to_string());
     }
-    let v_gho = match gho_v_token {
-        Some(v_gho) => v_gho,
-        None => {
-            read_reserve_tokens(reads, contracts.pool, gho)
-                .await?
-                .ok_or_else(|| format!("--gho {gho} is not a reserve of pool {}", contracts.pool))?
-                .1
-        }
+    let (v_gho, v_gho_revision) = if let Some(reserve) =
+        reserves.iter().find(|reserve| reserve.underlying == gho)
+    {
+        (reserve.v_token, reserve.v_token_revision)
+    } else {
+        let (a_token, v_token) = read_reserve_tokens(reads, contracts.pool, gho)
+            .await?
+            .ok_or_else(|| format!("--gho {gho} is not a reserve of pool {}", contracts.pool))?;
+        let (_, revision) = read_reserve_revisions(reads, a_token, v_token).await?;
+        (v_token, revision)
     };
-    let (discount_token, discount_rate_strategy) = read_gho_discount(reads, v_gho).await?;
+    let (discount_token, discount_rate_strategy) =
+        match read_gho_discount(reads, v_gho, v_gho_revision).await? {
+            Some((token, strategy)) => (Some(token), Some(strategy)),
+            None => (None, None),
+        };
 
     Ok(AaveSubstrate {
         pool: contracts.pool,
@@ -854,8 +928,9 @@ async fn resolve_aave_substrate(
 /// Seed the chunk loop's warm-boot substrate in ONE writeable handle: the
 /// contract rows (POOL / `POOL_CONFIGURATOR` / `PRICE_ORACLE` — the
 /// `POOL_ADDRESS_PROVIDER` row + the bare GHO substrate
-/// `activate_aave_market_on_conn` already wrote), the run's span cursor
-/// (`from - 1`), the span's reserve assets (erc20 rows + `aave_v3_assets` rows via
+/// `activate_aave_market_on_conn` already wrote), the run's `Forward` cursor
+/// triple (`from - 1` and the exact hash the run proves before it fetches),
+/// the span's reserve assets (erc20 rows + `aave_v3_assets` rows via
 /// the `ReserveInitialized` substrate the loop's own dispatch uses), and the GHO
 /// discount token / rate strategy the refresh resolves against. The replay suite
 /// seeds the same rows from the committed seed.
@@ -866,6 +941,7 @@ fn seed_aave_substrate(
     substrate: &AaveSubstrate,
     gho: alloy::primitives::Address,
     from_block: u64,
+    cursor_hash: &str,
 ) -> Result<(), String> {
     let (db, _state) =
         DegenbotDb::open_for_writes(database_path).map_err(|e| format!("db open: {e}"))?;
@@ -888,12 +964,8 @@ fn seed_aave_substrate(
         )
         .map_err(|e| format!("contract row {name}: {e}"))?;
     }
-    let stamp = from_block
-        .checked_sub(1)
-        .and_then(|b| i64::try_from(b).ok())
-        .ok_or("--from must be >= 1 for the aave-run capture")?;
-    DegenbotDb::set_market_last_update_block_on_conn(&conn, market_id, stamp)
-        .map_err(|e| format!("market stamp: {e}"))?;
+    forward::set_forward_cursor(&conn, market_id, seed_block(from_block)?, cursor_hash)
+        .map_err(|e| format!("forward cursor stamp: {e}"))?;
     for reserve in &substrate.reserves {
         let underlying = reserve.underlying;
         let underlying_id = DegenbotDb::get_or_create_erc20_token_on_conn(
@@ -951,18 +1023,24 @@ fn seed_aave_substrate(
     let gho_token_id =
         DegenbotDb::get_or_create_gho_token_on_conn(&conn, chain_id, &gho.to_checksum(None))
             .map_err(|e| format!("gho row: {e}"))?;
-    DegenbotDb::apply_gho_discount_rate_strategy_updated_on_conn(
-        &conn,
-        gho_token_id,
-        Some(&substrate.discount_rate_strategy.to_checksum(None)),
-    )
-    .map_err(|e| format!("gho discount rate strategy: {e}"))?;
-    DegenbotDb::apply_gho_discount_token_updated_on_conn(
-        &conn,
-        gho_token_id,
-        Some(&substrate.discount_token.to_checksum(None)),
-    )
-    .map_err(|e| format!("gho discount token: {e}"))?;
+    // A retired discount era records no discount facts: the rows stay absent, which
+    // is exactly the market production reads from the chain at that parent.
+    if let (Some(token), Some(strategy)) =
+        (substrate.discount_token, substrate.discount_rate_strategy)
+    {
+        DegenbotDb::apply_gho_discount_rate_strategy_updated_on_conn(
+            &conn,
+            gho_token_id,
+            Some(&strategy.to_checksum(None)),
+        )
+        .map_err(|e| format!("gho discount rate strategy: {e}"))?;
+        DegenbotDb::apply_gho_discount_token_updated_on_conn(
+            &conn,
+            gho_token_id,
+            Some(&token.to_checksum(None)),
+        )
+        .map_err(|e| format!("gho discount token: {e}"))?;
+    }
     Ok(())
 }
 
@@ -1020,9 +1098,10 @@ fn activate_market_at_capture_parent(
 
 /// The `--kind aave-run` flow: activate the market from metadata fetched at the
 /// capture parent, resolve + seed the warm-boot substrate at that same block,
-/// dump the seed, then run the REAL `run_aave_update` over the recording
-/// transport - all on ONE plain OS thread (the run entries block on the shared
-/// runtime and MUST NOT run inside this example's `#[tokio::main]` context).
+/// dump the seed, then run the REAL forward backfill
+/// (`run_aave_backfill_on_db`) over the recording transport - all on ONE plain OS
+/// thread (the run entries block on the shared runtime and MUST NOT run inside
+/// this tool's `#[tokio::main]` context).
 /// Returns `(market_id, events applied)`.
 #[expect(clippy::unused_async)] // awaits live inside the worker thread's block_on block
 #[expect(clippy::too_many_arguments)] // the run's pinned inputs, one per fact read
@@ -1103,27 +1182,24 @@ async fn record_aave_run_chunk(
             &substrate,
             gho,
             from_block,
+            &anchor.hash().to_string(),
         )?;
         if let Some(seed_out) = seed_out.as_deref() {
             write_aave_seed(&db_path, seed_out)?;
         }
 
-        // (4) The REAL chunk loop over the recording transport.
-        let report = AaveMarketWriter::acquire(&db_path, market_id)
-            .map_err(|e| format!("market writer: {e}"))?
-            .update(RunSpec {
-                chain_id: chain_id_i64,
-                market_id,
-                to_block: Some(to_block),
-                chunk_size: to_block - from_block + 1,
-                max_block_range: 10_000,
-                provider: recorder.as_alloy_provider(),
-                cancel: Arc::new(AtomicBool::new(false)),
-                progress: Arc::new(degenbot_aave::updater::NoProgress),
-                verify: VerifyPolicy::default(),
-                max_chunks: None,
-            })
-            .map_err(|e| format!("run_aave_update: {e}"))?;
+        // (4) The REAL forward backfill over the recording transport.
+        let (db, _state) =
+            DegenbotDb::open_for_writes(&db_path).map_err(|e| format!("db open: {e}"))?;
+        let spec = run_spec(
+            chain_id_i64,
+            market_id,
+            to_block,
+            to_block - from_block + 1,
+            recorder.as_alloy_provider().provider_arc(),
+        )?;
+        let report = run_aave_backfill_on_db(&db, spec)
+            .map_err(|e| format!("run_aave_backfill_on_db: {e}"))?;
         Ok((market_id, report.total_events_applied))
     });
     handle
@@ -1158,12 +1234,22 @@ async fn record(args: RecordSpec) -> Result<usize, String> {
     let source = probe_source(&node_uri).await;
 
     // Recording seam: a real AlloyProvider over the recording transport —
-    // the updaters' fetch surface runs unchanged through it.
-    let recorder = Arc::new(
-        RecordingTransport::connect(&node_uri)
-            .await
-            .map_err(|e| format!("recording transport: {e}"))?,
-    );
+    // the updaters' fetch surface runs unchanged through it. The `--kind aave-run`
+    // capture drives the forward backfill, whose post-acquisition ceiling check
+    // reads the `latest`/`finalized` tags, so the live endpoint sits BEHIND the
+    // pinned-tag decorator: those two reads are recorded as the node's real headers
+    // at the capture's own ceiling, and a replay serves them back verbatim.
+    let (finalized, latest) = forward::capture_ceiling(args.to_block);
+    let recorder = Arc::new(RecordingTransport::new(
+        forward::PinnedBlockTags::new(
+            forward::connect_transport(&node_uri)
+                .await
+                .map_err(|e| format!("recording transport: {e}"))?,
+            finalized,
+            latest,
+        )
+        .boxed(),
+    ));
     let provider = recorder.as_alloy_provider();
 
     // Ancillary round trips — recorded with everything else.
@@ -1214,11 +1300,12 @@ async fn record(args: RecordSpec) -> Result<usize, String> {
             address_provider,
             gho,
         } => {
-            // The full Aave chunk-loop capture: activate + seed the market from
-            // facts read at the capture parent, dump the seed when asked, then
-            // run the REAL `run_aave_update` over the recording transport.
-            // Everything the loop asks - the chunk fetch passes + any per-tx
-            // config-dispatch RPC - lands in the recording ledger.
+            // The full Aave forward-backfill capture: activate + seed the market
+            // from facts read at the capture parent, dump the seed when asked, then
+            // run the REAL `run_aave_backfill_on_db` over the recording transport.
+            // Everything the run asks - the chunk fetch passes, any per-tx
+            // config-dispatch RPC, and its cursor/ceiling/binding chain reads -
+            // lands in the recording ledger.
             let (_market_id, events_applied) = record_aave_run_chunk(
                 chain_id,
                 &node_uri,
@@ -1449,10 +1536,18 @@ mod tests {
                 (1, 1)
             );
             assert_eq!(
-                read_gho_discount(&reads, v_token)
+                read_gho_discount(&reads, v_token, 1)
                     .await
                     .expect("the parent answers both discount getters"),
-                (STK_AAVE, STRATEGY)
+                Some((STK_AAVE, STRATEGY))
+            );
+            // The retirement revision's implementations no longer expose the getters:
+            // the era records no discount facts rather than reading a revert.
+            assert_eq!(
+                read_gho_discount(&reads, v_token, 4)
+                    .await
+                    .expect("a retired era reads nothing, not a failure"),
+                None
             );
         });
     }

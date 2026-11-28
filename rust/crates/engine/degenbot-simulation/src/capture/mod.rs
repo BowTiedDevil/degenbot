@@ -210,6 +210,11 @@ impl ScratchChain {
     /// chain — its own hash and its parent's, both on the same deterministic
     /// scheme the frames' logs carry ([`block_hash`]), so a header and the logs
     /// it emitted name one block. A height past the served head has no header.
+    ///
+    /// A block TAG answers the complete block body instead, because a provider
+    /// deserializes a tag read as a block: `latest` is the served head and
+    /// `finalized` is [`FINALITY_LAG`] blocks below it, so a capture can state the
+    /// latest/finalized ceiling a target is judged against (ADR-111 D2).
     fn serve_get_block_by_number(&self, req: &SerializedRequest) -> ResponsePayload {
         let Some(items) = request_param_array(req) else {
             return failure_payload(
@@ -220,10 +225,20 @@ impl ScratchChain {
         let Some(tag) = items.first() else {
             return failure_payload(-32602, "eth_getBlockByNumber requires a block tag");
         };
+        let inner = self.0.lock();
+        if let Some(Value::String(name)) = Some(tag) {
+            let height = match name.as_str() {
+                "latest" => Some(inner.head),
+                "finalized" => Some(inner.head.saturating_sub(FINALITY_LAG)),
+                _ => None,
+            };
+            if let Some(height) = height {
+                return success_payload_value(&complete_block(height, inner.timestamp_base));
+            }
+        }
         let Ok(block) = parse_block_tag(tag) else {
             return failure_payload(-32602, "eth_getBlockByNumber requires a block tag");
         };
-        let inner = self.0.lock();
         if block > inner.head {
             return success_payload_value(&Value::Null);
         }
@@ -632,6 +647,39 @@ fn hex_data(bytes: &[u8]) -> String {
 
 fn hex_address(address: &Address) -> String {
     format!("0x{}", alloy::primitives::hex::encode(address.as_slice()))
+}
+
+/// The fixture chain's finality model: a block is finalized
+/// [`FINALITY_LAG`] behind the served head. It is one operator reorg horizon
+/// (the same bound the `--to-block` target contract applies), so advancing the
+/// head to `window_end + FINALITY_LAG` makes that window end exactly the ceiling
+/// a capture states.
+pub const FINALITY_LAG: u64 = degenbot_rpc::block_target::DEFAULT_REORG_HORIZON;
+
+/// A COMPLETE block body for one fixture height: the identity from the served
+/// chain's own scheme plus every header field a provider's block deserialization
+/// requires. Every value is a pure function of the coordinate, so two recordings
+/// of one height state one block.
+fn complete_block(number: u64, timestamp_base: u64) -> Value {
+    let word = |fill: u8| hex_data(&[fill; 32]);
+    serde_json::json!({
+        "number": hex_quantity(number),
+        "hash": hex_data(block_hash(number).as_slice()),
+        "parentHash": hex_data(block_hash(number.saturating_sub(1)).as_slice()),
+        "sha3Uncles": word(0x1d),
+        "miner": hex_data(&[0xee; 20]),
+        "stateRoot": word(0x22),
+        "transactionsRoot": word(0x33),
+        "receiptsRoot": word(0x44),
+        "logsBloom": hex_data(&[0x00; 256]),
+        "difficulty": "0x0",
+        "gasLimit": "0x1c9c380",
+        "gasUsed": "0x0",
+        "timestamp": hex_quantity(timestamp_base.saturating_add(number)),
+        "extraData": "0x",
+        "mixHash": word(0x55),
+        "nonce": "0x0000000000000000",
+    })
 }
 
 /// Deterministic block hash: `keccak256(block_number)` — a pure function of

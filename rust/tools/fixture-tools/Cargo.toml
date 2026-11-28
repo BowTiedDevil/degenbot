@@ -107,6 +107,10 @@ hashbrown.workspace = true
 # recording seam's `boxed()` chain.
 alloy = { version = "^2.6", features = ["full"] }
 rusqlite = { version = "^0.43" }
+# The forward recording seam's transport decorator is a `tower::Service` over
+# alloy's JSON-RPC packets (the same shape `RecordingTransport` is), declared at
+# the version the RPC foundation already carries.
+tower = { version = "^0.5", default-features = false }
 tempfile = { version = "^3.27" }
 
 # The seed manifest (`<window>.seed.json`) is `serde_json` output, and the offline

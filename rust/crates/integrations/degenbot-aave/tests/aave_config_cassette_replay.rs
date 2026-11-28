@@ -65,10 +65,6 @@ use tempfile::TempDir;
 mod common;
 use common::forward::{self, ForwardRun};
 
-/// The fixture's own identity domain: the block hashes a tag read or a cursor
-/// header synthesized outside the recorded logs are derived from.
-const FIXTURE: &str = "aave_config_chunk_19091050-19091059";
-
 /// The workspace nests every crate manifest four levels under the repository
 /// root.
 fn repo_root() -> PathBuf {
@@ -334,16 +330,15 @@ fn seeded_db(dir: &Path, file_name: &str) -> (PathBuf, i64) {
     (path, market_id)
 }
 
-/// The seeded market pointed at the capture's pre-span block as a `Forward` claim, over
-/// the ledger extended with the two chain facts a forward run reads and the recording
-/// never carried: the claim's own header proof and the authoritative latest/finalized
-/// pair.
+/// The seeded market pointed at the capture's pre-span block as a `Forward` claim,
+/// proved against the header the capture records for it. The recording states every
+/// chain fact the forward driver reads — the claim's own header proof, the chunk
+/// boundary anchors, the run-scoped chain binding, and the authoritative
+/// latest/finalized pair — so the replay states none of them.
 fn forward_cassette(path: &Path, market_id: i64, cassette: &Cassette) -> Cassette {
-    let cassette = forward::with_block_chain(cassette, FIXTURE, SPAN_FROM);
-    let cassette = forward::with_target_ceiling(&cassette, SPAN_TO, FIXTURE);
     let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
-    forward::point_market_forward(&db, market_id, &cassette, SPAN_FROM - 1);
-    cassette
+    forward::point_market_forward(&db, market_id, cassette, SPAN_FROM - 1);
+    cassette.clone()
 }
 
 /// The committed market cursor (the restart invariant's observable).

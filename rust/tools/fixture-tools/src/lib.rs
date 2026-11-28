@@ -12,7 +12,11 @@
 //!   `required-features`, so a default `cargo check` skips them visibly in the
 //!   manifest instead of failing on a `cfg`'d-out module.
 //!
-//! The library target is the shared support the programs build on: fixture path
+//! The library target is the shared support the programs build on: the forward
+//! backfill recording seam ([`forward`] — the pinned latest/finalized
+//! observation a committed capture states, the `Forward` cursor triple a recorded
+//! run starts from, and the tag-pinning transport decorator that makes a live
+//! capture deterministic), fixture path
 //! resolution ([`paths`] — the repository root is resolved ONCE from a marker the
 //! tree actually carries, and every fixture home is derived from that answer,
 //! because a manifest-relative `join("../../../..")` silently names a different
@@ -41,6 +45,7 @@
 //! That is a statement about today's eight binaries, not about the package: a program added
 //! later re-reads this sentence rather than inheriting it.
 
+pub mod forward;
 pub mod paths;
 
 #[cfg(feature = "sql-ledger")]

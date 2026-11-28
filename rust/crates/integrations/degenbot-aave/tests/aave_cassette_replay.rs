@@ -61,10 +61,6 @@ use tempfile::TempDir;
 mod common;
 use common::forward::{self, ForwardRun};
 
-/// The fixture's own identity domain: the block hashes a tag read or a cursor
-/// header synthesized outside the recorded logs are derived from.
-const FIXTURE: &str = "aave_update_chunk_26130440-26130445";
-
 /// The workspace nests every crate manifest four levels under the repository
 /// root.
 fn repo_root() -> PathBuf {
@@ -381,37 +377,15 @@ fn seeded_db(dir: &Path, file_name: &str) -> (PathBuf, i64) {
     (path, market_id)
 }
 
-/// The seeded market pointed at `number` as a `Forward` claim, over the ledger extended
-/// with the two chain facts a forward run reads and the recording never carried: the
-/// claim's own header proof and the authoritative latest/finalized pair above `target`.
-fn forward_ledger(
-    path: &Path,
-    market_id: i64,
-    cassette: &Cassette,
-    number: u64,
-    target: u64,
-) -> Cassette {
-    let cassette = forward::with_block_chain(cassette, FIXTURE, number + 1);
-    let cassette = forward::with_target_ceiling(&cassette, target, FIXTURE);
+/// The seeded market pointed at `number` as a `Forward` claim, proved against the
+/// header the capture records for it. The recording states every chain fact the
+/// forward driver reads — the claim's own header proof, the chunk boundary anchors,
+/// the run-scoped chain binding, and the authoritative latest/finalized pair — so
+/// the replay states none of them.
+fn forward_ledger(path: &Path, market_id: i64, cassette: &Cassette, number: u64) -> Cassette {
     let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
-    forward::point_market_forward(&db, market_id, &cassette, number);
-    cassette
-}
-
-/// The same seed over a ledger whose ceiling IS `target`: the arm that states no
-/// `--to-block` resolves its target from that pair, so the pair must name it.
-fn forward_ledger_for_default_target(
-    path: &Path,
-    market_id: i64,
-    cassette: &Cassette,
-    number: u64,
-    target: u64,
-) -> Cassette {
-    let cassette = forward::with_block_chain(cassette, FIXTURE, number + 1);
-    let cassette = forward::with_default_target_ceiling(&cassette, target, FIXTURE);
-    let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
-    forward::point_market_forward(&db, market_id, &cassette, number);
-    cassette
+    forward::point_market_forward(&db, market_id, cassette, number);
+    cassette.clone()
 }
 
 /// The committed market cursor (the restart invariant's observable).
@@ -452,13 +426,7 @@ fn aave_chunk_delta_stream_matches_the_committed_golden() {
 
     let dir = TempDir::new().unwrap();
     let (path, market_id) = seeded_db(dir.path(), "delta-stream.db");
-    let cassette = forward_ledger(
-        &path,
-        market_id,
-        &committed_cassette(),
-        SPAN_FROM - 1,
-        SPAN_TO,
-    );
+    let cassette = forward_ledger(&path, market_id, &committed_cassette(), SPAN_FROM - 1);
     let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
     let sink = Arc::new(ProgressCollector::default());
     ForwardRun::to(chain_id, market_id, SPAN_TO, SPAN_TO - SPAN_FROM + 1)
@@ -604,13 +572,7 @@ fn first_mint_delta_stream_matches_the_committed_golden() {
 
     let dir = TempDir::new().unwrap();
     let (path, market_id) = restored_seed_db(FIRST_MINT_SEED_GOLDEN, dir.path(), "first-mint.db");
-    let cassette = forward_ledger(
-        &path,
-        market_id,
-        &cassette,
-        FIRST_MINT_PARENT,
-        FIRST_MINT_BLOCK,
-    );
+    let cassette = forward_ledger(&path, market_id, &cassette, FIRST_MINT_PARENT);
     let transport = CassetteReplayTransport::new(cassette);
     // The ledger wrapper IS the run's DB handle, so the statement count the
     // authority states rides the same replayed chunk (ADR-068 D3).
@@ -971,7 +933,7 @@ fn aave_chunk_replay_commits_the_recorded_span_offline_and_restarts_clean() {
 
     let dir = TempDir::new().unwrap();
     let (path, market_id) = seeded_db(dir.path(), "replay.db");
-    let cassette = forward_ledger(&path, market_id, &cassette, SPAN_FROM - 1, SPAN_TO);
+    let cassette = forward_ledger(&path, market_id, &cassette, SPAN_FROM - 1);
 
     // D5 injection: the replay transport presents as a live AlloyProvider -
     // the chunk loop runs unchanged, its answers come only from the ledger
@@ -1238,7 +1200,7 @@ fn aave_chunk_ledger_and_db_dump_match_the_committed_goldens() {
 
     let dir = TempDir::new().unwrap();
     let (path, market_id) = seeded_db(dir.path(), "golden.db");
-    let cassette = forward_ledger(&path, market_id, &cassette, SPAN_FROM - 1, SPAN_TO);
+    let cassette = forward_ledger(&path, market_id, &cassette, SPAN_FROM - 1);
 
     // D5 injection: the replay transport presents as a live AlloyProvider.
     let provider = CassetteReplayTransport::new(cassette).as_alloy_provider();
@@ -1342,12 +1304,14 @@ fn run_recorded_state(cassette: &Cassette, to_block: Option<u64>) -> ReplayedChu
     let dir = TempDir::new().unwrap();
     let (path, market_id) = seeded_db(dir.path(), "terminal.db");
     let (cassette, run) = match to_block {
+        // The committed ceiling pair names the span end, so the arm that states no
+        // `--to-block` resolves the same target the numeric arm names.
         Some(target) => (
-            forward_ledger(&path, market_id, cassette, SPAN_FROM - 1, target),
+            forward_ledger(&path, market_id, cassette, SPAN_FROM - 1),
             ForwardRun::to(chain_id, market_id, target, SPAN_TO - SPAN_FROM + 1),
         ),
         None => (
-            forward_ledger_for_default_target(&path, market_id, cassette, SPAN_FROM - 1, SPAN_TO),
+            forward_ledger(&path, market_id, cassette, SPAN_FROM - 1),
             ForwardRun::to_the_default_target(chain_id, market_id, SPAN_TO - SPAN_FROM + 1),
         ),
     };
@@ -1744,7 +1708,7 @@ fn aave_update_chunk_holds_no_rpc_round_trip_inside_the_write_lock() {
 
     let dir = TempDir::new().unwrap();
     let (path, market_id) = seeded_db(dir.path(), "no-rpc-in-lock.db");
-    let cassette = forward_ledger(&path, market_id, &cassette, SPAN_FROM - 1, SPAN_TO);
+    let cassette = forward_ledger(&path, market_id, &cassette, SPAN_FROM - 1);
     let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
     let sink = Arc::new(ProgressCollector::default());
     ForwardRun::to(chain_id, market_id, SPAN_TO, SPAN_TO - SPAN_FROM + 1)
@@ -1875,13 +1839,7 @@ fn run_span(
     chain_id: i64,
     verify: VerifyPolicy,
 ) -> (Result<AaveBackfillReport, RunError>, Vec<AaveChunkProgress>) {
-    let cassette = forward_ledger(
-        path,
-        market_id,
-        &committed_cassette(),
-        SPAN_FROM - 1,
-        SPAN_TO,
-    );
+    let cassette = forward_ledger(path, market_id, &committed_cassette(), SPAN_FROM - 1);
     let transport = CassetteReplayTransport::new(cassette);
     let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
     let sink = Arc::new(ProgressCollector::default());

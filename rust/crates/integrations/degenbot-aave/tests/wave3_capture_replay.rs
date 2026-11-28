@@ -59,10 +59,6 @@ use tempfile::TempDir;
 mod common;
 use common::forward::{self, ForwardRun};
 
-/// The fixture's own identity domain: the block hashes a tag read or a cursor
-/// header synthesized outside the recorded logs are derived from.
-const FIXTURE: &str = "wave3";
-
 /// The committed wave-3 captures (machine-emitted, drift-gated).
 fn cassette_path(name: &str) -> String {
     format!(
@@ -366,15 +362,14 @@ struct ReplayRun {
 }
 
 /// The seeded market pointed at the capture's pre-span block as a `Forward`
-/// claim, over the ledger extended with the two chain facts a forward run reads
-/// and the recording never carried: the claim's own header proof and the
-/// authoritative latest/finalized pair.
+/// claim, proved against the header the capture records for it. The recording
+/// states every chain fact the forward driver reads — the claim's own header
+/// proof, the chunk boundary anchors, the run-scoped chain binding, and the
+/// authoritative latest/finalized pair — so the replay states none of them.
 fn forward_cassette(path: &Path, market_id: i64, cassette: &Cassette) -> Cassette {
-    let cassette = forward::with_block_chain(cassette, FIXTURE, SPAN_FROM);
-    let cassette = forward::with_target_ceiling(&cassette, SPAN_TO, FIXTURE);
     let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
-    forward::point_market_forward(&db, market_id, &cassette, SPAN_FROM - 1);
-    cassette
+    forward::point_market_forward(&db, market_id, cassette, SPAN_FROM - 1);
+    cassette.clone()
 }
 
 /// Replay one scenario's committed cassette through the chunk loop over the
@@ -532,7 +527,9 @@ fn user_row(db_path: &Path) -> (String, i64) {
 /// resolved through the capture's own recorded headers: the pin must name the
 /// block that header states, which is a stronger claim than a height tag.
 /// The capture's own header evidence as `block hash -> height`: the map every
-/// hash-pinned read is resolved through.
+/// hash-pinned read is resolved through. A `latest`/`finalized` answer is the
+/// capture's ceiling observation, not a height of its span, so it never labels a
+/// read: the height a pin names is the height the capture resolved BY NUMBER.
 fn heights_by_hash(cassette: &Cassette) -> std::collections::BTreeMap<String, String> {
     cassette
         .entries
@@ -543,6 +540,7 @@ fn heights_by_hash(cassette: &Cassette) -> std::collections::BTreeMap<String, St
                 return None;
             }
             let number = arr.get(1)?.as_array()?.first()?.as_str()?.to_string();
+            number.parse::<u64>().ok()?;
             let CassetteResponse::Success { result } = &entry.response else {
                 return None;
             };
