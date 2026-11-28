@@ -31,6 +31,16 @@
 //! answers from the exchange and membership tables alone;
 //! [`PoolChainReadSession::chain_liquidity_snapshot`] carries the maps with the
 //! chain identity they were read for, and only that door scans.
+//!
+//! Beside those family aggregates the session answers the chain's simple
+//! one-fact lookups from the same transaction: the discovery rows, the token
+//! catalog, the graph edition, one exchange row by id or by name, and one pool
+//! row by address. They are chain-scoped and family-agnostic — an exchange row
+//! belongs to a chain, not to a pool family — so a
+//! [`PoolChainScope::chain`] scope names just the chain, and the pool-family
+//! doors refuse a chain-only scope instead of guessing the family it left out.
+//! An exchange id that names a row on ANOTHER chain reads as `None`: the id is
+//! a database row id, and this session's chain is the only chain it reads.
 
 use std::path::{Path, PathBuf};
 
@@ -38,24 +48,31 @@ use alloy::primitives::Address;
 use rusqlite::{Connection, Transaction};
 
 use crate::connection::DegenbotDb;
+use crate::discovery_read::{fetch_discovery_rows_on_conn, DiscoveryPoolRow};
 use crate::error::DbError;
 use crate::maintenance::ParticipantGuard;
 use crate::ops::canonical_database_path;
-use crate::read::{fetch_newest_update_block_on_conn, ExchangeFamily};
+use crate::read::{fetch_newest_update_block_on_conn, ExchangeFamily, GraphEdition};
 use crate::read_session::error::ScopeError;
 use crate::read_session::now_ms;
 use crate::read_session::pools::{pool_snapshot_for_chain_on_conn, PoolRef, PoolSnapshot};
-use crate::read_session::{Observation, ReadError};
+use crate::read_session::{token_catalog_on, Observation, ReadError, TokenCatalog};
+use crate::rows::{ExchangeRow, LiquidityPoolRow};
 use crate::snapshot::{fetch_all_liquidity_maps_on_conn, PoolKey, TickMap};
 use crate::sync::error::SyncError;
 
-/// One chain's pool family on one canonical database identity.
+/// One chain's read scope on one canonical database identity.
 ///
-/// The family is the unit the reads are coherent over: a chain's V3 pools all
-/// live in the chain-scoped V3 read shapes, and its V4 managed pools all live in
-/// the manager-scoped V4 shapes. The chain and family together name every row
-/// the [`PoolChainReadSession`] aggregates, and nothing narrower does: an
-/// exchange id is not part of the read.
+/// The family is the unit the pool aggregates are coherent over: a chain's V3
+/// pools all live in the chain-scoped V3 read shapes, and its V4 managed pools
+/// all live in the manager-scoped V4 shapes. The chain and family together name
+/// every row the [`PoolChainReadSession`] pool doors aggregate, and nothing
+/// narrower does: an exchange id is not part of the read.
+///
+/// A chain-only scope ([`Self::chain`]) names no family and answers the
+/// chain-wide lookups, which belong to no single pool family. The pool-family
+/// doors require a family, so a chain-only scope cannot silently stand in for
+/// one.
 ///
 /// The database path is canonicalized exactly as [`ProjectionId`] canonicalizes
 /// its own, so two spellings of one file (a `..` segment, a symlink alias)
@@ -64,7 +81,7 @@ use crate::sync::error::SyncError;
 pub struct PoolChainScope {
     database: PathBuf,
     chain_id: i64,
-    family: ExchangeFamily,
+    family: Option<ExchangeFamily>,
 }
 
 impl PoolChainScope {
@@ -77,7 +94,20 @@ impl PoolChainScope {
         Ok(Self {
             database: canonical_database_path(database)?,
             chain_id,
-            family,
+            family: Some(family),
+        })
+    }
+
+    /// The scope of one chain's chain-wide lookups, which name no pool family.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::Db`] when the database's identity cannot be resolved.
+    pub fn chain(database: &Path, chain_id: i64) -> Result<Self, SyncError> {
+        Ok(Self {
+            database: canonical_database_path(database)?,
+            chain_id,
+            family: None,
         })
     }
 
@@ -87,15 +117,16 @@ impl PoolChainScope {
         &self.database
     }
 
-    /// The chain whose pools this scope reads.
+    /// The chain whose rows this scope reads.
     #[must_use]
     pub const fn chain_id(&self) -> i64 {
         self.chain_id
     }
 
-    /// The pool family whose rows this scope reads.
+    /// The pool family whose rows this scope's pool doors read, or [`None`] for
+    /// a chain-only scope.
     #[must_use]
-    pub const fn family(&self) -> ExchangeFamily {
+    pub const fn family(&self) -> Option<ExchangeFamily> {
         self.family
     }
 }
@@ -225,6 +256,101 @@ impl PoolChainReadSession<'_> {
         self.observation.age_ms(self.now_ms)
     }
 
+    /// Every candidate pool on this session's chain, in the raw discovery order
+    /// (V2/V3 rows ascending by `pools.id`, then V4 rows ascending by
+    /// `managed_pools.id`), from this session's one transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Db`] when a query fails or a stored column does not decode.
+    pub fn discovery_rows(&self) -> Result<Vec<DiscoveryPoolRow>, ReadError> {
+        Ok(fetch_discovery_rows_on_conn(
+            &self.transaction,
+            self.scope.chain_id(),
+        )?)
+    }
+
+    /// This session's chain's token catalog: every token row, the address index
+    /// over them, and the chain's protocol-sentinel ids, from this session's one
+    /// transaction.
+    ///
+    /// The three facts are one aggregate because they are one snapshot: a caller
+    /// that resolved token ids and native sentinels through separate reads could
+    /// pair them from two cuts, and a sentinel row added between them would
+    /// resolve one arm and not the other.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Db`] when a query fails or a stored column does not decode.
+    pub fn token_catalog(&self) -> Result<TokenCatalog, ReadError> {
+        token_catalog_on(&self.transaction, self.scope.chain_id())
+    }
+
+    /// This session's chain's structural discovery-graph fingerprint —
+    /// `(v2v3_count, v2v3_max_id, v4_count, v4_max_id)` — from this session's
+    /// one transaction.
+    ///
+    /// The managed-pool half is scoped through its pool manager's chain, so a
+    /// V4 pool whose manager lives elsewhere is not counted here.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Db`] when either aggregate query fails.
+    pub fn graph_edition(&self) -> Result<GraphEdition, ReadError> {
+        Ok(DegenbotDb::fetch_graph_edition_on_conn(
+            &self.transaction,
+            self.scope.chain_id(),
+        )?)
+    }
+
+    /// The `exchanges` row `exchange_id` names, when it belongs to this
+    /// session's chain.
+    ///
+    /// An id that names a row on another chain is not this chain's exchange, so
+    /// the door answers `Ok(None)` — the row id is a database identity, never a
+    /// claim about which chain the caller meant.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Db`] when the query fails or a stored column does not decode.
+    pub fn exchange(&self, exchange_id: i64) -> Result<Option<ExchangeRow>, ReadError> {
+        Ok(
+            DegenbotDb::fetch_exchange_on_conn(&self.transaction, exchange_id)?
+                .filter(|row| row.chain_id == self.scope.chain_id()),
+        )
+    }
+
+    /// The `exchanges` row this session's chain stores under `name`, or
+    /// `None` when the chain has no such exchange.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Db`] when the query fails or a stored column does not decode.
+    pub fn exchange_by_name(&self, name: &str) -> Result<Option<ExchangeRow>, ReadError> {
+        Ok(DegenbotDb::fetch_exchange_by_name_on_conn(
+            &self.transaction,
+            self.scope.chain_id(),
+            name,
+        )?)
+    }
+
+    /// The `pools` row stored at `address` on this session's chain, or
+    /// `None` when the chain holds no such pool.
+    ///
+    /// The lookup is chain-filtered, so the same address stored on another chain
+    /// never answers here.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Db`] when the query fails or a stored column does not decode.
+    pub fn pool_row(&self, address: Address) -> Result<Option<LiquidityPoolRow>, ReadError> {
+        Ok(DegenbotDb::fetch_pool_by_address_on_conn(
+            &self.transaction,
+            address,
+            self.scope.chain_id(),
+        )?)
+    }
+
     /// The coherent liquidity snapshot of `pool`: its tick map and its own
     /// update stamp from one transaction, both resolved against this scope's
     /// chain.
@@ -242,7 +368,7 @@ impl PoolChainReadSession<'_> {
     /// (a V4 reference never reads a V3 session's rows), and [`ReadError::Db`]
     /// when a query fails or a stored column does not decode.
     pub fn pool_snapshot(&self, pool: &PoolRef) -> Result<Option<PoolSnapshot>, ReadError> {
-        refuse_foreign_pool(self.scope.family(), pool)?;
+        refuse_foreign_pool(self.pool_family()?, pool)?;
         pool_snapshot_for_chain_on_conn(&self.transaction, self.scope.chain_id(), pool)
     }
 
@@ -260,7 +386,11 @@ impl PoolChainReadSession<'_> {
     ///
     /// [`ReadError::Db`] when a query fails or a stored column does not decode.
     pub fn chain_snapshot(&self) -> Result<PoolChainSnapshot, ReadError> {
-        chain_snapshot_on(&self.transaction, &self.scope)
+        chain_snapshot_on(
+            &self.transaction,
+            self.scope.chain_id(),
+            self.pool_family()?,
+        )
     }
 
     /// The scope's bulk coherent liquidity read: every pool's tick map with the
@@ -273,7 +403,27 @@ impl PoolChainReadSession<'_> {
     ///
     /// [`ReadError::Db`] when a query fails or a stored column does not decode.
     pub fn chain_liquidity_snapshot(&self) -> Result<PoolChainLiquiditySnapshot, ReadError> {
-        chain_liquidity_snapshot_on(&self.transaction, &self.scope)
+        chain_liquidity_snapshot_on(
+            &self.transaction,
+            self.scope.chain_id(),
+            self.pool_family()?,
+        )
+    }
+
+    /// The pool family this session's scope names.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Scope`] when the scope is chain-only: a pool-family door
+    /// needs the family, and guessing one would answer rows the caller never
+    /// named.
+    fn pool_family(&self) -> Result<ExchangeFamily, ReadError> {
+        self.scope.family().ok_or_else(|| {
+            ScopeError::ChainScopeHasNoFamily {
+                chain_id: self.scope.chain_id(),
+            }
+            .into()
+        })
     }
 }
 
@@ -371,9 +521,9 @@ fn refuse_foreign_pool(family: ExchangeFamily, pool: &PoolRef) -> Result<(), Rea
 /// [`ReadError::Db`] when a query fails or a stored column does not decode.
 pub(crate) fn chain_snapshot_on(
     connection: &Connection,
-    scope: &PoolChainScope,
+    chain_id: i64,
+    family: ExchangeFamily,
 ) -> Result<PoolChainSnapshot, ReadError> {
-    let (chain_id, family) = (scope.chain_id(), scope.family());
     Ok(PoolChainSnapshot {
         chain_id,
         family,
@@ -390,9 +540,9 @@ pub(crate) fn chain_snapshot_on(
 /// [`ReadError::Db`] when a query fails or a stored column does not decode.
 pub(crate) fn chain_liquidity_snapshot_on(
     connection: &Connection,
-    scope: &PoolChainScope,
+    chain_id: i64,
+    family: ExchangeFamily,
 ) -> Result<PoolChainLiquiditySnapshot, ReadError> {
-    let (chain_id, family) = (scope.chain_id(), scope.family());
     Ok(PoolChainLiquiditySnapshot {
         chain_id,
         family,

@@ -1,7 +1,7 @@
 # ADR-112: The database interface is updater-aware — typed read policies, domain doors, and runtime fences
 
-**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a-M1.7e; the remaining M1.7 conversion tasks and M1.8, and M2, pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7e `UCVWHV`.) Extends
+**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a-M1.7f; the remaining M1.7 fixture-tool conversion and M1.8, and M2, pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7f `CGV5KF`.) Extends
 [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) (updater-owned writes, read-only opens) and
 [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup), records the read and runtime
 coordination half of [ADR-111](ADR-111-mode-scoped-updater-durability.md) (mode-scoped updater
@@ -25,10 +25,16 @@ per-field read surface retired. M1.7e converted the pool snapshots to the read-o
 session described in D4: the Python snapshot handle holds one injected observation and answers a
 pool aggregate (that pool's map with its OWN update stamp), a cheap chain metadata aggregate (the
 family's newest stamp and pool membership, reading no liquidity row) and a bulk chain liquidity
-aggregate (every pool's map), its per-field read surface retired.
+aggregate (every pool's map), its per-field read surface retired. M1.7f converted the remaining
+PyO3 row reads: `PoolChainReadSession` answers the chain-scoped one-fact lookups (discovery rows,
+the token catalog, the graph edition, an exchange row by id or name, a pool row by address) from
+its one transaction, and one owned observation-backed `DatabaseChainReader` is their only Python
+consumer — the seven free raw-read functions retired with no shims. An exchange id that names a
+row on another chain answers none, and pathfinding resolves both the boundary ids and the native
+sentinels from one token catalog.
 
-What remains of milestone one: the rest of **M1.7** converts the remaining PyO3 row reads and the
-fixture tools; **M1.8** deletes the raw production API and closes the milestone-one gates.
+What remains of milestone one: the rest of **M1.7** converts the fixture, example, and bench
+writers; **M1.8** deletes the raw production API and closes the milestone-one gates.
 Continuous sync is **M2** work.
 
 The maintenance fence and the eligibility/status machinery are live decisions, not pending work:
@@ -175,7 +181,8 @@ two doors; its per-field read methods do not exist.
 One read deliberately does not carry a `ProjectionId`. A pool snapshot spans every
 pool-exchange writer scope on one chain, so no single exchange id names it, and inventing one
 would fabricate a fence no updater holds. It therefore has its own scope —
-`PoolChainScope { database, chain_id, family }`, canonicalizing the database exactly as
+`PoolChainScope { database, chain_id, family }` (the family absent for a chain-only scope),
+canonicalizing the database exactly as
 `ProjectionId` does — and its own session, `PoolChainReadSession`, which holds shared
 maintenance participation, one read transaction, and the caller's observation and nothing else.
 That session is read-only by type because a chain-family read has no single status to judge: no
@@ -193,7 +200,16 @@ offers — so a caller that wants only the family's clock or its membership must
 the bulk read keeps its maps and their chain/family identity in one transaction. Both halves of the
 per-pool read resolve against the scope's own chain — a V3 pool address or a V4 manager/hash pair
 is unique only within a chain, so a chain that holds no such pool misses instead of answering with
-the identically-spelled pool another chain stores. The projection-scoped `Observe` session takes
+the identically-spelled pool another chain stores.
+
+The session also answers the chain's one-fact lookups from that same transaction: the discovery
+rows, the token catalog (its token rows, address index, and protocol-sentinel ids as one
+aggregate), the graph edition, one exchange row by id or by name, and one pool row by address.
+Those facts belong to no single pool family, so `PoolChainScope::chain` names only the chain; the
+pool-family doors refuse a chain-only scope with `ScopeError::ChainScopeHasNoFamily` rather than
+guessing the family it left out, and an exchange id that resolves a row on another chain answers
+none. One owned observation-backed `DatabaseChainReader` is the Python consumer of those doors, and
+the free raw-read functions they replace are retired rather than kept as shims. The projection-scoped `Observe` session takes
 that chain from its own `PoolExchange` scope and refuses a scope that is not a pool exchange with
 `ScopeError::UnsupportedFamily`; only the database-scoped held boot cut, whose cut names a
 database rather than a chain, keeps the address-only resolution.
@@ -468,7 +484,7 @@ and index row move at the implementing card.
 | [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) **D5** | Pool `ExchangeTable.last_update_block` advances only over a complete `PoolCreated` range | The Aave numeric mirror is not a D5 `ExchangeTable` claim: it is paired with `cursor_origin` and a terminal resume anchor (ADR-111 D3), and continuous progress uses the exact branch cursor. |
 | ADR-070 **D6** | Updaters remain the only writers of projection state through the migration | "Updaters are the sole writers" as a universal claim: a `MetadataWriter` is a legitimate non-updater writer class for token metadata. Effective at **M1.6**; the raw production API is deleted at **M1.8**. |
 | ADR-070 **D7** | The engine still never opens the database for writing | "The shell opens the write-capable handle for `attach_construction_io`": construction receives a metadata-only capability instead, so no write-capable handle exists to open. Effective at **M1.6**. |
-| ADR-070 **D8** | The holder-never-unlinks invariant — every opener flocks the same inode, and a held `flock` is never unlinked — extended to every fence file; kernel-released locks leave no stale lock | The heal-specific lock file identity `<db>.heal.lock`: heal joins the global `.maintenance.lock` fence. D8's blocking-wait-then-no-op healer semantics are replaced by participant exclusion with a typed refusal naming the blocking registered participants; the second healer is refused, not queued. Fence recreation and missing files become `FenceCompromised` rather than assumed impossible. Effective at **M1.7**: the maintenance and backup guards landed at M1.7b, which also moved ADR-070's status line and index row; the PyO3 and fixture-tool conversions remain M1.7 work. |
+| ADR-070 **D8** | The holder-never-unlinks invariant — every opener flocks the same inode, and a held `flock` is never unlinked — extended to every fence file; kernel-released locks leave no stale lock | The heal-specific lock file identity `<db>.heal.lock`: heal joins the global `.maintenance.lock` fence. D8's blocking-wait-then-no-op healer semantics are replaced by participant exclusion with a typed refusal naming the blocking registered participants; the second healer is refused, not queued. Fence recreation and missing files become `FenceCompromised` rather than assumed impossible. Effective at **M1.7**: the maintenance and backup guards landed at M1.7b, which also moved ADR-070's status line and index row; the PyO3 row reads landed at M1.7f, and the fixture-tool conversion remains M1.7 work. |
 | ADR-070 **D1**, **D2**, **D3**, **D4** | Unaffected as build-level and read-side fences: the `writer` feature gate, the owner set, `query_only=on` reads (strengthened: reader handles are physically query-only), and path-only schema init | — |
 | [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) **D1-D4** | The pinned-backup identity in full: one page-image copy at one committed snapshot, sibling `.db.bak` artifact, temp build plus verified atomic rename, unconditional destination `integrity_check`, zero knobs, disk preflight, and the `<db>.backup.lock` exclusion whose identity this ADR does not replace | Coordinated only: backup also holds shared global maintenance participation through `BackupGuard`, so exclusive maintenance cannot start under a running copy, and a backup refuses (rather than races) an active maintenance operation. The artifact and its verification contract are unchanged. |
 | [ADR-051](ADR-051-rust-owned-console.md) **D1** | One clap-free command crate, one execution entry, and the single `CliError -> ExitCode` mapping site | The mapping's value set is extended with `TempFail=75`, `Usage=64`, and `Unavailable=69` as described in D11; `BootRefused=78` and `Failure=1` keep their roles. ADR-051 D1 and its index row move with the console change at **M1.1**. |

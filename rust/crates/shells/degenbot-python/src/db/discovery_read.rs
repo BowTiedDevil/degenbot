@@ -9,18 +9,14 @@
 //! liquidity-update marker). The Python `degenbot.discovery` module projects
 //! the token-pair query from it.
 //!
-//! READ exposure only: the constructor-free reader the three-layer discovery
-//! ladder needs. It is deliberately NOT behind the `writer` feature (ADR-070
-//! gates only write-capable constructors). The `database_path` + `chain_id`
-//! args and the `py.detach()` DB I/O mirror the sibling read seams
-//! ([`crate::db::read_seams::db_fetch_graph_edition`]).
-
-use std::path::{Path, PathBuf};
+//! This module owns the row SHAPE and its family flattening; the read is the
+//! owned [`crate::db::chain_reader::PyDatabaseChainReader`]'s `get_discovery_rows`
+//! door over the chain read session. It is deliberately NOT behind the `writer`
+//! feature (ADR-070 gates only write-capable constructors).
 
 use pyo3::prelude::*;
 
-use crate::db::db_err_to_py;
-use degenbot_db::{DegenbotDb, DiscoveryPoolRow};
+use degenbot_db::DiscoveryPoolRow;
 use degenbot_pools::RegisteredPoolFamily;
 
 /// The registration family one discovered row names — the single source of
@@ -62,7 +58,7 @@ pub struct PyDiscoveryPoolRow {
 
 impl PyDiscoveryPoolRow {
     /// Flatten one core [`DiscoveryPoolRow`] into the uniform Python view.
-    fn from_row(row: &DiscoveryPoolRow) -> Self {
+    pub(crate) fn from_row(row: &DiscoveryPoolRow) -> Self {
         let kind = row.kind().to_string();
         let family = registered_family(row).tag().to_string();
         let token0 = row.token0().address.to_checksum(None);
@@ -218,34 +214,4 @@ impl PyDiscoveryPoolRow {
     fn update_block(&self) -> Option<i64> {
         self.update_block
     }
-}
-
-/// `degenbot._ffi.db.db_fetch_discovery_rows(database_path, chain_id) -> list[DiscoveryPoolRow]`
-///
-/// Read every candidate pool for `chain_id` from the Rust `discovery_read`
-/// surface — the V2/V3 `UNION ALL` (ascending `pools.id`) then the V4 branch
-/// (ascending `managed_pools.id`). The single read that answers a general
-/// token-pair discovery query without the graph seam's degree >= 2 cycle
-/// filter. Read-only; raises `ValueError` on a DB/query/decode failure after
-/// releasing the GIL.
-///
-/// # Errors
-///
-/// Returns `ValueError` when the database cannot be opened, queried, or a row
-/// fails to decode.
-#[pyfunction]
-pub(crate) fn db_fetch_discovery_rows(
-    py: Python<'_>,
-    database_path: &str,
-    chain_id: i64,
-) -> PyResult<Vec<Py<PyDiscoveryPoolRow>>> {
-    let path = PathBuf::from(database_path);
-    let rows = py.detach(|| -> Result<_, PyErr> {
-        let (db, _state) = DegenbotDb::open(Path::new(&path)).map_err(|e| db_err_to_py(&e))?;
-        db.fetch_discovery_rows(chain_id)
-            .map_err(|e| db_err_to_py(&e))
-    })?;
-    rows.iter()
-        .map(|row| Py::new(py, PyDiscoveryPoolRow::from_row(row)))
-        .collect()
 }

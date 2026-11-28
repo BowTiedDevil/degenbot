@@ -13,11 +13,12 @@ use tempfile::TempDir;
 use crate::connection::DegenbotDb;
 use crate::error::DbError;
 use crate::maintenance::MaintenanceGuard;
-use crate::read::ExchangeFamily;
+use crate::read::{ExchangeFamily, GraphEdition};
 use crate::read_session::{
-    Observation, PoolChainLiquiditySnapshot, PoolChainScope, PoolChainSnapshot, PoolRef, ReadError,
-    ScopeError,
+    Observation, PoolChainLiquiditySnapshot, PoolChainReadSession, PoolChainScope,
+    PoolChainSnapshot, PoolRef, ReadError, ScopeError,
 };
+use crate::rows::{ExchangeRow, LiquidityPoolRow};
 use crate::snapshot::PoolKey;
 
 const NOW_MS: i64 = 1_000_000;
@@ -787,4 +788,231 @@ fn the_chain_aggregate_is_chain_scoped_for_the_same_identities() {
         .is_empty(),
         "a chain with no pools reads as an empty membership"
     );
+}
+
+// ── chain-scoped lookup doors ──────────────────────────────────────────────
+
+fn chain_scope(database: &Path, chain_id: i64) -> PoolChainScope {
+    PoolChainScope::chain(database, chain_id).unwrap()
+}
+
+/// Every chain-scoped lookup door's answer, as one comparable value: the doors
+/// are read through the session alone, so no raw handle is needed to prove
+/// anything here.
+#[derive(Debug, PartialEq)]
+struct Lookups {
+    discovery: Vec<crate::discovery_read::DiscoveryPoolRow>,
+    tokens: crate::read_session::TokenCatalog,
+    edition: GraphEdition,
+    exchange: Option<ExchangeRow>,
+    by_name: Option<ExchangeRow>,
+    pool: Option<LiquidityPoolRow>,
+}
+
+fn lookups(session: &PoolChainReadSession<'_>, pool: Address) -> Result<Lookups, ReadError> {
+    Ok(Lookups {
+        discovery: session.discovery_rows()?,
+        tokens: session.token_catalog()?,
+        edition: session.graph_edition()?,
+        exchange: session.exchange(1)?,
+        by_name: session.exchange_by_name("uniswap_v3")?,
+        pool: session.pool_row(pool)?,
+    })
+}
+
+#[test]
+fn the_lookup_doors_answer_from_the_scope_chain_alone() {
+    let chains = two_chains();
+    let db = read_only(&chains.database);
+
+    let read = db
+        .observe_pool_chain_at(
+            &chain_scope(&chains.database, CHAIN),
+            observation(),
+            NOW_MS,
+            |session| lookups(session, chains.pool),
+        )
+        .unwrap();
+
+    assert_eq!(
+        read.discovery.len(),
+        2,
+        "one chain's candidate rows only: its V3 pool and its managed pool"
+    );
+    assert_eq!(read.discovery[0].token0().chain, CHAIN);
+    assert_eq!(read.tokens.chain_id(), CHAIN);
+    assert_eq!(read.tokens.len(), 2);
+    assert_eq!(
+        read.tokens.token_id(&Address::repeat_byte(0x11)),
+        Some(1),
+        "the catalog's address index resolves this chain's token row"
+    );
+    assert!(read.tokens.native_sentinel_ids().is_empty());
+    assert_eq!(
+        read.edition,
+        GraphEdition {
+            v2v3_count: 1,
+            v2v3_max_id: 10,
+            v4_count: 1,
+            v4_max_id: 30,
+        }
+    );
+    assert_eq!(
+        read.exchange
+            .expect("chain 8453 stores exchange 1")
+            .chain_id,
+        CHAIN
+    );
+    assert_eq!(
+        read.by_name
+            .expect("chain 8453 has a uniswap_v3 exchange")
+            .id,
+        1,
+        "the by-name lookup is the chain's own row, not another chain's namesake"
+    );
+    let pool = read.pool.expect("chain 8453 stores the pool");
+    assert_eq!(pool.id, 10);
+    assert_eq!(pool.chain, CHAIN);
+}
+
+#[test]
+fn a_row_on_another_chain_is_never_a_chain_scoped_answer() {
+    let chains = two_chains();
+    let db = read_only(&chains.database);
+
+    let (foreign_exchange, foreign_name, own_pool) = db
+        .observe_pool_chain_at(
+            &chain_scope(&chains.database, CHAIN),
+            observation(),
+            NOW_MS,
+            |session| {
+                Ok((
+                    session.exchange(3)?,
+                    session.exchange_by_name("uniswap_v4")?,
+                    session.pool_row(chains.pool)?,
+                ))
+            },
+        )
+        .unwrap();
+
+    assert!(
+        foreign_exchange.is_none(),
+        "exchange 3 is chain 10's row, so this chain's server answers no exchange"
+    );
+    assert_eq!(
+        foreign_name.expect("chain 8453 has its own uniswap_v4").id,
+        2
+    );
+    assert_eq!(
+        own_pool
+            .expect("the address is stored on this chain too")
+            .id,
+        10,
+        "the same address on another chain is a different row"
+    );
+
+    let other_chain = db
+        .observe_pool_chain_at(
+            &chain_scope(&chains.database, OTHER_CHAIN),
+            observation(),
+            NOW_MS,
+            |session| {
+                Ok((
+                    session.exchange(1)?,
+                    session.exchange(3)?,
+                    session.pool_row(chains.pool)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert!(other_chain.0.is_none());
+    assert_eq!(
+        other_chain.1.expect("chain 10's exchange").chain_id,
+        OTHER_CHAIN
+    );
+    assert_eq!(other_chain.2.expect("chain 10's pool row").id, 20);
+}
+
+#[test]
+fn every_lookup_door_reads_one_cut_across_a_concurrent_writer_commit() {
+    let chains = two_chains();
+    let db = read_only(&chains.database);
+    let writer = write(&chains.database);
+    let scope = chain_scope(&chains.database, CHAIN);
+
+    let (before, after) = db
+        .observe_pool_chain_at(&scope, observation(), NOW_MS, |session| {
+            let before = lookups(session, chains.pool)?;
+            writer
+                .execute_batch(
+                    "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals)
+                       VALUES (9, 8453, '0x9999999999999999999999999999999999999999', 'N', 'N', 18);
+                     INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory)
+                       VALUES (9, 8453, 'sushi_v3', 1, 900, '0x5555555555555555555555555555555555555555');
+                     INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id)
+                       VALUES (60, '0x6666666666666666666666666666666666666666', 8453,
+                               'uniswap_v2', 1, 2, 1);
+                     INSERT INTO uniswap_v2_pools (pool_id, fee_token0, fee_token1, fee_denominator)
+                       VALUES (60, 3, 3, 1000);
+                     UPDATE exchanges SET name = 'renamed' WHERE id = 1;",
+                )
+                .unwrap();
+            let after = lookups(session, chains.pool)?;
+            Ok((before, after))
+        })
+        .unwrap();
+
+    assert_eq!(
+        before, after,
+        "one transaction reads one cut: a commit mid-session cannot split any door"
+    );
+    assert_eq!(before.discovery.len(), 2);
+    assert_eq!(before.edition.v2v3_max_id, 10);
+
+    let fresh = db
+        .observe_pool_chain_at(&scope, observation(), NOW_MS, |session| {
+            lookups(session, chains.pool)
+        })
+        .unwrap();
+    assert_eq!(
+        fresh.discovery.len(),
+        3,
+        "a fresh session sees the writer's commit"
+    );
+    assert_eq!(fresh.edition.v2v3_max_id, 60);
+    assert_eq!(
+        fresh.tokens.len(),
+        3,
+        "the catalog is the same snapshot as the rows it indexes"
+    );
+    assert_eq!(
+        fresh.exchange.expect("exchange 1 still exists").name,
+        "renamed"
+    );
+}
+
+#[test]
+fn a_chain_only_scope_cannot_answer_a_pool_family_door() {
+    let chains = two_chains();
+    let db = read_only(&chains.database);
+    let scope = chain_scope(&chains.database, CHAIN);
+
+    for outcome in [
+        db.observe_pool_chain_at(&scope, observation(), NOW_MS, |session| {
+            session.pool_snapshot(&PoolRef::v3(chains.pool)).map(|_| ())
+        }),
+        db.observe_pool_chain_at(&scope, observation(), NOW_MS, |session| {
+            session.chain_snapshot().map(|_| ())
+        }),
+        db.observe_pool_chain_at(&scope, observation(), NOW_MS, |session| {
+            session.chain_liquidity_snapshot().map(|_| ())
+        }),
+    ] {
+        match outcome {
+            Err(ReadError::Scope(ScopeError::ChainScopeHasNoFamily { chain_id })) => {
+                assert_eq!(chain_id, CHAIN);
+            }
+            other => panic!("a chain-only scope must refuse a pool-family door, got {other:?}"),
+        }
+    }
 }

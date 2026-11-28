@@ -3,7 +3,8 @@
 
 """
 The `degenbot._ffi.db` Python submodule (declarative `#[pymodule]`),
-registering 21 `db_*` pyfunctions + 12 pyclasses. The `db_` prefix
+registering 13 `db_*` pyfunctions (plus the gated
+`analyze_aave_user_position`) + 13 pyclasses. The `db_` prefix
 is retained on the submodule names (unlike the math submodules'
 unprefixed names) because (a) the blast radius is much larger (8 Rust
 files) and (b) `db_` functions as a functional namespace marker
@@ -21,6 +22,7 @@ from _typeshed import SupportsGetItem
 
 __all__ = [
     "CollateralPositionData",
+    "DatabaseChainReader",
     "DatabasePositionQuery",
     "DatabaseSnapshot",
     "DebtPositionData",
@@ -35,15 +37,8 @@ __all__ = [
     "analyze_aave_user_position",
     "db_backup_database",
     "db_compact_database",
-    "db_fetch_discovery_rows",
-    "db_fetch_exchange",
-    "db_fetch_exchange_by_name",
-    "db_fetch_graph_edition",
-    "db_fetch_pool_row",
     "db_heal_database",
     "db_inspect_schema_state",
-    "db_resolve_native_token_ids",
-    "db_resolve_token_ids",
     "db_schema_version",
     "db_set_exchange_active",
     "db_set_exchange_last_update_block",
@@ -84,6 +79,79 @@ class CollateralPositionData:
         """
     @property
     def scaled_balance(self, /) -> Any: ...
+
+@final
+class DatabaseChainReader:
+    """
+    A read-only chain-wide row reader over a degenbot `SQLite` DB file.
+
+    Opens its own connection (WAL, `query_only=on`) from `database_path` and
+    holds the one observation every lookup is read against; the Python
+    `DatabaseChainReader` callers construct one per chain and delegate every read
+    to it.
+    """
+    def __new__(
+        cls, /, database_path: str, chain_id: SupportsIndex, rpc_url: str
+    ) -> DatabaseChainReader:
+        """
+        `DatabaseChainReader(database_path, chain_id, rpc_url)`.
+
+        The chain observation is acquired over `rpc_url` before the database is
+        opened, so no `SQLite` connection exists while the endpoint is read.
+
+        Raises `ValueError` if the observation cannot be acquired, or if the
+        database cannot be opened at `database_path` (the refusal names the
+        path) or has an unrecognized schema.
+        """
+    def get_discovery_rows(self, /) -> list[DiscoveryPoolRow]:
+        """
+        `get_discovery_rows() -> list[DiscoveryPoolRow]`
+
+        Every candidate pool on this reader's chain, in the raw discovery order
+        (V2/V3 rows ascending by `pools.id`, then V4 rows ascending by
+        `managed_pools.id`), from one read session.
+        """
+    def get_exchange(self, /, exchange_id: SupportsIndex) -> ExchangeRow | None:
+        """
+        `get_exchange(exchange_id) -> ExchangeRow | None`
+
+        The `exchanges` row the id names when it belongs to this reader's chain,
+        else `None`: an id that resolves a row on another chain never answers
+        here.
+        """
+    def get_exchange_by_name(self, /, name: str) -> ExchangeRow | None:
+        """
+        `get_exchange_by_name(name) -> ExchangeRow | None`
+
+        The `exchanges` row this reader's chain stores under `name`, else
+        `None`.
+        """
+    def get_graph_edition(self, /) -> tuple[int, int, int, int]:
+        """
+        `get_graph_edition() -> tuple[int, int, int, int]`
+
+        `(v2v3_count, v2v3_max_id, v4_count, v4_max_id)` for this chain, from
+        one read session. The managed-pool half is scoped through its pool
+        manager's chain.
+        """
+    def get_pool_row(self, /, address: str) -> LiquidityPoolRow | None:
+        """
+        `get_pool_row(address) -> LiquidityPoolRow | None`
+
+        The `pools` row stored at `address` on this reader's chain, else
+        `None`. The address is normalized at the boundary, and the lookup is
+        chain-filtered, so the same address stored on another chain never answers.
+        """
+    def get_token_catalog(self, /) -> dict:
+        """
+        `get_token_catalog() -> dict`
+
+        Keys: `token_ids` (`{checksummed_address: id}` over this chain's token
+        rows) and `native_sentinel_ids` (`list[int]`, the chain's
+        protocol-sentinel rows in protocol order, one id per row that exists).
+        Both come from the ONE token catalog, so no caller can pair a token id
+        with a sentinel row from another cut.
+        """
 
 @final
 class DatabasePositionQuery:
@@ -581,66 +649,6 @@ def db_compact_database(path: str) -> None:
     failure, including a concurrent maintenance holder.
     """
 
-def db_fetch_discovery_rows(database_path: str, chain_id: SupportsIndex) -> list[DiscoveryPoolRow]:
-    """
-    `degenbot._ffi.db.db_fetch_discovery_rows(database_path, chain_id) -> list[DiscoveryPoolRow]`
-
-    Read every candidate pool for `chain_id` from the Rust `discovery_read`
-    surface — the V2/V3 `UNION ALL` (ascending `pools.id`) then the V4 branch
-    (ascending `managed_pools.id`). The single read that answers a general
-    token-pair discovery query without the graph seam's degree >= 2 cycle
-    filter. Read-only; raises `ValueError` on a DB/query/decode failure after
-    releasing the GIL.
-
-    # Errors
-
-    Returns `ValueError` when the database cannot be opened, queried, or a row
-    fails to decode.
-    """
-
-def db_fetch_exchange(database_path: str, exchange_id: SupportsIndex) -> ExchangeRow | None:
-    """
-    `degenbot._ffi.db.db_fetch_exchange(database_path, exchange_id) -> ExchangeRow | None`
-
-    Module-level exchange-row read by FK id. A fresh `DegenbotDb::open` per
-    call reads `last_update_block` from a fresh WAL snapshot — the stamp is
-    written by the `db_set_exchange_last_update_block` seam on its own
-    connection, so a longer-lived reader's snapshot would not see it. Mirrors
-    [`db_fetch_pool_row`] (same `database_path` + fresh-open pattern).
-    """
-
-def db_fetch_exchange_by_name(
-    database_path: str, chain_id: SupportsIndex, name: str
-) -> ExchangeRow | None:
-    """
-    `degenbot._ffi.db.db_fetch_exchange_by_name(database_path, chain_id, name)
-    -> ExchangeRow | None`
-
-    The by-name companion to [`db_fetch_exchange`] — the `(chain_id, name)`
-    lookup a caller uses to resolve the row whose `active` flag it will flip.
-    Same fresh-open read path (`DegenbotDb::open` → a fresh WAL snapshot).
-    Raises `ValueError` on a DB failure.
-    """
-
-def db_fetch_graph_edition(
-    database_path: str, chain_id: SupportsIndex
-) -> tuple[int, int, int, int]:
-    """
-    Return `(v2v3_count, v2v3_max_id, v4_count, v4_max_id)` for a chain.
-
-    The managed-pool branch is scoped through its pool manager's chain. The
-    caller owns the fail-open policy; this seam reports DB/query failures as
-    `ValueError` after releasing the GIL.
-    """
-
-def db_fetch_pool_row(
-    database_path: str, chain_id: SupportsIndex, address: str
-) -> LiquidityPoolRow | None:
-    """
-    Module-level pool-row read by `(chain_id, address)` — the typed row a
-    driver keys its own scope decision on.
-    """
-
 def db_heal_database(database_path: str) -> dict:
     """
     `degenbot._ffi.db.db_heal_database(database_path: str) -> dict`
@@ -677,30 +685,6 @@ def db_inspect_schema_state(database_path: str) -> str:
     legacy / unrecognized states). Returns one of `"legacy_alembic"`,
     `"fresh_standalone"`, `"rust_owned"`, `"unrecognized"`.
     Raises `ValueError` only on a genuine `SQLite` open/query failure.
-    """
-
-def db_resolve_native_token_ids(database_path: str, chain_id: SupportsIndex) -> list[int]:
-    """
-    Resolve the chain's PROTOCOL SENTINEL token rows to their database row
-    ids.
-
-    Returns the ids in protocol order (V4 `address(0)`, Curve all-Es), one per
-    row that exists — DISTINCT ids, never coalesced (ADR-097 D4). This is the
-    boundary resolution of the conceptual `NativeToken`: each row IS the
-    native asset in the protocol context that persists it, and a raw sentinel
-    address is never a way to spell the conceptual identity. SQLite work runs
-    with the GIL detached.
-    """
-
-def db_resolve_token_ids(
-    database_path: str, chain_id: SupportsIndex, addresses: SupportsGetItem[int, str]
-) -> dict:
-    """
-    Resolve chain-scoped ERC-20 addresses to database row ids.
-
-    Addresses are normalized to EIP-55 checksums, duplicate inputs are
-    collapsed, and missing rows are omitted from the returned dictionary.
-    SQLite open/query work runs with the GIL detached.
     """
 
 def db_schema_version() -> int:
@@ -850,6 +834,7 @@ def db_upsert_v4_pools(
 
 __all__ = [
     "CollateralPositionData",
+    "DatabaseChainReader",
     "DatabasePositionQuery",
     "DatabaseSnapshot",
     "DebtPositionData",
@@ -864,15 +849,8 @@ __all__ = [
     "analyze_aave_user_position",
     "db_backup_database",
     "db_compact_database",
-    "db_fetch_discovery_rows",
-    "db_fetch_exchange",
-    "db_fetch_exchange_by_name",
-    "db_fetch_graph_edition",
-    "db_fetch_pool_row",
     "db_heal_database",
     "db_inspect_schema_state",
-    "db_resolve_native_token_ids",
-    "db_resolve_token_ids",
     "db_schema_version",
     "db_set_exchange_active",
     "db_set_exchange_last_update_block",

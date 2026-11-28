@@ -36,9 +36,11 @@ from tests.helpers.database import (
     seed_v3_topology,
     seed_v4_topology,
 )
+from tests.helpers.fake_head_node import FakeHeadNode
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Callable, Iterator
     from typing import Any
 
 
@@ -54,6 +56,31 @@ POOL_V2 = get_checksum_address("0x" + "11" * 20)
 POOL_V3 = get_checksum_address("0x" + "22" * 20)
 POOL_MANAGER = get_checksum_address("0x" + "99" * 20)
 V4_POOL_HASH = "0x" + "cc" * 32
+
+
+@pytest.fixture
+def head_node() -> Iterator[FakeHeadNode]:
+    """The loopback endpoint discovery's read session observes the chain over."""
+    node = FakeHeadNode(chain_id=CHAIN_ID)
+    try:
+        yield node
+    finally:
+        node.close()
+
+
+@pytest.fixture(autouse=True)
+def _governed_head(
+    head_node: FakeHeadNode,
+    governed_holder: Callable[[dict[str, str]], None],
+) -> None:
+    """Point the chain's configured request endpoint at the loopback head.
+
+    Discovery reads one chain-scoped database session, and that session
+    acquires its chain observation from the configured endpoint before it opens
+    SQLite. The ambient endpoint names no reachable host, so the suite governs
+    a loopback one.
+    """
+    governed_holder({f"DEGENBOT_RPC_HTTP_CHAINID_{CHAIN_ID}": head_node.url})
 
 
 @pytest.fixture

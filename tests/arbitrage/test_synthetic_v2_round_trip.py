@@ -26,11 +26,13 @@ from degenbot.pathfinding import PathfindingRequest, PoolKind, find_paths_async,
 from degenbot.types.chain import ChainId
 from tests.helpers.database import seed_v2_topology
 from tests.helpers.erc20_factory import make_erc20
+from tests.helpers.fake_head_node import FakeHeadNode
 from tests.helpers.seam import Bot
 from tests.helpers.v2_pool_factory import make_v2_pool
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Callable, Iterator
 
     from degenbot.erc20 import Erc20Token
 
@@ -68,6 +70,30 @@ def _build_file_db(db_path: pathlib.Path) -> pathlib.Path:
         chain_id=CHAIN,
     )
     return db_path
+
+
+@pytest.fixture
+def head_node() -> Iterator[FakeHeadNode]:
+    """The loopback endpoint the boundary-token read session observes over."""
+    node = FakeHeadNode(chain_id=CHAIN)
+    try:
+        yield node
+    finally:
+        node.close()
+
+
+@pytest.fixture(autouse=True)
+def _governed_head(
+    head_node: FakeHeadNode,
+    governed_holder: Callable[[dict[str, str]], None],
+) -> None:
+    """Point the chain's configured request endpoint at the loopback head.
+
+    find_paths_async resolves its boundary token ids through one chain read
+    session, which acquires its chain observation from the configured endpoint
+    before it opens SQLite.
+    """
+    governed_holder({f"DEGENBOT_RPC_HTTP_CHAINID_{int(CHAIN)}": head_node.url})
 
 
 @pytest.fixture

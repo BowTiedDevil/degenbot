@@ -19,14 +19,16 @@ V4 wire spelling of its native currency) and in V4 execution internals
 
 from __future__ import annotations
 
+import pathlib
 from typing import TYPE_CHECKING
 
 import pytest
 
 from degenbot.checksum_cache import get_checksum_address
+from degenbot.config import resolve_http_rpc_uri
 from degenbot.constants import ZERO_ADDRESS
 from degenbot.curve.types import NATIVE_COIN_ALL_ES
-from degenbot.db import db_resolve_native_token_ids
+from degenbot.db import DatabaseChainReader
 from degenbot.erc20 import NativeToken
 from degenbot.exceptions.arbitrage import DirectionResolutionError
 from degenbot.exceptions.base import DegenbotValueError
@@ -35,6 +37,7 @@ from degenbot.pathfinding import (
     PathfindingRequest,
     PathStep,
     PoolKind,
+    _pathfinding,
     find_paths,
     resolve_directions,
 )
@@ -44,7 +47,7 @@ from tests.helpers.database import seed_v2_topology, seed_v4_topology
 from tests.helpers.erc20_factory import make_native_token
 
 if TYPE_CHECKING:
-    import pathlib
+    from collections.abc import Callable
 
     from tests.helpers.seam import Bot
 
@@ -227,7 +230,12 @@ def test_v4_curve_native_case_across_distinct_sentinel_rows(
     exactly one token object for it.
     """
 
-    sentinel_ids = db_resolve_native_token_ids(str(curve_db), CHAIN_ID)
+    catalog = DatabaseChainReader(
+        str(curve_db),
+        int(CHAIN_ID),
+        resolve_http_rpc_uri(CHAIN_ID),
+    ).get_token_catalog()
+    sentinel_ids = catalog["native_sentinel_ids"]
     assert len(sentinel_ids) == 2, "both protocol sentinel rows are recorded"
     assert len(set(sentinel_ids)) == 2, "the ids are distinct — no coalescing"
 
@@ -399,3 +407,75 @@ def test_direction_resolution_still_refuses_a_non_closing_cycle(native: NativeTo
     ]
     with pytest.raises(DirectionResolutionError):
         resolve_directions(hops, WETH_ADDRESS, WETH_ADDRESS)
+
+
+# ──────────────────────────────────────────────────────────────────
+# Boundary resolution is one token catalog, and empty input is no I/O
+# ──────────────────────────────────────────────────────────────────
+
+
+def test_empty_token_input_resolves_without_database_or_rpc(
+    governed_holder: Callable[[dict[str, str]], None],
+) -> None:
+    """An empty boundary input opens no database and dials no endpoint.
+
+    The configured endpoint is a discard port and the database path names no
+    file, so either I/O would fail loudly instead of passing silently.
+    """
+
+    governed_holder({f"DEGENBOT_RPC_HTTP_CHAINID_{int(CHAIN_ID)}": "http://127.0.0.1:9"})
+
+    assert (
+        _pathfinding._resolve_boundary_token_ids(  # ruff: ignore[private-member-access]
+            CHAIN_ID,
+            [],
+            pathlib.Path("/path/that/does/not/exist.db"),
+            "Start",
+        )
+        == []
+    )
+
+
+def test_a_mixed_boundary_resolves_both_arms_from_one_catalog(
+    reserve_db: pathlib.Path,
+    native: NativeToken,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One reader and one catalog supply the ids and the sentinel rows.
+
+    Coherence is structural: the ERC-20 id and the native sentinel ids are two
+    projections of the SAME catalog value, so no row can land in one arm and
+    miss the other. Order and deduplication are the resolver's own.
+    """
+
+    catalogs: list[dict] = []
+    owned_reader = DatabaseChainReader
+
+    class _CatalogSpy:
+        constructions = 0
+
+        def __init__(self, *_args: object) -> None:
+            type(self).constructions += 1
+
+        def get_token_catalog(self) -> dict:
+            catalog = owned_reader(
+                str(reserve_db), int(CHAIN_ID), resolve_http_rpc_uri(CHAIN_ID)
+            ).get_token_catalog()
+            catalogs.append(catalog)
+            return catalog
+
+    monkeypatch.setattr(_pathfinding, "DatabaseChainReader", _CatalogSpy)
+
+    ids = _pathfinding._resolve_boundary_token_ids(  # ruff: ignore[private-member-access]
+        CHAIN_ID,
+        [native, WETH_ADDRESS, WETH_ADDRESS.lower(), native],
+        reserve_db,
+        "Start",
+    )
+
+    assert _CatalogSpy.constructions == 1, "one reader answers the whole boundary input"
+    assert len(catalogs) == 1, "one catalog cut, never one read per arm"
+    catalog = catalogs[0]
+    assert ids == [*catalog["native_sentinel_ids"], catalog["token_ids"][WETH_ADDRESS]], (
+        "first-seen order, deduplicated, both arms from the same cut"
+    )

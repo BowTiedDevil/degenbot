@@ -121,6 +121,8 @@ def test_db_row_types_report_the_db_submodule() -> None:
         "V4PoolRowInput",
         "DatabaseSnapshot",
         "DatabasePositionQuery",
+        "DatabaseChainReader",
+        "DiscoveryPoolRow",
     )
     missing = [n for n in expected if not hasattr(db, n)]
     assert not missing, f"db submodule missing expected classes: {missing}"

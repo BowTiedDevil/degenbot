@@ -12,10 +12,11 @@
 pub mod aave;
 #[cfg(feature = "aave-updater")]
 pub mod aave_analysis;
+pub mod chain_reader;
 pub mod discovery;
 pub mod discovery_read;
+pub mod observation;
 pub mod pool_read;
-pub mod read_seams;
 pub mod snapshot;
 
 use std::path::{Path, PathBuf};
@@ -25,6 +26,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 pub use aave::PyDatabasePositionQuery;
+pub use chain_reader::PyDatabaseChainReader;
 use degenbot_db::maintenance::MaintenanceGuard;
 use degenbot_db::ops::{self, UpgradeOutcome};
 use degenbot_db::schema::RUST_SCHEMA_VERSION;
@@ -238,7 +240,8 @@ pub(crate) fn db_open_err_to_py(path: &std::path::Path, err: &degenbot_db::DbErr
 }
 
 /// The `degenbot._ffi.db` Python submodule (declarative `#[pymodule]`),
-/// registering 21 `db_*` pyfunctions + 12 pyclasses. The `db_` prefix
+/// registering 13 `db_*` pyfunctions (plus the gated
+/// `analyze_aave_user_position`) + 13 pyclasses. The `db_` prefix
 /// is retained on the submodule names (unlike the math submodules'
 /// unprefixed names) because (a) the blast radius is much larger (8 Rust
 /// files) and (b) `db_` functions as a functional namespace marker
@@ -258,25 +261,19 @@ pub mod db {
         db_schema_version, db_upgrade_database,
     };
 
-    // Pool/exchange read rows.
+    // Pool/exchange read rows and the owned chain-wide reader.
     #[pymodule_export]
     use super::aave::PyDatabasePositionQuery;
     #[pymodule_export]
-    use super::pool_read::{
-        db_fetch_exchange, db_fetch_exchange_by_name, db_fetch_pool_row, PyExchangeRow,
-        PyLiquidityPoolRow, PyPoolManagerRow,
-    };
+    use super::chain_reader::PyDatabaseChainReader;
+    #[pymodule_export]
+    use super::pool_read::{PyExchangeRow, PyLiquidityPoolRow, PyPoolManagerRow};
     #[pymodule_export]
     use super::snapshot::PyDatabaseSnapshot;
 
+    // Discovery rows: the typed candidate-pool shape the chain reader returns.
     #[pymodule_export]
-    use super::read_seams::{
-        db_fetch_graph_edition, db_resolve_native_token_ids, db_resolve_token_ids,
-    };
-
-    // Discovery read seam: the typed candidate-pool enumeration.
-    #[pymodule_export]
-    use super::discovery_read::{db_fetch_discovery_rows, PyDiscoveryPoolRow};
+    use super::discovery_read::PyDiscoveryPoolRow;
 
     // Discovery seam: upsert/write functions + the pool-row input builders.
     #[pymodule_export]

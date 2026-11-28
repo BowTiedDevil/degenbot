@@ -24,13 +24,11 @@
 
 use std::path::PathBuf;
 
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
-#[cfg(feature = "rpc")]
-use crate::chain_observation::{chain_observation_adapter, ChainObservationAdapter};
 use crate::conversion::alloy::u256_to_py;
+use crate::db::observation::acquire_observation;
 use crate::db::{db_open_err_to_py, read_err_to_py};
 use degenbot_db::aave::{AaveCollateralPositionRecord, AaveDebtPositionRecord, AaveUserRecord};
 use degenbot_db::read_session::{
@@ -156,43 +154,6 @@ impl PyDatabasePositionQuery {
         let scope = ProjectionId::aave_market(&self.database, market_id)?;
         self.db.observe(&scope, self.observation, read)
     }
-}
-
-/// Acquire the one observation a query reads against, from the production
-/// adapter the factory builds over `rpc_url`.
-///
-/// # Errors
-///
-/// `ValueError` carrying the adapter's or the observation's own message.
-#[cfg(feature = "rpc")]
-fn acquire_observation(py: Python<'_>, rpc_url: &str) -> PyResult<Observation> {
-    match chain_observation_adapter(rpc_url)
-        .map_err(|error| PyValueError::new_err(error.to_string()))?
-    {
-        ChainObservationAdapter::Available(provider) => py
-            .detach(|| crate::provider_seam::drive(Observation::acquire(&provider)))
-            .map_err(|error| PyValueError::new_err(error.to_string())),
-    }
-}
-
-/// The `rpc`-less build's answer: there is no adapter to inject, and nothing is
-/// dialed to find that out. A fabricated chain head is never a fallback.
-///
-/// # Errors
-///
-/// Always `ValueError`: this build holds no chain observation at all.
-#[cfg(not(feature = "rpc"))]
-fn acquire_observation(_py: Python<'_>, _rpc_url: &str) -> PyResult<Observation> {
-    Err(no_observation_provider())
-}
-
-/// The refusal a build with no observation provider raises.
-#[cfg(not(feature = "rpc"))]
-fn no_observation_provider() -> PyErr {
-    PyValueError::new_err(
-        "the Aave position query requires a chain observation, and this build carries no \
-         observation provider (the `rpc` feature is off)",
-    )
 }
 
 /// Build the Python dict mirroring an `AaveMarketSnapshot`.

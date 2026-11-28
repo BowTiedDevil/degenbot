@@ -172,6 +172,15 @@ pub enum ScopeError {
         scope: ProjectionId,
     },
 
+    /// A pool-family door was asked on a scope that names only a chain.
+    #[error(
+        "the pool-family read on chain {chain_id} needs a family scope, and this scope names none"
+    )]
+    ChainScopeHasNoFamily {
+        /// The chain the chain-only scope reads.
+        chain_id: i64,
+    },
+
     /// The pool reference names the other family than the session's scope, so
     /// the session holds no rows it could answer with.
     #[error("the {reference:?} pool reference is not a {family:?} pool")]

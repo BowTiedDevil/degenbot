@@ -320,19 +320,68 @@ an operator points the bot at the resolved `settings.database.path` (see
 `db_inspect_schema_state(path)` or `degenbot database inspect`. There is no
 Python function to call to create the file.
 
-For a typed read, pass the database path and chain-scoped key directly to the
-mirror. The result is a Rust-backed row, not an ORM instance:
+For a typed read, open one `DatabaseChainReader` over the file and ask it for
+the row. The result is a Rust-backed row, not an ORM instance:
 
 ```python
-from degenbot.db import db_fetch_pool_row, db_inspect_schema_state
+from degenbot.config import resolve_http_rpc_uri
+from degenbot.db import DatabaseChainReader, db_inspect_schema_state
 
 schema_state = db_inspect_schema_state(database_path)
-pool_row = db_fetch_pool_row(database_path, chain_id, pool_address)
+reader = DatabaseChainReader(database_path, chain_id, resolve_http_rpc_uri(chain_id))
+pool_row = reader.get_pool_row(pool_address)
 ```
 
 There is no `bot.db()` session API. The database schema upgrades itself at
 open, and the `degenbot.db` mirror is the only supported Python database
 interface.
+
+### Chain-wide row reads
+
+Every row read belongs to one chain, and every row read is answered from one
+read session, so the reader is constructed once per chain rather than once per
+row (ADR-112 D3/D4; M1.7f):
+
+```python
+from pathlib import Path
+
+from degenbot.config import resolve_chain_id, resolve_http_rpc_uri
+from degenbot.db import DatabaseChainReader
+
+reader = DatabaseChainReader(
+    Path("bot.db"),
+    resolve_chain_id(),
+    resolve_http_rpc_uri(resolve_chain_id()),
+)
+catalog = reader.get_token_catalog()
+```
+
+Construction acquires ONE chain observation (the latest/finalized pair) from
+`rpc_url` before the database is opened — no RPC runs inside a `SQLite`
+transaction — and every later call reuses that observation instead of minting
+one per read. A build carrying no `rpc` feature refuses loudly instead of
+fabricating a chain head, and an unopenable database reports its open with the
+path named.
+
+Each method opens one read session over a chain-only scope, so the answer is one
+coherent cut and the session's shared maintenance participation excludes
+maintenance for its lifetime:
+
+| Method | Answer |
+| --- | --- |
+| `get_discovery_rows()` | every candidate pool: the V2/V3 rows (ascending `pools.id`) then the V4 rows (ascending `managed_pools.id`), each carrying its family's detail columns |
+| `get_token_catalog()` | `{"token_ids": {checksummed_address: id}, "native_sentinel_ids": [id, ...]}` — the chain's token rows, the address index over them, and its protocol-sentinel rows (V4 `address(0)`, Curve all-Es) as DISTINCT ids in protocol order (ADR-097 D4), all from one cut |
+| `get_graph_edition()` | `(v2v3_count, v2v3_max_id, v4_count, v4_max_id)` for the chain, the managed-pool half scoped through its pool manager's chain |
+| `get_exchange(exchange_id)` | the typed `ExchangeRow`, or `None` — an id that resolves a row on another chain is not this chain's exchange |
+| `get_exchange_by_name(name)` | the chain's typed `ExchangeRow` under that name, or `None` |
+| `get_pool_row(address)` | the typed `LiquidityPoolRow` stored at the address on this chain, or `None`; the address is normalized at the boundary |
+
+There is no per-field raw read beside these: callers use the reader, and the
+row shapes it returns are the mirror's own (`DiscoveryPoolRow`,
+`ExchangeRow`, `LiquidityPoolRow`). Pathfinding and discovery both resolve
+through it — an empty boundary-token input opens no database and dials no
+endpoint, and a nonempty one resolves the ERC-20 ids and the native sentinels
+from ONE catalog so the two arms cannot come from different cuts.
 
 ### Typed read sessions and coherent aggregates
 

@@ -14,9 +14,10 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from degenbot.checksum_cache import get_checksum_address
+from degenbot.config import resolve_http_rpc_uri
 from degenbot.constants import ZERO_ADDRESS
 from degenbot.curve.types import NATIVE_COIN_ALL_ES
-from degenbot.db import db_resolve_native_token_ids, db_resolve_token_ids
+from degenbot.db import DatabaseChainReader
 from degenbot.erc20.native_token import NativeToken
 from degenbot.exceptions.base import DegenbotValueError
 from degenbot.logging import logger
@@ -172,6 +173,53 @@ class PathfindingRequest:
     allowed_intermediate_tokens: Iterable[NativeToken | ChecksummedAddress | str] | None = None
 
 
+def _boundary_catalog(
+    *,
+    chain_id: int,
+    database_path: pathlib.Path,
+    address_spellings: Sequence[ChecksummedAddress],
+    needs_native_sentinel: bool,
+    label: str,
+) -> tuple[dict[str, TokenId], list[TokenId]]:
+    """Read the one catalog cut the boundary arms resolve from.
+
+    Args:
+        chain_id: The chain whose catalog is read.
+        database_path: File-backed SQLite database the reader opens.
+        address_spellings: The ERC-20 address spellings in the input.
+        needs_native_sentinel: Whether the input names the native token.
+        label: The boundary's name, for the refusal message.
+
+    Returns:
+        The address index and the native sentinel ids (empty when the input
+        names no native token).
+
+    Raises:
+        DegenbotValueError: The native token has no protocol sentinel row.
+
+    """
+    if not address_spellings and not needs_native_sentinel:
+        return {}, []
+
+    catalog = DatabaseChainReader(
+        str(database_path),
+        chain_id,
+        resolve_http_rpc_uri(chain_id),
+    ).get_token_catalog()
+    token_ids: dict[str, TokenId] = catalog["token_ids"]
+
+    if not needs_native_sentinel:
+        return token_ids, []
+
+    sentinel_ids: list[TokenId] = catalog["native_sentinel_ids"]
+
+    if not sentinel_ids:
+        msg = f"The {label} native token has no protocol sentinel row in the database."
+        raise DegenbotValueError(message=msg)
+
+    return token_ids, sentinel_ids
+
+
 def _resolve_boundary_token_ids(
     chain_id: int,
     tokens: Iterable[NativeToken | ChecksummedAddress | str],
@@ -187,6 +235,12 @@ def _resolve_boundary_token_ids(
     conceptual token. A raw protocol sentinel address is refused loudly: it is
     one protocol's wire spelling, never a way to spell the conceptual native
     token (ADR-097 D1).
+
+    Both arms resolve from ONE ``get_token_catalog`` cut: the address index and
+    the chain's protocol-sentinel ids are one snapshot, so no sentinel row can
+    resolve one arm and miss the other. The reader is constructed only when a
+    token actually needs the database — an empty input opens no database and
+    dials no endpoint.
 
     Returns:
         The token ids in first-seen order, deduplicated.
@@ -220,19 +274,13 @@ def _resolve_boundary_token_ids(
             raise DegenbotValueError(message=msg)
         address_spellings.append(address)
 
-    resolved = (
-        db_resolve_token_ids(str(database_path), chain_id, address_spellings)
-        if address_spellings
-        else {}
+    resolved, sentinel_ids = _boundary_catalog(
+        chain_id=chain_id,
+        database_path=database_path,
+        address_spellings=address_spellings,
+        needs_native_sentinel=any(isinstance(token, NativeToken) for token in materialized),
+        label=label,
     )
-
-    sentinel_ids: list[TokenId] = []
-
-    if any(isinstance(token, NativeToken) for token in materialized):
-        sentinel_ids = list(db_resolve_native_token_ids(str(database_path), chain_id))
-        if not sentinel_ids:
-            msg = f"The {label} native token has no protocol sentinel row in the database."
-            raise DegenbotValueError(message=msg)
 
     ordered: list[TokenId] = []
 

@@ -25,8 +25,7 @@ import pytest
 from degenbot.abi import encode as abi_encode
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.db import (
-    db_fetch_exchange,
-    db_fetch_exchange_by_name,
+    DatabaseChainReader,
     db_set_exchange_active,
     db_set_exchange_last_update_block,
     db_upgrade_database,
@@ -46,10 +45,11 @@ from degenbot.updater.pool_updater_configs import (
 )
 from degenbot.utils.bytes import to_bytes
 from tests.helpers.database import sqlite_connection
+from tests.helpers.fake_head_node import FakeHeadNode
 
 if TYPE_CHECKING:
     import pathlib
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from tests.helpers.seam import ChecksummedAddress
 
@@ -206,7 +206,24 @@ def seeded_db(tmp_path: pathlib.Path) -> pathlib.Path:
     return db_path
 
 
-def test_update_v2_pools_shell_routes_through_rust(seeded_db: pathlib.Path) -> None:
+@pytest.fixture
+def node() -> Iterator[FakeHeadNode]:
+    """The loopback endpoint an exact-row read acquires its observation from."""
+    fake = FakeHeadNode(chain_id=CHAIN)
+    try:
+        yield fake
+    finally:
+        fake.close()
+
+
+def _reader(db_path: pathlib.Path, chain_id: int, node: FakeHeadNode) -> DatabaseChainReader:
+    return DatabaseChainReader(str(db_path), chain_id, node.url)
+
+
+def test_update_v2_pools_shell_routes_through_rust(
+    seeded_db: pathlib.Path,
+    node: FakeHeadNode,
+) -> None:
     """The V2 shell decodes a `PoolCreated` event + delegates to the Rust seam;
     the resulting `pools` base + `uniswap_v2_pools` detail rows match the
     expected polymorphic insert."""
@@ -222,11 +239,7 @@ def test_update_v2_pools_shell_routes_through_rust(seeded_db: pathlib.Path) -> N
         fee_denominator=1000,
     )
 
-    exchange = db_fetch_exchange_by_name(
-        database_path=str(seeded_db),
-        chain_id=CHAIN,
-        name="uniswap_v2",
-    )
+    exchange = _reader(seeded_db, CHAIN, node).get_exchange_by_name("uniswap_v2")
     assert exchange is not None
 
     update_v2_pools(
@@ -355,7 +368,10 @@ def test_update_v3_pools_shell_routes_through_rust(seeded_db: pathlib.Path) -> N
         conn.close()
 
 
-def test_update_v4_pools_shell_routes_through_rust(seeded_db: pathlib.Path) -> None:
+def test_update_v4_pools_shell_routes_through_rust(
+    seeded_db: pathlib.Path,
+    node: FakeHeadNode,
+) -> None:
     """The V4 shell resolves the manager via `exchange.factory` (no inline
     `PoolManagerTable` read) + delegates; the resulting `managed_pools` base +
     `uniswap_v4_pools` detail rows match."""
@@ -378,11 +394,7 @@ def test_update_v4_pools_shell_routes_through_rust(seeded_db: pathlib.Path) -> N
         fee_denominator=1_000_000,
     )
 
-    exchange = db_fetch_exchange_by_name(
-        database_path=str(seeded_db),
-        chain_id=CHAIN,
-        name="uniswap_v4",
-    )
+    exchange = _reader(seeded_db, CHAIN, node).get_exchange_by_name("uniswap_v4")
     assert exchange is not None
 
     update_v4_pools(
@@ -411,9 +423,12 @@ def test_update_v4_pools_shell_routes_through_rust(seeded_db: pathlib.Path) -> N
         assert connection.execute("SELECT COUNT(*) FROM pools").fetchone()[0] == 0
 
 
-def test_set_exchange_last_update_block_seam(seeded_db: pathlib.Path) -> None:
+def test_set_exchange_last_update_block_seam(
+    seeded_db: pathlib.Path,
+    node: FakeHeadNode,
+) -> None:
     """The exchange stamp routes through the Rust write seam."""
-    exchange = db_fetch_exchange_by_name(str(seeded_db), CHAIN, "uniswap_v2")
+    exchange = _reader(seeded_db, CHAIN, node).get_exchange_by_name("uniswap_v2")
     assert exchange is not None
 
     db_set_exchange_last_update_block(
@@ -423,7 +438,7 @@ def test_set_exchange_last_update_block_seam(seeded_db: pathlib.Path) -> None:
         block=99_999,
     )
 
-    stamped = db_fetch_exchange(str(seeded_db), exchange.id)
+    stamped = _reader(seeded_db, CHAIN, node).get_exchange(exchange.id)
     assert stamped is not None
     assert stamped.last_update_block == 99_999
 
@@ -432,7 +447,7 @@ def test_set_exchange_last_update_block_seam(seeded_db: pathlib.Path) -> None:
 # Exchange write substrate.
 # Round-trips the three PyO3 seams over a fresh Alembic-stamped DB:
 # `db_upsert_exchange` → `ExchangeRow` (`active=False`); `db_set_exchange_active`
-# flips active + `db_fetch_exchange` reads it back; `db_upsert_pool_manager`
+# flips active + a `DatabaseChainReader` reads it back; `db_upsert_pool_manager`
 # round-trips + is idempotent.
 
 FACTORY: ChecksummedAddress = get_checksum_address("0x" + "f" * 40)
@@ -482,11 +497,12 @@ def test_db_upsert_exchange_inserts_active_false_and_is_idempotent(
     assert row2.active is False
 
 
-def test_db_set_exchange_active_flips_and_db_fetch_exchange_reads_back(
+def test_db_set_exchange_active_flips_and_a_reader_reads_it_back(
     tmp_path: pathlib.Path,
+    node: FakeHeadNode,
 ) -> None:
-    """`db_set_exchange_active` flips active false→true→false; `db_fetch_exchange`
-    reads the flipped state back (a fresh connection → fresh WAL snapshot)."""
+    """`db_set_exchange_active` flips active false→true→false; every reader
+    read is a fresh session over a new WAL snapshot."""
     db_path = tmp_path / "exchange_active.db"
     db_upgrade_database(str(db_path))
     db_path.chmod(0o644)
@@ -505,7 +521,7 @@ def test_db_set_exchange_active_flips_and_db_fetch_exchange_reads_back(
         exchange_id=row.id,
         active=True,
     )
-    fetched = db_fetch_exchange(database_path=str(db_path), exchange_id=row.id)
+    fetched = _reader(db_path, CHAIN, node).get_exchange(row.id)
     assert fetched is not None
     assert fetched.active is True
 
@@ -514,7 +530,7 @@ def test_db_set_exchange_active_flips_and_db_fetch_exchange_reads_back(
         exchange_id=row.id,
         active=False,
     )
-    fetched = db_fetch_exchange(database_path=str(db_path), exchange_id=row.id)
+    fetched = _reader(db_path, CHAIN, node).get_exchange(row.id)
     assert fetched is not None
     assert fetched.active is False
 
@@ -593,10 +609,11 @@ def test_db_upsert_pool_manager_round_trips_and_is_idempotent(
     assert third.state_view == other_state_view
 
 
-def test_db_fetch_exchange_by_name_returns_row_and_none_when_missing(
+def test_get_exchange_by_name_returns_the_row_and_none_when_missing(
     tmp_path: pathlib.Path,
+    node: FakeHeadNode,
 ) -> None:
-    """`db_upsert_exchange` then `db_fetch_exchange_by_name` returns the row;
+    """`db_upsert_exchange` then a reader's by-name lookup returns the row;
     a missing name returns None; the lookup is scoped by chain_id."""
     db_path = tmp_path / "exchange_by_name.db"
     db_upgrade_database(str(db_path))
@@ -610,31 +627,19 @@ def test_db_fetch_exchange_by_name_returns_row_and_none_when_missing(
         deployer=None,
     )
 
-    fetched = db_fetch_exchange_by_name(
-        database_path=str(db_path),
-        chain_id=CHAIN,
-        name="uniswap_v2",
-    )
+    fetched = _reader(db_path, CHAIN, node).get_exchange_by_name("uniswap_v2")
     assert fetched is not None
     assert fetched.id == inserted.id
     assert fetched.active is False
     assert fetched.factory == FACTORY
 
     # missing name → None
-    missing = db_fetch_exchange_by_name(
-        database_path=str(db_path),
-        chain_id=CHAIN,
-        name="uniswap_v3",
-    )
-    assert missing is None
+    assert _reader(db_path, CHAIN, node).get_exchange_by_name("uniswap_v3") is None
 
     # scoped by chain_id — a different chain returns None even for the same name.
-    cross_chain = db_fetch_exchange_by_name(
-        database_path=str(db_path),
-        chain_id=8453,
-        name="uniswap_v2",
+    assert _reader(db_path, 8453, node).get_exchange_by_name("uniswap_v2") is None, (
+        "another chain stores no such name"
     )
-    assert cross_chain is None
 
 
 # ---------------------------------------------------------------------

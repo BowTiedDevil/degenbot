@@ -5,21 +5,26 @@ from __future__ import annotations
 import fcntl
 import filecmp
 import pathlib
+from typing import TYPE_CHECKING
 import subprocess  # ruff: ignore[suspicious-subprocess-import]
 import sys
 
 import pytest
 
 from degenbot.db import (
+    DatabaseChainReader,
     db_backup_database,
     db_compact_database,
-    db_fetch_exchange_by_name,
     db_heal_database,
     db_schema_version,
     db_upgrade_database,
     db_upsert_exchange,
 )
 from tests.helpers.database import sqlite_connection
+from tests.helpers.fake_head_node import FakeHeadNode
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 RUST_STAMP_TABLE = "_degenbot_db_schema_version"
 CURRENT_RUST_SCHEMA_VERSION = db_schema_version()
@@ -49,6 +54,20 @@ def _rust_stamp(db_path: pathlib.Path) -> int:
 def _roll_stamp_back(db_path: pathlib.Path, version: int) -> None:
     with sqlite_connection(db_path) as connection:
         connection.execute(f"UPDATE {RUST_STAMP_TABLE} SET schema_version = ?", (version,))
+
+
+@pytest.fixture
+def node() -> Iterator[FakeHeadNode]:
+    """The loopback endpoint an exact-row read acquires its observation from."""
+    fake = FakeHeadNode(chain_id=1)
+    try:
+        yield fake
+    finally:
+        fake.close()
+
+
+def _reader(db_path: pathlib.Path, node: FakeHeadNode) -> DatabaseChainReader:
+    return DatabaseChainReader(str(db_path), 1, node.url)
 
 
 def _maintenance_lock_path(db_path: pathlib.Path) -> pathlib.Path:
@@ -135,13 +154,14 @@ def test_upgrade_on_a_stale_rust_owned_db_migrates(tmp_path: pathlib.Path):
 
 def test_open_of_a_stale_rust_owned_db_refuses_migration_required(
     tmp_path: pathlib.Path,
+    node: FakeHeadNode,
 ):
     db_path = tmp_path / "refuse.db"
     db_upgrade_database(str(db_path))
     _roll_stamp_back(db_path, 1)
 
     with pytest.raises(ValueError, match="requires migration"):
-        db_fetch_exchange_by_name(str(db_path), 1, "uniswap_v2")
+        _reader(db_path, node)
 
     assert _rust_stamp(db_path) == 1, "the refusing open wrote nothing"
 
@@ -167,7 +187,10 @@ def test_upgrade_refuses_while_the_maintenance_fence_is_held(
     assert lock_path.exists(), "the fence file is never unlinked"
 
 
-def test_heal_round_trips_through_seam(tmp_path: pathlib.Path) -> None:
+def test_heal_round_trips_through_seam(
+    tmp_path: pathlib.Path,
+    node: FakeHeadNode,
+) -> None:
 
     db_path = tmp_path / "heal.db"
     db_upgrade_database(str(db_path))
@@ -190,7 +213,7 @@ def test_heal_round_trips_through_seam(tmp_path: pathlib.Path) -> None:
     assert "alembic_version" in _tables(backup)
     assert "alembic_version" not in _tables(db_path)
 
-    fetched = db_fetch_exchange_by_name(str(db_path), 1, "uniswap_v2")
+    fetched = _reader(db_path, node).get_exchange_by_name("uniswap_v2")
     assert fetched is not None
     assert fetched.id == row.id
 

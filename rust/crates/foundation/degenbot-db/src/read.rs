@@ -178,6 +178,19 @@ impl DegenbotDb {
         exchange_id: i64,
     ) -> Result<Option<crate::rows::ExchangeRow>, DbError> {
         let conn = self.lock();
+        Self::fetch_exchange_on_conn(&conn, exchange_id)
+    }
+
+    /// The single-transaction-bound variant of [`Self::fetch_exchange`], for a
+    /// read session's one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as the `&self` wrapper variant.
+    pub fn fetch_exchange_on_conn(
+        conn: &rusqlite::Connection,
+        exchange_id: i64,
+    ) -> Result<Option<crate::rows::ExchangeRow>, DbError> {
         let mut stmt = conn.prepare(
             "SELECT id, chain_id, name, active, last_update_block, factory, deployer \
              FROM exchanges WHERE id = ?1",
@@ -206,6 +219,20 @@ impl DegenbotDb {
         name: &str,
     ) -> Result<Option<crate::rows::ExchangeRow>, DbError> {
         let conn = self.lock();
+        Self::fetch_exchange_by_name_on_conn(&conn, chain_id, name)
+    }
+
+    /// The single-transaction-bound variant of
+    /// [`Self::fetch_exchange_by_name`], for a read session's one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as the `&self` wrapper variant.
+    pub fn fetch_exchange_by_name_on_conn(
+        conn: &rusqlite::Connection,
+        chain_id: i64,
+        name: &str,
+    ) -> Result<Option<crate::rows::ExchangeRow>, DbError> {
         let mut stmt = conn.prepare(
             "SELECT id, chain_id, name, active, last_update_block, factory, deployer \
              FROM exchanges WHERE chain_id = ?1 AND name = ?2",
@@ -514,6 +541,19 @@ impl DegenbotDb {
     /// Returns [`DbError::Sqlite`] when either aggregate query fails.
     pub fn fetch_graph_edition(&self, chain_id: i64) -> Result<GraphEdition, DbError> {
         let conn = self.lock();
+        Self::fetch_graph_edition_on_conn(&conn, chain_id)
+    }
+
+    /// The single-transaction-bound variant of [`Self::fetch_graph_edition`],
+    /// for a read session's one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Same error conditions as the `&self` wrapper variant.
+    pub fn fetch_graph_edition_on_conn(
+        conn: &rusqlite::Connection,
+        chain_id: i64,
+    ) -> Result<GraphEdition, DbError> {
         let (v2v3_count, v2v3_max_id) = conn.query_row(
             &format!("SELECT count(*), COALESCE(max(id), 0) FROM {POOLS} WHERE chain = ?1"),
             rusqlite::params![chain_id],

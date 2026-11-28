@@ -18,15 +18,20 @@ data, then builds exactly one.
 Seam note
 ---------
 
-This module is built on the exposed **database discovery read**:
-``degenbot.db.db_fetch_discovery_rows`` — the Python seam over the Rust
-``degenbot_db::discovery_read`` rows (``DiscoveryPoolRow``). One DB read
-enumerates every candidate pool for a chain, each row carrying the base pool
-row, the two token rows (addresses + ids), the owning exchange row (factory),
-and the per-family detail columns (fees, ``tick_spacing``, Aerodrome ``stable``,
-the liquidity-update marker). :func:`pools_for_tokens` projects the token-pair
-query from that read, so every :class:`PoolRef` kind param is populated from the
-database and no degree >= 2 cycle filter applies.
+This module is built on the owned **database chain reader**:
+``degenbot.db.DatabaseChainReader.get_discovery_rows`` — the read session door
+over the Rust ``degenbot_db::discovery_read`` rows (``DiscoveryPoolRow``). One
+session enumerates every candidate pool for a chain, each row carrying the base
+pool row, the two token rows (addresses + ids), the owning exchange row
+(factory), and the per-family detail columns (fees, ``tick_spacing``, Aerodrome
+``stable``, the liquidity-update marker). :func:`pools_for_tokens` projects the
+token-pair query from that read, so every :class:`PoolRef` kind param is
+populated from the database and no degree >= 2 cycle filter applies.
+
+The rows come from one chain-scoped read session, which acquires its chain
+observation from the chain's configured endpoint (``resolve_http_rpc_uri``)
+before it opens ``SQLite``: discovery is a database question, and the session
+names the chain it is answered for.
 
 The graph-edge seam (``degenbot.pathfinding.build_path_graph`` over
 ``fetch_path_graph_edges``) is a different read: it carries only identity
@@ -40,7 +45,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from degenbot.checksum_cache import get_checksum_address
-from degenbot.db import db_fetch_discovery_rows
+from degenbot.config import resolve_http_rpc_uri
+from degenbot.db import DatabaseChainReader
 from degenbot.pathfinding import ALL_POOL_KINDS, FAMILY_TAG_TO_POOL_KIND, PoolKind
 
 if TYPE_CHECKING:
@@ -122,7 +128,7 @@ def _ref_from_row(row: DiscoveryPoolRow) -> PoolRef:
 
     Args:
         row: One ``degenbot.db.DiscoveryPoolRow`` from
-            :func:`~degenbot.db.db_fetch_discovery_rows`.
+            ``DatabaseChainReader.get_discovery_rows``.
 
     Returns:
         The identity view for the row's pool, every field populated.
@@ -161,12 +167,13 @@ def pools_for_tokens(
 ) -> list[PoolRef]:
     """Discover the pools that trade a token pair, as inert identity refs.
 
-    One database read (the exposed ``db_fetch_discovery_rows`` seam over the
-    Rust ``degenbot_db::discovery_read`` rows) enumerates the chain's candidate
-    pools; the rows whose token pair matches are projected into refs, ordered by
-    :attr:`PoolRef.graph_id` for a stable view. Nothing is constructed, and no
-    degree >= 2 cycle filter applies — a token pair whose tokens each appear in
-    a single pool still discovers.
+    One database read (the ``DatabaseChainReader.get_discovery_rows`` door
+    over the Rust ``degenbot_db::discovery_read`` rows, through one chain read
+    session) enumerates the chain's candidate pools; the rows whose token pair
+    matches are projected into refs, ordered by :attr:`PoolRef.graph_id` for a
+    stable view. Nothing is constructed, and no degree >= 2 cycle filter
+    applies — a token pair whose tokens each appear in a single pool still
+    discovers.
 
     The three-layer ladder the caller composes (see the module docstring):
     discovery *finds* (this function), the registry *remembers*
@@ -187,9 +194,10 @@ def pools_for_tokens(
     """
     wanted = {get_checksum_address(token_a), get_checksum_address(token_b)}
     allowed = set(pool_kinds) if pool_kinds is not None else set(ALL_POOL_KINDS)
+    reader = DatabaseChainReader(str(database_path), chain_id, resolve_http_rpc_uri(chain_id))
     refs = [
         _ref_from_row(row)
-        for row in db_fetch_discovery_rows(str(database_path), chain_id)
+        for row in reader.get_discovery_rows()
         if {row.token0, row.token1} == wanted and FAMILY_TAG_TO_POOL_KIND[row.family] in allowed
     ]
     refs.sort(key=lambda ref: ref.graph_id)
