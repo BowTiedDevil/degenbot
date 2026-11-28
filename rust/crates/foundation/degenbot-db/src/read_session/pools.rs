@@ -11,6 +11,7 @@
 //! drift.
 
 use alloy::primitives::{Address, B256};
+use rusqlite::Connection;
 
 use crate::read_session::{Observe, ReadError, ReadSession};
 use crate::snapshot::{
@@ -113,33 +114,41 @@ impl ReadSession<'_, Observe> {
     ///
     /// [`ReadError::Db`] when a query fails or a stored column does not decode.
     pub fn pool_snapshot(&self, pool: &PoolRef) -> Result<Option<PoolSnapshot>, ReadError> {
-        let liquidity = match pool {
-            PoolRef::V3(address) => fetch_liquidity_map_on_conn(&self.transaction, *address)?,
-            PoolRef::V4 {
-                pool_manager,
-                pool_hash,
-            } => fetch_liquidity_map_v4_on_conn(&self.transaction, *pool_manager, *pool_hash)?,
-        };
-        let Some(liquidity) = liquidity else {
-            return Ok(None);
-        };
-        let update_block = match pool {
-            PoolRef::V3(address) => {
-                fetch_liquidity_update_block_on_conn(&self.transaction, *address)?
-            }
-            PoolRef::V4 {
-                pool_manager,
-                pool_hash,
-            } => fetch_liquidity_update_block_v4_on_conn(
-                &self.transaction,
-                *pool_manager,
-                *pool_hash,
-            )?,
-        };
-        Ok(Some(PoolSnapshot {
-            pool: pool.clone(),
-            update_block,
-            liquidity,
-        }))
+        pool_snapshot_on(&self.transaction, pool)
     }
+}
+
+/// The one `PoolSnapshot` body: both read classes (the closure-scoped session
+/// and the [`crate::held_read::HeldRead`] holder) run this, so the admitted
+/// value cannot drift between them.
+///
+/// # Errors
+///
+/// [`ReadError::Db`] when a query fails or a stored column does not decode.
+pub(crate) fn pool_snapshot_on(
+    connection: &Connection,
+    pool: &PoolRef,
+) -> Result<Option<PoolSnapshot>, ReadError> {
+    let liquidity = match pool {
+        PoolRef::V3(address) => fetch_liquidity_map_on_conn(connection, *address)?,
+        PoolRef::V4 {
+            pool_manager,
+            pool_hash,
+        } => fetch_liquidity_map_v4_on_conn(connection, *pool_manager, *pool_hash)?,
+    };
+    let Some(liquidity) = liquidity else {
+        return Ok(None);
+    };
+    let update_block = match pool {
+        PoolRef::V3(address) => fetch_liquidity_update_block_on_conn(connection, *address)?,
+        PoolRef::V4 {
+            pool_manager,
+            pool_hash,
+        } => fetch_liquidity_update_block_v4_on_conn(connection, *pool_manager, *pool_hash)?,
+    };
+    Ok(Some(PoolSnapshot {
+        pool: pool.clone(),
+        update_block,
+        liquidity,
+    }))
 }

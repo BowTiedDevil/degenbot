@@ -275,6 +275,12 @@ pub enum ReadError {
     #[error(transparent)]
     Scope(#[from] ScopeError),
 
+    /// A door was asked on a held read whose frozen cut is closing or already
+    /// released. The transaction is no longer the fenced, frozen view its doors
+    /// promise, so the door refuses instead of reading live unfenced state.
+    #[error("the held read is closed")]
+    HeldReadClosed,
+
     /// The evidence is older than the policy's bound. The policy reads the
     /// scope's status first, so this refusal carries the snapshot the stale
     /// evidence would have judged.

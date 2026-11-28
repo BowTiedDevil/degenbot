@@ -652,3 +652,29 @@ impl TickMapDb for DegenbotDb {
         DegenbotDb::fetch_liquidity_update_block_v4(self, pool_manager, pool_id_hash)
     }
 }
+/// The snapshot seed block `S = min(newest_update_block(V3), newest_update_block(V4))`
+/// over a chain's two exchange families, ignoring a family with no stamp.
+/// `None` when neither family carries one (the cold-start path).
+///
+/// The one clamp every seed reader shares: the typed held read's
+/// [`crate::held_read::HeldRead::snapshot_seed_block`] door and the raw
+/// `TickMapDb` path a standalone consumer drives.
+///
+/// # Errors
+///
+/// [`DbError::Decode`] when a `last_update_block` is negative — `SQLite`
+/// stores block numbers as signed `i64` while on-chain block numbers are
+/// non-negative, so a negative stamp is invalid DB state.
+pub fn seed_block(v3: Option<i64>, v4: Option<i64>) -> Result<Option<u64>, DbError> {
+    let newest = match (v3, v4) {
+        (Some(v3), Some(v4)) => Some(v3.min(v4)),
+        (Some(v3), None) => Some(v3),
+        (None, Some(v4)) => Some(v4),
+        (None, None) => None,
+    };
+    newest
+        .map(|block| {
+            u64::try_from(block).map_err(|_| DbError::Decode("negative block number".into()))
+        })
+        .transpose()
+}

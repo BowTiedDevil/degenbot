@@ -3,6 +3,7 @@
 use hashbrown::HashSet;
 
 use degenbot_pathfinding::PoolKind;
+use rusqlite::Connection;
 
 use crate::pathfinding::{
     fetch_path_graph_edges_on_conn, fetch_tokens_with_min_degree_on_conn, PathEdge, PathGraphData,
@@ -95,17 +96,28 @@ impl ReadSession<'_, Observe> {
         pool_kinds: &[PoolKind],
         min_degree: u32,
     ) -> Result<PathGraph, ReadError> {
-        let data = fetch_path_graph_edges_on_conn(&self.transaction, chain_id, pool_kinds)?;
-        let candidate_tokens = fetch_tokens_with_min_degree_on_conn(
-            &self.transaction,
-            chain_id,
-            min_degree,
-            pool_kinds,
-        )?;
-        Ok(PathGraph {
-            chain_id,
-            data,
-            candidate_tokens,
-        })
+        path_graph_on(&self.transaction, chain_id, pool_kinds, min_degree)
     }
+}
+
+/// The one `PathGraph` body shared by both read classes.
+///
+/// # Errors
+///
+/// [`ReadError::Db`] when a query fails, a stored column does not decode, or a
+/// `pools.kind` is outside the vocabulary the graph can represent.
+pub(crate) fn path_graph_on(
+    connection: &Connection,
+    chain_id: i64,
+    pool_kinds: &[PoolKind],
+    min_degree: u32,
+) -> Result<PathGraph, ReadError> {
+    let data = fetch_path_graph_edges_on_conn(connection, chain_id, pool_kinds)?;
+    let candidate_tokens =
+        fetch_tokens_with_min_degree_on_conn(connection, chain_id, min_degree, pool_kinds)?;
+    Ok(PathGraph {
+        chain_id,
+        data,
+        candidate_tokens,
+    })
 }

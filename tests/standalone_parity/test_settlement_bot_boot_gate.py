@@ -29,10 +29,17 @@ and assert the real Python decision does not match it.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import shutil
+import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from tests.helpers.seam import Bot, PathGraph, PoolKind, build_path_graph
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 _FIXTURE_DIR = Path(__file__).parent / "fixtures"
 _ORACLE_PATH = _FIXTURE_DIR / "settlement_bot_boot.json"
@@ -53,21 +60,40 @@ def _load_oracle() -> dict:
         return json.load(handle)
 
 
+@contextlib.contextmanager
+def _fixture_db_copy() -> Generator[Path, None, None]:
+    """A throwaway copy of the committed parity fixture.
+
+    A snapshot load takes the database's shared maintenance participation, which
+    creates a lock file beside the file, so the frozen fixture is never opened in
+    place. The copy lives exactly as long as the probe that reads it.
+    """
+    with tempfile.TemporaryDirectory(prefix="degenbot-parity-boot-") as directory:
+        copy = Path(directory) / _DB_PATH.name
+        shutil.copy2(_DB_PATH, copy)
+        yield copy
+
+
 def _python_seed_block() -> int | None:
     """The Python driver's snapshot seed block against the fixture DB."""
-    bot = Bot(1)
-    bot.load_snapshot_from_db(str(_DB_PATH), 1)
-    return bot.snapshot_seed_block
+    with _fixture_db_copy() as database:
+        bot = Bot(1)
+        bot.load_snapshot_from_db(str(database), 1)
+        try:
+            return bot.snapshot_seed_block
+        finally:
+            bot.close_snapshot_tx()
 
 
 def _python_graph() -> PathGraph:
     """The Python driver's candidate-pool graph against the fixture DB."""
-    return build_path_graph(
-        database_path=str(_DB_PATH),
-        chain_id=_DISCOVERY_CHAIN_ID,
-        pool_kinds={PoolKind.V2, PoolKind.V3, PoolKind.V4},
-        allowed_intermediate_token_ids=None,
-    )
+    with _fixture_db_copy() as database:
+        return build_path_graph(
+            database_path=str(database),
+            chain_id=_DISCOVERY_CHAIN_ID,
+            pool_kinds={PoolKind.V2, PoolKind.V3, PoolKind.V4},
+            allowed_intermediate_token_ids=None,
+        )
 
 
 def test_python_consumer_boot_decisions_match_shared_oracle() -> None:

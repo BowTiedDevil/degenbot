@@ -723,18 +723,17 @@ fn chain_id_i64(chain_id: u64) -> Result<i64, CrawlConfigError> {
 /// The tick-map arm: a handle SOURCE, asked once per unit.
 ///
 /// A head-stamped V3/V4 construction seeds its tick map from ONE long-lived
-/// snapshot handle — the process holds it, arms it at the snapshot load, and
-/// commits the read transaction when registration finishes. The crawl is a
-/// second caller of that handle, never a second owner: it asks this arm for a
-/// handle at the moment a unit runs and drops it when the unit resolves, exactly
-/// as the retired Python pipeline asked `PyBot::db_handle()` per use. A crawl
-/// that instead held its own clone for the run's life would pin the read
-/// transaction past the close (the close's own canary names that clone), and it
-/// could never observe the close: every unit would keep reading a stale DB view.
+/// frozen DB cut — the process opens it at the snapshot load and releases the
+/// read transaction when registration finishes. The crawl is a second reader of
+/// that cut, never a second owner: it asks this arm for a tracked holder at the
+/// moment a unit runs and drops it when the unit resolves. A crawl that instead
+/// held its own holder for the run's life would pin the read transaction past
+/// the close — the close would drain on it and then refuse loudly — and it could
+/// never observe the close: every unit would keep reading a stale DB view.
 ///
 /// With a source in place the close is the arm's own edge — once the owner
-/// withdraws the handle, every later ask answers `None` and construction takes
-/// the no-DB arm (chain reads).
+/// stops admitting holders, every later ask answers `None` and construction
+/// takes the no-DB arm (chain reads).
 pub trait SnapshotArm: Send + Sync {
     /// The handle for one use, or `None` when the arm is closed.
     fn acquire(&self) -> Option<Arc<dyn TickMapDb>>;

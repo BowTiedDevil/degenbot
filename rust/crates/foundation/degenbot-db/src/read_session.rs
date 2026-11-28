@@ -125,6 +125,12 @@ pub use provider::{FinalityFacts, ObservationError, ObservationFacts, Observatio
 pub use status::ScopeStatus;
 pub use tokens::TokenCatalog;
 
+pub(crate) use construction::pool_construction_input_on;
+pub(crate) use exchange::exchange_statuses_on;
+pub(crate) use path_graph::path_graph_on;
+pub(crate) use pools::pool_snapshot_on;
+pub(crate) use tokens::token_catalog_on;
+
 use std::marker::PhantomData;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -407,7 +413,7 @@ fn refuse_stale_evidence<P: Policy>(
     Ok(status)
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| {

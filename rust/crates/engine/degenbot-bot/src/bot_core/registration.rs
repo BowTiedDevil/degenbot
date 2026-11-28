@@ -12,9 +12,10 @@
 //! - PRG-1: the single-flight build table stays on the shell (`PyBot`);
 //!   these functions take what they need as parameters and never touch
 //!   flight state.
-//! - The retained `SnapshotDb` handle is borrowed (`&dyn TickMapDb`) by the
-//!   `assemble_*` entry points — the shell clones its `PyBot.db` Arc and
-//!   passes the borrow, so the shared frozen-WAL-snapshot read is unchanged.
+//! - A tracked holder of the process's frozen DB cut is borrowed
+//!   (`&dyn TickMapDb`) by the `assemble_*` entry points — the shell asks its
+//!   `PyBot.db` slot for a holder and passes the borrow, so the shared frozen
+//!   WAL cut is unchanged.
 
 use alloy::primitives::Address;
 use degenbot_pools::TickWordSource;
@@ -605,8 +606,8 @@ impl Bot {
 
     /// Assemble a V3 pool's tick map with the `Db → Chain` precedence
     /// (Decision 6 (B)) and normalize a hit into [`TickRow`] rows — the
-    /// entry point the shell's `assemble_v3_tick_map` method drives with the
-    /// retained `SnapshotDb` borrow (`&dyn TickMapDb`; no `BotState` guard
+    /// entry point the shell's `assemble_v3_tick_map` method drives with a
+    /// tracked holder of the held read (`&dyn TickMapDb`; no `BotState` guard
     /// is held across the read, and the GIL release stays at the shell).
     ///
     /// # Errors

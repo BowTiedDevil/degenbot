@@ -19,8 +19,13 @@
 //! read tx freezes the view across concurrent writer commits + releases on
 //! commit.
 //!
-//! Owned (not borrowing): `PyBot` stores an `Arc<SnapshotDb>` alongside the
-//! `Arc<Bot>` — no self-referential lifetime. `Send + Sync` via the `Mutex`.
+//! This is the RAW held-transaction handle: its `fetch_*` doors answer the
+//! unaggregated shapes and its `TickMapDb` impl is the assembler-facing seam.
+//! A consumer that needs coherent typed values — and a holder lifecycle the
+//! close can actually drain — uses `crate::held_read::HeldRead` instead.
+//!
+//! Owned (not borrowing): a consumer stores an `Arc<SnapshotDb>` alongside its
+//! own handle — no self-referential lifetime. `Send + Sync` via the `Mutex`.
 
 use std::path::Path;
 
@@ -54,24 +59,6 @@ use alloy::primitives::{Address, B256};
 /// of `build_paths`) so the WAL can checkpoint.
 pub struct SnapshotDb {
     conn: Mutex<Connection>,
-}
-
-/// Report from [`SnapshotDb::close_with_canary`] — the operator-discipline
-/// canary. `advanced == true` means the DB advanced
-/// between bot startup (the held-tx snapshot `s_snapshot`) and end-of-
-/// `build_paths` (the fresh post-commit re-read `s_live`) — the
-/// `pool_updater` committed concurrently with startup. Correctness was
-/// already preserved by the held tx; the canary only surfaces the violation.
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
-pub struct CanaryReport {
-    /// The snapshot seed block `S` captured inside the held tx (read at bot
-    /// startup). `None` if no snapshot was loaded (cold-start).
-    pub s_snapshot: Option<u64>,
-    /// The live newest-update block re-read after `COMMIT` (the live DB
-    /// state at end-of-`build_paths`).
-    pub s_live: Option<u64>,
-    /// `true` iff `s_live > s_snapshot` (the DB advanced during startup).
-    pub advanced: bool,
 }
 
 impl SnapshotDb {
@@ -122,22 +109,10 @@ impl SnapshotDb {
         Ok(conn)
     }
 
-    /// PRAGMAs + the schema gate + `query_only=on` + `BEGIN`. The gate runs
-    /// with `auto_heal = false`, so an Alembic-marked DB opens
-    /// [`SchemaState::LegacyAlembic`] and nothing is written. Mirrors
-    /// `DegenbotDb`'s open tail then issues the held read tx.
+    /// PRAGMAs + the schema gate + `query_only=on` + `BEGIN` — the one held
+    /// read open both this raw handle and [`crate::held_read::HeldRead`] use.
     fn finish_open(path: &Path) -> Result<(Connection, SchemaState), DbError> {
-        let (conn, state) = ensure_schema_at_open(path, false, Self::open_primed)?;
-        conn.pragma_update(None, "query_only", "on")?;
-        // Begin the held deferred read tx. `query_only=on` blocks
-        // INSERT/UPDATE/DELETE but NOT transaction control (BEGIN/COMMIT) —
-        // verified by `tests/wal_snapshot_isolation.rs`. The snapshot is
-        // established at the first SELECT inside (deferred behavior).
-        conn.execute_batch("BEGIN;")?;
-        match state {
-            SchemaState::Unrecognized => Err(DbError::UnrecognizedSchema),
-            other => Ok((conn, other)),
-        }
+        open_held_connection(path)
     }
 
     /// Commit the held read transaction + consume the handle. Releases the
@@ -150,59 +125,6 @@ impl SnapshotDb {
         let conn = self.conn.into_inner();
         conn.execute_batch("COMMIT;")?;
         Ok(())
-    }
-
-    /// Commit the held read tx, then re-read `S_live =
-    /// min(fetch_newest_update_block(V3), V4)` on the same connection (now
-    /// in autocommit mode — the held snapshot was released by `COMMIT`, so
-    /// the next `SELECT` sees the live DB). Returns a [`CanaryReport`]
-    /// flagging whether the DB advanced during startup (`s_live >
-    /// s_snapshot`) — the operator-discipline canary.
-    ///
-    /// Correctness was already preserved by the held tx (every per-pool read
-    /// during `build_paths` shared the frozen `s_snapshot` cut); the canary
-    /// only surfaces that the `pool_updater` committed concurrently with
-    /// startup — a discipline violation an operator may want to know about.
-    /// The caller logs/acts on `report.advanced`.
-    ///
-    /// # Errors
-    ///
-    /// [`DbError::Sqlite`] if the `COMMIT` or the post-commit re-read fails, or
-    /// [`DbError::Decode`] when a `last_update_block` is negative (invalid DB
-    /// state — `SQLite` stores block numbers as signed `i64`, on-chain block
-    /// numbers are non-negative).
-    pub fn close_with_canary(
-        self,
-        s_snapshot: Option<u64>,
-        chain: i64,
-    ) -> Result<CanaryReport, DbError> {
-        let conn = self.conn.into_inner();
-        conn.execute_batch("COMMIT;")?;
-        // Re-read in a fresh autocommit tx — snapshot released by COMMIT.
-        let now_v3 = fetch_newest_update_block_on_conn(&conn, chain, ExchangeFamily::V3)?;
-        let now_v4 = fetch_newest_update_block_on_conn(&conn, chain, ExchangeFamily::V4)?;
-        let s_live = match (now_v3, now_v4) {
-            (Some(v3), Some(v4)) => Some(
-                u64::try_from(v3.min(v4))
-                    .map_err(|_| DbError::Decode("negative block number".into()))?,
-            ),
-            (Some(v3), None) => Some(
-                u64::try_from(v3).map_err(|_| DbError::Decode("negative block number".into()))?,
-            ),
-            (None, Some(v4)) => Some(
-                u64::try_from(v4).map_err(|_| DbError::Decode("negative block number".into()))?,
-            ),
-            (None, None) => None,
-        };
-        let advanced = match (s_snapshot, s_live) {
-            (Some(snap), Some(live)) => live > snap,
-            _ => false,
-        };
-        Ok(CanaryReport {
-            s_snapshot,
-            s_live,
-            advanced,
-        })
     }
 
     /// Read every candidate pool for `chain_id` inside the held deferred read
@@ -219,6 +141,28 @@ impl SnapshotDb {
     /// Lock the underlying connection (for the `_on_conn` free functions).
     fn lock(&self) -> parking_lot::MutexGuard<'_, Connection> {
         self.conn.lock()
+    }
+}
+
+/// A connection to `path` with the open PRAGMAs applied, the schema gate run
+/// (never healing), `query_only=on` set, and one deferred read transaction
+/// begun — the shared open for both raw held-tx handles ([`SnapshotDb`]) and the
+/// typed [`crate::held_read::HeldRead`].
+///
+/// # Errors
+///
+/// [`DbError::Sqlite`] on a connection/PRAGMA/DDL failure and
+/// [`DbError::UnrecognizedSchema`] for an unrecognized file.
+pub(crate) fn open_held_connection(path: &Path) -> Result<(Connection, SchemaState), DbError> {
+    let (conn, state) = ensure_schema_at_open(path, false, SnapshotDb::open_primed)?;
+    conn.pragma_update(None, "query_only", "on")?;
+    // `query_only=on` blocks INSERT/UPDATE/DELETE but NOT transaction control
+    // (BEGIN/COMMIT) — verified by `tests/wal_snapshot_isolation.rs`. The
+    // snapshot is established at the first SELECT inside (deferred behavior).
+    conn.execute_batch("BEGIN;")?;
+    match state {
+        SchemaState::Unrecognized => Err(DbError::UnrecognizedSchema),
+        other => Ok((conn, other)),
     }
 }
 

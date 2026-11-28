@@ -1,11 +1,16 @@
 //! The coherent pool-construction input one chain's read transaction sees.
 
+use std::path::Path;
+
+use rusqlite::Connection;
+
 use crate::discovery_read::{fetch_discovery_rows_on_conn, DiscoveryPoolRow};
 use crate::read_session::error::ScopeError;
-use crate::read_session::exchange::ExchangeStatuses;
-use crate::read_session::tokens::TokenCatalog;
-use crate::read_session::{Observe, ReadError, ReadSession};
+use crate::read_session::exchange::{exchange_statuses_on, ExchangeStatuses};
+use crate::read_session::tokens::{token_catalog_on, TokenCatalog};
+use crate::read_session::{Observation, Observe, ReadError, ReadSession};
 use crate::sync::identity::{ProjectionFamily, ProjectionId};
+use crate::sync::registry::RunRegistry;
 
 /// One chain's complete construction input: the discovered candidate rows, the
 /// token catalog they resolve against, and the exact status of every
@@ -73,29 +78,66 @@ impl ReadSession<'_, Observe> {
         chain_id: i64,
         exchange_scopes: &[ProjectionId],
     ) -> Result<PoolConstructionInput, ReadError> {
-        for scope in exchange_scopes {
-            if let ProjectionFamily::PoolExchange {
-                chain_id: scope_chain,
-                ..
-            } = scope.family()
-            {
-                if scope_chain != chain_id {
-                    return Err(ScopeError::ForeignChain {
-                        chain_id,
-                        scope: scope.clone(),
-                    }
-                    .into());
+        pool_construction_input_on(
+            &self.transaction,
+            &self.registry,
+            self.scope().database(),
+            chain_id,
+            exchange_scopes,
+            self.observation(),
+            self.now_ms,
+        )
+    }
+}
+
+/// The one construction-input body shared by both read classes: the row set,
+/// the token catalog, and the exact status of every requested scope, all read
+/// through `connection`'s one transaction.
+///
+/// # Errors
+///
+/// [`ReadError::Scope`] when a scope is foreign to `database`, is not a pool
+/// exchange, or names another chain, [`ReadError::Sync`] when a registry read or
+/// fence probe fails, and [`ReadError::Db`] when a discovery or token query
+/// fails.
+pub(crate) fn pool_construction_input_on(
+    connection: &Connection,
+    registry: &RunRegistry,
+    database: &Path,
+    chain_id: i64,
+    exchange_scopes: &[ProjectionId],
+    observation: Observation,
+    now_ms: i64,
+) -> Result<PoolConstructionInput, ReadError> {
+    for scope in exchange_scopes {
+        if let ProjectionFamily::PoolExchange {
+            chain_id: scope_chain,
+            ..
+        } = scope.family()
+        {
+            if scope_chain != chain_id {
+                return Err(ScopeError::ForeignChain {
+                    chain_id,
+                    scope: scope.clone(),
                 }
+                .into());
             }
         }
-        let exchanges = self.exchange_statuses(exchange_scopes)?;
-        let discovery = fetch_discovery_rows_on_conn(&self.transaction, chain_id)?;
-        let tokens = self.token_catalog(chain_id)?;
-        Ok(PoolConstructionInput {
-            chain_id,
-            discovery,
-            tokens,
-            exchanges,
-        })
     }
+    let exchanges = exchange_statuses_on(
+        connection,
+        registry,
+        database,
+        exchange_scopes,
+        observation,
+        now_ms,
+    )?;
+    let discovery = fetch_discovery_rows_on_conn(connection, chain_id)?;
+    let tokens = token_catalog_on(connection, chain_id)?;
+    Ok(PoolConstructionInput {
+        chain_id,
+        discovery,
+        tokens,
+        exchanges,
+    })
 }

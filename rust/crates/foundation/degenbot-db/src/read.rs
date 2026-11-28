@@ -42,6 +42,37 @@ impl ExchangeFamily {
     }
 }
 
+/// Both exchange families' newest `exchanges.last_update_block`, read in one
+/// transaction: the coherent stamp pair a snapshot-seed decision and the
+/// per-family clock door both spend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExchangeClocks {
+    /// The newest `last_update_block` across the chain's V3-family exchanges.
+    pub v3: Option<i64>,
+    /// The newest `last_update_block` across the chain's V4-family exchanges.
+    pub v4: Option<i64>,
+}
+
+impl ExchangeClocks {
+    /// The newest stamp of one family.
+    #[must_use]
+    pub const fn newest(&self, family: ExchangeFamily) -> Option<i64> {
+        match family {
+            ExchangeFamily::V3 => self.v3,
+            ExchangeFamily::V4 => self.v4,
+        }
+    }
+
+    /// The snapshot seed block `S = min(V3, V4)` these clocks admit.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Decode`] when a stamp is negative (invalid DB state).
+    pub fn seed_block(&self) -> Result<Option<u64>, DbError> {
+        crate::snapshot::seed_block(self.v3, self.v4)
+    }
+}
+
 /// One chain-scoped pool family the backrun arm cannot type: the on-chain
 /// address a frame would touch and the DB `kind` discriminator.
 ///
@@ -642,6 +673,23 @@ pub fn fetch_newest_update_block_on_conn(
         (_, None) => Ok(None),
         (mx, _) => Ok(mx),
     }
+}
+
+/// Both exchange families' newest `last_update_block`, read from one connection
+/// in one transaction — the coherent value a snapshot-seed decision spends, so a
+/// caller cannot pair a V3 stamp from one cut with a V4 stamp from another.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlite`] on a query failure.
+pub fn exchange_clocks_on_conn(
+    conn: &rusqlite::Connection,
+    chain: i64,
+) -> Result<ExchangeClocks, DbError> {
+    Ok(ExchangeClocks {
+        v3: fetch_newest_update_block_on_conn(conn, chain, ExchangeFamily::V3)?,
+        v4: fetch_newest_update_block_on_conn(conn, chain, ExchangeFamily::V4)?,
+    })
 }
 
 /// Every `erc20_tokens` row for `chain_id`, ordered by `id` — the token

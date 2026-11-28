@@ -3,6 +3,7 @@
 use hashbrown::HashMap;
 
 use alloy::primitives::Address;
+use rusqlite::Connection;
 
 use crate::pathfinding::fetch_native_sentinel_token_ids_on_conn;
 use crate::read::fetch_tokens_for_chain_on_conn;
@@ -100,9 +101,20 @@ impl ReadSession<'_, Observe> {
     ///
     /// [`ReadError::Db`] when a query fails or a stored column does not decode.
     pub fn token_catalog(&self, chain_id: i64) -> Result<TokenCatalog, ReadError> {
-        let tokens = fetch_tokens_for_chain_on_conn(&self.transaction, chain_id)?;
-        let native_sentinels =
-            fetch_native_sentinel_token_ids_on_conn(&self.transaction, chain_id)?;
-        Ok(TokenCatalog::new(chain_id, tokens, native_sentinels))
+        token_catalog_on(&self.transaction, chain_id)
     }
+}
+
+/// The one `TokenCatalog` body shared by both read classes.
+///
+/// # Errors
+///
+/// [`ReadError::Db`] when a query fails or a stored column does not decode.
+pub(crate) fn token_catalog_on(
+    connection: &Connection,
+    chain_id: i64,
+) -> Result<TokenCatalog, ReadError> {
+    let tokens = fetch_tokens_for_chain_on_conn(connection, chain_id)?;
+    let native_sentinels = fetch_native_sentinel_token_ids_on_conn(connection, chain_id)?;
+    Ok(TokenCatalog::new(chain_id, tokens, native_sentinels))
 }

@@ -1,9 +1,14 @@
 //! The multi-exchange status set one read transaction sees.
 
+use std::path::Path;
+
+use rusqlite::Connection;
+
 use crate::read_session::error::{ReadError, ScopeError};
 use crate::read_session::status::ScopeStatus;
-use crate::read_session::{read_status, Policy, ReadSession};
+use crate::read_session::{read_status, Observation, Policy, ReadSession};
 use crate::sync::identity::{ProjectionFamily, ProjectionId};
+use crate::sync::registry::RunRegistry;
 
 /// The exact status of every pool-exchange scope one read transaction read:
 /// deduplicated, ordered by `(chain_id, exchange_id)`, and all read from this
@@ -91,54 +96,79 @@ impl<P: Policy> ReadSession<'_, P> {
         &self,
         scopes: &[ProjectionId],
     ) -> Result<ExchangeStatuses, ReadError> {
-        let session_database = self.scope().database();
-        let mut requested: Vec<&ProjectionId> = Vec::with_capacity(scopes.len());
-        let mut chain_id: Option<i64> = None;
-        for scope in scopes {
-            if scope.database() != session_database {
-                return Err(ScopeError::ForeignDatabase {
-                    session: session_database.to_path_buf(),
+        exchange_statuses_on(
+            &self.transaction,
+            &self.registry,
+            self.scope().database(),
+            scopes,
+            self.observation(),
+            self.now_ms,
+        )
+    }
+}
+
+/// The one multi-exchange status body shared by both read classes: the
+/// dedup/order/validation pass and the per-scope status reads.
+///
+/// # Errors
+///
+/// [`ReadError::Scope`] when a scope is foreign to `database`, is not a pool
+/// exchange, or sits on another chain, and [`ReadError::Sync`] when a registry
+/// read or fence probe fails.
+pub(crate) fn exchange_statuses_on(
+    connection: &Connection,
+    registry: &RunRegistry,
+    database: &Path,
+    scopes: &[ProjectionId],
+    observation: Observation,
+    now_ms: i64,
+) -> Result<ExchangeStatuses, ReadError> {
+    let mut requested: Vec<&ProjectionId> = Vec::with_capacity(scopes.len());
+    let mut chain_id: Option<i64> = None;
+    for scope in scopes {
+        if scope.database() != database {
+            return Err(ScopeError::ForeignDatabase {
+                session: database.to_path_buf(),
+                scope: scope.clone(),
+            }
+            .into());
+        }
+        let ProjectionFamily::PoolExchange {
+            chain_id: scope_chain,
+            ..
+        } = scope.family()
+        else {
+            return Err(ScopeError::UnsupportedFamily {
+                family: scope.family(),
+            }
+            .into());
+        };
+        match chain_id {
+            None => chain_id = Some(scope_chain),
+            Some(chain) if chain != scope_chain => {
+                return Err(ScopeError::ForeignChain {
+                    chain_id: chain,
                     scope: scope.clone(),
                 }
                 .into());
             }
-            let ProjectionFamily::PoolExchange {
-                chain_id: scope_chain,
-                ..
-            } = scope.family()
-            else {
-                return Err(ScopeError::UnsupportedFamily {
-                    family: scope.family(),
-                }
-                .into());
-            };
-            match chain_id {
-                None => chain_id = Some(scope_chain),
-                Some(chain) if chain != scope_chain => {
-                    return Err(ScopeError::ForeignChain {
-                        chain_id: chain,
-                        scope: scope.clone(),
-                    }
-                    .into());
-                }
-                Some(_) => {}
-            }
-            if !requested.contains(&scope) {
-                requested.push(scope);
-            }
+            Some(_) => {}
         }
-        requested.sort_by_key(|scope| scope.family());
-
-        let mut statuses = Vec::with_capacity(requested.len());
-        for scope in requested {
-            statuses.push(read_status(
-                &self.registry,
-                &self.transaction,
-                scope,
-                self.observation(),
-                self.now_ms,
-            )?);
+        if !requested.contains(&scope) {
+            requested.push(scope);
         }
-        Ok(ExchangeStatuses::new(statuses))
     }
+    requested.sort_by_key(|scope| scope.family());
+
+    let mut statuses = Vec::with_capacity(requested.len());
+    for scope in requested {
+        statuses.push(read_status(
+            registry,
+            connection,
+            scope,
+            observation,
+            now_ms,
+        )?);
+    }
+    Ok(ExchangeStatuses::new(statuses))
 }

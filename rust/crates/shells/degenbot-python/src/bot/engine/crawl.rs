@@ -317,17 +317,17 @@ impl PyArbEngine {
     }
 }
 
-/// The crawl's tick-map arm: `PyBot`'s snapshot slot, asked afresh per unit.
+/// The crawl's tick-map arm: `PyBot`'s held-read slot, asked afresh per unit.
 ///
-/// `PyBot` owns the ONE long-lived `SnapshotDb` handle: `load_snapshot_from_db`
-/// arms the slot, `close_snapshot_tx()` empties it (its `Arc` canary read the
-/// reason it must be the sole holder). This arm is that slot, never a handle: a
-/// unit clones for its own run and drops it on resolution, so the close finds
-/// the bot's `Arc` alone and every ask after the close answers `None` — the
-/// no-DB arm, chain reads. A session-scoped clone would pin the
-/// read transaction past the close and keep reading a stale DB view.
+/// `PyBot` owns the ONE long-lived frozen cut: `load_snapshot_from_db` arms the
+/// slot, `close_snapshot_tx()` refuses new holders and drains the ones reading.
+/// This arm is that slot, never a handle: each acquire takes one TRACKED holder
+/// for that unit's run and drops it on resolution, so the close drains it rather
+/// than racing it, and every ask after the close answers `None` — the no-DB arm,
+/// chain reads. A session-scoped holder would pin the read transaction past the
+/// close and keep reading a stale DB view.
 struct PySnapshotArm {
-    slot: Arc<parking_lot::Mutex<Option<Arc<degenbot_bot::bot_core::RetainedSnapshotTx>>>>,
+    slot: Arc<parking_lot::Mutex<Option<Arc<degenbot_db::HeldRead<degenbot_db::Observe>>>>>,
 }
 
 impl SnapshotArm for PySnapshotArm {
@@ -335,8 +335,10 @@ impl SnapshotArm for PySnapshotArm {
         self.slot
             .lock()
             .as_ref()
-            .and_then(|tx| tx.acquire())
-            .map(|db| db as Arc<dyn TickMapDb>)
+            .and_then(|held| held.acquire())
+            .map(|holder| {
+                Arc::new(degenbot_bot::bot_core::HeldTickMaps::new(holder)) as Arc<dyn TickMapDb>
+            })
     }
 }
 

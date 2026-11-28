@@ -50,6 +50,7 @@ pub mod discovery;
 pub mod discovery_read;
 pub mod error;
 pub mod heal;
+pub mod held_read;
 pub mod liquidity_updater;
 pub mod maintenance;
 pub mod migrate;
@@ -102,6 +103,7 @@ pub use discovery_read::{
 };
 pub use error::DbError;
 pub use heal::{heal_database, HealReport};
+pub use held_read::{HeldRead, HeldReadCloseError, HeldReadHolder, HOLDER_DRAIN_BUDGET};
 pub use liquidity_updater::{
     derive_liquidity_delta_from_computed, BlockLog, ComputedLiquidityUpdate, LiquidityDelta,
     LiquidityUpdateEvent, PoolUpdateState,
@@ -114,7 +116,7 @@ pub use ops::{
     inspect_schema_state, upgrade_database, UpgradeOutcome,
 };
 pub use pathfinding::{is_protocol_native_sentinel, PathEdge, PathGraphData};
-pub use read::{ExchangeFamily, GraphEdition};
+pub use read::{ExchangeClocks, ExchangeFamily, GraphEdition};
 pub use read_session::{
     CursorError, CursorHashConflict, CursorPeek, CursorSource, ExchangeStatuses, FinalityEvidence,
     FinalityFacts, FinalizedAt, FinalizedProof, Observation, ObservationError, ObservationFacts,

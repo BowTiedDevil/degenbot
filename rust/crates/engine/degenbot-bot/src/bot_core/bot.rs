@@ -216,60 +216,81 @@ impl Bot {
         })
     }
 
-    /// Record the snapshot seed block `S` on `BotState` from a held-tx DB
-    /// handle. The single entry point a standalone Rust
-    /// consumer and the pyo3 `PyBot` constructor both call.
+    /// Record the snapshot seed block `S` on `BotState` from a raw held-tx DB
+    /// handle. The entry point a standalone Rust consumer drives when it holds a
+    /// [`degenbot_db::snapshot_db::SnapshotDb`] or a
+    /// [`degenbot_db::DegenbotDb`] itself; the driver shell goes through
+    /// [`Self::load_snapshot_from_held_read`] instead.
     ///
-    /// `db` is a [`degenbot_db::snapshot::TickMapDb`] — typically a
-    /// [`degenbot_db::snapshot_db::SnapshotDb`] opened with a held deferred
-    /// read transaction so `S` + every per-pool `fetch_liquidity_map` read
-    /// share one frozen DB snapshot across `build_paths` (the consistency
-    /// replacement for the retired `SnapshotStore`).
-    ///
-    /// Records `S = min(fetch_newest_update_block(V3), V4)`. `None`
-    /// for a family with no pools / NULL `last_update_block`; if BOTH families
-    /// are `None`, `S` is `None` (cold-start path — the pump anchors on
+    /// Records `S = min(fetch_newest_update_block(V3), V4)`. `None` for a
+    /// family with no pools / NULL `last_update_block`; if BOTH families are
+    /// `None`, `S` is `None` (cold-start path — the pump anchors on
     /// `first_observed_block`, no snapshot gap to backfill).
     ///
     /// # Errors
     ///
-    /// Returns [`RefusalKind::SnapshotLoadFailed`] on a DB read failure.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a `fetch_newest_update_block` returns a negative block number
-    /// (invalid DB state — `SQLite` stores block numbers as signed `i64`, but
-    /// on-chain block numbers are non-negative).
+    /// Returns [`RefusalKind::SnapshotLoadFailed`] on a DB read failure or a
+    /// negative stored block number (invalid DB state — `SQLite` stores block
+    /// numbers as signed `i64`, but on-chain block numbers are non-negative).
     pub fn load_snapshot_from_db(
         &self,
         db: &dyn degenbot_db::snapshot::TickMapDb,
         chain_id: u64,
     ) -> Result<(), RefusalKind> {
-        let chain = i64::try_from(chain_id).map_err(|_| {
-            Self::snapshot_out_of_range(&format!("chain_id {chain_id} exceeds i64"))
+        let chain = Self::snapshot_chain(chain_id)?;
+        let clocks = degenbot_db::ExchangeClocks {
+            v3: db
+                .fetch_newest_update_block(chain, degenbot_db::read::ExchangeFamily::V3)
+                .map_err(|err| Self::snapshot_db_read_failed(&err))?,
+            v4: db
+                .fetch_newest_update_block(chain, degenbot_db::read::ExchangeFamily::V4)
+                .map_err(|err| Self::snapshot_db_read_failed(&err))?,
+        };
+        let seed = clocks
+            .seed_block()
+            .map_err(|err| Self::snapshot_db_read_failed(&err))?;
+        self.record_snapshot_seed(seed);
+        Ok(())
+    }
+
+    /// Record the snapshot seed block `S` on `BotState` from a held read's own
+    /// typed seed door — the driver shell's snapshot load, and the one entry
+    /// point that reads `S` inside the same frozen cut every `build_paths`
+    /// read uses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RefusalKind::SnapshotLoadFailed`] on a seed read failure.
+    pub fn load_snapshot_from_held_read(
+        &self,
+        held: &degenbot_db::HeldRead<degenbot_db::Observe>,
+        chain_id: u64,
+    ) -> Result<(), RefusalKind> {
+        let chain = Self::snapshot_chain(chain_id)?;
+        let seed = held.snapshot_seed_block(chain).map_err(|err| match err {
+            degenbot_db::ReadError::Db(err) => Self::snapshot_db_read_failed(&err),
+            other => RefusalKind::snapshot_load_failed(SnapshotLoadReason::Db {
+                detail: format!("snapshot DB read failed: {other}"),
+            }),
         })?;
+        self.record_snapshot_seed(seed);
+        Ok(())
+    }
+
+    /// The chain id as the DB's signed column, or the out-of-range refusal.
+    fn snapshot_chain(chain_id: u64) -> Result<i64, RefusalKind> {
+        i64::try_from(chain_id)
+            .map_err(|_| Self::snapshot_out_of_range(&format!("chain_id {chain_id} exceeds i64")))
+    }
+
+    /// Set `S` once: a load never rewrites a seed an earlier load recorded.
+    fn record_snapshot_seed(&self, seed: Option<u64>) {
         let mut state = self
             .state
             .write_at(degenbot_substrate::state_lock::LockSite::Orchestrator);
-        let now_v3 = db
-            .fetch_newest_update_block(chain, degenbot_db::read::ExchangeFamily::V3)
-            .map_err(|err| Self::snapshot_db_read_failed(&err))?;
-        let now_v4 = db
-            .fetch_newest_update_block(chain, degenbot_db::read::ExchangeFamily::V4)
-            .map_err(|err| Self::snapshot_db_read_failed(&err))?;
-        // S = min(fetch_newest_update_block(V3), V4), ignoring None families.
-        #[expect(clippy::expect_used)] // block numbers are non-negative (documented)
-        let s = match (state.snapshot_seed_block(), now_v3, now_v4) {
-            (None, Some(v3), Some(v4)) => {
-                Some(u64::try_from(v3.min(v4)).expect("block number non-negative"))
-            }
-            (None, Some(v3), None) => Some(u64::try_from(v3).expect("block number non-negative")),
-            (None, None, Some(v4)) => Some(u64::try_from(v4).expect("block number non-negative")),
-            (None, None, None) => None,
-            (existing, _, _) => existing,
-        };
-        state.set_snapshot_seed_block(s);
-        Ok(())
+        if state.snapshot_seed_block().is_none() {
+            state.set_snapshot_seed_block(seed);
+        }
     }
 
     /// Drive one WS log through the event bus (ADR-006 D4). Decode via a

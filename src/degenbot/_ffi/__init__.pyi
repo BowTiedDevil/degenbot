@@ -1138,21 +1138,22 @@ class Bot:
         """
     def close_snapshot_tx(self, /) -> None:
         """
-        Commit + drop the held snapshot read transaction.
+        Release the held snapshot cut: refuse new holders, drain the ones still
+        reading, and commit the read transaction.
         Call after `build_paths` finishes so the WAL snapshot is released + the
         updater's checkpoint can reclaim `-wal` space. After this, `db_handle()`
-        returns `None` (the `assemble_*` Db arm goes through the held tx — once
+        returns `None` (the `assemble_*` Db arm goes through the held cut — once
         it's closed, there's no Db arm for late registrations; they'd need a
-        fresh handle). Idempotent on a not-loaded bot (no-op).
+        fresh open). Idempotent on a not-loaded bot (no-op).
 
-        The commit is the core guard's own teardown: it drains the tick-map
-        assemblies still holding a handle before it unwraps and re-reads the
-        canary, so a teardown that races a live assembler refuses loudly
-        instead of reporting a clone leak it invented.
+        The commit is the held read's own teardown: it refuses new holders
+        before it drains, so a teardown that races a live assembler either waits
+        that assembler out or refuses loudly — it never commits under a live
+        reader.
 
         # Errors
-        `PyRuntimeError` if the quiescence drain expires with an assembler still
-        holding the handle, or if the `COMMIT` fails.
+        `PyRuntimeError` if the holder drain expires with an assembler still
+        reading, or if the `COMMIT` fails.
         """
     def connect(self, /, rpc_url: str) -> int:
         """
@@ -1397,18 +1398,15 @@ class Bot:
         Load the snapshot seed block `S` from the DB into the core `BotState`.
 
         Called at Python `Bot.__init__` time when a DB path is configured
-        (eager construction-time load). Opens a read-only `SnapshotDb`
-        handle from `db_path`, then calls the core
-        `Bot::load_snapshot_from_db` — the single Rust entry point that
-        records `S = min(fetch_newest_update_block(V3), V4)` on `BotState`.
-        No tick rows are copied here: pool construction resolves them per
-        pool from the retained snapshot handle (the tick-map assembly's Db
-        arm), answering `Tracked` coverage on a hit.
+        (eager construction-time load). Opens the core's held read over
+        `db_path` and reads `S = min(fetch_newest_update_block(V3), V4)` inside
+        that one frozen cut. No tick rows are copied here: pool construction
+        resolves them per pool from a tracked holder of the same cut (the
+        tick-map assembly's Db arm), answering `Tracked` coverage on a hit.
 
         `None`/cold-start (no pools) is NOT an error — the pump anchors on
         `first_observed_block` at resume. Call exactly once, at construction:
-        the retained read transaction and the snapshot seed block are armed
-        here.
+        the held read transaction and the snapshot seed block are armed here.
 
         # Errors
         `PyRuntimeError` on a DB open/read failure or a liquidity value

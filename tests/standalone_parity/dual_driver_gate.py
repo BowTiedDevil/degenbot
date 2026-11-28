@@ -33,16 +33,23 @@ Invocation:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
+import shutil
 import socket
 import subprocess  # ruff: ignore[suspicious-subprocess-import]
 import sys
+import tempfile
 import time
 import urllib.request
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from tests.helpers.seam import Bot, PoolKind, build_path_graph
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 _HERE = Path(__file__).resolve().parent
 _FIXTURE_DIR = _HERE / "fixtures"
@@ -108,23 +115,42 @@ def diff_decisions(
     return divergences
 
 
+@contextlib.contextmanager
+def fixture_db_copy() -> Generator[Path, None, None]:
+    """A throwaway copy of the committed parity fixture.
+
+    A snapshot load and a path-graph build each take the database's shared
+    maintenance participation, which creates a lock file beside the file, so the
+    frozen fixture is never opened in place. The copy lives exactly as long as
+    the probe that reads it.
+    """
+    with tempfile.TemporaryDirectory(prefix="degenbot-parity-dual-") as directory:
+        copy = Path(directory) / _DB_PATH.name
+        shutil.copy2(_DB_PATH, copy)
+        yield copy
+
+
 def python_offline_decisions() -> list[dict]:
     """The Python consumer probe's decisions against the parity.db fixture."""
 
-    bot = Bot(1)
-    bot.load_snapshot_from_db(str(_DB_PATH), 1)
-    graph = build_path_graph(
-        database_path=str(_DB_PATH),
-        chain_id=DISCOVERY_CHAIN_ID,
-        pool_kinds={PoolKind.V2, PoolKind.V3, PoolKind.V4},
-        allowed_intermediate_token_ids=None,
-    )
-    return [
-        {"key": "snapshot_seed_block", "value": bot.snapshot_seed_block},
-        {"key": "discovery_count", "value": len(graph.pool_id_to_kind)},
-        {"key": "graph.nodes", "value": len(graph.pool_id_to_kind)},
-        {"key": "graph.candidate_tokens", "value": sorted(graph.candidate_tokens)},
-    ]
+    with fixture_db_copy() as database:
+        bot = Bot(1)
+        bot.load_snapshot_from_db(str(database), 1)
+        try:
+            graph = build_path_graph(
+                database_path=str(database),
+                chain_id=DISCOVERY_CHAIN_ID,
+                pool_kinds={PoolKind.V2, PoolKind.V3, PoolKind.V4},
+                allowed_intermediate_token_ids=None,
+            )
+            return [
+                {"key": "snapshot_seed_block", "value": bot.snapshot_seed_block},
+                {"key": "discovery_count", "value": len(graph.pool_id_to_kind)},
+                {"key": "graph.nodes", "value": len(graph.pool_id_to_kind)},
+                {"key": "graph.candidate_tokens", "value": sorted(graph.candidate_tokens)},
+            ]
+        finally:
+            bot.close_snapshot_tx()
 
 
 def rust_offline_decisions() -> list[dict]:

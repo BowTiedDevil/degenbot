@@ -1,6 +1,5 @@
 //! Per-domain binding-crate modules.
 
-use degenbot_core::op_warn;
 pub mod build_flights;
 pub mod deployments;
 pub mod dex_identity;
@@ -144,26 +143,24 @@ pub struct PyBot {
     /// `PyBot` and drive the SAME `EngineDriver` the engine's
     /// snapshot/solve slices read.
     pump: parking_lot::Mutex<Option<Arc<degenbot_bot::arb_engine::EngineDriver>>>,
-    /// Cached read-only `SnapshotDb` handle armed at `load_snapshot_from_db`
-    /// time (Decisions 5 (B) + 9 (A)). `None` for cold-start
-    /// (no DB) or before the snapshot load is attempted. The registration-path
-    /// `PyO3` functions clone this Arc to feed `&dyn TickMapDb` to the tick-map
-    /// assembly helper's Db arm (`degenbot_substrate::tick_assembly`).
+    /// The one frozen boot-view cut, armed at `load_snapshot_from_db` time
+    /// (Decisions 5 (B) + 9 (A)). `None` for cold-start (no DB) or before the
+    /// snapshot load is attempted. The registration-path `PyO3` functions ask
+    /// this slot for a tracked holder of the cut
+    /// ([`degenbot_bot::bot_core::HeldTickMaps`]) to feed `&dyn TickMapDb` to
+    /// the tick-map assembly helper's Db arm.
     ///
     /// The slot is shared (`Arc<Mutex<…>>`) because a consumer that runs its own
     /// loop asks it per use instead of taking a handle at boot — see
     /// [`Self::db_slot`].
     ///
-    /// One connection, opened by `load_snapshot_from_db` with a held deferred
-    /// read transaction + **retained**. The snapshot load + the per-pool Db
-    /// probe share the SAME `Mutex<Connection>` + its open tx — every read
-    /// shares one frozen DB snapshot across `build_paths` (WAL MVCC).
-    /// `close_snapshot_tx()` commits the tx at end of `build_paths`.
-    ///
-    /// The slot holds the core's [`degenbot_bot::bot_core::RetainedSnapshotTx`]
-    /// guard, not a bare handle: the guard owns the quiescence its canary needs,
-    /// so the commit cannot run while a tick-map assembly still holds a clone.
-    db: Arc<parking_lot::Mutex<Option<Arc<degenbot_bot::bot_core::RetainedSnapshotTx>>>>,
+    /// The slot holds the core's [`degenbot_db::HeldRead`]: one read-only
+    /// connection, a held deferred read transaction, and the database's shared
+    /// maintenance participation for the cut's whole life, so the snapshot load
+    /// and every per-pool read share one frozen DB cut across `build_paths`
+    /// (WAL MVCC). `close_snapshot_tx()` refuses new holders, drains the ones
+    /// reading, and commits at the end of `build_paths`.
+    db: Arc<parking_lot::Mutex<Option<Arc<degenbot_db::HeldRead<degenbot_db::Observe>>>>>,
     /// The single-flight build table: the core's, instantiated with this
     /// driver's failure payload (the leader's exact exception value).
     flights: build_flights::PythonBuildFlights,
@@ -178,18 +175,22 @@ impl PyBot {
         Arc::clone(&self.bot)
     }
 
-    /// The cached read-only `SnapshotDb` handle armed by
-    /// `load_snapshot_from_db` (Decision 5 (B)),
-    /// or `None` on the cold-start path (no DB configured, or the snapshot
-    /// load hasn't run, or `close_snapshot_tx()` dropped it). The registration-
-    /// path `PyO3` functions (`assemble_v3_tick_map` / `assemble_v4_tick_map`)
-    /// clone this Arc and pass `&*arc as &dyn TickMapDb` to
-    /// `degenbot_substrate::tick_assembly::assemble_*`'s `db` param. Returns a
-    /// fresh `Arc` clone; `PyBot` retains its own Arc so subsequent callers
-    /// still get `Some`.
+    /// One tracked holder of the boot-view cut, wrapped as the tick-map seam,
+    /// or `None` on the cold-start path (no DB configured, the snapshot load
+    /// has not run, or `close_snapshot_tx()` closed the cut). The
+    /// registration-path `PyO3` functions (`assemble_v3_tick_map` /
+    /// `assemble_v4_tick_map`) pass it as `&dyn TickMapDb` to
+    /// `degenbot_substrate::tick_assembly::assemble_*`'s `db` param.
+    ///
+    /// The answered holder is a tracked reader: the close waits for it, so a
+    /// call in flight never races the commit.
     #[must_use]
-    pub(crate) fn db_handle(&self) -> Option<Arc<degenbot_db::snapshot_db::SnapshotDb>> {
-        self.db.lock().as_ref().and_then(|tx| tx.acquire())
+    pub(crate) fn db_handle(&self) -> Option<degenbot_bot::bot_core::HeldTickMaps> {
+        self.db
+            .lock()
+            .as_ref()
+            .and_then(|held| held.acquire())
+            .map(degenbot_bot::bot_core::HeldTickMaps::new)
     }
 
     /// The snapshot SLOT itself — the handle source a consumer that runs its own
@@ -202,7 +203,7 @@ impl PyBot {
     #[must_use]
     pub(crate) fn db_slot(
         &self,
-    ) -> Arc<parking_lot::Mutex<Option<Arc<degenbot_bot::bot_core::RetainedSnapshotTx>>>> {
+    ) -> Arc<parking_lot::Mutex<Option<Arc<degenbot_db::HeldRead<degenbot_db::Observe>>>>> {
         Arc::clone(&self.db)
     }
 
@@ -610,18 +611,15 @@ impl PyBot {
     /// Load the snapshot seed block `S` from the DB into the core `BotState`.
     ///
     /// Called at Python `Bot.__init__` time when a DB path is configured
-    /// (eager construction-time load). Opens a read-only `SnapshotDb`
-    /// handle from `db_path`, then calls the core
-    /// `Bot::load_snapshot_from_db` — the single Rust entry point that
-    /// records `S = min(fetch_newest_update_block(V3), V4)` on `BotState`.
-    /// No tick rows are copied here: pool construction resolves them per
-    /// pool from the retained snapshot handle (the tick-map assembly's Db
-    /// arm), answering `Tracked` coverage on a hit.
+    /// (eager construction-time load). Opens the core's held read over
+    /// `db_path` and reads `S = min(fetch_newest_update_block(V3), V4)` inside
+    /// that one frozen cut. No tick rows are copied here: pool construction
+    /// resolves them per pool from a tracked holder of the same cut (the
+    /// tick-map assembly's Db arm), answering `Tracked` coverage on a hit.
     ///
     /// `None`/cold-start (no pools) is NOT an error — the pump anchors on
     /// `first_observed_block` at resume. Call exactly once, at construction:
-    /// the retained read transaction and the snapshot seed block are armed
-    /// here.
+    /// the held read transaction and the snapshot seed block are armed here.
     ///
     /// # Errors
     /// `PyRuntimeError` on a DB open/read failure or a liquidity value
@@ -629,15 +627,14 @@ impl PyBot {
     #[pyo3(signature = (db_path, chain_id))]
     fn load_snapshot_from_db(&self, py: Python<'_>, db_path: &str, chain_id: u64) -> PyResult<()> {
         use degenbot_bot::bot_core::SnapshotOpenError;
-        // The core opens the `SnapshotDb` — a read-only handle with a held
-        // deferred read transaction — and reads `S =
-        // min(fetch_newest_update_block(V3), V4)` INSIDE the held tx so `S`
-        // and every per-pool `fetch_liquidity_map` read share one frozen DB
-        // snapshot across `build_paths`; the STILL-OPEN handle comes back for
-        // the shell to retain. `PyBot.close_snapshot_tx()` commits the tx at
-        // end of `build_paths` to release the WAL snapshot.
+        // The core opens the held read — one read-only connection, a held
+        // deferred read transaction, and the database's shared maintenance
+        // participation — and seeds `S` from inside that cut, so the seed and
+        // every per-pool read across `build_paths` share one frozen DB view.
+        // The STILL-OPEN cut comes back for the shell to retain;
+        // `PyBot.close_snapshot_tx()` releases it at end of `build_paths`.
         // GIL hygiene: the DB open + seed read run under this py.detach.
-        let snap = py
+        let held = py
             .detach(|| self.bot.load_snapshot_from_db_path(db_path, chain_id))
             .map_err(|e| match e {
                 SnapshotOpenError::Open(e) => crate::db::db_err_to_py(&e),
@@ -648,65 +645,45 @@ impl PyBot {
                     ))
                 }
             })?;
-        // Retain the `SnapshotDb` behind the core's guard so the registration-
-        // path PyO3 functions (`assemble_v3_tick_map` etc.) take a tracked
-        // handle from it to feed `&dyn TickMapDb` to the tick-map assembly
-        // helper's Db arm. `S` (the canary's basis) is captured HERE, inside
-        // the held tx, which is the only place it is readable. Stored AFTER the
-        // snapshot load succeeded, so a failure leaves `db` as `None`
-        // (cold-start).
-        *self.db.lock() = Some(Arc::new(self.bot.retain_snapshot_tx(snap)));
+        // Store the cut AFTER the snapshot load succeeded, so a failure leaves
+        // `db` as `None` (cold-start). The registration-path PyO3 functions
+        // (`assemble_v3_tick_map` etc.) ask the slot for a tracked holder.
+        *self.db.lock() = Some(Arc::new(held));
         Ok(())
     }
 
-    /// Commit + drop the held snapshot read transaction.
+    /// Release the held snapshot cut: refuse new holders, drain the ones still
+    /// reading, and commit the read transaction.
     /// Call after `build_paths` finishes so the WAL snapshot is released + the
     /// updater's checkpoint can reclaim `-wal` space. After this, `db_handle()`
-    /// returns `None` (the `assemble_*` Db arm goes through the held tx — once
+    /// returns `None` (the `assemble_*` Db arm goes through the held cut — once
     /// it's closed, there's no Db arm for late registrations; they'd need a
-    /// fresh handle). Idempotent on a not-loaded bot (no-op).
+    /// fresh open). Idempotent on a not-loaded bot (no-op).
     ///
-    /// The commit is the core guard's own teardown: it drains the tick-map
-    /// assemblies still holding a handle before it unwraps and re-reads the
-    /// canary, so a teardown that races a live assembler refuses loudly
-    /// instead of reporting a clone leak it invented.
+    /// The commit is the held read's own teardown: it refuses new holders
+    /// before it drains, so a teardown that races a live assembler either waits
+    /// that assembler out or refuses loudly — it never commits under a live
+    /// reader.
     ///
     /// # Errors
-    /// `PyRuntimeError` if the quiescence drain expires with an assembler still
-    /// holding the handle, or if the `COMMIT` fails.
+    /// `PyRuntimeError` if the holder drain expires with an assembler still
+    /// reading, or if the `COMMIT` fails.
     fn close_snapshot_tx(&self, py: Python<'_>) -> PyResult<()> {
-        use degenbot_bot::bot_core::CloseSnapshotTxError;
-        // Canary: the guard holds S_snapshot (captured inside the held tx) and
-        // re-reads S_live after COMMIT on the same connection (now seeing the
-        // live DB). If S_live > S_snapshot the pool_updater committed
-        // concurrently with startup — a discipline violation. Correctness was
-        // already preserved by the held tx; the canary only surfaces it.
+        use degenbot_db::HeldReadCloseError;
         // GIL hygiene: the teardown (including the drain wait) runs under this
         // py.detach.
-        let tx = self.db.lock().take();
-        let report = py
-            .detach(|| match tx {
-                Some(tx) => tx.close(),
-                None => Ok(None),
-            })
-            .map_err(|e| match e {
-                CloseSnapshotTxError::Close(e) => crate::db::db_err_to_py(&e),
-                CloseSnapshotTxError::AssemblersHeld => pyo3::exceptions::PyRuntimeError::new_err(
-                    "close_snapshot_tx: tick-map assemblies still hold the SnapshotDb \
-                         after the quiescence drain — the read tx was not committed",
-                ),
-            })?;
-        if let Some(report) = report {
-            if report.advanced {
-                op_warn!(
-                    domain = state,
-                    s_snapshot = report.s_snapshot.unwrap_or(0),
-                    s_live = report.s_live.unwrap_or(0),
-                    "DB advanced during startup — operator discipline violation"
-                );
-            }
-        }
-        Ok(())
+        let held = self.db.lock().take();
+        py.detach(|| match held {
+            Some(held) => held.close(),
+            None => Ok(()),
+        })
+        .map_err(|e| match e {
+            HeldReadCloseError::Db(e) => crate::db::db_err_to_py(&e),
+            HeldReadCloseError::HoldersHeld { .. } => pyo3::exceptions::PyRuntimeError::new_err(
+                "close_snapshot_tx: tick-map assemblies still hold the held read \
+                         after the holder drain — the read tx was not committed",
+            ),
+        })
     }
 
     /// Attach a construction-I/O handle built from a Python provider + an
@@ -1659,16 +1636,16 @@ impl PyBot {
             )));
         }
         let addr = parse_address(address)?;
-        // The DB tick-map handle (the V3 `Tracked` arm) lives as long as the
-        // request that borrows it.
-        let db_arc: Option<std::sync::Arc<degenbot_db::snapshot_db::SnapshotDb>> =
+        // The DB tick-map holder (the V3 `Tracked` arm) lives as long as the
+        // request that borrows it, and the close waits for it.
+        let db_handle: Option<degenbot_bot::bot_core::HeldTickMaps> =
             if matches!(family, RequestFamily::ConcentratedLiquidity) && db {
                 self.db_handle()
             } else {
                 None
             };
-        let db_ref: Option<&dyn degenbot_db::snapshot::TickMapDb> = db_arc
-            .as_deref()
+        let db_ref: Option<&dyn degenbot_db::snapshot::TickMapDb> = db_handle
+            .as_ref()
             .map(|d| d as &dyn degenbot_db::snapshot::TickMapDb);
         let (construction, pair_echo) =
             Self::translate_construction_request(request, family, addr, db_ref)?;
@@ -2108,7 +2085,7 @@ impl PyBot {
             });
         let result = py.detach(|| {
             Bot::assemble_v3_tick_map(
-                db.as_deref()
+                db.as_ref()
                     .map(|d| d as &dyn degenbot_db::snapshot::TickMapDb),
                 addr,
                 tick_i32,
@@ -2192,7 +2169,7 @@ impl PyBot {
             });
         let result = py.detach(|| {
             Bot::assemble_v4_tick_map(
-                db.as_deref()
+                db.as_ref()
                     .map(|d| d as &dyn degenbot_db::snapshot::TickMapDb),
                 mgr,
                 state_view_addr,
@@ -3813,15 +3790,20 @@ mod tests {
     /// The parity fixture DB (shared with `degenbot-bot`'s
     /// `load_snapshot_from_db_populates_store_and_seed_block` test).
     fn parity_fixture() -> Option<std::path::PathBuf> {
-        let p = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../foundation/degenbot-db/tests/fixtures/parity.db");
-        if p.exists() {
-            // The plain opens never heal, so this read cannot rewrite the
-            // committed fixture.
-            Some(p)
-        } else {
-            None
+        if !source.exists() {
+            return None;
         }
+        // A held read takes the database's shared maintenance participation,
+        // which creates a lock file beside the file, so the frozen fixture is
+        // copied rather than opened.
+        let copy = std::env::temp_dir().join(format!(
+            "degenbot-python-held-read-seed-{}.db",
+            std::process::id()
+        ));
+        std::fs::copy(&source, &copy).expect("copy the parity fixture");
+        Some(copy)
     }
 
     /// A fresh `PyBot` has `db_handle() == None` (cold-start path — no
@@ -4254,8 +4236,8 @@ mod tests {
         });
     }
 
-    /// A successful `load_snapshot_from_db` arms `db_handle()` with the
-    /// retained read-only `SnapshotDb` handle.
+    /// A successful `load_snapshot_from_db` arms `db_handle()` with a tracked
+    /// holder of the frozen cut.
     /// Skipped if the parity fixture isn't reachable from this crate layout.
     #[test]
     fn snapshot_load_success_arms_db_handle() {
@@ -4272,9 +4254,9 @@ mod tests {
             let handle = py_bot
                 .db_handle()
                 .expect("a successful snapshot load must arm the cached DegenbotDb handle");
-            // Sanity: the cached handle is usable for a read — the snapshot
-            // seed block computed at load time is readable via the cached
-            // connection (proving the `Mutex<Connection>` isn't dropped).
+            // Sanity: the holder is usable for a read — the snapshot seed
+            // block computed at load time is readable through the retained cut
+            // (proving the held transaction is not dropped).
             assert!(
                 py_bot.snapshot_seed_block(py).is_some(),
                 "parity fixture must record a non-cold-start snapshot seed block"
