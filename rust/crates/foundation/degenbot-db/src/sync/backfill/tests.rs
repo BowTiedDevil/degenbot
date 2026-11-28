@@ -3,7 +3,7 @@
 //! cursor triple, the refreshed and compare-and-swapped registry mirror, the
 //! typed evidence refusals, and the rollback every failure owes.
 
-#![expect(clippy::unwrap_used, clippy::expect_used)]
+#![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::cell::Cell;
 use std::fmt::Write as _;
@@ -15,7 +15,7 @@ use degenbot_core::canonical_head::ChainAnchor;
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
-use crate::sync::backfill::{BackfillWriter, ChunkEvidence};
+use crate::sync::backfill::{BackfillCommitError, BackfillWriter, ChunkEvidence};
 use crate::sync::cursor_migration::apply_cursor_cutover;
 use crate::sync::error::{ChunkRefusal, SyncError};
 use crate::sync::registry::{ContinuousObservation, RunOutcome, RunRecord, RunRegistry, RunStart};
@@ -56,6 +56,7 @@ fn request(now_ms: i64) -> RunStart {
         mode: Mode::Backfill,
         target_spec: Some("finalized".to_string()),
         family: Some("aave".to_string()),
+        pending_action_resolved: false,
         now_ms,
     }
 }
@@ -1276,4 +1277,99 @@ fn a_cursor_that_moves_during_the_apply_rolls_the_chunk_back() {
         "the compare-and-swap failure rolls the apply back too"
     );
     assert_eq!(writer.cursor().height(), None);
+}
+
+/// A protocol apply that refuses after writing keeps its OWN error type through
+/// the typed commit form, and the refusal rolls the chunk back: the concrete
+/// protocol failure is preserved instead of being flattened into a database
+/// sentinel the caller would have to decode again.
+#[test]
+fn a_typed_apply_refusal_keeps_its_own_error_and_rolls_the_chunk_back() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum ProtocolRefusal {
+        VerificationFailed(u64),
+    }
+
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let before = committed_state(&conn);
+
+    let error = writer
+        .chunk(ChunkEvidence::new(linked(800), linked(810)))
+        .unwrap()
+        .commit_with(
+            &mut conn,
+            |transaction| {
+                apply_user(transaction, 1, 1);
+                Err(ProtocolRefusal::VerificationFailed(810))
+            },
+            1_200,
+        )
+        .unwrap_err();
+
+    match error {
+        BackfillCommitError::Apply(ProtocolRefusal::VerificationFailed(height)) => {
+            assert_eq!(
+                height, 810,
+                "the protocol's own refusal survives the commit"
+            );
+        }
+        other => panic!("a refused apply must keep the protocol's error, got {other:?}"),
+    }
+    assert_eq!(
+        committed_state(&conn),
+        before,
+        "a refused apply rolls its relational writes back with the chunk"
+    );
+    assert_eq!(writer.cursor().height(), None, "the cursor never moved");
+}
+
+/// The capability's own refusals stay `SyncError` through the typed commit: a
+/// cursor the chunk expected that has moved is coordination, never a protocol
+/// apply failure, and the closure never runs.
+#[test]
+fn a_coordination_refusal_stays_a_sync_error_and_never_runs_the_apply() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let chunk = writer
+        .chunk(ChunkEvidence::new(linked(400), linked(410)))
+        .unwrap();
+    conn.execute(
+        "UPDATE aave_v3_markets SET last_update_block = 380 WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    let applied = Cell::new(false);
+
+    let error = chunk
+        .commit_with(
+            &mut conn,
+            |_transaction| {
+                applied.set(true);
+                Ok::<(), std::convert::Infallible>(())
+            },
+            1_300,
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(error, BackfillCommitError::Sync(SyncError::CursorMoved(_))),
+        "a moved cursor is the capability's own refusal, got {error:?}"
+    );
+    assert!(!applied.get(), "a stale chunk never reaches the apply");
+}
+
+/// The typed commit form renders its halves as they are: a protocol refusal
+/// states its own message, and a coordination refusal states the capability's.
+#[test]
+fn the_typed_commit_error_states_the_half_that_failed() {
+    let apply: BackfillCommitError<&str> = BackfillCommitError::Apply("diverged at 810");
+    assert_eq!(apply.to_string(), "diverged at 810");
+    let sync: BackfillCommitError<&str> = BackfillCommitError::Sync(SyncError::NoScopes);
+    assert_eq!(sync.to_string(), SyncError::NoScopes.to_string());
+    assert!(std::error::Error::source(&apply).is_none());
 }

@@ -70,6 +70,7 @@ impl Writer {
                     mode: Mode::Continuous,
                     target_spec: None,
                     family: None,
+                    pending_action_resolved: false,
                     now_ms: NOW_MS,
                 },
             )

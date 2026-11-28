@@ -44,6 +44,7 @@ fn request(now_ms: i64) -> RunStart {
         mode: Mode::Backfill,
         target_spec: Some("finalized".to_string()),
         family: Some("aave".to_string()),
+        pending_action_resolved: false,
         now_ms,
     }
 }
@@ -622,6 +623,7 @@ fn an_operator_action_refuses_only_the_repeated_request() {
                 mode: Mode::Backfill,
                 target_spec: Some("latest:-64".to_string()),
                 family: Some("aave".to_string()),
+                pending_action_resolved: false,
                 now_ms: 1_000,
             },
         )
@@ -651,6 +653,7 @@ fn an_operator_action_refuses_only_the_repeated_request() {
             mode: Mode::Backfill,
             target_spec: Some("latest:-64".to_string()),
             family: Some("aave".to_string()),
+            pending_action_resolved: false,
             now_ms: 3_000,
         },
     ) {
@@ -672,6 +675,7 @@ fn an_operator_action_refuses_only_the_repeated_request() {
                 mode: Mode::Backfill,
                 target_spec: Some("finalized".to_string()),
                 family: Some("aave".to_string()),
+                pending_action_resolved: false,
                 now_ms: 3_000,
             },
         )
@@ -1447,4 +1451,97 @@ fn a_diagnostic_batch_refuses_a_batch_holding_one_active_scope() {
     );
     assert_eq!(load(&registry, &conn, &db, 2), active_record);
     assert_eq!(active_record.run_id, Some(active_run.run_id()));
+}
+
+#[test]
+fn a_proven_eligible_repeat_clears_only_an_above_ceiling_action() {
+    let dir = TempDir::new().unwrap();
+    let db = database(dir.path());
+    let mut conn = open(&db);
+    let registry = RunRegistry::new(&db).unwrap();
+    let projection = market(&db, 1);
+
+    let guard = ProjectionWriterGuard::acquire(&db, std::slice::from_ref(&projection)).unwrap();
+    let run = registry
+        .start(
+            &mut conn,
+            &guard,
+            RunStart {
+                mode: Mode::Backfill,
+                target_spec: Some("300".to_string()),
+                family: Some("aave".to_string()),
+                pending_action_resolved: false,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    registry
+        .stop(
+            &mut conn,
+            &run,
+            RunOutcome {
+                reason: StopReason::TargetAboveAllowedCeiling,
+                last_error: None,
+            },
+            2_000,
+        )
+        .unwrap();
+    drop(guard);
+
+    let guard = ProjectionWriterGuard::acquire(&db, std::slice::from_ref(&projection)).unwrap();
+    let resolved = registry
+        .start(
+            &mut conn,
+            &guard,
+            RunStart {
+                mode: Mode::Backfill,
+                target_spec: Some("300".to_string()),
+                family: Some("aave".to_string()),
+                pending_action_resolved: true,
+                now_ms: 3_000,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        resolved.records()[0].refused,
+        Some(RefusedRequest {
+            target_spec: "300".to_string(),
+            family: "aave".to_string(),
+        }),
+        "the eligible repeat is admitted under its own request identity"
+    );
+    registry
+        .stop(
+            &mut conn,
+            &resolved,
+            RunOutcome {
+                reason: StopReason::ModeMismatch,
+                last_error: None,
+            },
+            4_000,
+        )
+        .unwrap();
+    drop(guard);
+
+    let guard = ProjectionWriterGuard::acquire(&db, std::slice::from_ref(&projection)).unwrap();
+    match registry.start(
+        &mut conn,
+        &guard,
+        RunStart {
+            mode: Mode::Backfill,
+            target_spec: Some("300".to_string()),
+            family: Some("aave".to_string()),
+            pending_action_resolved: true,
+            now_ms: 5_000,
+        },
+    ) {
+        Err(SyncError::OperatorActionPending {
+            projection: refused,
+            pending,
+        }) => {
+            assert_eq!(refused, "aave-market:1");
+            assert_eq!(pending, PendingAction::ModeSelection);
+        }
+        other => panic!("a mode selection needs the operator, got {other:?}"),
+    }
 }

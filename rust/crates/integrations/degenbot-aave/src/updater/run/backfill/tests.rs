@@ -1,0 +1,1006 @@
+//! Red-first acceptance for the forward-only Aave backfill driver (ADR-111
+//! D1-D4/D7/D8, ADR-112 D5).
+//!
+//! Every test drives the driver's real provider path (a real [`AlloyProvider`]
+//! over an alloy `Transport`, exactly as production builds it) against a real
+//! file-backed SQLite database whose post-cutover shape the fixture states
+//! explicitly: the market cursor triple and the run registry, with no dependency
+//! on the crate's migration helpers and no production schema bump. Only the
+//! node's answers are scripted.
+
+#![expect(clippy::unwrap_used, clippy::panic)]
+
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use alloy::network::Ethereum;
+use alloy::primitives::{Address, Bytes, B256, U256};
+use alloy::providers::{Provider, ProviderBuilder};
+use alloy::rpc::client::ClientBuilder;
+use degenbot_core::address_utils::address_to_checksum_string;
+use degenbot_db::sync::{
+    CursorOrigin, Lifecycle, ProjectionId, RecordOrigin, RefusedRequest, RunRecord, RunRegistry,
+    StopReason, SyncError, TerminalDisposition,
+};
+use degenbot_db::DegenbotDb;
+use degenbot_rpc::block_target::{BlockTargetError, BlockTargetRequest, DEFAULT_REORG_HORIZON};
+use rusqlite::{params, Connection};
+use tempfile::TempDir;
+
+use super::*;
+use crate::updater::test_chain::{Answer, ScriptedChain, TagAnswer};
+use crate::updater::NoProgress;
+
+const MARKET_ID: i64 = 1;
+const CHAIN: i64 = 1;
+
+/// The first block a cold-boot run processes: the deployment block itself, one
+/// past the parent block the activation row is stamped with.
+const DEPLOY_BLOCK: u64 = 16_291_071;
+
+/// The stored cursor height an unknown/continuous fixture carries (the
+/// activation stamp), stated as plain SQL digits.
+const STAMPED_HEIGHT: i64 = 16_291_060;
+
+const POOL: Address = Address::repeat_byte(0x11);
+const CONFIGURATOR: Address = Address::repeat_byte(0x22);
+const ADDRESS_PROVIDER: Address = Address::repeat_byte(0x33);
+const ORACLE: Address = Address::repeat_byte(0x44);
+const STK_AAVE: Address = Address::repeat_byte(0x55);
+const USER: Address = Address::repeat_byte(0x66);
+
+/// The tag heights every run observes: far enough above the processed window that
+/// the horizon-bounded ceiling never refuses an ordinary target.
+const HEAD_BLOCK: u64 = 16_300_000;
+
+/// The post-cutover shape this crate's fixtures state for themselves: the five
+/// cursor/observation columns the cutover adds to `aave_v3_markets`, and the run
+/// registry table. The production schema head is untouched by this card.
+const POST_CUTOVER_DDL: &str = "
+ALTER TABLE aave_v3_markets ADD COLUMN last_update_block_hash VARCHAR(66);
+ALTER TABLE aave_v3_markets ADD COLUMN cursor_origin TEXT NOT NULL DEFAULT 'unknown';
+ALTER TABLE aave_v3_markets ADD COLUMN continuous_eligibility TEXT NOT NULL DEFAULT 'not_evaluated';
+ALTER TABLE aave_v3_markets ADD COLUMN continuous_observed_finalized INTEGER;
+ALTER TABLE aave_v3_markets ADD COLUMN continuous_observed_at_ms INTEGER;
+CREATE TABLE IF NOT EXISTS updater_run_registry (
+    projection_key TEXT NOT NULL,
+    database_identity TEXT NOT NULL,
+    run_id INTEGER,
+    writer_epoch INTEGER,
+    process_id INTEGER,
+    mode TEXT,
+    fence_device INTEGER,
+    fence_inode INTEGER,
+    lifecycle TEXT NOT NULL,
+    stop_reason TEXT,
+    cursor INTEGER,
+    cursor_hash TEXT,
+    cursor_origin TEXT,
+    observed_head INTEGER,
+    observed_finalized INTEGER,
+    heartbeat_at_ms INTEGER,
+    started_at_ms INTEGER,
+    stopped_at_ms INTEGER,
+    evidence_rows INTEGER,
+    evidence_bytes INTEGER,
+    checkpoint_identity TEXT,
+    continuous_eligibility TEXT,
+    continuous_observed_finalized INTEGER,
+    continuous_observed_at_ms INTEGER,
+    last_error TEXT,
+    disposition TEXT NOT NULL,
+    record_origin TEXT NOT NULL,
+    predecessor_run_id INTEGER,
+    superseded_origin TEXT,
+    record_version INTEGER NOT NULL,
+    clear_ack_at_ms INTEGER,
+    clear_ack_reason TEXT,
+    clear_ack_record_version INTEGER,
+    clear_ack_predecessor_run_id INTEGER,
+    clear_ack_record_origin TEXT,
+    refused_target_spec TEXT,
+    refused_family TEXT,
+    PRIMARY KEY (projection_key)
+);
+";
+
+/// The cursor state one fixture market starts from.
+#[derive(Debug, Clone, Copy)]
+enum Cursor {
+    ColdBoot,
+    Forward { height: u64, hash: B256 },
+    Unknown,
+    Continuous,
+}
+
+/// A real file-backed post-cutover database.
+struct Fixture {
+    db: DegenbotDb,
+    path: PathBuf,
+    _dir: TempDir,
+}
+
+impl Fixture {
+    fn create(name: &str, cursor: Cursor) -> Self {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(name);
+        let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+        {
+            let conn = db.lock();
+            conn.execute_batch(POST_CUTOVER_DDL).unwrap();
+            conn.execute(
+                "INSERT INTO aave_v3_markets (id, chain_id, name, active, last_update_block) \
+                 VALUES (?1, ?2, 'market', 1, NULL)",
+                params![MARKET_ID, CHAIN],
+            )
+            .unwrap();
+            for (name, address) in [
+                ("POOL", POOL),
+                ("POOL_CONFIGURATOR", CONFIGURATOR),
+                ("POOL_ADDRESS_PROVIDER", ADDRESS_PROVIDER),
+                ("PRICE_ORACLE", ORACLE),
+            ] {
+                DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+                    &conn,
+                    MARKET_ID,
+                    name,
+                    &address_to_checksum_string(&address),
+                    Some(1),
+                )
+                .unwrap();
+            }
+            match cursor {
+                Cursor::ColdBoot => {
+                    // A cold-boot row carries NO numeric claim: its start is the
+                    // deployment block, and it claims no completeness.
+                    conn.execute(
+                        "UPDATE aave_v3_markets SET last_update_block = NULL, \
+                         cursor_origin = 'cold_boot' WHERE id = ?1",
+                        params![MARKET_ID],
+                    )
+                    .unwrap();
+                }
+                Cursor::Forward { height, hash } => {
+                    conn.execute(
+                        "UPDATE aave_v3_markets SET last_update_block = ?2, \
+                         last_update_block_hash = ?3, cursor_origin = 'forward' WHERE id = ?1",
+                        params![
+                            MARKET_ID,
+                            i64::try_from(height).unwrap(),
+                            alloy::hex::encode_prefixed(hash)
+                        ],
+                    )
+                    .unwrap();
+                }
+                Cursor::Unknown => {
+                    conn.execute(
+                        "UPDATE aave_v3_markets SET last_update_block = ?2, \
+                         cursor_origin = 'unknown' WHERE id = ?1",
+                        params![MARKET_ID, STAMPED_HEIGHT],
+                    )
+                    .unwrap();
+                }
+                Cursor::Continuous => {
+                    conn.execute(
+                        "UPDATE aave_v3_markets SET last_update_block = ?2, \
+                         last_update_block_hash = ?3, cursor_origin = 'continuous' \
+                         WHERE id = ?1",
+                        params![
+                            MARKET_ID,
+                            STAMPED_HEIGHT,
+                            alloy::hex::encode_prefixed(hash_at(
+                                u64::try_from(STAMPED_HEIGHT).unwrap()
+                            ))
+                        ],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        Self {
+            db,
+            path,
+            _dir: dir,
+        }
+    }
+
+    /// Add the GHO row and one user whose stored stkAAVE balance the market-wide
+    /// verification compares against the chain.
+    fn with_stk_aave_user(self, stored: u64) -> Self {
+        {
+            let conn = self.db.lock();
+            let token_id = DegenbotDb::get_or_create_erc20_token_on_conn(
+                &conn,
+                CHAIN,
+                &address_to_checksum_string(&STK_AAVE),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO aave_gho_tokens (id, token_id, v_token_id, v_gho_discount_token) \
+                 VALUES (1, ?1, NULL, ?2)",
+                params![token_id, address_to_checksum_string(&STK_AAVE)],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO aave_v3_users (market_id, address, e_mode, gho_discount, \
+                 stk_aave_balance, isolation_mode_debt) VALUES (?1, ?2, 0, 0, ?3, '0')",
+                params![
+                    MARKET_ID,
+                    address_to_checksum_string(&USER),
+                    i64::try_from(stored).unwrap()
+                ],
+            )
+            .unwrap();
+        }
+        self
+    }
+
+    fn projection(&self) -> ProjectionId {
+        ProjectionId::aave_market(&self.path, MARKET_ID).unwrap()
+    }
+
+    fn cursor_row(&self) -> (Option<i64>, Option<String>, String) {
+        let conn = self.db.lock();
+        conn.query_row(
+            "SELECT last_update_block, last_update_block_hash, cursor_origin \
+             FROM aave_v3_markets WHERE id = ?1",
+            params![MARKET_ID],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    fn record(&self) -> Option<RunRecord> {
+        let registry = RunRegistry::new(&self.path).unwrap();
+        let conn = self.db.lock();
+        registry.load(&conn, &self.projection()).unwrap()
+    }
+
+    fn count(&self, table: &str) -> i64 {
+        let conn = self.db.lock();
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+}
+
+fn hash_at(number: u64) -> B256 {
+    B256::from(U256::from(number))
+}
+
+/// The scripted chain every run reads: the tag heights above the processed
+/// window and a coherent header identity across it.
+fn chain(over: u64) -> ScriptedChain {
+    ScriptedChain::new()
+        .head(HEAD_BLOCK, HEAD_BLOCK)
+        .headers_over(0, over)
+}
+
+/// The erased provider the target API resolves over: the production wiring over
+/// the scripted transport.
+fn provider(chain: &ScriptedChain) -> Arc<dyn Provider<Ethereum>> {
+    let client = ClientBuilder::default().transport(chain.clone(), true);
+    Arc::new(ProviderBuilder::new().connect_client(client).erased())
+}
+
+fn spec(
+    provider: Arc<dyn Provider<Ethereum>>,
+    target: u64,
+    verify: VerifyPolicy,
+    cancel: bool,
+) -> BackfillSpec {
+    BackfillSpec {
+        chain_id: CHAIN,
+        market_id: MARKET_ID,
+        target: BlockTargetRequest::parse(Some(&target.to_string())).unwrap(),
+        target_text: Some(target.to_string()),
+        chunk_size: 5,
+        max_block_range: 10_000,
+        max_chunks: None,
+        verify,
+        cancel: Arc::new(AtomicBool::new(cancel)),
+        progress: Arc::new(NoProgress),
+        provider,
+        now_ms: 1_000,
+    }
+}
+
+fn run(
+    fixture: &Fixture,
+    chain: &ScriptedChain,
+    target: u64,
+    verify: VerifyPolicy,
+) -> Result<AaveBackfillReport, RunError> {
+    run_aave_backfill_on_db(&fixture.db, spec(provider(chain), target, verify, false))
+}
+
+/// The market row's committed cursor triple at `height`.
+fn triple(height: u64) -> (Option<i64>, Option<String>, String) {
+    (
+        Some(i64::try_from(height).unwrap()),
+        Some(alloy::hex::encode_prefixed(hash_at(height))),
+        "forward".to_string(),
+    )
+}
+
+#[test]
+fn a_two_chunk_cold_boot_run_commits_only_the_range_end_triple_and_its_mirror() {
+    let fixture = Fixture::create("cold-boot.db", Cursor::ColdBoot);
+    let end = DEPLOY_BLOCK + 9;
+    let chain = chain(end);
+
+    let report = run(&fixture, &chain, end, VerifyPolicy::default()).unwrap();
+
+    assert_eq!(report.from_block, DEPLOY_BLOCK);
+    assert_eq!(report.to_block, end);
+    assert_eq!(report.chunks_committed, 2, "two five-block chunks");
+    assert_eq!(report.outcome, StopReason::TargetComplete);
+    assert_eq!(fixture.cursor_row(), triple(end));
+
+    let record = fixture.record().unwrap();
+    assert_eq!(record.cursor, Some(i64::try_from(end).unwrap()));
+    assert_eq!(
+        record.cursor_hash,
+        Some(alloy::hex::encode_prefixed(hash_at(end)))
+    );
+    assert_eq!(record.cursor_origin, Some(CursorOrigin::Forward));
+    assert_eq!(record.lifecycle, Lifecycle::Stopped);
+    assert_eq!(record.stop_reason, Some(StopReason::TargetComplete));
+    assert_eq!(record.disposition, TerminalDisposition::Clean);
+
+    for evidence in [
+        "aave_v3_delta_journal",
+        "aave_v3_projection_checkpoints",
+        "aave_v3_projection_cursors",
+        "aave_v3_block_anchors",
+        "aave_v3_transaction_anchors",
+    ] {
+        assert_eq!(
+            fixture.count(evidence),
+            0,
+            "{evidence} is the journaled pipeline's evidence; a backfill chunk writes none"
+        );
+    }
+}
+
+#[test]
+fn a_forward_cursor_resumes_at_the_stored_terminal() {
+    let height = DEPLOY_BLOCK + 5;
+    let fixture = Fixture::create(
+        "forward.db",
+        Cursor::Forward {
+            height,
+            hash: hash_at(height),
+        },
+    );
+    let end = height + 5;
+    let chain = chain(end);
+
+    let report = run(&fixture, &chain, end, VerifyPolicy::default()).unwrap();
+
+    assert_eq!(
+        report.from_block,
+        height + 1,
+        "a forward run resumes one block past the stored range end"
+    );
+    assert_eq!(report.chunks_committed, 1);
+    assert_eq!(report.outcome, StopReason::TargetComplete);
+    assert_eq!(fixture.cursor_row(), triple(end));
+}
+
+#[test]
+fn an_already_advanced_target_acquires_no_chunk_evidence() {
+    let height = DEPLOY_BLOCK + 5;
+    let fixture = Fixture::create(
+        "already-advanced.db",
+        Cursor::Forward {
+            height,
+            hash: hash_at(height),
+        },
+    );
+    let chain = chain(height);
+
+    let report = run(&fixture, &chain, height, VerifyPolicy::default()).unwrap();
+
+    assert_eq!(report.outcome, StopReason::AlreadyAdvanced);
+    assert_eq!(report.chunks_committed, 0);
+    assert_eq!(
+        fixture.cursor_row().0,
+        Some(i64::try_from(height).unwrap()),
+        "the stored cursor is untouched"
+    );
+    let issued = chain.issued();
+    assert!(
+        issued.iter().all(|request| matches!(
+            request.method.as_str(),
+            "eth_chainId" | "eth_getBlockByNumber"
+        )),
+        "a no-op run pays the stored-anchor and ceiling reads and no chunk evidence: {:?}",
+        issued
+            .iter()
+            .map(|request| request.method.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(!issued.is_empty(), "the stored anchor is still checked");
+    assert_eq!(
+        fixture.record().unwrap().stop_reason,
+        Some(StopReason::AlreadyAdvanced)
+    );
+}
+
+#[test]
+fn a_noncanonical_stored_cursor_requires_a_reset() {
+    let height = DEPLOY_BLOCK + 5;
+    let fixture = Fixture::create(
+        "noncanonical.db",
+        Cursor::Forward {
+            height,
+            hash: B256::repeat_byte(0x99),
+        },
+    );
+    let chain = chain(height + 5);
+
+    let error = run(&fixture, &chain, height + 5, VerifyPolicy::default()).unwrap_err();
+
+    assert!(
+        matches!(error, RunError::ResetRequired),
+        "a stored anchor the chain does not state is a reset, got {error:?}"
+    );
+    assert_eq!(
+        fixture.cursor_row().0,
+        Some(i64::try_from(height).unwrap()),
+        "a reset refusal moves nothing"
+    );
+    let record = fixture.record().unwrap();
+    assert_eq!(record.stop_reason, Some(StopReason::ResetRequired));
+    assert_eq!(
+        record.disposition,
+        TerminalDisposition::InterventionRequired
+    );
+    assert_eq!(record.lifecycle, Lifecycle::Stopped);
+}
+
+#[test]
+fn an_unknown_origin_requires_a_reset() {
+    let fixture = Fixture::create("unknown.db", Cursor::Unknown);
+    let chain = chain(DEPLOY_BLOCK + 5);
+
+    let error = run(&fixture, &chain, DEPLOY_BLOCK + 5, VerifyPolicy::default()).unwrap_err();
+
+    assert!(matches!(error, RunError::ResetRequired), "got {error:?}");
+    assert_eq!(
+        fixture.record().unwrap().stop_reason,
+        Some(StopReason::ResetRequired)
+    );
+    assert!(
+        chain.issued().is_empty(),
+        "the origin is decided before any chain observation"
+    );
+}
+
+#[test]
+fn a_continuous_origin_is_a_mode_mismatch_that_never_resets() {
+    let fixture = Fixture::create("continuous.db", Cursor::Continuous);
+    let chain = chain(DEPLOY_BLOCK + 5);
+
+    let error = run(&fixture, &chain, DEPLOY_BLOCK + 5, VerifyPolicy::default()).unwrap_err();
+
+    assert!(matches!(error, RunError::ModeMismatch), "got {error:?}");
+    let record = fixture.record().unwrap();
+    assert_eq!(record.stop_reason, Some(StopReason::ModeMismatch));
+    assert_eq!(
+        record.disposition,
+        TerminalDisposition::OperatorActionRequired
+    );
+    assert_eq!(
+        fixture.cursor_row().2,
+        "continuous",
+        "continuous progress is never adopted, and never reset implicitly"
+    );
+}
+
+#[test]
+fn a_target_above_the_fresh_ceiling_is_refused() {
+    let fixture = Fixture::create("above-ceiling.db", Cursor::ColdBoot);
+    let chain = chain(HEAD_BLOCK);
+    let above = HEAD_BLOCK - 10;
+    let ceiling = HEAD_BLOCK - DEFAULT_REORG_HORIZON;
+    assert!(above > ceiling);
+
+    let error = run(&fixture, &chain, above, VerifyPolicy::default()).unwrap_err();
+
+    match error {
+        RunError::Target(BlockTargetError::TargetAboveAllowedCeiling {
+            target,
+            ceiling: refused,
+        }) => {
+            assert_eq!(target, above);
+            assert_eq!(refused, ceiling);
+        }
+        other => panic!("an above-ceiling target is a typed refusal, got {other:?}"),
+    }
+    let record = fixture.record().unwrap();
+    assert_eq!(
+        record.stop_reason,
+        Some(StopReason::TargetAboveAllowedCeiling)
+    );
+    assert_eq!(
+        record.disposition,
+        TerminalDisposition::OperatorActionRequired
+    );
+    assert_eq!(fixture.cursor_row().0, None, "nothing was written");
+}
+
+#[test]
+fn a_finalized_tag_the_node_cannot_answer_is_typed_unsupported() {
+    let fixture = Fixture::create("finalized-unsupported.db", Cursor::ColdBoot);
+    let chain = chain(DEPLOY_BLOCK + 5).finalized(TagAnswer::Unsupported);
+
+    let error = run(&fixture, &chain, DEPLOY_BLOCK + 5, VerifyPolicy::default()).unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            RunError::Target(BlockTargetError::FinalizedUnsupported(_))
+        ),
+        "got {error:?}"
+    );
+    let record = fixture.record().unwrap();
+    assert_eq!(record.stop_reason, Some(StopReason::FinalizedUnsupported));
+    assert_eq!(
+        record.disposition,
+        TerminalDisposition::InterventionRequired
+    );
+}
+
+#[test]
+fn a_null_finalized_observation_is_a_failed_observation() {
+    let fixture = Fixture::create("finalized-null.db", Cursor::ColdBoot);
+    let chain = chain(DEPLOY_BLOCK + 5).finalized(TagAnswer::Null);
+
+    let error = run(&fixture, &chain, DEPLOY_BLOCK + 5, VerifyPolicy::default()).unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            RunError::Target(BlockTargetError::FinalizedObservationFailed(_))
+        ),
+        "a null finalized answer has no fallback, got {error:?}"
+    );
+    assert_eq!(
+        fixture.record().unwrap().stop_reason,
+        Some(StopReason::FinalizedObservationFailed)
+    );
+}
+
+#[test]
+fn a_full_verification_divergence_rolls_the_chunk_back_with_its_own_error() {
+    let fixture = Fixture::create("verify.db", Cursor::ColdBoot).with_stk_aave_user(7);
+    let chain = chain(DEPLOY_BLOCK).answer(
+        STK_AAVE,
+        balance_of_selector(),
+        Answer::Return(Bytes::from(U256::from(5_u64).to_be_bytes::<32>().to_vec())),
+    );
+    let verify = VerifyPolicy {
+        verify_chunk: false,
+        verify_all_interval: None,
+        verify_all_at_completion: true,
+    };
+
+    let sink = Arc::new(CollectSink::default());
+    let mut diverging = spec(provider(&chain), DEPLOY_BLOCK, verify, false);
+    diverging.progress = sink.clone();
+    let error = run_aave_backfill_on_db(&fixture.db, diverging).unwrap_err();
+
+    match error {
+        RunError::FullVerification {
+            chunk_start,
+            chunk_end,
+            divergences,
+        } => {
+            assert_eq!(chunk_start, DEPLOY_BLOCK);
+            assert_eq!(chunk_end, DEPLOY_BLOCK);
+            assert!(!divergences.is_empty(), "the stkAAVE balance diverged");
+        }
+        other => panic!("a verification failure keeps its own error, got {other:?}"),
+    }
+    assert_eq!(
+        fixture.cursor_row().0,
+        None,
+        "the refused chunk rolled its cursor back"
+    );
+    let record = fixture.record().unwrap();
+    assert_eq!(record.cursor, None, "the mirror never advanced either");
+    assert_eq!(record.stop_reason, Some(StopReason::InternalFailure));
+    let reported = sink.0.lock().unwrap();
+    assert_eq!(reported.len(), 1, "the refused chunk reports once");
+    assert!(!reported[0].committed);
+    assert!(
+        reported[0].verify_time > std::time::Duration::ZERO,
+        "a rolled-back chunk keeps the verify time its comparison accrued, got {:?}",
+        reported[0].verify_time
+    );
+}
+
+#[test]
+fn an_administrative_cancel_stops_before_the_first_chunk() {
+    let fixture = Fixture::create("cancelled.db", Cursor::ColdBoot);
+    let chain = chain(DEPLOY_BLOCK + 5);
+    let cancelled = spec(
+        provider(&chain),
+        DEPLOY_BLOCK + 5,
+        VerifyPolicy::default(),
+        true,
+    );
+
+    let report = run_aave_backfill_on_db(&fixture.db, cancelled).unwrap();
+
+    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(report.chunks_committed, 0);
+    assert!(chain.issued().is_empty(), "a cancelled run starts no chunk");
+    let record = fixture.record().unwrap();
+    assert_eq!(record.stop_reason, Some(StopReason::AdministrativeStop));
+    assert_eq!(record.disposition, TerminalDisposition::Clean);
+}
+
+#[test]
+fn a_max_chunks_cap_below_the_target_stops_administratively() {
+    let fixture = Fixture::create("cap.db", Cursor::ColdBoot);
+    let end = DEPLOY_BLOCK + 20;
+    let chain = chain(end);
+    let mut capped = spec(provider(&chain), end, VerifyPolicy::default(), false);
+    capped.max_chunks = Some(1);
+
+    let report = run_aave_backfill_on_db(&fixture.db, capped).unwrap();
+
+    assert_eq!(report.chunks_committed, 1);
+    assert_eq!(report.to_block, DEPLOY_BLOCK + 4);
+    assert_eq!(
+        report.outcome,
+        StopReason::AdministrativeStop,
+        "a cap that lands short of the request is not a completion"
+    );
+    assert_eq!(fixture.cursor_row(), triple(DEPLOY_BLOCK + 4));
+}
+
+#[test]
+fn a_max_chunks_cap_exactly_on_target_completes() {
+    let fixture = Fixture::create("cap-exact.db", Cursor::ColdBoot);
+    let end = DEPLOY_BLOCK + 4;
+    let chain = chain(end);
+    let mut capped = spec(provider(&chain), end, VerifyPolicy::default(), false);
+    capped.max_chunks = Some(1);
+
+    let report = run_aave_backfill_on_db(&fixture.db, capped).unwrap();
+
+    assert_eq!(report.chunks_committed, 1);
+    assert_eq!(report.to_block, end);
+    assert_eq!(
+        report.outcome,
+        StopReason::TargetComplete,
+        "the cap landing exactly on the target completes the request"
+    );
+    assert_eq!(fixture.cursor_row(), triple(end));
+}
+
+fn balance_of_selector() -> [u8; 4] {
+    alloy::primitives::keccak256("balanceOf(address)").0[..4]
+        .try_into()
+        .unwrap()
+}
+
+#[test]
+fn the_processed_span_starts_at_the_deployment_block() {
+    let fixture = Fixture::create("stamp.db", Cursor::ColdBoot);
+    let chain = chain(DEPLOY_BLOCK);
+
+    let report = run(&fixture, &chain, DEPLOY_BLOCK, VerifyPolicy::default()).unwrap();
+
+    assert_eq!(report.from_block, DEPLOY_BLOCK);
+    assert_eq!(report.chunks_committed, 1);
+    assert_eq!(fixture.cursor_row(), triple(DEPLOY_BLOCK));
+}
+
+#[test]
+fn the_fixture_ddl_states_the_post_cutover_shape() {
+    let fixture = Fixture::create("shape.db", Cursor::ColdBoot);
+    let conn = fixture.db.lock();
+    let mut statement = conn.prepare("PRAGMA table_info(aave_v3_markets)").unwrap();
+    let columns: Vec<String> = statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    for column in [
+        "last_update_block_hash",
+        "cursor_origin",
+        "continuous_eligibility",
+        "continuous_observed_finalized",
+        "continuous_observed_at_ms",
+    ] {
+        assert!(
+            columns.iter().any(|present| present == column),
+            "the market row carries {column}"
+        );
+    }
+    let registry: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE type = 'table' AND name = 'updater_run_registry'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(registry, 1, "the fixture carries the run registry");
+}
+
+/// Collects every reported chunk, so a rollback's own report can be inspected.
+#[derive(Default)]
+struct CollectSink(std::sync::Mutex<Vec<AaveChunkProgress>>);
+
+impl ProgressSink for CollectSink {
+    fn report_chunk(&self, progress: &AaveChunkProgress) {
+        self.0.lock().unwrap().push(progress.clone());
+    }
+}
+
+#[test]
+fn chunk_refusals_map_to_their_own_stop_reasons() {
+    let refused = |refusal| {
+        stop_reason(&RunError::Sync(SyncError::Refused {
+            projection: "aave-market:1".to_string(),
+            refusal,
+        }))
+    };
+
+    assert_eq!(
+        refused(ChunkRefusal::AlreadyAdvanced {
+            terminal: 10,
+            stored: 10
+        }),
+        StopReason::AlreadyAdvanced
+    );
+    assert_eq!(
+        refused(ChunkRefusal::ResetRequired),
+        StopReason::ResetRequired
+    );
+    assert_eq!(
+        refused(ChunkRefusal::ModeMismatch),
+        StopReason::ModeMismatch
+    );
+    assert_eq!(
+        refused(ChunkRefusal::NotForward {
+            first: 5,
+            stored: 9
+        }),
+        StopReason::InternalFailure,
+        "a straddling chunk is not an already-advanced one"
+    );
+}
+
+/// A progress sink that damages the run's own registry record after the first
+/// committed chunk, so the run's terminal write can no longer land.
+struct BreaksRecordAfterChunk {
+    path: PathBuf,
+    projection: ProjectionId,
+}
+
+impl ProgressSink for BreaksRecordAfterChunk {
+    fn report_chunk(&self, _progress: &AaveChunkProgress) {
+        let conn = Connection::open(&self.path).unwrap();
+        conn.execute(
+            "DELETE FROM updater_run_registry WHERE projection_key = ?1",
+            params![self.projection.key()],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn a_preview_refusal_records_a_run_less_diagnostic() {
+    let fixture = Fixture::create("preview-diagnostic.db", Cursor::ColdBoot);
+    let chain = chain(DEPLOY_BLOCK + 5);
+    let refused = spec(
+        provider(&chain),
+        DEPLOY_BLOCK + 5,
+        VerifyPolicy::default(),
+        false,
+    );
+    let mut tagged = refused;
+    tagged.target = BlockTargetRequest::parse(Some("latest")).unwrap();
+    tagged.target_text = Some("latest".to_string());
+
+    let error = run_aave_backfill_on_db(&fixture.db, tagged).unwrap_err();
+
+    match error {
+        RunError::Target(BlockTargetError::TargetAboveAllowedCeiling { target, ceiling }) => {
+            assert_eq!(target, HEAD_BLOCK);
+            assert_eq!(ceiling, HEAD_BLOCK - DEFAULT_REORG_HORIZON);
+        }
+        other => panic!("a tag above the ceiling is a typed refusal, got {other:?}"),
+    }
+    let record = fixture.record().unwrap();
+    assert_eq!(record.origin, RecordOrigin::Diagnostic);
+    assert_eq!(record.run_id, None, "a diagnostic fabricates no run");
+    assert_eq!(record.writer_epoch, None);
+    assert_eq!(record.mode, None);
+    assert_eq!(
+        record.stop_reason,
+        Some(StopReason::TargetAboveAllowedCeiling)
+    );
+    assert_eq!(
+        record.disposition,
+        TerminalDisposition::OperatorActionRequired
+    );
+    assert_eq!(
+        record.refused,
+        Some(RefusedRequest {
+            target_spec: "latest".to_string(),
+            family: BACKFILL_FAMILY.to_string(),
+        })
+    );
+    assert_eq!(record.lifecycle, Lifecycle::Stopped);
+    assert_eq!(record.cursor, None);
+    assert!(record.last_error.is_some(), "the refusal text is recorded");
+    assert!(
+        chain
+            .issued()
+            .iter()
+            .all(|issued| issued.method != "eth_getLogs"),
+        "a refused preview acquires no chunk evidence"
+    );
+}
+
+#[test]
+fn a_default_request_records_its_canonical_identity() {
+    let fixture = Fixture::create("default-identity.db", Cursor::ColdBoot);
+    let chain = chain(DEPLOY_BLOCK + 5).finalized(TagAnswer::Unsupported);
+    let mut request = spec(
+        provider(&chain),
+        DEPLOY_BLOCK + 5,
+        VerifyPolicy::default(),
+        false,
+    );
+    request.target = BlockTargetRequest::parse(None).unwrap();
+    request.target_text = None;
+
+    let error = run_aave_backfill_on_db(&fixture.db, request).unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            RunError::Target(BlockTargetError::FinalizedUnsupported(_))
+        ),
+        "got {error:?}"
+    );
+    let record = fixture.record().unwrap();
+    assert_eq!(
+        record.refused,
+        Some(RefusedRequest {
+            target_spec: "default".to_string(),
+            family: BACKFILL_FAMILY.to_string(),
+        }),
+        "an absent target is one canonical request, never a wildcard"
+    );
+    assert_eq!(record.origin, RecordOrigin::Diagnostic);
+    assert_eq!(record.run_id, None);
+    assert_eq!(record.stop_reason, Some(StopReason::FinalizedUnsupported));
+    assert_eq!(
+        record.disposition,
+        TerminalDisposition::InterventionRequired
+    );
+}
+
+#[test]
+fn a_repeated_above_ceiling_request_proceeds_once_finality_admits_it() {
+    let fixture = Fixture::create("repeat-numeric.db", Cursor::ColdBoot);
+    let above = DEPLOY_BLOCK + 3;
+    let first = ScriptedChain::new()
+        .head(above + 100, DEPLOY_BLOCK)
+        .headers_over(0, above);
+    assert!(above > DEPLOY_BLOCK);
+
+    let refused = run(&fixture, &first, above, VerifyPolicy::default()).unwrap_err();
+    assert!(matches!(
+        refused,
+        RunError::Target(BlockTargetError::TargetAboveAllowedCeiling { .. })
+    ));
+    let refused_record = fixture.record().unwrap();
+    assert_eq!(
+        refused_record.disposition,
+        TerminalDisposition::OperatorActionRequired
+    );
+    assert_eq!(
+        refused_record.refused,
+        Some(RefusedRequest {
+            target_spec: above.to_string(),
+            family: BACKFILL_FAMILY.to_string(),
+        })
+    );
+
+    let advanced = first.head(above + 100, above).headers_over(0, above);
+    let report = run(&fixture, &advanced, above, VerifyPolicy::default()).unwrap();
+
+    assert_eq!(report.outcome, StopReason::TargetComplete);
+    assert_eq!(report.to_block, above);
+    assert_eq!(fixture.cursor_row(), triple(above));
+    let record = fixture.record().unwrap();
+    assert_eq!(record.disposition, TerminalDisposition::Clean);
+    assert_eq!(record.stop_reason, Some(StopReason::TargetComplete));
+    assert_eq!(
+        record.predecessor_run_id, refused_record.run_id,
+        "the eligible repeat supersedes the refused run"
+    );
+}
+
+#[test]
+fn a_still_ineligible_repeat_records_a_diagnostic_instead_of_a_run() {
+    let fixture = Fixture::create("repeat-still-above.db", Cursor::ColdBoot);
+    let above = DEPLOY_BLOCK + 3;
+    let first = ScriptedChain::new()
+        .head(above + 100, DEPLOY_BLOCK)
+        .headers_over(0, above);
+    let refused = run(&fixture, &first, above, VerifyPolicy::default()).unwrap_err();
+    assert!(matches!(
+        refused,
+        RunError::Target(BlockTargetError::TargetAboveAllowedCeiling { .. })
+    ));
+
+    let second = run(&fixture, &first, above, VerifyPolicy::default()).unwrap_err();
+
+    assert!(
+        matches!(
+            second,
+            RunError::Target(BlockTargetError::TargetAboveAllowedCeiling { .. })
+        ),
+        "an unchanged chain refuses the same request again, got {second:?}"
+    );
+    let record = fixture.record().unwrap();
+    assert_eq!(record.origin, RecordOrigin::Diagnostic);
+    assert_eq!(record.run_id, None);
+    assert_eq!(
+        record.stop_reason,
+        Some(StopReason::TargetAboveAllowedCeiling)
+    );
+    assert_eq!(
+        record.refused,
+        Some(RefusedRequest {
+            target_spec: above.to_string(),
+            family: BACKFILL_FAMILY.to_string(),
+        })
+    );
+}
+
+#[test]
+fn a_successful_run_whose_terminal_write_fails_is_not_a_success() {
+    let fixture = Fixture::create("stop-fails.db", Cursor::ColdBoot);
+    let end = DEPLOY_BLOCK;
+    let chain = chain(end);
+    let mut breaking = spec(provider(&chain), end, VerifyPolicy::default(), false);
+    breaking.progress = Arc::new(BreaksRecordAfterChunk {
+        path: fixture.path.clone(),
+        projection: fixture.projection(),
+    });
+
+    let error = run_aave_backfill_on_db(&fixture.db, breaking).unwrap_err();
+
+    assert!(
+        matches!(error, RunError::Sync(SyncError::RecordMissing { .. })),
+        "the terminal write's own failure is the run's outcome, got {error:?}"
+    );
+    assert_eq!(
+        fixture.cursor_row(),
+        triple(end),
+        "the chunk itself had already committed"
+    );
+    assert_eq!(
+        fixture.record(),
+        None,
+        "no terminal record could be written"
+    );
+}

@@ -72,12 +72,32 @@ impl Issued {
     }
 }
 
+/// What one block TAG answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TagAnswer {
+    /// The tag names this height, answered as a complete block body.
+    Block(u64),
+    /// The tag answers no block at all (a null result).
+    Null,
+    /// The node rejects the tag's request shape.
+    Unsupported,
+}
+
 #[derive(Clone)]
 struct ChainState {
     chain_id: u64,
     code: BTreeMap<Address, Bytes>,
     answers: BTreeMap<(Address, [u8; 4]), Answer>,
     stall_calls: bool,
+    latest: TagAnswer,
+    finalized: TagAnswer,
+    /// The numeric height span this chain serves with a coherent synthetic
+    /// identity, beyond the fixture's own head and parent. A height outside it
+    /// answers no block, exactly as an unscripted height always has.
+    header_window: Option<(u64, u64)>,
+    /// Every block hash this chain has served, plus the fixture's own two: the
+    /// hash-pinned read seam accepts a pin only for a block it has named.
+    served_hashes: std::collections::HashSet<B256>,
 }
 
 /// A chain that answers one exact head block and its parent, and refuses
@@ -97,6 +117,10 @@ impl ScriptedChain {
                 code: BTreeMap::new(),
                 answers: BTreeMap::new(),
                 stall_calls: false,
+                latest: TagAnswer::Block(HEAD_NUMBER),
+                finalized: TagAnswer::Block(HEAD_NUMBER),
+                header_window: None,
+                served_hashes: [HEAD_HASH, HEAD_PARENT].into_iter().collect(),
             })),
             issued: Arc::new(Mutex::new(Vec::new())),
             in_flight: Arc::new(AtomicUsize::new(0)),
@@ -110,6 +134,31 @@ impl ScriptedChain {
             .unwrap()
             .answers
             .insert((to, selector), answer);
+        self
+    }
+
+    /// Serve the `latest` / `finalized` tags at `latest` / `finalized`.
+    pub(crate) fn head(self, latest: u64, finalized: u64) -> Self {
+        let mut state = self.state.lock().unwrap();
+        state.latest = TagAnswer::Block(latest);
+        state.finalized = TagAnswer::Block(finalized);
+        drop(state);
+        self
+    }
+
+    /// Answer the `finalized` tag with `answer`: a null result, or the node
+    /// rejecting that request shape.
+    pub(crate) fn finalized(self, answer: TagAnswer) -> Self {
+        self.state.lock().unwrap().finalized = answer;
+        self
+    }
+
+    /// Serve every height in `from..=to` with a coherent synthetic identity
+    /// (one hash per height, each naming the previous height as its parent), so
+    /// a run's first-block and terminal anchors link up. Heights outside the
+    /// span keep answering no block.
+    pub(crate) fn headers_over(self, from: u64, to: u64) -> Self {
+        self.state.lock().unwrap().header_window = Some((from, to));
         self
     }
 
@@ -227,17 +276,75 @@ impl ScriptedChain {
     }
 }
 
-/// Whether `id` names one of the fixture's exact blocks (the head or its parent),
-/// as EIP-1898 states it.
-fn names_pinned(id: Option<&Value>) -> bool {
+/// The identity this chain states for `number`: the fixture's own head and parent
+/// keep their published hashes, and a height inside the scripted window gets one
+/// hash per height, each naming the previous height as its parent.
+fn header_at(state: &ChainState, number: u64) -> Option<(B256, B256)> {
+    match number {
+        HEAD_NUMBER => Some((HEAD_HASH, HEAD_PARENT)),
+        PARENT_NUMBER => Some((HEAD_PARENT, PARENT_HASH)),
+        other => {
+            let (from, to) = state.header_window?;
+            (from..=to).contains(&other).then(|| {
+                (
+                    B256::from(alloy::primitives::U256::from(other)),
+                    B256::from(alloy::primitives::U256::from(other.saturating_sub(1))),
+                )
+            })
+        }
+    }
+}
+
+/// A complete block body for `number`: alloy's RPC header deserialization
+/// requires every header field, while a tag-based target only reads `number`.
+fn full_block(number: u64) -> Value {
+    let (hash, parent) = (
+        B256::from(alloy::primitives::U256::from(number)),
+        B256::from(alloy::primitives::U256::from(number.saturating_sub(1))),
+    );
+    json!({
+        "number": format!("0x{number:x}"),
+        "hash": format!("{hash}"),
+        "parentHash": format!("{parent}"),
+        "sha3Uncles": format!("0x{}", "11".repeat(32)),
+        "miner": format!("0x{}", "ee".repeat(20)),
+        "stateRoot": format!("0x{}", "22".repeat(32)),
+        "transactionsRoot": format!("0x{}", "33".repeat(32)),
+        "receiptsRoot": format!("0x{}", "44".repeat(32)),
+        "logsBloom": format!("0x{}", "00".repeat(256)),
+        "difficulty": "0x0",
+        "gasLimit": "0x1c9c380",
+        "gasUsed": "0x0",
+        "timestamp": "0x64",
+        "extraData": "0x",
+        "mixHash": format!("0x{}", "55".repeat(32)),
+        "nonce": "0x0000000000000000",
+        "totalDifficulty": "0x1",
+        "size": "0x20a",
+    })
+}
+
+/// A tag's answer, as the wire carries it.
+fn tag_reply(answer: TagAnswer) -> ResponsePayload {
+    match answer {
+        TagAnswer::Block(number) => success(&full_block(number)),
+        TagAnswer::Null => success(&Value::Null),
+        TagAnswer::Unsupported => refusal(
+            -32_602,
+            String::from("invalid params: unknown block tag: finalized"),
+        ),
+    }
+}
+
+/// Whether `id` names a block this chain has served, as EIP-1898 states it.
+fn names_pinned(state: &ChainState, id: Option<&Value>) -> bool {
     let Some(id) = id else { return false };
     let hash = id.get("blockHash").and_then(Value::as_str);
     let canonical = id.get("requireCanonical").and_then(Value::as_bool);
     canonical == Some(true)
-        && matches!(
-            hash,
-            Some(hash) if hash == format!("{HEAD_HASH}") || hash == format!("{HEAD_PARENT}")
-        )
+        && hash
+            .and_then(|hash| hash.parse::<B256>().ok())
+            .is_some_and(|hash| state.served_hashes.contains(&hash))
 }
 
 fn success(value: &Value) -> ResponsePayload {
@@ -264,27 +371,32 @@ fn reply(chain: &ScriptedChain, req: &SerializedRequest) -> ResponsePayload {
         }
         "eth_blockNumber" => success(&json!(format!("0x{HEAD_NUMBER:x}"))),
         "eth_getBlockByNumber" => {
-            let asked = params
-                .get(0)
-                .and_then(Value::as_str)
-                .and_then(|raw| u64::from_str_radix(raw.trim_start_matches("0x"), 16).ok());
-            let header = match asked {
-                Some(HEAD_NUMBER) => Some((HEAD_NUMBER, HEAD_HASH, HEAD_PARENT)),
-                Some(PARENT_NUMBER) => Some((PARENT_NUMBER, HEAD_PARENT, PARENT_HASH)),
-                _ => None,
-            };
-            match header {
-                Some((number, hash, parent)) => success(&json!({
-                    "number": format!("0x{number:x}"),
-                    "hash": format!("{hash}"),
-                    "parentHash": format!("{parent}"),
-                })),
-                None => success(&Value::Null),
+            let asked = params.get(0).and_then(Value::as_str).unwrap_or_default();
+            let mut state = chain.state.lock().unwrap();
+            match asked {
+                "latest" => tag_reply(state.latest),
+                "finalized" => tag_reply(state.finalized),
+                raw => {
+                    let header = u64::from_str_radix(raw.trim_start_matches("0x"), 16)
+                        .ok()
+                        .and_then(|number| header_at(&state, number).map(|pair| (number, pair)));
+                    match header {
+                        Some((number, (hash, parent))) => {
+                            state.served_hashes.insert(hash);
+                            success(&json!({
+                                "number": format!("0x{number:x}"),
+                                "hash": format!("{hash}"),
+                                "parentHash": format!("{parent}"),
+                            }))
+                        }
+                        None => success(&Value::Null),
+                    }
+                }
             }
         }
         "eth_getLogs" => success(&json!([])),
         "eth_getCode" | "eth_call" => {
-            if !names_pinned(params.get(1)) {
+            if !names_pinned(&chain.state.lock().unwrap(), params.get(1)) {
                 return refusal(
                     -32_000,
                     format!(

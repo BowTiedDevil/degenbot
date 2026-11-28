@@ -38,7 +38,10 @@ pub mod identity;
 pub mod lifecycle;
 pub mod registry;
 
-pub use backfill::{BackfillChunkTx, BackfillWriter, ChunkEvidence, CommittedChunk, MarketCursor};
+pub use backfill::{
+    BackfillChunkTx, BackfillCommitError, BackfillWriter, ChunkEvidence, CommittedChunk,
+    MarketCursor,
+};
 pub use error::{ChunkRefusal, CursorMove, SyncError};
 pub use fence::{
     hold_shared, probe, FenceIdentity, FenceProbe, PreviewGuard, ProjectionScope,

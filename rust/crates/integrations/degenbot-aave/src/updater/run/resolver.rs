@@ -32,17 +32,43 @@ use super::RunError;
 use crate::config_dispatch::{ChunkContext, ChunkSpan, ParentAnchors, RevisionMemo};
 use crate::projection::{CanonicalDelta, DeltaEffect, PositionSubject, ProjectionView};
 
+/// Whether one chunk's resolution captures the projection resume state.
+///
+/// The two modes are the two durability modes' read phases (ADR-111 D1). A
+/// journaled chunk checkpoints at the cadence because its journal can replay from
+/// a checkpoint; a journal-free chunk has no journal to replay from, so it
+/// captures no resume state at all — not even in memory, where a checkpoint it
+/// could never store would still cost a full view capture per chunk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ProjectionEvidence {
+    /// Capture the view's resume state at the checkpoint cadence.
+    #[default]
+    Journaled,
+    /// Capture nothing: the chunk commits no journal, so it has no checkpoint.
+    JournalFree,
+}
+
 /// The per-chunk resolution owner: the read memos the chunk's exact reads
 /// share, plus the two stages that run before and around the seed.
 #[derive(Debug, Default)]
 pub(crate) struct ChunkResolver {
     memo: RevisionMemo,
     parent_anchors: ParentAnchors,
+    evidence: ProjectionEvidence,
 }
 
 impl ChunkResolver {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// A resolver whose chunk captures no projection resume state: the
+    /// forward-only backfill's read phase (ADR-111 D3/D4).
+    pub(crate) fn journal_free() -> Self {
+        Self {
+            evidence: ProjectionEvidence::JournalFree,
+            ..Self::default()
+        }
     }
 
     /// The chunk's block-pinned revision memo (populated by the reserve
@@ -116,12 +142,15 @@ impl ChunkResolver {
         self.memo = ctx.take_memo();
         self.parent_anchors = ctx.take_parent_anchors();
         drop(ctx);
-        let checkpoint = if crate::projection::checkpoint_due(chunk_deltas.len()) {
-            Some(crate::projection::CheckpointState::capture(
-                &view, &substrate,
-            ))
-        } else {
-            None
+        let checkpoint = match self.evidence {
+            ProjectionEvidence::Journaled
+                if crate::projection::checkpoint_due(chunk_deltas.len()) =>
+            {
+                Some(crate::projection::CheckpointState::capture(
+                    &view, &substrate,
+                ))
+            }
+            ProjectionEvidence::Journaled | ProjectionEvidence::JournalFree => None,
         };
         Ok(ChunkResolution {
             deltas: chunk_deltas,
@@ -449,6 +478,60 @@ mod tests {
         .expect("the fixture anchor is complete");
         TxRef::new(anchor, alloy::primitives::B256::repeat_byte(0xbb), index)
             .expect("the fixture transaction names its position")
+    }
+
+    /// The two durability modes' read phases differ in exactly one place: a
+    /// journaled chunk captures the view's resume state at the checkpoint cadence, and
+    /// a journal-free chunk captures NOTHING — not even in memory, where a checkpoint
+    /// the run could never store would still cost a full view capture per chunk
+    /// (ADR-111 D3/D4). Both resolve the same real chunk to the same deltas.
+    #[test]
+    fn a_journal_free_resolution_captures_no_checkpoint_while_the_journaled_one_does() {
+        fn resolve_once(
+            resolver: &mut ChunkResolver,
+            provider: &AlloyProvider,
+            seed: ChunkSeed,
+            candidates: &[CandidateTransaction<'_>],
+        ) -> (usize, Option<crate::projection::CheckpointState>) {
+            let resolution = degenbot_core::runtime::get_runtime()
+                .block_on(resolver.resolve(
+                    provider,
+                    seed,
+                    1,
+                    1,
+                    Address::repeat_byte(0x11),
+                    candidates,
+                    100,
+                    100,
+                ))
+                .expect("the fixture chunk resolves");
+            (resolution.deltas.len(), resolution.checkpoint)
+        }
+
+        let mut journaled = ChunkResolver::new();
+        let (journaled_deltas, journaled_checkpoint) =
+            with_one_mint_chunk(|_ledger, _resolver, provider, seed, candidates| {
+                resolve_once(&mut journaled, provider, seed, candidates)
+            });
+        let mut journal_free = ChunkResolver::journal_free();
+        let (free_deltas, free_checkpoint) =
+            with_one_mint_chunk(|_ledger, _resolver, provider, seed, candidates| {
+                resolve_once(&mut journal_free, provider, seed, candidates)
+            });
+
+        assert!(journaled_deltas > 0, "the fixture chunk emits deltas");
+        assert_eq!(
+            free_deltas, journaled_deltas,
+            "the evidence policy changes what is captured, never what is reduced"
+        );
+        assert!(
+            journaled_checkpoint.is_some(),
+            "a journaled chunk captures its resume state"
+        );
+        assert!(
+            free_checkpoint.is_none(),
+            "a journal-free chunk captures no checkpoint at all"
+        );
     }
 
     /// One captured diagnostic event: its level, target, and rendered fields.

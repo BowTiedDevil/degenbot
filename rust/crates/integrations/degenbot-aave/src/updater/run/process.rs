@@ -9,13 +9,19 @@ use std::time::{Duration, Instant};
 use alloy::primitives::{Address, B256};
 use alloy::rpc::types::Log;
 use degenbot_core::canonical_head::{ChainAnchor, TxRef};
+use degenbot_core::updater_telemetry::{UpdaterKind, UpdaterStage};
 use degenbot_db::{CursorAnchor, DegenbotDb, ProjectionCursor, ProjectionUnit};
+use degenbot_rpc::chain_evidence::BlockReads;
+use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 use rusqlite::Connection;
 
-use super::resolver::ChunkResolution;
+use super::resolver::{ChunkResolution, ChunkResolver, ProjectionEvidence};
 use super::substrate::ChunkSubstrate;
-use super::RunError;
-use crate::updater::aave_fetch::{ChunkLogFacts, LogIdentityRefusal};
+use super::{AaveChunkProgress, ProgressSink, RunError, VerifyPolicy};
+use crate::updater::aave_fetch::{
+    fetch_aave_chunk_logs, fetch_scaled_token_logs, fetch_stk_aave_logs, merge_chunk_log_extension,
+    ChunkLogFacts, LogIdentityRefusal,
+};
 
 /// One transaction's grouped logs, carrying the exact coordinates the group
 /// occupies: its block (height AND hash) and its transaction index.
@@ -194,6 +200,7 @@ pub(super) fn persist_chunk(
         deltas: resolution.deltas.clone(),
         decode_compute_time: resolution.decode_compute_time,
         apply_time,
+        verify_time: Duration::ZERO,
         projection_cursor: None,
     })
 }
@@ -214,9 +221,7 @@ pub(super) fn finalize_chunk(
     chunk_end: u64,
     anchor: CursorAnchor,
 ) -> Result<Option<ProjectionCursor>, RunError> {
-    hotpath::measure_block!("aave.apply.zero_balance_cleanup", {
-        DegenbotDb::delete_zero_balance_positions_on_conn(conn, market_id)
-    })?;
+    cleanup_zero_balances(conn, market_id)?;
     let projection_cursor = hotpath::measure_block!("aave.apply.projection_journal", {
         commit_projection_unit_on_conn(
             conn,
@@ -292,6 +297,9 @@ pub(super) struct ChunkCoreReport {
     /// Wall time of the chunk's write stage: the delta apply, the reserve-data
     /// flush, the zero-balance cleanup, the projection unit, and the stamp.
     pub(super) apply_time: Duration,
+    /// Wall time of the chunk's pre-commit comparisons (the touched-position
+    /// gate and the market-wide gate), measured on the uncommitted rows.
+    pub(super) verify_time: Duration,
     /// Every canonical delta this chunk reduced, in emission order (per
     /// transaction: the configuration family as it was dispatched, then the
     /// operation family) — the chunk's write product. Each delta states its
@@ -308,6 +316,622 @@ pub(super) struct ChunkCoreReport {
     pub(super) touched_user_addresses: HashSet<Address>,
     /// The market's exact projection cursor after this chunk, when it has one.
     pub(super) projection_cursor: Option<ProjectionCursor>,
+}
+
+// ── the chunk's read phase, shared by every driver ──
+
+/// The market and block span one pre-commit comparison reads and states its
+/// refusals against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ChunkScope {
+    /// The market whose rows the comparison reads.
+    pub(super) market_id: i64,
+    /// The chain the full comparison's truth was acquired from.
+    pub(super) chain_id: i64,
+    /// The chunk's first block.
+    pub(super) start: u64,
+    /// The chunk's last block.
+    pub(super) end: u64,
+}
+
+/// The chain truth one chunk's pre-commit comparisons read, acquired during
+/// resolution so the chunk's write transaction issues no RPC (ADR-105 D3/D4).
+#[derive(Default)]
+pub(super) struct ChunkTruths {
+    pub(super) touched: Option<Vec<crate::verify::PositionTruth>>,
+    pub(super) full: Option<crate::verify::VerificationTruth>,
+}
+
+/// One chunk's complete read product, before any transaction opens: its
+/// geometry, its resolution (deltas, substrate overlay, touched users and stage
+/// time), the chain truth its verification reads, and the endpoint-replacement
+/// observation the NEXT chunk's fetch plan depends on.
+pub(super) struct PreparedChunk {
+    pub(super) fetch_time: Duration,
+    pub(super) resolution: ChunkResolution,
+    pub(super) truths: ChunkTruths,
+    /// Whether this chunk's logs carried an endpoint replacement, whose
+    /// committed apply repoints the rows the next chunk fetches from.
+    pub(super) endpoints_dirty: bool,
+}
+
+/// The per-chunk inputs one read phase borrows: the run's injected provider and
+/// fetcher, the loop-carried fetch plan, and the chunk's own geometry.
+pub(super) struct ChunkStage<'a> {
+    pub(super) db: &'a DegenbotDb,
+    pub(super) provider: &'a AlloyProvider,
+    pub(super) fetcher: &'a LogFetcher,
+    /// The loop-carried fetch plan: refreshed in place from the committed rows
+    /// this chunk must fetch from.
+    pub(super) spec: &'a mut crate::aave_fetch::AaveFetchSpec,
+    /// Whether a PRIOR chunk committed an endpoint replacement, so this chunk's
+    /// fetch plan is re-read from the rows that commit repointed.
+    pub(super) endpoints_dirty: bool,
+    pub(super) chain_id: i64,
+    pub(super) market_id: i64,
+    /// The chunk's first block, inclusive.
+    pub(super) start: u64,
+    /// The chunk's terminal block, inclusive: the range end the commit advances
+    /// to, never a last-event position.
+    pub(super) end: u64,
+    /// The exact anchor of [`Self::end`].
+    pub(super) terminal: ChainAnchor,
+    /// The anchor the candidate evidence binder reuses for its own height: the
+    /// run's already-resolved terminal anchor, so a candidate transaction at that
+    /// height costs no header read. It states the same block as
+    /// [`Self::terminal`] on the final chunk, and a different one on every earlier
+    /// chunk — which is why the two travel separately.
+    pub(super) run_terminal: ChainAnchor,
+    /// Whether this chunk's terminal-height evidence is fenced by
+    /// [`Self::terminal`]. The legacy loop fences only the run's final chunk; a
+    /// backfill run fences every chunk, because every chunk's terminal anchor is
+    /// the cursor it commits.
+    pub(super) fence_terminal: bool,
+    /// Whether this is the run's final chunk (the completion-verification
+    /// boundary).
+    pub(super) is_final: bool,
+    pub(super) verify: VerifyPolicy,
+    /// Whether resolution captures the projection resume state. Backfill keeps
+    /// no journal and no checkpoint, so it captures nothing at all (ADR-111
+    /// D3/D4).
+    pub(super) evidence: ProjectionEvidence,
+}
+
+impl ChunkStage<'_> {
+    /// Fetch the chunk, bind its candidate evidence, load its relational seed,
+    /// resolve it, and acquire the chain truth its verification reads — every
+    /// RPC and every relational read of the chunk, with no transaction open and
+    /// no SQL issued on a caller-held connection.
+    ///
+    /// # Errors
+    ///
+    /// The fetch, log-identity, evidence, seed, dispatch, parse, and exact-read
+    /// refusals the stages below report. Every one of them is raised before the
+    /// chunk's write transaction opens, so no refusal can move a cursor.
+    pub(super) async fn prepare(mut self) -> Result<PreparedChunk, RunError> {
+        let db = self.db;
+        let provider = self.provider;
+        let chain_id = self.chain_id;
+        let market_id = self.market_id;
+        let start = self.start;
+        let end = self.end;
+        let terminal = self.terminal;
+        let run_terminal = self.run_terminal;
+        let (logs, fetch_time, endpoints_dirty) = self.fetch_logs().await?;
+        let pool_address = self.spec.pool_address;
+        let tx_groups = group_logs_by_tx(&logs)?;
+        if self.fence_terminal {
+            guard_terminal_transaction_identity(terminal, &tx_groups)?;
+        }
+
+        // The candidate-transaction evidence: every candidate pays its complete
+        // receipt, and a call-named leg its trace, before any parse can see it.
+        let evidence_span = tracing::info_span!(
+            "degenbot.updater.aave.evidence",
+            candidates.n = tracing::field::Empty,
+            traces.n = tracing::field::Empty,
+            rpc.round_trips = tracing::field::Empty,
+        );
+        let evidence_rt_start = degenbot_rpc::provider::rpc_round_trips();
+        let candidates = {
+            let _evidence_guard = evidence_span.enter();
+            super::evidence::bind_chunk_evidence(
+                provider,
+                terminal.chain_id(),
+                run_terminal,
+                tx_groups,
+            )
+            .await
+            .map_err(|error| RunError::Evidence(Box::new(error)))?
+        };
+        evidence_span.record(
+            "candidates.n",
+            u64::try_from(candidates.len()).unwrap_or(u64::MAX),
+        );
+        evidence_span.record(
+            "traces.n",
+            u64::try_from(super::evidence::trace_backed_count(&candidates)).unwrap_or(u64::MAX),
+        );
+        evidence_span.record(
+            "rpc.round_trips",
+            degenbot_rpc::provider::rpc_round_trips().saturating_sub(evidence_rt_start),
+        );
+
+        // The chunk's relational seed: its chain facts first, then the complete
+        // relational starting point, synchronously and outside any transaction.
+        let mut resolver = match self.evidence {
+            ProjectionEvidence::JournalFree => ChunkResolver::journal_free(),
+            ProjectionEvidence::Journaled => ChunkResolver::new(),
+        };
+        let seed = if candidates.is_empty() {
+            super::seed::ChunkSeed::empty(chain_id)
+        } else {
+            let all_logs: Vec<&Log> = candidates
+                .iter()
+                .flat_map(|candidate| candidate.group.logs.iter().copied())
+                .collect();
+            let initializations = super::seed::collect_reserve_initializations(&candidates);
+            let reserve_facts = if initializations.is_empty() {
+                Vec::new()
+            } else {
+                super::seed::acquire_reserve_facts(provider, resolver.memo_mut(), &initializations)
+                    .await?
+            };
+            let read = db.lock();
+            super::seed::ChunkSeed::load(&read, market_id, chain_id, &all_logs, &reserve_facts)?
+        };
+
+        let resolution = resolver
+            .resolve(
+                provider,
+                seed,
+                market_id,
+                chain_id,
+                pool_address,
+                &candidates,
+                start,
+                end,
+            )
+            .await?;
+
+        let truths = self
+            .acquire_truths(provider, terminal, &resolution, self.is_final)
+            .await?;
+
+        Ok(PreparedChunk {
+            fetch_time,
+            resolution,
+            truths,
+            endpoints_dirty,
+        })
+    }
+
+    /// The chunk's fetch passes: the main pass, the same-chunk staleness passes
+    /// (a reserve created or a discount token or an endpoint replaced mid-chunk),
+    /// the terminal fence, and the endpoint-replacement observation the NEXT
+    /// chunk's fetch plan depends on.
+    ///
+    /// # Errors
+    ///
+    /// The fetch refusals, a log set that contradicts its own coordinates, and a
+    /// terminal-height log that names another branch.
+    async fn fetch_logs(&mut self) -> Result<(Vec<Log>, Duration, bool), RunError> {
+        let db = self.db;
+        let fetcher = self.fetcher;
+        let chain_id = self.chain_id;
+        let market_id = self.market_id;
+        let start = self.start;
+        let end = self.end;
+        let terminal = self.terminal;
+        let spec = &mut *self.spec;
+        // (a) Refresh the scaled-token address set from the DB at the START of
+        //     the chunk: the frozen run-start set misses assets created in
+        //     PRIOR chunks.
+        spec.scaled_token_addresses = db
+            .fetch_aave_scaled_token_addresses(chain_id)?
+            .into_iter()
+            .filter_map(|token| token.parse::<Address>().ok())
+            .collect();
+        // (a)' Refresh the discount token the same way: a cold-boot row whose
+        //      `v_gho_discount_token` is still NULL would otherwise keep every
+        //      later chunk's stkAAVE pass short-circuited.
+        spec.stk_aave_address = db
+            .fetch_aave_gho_asset(chain_id)?
+            .as_ref()
+            .and_then(|gho| gho.v_gho_discount_token.as_deref())
+            .and_then(|token| token.parse().ok());
+        // (a)'' Refresh the four endpoint addresses when a PRIOR chunk
+        //       committed a replacement event, whose apply repointed the rows.
+        if self.endpoints_dirty {
+            super::fetch::refresh_chunk_fetch_spec(db, market_id, spec)?;
+        }
+
+        let fetch_span = tracing::info_span!(
+            "degenbot.updater.aave.fetch",
+            rpc.round_trips = tracing::field::Empty,
+            logs.n = tracing::field::Empty,
+        );
+        let fetch_rt_start = degenbot_rpc::provider::rpc_round_trips();
+        let fetch_guard = fetch_span.enter();
+        let fetch_started = Instant::now();
+        let mut logs = hotpath::measure_block!("aave.fetch.chunk", {
+            fetch_aave_chunk_logs(spec, fetcher, start, end).await
+        })?;
+        let mut fetch_time = fetch_started.elapsed();
+
+        // (b) Same-chunk staleness: an asset created mid-chunk has its
+        //     scaled-token logs outside the just-refreshed token set.
+        let new_tokens = introduced_scaled_tokens(spec, &logs);
+        if !new_tokens.is_empty() {
+            let fetch_started = Instant::now();
+            let extra = hotpath::measure_block!("aave.fetch.scaled_tokens.supplemental", {
+                fetch_scaled_token_logs(fetcher, start, end, &new_tokens).await
+            })?;
+            fetch_time += fetch_started.elapsed();
+            merge_chunk_log_extension(&mut logs, extra)?;
+        }
+
+        // (c) Same-chunk staleness for the discount token: every generation the
+        //     chunk introduces has stkAAVE logs the chunk-start plan cannot see.
+        let uncovered_generations = uncovered_discount_generations(spec, &logs);
+        if !uncovered_generations.is_empty() {
+            let fetch_started = Instant::now();
+            let mut extra = Vec::new();
+            for token in &uncovered_generations {
+                extra.extend(hotpath::measure_block!(
+                    "aave.fetch.stk_aave.supplemental",
+                    fetch_stk_aave_logs(fetcher, start, end, Some(*token)).await
+                )?);
+            }
+            fetch_time += fetch_started.elapsed();
+            merge_chunk_log_extension(&mut logs, extra)?;
+        }
+
+        // (d) Same-chunk endpoint replacement: an `AddressSet` rotation or a
+        //     `PriceOracleUpdated` in tx N repoints a fetch endpoint mid-chunk,
+        //     so the replacement endpoint's logs over the range need their own
+        //     pass.
+        let replacements = crate::aave_fetch::chunk_endpoint_replacements(&logs, spec);
+        if !replacements.is_empty() {
+            let fetch_started = Instant::now();
+            let extra = hotpath::measure_block!("aave.fetch.endpoint_replacements", {
+                crate::aave_fetch::fetch_endpoint_replacement_logs(
+                    fetcher,
+                    start,
+                    end,
+                    &replacements,
+                )
+                .await
+            })?;
+            fetch_time += fetch_started.elapsed();
+            merge_chunk_log_extension(&mut logs, extra)?;
+        }
+        if self.fence_terminal {
+            guard_terminal_evidence(terminal, &logs)?;
+        }
+        let endpoints_dirty = logs
+            .iter()
+            .any(crate::aave_fetch::is_endpoint_replacement_event);
+        drop(fetch_guard);
+        fetch_span.record(
+            "rpc.round_trips",
+            degenbot_rpc::provider::rpc_round_trips().saturating_sub(fetch_rt_start),
+        );
+        fetch_span.record("logs.n", u64::try_from(logs.len()).unwrap_or(u64::MAX));
+
+        Ok((logs, fetch_time, endpoints_dirty))
+    }
+
+    /// The verification gates' chain truth, acquired at the chunk's terminal
+    /// anchor so the write transaction only compares rows it can already read.
+    async fn acquire_truths(
+        &self,
+        provider: &AlloyProvider,
+        terminal: ChainAnchor,
+        resolution: &ChunkResolution,
+        is_final: bool,
+    ) -> Result<ChunkTruths, RunError> {
+        let policy = self.verify;
+        let run_full = crate::verify::should_run_full_verify_at_interval(
+            self.start,
+            self.end,
+            policy.verify_all_interval,
+        ) || (policy.verify_all_at_completion && is_final);
+        let touched = if policy.verify_chunk && !resolution.touched_user_addresses.is_empty() {
+            let verify_span = tracing::info_span!(
+                "degenbot.updater.aave.verify.acquire",
+                verify.kind = "touched",
+                rpc.round_trips = tracing::field::Empty,
+            );
+            let verify_rt_start = degenbot_rpc::provider::rpc_round_trips();
+            let verify_guard = verify_span.enter();
+            let touched: Vec<Address> = resolution.touched_user_addresses.iter().copied().collect();
+            let positions = {
+                let read = self.db.lock();
+                crate::verify::load_verification_positions(&read, self.market_id, Some(&touched))?
+            };
+            let truth = crate::verify::acquire_position_truth(
+                &BlockReads::at(provider, terminal),
+                &positions,
+            )
+            .await?;
+            drop(verify_guard);
+            verify_span.record(
+                "rpc.round_trips",
+                degenbot_rpc::provider::rpc_round_trips().saturating_sub(verify_rt_start),
+            );
+            Some(truth)
+        } else {
+            None
+        };
+        let full = if run_full {
+            let verify_span = tracing::info_span!(
+                "degenbot.updater.aave.verify.acquire",
+                verify.kind = "full",
+                rpc.round_trips = tracing::field::Empty,
+            );
+            let verify_rt_start = degenbot_rpc::provider::rpc_round_trips();
+            let verify_guard = verify_span.enter();
+            let rows = {
+                let read = self.db.lock();
+                crate::verify::load_verification_truth_rows(
+                    &read,
+                    self.market_id,
+                    self.chain_id,
+                    None,
+                )?
+            };
+            let truth = crate::verify::acquire_verification_truth(
+                &rows,
+                &BlockReads::at(provider, terminal),
+            )
+            .await?;
+            drop(verify_guard);
+            verify_span.record(
+                "rpc.round_trips",
+                degenbot_rpc::provider::rpc_round_trips().saturating_sub(verify_rt_start),
+            );
+            Some(truth)
+        } else {
+            None
+        };
+        Ok(ChunkTruths { touched, full })
+    }
+}
+
+/// The scaled tokens a chunk's own `ReserveInitialized` events introduce that the
+/// fetch plan does not already cover, in first-seen order: the supplemental pass's
+/// work list.
+fn introduced_scaled_tokens(spec: &crate::aave_fetch::AaveFetchSpec, logs: &[Log]) -> Vec<Address> {
+    let known: HashSet<Address> = spec.scaled_token_addresses.iter().copied().collect();
+    let mut tokens: Vec<Address> = Vec::new();
+    for log in logs {
+        if let Some(event) =
+            degenbot_decoders::aave_event_decoder::decode_aave_reserve_initialized_log(log)
+        {
+            if !known.contains(&event.a_token) {
+                tokens.push(event.a_token);
+            }
+            if !known.contains(&event.variable_debt_token) {
+                tokens.push(event.variable_debt_token);
+            }
+        }
+    }
+    tokens.sort_unstable();
+    tokens.dedup();
+    tokens
+}
+
+/// The discount-token generations a chunk's own `DiscountTokenUpdated` events
+/// introduce that the fetch plan does not already cover, in first-seen order:
+/// every generation stays reachable except the committed one.
+fn uncovered_discount_generations(
+    spec: &crate::aave_fetch::AaveFetchSpec,
+    logs: &[Log],
+) -> Vec<Address> {
+    let mut uncovered: Vec<Address> = Vec::new();
+    for log in logs {
+        if let Some(event) =
+            degenbot_decoders::aave_event_decoder::decode_aave_discount_token_updated_log(log)
+        {
+            let covered = spec
+                .stk_aave_address
+                .is_some_and(|committed| committed == event.new_discount_token)
+                || uncovered.contains(&event.new_discount_token);
+            if !covered {
+                uncovered.push(event.new_discount_token);
+            }
+        }
+    }
+    uncovered
+}
+
+/// Refuse a chunk whose terminal-height logs were emitted in another block than
+/// the chunk's terminal anchor.
+///
+/// The anchor is the range's CLOSING evidence (ADR-105 D1/D2): resolution named a
+/// block, and a log at that height carrying another block's hash means the height
+/// was re-resolved to a same-height branch between the two reads. Logs below the
+/// terminal height belong to the chunk's own range rather than to the anchor, so
+/// only the terminal height is fenced here.
+fn guard_terminal_evidence(terminal: ChainAnchor, logs: &[Log]) -> Result<(), RunError> {
+    let at_terminal: Vec<Log> = logs
+        .iter()
+        .filter(|log| log.block_number == Some(terminal.number()))
+        .cloned()
+        .collect();
+    degenbot_rpc::chain_evidence::place_logs_at(terminal, at_terminal)
+        .map(|_placed| ())
+        .map_err(RunError::TerminalEvidence)
+}
+
+// ── the chunk's pre-commit comparisons, inside the chunk's transaction ──
+
+/// Compare the uncommitted rows the chunk just wrote against the chain truth
+/// resolution acquired, returning the verification stage time.
+///
+/// The comparisons read the caller's transaction and issue no RPC, so a
+/// divergence is caught BEFORE the commit while the lock is held by nothing but
+/// SQL: the chunk rolls back and the cursor does not advance.
+///
+/// # Errors
+///
+/// [`RunError::Verification`] / [`RunError::FullVerification`] carrying the
+/// divergences, and [`RunError::Db`] when a comparison cannot read its rows.
+pub(super) fn verify_chunk_on_conn(
+    conn: &Connection,
+    report: &ChunkCoreReport,
+    truths: &ChunkTruths,
+    scope: ChunkScope,
+    verify_time: &mut Duration,
+) -> Result<(), RunError> {
+    let ChunkScope {
+        market_id,
+        chain_id,
+        start: chunk_start,
+        end: chunk_end,
+    } = scope;
+    if let Some(truth) = &truths.touched {
+        let touched: Vec<Address> = report.touched_user_addresses.iter().copied().collect();
+        let verify_started = Instant::now();
+        let positions =
+            crate::verify::load_verification_positions(conn, market_id, Some(&touched))?;
+        let divergences = crate::verify::compare_position_truth(&positions, truth, chunk_end);
+        *verify_time += verify_started.elapsed();
+        if !divergences.is_empty() {
+            return Err(RunError::Verification {
+                chunk_start,
+                chunk_end,
+                divergences,
+            });
+        }
+    }
+    if let Some(truth) = &truths.full {
+        let verify_started = Instant::now();
+        let rows = crate::verify::load_verification_truth_rows(conn, market_id, chain_id, None)?;
+        let divergences = crate::verify::compare_verification_truth(&rows, truth, chunk_end);
+        *verify_time += verify_started.elapsed();
+        if !divergences.is_empty() {
+            return Err(RunError::FullVerification {
+                chunk_start,
+                chunk_end,
+                divergences,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Delete the chunk's verified zero-balance rows.
+///
+/// # Errors
+///
+/// [`RunError::Db`] on a write failure; the caller drops its transaction, so the
+/// whole chunk rolls back.
+pub(super) fn cleanup_zero_balances(conn: &Connection, market_id: i64) -> Result<(), RunError> {
+    hotpath::measure_block!("aave.apply.zero_balance_cleanup", {
+        DegenbotDb::delete_zero_balance_positions_on_conn(conn, market_id)
+    })?;
+    Ok(())
+}
+
+/// The whole journal-free chunk apply: persist the resolved deltas, run the
+/// pre-commit comparisons, and delete the verified zero-balance rows. The
+/// `verify_time` sink is stated by the caller per chunk and is filled before any
+/// refusal propagates, so a rolled-back chunk still reports its comparison work. This is
+/// the relational half of a backfill chunk's commit closure — a backfill chunk
+/// writes no journal, no checkpoint, no global anchor, and no separate market
+/// stamp, because the capability's own commit writes the cursor (ADR-111 D3).
+///
+/// # Errors
+///
+/// Every [`persist_chunk`], [`verify_chunk_on_conn`], and
+/// [`cleanup_zero_balances`] refusal, and the chunk's core report.
+pub(super) fn apply_journal_free_chunk(
+    conn: &Connection,
+    resolution: &mut ChunkResolution,
+    truths: &ChunkTruths,
+    scope: ChunkScope,
+    verify_time: &mut Duration,
+) -> Result<ChunkCoreReport, RunError> {
+    let mut report = persist_chunk(conn, resolution, scope.chain_id)?;
+    verify_chunk_on_conn(conn, &report, truths, scope, verify_time)?;
+    report.verify_time = *verify_time;
+    cleanup_zero_balances(conn, scope.market_id)?;
+    Ok(report)
+}
+
+// ── the per-chunk progress report, shared by every driver ──
+
+/// Fill a chunk's committed report, observe its telemetry, and deliver it: the
+/// success half of the chunk boundary, written once for every driver.
+pub(super) fn report_committed_chunk(
+    progress: &mut AaveChunkProgress,
+    report: &ChunkCoreReport,
+    is_final: bool,
+    lock_held: Duration,
+    rpc_round_trips_at_open: u64,
+    sink: &dyn ProgressSink,
+) {
+    progress.events_applied = report.events_applied;
+    progress.deltas.clone_from(&report.deltas);
+    progress.committed = true;
+    progress.is_final = is_final;
+    progress.touched_user_addresses = report.touched_user_addresses.iter().copied().collect();
+    progress.decode_compute_time = report.decode_compute_time;
+    progress.apply_time = report.apply_time;
+    progress.verify_time = report.verify_time;
+    progress.write_lock_hold_time = lock_held;
+    progress.rpc_round_trips_in_lock =
+        degenbot_rpc::provider::rpc_round_trips().saturating_sub(rpc_round_trips_at_open);
+    if let Some(telemetry) = degenbot_core::updater_telemetry::updaters() {
+        telemetry.observe_lock_hold(
+            UpdaterKind::Aave,
+            progress.write_lock_hold_time.as_secs_f64(),
+        );
+        telemetry.observe_stage(
+            UpdaterKind::Aave,
+            UpdaterStage::Fetch,
+            progress.fetch_time.as_secs_f64(),
+        );
+        telemetry.observe_stage(
+            UpdaterKind::Aave,
+            UpdaterStage::Compute,
+            progress.decode_compute_time.as_secs_f64(),
+        );
+        telemetry.observe_stage(
+            UpdaterKind::Aave,
+            UpdaterStage::Verify,
+            progress.verify_time.as_secs_f64(),
+        );
+        telemetry.observe_stage(
+            UpdaterKind::Aave,
+            UpdaterStage::Apply,
+            progress.apply_time.as_secs_f64(),
+        );
+    }
+    sink.report_chunk(progress);
+}
+
+/// Deliver a chunk's FAILURE report: the identity, span, fetch time, and the
+/// verify time the chunk accrued before the refusal, with every committed-only
+/// field at its failure default.
+pub(super) fn report_rolled_back_chunk(
+    progress: &mut AaveChunkProgress,
+    lock_held: Duration,
+    rpc_round_trips_at_open: u64,
+    sink: &dyn ProgressSink,
+) {
+    progress.write_lock_hold_time = lock_held;
+    progress.rpc_round_trips_in_lock =
+        degenbot_rpc::provider::rpc_round_trips().saturating_sub(rpc_round_trips_at_open);
+    if let Some(telemetry) = degenbot_core::updater_telemetry::updaters() {
+        telemetry.observe_lock_hold(
+            UpdaterKind::Aave,
+            progress.write_lock_hold_time.as_secs_f64(),
+        );
+    }
+    sink.report_chunk(progress);
 }
 
 #[cfg(test)]

@@ -250,6 +250,12 @@ pub struct RunStart {
     pub target_spec: Option<String>,
     /// The command family the request names, when it names one.
     pub family: Option<String>,
+    /// Whether the caller's own eligibility preview proved this request now
+    /// resolves the pending action the predecessor record names. It clears a
+    /// repeated-request refusal for an above-ceiling stop only, where finality
+    /// advancing is what makes the same request eligible; every other
+    /// operator-action reason still needs the operator.
+    pub pending_action_resolved: bool,
     /// When the acquisition happens.
     pub now_ms: i64,
 }
@@ -903,6 +909,7 @@ fn admit(
     }
     if previous.disposition == TerminalDisposition::OperatorActionRequired
         && previous.repeats(request)
+        && !resolves_pending_action(previous, request)
     {
         return Err(SyncError::OperatorActionPending {
             projection: previous.projection.clone(),
@@ -925,6 +932,15 @@ fn admit(
         }
     }
     Ok(())
+}
+
+/// Whether this request answers the pending action its predecessor names: only a
+/// caller-proven eligibility clears an above-ceiling refusal, because finality
+/// advancing on its own makes the identical request admissible. A pending mode
+/// selection is never cleared by a repeat, whatever the caller claims.
+fn resolves_pending_action(previous: &RunRecord, request: &RunStart) -> bool {
+    request.pending_action_resolved
+        && previous.stop_reason == Some(StopReason::TargetAboveAllowedCeiling)
 }
 
 fn started_record(
