@@ -90,11 +90,55 @@ rather than falling back to a tip-relative target.
 
 #### Behavior
 
-1. **Identify active chains**: Queries database for chains with active exchanges
-2. **Determine update range**: Starts from `min(last_update_block + 1)` across exchanges
-3. **Process in chunks**: Iteratively processes blocks up to `chunk_size`
-4. **Track progress**: Displays progress bar showing blocks processed
-5. **Skip up-to-date chains**: If no new blocks exist since last update, skips
+The arm drives the forward-only pool backfill driver
+([`run_pool_backfill_on_db`](../../rust/crates/foundation/degenbot-pool-updater/src/backfill.rs)
+over one [`PoolBackfillSpec`](../../rust/crates/foundation/degenbot-pool-updater/src/backfill.rs)):
+
+1. **Resolve the target**: the console resolves `--to-block` (the default is the
+   finalized-bounded ceiling) before the run, and the driver re-reads the
+   latest/finalized pair after it acquires its writer — that fresh observation
+   wins any disagreement.
+2. **Classify every active exchange's cursor before any chain read**: a
+   `Forward` cursor resumes at its stored marker plus one, a `ColdBoot` cursor
+   begins at block 1, and a claim the driver cannot continue forward from
+   (unknown origin, a marker without its origin, a continuous-cursor row) is
+   refused without touching the chain.
+3. **Bind the endpoint to the chain once**: an endpoint serving another chain is
+   refused before any chain-local evidence is fetched.
+4. **Process in chunks**: each chunk commits one transaction carrying the pool
+   upserts, the liquidity applies, every selected exchange's marker and
+   `forward` cursor origin, every run-registry mirror, and every held fence.
+   The shared verification gates run before that transaction opens.
+5. **Skip covered exchanges**: exchanges already at or beyond the target are
+   excluded before any fence is taken, so a restart of an already-covered
+   numeric target fetches nothing, reads no ceiling, and commits no chunk.
+6. **Record a terminal outcome**: completion, a clean no-op, a cooperative
+   cancel, and every refusal leave the run registry's terminal disposition.
+
+#### Refusals
+
+Every refusal is typed and there is no fallback target:
+
+| Refusal | Meaning | Exit |
+|---|---|---|
+| `TargetAboveAllowedCeiling` | The target is above `min(finalized, latest - 64)`; the message names both heights | `64` |
+| `FinalizedUnsupported` | The endpoint cannot answer the `finalized` tag at all | `1` |
+| `FinalizedObservationFailed` | The `finalized` observation itself failed (transport, timeout, decode, null block) | `1` |
+| Coordination refusal | A stored cursor state, a held fence, or a competing scope owner refused the run; nothing was written | `1` |
+| Chain mismatch | The endpoint does not serve the configured chain | `1` |
+
+A coordination refusal leaves the previous run's committed chunks intact and
+states the refusal in the run registry, so a rerun resumes from exactly the
+recorded cursors.
+
+#### Entry points
+
+- **Rust**: `degenbot_pool_updater::run_pool_backfill_on_db(&db, spec)` is the
+  driver. `run_pool_update` / `run_pool_update_on_db` keep their
+  provider-injected call shape and state one `PoolBackfillSpec` internally, so a
+  pure-Rust caller can use either.
+- **Python**: `degenbot._ffi.pool.run_pool_update(...)` is the seam; `to_block=None`
+  selects the finalized-bounded default target, never the bare chain tip.
 
 #### Example Usage
 
@@ -234,7 +278,7 @@ row mirrors from `degenbot.db`; the updater writes through Rust-owned seams:
 
 | Table | Fields Updated | Notes |
 |-------|----------------|-------|
-| `exchanges` | `last_update_block` | After each chunk completes |
+| `exchanges` | `last_update_block`, `cursor_origin` | Every chunk commits the marker and the `forward` origin together |
 | `erc20_tokens` | New rows created | For token0/token1/currency0/currency1 |
 | `pools` | New rows created | V2/V3 pool metadata from factory events |
 | `uniswap_v4_pools` | New rows created | V4 pool metadata from manager events |
@@ -248,18 +292,20 @@ row mirrors from `degenbot.db`; the updater writes through Rust-owned seams:
 
 ### Chunk Processing
 
-Blocks are processed in chunks to limit memory usage and enable incremental commits:
+Blocks are processed in chunks to limit memory usage and enable incremental commits.
+Each chunk names ONE common terminal height every selected exchange advances to:
 
-1. Calculate `working_end_block` as minimum of:
-   - `last_block` (target block)
-   - `working_start_block + chunk_size - 1`
-   - All `exchange.last_update_block` values ahead of current chunk
-
-2. Update exchanges where `last_update_block is None` or `last_update_block + 1 == working_start_block`
-
-3. Commit changes and advance `working_start_block = working_end_block + 1`
-
-4. Repeat until `working_end_block == last_block`
+1. Read every held exchange's next block from its own cursor (the lowest next
+   block roots the chunk window).
+2. Calculate `chunk_end` as the minimum of the run's target, the lowest next
+   block plus `chunk_size - 1`, and floored at the highest next block so no
+   exchange is named a terminal below its own first block.
+3. Fetch the chunk's creations per exchange from that exchange's own next block,
+   the whole-chain V3 liquidity scan from the lowest next block, and the V4
+   per-`PoolManager` scans; compute every in-scope pool's map; run both
+   verification gates; then commit one transaction that carries the relational
+   apply plus every exchange's marker/origin, registry mirror, and fence.
+4. Repeat until every exchange's next block is past the target.
 
 ### Event Ordering
 

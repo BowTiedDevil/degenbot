@@ -27,12 +27,13 @@
 //! endpoint serving another chain is refused before any chain-local evidence is
 //! fetched and no chunk pays its own chain observation.
 //!
-//! This module is a conversion-stage parallel implementation: the legacy
-//! `run_pool_update` loop stays the public default until every caller is
-//! converted, and the shared relational apply
-//! ([`crate::run::apply_chunk_relations_on_conn`]) is the same one both drivers
-//! persist through. Chunk telemetry and operator progress lines stay with the
-//! legacy loop until that cutover.
+//! This driver IS the pool updater's chunk loop. The public entry points
+//! ([`crate::run::run_pool_update`] / `run_pool_update_on_db`) state one
+//! [`PoolBackfillSpec`] and map this driver's report onto their own report
+//! shape; the relational apply it persists through
+//! ([`crate::run::apply_chunk_relations_on_conn`]) is the one the replay goldens
+//! pin. Chunk telemetry and the throttled operator progress line are emitted
+//! here, at the chunk boundary the shared `ChunkProgress` already names.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -178,7 +179,7 @@ impl From<DbError> for PoolBackfillError {
 /// Run one forward-only pool backfill over an already-open handle. The sync entry
 /// point: the driver blocks on the process-wide shared runtime for its RPC
 /// phases, so it MUST NOT be called from within any tokio runtime context (the
-/// same constraint the legacy `run_pool_update` carries).
+/// same constraint every pool entry point carries).
 ///
 /// # Errors
 ///
@@ -384,6 +385,10 @@ impl BackfillFlow<'_> {
     /// concrete target against the authoritative fresh observation, and then
     /// commit chunk after chunk.
     ///
+    /// A cancel raised before the run starts is answered FIRST: the operator
+    /// asked for a stop, so the run states no position it did not read and
+    /// refuses nothing it was not asked to continue.
+    ///
     /// The coverage judgment comes before any observation: a scope that reached
     /// the preview target between selection and acquisition is already covered,
     /// so an all-covered run pays no ceiling read at all. Only a run with real
@@ -393,6 +398,24 @@ impl BackfillFlow<'_> {
         writer: &mut PoolBackfillWriter,
         specs: &[ExchangeSpec],
     ) -> Result<PoolBackfillReport, PoolBackfillError> {
+        if self.cancel.load(Ordering::Acquire) {
+            let from_block = writer
+                .scopes()
+                .iter()
+                .map(|scope| {
+                    scope
+                        .cursor()
+                        .height()
+                        .map_or(COLD_BOOT_START, |height| height.saturating_add(1))
+                })
+                .min()
+                .unwrap_or(COLD_BOOT_START);
+            return Ok(self.report(
+                from_block,
+                self.preview.block,
+                StopReason::AdministrativeStop,
+            ));
+        }
         let scopes = Self::scopes(writer, specs)?;
         let from_block = scopes
             .iter()
@@ -400,10 +423,6 @@ impl BackfillFlow<'_> {
             .min()
             .unwrap_or(COLD_BOOT_START);
         let mut report = self.report(from_block, self.preview.block, StopReason::TargetComplete);
-        if self.cancel.load(Ordering::Acquire) {
-            report.outcome = StopReason::AdministrativeStop;
-            return Ok(report);
-        }
         if scopes.iter().all(|scope| scope.start > self.preview.block) {
             report.outcome = StopReason::AlreadyAdvanced;
             return Ok(report);
@@ -483,6 +502,7 @@ impl BackfillFlow<'_> {
         target: u64,
         mut report: PoolBackfillReport,
     ) -> Result<PoolBackfillReport, PoolBackfillError> {
+        let mut last_progress_log = Instant::now();
         loop {
             if self.cancel.load(Ordering::Acquire) {
                 report.outcome = StopReason::AdministrativeStop;
@@ -493,6 +513,7 @@ impl BackfillFlow<'_> {
             if starts.iter().all(|start| *start > target) {
                 return Ok(report);
             }
+            let chunk_start = starts.iter().copied().min().unwrap_or(target);
             let chunk_end = common_chunk_end(&starts, self.chunk_size, target);
             let committed =
                 self.drive_chunk(writer, &scopes, chunk_end, target, report.chunks_committed)?;
@@ -500,6 +521,23 @@ impl BackfillFlow<'_> {
             report.committed_through = Some(chunk_end);
             report.total_pools_written += committed.pools_written;
             report.total_liquidity_applies += committed.liquidity_apply_count;
+            if last_progress_log.elapsed() >= crate::run::PROGRESS_LOG_INTERVAL
+                || chunk_end >= target
+            {
+                degenbot_core::op_info!(
+                    domain = ingest,
+                    chain_id = self.chain_id,
+                    chunk_start,
+                    chunk_end,
+                    chunks_committed = report.chunks_committed,
+                    pools_written = committed.pools_written,
+                    liquidity_apply_count = committed.liquidity_apply_count,
+                    progress_pct =
+                        crate::run::progress_percent(report.from_block, chunk_end, target),
+                    "pool update: chunk committed"
+                );
+                last_progress_log = Instant::now();
+            }
             if self
                 .max_chunks
                 .is_some_and(|limit| report.chunks_committed >= limit)
@@ -527,6 +565,7 @@ impl BackfillFlow<'_> {
             .map(|scope| scope.start)
             .min()
             .unwrap_or(chunk_end);
+        let rpc_round_trips_start = degenbot_rpc::provider::rpc_round_trips();
         let fetch_started = Instant::now();
         let inputs = self.fetch_chunk(scopes, chunk_end)?;
         let fetch_time = fetch_started.elapsed();
@@ -586,6 +625,8 @@ impl BackfillFlow<'_> {
         let applied = match outcome {
             Ok(_) => applied.ok_or_else(|| PoolBackfillError::from(no_applied_report()))?,
             Err(error) => {
+                // A dropped chunk's stage costs are not attributable, so they
+                // stay zero; the lock hold is reported — it was held.
                 self.progress.report_chunk(&ChunkProgress {
                     chain_id: self.chain_id,
                     chunk_start,
@@ -603,7 +644,7 @@ impl BackfillFlow<'_> {
                 return Err(commit_error(error));
             }
         };
-        self.progress.report_chunk(&ChunkProgress {
+        let progress = ChunkProgress {
             chain_id: self.chain_id,
             chunk_start,
             chunk_end,
@@ -616,7 +657,9 @@ impl BackfillFlow<'_> {
             verify_time,
             apply_time: applied.apply_time,
             write_lock_hold_time,
-        });
+        };
+        self.progress.report_chunk(&progress);
+        observe_chunk(&progress, rpc_round_trips_start);
         Ok(CommittedScope {
             pools_written: applied.pools_written,
             liquidity_apply_count: applied.liquidity_apply_count,
@@ -723,6 +766,45 @@ struct ScopeStart {
 struct CommittedScope {
     pools_written: usize,
     liquidity_apply_count: usize,
+}
+
+/// The passive production twin of the replay bench's stage table: one
+/// observation per committed chunk, on the same boundaries [`ChunkProgress`]
+/// reports (the golden numbers stay the source of truth).
+fn observe_chunk(progress: &ChunkProgress, rpc_round_trips_start: u64) {
+    use degenbot_core::updater_telemetry::{UpdaterKind, UpdaterStage};
+
+    let Some(telemetry) = degenbot_core::updater_telemetry::updaters() else {
+        return;
+    };
+    telemetry.observe_lock_hold(
+        UpdaterKind::Pool,
+        progress.write_lock_hold_time.as_secs_f64(),
+    );
+    telemetry.observe_stage(
+        UpdaterKind::Pool,
+        UpdaterStage::Fetch,
+        progress.fetch_time.as_secs_f64(),
+    );
+    telemetry.observe_stage(
+        UpdaterKind::Pool,
+        UpdaterStage::Compute,
+        progress.decode_compute_time.as_secs_f64(),
+    );
+    telemetry.observe_stage(
+        UpdaterKind::Pool,
+        UpdaterStage::Verify,
+        progress.verify_time.as_secs_f64(),
+    );
+    telemetry.observe_stage(
+        UpdaterKind::Pool,
+        UpdaterStage::Apply,
+        progress.apply_time.as_secs_f64(),
+    );
+    telemetry.add_rpc_round_trips(
+        UpdaterKind::Pool,
+        degenbot_rpc::provider::rpc_round_trips().saturating_sub(rpc_round_trips_start),
+    );
 }
 
 /// The next block `projection` must process, from its stored origin. A claim the
@@ -972,10 +1054,14 @@ fn stop_reason(error: &PoolBackfillError) -> StopReason {
         },
         PoolBackfillError::Run(error) => match error {
             RunError::Provider(_) => StopReason::ObservationExhausted,
-            RunError::Db(_) | RunError::Runtime(_) | RunError::Verification { .. } => {
-                StopReason::InternalFailure
-            }
-            RunError::MarkerMoved { .. } => StopReason::CursorMoved,
+            // The driver's own pipeline never nests a refusal inside itself; the
+            // nested classes are the entry points' own wrappers.
+            RunError::Db(_)
+            | RunError::Runtime(_)
+            | RunError::Verification { .. }
+            | RunError::Target(_)
+            | RunError::Sync(_)
+            | RunError::Chain(_) => StopReason::InternalFailure,
         },
     }
 }

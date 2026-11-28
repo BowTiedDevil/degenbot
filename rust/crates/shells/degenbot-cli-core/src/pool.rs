@@ -19,9 +19,11 @@ use std::sync::Arc;
 
 use alloy::primitives::{Address, B256};
 use degenbot_core::runtime::get_runtime;
+use degenbot_db::sync::StopReason;
 use degenbot_db::{ComputedLiquidityUpdate, DegenbotDb};
 use degenbot_pool_updater::{
-    run_pool_update, verify_liquidity_map_on_chain, NoProgress, RunError, RunTerminal, UpdateReport,
+    run_pool_backfill_on_db, verify_liquidity_map_on_chain, NoProgress, PoolBackfillError,
+    PoolBackfillReport, PoolBackfillSpec, RunError,
 };
 use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
 
@@ -177,69 +179,123 @@ fn update(
     let cursors = read_exchange_cursors(database_path.as_path(), chain).unwrap_or_default();
     let from_block = initial_run_start_block(&cursors, target_block);
     // The thin live-provider wrapper (ADR-068 D5): the CLI owns the transport
-    // construction — ONE build per run on the shared runtime — and the core
+    // construction — ONE build per run on the shared runtime — and the driver
     // only injects it. A build failure flows through the SAME
     // [`PoolUpdateFailure`] report as a mid-run failure (endpoint + chain +
     // the committed resume cursors), since it IS the run's transport dying.
-    let run = match shared_runtime_block_on(async {
+    let provider = match shared_runtime_block_on(async {
         degenbot_rpc::provider::AlloyProvider::new(&rpc_url, RPC_MAX_RETRIES).await
     }) {
-        Ok(Ok(provider)) => run_pool_update(
-            &database_path,
-            chain,
-            Some(target_block),
-            chunk_size,
-            max_block_range,
-            provider,
-            cancel.flag(),
-            Arc::new(NoProgress),
-            interval,
-            verify_all,
-        ),
-        Ok(Err(err)) => Err(RunError::from(err)),
+        Ok(Ok(provider)) => provider,
+        Ok(Err(err)) => {
+            return Err(pool_failure(
+                PoolBackfillError::from(RunError::from(err)),
+                &rpc_url,
+                chain,
+                from_block,
+                target_block,
+                &database_path,
+            ))
+        }
         Err(cli_err) => return Err(cli_err),
     };
-    match run {
-        Ok(report) => Ok(pool_update_report(report)),
-        Err(err) => {
-            // Post-failure resume snapshot: the committed per-chunk progress
-            // (a chunk-boundary commit advances the exchange cursor), read
-            // only — the outstanding work a rerun resumes from. `None` when
-            // the snapshot read itself failed; the rendering says so.
-            let resume = read_exchange_cursors(database_path.as_path(), chain).ok();
-            Err(CliError::PoolUpdate(Box::new(PoolUpdateFailure {
-                error: err,
-                rpc_url: rpc_url.clone(),
-                chain_id: chain,
+    // The console's advisory preview resolved `--to-block` above; the driver
+    // re-reads the run's ceiling after it acquires its writer and that fresh
+    // observation wins (ADR-111 D2), so the exact block travels as a numeric
+    // request and states its own text as the request's registry identity.
+    let target_text = target_block.to_string();
+    let spec = PoolBackfillSpec {
+        chain_id: chain,
+        target: BlockTargetRequest::parse(Some(target_text.as_str()))?,
+        target_text: Some(target_text),
+        chunk_size,
+        max_block_range,
+        max_chunks: None,
+        verify_all_interval: interval,
+        verify_all_at_completion: verify_all,
+        cancel: cancel.flag(),
+        progress: Arc::new(NoProgress),
+        provider: provider.provider_arc(),
+        now_ms: acquisition_ms()?,
+    };
+    let (database, _schema_state) = DegenbotDb::open_for_writes(&database_path)?;
+    match run_pool_backfill_on_db(&database, spec) {
+        Ok(report) => Ok(pool_update_report(
+            report,
+            cancel.is_cancelled(),
+            target_block,
+        )),
+        Err(error) => Err(match error {
+            PoolBackfillError::Target(error) => CliError::from(error),
+            other => pool_failure(
+                other,
+                &rpc_url,
+                chain,
                 from_block,
-                to_block: target_block,
-                resume,
-            })))
-        }
+                target_block,
+                &database_path,
+            ),
+        }),
     }
 }
 
-/// The operator-facing report for a finished run: the core's terminal outcome
-/// picks the arm, so a cooperative cancel renders its committed progress as a
-/// SUCCESS (exit 0 — [`ExitCode::Success`](crate::ExitCode::Success)) rather
-/// than as a failure.
-fn pool_update_report(report: UpdateReport) -> PoolReport {
-    match report.terminal {
-        RunTerminal::Completed => PoolReport::Updated {
+/// The operator-facing failure for a refused or failed run: the endpoint, the
+/// chain, the requested range, and the post-failure resume snapshot of every
+/// exchange's committed cursor (read-only — the committed chunks stay durable
+/// and a rerun resumes from exactly these).
+fn pool_failure(
+    error: PoolBackfillError,
+    rpc_url: &str,
+    chain_id: i64,
+    from_block: u64,
+    to_block: u64,
+    database_path: &Path,
+) -> CliError {
+    CliError::PoolUpdate(Box::new(PoolUpdateFailure {
+        error,
+        rpc_url: rpc_url.to_string(),
+        chain_id,
+        from_block,
+        to_block,
+        resume: read_exchange_cursors(database_path, chain_id).ok(),
+    }))
+}
+
+/// When the run's acquisition happens, in Unix milliseconds — the wall clock
+/// every registry write of the run is stated against.
+fn acquisition_ms() -> Result<i64, CliError> {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|err| CliError::Io(std::io::Error::other(err)))?;
+    Ok(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// The operator-facing report for a finished run: a run that stopped
+/// administratively on the operator's own cancel renders its committed progress
+/// as a SUCCESS (exit 0 — [`ExitCode::Success`](crate::ExitCode::Success))
+/// rather than as a failure. Every other stop is the completion of the run's
+/// target.
+fn pool_update_report(
+    report: PoolBackfillReport,
+    cancelled: bool,
+    target_block: u64,
+) -> PoolReport {
+    if report.outcome == StopReason::AdministrativeStop && cancelled {
+        return PoolReport::UpdateCancelled {
             chain_id: report.chain_id,
-            from_block: report.from_block,
-            to_block: report.to_block,
+            committed_through: report.committed_through.unwrap_or(0),
             chunks_committed: report.chunks_committed,
             total_pools_written: report.total_pools_written,
             total_liquidity_applies: report.total_liquidity_applies,
-        },
-        RunTerminal::Cancelled => PoolReport::UpdateCancelled {
-            chain_id: report.chain_id,
-            committed_through: report.committed_through,
-            chunks_committed: report.chunks_committed,
-            total_pools_written: report.total_pools_written,
-            total_liquidity_applies: report.total_liquidity_applies,
-        },
+        };
+    }
+    PoolReport::Updated {
+        chain_id: report.chain_id,
+        from_block: report.from_block,
+        to_block: report.committed_through.unwrap_or(target_block),
+        chunks_committed: report.chunks_committed,
+        total_pools_written: report.total_pools_written,
+        total_liquidity_applies: report.total_liquidity_applies,
     }
 }
 
@@ -326,7 +382,7 @@ fn verify(
             .await
             .map_err(|err| {
                 CliError::PoolUpdate(Box::new(PoolUpdateFailure {
-                    error: err,
+                    error: PoolBackfillError::Run(err),
                     rpc_url: rpc_url.to_string(),
                     chain_id,
                     from_block: block_number,

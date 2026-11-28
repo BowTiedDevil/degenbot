@@ -505,3 +505,250 @@ fn pool_update_failure_reports_per_exchange_resume_state() {
         "{message}"
     );
 }
+
+/// The finalized watermark the stub node reports, and a tip far above it: the
+/// ceiling is therefore `min(finalized, latest - 64) = FINALIZED`, so a
+/// finalized-bounded default target is distinguishable from the tip.
+const STUB_FINALIZED: u64 = 50;
+const STUB_LATEST: u64 = 5_000;
+
+/// A one-request-per-connection JSON-RPC stub: the chain binding, the two
+/// ceiling tags with complete headers, empty `eth_getLogs` answers, and a
+/// `finalized` refusal when the caller asks for one. Every other method is a
+/// `-32601` failure, so nothing the arm does not need can be served silently.
+struct StubNode {
+    url: String,
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl StubNode {
+    fn spawn(refuse_finalized: bool) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let shutdown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&shutdown);
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            while !flag.load(std::sync::atomic::Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _addr)) => {
+                        let _ = answer(&mut stream, refuse_finalized);
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self { url, shutdown }
+    }
+}
+
+impl Drop for StubNode {
+    fn drop(&mut self) {
+        self.shutdown
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn answer(stream: &mut std::net::TcpStream, refuse_finalized: bool) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let headers = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let content_length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())?
+        })
+        .unwrap_or(0);
+    while buf.len() < header_end + content_length {
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let request: serde_json::Value =
+        serde_json::from_slice(&buf[header_end..]).unwrap_or(serde_json::Value::Null);
+    let id = request["id"].clone();
+    let response = match request["method"].as_str().unwrap_or_default() {
+        "eth_getLogs" => serde_json::json!({"jsonrpc": "2.0", "id": id, "result": []}),
+        "eth_chainId" => serde_json::json!({"jsonrpc": "2.0", "id": id, "result": "0x2105"}),
+        "eth_getBlockByNumber" => match request["params"][0].as_str().unwrap_or_default() {
+            "latest" => {
+                serde_json::json!({"jsonrpc": "2.0", "id": id, "result": block(STUB_LATEST)})
+            }
+            "finalized" if refuse_finalized => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32602,
+                    "message": "invalid params: unknown block tag: finalized",
+                },
+            }),
+            "finalized" => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": block(STUB_FINALIZED),
+            }),
+            _ => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32602, "message": "unexpected block id"},
+            }),
+        },
+        _ => serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32601, "message": "method not found"},
+        }),
+    };
+    let body = response.to_string();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body.as_bytes())?;
+    stream.flush()
+}
+
+fn block(number: u64) -> serde_json::Value {
+    let word = |fill: u8| format!("0x{}", alloy::hex::encode([fill; 32]));
+    serde_json::json!({
+        "number": format!("0x{number:x}"),
+        "hash": word(0xab),
+        "parentHash": word(0xcd),
+        "sha3Uncles": word(0x11),
+        "miner": format!("0x{}", alloy::hex::encode([0xee; 20])),
+        "stateRoot": word(0x22),
+        "transactionsRoot": word(0x33),
+        "receiptsRoot": word(0x44),
+        "logsBloom": format!("0x{}", alloy::hex::encode([0x00; 256])),
+        "difficulty": "0x0",
+        "gasLimit": "0x1c9c380",
+        "gasUsed": "0x0",
+        "timestamp": format!("0x{:x}", 1_700_000_000u64 + number),
+        "extraData": "0x",
+        "mixHash": word(0x55),
+        "nonce": "0x0000000000000000",
+    })
+}
+
+/// A database with one ACTIVE `uniswap_v3` exchange claiming the cold-boot
+/// cursor (no position yet), so the run starts at block 1.
+fn seed_cold_boot_exchange(db_path: &Path) {
+    ensure_supported_registrations(db_path).unwrap();
+    let (db, _state) = DegenbotDb::open_for_writes(db_path).unwrap();
+    let conn = db.lock();
+    conn.execute(
+        "UPDATE exchanges SET active = 1, cursor_origin = 'cold_boot' \
+         WHERE chain_id = 8453 AND name = 'uniswap_v3'",
+        [],
+    )
+    .unwrap();
+}
+
+fn run_pool_update_against(
+    node_url: &str,
+    to_block: Option<String>,
+) -> degenbot_cli_core::CommandOutcome {
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    seed_cold_boot_exchange(&db);
+    let mut map = BTreeMap::new();
+    map.insert("DEGENBOT_DEFAULT_CHAIN_ID".to_string(), "8453".to_string());
+    map.insert(
+        "DEGENBOT_RPC_HTTP_CHAINID_8453".to_string(),
+        node_url.to_string(),
+    );
+    let e = MapEnv::new(map);
+    let ctx = CliContext::new(&e).with_database(db.display().to_string());
+    let prompter = NoPrompt::new();
+    run(
+        &Command::Pool(PoolCommand::Update {
+            chunk_size: 100,
+            max_block_range: 10_000,
+            to_block,
+            verify_all: false,
+            verify_all_interval: 1_000_000,
+        }),
+        &ctx,
+        &prompter,
+    )
+}
+
+#[test]
+fn pool_update_default_target_is_the_finalized_ceiling_not_the_tip() {
+    let node = StubNode::spawn(false);
+    let outcome = run_pool_update_against(&node.url, None);
+
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    let Some(CommandReport::Pool(PoolReport::Updated {
+        from_block,
+        to_block,
+        chunks_committed,
+        ..
+    })) = outcome.report()
+    else {
+        panic!("expected Updated, got {:?}", outcome.report());
+    };
+    assert_eq!(*from_block, 1, "a cold-boot exchange begins at block 1");
+    assert_eq!(
+        *to_block, STUB_FINALIZED,
+        "the default target is min(finalized, latest - 64), never the tip {STUB_LATEST}"
+    );
+    assert_eq!(*chunks_committed, 1);
+}
+
+#[test]
+fn pool_update_tag_above_the_ceiling_exits_usage() {
+    let node = StubNode::spawn(false);
+    let outcome = run_pool_update_against(&node.url, Some("latest".to_string()));
+
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Usage,
+        "an above-ceiling target is the operator's choice to correct"
+    );
+    match outcome.error() {
+        Some(CliError::TargetAboveAllowedCeiling { target, ceiling }) => {
+            assert_eq!(*target, STUB_LATEST);
+            assert_eq!(*ceiling, STUB_FINALIZED);
+        }
+        other => panic!("expected the typed ceiling refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn pool_update_default_target_surfaces_an_unsupported_finalized_tag() {
+    let node = StubNode::spawn(true);
+    let outcome = run_pool_update_against(&node.url, None);
+
+    assert_eq!(outcome.exit_code, ExitCode::Failure);
+    match outcome.error() {
+        Some(CliError::FinalizedUnsupported(detail)) => {
+            assert!(
+                detail.contains("unknown block tag"),
+                "the refusal carries the node's own message: {detail}"
+            );
+        }
+        other => panic!("expected the typed finalized refusal, got {other:?}"),
+    }
+}

@@ -7,9 +7,59 @@
       "sql": "SELECT id, chain_id, name, active, last_update_block, factory, deployer FROM exchanges WHERE chain_id = ? AND active = ? ORDER BY id"
     },
     {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
       "arg_count": 0,
       "rows_changed": 0,
       "sql": "BEGIN DEFERRED"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 1,
+      "sql": "INSERT OR REPLACE INTO updater_run_registry (projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family) VALUES (:projection_key, :database_identity, :run_id, :writer_epoch, :process_id, :mode, :fence_device, :fence_inode, :lifecycle, :stop_reason, :cursor, :cursor_hash, :cursor_origin, :observed_head, :observed_finalized, :heartbeat_at_ms, :started_at_ms, :stopped_at_ms, :evidence_rows, :evidence_bytes, :checkpoint_identity, :continuous_eligibility, :continuous_observed_finalized, :continuous_observed_at_ms, :last_error, :disposition, :record_origin, :predecessor_run_id, :superseded_origin, :record_version, :clear_ack_at_ms, :clear_ack_reason, :clear_ack_record_version, :clear_ack_predecessor_run_id, :clear_ack_record_origin, :refused_target_spec, :refused_family)"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT chain_id, last_update_block, cursor_origin FROM exchanges WHERE id = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 1,
+      "sql": "INSERT OR REPLACE INTO updater_run_registry (projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family) VALUES (:projection_key, :database_identity, :run_id, :writer_epoch, :process_id, :mode, :fence_device, :fence_inode, :lifecycle, :stop_reason, :cursor, :cursor_hash, :cursor_origin, :observed_head, :observed_finalized, :heartbeat_at_ms, :started_at_ms, :stopped_at_ms, :evidence_rows, :evidence_bytes, :checkpoint_identity, :continuous_eligibility, :continuous_observed_finalized, :continuous_observed_at_ms, :last_error, :disposition, :record_origin, :predecessor_run_id, :superseded_origin, :record_version, :clear_ack_at_ms, :clear_ack_reason, :clear_ack_record_version, :clear_ack_predecessor_run_id, :clear_ack_record_origin, :refused_target_spec, :refused_family)"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "COMMIT"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "BEGIN DEFERRED"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT chain_id, last_update_block, cursor_origin FROM exchanges WHERE id = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
     },
     {
       "arg_count": 2,
@@ -62,9 +112,39 @@
       "sql": "UPDATE uniswap_v3_pools SET liquidity_update_block = ?, liquidity_update_log_index = ? WHERE pool_id = ?"
     },
     {
-      "arg_count": 4,
+      "arg_count": 0,
       "rows_changed": 1,
-      "sql": "UPDATE exchanges SET last_update_block = ? WHERE chain_id = ? AND id = ? AND last_update_block = ?"
+      "sql": "UPDATE exchanges SET last_update_block = :height, cursor_origin = ? WHERE id = :exchange AND chain_id = :expected_chain AND last_update_block IS :expected_height AND cursor_origin IS :expected_origin"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 1,
+      "sql": "INSERT OR REPLACE INTO updater_run_registry (projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family) VALUES (:projection_key, :database_identity, :run_id, :writer_epoch, :process_id, :mode, :fence_device, :fence_inode, :lifecycle, :stop_reason, :cursor, :cursor_hash, :cursor_origin, :observed_head, :observed_finalized, :heartbeat_at_ms, :started_at_ms, :stopped_at_ms, :evidence_rows, :evidence_bytes, :checkpoint_identity, :continuous_eligibility, :continuous_observed_finalized, :continuous_observed_at_ms, :last_error, :disposition, :record_origin, :predecessor_run_id, :superseded_origin, :record_version, :clear_ack_at_ms, :clear_ack_reason, :clear_ack_record_version, :clear_ack_predecessor_run_id, :clear_ack_record_origin, :refused_target_spec, :refused_family)"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "COMMIT"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "BEGIN DEFERRED"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 1,
+      "sql": "INSERT OR REPLACE INTO updater_run_registry (projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family) VALUES (:projection_key, :database_identity, :run_id, :writer_epoch, :process_id, :mode, :fence_device, :fence_inode, :lifecycle, :stop_reason, :cursor, :cursor_hash, :cursor_origin, :observed_head, :observed_finalized, :heartbeat_at_ms, :started_at_ms, :stopped_at_ms, :evidence_rows, :evidence_bytes, :checkpoint_identity, :continuous_eligibility, :continuous_observed_finalized, :continuous_observed_at_ms, :last_error, :disposition, :record_origin, :predecessor_run_id, :superseded_origin, :record_version, :clear_ack_at_ms, :clear_ack_reason, :clear_ack_record_version, :clear_ack_predecessor_run_id, :clear_ack_record_origin, :refused_target_spec, :refused_family)"
     },
     {
       "arg_count": 0,
@@ -75,6 +155,46 @@
       "arg_count": 1,
       "rows_changed": 0,
       "sql": "SELECT id, chain_id, name, active, last_update_block, factory, deployer FROM exchanges WHERE chain_id = ? AND active = ? ORDER BY id"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "BEGIN DEFERRED"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 1,
+      "sql": "INSERT OR REPLACE INTO updater_run_registry (projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family) VALUES (:projection_key, :database_identity, :run_id, :writer_epoch, :process_id, :mode, :fence_device, :fence_inode, :lifecycle, :stop_reason, :cursor, :cursor_hash, :cursor_origin, :observed_head, :observed_finalized, :heartbeat_at_ms, :started_at_ms, :stopped_at_ms, :evidence_rows, :evidence_bytes, :checkpoint_identity, :continuous_eligibility, :continuous_observed_finalized, :continuous_observed_at_ms, :last_error, :disposition, :record_origin, :predecessor_run_id, :superseded_origin, :record_version, :clear_ack_at_ms, :clear_ack_reason, :clear_ack_record_version, :clear_ack_predecessor_run_id, :clear_ack_record_origin, :refused_target_spec, :refused_family)"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT chain_id, last_update_block, cursor_origin FROM exchanges WHERE id = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 1,
+      "sql": "INSERT OR REPLACE INTO updater_run_registry (projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family) VALUES (:projection_key, :database_identity, :run_id, :writer_epoch, :process_id, :mode, :fence_device, :fence_inode, :lifecycle, :stop_reason, :cursor, :cursor_hash, :cursor_origin, :observed_head, :observed_finalized, :heartbeat_at_ms, :started_at_ms, :stopped_at_ms, :evidence_rows, :evidence_bytes, :checkpoint_identity, :continuous_eligibility, :continuous_observed_finalized, :continuous_observed_at_ms, :last_error, :disposition, :record_origin, :predecessor_run_id, :superseded_origin, :record_version, :clear_ack_at_ms, :clear_ack_reason, :clear_ack_record_version, :clear_ack_predecessor_run_id, :clear_ack_record_origin, :refused_target_spec, :refused_family)"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "COMMIT"
     },
     {
       "arg_count": 2,
@@ -103,6 +223,16 @@
     },
     {
       "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT chain_id, last_update_block, cursor_origin FROM exchanges WHERE id = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 1,
       "rows_changed": 2,
       "sql": "DELETE FROM liquidity_positions WHERE pool_id = ?"
     },
@@ -117,9 +247,39 @@
       "sql": "UPDATE uniswap_v3_pools SET liquidity_update_block = ?, liquidity_update_log_index = ? WHERE pool_id = ?"
     },
     {
-      "arg_count": 4,
+      "arg_count": 0,
       "rows_changed": 1,
-      "sql": "UPDATE exchanges SET last_update_block = ? WHERE chain_id = ? AND id = ? AND last_update_block = ?"
+      "sql": "UPDATE exchanges SET last_update_block = :height, cursor_origin = ? WHERE id = :exchange AND chain_id = :expected_chain AND last_update_block IS :expected_height AND cursor_origin IS :expected_origin"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 1,
+      "sql": "INSERT OR REPLACE INTO updater_run_registry (projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family) VALUES (:projection_key, :database_identity, :run_id, :writer_epoch, :process_id, :mode, :fence_device, :fence_inode, :lifecycle, :stop_reason, :cursor, :cursor_hash, :cursor_origin, :observed_head, :observed_finalized, :heartbeat_at_ms, :started_at_ms, :stopped_at_ms, :evidence_rows, :evidence_bytes, :checkpoint_identity, :continuous_eligibility, :continuous_observed_finalized, :continuous_observed_at_ms, :last_error, :disposition, :record_origin, :predecessor_run_id, :superseded_origin, :record_version, :clear_ack_at_ms, :clear_ack_reason, :clear_ack_record_version, :clear_ack_predecessor_run_id, :clear_ack_record_origin, :refused_target_spec, :refused_family)"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "COMMIT"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "BEGIN DEFERRED"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 1,
+      "sql": "INSERT OR REPLACE INTO updater_run_registry (projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family) VALUES (:projection_key, :database_identity, :run_id, :writer_epoch, :process_id, :mode, :fence_device, :fence_inode, :lifecycle, :stop_reason, :cursor, :cursor_hash, :cursor_origin, :observed_head, :observed_finalized, :heartbeat_at_ms, :started_at_ms, :stopped_at_ms, :evidence_rows, :evidence_bytes, :checkpoint_identity, :continuous_eligibility, :continuous_observed_finalized, :continuous_observed_at_ms, :last_error, :disposition, :record_origin, :predecessor_run_id, :superseded_origin, :record_version, :clear_ack_at_ms, :clear_ack_reason, :clear_ack_record_version, :clear_ack_predecessor_run_id, :clear_ack_record_origin, :refused_target_spec, :refused_family)"
     },
     {
       "arg_count": 0,
@@ -132,14 +292,94 @@
       "sql": "SELECT id, chain_id, name, active, last_update_block, factory, deployer FROM exchanges WHERE chain_id = ? AND active = ? ORDER BY id"
     },
     {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
       "arg_count": 0,
       "rows_changed": 0,
       "sql": "BEGIN DEFERRED"
     },
     {
-      "arg_count": 4,
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 0,
       "rows_changed": 1,
-      "sql": "UPDATE exchanges SET last_update_block = ? WHERE chain_id = ? AND id = ? AND last_update_block = ?"
+      "sql": "INSERT OR REPLACE INTO updater_run_registry (projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family) VALUES (:projection_key, :database_identity, :run_id, :writer_epoch, :process_id, :mode, :fence_device, :fence_inode, :lifecycle, :stop_reason, :cursor, :cursor_hash, :cursor_origin, :observed_head, :observed_finalized, :heartbeat_at_ms, :started_at_ms, :stopped_at_ms, :evidence_rows, :evidence_bytes, :checkpoint_identity, :continuous_eligibility, :continuous_observed_finalized, :continuous_observed_at_ms, :last_error, :disposition, :record_origin, :predecessor_run_id, :superseded_origin, :record_version, :clear_ack_at_ms, :clear_ack_reason, :clear_ack_record_version, :clear_ack_predecessor_run_id, :clear_ack_record_origin, :refused_target_spec, :refused_family)"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT chain_id, last_update_block, cursor_origin FROM exchanges WHERE id = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 1,
+      "sql": "INSERT OR REPLACE INTO updater_run_registry (projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family) VALUES (:projection_key, :database_identity, :run_id, :writer_epoch, :process_id, :mode, :fence_device, :fence_inode, :lifecycle, :stop_reason, :cursor, :cursor_hash, :cursor_origin, :observed_head, :observed_finalized, :heartbeat_at_ms, :started_at_ms, :stopped_at_ms, :evidence_rows, :evidence_bytes, :checkpoint_identity, :continuous_eligibility, :continuous_observed_finalized, :continuous_observed_at_ms, :last_error, :disposition, :record_origin, :predecessor_run_id, :superseded_origin, :record_version, :clear_ack_at_ms, :clear_ack_reason, :clear_ack_record_version, :clear_ack_predecessor_run_id, :clear_ack_record_origin, :refused_target_spec, :refused_family)"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "COMMIT"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "BEGIN DEFERRED"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT chain_id, last_update_block, cursor_origin FROM exchanges WHERE id = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 1,
+      "sql": "UPDATE exchanges SET last_update_block = :height, cursor_origin = ? WHERE id = :exchange AND chain_id = :expected_chain AND last_update_block IS :expected_height AND cursor_origin IS :expected_origin"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 1,
+      "sql": "INSERT OR REPLACE INTO updater_run_registry (projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family) VALUES (:projection_key, :database_identity, :run_id, :writer_epoch, :process_id, :mode, :fence_device, :fence_inode, :lifecycle, :stop_reason, :cursor, :cursor_hash, :cursor_origin, :observed_head, :observed_finalized, :heartbeat_at_ms, :started_at_ms, :stopped_at_ms, :evidence_rows, :evidence_bytes, :checkpoint_identity, :continuous_eligibility, :continuous_observed_finalized, :continuous_observed_at_ms, :last_error, :disposition, :record_origin, :predecessor_run_id, :superseded_origin, :record_version, :clear_ack_at_ms, :clear_ack_reason, :clear_ack_record_version, :clear_ack_predecessor_run_id, :clear_ack_record_origin, :refused_target_spec, :refused_family)"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "COMMIT"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "BEGIN DEFERRED"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 1,
+      "sql": "INSERT OR REPLACE INTO updater_run_registry (projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family) VALUES (:projection_key, :database_identity, :run_id, :writer_epoch, :process_id, :mode, :fence_device, :fence_inode, :lifecycle, :stop_reason, :cursor, :cursor_hash, :cursor_origin, :observed_head, :observed_finalized, :heartbeat_at_ms, :started_at_ms, :stopped_at_ms, :evidence_rows, :evidence_bytes, :checkpoint_identity, :continuous_eligibility, :continuous_observed_finalized, :continuous_observed_at_ms, :last_error, :disposition, :record_origin, :predecessor_run_id, :superseded_origin, :record_version, :clear_ack_at_ms, :clear_ack_reason, :clear_ack_record_version, :clear_ack_predecessor_run_id, :clear_ack_record_origin, :refused_target_spec, :refused_family)"
     },
     {
       "arg_count": 0,

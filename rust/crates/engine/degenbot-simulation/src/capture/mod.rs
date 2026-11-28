@@ -97,6 +97,10 @@ struct ScratchChainInner {
     /// bytecode — Send, and it is exactly the state a throwaway read EVM
     /// needs (see [`throwaway_evm`]).
     db_snapshot: Cache,
+    /// A pinned `(finalized, latest)` pair for the two ceiling tags, when the
+    /// scenario states one instead of deriving them from the head
+    /// ([`ScratchDriver::pin_ceiling`]).
+    pinned_ceiling: Option<(u64, u64)>,
 }
 
 /// The served, cloneable view of a scratch chain. Frame driving goes through
@@ -214,7 +218,8 @@ impl ScratchChain {
     /// A block TAG answers the complete block body instead, because a provider
     /// deserializes a tag read as a block: `latest` is the served head and
     /// `finalized` is [`FINALITY_LAG`] blocks below it, so a capture can state the
-    /// latest/finalized ceiling a target is judged against (ADR-111 D2).
+    /// latest/finalized ceiling a target is judged against (ADR-111 D2). A pinned
+    /// pair ([`ScratchDriver::pin_ceiling`]) answers both tags instead.
     fn serve_get_block_by_number(&self, req: &SerializedRequest) -> ResponsePayload {
         let Some(items) = request_param_array(req) else {
             return failure_payload(
@@ -228,8 +233,18 @@ impl ScratchChain {
         let inner = self.0.lock();
         if let Some(Value::String(name)) = Some(tag) {
             let height = match name.as_str() {
-                "latest" => Some(inner.head),
-                "finalized" => Some(inner.head.saturating_sub(FINALITY_LAG)),
+                "latest" => Some(
+                    inner
+                        .pinned_ceiling
+                        .map_or(inner.head, |(_, latest)| latest),
+                ),
+                "finalized" => Some(
+                    inner
+                        .pinned_ceiling
+                        .map_or(inner.head.saturating_sub(FINALITY_LAG), |(finalized, _)| {
+                            finalized
+                        }),
+                ),
                 _ => None,
             };
             if let Some(height) = height {
@@ -431,6 +446,7 @@ impl ScratchDriver {
             next_tx_index: 0,
             next_log_index: 0,
             db_snapshot: Cache::default(),
+            pinned_ceiling: None,
         })));
         Self { evm, chain }
     }
@@ -439,6 +455,30 @@ impl ScratchDriver {
     #[must_use]
     pub fn chain(&self) -> &ScratchChain {
         &self.chain
+    }
+
+    /// Pin the `finalized`/`latest` tag answers to one fixed pair instead of
+    /// deriving them from the served head.
+    ///
+    /// A scenario whose frames interleave with several forward runs needs ONE
+    /// ceiling for every run: the runs read the pair, a recording keeps the
+    /// first answer per request key, and the replay serves that answer back to
+    /// every run. Advancing the head instead can only state the ceiling of the
+    /// window current at that instant, and the head cannot come back for the
+    /// next window's frames. `latest` must be at or above `finalized`.
+    ///
+    /// # Errors
+    ///
+    /// `latest` below `finalized` states a pair no chain can serve.
+    pub fn pin_ceiling(&mut self, finalized: u64, latest: u64) -> Result<(), String> {
+        if latest < finalized {
+            return Err(format!(
+                "pinned ceiling is inverted: latest {latest} < finalized {finalized}"
+            ));
+        }
+        let mut inner = self.chain.0.lock();
+        inner.pinned_ceiling = Some((finalized, latest));
+        Ok(())
     }
 
     /// Advance the served head to `block` (monotonic). Frames executed after
@@ -1312,6 +1352,7 @@ mod tests {
             next_tx_index: 0,
             next_log_index: 0,
             db_snapshot: Cache::default(),
+            pinned_ceiling: None,
         };
         let log = ScratchLog {
             block: 1001,
@@ -1330,6 +1371,51 @@ mod tests {
         assert_eq!(json["data"], "0x000102");
         assert_eq!(json["blockNumber"], "0x3e9");
         assert_eq!(json["removed"], false);
+    }
+
+    /// The height a ceiling tag answers, read through the served surface.
+    fn tag_height(chain: &ScratchChain, tag: &str) -> u64 {
+        let request = alloy::rpc::json_rpc::Request::new(
+            "eth_getBlockByNumber",
+            alloy::rpc::json_rpc::Id::Number(1),
+            serde_json::json!([tag, false]),
+        );
+        let served =
+            chain.serve_get_block_by_number(&SerializedRequest::try_from(request).unwrap());
+        let ResponsePayload::Success(raw) = served else {
+            return 0;
+        };
+        let body: Value = serde_json::from_str(raw.get()).unwrap();
+        let number = body["number"].as_str().unwrap_or_default();
+        u64::from_str_radix(number.trim_start_matches("0x"), 16).unwrap()
+    }
+
+    /// A pinned ceiling answers both tags at the pinned heights whatever the
+    /// served head is, so every forward run of one recording reads ONE ceiling
+    /// while the frames keep advancing the head. An inverted pin is refused.
+    #[test]
+    fn a_pinned_ceiling_answers_both_tags_at_the_pinned_heights() {
+        let mut driver = ScratchDriver::new(1, 1000, 1_700_000_000);
+        driver.advance_to(1004).unwrap();
+        assert_eq!(tag_height(driver.chain(), "latest"), 1004);
+        assert_eq!(
+            tag_height(driver.chain(), "finalized"),
+            1004 - FINALITY_LAG,
+            "an unpinned chain states finality one reorg horizon behind its head"
+        );
+
+        driver.pin_ceiling(1004, 1068).unwrap();
+        assert_eq!(tag_height(driver.chain(), "latest"), 1068);
+        assert_eq!(tag_height(driver.chain(), "finalized"), 1004);
+        assert_eq!(
+            driver.chain().head(),
+            1004,
+            "the pin states the ceiling, never the head the frames land at"
+        );
+        assert!(
+            driver.pin_ceiling(1068, 1004).is_err(),
+            "a ceiling behind its own finality is not a pair any chain serves"
+        );
     }
 
     #[test]

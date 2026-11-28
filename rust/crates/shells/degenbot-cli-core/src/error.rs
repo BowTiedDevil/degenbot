@@ -11,7 +11,7 @@ use std::fmt;
 use degenbot_aave::RunError as AaveRunError;
 use degenbot_config::ConfigError;
 use degenbot_db::DbError;
-use degenbot_pool_updater::RunError as PoolRunError;
+use degenbot_pool_updater::{PoolBackfillError as PoolRunError, RunError as PoolDriverError};
 use degenbot_rpc::block_target::BlockTargetError;
 
 /// The process exit code a command run maps to.
@@ -94,7 +94,7 @@ pub struct ExchangeResumeState {
 /// work recorded in their cursors; the failure report makes it visible.
 #[derive(Debug)]
 pub struct PoolUpdateFailure {
-    /// The underlying core error.
+    /// The underlying driver error.
     pub error: PoolRunError,
     /// The RPC endpoint the run was bound to.
     pub rpc_url: String,
@@ -142,17 +142,17 @@ impl PoolUpdateFailure {
         format!("{}-{}", self.from_block, self.to_block)
     }
 
-    /// Whether the core error is the RPC-connection class — a dropped or
+    /// Whether the driver error is the RPC-connection class — a dropped or
     /// unreachable transport. The provider layer maps the transport's
     /// `BackendGone` (and the rest of the connection class) onto the
     /// `Connection failed` / `Request timeout` variants, which is what the
-    /// updater surfaces inside `PoolRunError::Provider`.
+    /// updater surfaces inside the shared pipeline's provider error.
     ///
     /// The class is read off the stable `#[error]` prefixes
     /// `degenbot-core`'s `ProviderError` renders; the variant boundary is
     /// still matched structurally.
     fn is_rpc_connection_failure(&self, error_text: &str) -> bool {
-        matches!(&self.error, PoolRunError::Provider(_))
+        matches!(&self.error, PoolRunError::Run(PoolDriverError::Provider(_)))
             && (error_text.starts_with("rpc error: Connection failed: ")
                 || error_text.starts_with("rpc error: Request timeout: "))
     }
@@ -490,7 +490,9 @@ mod tests {
     #[test]
     fn non_connection_failure_names_endpoint_chain_range_and_error() {
         let failure = PoolUpdateFailure {
-            error: PoolRunError::Db(DbError::MissingRow("chunk row".to_string())),
+            error: PoolRunError::Run(PoolDriverError::Db(DbError::MissingRow(
+                "chunk row".to_string(),
+            ))),
             rpc_url: "http://reth.local:8545".to_string(),
             chain_id: 8453,
             from_block: 26_055_206,
@@ -511,7 +513,7 @@ mod tests {
     #[test]
     fn resume_groups_render_current_behind_and_never_updated() {
         let failure = PoolUpdateFailure {
-            error: PoolRunError::Db(DbError::MissingRow("row".to_string())),
+            error: PoolRunError::Run(PoolDriverError::Db(DbError::MissingRow("row".to_string()))),
             rpc_url: "http://reth.local:8545".to_string(),
             chain_id: 8453,
             from_block: 1,
@@ -546,7 +548,7 @@ mod tests {
     #[test]
     fn an_unavailable_snapshot_is_said_so() {
         let failure = PoolUpdateFailure {
-            error: PoolRunError::Db(DbError::MissingRow("row".to_string())),
+            error: PoolRunError::Run(PoolDriverError::Db(DbError::MissingRow("row".to_string()))),
             rpc_url: "http://reth.local:8545".to_string(),
             chain_id: 8453,
             from_block: 1,

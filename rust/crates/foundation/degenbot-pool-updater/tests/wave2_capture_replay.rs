@@ -4,9 +4,9 @@
 //! `rust/tools/fixture-tools/src/bin/generate_evm_oracle_captures/main.rs` in
 //! the fixture-tools migration, run by `just check-evm-captures`; it was the facade's
 //! `--example` before that, and this suite's fixtures are the same bytes either way)
-//! replays through the REAL `run_pool_update`
-//! chunk loop and must reproduce BOTH committed SQL goldens byte-for-byte —
-//! the same drift gate the live-recorded corpus runs under.
+//! replays through the REAL forward pool backfill driver
+//! (`run_pool_backfill_on_db`) and must reproduce BOTH committed SQL goldens
+//! byte-for-byte — the same drift gate the live-recorded corpus runs under.
 //!
 //! The captures are execution products of the real canonical `UniswapV3Pool`
 //! (deployed via the committed `V3CaptureHarness` artifact, drift-gated by
@@ -27,8 +27,11 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
+use alloy::network::Ethereum;
+use alloy::providers::Provider;
 use degenbot_db::sql_ledger::{dump_tables_golden_json, ledger_golden_json, LedgerDb};
-use degenbot_pool_updater::{run_pool_update_on_db, NoProgress};
+use degenbot_pool_updater::{run_pool_backfill_on_db, NoProgress, PoolBackfillSpec, ProgressSink};
+use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::cassette::{verify_cassette_bytes, Cassette};
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
 use tempfile::TempDir;
@@ -130,8 +133,9 @@ const DUMP_TABLES: &[&str] = &[
     "uniswap_v4_pools",
 ];
 
-/// A temp DB with the ACTIVE `uniswap_v3` exchange stamped at 999 (the
-/// generator's seeding; the chunk runs advance the cursor from there).
+/// A temp DB with the ACTIVE `uniswap_v3` exchange claiming the `Forward`
+/// cursor at 999 (the generator's seeding; the chunk runs advance the cursor
+/// from there).
 fn seeded_db(dir: &Path, chain_id: i64, file_name: &str) -> std::path::PathBuf {
     let path = dir.join(file_name);
     let (db, _state) = degenbot_db::DegenbotDb::open_for_writes(&path).unwrap();
@@ -141,11 +145,39 @@ fn seeded_db(dir: &Path, chain_id: i64, file_name: &str) -> std::path::PathBuf {
         .unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE exchanges SET active = 1, last_update_block = 999 WHERE id = ?1",
+        "UPDATE exchanges SET active = 1, last_update_block = 999, cursor_origin = 'forward' \
+         WHERE id = ?1",
         rusqlite::params![exchange.id],
     )
     .unwrap();
     path
+}
+
+/// One replayed chunk's spec: the RAW NUMERIC chunk target (exact, so the
+/// advisory preview reads no tag), the scenario's chunk width, and the replayed
+/// provider.
+fn chunk_spec(
+    chain_id: i64,
+    from: u64,
+    to: u64,
+    provider: Arc<dyn Provider<Ethereum>>,
+) -> PoolBackfillSpec {
+    let target_text = to.to_string();
+    PoolBackfillSpec {
+        chain_id,
+        target: BlockTargetRequest::parse(Some(target_text.as_str()))
+            .expect("a numeric chunk target parses exactly"),
+        target_text: Some(target_text),
+        chunk_size: to - from + 1,
+        max_block_range: 10_000,
+        max_chunks: None,
+        verify_all_interval: None,
+        verify_all_at_completion: false,
+        cancel: Arc::new(AtomicBool::new(false)),
+        progress: Arc::new(NoProgress) as Arc<dyn ProgressSink>,
+        provider,
+        now_ms: 1_000,
+    }
 }
 
 /// Replay one scenario's committed cassette through the chunk loop and gate
@@ -162,17 +194,9 @@ fn replay_and_gate(scenario: &Scenario, chain_id: i64) -> std::path::PathBuf {
     let db = seeded_db(dir.path(), chain_id, "golden.db");
     let (ledger, _state) = LedgerDb::open_for_writes(&db).unwrap();
     for (from, to) in scenario.chunks {
-        run_pool_update_on_db(
+        run_pool_backfill_on_db(
             ledger.db(),
-            chain_id,
-            Some(*to),
-            to - from + 1,
-            10_000,
-            provider.clone(),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(NoProgress),
-            None,
-            false,
+            chunk_spec(chain_id, *from, *to, provider.provider_arc()),
         )
         .unwrap_or_else(|e| {
             panic!(

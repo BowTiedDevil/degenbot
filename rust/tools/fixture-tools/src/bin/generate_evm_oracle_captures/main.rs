@@ -69,7 +69,8 @@ use alloy::primitives::{keccak256, Address, Bytes, U256};
 use degenbot_db::sql_ledger::LedgerDb;
 use degenbot_db::DegenbotDb;
 use degenbot_fixture_tools::{ledger, paths};
-use degenbot_pool_updater::{run_pool_update, run_pool_update_on_db, NoProgress};
+use degenbot_pool_updater::{run_pool_backfill_on_db, NoProgress, PoolBackfillSpec};
+use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::cassette::{
     rfc3339_utc, write_artifact, Cassette, CassetteProvenance, CassetteSpan, RecordingTransport,
 };
@@ -79,7 +80,7 @@ use degenbot_simulation::capture::{
     encode_capture_announce_pool, encode_capture_burn, encode_capture_initialize,
     encode_capture_mint, encode_capture_pool_getter, encode_capture_setup_pool,
     encode_capture_swap, load_capture_harness_creation_bytecode, log_emitter_initcode,
-    ScratchDriver,
+    ScratchDriver, FINALITY_LAG,
 };
 use tempfile::TempDir;
 
@@ -566,9 +567,10 @@ fn capture_harness_ctor_args(fee: u32, tick_spacing: i32) -> Vec<u8> {
     args
 }
 
-/// A temp DB with the scenario's ACTIVE `uniswap_v3` exchange stamped at
-/// `from - 1` (the replay-suite seeding shape; the factory is the harness —
-/// a deterministic address).
+/// A temp DB with the scenario's ACTIVE `uniswap_v3` exchange claiming the
+/// `Forward` cursor at `from - 1` (the replay-suite seeding shape; the factory
+/// is the harness — a deterministic address), so the run's fetch window is
+/// exactly the scenario's span.
 fn seeded_db(dir: &Path, harness: Address, from: u64, file_name: &str) -> std::path::PathBuf {
     let path = dir.join(file_name);
     let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
@@ -582,11 +584,61 @@ fn seeded_db(dir: &Path, harness: Address, from: u64, file_name: &str) -> std::p
         .unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE exchanges SET active = 1, last_update_block = ?1 WHERE id = ?2",
+        "UPDATE exchanges SET active = 1, last_update_block = ?1, cursor_origin = 'forward' \
+         WHERE id = ?2",
         rusqlite::params![i64::try_from(from - 1).unwrap(), exchange.id,],
     )
     .unwrap();
     path
+}
+
+/// One chunk run's spec: the RAW NUMERIC target (exact, so the advisory preview
+/// reads no tag), its own text so the registry recognizes a repeated request, the
+/// scenario's one-block-per-block chunking, and the generator's fixed clock.
+///
+/// The scenario's ceiling is pinned on its chain, so every chunk run of the same
+/// scenario reads ONE latest/finalized pair — the answer a replay serves back to
+/// every run — instead of the head current at that instant.
+fn chunk_spec(
+    to_block: u64,
+    chunk_size: u64,
+    provider: Arc<dyn alloy::providers::Provider<alloy::network::Ethereum>>,
+) -> PoolBackfillSpec {
+    let target_text = to_block.to_string();
+    PoolBackfillSpec {
+        chain_id: i64::try_from(CHAIN_ID).unwrap(),
+        target: BlockTargetRequest::parse(Some(target_text.as_str()))
+            .expect("a numeric chunk target parses exactly"),
+        target_text: Some(target_text),
+        chunk_size,
+        max_block_range: 10_000,
+        max_chunks: None,
+        verify_all_interval: None,
+        verify_all_at_completion: false,
+        cancel: Arc::new(AtomicBool::new(false)),
+        progress: Arc::new(NoProgress),
+        provider,
+        now_ms: 1_000,
+    }
+}
+
+/// Run one chunk through the REAL forward backfill driver over the caller's own
+/// handle (the golden pass hands the statement ledger's traced connection).
+fn run_chunk(
+    db: &DegenbotDb,
+    from: u64,
+    to: u64,
+    provider: degenbot_rpc::provider::AlloyProvider,
+    scenario: &str,
+) -> Result<(), String> {
+    run_pool_backfill_on_db(db, chunk_spec(to, to - from + 1, provider.provider_arc()))
+        .map(|_report| ())
+        .map_err(|e| {
+            format!(
+                "{}: the chunk [{from}..{to}] must commit cleanly: {e}",
+                scenario
+            )
+        })
 }
 
 /// The recorder's provenance — fully deterministic (the pinned source string,
@@ -626,57 +678,45 @@ fn generate_scenario(
 
     let (mut driver, facts, mut pending) = drive_prologue(scenario, artifacts_dir)?;
 
-    // The recording run: the REAL chunk loop over the scratch chain through
+    // The scenario's ceiling, pinned on its chain: the last chunk's end is
+    // finalized and the tip sits one reorg horizon above it, so every chunk run
+    // reads ONE latest/finalized pair and every chunk's exact target is
+    // admissible. The head keeps advancing with the frames (the verification
+    // gate's reads are served from the state as of each chunk end), so a ceiling
+    // derived from the head could only state one chunk's window.
+    let target = scenario.chunks[scenario.chunks.len() - 1].1;
+    driver
+        .pin_ceiling(target, target + FINALITY_LAG)
+        .map_err(|e| format!("{}: ceiling pin: {e}", scenario.name))?;
+
+    // The recording run: the REAL forward driver over the scratch chain through
     // the recorder — the cassette is the recorder's canonical writer's bytes.
     let recorder = RecordingTransport::new(driver.chain().clone().boxed());
     let provider = recorder.as_alloy_provider();
 
-    // The ancillary round trips the live recorder captures too (driven
-    // through the recording seam, ONE block_on on the shared runtime — the
-    // example thread carries no ambient tokio context).
+    // The run-scoped chain binding the cassette states, probed through the same
+    // recording seam (ONE block_on on the shared runtime — this program's thread
+    // carries no ambient tokio context).
     degenbot_core::runtime::get_runtime()
         .block_on(async {
             let chain_id = provider.get_chain_id().await.map_err(|e| e.to_string())?;
             if chain_id != CHAIN_ID {
                 return Err(format!("served chain id {chain_id} != {CHAIN_ID}"));
             }
-            let head_served = provider
-                .get_block_number()
-                .await
-                .map_err(|e| e.to_string())?;
-            if head_served != DEPLOY_BLOCK {
-                return Err(format!(
-                    "initial served head {head_served} != deploy block {DEPLOY_BLOCK}"
-                ));
-            }
             Ok(())
         })
-        .map_err(|e| format!("{}: ancillary: {e}", scenario.name))?;
+        .map_err(|e| format!("{}: chain binding: {e}", scenario.name))?;
 
     let dir = TempDir::new().map_err(|e| format!("temp dir: {e}"))?;
     let db_path = seeded_db(dir.path(), facts.harness, scenario.chunks[0].0, "record.db");
+    let (record_db, _state) = DegenbotDb::open_for_writes(&db_path)
+        .map_err(|e| format!("{}: record db open: {e}", scenario.name))?;
     for (from, to) in &scenario.chunks {
         execute_until(&mut driver, &facts, &mut pending, *to)?;
         driver.advance_to(*to)?;
-        run_pool_update(
-            &db_path,
-            i64::try_from(CHAIN_ID).unwrap(),
-            Some(*to),
-            to - from + 1,
-            10_000,
-            provider.clone(),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(NoProgress),
-            None,
-            false,
-        )
-        .map_err(|e| {
-            format!(
-                "{}: the recording run of chunk [{from}..{to}] must commit cleanly: {e}",
-                scenario.name
-            )
-        })?;
+        run_chunk(&record_db, *from, *to, provider.clone(), scenario.name)?;
     }
+    drop(record_db);
     if !pending.is_empty() {
         return Err(format!(
             "{}: {} scenario steps never executed (blocks beyond the chunks)",
@@ -716,24 +756,13 @@ fn generate_scenario(
     let (ledger, _state) = LedgerDb::open_for_writes(&db2)
         .map_err(|e| format!("{}: ledger open: {e}", scenario.name))?;
     for (from, to) in &scenario.chunks {
-        run_pool_update_on_db(
+        run_chunk(
             ledger.db(),
-            i64::try_from(CHAIN_ID).unwrap(),
-            Some(*to),
-            to - from + 1,
-            10_000,
+            *from,
+            *to,
             replay_provider.clone(),
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(NoProgress),
-            None,
-            false,
-        )
-        .map_err(|e| {
-            format!(
-                "{}: the golden replay of chunk [{from}..{to}] must commit cleanly: {e}",
-                scenario.name
-            )
-        })?;
+            scenario.name,
+        )?;
     }
     // The two goldens come from the shared ledger pattern
     // (`degenbot_fixture_tools::ledger::goldens`), so this generator and every

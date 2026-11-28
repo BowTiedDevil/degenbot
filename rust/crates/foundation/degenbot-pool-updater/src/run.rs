@@ -1,79 +1,59 @@
-//! The Rust-owned pool-updater chunk loop — `run_pool_update`.
+//! The pool updater's shared chunk machinery: the relational apply, the read
+//! pass, the pre-commit gate, and the public `run_pool_update` entry points.
 //!
-//! This is the standalone-Rust `pool_update` core: it opens ONE writeable
-//! [`DegenbotDb`], loads the active exchange specs, resolves
-//! the chain tip, + advances `last_update_block` chunk by chunk. Each chunk:
+//! The chunk loop itself is the forward-only backfill driver
+//! ([`crate::backfill::run_pool_backfill_on_db`], ADR-111): it owns the
+//! exchange fences, the stored cursor classification, the target's
+//! authoritative observation, and the ONE transaction per chunk that carries
+//! the relational apply, every exchange marker/origin, every registry mirror,
+//! and every held fence. This module owns what that driver composes:
 //!
-//! 1. RPC-fetches (GIL-free, async) the chunk's `PoolCreated`/`Initialize`
-//!    events per in-scope exchange + the V3/V4 liquidity events for the chunk
-//!    range.
-//! 2. Decodes them into typed row-inputs + grouped `LiquidityUpdateEvent`s.
-//! 3. Writes the WHOLE chunk under ONE `rusqlite::Transaction` via
-//!    [`apply_chunk_writes_on_conn`]: pool upserts + liquidity applies + the
-//!    `exchanges.last_update_block` stamp. Any error before commit drops the
-//!    `Transaction` → the chunk is fully reverted → `last_update_block`
-//!    unchanged → the next run re-processes the chunk clean (no skipped
-//!    blocks, no duplicate-pool `UNIQUE` violations).
+//! - the decoded chunk inputs ([`ChunkInputs`]) and the per-pool planned maps
+//!   ([`PlannedLiquidityMap`], [`PreVerifiedLiquidity`]) the read pass computes
+//!   BEFORE the chunk's transaction opens,
+//! - [`apply_chunk_relations_on_conn`], the relational half of a chunk: pool
+//!   upserts + V3/V4 liquidity applies on the caller's transaction,
+//! - [`compute_preverified_liquidity`] and [`verify_precomputed_maps`], the
+//!   read pass and the on-chain-truth gate that runs with no lock held,
+//! - [`run_pool_update`] / [`run_pool_update_on_db`], the provider-injected
+//!   and pre-opened-handle entry points that state one
+//!   [`PoolBackfillSpec`](crate::PoolBackfillSpec) and map the driver's report
+//!   onto [`UpdateReport`].
 //!
-//! # The chunk-atomicity invariants (`docs/architecture/chunk-atomicity.md`) —
-//! hold by construction
+//! # The chunk-atomicity invariants (`docs/architecture/chunk-atomicity.md`)
 //!
-//! - **Atomicity:** every write of a chunk goes through ONE
-//!   [`apply_chunk_writes_on_conn`] call on ONE `Transaction`; the commit is
-//!   the single point of durability (proven by 3a's atomicity round-trip
-//!   tests + this module's [`apply_chunk_writes_on_conn`] tests).
-//! - **Restart-invariance:** `last_update_block` is stamped INSIDE the
-//!   transaction (the LAST write) — on rollback the stamp does NOT advance,
-//!   so a restart re-fetches + re-writes the same chunk (the rolled-back
-//!   pool rows aren't durable, so re-inserting is not a `UNIQUE` violation).
-//! - **Idempotent re-run (dedup):** a committed chunk won't re-process — the
-//!   outer loop derives `working_start_block` from each exchange's persisted
-//!   `last_update_block`, so a restarted run resumes exactly where it left
-//!   off (no double-processing of committed chunks).
+//! - **Atomicity:** every write of a chunk goes through ONE transaction; the
+//!   capability's commit is the single point of durability.
+//! - **Restart-invariance:** the exchange cursor is stamped INSIDE that
+//!   transaction, so a rolled-back chunk never advances it and a restart
+//!   re-processes exactly the range it did not commit.
+//! - **Idempotent re-run:** the driver derives each scope's next block from its
+//!   persisted cursor, so a committed range is never re-processed.
 //!
 //! # The pre-commit gate is unconditional
 //!
 //! Every chunk's planned maps are compared against on-chain truth BEFORE its
-//! `Transaction` opens - there is no switch that skips it. `verify_all_*`
-//! (the market-wide interval/completion policies) are ADDITIONAL checks over
-//! the whole in-scope market, never a substitute for the per-chunk gate.
+//! transaction opens - there is no switch that skips it. `verify_all_*` (the
+//! market-wide interval/completion policies) are ADDITIONAL checks over the
+//! whole in-scope market, never a substitute for the per-chunk gate.
 //!
 //! # The transaction boundary (read pass + verify outside it)
 //!
 //! The per-pool O(map) compute and the pre-commit verify RPC run BEFORE the
-//! chunk `Transaction` opens ([`compute_preverified_liquidity`] + the
-//! driver's gates): zero RPC round trips - and none of the planned pools' map
-//! SELECTs - sit between `transaction()` open and commit/drop. The soundness
-//! argument for that boundary:
+//! chunk transaction opens, so zero RPC round trips - and none of the planned
+//! pools' map SELECTs - sit between `transaction()` open and commit/drop:
 //!
 //! 1. The read pass computes each in-scope pool's map from the COMMITTED DB
 //!    state and the apply persists that plan's delta — one derivation per
-//!    pool, so the gated artifact IS the persisted artifact. A chunk-new
-//!    pool's plan carries the sentinel `pool_id` 0 (no row existed at plan
-//!    time) and the apply keys it to the id its own upsert assigned inside the
-//!    tx. The only way the planned map diverges from committed state is a
-//!    concurrent writer mutating the base between the read pass and the tx.
-//! 2. A concurrent writer cannot exist in the bot's single-writer discipline
-//!    (one `run_pool_update` per DB; the write path is the chunk loop). The
-//!    invariant is nevertheless made STRUCTURAL: the end-of-chunk stamp is an
-//!    optimistic UPDATE carrying the marker the read pass assumed
-//!    (`set_exchange_last_update_block_if_unchanged_on_conn`); a moved marker
-//!    matches zero rows -> [`RunError::MarkerMoved`] -> the transaction drops
-//!    (nothing staged survives) and the chunk re-plans from refreshed specs.
-//! 3. A verification RED never opens the transaction. The observable contract
-//!    is:
-//!    [`RunError::Verification`] raised, ZERO rows written, the stamp
-//!    unadvanced - the verification-gate probes assert exactly this triple
-//!    (post-run state) and stay green with unchanged assertions.
-//!
-//! # Why the write half is split out ([`apply_chunk_writes_on_conn`])
-//!
-//! The hard-to-test RPC boundary (fetch + decode) is separated from the
-//! transaction-semantics core. [`apply_chunk_writes_on_conn`] is a pure
-//! synchronous function: feed it pre-built fixture decoded events + a temp
-//! `DegenbotDb` + a `Transaction`, + assert the all-or-nothing outcome. No
-//! mock RPC, no live node. The fetchers themselves are unit-tested in
-//! [`crate::fetch`] (decode-leaves) + integration-tested (live RPC).
+//!    pool, so the gated artifact IS the persisted artifact. A chunk-new pool's
+//!    plan carries the sentinel `pool_id` 0 (no row existed at plan time) and
+//!    the apply keys it to the id its own upsert assigned inside the tx.
+//!    [`degenbot_db::sync::PoolBackfillChunkTx`] carries the caller's cursor
+//!    compare-and-swap in the same transaction, so a cursor that moved under
+//!    the chunk refuses the whole commit instead of stamping a stale range.
+//! 2. A verification RED never opens the transaction. The observable contract
+//!    is: [`RunError::Verification`] raised, ZERO rows written, the cursor
+//!    unadvanced - the verification-gate probes assert exactly this triple.
 //!
 //! # D2: the shared `tokio` runtime
 //!
@@ -81,53 +61,42 @@
 //! (`degenbot_core::runtime::get_runtime()`) — the `&'static` singleton, no
 //! ad-hoc Builder. **It MUST NOT be called from within any tokio runtime
 //! context** — `block_on` (the shared runtime included) panics there
-//! ("Cannot start a runtime from within a runtime"). The Task 4 `PyO3` seam
-//! (`db_run_pool_update`) is the entry from Python: Python calls it from a
-//! worker thread (NO ambient tokio runtime), so the constraint holds. If
-//! Python ever needs to drive `run_pool_update` from inside an async
-//! context, wrap it in `tokio::task::spawn_blocking`.
+//! ("Cannot start a runtime from within a runtime"). The `PyO3` seam is the
+//! entry from Python: Python calls it from a worker thread (NO ambient tokio
+//! runtime), so the constraint holds.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use alloy::primitives::{Address, B256};
 use degenbot_core::errors::ProviderError;
-use degenbot_core::op_info;
-use degenbot_core::updater_telemetry::{UpdaterKind, UpdaterStage};
+use degenbot_db::sync::{StopReason, SyncError};
 use degenbot_db::{
     derive_liquidity_delta_from_computed, ComputedLiquidityUpdate, DegenbotDb, LiquidityDelta,
     LiquidityUpdateEvent, V2PoolRowInput, V3PoolRowInput, V4PoolRowInput,
 };
 use degenbot_rpc::abi::ContractRead;
+use degenbot_rpc::block_target::{BlockTargetError, BlockTargetRequest};
+use degenbot_rpc::chain_evidence::ChainEvidenceError;
 use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
-use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
+use degenbot_rpc::provider::AlloyProvider;
 use rusqlite::Connection;
 
+use crate::backfill::{PoolBackfillReport, PoolBackfillSpec};
 use crate::verify::{gate_liquidity_map_on_chain, LiquidityDivergence};
 
-use crate::fetch::{
-    fetch_pool_created_logs_for_spec, fetch_v3_liquidity_logs_grouped,
-    fetch_v4_liquidity_logs_grouped, resolve_aerodrome_fee, DecodedPoolCreated,
-};
-use crate::spec::{load_active_exchange_specs, ExchangeSpec};
+use crate::fetch::{resolve_aerodrome_fee, DecodedPoolCreated};
+use crate::spec::ExchangeSpec;
 
 /// The cadence for the chunk loop's operator-facing progress line. A short
 /// time-throttle keeps a long backfill's console output readable while still
 /// proving forward progress; the final chunk always logs regardless of the
-/// throttle (see the loop's log site).
-const PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(2);
-
-/// The optimistic stamp's retry budget: how many times one run may drop a
-/// chunk because its assumed `last_update_block` marker moved under it
-/// (`RunError::MarkerMoved`) before the run surfaces the error. A retry
-/// re-reads the exchange specs and re-plans the SAME chunk from the markers the
-/// DB holds, without advancing the cursor. Under the bot's single-writer
-/// discipline this is unreachable; the bound is the loud-failure backstop.
-const MARKER_RETRY_CAP: usize = 4;
+/// throttle (see the driver's log site).
+pub(crate) const PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(2);
 
 // ── progress reporting ─────────────────────────────────────────────────
 
@@ -200,7 +169,11 @@ impl ProgressSink for NoProgress {
 /// (`initial_start_block..=last_block`), so the estimate is meaningful even
 /// when the run starts well below the chain tip. Saturating integer math keeps
 /// a single-block (or already-complete) run at 100.
-fn progress_percent(initial_start_block: u64, working_end_block: u64, last_block: u64) -> u64 {
+pub(crate) fn progress_percent(
+    initial_start_block: u64,
+    working_end_block: u64,
+    last_block: u64,
+) -> u64 {
     let total = last_block
         .saturating_sub(initial_start_block)
         .saturating_add(1);
@@ -217,7 +190,7 @@ fn progress_percent(initial_start_block: u64, working_end_block: u64, last_block
 // ── the pre-mapped, pre-fee-resolved chunk inputs ───────────────────────
 
 /// A decoded pool-creation event already mapped to its DB `V*PoolRowInput`
-/// (+ the `exchange_id` it belongs to) — the fruit of the outer loop's
+/// (+ the `exchange_id` it belongs to) — the fruit of the driver's
 /// `fetch_pool_created_logs_for_spec` + [`map_pool_creation`] (the latter takes
 /// a per-pool RPC fee for an Aerodrome pool — V2's `getFee`, V3's `getSwapFee`).
 /// The inner writer consumes these directly so it does no decode or RPC — it
@@ -246,9 +219,9 @@ pub enum PoolCreationToWrite {
     },
 }
 
-/// The decoded chunk data the outer loop built from RPC — the input to
-/// [`apply_chunk_writes_on_conn`]. Carries NO RPC handle (the fetches already
-/// happened); the inner fn writes it all under ONE transaction.
+/// The decoded chunk data the driver built from RPC — the input to
+/// [`apply_chunk_relations_on_conn`]. Carries NO RPC handle (the fetches
+/// already happened); the apply writes it all under ONE transaction.
 #[derive(Debug, Default)]
 pub struct ChunkInputs {
     /// Pool-creation rows to upsert, pre-mapped + pre-fee-resolved.
@@ -306,7 +279,7 @@ pub struct PreVerifiedLiquidity {
     pub v4: HashMap<String, PlannedLiquidityMap>,
 }
 
-/// What [`apply_chunk_writes_on_conn`] wrote in the chunk.
+/// What [`apply_chunk_relations_on_conn`] wrote in the chunk.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkWriteReport {
     /// V2/V3/V4 pool-creation rows upserted.
@@ -321,13 +294,6 @@ pub struct ChunkWriteReport {
     /// Wall time of the remaining SQL apply (the fn's total span minus the
     /// compute + verify spans).
     pub apply_time: Duration,
-    /// The `last_update_block` value the chunk's stamps wrote (`chunk_end`
-    /// through the same i64 clamp the stamp used) — the caller advances its
-    /// in-memory markers from this instead of re-reading the DB post-commit
-    /// (Perf E's dead-query removal). Meaningful only on the `Ok` path: a
-    /// stamp whose optimistic WHERE fires zero rows errors out before a
-    /// caller could read this.
-    pub stamped_last_update_block: i64,
 }
 
 /// An error from [`map_pool_creation`] — the pure decode→row-input mapping.
@@ -446,10 +412,10 @@ pub fn map_pool_creation(
 /// early-return (a `UNIQUE` violation, a decode failure, ...) leaves the
 /// caller's `Transaction` uncommitted → it drops → the whole chunk reverts.
 ///
-/// The cursor is the caller's: the legacy loop writes its optimistic
-/// `last_update_block` stamp after this returns ([`apply_chunk_writes_on_conn`]),
-/// while a capability-driven chunk writes every scope's cursor through
-/// [`degenbot_db::sync::PoolBackfillChunkTx`] after the same relational work.
+/// The cursor is the caller's: every scope's cursor, registry mirror, and fence
+/// reconciliation are written through
+/// [`degenbot_db::sync::PoolBackfillChunkTx`] after the same relational work,
+/// in the same transaction.
 ///
 /// # The RPC and the map compute live OUTSIDE this fn
 ///
@@ -465,10 +431,9 @@ pub fn map_pool_creation(
 /// sentinel `pool_id` 0 and the apply keys it to the id its own upsert
 /// assigned. The fused dirty compute survives ONLY as the no-plan fallback
 /// seam (the atomicity contract's `run_chunk`), where the just-upserted empty
-/// row makes the dirty map the whole map. The stamp is
-/// OPTIMISTIC (the assumed marker rides the WHERE clause) so the restart
-/// invariant is structural: a moved marker changes zero rows →
-/// [`RunError::MarkerMoved`] → the caller drops the transaction and re-loops.
+/// row makes the dirty map the whole map. The chunk's cursor write is the
+/// capability's compare-and-swap, so the restart invariant is structural: a
+/// cursor that moved under the chunk refuses the whole commit.
 ///
 /// # The V3 liquidity in-scope filter
 ///
@@ -626,63 +591,10 @@ pub fn apply_chunk_relations_on_conn(
     Ok(report)
 }
 
-/// The legacy loop's whole-chunk write: [`apply_chunk_relations_on_conn`] plus
-/// the optimistic `last_update_block` stamp for every in-scope exchange.
-///
-/// The stamp is the LAST write in the transaction (on rollback it does NOT
-/// advance, so a restart re-processes the chunk), and it is OPTIMISTIC: the
-/// assumed marker rides the WHERE clause, so a marker that moved under the
-/// chunk (impossible under the bot's single-writer discipline; the check makes
-/// the invariant structural rather than argued) changes ZERO rows and surfaces
-/// [`RunError::MarkerMoved`] - the caller drops the transaction and re-plans.
-///
-/// # Errors
-///
-/// Returns [`DbError`](degenbot_db::DbError) on any write/query failure, which
-/// rolls the caller's transaction back, and [`RunError::MarkerMoved`] when the
-/// assumed marker no longer matches (also a rollback).
-pub fn apply_chunk_writes_on_conn(
-    conn: &Connection,
-    chain_id: i64,
-    specs_to_update: &[ExchangeSpec],
-    chunk_end: u64,
-    inputs: &ChunkInputs,
-    preverified: &PreVerifiedLiquidity,
-) -> Result<ChunkWriteReport, RunError> {
-    let fn_started = Instant::now();
-    let mut report =
-        apply_chunk_relations_on_conn(conn, chain_id, specs_to_update, inputs, preverified)?;
-
-    let chunk_end_i64 = i64::try_from(chunk_end).unwrap_or(i64::MAX);
-    for spec in specs_to_update {
-        let fired = DegenbotDb::set_exchange_last_update_block_if_unchanged_on_conn(
-            conn,
-            chain_id,
-            spec.id,
-            chunk_end_i64,
-            spec.last_update_block,
-        )?;
-        if !fired {
-            return Err(RunError::MarkerMoved {
-                exchange_id: spec.id,
-            });
-        }
-    }
-    // Every stamp above fired (a zero-row stamp returned early), so the
-    // committed marker value is exactly `chunk_end_i64` for each chunk spec —
-    // carried out on the report so the caller never re-reads the DB for it.
-    report.stamped_last_update_block = chunk_end_i64;
-    report.apply_time = fn_started
-        .elapsed()
-        .saturating_sub(report.decode_compute_time);
-
-    Ok(report)
-}
-
 /// Group [`PoolCreationToWrite`]s by (`exchange_id`, family) + upsert each batch
 /// bound to the chunk's transaction. V2 + Aerodrome V2 share the V2 row shape;
 /// V3 (incl. Aerodrome V3) + V4 are distinct. Pools for exchanges not in the
-/// chunk's in-scope set are skipped (defensive — the outer loop filters too).
+/// chunk's in-scope set are skipped (defensive — the fetch phase filters too).
 fn upsert_pool_creations_on_conn(
     conn: &Connection,
     chain_id: i64,
@@ -767,7 +679,7 @@ fn upsert_pool_creations_on_conn(
 }
 
 /// Extract the `exchange_id` from a [`PoolCreationToWrite`] (a small helper
-/// to keep the in-scope lookup in [`apply_chunk_writes_on_conn`] readable).
+/// to keep the in-scope lookup in [`apply_chunk_relations_on_conn`] readable).
 fn exchange_id_of(creation: &PoolCreationToWrite) -> i64 {
     match creation {
         PoolCreationToWrite::V2 { exchange_id, .. }
@@ -777,43 +689,6 @@ fn exchange_id_of(creation: &PoolCreationToWrite) -> i64 {
 }
 
 // ── chunk in-scope / per-exchange fetch-range decision ────────────────────
-
-/// Decide whether a spec is in-scope for the chunk `[working_start,
-/// working_end]` given its stored `last_update_block`, and return the
-/// per-exchange effective fetch start so a divergent-ahead spec does NOT
-/// re-fetch its already-committed range.
-///
-/// Returns `None` when the spec is already past this chunk's end (nothing to
-/// do); otherwise `Some(fetch_start)` where `fetch_start` is
-/// `max(marker + 1, working_start)` — the spec's own unprocessed cursor,
-/// clamped to the chunk's lower bound so a behind-spec still scans the whole
-/// chunk.
-///
-/// This replaces a strict `marker + 1 == working_start` equality filter that
-/// silently stranded any exchange whose marker diverged from the chunk grid
-/// (the ahead-exchange still has unprocessed work in the chunk's tail, but the
-/// equality test refused to admit it). See the V4 exclusion bug: V3 forks
-/// stalled at `M` while V2/V4 advanced to `M + k`; once V3 rooted the cursor at
-/// `M + 1`, V2/V4 (`marker + 1 = M + k + 1 ≠ M + 1`) were dropped from
-/// `chunk_specs` for every subsequent chunk, so their `ModifyLiquidity` /
-/// `PoolCreated` events in `[M + k + 1, tip]` were never fetched.
-fn in_scope_fetch_start(
-    spec_last_update: Option<i64>,
-    working_start: u64,
-    working_end: u64,
-) -> Option<u64> {
-    let marker = spec_last_update.map_or(0, |b| u64::try_from(b).unwrap_or(0));
-    if marker >= working_end {
-        return None;
-    }
-    // The spec has unprocessed work at or before `working_end`. Use its own
-    // marker + 1 as the fetch start (so a divergent-ahead spec does NOT
-    // re-fetch its committed range — re-applying its `ModifyLiquidity` /
-    // `Mint`/`Burn` events would double-count liquidity in release builds,
-    // where the per-pool event-order guard is a stripped `debug_assert!`).
-    // Clamp to `working_start` so a behind-spec scans only the chunk's range.
-    Some((marker + 1).max(working_start))
-}
 
 /// The tick spacing of an in-scope V3 `PoolCreated` row for `pool_address`,
 /// when this chunk's creations upsert it (the chunk-new-pool classifier:
@@ -1168,35 +1043,52 @@ pub enum RunError {
         /// The named, bisect-able divergences (empty = GREEN).
         divergences: Vec<LiquidityDivergence>,
     },
-    /// The chunk's `last_update_block` marker moved between the
-    /// pre-transaction read pass and the chunk transaction (the optimistic
-    /// stamp matched zero rows). The chunk's staged writes were rolled back
-    /// with its transaction; the driver refreshes the specs and re-plans the
-    /// chunk. Unreachable under the bot's single-writer discipline - the
-    /// check makes the restart invariant structural rather than argued.
-    #[error(
-        "exchange {exchange_id} marker moved under the chunk (optimistic stamp matched zero rows)"
-    )]
-    MarkerMoved {
-        /// The exchange whose stored marker no longer matches the assumed one.
-        exchange_id: i64,
-    },
+    /// The run's target was refused (ADR-111 D2): a target above the observed
+    /// ceiling, an endpoint that cannot answer `finalized`, a failed
+    /// `finalized` observation, or a malformed tag. No fallback target exists.
+    #[error("block target: {0}")]
+    Target(#[from] BlockTargetError),
+    /// The run was refused before it advanced anything: a stored cursor state
+    /// the driver cannot continue forward from, a held fence, or a competing
+    /// scope owner. Nothing was written.
+    #[error("backfill coordination: {0}")]
+    Sync(#[from] SyncError),
+    /// The injected endpoint is not the run's chain: the run-scoped binding
+    /// refused it before any chunk evidence, so nothing was fetched or written.
+    #[error("chain evidence: {0}")]
+    Chain(#[from] ChainEvidenceError),
 }
 
-/// Run the pool-updater chunk loop for `chain_id`, advancing every active
-/// exchange's `last_update_block` to `to_block` (or the chain tip if
-/// `to_block` is `None`).
+/// The driver's refusal as this crate's error type: the target, coordination,
+/// and chain classes keep their own variants, and a shared-pipeline failure
+/// stays the failure it already was.
+impl From<crate::backfill::PoolBackfillError> for RunError {
+    fn from(error: crate::backfill::PoolBackfillError) -> Self {
+        use crate::backfill::PoolBackfillError;
+        match error {
+            PoolBackfillError::Target(error) => Self::Target(error),
+            PoolBackfillError::Sync(error) => Self::Sync(error),
+            PoolBackfillError::Chain(error) => Self::Chain(error),
+            PoolBackfillError::Run(error) => error,
+        }
+    }
+}
+
+/// Run the forward pool backfill for `chain_id`, advancing every active
+/// exchange's cursor to `to_block` — or to the finalized-bounded default
+/// ceiling `min(finalized, latest - reorg horizon)` when no target is named.
 ///
-/// See the [module docs](self) for the chunk-atomicity invariants + the shared-runtime
-/// constraint (D2: do NOT call from within any tokio runtime context).
+/// See the [module docs](self) for the chunk-atomicity invariants + the
+/// shared-runtime constraint (D2: do NOT call from within any tokio runtime
+/// context).
 ///
 /// # Arguments
 ///
 /// - `database_path` — the writeable `DegenbotDb` path (must already be
-///   migrated to the Rust-owned schema; the chunk loop does NOT migrate).
+///   migrated to the Rust-owned schema; the run does NOT migrate).
 /// - `chain_id` — the chain to advance.
-/// - `to_block` — `Some(n)` to advance to block `n`; `None` to advance to the
-///   chain tip (resolved via `eth_blockNumber`).
+/// - `to_block` — `Some(n)` to advance to exactly block `n`; `None` for the
+///   finalized-bounded default target, never the bare tip.
 /// - `chunk_size` — blocks per chunk (the batch the chunk's single
 ///   transaction covers).
 /// - `max_block_range` — the widest block range a single `eth_getLogs`
@@ -1212,6 +1104,9 @@ pub enum RunError {
 ///   thin wrapper; an offline replay constructs a cassette provider instead.
 /// - `cancel` — set to `true` to cooperatively stop at the next chunk boundary.
 /// - `progress` — the per-chunk progress sink (use [`NoProgress`] for silent).
+/// - `verify_all_interval` — the additional market-wide verification interval.
+/// - `verify_all_at_completion` — run the market-wide verification on the
+///   run's final chunk.
 ///
 /// Every run verifies: the pre-commit on-chain-truth gate runs over each
 /// chunk's planned maps before its persist commits, and a divergence rolls
@@ -1219,10 +1114,10 @@ pub enum RunError {
 ///
 /// # Errors
 ///
-/// Returns [`RunError`] on a DB/RPC failure (the in-flight chunk is rolled
-/// back before returning — the committed chunks stay durable). A `cancel` flag
-/// set at a chunk boundary is NOT an error: the returned report carries
-/// [`RunTerminal::Cancelled`] and the progress the run committed.
+/// Returns [`RunError`] on a refusal or failure (the in-flight chunk is
+/// rolled back before returning — the committed chunks stay durable). A
+/// `cancel` flag set at a chunk boundary is NOT an error: the returned report
+/// carries [`RunTerminal::Cancelled`] and the progress the run committed.
 #[expect(clippy::too_many_arguments)]
 pub fn run_pool_update(
     database_path: &Path,
@@ -1233,27 +1128,9 @@ pub fn run_pool_update(
     provider: AlloyProvider,
     cancel: Arc<AtomicBool>,
     progress: Arc<dyn ProgressSink>,
-    // When `Some(n)`, run a pre-commit FULL (market-wide, all in-scope
-    // pools) verification when a chunk crosses/lands-on a multiple of `n`
-    // blocks. A divergence rolls back the chunk + does NOT advance
-    // `last_update_block`. `None` = no interval gate. This is an ADDITIONAL
-    // market-wide policy; the per-chunk gate always runs.
     verify_all_interval: Option<u64>,
-    // When `true`, run a pre-commit FULL verification on the run's final
-    // chunk (`working_end_block >= last_block`). A divergence rolls back
-    // the chunk + does NOT advance `last_update_block`.
     verify_all_at_completion: bool,
 ) -> Result<UpdateReport, RunError> {
-    if chunk_size == 0 || max_block_range == 0 {
-        return Err(RunError::Provider(ProviderError::InvalidBlockRange {
-            from: 1,
-            to: 0,
-        }));
-    }
-
-    // Open ONE writeable handle for the whole run — the chunk loop re-borrows
-    // it per chunk (the `*_on_conn` variants take a `&Connection`, so the
-    // chunk's `Transaction` borrows this handle's guarded connection).
     let (db, _schema_state) = DegenbotDb::open_for_writes(database_path)?;
     run_pool_update_on_db(
         &db,
@@ -1269,38 +1146,17 @@ pub fn run_pool_update(
     )
 }
 
-/// The active specs still holding unprocessed blocks at or below `last_block`.
-///
-/// The driver re-reads this from the DB on a [`RunError::MarkerMoved`] retry:
-/// the persisted stamps — not the dropped attempt's in-memory snapshot — are the
-/// plan's authority, so the re-attempt's per-exchange fetch starts
-/// ([`in_scope_fetch_start`]) come from the markers that actually moved.
-fn unprocessed_specs(specs: &[ExchangeSpec], last_block: u64) -> Vec<ExchangeSpec> {
-    specs
-        .iter()
-        .filter(|s| {
-            s.last_update_block
-                .is_none_or(|b| u64::try_from(b).unwrap_or(0) < last_block)
-        })
-        .cloned()
-        .collect()
-}
-
 /// Pre-opened-handle variant of [`run_pool_update`] — behaviorally identical
-/// (same chunk loop, same PRAGMA/open contract minus the open itself). The
+/// (same driver, same PRAGMA/open contract minus the open itself). The
 /// statement-ledger golden machinery ([`degenbot_db::sql_ledger::LedgerDb`],
-/// ADR-068 D3) needs to hand the run ITS traced connection, so the chunk loop
-/// must accept a handle it did not open. [`run_pool_update`] opens then
-/// delegates here.
+/// ADR-068 D3) needs to hand the run ITS traced connection, so the driver must
+/// accept a handle it did not open. [`run_pool_update`] opens then delegates
+/// here.
 ///
 /// # Errors
 ///
 /// Same conditions as [`run_pool_update`].
-#[expect(
-    clippy::too_many_arguments,
-    clippy::needless_pass_by_value,
-    clippy::too_many_lines
-)]
+#[expect(clippy::too_many_arguments, clippy::needless_pass_by_value)]
 pub fn run_pool_update_on_db(
     db: &DegenbotDb,
     chain_id: i64,
@@ -1310,586 +1166,56 @@ pub fn run_pool_update_on_db(
     provider: AlloyProvider,
     cancel: Arc<AtomicBool>,
     progress: Arc<dyn ProgressSink>,
-    // When `Some(n)`, run a pre-commit FULL (market-wide, all in-scope
-    // pools) verification when a chunk crosses/lands-on a multiple of `n`
-    // blocks. A divergence rolls back the chunk + does NOT advance
-    // `last_update_block`. `None` = no interval gate. This is an ADDITIONAL
-    // market-wide policy; the per-chunk gate always runs.
     verify_all_interval: Option<u64>,
-    // When `true`, run a pre-commit FULL verification on the run's final
-    // chunk (`working_end_block >= last_block`). A divergence rolls back
-    // the chunk + does NOT advance `last_update_block`.
     verify_all_at_completion: bool,
 ) -> Result<UpdateReport, RunError> {
-    if chunk_size == 0 || max_block_range == 0 {
-        return Err(RunError::Provider(ProviderError::InvalidBlockRange {
-            from: 1,
-            to: 0,
-        }));
-    }
-    let specs = load_active_exchange_specs(db, chain_id)?;
-    if specs.is_empty() {
-        // Nothing to do — return a trivial report (no chunks, no advance).
-        return Ok(UpdateReport {
-            chain_id,
-            from_block: 0,
-            to_block: to_block.unwrap_or(0),
-            ..Default::default()
-        });
-    }
-
-    // The SHARED process runtime (D2 — degenbot_core::runtime::get_runtime(),
-    // the `&'static` singleton). The fetches ride it; the DB writes are
-    // synchronous. block_on here is legal on the bare `PyO3` fleet workers +
-    // the CLI main thread (no ambient tokio context); it panics when called
-    // from within any tokio runtime context.
-    let rt = degenbot_core::runtime::get_runtime();
-    // ONE transport for the whole chunk loop: the injected provider serves
-    // the fetches AND both pre-commit verification gates (the per-chunk map
-    // gate and `PreCommitFullVerifyCtx`), so its connection tasks live
-    // exactly as long as the run. The core never builds a transport (ADR-068
-    // D5) — the caller owns the construction (live from its rpc_url, or a
-    // cassette replay transport for an offline run).
-    let provider = Arc::new(provider);
-    // The RPC request width is the `max_block_range` clamp, NOT the commit
-    // chunk: a chunk wider than the clamp is fetched as several
-    // `max_block_range`-sized `eth_getLogs` requests, while the commit stays
-    // `chunk_size`-wide. The per-request clamp
-    // (`fetch_logs_retrying`'s `max_blocks_per_request`) is decoupled from its
-    // `--chunk` commit granularity.
-    let fetcher = LogFetcher::new(provider.clone(), max_block_range);
-
-    // Resolve the chain tip if `to_block` is None.
-    let last_block = match to_block {
-        Some(n) => n,
-        None => rt.block_on(provider.get_block_number())?,
-    };
-
-    // `initial_start_block` = the minimum `last_update_block + 1` across the
-    // active specs (the earliest block any exchange still needs). Exchanges
-    // whose `last_update_block` is already at/`> to_block` are excluded.
-    let mut specs_to_update = unprocessed_specs(&specs, last_block);
-    if specs_to_update.is_empty() {
-        return Ok(UpdateReport {
-            chain_id,
-            from_block: last_block,
-            to_block: last_block,
-            ..Default::default()
-        });
-    }
-    let initial_start_block = specs_to_update
-        .iter()
-        .map(|s| {
-            s.last_update_block
-                .map_or(1, |b| u64::try_from(b).unwrap_or(0) + 1)
-        })
-        .min()
-        .unwrap_or(1)
-        .max(1);
-
-    let mut report = UpdateReport {
+    let target_text = to_block.map(|block| block.to_string());
+    let spec = PoolBackfillSpec {
         chain_id,
-        from_block: initial_start_block,
-        to_block: last_block,
-        ..Default::default()
+        target: BlockTargetRequest::parse(target_text.as_deref())?,
+        target_text,
+        chunk_size,
+        max_block_range,
+        max_chunks: None,
+        verify_all_interval,
+        verify_all_at_completion,
+        cancel,
+        progress,
+        provider: provider.provider_arc(),
+        now_ms: acquisition_ms(),
     };
-
-    let mut working_start_block = initial_start_block;
-    let mut last_progress_log = Instant::now();
-    // The optimistic stamp's retry budget (the structural marker check).
-    // Unreachable under the bot's single-writer discipline; a bound keeps a
-    // pathological flip from spinning the loop. NOT reset on commit: four
-    // marker moves per RUN is already far past any real contention shape.
-    let mut marker_retries = 0usize;
-    while working_start_block <= last_block {
-        // Cooperative cancel at the chunk boundary: the most recent committed
-        // chunk is durable and the next chunk's writes have not started, so the
-        // accumulated report is the run's terminal outcome.
-        if cancel.load(Ordering::Acquire) {
-            report.terminal = RunTerminal::Cancelled;
-            return Ok(report);
-        }
-
-        let working_end_block = last_block.min(working_start_block + chunk_size - 1);
-
-        // The chunk's trace ROOT (the `degenbot.epoch` shape): every stage
-        // span below parents onto it through the thread-local span stack, so
-        // one chunk = one Jaeger waterfall. PASSIVE telemetry: the guard only
-        // carries span context — the loop body below is untouched, so the
-        // statement ledger, the RPC request stream, and the stamp contract
-        // (the three golden gates) cannot move.
-        let chunk_span = tracing::info_span!(
-            "degenbot.updater.pool.chunk",
-            chain.id = chain_id,
-            chunk.start = working_start_block,
-            chunk.end = working_end_block,
-        );
-        let _chunk_guard = chunk_span.enter();
-        // The JSON-RPC round trips this chunk's stages issue (the production
-        // twin of the cassette gates' round-trip counters). The count is
-        // process-wide (see `degenbot_rpc::provider::rpc_round_trips`); under
-        // the single-writer one-shot updater processes this telemetry
-        // targets, the counted transport IS this run's.
-        let chunk_rpc_round_trips_start = degenbot_rpc::provider::rpc_round_trips();
-
-        // The in-scope subset for THIS chunk + each spec's per-exchange fetch
-        // start. A spec is in-scope iff it still has unprocessed work at or
-        // before `working_end_block`; its fetch start is `max(marker + 1,
-        // working_start_block)` — its own unprocessed cursor clamped to the
-        // chunk's lower bound, so a divergent-ahead spec (advanced in earlier
-        // committed chunks while a laggard rooted the cursor) does NOT re-fetch
-        // its committed range (re-applying `ModifyLiquidity` / `Mint`/`Burn`
-        // events would double-count liquidity in release builds, where the
-        // per-pool event-order guard is a stripped `debug_assert!`).
-        let chunk_specs_with_start: Vec<(ExchangeSpec, u64)> = specs_to_update
-            .iter()
-            .filter_map(|s| {
-                in_scope_fetch_start(s.last_update_block, working_start_block, working_end_block)
-                    .map(|start| (s.clone(), start))
-            })
-            .collect();
-        let chunk_specs: Vec<ExchangeSpec> = chunk_specs_with_start
-            .iter()
-            .map(|(s, _)| s.clone())
-            .collect();
-        if chunk_specs.is_empty() {
-            // No exchange has unprocessed work for this chunk — advance the
-            // cursor (guards against a sparse `last_update_block` distribution).
-            working_start_block = working_end_block + 1;
-            continue;
-        }
-
-        // The replay-bench stage spans (plain `Instant`; the telemetry chunk lands
-        // its own spans later). `chunk_lock_hold_time` is the write-lock
-        // hold: `transaction()` open → commit/drop.
-        let mut chunk_fetch_time = Duration::ZERO;
-        let mut chunk_verify_time = Duration::ZERO;
-        let mut chunk_full_verify_time = Duration::ZERO;
-        // Assigned (then read) in every branch that reaches a report; left
-        // uninitialized so the compiler proves that.
-        let chunk_lock_hold_time;
-
-        // RPC fetches (GIL-free, async) — pool creations per in-scope exchange +
-        // the V3 whole-chain + V4 per-PoolManager liquidity scans for the range.
-        // Perf E: the three phases run concurrently over the ONE shared
-        // `LogFetcher` (tokio::join!) instead of three sequential `block_on`
-        // spans. The request set is exactly the sequential shape's (same
-        // filters, same per-phase chunking) — only the concurrency changes,
-        // so the replay round-trip/byte counters must not move. Results are
-        // consumed in the sequential order (creations, V3, V4) so the first
-        // surfaced error keeps its precedence, loudly (no result is dropped
-        // or defaulted when a sibling phase fails).
-        // The fetch stage span wraps the SAME region the plain-`Instant`
-        // `fetch_started` anchor times (the replay-driven baseline): the
-        // three overlapped RPC phases ride ONE span (summing per-phase spans
-        // would double-count wall time that runs concurrently — Perf E).
-        let fetch_span = tracing::info_span!(
-            "degenbot.updater.pool.fetch",
-            rpc.round_trips = tracing::field::Empty,
-        );
-        let fetch_rt_start = degenbot_rpc::provider::rpc_round_trips();
-        let fetch_guard = fetch_span.enter();
-        let fetch_started = Instant::now();
-        let (pool_creations, v3_liquidity, v4_fetched) = rt.block_on(async {
-            tokio::join!(
-                fetch_pool_creations(
-                    &fetcher,
-                    &provider,
-                    working_end_block,
-                    &chunk_specs_with_start,
-                ),
-                // V3 `Mint`/`Burn` events can't be efficiently RPC-filtered by
-                // pool address, so this is a whole-chain scan over the chunk's
-                // range. The apply step (in `apply_chunk_writes_on_conn`)
-                // drops pools whose `exchange_id` is NOT in `chunk_specs`.
-                // (Limitation: if a V3 fork ever diverges AHEAD of the grid,
-                // this whole-chain range would re-fetch its committed events —
-                // currently all V3 forks advance in lockstep at the laggard
-                // marker, so the case does not arise.)
-                fetch_v3_liquidity_logs_grouped(
-                    &fetcher,
-                    working_start_block,
-                    working_end_block,
-                    None, // whole-chain (V3 events can't be efficiently RPC-filtered)
-                ),
-                // V4 liquidity: fetch per PoolManager (the V4 exchange's
-                // `factory` is the PoolManager address), scoped to each spec's
-                // per-exchange fetch start. Merge across all V4 chunk-specs
-                // into one grouped map (the apply is per-pool_hash,
-                // manager-chain-scoped). The merge loop stays sequential —
-                // the map order the apply sees must not depend on fetch
-                // timing.
-                async {
-                    let mut v4_liquidity: HashMap<String, Vec<LiquidityUpdateEvent>> =
-                        HashMap::new();
-                    let mut v4_manager_addresses: HashMap<String, Address> = HashMap::new();
-                    for (spec, fetch_start) in &chunk_specs_with_start {
-                        if matches!(spec.family, crate::fetch::PoolFamily::V4) {
-                            let per_manager = fetch_v4_liquidity_logs_grouped(
-                                &fetcher,
-                                *fetch_start,
-                                working_end_block,
-                                Some(spec.factory),
-                            )
-                            .await?;
-                            for (hash, events) in per_manager {
-                                v4_manager_addresses
-                                    .entry(hash.clone())
-                                    .or_insert(spec.factory);
-                                v4_liquidity.entry(hash).or_default().extend(events);
-                            }
-                        }
-                    }
-                    // The error type is pinned explicitly: `RunError` carries
-                    // several `From` impls, so inference cannot pick one.
-                    Ok::<
-                        (
-                            HashMap<String, Vec<LiquidityUpdateEvent>>,
-                            HashMap<String, Address>,
-                        ),
-                        ProviderError,
-                    >((v4_liquidity, v4_manager_addresses))
-                },
-            )
-        });
-        // Consume the joined results in the sequential error precedence
-        // (creations, V3, V4) — every failure surfaces, none is swallowed.
-        let pool_creations = pool_creations?;
-        let v3_liquidity = v3_liquidity?;
-        let (v4_liquidity, v4_manager_addresses) = v4_fetched?;
-        // One span for the overlapped phases: summing per-phase spans would
-        // double-count wall time that now runs concurrently.
-        chunk_fetch_time += fetch_started.elapsed();
-        drop(fetch_guard);
-        fetch_span.record(
-            "rpc.round_trips",
-            degenbot_rpc::provider::rpc_round_trips().saturating_sub(fetch_rt_start),
-        );
-        let inputs = ChunkInputs {
-            pool_creations,
-            v3_liquidity,
-            v4_liquidity,
-            v4_manager_addresses,
-            pool_manager_chain: chain_id,
-        };
-
-        // The market-wide gate's chunk predicate (interval boundary crossing +
-        // run completion), hoisted above the read pass so the gate block below
-        // consumes one value. The pure block math is independent of the read
-        // pass, which always builds the FULL maps the per-chunk gate requires.
-        let run_full = crate::verify::should_run_full_verify_at_interval(
-            working_start_block,
-            working_end_block,
-            verify_all_interval,
-        ) || (verify_all_at_completion && working_end_block >= last_block);
-
-        // The read pass computes every in-scope pool's post-chunk
-        // state BEFORE the transaction opens - the per-pool map SELECTs leave
-        // the write lock (survey finding 1). The per-chunk gate consumes the
-        // FULL maps, so the read pass always builds them (the gate's input
-        // contract is exact — see `compute_preverified_liquidity`). The
-        // returned plans own the maps + deltas; the guard they used drops
-        // inside.
-        // The compute stage span wraps the read pass — the same boundary
-        // the `read_pass_time` anchor times. SQL-only: no RPC, no writes
-        // outside the later tx.
-        let compute_span = tracing::info_span!("degenbot.updater.pool.compute");
-        let compute_guard = compute_span.enter();
-        let read_pass_started = Instant::now();
-        let preverified = compute_preverified_liquidity(db, chain_id, &chunk_specs, &inputs)?;
-        let read_pass_time = read_pass_started.elapsed();
-        drop(compute_guard);
-
-        // The pre-commit on-chain-truth gate (Full per-pool verification),
-        // outside the transaction: each planned map is
-        // compared against on-chain truth at `working_end_block` with NO lock
-        // held - a divergence means the transaction NEVER OPENS, so the
-        // observable RED contract is unchanged (`RunError::Verification`, zero
-        // rows written, the stamp unadvanced) while the RPC leaves the lock.
-        {
-            let verify_span = tracing::info_span!(
-                "degenbot.updater.pool.verify",
-                verify.kind = "chunk",
-                rpc.round_trips = tracing::field::Empty,
-            );
-            let verify_rt_start = degenbot_rpc::provider::rpc_round_trips();
-            let verify_guard = verify_span.enter();
-            let verify_started = Instant::now();
-            verify_precomputed_maps(&provider, rt, working_end_block, &preverified, &inputs)?;
-            chunk_verify_time += verify_started.elapsed();
-            drop(verify_guard);
-            verify_span.record(
-                "rpc.round_trips",
-                degenbot_rpc::provider::rpc_round_trips().saturating_sub(verify_rt_start),
-            );
-        }
-
-        // Full (market-wide) verification gate: interval boundary crossing +
-        // run completion - hoisted the same way. The committed maps (read
-        // pre-transaction) overlay the planned maps for this chunk's touched
-        // pools, so the verified state is exactly what the in-transaction gate
-        // would see post-apply; a divergence never opens the tx.
-        // (`run_full` is the predicate hoisted above the read pass — the same
-        // value, not a read-pass input.)
-        if run_full {
-            let full_verify_span = tracing::info_span!(
-                "degenbot.updater.pool.verify",
-                verify.kind = "full",
-                rpc.round_trips = tracing::field::Empty,
-            );
-            let full_verify_rt_start = degenbot_rpc::provider::rpc_round_trips();
-            let full_verify_guard = full_verify_span.enter();
-            let full_verify_started = Instant::now();
-            crate::verify::verify_all_pools_pre_commit(&crate::verify::PreCommitFullVerifyCtx {
-                db,
-                chain_id,
-                pool_manager_chain: inputs.pool_manager_chain,
-                block_number: working_end_block,
-                provider: &provider,
-                rt,
-                preverified: &preverified,
-                v4_manager_addresses: &inputs.v4_manager_addresses,
-            })?;
-            chunk_full_verify_time += full_verify_started.elapsed();
-            drop(full_verify_guard);
-            full_verify_span.record(
-                "rpc.round_trips",
-                degenbot_rpc::provider::rpc_round_trips().saturating_sub(full_verify_rt_start),
-            );
-        }
-
-        // The single-transaction chunk write (section-1 atomicity). On ANY
-        // error the `Transaction` drops -> rollback -> `last_update_block`
-        // unchanged -> restart re-processes clean (restart-invariant). The
-        // only retryable error is `MarkerMoved` (the optimistic stamp's
-        // structural check): drop, refresh the specs, re-plan the chunk.
-        // The apply stage span wraps the single-transaction write block —
-        // for the pool loop this IS the write-lock hold (the read pass + the
-        // verify gates run outside the tx), so the span's Jaeger
-        // duration and the `write_lock_hold_time` ChunkProgress number are
-        // the same boundary.
-        let apply_span = tracing::info_span!(
-            "degenbot.updater.pool.apply",
-            lock.hold_us = tracing::field::Empty,
-            events.applied = tracing::field::Empty,
-        );
-        let apply_guard = apply_span.enter();
-        let chunk_report = {
-            let mut guard = db.lock();
-            // The write-lock hold starts at the `transaction()` open and
-            // ends at the commit/drop (measured in every branch below).
-            let lock_hold_started = Instant::now();
-            let tx = guard.transaction().map_err(degenbot_db::DbError::from)?;
-            let result = apply_chunk_writes_on_conn(
-                &tx,
-                chain_id,
-                &chunk_specs,
-                working_end_block,
-                &inputs,
-                &preverified,
-            );
-            match result {
-                Ok(r) => {
-                    tx.commit().map_err(degenbot_db::DbError::from)?;
-                    chunk_lock_hold_time = lock_hold_started.elapsed();
-                    if let Some(t) = degenbot_core::updater_telemetry::updaters() {
-                        t.observe_lock_hold(UpdaterKind::Pool, chunk_lock_hold_time.as_secs_f64());
-                    }
-                    r
-                }
-                Err(RunError::MarkerMoved { exchange_id }) => {
-                    // The assumed marker moved under the chunk (structural:
-                    // single-writer means this is unreachable in production;
-                    // the check exists so the invariant is not merely argued).
-                    // Drop the tx (rollback - nothing staged survives), re-read
-                    // the specs, and re-run the SAME chunk: the re-attempt's
-                    // per-exchange fetch starts come from the markers the DB
-                    // holds, not from the dropped attempt's snapshot.
-                    drop(tx);
-                    chunk_lock_hold_time = lock_hold_started.elapsed();
-                    if let Some(t) = degenbot_core::updater_telemetry::updaters() {
-                        t.observe_lock_hold(UpdaterKind::Pool, chunk_lock_hold_time.as_secs_f64());
-                    }
-                    marker_retries += 1;
-                    if marker_retries > MARKER_RETRY_CAP {
-                        progress.report_chunk(&ChunkProgress {
-                            chain_id,
-                            chunk_start: working_start_block,
-                            chunk_end: working_end_block,
-                            pools_written: 0,
-                            liquidity_apply_count: 0,
-                            committed: false,
-                            is_final: false,
-                            fetch_time: chunk_fetch_time,
-                            decode_compute_time: read_pass_time,
-                            verify_time: chunk_verify_time + chunk_full_verify_time,
-                            apply_time: Duration::ZERO,
-                            write_lock_hold_time: chunk_lock_hold_time,
-                        });
-                        return Err(RunError::MarkerMoved { exchange_id });
-                    }
-                    // The refresh SELECT runs with the chunk's write lock
-                    // released, and the cursor stays put: the loop re-plans
-                    // from `working_start_block`.
-                    drop(guard);
-                    specs_to_update =
-                        unprocessed_specs(&load_active_exchange_specs(db, chain_id)?, last_block);
-                    continue;
-                }
-                Err(e) => {
-                    // Drop `tx` (rollback) - the chunk's writes + the stamp
-                    // advance are reverted; the committed prior chunks stand.
-                    // `e` is already a `RunError` (Db, Provider, or
-                    // Verification - all rollback the chunk).
-                    drop(tx);
-                    chunk_lock_hold_time = lock_hold_started.elapsed();
-                    if let Some(t) = degenbot_core::updater_telemetry::updaters() {
-                        t.observe_lock_hold(UpdaterKind::Pool, chunk_lock_hold_time.as_secs_f64());
-                    }
-                    progress.report_chunk(&ChunkProgress {
-                        chain_id,
-                        chunk_start: working_start_block,
-                        chunk_end: working_end_block,
-                        pools_written: 0,
-                        liquidity_apply_count: 0,
-                        committed: false,
-                        is_final: false,
-                        fetch_time: chunk_fetch_time,
-                        decode_compute_time: read_pass_time,
-                        verify_time: chunk_verify_time + chunk_full_verify_time,
-                        apply_time: Duration::ZERO,
-                        write_lock_hold_time: chunk_lock_hold_time,
-                    });
-                    return Err(e);
-                }
-            }
-        };
-        drop(apply_guard);
-        apply_span.record(
-            "lock.hold_us",
-            u64::try_from(chunk_lock_hold_time.as_micros()).unwrap_or(u64::MAX),
-        );
-        apply_span.record(
-            "events.applied",
-            u64::try_from(chunk_report.liquidity_apply_count).unwrap_or(u64::MAX),
-        );
-
-        // Perf E: advance the in-memory markers straight from the write
-        // report — the stamps the just-committed transaction wrote are
-        // exactly `chunk_report.stamped_last_update_block` for every chunk
-        // spec (each stamp's optimistic WHERE fired, or the chunk errored
-        // before this line). The post-commit tail this replaces ran a
-        // per-spec `fetch_exchange` whose result was thrown away (a dead
-        // query — and a silent error swallow) plus a full
-        // `load_active_exchange_specs` reload whose only live output was
-        // the marker advance carried here; both cost real statements and
-        // wall time on every chunk (survey finding 6). No other writer can
-        // move a marker under the bot's single-writer discipline — a moved
-        // marker surfaces loudly as `RunError::MarkerMoved` from the stamp
-        // itself (the structural check this re-plan loop already handles).
-        for spec in &mut specs_to_update {
-            if chunk_specs.iter().any(|c| c.id == spec.id) {
-                spec.last_update_block = Some(chunk_report.stamped_last_update_block);
-            }
-        }
-
-        progress.report_chunk(&ChunkProgress {
-            chain_id,
-            chunk_start: working_start_block,
-            chunk_end: working_end_block,
-            pools_written: chunk_report.pools_written,
-            liquidity_apply_count: chunk_report.liquidity_apply_count,
-            committed: true,
-            is_final: working_end_block >= last_block,
-            fetch_time: chunk_fetch_time,
-            // The read pass's compute (pre-transaction) + whatever fused-path
-            // compute ran in-transaction (chunk-new pools).
-            decode_compute_time: read_pass_time + chunk_report.decode_compute_time,
-            verify_time: chunk_verify_time + chunk_full_verify_time,
-            apply_time: chunk_report.apply_time,
-            write_lock_hold_time: chunk_lock_hold_time,
-        });
-        // The stage metrics ride the SAME ChunkProgress boundaries the
-        // replay bench reports (one observation per committed chunk; the
-        // golden numbers stay the source of truth — this is the passive
-        // production twin). On a rollback the stage costs don't sample (a
-        // rolled-back chunk's numbers are not attributable); the lock hold
-        // DOES — it was held (the three assignment sites above).
-        if let Some(t) = degenbot_core::updater_telemetry::updaters() {
-            t.observe_stage(
-                UpdaterKind::Pool,
-                UpdaterStage::Fetch,
-                chunk_fetch_time.as_secs_f64(),
-            );
-            t.observe_stage(
-                UpdaterKind::Pool,
-                UpdaterStage::Compute,
-                (read_pass_time + chunk_report.decode_compute_time).as_secs_f64(),
-            );
-            t.observe_stage(
-                UpdaterKind::Pool,
-                UpdaterStage::Verify,
-                (chunk_verify_time + chunk_full_verify_time).as_secs_f64(),
-            );
-            t.observe_stage(
-                UpdaterKind::Pool,
-                UpdaterStage::Apply,
-                chunk_report.apply_time.as_secs_f64(),
-            );
-            t.add_rpc_round_trips(
-                UpdaterKind::Pool,
-                degenbot_rpc::provider::rpc_round_trips()
-                    .saturating_sub(chunk_rpc_round_trips_start),
-            );
-        }
-        report.chunks_committed += 1;
-        report.committed_through = working_end_block;
-        report.total_pools_written += chunk_report.pools_written;
-        report.total_liquidity_applies += chunk_report.liquidity_apply_count;
-
-        // Operator-facing progress (the Rust core owns CLI progress —
-        // no per-chunk FFI hop). Time-throttled so a long backfill's console
-        // stays readable; the run's final chunk always logs so completion is
-        // observable even when the last chunks land inside one throttle window.
-        if last_progress_log.elapsed() >= PROGRESS_LOG_INTERVAL || working_end_block >= last_block {
-            op_info!(
-                domain = ingest,
-                chain_id,
-                chunk_start = working_start_block,
-                chunk_end = working_end_block,
-                chunks_committed = report.chunks_committed,
-                pools_written = chunk_report.pools_written,
-                liquidity_apply_count = chunk_report.liquidity_apply_count,
-                progress_pct = progress_percent(initial_start_block, working_end_block, last_block),
-                "pool update: chunk committed"
-            );
-            last_progress_log = Instant::now();
-        }
-
-        working_start_block = working_end_block + 1;
-    }
-
-    Ok(report)
+    let report = crate::backfill::run_pool_backfill_on_db(db, spec)?;
+    Ok(update_report(report))
 }
 
-/// Fetch + map the chunk's pool-creation events across all in-scope exchange
-/// specs (per-exchange `fetch_pool_created_logs_for_spec` then
-/// [`map_pool_creations`]). Each spec carries its own per-exchange fetch start
-/// (see [`in_scope_fetch_start`]) so a divergent-ahead spec does NOT re-fetch
-/// its committed `PoolCreated`/`Initialize` events.
-async fn fetch_pool_creations(
-    fetcher: &LogFetcher,
-    read: &impl ContractRead,
-    to_block: u64,
-    specs_with_start: &[(ExchangeSpec, u64)],
-) -> Result<Vec<PoolCreationToWrite>, ProviderError> {
-    let mut out = Vec::new();
-    for (spec, from_block) in specs_with_start {
-        let decoded =
-            fetch_pool_created_logs_for_spec(fetcher, *from_block, to_block, spec).await?;
-        out.extend(map_pool_creations(read, spec, decoded, to_block).await?);
+/// The report shape the provider-injected entry points carry, stated from one
+/// forward run.
+fn update_report(report: PoolBackfillReport) -> UpdateReport {
+    UpdateReport {
+        chain_id: report.chain_id,
+        from_block: report.from_block,
+        to_block: report.to_block,
+        terminal: match report.outcome {
+            // This entry point states no chunk cap, so the only administrative
+            // stop it can report is the operator's own cancel.
+            StopReason::AdministrativeStop => RunTerminal::Cancelled,
+            _ => RunTerminal::Completed,
+        },
+        committed_through: report.committed_through.unwrap_or(0),
+        chunks_committed: report.chunks_committed,
+        total_pools_written: report.total_pools_written,
+        total_liquidity_applies: report.total_liquidity_applies,
     }
-    Ok(out)
+}
+
+/// When the run's acquisition happened, in Unix milliseconds — the wall clock
+/// every registry write of the run is stated against.
+fn acquisition_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 /// Price and map one exchange's decoded pool-creation events: the per-pool RPC
@@ -1927,11 +1253,13 @@ pub async fn map_pool_creations(
 mod tests {
     use super::*;
     use crate::fetch::decode_pool_created_log;
+    use crate::spec::load_active_exchange_specs;
     use crate::verify::LiquidityDivergence;
     use alloy::primitives::{I256, U256 as U256P};
     use degenbot_db::sql_ledger::LedgerDb;
     use degenbot_db::DegenbotDb;
     use degenbot_decoders::pool_created_decoder::AERODROME_V3_POOL_CREATED_TOPIC;
+    use std::sync::atomic::Ordering;
     use tempfile::TempDir;
 
     /// An in-memory writeable DB with the head schema (the chunk-writer's
@@ -1953,232 +1281,6 @@ mod tests {
         assert_eq!(progress_percent(51, 75, 100), 50);
         // A single-block run reports 100 on its only chunk.
         assert_eq!(progress_percent(100, 100, 100), 100);
-    }
-
-    #[test]
-    fn apply_chunk_writes_on_conn_commits_pools_and_stamp_together() {
-        let db = write_db();
-        let factory = Address::from([0x1f; 20]);
-        let exchange = db.upsert_exchange(1, "uniswap_v3", factory, None).unwrap();
-        let spec = ExchangeSpec {
-            id: exchange.id,
-            chain_id: 1,
-            name: "uniswap_v3".to_string(),
-            factory,
-            family: crate::fetch::PoolFamily::V3,
-            event_topic: B256::ZERO,
-            fee_denominator: 1_000_000,
-            v2_fee_token: None,
-            rpc_fee_call: None,
-            last_update_block: None,
-        };
-        let specs = [spec.clone()];
-        let pool = V3PoolRowInput {
-            address: Address::from([0x11; 20]),
-            token0_address: Address::from([0x22; 20]),
-            token1_address: Address::from([0x33; 20]),
-            fee: 500,
-            tick_spacing: 10,
-        };
-        let inputs = ChunkInputs {
-            pool_creations: vec![PoolCreationToWrite::V3 {
-                exchange_id: exchange.id,
-                row: pool.clone(),
-            }],
-            ..Default::default()
-        };
-
-        // ONE transaction wraps the pool write + the stamp.
-        let mut guard = db.lock();
-        let tx = guard.transaction().unwrap();
-        let report = apply_chunk_writes_on_conn(
-            &tx,
-            1,
-            &specs,
-            100,
-            &inputs,
-            &PreVerifiedLiquidity::default(),
-        )
-        .unwrap();
-        tx.commit().unwrap();
-        drop(guard);
-
-        assert_eq!(report.pools_written, 1);
-        // Both the pool + the stamp landed (atomicity).
-        assert!(db.fetch_pool_by_address(pool.address, 1).unwrap().is_some());
-        let after = db.fetch_exchange(exchange.id).unwrap().unwrap();
-        assert_eq!(after.last_update_block, Some(100));
-    }
-
-    #[test]
-    fn apply_chunk_writes_on_conn_rolls_back_on_injected_duplicate_failure() {
-        let db = write_db();
-        let factory = Address::from([0x1f; 20]);
-        let exchange = db.upsert_exchange(1, "uniswap_v3", factory, None).unwrap();
-        let spec = ExchangeSpec {
-            id: exchange.id,
-            chain_id: 1,
-            name: "uniswap_v3".to_string(),
-            factory,
-            family: crate::fetch::PoolFamily::V3,
-            event_topic: B256::ZERO,
-            fee_denominator: 1_000_000,
-            v2_fee_token: None,
-            rpc_fee_call: None,
-            last_update_block: None,
-        };
-        let specs = [spec.clone()];
-        let pool = V3PoolRowInput {
-            address: Address::from([0x11; 20]),
-            token0_address: Address::from([0x22; 20]),
-            token1_address: Address::from([0x33; 20]),
-            fee: 500,
-            tick_spacing: 10,
-        };
-        let inputs_ok = ChunkInputs {
-            pool_creations: vec![PoolCreationToWrite::V3 {
-                exchange_id: exchange.id,
-                row: pool.clone(),
-            }],
-            ..Default::default()
-        };
-        let inputs_dup = ChunkInputs {
-            pool_creations: vec![PoolCreationToWrite::V3 {
-                exchange_id: exchange.id,
-                row: pool.clone(),
-            }],
-            ..Default::default()
-        };
-
-        // First chunk: commit cleanly (pool + stamp=100).
-        {
-            let mut guard = db.lock();
-            let tx = guard.transaction().unwrap();
-            apply_chunk_writes_on_conn(
-                &tx,
-                1,
-                &specs,
-                100,
-                &inputs_ok,
-                &PreVerifiedLiquidity::default(),
-            )
-            .unwrap();
-            tx.commit().unwrap();
-        }
-
-        // Second chunk: write the SAME pool (duplicate) → UNIQUE violation →
-        // the inner fn returns Err → tx drops → rollback. The stamp advance to
-        // 200 must NOT be durable (the chunk-atomicity + restart invariants).
-        let err = {
-            let mut guard = db.lock();
-            let tx = guard.transaction().unwrap();
-            let result = apply_chunk_writes_on_conn(
-                &tx,
-                1,
-                &specs,
-                200,
-                &inputs_dup,
-                &PreVerifiedLiquidity::default(),
-            );
-            // The duplicate insert must surface as an error (UNIQUE constraint).
-            assert!(result.is_err(), "duplicate pool insert must error");
-            // Drop tx without commit → rollback (the inner fn's `?` already returned).
-            drop(tx);
-            result.err()
-        };
-
-        // (a) The stamp stayed at 100 (the 200 advance rolled back).
-        let after = db.fetch_exchange(exchange.id).unwrap().unwrap();
-        assert_eq!(
-            after.last_update_block,
-            Some(100),
-            "rolled-back chunk's stamp advance must not be durable (restart-safe)",
-        );
-        // (b) The pool is still the single committed row (not re-inserted).
-        let _ = err;
-        assert!(db.fetch_pool_by_address(pool.address, 1).unwrap().is_some());
-        // (c) The error propagated (the caller would surface it).
-        // (already asserted `result.is_err()` above)
-    }
-
-    /// The V4 exclusion bug: when exchange markers diverge (V3 forks stalled
-    /// at `M` while V2/V4 advanced to `M + k`), the strict equality filter
-    /// `marker + 1 == working_start` stranded every ahead-exchange — its
-    /// unprocessed work in the chunk's tail was never fetched. The fix admits
-    /// any spec that still has unprocessed work at or before `working_end`,
-    /// scoped to its own marker + 1 so it does NOT re-fetch committed blocks.
-    #[test]
-    fn in_scope_fetch_start_admits_divergent_ahead_spec() {
-        // V3 laggard at M (roots the chunk cursor at M + 1).
-        const M: u64 = 25_508_130;
-        // V4 ahead by k blocks (advanced in earlier committed chunks while
-        // V3 was stuck on a verify rollback).
-        const K: u64 = 2_593;
-        const TIP: u64 = 25_510_816;
-        let working_start = M + 1; // the min marker + 1 (V3 roots the cursor)
-        let working_end = TIP;
-
-        // 1. V3 laggard at the grid point — unchanged behavior.
-        let v3 = in_scope_fetch_start(Some(i64::try_from(M).unwrap()), working_start, working_end);
-        assert_eq!(
-            v3,
-            Some(working_start),
-            "laggard at the grid point fetches the whole chunk",
-        );
-
-        // 2. V4 ahead of the grid but still behind `working_end` — MUST be
-        //    in-scope, scoped to its own marker + 1 (NOT working_start, which
-        //    would re-fetch V4's already-committed [M+1, M+k] range and
-        //    double-apply liquidity in release builds where the per-pool
-        //    event guard is a stripped `debug_assert!`).
-        let v4_marker = M + K; // 25_510_723
-        let v4 = in_scope_fetch_start(
-            Some(i64::try_from(v4_marker).unwrap()),
-            working_start,
-            working_end,
-        );
-        assert_eq!(
-            v4,
-            Some(v4_marker + 1),
-            "divergent-ahead spec is in-scope, scoped to its own marker + 1 \
-             (no re-fetch of committed blocks, no double-apply)",
-        );
-
-        // 3. A spec already past this chunk's end is skipped (unchanged).
-        let past = in_scope_fetch_start(
-            Some(i64::try_from(working_end).unwrap()),
-            working_start,
-            working_end,
-        );
-        assert_eq!(
-            past, None,
-            "spec already at the chunk's end is skipped (nothing to do)",
-        );
-
-        // 4. A spec with `last_update_block = None` (never stamped) scans the
-        //    whole chunk (backfill / first run — unchanged).
-        let fresh = in_scope_fetch_start(None, working_start, working_end);
-        assert_eq!(
-            fresh,
-            Some(working_start),
-            "never-stamped spec scans the whole chunk",
-        );
-
-        // 5. A spec BEHIND the grid (divergent laggard — rarer, but the same
-        //    bug class): its own marker + 1 is the unprocessed cursor, but
-        //    clamped to `working_start` so it re-scans only the chunk's range,
-        //    not everything since its stale marker.
-        let behind_marker = M - 5_000; // a spec way behind the grid
-        let behind = in_scope_fetch_start(
-            Some(i64::try_from(behind_marker).unwrap()),
-            working_start,
-            working_end,
-        );
-        assert_eq!(
-            behind,
-            Some(working_start),
-            "behind-spec is in-scope but clamped to the chunk's lower bound",
-        );
     }
 
     /// `RunError::Verification` carries the diverging pool id + the named
@@ -2328,7 +1430,7 @@ mod tests {
             let mut guard = ledger.db().lock();
             let tx = guard.transaction().unwrap();
             let report =
-                apply_chunk_writes_on_conn(&tx, 1, &[spec], 200, &inputs, &preverified).unwrap();
+                apply_chunk_relations_on_conn(&tx, 1, &[spec], &inputs, &preverified).unwrap();
             tx.commit().unwrap();
             report
         };
@@ -2431,7 +1533,7 @@ mod tests {
         {
             let mut guard = ledger.db().lock();
             let tx = guard.transaction().unwrap();
-            apply_chunk_writes_on_conn(&tx, 1, &[spec], 200, &inputs, &preverified).unwrap();
+            apply_chunk_relations_on_conn(&tx, 1, &[spec], &inputs, &preverified).unwrap();
             tx.commit().unwrap();
         }
 
@@ -2455,30 +1557,29 @@ mod tests {
         assert_eq!(rows, 0, "the fully-drained chunk-new pool holds no rows");
     }
 
-    /// The chain these driver-level marker-move tests advance.
+    /// The chain these driver-level chunk tests advance.
     const TEST_CHAIN: i64 = 84_532;
+    /// The ceiling the stub states: finality at the targets these tests use and
+    /// the tip one reorg horizon above it, so every numeric target is admissible.
+    const STUB_FINALIZED: u64 = 200;
+    const STUB_LATEST: u64 = STUB_FINALIZED + 64;
 
     /// Every `eth_getLogs` the stub answered: `(scoped, fromBlock)`, where
     /// `scoped` marks the per-exchange creation fetch (the request carrying a
     /// factory `address` filter) as opposed to the whole-chain V3 scan.
     type ServedLogs = Arc<std::sync::Mutex<Vec<(bool, u64)>>>;
 
-    /// A JSON-RPC stub serving empty `eth_getLogs` answers, with `on_logs` run
-    /// on every answered request — the hook between the driver's in-memory
-    /// marker snapshot and its optimistic stamp, where a concurrent writer moves
-    /// the marker.
-    ///
-    /// The provider's default caching layer answers a repeated identical filter
-    /// locally, so only a RE-PLANNED range reaches the wire: a retry that keeps
-    /// its stale specs issues no second creation fetch. The retry tests read
-    /// exactly that.
-    struct MarkerMoveNode {
+    /// A JSON-RPC stub serving empty `eth_getLogs` answers, the chain binding,
+    /// and the latest/finalized pair the driver's target observation reads, with
+    /// `on_logs` run on every answered log request — the hook a cancel arm flips
+    /// its flag from, mid-chunk.
+    struct EmptyLogsNode {
         url: String,
         shutdown: Arc<AtomicBool>,
         served: ServedLogs,
     }
 
-    impl MarkerMoveNode {
+    impl EmptyLogsNode {
         fn spawn(on_logs: Box<dyn Fn(bool, u64) + Send + Sync>) -> Self {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
@@ -2521,7 +1622,7 @@ mod tests {
         }
     }
 
-    impl Drop for MarkerMoveNode {
+    impl Drop for EmptyLogsNode {
         fn drop(&mut self) {
             self.shutdown.store(true, Ordering::Release);
         }
@@ -2532,7 +1633,7 @@ mod tests {
         served: &ServedLogs,
         on_logs: &(dyn Fn(bool, u64) + Send + Sync),
     ) -> std::io::Result<()> {
-        use std::io::{Read, Write};
+        use std::io::Read;
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -2584,12 +1685,37 @@ mod tests {
                 "id": id,
                 "result": format!("0x{TEST_CHAIN:x}"),
             }),
+            "eth_getBlockByNumber" => {
+                let height = match request["params"][0].as_str().unwrap_or_default() {
+                    "latest" => STUB_LATEST,
+                    "finalized" => STUB_FINALIZED,
+                    _ => {
+                        return write_json_rpc(
+                            stream,
+                            &serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {"code": -32602, "message": "unexpected block id"},
+                            }),
+                        )
+                    }
+                };
+                serde_json::json!({"jsonrpc": "2.0", "id": id, "result": stub_block(height)})
+            }
             _ => serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "error": {"code": -32601, "message": "method not found"},
             }),
         };
+        write_json_rpc(stream, &response)
+    }
+
+    fn write_json_rpc(
+        stream: &mut std::net::TcpStream,
+        response: &serde_json::Value,
+    ) -> std::io::Result<()> {
+        use std::io::Write;
         let body = response.to_string();
         let head = format!(
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
@@ -2600,13 +1726,45 @@ mod tests {
         stream.flush()
     }
 
-    /// A temp DB with one ACTIVE `uniswap_v3` exchange, never stamped.
+    /// A complete block body: every header field a provider's block
+    /// deserialization requires, all pure functions of the height.
+    fn stub_block(number: u64) -> serde_json::Value {
+        let word = |fill: u8| format!("0x{}", alloy::hex::encode([fill; 32]));
+        serde_json::json!({
+            "number": format!("0x{number:x}"),
+            "hash": format!("0x{}", alloy::hex::encode(alloy::primitives::keccak256(
+                alloy::primitives::U256::from(number).to_be_bytes::<32>()
+            ))),
+            "parentHash": word(0xcd),
+            "sha3Uncles": word(0x1d),
+            "miner": format!("0x{}", alloy::hex::encode([0xee; 20])),
+            "stateRoot": word(0x22),
+            "transactionsRoot": word(0x33),
+            "receiptsRoot": word(0x44),
+            "logsBloom": format!("0x{}", alloy::hex::encode([0x00; 256])),
+            "difficulty": "0x0",
+            "gasLimit": "0x1c9c380",
+            "gasUsed": "0x0",
+            "timestamp": format!("0x{:x}", 1_700_000_000u64 + number),
+            "extraData": "0x",
+            "mixHash": word(0x55),
+            "nonce": "0x0000000000000000",
+        })
+    }
+
+    /// A temp DB with one ACTIVE `uniswap_v3` exchange claiming the cold-boot
+    /// cursor: no position yet, so the run starts at block 1.
     fn seed_active_v3(path: &Path) {
         let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
         let exchange = db
             .upsert_exchange(TEST_CHAIN, "uniswap_v3", Address::repeat_byte(0xf1), None)
             .unwrap();
-        db.set_exchange_active(exchange.id, true).unwrap();
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute(
+            "UPDATE exchanges SET active = 1, cursor_origin = 'cold_boot' WHERE id = ?1",
+            [exchange.id],
+        )
+        .unwrap();
     }
 
     /// The persisted marker — the value a refreshed spec reads.
@@ -2620,41 +1778,12 @@ mod tests {
         .unwrap()
     }
 
-    /// Move the marker from OUTSIDE the driver's handle — the concurrent-writer
-    /// shape the optimistic stamp's check exists for.
-    fn move_marker(path: &Path, to: i64) {
-        let conn = rusqlite::Connection::open(path).unwrap();
-        conn.busy_timeout(Duration::from_secs(5)).unwrap();
-        conn.execute(
-            "UPDATE exchanges SET last_update_block = ?1 WHERE chain_id = ?2 AND active = 1",
-            rusqlite::params![to, TEST_CHAIN],
-        )
-        .unwrap();
-    }
-
-    /// Drive `run_pool_update` over the stub node's injected transport.
-    fn drive(
-        path: &Path,
-        node: &MarkerMoveNode,
-        to_block: u64,
-        chunk_size: u64,
-        progress: Arc<dyn ProgressSink>,
-    ) -> Result<UpdateReport, RunError> {
-        drive_with_cancel(
-            path,
-            node,
-            to_block,
-            chunk_size,
-            progress,
-            Arc::new(AtomicBool::new(false)),
-        )
-    }
-
-    /// [`drive`] over a caller-owned cancel flag — the flag a SIGINT policy
-    /// flips, polled only at chunk boundaries.
+    /// Drive `run_pool_update` over the stub node's injected transport with a
+    /// caller-owned cancel flag — the flag a SIGINT policy flips, polled only at
+    /// chunk boundaries.
     fn drive_with_cancel(
         path: &Path,
-        node: &MarkerMoveNode,
+        node: &EmptyLogsNode,
         to_block: u64,
         chunk_size: u64,
         progress: Arc<dyn ProgressSink>,
@@ -2697,79 +1826,6 @@ mod tests {
                 .map(|p| (p.chunk_start, p.chunk_end))
                 .collect()
         }
-    }
-
-    /// A `MarkerMoved` retry plans from the DB's markers, not from the dropped
-    /// attempt's snapshot: the re-attempt re-reads the exchange specs, so its
-    /// per-exchange fetch start comes from the moved marker and the chunk
-    /// commits instead of failing the same way until the run dies.
-    #[test]
-    fn marker_moved_retry_reloads_specs_before_replanning() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("marker_move_retry.db");
-        seed_active_v3(&path);
-        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let node = MarkerMoveNode::spawn({
-            let path = path.clone();
-            Box::new(move |scoped, _from_block| {
-                if scoped && attempts.fetch_add(1, Ordering::AcqRel) == 0 {
-                    move_marker(&path, 5);
-                }
-            })
-        });
-
-        let report = drive(&path, &node, 10, 10, Arc::new(NoProgress)).unwrap();
-        assert_eq!(
-            report.chunks_committed, 1,
-            "the retried attempt commits the chunk"
-        );
-        assert_eq!(
-            persisted_marker(&path),
-            Some(10),
-            "the retried chunk stamps the chunk end"
-        );
-        assert_eq!(
-            node.creation_fetch_starts(),
-            vec![1, 6],
-            "the re-attempt plans from the DB's marker (5 + 1 = 6), not the stale snapshot's 1",
-        );
-    }
-
-    /// A marker that keeps moving exhausts the run-wide retry budget and
-    /// surfaces the loud `MarkerMoved` backstop instead of spinning.
-    #[test]
-    fn marker_move_budget_exhaustion_surfaces_marker_moved() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("marker_move_budget.db");
-        seed_active_v3(&path);
-        let node = MarkerMoveNode::spawn({
-            let path = path.clone();
-            Box::new(move |scoped, _from_block| {
-                if scoped {
-                    // Every attempt refreshes to the marker its fetch then
-                    // moves, so each retry re-plans a range the cache has not
-                    // seen and the marker keeps slipping under the stamp.
-                    let next = persisted_marker(&path).map_or(5, |marker| marker + 1);
-                    move_marker(&path, next);
-                }
-            })
-        });
-
-        let err = drive(&path, &node, 10, 10, Arc::new(NoProgress)).unwrap_err();
-        assert!(
-            matches!(err, RunError::MarkerMoved { .. }),
-            "a persistently moved marker surfaces the loud backstop, got: {err:?}",
-        );
-        assert_eq!(
-            node.creation_fetch_starts(),
-            vec![1, 6, 7, 8, 9],
-            "one re-planned attempt per retry, then the budget (MARKER_RETRY_CAP) halts the run",
-        );
-        assert_ne!(
-            persisted_marker(&path),
-            Some(10),
-            "the rolled-back chunk never advanced the stamp",
-        );
     }
 
     /// Left-pad an address to a 32-byte word.
@@ -2856,11 +1912,10 @@ mod tests {
 
         let mut guard = db.lock();
         let tx = guard.transaction().unwrap();
-        apply_chunk_writes_on_conn(
+        apply_chunk_relations_on_conn(
             &tx,
             chain,
             std::slice::from_ref(&spec),
-            100,
             &inputs,
             &PreVerifiedLiquidity::default(),
         )
@@ -2883,34 +1938,6 @@ mod tests {
         );
     }
 
-    /// The retried chunk keeps the cursor: a marker move re-runs the SAME block
-    /// range, so no block is skipped and the stamp lands on the chunk end.
-    #[test]
-    fn marker_moved_retry_does_not_advance_the_chunk_cursor() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("marker_move_cursor.db");
-        seed_active_v3(&path);
-        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let node = MarkerMoveNode::spawn({
-            let path = path.clone();
-            Box::new(move |scoped, _from_block| {
-                if scoped && attempts.fetch_add(1, Ordering::AcqRel) == 0 {
-                    move_marker(&path, 5);
-                }
-            })
-        });
-        let sink = Arc::new(RecordedChunks::default());
-
-        let report = drive(&path, &node, 20, 10, sink.clone()).unwrap();
-        assert_eq!(report.chunks_committed, 2);
-        assert_eq!(
-            sink.committed(),
-            vec![(1, 10), (11, 20)],
-            "the retried chunk re-runs 1..=10 before the cursor advances to 11",
-        );
-        assert_eq!(persisted_marker(&path), Some(20));
-    }
-
     /// A cancel raised DURING a chunk's fetch stops the run at the next
     /// boundary: the interrupt contract's mid-chunk half — the in-flight chunk
     /// completes atomically first — and the report the run returns is the
@@ -2922,7 +1949,7 @@ mod tests {
         let path = dir.path().join("cancel_boundary.db");
         seed_active_v3(&path);
         let cancel = Arc::new(AtomicBool::new(false));
-        let node = MarkerMoveNode::spawn({
+        let node = EmptyLogsNode::spawn({
             let cancel = Arc::clone(&cancel);
             Box::new(move |scoped, from_block| {
                 if scoped && from_block == 11 {
@@ -2954,6 +1981,11 @@ mod tests {
             "to_block stays the requested target; committed_through carries progress",
         );
         assert_eq!(
+            sink.committed(),
+            vec![(1, 10), (11, 20)],
+            "the committed chunks are the run's durable progress",
+        );
+        assert_eq!(
             node.creation_fetch_starts(),
             vec![1, 11],
             "the cancelled boundary never fetches the next chunk's range",
@@ -2970,7 +2002,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("cancel_immediate.db");
         seed_active_v3(&path);
-        let node = MarkerMoveNode::spawn(Box::new(|_scoped, _from_block| {}));
+        let node = EmptyLogsNode::spawn(Box::new(|_scoped, _from_block| {}));
         let sink = Arc::new(RecordedChunks::default());
 
         let report = drive_with_cancel(
