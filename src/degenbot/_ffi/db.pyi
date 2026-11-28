@@ -142,59 +142,62 @@ class DatabasePositionQuery:
 @final
 class DatabaseSnapshot:
     """
-    `degenbot._ffi.db.PyDatabaseSnapshot` — a read-only V3/V4 snapshot handle over a
-    degenbot `SQLite` DB file. Opens its own connection (WAL, `query_only=on`)
-    from `database_path`; the Python `DatabaseSnapshot` shell constructs one
-    per chain + delegates every read to it.
-    """
-    def __new__(cls, /, chain_id: SupportsIndex, database_path: str) -> DatabaseSnapshot:
-        """
-        `PyDatabaseSnapshot(chain_id, database_path)`.
+    A read-only V3/V4 pool-snapshot handle over a degenbot `SQLite` DB file.
 
-        Opens the DB read-only (matching the Python `DatabaseSnapshot` which
-        operates over a session). Raises `ValueError` if the DB cannot be
-        opened or has an unrecognized schema.
+    Opens its own connection (WAL, `query_only=on`) from `database_path` and
+    holds the one observation its chain-family sessions are read against; the
+    Python `DatabaseSnapshot` shells construct one per chain and delegate every
+    read to it.
+    """
+    def __new__(
+        cls, /, chain_id: SupportsIndex, database_path: str, rpc_url: str
+    ) -> DatabaseSnapshot:
         """
-    def get_all_liquidity_maps_v3(self, /) -> dict:
+        `PyDatabaseSnapshot(chain_id, database_path, rpc_url)`.
+
+        The chain observation is acquired over `rpc_url` before the database is
+        opened, so no `SQLite` connection exists while the endpoint is read.
+        Raises `ValueError` if the observation cannot be acquired, or if the DB
+        cannot be opened or has an unrecognized schema.
         """
-        V3 `get_all_liquidity_maps()` → `{pool_address: {tick: (gross, net)}}`.
+    def get_chain_liquidity_snapshot_v3(self, /) -> dict:
         """
-    def get_all_liquidity_maps_v4(self, /) -> dict:
+        V3 `get_chain_liquidity_snapshot()` → `{"chain_id": int, "liquidity_maps":
+        {pool_address: {tick: (gross, net)}}}`, from one read transaction. This is
+        the bulk scan.
         """
-        V4 `get_all_liquidity_maps()` →
-        `{(pool_manager, pool_hash): {tick: (gross, net)}}`.
+    def get_chain_liquidity_snapshot_v4(self, /) -> dict:
         """
-    def get_liquidity_map_v3(self, /, pool_address: str) -> dict | None:
+        V4 `get_chain_liquidity_snapshot()` → `{"chain_id": int, "liquidity_maps":
+        {(pool_manager, pool_hash): {tick: (gross, net)}}}`, from one read
+        transaction. This is the bulk scan.
         """
-        V3 `get_liquidity_map(pool_address)` → `LiquidityMap`-shaped dict or
-        `None`. Returns `{"tick_data": {tick: {"liquidity_gross": int,
-        "liquidity_net": int}}}` — no `tick_bitmap` key (the DB stores no
-        per-word bitmap).
+    def get_chain_snapshot_v3(self, /) -> dict:
         """
-    def get_liquidity_map_v4(self, /, pool_manager: str, pool_id: Any) -> dict | None:
+        V3 `get_chain_snapshot()` → `{"newest_block": int | None, "pools":
+        set[str]}`, both from one read transaction. It reads no liquidity rows.
         """
-        V4 `get_liquidity_map(pool_manager, pool_id)` → `LiquidityMap`-shaped
-        dict or `None`. `pool_id` may be `bytes` or a 0x-hex `str` (the pool
-        hash).
+    def get_chain_snapshot_v4(self, /) -> dict:
         """
-    def get_newest_block_v3(self, /) -> int | None:
+        V4 `get_chain_snapshot()` → `{"newest_block": int | None, "pools":
+        set[str]}` (the pool hashes), both from one read transaction. It reads no
+        liquidity rows.
         """
-        V3 `get_newest_block()` → newest V3 exchange `last_update_block`, or
-        `None` when no V3 exchange row carries one (a NULL column reads as
-        absent, never as zero).
+    def get_pool_snapshot_v3(self, /, pool_address: str) -> dict | None:
         """
-    def get_newest_block_v4(self, /) -> int | None:
+        V3 `get_pool_snapshot(pool_address)` → the pool's tick data plus its own
+        `update_block`, or `None`.
+
+        Keys: `tick_data` (`{tick: {"liquidity_gross": int, "liquidity_net":
+        int}}`) and `update_block` (`int | None`, the block that pool's tick
+        data is exact at). No `tick_bitmap` key (the DB stores no per-word
+        bitmap).
         """
-        V4 `get_newest_block()` → newest V4 exchange `last_update_block` or
-        `None`.
+    def get_pool_snapshot_v4(self, /, pool_manager: str, pool_id: Any) -> dict | None:
         """
-    def get_pools_v3(self, /) -> set:
-        """
-        V3 `get_pools()` → set of V3 pool addresses.
-        """
-    def get_pools_v4(self, /) -> set:
-        """
-        V4 `get_pools()` → set of V4 `pool_hash` hex strings.
+        V4 `get_pool_snapshot(pool_manager, pool_id)` → the managed pool's tick
+        data plus its own `update_block`, or `None`. `pool_id` may be `bytes`
+        or a 0x-hex `str` (the pool hash).
         """
 
 @final

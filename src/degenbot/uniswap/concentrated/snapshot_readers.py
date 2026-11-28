@@ -16,6 +16,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
+from degenbot.config import resolve_http_rpc_uri
 from degenbot.db import DatabaseSnapshot as _EngineSnapshot
 from degenbot.logging import logger
 from degenbot.pathfinding import POOL_KIND_LABEL
@@ -94,20 +95,25 @@ def _identity_pool_key(pool: str) -> str:
 
 @dataclass(frozen=True, slots=True)
 class DatabaseSnapshotSeams[K]:
-    """The per-family Rust read seams and key adapters of a database snapshot source.
+    """The per-family Rust read doors and key adapters of a database snapshot source.
 
     ``degenbot-db`` exposes one reader per pool-identity spelling, so a family
-    substitutes its own seams rather than the source branching on the family.
-    Every read seam receives the lazily-opened Rust handle. ``all_maps_key``
-    converts one raw bulk-read key into the family's snapshot key, and
-    ``db_pool_key`` normalizes one stored pool key as ``get_pools`` reports it
-    (identity by default, since only V3 re-checksums stored keys).
+    substitutes its own doors rather than the source branching on the family.
+    Every door receives the lazily-opened Rust handle, and each answers one
+    coherent aggregate: ``pool_snapshot`` is one pool's tick data WITH its own
+    ``update_block`` from one SQLite cut, ``chain_snapshot`` is the chain's
+    ``newest_block`` and ``pools`` from one cut (no liquidity rows are read), and
+    ``chain_liquidity_snapshot`` is the chain's ``liquidity_maps`` from one cut.
+    The metadata and bulk doors are separate because the bulk one scans every
+    pool's ticks: a clock or membership read must never pay for it.
+    ``all_maps_key`` converts one raw bulk-read key into the family's snapshot
+    key, and ``db_pool_key`` normalizes one stored pool key as ``get_pools``
+    reports it (identity by default, since only V3 re-checksums stored keys).
     """
 
-    liquidity_map: Callable[[_EngineSnapshot, K], dict[str, Any] | None]
-    all_liquidity_maps: Callable[[_EngineSnapshot], dict[Any, dict[int, tuple[int, int]]]]
-    newest_block: Callable[[_EngineSnapshot], BlockNumber | None]
-    pools: Callable[[_EngineSnapshot], set[str]]
+    pool_snapshot: Callable[[_EngineSnapshot, K], dict[str, Any] | None]
+    chain_snapshot: Callable[[_EngineSnapshot], dict[str, Any]]
+    chain_liquidity_snapshot: Callable[[_EngineSnapshot], dict[str, Any]]
     all_maps_key: Callable[[Any], K]
     db_pool_key: Callable[[str], str] = _identity_pool_key
 
@@ -153,9 +159,13 @@ class DatabaseSnapshotBase[K]:
             msg = "Database snapshot is closed"
             raise RuntimeError(msg)
         if self._rust_snapshot is None:
+            # The Rust handle acquires its one chain observation over the
+            # chain's configured endpoint, then opens SQLite: no RPC runs inside
+            # a database transaction, and no read here invents a chain head.
             self._rust_snapshot = _EngineSnapshot(
                 chain_id=self.chain_id,
                 database_path=str(self.database_path),
+                rpc_url=resolve_http_rpc_uri(self.chain_id),
             )
         return self._rust_snapshot
 
@@ -190,23 +200,27 @@ class DatabaseSnapshotBase[K]:
         self.close()
 
     def _liquidity_map_for_key(self, pool_key: K) -> LiquidityMap | None:
-        raw = self._seams.liquidity_map(self._rust(), pool_key)
+        raw = self._seams.pool_snapshot(self._rust(), pool_key)
         if raw is None:
             return None
-        # The Db stores no per-tick block, so stamp the snapshot's bulk-sync
-        # block onto every row that does not carry one. ``0`` is a legal
-        # stamp, never a sentinel. The Db carries no per-word bitmap value, so
+        # The Db stores no per-tick block, so stamp the pool's OWN update block
+        # -- read in the same SQLite cut as the map -- onto every row that does
+        # not carry one. ``0`` is a legal stamp, never a sentinel, and this is
+        # deliberately not the chain's newest exchange block: that stamp belongs
+        # to no single pool's ticks. The Db carries no per-word bitmap value, so
         # there is nothing to stamp for ``tick_bitmap`` (keys only).
-        source_block = self._seams.newest_block(self._rust())
+        update_block = raw["update_block"]
         for entry in raw["tick_data"].values():
-            entry.setdefault("block", source_block)
+            entry.setdefault("block", update_block)
         return _liquidity_map_from_raw(raw)
 
     def get_all_liquidity_maps(self) -> dict[K, dict[int, tuple[int, int]]]:
         """Return all tick data as plain dicts.
 
         Delegates the bulk read to the Rust core (GIL released during the
-        SQLite scan). Returns {pool_key: {tick_index: (liquidity_gross,
+        SQLite scan): the bulk aggregate's ``liquidity_maps``, read in its own
+        transaction. This is the only method here that scans the chain's
+        liquidity rows. Returns {pool_key: {tick_index: (liquidity_gross,
         liquidity_net)}}.
 
         Returns:
@@ -215,26 +229,41 @@ class DatabaseSnapshotBase[K]:
         """
         return {
             self._seams.all_maps_key(raw_key): ticks
-            for raw_key, ticks in self._seams.all_liquidity_maps(self._rust()).items()
+            for raw_key, ticks in self._seams.chain_liquidity_snapshot(self._rust())[
+                "liquidity_maps"
+            ].items()
         }
 
     def get_newest_block(self) -> BlockNumber | None:
         """Return newest block.
 
+        Reads the cheap metadata aggregate afresh -- a snapshot read is one cut,
+        and a cached aggregate would answer a later call from an earlier instant.
+        It reads no liquidity row, so it never pays for the bulk scan.
+
         Returns:
             The newest block number across all exchanges, or None if unavailable.
 
         """
-        return self._seams.newest_block(self._rust())
+        return cast(
+            "BlockNumber | None",
+            self._seams.chain_snapshot(self._rust())["newest_block"],
+        )
 
     def get_pools(self) -> set[str]:
         """Return pools.
+
+        Reads the cheap metadata aggregate afresh, for the same reason as
+        :meth:`get_newest_block`, and like it reads no liquidity row.
 
         Returns:
             The set of pool keys from the database.
 
         """
-        return {self._seams.db_pool_key(pool) for pool in self._seams.pools(self._rust())}
+        return {
+            self._seams.db_pool_key(pool)
+            for pool in self._seams.chain_snapshot(self._rust())["pools"]
+        }
 
 
 class LiquiditySnapshotBase[K, U, E: LiquidityEvent, S: LiquiditySnapshotSource]:

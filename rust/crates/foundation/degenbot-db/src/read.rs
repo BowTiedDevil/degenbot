@@ -23,7 +23,7 @@ use crate::schema::table::{
 /// Whether to filter exchange `last_update_block` rows by V3 or V4 family name
 /// (mirrors Python's `name.like('%!_v3'/'%!_v4')` — names ending in `_v3` or
 /// `_v4`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ExchangeFamily {
     /// Exchange names ending in `_v3` (`uniswap_v3`, `aerodrome_v3`, ...).
     V3,

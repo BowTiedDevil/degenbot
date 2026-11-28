@@ -139,11 +139,8 @@ impl DegenbotDb {
         chain_id: i64,
         family: ExchangeFamily,
     ) -> Result<Vec<(PoolKey, TickMap)>, DbError> {
-        let mut out: Vec<(PoolKey, TickMap)> = Vec::new();
-        self.stream_liquidity_maps(chain_id, family, |key, ticks| {
-            out.push((key, ticks.clone()));
-        })?;
-        Ok(out)
+        let conn = self.lock();
+        fetch_all_liquidity_maps_on_conn(&conn, chain_id, family)
     }
 
     /// Streaming variant of [`Self::fetch_all_liquidity_maps`]: invokes
@@ -165,100 +162,139 @@ impl DegenbotDb {
         &self,
         chain_id: i64,
         family: ExchangeFamily,
-        mut on_pool: impl FnMut(PoolKey, &TickMap),
+        on_pool: impl FnMut(PoolKey, &TickMap),
     ) -> Result<(), DbError> {
         let conn = self.lock();
-        match family {
-            ExchangeFamily::V3 => {
-                let sql = "\
-                    SELECT p.address, lp.tick, lp.liquidity_gross, lp.liquidity_net \
-                    FROM pools p \
-                    JOIN liquidity_positions lp ON lp.pool_id = p.id \
-                    WHERE p.chain = ?1 \
-                      AND p.kind IN ('uniswap_v3', 'sushiswap_v3', 'pancakeswap_v3', 'aerodrome_v3') \
-                    ORDER BY p.address, lp.tick";
-                let mut stmt = conn.prepare(sql)?;
-                let rows = stmt.query_map(rusqlite::params![chain_id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i32>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })?;
-                let mut current_addr: Option<Address> = None;
-                let mut current_ticks: TickMap = HashMap::new();
-                for r in rows {
-                    let (addr_s, tick, gross, net) = r?;
-                    let addr = decode_address(&addr_s)?;
-                    if current_addr.is_some() && current_addr != Some(addr) {
-                        if let Some(addr) = current_addr.take() {
-                            on_pool(PoolKey::V3(addr), &current_ticks);
-                            current_ticks.clear();
-                        }
+        stream_liquidity_maps_on_conn(&conn, chain_id, family, on_pool)
+    }
+}
+
+/// The streaming batch read taking a borrowed `&Connection`: the chain-family
+/// session's aggregate runs this same statement list inside its own
+/// transaction, so the streamed value and the raw door's cannot drift.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a
+/// malformed column.
+pub fn stream_liquidity_maps_on_conn(
+    conn: &Connection,
+    chain_id: i64,
+    family: ExchangeFamily,
+    mut on_pool: impl FnMut(PoolKey, &TickMap),
+) -> Result<(), DbError> {
+    match family {
+        ExchangeFamily::V3 => {
+            let sql = "\
+                SELECT p.address, lp.tick, lp.liquidity_gross, lp.liquidity_net \
+                FROM pools p \
+                JOIN liquidity_positions lp ON lp.pool_id = p.id \
+                WHERE p.chain = ?1 \
+                  AND p.kind IN ('uniswap_v3', 'sushiswap_v3', 'pancakeswap_v3', 'aerodrome_v3') \
+                ORDER BY p.address, lp.tick";
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map(rusqlite::params![chain_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i32>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            let mut current_addr: Option<Address> = None;
+            let mut current_ticks: TickMap = HashMap::new();
+            for r in rows {
+                let (addr_s, tick, gross, net) = r?;
+                let addr = decode_address(&addr_s)?;
+                if current_addr.is_some() && current_addr != Some(addr) {
+                    if let Some(addr) = current_addr.take() {
+                        on_pool(PoolKey::V3(addr), &current_ticks);
+                        current_ticks.clear();
                     }
-                    current_addr = Some(addr);
-                    current_ticks.insert(tick, (decode_u256(&gross)?, decode_i128_net(&net)?));
                 }
-                if let Some(addr) = current_addr {
-                    on_pool(PoolKey::V3(addr), &current_ticks);
-                }
+                current_addr = Some(addr);
+                current_ticks.insert(tick, (decode_u256(&gross)?, decode_i128_net(&net)?));
             }
-            ExchangeFamily::V4 => {
-                let sql = "\
-                    SELECT pm.address, v4.pool_hash, lp.tick, lp.liquidity_gross, lp.liquidity_net \
-                    FROM pool_managers pm \
-                    JOIN managed_pools mp ON mp.manager_id = pm.id \
-                    JOIN uniswap_v4_pools v4 ON v4.managed_pool_id = mp.id \
-                    JOIN managed_pool_liquidity_positions lp ON lp.managed_pool_id = mp.id \
-                    WHERE pm.chain = ?1 AND mp.kind = 'uniswap_v4' \
-                    ORDER BY pm.address, v4.pool_hash, lp.tick";
-                let mut stmt = conn.prepare(sql)?;
-                let rows = stmt.query_map(rusqlite::params![chain_id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i32>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, String>(4)?,
-                    ))
-                })?;
-                let mut current: Option<(String, String)> = None;
-                let mut current_ticks: TickMap = HashMap::new();
-                for r in rows {
-                    let (pm_s, hash_s, tick, gross, net) = r?;
-                    let key = (pm_s, hash_s);
-                    if current.is_some() && current.as_ref() != Some(&key) {
-                        if let Some((pm_s, hash_s)) = current.take() {
-                            let pm = decode_address(&pm_s)?;
-                            on_pool(
-                                PoolKey::V4 {
-                                    pool_manager: pm,
-                                    pool_hash: hash_s,
-                                },
-                                &current_ticks,
-                            );
-                            current_ticks.clear();
-                        }
-                    }
-                    current = Some(key);
-                    current_ticks.insert(tick, (decode_u256(&gross)?, decode_i128_net(&net)?));
-                }
-                if let Some((pm_s, hash_s)) = current {
-                    let pm = decode_address(&pm_s)?;
-                    on_pool(
-                        PoolKey::V4 {
-                            pool_manager: pm,
-                            pool_hash: hash_s,
-                        },
-                        &current_ticks,
-                    );
-                }
+            if let Some(addr) = current_addr {
+                on_pool(PoolKey::V3(addr), &current_ticks);
             }
         }
-        Ok(())
+        ExchangeFamily::V4 => {
+            let sql = "\
+                SELECT pm.address, v4.pool_hash, lp.tick, lp.liquidity_gross, lp.liquidity_net \
+                FROM pool_managers pm \
+                JOIN managed_pools mp ON mp.manager_id = pm.id \
+                JOIN uniswap_v4_pools v4 ON v4.managed_pool_id = mp.id \
+                JOIN managed_pool_liquidity_positions lp ON lp.managed_pool_id = mp.id \
+                WHERE pm.chain = ?1 AND mp.kind = 'uniswap_v4' \
+                ORDER BY pm.address, v4.pool_hash, lp.tick";
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map(rusqlite::params![chain_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i32>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?;
+            let mut current: Option<(String, String)> = None;
+            let mut current_ticks: TickMap = HashMap::new();
+            for r in rows {
+                let (pm_s, hash_s, tick, gross, net) = r?;
+                let key = (pm_s, hash_s);
+                if current.is_some() && current.as_ref() != Some(&key) {
+                    if let Some((pm_s, hash_s)) = current.take() {
+                        let pm = decode_address(&pm_s)?;
+                        on_pool(
+                            PoolKey::V4 {
+                                pool_manager: pm,
+                                pool_hash: hash_s,
+                            },
+                            &current_ticks,
+                        );
+                        current_ticks.clear();
+                    }
+                }
+                current = Some(key);
+                current_ticks.insert(tick, (decode_u256(&gross)?, decode_i128_net(&net)?));
+            }
+            if let Some((pm_s, hash_s)) = current {
+                let pm = decode_address(&pm_s)?;
+                on_pool(
+                    PoolKey::V4 {
+                        pool_manager: pm,
+                        pool_hash: hash_s,
+                    },
+                    &current_ticks,
+                );
+            }
+        }
     }
+    Ok(())
+}
 
+/// The materialized batch read taking a borrowed `&Connection`: one
+/// `Vec<(PoolKey, TickMap)>` in the streaming read's order, for the
+/// chain-family session's aggregate.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a
+/// malformed column.
+pub fn fetch_all_liquidity_maps_on_conn(
+    conn: &Connection,
+    chain_id: i64,
+    family: ExchangeFamily,
+) -> Result<Vec<(PoolKey, TickMap)>, DbError> {
+    let mut out: Vec<(PoolKey, TickMap)> = Vec::new();
+    stream_liquidity_maps_on_conn(conn, chain_id, family, |key, ticks| {
+        out.push((key, ticks.clone()));
+    })?;
+    Ok(out)
+}
+
+impl DegenbotDb {
     /// All V3-family pool addresses for a chain (mirrors Python
     /// `DatabaseSnapshot.get_pools` V3 — `select(UniswapV3PoolTableBase.address)`).
     ///
@@ -367,6 +403,152 @@ impl DegenbotDb {
 // either handle. The held read transaction (`SnapshotDb`) freezes the DB view
 // across `build_paths`.
 
+/// The chain a pool-identity lookup is restricted to: `None` is the raw door's
+/// address-only spelling, `Some(chain_id)` the chain-scoped one.
+///
+/// A pool's address is unique only within a chain, so an address-only lookup can
+/// answer for a pool on another chain that happens to share the spelling. The
+/// scoped form is what a chain-family read uses; the raw doors keep the
+/// unscoped semantics they always had.
+type ChainFilter = Option<i64>;
+
+/// The optional-row idiom these lookups share: a miss is `Ok(None)`, and every
+/// other failure is the query's.
+///
+/// # Errors
+///
+/// The query's own error, unchanged, when it is not a miss.
+fn optional_row<T>(row: rusqlite::Result<T>) -> Result<Option<T>, DbError> {
+    match row {
+        Ok(value) => Ok(Some(value)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Resolve a V3-family `pools` row (`id`, `kind`) by address, restricted to
+/// `chain` when one is named.
+///
+/// # Errors
+/// [`DbError::Sqlite`] on a query failure.
+fn v3_pool_row_on_conn(
+    conn: &Connection,
+    chain: ChainFilter,
+    pool_address: Address,
+) -> Result<Option<(i64, String)>, DbError> {
+    let address = pool_address.to_checksum(None);
+    let row = match chain {
+        Some(chain_id) => conn.query_row(
+            "SELECT id, kind FROM pools WHERE address = ?1 AND chain = ?2 LIMIT 1",
+            rusqlite::params![address, chain_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ),
+        None => conn.query_row(
+            "SELECT id, kind FROM pools WHERE address = ?1 LIMIT 1",
+            rusqlite::params![address],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ),
+    };
+    optional_row(row)
+}
+
+/// Resolve a V4 managed pool's id by (manager address, pool hash), restricted to
+/// `chain` when one is named: a manager address is unique only within a chain,
+/// so the scoped form adds `pm.chain` to the join.
+///
+/// # Errors
+/// [`DbError::Sqlite`] on a query failure.
+fn v4_managed_pool_id_on_conn(
+    conn: &Connection,
+    chain: ChainFilter,
+    pool_manager: Address,
+    pool_id_hash: B256,
+) -> Result<Option<i64>, DbError> {
+    let hash_hex = format!("{pool_id_hash}"); // B256 Display includes the 0x prefix
+    let manager = pool_manager.to_checksum(None);
+    let row = match chain {
+        Some(chain_id) => conn.query_row(
+            "SELECT v4.managed_pool_id \
+             FROM uniswap_v4_pools v4 \
+             JOIN managed_pools mp ON mp.id = v4.managed_pool_id \
+             JOIN pool_managers pm ON pm.id = mp.manager_id \
+             WHERE v4.pool_hash = ?1 AND pm.address = ?2 AND pm.chain = ?3",
+            rusqlite::params![hash_hex, manager, chain_id],
+            |r| r.get::<_, i64>(0),
+        ),
+        None => conn.query_row(
+            "SELECT v4.managed_pool_id \
+             FROM uniswap_v4_pools v4 \
+             JOIN managed_pools mp ON mp.id = v4.managed_pool_id \
+             JOIN pool_managers pm ON pm.id = mp.manager_id \
+             WHERE v4.pool_hash = ?1 AND pm.address = ?2",
+            rusqlite::params![hash_hex, manager],
+            |r| r.get::<_, i64>(0),
+        ),
+    };
+    optional_row(row)
+}
+
+/// A V3 pool's initialized-tick rows, by pool id.
+///
+/// # Errors
+/// [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a malformed column.
+fn v3_tick_data_on_conn(
+    conn: &Connection,
+    pool_id: i64,
+) -> Result<HashMap<i32, LiquidityAtTick>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT tick, liquidity_gross, liquidity_net \
+         FROM liquidity_positions WHERE pool_id = ?1",
+    )?;
+    tick_data_from_rows(&mut stmt, pool_id)
+}
+
+/// A V4 managed pool's initialized-tick rows, by managed-pool id.
+///
+/// # Errors
+/// [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a malformed column.
+fn v4_tick_data_on_conn(
+    conn: &Connection,
+    managed_pool_id: i64,
+) -> Result<HashMap<i32, LiquidityAtTick>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT tick, liquidity_gross, liquidity_net \
+         FROM managed_pool_liquidity_positions WHERE managed_pool_id = ?1",
+    )?;
+    tick_data_from_rows(&mut stmt, managed_pool_id)
+}
+
+/// Decode one family's tick rows into the map: both families store the same
+/// `(tick, liquidity_gross, liquidity_net)` columns, so both read them here.
+///
+/// # Errors
+/// [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a malformed column.
+fn tick_data_from_rows(
+    stmt: &mut rusqlite::Statement<'_>,
+    pool_id: i64,
+) -> Result<HashMap<i32, LiquidityAtTick>, DbError> {
+    let mut tick_data: HashMap<i32, LiquidityAtTick> = HashMap::new();
+    let rows = stmt.query_map(rusqlite::params![pool_id], |r| {
+        Ok((
+            r.get::<_, i32>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for r in rows {
+        let (tick, gross, net) = r?;
+        tick_data.insert(
+            tick,
+            LiquidityAtTick {
+                liquidity_gross: decode_u256(&gross)?,
+                liquidity_net: decode_i128_net(&net)?,
+            },
+        );
+    }
+    Ok(tick_data)
+}
+
 /// `fetch_liquidity_map` body taking a borrowed `&Connection` (works on either
 /// a freshly-locked `DegenbotDb` connection or a `SnapshotDb`'s held-tx
 /// connection).
@@ -377,53 +559,41 @@ pub fn fetch_liquidity_map_on_conn(
     conn: &Connection,
     pool_address: Address,
 ) -> Result<Option<LiquidityMap>, DbError> {
-    // Mirror Python: `select(LiquidityPoolTable).where(address == pool_address)`.
-    // LIMIT 1 since (address, chain) is unique but address alone is not
-    // cross-chain; the oracle returns the first match.
-    let row: Option<(i64, String)> = conn
-        .query_row(
-            "SELECT id, kind FROM pools WHERE address = ?1 LIMIT 1",
-            rusqlite::params![pool_address.to_checksum(None)],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        })?;
-    let Some((pool_id, kind)) = row else {
+    liquidity_map_on_conn(conn, None, pool_address)
+}
+
+/// Chain-scoped twin of [`fetch_liquidity_map_on_conn`]: the same rows, resolved
+/// for `chain_id` only, so an address spelled on two chains never answers for
+/// the other one.
+///
+/// # Errors
+/// [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a malformed column.
+pub fn fetch_liquidity_map_for_chain_on_conn(
+    conn: &Connection,
+    chain_id: i64,
+    pool_address: Address,
+) -> Result<Option<LiquidityMap>, DbError> {
+    liquidity_map_on_conn(conn, Some(chain_id), pool_address)
+}
+
+/// The one V3 map body both doors run.
+///
+/// # Errors
+/// [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a malformed column.
+fn liquidity_map_on_conn(
+    conn: &Connection,
+    chain: ChainFilter,
+    pool_address: Address,
+) -> Result<Option<LiquidityMap>, DbError> {
+    let Some((pool_id, kind)) = v3_pool_row_on_conn(conn, chain, pool_address)? else {
         return Ok(None);
     };
     if !is_v3_kind(&kind) {
         return Ok(None);
     }
-
-    let mut tick_data: HashMap<i32, LiquidityAtTick> = HashMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT tick, liquidity_gross, liquidity_net \
-             FROM liquidity_positions WHERE pool_id = ?1",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![pool_id], |r| {
-            Ok((
-                r.get::<_, i32>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        for r in rows {
-            let (tick, gross, net) = r?;
-            tick_data.insert(
-                tick,
-                LiquidityAtTick {
-                    liquidity_gross: decode_u256(&gross)?,
-                    liquidity_net: decode_i128_net(&net)?,
-                },
-            );
-        }
-    }
-
-    Ok(Some(LiquidityMap { tick_data }))
+    Ok(Some(LiquidityMap {
+        tick_data: v3_tick_data_on_conn(conn, pool_id)?,
+    }))
 }
 
 /// `fetch_liquidity_map_v4` body taking a borrowed `&Connection`.
@@ -435,54 +605,41 @@ pub fn fetch_liquidity_map_v4_on_conn(
     pool_manager: Address,
     pool_id_hash: B256,
 ) -> Result<Option<LiquidityMap>, DbError> {
-    // Mirror Python: select the UniswapV4PoolTable joined to its manager,
-    // matching on pool_hash hex + manager address.
-    let hash_hex = format!("{pool_id_hash}"); // B256 Display includes the 0x prefix
-    let row: Option<i64> = conn
-        .query_row(
-            "SELECT v4.managed_pool_id \
-             FROM uniswap_v4_pools v4 \
-             JOIN managed_pools mp ON mp.id = v4.managed_pool_id \
-             JOIN pool_managers pm ON pm.id = mp.manager_id \
-             WHERE v4.pool_hash = ?1 AND pm.address = ?2",
-            rusqlite::params![hash_hex, pool_manager.to_checksum(None)],
-            |r| r.get::<_, i64>(0),
-        )
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        })?;
-    let Some(managed_pool_id) = row else {
+    v4_liquidity_map_on_conn(conn, None, pool_manager, pool_id_hash)
+}
+
+/// Chain-scoped twin of [`fetch_liquidity_map_v4_on_conn`]: the same rows,
+/// resolved through a manager on `chain_id` only.
+///
+/// # Errors
+/// [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a malformed column.
+pub fn fetch_liquidity_map_v4_for_chain_on_conn(
+    conn: &Connection,
+    chain_id: i64,
+    pool_manager: Address,
+    pool_id_hash: B256,
+) -> Result<Option<LiquidityMap>, DbError> {
+    v4_liquidity_map_on_conn(conn, Some(chain_id), pool_manager, pool_id_hash)
+}
+
+/// The one V4 map body both doors run.
+///
+/// # Errors
+/// [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a malformed column.
+fn v4_liquidity_map_on_conn(
+    conn: &Connection,
+    chain: ChainFilter,
+    pool_manager: Address,
+    pool_id_hash: B256,
+) -> Result<Option<LiquidityMap>, DbError> {
+    let Some(managed_pool_id) =
+        v4_managed_pool_id_on_conn(conn, chain, pool_manager, pool_id_hash)?
+    else {
         return Ok(None);
     };
-
-    let mut tick_data: HashMap<i32, LiquidityAtTick> = HashMap::new();
-    {
-        let mut stmt = conn.prepare(
-            "SELECT tick, liquidity_gross, liquidity_net \
-             FROM managed_pool_liquidity_positions WHERE managed_pool_id = ?1",
-        )?;
-        let rows = stmt.query_map(rusqlite::params![managed_pool_id], |r| {
-            Ok((
-                r.get::<_, i32>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
-        for r in rows {
-            let (tick, gross, net) = r?;
-            tick_data.insert(
-                tick,
-                LiquidityAtTick {
-                    liquidity_gross: decode_u256(&gross)?,
-                    liquidity_net: decode_i128_net(&net)?,
-                },
-            );
-        }
-    }
-
-    Ok(Some(LiquidityMap { tick_data }))
+    Ok(Some(LiquidityMap {
+        tick_data: v4_tick_data_on_conn(conn, managed_pool_id)?,
+    }))
 }
 
 /// Map a V3-family `kind` to its per-dex liquidity table. All four V3 species
@@ -512,18 +669,32 @@ pub fn fetch_liquidity_update_block_on_conn(
     conn: &Connection,
     pool_address: Address,
 ) -> Result<Option<i64>, DbError> {
-    let room: Option<(i64, String)> = conn
-        .query_row(
-            "SELECT id, kind FROM pools WHERE address = ?1 LIMIT 1",
-            rusqlite::params![pool_address.to_checksum(None)],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        })?;
-    let Some((pool_id, kind)) = room else {
+    liquidity_update_block_on_conn(conn, None, pool_address)
+}
+
+/// Chain-scoped twin of [`fetch_liquidity_update_block_on_conn`], so the stamp and
+/// the map it belongs to are resolved against the same chain.
+///
+/// # Errors
+/// [`DbError::Sqlite`] on a query failure.
+pub fn fetch_liquidity_update_block_for_chain_on_conn(
+    conn: &Connection,
+    chain_id: i64,
+    pool_address: Address,
+) -> Result<Option<i64>, DbError> {
+    liquidity_update_block_on_conn(conn, Some(chain_id), pool_address)
+}
+
+/// The one V3 update-block body both doors run.
+///
+/// # Errors
+/// [`DbError::Sqlite`] on a query failure.
+fn liquidity_update_block_on_conn(
+    conn: &Connection,
+    chain: ChainFilter,
+    pool_address: Address,
+) -> Result<Option<i64>, DbError> {
+    let Some((pool_id, kind)) = v3_pool_row_on_conn(conn, chain, pool_address)? else {
         return Ok(None);
     };
     let Some(table) = v3_kind_liquidity_table(&kind) else {
@@ -542,7 +713,7 @@ pub fn fetch_liquidity_update_block_on_conn(
 }
 
 /// V4 twin of [`fetch_liquidity_update_block_on_conn`] — reads the V4 row's
-/// `liquidity_update_block` resolved through the pool-manager join.
+/// `liquidity_update_block` through the resolved managed-pool id.
 ///
 /// # Errors
 /// [`DbError::Sqlite`] on a query failure.
@@ -551,14 +722,40 @@ pub fn fetch_liquidity_update_block_v4_on_conn(
     pool_manager: Address,
     pool_id_hash: B256,
 ) -> Result<Option<i64>, DbError> {
-    let hash_hex = format!("{pool_id_hash}"); // B256 Display includes the 0x prefix
+    v4_update_block_on_conn(conn, None, pool_manager, pool_id_hash)
+}
+
+/// Chain-scoped twin of [`fetch_liquidity_update_block_v4_on_conn`].
+///
+/// # Errors
+/// [`DbError::Sqlite`] on a query failure.
+pub fn fetch_liquidity_update_block_v4_for_chain_on_conn(
+    conn: &Connection,
+    chain_id: i64,
+    pool_manager: Address,
+    pool_id_hash: B256,
+) -> Result<Option<i64>, DbError> {
+    v4_update_block_on_conn(conn, Some(chain_id), pool_manager, pool_id_hash)
+}
+
+/// The one V4 update-block body both doors run.
+///
+/// # Errors
+/// [`DbError::Sqlite`] on a query failure.
+fn v4_update_block_on_conn(
+    conn: &Connection,
+    chain: ChainFilter,
+    pool_manager: Address,
+    pool_id_hash: B256,
+) -> Result<Option<i64>, DbError> {
+    let Some(managed_pool_id) =
+        v4_managed_pool_id_on_conn(conn, chain, pool_manager, pool_id_hash)?
+    else {
+        return Ok(None);
+    };
     let block: Option<i64> = match conn.query_row(
-        "SELECT v4.liquidity_update_block \
-         FROM uniswap_v4_pools v4 \
-         JOIN managed_pools mp ON mp.id = v4.managed_pool_id \
-         JOIN pool_managers pm ON pm.id = mp.manager_id \
-         WHERE v4.pool_hash = ?1 AND pm.address = ?2",
-        rusqlite::params![hash_hex, pool_manager.to_checksum(None)],
+        "SELECT liquidity_update_block FROM uniswap_v4_pools WHERE managed_pool_id = ?1",
+        rusqlite::params![managed_pool_id],
         |r| r.get(0),
     ) {
         Ok(b) => b,

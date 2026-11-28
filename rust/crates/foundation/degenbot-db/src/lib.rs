@@ -128,9 +128,9 @@ pub use read_session::{
     AaveAccountSnapshot, AaveMarketSnapshot, CursorError, CursorHashConflict, CursorPeek,
     CursorSource, ExchangeStatuses, FinalityEvidence, FinalityFacts, FinalizedAt, FinalizedProof,
     Observation, ObservationError, ObservationFacts, ObservationProvider, Observe, PathGraph,
-    Policy, PoolConstructionInput, PoolRef, PoolSnapshot, ReadError, ReadSession, Refusal,
-    RequireCurrent, RequireFinalized, ScopeError, ScopeStatus, StaleCause, TokenCatalog,
-    OBSERVATION_MAX_AGE_MS,
+    Policy, PoolChainLiquiditySnapshot, PoolChainReadSession, PoolChainScope, PoolChainSnapshot,
+    PoolConstructionInput, PoolRef, PoolSnapshot, ReadError, ReadSession, Refusal, RequireCurrent,
+    RequireFinalized, ScopeError, ScopeStatus, StaleCause, TokenCatalog, OBSERVATION_MAX_AGE_MS,
 };
 pub use rows::{
     LfjPoolRow, LiquidityPoolRow, LiquidityPositionRow, ManagedLiquidityPoolRow,

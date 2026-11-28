@@ -13,6 +13,7 @@ use degenbot_pathfinding::PoolKind;
 use rusqlite::Connection;
 use tempfile::TempDir;
 
+use super::pool_chain::{two_chains, ABSENT_CHAIN, OTHER_CHAIN};
 use crate::connection::DegenbotDb;
 use crate::read_session::{Observation, PoolRef, ReadError, ScopeError};
 use crate::sync::fence::ProjectionWriterGuard;
@@ -322,6 +323,96 @@ fn pool_construction_input_matches_the_raw_discovery_read() {
     for status in observed.exchanges() {
         assert!(status.record().is_none(), "the fixture registers no run");
         assert_eq!(status.health(), Health::NotApplicable);
+    }
+}
+
+// ── the projection-scoped door resolves against its own scope's chain ─────
+
+#[test]
+fn projection_scoped_pool_snapshot_reads_only_its_scope_chain_s_rows() {
+    let chains = two_chains();
+    let db = read_only(&chains.database);
+    let pool = PoolRef::v3(chains.pool);
+
+    for (chain_id, ticks, block) in [
+        (CHAIN, [-100, 100], 100_i64),
+        (OTHER_CHAIN, [-200, 200], 700),
+    ] {
+        let scope = pool_scope(&chains.database, chain_id, 1);
+        let snapshot = db
+            .observe_at(&scope, observation(CURSOR), NOW_MS, |session| {
+                session.pool_snapshot(&pool)
+            })
+            .unwrap()
+            .expect("both chains store this address");
+
+        assert_eq!(
+            snapshot.update_block(),
+            Some(block),
+            "the stamp is this scope's chain's own"
+        );
+        assert_eq!(
+            snapshot
+                .liquidity()
+                .tick_data
+                .keys()
+                .copied()
+                .collect::<std::collections::BTreeSet<i32>>(),
+            ticks
+                .into_iter()
+                .collect::<std::collections::BTreeSet<i32>>(),
+            "the ticks are this scope's chain's own"
+        );
+    }
+
+    let absent = pool_scope(&chains.database, ABSENT_CHAIN, 1);
+    assert!(
+        db.observe_at(&absent, observation(CURSOR), NOW_MS, |session| {
+            session.pool_snapshot(&pool)
+        })
+        .unwrap()
+        .is_none(),
+        "a chain holding no such pool misses instead of falling through"
+    );
+
+    let v4 = PoolRef::v4(chains.manager, chains.hash);
+    let mainnet = pool_scope(&chains.database, CHAIN, 2);
+    let other = pool_scope(&chains.database, OTHER_CHAIN, 4);
+    let mainnet_v4 = db
+        .observe_at(&mainnet, observation(CURSOR), NOW_MS, |session| {
+            session.pool_snapshot(&v4)
+        })
+        .unwrap()
+        .expect("chain 8453 stores this managed pool");
+    let other_v4 = db
+        .observe_at(&other, observation(CURSOR), NOW_MS, |session| {
+            session.pool_snapshot(&v4)
+        })
+        .unwrap()
+        .expect("chain 10 stores this managed pool");
+    assert_eq!(mainnet_v4.update_block(), Some(250));
+    assert_eq!(other_v4.update_block(), Some(800));
+    assert_ne!(mainnet_v4.liquidity(), other_v4.liquidity());
+}
+
+#[test]
+fn projection_scoped_pool_snapshot_refuses_a_non_pool_scope() {
+    let chains = two_chains();
+    let db = read_only(&chains.database);
+    let market = 7;
+    let aave = crate::sync::identity::ProjectionId::aave_market(&chains.database, market).unwrap();
+
+    let refused = db.observe_at(&aave, observation(CURSOR), NOW_MS, |session| {
+        session.pool_snapshot(&PoolRef::v3(chains.pool))
+    });
+
+    match refused {
+        Err(ReadError::Scope(ScopeError::UnsupportedFamily { family })) => assert_eq!(
+            family,
+            ProjectionFamily::AaveMarket(market),
+            "an Aave market scope names no chain a pool read could resolve against"
+        ),
+        other => panic!("a non-pool scope must refuse as UnsupportedFamily, got {other:?}"),
     }
 }
 

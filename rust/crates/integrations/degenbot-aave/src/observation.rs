@@ -1,130 +1,17 @@
-//! The production chain-observation adapter: the RPC core's own head and
-//! exact-height reads, reported raw so `degenbot-db` mints the evidence.
+//! The production chain-observation adapter a read door injects.
 //!
-//! [`ObservationProvider`] is the seam a read door takes (ADR-112 D3), and this
-//! is the adapter a host injects into it. It holds no database handle and takes
-//! none, so a caller's observation and finalized read always resolve outside a
-//! `SQLite` transaction: acquisition precedes the door, and nothing below it can
-//! reach the provider.
+//! The adapter itself is chain-generic and lives in `degenbot-rpc`
+//! ([`degenbot_rpc::observation`]): one head pair and one exact-height hash read
+//! serve every read family, and the RPC crate is the only place those facts
+//! exist. This module re-exports it under the name the Aave doors inject, so an
+//! Aave consumer keeps one import path while the implementation stays where both
+//! families reach it — and its behavior tests live here, beside the scripted
+//! chain Aave already drives.
 //!
-//! Nothing here re-resolves a target or invents a reorg ceiling. The head pair is
-//! `degenbot-rpc`'s [`observe_head`], and the canonical hash is
-//! [`AlloyProvider::get_block_hash_at`]'s exact-height read. A fact the endpoint
-//! cannot state stays absent — a height with no block reports no hash, and an
-//! endpoint that answers no finalized block reports no watermark — so the typed
-//! `MissingCanonicalHash`/`MissingFinalized` refusals remain `degenbot-db`'s.
-//! Only a read that FAILS is a [`ObservationError::Provider`].
+//! No database door is involved: the caller builds the adapter first and only
+//! then enters a read session, so no RPC can run inside a `SQLite` transaction.
 
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use alloy::network::Ethereum;
-use alloy::primitives::B256;
-use alloy::providers::Provider;
-use degenbot_db::read_session::{
-    CursorPeek, FinalityFacts, ObservationError, ObservationFacts, ObservationProvider,
-};
-use degenbot_rpc::observe_head;
-use degenbot_rpc::provider::AlloyProvider;
-
-/// The production observation provider: the injected endpoint handle, and the
-/// two facts reads a finalized proof is judged against.
-///
-/// Cloning shares the endpoint (the handle is itself an `Arc`), so a host can
-/// hand one adapter to every read door it owns.
-#[derive(Clone)]
-pub struct AlloyObservationProvider {
-    provider: AlloyProvider,
-}
-
-impl AlloyObservationProvider {
-    /// The adapter over `provider`, an already-built endpoint handle.
-    #[must_use]
-    pub fn new(provider: AlloyProvider) -> Self {
-        Self { provider }
-    }
-}
-
-/// The facts future one provider call resolves to: boxed, because the two reads
-/// compose different `async` bodies while the seam names one future per call.
-type FactFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, ObservationError>> + 'a>>;
-
-impl ObservationProvider for AlloyObservationProvider {
-    type Observe<'a>
-        = FactFuture<'a, ObservationFacts>
-    where
-        Self: 'a;
-
-    type Finalize<'a>
-        = FactFuture<'a, FinalityFacts>
-    where
-        Self: 'a;
-
-    fn observe(&self) -> Self::Observe<'_> {
-        Box::pin(head_facts(self.provider.provider_arc()))
-    }
-
-    fn finalize(&self, peek: CursorPeek) -> Self::Finalize<'_> {
-        Box::pin(finalized_facts(&self.provider, peek))
-    }
-}
-
-/// The head facts one observation reports: the chain's latest/finalized pair,
-/// stamped with the wall clock the pair was acquired at.
-///
-/// The watermark is reported exactly as the endpoint answered it: a null
-/// `finalized` read leaves it `None`, and `FinalityEvidence`'s own
-/// `MissingFinalized` refusal decides what a proof may do without one.
-async fn head_facts(
-    provider: Arc<dyn Provider<Ethereum>>,
-) -> Result<ObservationFacts, ObservationError> {
-    let head = observe_head(&provider)
-        .await
-        .map_err(|error| ObservationError::Provider {
-            fault: error.to_string(),
-        })?;
-    Ok(ObservationFacts {
-        observed_at_ms: observed_at_ms(),
-        chain_head: i64::try_from(head.latest).map_err(|_| ObservationError::InvalidFact {
-            field: "chain_head",
-            value: head.latest.to_string(),
-        })?,
-        finalized: head.finalized,
-    })
-}
-
-/// The finalized cursor facts: the canonical hash at exactly `peek.height()`,
-/// paired with a fresh observation of the head it was taken beside.
-async fn finalized_facts(
-    provider: &AlloyProvider,
-    peek: CursorPeek,
-) -> Result<FinalityFacts, ObservationError> {
-    let canonical_cursor_hash: Option<B256> = provider
-        .get_block_hash_at(peek.height())
-        .await
-        .map_err(|error| ObservationError::Provider {
-            fault: error.to_string(),
-        })?;
-    Ok(FinalityFacts {
-        observation: head_facts(provider.provider_arc()).await?,
-        cursor_height: peek.height(),
-        canonical_cursor_hash,
-    })
-}
-
-/// The wall clock this observation was taken at, in epoch milliseconds.
-///
-/// A clock that cannot name an instant reports `-1`, which the facts' own
-/// validation refuses as `InvalidFact`: the refusal stays in one place.
-fn observed_at_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
-        .unwrap_or(-1)
-}
+pub use degenbot_rpc::observation::AlloyObservationProvider;
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
@@ -136,7 +23,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use degenbot_db::read_session::{
-        FinalityEvidence, Observation, Observe, ReadError, ReadSession,
+        CursorPeek, FinalityEvidence, Observation, ObservationError, Observe, ReadError,
+        ReadSession,
     };
     use degenbot_db::sync::fence::ProjectionWriterGuard;
     use degenbot_db::sync::identity::ProjectionId;
@@ -145,6 +33,10 @@ mod tests {
     use degenbot_db::DegenbotDb;
     use rusqlite::Connection;
     use tempfile::TempDir;
+
+    use alloy::primitives::B256;
+    use degenbot_db::read_session::ObservationProvider;
+    use degenbot_rpc::observation::observed_at_ms;
 
     use super::*;
     use crate::updater::test_chain::{ScriptedChain, TagAnswer};

@@ -18,10 +18,6 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// The Aave observation adapter a read door injects. Unconditional: the
-/// no-adapter arm is a runtime answer a build without `aave-updater` must
-/// still give, and `just test-rust-binding-no-default` executes it.
-pub mod aave_observation;
 /// PyO3 seam for the `degenbot-aave` chunk loop (`run_aave_update`).
 #[cfg(feature = "aave-updater")]
 pub mod aave_updater;
@@ -38,6 +34,10 @@ pub mod bot;
 /// Gated on `any(pool, aave-updater)` (whichever seam needs it).
 #[cfg(any(feature = "pool", feature = "aave-updater"))]
 pub mod cancel;
+/// The chain-observation adapter a read door injects, shared by every read
+/// family. Unconditional: the no-adapter arm is a runtime answer a build without
+/// `rpc` must still give, and `just test-rust-binding-no-default` executes it.
+pub mod chain_observation;
 /// The Python-side console seam (ADR-051 D3): argv passthrough into the
 /// Rust-owned console. Unconditional - the console is core.
 pub mod cli;

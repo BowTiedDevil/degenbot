@@ -20,6 +20,11 @@ dashmap = { version = "^6.2" }
 degenbot-abi.workspace = true
 degenbot-math.workspace = true
 degenbot-core.workspace = true
+# The chain-generic observation adapter (`src/observation.rs`) implements
+# `degenbot-db`'s injected `ObservationProvider` seam, so evidence is minted by
+# the read layer while the RPC facts stay here. The edge runs rpc -> db only:
+# `degenbot-db` never depends on this crate, so no read door can reach the wire.
+degenbot-db.workspace = true
 # The strategy-readiness default channel has one home (degenbot-config);
 # the feed crate re-exports it.
 degenbot-config.workspace = true

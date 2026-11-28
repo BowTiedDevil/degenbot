@@ -2916,6 +2916,7 @@ dependencies = [
  "degenbot-abi",
  "degenbot-config",
  "degenbot-core",
+ "degenbot-db",
  "degenbot-eventhub",
  "degenbot-math",
  "degenbot-pools",

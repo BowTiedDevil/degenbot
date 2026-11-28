@@ -382,6 +382,65 @@ one `Observe` session per aggregate. `get_account` returns `None` for a user id
 the market does not hold — including one that belongs to another market on the
 same database. There are no independent per-field read methods.
 
+### Pool snapshots read one chain family at a time
+
+A pool snapshot spans **every** pool-exchange writer scope on one chain, so it
+cannot be a single-scope read: no exchange id names the family, and inventing
+one would fabricate a fence no updater ever holds. The reader therefore opens a
+read-only chain-family session (`PoolChainScope { database, chain_id, family }`)
+instead of a `ProjectionId` scope. That session holds shared maintenance
+participation, one SQLite read transaction, and the caller's chain observation —
+and nothing else: no run-registry status, no `RequireCurrent` or
+`RequireFinalized` admission, no writer acquisition, no raw connection. The
+scope is not a projection family, is not accepted by a writer or a registry
+record, and cannot mint a current or finalized proof.
+
+The Python snapshot source is that seam's consumer:
+
+```python
+from pathlib import Path
+
+from degenbot.config import resolve_chain_id
+from degenbot.uniswap.v3_snapshot import DatabaseSnapshot
+
+# Construction stays lazy and chain-configured: the Rust handle (and its one
+# chain observation) opens on the first read, over the chain's own endpoint.
+snapshot = DatabaseSnapshot(chain_id=resolve_chain_id(), database_path=Path("bot.db"))
+pool = snapshot.get_liquidity_map(pool_address)
+```
+
+Each read is one coherent aggregate:
+
+- `get_liquidity_map(pool)` is one pool's tick data **with that pool's own**
+  `update_block`, read in the same SQLite cut. The ticks carry the pool's own
+  block, never a separately read chain-wide newest block: two pools stamped at
+  different blocks are two different clocks, and a pool whose own row carries no
+  stamp reports none rather than inheriting one. Both halves resolve against the
+  scope's chain, so one address (or manager/hash pair) stored on two chains never
+  answers for the other; a chain holding no such pool reads `None`.
+- `get_newest_block()` and `get_pools()` read the cheap chain metadata
+  aggregate (`newest_block` and `pools` from one transaction). It touches no
+  liquidity row, so it stays cheap on a chain with millions of positions.
+- `get_all_liquidity_maps()` reads the bulk chain liquidity aggregate
+  (`liquidity_maps` with the `chain_id` it was read for, from one transaction).
+  This is the one read that scans every pool's ticks.
+- Neither aggregate is cached across calls: a later call would otherwise answer
+  from an earlier instant. The two are separate doors precisely so a clock or
+  membership read never pays for the scan.
+
+The engine handle behind the source takes the endpoint explicitly —
+`DatabaseSnapshot(chain_id, database_path, rpc_url)`, with `rpc_url` resolved
+from the chain's configured endpoint by the lazy wrapper — and exposes
+`get_pool_snapshot_v3` / `get_pool_snapshot_v4`, `get_chain_snapshot_v3` /
+`get_chain_snapshot_v4` (newest stamp + membership, no maps), and
+`get_chain_liquidity_snapshot_v3` / `get_chain_liquidity_snapshot_v4` (maps +
+`chain_id`, the only scanning doors). A V4 `(pool manager, pool hash)` reference
+under a V3 scope is refused rather than answered from the other family's rows.
+
+The observation comes from the shell's `ChainObservationAdapter`, gated by the
+binding's `rpc` feature: one production adapter observes the chain for every read
+family, and a build without `rpc` raises instead of fabricating a head.
+
 ## Dependencies
 
 - **Database**: SQLite 3.x

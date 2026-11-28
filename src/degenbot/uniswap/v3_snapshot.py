@@ -66,10 +66,9 @@ class DatabaseSnapshot(DatabaseSnapshotBase[ChecksummedAddress]):
     """Snapshot source backed by the built-in SQLite database."""
 
     _seams = DatabaseSnapshotSeams[ChecksummedAddress](
-        liquidity_map=lambda rust, key: rust.get_liquidity_map_v3(key),
-        all_liquidity_maps=lambda rust: rust.get_all_liquidity_maps_v3(),
-        newest_block=lambda rust: rust.get_newest_block_v3(),
-        pools=lambda rust: rust.get_pools_v3(),
+        pool_snapshot=lambda rust, key: rust.get_pool_snapshot_v3(key),
+        chain_snapshot=lambda rust: rust.get_chain_snapshot_v3(),
+        chain_liquidity_snapshot=lambda rust: rust.get_chain_liquidity_snapshot_v3(),
         all_maps_key=_pool_key,
         db_pool_key=_pool_key,
     )

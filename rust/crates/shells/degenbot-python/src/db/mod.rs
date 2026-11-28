@@ -219,6 +219,13 @@ pub(crate) fn db_err_to_py(err: &degenbot_db::DbError) -> PyErr {
     PyValueError::new_err(err.to_string())
 }
 
+/// Map a read-session failure to a Python exception, keeping the refusal's own
+/// text: every variant renders the reason an operator needs, and the class is
+/// the same `ValueError` the database failures raise.
+pub(crate) fn read_err_to_py(err: &degenbot_db::read_session::ReadError) -> PyErr {
+    PyValueError::new_err(err.to_string())
+}
+
 /// The open-time arm of [`db_err_to_py`]: the same `ValueError` class, with the
 /// path the open was for in front of the database's own reason.
 ///

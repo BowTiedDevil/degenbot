@@ -2169,7 +2169,7 @@ impl PyBot {
         let spacing_i32 = i32::try_from(tick_spacing)
             .map_err(|_| pyo3::exceptions::PyValueError::new_err("tick_spacing out of range"))?;
         // V4 pool id is `B256` ([u8; 32]); accept either a 0x-hex str or 32
-        // bytes (mirror `db/snapshot.rs::get_liquidity_map_v4`'s arg accept).
+        // bytes (mirror `db/snapshot.rs::get_pool_snapshot_v4`'s arg accept).
         let pool_id_hash = if let Ok(s) = pool_id.extract::<String>() {
             <alloy::primitives::B256 as std::str::FromStr>::from_str(&s)
                 .map_err(|e| pyo3::exceptions::PyValueError::new_err(format!("bad pool_id: {e}")))?

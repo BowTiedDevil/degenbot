@@ -2,10 +2,11 @@
 //!
 //! Pure-Rust crate depending on `degenbot-core` (errors, runtime,
 //! `address_utils`), `degenbot-abi` (`abi_types`, `signature_parser`, `encoder`,
-//! `decoder`), `alloy` (RPC primitives/provider), `tokio`, and
-//! `futures-util`. **No `pyo3`** — the Python-facing wrappers live in the root
-//! `degenbot_rs` crate (`provider_py`, `contract_py`, `subscription_py`,
-//! `async_provider`, `async_contract`).
+//! `decoder`), `degenbot-db` (only the injected read-evidence seam its
+//! observation adapter implements), `alloy` (RPC primitives/provider),
+//! `tokio`, and `futures-util`. **No `pyo3`** — the Python-facing wrappers live
+//! in the root `degenbot_rs` crate (`provider_py`, `contract_py`,
+//! `subscription_py`, `async_provider`, `async_contract`).
 //!
 //! # Modules
 //!
@@ -31,6 +32,10 @@
 //! - [`head_watch`] — subscription-driven [`HeadWatch`]: the transport half of
 //!   the process hub's head source, publishing `newHeads` headers into the hub
 //!   with the pump's watchdog/reconnect.
+//! - [`observation`] — [`AlloyObservationProvider`], the production
+//!   `degenbot-db` `ObservationProvider`: the raw head pair and exact-height
+//!   hash read every read family's injected evidence is minted from (ADR-112
+//!   D3). It holds no database handle.
 
 pub mod abi;
 pub mod backrun_feed;
@@ -47,6 +52,7 @@ pub mod fees;
 pub mod head_watch;
 pub mod liquidity_verifier;
 pub mod multicall3;
+pub mod observation;
 pub mod offline;
 pub mod pending_tx_stream;
 pub mod provider;
@@ -66,4 +72,5 @@ pub use block_target::{
 };
 pub use fees::{fetch_priority_fee_percentiles, BlockPriorityFees};
 pub use head_watch::{HeadWatch, HeadWatchConfig, HeadWatchError};
+pub use observation::AlloyObservationProvider;
 pub use tick_bootstrap::AlloyTickWordSource;

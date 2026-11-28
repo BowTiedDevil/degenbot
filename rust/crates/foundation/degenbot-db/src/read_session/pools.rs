@@ -9,16 +9,33 @@
 //! `fetch_liquidity_update_block*_on_conn`) are the same ones the raw
 //! `DegenbotDb` doors run, so the admitted value and the raw output cannot
 //! drift.
+//!
+//! Every session reads the chain-scoped bodies. A projection-scoped
+//! [`ReadSession`] takes the chain from its own `PoolExchange` scope and refuses
+//! a scope that is not a pool exchange, and a chain-family session
+//! ([`crate::read_session::PoolChainReadSession`]) takes it from its
+//! [`crate::read_session::PoolChainScope`]. A pool address is unique only within
+//! a chain, so an address-only lookup could answer with another chain's
+//! identically spelled pool.
+//!
+//! The one body that stays address-only is [`pool_snapshot_on`], the
+//! database-scoped [`crate::held_read::HeldRead`] boot cut's: that cut carries a
+//! database, not a chain, so the chain a pool read would resolve against is not
+//! part of what it claims.
 
 use alloy::primitives::{Address, B256};
 use rusqlite::Connection;
 
+use crate::read_session::error::ScopeError;
 use crate::read_session::{Observe, ReadError, ReadSession};
 use crate::snapshot::{
-    fetch_liquidity_map_on_conn, fetch_liquidity_map_v4_on_conn,
-    fetch_liquidity_update_block_on_conn, fetch_liquidity_update_block_v4_on_conn, LiquidityMap,
-    PoolKey,
+    fetch_liquidity_map_for_chain_on_conn, fetch_liquidity_map_on_conn,
+    fetch_liquidity_map_v4_for_chain_on_conn, fetch_liquidity_map_v4_on_conn,
+    fetch_liquidity_update_block_for_chain_on_conn, fetch_liquidity_update_block_on_conn,
+    fetch_liquidity_update_block_v4_for_chain_on_conn, fetch_liquidity_update_block_v4_on_conn,
+    LiquidityMap, PoolKey,
 };
+use crate::sync::identity::ProjectionFamily;
 
 /// The typed identity of one pool whose liquidity state is read: a V3-family
 /// pool contract, or a V4 managed pool named by its manager and pool hash.
@@ -102,25 +119,46 @@ impl PoolSnapshot {
 
 impl ReadSession<'_, Observe> {
     /// The coherent liquidity snapshot of `pool`: its tick map and its update
-    /// stamp from one transaction.
+    /// stamp from one transaction, both resolved against this session's own
+    /// scope's chain.
     ///
-    /// `Ok(None)` when the pool is not in this database or is not of the kind
-    /// the reference names (a V3 reference to a non-V3 row, a V4 reference that
-    /// no manager/hash pair resolves), matching the miss semantics of the raw
-    /// per-pool reads. A pool that exists with no initialized ticks is
-    /// `Some` with an empty map.
+    /// `Ok(None)` when the pool is not on this scope's chain, is not in this
+    /// database, or is not of the kind the reference names (a V3 reference to a
+    /// non-V3 row, a V4 reference that no manager/hash pair resolves). A pool
+    /// that exists with no initialized ticks is `Some` with an empty map. The
+    /// same address (or manager/hash pair) stored on another chain never
+    /// answers.
     ///
     /// # Errors
     ///
-    /// [`ReadError::Db`] when a query fails or a stored column does not decode.
+    /// [`ReadError::Scope`] when this session's scope is not a pool exchange —
+    /// an Aave market scope names no chain a pool read could resolve against —
+    /// and [`ReadError::Db`] when a query fails or a stored column does not
+    /// decode.
     pub fn pool_snapshot(&self, pool: &PoolRef) -> Result<Option<PoolSnapshot>, ReadError> {
-        pool_snapshot_on(&self.transaction, pool)
+        pool_snapshot_for_chain_on_conn(&self.transaction, scope_chain(self)?, pool)
     }
 }
 
-/// The one `PoolSnapshot` body: both read classes (the closure-scoped session
-/// and the [`crate::held_read::HeldRead`] holder) run this, so the admitted
-/// value cannot drift between them.
+/// The chain a pool read resolves against: the session's own pool-exchange
+/// scope's chain. A scope of another family has no chain to name, so it refuses
+/// rather than falling back to an unordered address lookup.
+///
+/// # Errors
+///
+/// [`ReadError::Scope`] carrying [`ScopeError::UnsupportedFamily`] when the
+/// scope is not a pool exchange.
+fn scope_chain(session: &ReadSession<'_, Observe>) -> Result<i64, ReadError> {
+    let family = session.scope().family();
+    if let ProjectionFamily::PoolExchange { chain_id, .. } = family {
+        return Ok(chain_id);
+    }
+    Err(ScopeError::UnsupportedFamily { family }.into())
+}
+
+/// The address-only `PoolSnapshot` body the database-scoped
+/// [`crate::held_read::HeldRead`] boot cut runs: its cut is a database, and the
+/// chain-scoped sessions run [`pool_snapshot_for_chain_on_conn`].
 ///
 /// # Errors
 ///
@@ -145,6 +183,60 @@ pub(crate) fn pool_snapshot_on(
             pool_manager,
             pool_hash,
         } => fetch_liquidity_update_block_v4_on_conn(connection, *pool_manager, *pool_hash)?,
+    };
+    Ok(Some(PoolSnapshot {
+        pool: pool.clone(),
+        update_block,
+        liquidity,
+    }))
+}
+
+/// The chain-scoped `PoolSnapshot` body the chain-family session runs: both
+/// halves of the value resolve against `chain_id`, so an address or a
+/// manager/hash pair spelled on two chains cannot answer for the other one, and
+/// a chain that holds no such pool misses instead of falling through.
+///
+/// The map and its stamp are read inside the caller's one transaction, so a
+/// concurrent writer's commit cannot separate them.
+///
+/// # Errors
+///
+/// [`ReadError::Db`] when a query fails or a stored column does not decode.
+pub(crate) fn pool_snapshot_for_chain_on_conn(
+    connection: &Connection,
+    chain_id: i64,
+    pool: &PoolRef,
+) -> Result<Option<PoolSnapshot>, ReadError> {
+    let liquidity = match pool {
+        PoolRef::V3(address) => {
+            fetch_liquidity_map_for_chain_on_conn(connection, chain_id, *address)?
+        }
+        PoolRef::V4 {
+            pool_manager,
+            pool_hash,
+        } => fetch_liquidity_map_v4_for_chain_on_conn(
+            connection,
+            chain_id,
+            *pool_manager,
+            *pool_hash,
+        )?,
+    };
+    let Some(liquidity) = liquidity else {
+        return Ok(None);
+    };
+    let update_block = match pool {
+        PoolRef::V3(address) => {
+            fetch_liquidity_update_block_for_chain_on_conn(connection, chain_id, *address)?
+        }
+        PoolRef::V4 {
+            pool_manager,
+            pool_hash,
+        } => fetch_liquidity_update_block_v4_for_chain_on_conn(
+            connection,
+            chain_id,
+            *pool_manager,
+            *pool_hash,
+        )?,
     };
     Ok(Some(PoolSnapshot {
         pool: pool.clone(),

@@ -4,6 +4,8 @@ use alloy::primitives::B256;
 use thiserror::Error;
 
 use crate::error::DbError;
+use crate::read::ExchangeFamily;
+use crate::read_session::pools::PoolRef;
 use crate::read_session::status::ScopeStatus;
 use crate::sync::error::SyncError;
 use crate::sync::identity::{ProjectionFamily, ProjectionId};
@@ -168,6 +170,16 @@ pub enum ScopeError {
         chain_id: i64,
         /// The scope the caller asked for.
         scope: ProjectionId,
+    },
+
+    /// The pool reference names the other family than the session's scope, so
+    /// the session holds no rows it could answer with.
+    #[error("the {reference:?} pool reference is not a {family:?} pool")]
+    PoolFamilyMismatch {
+        /// The family the session's scope reads.
+        family: ExchangeFamily,
+        /// The reference the caller asked for.
+        reference: PoolRef,
     },
 }
 

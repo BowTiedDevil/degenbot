@@ -37,6 +37,13 @@
 //! is one value read in the session's one transaction, so no caller can
 //! assemble a related fact pair from two snapshots.
 //!
+//! One read is deliberately outside this policy machinery: a chain-family pool
+//! read spans every pool-exchange projection on a chain, so it carries no single
+//! status to admit or refuse. [`PoolChainReadSession`] is that session — scoped by
+//! [`PoolChainScope`] (chain + family, never a `ProjectionId`), holding the
+//! caller's observation and nothing else, and exposing the two pool aggregates
+//! below.
+//!
 //! Evidence is minted from the injected [`ObservationProvider`]'s raw facts,
 //! never by a door: acquisition happens before a read transaction opens, so no
 //! provider call can run inside `SQLite`.
@@ -104,6 +111,7 @@ mod observation;
 mod path_graph;
 mod peek;
 mod policy;
+mod pool_chain;
 mod pools;
 mod provider;
 mod status;
@@ -124,6 +132,9 @@ pub use observation::Observation;
 pub use path_graph::PathGraph;
 pub use peek::CursorPeek;
 pub use policy::{Observe, Policy, RequireCurrent, RequireFinalized};
+pub use pool_chain::{
+    PoolChainLiquiditySnapshot, PoolChainReadSession, PoolChainScope, PoolChainSnapshot,
+};
 pub use pools::{PoolRef, PoolSnapshot};
 pub use provider::{FinalityFacts, ObservationError, ObservationFacts, ObservationProvider};
 pub use status::ScopeStatus;

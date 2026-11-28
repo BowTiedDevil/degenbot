@@ -1,7 +1,7 @@
 # ADR-112: The database interface is updater-aware — typed read policies, domain doors, and runtime fences
 
-**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a-M1.7d; the remaining M1.7 conversion tasks and M1.8, and M2, pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7d `UWY5AU`.) Extends
+**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a-M1.7e; the remaining M1.7 conversion tasks and M1.8, and M2, pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7e `UCVWHV`.) Extends
 [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) (updater-owned writes, read-only opens) and
 [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup), records the read and runtime
 coordination half of [ADR-111](ADR-111-mode-scoped-updater-durability.md) (mode-scoped updater
@@ -21,11 +21,14 @@ effective at M1.7), M1.7c landed D10's three-case guarded clear as
 value reaching the console, and M1.7d converted the Aave position reads to policy-marked
 `Observe` sessions: the Python position query holds one injected observation acquired outside
 `SQLite` and answers a market aggregate and one account aggregate per user, its independent
-per-field read surface retired.
+per-field read surface retired. M1.7e converted the pool snapshots to the read-only chain-family
+session described in D4: the Python snapshot handle holds one injected observation and answers a
+pool aggregate (that pool's map with its OWN update stamp), a cheap chain metadata aggregate (the
+family's newest stamp and pool membership, reading no liquidity row) and a bulk chain liquidity
+aggregate (every pool's map), its per-field read surface retired.
 
-What remains of milestone one: the rest of **M1.7** converts the remaining PyO3 read seams (the
-pool snapshot and row reads) and the fixture tools; **M1.8** deletes the raw production API and
-closes the milestone-one gates.
+What remains of milestone one: the rest of **M1.7** converts the remaining PyO3 row reads and the
+fixture tools; **M1.8** deletes the raw production API and closes the milestone-one gates.
 Continuous sync is **M2** work.
 
 The maintenance fence and the eligibility/status machinery are live decisions, not pending work:
@@ -107,11 +110,14 @@ Policy meanings:
 it — the actual finalized watermark. Its age is checked with the status read: evidence older than
 30 seconds returns `ObservationStale` for `RequireCurrent` and `RequireFinalized`; `Observe`
 displays that age rather than hiding it. `degenbot-db` defines an injected `ObservationProvider`
-trait and private evidence constructors; `degenbot-aave` implements the production adapter over
-`AlloyProvider` while tests use local fakes. The host/facade constructs and injects that adapter
-into read sessions and bot construction, so the engine gains no integration-crate dependency, no
-`degenbot-db -> degenbot-rpc` edge is added, and the Python adapter is gated by `aave-updater`
-with `ObservationUnavailable` in no-default builds. Truth is relative to the injected provider.
+trait and private evidence constructors; `degenbot-rpc` implements the production adapter over
+`AlloyProvider` while tests use local fakes. Observing a chain is not a protocol, so that adapter
+is chain-generic: `degenbot-aave` re-exports the same type, and every read family — Aave markets
+and pool chains alike — injects it. The edge runs `degenbot-rpc -> degenbot-db` only, so the read
+layer gains no wire dependency and `degenbot-db` never depends on `degenbot-rpc`: no read door can
+reach RPC. The host/facade constructs and injects that adapter into read sessions and bot
+construction, and the Python shell's `ChainObservationAdapter` is gated by `rpc` with
+`Unavailable` in no-rpc builds. Truth is relative to the injected provider.
 RPC and clock acquisition happen before the read transaction opens; no RPC runs inside a database
 transaction.
 
@@ -165,6 +171,38 @@ An Aave account read is scoped by the session's own market: the user row resolve
 `(market_id, user_id)`, so a user id from another market on the same database misses rather than
 crossing scopes. The PyO3 position query owns one injected observation and exposes exactly those
 two doors; its per-field read methods do not exist.
+
+One read deliberately does not carry a `ProjectionId`. A pool snapshot spans every
+pool-exchange writer scope on one chain, so no single exchange id names it, and inventing one
+would fabricate a fence no updater holds. It therefore has its own scope —
+`PoolChainScope { database, chain_id, family }`, canonicalizing the database exactly as
+`ProjectionId` does — and its own session, `PoolChainReadSession`, which holds shared
+maintenance participation, one read transaction, and the caller's observation and nothing else.
+That session is read-only by type because a chain-family read has no single status to judge: no
+run-registry status, no `RequireCurrent` or `RequireFinalized` admission, no writer
+acquisition, no raw connection. `PoolChainScope` is not a `ProjectionFamily` member, is not
+accepted by a `ProjectionWriterGuard` or a registry record, and cannot mint a current or
+finalized proof. Its doors are coherent aggregates: `PoolSnapshot` (one pool's map and that
+pool's OWN `liquidity_update_block`, with a reference whose family is not the scope's refused
+rather than answered from the other family's rows), `PoolChainSnapshot` (the family's newest
+exchange stamp and the pool membership as typed `PoolKey` identities), and
+`PoolChainLiquiditySnapshot` (every pool's map with the chain identity it was read for), each from
+the session's one transaction. The chain aggregate is deliberately two doors: materializing every
+pool's tick map is a full scan of the chain's liquidity rows — the most expensive read this crate
+offers — so a caller that wants only the family's clock or its membership must not pay for it, and
+the bulk read keeps its maps and their chain/family identity in one transaction. Both halves of the
+per-pool read resolve against the scope's own chain — a V3 pool address or a V4 manager/hash pair
+is unique only within a chain, so a chain that holds no such pool misses instead of answering with
+the identically-spelled pool another chain stores. The projection-scoped `Observe` session takes
+that chain from its own `PoolExchange` scope and refuses a scope that is not a pool exchange with
+`ScopeError::UnsupportedFamily`; only the database-scoped held boot cut, whose cut names a
+database rather than a chain, keeps the address-only resolution.
+
+The per-pool stamp is the correction this door makes explicit. A snapshot's ticks are stamped from
+that pool's own update block — the block its map is exact at — never from a separately read
+chain-wide newest exchange block, which belongs to no single pool's rows: two pools stamped at
+different blocks are two different clocks. A pool whose own row carries no stamp at all reports
+no stamp, rather than inheriting one from the chain.
 
 Bot construction uses closure-scoped one-shot reads and a policy-marked held read. The held form
 generalizes `RetainedSnapshotTx`: all assembler handles share one frozen cut, new holders are

@@ -7,6 +7,7 @@ mod aave;
 mod aggregates;
 mod finalized;
 mod multiprocess;
+mod pool_chain;
 
 use std::path::{Path, PathBuf};
 

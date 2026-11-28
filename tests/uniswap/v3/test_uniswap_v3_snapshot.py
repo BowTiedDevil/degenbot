@@ -14,7 +14,7 @@ write op creates and migrates the schema at the given path; the block stamp
 satisfies the snapshot initializer's ``newest_block`` gate.
 """
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -28,6 +28,7 @@ from degenbot.db import (
 )
 from degenbot.uniswap.v3_snapshot import DatabaseSnapshot, UniswapV3LiquiditySnapshot
 from tests.helpers.database import seed_liquidity_positions
+from tests.helpers.fake_head_node import FakeHeadNode
 from tests.helpers.seam import V3PoolRowInput
 
 CHAIN_ID = 8453
@@ -63,6 +64,7 @@ def _seed_pool(database_path: Path, exchange_id: int) -> None:
         [(-120, 10**18, 10**18), (120, -(10**18), 10**18)],
         chain_id=CHAIN_ID,
         pool_address=POOL_ADDRESS,
+        stamp=(SEED_BLOCK, 0),
     )
 
 
@@ -81,7 +83,25 @@ def empty_v3_database(tmp_path: Path) -> Path:
 
 
 @pytest.fixture
-def base_snapshot_from_database(seeded_v3_database: Path) -> Iterator[UniswapV3LiquiditySnapshot]:
+def node() -> Iterator[FakeHeadNode]:
+    """The endpoint the source's lazily-opened handle observes its chain on."""
+    fake = FakeHeadNode(chain_id=CHAIN_ID)
+    try:
+        yield fake
+    finally:
+        fake.close()
+
+
+@pytest.fixture
+def governed(governed_holder: Callable[[dict[str, str]], None], node: FakeHeadNode) -> None:
+    """Govern the suite's config holder onto the fake endpoint."""
+    governed_holder({f"DEGENBOT_RPC_HTTP_CHAINID_{CHAIN_ID}": node.url})
+
+
+@pytest.fixture
+def base_snapshot_from_database(
+    governed: None, seeded_v3_database: Path
+) -> Iterator[UniswapV3LiquiditySnapshot]:
     source = DatabaseSnapshot(chain_id=CHAIN_ID, database_path=seeded_v3_database)
     try:
         yield UniswapV3LiquiditySnapshot(source=source)
@@ -97,7 +117,7 @@ def test_fetch_pool_from_database_snapshot(
     assert POOL_ADDRESS in base_snapshot_from_database.pools
 
 
-def test_liquidity_map_is_none_for_missing_pools(empty_v3_database: Path):
+def test_liquidity_map_is_none_for_missing_pools(governed: None, empty_v3_database: Path):
     source = DatabaseSnapshot(chain_id=CHAIN_ID, database_path=empty_v3_database)
     try:
         snapshot = UniswapV3LiquiditySnapshot(source=source)

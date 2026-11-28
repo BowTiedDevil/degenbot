@@ -1,47 +1,102 @@
 """Parity + delegation tests for the V3/V4 snapshot DB seam.
 
-Driven by the frozen `parity_expected.json` oracle (dumped from the
-prior legacy reader-backed `DatabaseSnapshot`) + a freshly-regenerated
-`parity.db` fixture: the Rust-backed `DatabaseSnapshot` (delegating through
-`DatabaseSnapshot`) produces identical results to the frozen legacy reader
-oracle. Plus round-trip tests pinning that each PUBLIC read returns exactly
-the family's own Rust engine read — the seam wiring, by value: a seam
-re-pointed at another family's reader (the pair-keyed V4 one) changes the
-value or the key shape, never just a call name.
+Driven by the frozen ``parity_expected.json` oracle (dumped from the prior
+legacy reader-backed ``DatabaseSnapshot``) + the committed ``parity.db`
+fixture: the Rust-backed ``DatabaseSnapshot`` produces identical liquidity
+results to the frozen legacy reader oracle. Plus round-trip tests pinning that
+each PUBLIC read answers from the ONE engine aggregate it is declared against,
+by value: a door re-pointed at another family's read changes the value or the
+key shape, never just a call name.
+
+The engine handle acquires its single chain observation over the endpoint it is
+handed before it opens ``SQLite``, so a local fake endpoint answers the head
+pair and the whole module stays offline. The observation tests assert that
+acquisition happens before the database is opened and that every later read
+answers from the observation the handle already holds.
 """
 
 import json
 import pathlib
-from collections.abc import Iterator
+import shutil
+from collections.abc import Callable, Iterator
 
 import pytest
 
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.db import DatabaseSnapshot as EngineSnapshot
+from degenbot.db import (
+    db_set_exchange_last_update_block,
+    db_upsert_exchange,
+    db_upsert_v3_pools,
+)
 from degenbot.uniswap.v3_snapshot import DatabaseSnapshot as V3DatabaseSnapshot
 from degenbot.uniswap.v4_snapshot import DatabaseSnapshot as V4DatabaseSnapshot
+from tests.helpers.database import seed_liquidity_positions, sqlite_connection
+from tests.helpers.fake_head_node import FakeHeadNode
+from tests.helpers.seam import V3PoolRowInput
 
 FIXTURE_DIR = pathlib.Path("rust/crates/foundation/degenbot-db/tests/fixtures")
 DB_PATH = FIXTURE_DIR / "parity.db"
 EXPECTED_PATH = FIXTURE_DIR / "parity_expected.json"
+CHAIN = 8453
 
 
 def _expected() -> dict:
     return json.loads(EXPECTED_PATH.read_text())
 
 
-@pytest.fixture(scope="module")
-def v3_snapshot() -> Iterator[V3DatabaseSnapshot]:
-    snapshot = V3DatabaseSnapshot(chain_id=8453, database_path=DB_PATH)
+def _rpc_env(node: FakeHeadNode) -> dict[str, str]:
+    return {f"DEGENBOT_RPC_HTTP_CHAINID_{node.chain_id}": node.url}
+
+
+@pytest.fixture
+def node() -> Iterator[FakeHeadNode]:
+    """The endpoint the engine handle's one chain observation is minted from."""
+    fake = FakeHeadNode(chain_id=CHAIN)
+    try:
+        yield fake
+    finally:
+        fake.close()
+
+
+@pytest.fixture
+def database(tmp_path: pathlib.Path) -> pathlib.Path:
+    """A writable copy of the frozen fixture.
+
+    A read session takes shared maintenance participation, which creates a lock
+    file beside the database, so the committed fixture itself is never touched.
+    """
+    copy = tmp_path / DB_PATH.name
+    shutil.copyfile(DB_PATH, copy)
+    return copy
+
+
+@pytest.fixture
+def governed(
+    governed_holder: Callable[[dict[str, str]], None],
+    node: FakeHeadNode,
+) -> None:
+    """Govern the suite's config holder onto the fake endpoint."""
+    governed_holder(_rpc_env(node))
+
+
+@pytest.fixture
+def engine(node: FakeHeadNode, database: pathlib.Path) -> EngineSnapshot:
+    return EngineSnapshot(chain_id=CHAIN, database_path=str(database), rpc_url=node.url)
+
+
+@pytest.fixture
+def v3_snapshot(governed: None, database: pathlib.Path) -> Iterator[V3DatabaseSnapshot]:
+    snapshot = V3DatabaseSnapshot(chain_id=CHAIN, database_path=database)
     try:
         yield snapshot
     finally:
         snapshot.close()
 
 
-@pytest.fixture(scope="module")
-def v4_snapshot() -> Iterator[V4DatabaseSnapshot]:
-    snapshot = V4DatabaseSnapshot(chain_id=8453, database_path=DB_PATH)
+@pytest.fixture
+def v4_snapshot(governed: None, database: pathlib.Path) -> Iterator[V4DatabaseSnapshot]:
+    snapshot = V4DatabaseSnapshot(chain_id=CHAIN, database_path=database)
     try:
         yield snapshot
     finally:
@@ -80,7 +135,7 @@ class TestV3SnapshotParity:
         result = v3_snapshot.get_liquidity_map(addr)
         assert result is not None
         # The word-VALUE machinery is retired: the DB stores no per-word bitmap
-        # (the `initialization_maps` tables are dropped), so the seam emits a
+        # (the ``initialization_maps`` tables are dropped), so the seam emits a
         # WORD-KEY set that is empty for every DB-backed pool.
         assert result["tick_bitmap"] == set()
         # The tick values are pydantic models (attribute access) — proves the
@@ -89,6 +144,16 @@ class TestV3SnapshotParity:
             exp = oracle["tick_data"][str(tick)]
             assert int(entry.liquidity_gross) == int(exp["liquidity_gross"])
             assert int(entry.liquidity_net) == int(exp["liquidity_net"])
+
+    def test_ticks_carry_the_pool_s_own_update_block(
+        self, engine: EngineSnapshot, v3_snapshot: V3DatabaseSnapshot
+    ) -> None:
+        """Every tick is stamped from the pool snapshot's own update block."""
+        addr = _expected()["v3_pool_address"]
+        update_block = engine.get_pool_snapshot_v3(addr)["update_block"]
+        result = v3_snapshot.get_liquidity_map(addr)
+        assert result is not None
+        assert {entry.block for entry in result["tick_data"].values()} == {update_block}
 
 
 class TestV4SnapshotParity:
@@ -113,32 +178,332 @@ class TestV4SnapshotParity:
             rust_ticks = rust[key]
             assert {int(t): tuple(map(int, v)) for t, v in entry["ticks"].items()} == rust_ticks
 
+    def test_get_liquidity_map_carries_the_pool_s_own_update_block(
+        self, engine: EngineSnapshot, v4_snapshot: V4DatabaseSnapshot
+    ) -> None:
+        """The V4 pool's map is stamped from its own update block."""
+        manager = _expected()["v4_pool_manager"]
+        pool_hash = _expected()["v4_pool_hash"]
+        update_block = engine.get_pool_snapshot_v4(manager, pool_hash)["update_block"]
+        result = v4_snapshot.get_liquidity_map(manager, pool_hash)
+        assert result is not None
+        assert result["tick_bitmap"] == set()
+        assert {entry.block for entry in result["tick_data"].values()} == {update_block}
 
-# ── delegation: each public read round-trips the family's engine read ─────
+
+# ── delegation: each public read round-trips its engine aggregate ──────────
 
 
 class TestSnapshotDelegation:
-    """The Python DatabaseSnapshot returns exactly the V3 engine read.
+    """The Python DatabaseSnapshot answers from the engine's own aggregates.
 
-    The family declares its Rust read seam once (``DatabaseSnapshotSeams``), so
-    the public read and the engine's own V3 read are the two sides of one
-    delegation: equality proves the declared seam is the V3 one AND pins what
-    the facade adds on top (V3's checksum normalization of stored pool keys).
+    The family declares its Rust doors once (``DatabaseSnapshotSeams``), so the
+    public read and the engine's aggregate are the two sides of one delegation:
+    equality proves the declared door is the family's AND pins what the facade
+    adds on top (V3's checksum normalization of stored pool keys).
     """
 
-    def test_get_newest_block_round_trips_the_engine_read(self) -> None:
-        """get_newest_block returns the engine's V3 newest-block read."""
-        engine = EngineSnapshot(chain_id=8453, database_path=str(DB_PATH))
-        engine_block = engine.get_newest_block_v3()
-        assert engine_block is not None, "the fixture holds a V3 update block"
-        with V3DatabaseSnapshot(chain_id=8453, database_path=DB_PATH) as snap:
-            assert snap.get_newest_block() == engine_block
+    def test_get_newest_block_round_trips_the_chain_aggregate(
+        self, v3_snapshot: V3DatabaseSnapshot, engine: EngineSnapshot
+    ) -> None:
+        """get_newest_block returns the chain aggregate's newest-block arm."""
+        newest = engine.get_chain_snapshot_v3()["newest_block"]
+        assert newest is not None, "the fixture holds a V3 update block"
+        assert v3_snapshot.get_newest_block() == newest
 
-    def test_get_pools_round_trips_the_engine_read(self) -> None:
-        """get_pools returns the engine's V3 pool set, checksum-normalized."""
-        engine = EngineSnapshot(chain_id=8453, database_path=str(DB_PATH))
-        engine_pools = engine.get_pools_v3()
-        assert engine_pools, "the fixture holds V3 pools; an empty read proves nothing"
-        expected = {get_checksum_address(pool) for pool in engine_pools}
-        with V3DatabaseSnapshot(chain_id=8453, database_path=DB_PATH) as snap:
-            assert snap.get_pools() == expected
+    def test_get_pools_round_trips_the_chain_aggregate(
+        self, v3_snapshot: V3DatabaseSnapshot, engine: EngineSnapshot
+    ) -> None:
+        """get_pools returns the chain aggregate's pool set, checksum-normalized."""
+        pools = engine.get_chain_snapshot_v3()["pools"]
+        assert pools, "the fixture holds V3 pools; an empty read proves nothing"
+        assert v3_snapshot.get_pools() == {get_checksum_address(pool) for pool in pools}
+
+    def test_get_all_liquidity_maps_round_trips_the_bulk_aggregate(
+        self, v3_snapshot: V3DatabaseSnapshot, engine: EngineSnapshot
+    ) -> None:
+        """get_all_liquidity_maps returns the bulk aggregate's maps."""
+        assert (
+            v3_snapshot.get_all_liquidity_maps()
+            == engine.get_chain_liquidity_snapshot_v3()["liquidity_maps"]
+        )
+
+    def test_the_metadata_door_carries_no_maps(self, engine: EngineSnapshot) -> None:
+        """The cheap chain door answers the clock and membership only."""
+        metadata = engine.get_chain_snapshot_v3()
+        bulk = engine.get_chain_liquidity_snapshot_v3()
+
+        assert set(metadata) == {"newest_block", "pools"}
+        assert set(bulk) == {"chain_id", "liquidity_maps"}
+        assert bulk["chain_id"] == CHAIN
+
+    def test_get_liquidity_map_round_trips_the_pool_aggregate(
+        self, v3_snapshot: V3DatabaseSnapshot, engine: EngineSnapshot
+    ) -> None:
+        """get_liquidity_map stamps the pool aggregate's own update block."""
+        addr = _expected()["v3_pool_address"]
+        pool = engine.get_pool_snapshot_v3(addr)
+        assert pool is not None
+        result = v3_snapshot.get_liquidity_map(addr)
+        assert result is not None
+        assert {
+            tick: (int(entry.liquidity_gross), int(entry.liquidity_net))
+            for tick, entry in result["tick_data"].items()
+        } == {
+            int(tick): (int(value["liquidity_gross"]), int(value["liquidity_net"]))
+            for tick, value in pool["tick_data"].items()
+        }
+        assert {entry.block for entry in result["tick_data"].values()} == {pool["update_block"]}
+
+
+# ── the per-pool update-block correction ───────────────────────────────────
+
+SECOND_POOL_ADDRESS = get_checksum_address("0x" + "cf" * 20)
+TOKEN0_ADDRESS = get_checksum_address("0x4200000000000000000000000000000000000006")
+TOKEN1_ADDRESS = get_checksum_address("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913")
+FACTORY_ADDRESS = get_checksum_address("0x248ab47bdb8174285daca662ac4fc41e71660cc5")
+FIRST_POOL_ADDRESS = get_checksum_address("0xe13514aacc27a3dfd2ae0db6ada4ef7658c1e435")
+EXCHANGE_BLOCK = 9_000
+FIRST_POOL_BLOCK = 1_000
+SECOND_POOL_BLOCK = 5_000
+
+
+@pytest.fixture
+def two_pool_database(tmp_path: pathlib.Path) -> pathlib.Path:
+    """Two V3 pools at different update blocks under one exchange stamp."""
+    database_path = tmp_path / "two_pools.sqlite3"
+    exchange = db_upsert_exchange(str(database_path), CHAIN, "uniswap_v3", FACTORY_ADDRESS, None)
+    db_set_exchange_last_update_block(str(database_path), CHAIN, exchange.id, EXCHANGE_BLOCK)
+    db_upsert_v3_pools(
+        str(database_path),
+        CHAIN,
+        "uniswap_v3",
+        exchange.id,
+        10000,
+        [
+            V3PoolRowInput(FIRST_POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60),
+            V3PoolRowInput(SECOND_POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60),
+        ],
+    )
+    seed_liquidity_positions(
+        database_path,
+        [(-120, 10**18, 10**18), (120, -(10**18), 10**18)],
+        chain_id=CHAIN,
+        pool_address=FIRST_POOL_ADDRESS,
+        stamp=(FIRST_POOL_BLOCK, 0),
+    )
+    seed_liquidity_positions(
+        database_path,
+        [(-60, 10**17, 10**17), (60, -(10**17), 10**17)],
+        chain_id=CHAIN,
+        pool_address=SECOND_POOL_ADDRESS,
+        stamp=(SECOND_POOL_BLOCK, 0),
+    )
+    return database_path
+
+
+class TestPerPoolUpdateBlock:
+    """Each pool's ticks carry that pool's own block, never one global stamp."""
+
+    def test_two_pools_at_different_blocks_are_not_stamped_with_one_global_value(
+        self, governed: None, two_pool_database: pathlib.Path
+    ) -> None:
+        with V3DatabaseSnapshot(chain_id=CHAIN, database_path=two_pool_database) as snapshot:
+            assert snapshot.get_newest_block() == EXCHANGE_BLOCK, (
+                "the exchange's aggregate stamp is the one the old wrapper spread over every pool"
+            )
+            first = snapshot.get_liquidity_map(FIRST_POOL_ADDRESS)
+            second = snapshot.get_liquidity_map(SECOND_POOL_ADDRESS)
+
+        assert first is not None
+        assert second is not None
+        assert {entry.block for entry in first["tick_data"].values()} == {FIRST_POOL_BLOCK}
+        assert {entry.block for entry in second["tick_data"].values()} == {SECOND_POOL_BLOCK}
+        assert EXCHANGE_BLOCK not in {entry.block for entry in first["tick_data"].values()}
+
+    def test_metadata_reads_never_scan_the_liquidity_rows(
+        self, governed: None, two_pool_database: pathlib.Path
+    ) -> None:
+        """A tick that cannot decode fails the bulk read and only the bulk read.
+
+        The metadata tables stay valid, so a clock or membership read that
+        answered anyway would prove it consumed a liquidity row it should never
+        have touched — the mainnet scan this split exists to avoid.
+        """
+        with sqlite_connection(two_pool_database) as connection:
+            connection.execute(
+                "INSERT INTO liquidity_positions "
+                "(id, pool_id, tick, liquidity_net, liquidity_gross) VALUES "
+                "(99, (SELECT id FROM pools WHERE address = ?), 'not-a-tick', '1', '1')",
+                (FIRST_POOL_ADDRESS,),
+            )
+
+        with V3DatabaseSnapshot(chain_id=CHAIN, database_path=two_pool_database) as snapshot:
+            assert snapshot.get_newest_block() == EXCHANGE_BLOCK
+            assert snapshot.get_pools() == {FIRST_POOL_ADDRESS, SECOND_POOL_ADDRESS}
+            with pytest.raises(ValueError):
+                snapshot.get_all_liquidity_maps()
+
+    def test_the_engine_pool_snapshot_is_the_map_and_its_own_block(
+        self, node: FakeHeadNode, two_pool_database: pathlib.Path
+    ) -> None:
+        engine = EngineSnapshot(
+            chain_id=CHAIN, database_path=str(two_pool_database), rpc_url=node.url
+        )
+        first = engine.get_pool_snapshot_v3(FIRST_POOL_ADDRESS)
+        second = engine.get_pool_snapshot_v3(SECOND_POOL_ADDRESS)
+        missing = engine.get_pool_snapshot_v3(get_checksum_address("0x" + "77" * 20))
+
+        assert first is not None
+        assert second is not None
+        assert first["update_block"] == FIRST_POOL_BLOCK
+        assert second["update_block"] == SECOND_POOL_BLOCK
+        assert first["tick_data"].keys() == {-120, 120}
+        assert missing is None
+
+    def test_the_engine_handle_reads_only_its_own_chain_s_rows(
+        self, node: FakeHeadNode, tmp_path: pathlib.Path
+    ) -> None:
+        """One pool address stored on two chains answers per the handle's chain."""
+        database_path = tmp_path / "two_chains.sqlite3"
+        other_chain = 10
+        for chain, factory_block, stamp, ticks in (
+            (CHAIN, 100, 1_000, [(-120, 10**18, 10**18), (120, -(10**18), 10**18)]),
+            (other_chain, 700, 5_000, [(-60, 10**17, 10**17), (60, -(10**17), 10**17)]),
+        ):
+            exchange = db_upsert_exchange(
+                str(database_path), chain, "uniswap_v3", FACTORY_ADDRESS, None
+            )
+            db_set_exchange_last_update_block(str(database_path), chain, exchange.id, factory_block)
+            db_upsert_v3_pools(
+                str(database_path),
+                chain,
+                "uniswap_v3",
+                exchange.id,
+                10000,
+                [V3PoolRowInput(FIRST_POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60)],
+            )
+            seed_liquidity_positions(
+                database_path,
+                ticks,
+                chain_id=chain,
+                pool_address=FIRST_POOL_ADDRESS,
+                stamp=(stamp, 0),
+            )
+
+        mainnet = EngineSnapshot(chain_id=CHAIN, database_path=str(database_path), rpc_url=node.url)
+        other = EngineSnapshot(
+            chain_id=other_chain, database_path=str(database_path), rpc_url=node.url
+        )
+        absent = EngineSnapshot(chain_id=42_161, database_path=str(database_path), rpc_url=node.url)
+
+        mainnet_pool = mainnet.get_pool_snapshot_v3(FIRST_POOL_ADDRESS)
+        other_pool = other.get_pool_snapshot_v3(FIRST_POOL_ADDRESS)
+        assert mainnet_pool is not None
+        assert other_pool is not None
+        assert mainnet_pool["update_block"] == 1_000
+        assert other_pool["update_block"] == 5_000
+        assert absent.get_pool_snapshot_v3(FIRST_POOL_ADDRESS) is None, (
+            "a chain holding no such pool misses instead of falling through"
+        )
+        assert mainnet.get_chain_snapshot_v3()["newest_block"] == 100
+        assert other.get_chain_snapshot_v3()["newest_block"] == 700
+
+    def test_an_unstamped_pool_reports_no_update_block(
+        self, node: FakeHeadNode, tmp_path: pathlib.Path
+    ) -> None:
+        """A pool whose own row carries no stamp reports None, never a global block."""
+        database_path = tmp_path / "unstamped.sqlite3"
+        exchange = db_upsert_exchange(
+            str(database_path), CHAIN, "uniswap_v3", FACTORY_ADDRESS, None
+        )
+        db_set_exchange_last_update_block(str(database_path), CHAIN, exchange.id, EXCHANGE_BLOCK)
+        db_upsert_v3_pools(
+            str(database_path),
+            CHAIN,
+            "uniswap_v3",
+            exchange.id,
+            10000,
+            [V3PoolRowInput(FIRST_POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60)],
+        )
+        seed_liquidity_positions(
+            database_path,
+            [(-120, 10**18, 10**18)],
+            chain_id=CHAIN,
+            pool_address=FIRST_POOL_ADDRESS,
+        )
+
+        engine = EngineSnapshot(chain_id=CHAIN, database_path=str(database_path), rpc_url=node.url)
+
+        snapshot = engine.get_pool_snapshot_v3(FIRST_POOL_ADDRESS)
+        assert snapshot is not None
+        assert snapshot["update_block"] is None
+        assert engine.get_chain_snapshot_v3()["newest_block"] == EXCHANGE_BLOCK
+
+
+# ── the one observation: acquired once, before the database opens ─────────
+
+
+class TestObservation:
+    """The engine handle's one observation is acquired outside the database."""
+
+    def test_construction_acquires_the_head_pair(
+        self, node: FakeHeadNode, database: pathlib.Path
+    ) -> None:
+        """Construction reads the latest/finalized pair before answering reads."""
+        engine = EngineSnapshot(chain_id=CHAIN, database_path=str(database), rpc_url=node.url)
+
+        assert sorted(node.tag_reads) == ["finalized", "latest"]
+        assert engine.get_chain_snapshot_v3()["newest_block"] is not None
+
+    def test_aggregate_calls_reuse_the_observation(
+        self, node: FakeHeadNode, engine: EngineSnapshot
+    ) -> None:
+        """Repeated aggregate calls issue no further RPC."""
+        reads_at_construction = list(node.tag_reads)
+
+        engine.get_chain_snapshot_v3()
+        engine.get_pool_snapshot_v3(_expected()["v3_pool_address"])
+        engine.get_chain_snapshot_v4()
+        engine.get_chain_liquidity_snapshot_v4()
+        engine.get_pool_snapshot_v4(_expected()["v4_pool_manager"], _expected()["v4_pool_hash"])
+
+        assert node.tag_reads == reads_at_construction
+
+    def test_observation_acquisition_precedes_the_database_open(
+        self, node: FakeHeadNode, tmp_path: pathlib.Path
+    ) -> None:
+        """The endpoint is read before any SQLite connection exists.
+
+        A database path SQLite cannot open still reports the open failure -- the
+        observation it guards was already acquired -- while an unreachable
+        endpoint over the same path reports the observation failure, so the
+        acquisition is provably the first of the two.
+        """
+        with pytest.raises(ValueError, match="cannot open database at"):
+            EngineSnapshot(chain_id=CHAIN, database_path=str(tmp_path), rpc_url=node.url)
+        assert node.tag_reads, "the observation was acquired before the open refused"
+
+        with pytest.raises(ValueError) as unreachable:
+            EngineSnapshot(
+                chain_id=CHAIN, database_path=str(tmp_path), rpc_url="http://127.0.0.1:1"
+            )
+        assert "cannot open database at" not in str(unreachable.value)
+
+    def test_the_python_handle_stays_lazy_until_its_first_read(
+        self, node: FakeHeadNode, governed: None, database: pathlib.Path
+    ) -> None:
+        """The public constructor defers the handle, and with it the observation."""
+        snapshot = V3DatabaseSnapshot(chain_id=CHAIN, database_path=database)
+        try:
+            assert node.tag_reads == [], "construction alone opens no handle"
+            newest = snapshot.get_newest_block()
+            assert sorted(node.tag_reads) == ["finalized", "latest"]
+            snapshot.get_all_liquidity_maps()
+            snapshot.get_pools()
+            assert sorted(node.tag_reads) == ["finalized", "latest"], (
+                "the handle reuses its observation for every later read"
+            )
+            assert newest == _expected()["v3_newest_block"]
+        finally:
+            snapshot.close()
