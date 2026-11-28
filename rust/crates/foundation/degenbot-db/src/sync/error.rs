@@ -10,9 +10,11 @@ use crate::sync::lifecycle::{
 /// relational apply runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ChunkRefusal {
-    /// The stored origin is `Unknown`: the numeric claim is ambiguous, and an
-    /// administrative reset must establish a bootstrap start first.
-    #[error("the stored cursor origin is unknown: an Aave reset is required")]
+    /// The stored origin is `Unknown` (a pool exchange row with no origin
+    /// recorded, or an ambiguous migrated claim): the numeric claim cannot be
+    /// trusted, and an administrative reset must establish a bootstrap start
+    /// first.
+    #[error("the stored cursor origin is unknown: an administrative reset is required")]
     ResetRequired,
 
     /// A continuous claim — the stored origin, or the mode the caller asked for —
@@ -41,6 +43,19 @@ pub enum ChunkRefusal {
         height: Option<u64>,
         /// The stored terminal hash, which a forward cursor requires.
         hash: Option<B256>,
+    },
+
+    /// A pool scope's `Forward` origin names the marker it resumes from, so an
+    /// origin with no stored marker cannot resume.
+    #[error("the stored origin is forward, but the exchange holds no last_update_block marker")]
+    PoolMarkerMissing,
+
+    /// A pool scope's `ColdBoot` origin claims no position and begins at block 1,
+    /// so a stored marker contradicts the origin.
+    #[error("the stored origin is a cold boot, but the exchange already holds marker {marker}")]
+    PoolMarkerStamped {
+        /// The stored marker the cold boot contradicts.
+        marker: u64,
     },
 
     /// The chunk's whole range sits at or below the stored cursor: the target is
@@ -123,6 +138,8 @@ impl ChunkRefusal {
             Self::AlreadyAdvanced { .. } => StopReason::AlreadyAdvanced,
             Self::ColdBootClaim { .. }
             | Self::ForwardClaim { .. }
+            | Self::PoolMarkerMissing
+            | Self::PoolMarkerStamped { .. }
             | Self::NotForward { .. }
             | Self::Gap { .. }
             | Self::FirstChain { .. }
@@ -297,9 +314,10 @@ pub enum SyncError {
     #[error("a run needs at least one projection scope")]
     NoScopes,
 
-    /// A capability was handed the wrong scope shape: a backfill writer drives
-    /// exactly one Aave market, because a chunk commits one market's cursor.
-    #[error("a backfill writer holds exactly one Aave market scope, not {scopes:?}")]
+    /// A capability was handed the wrong scope shape: an Aave backfill writer
+    /// drives exactly one market, a pool writer drives one chain's exchange
+    /// scopes, and every scope-aware write names each held scope exactly once.
+    #[error("a capability was handed a scope shape it cannot drive: {scopes:?}")]
     ScopeShape {
         /// The held scopes' registry keys.
         scopes: Vec<String>,

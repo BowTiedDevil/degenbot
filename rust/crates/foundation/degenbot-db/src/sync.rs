@@ -19,6 +19,13 @@
 //!   market's fence and run, and one transaction per chunk combining the
 //!   protocol's relational apply with the authoritative cursor, the registry
 //!   mirror, and the fence reconciliation (ADR-111 D3/D4).
+//! - [`pool_backfill`] is the same capability across one chain's exchanges: one
+//!   sorted multi-scope guard, one run admitting every scope, and one
+//!   transaction per chunk combining the driver's relational apply with every
+//!   exchange row's marker/origin compare-and-swap, every per-scope registry
+//!   mirror, and every held fence reconciliation. A pool cursor is origin-first
+//!   and hash-free: `ColdBoot` claims no position, `Forward` resumes at the
+//!   stored marker plus one (ADR-111 D3/D4, ADR-112 D5/D6).
 //!
 //! [`lifecycle`] holds the vocabulary those layers share: modes, the two
 //! lifecycle machines, stop reasons and their dispositions, cursor origins,
@@ -36,6 +43,7 @@ pub mod error;
 pub mod fence;
 pub mod identity;
 pub mod lifecycle;
+pub mod pool_backfill;
 pub mod registry;
 
 pub use backfill::{
@@ -51,6 +59,10 @@ pub use identity::{ProjectionFamily, ProjectionId, RunId, WriterEpoch};
 pub use lifecycle::{
     require_current_admits, ContinuousEligibility, CursorOrigin, DeclaredClear, Health, Lifecycle,
     Machine, Mode, PendingAction, RecordOrigin, StopReason, TerminalDisposition,
+};
+pub use pool_backfill::{
+    PoolBackfillChunkTx, PoolBackfillWriter, PoolChunkEvidence, PoolCommittedChunk, PoolCursor,
+    PoolScope,
 };
 pub use registry::{
     Acknowledge, ClearAck, ContinuousObservation, DiagnosticWrite, EvidenceUsage, RefusedRequest,

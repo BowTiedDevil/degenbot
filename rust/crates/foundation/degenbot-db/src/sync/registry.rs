@@ -215,9 +215,13 @@ impl RunRecord {
         }
         if let Some(cursor) = update.cursor {
             self.cursor = Some(cursor);
+        } else if update.clear_cursor {
+            self.cursor = None;
         }
         if let Some(hash) = update.cursor_hash.as_ref() {
             self.cursor_hash = Some(hash.clone());
+        } else if update.clear_cursor {
+            self.cursor_hash = None;
         }
         if let Some(origin) = update.cursor_origin {
             self.cursor_origin = Some(origin);
@@ -309,6 +313,13 @@ pub struct StatusUpdate {
     pub cursor: Option<i64>,
     /// The mirrored terminal resume anchor or branch hash.
     pub cursor_hash: Option<String>,
+    /// Whether this update mirrors a claim that carries no terminal hash. The
+    /// cleared dimensions are the ones this update does not supply: a mirror
+    /// refreshed from a pool exchange row must drop whatever a predecessor left
+    /// behind rather than carry it forward, and a `ColdBoot` row with no marker
+    /// has no numeric position to mirror either. A supplied `cursor` or
+    /// `cursor_hash` wins over the clear.
+    pub clear_cursor: bool,
     /// The mirrored completeness claim.
     pub cursor_origin: Option<CursorOrigin>,
     /// The head the writer observed.
@@ -515,7 +526,31 @@ impl RunRegistry {
         update: &StatusUpdate,
         now_ms: i64,
     ) -> Result<Vec<RunRecord>, SyncError> {
-        Self::write_scoped_on(conn, run, |record| {
+        Self::scope_status_on(conn, run, &uniform_updates(run, update), now_ms)
+    }
+
+    /// Write one status per scoped record on a connection the caller already
+    /// holds a transaction on, so a run whose scopes are at different cursors
+    /// mirrors each one from its own authoritative row.
+    ///
+    /// Every held record is updated exactly once: `updates` must name each scope
+    /// in `run` once, and a missing, duplicated, or foreign scope is
+    /// [`SyncError::ScopeShape`] with nothing written. The single-market
+    /// [`Self::status_on`] is this capability with one status for every scope.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::ScopeShape`] for a scope set that does not match the run,
+    /// [`SyncError::StaleWriter`] when a successor superseded the run,
+    /// [`SyncError::RecordMissing`], [`SyncError::Transition`] when the mode's
+    /// machine refuses the edge, or [`SyncError::Db`].
+    pub(crate) fn scope_status_on(
+        conn: &Connection,
+        run: &StartedRun,
+        updates: &[(String, StatusUpdate)],
+        now_ms: i64,
+    ) -> Result<Vec<RunRecord>, SyncError> {
+        Self::write_scoped_entries_on(conn, run, updates, |record, update| {
             apply_status_update(record, update, now_ms)
         })
     }
@@ -539,12 +574,35 @@ impl RunRegistry {
         run: &StartedRun,
         expected: &CursorClaim,
     ) -> Result<(), SyncError> {
-        for started in &run.records {
+        Self::scope_preflight_on(conn, run, &uniform_claims(run, expected))
+    }
+
+    /// Validate a multi-scope chunk's registry contract without writing anything,
+    /// each scope against its own expected mirror.
+    ///
+    /// The scopes of a multi-exchange run start at different heights, so one
+    /// expected claim cannot describe them all: `expected` must name each scope in
+    /// `run` exactly once, and a missing, duplicated, or foreign scope is
+    /// [`SyncError::ScopeShape`] before any record is read.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::ScopeShape`] for a scope set that does not match the run,
+    /// [`SyncError::StaleWriter`] when a successor superseded the run,
+    /// [`SyncError::CursorMoved`] when a mirrored cursor is not the expected one,
+    /// [`SyncError::RecordMissing`], or [`SyncError::Db`].
+    pub(crate) fn scope_preflight_on(
+        conn: &Connection,
+        run: &StartedRun,
+        expected: &[(String, CursorClaim)],
+    ) -> Result<(), SyncError> {
+        let claims = ordered_entries(run, expected)?;
+        for (started, claim) in run.records.iter().zip(claims) {
             let record =
                 load_on(conn, &started.projection)?.ok_or_else(|| SyncError::RecordMissing {
                     projection: started.projection.clone(),
                 })?;
-            check_chunk_contract(run, &record, expected)?;
+            check_chunk_contract(run, &record, claim)?;
         }
         Ok(())
     }
@@ -570,9 +628,42 @@ impl RunRegistry {
         update: &StatusUpdate,
         now_ms: i64,
     ) -> Result<Vec<RunRecord>, SyncError> {
-        Self::write_scoped_on(conn, run, |record| {
-            check_chunk_contract(run, record, expected)?;
-            apply_status_update(record, update, now_ms)
+        Self::scope_chunk_status_on(
+            conn,
+            run,
+            &uniform_claims(run, expected),
+            &uniform_updates(run, update),
+            now_ms,
+        )
+    }
+
+    /// The per-scope sibling of [`Self::chunk_status_on`]: each scope's expected
+    /// mirror is revalidated against its own record, and each scope's record then
+    /// moves to that scope's own status, all inside the caller's transaction.
+    ///
+    /// Both slices must name each scope in `run` exactly once; a missing,
+    /// duplicated, or foreign entry in either is [`SyncError::ScopeShape`] with
+    /// nothing written.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::ScopeShape`] for a scope set that does not match the run,
+    /// [`SyncError::StaleWriter`] when a successor superseded the run,
+    /// [`SyncError::CursorMoved`] when a mirrored cursor is not the expected one,
+    /// [`SyncError::RecordMissing`], [`SyncError::Transition`], or
+    /// [`SyncError::Db`].
+    pub(crate) fn scope_chunk_status_on(
+        conn: &Connection,
+        run: &StartedRun,
+        expected: &[(String, CursorClaim)],
+        updates: &[(String, StatusUpdate)],
+        now_ms: i64,
+    ) -> Result<Vec<RunRecord>, SyncError> {
+        let claims = ordered_entries(run, expected)?;
+        let statuses = ordered_entries(run, updates)?;
+        Self::write_run_records_on(conn, run, |record, index| {
+            check_chunk_contract(run, record, claims[index])?;
+            apply_status_update(record, statuses[index], now_ms)
         })
     }
 
@@ -822,14 +913,42 @@ impl RunRegistry {
     where
         F: Fn(&mut RunRecord) -> Result<(), SyncError>,
     {
+        Self::write_run_records_on(conn, run, |record, _| mutate(record))
+    }
+
+    fn write_scoped_entries_on<T, F>(
+        conn: &Connection,
+        run: &StartedRun,
+        entries: &[(String, T)],
+        mut mutate: F,
+    ) -> Result<Vec<RunRecord>, SyncError>
+    where
+        F: FnMut(&mut RunRecord, &T) -> Result<(), SyncError>,
+    {
+        let ordered = ordered_entries(run, entries)?;
+        Self::write_run_records_on(conn, run, |record, index| mutate(record, ordered[index]))
+    }
+
+    /// The one record-write loop every status, chunk, and terminal write shares:
+    /// load the scope's record, compare-and-swap the run identity and epoch,
+    /// apply the caller's mutation, and store it at the next record version with
+    /// any pinned acknowledgement dropped.
+    fn write_run_records_on<F>(
+        conn: &Connection,
+        run: &StartedRun,
+        mut update: F,
+    ) -> Result<Vec<RunRecord>, SyncError>
+    where
+        F: FnMut(&mut RunRecord, usize) -> Result<(), SyncError>,
+    {
         let mut records = Vec::with_capacity(run.records.len());
-        for started in &run.records {
+        for (index, started) in run.records.iter().enumerate() {
             let mut current =
                 load_on(conn, &started.projection)?.ok_or_else(|| SyncError::RecordMissing {
                     projection: started.projection.clone(),
                 })?;
             check_run_identity(run, &current)?;
-            mutate(&mut current)?;
+            update(&mut current, index)?;
             current.record_version += 1;
             current.clear_ack = None;
             store_on(conn, &current)?;
@@ -837,6 +956,50 @@ impl RunRegistry {
         }
         Ok(records)
     }
+}
+
+/// The caller's per-scope entries in the run's own scope order, or
+/// [`SyncError::ScopeShape`] when the set is missing, duplicated, or foreign.
+///
+/// A record's scope is the `projection_key` it was admitted under, so the entries
+/// are matched by that key rather than by position: a caller that reorders its
+/// slices still updates each record exactly once.
+fn ordered_entries<'entries, T>(
+    run: &StartedRun,
+    entries: &'entries [(String, T)],
+) -> Result<Vec<&'entries T>, SyncError> {
+    let mut ordered: Vec<Option<&T>> = vec![None; run.records.len()];
+    let mut complete = entries.len() == run.records.len();
+    for (key, entry) in entries {
+        match run
+            .records
+            .iter()
+            .position(|record| &record.projection == key)
+        {
+            Some(index) if ordered[index].is_none() => ordered[index] = Some(entry),
+            _ => complete = false,
+        }
+    }
+    if !complete || ordered.iter().any(Option::is_none) {
+        return Err(SyncError::ScopeShape {
+            scopes: entries.iter().map(|(key, _)| key.clone()).collect(),
+        });
+    }
+    Ok(ordered.into_iter().flatten().collect())
+}
+
+fn uniform_claims(run: &StartedRun, claim: &CursorClaim) -> Vec<(String, CursorClaim)> {
+    run.records
+        .iter()
+        .map(|record| (record.projection.clone(), claim.clone()))
+        .collect()
+}
+
+fn uniform_updates(run: &StartedRun, update: &StatusUpdate) -> Vec<(String, StatusUpdate)> {
+    run.records
+        .iter()
+        .map(|record| (record.projection.clone(), update.clone()))
+        .collect()
 }
 
 fn check_run_identity(run: &StartedRun, record: &RunRecord) -> Result<(), SyncError> {

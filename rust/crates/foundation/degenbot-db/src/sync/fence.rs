@@ -275,6 +275,44 @@ impl ProjectionWriterGuard {
             .map(|scope| scope.fence)
     }
 
+    /// Reconcile every held scope's fence against the device+inode captured at
+    /// acquisition, so a fence a peer replaced or removed is caught instead of
+    /// silently adopted.
+    ///
+    /// A writer reconciles before and after the relational work of a chunk: the
+    /// pre-apply check refuses a chunk whose exclusion is already gone, and the
+    /// post-apply check catches one lost while the apply ran.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::FenceCompromised`] when a held file is missing or no longer
+    /// names the captured inode, or [`SyncError::Db`] when a fence cannot be
+    /// stat'd.
+    pub fn reconcile(&self) -> Result<(), SyncError> {
+        for scope in &self.held.scopes {
+            let path = scope.projection.lock_path();
+            match FenceIdentity::stat(&path)? {
+                Some(current) if current == scope.fence => {}
+                Some(_) => {
+                    return Err(SyncError::FenceCompromised {
+                        projection: scope.projection.key(),
+                        fault: format!(
+                            "{} no longer names the device+inode this writer holds",
+                            path.display()
+                        ),
+                    });
+                }
+                None => {
+                    return Err(SyncError::FenceCompromised {
+                        projection: scope.projection.key(),
+                        fault: format!("{} is missing", path.display()),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The held fence paths, in acquisition order.
     #[must_use]
     pub fn lock_paths(&self) -> Vec<PathBuf> {

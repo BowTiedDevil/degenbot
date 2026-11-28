@@ -55,7 +55,7 @@ use rusqlite::{named_params, params, Connection, OptionalExtension};
 
 use crate::error::DbError;
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
-use crate::sync::fence::{FenceIdentity, ProjectionWriterGuard};
+use crate::sync::fence::ProjectionWriterGuard;
 use crate::sync::identity::{ProjectionFamily, ProjectionId};
 use crate::sync::lifecycle::{ContinuousEligibility, CursorOrigin, Lifecycle, Mode};
 use crate::sync::registry::{
@@ -831,27 +831,7 @@ fn validate_evidence(
 }
 
 fn check_fence(writer: &BackfillWriter) -> Result<(), SyncError> {
-    let path = writer.projection.lock_path();
-    let held = writer
-        .guard
-        .fence(&writer.projection)
-        .ok_or_else(|| SyncError::ScopeNotHeld {
-            projection: writer.projection.key(),
-        })?;
-    match FenceIdentity::stat(&path)? {
-        Some(current) if current == held => Ok(()),
-        Some(_) => Err(SyncError::FenceCompromised {
-            projection: writer.projection.key(),
-            fault: format!(
-                "{} no longer names the device+inode this writer holds",
-                path.display()
-            ),
-        }),
-        None => Err(SyncError::FenceCompromised {
-            projection: writer.projection.key(),
-            fault: format!("{} is missing", path.display()),
-        }),
-    }
+    writer.guard.reconcile()
 }
 
 fn write_market_cursor(
