@@ -20,6 +20,13 @@
 //! lifecycle machines, stop reasons and their dispositions, cursor origins,
 //! continuous eligibility, record origins, and the reader-time health judgment.
 
+/// Deterministic v9→v10 cursor migration evidence (ADR-111 D3/D4/D7); the
+/// M1.4b writer and M1.4c apply consume this one evaluator.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "consumed by the M1.4b writer and M1.4c apply")
+)]
+pub(crate) mod cursor_migration;
 pub mod error;
 pub mod fence;
 pub mod identity;
