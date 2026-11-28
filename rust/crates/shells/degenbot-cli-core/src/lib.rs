@@ -60,9 +60,9 @@ pub mod strategy;
 
 pub use aave::{resolve_aave_deployment, AaveCommand, AaveDeployment, AAVE_DEPLOYMENTS};
 pub use block::{
-    parse_to_block, resolve_block_target, resolve_chain_selector, BlockTag, BlockTargetRequest,
-    ResolvedTarget, TargetObservations, ToBlockSpec, DEFAULT_CHUNK_SIZE, DEFAULT_MAX_BLOCK_RANGE,
-    DEFAULT_REORG_HORIZON, DEFAULT_VERIFY_ALL_INTERVAL,
+    parse_to_block, resolve_block_target, resolve_chain_selector, BlockTag, BlockTargetError,
+    BlockTargetRequest, ResolvedTarget, TargetObservations, ToBlockSpec, DEFAULT_CHUNK_SIZE,
+    DEFAULT_MAX_BLOCK_RANGE, DEFAULT_REORG_HORIZON, DEFAULT_VERIFY_ALL_INTERVAL,
 };
 pub use cancel::CancelHandle;
 pub use command::{Command, DatabaseCommand};

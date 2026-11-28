@@ -4,12 +4,15 @@
 //! requested tag, so the load-bearing claims are pinned against the wire: a bare
 //! tag keeps its own identity and its own block, the default target reads the
 //! finalized watermark and selects `min(finalized, latest - 64)`, and a numeric
-//! target takes no chain read at all. The fault arms pin the two typed finality
-//! refusals: a provider that cannot answer the tag is `FinalizedUnsupported`, a
-//! failed observation is `FinalizedObservationFailed`, and neither falls back to
-//! `latest:-64`.
+//! target takes no chain read at all. The ceiling arms pin ADR-111 D2's operator
+//! rules: a tag or offset above `min(finalized, latest - 64)` is refused with
+//! both heights, bare `finalized` is the real finalized height and is refused
+//! when finality is inside the horizon, and the refusal exits `EX_USAGE` 64. The
+//! fault arms pin the two typed finality refusals: a provider that cannot answer
+//! the tag is `FinalizedUnsupported`, a failed observation is
+//! `FinalizedObservationFailed`, and neither falls back to `latest:-64`.
 
-#![expect(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -19,16 +22,22 @@ use std::thread;
 use std::time::Duration;
 
 use degenbot_cli_core::block::{
-    parse_to_block, resolve_block_target, BlockTag, BlockTargetRequest, TargetObservations,
-    ToBlockSpec, DEFAULT_REORG_HORIZON,
+    parse_to_block, resolve_block_target, BlockTag, BlockTargetError, BlockTargetRequest,
+    TargetObservations, ToBlockSpec, DEFAULT_REORG_HORIZON,
 };
-use degenbot_cli_core::CliError;
+use degenbot_cli_core::{CliError, ExitCode};
 
 const LATEST: u64 = 20_000_000;
-const FINALIZED: u64 = LATEST - 100;
+/// Finality behind the horizon: the finalized watermark is the allowed ceiling.
+const SHALLOW_FINALIZED: u64 = LATEST - 100;
+/// Finality inside the horizon: the horizon-bounded tip is the allowed ceiling.
+const DEEP_FINALIZED: u64 = LATEST - 10;
 const SAFE: u64 = LATEST - 10;
 const PENDING: u64 = LATEST + 1;
 const EARLIEST: u64 = 1;
+/// An unparseable endpoint: building a transport for it fails, so a numeric
+/// target that resolves anyway proves no transport was built.
+const DROP_ENDPOINT: &str = "http://[::1";
 
 /// The node faults the finalized observation arms inject.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +77,7 @@ impl StubPlan {
     const fn faulty(fault: Fault) -> Self {
         Self {
             latest: LATEST,
-            finalized: FINALIZED,
+            finalized: SHALLOW_FINALIZED,
             fault: Some(fault),
         }
     }
@@ -283,6 +292,10 @@ fn write_raw(stream: &mut TcpStream, status: u16, body: &str) -> std::io::Result
     stream.flush()
 }
 
+fn tag(raw: &str) -> BlockTargetRequest {
+    BlockTargetRequest::parse(Some(raw)).expect("the target parses")
+}
+
 #[test]
 fn every_bare_tag_keeps_its_own_parsed_identity() {
     assert_eq!(
@@ -353,13 +366,18 @@ fn malformed_identifiers_are_refused() {
     for raw in ["foo", "foo:1", "latest:x", "0x10", "-5", ":5"] {
         let err = parse_to_block(raw).unwrap_err();
         assert!(
-            matches!(err, CliError::InvalidBlockTag(_)),
+            matches!(err, BlockTargetError::InvalidBlockTag(_)),
             "{raw} must be refused, got {err:?}"
         );
     }
     assert_eq!(
-        parse_to_block("foo").unwrap_err().message(),
-        "Invalid block tag: foo"
+        parse_to_block("foo").unwrap_err(),
+        BlockTargetError::InvalidBlockTag("foo".to_string())
+    );
+    assert_eq!(
+        CliError::from(parse_to_block("foo").unwrap_err()).message(),
+        "Invalid block tag: foo",
+        "the console renders the same refusal it always has"
     );
 }
 
@@ -383,8 +401,7 @@ fn an_absent_to_block_is_its_own_request() {
 #[test]
 fn a_numeric_target_is_exact_and_takes_no_chain_read() {
     let node = StubNode::spawn(StubPlan::faulty(Fault::InvalidParams));
-    let resolved =
-        resolve_block_target(BlockTargetRequest::parse(Some("123")).unwrap(), &node.url).unwrap();
+    let resolved = resolve_block_target(tag("123"), &node.url).unwrap();
     assert_eq!(resolved.block, 123);
     assert_eq!(
         resolved.observations, None,
@@ -398,16 +415,28 @@ fn a_numeric_target_is_exact_and_takes_no_chain_read() {
 }
 
 #[test]
+fn a_numeric_target_never_builds_a_transport() {
+    // An unusable endpoint is a run failure, not a resolution failure: a numeric
+    // target is exact, so resolution must not construct a transport to learn it.
+    let resolved = resolve_block_target(tag("100"), DROP_ENDPOINT).unwrap();
+    assert_eq!(resolved.block, 100);
+    assert_eq!(resolved.observations, None);
+}
+
+#[test]
 fn the_default_target_is_the_lower_of_the_finalized_watermark_and_the_horizon_bound_tip() {
-    let shallow_finality = StubNode::spawn(StubPlan::healthy(LATEST, LATEST - 100));
+    let shallow_finality = StubNode::spawn(StubPlan::healthy(LATEST, SHALLOW_FINALIZED));
     let resolved =
         resolve_block_target(BlockTargetRequest::Default, &shallow_finality.url).unwrap();
-    assert_eq!(resolved.block, LATEST - 100, "the finalized watermark wins");
+    assert_eq!(
+        resolved.block, SHALLOW_FINALIZED,
+        "the finalized watermark wins"
+    );
     assert_eq!(
         resolved.observations,
         Some(TargetObservations {
             latest: LATEST,
-            finalized: LATEST - 100
+            finalized: SHALLOW_FINALIZED
         })
     );
     assert_eq!(
@@ -416,7 +445,7 @@ fn the_default_target_is_the_lower_of_the_finalized_watermark_and_the_horizon_bo
         "the default target observes the finalized watermark and the tip"
     );
 
-    let deep_finality = StubNode::spawn(StubPlan::healthy(LATEST, LATEST - 10));
+    let deep_finality = StubNode::spawn(StubPlan::healthy(LATEST, DEEP_FINALIZED));
     let resolved = resolve_block_target(BlockTargetRequest::Default, &deep_finality.url).unwrap();
     assert_eq!(
         resolved.block,
@@ -426,78 +455,139 @@ fn the_default_target_is_the_lower_of_the_finalized_watermark_and_the_horizon_bo
 }
 
 #[test]
-fn an_explicit_latest_offset_is_never_rewritten_into_the_default() {
-    let node = StubNode::spawn(StubPlan::healthy(LATEST, LATEST - 100));
+fn an_allowed_explicit_offset_is_never_rewritten_into_the_default() {
+    let node = StubNode::spawn(StubPlan::healthy(LATEST, SHALLOW_FINALIZED));
     let default = resolve_block_target(BlockTargetRequest::Default, &node.url).unwrap();
-    let explicit = resolve_block_target(
-        BlockTargetRequest::parse(Some("latest:-64")).unwrap(),
-        &node.url,
-    )
-    .unwrap();
-    assert_eq!(default.block, LATEST - 100);
-    assert_eq!(explicit.block, LATEST - 64);
+    let explicit = resolve_block_target(tag("finalized:-10"), &node.url).unwrap();
+    assert_eq!(default.block, SHALLOW_FINALIZED);
+    assert_eq!(explicit.block, SHALLOW_FINALIZED - 10);
     assert_ne!(
         default.block, explicit.block,
         "an explicit offset keeps its own arithmetic"
     );
+
+    let tip = StubNode::spawn(StubPlan::healthy(LATEST, LATEST));
+    let default = resolve_block_target(BlockTargetRequest::Default, &tip.url).unwrap();
+    let explicit = resolve_block_target(tag("latest:-64"), &tip.url).unwrap();
+    assert_eq!(
+        explicit.block,
+        LATEST - DEFAULT_REORG_HORIZON,
+        "latest:-64 is allowed when finality is at the tip"
+    );
+    assert_eq!(explicit.block, default.block);
 }
 
 #[test]
-fn each_bare_tag_resolves_to_its_own_block_beside_the_head_observation() {
-    let node = StubNode::spawn(StubPlan::healthy(LATEST, FINALIZED));
-    for (raw, expected) in [
+fn bare_finalized_resolves_to_the_watermark_beside_the_head_observation() {
+    let node = StubNode::spawn(StubPlan::healthy(LATEST, SHALLOW_FINALIZED));
+    let resolved = resolve_block_target(tag("finalized"), &node.url).unwrap();
+    assert_eq!(resolved.block, SHALLOW_FINALIZED);
+    assert_eq!(
+        resolved.observations,
+        Some(TargetObservations {
+            latest: LATEST,
+            finalized: SHALLOW_FINALIZED
+        })
+    );
+    assert_eq!(
+        node.requested_tags(),
+        vec!["finalized".to_string(), "latest".to_string()],
+        "the requested tag is observed first, then the tip"
+    );
+}
+
+#[test]
+fn a_bare_earliest_target_is_below_every_ceiling() {
+    let node = StubNode::spawn(StubPlan::healthy(LATEST, SHALLOW_FINALIZED));
+    let resolved = resolve_block_target(tag("earliest"), &node.url).unwrap();
+    assert_eq!(resolved.block, EARLIEST);
+    assert_eq!(
+        node.requested_tags(),
+        vec![
+            "earliest".to_string(),
+            "latest".to_string(),
+            "finalized".to_string()
+        ],
+        "a non-head tag is observed beside the head pair"
+    );
+}
+
+fn assert_above_ceiling(err: &CliError, target: u64, ceiling: u64, case: &str) {
+    assert!(
+        matches!(
+            err,
+            CliError::TargetAboveAllowedCeiling {
+                target: refused,
+                ceiling: allowed,
+            } if *refused == target && *allowed == ceiling
+        ),
+        "{case}: expected an above-ceiling refusal naming {target}/{ceiling}, got {err:?}"
+    );
+    let message = err.message();
+    assert!(message.contains(&target.to_string()), "{case}: {message}");
+    assert!(message.contains(&ceiling.to_string()), "{case}: {message}");
+    assert!(
+        message.contains("choose a finalized target"),
+        "{case}: the refusal must direct the operator: {message}"
+    );
+}
+
+#[test]
+fn tags_above_the_finalized_ceiling_are_refused() {
+    let node = StubNode::spawn(StubPlan::healthy(LATEST, SHALLOW_FINALIZED));
+    for (raw, target) in [
         ("latest", LATEST),
-        ("finalized", FINALIZED),
+        ("latest:0", LATEST),
         ("safe", SAFE),
         ("pending", PENDING),
-        ("earliest", EARLIEST),
     ] {
-        let resolved =
-            resolve_block_target(BlockTargetRequest::parse(Some(raw)).unwrap(), &node.url).unwrap();
-        assert_eq!(resolved.block, expected, "{raw} resolved elsewhere");
-        assert_eq!(
-            resolved.observations,
-            Some(TargetObservations {
-                latest: LATEST,
-                finalized: FINALIZED
-            }),
-            "{raw} must carry the head observation"
-        );
+        let err = resolve_block_target(tag(raw), &node.url).unwrap_err();
+        assert_above_ceiling(&err, target, SHALLOW_FINALIZED, raw);
     }
-    let zero_offset = resolve_block_target(
-        BlockTargetRequest::parse(Some("latest:0")).unwrap(),
-        &node.url,
-    )
-    .unwrap();
-    assert_eq!(zero_offset.block, LATEST);
 }
 
 #[test]
-fn a_tag_offset_resolves_against_its_own_tag() {
-    let node = StubNode::spawn(StubPlan::healthy(LATEST, FINALIZED));
-    let resolved = resolve_block_target(
-        BlockTargetRequest::parse(Some("safe:128")).unwrap(),
-        &node.url,
-    )
-    .unwrap();
-    assert_eq!(resolved.block, SAFE + 128);
-    let backward = resolve_block_target(
-        BlockTargetRequest::parse(Some("finalized:-10")).unwrap(),
-        &node.url,
-    )
-    .unwrap();
-    assert_eq!(backward.block, FINALIZED - 10);
+fn bare_finalized_is_refused_inside_the_reorg_horizon() {
+    let node = StubNode::spawn(StubPlan::healthy(LATEST, DEEP_FINALIZED));
+    let err = resolve_block_target(tag("finalized"), &node.url).unwrap_err();
+    assert_above_ceiling(
+        &err,
+        DEEP_FINALIZED,
+        LATEST - DEFAULT_REORG_HORIZON,
+        "finalized",
+    );
+}
+
+#[test]
+fn offsets_above_finality_are_refused() {
+    let node = StubNode::spawn(StubPlan::healthy(LATEST, SHALLOW_FINALIZED));
+    for (raw, target) in [
+        ("finalized:1", SHALLOW_FINALIZED + 1),
+        ("latest:-64", LATEST - DEFAULT_REORG_HORIZON),
+        ("safe:128", SAFE + 128),
+    ] {
+        let err = resolve_block_target(tag(raw), &node.url).unwrap_err();
+        assert_above_ceiling(&err, target, SHALLOW_FINALIZED, raw);
+    }
+}
+
+#[test]
+fn an_offset_against_a_non_head_tag_resolves_when_eligible() {
+    let node = StubNode::spawn(StubPlan::healthy(LATEST, SHALLOW_FINALIZED));
+    let resolved = resolve_block_target(tag("finalized:-10"), &node.url).unwrap();
+    assert_eq!(resolved.block, SHALLOW_FINALIZED - 10);
+    let earliest = resolve_block_target(tag("earliest:5"), &node.url).unwrap();
+    assert_eq!(earliest.block, EARLIEST + 5);
 }
 
 #[test]
 fn out_of_range_tag_offsets_are_refused() {
-    let node = StubNode::spawn(StubPlan::healthy(LATEST, FINALIZED));
+    let node = StubNode::spawn(StubPlan::healthy(LATEST, SHALLOW_FINALIZED));
     // A chain height is far below `u64::MAX`, so an offset can only land out
-    // of range on the negative side; the upper bound is the unit test's
+    // of range on the negative side; the upper bound is the core unit test's
     // `apply_offset(u64::MAX, 1)` case.
     for raw in ["latest:-999999999", "earliest:-2"] {
-        let err = resolve_block_target(BlockTargetRequest::parse(Some(raw)).unwrap(), &node.url)
-            .unwrap_err();
+        let err = resolve_block_target(tag(raw), &node.url).unwrap_err();
         assert!(
             matches!(err, CliError::BlockResolution(_)),
             "{raw} must be refused, got {err:?}"
@@ -508,6 +598,24 @@ fn out_of_range_tag_offsets_are_refused() {
             err.message()
         );
     }
+}
+
+#[test]
+fn the_above_ceiling_refusal_is_the_operator_action_exit_code() {
+    let node = StubNode::spawn(StubPlan::healthy(LATEST, SHALLOW_FINALIZED));
+    let err = resolve_block_target(tag("latest"), &node.url).unwrap_err();
+    let exit = ExitCode::from(&err);
+    assert_eq!(exit, ExitCode::Usage);
+    assert_eq!(
+        exit.code(),
+        64,
+        "EX_USAGE: the operator must choose a target"
+    );
+    assert_ne!(
+        exit,
+        ExitCode::Failure,
+        "an ineligible target is not a generic failure"
+    );
 }
 
 fn assert_finalized_unsupported(err: &CliError, fault: Fault) {
@@ -542,11 +650,7 @@ fn finalized_tag_support_failures_are_typed_unsupported() {
         Fault::UnknownTagMessage,
     ] {
         let node = StubNode::spawn(StubPlan::faulty(fault));
-        let err = resolve_block_target(
-            BlockTargetRequest::parse(Some("finalized")).unwrap(),
-            &node.url,
-        )
-        .unwrap_err();
+        let err = resolve_block_target(tag("finalized"), &node.url).unwrap_err();
         assert_finalized_unsupported(&err, fault);
     }
 }
@@ -555,11 +659,7 @@ fn finalized_tag_support_failures_are_typed_unsupported() {
 fn finalized_tag_observation_failures_are_typed() {
     for fault in [Fault::NullResult, Fault::ServerError, Fault::MalformedBody] {
         let node = StubNode::spawn(StubPlan::faulty(fault));
-        let err = resolve_block_target(
-            BlockTargetRequest::parse(Some("finalized")).unwrap(),
-            &node.url,
-        )
-        .unwrap_err();
+        let err = resolve_block_target(tag("finalized"), &node.url).unwrap_err();
         assert_finalized_observation_failed(&err, fault);
     }
 }
@@ -573,9 +673,7 @@ fn an_explicit_latest_target_is_refused_when_finalized_is_unsupported() {
     ] {
         for raw in ["latest", "latest:-64"] {
             let node = StubNode::spawn(StubPlan::faulty(fault));
-            let err =
-                resolve_block_target(BlockTargetRequest::parse(Some(raw)).unwrap(), &node.url)
-                    .unwrap_err();
+            let err = resolve_block_target(tag(raw), &node.url).unwrap_err();
             assert_finalized_unsupported(&err, fault);
             assert_eq!(
                 node.requested_tags(),
@@ -591,9 +689,7 @@ fn an_explicit_latest_target_is_refused_when_the_finalized_observation_fails() {
     for fault in [Fault::NullResult, Fault::ServerError, Fault::MalformedBody] {
         for raw in ["latest", "latest:-64"] {
             let node = StubNode::spawn(StubPlan::faulty(fault));
-            let err =
-                resolve_block_target(BlockTargetRequest::parse(Some(raw)).unwrap(), &node.url)
-                    .unwrap_err();
+            let err = resolve_block_target(tag(raw), &node.url).unwrap_err();
             assert_finalized_observation_failed(&err, fault);
             assert_eq!(
                 node.requested_tags(),

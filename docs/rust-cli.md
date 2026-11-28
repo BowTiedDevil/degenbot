@@ -98,8 +98,22 @@ actual finalized block and 64 blocks behind its tip (the operator reorg horizon)
 so routine backfill is both finalized-bounded and behind the reorg horizon. An
 explicit `latest:-64` is exactly 64 blocks behind the tip — it is neither the
 default nor a finality guarantee — and a bare tag resolves to that tag's actual
-block. A provider that cannot answer `finalized` refuses the run instead of
-falling back to a tip-relative target.
+block.
+
+Every tag-based target — the default, a bare tag, or a tag with an offset — must
+land at or below `min(finalized, latest - 64)`, and a target above that ceiling is
+refused before the run starts (ADR-111 D2). A bare `latest` is therefore never an
+eligible backfill target, a bare `finalized` resolves to the real finalized block
+and is refused when finality sits inside the horizon, and an explicit
+`latest:-64` is refused whenever the finalized watermark is deeper than 64
+blocks: the offset is measured from the tip, not from finality. The refusal names
+the refused target and the ceiling and exits `64`, directing the operator to choose
+a finalized target.
+
+A numeric `--to-block` is exact and takes no chain read, so its ceiling check is
+the writer's authoritative recheck after acquisition, not a resolution-time one.
+A provider that cannot answer `finalized` refuses the run instead of falling back
+to a tip-relative target.
 
 ### `degenbot aave`
 
@@ -167,6 +181,7 @@ façade returns the code (`exit = "deny"` — a library never aborts the host).
 | `0` | Success — the command completed, including a `--dry-run` (writes nothing) and a cooperatively cancelled updater run (committed chunks stay durable). `--help`/`--version` also exit 0. |
 | `1` | A typed command failure: a declined confirmation prompt, a schema state refusal (foreign/nothing-to-do), a maintenance-contention refusal, or a database op failure. |
 | `2` | argv/usage error: unknown or missing subcommand (clap's usage exit), or a refused typed config at boot. |
+| `64` | `EX_USAGE` (sysexits): the operator-action refusal — the request is coherent but not eligible, so nothing is retried automatically and a person must choose a different value. Today it is the above-ceiling `--to-block` target: choose a finalized target at or below `min(finalized, latest - 64)` (ADR-111 D2, ADR-112 D11). |
 | `69` | `EX_UNAVAILABLE` (sysexits): the database needs an explicit action — an ordinary open of a file stamped behind the binary refuses `MigrationRequired` and names `degenbot database upgrade` (ADR-112 D11). |
 | `78` | `EX_CONFIG` (sysexits): the typed fleet boot refusal — the host cannot host the fleet configuration (FF-T1). |
 

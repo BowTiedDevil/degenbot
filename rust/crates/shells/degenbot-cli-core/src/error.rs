@@ -3,7 +3,8 @@
 //!
 //! The workspace lint `exit = "deny"` forbids a library from aborting the host
 //! process: `run` returns codes. `EX_CONFIG` (78, sysexits) is the typed fleet
-//! boot refusal.
+//! boot refusal, and `EX_USAGE` (64) is the operator-action refusal a supervisor
+//! must not retry (ADR-112 D11).
 
 use std::fmt;
 
@@ -11,6 +12,7 @@ use degenbot_aave::RunError as AaveRunError;
 use degenbot_config::ConfigError;
 use degenbot_db::DbError;
 use degenbot_pool_updater::RunError as PoolRunError;
+use degenbot_rpc::block_target::BlockTargetError;
 
 /// The process exit code a command run maps to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +29,10 @@ pub enum ExitCode {
     /// `78` (sysexits `EX_CONFIG`): the typed fleet boot refusal — the host cannot
     /// host the fleet configuration.
     Config,
+    /// `64` (sysexits `EX_USAGE`): the operator-action refusal — the run's
+    /// request is coherent but not eligible, so a supervisor retries nothing and
+    /// a person must choose a different value (ADR-111 D2, ADR-112 D11).
+    Usage,
 }
 
 impl ExitCode {
@@ -37,6 +43,7 @@ impl ExitCode {
             Self::Failure => 1,
             Self::Unavailable => 69,
             Self::Config => 78,
+            Self::Usage => 64,
         }
     }
 }
@@ -254,6 +261,15 @@ pub enum CliError {
     /// timeout, decode, or null-result failure. There is no fallback target
     /// (ADR-111 D2).
     FinalizedObservationFailed(String),
+    /// The requested target is above the chain state's allowed ceiling
+    /// `min(finalized, latest - reorg horizon)`: the operator must choose an
+    /// eligible finalized target (ADR-111 D2). Exits `EX_USAGE` 64.
+    TargetAboveAllowedCeiling {
+        /// The refused target block.
+        target: u64,
+        /// The ceiling the target exceeded.
+        ceiling: u64,
+    },
     /// The supplied address does not parse (`aave position show`).
     InvalidAddress(String),
     /// A required command argument is missing or malformed (`--pool-manager`
@@ -311,6 +327,10 @@ impl CliError {
             Self::FinalizedObservationFailed(message) => {
                 format!("The finalized block watermark could not be observed: {message}")
             }
+            Self::TargetAboveAllowedCeiling { target, ceiling } => format!(
+                "Target block {target} is above the finalized ceiling {ceiling}: choose a \
+                 finalized target at or below block {ceiling}."
+            ),
             Self::BootRefused(message)
             | Self::BlockResolution(message)
             | Self::InvalidArgument(message)
@@ -402,12 +422,31 @@ impl From<ConfigError> for CliError {
     }
 }
 
+/// Map a block-target failure onto its typed console failure, preserving the
+/// variant and the message each arm already rendered (ADR-111 D2).
+impl From<BlockTargetError> for CliError {
+    fn from(err: BlockTargetError) -> Self {
+        match err {
+            BlockTargetError::InvalidBlockTag(raw) => Self::InvalidBlockTag(raw),
+            BlockTargetError::BlockResolution(message) => Self::BlockResolution(message),
+            BlockTargetError::FinalizedUnsupported(message) => Self::FinalizedUnsupported(message),
+            BlockTargetError::FinalizedObservationFailed(message) => {
+                Self::FinalizedObservationFailed(message)
+            }
+            BlockTargetError::TargetAboveAllowedCeiling { target, ceiling } => {
+                Self::TargetAboveAllowedCeiling { target, ceiling }
+            }
+        }
+    }
+}
+
 /// THE one `CliError → ExitCode` mapping site (ADR-051 D1).
 impl From<&CliError> for ExitCode {
     fn from(err: &CliError) -> Self {
         match err {
             // The typed fleet boot refusal is the lone `EX_CONFIG` arm.
             CliError::BootRefused(_) => Self::Config,
+            CliError::TargetAboveAllowedCeiling { .. } => Self::Usage,
             CliError::MigrationRequired { .. } => Self::Unavailable,
             CliError::Aborted
             | CliError::DatabaseForeign
