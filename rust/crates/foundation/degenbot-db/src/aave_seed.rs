@@ -31,14 +31,24 @@
 //! - [`AaveReserveSeed`] — a reserve's three token rows, its aToken/vToken
 //!   revisions, the optional GHO-vToken link, and the underlying's metadata.
 //!
+//! # The replay-seed codec's doors
+//!
+//! A committed seed is restored and re-dumped through the same codec that wrote
+//! it: [`AaveSeedWriter::restore`] and [`AaveSeedWriter::dump`] are the
+//! transactional doors over
+//! [`crate::sql_ledger::restore_aave_seed_json`] /
+//! [`crate::sql_ledger::dump_aave_seed_json`], and
+//! [`AaveSeedWriter::claim_forward`] states the exact `Forward` position a
+//! restored market's replay resumes from — validated against the chain the
+//! restored row itself carries, then proved by reading the stored triple back.
+//! A seed dumped after activation alone records a `cold_boot` stamp, so the
+//! claim is the replay's own write, never a value the codec infers.
+//!
 //! # Not this capability's work
 //!
 //! A genuine backfill runs on the typed runners — [`BackfillWriter`]
 //! ([`crate::sync::backfill`]) and the `run_aave_backfill_on_db` driver above
 //! it — and the fixture seed only builds the state a recorded run starts from.
-//! The replay-seed codec ([`crate::sql_ledger::dump_aave_seed_json`] /
-//! [`crate::sql_ledger::restore_aave_seed_json`]) is a separate artifact of a
-//! recorded run and is neither read nor written here.
 //!
 //! [`BackfillWriter`]: crate::sync::backfill::BackfillWriter
 
@@ -71,6 +81,10 @@ const FORWARD_CURSOR_READ: &str =
     "SELECT last_update_block, last_update_block_hash, cursor_origin \
      FROM aave_v3_markets WHERE id = ?1";
 
+/// The chain a claim must belong to: a restored market's own row decides it, so
+/// a claim can never anchor a block from another chain.
+const MARKET_CHAIN_READ: &str = "SELECT chain_id FROM aave_v3_markets WHERE id = ?1";
+
 /// A seed the capability cannot state: refused before any row is written.
 fn unstatable_seed(message: String) -> DbError {
     DbError::Io(std::io::Error::new(
@@ -102,6 +116,55 @@ impl AaveForwardCursor {
     #[must_use]
     pub const fn anchor(&self) -> ChainAnchor {
         self.anchor
+    }
+
+    /// The claim `self` states for a market on `chain_id`: the storable height
+    /// and the terminal hash at that height.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Io`] when the anchor belongs to another chain or its height is
+    /// not a storable block number; a refused claim writes nothing.
+    pub fn claim_for_chain(self, chain_id: i64) -> Result<AaveForwardClaim, DbError> {
+        let anchor = self.anchor;
+        if u64::try_from(chain_id).ok() != Some(anchor.chain_id()) {
+            return Err(unstatable_seed(format!(
+                "a forward claim anchors chain {}, not the market's chain {chain_id}",
+                anchor.chain_id()
+            )));
+        }
+        let height = i64::try_from(anchor.number()).map_err(|_| {
+            unstatable_seed(format!(
+                "the forward claim's height {} is not a storable block number",
+                anchor.number()
+            ))
+        })?;
+        Ok(AaveForwardClaim {
+            height,
+            hash: anchor.hash(),
+        })
+    }
+}
+
+/// The stored form of a fixture `Forward` claim: the numeric height, the terminal
+/// hash at that height, and the `forward` origin every claim states.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AaveForwardClaim {
+    height: i64,
+    hash: alloy::primitives::B256,
+}
+
+impl AaveForwardClaim {
+    /// The storable height the claim states.
+    #[must_use]
+    pub const fn height(self) -> i64 {
+        self.height
+    }
+
+    /// The terminal hash the claim states, in the row's own `0x…` form.
+    #[must_use]
+    pub fn hash_hex(self) -> String {
+        alloy::hex::encode_prefixed(self.hash)
     }
 }
 
@@ -245,7 +308,7 @@ impl AaveSeedWriter {
     /// matched no market row, and [`DbError::Decode`] when the stored cursor
     /// triple is not the one the seed claimed.
     pub fn seed(&self, market: &AaveMarketSeed<'_>) -> Result<i64, DbError> {
-        let claim = resolve_claim(market)?;
+        let claim = market.cursor.claim_for_chain(market.chain_id)?;
         let mut connection = self.handle.lock();
         let transaction = connection.transaction()?;
         let market_id = create_synthetic_market(&transaction, market)?;
@@ -257,39 +320,74 @@ impl AaveSeedWriter {
         transaction.commit()?;
         Ok(market_id)
     }
-}
 
-/// The claim's stored form — the height column, the terminal hash, and the one
-/// origin it states — resolved and validated against the market it belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ResolvedClaim {
-    height: i64,
-    hash: alloy::primitives::B256,
-}
-
-/// Resolve the seed's `Forward` claim, refusing one that cannot be the market's
-/// own position.
-fn resolve_claim(market: &AaveMarketSeed<'_>) -> Result<ResolvedClaim, DbError> {
-    let anchor = market.cursor.anchor();
-    let chain = u64::try_from(market.chain_id).ok();
-    if chain != Some(anchor.chain_id()) {
-        return Err(unstatable_seed(format!(
-            "synthetic market {} is on chain {}, but its Forward claim anchors chain {}",
-            market.name,
-            market.chain_id,
-            anchor.chain_id()
-        )));
+    /// Restore a committed replay seed through the case-preserving codec, in ONE
+    /// transaction.
+    ///
+    /// Nothing a restore inserts is visible until every table has been written,
+    /// so a document the codec refuses part-way leaves the database as it found
+    /// it instead of a half-restored row graph.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Decode`] for a document that is not a well-formed seed of the
+    /// codec's schema, and [`DbError::Sqlite`] when an insert fails (the whole
+    /// restore rolls back).
+    pub fn restore(&self, seed_json: &str) -> Result<(), DbError> {
+        let mut connection = self.handle.lock();
+        let transaction = connection.transaction()?;
+        crate::sql_ledger::restore_aave_seed_json(&transaction, seed_json)?;
+        transaction.commit()?;
+        Ok(())
     }
-    let height = i64::try_from(anchor.number()).map_err(|_| {
-        unstatable_seed(format!(
-            "the Forward claim's height {} is not a storable block number",
-            anchor.number()
-        ))
-    })?;
-    Ok(ResolvedClaim {
-        height,
-        hash: anchor.hash(),
-    })
+
+    /// Dump the seeded rows through the same codec [`Self::restore`] reads, so a
+    /// restore's re-export can be compared byte-for-byte with the committed file.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] when a seed table cannot be read, or
+    /// [`DbError::Decode`] when a text cell is not UTF-8.
+    pub fn dump(&self) -> Result<String, DbError> {
+        let connection = self.handle.lock();
+        crate::sql_ledger::dump_aave_seed_json(&connection)
+    }
+
+    /// State `market_id`'s exact `Forward` resume claim in ONE transaction.
+    ///
+    /// The claim is validated against the chain the market's own row carries —
+    /// not against a chain the caller asserts — and the stored
+    /// `(height, hash, forward)` triple is read back and compared, so a claim
+    /// that landed differently than stated is an error rather than a silent
+    /// resume from the wrong block.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::MissingRow`] when no market row matches `market_id`,
+    /// [`DbError::Io`] when the claim anchors another chain or an unstorable
+    /// height (nothing is written), [`DbError::Sqlite`] when the claim cannot be
+    /// written, and [`DbError::Decode`] when the stored triple is not the one
+    /// claimed.
+    pub fn claim_forward(&self, market_id: i64, cursor: AaveForwardCursor) -> Result<(), DbError> {
+        let mut connection = self.handle.lock();
+        let transaction = connection.transaction()?;
+        let chain_id = stored_market_chain(&transaction, market_id)?;
+        let claim = cursor.claim_for_chain(chain_id)?;
+        claim_forward_cursor(&transaction, market_id, claim)?;
+        transaction.commit()?;
+        Ok(())
+    }
+}
+
+/// The chain the market's own row carries: the claim's anchor must belong to it.
+fn stored_market_chain(conn: &Connection, market_id: i64) -> Result<i64, DbError> {
+    conn.query_row(MARKET_CHAIN_READ, params![market_id], |row| row.get(0))
+        .optional()?
+        .ok_or_else(|| {
+            DbError::MissingRow(format!(
+                "aave_v3_markets id={market_id} (forward claim target)"
+            ))
+        })
 }
 
 /// The market row: ACTIVE, stamped with the deployment's bootstrap block.
@@ -325,10 +423,13 @@ fn seed_contracts(
 fn claim_forward_cursor(
     conn: &Connection,
     market_id: i64,
-    claim: ResolvedClaim,
+    claim: AaveForwardClaim,
 ) -> Result<(), DbError> {
-    let hash = alloy::hex::encode_prefixed(claim.hash);
-    let changed = conn.execute(FORWARD_CURSOR_CLAIM, params![claim.height, hash, market_id])?;
+    let hash = claim.hash_hex();
+    let changed = conn.execute(
+        FORWARD_CURSOR_CLAIM,
+        params![claim.height(), hash, market_id],
+    )?;
     if changed != 1 {
         return Err(DbError::MissingRow(format!(
             "market {market_id} took no Forward claim ({changed} rows)"
@@ -341,14 +442,14 @@ fn claim_forward_cursor(
         .optional()?;
     match stored {
         Some((Some(height), Some(stored_hash), origin))
-            if height == claim.height && stored_hash == hash && origin == "forward" =>
+            if height == claim.height() && stored_hash == hash && origin == "forward" =>
         {
             Ok(())
         }
         other => Err(DbError::Decode(format!(
             "market {market_id} stores {other:?} instead of the claimed Forward triple \
              ({}, {hash}, forward)",
-            claim.height
+            claim.height()
         ))),
     }
 }
@@ -651,6 +752,134 @@ mod tests {
         assert!(
             matches!(error, DbError::Io(_)),
             "a synthetic seed needs the file a recorded run is handed, got {error:?}"
+        );
+    }
+
+    /// The stored cursor triple, read through the capability's own handle so an
+    /// assertion states what the database holds.
+    fn stored_triple(writer: &AaveSeedWriter, market_id: i64) -> (i64, String, String) {
+        let connection = writer.handle.lock();
+        connection
+            .query_row(
+                "SELECT last_update_block, last_update_block_hash, cursor_origin \
+                 FROM aave_v3_markets WHERE id = ?1",
+                params![market_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    }
+
+    fn later_anchor() -> ChainAnchor {
+        anchor(
+            u64::try_from(CHAIN).unwrap(),
+            CURSOR_HEIGHT + 1,
+            b256!("0x4444444444444444444444444444444444444444444444444444444444444444"),
+        )
+    }
+
+    #[test]
+    fn a_dumped_seed_restores_and_re_exports_byte_identically() {
+        let (directory, writer) = open_writer();
+        writer.seed(&seed()).unwrap();
+        let dumped = writer.dump().unwrap();
+        assert!(
+            dumped.contains("degenbot.aave-seed/v1"),
+            "the dump is the codec's own document: {dumped}"
+        );
+
+        let restored = AaveSeedWriter::open(&directory.path().join("restored.db")).unwrap();
+        restored.restore(&dumped).unwrap();
+        assert_eq!(
+            restored.dump().unwrap(),
+            dumped,
+            "restore -> re-export reproduces the committed bytes"
+        );
+    }
+
+    #[test]
+    fn a_refused_restore_leaves_no_partial_row_graph() {
+        let (_directory, writer) = open_writer();
+        let refused = writer
+            .restore("{\"schema\": \"degenbot.aave-seed/v1\", \"tables\": []}nope")
+            .unwrap_err();
+        assert!(
+            matches!(refused, DbError::Decode(_)),
+            "a malformed document is refused by the codec, got {refused:?}"
+        );
+        let connection = writer.handle.lock();
+        let markets: i64 = connection
+            .query_row("SELECT COUNT(*) FROM aave_v3_markets", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(markets, 0, "a refused restore writes no row");
+    }
+
+    #[test]
+    fn claim_forward_states_the_exact_triple_a_replay_resumes_from() {
+        let (_directory, writer) = open_writer();
+        let market_id = writer.seed(&seed()).unwrap();
+
+        let cursor = AaveForwardCursor::at(later_anchor());
+        writer.claim_forward(market_id, cursor).unwrap();
+
+        assert_eq!(
+            stored_triple(&writer, market_id),
+            (
+                i64::try_from(CURSOR_HEIGHT + 1).unwrap(),
+                alloy::hex::encode_prefixed(later_anchor().hash()),
+                CursorOrigin::Forward.as_str().to_string(),
+            ),
+            "the claim's stored triple IS the cursor it stated"
+        );
+    }
+
+    #[test]
+    fn claim_forward_refuses_an_anchor_from_another_chain_and_keeps_the_row() {
+        let (_directory, writer) = open_writer();
+        let market_id = writer.seed(&seed()).unwrap();
+        let before = stored_triple(&writer, market_id);
+
+        let elsewhere = AaveForwardCursor::at(anchor(
+            u64::try_from(CHAIN + 1).unwrap(),
+            CURSOR_HEIGHT,
+            b256!("0x5555555555555555555555555555555555555555555555555555555555555555"),
+        ));
+        let error = writer.claim_forward(market_id, elsewhere).unwrap_err();
+
+        assert!(
+            matches!(error, DbError::Io(_)),
+            "a claim anchoring another chain is unstatable, got {error:?}"
+        );
+        assert_eq!(
+            stored_triple(&writer, market_id),
+            before,
+            "a refused claim leaves the stored cursor exactly as it was"
+        );
+    }
+
+    #[test]
+    fn claim_forward_requires_the_market_row() {
+        let (_directory, writer) = open_writer();
+        let error = writer
+            .claim_forward(9999, AaveForwardCursor::at(later_anchor()))
+            .unwrap_err();
+        assert!(
+            matches!(error, DbError::MissingRow(ref message) if message.contains("9999")),
+            "a claim needs the market row it resumes, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn a_claim_resolves_against_the_chain_it_names() {
+        let cursor = cursor();
+        let claim = cursor.claim_for_chain(CHAIN).unwrap();
+        assert_eq!(claim.height(), i64::try_from(CURSOR_HEIGHT).unwrap());
+        assert_eq!(
+            claim.hash_hex(),
+            alloy::hex::encode_prefixed(cursor.anchor().hash())
+        );
+        assert!(
+            matches!(cursor.claim_for_chain(CHAIN + 1), Err(DbError::Io(_))),
+            "another chain's market cannot state this claim"
         );
     }
 }

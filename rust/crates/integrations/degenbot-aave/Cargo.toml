@@ -57,3 +57,12 @@ tower = { version = "^0.5", default-features = false }
 
 [features]
 default = []
+
+# The fixture-only cassette seed capability (`src/fixture_seed.rs`): the harness
+# market a recorded Aave capture replays against, seeded through ONE typed
+# transaction over the production activation substrate plus the writer's row
+# fns. Default OFF — no production build carries a synthetic-market door — and
+# enabled by `degenbot-fixture-tools` alone. It implies `degenbot-db/sql-ledger`
+# because the seed VALUES it speaks (`AaveContractSeed`, `AaveReserveSeed`,
+# `AaveForwardCursor`) are that fixture module's types.
+fixture-seed = ["degenbot-db/sql-ledger"]

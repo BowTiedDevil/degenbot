@@ -40,8 +40,9 @@ workspace = true
 # What each edge is for: `alloy` builds the scenario primitives/transports the
 # generators drive AND the recorders' `Address`/`keccak256` handling (plus the
 # recapture's `Address`/`B256` arguments and the capture generator's
-# `Address`/`B256`/`I256`/`U256` pool state), `rusqlite`
-# seeds the throwaway harness DB each recorded chunk runs against, `tempfile` owns
+# `Address`/`B256`/`I256`/`U256` pool state), `rusqlite` states the pool seed
+# the ORACLE capture generator writes (the updater cassette recorder reaches its
+# harness DB only through the typed capabilities), `tempfile` owns
 # those throwaway homes, `serde_json` serializes the seed manifest the live span
 # recorders write beside each cassette (its KEY ORDER is part of the committed
 # bytes, so the edge carries `preserve_order` exactly as `degenbot-simulation`
@@ -65,8 +66,9 @@ workspace = true
 # The concrete product edges each program's source names — no umbrella facade
 # edge: `degenbot-db` (the harness DBs, the `sql_ledger` module the four
 # ledger binaries replay through, the `aave_seed` fixture capability the three
-# Aave generators seed their harness DBs through, and the replay-seed codec the
-# cassette recorder's `--seed-out`/`--check-seed` arms call), `degenbot-rpc` (the providers, cassettes, and
+# Aave generators seed their harness DBs through and the cassette recorder's
+# `--seed-out`/`--check-seed` arms reach the replay-seed codec through —
+# `AaveSeedWriter`'s `restore`/`dump`/`claim_forward`), `degenbot-rpc` (the providers, cassettes, and
 # replay transports), `degenbot-aave` (the `run_aave_update` chunk loop the
 # recorders drive), `degenbot-pool-updater` (the pool-update recorder and its
 # fetch half), `degenbot-config` (the typed-config node resolution),
@@ -74,7 +76,12 @@ workspace = true
 # `degenbot-simulation` (the wave-2/wave-3 capture seam plus the
 # `investigation` fixture schema and recapture library the path-fixture
 # recapture reads).
-degenbot-aave.workspace = true
+# `fixture-seed` is the cassette recorder's harness-market capability
+# (`degenbot-aave::fixture_seed`): the one typed transaction that activates the
+# market through production's substrate and seeds its warm boot + exact `Forward`
+# claim. Default OFF in `degenbot-aave`, so the forwarding here is what puts the
+# fixture door in this package's build and nowhere in production's.
+degenbot-aave = { workspace = true, features = ["fixture-seed"] }
 degenbot-config.workspace = true
 degenbot-core.workspace = true
 # The ledger feature is enabled on the EDGE, not through this package's

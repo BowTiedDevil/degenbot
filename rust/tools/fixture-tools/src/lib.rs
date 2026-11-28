@@ -14,9 +14,9 @@
 //!
 //! The library target is the shared support the programs build on: the forward
 //! backfill recording seam ([`forward`] — the pinned latest/finalized
-//! observation a committed capture states, the `Forward` cursor triple a recorded
-//! run starts from, and the tag-pinning transport decorator that makes a live
-//! capture deterministic), fixture path
+//! observation a committed capture states and the tag-pinning transport decorator
+//! that makes a live capture deterministic; a recorder STATES the `Forward` claim
+//! its run resumes from through the typed capabilities, never here), fixture path
 //! resolution ([`paths`] — the repository root is resolved ONCE from a marker the
 //! tree actually carries, and every fixture home is derived from that answer,
 //! because a manifest-relative `join("../../../..")` silently names a different

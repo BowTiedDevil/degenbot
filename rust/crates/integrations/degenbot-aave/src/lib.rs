@@ -1,7 +1,7 @@
 //! `degenbot-aave` — the Aave V3 domain crate: the updater chunk-loop + the
 //! position-analysis math.
 //!
-//! Three sibling concerns live here, each in its own submodule:
+//! Four sibling concerns live here, each in its own submodule:
 //! - [`updater`] — the chunk loop in two phases over one durability point:
 //!   connection-free resolution (exact reads and pure reduction against the
 //!   chunk's `ChunkSeed` and `ProjectionView`) and the synchronous, RPC-free
@@ -14,6 +14,10 @@
 //!   `degenbot_core::session_positions::PositionObserver` over the state this
 //!   crate's updater maintains, so a session can read one account's position
 //!   without the engine depending on this integration.
+//! - [`fixture_seed`] — the fixture-only cassette seed capability (the
+//!   `fixture-seed` feature, default OFF): the harness market a recorded capture
+//!   replays against, activated through the production substrate and seeded with
+//!   its warm boot and exact `Forward` claim in ONE typed transaction.
 //!
 //! The updater is the standalone-Rust Aave V3 forward backfill: exact-read
 //! resolution plus the transactional apply (mirroring
@@ -73,6 +77,10 @@
 //! in `degenbot-python`.
 
 pub mod analysis;
+/// The fixture-only cassette seed capability; see [`fixture_seed`] for the
+/// `fixture-seed` gate and the one-transaction seed contract.
+#[cfg(any(test, feature = "fixture-seed"))]
+pub mod fixture_seed;
 #[cfg(test)]
 #[expect(clippy::expect_used, clippy::panic)]
 // reason: a fixture reader refuses by panicking — a missing, malformed, or

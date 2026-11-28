@@ -53,8 +53,10 @@
 //!
 //! [`aave_seed::AaveSeedWriter`] is the FIXTURE capability, compiled only under
 //! `sql-ledger`: one participant-guarded write handle that seeds the synthetic
-//! Aave market a recorded capture replays against, one transaction per seed, no
-//! raw connection or transaction escaping (see [`aave_seed`]).
+//! Aave market a recorded capture replays against and is the replay-seed codec's
+//! transactional door (restore, dump, and the exact `Forward` claim a restored
+//! market resumes from), one transaction per operation, no raw connection or
+//! transaction escaping (see [`aave_seed`]).
 
 pub mod aave;
 /// The fixture-only synthetic Aave seed capability; see [`aave_seed`] for the

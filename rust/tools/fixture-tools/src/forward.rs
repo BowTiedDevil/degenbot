@@ -152,39 +152,6 @@ pub async fn forward_cursor_anchor(
         .map_err(|e| format!("cursor anchor {height}: {e}"))
 }
 
-/// State one market's `Forward` cursor triple against the anchor hash the
-/// capture records for `height` — the numeric claim, its hash, and the origin —
-/// so the run starts at `height + 1` from a claim it can prove.
-///
-/// # Errors
-///
-/// When the market row cannot be updated (a missing row is the caller's own
-/// seeding bug).
-pub fn set_forward_cursor(
-    conn: &rusqlite::Connection,
-    market_id: i64,
-    height: u64,
-    hash: &str,
-) -> Result<(), String> {
-    let changed = conn
-        .execute(
-            "UPDATE aave_v3_markets SET last_update_block = ?1, last_update_block_hash = ?2, \
-             cursor_origin = 'forward' WHERE id = ?3",
-            rusqlite::params![
-                i64::try_from(height).map_err(|e| e.to_string())?,
-                hash,
-                market_id
-            ],
-        )
-        .map_err(|e| format!("forward cursor stamp: {e}"))?;
-    if changed != 1 {
-        return Err(format!(
-            "market {market_id} took no forward cursor stamp ({changed} rows)"
-        ));
-    }
-    Ok(())
-}
-
 /// A live boxed transport for `rpc_url` — the layer a
 /// [`degenbot_rpc::cassette::RecordingTransport`] decorates.
 ///

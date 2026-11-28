@@ -56,14 +56,16 @@
 //!
 //! Extended capture modes (the replay-suite chunk):
 //!
-//! - `--kind aave-run` records the full Aave chunk loop. The market is activated
-//!   from metadata fetched at the CAPTURE PARENT (`from - 1`) through
-//!   `fetch_activation_metadata_at`, then `activate_aave_market_on_conn` seeds it —
-//!   the same substrate fn production `activate_aave_market` calls, reached here
-//!   because the recorder owns the anchor. The loop's warm-boot substrate
+//! - `--kind aave-run` records the full Aave chunk loop. The market's identity
+//!   facts are fetched at the CAPTURE PARENT (`from - 1`) through
+//!   `fetch_activation_metadata_at`, and the loop's warm-boot substrate
 //!   (`POOL/POOL_CONFIGURATOR/PRICE_ORACLE` contract rows, the span's reserve
-//!   assets, and the GHO discount token/rate strategy) is resolved over an
-//!   UNRECORDED side channel, every getter pinned to that same parent block. The
+//!   assets with their revisions, and the GHO discount token/rate strategy) is
+//!   resolved over an UNRECORDED side channel, every getter pinned to that same
+//!   parent block. Both become ONE typed fixture value
+//!   (`degenbot_aave::fixture_seed::AaveCassetteSeed`) that the capability seeds
+//!   in ONE transaction: production's own activation substrate plus the warm boot
+//!   plus the exact `Forward` claim, so no harness state is ever half-built. The
 //!   REAL forward backfill (`run_aave_backfill_on_db`, the supported entry point
 //!   the console and the `PyO3` seam call) then runs over the
 //!   recording transport — every
@@ -89,13 +91,16 @@
 //! each committed artifact, re-serializes it through that same writer, and re-checks
 //! every entry digest, printing one verdict per file and exiting 1 on any drift.
 //! `--check-seed <seed.json>...` is its seed twin, also fully offline: it decodes the
-//! committed seed, restores it into a fresh harness DB through the same codec, and
+//! committed seed, restores it into a fresh harness DB through the seed capability
+//! (`degenbot_db::aave_seed::AaveSeedWriter`, the codec's transactional doors), and
 //! requires the re-export to be byte-identical.
 //!
 //! `--cassette <cassette.json.zst> --delta <delta-stream.json>` extend that seed gate
 //! with its REPLAY half, still fully offline: after the byte-identical restore, the
 //! recorded run replays through the cassette replay transport and its canonical delta
-//! stream must match the committed one byte for byte. Both are explicit argv paths and
+//! stream must match the committed one byte for byte; the restored market's
+//! `Forward` claim is stated through the same capability, validated against the
+//! chain the restored row carries. Both are explicit argv paths and
 //! accompany exactly one `--check-seed`; without them the gate stays the canonical-only
 //! restore check, so no path is ever inferred from the seed's name or home.
 
@@ -110,14 +115,20 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use degenbot_aave::fixture_seed::{
+    AaveCassetteMarket, AaveCassetteSeed, AaveCassetteSeedWriter, AaveDiscountSeed,
+};
 use degenbot_aave::updater::aave_fetch::fetch_pool_logs;
 use degenbot_aave::updater::{
-    activate_aave_market_on_conn, fetch_activation_metadata_at, run_aave_backfill_on_db,
-    AaveChunkProgress, ActivationMetadata, BackfillSpec, CanonicalDelta, NoProgress, ProgressSink,
-    RevisionChange, VerifyPolicy, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
+    fetch_activation_metadata_at, run_aave_backfill_on_db, AaveChunkProgress, ActivationMetadata,
+    BackfillSpec, CanonicalDelta, NoProgress, ProgressSink, RevisionChange, VerifyPolicy,
+    ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
 };
 use degenbot_core::canonical_head::ChainAnchor;
-use degenbot_db::sql_ledger::{dump_aave_seed_json, restore_aave_seed_json};
+use degenbot_db::aave_seed::{
+    AaveContractSeed, AaveForwardCursor, AaveReserveSeed, AaveSeedWriter,
+};
+use degenbot_db::exchange_config::{ExchangeConfigWriter, PoolForwardFixture};
 use degenbot_db::DegenbotDb;
 use degenbot_fixture_tools::forward;
 use degenbot_pool_updater::{
@@ -413,16 +424,18 @@ fn run_check(files: &[PathBuf]) -> ExitCode {
 }
 
 /// The seed drift gate's verdict for one committed seed: restore it into a fresh
-/// harness DB through the codec, re-export, and require the bytes to match. Fully
-/// offline — the seed is a dump of archive state, not a recording of it.
+/// harness DB through the seed capability, re-export, and require the bytes to
+/// match. Fully offline — the seed is a dump of archive state, not a recording of
+/// it.
 fn check_seed(path: &Path) -> Result<usize, String> {
     let committed = std::fs::read_to_string(path).map_err(|e| format!("read: {e}"))?;
     let dir = tempfile::TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
-    let (db, _state) = DegenbotDb::open_for_writes(&dir.path().join("seed-check.db"))
+    let writer = AaveSeedWriter::open(&dir.path().join("seed-check.db"))
         .map_err(|e| format!("db open: {e}"))?;
-    let conn = db.lock();
-    restore_aave_seed_json(&conn, &committed).map_err(|e| format!("restore: {e}"))?;
-    let reexport = dump_aave_seed_json(&conn).map_err(|e| format!("re-export: {e}"))?;
+    writer
+        .restore(&committed)
+        .map_err(|e| format!("restore: {e}"))?;
+    let reexport = writer.dump().map_err(|e| format!("re-export: {e}"))?;
     if reexport != committed {
         return Err("restore -> re-export drifted from the committed bytes".to_string());
     }
@@ -456,17 +469,18 @@ fn check_seed_replay(path: &Path, replay: &SeedReplay) -> Result<String, String>
 
     let dir = tempfile::TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
     let db_path = dir.path().join("seed-replay.db");
-    let (db, _state) =
-        DegenbotDb::open_for_writes(&db_path).map_err(|e| format!("db open: {e}"))?;
     let market_id = {
-        let conn = db.lock();
-        restore_aave_seed_json(&conn, &committed).map_err(|e| format!("restore: {e}"))?;
-        let reexport = dump_aave_seed_json(&conn).map_err(|e| format!("re-export: {e}"))?;
+        let writer = AaveSeedWriter::open(&db_path).map_err(|e| format!("db open: {e}"))?;
+        writer
+            .restore(&committed)
+            .map_err(|e| format!("restore: {e}"))?;
+        let reexport = writer.dump().map_err(|e| format!("re-export: {e}"))?;
         if reexport != committed {
             return Err("restore -> re-export drifted from the committed bytes".to_string());
         }
-        drop(conn);
-        let markets = db
+        drop(writer);
+        let (reader, _state) = DegenbotDb::open(&db_path).map_err(|e| format!("db open: {e}"))?;
+        let markets = reader
             .fetch_active_aave_markets()
             .map_err(|e| format!("market lookup: {e}"))?;
         let [market] = markets.as_slice() else {
@@ -477,7 +491,6 @@ fn check_seed_replay(path: &Path, replay: &SeedReplay) -> Result<String, String>
         };
         market.id
     };
-    drop(db);
 
     let bytes = read_artifact(&replay.cassette)
         .map_err(|e| format!("cassette {}: {e}", replay.cassette.display()))?;
@@ -493,16 +506,22 @@ fn check_seed_replay(path: &Path, replay: &SeedReplay) -> Result<String, String>
 
     // The capture records the header its `Forward` claim is proved against, so the
     // restored seed states that exact claim: the arm reads the identity out of the
-    // cassette instead of inventing one.
-    let cursor_hash = cassette
+    // cassette instead of inventing one, and the typed claim refuses an anchor that
+    // belongs to another chain than the restored market's own row.
+    let cursor_anchor = cassette
         .recorded_headers()
         .map_err(|e| format!("cassette header evidence: {e}"))?
         .into_iter()
         .find(|anchor| anchor.number() == cursor)
-        .map(|anchor| anchor.hash().to_string())
         .ok_or_else(|| {
             format!("the capture records no header at {cursor}, so its cursor claim has no proof")
         })?;
+    {
+        let writer = AaveSeedWriter::open(&db_path).map_err(|e| format!("db open: {e}"))?;
+        writer
+            .claim_forward(market_id, AaveForwardCursor::at(cursor_anchor))
+            .map_err(|e| format!("forward claim: {e}"))?;
+    }
 
     let transport = CassetteReplayTransport::new(cassette);
     let sink = Arc::new(DeltaSink::default());
@@ -510,10 +529,6 @@ fn check_seed_replay(path: &Path, replay: &SeedReplay) -> Result<String, String>
     std::thread::spawn(move || -> Result<(), String> {
         let (db, _state) =
             DegenbotDb::open_for_writes(&db_path).map_err(|e| format!("db open: {e}"))?;
-        {
-            let conn = db.lock();
-            forward::set_forward_cursor(&conn, market_id, cursor, &cursor_hash)?;
-        }
         let mut spec = run_spec(
             chain_id,
             market_id,
@@ -608,22 +623,19 @@ fn seed_pool_update_db(
     factory: alloy::primitives::Address,
     from_block: u64,
 ) -> Result<(), String> {
-    let (db, _state) =
-        DegenbotDb::open_for_writes(database_path).map_err(|e| format!("db open: {e}"))?;
-    let exchange = db
-        .upsert_exchange(chain_id, "uniswap_v3", factory, None)
-        .map_err(|e| format!("upsert_exchange: {e}"))?;
-    let stamp = from_block
+    let cursor_height = from_block
         .checked_sub(1)
-        .and_then(|b| i64::try_from(b).ok())
         .ok_or("--from must be >= 1 for the pool-verify capture")?;
-    let conn = rusqlite::Connection::open(database_path).map_err(|e| format!("db open: {e}"))?;
-    conn.execute(
-        "UPDATE exchanges SET active = 1, last_update_block = ?1, cursor_origin = 'forward' \
-         WHERE id = ?2",
-        rusqlite::params![stamp, exchange.id],
-    )
-    .map_err(|e| format!("exchange stamp: {e}"))?;
+    let writer = ExchangeConfigWriter::open(database_path).map_err(|e| format!("db open: {e}"))?;
+    writer
+        .seed_forward_pool(&PoolForwardFixture {
+            chain_id,
+            name: "uniswap_v3",
+            factory,
+            deployer: None,
+            cursor_height,
+        })
+        .map_err(|e| format!("pool Forward seed: {e}"))?;
     Ok(())
 }
 
@@ -953,132 +965,92 @@ async fn resolve_aave_substrate(
     })
 }
 
-/// Seed the chunk loop's warm-boot substrate in ONE writeable handle: the
-/// contract rows (POOL / `POOL_CONFIGURATOR` / `PRICE_ORACLE` — the
-/// `POOL_ADDRESS_PROVIDER` row + the bare GHO substrate
-/// `activate_aave_market_on_conn` already wrote), the run's `Forward` cursor
-/// triple (`from - 1` and the exact hash the run proves before it fetches),
-/// the span's reserve assets (erc20 rows + `aave_v3_assets` rows via
-/// the `ReserveInitialized` substrate the loop's own dispatch uses), and the GHO
-/// discount token / rate strategy the refresh resolves against. The replay suite
-/// seeds the same rows from the committed seed.
-fn seed_aave_substrate(
-    database_path: &Path,
+/// Build the cassette seed the `aave-run` arm activates: the production
+/// activation's identity facts (fetched at the capture parent), the warm-boot
+/// contract rows, the span's reserves with their resolved revisions, the GHO
+/// discount facts a refresh resolves against (absent for the retired era), and
+/// the exact `Forward` claim the recorded run proves.
+fn build_cassette_seed<'a>(
     chain_id: i64,
-    market_id: i64,
+    anchor: ChainAnchor,
+    metadata: &'a ActivationMetadata,
     substrate: &AaveSubstrate,
+    address_provider: alloy::primitives::Address,
     gho: alloy::primitives::Address,
-    from_block: u64,
-    cursor_hash: &str,
-) -> Result<(), String> {
-    let (db, _state) =
-        DegenbotDb::open_for_writes(database_path).map_err(|e| format!("db open: {e}"))?;
-    let conn = db.lock();
-    for (name, address, revision) in [
-        ("POOL", substrate.pool, Some(substrate.pool_revision)),
-        (
-            "POOL_CONFIGURATOR",
-            substrate.configurator,
-            Some(substrate.configurator_revision),
-        ),
-        ("PRICE_ORACLE", substrate.price_oracle, None),
-    ] {
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
-            &conn,
-            market_id,
-            name,
-            &address.to_checksum(None),
-            revision,
-        )
-        .map_err(|e| format!("contract row {name}: {e}"))?;
-    }
-    forward::set_forward_cursor(&conn, market_id, seed_block(from_block)?, cursor_hash)
-        .map_err(|e| format!("forward cursor stamp: {e}"))?;
-    for reserve in &substrate.reserves {
-        let underlying = reserve.underlying;
-        let underlying_id = DegenbotDb::get_or_create_erc20_token_on_conn(
-            &conn,
-            chain_id,
-            &underlying.to_checksum(None),
-            None,
-            None,
-            None,
-        )
-        .map_err(|e| format!("erc20 row {underlying}: {e}"))?;
-        let a_token_id = DegenbotDb::get_or_create_erc20_token_on_conn(
-            &conn,
-            chain_id,
-            &reserve.a_token.to_checksum(None),
-            None,
-            None,
-            None,
-        )
-        .map_err(|e| format!("erc20 row {}: {e}", reserve.a_token))?;
-        let v_token_id = DegenbotDb::get_or_create_erc20_token_on_conn(
-            &conn,
-            chain_id,
-            &reserve.v_token.to_checksum(None),
-            None,
-            None,
-            None,
-        )
-        .map_err(|e| format!("erc20 row {}: {e}", reserve.v_token))?;
-        let gho_link = if underlying == gho {
-            Some(
-                DegenbotDb::get_or_create_gho_token_on_conn(
-                    &conn,
-                    chain_id,
-                    &gho.to_checksum(None),
-                )
-                .map_err(|e| format!("gho row: {e}"))?,
-            )
-        } else {
-            None
-        };
-        DegenbotDb::apply_reserve_initialized_on_conn(
-            &conn,
-            market_id,
-            underlying_id,
-            a_token_id,
-            reserve.a_token_revision,
-            v_token_id,
-            reserve.v_token_revision,
-            None,
-            gho_link,
-        )
-        .map_err(|e| format!("asset row {underlying}: {e}"))?;
-    }
-    let gho_token_id =
-        DegenbotDb::get_or_create_gho_token_on_conn(&conn, chain_id, &gho.to_checksum(None))
-            .map_err(|e| format!("gho row: {e}"))?;
-    // A retired discount era records no discount facts: the rows stay absent, which
-    // is exactly the market production reads from the chain at that parent.
-    if let (Some(token), Some(strategy)) =
-        (substrate.discount_token, substrate.discount_rate_strategy)
-    {
-        DegenbotDb::apply_gho_discount_rate_strategy_updated_on_conn(
-            &conn,
-            gho_token_id,
-            Some(&strategy.to_checksum(None)),
-        )
-        .map_err(|e| format!("gho discount rate strategy: {e}"))?;
-        DegenbotDb::apply_gho_discount_token_updated_on_conn(
-            &conn,
-            gho_token_id,
-            Some(&token.to_checksum(None)),
-        )
-        .map_err(|e| format!("gho discount token: {e}"))?;
-    }
-    Ok(())
+) -> Result<AaveCassetteSeed<'a>, String> {
+    let contracts = vec![
+        AaveContractSeed {
+            name: "POOL",
+            address: substrate.pool,
+            revision: Some(seed_revision("POOL", substrate.pool_revision)?),
+        },
+        AaveContractSeed {
+            name: "POOL_CONFIGURATOR",
+            address: substrate.configurator,
+            revision: Some(seed_revision(
+                "POOL_CONFIGURATOR",
+                substrate.configurator_revision,
+            )?),
+        },
+        AaveContractSeed {
+            name: "PRICE_ORACLE",
+            address: substrate.price_oracle,
+            revision: None,
+        },
+    ];
+    let reserves = substrate
+        .reserves
+        .iter()
+        .map(|reserve| {
+            Ok(AaveReserveSeed {
+                underlying: reserve.underlying,
+                a_token: reserve.a_token,
+                v_token: reserve.v_token,
+                a_token_revision: seed_revision("aToken", reserve.a_token_revision)?,
+                v_token_revision: seed_revision("vToken", reserve.v_token_revision)?,
+                gho_link: reserve.underlying == gho,
+                underlying_metadata: None,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let discount = match (substrate.discount_token, substrate.discount_rate_strategy) {
+        (Some(token), Some(rate_strategy)) => Some(AaveDiscountSeed {
+            token,
+            rate_strategy,
+        }),
+        _ => None,
+    };
+    Ok(AaveCassetteSeed {
+        chain_id,
+        market: AaveCassetteMarket {
+            name: &metadata.market_name,
+            address_provider,
+            gho,
+            gho_name: metadata.gho_name.as_deref(),
+            gho_symbol: metadata.gho_symbol.as_deref(),
+            gho_decimals: Some(metadata.gho_decimals),
+            bootstrap_block: ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
+        },
+        contracts,
+        cursor: AaveForwardCursor::at(anchor),
+        reserves,
+        discount,
+    })
+}
+
+/// A resolved on-chain revision as the seed's own column type: a seed states only
+/// a revision the row can hold, never a silently truncated number.
+fn seed_revision(what: &str, revision: i64) -> Result<u32, String> {
+    u32::try_from(revision)
+        .map_err(|_| format!("{what} revision {revision} does not fit the seed's column"))
 }
 
 /// Dump the seeded substrate through the case-preserving seed codec: after the
 /// substrate rows are committed and before the recorded update writes anything.
 fn write_aave_seed(database_path: &Path, seed_out: &Path) -> Result<(), String> {
-    let conn =
-        rusqlite::Connection::open(database_path).map_err(|e| format!("seed db open: {e}"))?;
-    let json = dump_aave_seed_json(&conn).map_err(|e| format!("seed dump: {e}"))?;
-    drop(conn);
+    let writer = AaveSeedWriter::open(database_path).map_err(|e| format!("seed db open: {e}"))?;
+    let json = writer.dump().map_err(|e| format!("seed dump: {e}"))?;
+    drop(writer);
     // A bare filename's parent is empty — it names the working directory, which
     // exists; only a real directory component needs creating.
     if let Some(parent) = seed_out
@@ -1092,41 +1064,10 @@ fn write_aave_seed(database_path: &Path, seed_out: &Path) -> Result<(), String> 
     Ok(())
 }
 
-/// Activate the market from metadata fetched at the capture parent, through the
-/// same substrate fn production `activate_aave_market` calls: ONE transaction,
-/// committed before the seed dump reads the rows back.
-fn activate_market_at_capture_parent(
-    database_path: &Path,
-    chain_id: i64,
-    metadata: &ActivationMetadata,
-    address_provider: alloy::primitives::Address,
-    gho: alloy::primitives::Address,
-) -> Result<i64, String> {
-    let (db, _state) =
-        DegenbotDb::open_for_writes(database_path).map_err(|e| format!("db open: {e}"))?;
-    let mut guard = db.lock();
-    let tx = guard
-        .transaction()
-        .map_err(|e| format!("activation transaction: {e}"))?;
-    let market_id = activate_aave_market_on_conn(
-        &tx,
-        chain_id,
-        &metadata.market_name,
-        &address_provider.to_checksum(None),
-        &gho.to_checksum(None),
-        metadata.gho_name.as_deref(),
-        metadata.gho_symbol.as_deref(),
-        Some(metadata.gho_decimals),
-        ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
-    )
-    .map_err(|e| format!("activate_aave_market_on_conn: {e}"))?;
-    tx.commit().map_err(|e| format!("activation commit: {e}"))?;
-    Ok(market_id)
-}
-
-/// The `--kind aave-run` flow: activate the market from metadata fetched at the
-/// capture parent, resolve + seed the warm-boot substrate at that same block,
-/// dump the seed, then run the REAL forward backfill
+/// The `--kind aave-run` flow: resolve the market's identity facts and its
+/// warm-boot substrate at the capture parent, seed the whole harness market
+/// through ONE typed transaction, dump the seed, then run the REAL forward
+/// backfill
 /// (`run_aave_backfill_on_db`) over the recording transport - all on ONE plain OS
 /// thread (the run entries block on the shared runtime and MUST NOT run inside
 /// this tool's `#[tokio::main]` context).
@@ -1153,9 +1094,7 @@ async fn record_aave_run_chunk(
         // (1) The activation's identity facts at the CAPTURE PARENT: ONE exact
         //     anchor at `from - 1` on the unrecorded side channel (a harness
         //     input, not the run's RPC surface), then the same `_at` fetch
-        //     production activation delegates to. The seed transaction is the
-        //     production substrate fn, so a recording cannot activate a market
-        //     production would not.
+        //     production activation delegates to.
         let side_channel = degenbot_core::runtime::get_runtime()
             .block_on(AlloyProvider::new(&node_uri, 3))
             .map_err(|e| format!("side-channel provider: {e}"))?;
@@ -1174,13 +1113,6 @@ async fn record_aave_run_chunk(
                 &gho,
             ))
             .map_err(|e| format!("activation metadata at {parent_block}: {e}"))?;
-        let market_id = activate_market_at_capture_parent(
-            &db_path,
-            chain_id_i64,
-            &metadata,
-            address_provider,
-            gho,
-        )?;
 
         // (2) Warm-boot substrate resolution at the same parent block, under ONE
         //     block_on on the shared runtime (this thread carries no ambient
@@ -1199,19 +1131,27 @@ async fn record_aave_run_chunk(
             .await
         })?;
 
-        // (3) The substrate rows (the loop's warm boot then finds POOL +
-        //     POOL_CONFIGURATOR + the span's assets, the cursor pins the run's
-        //     fetch window to the recorded span, and the discount facts let a
-        //     refresh resolve), then the seed dump — the rows a replay restores.
-        seed_aave_substrate(
-            &db_path,
-            chain_id_i64,
-            market_id,
-            &substrate,
-            gho,
-            from_block,
-            &anchor.hash().to_string(),
-        )?;
+        // (3) ONE typed transaction over the whole harness market: production's
+        //     activation substrate (the same fn `activate_aave_market` calls), the
+        //     warm-boot contract rows the loop's boot reads, the span's reserves,
+        //     the discount facts a refresh resolves against, and the exact `Forward`
+        //     claim that pins the run's fetch window to the recorded span. Then the
+        //     seed dump — the rows a replay restores.
+        let market_id = {
+            let writer =
+                AaveCassetteSeedWriter::open(&db_path).map_err(|e| format!("db open: {e}"))?;
+            let seed = build_cassette_seed(
+                chain_id_i64,
+                anchor,
+                &metadata,
+                &substrate,
+                address_provider,
+                gho,
+            )?;
+            writer
+                .seed(&seed)
+                .map_err(|e| format!("cassette seed: {e}"))?
+        };
         if let Some(seed_out) = seed_out.as_deref() {
             write_aave_seed(&db_path, seed_out)?;
         }
@@ -1421,7 +1361,7 @@ async fn main() -> ExitCode {
 mod tests {
     use super::*;
 
-    use alloy::primitives::{address, keccak256, Address};
+    use alloy::primitives::{address, b256, keccak256, Address};
     use degenbot_rpc::offline::OfflineProvider;
 
     const ADDRESS_PROVIDER: Address = address!("2f39d218133afab8f2b819b1066c7e434ad94e9e");
@@ -1539,7 +1479,7 @@ mod tests {
         );
     }
 
-    /// The pool lane's seed states the origin the forward driver resumes from,
+    /// The pool lane's seed states the position the forward driver resumes from,
     /// so a recording starts where a replay does.
     #[test]
     fn the_pool_lane_seeds_a_forward_cursor() {
@@ -1547,21 +1487,21 @@ mod tests {
         let path = dir.path().join("pool-seed.db");
         seed_pool_update_db(&path, 1, POOL, FROM).unwrap();
 
-        let conn = rusqlite::Connection::open(&path).unwrap();
-        let (marker, origin, active): (Option<i64>, Option<String>, i64) = conn
-            .query_row(
-                "SELECT last_update_block, cursor_origin, active FROM exchanges",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(marker, Some(i64::try_from(PARENT).unwrap()));
+        let (reader, _state) = DegenbotDb::open(&path).unwrap();
+        let exchange = reader
+            .fetch_exchange_by_name(1, "uniswap_v3")
+            .unwrap()
+            .expect("the seed creates the exchange the run resolves its pools under");
         assert_eq!(
-            origin.as_deref(),
-            Some("forward"),
-            "the recorded run resumes one block past a Forward claim"
+            exchange.last_update_block,
+            Some(i64::try_from(PARENT).unwrap()),
+            "the recorded run resumes one block past the pinned span's parent"
         );
-        assert_eq!(active, 1);
+        assert!(
+            exchange.active,
+            "an unactivated exchange is never backfilled"
+        );
+        assert_eq!(exchange.factory, POOL);
     }
 
     /// The pool lane's run is the numeric-target forward run the replay suites
@@ -1766,25 +1706,40 @@ mod tests {
         assert!(error.contains("pair ONE seed"), "{error}");
     }
 
-    /// A harness DB carrying one activated market — the substrate a seed dumps,
-    /// built without any RPC.
-    fn activated_seed_db(path: &Path) {
-        let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
-        let mut guard = db.lock();
-        let tx = guard.transaction().unwrap();
-        activate_aave_market_on_conn(
-            &tx,
-            1,
-            "Aave Ethereum Market",
-            "0x2f39d218133afab8f2b819b1066c7e434ad94e9e",
-            "0x40d16fc0246ad3160ccc09b8d0d3a2cd28ae6c2f",
-            Some("Gho Token"),
-            Some("GHO"),
-            Some(18),
-            ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
-        )
-        .unwrap();
-        tx.commit().unwrap();
+    /// A harness DB carrying one cassette-seeded market — the substrate a seed
+    /// dumps, built without any RPC.
+    fn cassette_seed_db(path: &Path) {
+        let writer = AaveCassetteSeedWriter::open(path).unwrap();
+        writer
+            .seed(&AaveCassetteSeed {
+                chain_id: 1,
+                market: AaveCassetteMarket {
+                    name: "Aave Ethereum Market",
+                    address_provider: ADDRESS_PROVIDER,
+                    gho: GHO,
+                    gho_name: Some("Gho Token"),
+                    gho_symbol: Some("GHO"),
+                    gho_decimals: Some(18),
+                    bootstrap_block: ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
+                },
+                contracts: vec![AaveContractSeed {
+                    name: "POOL",
+                    address: POOL,
+                    revision: Some(9),
+                }],
+                cursor: AaveForwardCursor::at(
+                    ChainAnchor::new(
+                        1,
+                        PARENT,
+                        b256!("0x6666666666666666666666666666666666666666666666666666666666666666"),
+                        b256!("0x7777777777777777777777777777777777777777777777777777777777777777"),
+                    )
+                    .unwrap(),
+                ),
+                reserves: Vec::new(),
+                discount: None,
+            })
+            .unwrap();
     }
 
     /// The offline seed gate end to end, on the PRODUCTION schema: a seed dumped
@@ -1794,7 +1749,7 @@ mod tests {
     fn the_seed_gate_accepts_a_restored_seed_and_refuses_drift() {
         let dir = tempfile::TempDir::new().unwrap();
         let db_path = dir.path().join("seed-source.db");
-        activated_seed_db(&db_path);
+        cassette_seed_db(&db_path);
         let seed_path = dir.path().join("seed.json");
         write_aave_seed(&db_path, &seed_path).unwrap();
         let committed = std::fs::read_to_string(&seed_path).unwrap();
@@ -1847,7 +1802,7 @@ mod tests {
     fn a_bare_seed_filename_writes_without_creating_a_parent() {
         let dir = tempfile::TempDir::new().unwrap();
         let db_path = dir.path().join("seed-source.db");
-        activated_seed_db(&db_path);
+        cassette_seed_db(&db_path);
 
         let bare = PathBuf::from(format!("aave-seed-probe-{}.json", std::process::id()));
         assert_eq!(

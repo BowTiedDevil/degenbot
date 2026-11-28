@@ -1,7 +1,7 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a-M1.7h; the remaining M1.7 Aave fixture-tool and facade/bench writers, and M1.8, and M2, pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7h `JO7KI6`.) Builds on
+**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a-M1.7j; the remaining M1.7 work converts `generate_evm_oracle_captures` and the facade `updater_replay_bench`, and M1.8, and M2, pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7j `JGECLB`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
@@ -31,9 +31,31 @@ with no shims. M1.7h moved exchange and pool-manager configuration to one typed 
 in one transaction, creates exchanges at a `cold_boot` start with no marker, and activates them
 through a cursor state machine that keeps a resumable claim and refuses ambiguous or inconsistent
 progress instead of resetting it — with the three raw configuration functions retired and the
-fixtures' direct origin SQL gone. What remains of milestone one: the rest of **M1.7** converts the
-Aave fixture tools its cards name and the facade benches; **M1.8** deletes the raw production API
-and closes the milestone-one gates.
+fixtures' direct origin SQL gone. M1.7i moved the Aave fixture generators' synthetic market setup
+into one typed capability: `AaveSeedWriter` owns a write handle and the shared maintenance hold
+and states the ACTIVE market row, the bootstrap stamp, the warm-boot contract rows, the reserve set
+with its revisions and GHO link, and the exact `Forward` claim in one transaction, refusing an
+anchor from a chain other than the market's own and proving the stored
+`(height, hash, forward)` triple by read-back. It compiles only under the fixture `sql-ledger`
+lane, so no production build carries a synthetic-market door. M1.7j converted the cassette
+recorder to the same shape: its seed gate restores and re-exports a committed seed through
+`AaveSeedWriter`'s transactional codec doors and claims a restored market's exact `Forward`
+position through a typed claim that validates the RESTORED row's own chain; its pool lane creates
+and activates the exchange through a `sql-ledger`-gated `ExchangeConfigWriter` forward seed that
+proves its stored triple; and its Aave harness market — activation through production's own
+substrate, the warm boot, the reserves, the GHO discount facts, and the exact cursor — is one
+typed fixture value seeded in one transaction by `degenbot-aave`'s default-OFF `fixture-seed`
+capability. The last raw fixture helper, `forward::set_forward_cursor`, is deleted, so the
+recorder performs no fixture SQL, fixture connection, lock, or transaction; the write-capable
+handles it opens supply the typed drivers and nothing else. Real backfill still runs on
+`run_aave_backfill_on_db` and `run_pool_backfill_on_db` and the typed chunk writers, and the
+committed seed, cassette, and delta bytes are unchanged — an offline restore/re-export and
+cassette replay reproduce them, and a live re-record reproduces the committed seed byte-for-byte.
+None of this retires a production door: production activation and its raw `_on_conn` substrate,
+the seed codec functions, and the general raw production API remain **M1.8** work. What remains of
+milestone one: the rest of **M1.7** converts `generate_evm_oracle_captures` and the facade's
+`updater_replay_bench`; **M1.8** deletes the raw production API and closes the milestone-one
+gates.
 
 Continuous sync is the only part of this record outside milestone one: D5 (exact one-block
 progress with bounded evidence), D6 (recovery evidence bounded by the finalized watermark), the
