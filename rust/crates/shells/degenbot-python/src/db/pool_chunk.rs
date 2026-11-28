@@ -8,9 +8,10 @@
 //! therefore cannot land separately, and an empty batch still advances through an
 //! empty chunk instead of leaving the exchange at an older height.
 //!
-//! The apply closures use only the core's `upsert_*_on_conn` writers, so no handle
-//! is re-locked and no standalone stamp exists to write a cursor outside a chunk.
-//! `py.detach()` wraps the whole run (no `GIL` held during the database work).
+//! The apply closures write only through the chunk's typed `PoolChunkApply`, so no
+//! handle is re-locked, no SQL crosses the boundary, and no standalone stamp
+//! exists to write a cursor outside a chunk. `py.detach()` wraps the whole run
+//! (no `GIL` held during the database work).
 
 use std::path::PathBuf;
 
@@ -75,15 +76,8 @@ pub(crate) fn db_apply_v2_pool_chunk(
             &chunk.projection,
             chunk.evidence,
             &chunk.request,
-            |transaction| {
-                DegenbotDb::upsert_v2_pools_on_conn(
-                    transaction,
-                    chain_id,
-                    &kind,
-                    exchange_id,
-                    fee_denominator,
-                    &rust_rows,
-                )
+            |apply| {
+                apply.upsert_v2_pools(chain_id, &kind, exchange_id, fee_denominator, &rust_rows)
             },
         ))
     })
@@ -130,15 +124,8 @@ pub(crate) fn db_apply_v3_pool_chunk(
             &chunk.projection,
             chunk.evidence,
             &chunk.request,
-            |transaction| {
-                DegenbotDb::upsert_v3_pools_on_conn(
-                    transaction,
-                    chain_id,
-                    &kind,
-                    exchange_id,
-                    fee_denominator,
-                    &rust_rows,
-                )
+            |apply| {
+                apply.upsert_v3_pools(chain_id, &kind, exchange_id, fee_denominator, &rust_rows)
             },
         ))
     })
@@ -187,15 +174,7 @@ pub(crate) fn db_apply_v4_pool_chunk(
             &chunk.projection,
             chunk.evidence,
             &chunk.request,
-            |transaction| {
-                DegenbotDb::upsert_v4_pools_on_conn(
-                    transaction,
-                    chain_id,
-                    &manager,
-                    fee_denominator,
-                    &rust_rows,
-                )
-            },
+            |apply| apply.upsert_v4_pools(chain_id, &manager, fee_denominator, &rust_rows),
         ))
     })
 }
@@ -231,7 +210,7 @@ pub(crate) fn db_advance_pool_cursor(
             &chunk.projection,
             chunk.evidence,
             &chunk.request,
-            |_transaction| Ok::<(), DbError>(()),
+            |_apply| Ok::<(), DbError>(()),
         ))
     })
 }

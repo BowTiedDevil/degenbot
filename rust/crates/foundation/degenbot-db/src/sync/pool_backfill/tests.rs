@@ -13,7 +13,9 @@ use std::time::Duration;
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
-use super::{run_pool_chunk, PoolBackfillWriter, PoolChunkError, PoolChunkEvidence};
+use super::{
+    run_pool_chunk, PoolBackfillWriter, PoolChunkApply, PoolChunkError, PoolChunkEvidence,
+};
 use crate::sync::backfill::BackfillCommitError;
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
 use crate::sync::lifecycle::{CursorOrigin, Lifecycle, Mode, StopReason};
@@ -168,6 +170,13 @@ fn committed_state(conn: &Connection) -> String {
     .join("\n")
 }
 
+/// The chunk's own transaction, reached through this module tree's privacy so a
+/// rollback probe can tamper with the state the commit revalidates and still
+/// observe what a driver's apply observes.
+fn raw<'tx>(apply: &PoolChunkApply<'tx>) -> &'tx Connection {
+    apply.transaction
+}
+
 fn apply_token(conn: &Connection, token_id: i64) {
     conn.execute(
         "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) \
@@ -217,8 +226,8 @@ fn mixed_initial_heights_commit_to_one_common_end() {
         .unwrap()
         .commit(
             &mut conn,
-            |transaction| {
-                apply_token(transaction, 1);
+            |apply| {
+                apply_token(raw(apply), 1);
                 Ok(())
             },
             1_500,
@@ -282,7 +291,7 @@ fn a_cold_boot_exchange_starts_at_block_one_and_commits_forward() {
     writer
         .chunk(PoolChunkEvidence::new(10).starting(exchange(&db, 1), 1))
         .unwrap()
-        .commit(&mut conn, |_transaction| Ok(()), 1_100)
+        .commit(&mut conn, |_apply| Ok(()), 1_100)
         .unwrap();
 
     assert_eq!(
@@ -317,7 +326,7 @@ fn an_empty_relational_apply_still_advances_every_cursor() {
                 .starting(exchange(&db, 2), 901),
         )
         .unwrap()
-        .commit(&mut conn, |_transaction| Ok(()), 1_500)
+        .commit(&mut conn, |_apply| Ok(()), 1_500)
         .unwrap();
 
     assert_eq!(committed.records().len(), 2);
@@ -358,7 +367,7 @@ fn a_moved_per_scope_mirror_refuses_before_the_apply() {
     let error = chunk
         .commit(
             &mut conn,
-            |_transaction| {
+            |_apply| {
                 applied.set(true);
                 Ok(())
             },
@@ -410,9 +419,9 @@ fn a_mirror_moved_during_the_apply_rolls_back_every_exchange() {
     let error = chunk
         .commit(
             &mut conn,
-            |transaction| {
-                apply_token(transaction, 3);
-                transaction
+            |apply| {
+                apply_token(raw(apply), 3);
+                raw(apply)
                     .execute(
                         "UPDATE updater_run_registry SET cursor = 399 \
                          WHERE projection_key = 'pool-exchange:1:1'",
@@ -469,7 +478,7 @@ fn a_superseded_run_identity_rolls_back_without_applying() {
     let error = chunk
         .commit(
             &mut conn,
-            |_transaction| {
+            |_apply| {
                 applied.set(true);
                 Ok(())
             },
@@ -520,7 +529,7 @@ fn a_replaced_fence_in_one_scope_rolls_back_every_exchange() {
     let error = chunk
         .commit(
             &mut conn,
-            |_transaction| {
+            |_apply| {
                 applied.set(true);
                 Ok(())
             },
@@ -563,8 +572,8 @@ fn a_fence_replaced_during_the_apply_rolls_back_every_exchange() {
     let error = chunk
         .commit(
             &mut conn,
-            |transaction| {
-                apply_token(transaction, 8);
+            |apply| {
+                apply_token(raw(apply), 8);
                 std::fs::remove_file(&path).unwrap();
                 std::fs::OpenOptions::new()
                     .create(true)
@@ -617,7 +626,7 @@ fn one_exchange_marker_move_rolls_back_every_exchange() {
     let error = chunk
         .commit(
             &mut conn,
-            |_transaction| {
+            |_apply| {
                 applied.set(true);
                 Ok(())
             },
@@ -668,9 +677,9 @@ fn a_marker_moved_during_the_apply_rolls_back_the_other_exchange() {
     let error = chunk
         .commit(
             &mut conn,
-            |transaction| {
-                apply_token(transaction, 9);
-                transaction
+            |apply| {
+                apply_token(raw(apply), 9);
+                raw(apply)
                     .execute(
                         "UPDATE exchanges SET last_update_block = 3_999 WHERE id = 2",
                         [],
@@ -711,7 +720,7 @@ fn a_multi_scope_stop_finishes_every_record_and_releases_every_fence() {
                 .starting(exchange(&db, 2), 1),
         )
         .unwrap()
-        .commit(&mut conn, |_transaction| Ok(()), 1_500)
+        .commit(&mut conn, |_apply| Ok(()), 1_500)
         .unwrap();
 
     let records = writer
@@ -1135,12 +1144,12 @@ fn disjoint_pool_runs_proceed_independently() {
     first
         .chunk(PoolChunkEvidence::new(20).starting(exchange(&db, 1), 1))
         .unwrap()
-        .commit(&mut conn, |_transaction| Ok(()), 1_500)
+        .commit(&mut conn, |_apply| Ok(()), 1_500)
         .unwrap();
     second
         .chunk(PoolChunkEvidence::new(7_010).starting(exchange(&db, 2), 7_001))
         .unwrap()
-        .commit(&mut conn, |_transaction| Ok(()), 1_600)
+        .commit(&mut conn, |_apply| Ok(()), 1_600)
         .unwrap();
 
     assert_eq!(exchange_row(&conn, 1).1, Some(20));
@@ -1174,7 +1183,7 @@ fn a_second_chunk_resumes_every_scope_from_the_committed_marker() {
                 .starting(exchange(&db, 2), 51),
         )
         .unwrap()
-        .commit(&mut conn, |_transaction| Ok(()), 1_100)
+        .commit(&mut conn, |_apply| Ok(()), 1_100)
         .unwrap();
     assert_eq!(writer.cursor(&exchange(&db, 1)).unwrap().height(), Some(60));
 
@@ -1186,9 +1195,7 @@ fn a_second_chunk_resumes_every_scope_from_the_committed_marker() {
         )
         .unwrap();
 
-    resumed
-        .commit(&mut conn, |_transaction| Ok(()), 1_200)
-        .unwrap();
+    resumed.commit(&mut conn, |_apply| Ok(()), 1_200).unwrap();
 
     assert_eq!(exchange_row(&conn, 1).1, Some(70));
     assert_eq!(exchange_row(&conn, 2).1, Some(70));
@@ -1397,7 +1404,7 @@ fn acquisition_mirrors_a_null_marker_as_no_position() {
     writer
         .chunk(PoolChunkEvidence::new(10).starting(exchange(&db, 1), 1))
         .unwrap()
-        .commit(&mut conn, |_transaction| Ok(()), 1_500)
+        .commit(&mut conn, |_apply| Ok(()), 1_500)
         .unwrap();
     assert_eq!(exchange_row(&conn, 1).1, Some(10));
 }
@@ -1432,8 +1439,8 @@ fn a_typed_apply_refusal_keeps_its_own_error_and_rolls_back_every_exchange() {
         .unwrap()
         .commit_with(
             &mut conn,
-            |transaction| {
-                apply_token(transaction, 1);
+            |apply| {
+                apply_token(raw(apply), 1);
                 Err(DriverRefusal::VerificationFailed(810))
             },
             1_200,
@@ -1481,8 +1488,8 @@ fn one_scope_chunk_commits_its_rows_and_cursor_together() {
         &projection,
         PoolChunkEvidence::new(900).starting(projection.clone(), 1),
         &request(1_000),
-        |transaction| {
-            apply_token(transaction, 7);
+        |apply| {
+            apply_token(raw(apply), 7);
             Ok::<(), DbError>(())
         },
     )
@@ -1521,7 +1528,7 @@ fn an_empty_chunk_advances_the_cursor_alone() {
         &projection,
         PoolChunkEvidence::new(900).starting(projection.clone(), 1),
         &request(1_000),
-        |_transaction| Ok::<(), DbError>(()),
+        |_apply| Ok::<(), DbError>(()),
     )
     .unwrap();
 
@@ -1548,8 +1555,8 @@ fn a_refused_apply_rolls_every_row_back_and_records_the_failure() {
         &projection,
         PoolChunkEvidence::new(900).starting(projection.clone(), 1),
         &request(1_000),
-        |transaction| {
-            apply_token(transaction, 7);
+        |apply| {
+            apply_token(raw(apply), 7);
             Err::<(), DbError>(refusal)
         },
     )
@@ -1595,7 +1602,7 @@ fn a_refused_chunk_validation_records_its_terminal_outcome() {
         &projection,
         PoolChunkEvidence::new(500).starting(projection.clone(), 499),
         &request(1_000),
-        |_transaction| {
+        |_apply| {
             applied.set(true);
             Ok::<(), DbError>(())
         },
@@ -1639,8 +1646,8 @@ fn a_second_forward_chunk_runs_after_a_clean_one() {
         &projection,
         PoolChunkEvidence::new(10).starting(projection.clone(), 1),
         &request(1_000),
-        |transaction| {
-            apply_token(transaction, 7);
+        |apply| {
+            apply_token(raw(apply), 7);
             Ok::<(), DbError>(())
         },
     )
@@ -1650,8 +1657,8 @@ fn a_second_forward_chunk_runs_after_a_clean_one() {
         &projection,
         PoolChunkEvidence::new(20).starting(projection.clone(), 11),
         &request(2_000),
-        |transaction| {
-            apply_token(transaction, 8);
+        |apply| {
+            apply_token(raw(apply), 8);
             Ok::<(), DbError>(())
         },
     )
@@ -1683,7 +1690,7 @@ fn a_non_file_handle_is_refused_before_any_fence() {
         &projection,
         PoolChunkEvidence::new(10).starting(projection.clone(), 1),
         &request(1_000),
-        |_transaction| Ok::<(), DbError>(()),
+        |_apply| Ok::<(), DbError>(()),
     )
     .unwrap_err();
 
@@ -1712,7 +1719,7 @@ fn a_handle_for_another_database_is_refused() {
         &projection,
         PoolChunkEvidence::new(10).starting(projection.clone(), 1),
         &request(1_000),
-        |_transaction| Ok::<(), DbError>(()),
+        |_apply| Ok::<(), DbError>(()),
     )
     .unwrap_err();
 
@@ -1779,9 +1786,9 @@ fn a_stop_that_finds_a_successor_reports_it_and_leaves_the_chunk_committed() {
         &projection,
         PoolChunkEvidence::new(900).starting(projection.clone(), 1),
         &request(1_000),
-        |transaction| {
-            apply_token(transaction, 7);
-            transaction
+        |apply| {
+            apply_token(raw(apply), 7);
+            raw(apply)
                 .execute_batch(SUCCESSOR_TAKES_THE_RECORD)
                 .map_err(DbError::Sqlite)
         },
@@ -1824,9 +1831,9 @@ fn an_apply_that_moves_the_record_rolls_back_and_records_the_failure() {
         &projection,
         PoolChunkEvidence::new(900).starting(projection.clone(), 1),
         &request(1_000),
-        |transaction| {
-            apply_token(transaction, 7);
-            transaction
+        |apply| {
+            apply_token(raw(apply), 7);
+            raw(apply)
                 .execute_batch(
                     "UPDATE updater_run_registry                      SET run_id = run_id + 1, writer_epoch = writer_epoch + 1",
                 )

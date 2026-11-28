@@ -8,5 +8,12 @@ retries = 0
 # Mark anything over 10s as slow; over 20s (2x) fail it so regressions are visible.
 slow-timeout = { period = "10s", terminate-after = 2 }
 
+# The committed Aave wave-4 golden replay measured ~20s on a warm isolated
+# target (19.9s on the pristine tree), so the 20s default bound fails a replay
+# that reproduces its goldens unchanged. Keep the 10s slow mark; allow 60s.
+[[profile.ci.overrides]]
+filter = 'test(wave4_upgrade_span_replays_to_the_committed_goldens)'
+slow-timeout = { period = "10s", terminate-after = 6 }
+
 [profile.ci.junit]
 path = "nextest-ci.junit.xml"

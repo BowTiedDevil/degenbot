@@ -45,8 +45,8 @@ pub use fetch::{
     DecodedPoolCreated, LiquidityLogSource, PoolFamily,
 };
 pub use run::{
-    apply_chunk_relations_on_conn, map_pool_creation, run_pool_update, run_pool_update_on_db,
-    ChunkInputs, ChunkProgress, ChunkWriteReport, MapError, NoProgress, PlannedLiquidityMap,
+    apply_chunk_relations, map_pool_creation, run_pool_update, run_pool_update_on_db, ChunkInputs,
+    ChunkProgress, ChunkWriteReport, MapError, NoProgress, PlannedLiquidityMap,
     PoolCreationToWrite, PreVerifiedLiquidity, ProgressSink, RunError, RunTerminal, UpdateReport,
 };
 pub use spec::{load_active_exchange_specs, ExchangeSpec, RpcFeeCall};

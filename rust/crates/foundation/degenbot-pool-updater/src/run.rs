@@ -11,7 +11,7 @@
 //! - the decoded chunk inputs ([`ChunkInputs`]) and the per-pool planned maps
 //!   ([`PlannedLiquidityMap`], [`PreVerifiedLiquidity`]) the read pass computes
 //!   BEFORE the chunk's transaction opens,
-//! - [`apply_chunk_relations_on_conn`], the relational half of a chunk: pool
+//! - [`apply_chunk_relations`], the relational half of a chunk: pool
 //!   upserts + V3/V4 liquidity applies on the caller's transaction,
 //! - [`compute_preverified_liquidity`] and [`verify_precomputed_maps`], the
 //!   read pass and the on-chain-truth gate that runs with no lock held,
@@ -74,7 +74,7 @@ use std::time::{Duration, Instant};
 
 use alloy::primitives::{Address, B256};
 use degenbot_core::errors::ProviderError;
-use degenbot_db::sync::{StopReason, SyncError};
+use degenbot_db::sync::{PoolChunkApply, StopReason, SyncError};
 use degenbot_db::{
     derive_liquidity_delta_from_computed, ComputedLiquidityUpdate, DegenbotDb, LiquidityDelta,
     LiquidityUpdateEvent, V2PoolRowInput, V3PoolRowInput, V4PoolRowInput,
@@ -84,7 +84,6 @@ use degenbot_rpc::block_target::{BlockTargetError, BlockTargetRequest};
 use degenbot_rpc::chain_evidence::ChainEvidenceError;
 use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
 use degenbot_rpc::provider::AlloyProvider;
-use rusqlite::Connection;
 
 use crate::backfill::{PoolBackfillReport, PoolBackfillSpec};
 use crate::verify::{gate_liquidity_map_on_chain, LiquidityDivergence};
@@ -220,7 +219,7 @@ pub enum PoolCreationToWrite {
 }
 
 /// The decoded chunk data the driver built from RPC — the input to
-/// [`apply_chunk_relations_on_conn`]. Carries NO RPC handle (the fetches
+/// [`apply_chunk_relations`]. Carries NO RPC handle (the fetches
 /// already happened); the apply writes it all under ONE transaction.
 #[derive(Debug, Default)]
 pub struct ChunkInputs {
@@ -279,7 +278,7 @@ pub struct PreVerifiedLiquidity {
     pub v4: HashMap<String, PlannedLiquidityMap>,
 }
 
-/// What [`apply_chunk_relations_on_conn`] wrote in the chunk.
+/// What [`apply_chunk_relations`] wrote in the chunk.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ChunkWriteReport {
     /// V2/V3/V4 pool-creation rows upserted.
@@ -403,8 +402,9 @@ pub fn map_pool_creation(
 }
 
 /// The relational half of one chunk: the pool-creation upserts and the V3/V4
-/// liquidity applies, written under the ONE borrowed [`Connection`] (the
-/// chunk's `Transaction`) with no stamp and no cursor write.
+/// liquidity applies, written through the chunk's typed [`PoolChunkApply`]
+/// (the `Transaction` the capability hands the apply) with no stamp and no
+/// cursor write.
 ///
 /// This is the chunk-atomicity invariant's enforcement point: every relational
 /// write of the chunk goes through here on ONE connection, and the caller's
@@ -447,8 +447,8 @@ pub fn map_pool_creation(
 ///
 /// Returns [`DbError`](degenbot_db::DbError) on any write/query failure - the
 /// caller drops the `Transaction` (rollback) on `Err`.
-pub fn apply_chunk_relations_on_conn(
-    conn: &Connection,
+pub fn apply_chunk_relations(
+    apply: &PoolChunkApply<'_>,
     chain_id: i64,
     specs_to_update: &[ExchangeSpec],
     inputs: &ChunkInputs,
@@ -458,8 +458,8 @@ pub fn apply_chunk_relations_on_conn(
     let mut report = ChunkWriteReport::default();
 
     // 1. Pool creations - group by (exchange_id, family) + upsert per batch.
-    upsert_pool_creations_on_conn(
-        conn,
+    upsert_pool_creations(
+        apply,
         chain_id,
         specs_to_update,
         &inputs.pool_creations,
@@ -487,12 +487,12 @@ pub fn apply_chunk_relations_on_conn(
             let delta = if plan.is_new_pool {
                 keyed =
                     plan.delta
-                        .with_pool_id(chunk_new_v3_pool_id(conn, chain_id, *pool_address)?);
+                        .with_pool_id(chunk_new_v3_pool_id(apply, chain_id, *pool_address)?);
                 &keyed
             } else {
                 &plan.delta
             };
-            DegenbotDb::persist_v3_liquidity_delta_on_conn(conn, delta)?;
+            apply.persist_v3_liquidity_delta(delta)?;
             report.liquidity_apply_count += 1;
             continue;
         }
@@ -508,7 +508,7 @@ pub fn apply_chunk_relations_on_conn(
         // The no-plan fallback seam (the atomicity contract's `run_chunk`):
         // the row exists - the upsert above created it - so the dirty compute
         // over the just-upserted empty row is the whole map.
-        let pool = DegenbotDb::fetch_pool_by_address_on_conn(conn, *pool_address, chain_id)?;
+        let pool = apply.pool_row(*pool_address, chain_id)?;
         let in_scope = pool
             .as_ref()
             .and_then(|r| specs_to_update.iter().find(|s| s.id == r.exchange_id))
@@ -521,18 +521,14 @@ pub fn apply_chunk_relations_on_conn(
         // EMPTY row, so the dirty read (the touched keys' rows) is the whole
         // read and the delta is the whole write set. Byte-equal to the plan's
         // derivation (same empty base, same events, same spacing).
-        let Some(delta) = DegenbotDb::compute_v3_liquidity_delta_on_conn(
-            conn,
-            chain_id,
-            &pool_address.to_checksum(None),
-            events,
-        )?
+        let Some(delta) =
+            apply.compute_v3_liquidity_delta(chain_id, &pool_address.to_checksum(None), events)?
         else {
             report.decode_compute_time += compute_started.elapsed();
             continue;
         };
         report.decode_compute_time += compute_started.elapsed();
-        DegenbotDb::persist_v3_liquidity_delta_on_conn(conn, &delta)?;
+        apply.persist_v3_liquidity_delta(&delta)?;
         report.liquidity_apply_count += 1;
     }
 
@@ -547,7 +543,7 @@ pub fn apply_chunk_relations_on_conn(
             let keyed;
             let delta = if plan.is_new_pool {
                 keyed = plan.delta.with_pool_id(chunk_new_v4_pool_id(
-                    conn,
+                    apply,
                     pool_hash,
                     inputs.pool_manager_chain,
                 )?);
@@ -555,7 +551,7 @@ pub fn apply_chunk_relations_on_conn(
             } else {
                 &plan.delta
             };
-            DegenbotDb::persist_v4_liquidity_delta_on_conn(conn, delta)?;
+            apply.persist_v4_liquidity_delta(delta)?;
             report.liquidity_apply_count += 1;
             continue;
         }
@@ -569,18 +565,14 @@ pub fn apply_chunk_relations_on_conn(
         let compute_started = Instant::now();
         // The fallback seam's dirty compute (the V4 mirror of the V3 arm
         // above).
-        let Some(delta) = DegenbotDb::compute_v4_liquidity_delta_on_conn(
-            conn,
-            pool_hash,
-            inputs.pool_manager_chain,
-            events,
-        )?
+        let Some(delta) =
+            apply.compute_v4_liquidity_delta(pool_hash, inputs.pool_manager_chain, events)?
         else {
             report.decode_compute_time += compute_started.elapsed();
             continue;
         };
         report.decode_compute_time += compute_started.elapsed();
-        DegenbotDb::persist_v4_liquidity_delta_on_conn(conn, &delta)?;
+        apply.persist_v4_liquidity_delta(&delta)?;
         report.liquidity_apply_count += 1;
     }
 
@@ -595,8 +587,8 @@ pub fn apply_chunk_relations_on_conn(
 /// bound to the chunk's transaction. V2 + Aerodrome V2 share the V2 row shape;
 /// V3 (incl. Aerodrome V3) + V4 are distinct. Pools for exchanges not in the
 /// chunk's in-scope set are skipped (defensive — the fetch phase filters too).
-fn upsert_pool_creations_on_conn(
-    conn: &Connection,
+fn upsert_pool_creations(
+    apply: &PoolChunkApply<'_>,
     chain_id: i64,
     specs_to_update: &[ExchangeSpec],
     pool_creations: &[PoolCreationToWrite],
@@ -637,33 +629,18 @@ fn upsert_pool_creations_on_conn(
         }
     }
     for (exchange_id, (kind, fee_denominator, rows)) in v2_by_exchange {
-        DegenbotDb::upsert_v2_pools_on_conn(
-            conn,
-            chain_id,
-            &kind,
-            exchange_id,
-            fee_denominator,
-            &rows,
-        )?;
+        apply.upsert_v2_pools(chain_id, &kind, exchange_id, fee_denominator, &rows)?;
         report.pools_written += rows.len();
     }
     for (exchange_id, (kind, fee_denominator, rows)) in v3_by_exchange {
-        DegenbotDb::upsert_v3_pools_on_conn(
-            conn,
-            chain_id,
-            &kind,
-            exchange_id,
-            fee_denominator,
-            &rows,
-        )?;
+        apply.upsert_v3_pools(chain_id, &kind, exchange_id, fee_denominator, &rows)?;
         report.pools_written += rows.len();
     }
     for (exchange_id, (_, _, rows)) in v4_by_exchange {
         // V4 upserts `uniswap_v4_pools` keyed by the manager address (the
         // spec's `factory`), so the collected kind and denominator go unread:
         // V4 is `uniswap_v4` only, at the protocol's `1_000_000` denominator.
-        DegenbotDb::upsert_v4_pools_on_conn(
-            conn,
+        apply.upsert_v4_pools(
             chain_id,
             &specs_to_update
                 .iter()
@@ -679,7 +656,7 @@ fn upsert_pool_creations_on_conn(
 }
 
 /// Extract the `exchange_id` from a [`PoolCreationToWrite`] (a small helper
-/// to keep the in-scope lookup in [`apply_chunk_relations_on_conn`] readable).
+/// to keep the in-scope lookup in [`apply_chunk_relations`] readable).
 fn exchange_id_of(creation: &PoolCreationToWrite) -> i64 {
     match creation {
         PoolCreationToWrite::V2 { exchange_id, .. }
@@ -731,11 +708,12 @@ fn in_scope_v4_creation_tick_spacing(
 /// plan's delta persists under (the plan itself carries the sentinel 0: no row
 /// existed when it was computed).
 fn chunk_new_v3_pool_id(
-    conn: &Connection,
+    apply: &PoolChunkApply<'_>,
     chain_id: i64,
     pool_address: Address,
 ) -> Result<i64, degenbot_db::DbError> {
-    DegenbotDb::fetch_pool_by_address_on_conn(conn, pool_address, chain_id)?
+    apply
+        .pool_row(pool_address, chain_id)?
         .map(|row| row.id)
         .ok_or_else(|| {
             degenbot_db::DbError::Decode(format!(
@@ -747,11 +725,12 @@ fn chunk_new_v3_pool_id(
 /// The V4 twin of [`chunk_new_v3_pool_id`]: the `managed_pools.id` this
 /// chunk's V4 upsert assigned.
 fn chunk_new_v4_pool_id(
-    conn: &Connection,
+    apply: &PoolChunkApply<'_>,
     pool_hash: &str,
     pool_manager_chain: i64,
 ) -> Result<i64, degenbot_db::DbError> {
-    DegenbotDb::fetch_v4_pool_update_state_on_conn(conn, pool_hash, pool_manager_chain)?
+    apply
+        .v4_pool_update_state(pool_hash, pool_manager_chain)?
         .map(|state| state.pool_id)
         .ok_or_else(|| {
             degenbot_db::DbError::Decode(format!(
@@ -1257,17 +1236,11 @@ mod tests {
     use crate::verify::LiquidityDivergence;
     use alloy::primitives::{I256, U256 as U256P};
     use degenbot_db::sql_ledger::LedgerDb;
+    use degenbot_db::sync::{run_pool_chunk, Mode, PoolChunkEvidence, ProjectionId, RunStart};
     use degenbot_db::DegenbotDb;
     use degenbot_decoders::pool_created_decoder::AERODROME_V3_POOL_CREATED_TOPIC;
     use std::sync::atomic::Ordering;
     use tempfile::TempDir;
-
-    /// An in-memory writeable DB with the head schema (the chunk-writer's
-    /// substrate). Mirrors the discovery tests' `write_db` helper.
-    fn write_db() -> DegenbotDb {
-        let (db, _state) = DegenbotDb::open_for_writes(Path::new(":memory:")).unwrap();
-        db
-    }
 
     /// The progress estimate spans the run's actual range (not the chain
     /// tip) and saturates at 100 on the final chunk.
@@ -1325,6 +1298,42 @@ mod tests {
     /// SQL-branch tests below take turns.
     static LEDGER_SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// Drive one forward chunk through the production boundary: the ledger's
+    /// exchange scope, its fence and run, and the caller's relational apply
+    /// through the chunk's typed `PoolChunkApply`, returning what it reported.
+    fn run_apply_chunk<R, F>(
+        db: &DegenbotDb,
+        path: &Path,
+        chain_id: i64,
+        exchange_id: i64,
+        relational: F,
+    ) -> R
+    where
+        F: FnOnce(&PoolChunkApply<'_>) -> Result<R, degenbot_db::DbError>,
+    {
+        let projection = ProjectionId::pool_exchange(path, chain_id, exchange_id).unwrap();
+        let request = RunStart {
+            mode: Mode::Backfill,
+            target_spec: Some("1..=200".to_string()),
+            family: Some("pool-backfill".to_string()),
+            pending_action_resolved: false,
+            now_ms: 1_000,
+        };
+        let mut reported = None;
+        run_pool_chunk(
+            db,
+            &projection,
+            PoolChunkEvidence::new(200).starting(projection.clone(), 1),
+            &request,
+            |apply| {
+                reported = Some(relational(apply)?);
+                Ok::<(), degenbot_db::DbError>(())
+            },
+        )
+        .unwrap();
+        reported.unwrap()
+    }
+
     /// One liquidity event; `liquidity_delta` is signed (Burn negative).
     fn liq_event(
         block_number: u64,
@@ -1354,6 +1363,7 @@ mod tests {
             .db()
             .upsert_exchange(1, "uniswap_v3", factory, None)
             .unwrap();
+        ledger.db().set_exchange_active(exchange.id, true).unwrap();
         let spec = ExchangeSpec {
             id: exchange.id,
             chain_id: 1,
@@ -1407,8 +1417,8 @@ mod tests {
             liq_event(100, 1, 100, 110, 250_000),
             liq_event(101, 0, 100, 110, -250_000),
         ];
-        let (ledger, spec, inputs, row) =
-            chunk_new_v3_fixture(&dir.path().join("plan.db"), &events);
+        let path = dir.path().join("plan.db");
+        let (ledger, spec, inputs, row) = chunk_new_v3_fixture(&path, &events);
         let (computed, delta) = chunk_new_v3_plan(&events);
         assert_eq!(
             delta.pool_id, 0,
@@ -1426,14 +1436,9 @@ mod tests {
             ..Default::default()
         };
 
-        let report = {
-            let mut guard = ledger.db().lock();
-            let tx = guard.transaction().unwrap();
-            let report =
-                apply_chunk_relations_on_conn(&tx, 1, &[spec], &inputs, &preverified).unwrap();
-            tx.commit().unwrap();
-            report
-        };
+        let report = run_apply_chunk(ledger.db(), &path, 1, spec.id, |apply| {
+            apply_chunk_relations(apply, 1, &[spec], &inputs, &preverified)
+        });
         assert_eq!(report.liquidity_apply_count, 1, "one liquidity apply");
 
         let records = ledger.records().unwrap();
@@ -1515,8 +1520,8 @@ mod tests {
             liq_event(101, 0, -10, 10, -500_000),
             liq_event(101, 1, 100, 110, -250_000),
         ];
-        let (ledger, spec, inputs, row) =
-            chunk_new_v3_fixture(&dir.path().join("drain.db"), &events);
+        let path = dir.path().join("drain.db");
+        let (ledger, spec, inputs, row) = chunk_new_v3_fixture(&path, &events);
         let (computed, delta) = chunk_new_v3_plan(&events);
         assert!(delta.drained_pool, "the verified map is empty");
         let preverified = PreVerifiedLiquidity {
@@ -1530,12 +1535,9 @@ mod tests {
             )]),
             ..Default::default()
         };
-        {
-            let mut guard = ledger.db().lock();
-            let tx = guard.transaction().unwrap();
-            apply_chunk_relations_on_conn(&tx, 1, &[spec], &inputs, &preverified).unwrap();
-            tx.commit().unwrap();
-        }
+        run_apply_chunk(ledger.db(), &path, 1, spec.id, |apply| {
+            apply_chunk_relations(apply, 1, &[spec], &inputs, &preverified).map(|_report| ())
+        });
 
         let deletes: Vec<String> = ledger
             .records()
@@ -1883,7 +1885,9 @@ mod tests {
     /// per-pool RPC value, because the CL event carries no fee at all.
     #[test]
     fn aerodrome_v3_cl_pool_created_log_lands_an_aerodrome_v3_row() {
-        let db = write_db();
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("aerodrome_v3.db");
+        let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
         let chain = 8453;
         let factory = Address::from([0x5e; 20]);
         let exchange = db
@@ -1910,19 +1914,19 @@ mod tests {
             ..Default::default()
         };
 
-        let mut guard = db.lock();
-        let tx = guard.transaction().unwrap();
-        apply_chunk_relations_on_conn(
-            &tx,
-            chain,
-            std::slice::from_ref(&spec),
-            &inputs,
-            &PreVerifiedLiquidity::default(),
-        )
-        .unwrap();
-        tx.commit().unwrap();
+        run_apply_chunk(&db, &path, chain, exchange.id, |apply| {
+            apply_chunk_relations(
+                apply,
+                chain,
+                std::slice::from_ref(&spec),
+                &inputs,
+                &PreVerifiedLiquidity::default(),
+            )
+            .map(|_report| ())
+        });
 
-        let (fee_token0, fee_token1, fee_denominator, tick_spacing): (i64, i64, i64, i64) = guard
+        let conn = db.lock();
+        let (fee_token0, fee_token1, fee_denominator, tick_spacing): (i64, i64, i64, i64) = conn
             .query_row(
                 "SELECT a.fee_token0, a.fee_token1, a.fee_denominator, a.tick_spacing
                  FROM aerodrome_v3_pools a JOIN pools p ON p.id = a.pool_id

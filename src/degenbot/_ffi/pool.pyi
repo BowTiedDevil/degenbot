@@ -37,8 +37,8 @@ def run_pool_update(
     See [`degenbot_pool_updater::run::run_pool_update`] for the chunk-atomicity
     invariants (`docs/architecture/chunk-atomicity.md`; atomicity /
     restart-invariance / idempotent re-run) +
-    [`degenbot_pool_updater::run::apply_chunk_relations_on_conn`] for the
-    transaction-semantics core.
+    [`degenbot_pool_updater::run::apply_chunk_relations`] over the chunk's
+    [`degenbot_db::sync::PoolChunkApply`] for the transaction-semantics core.
 
     The GIL is released across the WHOLE run (`py.detach`) and the core
     emits its own throttled operator progress lines — no per-chunk

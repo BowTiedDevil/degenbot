@@ -1,7 +1,7 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.8a — M1.7a-M1.7k, M1.8a; the M1.8 remainder and M2 pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8a `PVGKYJ`.) Builds on
+**Status: accepted (milestone-one scope implemented through M1.8b — M1.7a-M1.7k, M1.8a-M1.8b; the M1.8 remainder and M2 pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8b `NWK3OI`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
@@ -70,6 +70,18 @@ typed drivers and the statement ledger, and the progress collectors' own locks s
 deterministic counters, applied deltas, events, and replay-surface assertions are unchanged, as are
 the committed capture bytes and the generator's SQL goldens. What remains of milestone one:
 the rest of **M1.8** deletes the raw production API and closes the milestone-one gates.
+
+M1.8b narrowed that chunk boundary one level further without touching durability: the relational
+apply a pool chunk commits through receives a typed `PoolChunkApply` instead of the chunk's
+`Connection`, minted inside the commit after the fence, cursor, and registry preflight. The pool
+driver's apply (`apply_chunk_relations`) and the Python chunk doors write pool creation, pool state,
+and V3/V4 deltas through its typed methods, so the only writes an apply can make are relational
+ones and the cursor, the registry mirrors, and the fences stay the capability's. The single
+transaction, the fence reconciliation before and after the apply, the registry-last and cursor-last
+ordering, the rollback, and the committed golden streams are unchanged. What remains of milestone
+one: the rest of **M1.8** deletes the raw production API — the `_on_conn` bodies, `lock()`, and the
+write-capable handles, which includes Aave's chunk surface and the runners' connection ownership —
+and closes the milestone-one gates.
 
 Continuous sync is the only part of this record outside milestone one: D5 (exact one-block
 progress with bounded evidence), D6 (recovery evidence bounded by the finalized watermark), the

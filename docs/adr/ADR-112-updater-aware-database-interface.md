@@ -1,7 +1,7 @@
 # ADR-112: The database interface is updater-aware — typed read policies, domain doors, and runtime fences
 
-**Status: accepted (milestone-one scope implemented through M1.8a — M1.7a-M1.7k, M1.8a; the M1.8 remainder and M2 pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8a `PVGKYJ`.) Extends
+**Status: accepted (milestone-one scope implemented through M1.8b — M1.7a-M1.7k, M1.8a-M1.8b; the M1.8 remainder and M2 pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8b `NWK3OI`.) Extends
 [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) (updater-owned writes, read-only opens) and
 [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup), records the read and runtime
 coordination half of [ADR-111](ADR-111-mode-scoped-updater-durability.md) (mode-scoped updater
@@ -94,9 +94,32 @@ and bot snapshot tests assert their original values through `HeldRead` and read-
 replacement was introduced: `lock()`, the `_on_conn` read bodies, and the write-capable
 handles are untouched, and their retirement is the rest of **M1.8**.
 
+M1.8b typed the pool chunk apply boundary. `PoolBackfillChunkTx::commit` and `commit_with` — and
+the one-scope `run_pool_chunk` door built on them — hand the driver's relational apply a
+`PoolChunkApply`, minted only after the chunk's fence reconciliation, its per-scope exchange-row
+and cursor validation, and its registry mirror preflight, over the very transaction the capability
+then commits. The value has no constructor, no connection or transaction accessor, and no SQL
+text: its typed methods are the V2/V3/V4 creation upserts, the two reads the apply keys its writes
+with (a pool row by address and a V4 pool's update state), and the V3/V4 delta pair (compute
+against committed state, persist the event-touched delta). The pool driver's relational half is now
+`apply_chunk_relations` over that value and the four Python chunk doors write only through it, so no
+production apply path calls `upsert_v2_pools_on_conn`, `upsert_v3_pools_on_conn`,
+`upsert_v4_pools_on_conn`, `compute_v3/v4_liquidity_delta_on_conn`, or
+`persist_v3/v4_liquidity_delta_on_conn` directly. The SQL bodies, their statement order, the fence
+and registry ordering, the single-transaction rollback, the cursor-last write, the committed
+cassettes, the SQL goldens, and the replay counters are unchanged. `compile_fail` doctests pin the
+three doors that do not exist: minting the apply, borrowing the connection out of it, and rolling
+its transaction back.
+
 What remains of milestone one: the rest of **M1.8** deletes the raw production API
 (`lock()`, the `_on_conn` doors, and the writer/raw connection handles) and closes the
-milestone-one gates.
+milestone-one gates. The raw surface that is still live is named: the `_on_conn` read and write
+bodies themselves (the pool `upsert_*` / `compute_*` / `persist_*` helpers, the `fetch_*_on_conn`
+row reads, and the `sql-ledger` seed codecs), the read-only production readers still served by
+them (`degenbot_rs`'s per-pool update-state reads, `cli-core`'s pool inspection, and the
+verifier's tick reads), Aave's chunk surface — `BackfillChunkTx` still hands its apply a
+`&Connection` — and connection ownership in the runners, where `run_pool_backfill_on_db` and
+`run_aave_backfill_on_db` take a write-capable `DegenbotDb` and `lock()` it per chunk.
 Continuous sync is **M2** work.
 
 The maintenance fence and the eligibility/status machinery are live decisions, not pending work:
@@ -300,6 +323,13 @@ MaintenanceGuard -> reset/heal/compact/cutover/upgrade/clear only
 PreviewGuard     -> pending-ceiling diagnostic write only
 BackupGuard      -> pinned backup only
 ```
+
+The pool family reads the same way one level tighter: `PoolBackfillChunkTx::commit` hands the
+driver's relational apply a `PoolChunkApply` — a typed surface over the chunk's own transaction,
+minted only after the chunk's fence, cursor, and registry preflight and exposing neither the
+connection, nor SQL text, nor transaction control — so the apply can create pool rows, read the
+state those rows key, and compute and persist a V3/V4 delta, and can do nothing else with the
+transaction the capability is about to commit.
 
 Every writer acquisition creates a new `RunId` and writer epoch in the run registry, after checking
 previous terminal dispositions. An `InterventionRequired` record whose `clear_ack` does not match

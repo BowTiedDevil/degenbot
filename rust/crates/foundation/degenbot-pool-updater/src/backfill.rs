@@ -31,7 +31,7 @@
 //! ([`crate::run::run_pool_update`] / `run_pool_update_on_db`) state one
 //! [`PoolBackfillSpec`] and map this driver's report onto their own report
 //! shape; the relational apply it persists through
-//! ([`crate::run::apply_chunk_relations_on_conn`]) is the one the replay goldens
+//! ([`crate::run::apply_chunk_relations`]) is the one the replay goldens
 //! pin. Chunk telemetry and the throttled operator progress line are emitted
 //! here, at the chunk boundary the shared `ChunkProgress` already names.
 
@@ -62,7 +62,7 @@ use crate::fetch::{
     fetch_v4_liquidity_logs_grouped, PoolFamily,
 };
 use crate::run::{
-    apply_chunk_relations_on_conn, compute_preverified_liquidity, map_pool_creations,
+    apply_chunk_relations, compute_preverified_liquidity, map_pool_creations,
     verify_precomputed_maps, ChunkInputs, ChunkProgress, ProgressSink, RunError,
 };
 use crate::spec::{load_active_exchange_specs, ExchangeSpec};
@@ -607,9 +607,9 @@ impl BackfillFlow<'_> {
         let lock_started = Instant::now();
         let outcome = writer.chunk(evidence)?.commit_with(
             &mut conn,
-            |transaction| {
-                applied = Some(apply_chunk_relations_on_conn(
-                    transaction,
+            |apply| {
+                applied = Some(apply_chunk_relations(
+                    apply,
                     self.chain_id,
                     &specs,
                     &inputs,

@@ -25,7 +25,27 @@
 //!
 //! The relational apply is a parameter of the commit, never a method of its own,
 //! so the driver's delta semantics reach the database only through a chunk that
-//! also moves every cursor, every mirror, and every fence it names.
+//! also moves every cursor, every mirror, and every fence it names. The apply
+//! receives a [`PoolChunkApply`], the chunk's own typed relational surface, and
+//! never the connection behind it.
+//!
+//! ```compile_fail
+//! # use degenbot_db::sync::PoolChunkApply;
+//! // The chunk mints the apply; no caller can construct or forge one.
+//! fn mint() -> PoolChunkApply<'static> { PoolChunkApply::new() }
+//! ```
+//!
+//! ```compile_fail
+//! # use degenbot_db::sync::PoolChunkApply;
+//! // The apply is a typed surface, not a borrowed connection.
+//! fn escape(apply: &PoolChunkApply<'_>) -> &rusqlite::Connection { apply }
+//! ```
+//!
+//! ```compile_fail
+//! # use degenbot_db::sync::PoolChunkApply;
+//! // Neither SQL text nor transaction control crosses the boundary.
+//! fn roll(apply: &PoolChunkApply<'_>) { apply.rollback(); }
+//! ```
 //!
 //! [`run_pool_chunk`] is the one-scope runner a shell uses when its own request
 //! IS one forward chunk: it acquires one exchange's fence and run, commits one
@@ -35,10 +55,12 @@
 
 use std::path::Path;
 
+use alloy::primitives::Address;
 use rusqlite::{named_params, params, Connection, OptionalExtension};
 
 use crate::connection::DegenbotDb;
 use crate::error::DbError;
+use crate::rows::LiquidityPoolRow;
 use crate::sync::backfill::BackfillCommitError;
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
 use crate::sync::fence::ProjectionWriterGuard;
@@ -47,6 +69,9 @@ use crate::sync::lifecycle::{CursorOrigin, Lifecycle, Mode, StopReason};
 use crate::sync::registry::{
     RunOutcome, RunRecord, RunRegistry, RunStart, StartedRun, StatusUpdate,
 };
+use crate::{LiquidityDelta, LiquidityUpdateEvent, PoolUpdateState};
+#[cfg(any(test, feature = "writer"))]
+use crate::{V2PoolRowInput, V3PoolRowInput, V4PoolRowInput};
 
 #[cfg(test)]
 mod tests;
@@ -500,7 +525,8 @@ impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for PoolChunkErro
 /// This is the door a shell uses when its own request IS one forward chunk: the
 /// rows it decoded and the range end it reached cannot land separately. The
 /// multi-scope [`PoolBackfillWriter`] form stays the native driver's loop;
-/// nothing here changes what acquire, chunk, and commit mean.
+/// nothing here changes what acquire, chunk, and commit mean. The apply receives
+/// the chunk's [`PoolChunkApply`] and never a connection.
 ///
 /// # Errors
 ///
@@ -517,7 +543,7 @@ pub fn run_pool_chunk<F, E>(
     apply: F,
 ) -> Result<PoolChunkCompletion, PoolChunkError<E>>
 where
-    F: FnOnce(&Connection) -> Result<(), E>,
+    F: FnOnce(&PoolChunkApply<'_>) -> Result<(), E>,
     E: std::fmt::Display,
 {
     let database = db.main_database_file().ok_or_else(|| {
@@ -571,6 +597,191 @@ where
     }
 }
 
+/// One uncommitted pool chunk's relational surface: the typed half of the chunk
+/// its apply closure may write through.
+///
+/// [`PoolBackfillChunkTx::commit`] mints this value after the fence
+/// reconciliation, the per-scope row and cursor validation, and the registry
+/// mirror preflight have passed, over the same transaction the capability is
+/// about to commit. It has no constructor, no connection or transaction
+/// accessor, and no SQL door, so a driver's apply can create pool rows, read the
+/// pool state those rows key, and compute and persist a V3/V4 liquidity delta —
+/// and can move no cursor, no mirror, and no fence.
+#[derive(Debug)]
+pub struct PoolChunkApply<'tx> {
+    transaction: &'tx Connection,
+}
+
+// The creation upserts are the write substrate's: their `DegenbotDb` bodies carry
+// `cfg(any(test, feature = "writer"))`, so a read-only build keeps this type and the
+// commit signatures beside it and compiles only the doors its own build has.
+#[cfg(any(test, feature = "writer"))]
+impl PoolChunkApply<'_> {
+    /// Upsert a batch of V2 pool rows for `exchange_id` on `chain`.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Decode`] when `kind` is not a V2 family discriminator, or
+    /// [`DbError::Sqlite`] when a row's token or pool upsert fails.
+    pub fn upsert_v2_pools(
+        &self,
+        chain: i64,
+        kind: &str,
+        exchange_id: i64,
+        fee_denominator: i64,
+        rows: &[V2PoolRowInput],
+    ) -> Result<(), DbError> {
+        DegenbotDb::upsert_v2_pools_on_conn(
+            self.transaction,
+            chain,
+            kind,
+            exchange_id,
+            fee_denominator,
+            rows,
+        )
+    }
+
+    /// Upsert a batch of V3 pool rows for `exchange_id` on `chain`.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Decode`] when `kind` is not a V3 family discriminator, or
+    /// [`DbError::Sqlite`] when a row's token or pool upsert fails.
+    pub fn upsert_v3_pools(
+        &self,
+        chain: i64,
+        kind: &str,
+        exchange_id: i64,
+        fee_denominator: i64,
+        rows: &[V3PoolRowInput],
+    ) -> Result<(), DbError> {
+        DegenbotDb::upsert_v3_pools_on_conn(
+            self.transaction,
+            chain,
+            kind,
+            exchange_id,
+            fee_denominator,
+            rows,
+        )
+    }
+
+    /// Upsert a batch of V4 pools for the manager at `manager_address` on
+    /// `chain`.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Decode`] when no `pool_managers` row holds that address on the
+    /// chain, or [`DbError::Sqlite`] when a row's token or pool upsert fails.
+    pub fn upsert_v4_pools(
+        &self,
+        chain: i64,
+        manager_address: &str,
+        fee_denominator: i64,
+        rows: &[V4PoolRowInput],
+    ) -> Result<(), DbError> {
+        DegenbotDb::upsert_v4_pools_on_conn(
+            self.transaction,
+            chain,
+            manager_address,
+            fee_denominator,
+            rows,
+        )
+    }
+}
+
+impl PoolChunkApply<'_> {
+    /// The `pools` row at `address` on `chain`, when the chunk's own upserts or
+    /// the committed state hold one.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] when the row cannot be read or decoded.
+    pub fn pool_row(
+        &self,
+        address: Address,
+        chain: i64,
+    ) -> Result<Option<LiquidityPoolRow>, DbError> {
+        DegenbotDb::fetch_pool_by_address_on_conn(self.transaction, address, chain)
+    }
+
+    /// A V4 pool's tick spacing and last-applied stamp, read from the chunk's
+    /// own view of `managed_pools` + `uniswap_v4_pools`.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] when the row cannot be read or decoded.
+    pub fn v4_pool_update_state(
+        &self,
+        pool_hash: &str,
+        pool_manager_chain: i64,
+    ) -> Result<Option<PoolUpdateState>, DbError> {
+        DegenbotDb::fetch_v4_pool_update_state_on_conn(
+            self.transaction,
+            pool_hash,
+            pool_manager_chain,
+        )
+    }
+
+    /// The V3 delta this chunk's events compute against the pool's committed
+    /// state, or `None` when the chain holds no such pool.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] when the pool's state or tick rows cannot be read.
+    pub fn compute_v3_liquidity_delta(
+        &self,
+        chain_id: i64,
+        pool_address: &str,
+        events: &[LiquidityUpdateEvent],
+    ) -> Result<Option<LiquidityDelta>, DbError> {
+        DegenbotDb::compute_v3_liquidity_delta_on_conn(
+            self.transaction,
+            chain_id,
+            pool_address,
+            events,
+        )
+    }
+
+    /// The V4 twin of [`Self::compute_v3_liquidity_delta`].
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] when the pool's state or tick rows cannot be read.
+    pub fn compute_v4_liquidity_delta(
+        &self,
+        pool_hash: &str,
+        pool_manager_chain: i64,
+        events: &[LiquidityUpdateEvent],
+    ) -> Result<Option<LiquidityDelta>, DbError> {
+        DegenbotDb::compute_v4_liquidity_delta_on_conn(
+            self.transaction,
+            pool_hash,
+            pool_manager_chain,
+            events,
+        )
+    }
+
+    /// Persist a V3 delta's event-touched rows and its last-applied stamp.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] when a position row or the pool's stamp cannot be
+    /// written.
+    pub fn persist_v3_liquidity_delta(&self, delta: &LiquidityDelta) -> Result<(), DbError> {
+        DegenbotDb::persist_v3_liquidity_delta_on_conn(self.transaction, delta)
+    }
+
+    /// The V4 twin of [`Self::persist_v3_liquidity_delta`].
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] when a position row or the pool's stamp cannot be
+    /// written.
+    pub fn persist_v4_liquidity_delta(&self, delta: &LiquidityDelta) -> Result<(), DbError> {
+        DegenbotDb::persist_v4_liquidity_delta_on_conn(self.transaction, delta)
+    }
+}
+
 /// One uncommitted pool chunk: the evidence it names, the authoritative cursor
 /// each scope continues from, and the capability that can commit it.
 ///
@@ -598,9 +809,11 @@ impl PoolBackfillChunkTx<'_> {
     /// back, so one exchange's failed compare-and-swap leaves every other
     /// exchange and record exactly where it was.
     ///
-    /// The apply is the driver's, so this form flattens a failed apply into
-    /// [`SyncError::Db`]: a caller whose apply has its own typed failure uses
-    /// [`Self::commit_with`] instead.
+    /// The apply receives the chunk's [`PoolChunkApply`] — the typed relational
+    /// surface over this transaction, minted here and nowhere else. It is the
+    /// driver's, so this form flattens a failed apply into [`SyncError::Db`]: a
+    /// caller whose apply has its own typed failure uses [`Self::commit_with`]
+    /// instead.
     ///
     /// # Errors
     ///
@@ -617,15 +830,15 @@ impl PoolBackfillChunkTx<'_> {
         now_ms: i64,
     ) -> Result<PoolCommittedChunk, SyncError>
     where
-        F: FnOnce(&Connection) -> Result<(), DbError>,
+        F: FnOnce(&PoolChunkApply<'_>) -> Result<(), DbError>,
     {
         self.commit_with(conn, apply, now_ms)
             .map_err(BackfillCommitError::into_sync)
     }
 
     /// The typed sibling of [`Self::commit`]: the same transaction, the same
-    /// order, the same rollback, with the driver's own apply failure preserved as
-    /// [`BackfillCommitError::Apply`].
+    /// order, the same rollback, the same minted [`PoolChunkApply`], with the
+    /// driver's own apply failure preserved as [`BackfillCommitError::Apply`].
     ///
     /// # Errors
     ///
@@ -639,7 +852,7 @@ impl PoolBackfillChunkTx<'_> {
         now_ms: i64,
     ) -> Result<PoolCommittedChunk, BackfillCommitError<E>>
     where
-        F: FnOnce(&Connection) -> Result<(), E>,
+        F: FnOnce(&PoolChunkApply<'_>) -> Result<(), E>,
     {
         let Self {
             writer,
@@ -673,7 +886,10 @@ impl PoolBackfillChunkTx<'_> {
         }
         RunRegistry::scope_preflight_on(&transaction, &writer.run, &mirrors)
             .map_err(BackfillCommitError::Sync)?;
-        apply(&transaction).map_err(BackfillCommitError::Apply)?;
+        apply(&PoolChunkApply {
+            transaction: &transaction,
+        })
+        .map_err(BackfillCommitError::Apply)?;
         writer
             .guard
             .reconcile()
