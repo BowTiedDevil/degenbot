@@ -87,9 +87,10 @@ pub use prompt::{PromptPlan, Prompter};
 pub use registrations::{ensure_supported_registrations, RegistrationReport};
 pub use report::{
     schema_state_label, AavePositionLine, AaveReinit, AaveReport, AaveUpdateEntry,
-    AaveUpdateOutcome, ActivateOutcome, CommandOutcome, CommandReport, ConfigReport, ConfigValue,
-    CutoverOutcome, DatabaseReport, DeactivateOutcome, DryRunKind, ExchangeActiveState,
-    ExchangeListRow, ExchangeReport, FleetReport, PathReport, PoolReport, StrategyReport,
+    AaveUpdateOutcome, ActivateOutcome, ClearUpdaterOutcome, CommandOutcome, CommandReport,
+    ConfigReport, ConfigValue, CutoverOutcome, DatabaseReport, DeactivateOutcome, DryRunKind,
+    ExchangeActiveState, ExchangeListRow, ExchangeReport, FleetReport, PathReport, PoolReport,
+    StrategyReport,
 };
 pub use strategy::{
     descriptor, descriptors, EndpointSummary, MutationOutcome, StrategyCommand, StrategyFacet,

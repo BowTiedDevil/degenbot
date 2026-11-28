@@ -15,13 +15,16 @@ use std::time::{Duration, Instant};
 
 use degenbot_db::maintenance::MaintenanceGuard;
 use degenbot_db::ops;
-use degenbot_db::{BackupGuard, SchemaState};
+use degenbot_db::sync::{
+    Acknowledge, DeclaredClear, ProjectionFamily, ProjectionId, RunRegistry, SyncError,
+};
+use degenbot_db::{BackupGuard, DbError, DegenbotDb, SchemaState};
 
 use crate::command::DatabaseCommand;
 use crate::context::CliContext;
 use crate::error::CliError;
 use crate::prompt::{PromptPlan, Prompter};
-use crate::report::{CutoverOutcome, DatabaseReport, DryRunKind};
+use crate::report::{ClearUpdaterOutcome, CutoverOutcome, DatabaseReport, DryRunKind};
 
 /// Execute a `database` command.
 ///
@@ -47,6 +50,9 @@ pub(crate) fn execute(
         }
         DatabaseCommand::Heal { dry_run, force } => heal(&path, plan, *dry_run, *force, prompter),
         DatabaseCommand::Inspect => inspect(&path),
+        DatabaseCommand::ClearUpdater { projection, reason } => {
+            clear_updater(&path, projection, reason.as_deref())
+        }
     }
 }
 
@@ -227,6 +233,103 @@ fn inspect(path: &Path) -> Result<DatabaseReport, CliError> {
         path: path.to_path_buf(),
         state,
     })
+}
+
+/// `clear-updater`: acknowledge an `InterventionRequired` run record under the
+/// exclusive maintenance fence (ADR-112 D10).
+///
+/// The hold comes first, so no participant can race the clear. The record is
+/// then read under it and the acknowledgement pins the version that read saw;
+/// the registry owns the rest — a missing fence is recreated, a foreign inode is
+/// re-recorded, an intact one is left untouched, and a record that moved is
+/// refused rather than acknowledged blind.
+fn clear_updater(
+    path: &Path,
+    projection_key: &str,
+    reason: Option<&str>,
+) -> Result<DatabaseReport, CliError> {
+    let projection = projection_of(path, projection_key)?;
+    let registry = RunRegistry::new(path)?;
+    let maintenance = MaintenanceGuard::acquire(path)?;
+    let (db, _state) = DegenbotDb::open_for_writes(path)?;
+    let mut conn = db.lock();
+    let record = registry
+        .load(&conn, &projection)?
+        .ok_or_else(|| SyncError::RecordMissing {
+            projection: projection.key(),
+        })?;
+    let acknowledged = registry.acknowledge(
+        &mut conn,
+        &maintenance,
+        &projection,
+        Acknowledge {
+            expected_version: record.record_version,
+            reason: reason.unwrap_or(DEFAULT_CLEAR_REASON).to_string(),
+            declared: DeclaredClear::ClearUpdater,
+            now_ms: now_ms()?,
+        },
+    )?;
+    let acknowledgement = acknowledged.clear_ack.ok_or_else(|| {
+        DbError::MissingRow(format!("clear acknowledgement on {}", projection.key()))
+    })?;
+    let fence = acknowledged
+        .fence
+        .ok_or_else(|| DbError::MissingRow(format!("fence identity on {}", projection.key())))?;
+    tracing::info!(
+        projection = %projection.key(),
+        record_version = acknowledgement.record_version,
+        origin = acknowledgement.record_origin.as_str(),
+        device = fence.device,
+        inode = fence.inode,
+        "cleared an updater run record under the maintenance fence"
+    );
+    Ok(DatabaseReport::ClearedUpdater {
+        path: path.to_path_buf(),
+        outcome: ClearUpdaterOutcome {
+            projection: projection.key(),
+            acknowledgement,
+            fence,
+        },
+    })
+}
+
+/// The projection `key` names on `database`.
+///
+/// # Errors
+///
+/// [`CliError::InvalidArgument`] when `key` is not a projection key, or
+/// [`CliError::Database`] when the database identity cannot be resolved.
+fn projection_of(database: &Path, key: &str) -> Result<ProjectionId, CliError> {
+    let family = ProjectionFamily::parse(key).map_err(|_| {
+        CliError::InvalidArgument(format!(
+            "{key:?} is not a projection key: expected aave-market:<id> or pool-exchange:<chain>:<exchange>"
+        ))
+    })?;
+    match family {
+        ProjectionFamily::AaveMarket(market_id) => {
+            Ok(ProjectionId::aave_market(database, market_id)?)
+        }
+        ProjectionFamily::PoolExchange {
+            chain_id,
+            exchange_id,
+        } => Ok(ProjectionId::pool_exchange(
+            database,
+            chain_id,
+            exchange_id,
+        )?),
+    }
+}
+
+/// The reason an acknowledgement records when the operator supplies none.
+const DEFAULT_CLEAR_REASON: &str = "operator cleared the updater record";
+
+/// When the clear happens, in Unix milliseconds — the wall clock the
+/// acknowledgement is stated against.
+fn now_ms() -> Result<i64, CliError> {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|err| CliError::Io(std::io::Error::other(err)))?;
+    Ok(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// How often a long copy reports progress to the operator.

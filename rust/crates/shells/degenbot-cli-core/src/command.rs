@@ -134,11 +134,22 @@ pub enum DatabaseCommand {
     },
     /// Read-only schema-state inspection; never triggers a write.
     Inspect,
+    /// Acknowledge an `InterventionRequired` updater run record under the
+    /// exclusive maintenance fence, after the operator has stopped the old
+    /// process (ADR-112 D10). Never an automatic takeover.
+    ClearUpdater {
+        /// The projection whose record is acknowledged: `aave-market:<id>` or
+        /// `pool-exchange:<chain>:<exchange>`.
+        projection: String,
+        /// Why the record is cleared; the console supplies a default.
+        reason: Option<String>,
+    },
 }
 
 impl DatabaseCommand {
     /// The arm's declared confirmation policy (backup: `backup-target-exists`;
-    /// reset/upgrade/cutover/heal: unless-force; compact/inspect: none).
+    /// reset/upgrade/cutover/heal: unless-force; compact/inspect/clear-updater:
+    /// none — the clear is already an explicit operator command).
     #[must_use]
     pub fn prompt_plan(&self, ctx: &CliContext<'_>) -> PromptPlan {
         match self {
@@ -155,7 +166,7 @@ impl DatabaseCommand {
             | Self::Upgrade { .. }
             | Self::Cutover { .. }
             | Self::Heal { .. } => PromptPlan::UnlessForce,
-            Self::Compact | Self::Inspect => PromptPlan::None,
+            Self::Compact | Self::Inspect | Self::ClearUpdater { .. } => PromptPlan::None,
         }
     }
 }

@@ -69,6 +69,7 @@ provenance, with the file the BASE layer. The pre-0.6 `[rpc]`/`[ws]`/
 | `database cutover` | `--dry-run`, `--force` | One-way flip of an Alembic-marker DB into Rust schema ownership (ADR-010), under the exclusive sibling `.maintenance.lock`. Refuses foreign/no-history DBs; prompts unless `--force`. |
 | `database heal` | `--dry-run`, `--force` | Out-of-place dump-and-restore rebuild into Rust ownership (ADR-011), under that same exclusive `.maintenance.lock` fence (it holds no lock of its own); accepts a legacy Alembic-marker DB, refuses a foreign file; prompts unless `--force`. |
 | `database inspect` | — | Read-only schema-state report (`legacy_alembic` / `fresh_standalone` / `rust_owned` / `unrecognized`); never writes. |
+| `database clear-updater` | `--projection <KEY>`, `--reason <TEXT>` | Acknowledge a blocked updater run record under the exclusive sibling `.maintenance.lock` (ADR-112 D10): a missing fence is recreated, a foreign inode is re-recorded without replacing the file, an intact fence is acknowledged untouched. `KEY` is `aave-market:<id>` or `pool-exchange:<chain>:<exchange>`; the acknowledgement reports the pinned record version, the record origin, the predecessor run, and the fence identity. Never an automatic takeover — stop the old process first. |
 
 ### `degenbot exchange`
 
@@ -183,6 +184,7 @@ façade returns the code (`exit = "deny"` — a library never aborts the host).
 | `2` | argv/usage error: unknown or missing subcommand (clap's usage exit), or a refused typed config at boot. |
 | `64` | `EX_USAGE` (sysexits): the operator-action refusal — the request is coherent but not eligible, so nothing is retried automatically and a person must choose a different value. Today it is the above-ceiling `--to-block` target: choose a finalized target at or below `min(finalized, latest - 64)` (ADR-111 D2, ADR-112 D11). |
 | `69` | `EX_UNAVAILABLE` (sysexits): the database needs an explicit action — an ordinary open of a file stamped behind the binary refuses `MigrationRequired` and names `degenbot database upgrade` (ADR-112 D11). |
+| `75` | `EX_TEMPFAIL` (sysexits): a retryable refusal — the run record the caller conditioned on moved between its read and its write (`RecordChanged`), so a supervisor re-reads and retries instead of escalating (ADR-112 D11). |
 | `78` | `EX_CONFIG` (sysexits): the typed fleet boot refusal — the host cannot host the fleet configuration (FF-T1). |
 
 ## Interaction policy

@@ -1,7 +1,7 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a/M1.7b; the remaining M1.7 conversion tasks and M1.8, and M2, pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7b `LTYO4E`.) Builds on
+**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a/M1.7b/M1.7c; the remaining M1.7 conversion tasks and M1.8, and M2, pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7c `GRYMFY`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
@@ -16,9 +16,9 @@ contract (M1.4m).
 Milestone one has since landed through M1.6: **M1.5** converted the pool, token, and discovery
 families to the typed read and write paths, and **M1.6** covers the bot's held reads, the metadata
 capability, and pool strategy policy. **M1.7** has landed its observation-provider injection
-(M1.7a) and its typed maintenance and backup guards (M1.7b). What remains of milestone one: the
-rest of **M1.7** converts the clear/updater path, the PyO3 read sessions, and the fixture tools;
-**M1.8** deletes the raw production API and closes the milestone-one gates.
+(M1.7a), its typed maintenance and backup guards (M1.7b), and its guarded `clear-updater` path
+(M1.7c). What remains of milestone one: the rest of **M1.7** converts the PyO3 read sessions and
+the fixture tools; **M1.8** deletes the raw production API and closes the milestone-one gates.
 
 Continuous sync is the only part of this record outside milestone one: D5 (exact one-block
 progress with bounded evidence), D6 (recovery evidence bounded by the finalized watermark), the

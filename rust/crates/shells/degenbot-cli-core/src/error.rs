@@ -3,13 +3,15 @@
 //!
 //! The workspace lint `exit = "deny"` forbids a library from aborting the host
 //! process: `run` returns codes. `EX_CONFIG` (78, sysexits) is the typed fleet
-//! boot refusal, and `EX_USAGE` (64) is the operator-action refusal a supervisor
-//! must not retry (ADR-112 D11).
+//! boot refusal, `EX_USAGE` (64) is the operator-action refusal a supervisor
+//! must not retry, and `EX_TEMPFAIL` (75) is the retryable refusal (ADR-112
+//! D11).
 
 use std::fmt;
 
 use degenbot_aave::RunError as AaveRunError;
 use degenbot_config::ConfigError;
+use degenbot_db::sync::SyncError;
 use degenbot_db::DbError;
 use degenbot_pool_updater::{PoolBackfillError as PoolRunError, RunError as PoolDriverError};
 use degenbot_rpc::block_target::BlockTargetError;
@@ -33,6 +35,10 @@ pub enum ExitCode {
     /// request is coherent but not eligible, so a supervisor retries nothing and
     /// a person must choose a different value (ADR-111 D2, ADR-112 D11).
     Usage,
+    /// `75` (sysexits `EX_TEMPFAIL`): a retryable refusal — the record the
+    /// caller conditioned on moved between its read and its write, so a
+    /// supervisor re-reads and retries instead of escalating (ADR-112 D11).
+    TempFail,
 }
 
 impl ExitCode {
@@ -44,6 +50,7 @@ impl ExitCode {
             Self::Unavailable => 69,
             Self::Config => 78,
             Self::Usage => 64,
+            Self::TempFail => 75,
         }
     }
 }
@@ -298,6 +305,10 @@ pub enum CliError {
     PoolUpdate(Box<PoolUpdateFailure>),
     /// An `aave` core failure (DB/RPC/verification/market-not-found).
     AaveUpdate(AaveRunError),
+    /// A refusal from the updater coordination substrate: the run registry, its
+    /// fences, or a guarded clear (ADR-112 D5-D10). A wrapped database failure
+    /// keeps its own typed class through `From<SyncError>`.
+    Sync(SyncError),
     /// A command arm that `block_on`s the process-wide shared runtime was invoked
     /// from inside an existing `tokio` runtime. `run_pool_update`/`run_aave_update`
     /// ride `get_runtime()` and must not nest; the arms hold the same
@@ -374,6 +385,7 @@ impl CliError {
             ),
             Self::PoolUpdate(failure) => failure.message(),
             Self::AaveUpdate(err) => err.to_string(),
+            Self::Sync(err) => err.to_string(),
             Self::RuntimeNested => "the command arms own their tokio runtime; do not run them \
                  from inside an existing runtime"
                 .to_string(),
@@ -394,6 +406,7 @@ impl std::error::Error for CliError {
             Self::Config(err) => Some(err),
             Self::PoolUpdate(failure) => Some(&failure.error),
             Self::AaveUpdate(err) => Some(err),
+            Self::Sync(err) => Some(err),
             Self::Io(err) => Some(err),
             _ => None,
         }
@@ -412,6 +425,21 @@ impl From<DbError> for CliError {
                 Self::MigrationRequired { current, required }
             }
             other => Self::Database(other),
+        }
+    }
+}
+
+/// Map a coordination-substrate refusal onto its typed console failure.
+///
+/// A `SyncError::Db` payload IS the database failure it wraps, so it keeps the
+/// class the rest of the console already gives that failure (an unmigrated
+/// schema stays `MigrationRequired`, a foreign file keeps its own refusal);
+/// every other refusal is the substrate's own typed answer.
+impl From<SyncError> for CliError {
+    fn from(err: SyncError) -> Self {
+        match err {
+            SyncError::Db(err) => Self::from(err),
+            other => Self::Sync(other),
         }
     }
 }
@@ -448,6 +476,7 @@ impl From<&CliError> for ExitCode {
             CliError::BootRefused(_) => Self::Config,
             CliError::TargetAboveAllowedCeiling { .. } => Self::Usage,
             CliError::MigrationRequired { .. } => Self::Unavailable,
+            CliError::Sync(SyncError::RecordChanged { .. }) => Self::TempFail,
             CliError::Aborted
             | CliError::DatabaseForeign
             | CliError::DatabaseNothingToDo
@@ -467,6 +496,7 @@ impl From<&CliError> for ExitCode {
             | CliError::AaveMarketMidUpdate { .. }
             | CliError::PoolUpdate(_)
             | CliError::AaveUpdate(_)
+            | CliError::Sync(_)
             | CliError::RuntimeNested
             | CliError::OperatorRefused(_)
             | CliError::OperatorProtocol(_)
@@ -543,6 +573,51 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("never updated: uniswap_v4"), "{message}");
+    }
+
+    #[test]
+    fn a_changed_record_is_the_one_retryable_refusal() {
+        let err = CliError::Sync(SyncError::RecordChanged {
+            projection: "aave-market:1".to_string(),
+            expected_version: Some(4),
+            current_version: Some(5),
+        });
+
+        assert_eq!(ExitCode::from(&err), ExitCode::TempFail);
+        assert_eq!(ExitCode::from(&err).code(), 75);
+        assert!(
+            err.message().contains("aave-market:1 changed"),
+            "{}",
+            err.message()
+        );
+        assert!(
+            std::error::Error::source(&err).is_some(),
+            "the substrate refusal is the failure's source"
+        );
+    }
+
+    #[test]
+    fn a_wrapped_database_failure_keeps_its_own_console_class() {
+        let migrated = CliError::from(SyncError::Db(DbError::MigrationRequired {
+            current: 1,
+            required: 2,
+        }));
+        assert!(matches!(migrated, CliError::MigrationRequired { .. }));
+        assert_eq!(ExitCode::from(&migrated), ExitCode::Unavailable);
+
+        let foreign = CliError::from(SyncError::Db(DbError::UnrecognizedSchema));
+        assert!(matches!(foreign, CliError::DatabaseForeign));
+    }
+
+    #[test]
+    fn every_other_sync_refusal_is_a_diagnosed_failure() {
+        let err = CliError::Sync(SyncError::NothingToClear {
+            projection: "aave-market:1".to_string(),
+            disposition: degenbot_db::sync::TerminalDisposition::Clean,
+        });
+
+        assert_eq!(ExitCode::from(&err), ExitCode::Failure);
+        assert_eq!(ExitCode::from(&err).code(), 1);
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use alloy::primitives::U256;
 use degenbot_db::ops::{HealReport, UpgradeOutcome};
+use degenbot_db::sync::{ClearAck, FenceIdentity, RunId};
 use degenbot_db::{
     render_completed_market_manifest, AaveMarketPurgeCount, BackupReport, CompletedMarketManifest,
     SchemaState,
@@ -267,6 +268,23 @@ pub enum DatabaseReport {
         state: SchemaState,
         kind: DryRunKind,
     },
+    ClearedUpdater {
+        path: PathBuf,
+        outcome: ClearUpdaterOutcome,
+    },
+}
+
+/// The acknowledgement `database clear-updater` wrote under the exclusive
+/// maintenance fence (ADR-112 D10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClearUpdaterOutcome {
+    /// The projection whose record was acknowledged.
+    pub projection: String,
+    /// The stored acknowledgement: the `record_version` it pins, the reason,
+    /// the predecessor identity, and the origin of the record it cleared.
+    pub acknowledgement: ClearAck,
+    /// The fence identity the clear validated, recreated, or re-recorded.
+    pub fence: FenceIdentity,
 }
 
 impl DatabaseReport {
@@ -339,6 +357,7 @@ impl DatabaseReport {
                 }
             },
             Self::Healed { path, report } => healed_lines(path, report),
+            Self::ClearedUpdater { path, outcome } => cleared_updater_lines(path, outcome),
             Self::DryRun { state, kind, .. } => vec![match kind {
                 DryRunKind::Cutover => cutover_dry_run_line(state),
                 DryRunKind::Heal => heal_dry_run_line(state),
@@ -1077,6 +1096,32 @@ fn position_lines(
         );
     }
     lines
+}
+
+/// The `database clear-updater` success text: the acknowledgement the registry
+/// pinned, and the fence it reconciled.
+fn cleared_updater_lines(path: &std::path::Path, outcome: &ClearUpdaterOutcome) -> Vec<String> {
+    let ClearUpdaterOutcome {
+        projection,
+        acknowledgement,
+        fence,
+    } = outcome;
+    let predecessor = acknowledgement.predecessor_run_id.map_or_else(
+        || "no predecessor run".to_string(),
+        |id| format!("predecessor {}", RunId::from_raw(id)),
+    );
+    let version = acknowledgement.record_version;
+    let origin = acknowledgement.record_origin.as_str();
+    let reason = &acknowledgement.reason;
+    let device = fence.device;
+    let inode = fence.inode;
+    vec![
+        format!("Cleared {projection} on {}.", path.display()),
+        format!(
+            "  acknowledged record version {version} ({origin} record, {predecessor}); fence device {device} inode {inode}."
+        ),
+        format!("  reason: {reason}"),
+    ]
 }
 
 /// The `heal` success / no-op text.

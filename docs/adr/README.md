@@ -83,7 +83,7 @@ The load-bearing decisions behind the two-consumer architecture:
 | [048](ADR-048-fleet-boot-registry.md) | Fleet boot registry | accepted |
 | [049](ADR-049-engine-stage-driver-seam.md) | The engine's interface is one stage seam | accepted |
 | [050](ADR-050-rust-native-engine-driver.md) | A public `EngineDriver` is the Rust driver seam | accepted (partially superseded by [093](ADR-093-session-lifecycle-and-consumer.md) — consumer attachment, the driver-resident registration lifecycles, the synchronous stop mechanism) |
-| [051](ADR-051-rust-owned-console.md) | The degenbot console is a Rust binary | accepted |
+| [051](ADR-051-rust-owned-console.md) | The degenbot console is a Rust binary | accepted (D1's declared exit-code set extended at the one `CliError → ExitCode` site by ADR-112 D11 — `64`/`69`/`75`/`78`) |
 | [052](ADR-052-db-auto-upgrade-alembic-retirement.md) | The database upgrades itself at open — Alembic retires in-tree | accepted (D2/D4 partially superseded by [ADR-112](ADR-112-updater-aware-database-interface.md) — schema application is the explicit fenced upgrade; executed; supersedes ADR-010/011) |
 | [054](ADR-054-strategy-plumbing-surface.md) | The strategy plumbing surface | accepted |
 | [055](ADR-055-pending-tx-strategy-seams.md) | Pending-transaction strategy seams | accepted |
@@ -141,8 +141,8 @@ The load-bearing decisions behind the two-consumer architecture:
 | [108](ADR-108-bound-certified-search-scope.md) | Bound-certified search is scoped to piecewise-Möbius classes | proposed (research complete; no production cutover) |
 | [109](ADR-109-mechanically-verified-feature-lanes.md) | Feature-gated test lanes are mechanically inventoried and filtered | accepted (implemented) |
 | [110](ADR-110-env-surface-scan-shared-python-ast.md) | The environment surface is scanned once, as a syntax tree | accepted (implemented) |
-| [111](ADR-111-mode-scoped-updater-durability.md) | Mode-scoped updater durability — forward-only backfill, finality-bounded continuous recovery | accepted (milestone-one scope implemented through M1.6 plus M1.7a/M1.7b; remaining M1.7 and M1.8, and M2, pending) |
-| [112](ADR-112-updater-aware-database-interface.md) | The updater-aware database interface — typed read policies, domain doors, runtime fences | accepted (milestone-one scope implemented through M1.6 plus M1.7a/M1.7b; remaining M1.7 and M1.8, and M2, pending) |
+| [111](ADR-111-mode-scoped-updater-durability.md) | Mode-scoped updater durability — forward-only backfill, finality-bounded continuous recovery | accepted (milestone-one scope implemented through M1.6 plus M1.7a/M1.7b/M1.7c; remaining M1.7 and M1.8, and M2, pending) |
+| [112](ADR-112-updater-aware-database-interface.md) | The updater-aware database interface — typed read policies, domain doors, runtime fences | accepted (milestone-one scope implemented through M1.6 plus M1.7a/M1.7b/M1.7c; remaining M1.7 and M1.8, and M2, pending) |
 
 ## Historical — provenance only
 

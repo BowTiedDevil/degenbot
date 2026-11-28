@@ -177,6 +177,18 @@ pub enum DatabaseSub {
     },
     /// Inspect the database schema state (read-only; never writes).
     Inspect,
+    /// Acknowledge a blocked updater run record so the next acquisition is
+    /// admitted (ADR-112 D10). Never an automatic takeover: stop the old
+    /// process first.
+    ClearUpdater {
+        /// The projection whose record is acknowledged:
+        /// `aave-market:<id>` or `pool-exchange:<chain>:<exchange>`.
+        #[arg(long, value_name = "KEY")]
+        projection: String,
+        /// Why the record is cleared (recorded in the acknowledgement).
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
+    },
 }
 
 /// The `exchange` command group.
@@ -808,6 +820,10 @@ fn database(command: &DatabaseSub) -> DatabaseCommand {
             force: *force,
         },
         DatabaseSub::Inspect => DatabaseCommand::Inspect,
+        DatabaseSub::ClearUpdater { projection, reason } => DatabaseCommand::ClearUpdater {
+            projection: projection.clone(),
+            reason: reason.clone(),
+        },
     }
 }
 

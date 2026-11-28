@@ -187,6 +187,52 @@ degenbot database compact
 
 Use after large deletions, before backups, or when database has grown significantly with many deletions.
 
+### `degenbot database clear-updater`
+
+Acknowledge a blocked updater run record so the next acquisition is admitted
+(ADR-112 D10). Never an automatic takeover: stop the old process first.
+
+```bash
+degenbot database clear-updater --projection aave-market:1
+degenbot database clear-updater --projection pool-exchange:8453:1 --reason "stopped the old process"
+```
+
+#### Behavior
+
+1. **Acquire the maintenance fence**: takes the exclusive sibling
+   `[database_path].maintenance.lock` BEFORE reading the record, so no reader,
+   writer, backup, or other maintenance operation is active while the clear
+   runs. A live holder refuses the command with the typed contention error.
+2. **Resolve the projection** the `--projection` key names on the configured
+   canonical database: `aave-market:<id>` or
+   `pool-exchange:<chain>:<exchange>`. Any other spelling is refused as an
+   invalid argument.
+3. **Read the current record** through the run registry, and hand the version it
+   carries to the registry's acknowledgement with the `clear-updater` declared
+   clear, the operator's `--reason` (default: `operator cleared the updater
+   record`), and the current timestamp.
+4. **Reconcile the fence and write the acknowledgement**, both owned by the
+   registry: a missing lock file is recreated, a foreign device+inode is
+   re-recorded without replacing the file, and an intact fence is acknowledged
+   untouched. The acknowledgement pins the `record_version` it produces.
+5. **Report** the acknowledgement: the projection, the pinned record version, the
+   acknowledged record's origin (`run_owned` or `diagnostic`), the predecessor run
+   it names, the fence identity, and the recorded reason.
+
+An absent lock file never authorizes a clear on its own: the record's
+`InterventionRequired` disposition still refuses any acquisition. Every later
+record write of either origin increments `record_version` and invalidates the
+acknowledgement, so the same record needs the clear again — and rerunning this
+command acknowledges the new version.
+
+#### Refusals
+
+A record that needs no clear (`NothingToClear`), a record whose outcome declares
+a different administrative clear (`ClearMismatch` — an `aave` reset record needs
+`degenbot aave reset`), a projection with no record, and a record that moved
+between the read and the write (`RecordChanged`, exit `75`) are all refused
+loudly, and the record is left exactly as the read found it.
+
 ## Database Initialization
 
 When a new database is created (via `reset` or programmatically), the Rust

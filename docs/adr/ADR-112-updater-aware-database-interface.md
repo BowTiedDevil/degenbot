@@ -1,7 +1,7 @@
 # ADR-112: The database interface is updater-aware — typed read policies, domain doors, and runtime fences
 
-**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a/M1.7b; the remaining M1.7 conversion tasks and M1.8, and M2, pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7b `LTYO4E`.) Extends
+**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a/M1.7b/M1.7c; the remaining M1.7 conversion tasks and M1.8, and M2, pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7c `GRYMFY`.) Extends
 [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) (updater-owned writes, read-only opens) and
 [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup), records the read and runtime
 coordination half of [ADR-111](ADR-111-mode-scoped-updater-durability.md) (mode-scoped updater
@@ -14,13 +14,15 @@ one-way migration — including the D12 supersessions effective at M1.1, and the
 drops the retired projection-persistence tables at M1.4m. M1.5 added the typed pool, token, and
 discovery backfill and read aggregates; M1.6 added the policy-marked held reads and the
 metadata-only write capability (the D12 supersessions effective at M1.6); M1.7a injected the
-production observation provider, and M1.7b made compact, cutover, heal, and upgrade take a
+production observation provider, M1.7b made compact, cutover, heal, and upgrade take a
 `MaintenanceGuard` by type with backup taking a `BackupGuard` (the D12 ADR-070 D8 supersession
-effective at M1.7).
+effective at M1.7), and M1.7c landed D10's three-case guarded clear as
+`degenbot database clear-updater` through `RunRegistry::acknowledge`, with D11's `TempFail` 75
+value reaching the console.
 
-What remains of milestone one: the rest of **M1.7** converts the clear/updater path, the PyO3
-read sessions, and the fixture tools; **M1.8** deletes the raw production API and closes the
-milestone-one gates. Continuous sync is **M2** work.
+What remains of milestone one: the rest of **M1.7** converts the PyO3 read sessions and the
+fixture tools; **M1.8** deletes the raw production API and closes the milestone-one gates.
+Continuous sync is **M2** work.
 
 The maintenance fence and the eligibility/status machinery are live decisions, not pending work:
 fencing exists today, and `ContinuousResetRequired` is a reachable status today. Only continuous

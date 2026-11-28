@@ -2,21 +2,29 @@
 //!
 //! Fixture conventions mirror `degenbot-db`'s own tests: temp dirs, never committed
 //! fixtures. States exercised: Rust-owned (fresh create), legacy-marker,
-//! empty/fresh-standalone, and foreign.
-#![expect(clippy::unwrap_used, clippy::panic)]
+//! empty/fresh-standalone, and foreign — plus the updater run records
+//! `clear-updater` acknowledges (intact, missing, and foreign fences; run-owned
+//! and diagnostic origins).
+#![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use degenbot_cli_core::{
-    database_backup_path, run, CliContext, CliError, Command, CommandOutcome, CommandReport,
-    DatabaseCommand, DatabaseReport, DryRunKind, ExchangeCommand, ExitCode, PromptPlan, Prompter,
+    database_backup_path, run, ClearUpdaterOutcome, CliContext, CliError, Command, CommandOutcome,
+    CommandReport, DatabaseCommand, DatabaseReport, DryRunKind, ExchangeCommand, ExitCode,
+    PromptPlan, Prompter,
 };
 use degenbot_config::MapEnv;
 use degenbot_db::ops::{self, UpgradeOutcome};
 use degenbot_db::schema::RUST_SCHEMA_VERSION;
-use degenbot_db::SchemaState;
+use degenbot_db::sync::{
+    DeclaredClear, DiagnosticWrite, FenceIdentity, Mode, PreviewGuard, ProjectionId,
+    ProjectionWriterGuard, RecordOrigin, RunOutcome, RunRecord, RunRegistry, RunStart, StartedRun,
+    StatusUpdate, StopReason, SyncError, TerminalDisposition,
+};
+use degenbot_db::{DbError, MaintenanceGuard, ParticipantGuard, SchemaState};
 use tempfile::TempDir;
 
 /// A recording `Prompter`: returns `answer` and captures every ask.
@@ -812,4 +820,484 @@ fn rust_owned_fixture_prompt_and_cutover_noop() {
     let dir = TempDir::new().unwrap();
     let db = rust_owned(dir.path());
     assert!(matches!(inspect(&db), SchemaState::RustOwned { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// `database clear-updater` (ADR-112 D10): one guarded execution path, all three
+// fence cases through `RunRegistry::acknowledge`.
+// ---------------------------------------------------------------------------
+
+const RUN_MS: i64 = 1_000;
+const STOP_MS: i64 = 2_000;
+
+fn market(db: &Path) -> ProjectionId {
+    ProjectionId::aave_market(db, 1).unwrap()
+}
+
+fn run_start() -> RunStart {
+    RunStart {
+        mode: Mode::Backfill,
+        target_spec: Some("finalized".to_string()),
+        family: Some("aave".to_string()),
+        pending_action_resolved: false,
+        now_ms: RUN_MS,
+    }
+}
+
+fn load_record(db: &Path) -> RunRecord {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let registry = RunRegistry::new(db).unwrap();
+    registry
+        .load(&conn, &market(db))
+        .unwrap()
+        .expect("a run record")
+}
+
+/// A stopped run record on `aave-market:1`, written by a real acquisition.
+fn stopped_run(db: &Path, reason: StopReason) -> (StartedRun, RunRecord) {
+    let mut conn = rusqlite::Connection::open(db).unwrap();
+    let registry = RunRegistry::new(db).unwrap();
+    let projection = market(db);
+    let guard = ProjectionWriterGuard::acquire(db, std::slice::from_ref(&projection)).unwrap();
+    let started = registry.start(&mut conn, &guard, run_start()).unwrap();
+    registry
+        .stop(
+            &mut conn,
+            &started,
+            RunOutcome {
+                reason,
+                last_error: None,
+            },
+            STOP_MS,
+        )
+        .unwrap();
+    drop(guard);
+    (started, load_record(db))
+}
+
+fn lock_identity(db: &Path) -> Option<FenceIdentity> {
+    FenceIdentity::stat(&market(db).lock_path()).unwrap()
+}
+
+fn clear_updater(db: &Path, projection: &str, reason: Option<&str>) -> CommandOutcome {
+    run_db(
+        DatabaseCommand::ClearUpdater {
+            projection: projection.to_string(),
+            reason: reason.map(str::to_string),
+        },
+        db,
+        &RecordingPrompter::new(false),
+        &env(),
+    )
+}
+
+fn cleared(outcome: &CommandOutcome) -> &ClearUpdaterOutcome {
+    let CommandReport::Database(DatabaseReport::ClearedUpdater { outcome, .. }) =
+        outcome.report().unwrap()
+    else {
+        panic!("expected ClearedUpdater, got {:?}", outcome.report());
+    };
+    outcome
+}
+
+fn sync_error(outcome: &CommandOutcome) -> &SyncError {
+    match outcome.error() {
+        Some(CliError::Sync(err)) => err,
+        other => panic!("expected a sync refusal, got {other:?}"),
+    }
+}
+
+/// The next acquisition is refused while the record's pinned acknowledgement
+/// does not describe its current version.
+fn assert_acquisition_refused(db: &Path) {
+    let mut conn = rusqlite::Connection::open(db).unwrap();
+    let registry = RunRegistry::new(db).unwrap();
+    let projection = market(db);
+    let guard = ProjectionWriterGuard::acquire(db, std::slice::from_ref(&projection)).unwrap();
+    assert!(
+        matches!(
+            registry.start(&mut conn, &guard, run_start()),
+            Err(SyncError::ClearRequired { .. })
+        ),
+        "the record still requires its declared clear"
+    );
+}
+
+fn assert_acquisition_admitted(db: &Path) {
+    let mut conn = rusqlite::Connection::open(db).unwrap();
+    let registry = RunRegistry::new(db).unwrap();
+    let projection = market(db);
+    let guard = ProjectionWriterGuard::acquire(db, std::slice::from_ref(&projection)).unwrap();
+    registry
+        .start(&mut conn, &guard, run_start())
+        .expect("the acknowledgement admits the next acquisition");
+}
+
+#[test]
+fn clear_updater_acknowledges_an_intact_fence_record() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    let (started, record) = stopped_run(&db, StopReason::FinalizedUnsupported);
+    assert_eq!(
+        record.disposition,
+        TerminalDisposition::InterventionRequired
+    );
+    let intact = lock_identity(&db).expect("the acquisition created the fence");
+    assert_eq!(record.fence, Some(intact));
+    assert_acquisition_refused(&db);
+
+    let outcome = clear_updater(&db, "aave-market:1", None);
+
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    let cleared = cleared(&outcome);
+    assert_eq!(cleared.projection, "aave-market:1");
+    assert_eq!(
+        cleared.acknowledgement.record_version,
+        record.record_version + 1
+    );
+    assert_eq!(
+        cleared.acknowledgement.record_origin,
+        RecordOrigin::RunOwned
+    );
+    assert_eq!(
+        cleared.acknowledgement.predecessor_run_id,
+        Some(started.run_id().get())
+    );
+    assert_eq!(
+        cleared.acknowledgement.reason, "operator cleared the updater record",
+        "the console supplies the operator-visible default reason"
+    );
+    assert_eq!(
+        cleared.fence, intact,
+        "an intact fence is acknowledged, never replaced"
+    );
+    assert_eq!(
+        lock_identity(&db),
+        Some(intact),
+        "the clear leaves the lock file's identity alone"
+    );
+
+    let stored = load_record(&db);
+    assert_eq!(
+        stored.record_version,
+        cleared.acknowledgement.record_version
+    );
+    assert_eq!(
+        stored.clear_ack.as_ref().map(|ack| ack.record_version),
+        Some(stored.record_version),
+        "the stored acknowledgement pins the version it produced"
+    );
+    assert!(stored.clear_satisfied());
+
+    let lines = outcome.report().unwrap().render_lines();
+    assert_eq!(
+        lines[0],
+        format!("Cleared aave-market:1 on {}.", db.display())
+    );
+    assert!(
+        lines[1].contains("acknowledged record version"),
+        "{lines:?}"
+    );
+    assert!(lines[1].contains("run_owned record"), "{lines:?}");
+    assert!(lines[1].contains(&format!("runid-{:016x}", started.run_id().get())));
+    assert!(lines[1].contains("fence device"), "{lines:?}");
+    assert!(lines[1].contains(&intact.device.to_string()), "{lines:?}");
+    assert!(lines[1].contains(&intact.inode.to_string()), "{lines:?}");
+    assert_eq!(lines[2], "  reason: operator cleared the updater record");
+
+    assert_acquisition_admitted(&db);
+}
+
+#[test]
+fn clear_updater_recreates_a_missing_fence_after_the_failure_is_acknowledged() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    let (_, record) = stopped_run(&db, StopReason::ObservationUnavailable);
+    assert!(record.fence.is_some(), "the run recorded its fence");
+    let lock_path = market(&db).lock_path();
+    std::fs::remove_file(&lock_path).unwrap();
+    assert_eq!(lock_identity(&db), None, "the fence is gone");
+
+    assert_acquisition_refused(&db);
+    assert!(
+        lock_identity(&db).is_some(),
+        "the refused acquisition re-created the file and still refused"
+    );
+
+    std::fs::remove_file(&lock_path).unwrap();
+    assert_eq!(lock_identity(&db), None);
+
+    let outcome = clear_updater(&db, "aave-market:1", Some("stopped the old process"));
+
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    let recreated = lock_identity(&db).expect("the clear re-created the fence");
+    let cleared = cleared(&outcome);
+    assert_eq!(cleared.fence, recreated);
+    assert_eq!(
+        cleared.acknowledgement.reason, "stopped the old process",
+        "the operator's reason is carried into the acknowledgement"
+    );
+    assert_eq!(load_record(&db).fence, Some(recreated));
+    assert_acquisition_admitted(&db);
+}
+
+#[test]
+fn clear_updater_records_a_foreign_inode_without_replacing_the_file() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    let (_, record) = stopped_run(&db, StopReason::InternalFailure);
+    let recorded = record.fence.expect("the run recorded its fence");
+    let lock_path = market(&db).lock_path();
+    // The old inode stays allocated while the replacement is created, so the two
+    // fences are provably different files rather than a possibly-reused number.
+    let held = std::fs::File::open(&lock_path).unwrap();
+    std::fs::remove_file(&lock_path).unwrap();
+    std::fs::write(&lock_path, b"").unwrap();
+    drop(held);
+    let foreign = lock_identity(&db).expect("a foreign fence");
+    assert_ne!(foreign, recorded);
+
+    let outcome = clear_updater(&db, "aave-market:1", None);
+
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    let cleared = cleared(&outcome);
+    assert_eq!(cleared.fence, foreign);
+    assert_eq!(
+        lock_identity(&db),
+        Some(foreign),
+        "the clear re-records the current identity instead of replacing the file again"
+    );
+    assert_eq!(load_record(&db).fence, Some(foreign));
+    assert_acquisition_admitted(&db);
+}
+
+#[test]
+fn clear_updater_acknowledges_a_diagnostic_record() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    let (started, clean) = stopped_run(&db, StopReason::TargetComplete);
+    assert_eq!(clean.disposition, TerminalDisposition::Clean);
+
+    let projection = market(&db);
+    let mut conn = rusqlite::Connection::open(&db).unwrap();
+    let registry = RunRegistry::new(&db).unwrap();
+    let preview = PreviewGuard::acquire(&db, std::slice::from_ref(&projection)).unwrap();
+    let diagnostic = registry
+        .record_diagnostic(
+            &mut conn,
+            &preview,
+            DiagnosticWrite {
+                projection: projection.clone(),
+                expected_version: Some(clean.record_version),
+                reason: StopReason::FinalizedUnsupported,
+                target_spec: "finalized".to_string(),
+                family: "aave".to_string(),
+                last_error: Some("the provider cannot answer finalized".to_string()),
+                now_ms: STOP_MS + 1_000,
+            },
+        )
+        .unwrap();
+    drop(preview);
+    assert_eq!(diagnostic.origin, RecordOrigin::Diagnostic);
+    assert_eq!(
+        diagnostic.disposition,
+        TerminalDisposition::InterventionRequired
+    );
+
+    let outcome = clear_updater(&db, "aave-market:1", None);
+
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    let cleared = cleared(&outcome);
+    assert_eq!(
+        cleared.acknowledgement.record_origin,
+        RecordOrigin::Diagnostic
+    );
+    assert_eq!(
+        cleared.acknowledgement.predecessor_run_id,
+        Some(started.run_id().get()),
+        "a diagnostic acknowledgement names the run it inherited"
+    );
+    assert_eq!(
+        cleared.acknowledgement.record_version,
+        diagnostic.record_version + 1
+    );
+    let lines = outcome.report().unwrap().render_lines();
+    assert!(lines[1].contains("diagnostic record"), "{lines:?}");
+    assert_acquisition_admitted(&db);
+}
+
+#[test]
+fn clear_updater_refuses_a_record_that_needs_no_clear() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    let (_, clean) = stopped_run(&db, StopReason::TargetComplete);
+
+    let outcome = clear_updater(&db, "aave-market:1", None);
+
+    assert_eq!(outcome.exit_code, ExitCode::Failure);
+    assert!(matches!(
+        sync_error(&outcome),
+        SyncError::NothingToClear {
+            disposition: TerminalDisposition::Clean,
+            ..
+        }
+    ));
+    assert!(
+        outcome
+            .error()
+            .unwrap()
+            .message()
+            .contains("no pending intervention"),
+        "{:?}",
+        outcome.error()
+    );
+    assert_eq!(load_record(&db), clean, "a refused clear writes nothing");
+}
+
+#[test]
+fn clear_updater_refuses_an_aave_reset_record() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    let (_, record) = stopped_run(&db, StopReason::ResetRequired);
+    assert_eq!(
+        record.disposition,
+        TerminalDisposition::InterventionRequired
+    );
+
+    let outcome = clear_updater(&db, "aave-market:1", None);
+
+    assert_eq!(outcome.exit_code, ExitCode::Failure);
+    assert!(matches!(
+        sync_error(&outcome),
+        SyncError::ClearMismatch {
+            declared: DeclaredClear::ClearUpdater,
+            expected: DeclaredClear::AaveReset,
+            ..
+        }
+    ));
+    assert!(
+        outcome.error().unwrap().message().contains("aave reset"),
+        "{:?}",
+        outcome.error()
+    );
+    assert_eq!(load_record(&db), record, "a refused clear writes nothing");
+}
+
+#[test]
+fn clear_updater_refuses_a_projection_without_a_record() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+
+    for key in ["aave-market:1", "pool-exchange:8453:7"] {
+        let outcome = clear_updater(&db, key, None);
+        assert_eq!(outcome.exit_code, ExitCode::Failure);
+        assert!(
+            matches!(sync_error(&outcome), SyncError::RecordMissing { projection } if projection == key),
+            "{:?}",
+            outcome.error()
+        );
+    }
+}
+
+#[test]
+fn clear_updater_refuses_a_malformed_projection_key() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+
+    let outcome = clear_updater(&db, "degenbot.db", None);
+
+    assert_eq!(outcome.exit_code, ExitCode::Failure);
+    assert!(matches!(
+        outcome.error(),
+        Some(CliError::InvalidArgument(_))
+    ));
+    let message = outcome.error().unwrap().message();
+    assert!(message.contains("aave-market:<id>"), "{message}");
+    assert!(
+        message.contains("pool-exchange:<chain>:<exchange>"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_live_maintenance_holder_or_participant_refuses_the_clear() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    let (_, record) = stopped_run(&db, StopReason::FinalizedUnsupported);
+
+    let held = MaintenanceGuard::acquire(&db).unwrap();
+    let outcome = clear_updater(&db, "aave-market:1", None);
+    assert_eq!(outcome.exit_code, ExitCode::Failure);
+    assert!(
+        matches!(
+            outcome.error(),
+            Some(CliError::Database(DbError::MaintenanceHeld { .. }))
+        ),
+        "{:?}",
+        outcome.error()
+    );
+    drop(held);
+
+    let participant = ParticipantGuard::acquire(&db).unwrap();
+    let outcome = clear_updater(&db, "aave-market:1", None);
+    assert_eq!(outcome.exit_code, ExitCode::Failure);
+    assert!(
+        matches!(
+            outcome.error(),
+            Some(CliError::Database(DbError::MaintenanceHeld { .. }))
+        ),
+        "{:?}",
+        outcome.error()
+    );
+    drop(participant);
+    assert_eq!(load_record(&db), record, "a refused clear writes nothing");
+
+    let outcome = clear_updater(&db, "aave-market:1", None);
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    assert_acquisition_admitted(&db);
+}
+
+#[test]
+fn a_record_write_after_the_clear_requires_the_clear_again() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    let (started, _) = stopped_run(&db, StopReason::FinalizedUnsupported);
+
+    let outcome = clear_updater(&db, "aave-market:1", None);
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    let cleared_version = cleared(&outcome).acknowledgement.record_version;
+
+    let projection = market(&db);
+    let mut conn = rusqlite::Connection::open(&db).unwrap();
+    let registry = RunRegistry::new(&db).unwrap();
+    let rewritten = registry
+        .record_status(&mut conn, &started, StatusUpdate::default(), STOP_MS + 1)
+        .unwrap();
+    assert_eq!(rewritten[0].record_version, cleared_version + 1);
+    assert!(rewritten[0].clear_ack.is_none());
+    assert!(
+        !rewritten[0].clear_satisfied(),
+        "a later record write invalidates the acknowledgement"
+    );
+
+    assert_acquisition_refused(&db);
+
+    let again = clear_updater(&db, "aave-market:1", None);
+    assert_eq!(again.exit_code, ExitCode::Success);
+    assert_eq!(
+        cleared(&again).acknowledgement.record_version,
+        rewritten[0].record_version + 1,
+        "the repeat clear acknowledges the version the record write produced"
+    );
+
+    let guard = ProjectionWriterGuard::acquire(&db, std::slice::from_ref(&projection)).unwrap();
+    let successor = registry.start(&mut conn, &guard, run_start()).unwrap();
+    assert_ne!(successor.run_id(), started.run_id());
+    assert!(
+        matches!(
+            registry.record_status(&mut conn, &started, StatusUpdate::default(), STOP_MS + 2),
+            Err(SyncError::StaleWriter { .. })
+        ),
+        "an old epoch cannot write after the clear and the successor run"
+    );
 }

@@ -720,6 +720,32 @@ impl RunRegistry {
     /// record write increments that version and invalidates the
     /// acknowledgement.
     ///
+    /// The maintenance hold is the capability, so a clear cannot be spelled
+    /// without one:
+    ///
+    /// ```compile_fail
+    /// use degenbot_db::sync::{Acknowledge, DeclaredClear, ProjectionId, RunRegistry, SyncError};
+    /// use rusqlite::Connection;
+    ///
+    /// fn clear_without_the_maintenance_hold(
+    ///     registry: &RunRegistry,
+    ///     conn: &mut Connection,
+    ///     projection: &ProjectionId,
+    /// ) -> Result<(), SyncError> {
+    ///     registry.acknowledge(
+    ///         conn,
+    ///         projection,
+    ///         Acknowledge {
+    ///             expected_version: 1,
+    ///             reason: "operator cleared the record".to_string(),
+    ///             declared: DeclaredClear::ClearUpdater,
+    ///             now_ms: 0,
+    ///         },
+    ///     )?;
+    ///     Ok(())
+    /// }
+    /// ```
+    ///
     /// # Errors
     ///
     /// [`SyncError::DatabaseMismatch`], [`SyncError::RecordMissing`],

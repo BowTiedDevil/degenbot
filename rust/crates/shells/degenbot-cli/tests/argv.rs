@@ -77,6 +77,34 @@ fn database_arms_round_trip() {
         resolve(&["degenbot", "database", "inspect"]),
         Command::Database(DatabaseCommand::Inspect)
     );
+    assert_eq!(
+        resolve(&[
+            "degenbot",
+            "database",
+            "clear-updater",
+            "--projection",
+            "aave-market:1"
+        ]),
+        Command::Database(DatabaseCommand::ClearUpdater {
+            projection: "aave-market:1".to_string(),
+            reason: None,
+        })
+    );
+    assert_eq!(
+        resolve(&[
+            "degenbot",
+            "database",
+            "clear-updater",
+            "--projection",
+            "pool-exchange:8453:7",
+            "--reason",
+            "stopped the old process",
+        ]),
+        Command::Database(DatabaseCommand::ClearUpdater {
+            projection: "pool-exchange:8453:7".to_string(),
+            reason: Some("stopped the old process".to_string()),
+        })
+    );
 }
 
 #[test]
