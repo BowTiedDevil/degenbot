@@ -984,7 +984,9 @@ async fn run_aave_update_driver(
         let fetch_rt_start = degenbot_rpc::provider::rpc_round_trips();
         let fetch_guard = fetch_span.enter();
         let fetch_started = Instant::now();
-        let mut logs = fetch_aave_chunk_logs(&spec, &fetcher, working_start, chunk_end).await?;
+        let mut logs = hotpath::measure_block!("aave.fetch.chunk", {
+            fetch_aave_chunk_logs(&spec, &fetcher, working_start, chunk_end).await
+        })?;
         chunk_fetch_time += fetch_started.elapsed();
         // (b) Same-chunk staleness: an asset created mid-chunk (a
         //     `ReserveInitialized` in tx N + the first `Supply`/`Borrow` on
@@ -1017,8 +1019,9 @@ async fn run_aave_update_driver(
             new_tokens.sort_unstable();
             new_tokens.dedup();
             let fetch_started = Instant::now();
-            let extra =
-                fetch_scaled_token_logs(&fetcher, working_start, chunk_end, &new_tokens).await?;
+            let extra = hotpath::measure_block!("aave.fetch.scaled_tokens.supplemental", {
+                fetch_scaled_token_logs(&fetcher, working_start, chunk_end, &new_tokens).await
+            })?;
             chunk_fetch_time += fetch_started.elapsed();
             merge_chunk_log_extension(&mut logs, extra)?;
         }
@@ -1060,9 +1063,10 @@ async fn run_aave_update_driver(
             let fetch_started = Instant::now();
             let mut extra = Vec::new();
             for token in &uncovered_generations {
-                extra.extend(
-                    fetch_stk_aave_logs(&fetcher, working_start, chunk_end, Some(*token)).await?,
-                );
+                extra.extend(hotpath::measure_block!(
+                    "aave.fetch.stk_aave.supplemental",
+                    fetch_stk_aave_logs(&fetcher, working_start, chunk_end, Some(*token)).await
+                )?);
             }
             chunk_fetch_time += fetch_started.elapsed();
             merge_chunk_log_extension(&mut logs, extra)?;
@@ -1084,9 +1088,10 @@ async fn run_aave_update_driver(
         let replacements = chunk_endpoint_replacements(&logs, &spec);
         if !replacements.is_empty() {
             let fetch_started = Instant::now();
-            let extra =
+            let extra = hotpath::measure_block!("aave.fetch.endpoint_replacements", {
                 fetch_endpoint_replacement_logs(&fetcher, working_start, chunk_end, &replacements)
-                    .await?;
+                    .await
+            })?;
             chunk_fetch_time += fetch_started.elapsed();
             merge_chunk_log_extension(&mut logs, extra)?;
         }

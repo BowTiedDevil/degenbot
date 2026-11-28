@@ -199,6 +199,7 @@ impl ChunkSeed {
     ///
     /// A prefetch, interning, or decode failure refuses the seed; the caller's
     /// chunk transaction has not opened, so nothing rolls back.
+    #[hotpath::measure(label = "aave.seed")]
     pub(crate) fn load(
         conn: &Connection,
         market_id: i64,

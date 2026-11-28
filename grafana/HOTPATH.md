@@ -114,6 +114,40 @@ Rules that hold in both modes:
 - Families only appear once their instrumentation has data (no locks/channels/
   gauges instrumented yet means no series — empty panels are normal).
 
+## Profiling a one-shot console command
+
+The updater path carries the same bullet: the Aave chunk loop's stage seams
+(`aave.fetch.*`, `aave.evidence`, `aave.seed`, `aave.resolve`,
+`aave.verify.*`, `aave.apply.*`), its reads (`rpc.fetch.logs`,
+`rpc.read.{call,batch,code,storage}`, `rpc.evidence.{receipt,trace}`), and
+the projection writer's sub-steps (`db.projection.*`). The console builds the
+guard itself (`degenbot-cli`'s telemetry boot, gated by the same
+`telemetry.hotpath` key / `DEGENBOT_HOTPATH=1`), so the report is written
+when the command's process exits — one invocation, one table.
+
+```
+cd rust && cargo build -p degenbot-cli --features hotpath
+DEGENBOT_HOTPATH=1 HOTPATH_REPORT=functions-timing \
+    ./target/debug/degenbot aave update --one-chunk --database /tmp/copy.db
+```
+
+The `uv run degenbot` shim needs no extra build steps — `dev-features`
+already enables the feature — only the runtime gate:
+
+```
+DEGENBOT_HOTPATH=1 HOTPATH_REPORT=functions-timing \
+    uv run --no-sync degenbot aave update --one-chunk
+```
+
+Profile against a COPY of the operator database: an update run advances the
+market cursor, so each run would otherwise measure the next chunk. Two
+caveats: the macro derives a symbol from the label, so one label may appear
+only once per crate (a second use fails to compile); and an attribute hides
+its function from body-shape lints (`clippy::too_many_lines`,
+`clippy::missing_errors_doc`), so a file-level `#[expect]` for one of
+those goes unfulfilled in this lane — put that probe at the call site with
+`measure_block!` instead.
+
 ## Metric surface (dashboard rows)
 
 - **Process & runtime** — `hotpath_build_info`, `hotpath_uptime_seconds`,

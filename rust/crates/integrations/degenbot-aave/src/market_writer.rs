@@ -111,6 +111,7 @@ impl AaveMarketWriter {
     ///
     /// [`RunError::MarketWriterMismatch`] when `spec` names another market, plus
     /// every condition the run itself reports.
+    #[hotpath::measure(label = "aave.update")]
     pub fn update(&self, spec: RunSpec) -> Result<AaveUpdateReport, RunError> {
         self.check_market(&spec)?;
         let (db, _state) = DegenbotDb::open_for_writes(&self.database_path)?;

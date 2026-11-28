@@ -466,6 +466,7 @@ fn position_word(
 /// short return, or no code), [`RunError::ExactRead`] when the node cannot serve
 /// a read at the anchor. A transport fault aborts the acquisition instead of
 /// reading every position as zero.
+#[hotpath::measure(label = "aave.verify.touched_acquire")]
 pub async fn acquire_position_truth(
     reads: &BlockReads<'_>,
     positions: &[VerificationPosition],
@@ -515,6 +516,7 @@ pub async fn acquire_position_truth(
 /// A position the truth names but the rows no longer hold is a divergence: the
 /// chain reported state the DB has no row for.
 #[must_use]
+#[hotpath::measure(label = "aave.verify.touched_compare")]
 pub fn compare_position_truth(
     positions: &[VerificationPosition],
     truth: &[PositionTruth],
@@ -841,6 +843,7 @@ fn load_gho_discount_rows(
 /// [`RunError::ExactRead`] when the node cannot serve a read at the anchor: a
 /// transport fault aborts the acquisition rather than reading every fact as
 /// zero.
+#[hotpath::measure(label = "aave.verify.full_acquire")]
 pub async fn acquire_verification_truth(
     rows: &VerificationTruthRows,
     reads: &BlockReads<'_>,

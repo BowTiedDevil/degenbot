@@ -3076,6 +3076,7 @@ impl LogFetcher {
     /// # Errors
     ///
     /// Returns `ProviderError::InvalidBlockRange` if `from_block > to_block`.
+    #[hotpath::measure(label = "rpc.fetch.logs")]
     pub async fn fetch_logs_chunked(
         &self,
         from_block: u64,

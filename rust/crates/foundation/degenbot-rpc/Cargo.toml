@@ -26,6 +26,12 @@ degenbot-config.workspace = true
 degenbot-eventhub.workspace = true
 degenbot-pools.workspace = true
 futures-util = { version = "^0.3", default-features = false, features = ["async-await", "std"] }
+# hotpath: the stage profiler the chunk loop's `#[hotpath::measure]` sites ride.
+# Non-optional with `default-features = false` so the attributes expand to
+# no-ops in default builds (hotpath's `lib_off.rs`); they turn real when any
+# crate in the graph enables `hotpath/hotpath` — the bot's feature, or the
+# console's `--features hotpath`. Same declaration as `degenbot-bot`.
+hotpath = { version = "^0.33.0", default-features = false }
 parking_lot = { version = "^0.13" }
 rand = { version = "^0.10" }
 serde = { version = "^1.0", features = ["derive"] }

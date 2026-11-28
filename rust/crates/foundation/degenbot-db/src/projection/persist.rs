@@ -64,6 +64,7 @@ struct UnitIdentities {
 /// The per-entry ordinal of each delta among the deltas emitted at its exact
 /// chain position (ADR-105 D8's branch-position uniqueness: one log may carry
 /// several deltas, and the k-th delta at a position is unique within a market).
+#[hotpath::measure(label = "db.projection.ordinals")]
 fn position_ordinals(entries: &[DeltaJournalEntry]) -> Vec<i64> {
     let mut seen: std::collections::HashMap<(B256, u64), i64> = std::collections::HashMap::new();
     let mut ordinals = Vec::with_capacity(entries.len());
@@ -86,6 +87,7 @@ fn position_ordinals(entries: &[DeltaJournalEntry]) -> Vec<i64> {
 /// An event-activated generation's own position is a chain identity too, so it
 /// is recorded even when the delta that consumed it sits in a later block than
 /// any journaled entry.
+#[hotpath::measure(label = "db.projection.identities")]
 fn collect_identities(unit: &ProjectionUnit<'_>) -> UnitIdentities {
     let mut blocks: std::collections::BTreeMap<B256, ChainAnchor> =
         std::collections::BTreeMap::new();
@@ -222,6 +224,7 @@ fn insert_rows_exact(
 
 /// Record the unit's block identities, refusing a hash already recorded at
 /// another height or with another parent (a block hash names one block).
+#[hotpath::measure(label = "db.projection.block_identities")]
 fn write_block_identities(
     conn: &Connection,
     blocks: &[ChainAnchor],
@@ -285,6 +288,7 @@ fn write_block_identities(
 
 /// Record the unit's transaction identities, refusing a hash already recorded at
 /// another block or transaction index.
+#[hotpath::measure(label = "db.projection.tx_identities")]
 fn write_transaction_identities(
     conn: &Connection,
     transactions: &[LogCoordinate],
@@ -747,6 +751,7 @@ fn write_checkpoint(
 /// the market's entities, not by its deltas), so naming the same generation
 /// from thousands of deltas costs one statement per batch of distinct
 /// generations rather than one per delta.
+#[hotpath::measure(label = "db.projection.generations")]
 fn write_generations(
     conn: &Connection,
     market_id: i64,
@@ -858,6 +863,7 @@ fn write_generations(
 /// `UNIQUE (market_id, chain_id, tx_hash, log_index, position_ordinal)`: a
 /// replayed or duplicated position is refused by the constraint, and the
 /// refusal is attributed to its entry on the error path only.
+#[hotpath::measure(label = "db.projection.journal_entries")]
 fn write_journal_entries(
     conn: &Connection,
     unit: &ProjectionUnit<'_>,

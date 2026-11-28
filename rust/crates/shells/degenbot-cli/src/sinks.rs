@@ -33,11 +33,23 @@ use tracing_subscriber::EnvFilter;
 
 use crate::progress::{Layer as ProgressLayer, Painter};
 
-/// The process-lifetime telemetry handles. Dropping it clears the progress bar.
-#[derive(Debug)]
+/// The process-lifetime telemetry handles. Dropping it clears the progress bar,
+/// then writes the profiling report when one is armed.
 #[must_use = "the boot guard must outlive the command run"]
 pub struct TelemetryBoot {
     painter: Arc<Painter>,
+    /// Declared after `painter` so it drops after the bar is cleared: the
+    /// report is the last thing a profiled invocation writes.
+    hotpath: Option<degenbot_bot::profiling::Guard>,
+}
+
+impl std::fmt::Debug for TelemetryBoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelemetryBoot")
+            .field("painter", &self.painter)
+            .field("hotpath", &self.hotpath.is_some())
+            .finish()
+    }
 }
 
 impl Drop for TelemetryBoot {
@@ -109,5 +121,11 @@ pub fn boot() -> Result<TelemetryBoot, String> {
         );
     }
 
-    Ok(TelemetryBoot { painter })
+    // A one-shot invocation's whole lifetime IS the profiled run, so the
+    // guard is built at boot rather than at a command call site, and the
+    // report is written when it drops at process exit. Gated by
+    // `telemetry.hotpath` (`DEGENBOT_HOTPATH=1`).
+    let hotpath = degenbot_bot::profiling::hotpath_guard("degenbot-cli");
+
+    Ok(TelemetryBoot { painter, hotpath })
 }

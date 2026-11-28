@@ -52,3 +52,13 @@ tokio = { version = "^1.54", features = ["signal", "rt"] }
 # The console sink + the progress layer.
 tracing = "^0.1"
 tracing-subscriber = { version = "^0.3", features = ["env-filter", "fmt", "registry"] }
+
+[features]
+default = []
+# Stage profiling for the one-shot console (the same hotpath bullet the facade
+# exposes): `cargo build -p degenbot-cli --features hotpath` compiles the
+# updater/read `#[hotpath::measure]` sites in, and `DEGENBOT_HOTPATH=1` builds
+# the guard that reports them on exit. `hotpath-prometheus` additionally
+# exports the live samples on HOTPATH_PROMETHEUS_PORT (6772).
+hotpath = ["degenbot-bot/hotpath"]
+hotpath-prometheus = ["degenbot-bot/hotpath-prometheus", "hotpath"]

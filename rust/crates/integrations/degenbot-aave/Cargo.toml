@@ -26,6 +26,12 @@ degenbot-rpc.workspace = true
 # (`buffered`), the same declaration the header acquisition in `degenbot-rpc`
 # carries.
 futures-util = { version = "^0.3", default-features = false, features = ["async-await", "std"] }
+# hotpath: the stage profiler the chunk loop's `#[hotpath::measure]` sites ride.
+# Non-optional with `default-features = false` so the attributes expand to
+# no-ops in default builds (hotpath's `lib_off.rs`); they turn real when any
+# crate in the graph enables `hotpath/hotpath` — the engine's feature, or the
+# console's `--features hotpath`.
+hotpath = { version = "^0.33.0", default-features = false }
 rusqlite = { version = "^0.43" }
 thiserror = { version = "^2.0" }
 tracing = { version = "^0.1" }

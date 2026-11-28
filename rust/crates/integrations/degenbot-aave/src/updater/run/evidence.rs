@@ -113,6 +113,7 @@ pub enum EvidenceAcquisitionError {
 /// group whose coordinates contradict the header, a receipt or trace the node
 /// cannot serve, or a binding refusal. Every one of them is raised before the
 /// chunk's transaction opens.
+#[hotpath::measure(label = "aave.evidence")]
 pub(super) async fn bind_chunk_evidence<'a>(
     provider: &AlloyProvider,
     chain_id: u64,

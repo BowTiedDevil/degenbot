@@ -1235,6 +1235,7 @@ fn check_endpoint_chain(provider: &AlloyProvider, anchor: &ChainAnchor) -> Resul
 /// another chain, [`ReceiptEvidenceError::Provider`] when the read fails,
 /// [`ReceiptEvidenceError::MissingReceipt`] when the node holds no receipt, and
 /// [`ReceiptEvidenceError::Receipt`] when the receipt names a different position.
+#[hotpath::measure(label = "rpc.evidence.receipt")]
 pub async fn fetch_receipt(
     provider: &AlloyProvider,
     tx: TxRef,
@@ -1280,6 +1281,7 @@ pub async fn fetch_receipt(
 /// fails for another reason, [`TraceEvidenceError::MissingTrace`] when the node
 /// holds no trace, and [`TraceEvidenceError::Trace`] when the answer is not a call
 /// tree.
+#[hotpath::measure(label = "rpc.evidence.trace")]
 pub async fn fetch_trace(
     provider: &AlloyProvider,
     tx: TxRef,

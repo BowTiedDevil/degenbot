@@ -175,6 +175,7 @@ pub(super) fn guard_terminal_transaction_identity(
 ///
 /// Returns [`RunError::Db`] on any write failure; the caller drops the
 /// transaction, rolling the whole chunk back.
+#[hotpath::measure(label = "aave.apply.persist")]
 pub(super) fn persist_chunk(
     conn: &Connection,
     resolution: &mut ChunkResolution,
@@ -204,6 +205,7 @@ pub(super) fn persist_chunk(
 ///
 /// Returns [`RunError::Db`] on any write failure; the caller drops the
 /// transaction, rolling the whole chunk back.
+#[hotpath::measure(label = "aave.apply.finalize")]
 pub(super) fn finalize_chunk(
     conn: &Connection,
     resolution: &ChunkResolution,
@@ -212,18 +214,24 @@ pub(super) fn finalize_chunk(
     chunk_end: u64,
     anchor: CursorAnchor,
 ) -> Result<Option<ProjectionCursor>, RunError> {
-    DegenbotDb::delete_zero_balance_positions_on_conn(conn, market_id)?;
-    let projection_cursor = commit_projection_unit_on_conn(
-        conn,
-        market_id,
-        chain_id,
-        chunk_end,
-        anchor,
-        &resolution.deltas,
-        resolution.checkpoint.as_ref(),
-    )?;
+    hotpath::measure_block!("aave.apply.zero_balance_cleanup", {
+        DegenbotDb::delete_zero_balance_positions_on_conn(conn, market_id)
+    })?;
+    let projection_cursor = hotpath::measure_block!("aave.apply.projection_journal", {
+        commit_projection_unit_on_conn(
+            conn,
+            market_id,
+            chain_id,
+            chunk_end,
+            anchor,
+            &resolution.deltas,
+            resolution.checkpoint.as_ref(),
+        )
+    })?;
     let chunk_end_i64 = i64::try_from(chunk_end).unwrap_or(i64::MAX);
-    DegenbotDb::set_market_last_update_block_on_conn(conn, market_id, chunk_end_i64)?;
+    hotpath::measure_block!("aave.apply.stamp", {
+        DegenbotDb::set_market_last_update_block_on_conn(conn, market_id, chunk_end_i64)
+    })?;
     Ok(projection_cursor)
 }
 
@@ -249,7 +257,10 @@ pub(super) fn commit_projection_unit_on_conn(
     deltas: &[crate::projection::CanonicalDelta],
     checkpoint: Option<&crate::projection::CheckpointState>,
 ) -> Result<Option<ProjectionCursor>, degenbot_db::DbError> {
-    let entries = crate::projection::journal_entries(deltas);
+    let entries = hotpath::measure_block!(
+        "aave.journal.encode",
+        crate::projection::journal_entries(deltas)
+    );
     let anchor = match anchor {
         CursorAnchor::First { .. } if entries.is_empty() => CursorAnchor::Unchanged,
         other => other,

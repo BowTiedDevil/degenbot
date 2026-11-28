@@ -642,6 +642,7 @@ impl<'a> BlockReads<'a> {
     ///
     /// [`ExactReadError::Unsupported`] when the node rejects the hash-pinned
     /// request shape, [`ExactReadError::Failed`] otherwise.
+    #[hotpath::measure(label = "rpc.read.call")]
     pub async fn call(&self, to: Address, data: Bytes) -> Result<Bytes, ExactReadError> {
         self.pinned_call(to, data).await
     }
@@ -662,6 +663,7 @@ impl<'a> BlockReads<'a> {
     ///
     /// [`ExactReadError::Unsupported`] when the node rejects the hash-pinned
     /// request shape, [`ExactReadError::Failed`] otherwise.
+    #[hotpath::measure(label = "rpc.read.code")]
     pub async fn code_at(&self, address: Address) -> Result<Bytes, ExactReadError> {
         self.provider
             .get_code(&address, Some(self.pinned_id()))
@@ -675,6 +677,7 @@ impl<'a> BlockReads<'a> {
     ///
     /// [`ExactReadError::Unsupported`] when the node rejects the hash-pinned
     /// request shape, [`ExactReadError::Failed`] otherwise.
+    #[hotpath::measure(label = "rpc.read.storage")]
     pub async fn storage_at(&self, address: Address, slot: U256) -> Result<U256, ExactReadError> {
         let word = self
             .provider
@@ -696,6 +699,7 @@ impl<'a> BlockReads<'a> {
     ///
     /// [`ExactReadError::Unsupported`] when the node rejects the hash-pinned
     /// request shape, [`ExactReadError::Failed`] when a read failed.
+    #[hotpath::measure(label = "rpc.read.batch")]
     pub async fn batch(
         &self,
         calls: &[(Address, Bytes)],

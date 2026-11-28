@@ -398,21 +398,28 @@ pub async fn fetch_aave_chunk_logs(
 ) -> ProviderResult<Vec<Log>> {
     let mut all = Vec::new();
 
-    all.extend(
+    all.extend(hotpath::measure_block!("aave.fetch.address_provider", {
         fetch_address_provider_logs(fetcher, from_block, to_block, spec.address_provider_address)
-            .await?,
-    );
-    all.extend(
-        fetch_reserve_init_logs(fetcher, from_block, to_block, spec.configurator_address).await?,
-    );
-    all.extend(fetch_pool_logs(fetcher, from_block, to_block, spec.pool_address).await?);
-    all.extend(fetch_oracle_logs(fetcher, from_block, to_block, spec.oracle_address).await?);
-    all.extend(
-        fetch_scaled_token_logs(fetcher, from_block, to_block, &spec.scaled_token_addresses)
-            .await?,
-    );
-    all.extend(fetch_discount_config_logs(fetcher, from_block, to_block).await?);
-    all.extend(fetch_stk_aave_logs(fetcher, from_block, to_block, spec.stk_aave_address).await?);
+            .await
+    })?);
+    all.extend(hotpath::measure_block!("aave.fetch.reserve_init", {
+        fetch_reserve_init_logs(fetcher, from_block, to_block, spec.configurator_address).await
+    })?);
+    all.extend(hotpath::measure_block!("aave.fetch.pool", {
+        fetch_pool_logs(fetcher, from_block, to_block, spec.pool_address).await
+    })?);
+    all.extend(hotpath::measure_block!("aave.fetch.oracle", {
+        fetch_oracle_logs(fetcher, from_block, to_block, spec.oracle_address).await
+    })?);
+    all.extend(hotpath::measure_block!("aave.fetch.scaled_tokens", {
+        fetch_scaled_token_logs(fetcher, from_block, to_block, &spec.scaled_token_addresses).await
+    })?);
+    all.extend(hotpath::measure_block!("aave.fetch.discount_config", {
+        fetch_discount_config_logs(fetcher, from_block, to_block).await
+    })?);
+    all.extend(hotpath::measure_block!("aave.fetch.stk_aave", {
+        fetch_stk_aave_logs(fetcher, from_block, to_block, spec.stk_aave_address).await
+    })?);
 
     // Stable sort by (block_number, log_index); logs missing either field sort
     // first (shouldn't happen for fetched logs — `fetch_logs_chunked` fills
