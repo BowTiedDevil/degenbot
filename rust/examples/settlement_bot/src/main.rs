@@ -918,9 +918,12 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("live construction provider from {http}: {e}"))?;
         let (live_db, _live_schema) = degenbot::db::DegenbotDb::open(&db_path)
             .map_err(|e| format!("open live construction DB {}: {e}", db_path.display()))?;
+        let live_metadata = degenbot::db::MetadataWriter::open(&db_path)
+            .map_err(|e| format!("open live metadata writer {}: {e}", db_path.display()))?;
         let io = degenbot::bot_core::ConstructionIo::new(
             std::sync::Arc::new(degenbot::bot_core::DegenbotDbConstruction::new(
                 std::sync::Arc::new(live_db),
+                live_metadata,
             )),
             std::sync::Arc::new(degenbot::bot_core::AlloyRpcConstruction::new(provider)),
         );

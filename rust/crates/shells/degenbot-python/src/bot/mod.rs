@@ -67,34 +67,51 @@ use degenbot_uniswap::dex_identity::DexVariant;
 use pyo3::types::{PyDict, PyList};
 use pyo3::Bound;
 
-/// Open the construction DB half for `attach_construction_io` (ADR-070 D7: the
-/// write open lives in the shell, a writer-enabled crate — the engine crate
-/// never touches `open_for_writes`).
+/// The construction database half a boot opens (ADR-070 D7: the open lives in
+/// the shell, a writer-enabled crate — the engine crate never opens one).
+///
+/// The two halves are one path's two capabilities: `reads` is the held
+/// read-only handle every construction read routes through, and `metadata` is
+/// the boot's only write — the token-metadata write-back, over its own
+/// write-capable connection under shared maintenance participation. Nothing
+/// here carries general write authority.
+pub(crate) struct ConstructionDb {
+    pub(crate) reads: std::sync::Arc<degenbot_db::DegenbotDb>,
+    pub(crate) metadata: degenbot_db::MetadataWriter,
+}
+
+/// Open the construction database half for `attach_construction_io`.
 ///
 /// `Ok(None)` is the session's declared no-DB shape and answers ONLY
-/// `database_path = None`. With a path the handle is write-capable (the
-/// construction executor does reads AND the `update_erc20_token_metadata`
-/// write-back). A path whose file does not exist yet is the cold-start boot:
-/// `SQLite` creates the file and the open applies the embedded schema, so the
-/// session starts on an EMPTY database and its first write lands in a schema it
-/// already knows.
+/// `database_path = None`. A path whose file does not exist yet is the
+/// cold-start boot: `SQLite` creates the file and the open applies the embedded
+/// schema, so the session starts on an EMPTY database and its first write lands
+/// in a schema it already knows.
+///
+/// The read handle is opened `query_only=on` (ADR-070 binding #2) and the
+/// metadata capability is the only writer, so the construction executor cannot
+/// mutate the database through the handle it reads with.
 ///
 /// # Errors
 ///
 /// Every open the database refuses — an unreadable or non-file path, a foreign
-/// or corrupt file, a schema ahead of this binary — propagates through the
-/// shell's DB error mapper with the path attached. Degrading a refused open to
-/// `NoDb` would present a mistyped or unreadable database as a healthy session
-/// holding no state, which is indistinguishable from a genuinely empty one.
+/// or corrupt file, a schema ahead of this binary, a database whose maintenance
+/// is exclusive — propagates through the shell's DB error mapper with the path
+/// attached. Degrading a refused open to `NoDb` would present a mistyped or
+/// unreadable database as a healthy session holding no state, which is
+/// indistinguishable from a genuinely empty one.
 pub(crate) fn open_construction_db(
     database_path: Option<&str>,
-) -> PyResult<Option<std::sync::Arc<degenbot_db::DegenbotDb>>> {
+) -> PyResult<Option<ConstructionDb>> {
     let Some(path) = database_path else {
         return Ok(None);
     };
     let path = std::path::Path::new(path);
-    match degenbot_db::DegenbotDb::open_for_writes(path) {
-        Ok((db, _state)) => Ok(Some(std::sync::Arc::new(db))),
+    match open_construction_capabilities(path) {
+        Ok((reads, metadata)) => Ok(Some(ConstructionDb {
+            reads: std::sync::Arc::new(reads),
+            metadata,
+        })),
         Err(e) => {
             degenbot_core::diag!(
                 domain = state,
@@ -107,6 +124,14 @@ pub(crate) fn open_construction_db(
     }
 }
 
+fn open_construction_capabilities(
+    path: &std::path::Path,
+) -> Result<(degenbot_db::DegenbotDb, degenbot_db::MetadataWriter), degenbot_db::DbError> {
+    let (reads, _state) = degenbot_db::DegenbotDb::open(path)?;
+    let metadata = degenbot_db::MetadataWriter::open(path)?;
+    Ok((reads, metadata))
+}
+
 /// Wrap the opened (or declared-absent) database into a construction handle's
 /// DB half.
 ///
@@ -115,10 +140,12 @@ pub(crate) fn open_construction_db(
 /// database will not open refuses at the boot, so a mistyped or unreadable
 /// database cannot present as a healthy session holding no state.
 pub(crate) fn construction_db_half(
-    db: Option<std::sync::Arc<degenbot_db::DegenbotDb>>,
+    db: Option<ConstructionDb>,
 ) -> std::sync::Arc<dyn degenbot_bot::bot_core::DbConstruction + Send + Sync> {
     match db {
-        Some(db) => std::sync::Arc::new(degenbot_bot::bot_core::DegenbotDbConstruction::new(db)),
+        Some(ConstructionDb { reads, metadata }) => std::sync::Arc::new(
+            degenbot_bot::bot_core::DegenbotDbConstruction::new(reads, metadata),
+        ),
         None => std::sync::Arc::new(degenbot_bot::bot_core::NoDb),
     }
 }
@@ -697,14 +724,17 @@ impl PyBot {
     /// answer empty.
     ///
     /// `database_path = None` → the DB half is `NoDb` (every read returns
-    /// `None`/empty, the no-DB path). `Some(path)` → a held `DegenbotDb` is
-    /// opened (WAL permits the concurrent connection) + wrapped in
-    /// `DegenbotDbConstruction`; construction DB reads route through this held
-    /// connection (no per-call `DegenbotDb::open`). A path with no file yet is
-    /// the cold start: the open creates it with the embedded schema, so the
-    /// session reads an EMPTY database rather than skipping a missing one. A
-    /// path the database refuses raises `ValueError` naming the path — the boot
-    /// refuses rather than degrading to the no-DB shape.
+    /// `None`/empty, the no-DB path). `Some(path)` → a held read-only
+    /// `DegenbotDb` plus the boot's `MetadataWriter` are opened from it (WAL
+    /// permits the concurrent connections) and wrapped in
+    /// `DegenbotDbConstruction`; construction DB reads route through the held
+    /// connection (no per-call `DegenbotDb::open`) and the one token-metadata
+    /// write-back through the metadata capability, which is the bot's whole
+    /// write authority. A path with no file yet is the cold start: the open
+    /// creates it with the embedded schema, so the session reads an EMPTY
+    /// database rather than skipping a missing one. A path the database refuses
+    /// raises `ValueError` naming the path — the boot refuses rather than
+    /// degrading to the no-DB shape.
     ///
     /// # Errors
     ///
@@ -727,11 +757,11 @@ impl PyBot {
         };
         let rpc = std::sync::Arc::new(AlloyRpcConstruction::new((*alloy).clone()));
 
-        // The DB half — open (write-capable; the construction executor does
-        // reads AND the `update_erc20_token_metadata` write-back) — is
-        // shell-owned ([`open_construction_db`], run under this py.detach). A
-        // refused open aborts the boot HERE: `NoDb` is what a session that
-        // declared no database gets, never what a failed open is retried as.
+        // The DB half — a read-only held handle plus the metadata capability
+        // the construction write-back routes through — is shell-owned
+        // ([`open_construction_db`], run under this py.detach). A refused open
+        // aborts the boot HERE: `NoDb` is what a session that declared no
+        // database gets, never what a failed open is retried as.
         let db = py.detach(|| open_construction_db(database_path))?;
 
         // Bind the session's position reader HERE, and only here: this is the
@@ -747,7 +777,7 @@ impl PyBot {
             let observer: std::sync::Arc<
                 dyn degenbot_substrate::session_registry::PositionObserver,
             > = std::sync::Arc::new(degenbot_aave::AavePositionObserver::new(
-                std::sync::Arc::clone(db),
+                std::sync::Arc::clone(&db.reads),
             ));
             // A refused second install is the registry's to report: it already
             // logs at ERROR and hands the observer back, precisely because it

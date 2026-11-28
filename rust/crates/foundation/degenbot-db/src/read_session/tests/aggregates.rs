@@ -796,6 +796,44 @@ fn requiring_current_still_fails_closed_while_a_set_observes_the_scope() {
     );
 }
 
+/// The M1.6 strategy-policy boundary: a `RequireCurrent` gate over an Aave
+/// market scope has no status to admit it — the run registry records lifecycles
+/// for pool exchanges, and a market scope is not one — so the door stays
+/// fail-closed instead of demanding an observation nothing produces.
+#[test]
+fn requiring_current_on_an_aave_market_scope_fails_closed() {
+    let dir = TempDir::new().unwrap();
+    let (database, db) = statuses_database(dir.path());
+    let market = ProjectionId::aave_market(&database, 1).unwrap();
+
+    let mut ran = false;
+    let refused = db.require_current_at(&market, observation(CURSOR), NOW_MS, |_session| {
+        ran = true;
+        Ok(())
+    });
+    assert!(
+        matches!(
+            refused,
+            Err(ReadError::Refused {
+                refusal: crate::read_session::Refusal::NoStatus,
+                ..
+            })
+        ),
+        "an Aave market scope has no run status to admit it, got {refused:?}"
+    );
+    assert!(!ran, "a refused admission never runs the read");
+
+    let observed_scope = db
+        .observe_at(&market, observation(CURSOR), NOW_MS, |session| {
+            Ok(session.scope().clone())
+        })
+        .unwrap();
+    assert_eq!(
+        observed_scope, market,
+        "the Observe door admits the same scope, so the refusal is the policy's, not the read's"
+    );
+}
+
 #[test]
 fn aggregate_reads_cannot_open_a_second_transaction() {
     let dir = TempDir::new().unwrap();

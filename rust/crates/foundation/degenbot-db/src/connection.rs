@@ -143,6 +143,26 @@ impl DegenbotDb {
         Self::open_with(Path::new(":memory:"), false, false)
     }
 
+    /// A write-capable connection for the metadata capability
+    /// ([`crate::metadata::MetadataWriter`]): the same concurrency PRAGMAs and
+    /// the same schema gate as every other open, with `query_only` never set.
+    ///
+    /// Deliberately narrower than [`Self::open_for_writes`]: it answers the
+    /// connection rather than a `DegenbotDb`, so no general write door exists
+    /// over it, and it is not gated on the `writer` feature because the metadata
+    /// write is not the write substrate (see the module docs in
+    /// [`crate::metadata`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] if the connection/PRAGMA/DDL setup fails, or
+    /// [`DbError::UnrecognizedSchema`] for unrecognized files.
+    pub(crate) fn open_metadata_connection(
+        path: &Path,
+    ) -> Result<(Connection, SchemaState), DbError> {
+        Self::open_initialized(path, false, false)
+    }
+
     /// Build the handle from [`Self::open_initialized`] and wrap it.
     ///
     /// The explicit-init open: `auto_heal` is the caller's declared intent —

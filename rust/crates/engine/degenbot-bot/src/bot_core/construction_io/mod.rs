@@ -92,7 +92,9 @@ pub use self::tick_pace::TickFetchPace;
 /// `Py*` mirror at the seam) and propagates [`DbError`] **loudly** (Decision
 /// 8 (A) — the trait never swallows; the choreography decides whether to
 /// degrade). The native adapter [`DegenbotDbConstruction`] holds a persistent
-/// `DegenbotDb` (held connection, not per-call `DegenbotDb::open`); the no-DB
+/// `DegenbotDb` for its reads (held connection, not per-call
+/// `DegenbotDb::open`) plus the boot's
+/// [`MetadataWriter`](degenbot_db::MetadataWriter) for its one write; the no-DB
 /// path is the [`NoDb`] adapter, so `ConstructionIo.db` is always `Some`.
 ///
 /// Method names mirror `DegenbotDb::fetch_*` where possible.
@@ -144,6 +146,12 @@ pub trait DbConstruction: Send + Sync {
     /// Write back an ERC-20 token row's metadata (`name` / `symbol` /
     /// `decimals`) by `(chain_id, address)`. Each `None` field writes `NULL`
     /// (matches the ORM attribute assignment that preceded this trait).
+    ///
+    /// This is the trait's only write, and the native adapter serves it with the
+    /// boot's [`MetadataWriter`](degenbot_db::MetadataWriter) rather than the
+    /// held read handle: one write-capable connection under shared maintenance
+    /// participation, token metadata only, no projection fence and no
+    /// run-registry record.
     async fn update_erc20_token_metadata(
         &self,
         chain_id: i64,

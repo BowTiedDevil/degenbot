@@ -197,8 +197,9 @@ pub struct PyBotIo {
     alloy: Option<Arc<AlloyProvider>>,
     /// The on-disk `SQLite` database path. Retained for the `getter` (Python
     /// introspection); the file is opened ONCE, at construction, into the
-    /// construction handle's `DegenbotDbConstruction` half — the 12 DB methods
-    /// never per-call `DegenbotDb::open`.
+    /// construction handle's `DegenbotDbConstruction` half (a read-only handle
+    /// plus the metadata write capability) — the 12 DB methods never per-call
+    /// `DegenbotDb::open`.
     database_path: Option<String>,
     /// The core construction-I/O handle: the ONE shape every construction read
     /// and write on this facade routes through. Built at construction from the
@@ -222,9 +223,9 @@ impl PyBotIo {
     /// would answer every construction read as empty.
     ///
     /// `database_path` is the on-disk `SQLite` path; when set, the DB half is a
-    /// held `DegenbotDbConstruction` opened from it (write-capable — the
-    /// construction executor does reads AND the `update_erc20_token_metadata`
-    /// write-back) and the DB-query methods route through it.
+    /// held `DegenbotDbConstruction` opened from it — a read-only connection for
+    /// the construction reads plus the `MetadataWriter` the one token-metadata
+    /// write-back routes through — and the DB-query methods route through it.
     ///
     /// # Errors
     ///
@@ -246,9 +247,10 @@ impl PyBotIo {
         };
 
         // The session's construction handle: one DB half (the declared no-DB
-        // shape, or the file this path names) + one alloy RPC half. The file is
-        // opened by the same factory the engine's boot uses, so a path the
-        // database refuses refuses here too, with the path attached.
+        // shape, or the read handle plus metadata capability of the file this
+        // path names) + one alloy RPC half. The file is opened by the same
+        // factory the engine's boot uses, so a path the database refuses refuses
+        // here too, with the path attached.
         let db = py.detach(|| crate::bot::open_construction_db(database_path.as_deref()))?;
         let construction_io = Arc::new(ConstructionIo::new(
             crate::bot::construction_db_half(db),

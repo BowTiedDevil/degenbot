@@ -1007,14 +1007,17 @@ class Bot:
         answer empty.
 
         `database_path = None` → the DB half is `NoDb` (every read returns
-        `None`/empty, the no-DB path). `Some(path)` → a held `DegenbotDb` is
-        opened (WAL permits the concurrent connection) + wrapped in
-        `DegenbotDbConstruction`; construction DB reads route through this held
-        connection (no per-call `DegenbotDb::open`). A path with no file yet is
-        the cold start: the open creates it with the embedded schema, so the
-        session reads an EMPTY database rather than skipping a missing one. A
-        path the database refuses raises `ValueError` naming the path — the boot
-        refuses rather than degrading to the no-DB shape.
+        `None`/empty, the no-DB path). `Some(path)` → a held read-only
+        `DegenbotDb` plus the boot's `MetadataWriter` are opened from it (WAL
+        permits the concurrent connections) and wrapped in
+        `DegenbotDbConstruction`; construction DB reads route through the held
+        connection (no per-call `DegenbotDb::open`) and the one token-metadata
+        write-back through the metadata capability, which is the bot's whole
+        write authority. A path with no file yet is the cold start: the open
+        creates it with the embedded schema, so the session reads an EMPTY
+        database rather than skipping a missing one. A path the database refuses
+        raises `ValueError` naming the path — the boot refuses rather than
+        degrading to the no-DB shape.
 
         # Errors
 
@@ -1902,9 +1905,9 @@ class BotIo:
         would answer every construction read as empty.
 
         `database_path` is the on-disk `SQLite` path; when set, the DB half is a
-        held `DegenbotDbConstruction` opened from it (write-capable — the
-        construction executor does reads AND the `update_erc20_token_metadata`
-        write-back) and the DB-query methods route through it.
+        held `DegenbotDbConstruction` opened from it — a read-only connection for
+        the construction reads plus the `MetadataWriter` the one token-metadata
+        write-back routes through — and the DB-query methods route through it.
 
         # Errors
 

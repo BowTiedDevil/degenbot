@@ -74,6 +74,10 @@ libc = "^0.2"
 # degenbot-pool-updater, degenbot-cli-core, degenbot-python) enable this.
 # `cfg(any(test, feature = "writer"))` at the gate keeps this crate's own unit
 # tests exercising the writer without forcing the feature on downstream.
+# `MetadataWriter` (src/metadata.rs) is deliberately NOT behind this feature: one
+# token-metadata update under shared maintenance participation is not the write
+# substrate, and the construction choreography that owns it lives in a crate that
+# never enables this feature.
 writer = []
 
 # Test/bench-only SQL statement ledger + canonical DB dump (ADR-068 D3).

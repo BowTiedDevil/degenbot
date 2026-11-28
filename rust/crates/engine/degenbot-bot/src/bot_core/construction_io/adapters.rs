@@ -6,8 +6,9 @@
 //!   The no-DB path (so `ConstructionIo.db` is always `Some`) AND the first
 //!   in-memory test fake.
 //! - [`DegenbotDbConstruction`] — holds a **persistent** `DegenbotDb` (held
-//!   connection, not per-call `DegenbotDb::open`). Deletes the 12×-open
-//!   boilerplate that lived on `PyBotIo`.
+//!   connection, not per-call `DegenbotDb::open`) for its reads and a
+//!   [`MetadataWriter`] for its one write. Deletes the 12×-open boilerplate
+//!   that lived on `PyBotIo`.
 //! - [`AlloyRpcConstruction`] — wraps `degenbot-rpc`'s [`AlloyProvider`] (the
 //!   native alloy path); alloy-only (the legacy non-alloy Python-provider
 //!   fallback is dropped at the trait — see the module-level docs in
@@ -23,6 +24,7 @@ use async_trait::async_trait;
 use degenbot_core::errors::ProviderError;
 use degenbot_db::connection::DegenbotDb;
 use degenbot_db::error::DbError;
+use degenbot_db::metadata::MetadataWriter;
 use degenbot_db::rows::{
     Erc20TokenRow, ExchangeRow, LiquidityPoolRow, LiquidityPositionRow,
     ManagedPoolLiquidityPositionRow, PoolKindRow, PoolManagerRow, V4PoolRow,
@@ -117,30 +119,37 @@ impl DbConstruction for NoDb {
 
 // ────────────────────── DegenbotDbConstruction ──────────────────────
 
-/// Native `DbConstruction` adapter holding a **persistent** `DegenbotDb`.
+/// Native `DbConstruction` adapter holding a **persistent** `DegenbotDb` for
+/// its reads and a [`MetadataWriter`] for its one write.
 ///
 /// Replaces `PyBotIo`'s 12× per-call `DegenbotDb::open` boilerplate with one
 /// held connection. `DegenbotDb` is already `Send + Sync` (interior
 /// `Mutex<Connection>`), so it slots into `Arc<dyn DbConstruction + Send +
-/// Sync>` mechanically. Each method delegates 1:1 to the existing
-/// `DegenbotDb::fetch_*` / `update_erc20_token_metadata` inherent methods,
-/// which already return the core row types + `DbError` — the adapter body is
-/// pure delegation (the choreography can no longer silently swallow or
-/// re-open per call).
+/// Sync>` mechanically. Each read delegates 1:1 to a `DegenbotDb::fetch_*`
+/// inherent method, which already returns the core row types + `DbError` — the
+/// adapter body is pure delegation (the choreography can no longer silently
+/// swallow or re-open per call).
 ///
-/// The handle is SHARED rather than owned outright because one boot commonly
-/// needs the same connection in more than one of its components: the
+/// The metadata write-back is NOT a `DegenbotDb` call: it goes through the
+/// boot's [`MetadataWriter`], the capability that owns the only mutation a
+/// construction path performs — one write-capable connection under shared
+/// maintenance participation, with no general write door over it. The read
+/// handle therefore carries no write authority at all.
+///
+/// The read handle is SHARED rather than owned outright because one boot
+/// commonly needs the same connection in more than one of its components: the
 /// construction executor and a session's position observer both read the
 /// database that boot opened, and a second connection to the same file would
 /// be a second view of one session's state, not a second source for it.
 pub struct DegenbotDbConstruction {
     db: Arc<DegenbotDb>,
+    metadata: MetadataWriter,
 }
 
 impl DegenbotDbConstruction {
     #[must_use]
-    pub fn new(db: Arc<DegenbotDb>) -> Self {
-        Self { db }
+    pub fn new(db: Arc<DegenbotDb>, metadata: MetadataWriter) -> Self {
+        Self { db, metadata }
     }
 }
 
@@ -215,7 +224,7 @@ impl DbConstruction for DegenbotDbConstruction {
         symbol: Option<&str>,
         decimals: Option<i64>,
     ) -> Result<(), DbError> {
-        self.db
+        self.metadata
             .update_erc20_token_metadata(chain_id, address, name, symbol, decimals)
     }
 }

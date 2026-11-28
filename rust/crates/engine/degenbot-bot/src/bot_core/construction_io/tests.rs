@@ -9,6 +9,7 @@ use alloy::primitives::{Address, Bytes, U256};
 use async_trait::async_trait;
 use degenbot_core::errors::ProviderError;
 use degenbot_db::connection::DegenbotDb;
+use degenbot_db::metadata::MetadataWriter;
 use degenbot_db::rows::{
     Erc20TokenRow, ExchangeRow, LiquidityPoolRow, LiquidityPositionRow,
     ManagedPoolLiquidityPositionRow, PoolKindRow, PoolManagerRow, V4PoolRow,
@@ -289,22 +290,68 @@ async fn construction_io_with_no_db_returns_none_on_db_call() {
 
 // ───────────────────── DegenbotDbConstruction ─────────────────────
 
+/// A private scratch directory for a file-backed database, removed on drop.
+///
+/// These tests need one real file: the read half is `query_only=on` while the
+/// metadata capability writes the same database, which one in-memory connection
+/// cannot express.
+struct ScratchDir(std::path::PathBuf);
+
+impl ScratchDir {
+    fn new(label: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "degenbot-construction-{label}-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A file-backed database with the Rust schema, plus the metadata capability
+/// over it: the two halves one boot opens from one path.
+fn adapter_over(path: &std::path::Path) -> (DegenbotDb, std::sync::Arc<DegenbotDbConstruction>) {
+    let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
+    let metadata = MetadataWriter::open(path).unwrap();
+    let adapter = std::sync::Arc::new(DegenbotDbConstruction::new(
+        std::sync::Arc::new(db),
+        metadata,
+    ));
+    (DegenbotDb::open(path).unwrap().0, adapter)
+}
+
 /// The native DB adapter holds a persistent `DegenbotDb` and delegates 1:1.
-/// Seed an ERC-20 row into an in-memory DB, fetch it back through the adapter,
+/// Seed an ERC-20 row into a file-backed DB, fetch it back through the adapter,
 /// and prove the held-connection model works end-to-end (no per-call `open`).
 #[tokio::test]
 async fn degenbot_db_construction_round_trips_erc20_row() {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let dir = ScratchDir::new("round-trip");
+    let path = dir.path().join("construction.db");
     // The reader queries by `address.to_checksum(None)`, so the stored string
     // must be the EIP-55 checksum form to round-trip.
     let addr: Address = "0x000000000000000000000000000000000000bEEF"
         .parse()
         .unwrap();
     let addr_str = addr.to_checksum(None);
-    db.get_or_create_erc20_token(1, &addr_str, Some("Test"), Some("TST"), Some(18))
-        .unwrap();
-
-    let adapter = DegenbotDbConstruction::new(std::sync::Arc::new(db));
+    {
+        let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+        db.get_or_create_erc20_token(1, &addr_str, Some("Test"), Some("TST"), Some(18))
+            .unwrap();
+    }
+    let (_reads, adapter) = adapter_over(&path);
     let row = adapter
         .fetch_erc20_token(1, addr)
         .await
@@ -318,18 +365,26 @@ async fn degenbot_db_construction_round_trips_erc20_row() {
     assert!(miss.is_none());
 }
 
-/// `update_erc20_token_metadata` writes back through the held connection.
+/// `update_erc20_token_metadata` writes back through the boot's metadata
+/// capability, not the read handle, and leaves no run or projection fence
+/// behind.
 #[tokio::test]
 async fn degenbot_db_construction_updates_erc20_metadata() {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let dir = ScratchDir::new("metadata");
+    let path = dir.path().join("metadata.db");
     let addr: Address = "0x000000000000000000000000000000000000C0Ff"
         .parse()
         .unwrap();
     let addr_str = addr.to_checksum(None);
-    db.get_or_create_erc20_token(1, &addr_str, None, None, None)
-        .unwrap();
+    {
+        let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+        db.get_or_create_erc20_token(1, &addr_str, None, None, None)
+            .unwrap();
+    }
 
-    let adapter = DegenbotDbConstruction::new(std::sync::Arc::new(db));
+    // The read half is opened READ-ONLY (`query_only=on`) and the write still
+    // lands: the adapter's authority for it is the metadata capability.
+    let (reads, adapter) = adapter_over(&path);
     adapter
         .update_erc20_token_metadata(1, &addr_str, Some("X"), Some("Y"), Some(6))
         .await
@@ -341,6 +396,33 @@ async fn degenbot_db_construction_updates_erc20_metadata() {
         .expect("row exists");
     assert_eq!(row.name.as_deref(), Some("X"));
     assert_eq!(row.decimals, Some(6));
+
+    // Adapter parity: the row a fresh read handle sees is the row a direct
+    // metadata write produces.
+    MetadataWriter::open(&path)
+        .unwrap()
+        .update_erc20_token_metadata(1, &addr_str, Some("X"), Some("Y"), Some(6))
+        .unwrap();
+    let direct = reads.fetch_token_by_address(addr, 1).unwrap().unwrap();
+    assert_eq!(
+        (direct.name, direct.symbol, direct.decimals),
+        (row.name, row.symbol, row.decimals)
+    );
+
+    let scope = degenbot_db::sync::identity::ProjectionId::aave_market(&path, 1).unwrap();
+    assert!(
+        matches!(
+            degenbot_db::sync::fence::probe(&scope.lock_path()).unwrap(),
+            degenbot_db::sync::fence::FenceProbe::Missing
+                | degenbot_db::sync::fence::FenceProbe::Free(_)
+        ),
+        "a metadata write takes no projection fence"
+    );
+    let registry = degenbot_db::sync::registry::RunRegistry::new(&path).unwrap();
+    assert!(
+        registry.load(&reads.lock(), &scope).unwrap().is_none(),
+        "a metadata write records no run"
+    );
 }
 
 // ───────────────────── AlloyRpcConstruction ─────────────────────

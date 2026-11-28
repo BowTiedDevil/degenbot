@@ -41,6 +41,11 @@
 //! never enables the feature, so the write fns do not exist in its build; the
 //! updater shells are the sole writers. `cfg(any(test, feature = "writer"))`
 //! keeps this crate's own unit tests exercising the writer.
+//!
+//! [`MetadataWriter`] is the one write capability outside that feature, and it
+//! is outside the substrate by construction rather than by exemption: one
+//! connection, shared maintenance participation, and a single token-metadata
+//! update, with no general write door over it (see [`metadata`]).
 
 pub mod aave;
 pub mod backup;
@@ -53,6 +58,7 @@ pub mod heal;
 pub mod held_read;
 pub mod liquidity_updater;
 pub mod maintenance;
+pub mod metadata;
 pub mod migrate;
 pub mod migrations;
 pub mod ops;
@@ -109,6 +115,7 @@ pub use liquidity_updater::{
     LiquidityUpdateEvent, PoolUpdateState,
 };
 pub use maintenance::{maintenance_lock_path, MaintenanceGuard, ParticipantGuard};
+pub use metadata::MetadataWriter;
 pub use migrate::SchemaState;
 pub use migrations::{MigrationBody, MigrationOutcome, MigrationStep, RUST_MIGRATIONS};
 pub use ops::{
