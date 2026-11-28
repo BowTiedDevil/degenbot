@@ -29,7 +29,6 @@ from degenbot.db import db_upgrade_database
 from tests.helpers.aave_logs import (
     A_TOKEN_ADDRESS,
     BOOTSTRAP_BLOCK,
-    DEFAULT_BLOCK_HASH,
     GHO_TOKEN_ADDRESS,
     GHO_VTOKEN_ADDRESS,
     POOL_ADDRESS,
@@ -41,11 +40,15 @@ from tests.helpers.aave_logs import (
     V_TOKEN_ADDRESS,
     _hex,
     _u256,
+    header_hash,
 )
 
-#: The parent every served header names: nonzero and distinct from the block
-#: hash, so a link check reads a real parent rather than the zero word.
-DEFAULT_PARENT_BLOCK_HASH = "0x" + (b"pp" + b"\x00" * 30).hex()
+#: The operator reorg horizon the driver's allowed ceiling applies
+#: (`DEFAULT_REORG_HORIZON`). A fixture's `block_number` is its FINALIZED
+#: watermark; the head the mock reports for `eth_blockNumber` and the `latest`
+#: tag sits this far above it, so a target at the fixture block lands exactly at
+#: `min(finalized, latest - horizon)`.
+REORG_HORIZON = 64
 
 #: The code every served address holds unless the fixture marks it code-less.
 #: The verification and activation gates state a target's code presence at their
@@ -56,13 +59,33 @@ DEFAULT_CODE = "0x60006000"
 def terminal_header(number: int) -> dict[str, str]:
     """The complete header the mock serves for one height.
 
-    The hash is the one every canned log carries (``DEFAULT_BLOCK_HASH``), so the
-    writer's resolved terminal anchor fences the logs at its height (ADR-105 D1).
+    The hash is `header_hash(number)` -- the identity every canned log at that
+    height carries -- so the resolved anchor fences the logs at its height, and
+    the parent is the previous height's hash, so a forward chunk's lineage link
+    resolves against the block it builds on (ADR-105 D1).
     """
+    parent = header_hash(number - 1) if number > 0 else header_hash(0)
+    # alloy's RPC block deserialization requires every header field, not only
+    # the identity the writer fences on.
     return {
         "number": _hex(number),
-        "hash": DEFAULT_BLOCK_HASH,
-        "parentHash": DEFAULT_PARENT_BLOCK_HASH,
+        "hash": header_hash(number),
+        "parentHash": parent,
+        "sha3Uncles": "0x" + "11" * 32,
+        "miner": "0x" + "ee" * 20,
+        "stateRoot": "0x" + "22" * 32,
+        "transactionsRoot": "0x" + "33" * 32,
+        "receiptsRoot": "0x" + "44" * 32,
+        "logsBloom": "0x" + "00" * 256,
+        "difficulty": "0x0",
+        "gasLimit": "0x1c9c380",
+        "gasUsed": "0x0",
+        "timestamp": "0x64",
+        "extraData": "0x",
+        "mixHash": "0x" + "55" * 32,
+        "nonce": "0x0000000000000000",
+        "totalDifficulty": "0x1",
+        "size": "0x20a",
     }
 
 
@@ -91,12 +114,25 @@ class _PinnedBlockMissing(Exception):
     """
 
 
-def _pinned_block_error(params: list[Any]) -> dict[str, Any] | None:
+def _served_height(block_hash: str) -> int | None:
+    """The height a served header hash names, or None when it names none.
+
+    `header_hash` encodes the height, so this is the inverse a hash-pinned read
+    needs: the fixture serves a hash exactly when it names a height it holds.
+    """
+    try:
+        return int(block_hash, 16)
+    except ValueError:
+        return None
+
+
+def _pinned_block_error(params: list[Any], head: int) -> dict[str, Any] | None:
     """The refusal a `{blockHash, requireCanonical}` id earns, or None when served.
 
-    Every canned header names the fixture's one block hash, so that hash is
-    served and any other hash is refused by the pin. A number/hex/tag id (the
-    pre-EIP-1898 shape) is left to the caller's own block dispatch.
+    Every served header's hash encodes its height, so a pin is served exactly
+    when it names a height at or below the fixture's head; any other hash is
+    refused by the pin. A number/hex/tag id (the pre-EIP-1898 shape) is left to
+    the caller's own block dispatch.
     """
     pin = params[1] if len(params) > 1 else None
     if not isinstance(pin, dict):
@@ -104,7 +140,8 @@ def _pinned_block_error(params: list[Any]) -> dict[str, Any] | None:
     block_hash = pin.get("blockHash")
     if not isinstance(block_hash, str):
         return None
-    if block_hash.lower() == DEFAULT_BLOCK_HASH.lower():
+    served = _served_height(block_hash)
+    if served is not None and served <= head:
         return None
     return {
         "code": -32000,
@@ -235,6 +272,11 @@ class MockRpcRegistry:
     #: `DEFAULT_CODE`; an address named with `"0x"` holds none.
     code: dict[str, str] = field(default_factory=dict)
 
+    @property
+    def head(self) -> int:
+        """The head the fixture reports: its finalized stamp plus the horizon."""
+        return self.block_number + REORG_HORIZON
+
 
 class _MockRpcHandler(BaseHTTPRequestHandler):
     """Serves the canned methods the writer issues; any other method is loud."""
@@ -282,7 +324,7 @@ class _MockRpcHandler(BaseHTTPRequestHandler):
 
     def _canned_result(self, method: str, req: dict[str, Any]) -> Any:
         if method == "eth_blockNumber":
-            return _hex(self.registry.block_number)
+            return _hex(self.registry.head)
         if method == "eth_getLogs":
             return self._filtered_logs(req)
         if method == "eth_call":
@@ -309,10 +351,21 @@ class _MockRpcHandler(BaseHTTPRequestHandler):
         tag = params[0] if params else None
         number = _block_tag_number(tag)
         if number is None:
+            number = self._tagged_height(tag)
+        if number is None:
             # No height, no header: a null answer is the typed missing-header
             # refusal downstream, never a fabricated block.
             return None
         return terminal_header(number)
+
+    def _tagged_height(self, tag: Any) -> int | None:
+        """The height a named block tag answers: the fixture's finality stamp
+        for `finalized`, its head for every tip-shaped tag, and none else."""
+        if tag == "finalized":
+            return self.registry.block_number
+        if tag in ("latest", "pending", "safe"):
+            return self.registry.head
+        return None
 
     def _receipt_result(self, req: dict[str, Any]) -> dict[str, Any] | None:
         """One transaction's canned logs as its COMPLETE receipt.
@@ -379,7 +432,7 @@ class _MockRpcHandler(BaseHTTPRequestHandler):
     def _require_served_pin(self, req: dict[str, Any]) -> None:
         """Refuse a hash-pinned id the fixture's headers never named."""
         params = req.get("params", [])
-        error = _pinned_block_error(params if isinstance(params, list) else [])
+        error = _pinned_block_error(params if isinstance(params, list) else [], self.registry.head)
         if error is not None:
             raise _PinnedBlockMissing(error["message"])
 
@@ -493,14 +546,19 @@ def seeded_db(
     session = sqlite3.connect(db_path)
     session.row_factory = sqlite3.Row
     try:
+        # The market's cursor triple: a Forward claim at the bootstrap stamp,
+        # whose terminal hash is the header the mock serves at that height (the
+        # driver proves that anchor canonical before any chunk).
         session.execute(
             "INSERT INTO aave_v3_markets (id, chain_id, name, active, "
-            "last_update_block) VALUES (:id, :chain, :name, 1, :block)",
+            "last_update_block, last_update_block_hash, cursor_origin) "
+            "VALUES (:id, :chain, :name, 1, :block, :hash, 'forward')",
             {
                 "id": market_id,
                 "chain": chain_id,
                 "name": "aave",
                 "block": last_update_block,
+                "hash": header_hash(last_update_block),
             },
         )
         # The contract revisions (in production set via the ProxyCreated

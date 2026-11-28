@@ -650,9 +650,9 @@ fn the_cli_refuses_a_market_another_writer_holds() {
         reset.error()
     );
 
-    // The update arm resolves the chain's endpoint before it reaches the market
-    // loop; the writer refusal still lands before the transport is built (the
-    // endpoint here answers nothing).
+    // The update arm builds a transport (no I/O) and opens the write handle
+    // before the driver runs; the fence refusal lands before the run's first
+    // chain read, so the endpoint here never answering is immaterial.
     let update = run_aave(update_command(Some("1000"), false), &db, &env_with_rpc());
     assert_eq!(update.exit_code, ExitCode::Failure);
     assert!(
@@ -839,6 +839,110 @@ fn update_command(to_block: Option<&str>, dry_run: bool) -> AaveCommand {
         dry_run,
         enable_backup: false,
     }
+}
+
+/// A market stamped with the cursor triple the forward driver reads: a cold-boot
+/// row (no terminal hash) at the shipped deployment block, which is the shape
+/// activation and `aave reset` leave. The deployment stamp is the "activated
+/// here" marker the run start ignores, not a completeness claim.
+fn seed_cold_boot_market(path: &Path) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute(
+        "INSERT INTO aave_v3_markets \
+         (id, chain_id, name, active, last_update_block, cursor_origin) \
+         VALUES (1, 1, 'Aave Ethereum Market', 1, 16_291_070, 'cold_boot')",
+        [],
+    )
+    .unwrap();
+}
+
+fn market_stamp(path: &Path) -> i64 {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.query_row(
+        "SELECT last_update_block FROM aave_v3_markets WHERE id = 1",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// The live update path takes the driver's OWN projection fence and no other:
+/// the run is admitted, records its own terminal disposition, and fails only at
+/// its first chain read. A nested `AaveMarketWriter` — the SAME advisory path
+/// — would have refused this run as mid-update before any of that, so this is
+/// the no-self-conflict proof. A second identical run proves the first released
+/// the fence.
+#[test]
+fn the_live_update_path_takes_its_own_fence_without_conflicting_with_itself() {
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    seed_cold_boot_market(&db);
+    let env = env_with_rpc();
+
+    for attempt in 1..=2 {
+        let outcome = run_aave(update_command(Some("1000"), false), &db, &env);
+        assert_eq!(
+            outcome.exit_code,
+            ExitCode::Failure,
+            "attempt {attempt}: {:?}",
+            outcome.error()
+        );
+        assert!(
+            matches!(
+                outcome.error(),
+                Some(CliError::FinalizedObservationFailed(_))
+            ),
+            "attempt {attempt}: the run fails at its first chain read, not at a \
+             self-held fence: {:?}",
+            outcome.error()
+        );
+    }
+
+    // The admitted run recorded the backfill mode and its own stop reason: the
+    // registry only mirrors a run that held the projection fence.
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let (mode, reason): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT mode, stop_reason FROM updater_run_registry \
+             WHERE projection_key = 'aave-market:1'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(mode.as_deref(), Some("backfill"));
+    assert_eq!(reason.as_deref(), Some("finalized_observation_failed"));
+    assert_eq!(market_stamp(&db), 16_291_070, "nothing advanced");
+}
+
+/// A second writer of the same market — a Rust consumer holding the projection
+/// fence — is refused through the named mid-update arm, before any chunk.
+#[test]
+fn update_refuses_a_market_whose_projection_fence_another_writer_holds() {
+    use degenbot_db::sync::{ProjectionId, ProjectionWriterGuard};
+
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    seed_cold_boot_market(&db);
+    let projection = ProjectionId::aave_market(&db, 1).unwrap();
+    let holder = ProjectionWriterGuard::acquire(&db, std::slice::from_ref(&projection)).unwrap();
+
+    let outcome = run_aave(update_command(Some("1000"), false), &db, &env_with_rpc());
+    assert_eq!(outcome.exit_code, ExitCode::Failure);
+    match outcome.error() {
+        Some(CliError::AaveMarketMidUpdate {
+            market_id,
+            lock_path,
+        }) => {
+            assert_eq!(*market_id, 1);
+            assert!(
+                lock_path.ends_with(".aave-market-1.lock"),
+                "the refusal names the held fence: {lock_path}"
+            );
+        }
+        other => panic!("expected AaveMarketMidUpdate, got {other:?}"),
+    }
+    drop(holder);
+    assert_eq!(market_stamp(&db), 16_291_070, "nothing advanced");
 }
 
 #[test]

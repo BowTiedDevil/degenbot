@@ -3,10 +3,10 @@
 //!
 //! Every test drives the driver's real provider path (a real [`AlloyProvider`]
 //! over an alloy `Transport`, exactly as production builds it) against a real
-//! file-backed SQLite database whose post-cutover shape the fixture states
-//! explicitly: the market cursor triple and the run registry, with no dependency
-//! on the crate's migration helpers and no production schema bump. Only the
-//! node's answers are scripted.
+//! file-backed SQLite database created by the production head: the market cursor
+//! triple and the run registry come from that schema, and the activation and reset
+//! arms run the production functions themselves. Only the node's answers are
+//! scripted.
 
 #![expect(clippy::unwrap_used, clippy::panic)]
 
@@ -55,57 +55,6 @@ const USER: Address = Address::repeat_byte(0x66);
 /// the horizon-bounded ceiling never refuses an ordinary target.
 const HEAD_BLOCK: u64 = 16_300_000;
 
-/// The post-cutover shape this crate's fixtures state for themselves: the five
-/// cursor/observation columns the cutover adds to `aave_v3_markets`, and the run
-/// registry table. The production schema head is untouched by this card.
-const POST_CUTOVER_DDL: &str = "
-ALTER TABLE aave_v3_markets ADD COLUMN last_update_block_hash VARCHAR(66);
-ALTER TABLE aave_v3_markets ADD COLUMN cursor_origin TEXT NOT NULL DEFAULT 'unknown';
-ALTER TABLE aave_v3_markets ADD COLUMN continuous_eligibility TEXT NOT NULL DEFAULT 'not_evaluated';
-ALTER TABLE aave_v3_markets ADD COLUMN continuous_observed_finalized INTEGER;
-ALTER TABLE aave_v3_markets ADD COLUMN continuous_observed_at_ms INTEGER;
-CREATE TABLE IF NOT EXISTS updater_run_registry (
-    projection_key TEXT NOT NULL,
-    database_identity TEXT NOT NULL,
-    run_id INTEGER,
-    writer_epoch INTEGER,
-    process_id INTEGER,
-    mode TEXT,
-    fence_device INTEGER,
-    fence_inode INTEGER,
-    lifecycle TEXT NOT NULL,
-    stop_reason TEXT,
-    cursor INTEGER,
-    cursor_hash TEXT,
-    cursor_origin TEXT,
-    observed_head INTEGER,
-    observed_finalized INTEGER,
-    heartbeat_at_ms INTEGER,
-    started_at_ms INTEGER,
-    stopped_at_ms INTEGER,
-    evidence_rows INTEGER,
-    evidence_bytes INTEGER,
-    checkpoint_identity TEXT,
-    continuous_eligibility TEXT,
-    continuous_observed_finalized INTEGER,
-    continuous_observed_at_ms INTEGER,
-    last_error TEXT,
-    disposition TEXT NOT NULL,
-    record_origin TEXT NOT NULL,
-    predecessor_run_id INTEGER,
-    superseded_origin TEXT,
-    record_version INTEGER NOT NULL,
-    clear_ack_at_ms INTEGER,
-    clear_ack_reason TEXT,
-    clear_ack_record_version INTEGER,
-    clear_ack_predecessor_run_id INTEGER,
-    clear_ack_record_origin TEXT,
-    refused_target_spec TEXT,
-    refused_family TEXT,
-    PRIMARY KEY (projection_key)
-);
-";
-
 /// The cursor state one fixture market starts from.
 #[derive(Debug, Clone, Copy)]
 enum Cursor {
@@ -129,7 +78,6 @@ impl Fixture {
         let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
         {
             let conn = db.lock();
-            conn.execute_batch(POST_CUTOVER_DDL).unwrap();
             conn.execute(
                 "INSERT INTO aave_v3_markets (id, chain_id, name, active, last_update_block) \
                  VALUES (?1, ?2, 'market', 1, NULL)",
@@ -1034,4 +982,165 @@ fn a_successful_run_whose_terminal_write_fails_is_not_a_success() {
         None,
         "no terminal record could be written"
     );
+}
+/// A freshly activated market: created through the production path
+/// (`create_new_database` then `activate_aave_market_on_conn`), stamped at the
+/// deployment block with a cold-boot origin and no hash, then advanced by the live
+/// driver from the deployment block itself.
+#[test]
+fn a_fresh_activation_is_a_cold_boot_the_live_run_advances() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("activated.db");
+    degenbot_db::create_new_database(&path).unwrap();
+    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let gho = Address::repeat_byte(0x77);
+    {
+        let conn = db.lock();
+        let market_id = crate::activate_aave_market_on_conn(
+            &conn,
+            CHAIN,
+            "market",
+            &address_to_checksum_string(&ADDRESS_PROVIDER),
+            &address_to_checksum_string(&gho),
+            None,
+            None,
+            None,
+            i64::try_from(DEPLOY_BLOCK - 1).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(market_id, MARKET_ID);
+        // The cold-boot substrate the activated market has not fetched yet: the
+        // fetch spec cannot be built without these rows.
+        for (name, address) in [
+            ("POOL", POOL),
+            ("POOL_CONFIGURATOR", CONFIGURATOR),
+            ("PRICE_ORACLE", ORACLE),
+        ] {
+            DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+                &conn,
+                market_id,
+                name,
+                &address_to_checksum_string(&address),
+                Some(1),
+            )
+            .unwrap();
+        }
+
+        let triple: (Option<i64>, Option<String>, String) = conn
+            .query_row(
+                "SELECT last_update_block, last_update_block_hash, cursor_origin \
+                 FROM aave_v3_markets WHERE id = ?1",
+                params![MARKET_ID],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            triple,
+            (
+                Some(i64::try_from(DEPLOY_BLOCK - 1).unwrap()),
+                None,
+                "cold_boot".to_string()
+            ),
+            "activation states the deployment stamp and the cold-boot origin, never a hash"
+        );
+    }
+
+    let end = DEPLOY_BLOCK + 4;
+    let chain = chain(end);
+    let report = run_aave_backfill_on_db(
+        &db,
+        spec(provider(&chain), end, VerifyPolicy::default(), false),
+    )
+    .unwrap();
+
+    assert_eq!(
+        report.from_block, DEPLOY_BLOCK,
+        "the run starts at the deployment block, not at the activation stamp"
+    );
+    assert_eq!(report.to_block, end);
+    assert_eq!(report.chunks_committed, 1);
+    assert_eq!(report.outcome, StopReason::TargetComplete);
+
+    let conn = db.lock();
+    let triple: (Option<i64>, Option<String>, String) = conn
+        .query_row(
+            "SELECT last_update_block, last_update_block_hash, cursor_origin \
+             FROM aave_v3_markets WHERE id = ?1",
+            params![MARKET_ID],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        triple,
+        triple_of(end),
+        "the first chunk advances the cursor"
+    );
+}
+
+/// The market row's committed cursor triple at `height` in raw column form.
+fn triple_of(height: u64) -> (Option<i64>, Option<String>, String) {
+    (
+        Some(i64::try_from(height).unwrap()),
+        Some(alloy::hex::encode_prefixed(hash_at(height))),
+        "forward".to_string(),
+    )
+}
+
+/// A reset leaves a market the live driver can start: the whole triple moves to the
+/// cold-boot shape, whatever the previous runs left behind.
+#[test]
+fn a_reset_leaves_a_usable_cold_boot_triple() {
+    let fixture = Fixture::create(
+        "reset.db",
+        Cursor::Forward {
+            height: DEPLOY_BLOCK,
+            hash: hash_at(DEPLOY_BLOCK),
+        },
+    );
+    {
+        let mut conn = fixture.db.lock();
+        let tx = conn.transaction().unwrap();
+        DegenbotDb::reset_aave_market_on_conn(
+            &tx,
+            MARKET_ID,
+            i64::try_from(DEPLOY_BLOCK - 1).unwrap(),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    assert_eq!(
+        fixture.cursor_row(),
+        (
+            Some(i64::try_from(DEPLOY_BLOCK - 1).unwrap()),
+            None,
+            "cold_boot".to_string()
+        ),
+        "the reset rewinds the origin and clears the hash beside the deployment stamp"
+    );
+
+    // The purge removed the substrate the reset re-seeds only for the address
+    // provider; the cold-boot bootstrap is what fetches the rest.
+    {
+        let conn = fixture.db.lock();
+        for (name, address) in [
+            ("POOL", POOL),
+            ("POOL_CONFIGURATOR", CONFIGURATOR),
+            ("PRICE_ORACLE", ORACLE),
+        ] {
+            DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+                &conn,
+                MARKET_ID,
+                name,
+                &address_to_checksum_string(&address),
+                Some(1),
+            )
+            .unwrap();
+        }
+    }
+
+    let end = DEPLOY_BLOCK + 4;
+    let chain = chain(end);
+    let report = run(&fixture, &chain, end, VerifyPolicy::default()).unwrap();
+    assert_eq!(report.from_block, DEPLOY_BLOCK, "the reset run cold-boots");
+    assert_eq!(fixture.cursor_row(), triple(end));
 }

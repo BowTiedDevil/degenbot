@@ -336,8 +336,9 @@ Emitted when the discount rate strategy for GHO vToken changes. The strategy cal
 ### Pre-update Checks
 
 1. **Invalid block tag**: Raises `ValueError` if `to_block` tag not in valid set
-2. **Future block**: Raises `ValueError` if `to_block` ahead of current chain tip
-3. **No new blocks**: Logs message and skips chain if `start_block >= end_block`
+2. **Above the allowed ceiling**: refuses with the typed `TargetAboveAllowedCeiling` (exit 64) when the target is above `min(finalized, latest - 64)`; a provider that cannot answer the `finalized` tag refuses with `FinalizedUnsupported` / `FinalizedObservationFailed` instead of falling back
+3. **Another writer mid-run**: refuses with `AaveMarketMidUpdate`, naming the market and the held projection fence
+4. **No new blocks**: Logs message and skips chain if `start_block >= end_block`
 
 ### Event Processing Validation
 

@@ -109,7 +109,7 @@ pub use liquidity_updater::{
 };
 pub use maintenance::{maintenance_lock_path, MaintenanceGuard, ParticipantGuard};
 pub use migrate::SchemaState;
-pub use migrations::{MigrationOutcome, MigrationStep, RUST_MIGRATIONS};
+pub use migrations::{MigrationBody, MigrationOutcome, MigrationStep, RUST_MIGRATIONS};
 pub use ops::{
     backup_database, compact_database, convert_alembic_to_rust_owned, create_new_database,
     inspect_schema_state, upgrade_database, UpgradeOutcome,

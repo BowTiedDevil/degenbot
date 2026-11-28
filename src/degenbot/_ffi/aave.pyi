@@ -97,13 +97,13 @@ def run_aave_update(
     chunk_size, rpc_url, cancel_handle, verify_chunk,
     max_chunks) -> dict`
 
-    Drive the Rust-owned Aave V3 updater chunk loop for `market_id`, advancing
-    `aave_v3_markets.last_update_block` to `to_block` (or the chain tip if
-    `to_block is None`). See
-    [`degenbot_aave::AaveMarketWriter::update`] for the chunk-atomicity
+    Drive the Rust-owned forward-only Aave V3 backfill driver for `market_id`,
+    advancing `aave_v3_markets.last_update_block` to `to_block` (or to the
+    finalized-bounded ceiling if `to_block is None`). See
+    [`degenbot_aave::run_aave_backfill_on_db`] for the chunk-atomicity
     invariant (`docs/architecture/chunk-atomicity.md`; one `Transaction` per
-    chunk; failure mid-chunk → rollback →
-    `last_update_block` unchanged → restart re-processes clean).
+    chunk; failure mid-chunk → rollback → `last_update_block` unchanged →
+    restart re-processes clean).
 
     The GIL is released across the WHOLE run (`py.detach`) and the core
     emits its own throttled operator progress lines — no per-chunk
@@ -119,7 +119,8 @@ def run_aave_update(
     - `database_path` — the writeable `DegenbotDb` path.
     - `chain_id` — the chain.
     - `market_id` — the `aave_v3_markets.id` to advance.
-    - `to_block` — `int` to advance to a specific block; `None` for the tip.
+    - `to_block` — `int` to advance to a specific block; `None` for the
+      finalized-bounded default target (`min(finalized, latest - 64)`).
     - `chunk_size` — blocks per chunk.
     - `max_block_range` — the widest block range a single `eth_getLogs`
       request may span (independent of `chunk_size`); the Python updater's
@@ -134,10 +135,10 @@ def run_aave_update(
       drops the tx (rollback) so `last_update_block` does NOT advance + the next
       run re-processes the same chunk. If `False`, verification is skipped
       (chunks commit without checking).
-    - `max_chunks` — `None` to advance to `to_block`/tip; `Some(n)` to stop
-      after committing `n` chunks (one-chunk mode). `last_update_block` is
-      advanced to the last committed chunk's end, so the next run resumes
-      from there.
+    - `max_chunks` — `None` to advance to `to_block`/the default target;
+      `Some(n)` to stop after committing `n` chunks (one-chunk mode).
+      `last_update_block` is advanced to the last committed chunk's end, so the
+      next run resumes from there.
 
     # Returns
 
@@ -148,9 +149,9 @@ def run_aave_update(
 
     `ValueError` on a DB / RPC / config-dispatch / parse failure (the in-flight
     chunk is rolled back before returning; committed chunks stay durable), and on
-    a market another writer holds — the CLI, another Python writer, or a Rust
-    consumer mid-run on the same (database, market). The refusal names the lock
-    file and lands before the transport is built.
+    a market another writer holds the projection fence for — the CLI, another
+    Python writer, or a Rust consumer mid-run on the same (database, market). The
+    refusal names the fence path.
     `RuntimeError` if cancelled.
     `AssertionError` if `verify_chunk=True` and pre-commit verification found
     divergences (the in-flight chunk is rolled back — the chunk's data is NOT

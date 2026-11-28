@@ -41,6 +41,43 @@ impl DegenbotDb {
         Ok(())
     }
 
+    /// Stamp `market_id`'s deployment block AND establish the cold-boot cursor
+    /// triple: `cursor_origin = 'cold_boot'`, no terminal hash, and the
+    /// continuous observation cleared.
+    ///
+    /// This is the activation/reset write, never a chunk write: a chunk advances a
+    /// Forward cursor through the backfill capability, so it must not move the
+    /// origin. A cold-boot row claims no completeness — the forward driver's start
+    /// is the deployment block itself — and this triple is what makes a freshly
+    /// activated or reset market usable.
+    ///
+    /// The numeric column keeps the deployment stamp as the "activated here" marker
+    /// the operator surface reads; it is not a completeness claim.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::MissingRow`] when no market row matches, or
+    /// [`DbError::Sqlite`] on a query failure.
+    pub fn set_market_cold_boot_cursor_on_conn(
+        conn: &rusqlite::Connection,
+        market_id: i64,
+        deployment_block: i64,
+    ) -> Result<(), DbError> {
+        let updated = conn.execute(
+            "UPDATE aave_v3_markets SET last_update_block = ?1, last_update_block_hash = NULL, \
+             cursor_origin = 'cold_boot', continuous_eligibility = 'not_evaluated', \
+             continuous_observed_finalized = NULL, continuous_observed_at_ms = NULL \
+             WHERE id = ?2",
+            params![deployment_block, market_id],
+        )?;
+        if updated == 0 {
+            return Err(DbError::MissingRow(format!(
+                "aave_v3_markets id={market_id} (cold-boot cursor)"
+            )));
+        }
+        Ok(())
+    }
+
     // ── Pool-event direct writer ──────────────────────────────
     //
     // The one Aave V3 Pool event that writes a DB row directly:

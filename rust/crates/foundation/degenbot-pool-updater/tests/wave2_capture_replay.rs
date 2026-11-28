@@ -98,6 +98,25 @@ fn dump_golden_path(name: &str) -> String {
     )
 }
 
+fn regen_requested() -> bool {
+    std::env::var("REGENERATE_SQL_GOLDENS").is_ok_and(|v| v != "0")
+}
+
+/// Regenerate-and-diff (ADR-068 D4): with `REGENERATE_SQL_GOLDENS=1` the gate
+/// rewrites the committed golden; otherwise the produced bytes must match it.
+fn check_or_regen(kind: &str, produced: &str, golden_path: &str) {
+    if regen_requested() {
+        std::fs::write(golden_path, produced).expect("write the regenerated golden");
+        return;
+    }
+    let committed = std::fs::read_to_string(golden_path)
+        .unwrap_or_else(|e| panic!("the committed {kind} golden must exist: {e}"));
+    assert_eq!(
+        produced, committed,
+        "{kind} drift: regenerate-and-diff must be byte-identical (ADR-068 D4);          re-run with REGENERATE_SQL_GOLDENS=1 only if the surface legitimately changed"
+    );
+}
+
 /// The tables one pool-chunk apply touches (the replay suite's dump list).
 const DUMP_TABLES: &[&str] = &[
     "erc20_tokens",
@@ -165,24 +184,19 @@ fn replay_and_gate(scenario: &Scenario, chain_id: i64) -> std::path::PathBuf {
 
     let records = ledger.records().expect("the capture session is armed");
     let ledger_json = ledger_golden_json(&records);
-    let committed_ledger = std::fs::read_to_string(ledger_golden_path(scenario.name))
-        .unwrap_or_else(|e| panic!("{}: committed ledger golden must exist: {e}", scenario.name));
-    assert_eq!(
-        ledger_json, committed_ledger,
-        "{}: statement-ledger drift — regenerate with REGENERATE_SQL_GOLDENS=1 only if \
-         the chunk loop's SQL surface legitimately changed",
-        scenario.name
+    check_or_regen(
+        &format!("{} statement-ledger", scenario.name),
+        &ledger_json,
+        &ledger_golden_path(scenario.name),
     );
 
     let conn = ledger.db().lock();
     let dump_json = dump_tables_golden_json(&conn, DUMP_TABLES).expect("dump the touched tables");
     drop(conn);
-    let committed_dump = std::fs::read_to_string(dump_golden_path(scenario.name))
-        .unwrap_or_else(|e| panic!("{}: committed dump golden must exist: {e}", scenario.name));
-    assert_eq!(
-        dump_json, committed_dump,
-        "{}: DB-dump drift — the end state diverges from the committed golden",
-        scenario.name
+    check_or_regen(
+        &format!("{} DB-dump", scenario.name),
+        &dump_json,
+        &dump_golden_path(scenario.name),
     );
     dir.keep().join("golden.db")
 }

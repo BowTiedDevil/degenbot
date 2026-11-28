@@ -4,7 +4,8 @@
 //! with no guard held, acquires the market's ONE [`ProjectionWriterGuard`] and
 //! [`BackfillWriter`], decides the run's startup mode from the STORED cursor
 //! origin before any target comparison, takes the authoritative latest/finalized
-//! observation that wins any preview disagreement, and then drives the legacy
+//! observation that wins any preview disagreement, bootstraps the market's
+//! cold-boot substrate when it is missing, and then drives the legacy
 //! fetch/evidence/seed/resolve/verify pipeline chunk by chunk. Every chunk
 //! commits through [`BackfillChunkTx`], whose one transaction carries the
 //! protocol's relational apply, the authoritative cursor triple, the registry
@@ -16,11 +17,12 @@
 //! detect-and-reset (ADR-111 D4), and its completeness claim is the numeric
 //! cursor plus one terminal hash (ADR-111 D3).
 //!
-//! The module is a SUPPORTED Rust entry point ([`BackfillSpec`],
-//! [`AaveBackfillReport`], [`run_aave_backfill_on_db`]) and still
-//! production-unenabled: the legacy driver remains the production pipeline until
-//! the cutover card switches callers, and the cross-chunk equivalence oracle
-//! drives this surface directly instead of a test-only hook.
+//! The module is the SUPPORTED Rust entry point ([`BackfillSpec`],
+//! [`AaveBackfillReport`], [`run_aave_backfill_on_db`]) and the LIVE pipeline:
+//! the console's `aave update` arm and the `PyO3` `run_aave_update` seam call it
+//! directly, and the cross-chunk equivalence oracle drives the same surface instead
+//! of a test-only hook. The legacy driver remains only for its own replay suites
+//! until the retirement card removes it.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,7 +48,7 @@ use degenbot_rpc::chain_evidence::{resolve_anchor_at, ChainEvidenceError, ExactR
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 
 use super::activate::ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK;
-use super::fetch::build_fetch_spec;
+use super::fetch::{bootstrap_pool_contracts, build_fetch_spec};
 use super::process::{self, ChunkScope, ChunkStage, PreparedChunk};
 use super::resolver::ProjectionEvidence;
 use super::{AaveChunkProgress, ProgressSink, RunError, VerifyPolicy};
@@ -442,6 +444,12 @@ impl BackfillFlow<'_> {
         start: u64,
         target: u64,
     ) -> Result<AaveBackfillReport, RunError> {
+        // Substrate completeness belongs to the market, not to the cursor mode:
+        // a freshly activated market carries only POOL_ADDRESS_PROVIDER, and the
+        // fetch spec cannot be built until the ProxyCreated bootstrap seeds POOL
+        // and POOL_CONFIGURATOR. Idempotent, and a no-op on a warm boot.
+        bootstrap_pool_contracts(self.db, self.provider, self.fetcher, self.market_id, start)
+            .await?;
         let mut spec = build_fetch_spec(self.db, self.market_id, self.chain_id)?.0;
         let mut endpoints_dirty = false;
         let mut report = self.report(start, target, StopReason::TargetComplete);

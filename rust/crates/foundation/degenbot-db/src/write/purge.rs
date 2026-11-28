@@ -278,9 +278,14 @@ impl DegenbotDb {
         Ok(counts)
     }
 
-    /// Purge `market_id` and rewind its `last_update_block` to
+    /// Purge `market_id` and rewind it to a cold-boot cursor at
     /// `cold_boot_block`, so the market's next update run re-enters the
     /// cold-boot path (bootstrap plus the first chunk) from that block.
+    ///
+    /// The rewind establishes the whole cursor triple — origin `cold_boot`, no
+    /// terminal hash, continuous observation cleared — not just the numeric stamp:
+    /// a purged market's next run must be a usable cold boot, whatever origin the
+    /// previous runs left on the row.
     ///
     /// The rewind rides the caller's purge transaction: a failure between the
     /// two steps must not leave a purged market pointing at a stale cursor.
@@ -294,7 +299,7 @@ impl DegenbotDb {
         cold_boot_block: i64,
     ) -> Result<Vec<AaveMarketPurgeCount>, DbError> {
         let counts = Self::purge_aave_market_on_conn(conn, market_id)?;
-        Self::set_market_last_update_block_on_conn(conn, market_id, cold_boot_block)?;
+        Self::set_market_cold_boot_cursor_on_conn(conn, market_id, cold_boot_block)?;
         Ok(counts)
     }
 }

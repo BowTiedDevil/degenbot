@@ -1,18 +1,17 @@
-//! `PyO3` seam for the `degenbot-aave` chunk loop.
+//! `PyO3` seam for the `degenbot-aave` forward backfill driver.
 //!
-//! Thin `#[pyfunction]` wrapper over the market's writer +
-//! [`degenbot_aave::AaveMarketWriter::update`]: acquire the market's ONE writer
-//! lock, then run the chunk loop. Arg
-//! extraction → GIL release (`py.detach`) → writer + core call → result wrap. No
-//! business logic (three-layer architecture, ADR-005). The "Rust is the
-//! engine; Python is the cockpit" framing: Python threads the args + a
-//! cancel handle; Rust owns the loop, the RPC fetches, the decode, the DB
+//! Thin `#[pyfunction]` wrapper over [`degenbot_aave::run_aave_backfill_on_db`]:
+//! open the write handle, then run the driver, which takes the market's own
+//! projection fence. Arg extraction → GIL release (`py.detach`) → driver call →
+//! result wrap. No business logic (three-layer architecture, ADR-005). The
+//! "Rust is the engine; Python is the cockpit" framing: Python threads the args
+//! + a cancel handle; Rust owns the loop, the RPC fetches, the decode, the DB
 //! writes, + the per-chunk transaction, and emits its own throttled operator
 //! progress lines.
 //!
 //! # GIL discipline
 //!
-//! `py.detach(|| writer.update(...))` releases the GIL across the
+//! `py.detach(|| run_aave_backfill_on_db(...))` releases the GIL across the
 //! WHOLE run (long RPC polls hold NO GIL); the core
 //! never re-acquires it. A Python-side `KeyboardInterrupt` won't
 //! pre-empt mid-chunk (the GIL is released); the CLI signal handler calls
@@ -21,13 +20,14 @@
 //!
 //! # Owned-runtime constraint
 //!
-//! [`degenbot_aave::AaveMarketWriter::update`] runs the chunk loop on the
+//! [`degenbot_aave::run_aave_backfill_on_db`] runs the driver on the
 //! process-wide shared runtime (`get_runtime().block_on`). Calling it from
 //! within an existing tokio runtime panics ("Cannot start a runtime from within
 //! a runtime"). The CLI driver runs the update from a worker thread with NO
 //! ambient tokio runtime. See [`crate::pool`] for the same constraint.
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use pyo3::prelude::*;
@@ -35,23 +35,26 @@ use pyo3::types::PyDict;
 
 use degenbot_aave::{
     activate_aave_market as core_activate_aave_market,
-    deactivate_aave_market as core_deactivate_aave_market,
+    deactivate_aave_market as core_deactivate_aave_market, run_aave_backfill_on_db,
     verify::{
         acquire_position_truth_at, acquire_verification_truth_at,
         cleanup_zero_balance_positions_on_conn, compare_position_truth, compare_verification_truth,
         load_verification_positions, load_verification_truth_rows,
     },
-    AaveMarketWriter, AaveUpdateReport, NoProgress, ProgressSink, RunError, RunSpec, VerifyPolicy,
+    AaveBackfillReport, BackfillSpec, NoProgress, ProgressSink, RunError, VerifyPolicy,
 };
+use degenbot_db::sync::StopReason;
+use degenbot_db::DegenbotDb;
+use degenbot_rpc::block_target::{BlockTargetRequest, ToBlockSpec};
 
 use crate::cancel::CancelHandle;
 
-/// Build the `AaveUpdateReport` return `dict` (matches the pool seam's
+/// Build the backfill run's return `dict` (matches the pool seam's
 /// `update_report_to_dict` idiom).
 ///
 /// Shape: `{"chain_id": int, "market_id": int, "from_block": int,
 /// "to_block": int, "chunks_committed": int, "total_events_applied": int}`.
-fn aave_report_to_dict(py: Python<'_>, r: &AaveUpdateReport) -> PyResult<Py<PyDict>> {
+fn aave_report_to_dict(py: Python<'_>, r: &AaveBackfillReport) -> PyResult<Py<PyDict>> {
     let dict = PyDict::new(py);
     dict.set_item("chain_id", r.chain_id)?;
     dict.set_item("market_id", r.market_id)?;
@@ -66,13 +69,13 @@ fn aave_report_to_dict(py: Python<'_>, r: &AaveUpdateReport) -> PyResult<Py<PyDi
 /// chunk_size, rpc_url, cancel_handle, verify_chunk,
 /// max_chunks) -> dict`
 ///
-/// Drive the Rust-owned Aave V3 updater chunk loop for `market_id`, advancing
-/// `aave_v3_markets.last_update_block` to `to_block` (or the chain tip if
-/// `to_block is None`). See
-/// [`degenbot_aave::AaveMarketWriter::update`] for the chunk-atomicity
+/// Drive the Rust-owned forward-only Aave V3 backfill driver for `market_id`,
+/// advancing `aave_v3_markets.last_update_block` to `to_block` (or to the
+/// finalized-bounded ceiling if `to_block is None`). See
+/// [`degenbot_aave::run_aave_backfill_on_db`] for the chunk-atomicity
 /// invariant (`docs/architecture/chunk-atomicity.md`; one `Transaction` per
-/// chunk; failure mid-chunk → rollback →
-/// `last_update_block` unchanged → restart re-processes clean).
+/// chunk; failure mid-chunk → rollback → `last_update_block` unchanged →
+/// restart re-processes clean).
 ///
 /// The GIL is released across the WHOLE run (`py.detach`) and the core
 /// emits its own throttled operator progress lines — no per-chunk
@@ -88,7 +91,8 @@ fn aave_report_to_dict(py: Python<'_>, r: &AaveUpdateReport) -> PyResult<Py<PyDi
 /// - `database_path` — the writeable `DegenbotDb` path.
 /// - `chain_id` — the chain.
 /// - `market_id` — the `aave_v3_markets.id` to advance.
-/// - `to_block` — `int` to advance to a specific block; `None` for the tip.
+/// - `to_block` — `int` to advance to a specific block; `None` for the
+///   finalized-bounded default target (`min(finalized, latest - 64)`).
 /// - `chunk_size` — blocks per chunk.
 /// - `max_block_range` — the widest block range a single `eth_getLogs`
 ///   request may span (independent of `chunk_size`); the Python updater's
@@ -103,10 +107,10 @@ fn aave_report_to_dict(py: Python<'_>, r: &AaveUpdateReport) -> PyResult<Py<PyDi
 ///   drops the tx (rollback) so `last_update_block` does NOT advance + the next
 ///   run re-processes the same chunk. If `False`, verification is skipped
 ///   (chunks commit without checking).
-/// - `max_chunks` — `None` to advance to `to_block`/tip; `Some(n)` to stop
-///   after committing `n` chunks (one-chunk mode). `last_update_block` is
-///   advanced to the last committed chunk's end, so the next run resumes
-///   from there.
+/// - `max_chunks` — `None` to advance to `to_block`/the default target;
+///   `Some(n)` to stop after committing `n` chunks (one-chunk mode).
+///   `last_update_block` is advanced to the last committed chunk's end, so the
+///   next run resumes from there.
 ///
 /// # Returns
 ///
@@ -117,9 +121,9 @@ fn aave_report_to_dict(py: Python<'_>, r: &AaveUpdateReport) -> PyResult<Py<PyDi
 ///
 /// `ValueError` on a DB / RPC / config-dispatch / parse failure (the in-flight
 /// chunk is rolled back before returning; committed chunks stay durable), and on
-/// a market another writer holds — the CLI, another Python writer, or a Rust
-/// consumer mid-run on the same (database, market). The refusal names the lock
-/// file and lands before the transport is built.
+/// a market another writer holds the projection fence for — the CLI, another
+/// Python writer, or a Rust consumer mid-run on the same (database, market). The
+/// refusal names the fence path.
 /// `RuntimeError` if cancelled.
 /// `AssertionError` if `verify_chunk=True` and pre-commit verification found
 /// divergences (the in-flight chunk is rolled back — the chunk's data is NOT
@@ -173,38 +177,62 @@ fn run_aave_update(
     // injects the built provider, and the seam never re-enters Python.
     let report = py
         .detach(move || {
-            // The market's ONE writer, taken BEFORE the live transport is
-            // built: a market the CLI (or another Python writer) is mid-update
-            // on is refused without costing an RPC connection, and the run this
-            // seam starts can never interleave with that writer's chunks.
-            let writer = AaveMarketWriter::acquire(&path, market_id)?;
             // The thin live-provider wrapper (ADR-068 D5): the shell builds
-            // the live transport from `rpc_url` and the core only injects it.
+            // the live transport from `rpc_url` and the core only injects the
+            // erased provider. The driver takes the market's projection fence
+            // itself, so no market writer is acquired here — that advisory path
+            // IS the fence, and a nested acquisition would refuse itself.
             let provider = crate::provider_seam::drive(crate::provider_seam::live_provider(
                 rpc_url,
                 crate::provider_seam::UPDATER_MAX_RETRIES,
             ))
             .map_err(RunError::from)?;
-            writer.update(RunSpec {
-                chain_id,
-                market_id,
-                to_block,
-                chunk_size,
-                max_block_range,
-                provider,
-                cancel,
-                progress,
-                verify: VerifyPolicy {
-                    verify_chunk,
-                    verify_all_interval,
-                    verify_all_at_completion,
+            let (db, _state) = DegenbotDb::open_for_writes(&path)?;
+            let report = run_aave_backfill_on_db(
+                &db,
+                BackfillSpec {
+                    chain_id,
+                    market_id,
+                    target: match to_block {
+                        Some(block) => BlockTargetRequest::Explicit(ToBlockSpec::Number(block)),
+                        None => BlockTargetRequest::Default,
+                    },
+                    target_text: to_block.map(|block| block.to_string()),
+                    chunk_size,
+                    max_block_range,
+                    max_chunks,
+                    verify: VerifyPolicy {
+                        verify_chunk,
+                        verify_all_interval,
+                        verify_all_at_completion,
+                    },
+                    cancel: Arc::clone(&cancel),
+                    progress,
+                    provider: provider.provider_arc(),
+                    now_ms: acquisition_ms(),
                 },
-                max_chunks,
-            })
+            )?;
+            // A cooperative cancel and a `max_chunks` cap both stop the driver
+            // administratively; only the cancel flag turns it into the
+            // cancellation this seam raises.
+            if report.outcome == StopReason::AdministrativeStop && cancel.load(Ordering::Acquire) {
+                return Err(RunError::Cancelled);
+            }
+            Ok(report)
         })
         .map_err(run_err_to_py)?;
 
     aave_report_to_dict(py, &report)
+}
+
+/// The run's acquisition time, in Unix milliseconds — the wall clock every
+/// later registry write is stated against.
+fn acquisition_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(i64::MAX, |elapsed| {
+            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 /// Map a [`RunError`] to a Python exception. Mirrors the pool seam's
@@ -691,7 +719,7 @@ mod tests {
     #[test]
     fn aave_report_dict_shape() {
         Python::attach(|py| {
-            let r = AaveUpdateReport {
+            let r = AaveBackfillReport {
                 chain_id: 1,
                 market_id: 42,
                 from_block: 10,
@@ -699,6 +727,7 @@ mod tests {
                 terminal: None,
                 chunks_committed: 3,
                 total_events_applied: 17,
+                outcome: StopReason::TargetComplete,
             };
             let d = aave_report_to_dict(py, &r).unwrap();
             let bound = d.bind(py);

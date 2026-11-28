@@ -175,8 +175,16 @@ pub use degenbot_uniswap::{dex_identity, v2_encoding};
 /// ABI encode/decode (`decoder`, `encoder`).
 pub use degenbot_abi as abi;
 
-/// `cargo add degenbot` consumer acquires the market's `AaveMarketWriter` and
-/// updates with no Python.
+/// A `cargo add degenbot` consumer drives the forward backfill itself:
+/// `aave::run_aave_backfill_on_db` over an opened write handle with an
+/// `aave::BackfillSpec` — the supported update surface. The spec carries the
+/// market, the parsed `BlockTargetRequest` plus its raw text, the chunking and
+/// verification policy, the cancel flag, the progress sink, and the erased
+/// provider the shell builds; the driver takes the market's projection fence
+/// and reports an `aave::AaveBackfillReport`. Do not wrap it in
+/// `AaveMarketWriter`: that writer's advisory lock is the same fence, so a
+/// nested acquisition refuses itself. The writer remains the reset arm's
+/// exclusion.
 pub use degenbot_aave as aave;
 
 /// Anvil fork lifecycle and development RPC support (isolated `anvil` binary

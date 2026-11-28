@@ -113,20 +113,25 @@ pub fn activate_aave_market_on_conn(
 
         // Stamp the bootstrap block ONLY when the row is still bare — an
         // already-bootstrapped market keeps its committed cursor (re-running
-        // `aave activate` must never rewind `last_update_block`).
+        // `aave activate` must never rewind `last_update_block`). Completing a
+        // bare row also establishes the cold-boot cursor triple, so the freshly
+        // activated market is usable by the forward driver instead of inheriting
+        // the schema's migration-safe `unknown` origin.
         let stamp: Option<i64> = conn.query_row(
             "SELECT last_update_block FROM aave_v3_markets WHERE id = ?1",
             rusqlite::params![id],
             |row| row.get::<_, Option<i64>>(0),
         )?;
         if stamp.is_none() {
-            DegenbotDb::set_market_last_update_block_on_conn(conn, id, bootstrap_block)?;
+            DegenbotDb::set_market_cold_boot_cursor_on_conn(conn, id, bootstrap_block)?;
         }
         Ok(id)
     } else {
         conn.execute(
-            "INSERT INTO aave_v3_markets (chain_id, name, active, last_update_block) \
-                 VALUES (?1, ?2, 1, ?3)",
+            "INSERT INTO aave_v3_markets \
+                 (chain_id, name, active, last_update_block, last_update_block_hash, \
+                  cursor_origin) \
+                 VALUES (?1, ?2, 1, ?3, NULL, 'cold_boot')",
             rusqlite::params![chain_id, market_name, bootstrap_block],
         )?;
         let market_id = conn.last_insert_rowid();

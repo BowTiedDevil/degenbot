@@ -21,7 +21,8 @@
         "active",
         "last_update_block",
         "factory",
-        "deployer"
+        "deployer",
+        "cursor_origin"
       ],
       "rows": [
         [
@@ -31,6 +32,7 @@
           1,
           1004,
           "0xbd770416a3345f91e4b34576cb804a576fa48eb1",
+          null,
           null
         ]
       ],

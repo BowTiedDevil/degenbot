@@ -73,6 +73,12 @@ failure anywhere rolls back to the last-good stamp with the evidence intact and 
 apart from WAL mechanics. Continuous-eligibility columns are written with `NotEvaluated`/NULL
 defaults and a NULL observation timestamp. No run history is fabricated: the registry starts empty.
 
+The schema step registered today (v10 `updater_cursor_state`) is the cursor-state half only: it
+classifies the stored evidence, adds the cursor columns where they are absent, and writes every
+classification, while preserving the registry, every relational row, and the fifteen legacy tables.
+The drop in step 4 belongs to the retirement change that removes those tables' writers and goldens,
+so a schema bump never deletes evidence ahead of that change.
+
 The Python `db_upgrade_database` function and the `degenbot.db` mirror are the same fenced
 operation, and the retired-command error path is deleted in the same change.
 

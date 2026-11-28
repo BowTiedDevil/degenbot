@@ -3,9 +3,11 @@
 //! - `aave activate` — [`activate_aave_market`] (the one-time market seed).
 //! - `aave deactivate` — the `(chain, name)` market read + the
 //!   [`deactivate_aave_market`] row flip.
-//! - `aave update` — the active-market walk over
-//!   [`run_aave_update`], with the post-run zero-balance cleanup and the
-//!   opt-in completion backup.
+//! - `aave update` — the active-market walk over the forward-only
+//!   [`run_aave_backfill_on_db`] driver, with the post-run zero-balance
+//!   cleanup and the opt-in completion backup. The arm never acquires
+//!   [`AaveMarketWriter`] for an update: the driver's own projection fence is
+//!   that advisory path, so a nested acquisition would refuse itself.
 //! - `aave position show` — the market/user scalar row reads over the
 //!   `degenbot-db::aave` read surface.
 //! - `aave reset` — the market-scoped purge and the cold-boot substrate
@@ -21,9 +23,10 @@ use std::sync::Arc;
 use alloy::primitives::{address, Address};
 use degenbot_aave::updater::verify::cleanup_zero_balance_positions_on_conn;
 use degenbot_aave::{
-    activate_aave_market, deactivate_aave_market, AaveMarketWriter, MarketReset, NoProgress,
-    RunError, RunSpec, VerifyPolicy,
+    activate_aave_market, deactivate_aave_market, run_aave_backfill_on_db, AaveBackfillReport,
+    AaveMarketWriter, BackfillSpec, MarketReset, NoProgress, RunError, VerifyPolicy,
 };
+use degenbot_db::sync::{StopReason, SyncError};
 use degenbot_db::{
     aave_market_digest_for, ops, parse_completed_market_manifest, CompletedMarketDrive,
     CompletedMarketManifest, DbError, DegenbotDb,
@@ -359,7 +362,6 @@ impl From<&UpdateArgs<'_>> for VerifyPolicy {
 }
 
 /// `aave update`.
-#[expect(clippy::too_many_lines)]
 fn update(
     ctx: &CliContext<'_>,
     cancel: &CancelHandle,
@@ -378,11 +380,6 @@ fn update(
         return Err(CliError::NoActiveAaveMarkets);
     }
     let request = BlockTargetRequest::parse(args.to_block)?;
-    let max_chunks = if args.stop_after_one_chunk {
-        Some(1)
-    } else {
-        None
-    };
     let mut entries: Vec<AaveUpdateEntry> = Vec::new();
     let mut chain_ids: Vec<i64> = Vec::new();
     for market in &markets {
@@ -398,7 +395,13 @@ fn update(
             CliError::InvalidArgument(format!("market chain id {chain} is out of range"))
         })?;
         let rpc_url = ctx.node_request_uri_for(chain_unsigned)?.value;
-        let target = resolve_block_target(request, &rpc_url)?;
+        // The dry run is the console's own preview: the ONE arm that still
+        // resolves the target here, and the only one that writes nothing.
+        let preview = if args.dry_run {
+            Some(resolve_block_target(request, &rpc_url)?)
+        } else {
+            None
+        };
         for market in markets.iter().filter(|m| m.chain_id == chain) {
             if cancel.is_cancelled() {
                 return Ok(AaveReport::Updated { entries });
@@ -412,82 +415,126 @@ fn update(
                 });
                 continue;
             };
-            if args.dry_run {
+            if let Some(preview) = preview {
                 entries.push(AaveUpdateEntry {
                     chain_id: chain,
                     market_id: market.id,
                     market_name: market.name.clone(),
                     outcome: AaveUpdateOutcome::DryRun {
                         last_update_block,
-                        to_block: target.block,
+                        to_block: preview.block,
                     },
                 });
                 continue;
             }
-            // The market's ONE writer, taken before the transport is built: a
-            // market another writer holds is refused without costing an RPC
-            // connection.
-            let writer = acquire_market_writer(&database_path, market.id)?;
-            // The thin live-provider wrapper (ADR-068 D5): one build per
-            // market run on the shared runtime, and the core only injects
-            // it. A build failure surfaces as the same
-            // `CliError::AaveUpdate` the run's own failures use.
-            let run = match crate::pool::shared_runtime_block_on(async {
-                AlloyProvider::new(&rpc_url, RPC_MAX_RETRIES).await
-            }) {
-                Ok(Ok(provider)) => writer.update(RunSpec {
-                    chain_id: chain,
-                    market_id: market.id,
-                    to_block: Some(target.block),
-                    chunk_size: args.chunk_size,
-                    max_block_range: args.max_block_range,
-                    provider,
-                    cancel: cancel.flag(),
-                    progress: Arc::new(NoProgress),
-                    verify: VerifyPolicy::from(args),
-                    max_chunks,
-                }),
-                Ok(Err(err)) => Err(RunError::from(err)),
-                Err(cli_err) => return Err(cli_err),
-            };
-            match run {
-                Ok(report) => {
-                    entries.push(AaveUpdateEntry {
-                        chain_id: chain,
-                        market_id: market.id,
-                        market_name: market.name.clone(),
-                        outcome: AaveUpdateOutcome::Advanced {
-                            from_block: report.from_block,
-                            to_block: report.to_block,
-                            chunks_committed: report.chunks_committed,
-                            total_events_applied: report.total_events_applied,
-                        },
-                    });
-                    cleanup_zero_balance_positions(&database_path, market.id)?;
-                    if args.enable_backup {
-                        let backup = backup_for_block(&database_path, report.to_block)?;
-                        tracing::info!(
-                            chain_id = chain,
-                            to_block = report.to_block,
-                            backup = %backup.display(),
-                            "created Aave database backup at block"
-                        );
-                    }
-                }
-                Err(RunError::Cancelled) => {
-                    entries.push(AaveUpdateEntry {
-                        chain_id: chain,
-                        market_id: market.id,
-                        market_name: market.name.clone(),
-                        outcome: AaveUpdateOutcome::Cancelled,
-                    });
-                    return Ok(AaveReport::Updated { entries });
-                }
-                Err(err) => return Err(CliError::AaveUpdate(err)),
+            let report = run_market_backfill(
+                &database_path,
+                market.id,
+                chain,
+                request,
+                args,
+                &rpc_url,
+                cancel,
+            )?;
+            let outcome = run_outcome(&report, cancel.is_cancelled());
+            let cancelled = outcome == AaveUpdateOutcome::Cancelled;
+            entries.push(AaveUpdateEntry {
+                chain_id: chain,
+                market_id: market.id,
+                market_name: market.name.clone(),
+                outcome,
+            });
+            if cancelled {
+                return Ok(AaveReport::Updated { entries });
+            }
+            cleanup_zero_balance_positions(&database_path, market.id)?;
+            if args.enable_backup {
+                let backup = backup_for_block(&database_path, report.to_block)?;
+                tracing::info!(
+                    chain_id = chain,
+                    to_block = report.to_block,
+                    backup = %backup.display(),
+                    "created Aave database backup at block"
+                );
             }
         }
     }
     Ok(AaveReport::Updated { entries })
+}
+
+/// Run one market through the forward-only backfill driver.
+///
+/// The shell owns the transport build (ADR-068 D5) and the write handle; the
+/// driver owns the market's projection fence, the target's authoritative
+/// observation, the chunk loop, and the terminal registry record. The raw
+/// `--to-block` text travels beside the parsed request so a refused request is
+/// recognizable as the same request on the next attempt.
+///
+/// # Errors
+///
+/// The driver's refusal through [`map_market_run_error`], or the console's own
+/// transport/handle failure.
+fn run_market_backfill(
+    database_path: &std::path::Path,
+    market_id: i64,
+    chain_id: i64,
+    request: BlockTargetRequest,
+    args: &UpdateArgs<'_>,
+    rpc_url: &str,
+    cancel: &CancelHandle,
+) -> Result<AaveBackfillReport, CliError> {
+    let provider = match crate::pool::shared_runtime_block_on(async {
+        AlloyProvider::new(rpc_url, RPC_MAX_RETRIES).await
+    }) {
+        Ok(Ok(provider)) => provider.provider_arc(),
+        Ok(Err(err)) => return Err(CliError::AaveUpdate(RunError::from(err))),
+        Err(cli_err) => return Err(cli_err),
+    };
+    let (db, _state) = DegenbotDb::open_for_writes(database_path)?;
+    run_aave_backfill_on_db(
+        &db,
+        BackfillSpec {
+            chain_id,
+            market_id,
+            target: request,
+            target_text: args.to_block.map(ToString::to_string),
+            chunk_size: args.chunk_size,
+            max_block_range: args.max_block_range,
+            max_chunks: args.stop_after_one_chunk.then_some(1),
+            verify: VerifyPolicy::from(args),
+            cancel: cancel.flag(),
+            progress: Arc::new(NoProgress),
+            provider,
+            now_ms: acquisition_ms()?,
+        },
+    )
+    .map_err(|error| map_market_run_error(error, market_id))
+}
+
+/// The entry one finished run reports.
+///
+/// A cooperative cancel is a successful stop; a `max_chunks` cap that lands
+/// short of the request is NOT one, and the driver reports both as an
+/// administrative stop — so the cancel flag decides which this is.
+fn run_outcome(report: &AaveBackfillReport, cancelled: bool) -> AaveUpdateOutcome {
+    if report.outcome == StopReason::AdministrativeStop && cancelled {
+        return AaveUpdateOutcome::Cancelled;
+    }
+    AaveUpdateOutcome::Advanced {
+        from_block: report.from_block,
+        to_block: report.to_block,
+        chunks_committed: report.chunks_committed,
+        total_events_applied: report.total_events_applied,
+    }
+}
+
+/// When the run's acquisition happens, in Unix milliseconds — the wall clock
+/// every later registry write is stated against.
+fn acquisition_ms() -> Result<i64, CliError> {
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|err| CliError::Io(std::io::Error::other(err)))?;
+    Ok(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// `aave reset`.
@@ -615,8 +662,9 @@ fn reset(
 
 /// Take `market_id`'s writer for `database_path`.
 ///
-/// The arms hold it across their run, so this CLI is one of the writers the
-/// market's lock excludes — never a path around it.
+/// Only the reset arm takes it: an update runs under the forward-only driver's
+/// own projection fence, which is this same advisory path, so acquiring this
+/// writer around an update would refuse itself.
 fn acquire_market_writer(
     database_path: &std::path::Path,
     market_id: i64,
@@ -637,6 +685,24 @@ fn map_run_error(err: RunError) -> CliError {
             lock_path,
         },
         other => CliError::AaveUpdate(other),
+    }
+}
+
+/// The backfill run's CLI face.
+///
+/// The driver resolves its own target, so a target refusal arrives wrapped here
+/// and keeps the console's typed target arm (its variant, message, and exit
+/// code) rather than becoming an opaque core failure; a projection fence another
+/// writer holds is the same operator-facing mid-update refusal the legacy
+/// writer's lock raised, named with this run's market.
+fn map_market_run_error(err: RunError, market_id: i64) -> CliError {
+    match err {
+        RunError::Target(error) => CliError::from(error),
+        RunError::Sync(SyncError::MarketHeld { lock_path, .. }) => CliError::AaveMarketMidUpdate {
+            market_id,
+            lock_path,
+        },
+        other => map_run_error(other),
     }
 }
 
@@ -719,4 +785,138 @@ fn position_show(
         collateral,
         debt,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    //! The update arm's pure decisions: the finished-run classification and the
+    //! run-error taxonomy. Both are the seams the carded regressions pin; the
+    //! chain-touching half lives in `tests/aave_arms.rs`.
+
+    use degenbot_rpc::block_target::BlockTargetError;
+
+    use super::*;
+    use crate::ExitCode;
+
+    fn report(outcome: StopReason, to_block: u64) -> AaveBackfillReport {
+        AaveBackfillReport {
+            chain_id: 1,
+            market_id: 1,
+            from_block: 1001,
+            to_block,
+            terminal: None,
+            chunks_committed: 1,
+            total_events_applied: 2,
+            outcome,
+        }
+    }
+
+    #[test]
+    fn an_administrative_stop_is_only_a_cancel_when_the_flag_is_set() {
+        let stopped = report(StopReason::AdministrativeStop, 1002);
+        assert_eq!(
+            run_outcome(&stopped, true),
+            AaveUpdateOutcome::Cancelled,
+            "a cooperative cancel is a successful stop"
+        );
+        assert_eq!(
+            run_outcome(&stopped, false),
+            AaveUpdateOutcome::Advanced {
+                from_block: 1001,
+                to_block: 1002,
+                chunks_committed: 1,
+                total_events_applied: 2,
+            },
+            "a max_chunks cap that lands short of the target is a stop, not a cancel"
+        );
+    }
+
+    #[test]
+    fn a_completed_or_already_advanced_run_reports_its_numbers() {
+        for outcome in [StopReason::TargetComplete, StopReason::AlreadyAdvanced] {
+            assert_eq!(
+                run_outcome(&report(outcome, 2000), false),
+                AaveUpdateOutcome::Advanced {
+                    from_block: 1001,
+                    to_block: 2000,
+                    chunks_committed: 1,
+                    total_events_applied: 2,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn the_drivers_target_refusal_keeps_the_console_taxonomy() {
+        let above = map_market_run_error(
+            RunError::Target(BlockTargetError::TargetAboveAllowedCeiling {
+                target: 500,
+                ceiling: 400,
+            }),
+            7,
+        );
+        assert!(matches!(
+            above,
+            CliError::TargetAboveAllowedCeiling {
+                target: 500,
+                ceiling: 400
+            }
+        ));
+        assert_eq!(ExitCode::from(&above), ExitCode::Usage);
+
+        let unsupported = map_market_run_error(
+            RunError::Target(BlockTargetError::FinalizedUnsupported("no tag".to_string())),
+            7,
+        );
+        assert!(matches!(
+            unsupported,
+            CliError::FinalizedUnsupported(ref message) if message == "no tag"
+        ));
+
+        let failed = map_market_run_error(
+            RunError::Target(BlockTargetError::FinalizedObservationFailed(
+                "timeout".to_string(),
+            )),
+            7,
+        );
+        assert!(matches!(
+            failed,
+            CliError::FinalizedObservationFailed(ref message) if message == "timeout"
+        ));
+        assert_eq!(ExitCode::from(&failed), ExitCode::Failure);
+    }
+
+    #[test]
+    fn a_held_projection_fence_is_the_named_mid_update_refusal() {
+        let held = map_market_run_error(
+            RunError::Sync(SyncError::MarketHeld {
+                projection: "aave-market:7".to_string(),
+                lock_path: "/tmp/degenbot.db.aave-market-7.lock".to_string(),
+            }),
+            7,
+        );
+        assert!(
+            matches!(
+                held,
+                CliError::AaveMarketMidUpdate {
+                    market_id: 7,
+                    ref lock_path,
+                } if lock_path == "/tmp/degenbot.db.aave-market-7.lock"
+            ),
+            "got {held:?}"
+        );
+        assert_eq!(ExitCode::from(&held), ExitCode::Failure);
+    }
+
+    #[test]
+    fn any_other_coordination_refusal_stays_the_wrapped_core_failure() {
+        let other = map_market_run_error(
+            RunError::Sync(SyncError::Refused {
+                projection: "aave-market:7".to_string(),
+                refusal: degenbot_db::sync::ChunkRefusal::ResetRequired,
+            }),
+            7,
+        );
+        assert!(matches!(other, CliError::AaveUpdate(_)), "got {other:?}");
+    }
 }

@@ -537,7 +537,7 @@ fn a_forward_claim_without_its_terminal_hash_is_refused() {
 }
 
 #[test]
-fn a_cold_boot_claim_beside_a_numeric_cursor_is_refused() {
+fn the_activation_stamp_beside_a_cold_boot_origin_is_inert_and_the_commit_replaces_it() {
     let dir = TempDir::new().unwrap();
     let (db, mut conn) = post_cutover(dir.path(), 1, None);
     conn.execute(
@@ -547,17 +547,50 @@ fn a_cold_boot_claim_beside_a_numeric_cursor_is_refused() {
     .unwrap();
     let registry = RunRegistry::new(&db).unwrap();
     let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    assert_eq!(writer.cursor().origin(), CursorOrigin::ColdBoot);
+
+    writer
+        .chunk(ChunkEvidence::new(linked(1000), linked(1010)))
+        .unwrap()
+        .commit(&mut conn, |_conn| Ok(()), 1_500)
+        .unwrap();
+
+    assert_eq!(
+        cursor_row(&conn, 1),
+        (
+            Some(1010),
+            Some(rendered(hash_at(1010))),
+            "forward".to_string()
+        ),
+        "the deployment stamp is not a completeness claim: the first chunk commits over it"
+    );
+}
+
+#[test]
+fn a_terminal_hash_beside_a_cold_boot_origin_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    conn.execute(
+        &format!(
+            "UPDATE aave_v3_markets SET last_update_block_hash = '{}' WHERE id = 1",
+            rendered(hash_at(40))
+        ),
+        [],
+    )
+    .unwrap();
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
 
     let error = writer
-        .chunk(ChunkEvidence::new(linked(41), linked(50)))
+        .chunk(ChunkEvidence::new(linked(1000), linked(1010)))
         .unwrap_err();
 
     assert!(matches!(
         error,
         SyncError::Refused {
             refusal: ChunkRefusal::ColdBootClaim {
-                height: Some(40),
-                hash: None
+                height: None,
+                hash: Some(_)
             },
             ..
         }

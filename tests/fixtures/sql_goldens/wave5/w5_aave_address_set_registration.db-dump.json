@@ -2295,7 +2295,12 @@
         "chain_id",
         "name",
         "active",
-        "last_update_block"
+        "last_update_block",
+        "last_update_block_hash",
+        "cursor_origin",
+        "continuous_eligibility",
+        "continuous_observed_finalized",
+        "continuous_observed_at_ms"
       ],
       "rows": [
         [
@@ -2303,7 +2308,12 @@
           1,
           "Aave Ethereum Market",
           1,
-          20977096
+          20977096,
+          null,
+          "unknown",
+          "not_evaluated",
+          null,
+          null
         ]
       ],
       "table": "aave_v3_markets"

@@ -2099,7 +2099,15 @@ const PROJECTIONS: [Projection; 11] = [
         sql: "SELECT m.chain_id, m.name, m.active \
               FROM aave_v3_markets m \
               ORDER BY m.chain_id, m.name",
-        excluded: &["id", "last_update_block"],
+        excluded: &[
+            "id",
+            "last_update_block",
+            "last_update_block_hash",
+            "cursor_origin",
+            "continuous_eligibility",
+            "continuous_observed_finalized",
+            "continuous_observed_at_ms",
+        ],
     },
     Projection {
         table: "aave_v3_assets",
@@ -2687,16 +2695,6 @@ fn the_synthetic_two_refresh_fixture_matches_its_committed_natural_key_oracle() 
 // raw delta stream and the natural-key landing are the committed old-pipeline
 // baseline's, byte for byte, with no golden regenerated.
 
-/// The post-cutover `aave_v3_markets` cursor columns the forward driver's triple
-/// needs, stated by the fixture itself: the production schema head is the
-/// cutover card's, not this one's.
-const FORWARD_CURSOR_DDL: &str =
-    "ALTER TABLE aave_v3_markets ADD COLUMN last_update_block_hash VARCHAR(66);
-ALTER TABLE aave_v3_markets ADD COLUMN cursor_origin TEXT NOT NULL DEFAULT 'unknown';
-ALTER TABLE aave_v3_markets ADD COLUMN continuous_eligibility TEXT NOT NULL DEFAULT 'not_evaluated';
-ALTER TABLE aave_v3_markets ADD COLUMN continuous_observed_finalized INTEGER;
-ALTER TABLE aave_v3_markets ADD COLUMN continuous_observed_at_ms INTEGER;";
-
 /// The journaled pipeline's evidence tables: a forward chunk writes none of them
 /// (its own commit carries the cursor triple and the run registry instead).
 const JOURNALED_EVIDENCE: [&str; 5] = [
@@ -2707,15 +2705,11 @@ const JOURNALED_EVIDENCE: [&str; 5] = [
     "aave_v3_transaction_anchors",
 ];
 
-/// One forward arm's seed: the fixture's copied substrate with the post-cutover
-/// cursor columns, before the arm states its own cursor.
+/// One forward arm's seed: a copy of the fixture's substrate, whose schema head
+/// already carries the cursor triple the arm then states itself.
 fn forward_seed(seed: &Path, dir: &Path, name: &str) -> (DegenbotDb, PathBuf) {
     let path = copied_seed(seed, dir, name);
     let db = open_seeded(&path);
-    let conn = db.lock();
-    conn.execute_batch(FORWARD_CURSOR_DDL)
-        .expect("the arm's seed carries the post-cutover cursor columns");
-    drop(conn);
     (db, path)
 }
 
@@ -3089,7 +3083,22 @@ fn natural_key_projections_project_every_column_and_no_surrogate_row_id() {
             .filter(|column| *column != "id")
             .collect();
         match projection.table {
-            "aave_v3_markets" | "aave_v3_assets" => assert_eq!(
+            // The market's run state is the cursor triple plus its continuous
+            // observation: none of it is market content.
+            "aave_v3_markets" => assert_eq!(
+                stamps,
+                vec![
+                    "last_update_block",
+                    "last_update_block_hash",
+                    "cursor_origin",
+                    "continuous_eligibility",
+                    "continuous_observed_finalized",
+                    "continuous_observed_at_ms",
+                ],
+                "{}: only the run state is excluded from content",
+                projection.table
+            ),
+            "aave_v3_assets" => assert_eq!(
                 stamps,
                 vec!["last_update_block"],
                 "{}: only the run stamp is excluded from content",

@@ -71,6 +71,41 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::error::DbError;
 use crate::schema::{RUST_SCHEMA_VERSION, SCHEMA_HEAD, SCHEMA_VERSION_TABLE};
 
+/// What one migration step actually does, inside its own transaction.
+///
+/// Most steps are DDL text. A step whose work is a classification of stored
+/// evidence cannot be expressed as SQL, so it names a typed executor instead of
+/// smuggling the work through a special-cased version comparison in
+/// [`apply_forward_migrations`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrationBody {
+    /// Plain DDL/DML text, executed as one batch.
+    Sql(&'static str),
+    /// The cursor-state migration (ADR-111 D3/D7): classify the stored Aave and
+    /// exchange evidence, add the cursor columns when they are absent, and write
+    /// each classification. It preserves every registry and relational row and
+    /// keeps the legacy projection tables — their retirement is a later step.
+    CursorState,
+}
+
+impl MigrationBody {
+    /// Run this step's body on `conn`, the step's own transaction.
+    ///
+    /// # Errors
+    ///
+    /// The step's `SQLite` failure, or the cursor-state executor's typed
+    /// refusal carried inside the `SQLite` payload — either way the caller
+    /// states it in the step's failure context.
+    fn apply(&self, conn: &Connection) -> Result<(), rusqlite::Error> {
+        match self {
+            Self::Sql(sql) => conn.execute_batch(sql),
+            Self::CursorState => crate::sync::cursor_migration::apply_cursor_state(conn)
+                .map(|_plan| ())
+                .map_err(rusqlite::Error::from),
+        }
+    }
+}
+
 /// One forward-only Rust-owned schema step.
 ///
 /// Step `version` is the schema version the step *produces* (the version stamped
@@ -82,8 +117,8 @@ pub struct MigrationStep {
     pub version: u32,
     /// Stable label for logs and the failure error.
     pub name: &'static str,
-    /// The step's SQL, executed inside its own transaction.
-    pub sql: &'static str,
+    /// The step's body, executed inside its own transaction.
+    pub body: MigrationBody,
 }
 
 /// The production forward-only registry.
@@ -97,47 +132,56 @@ pub const RUST_MIGRATIONS: &[MigrationStep] = &[
     MigrationStep {
         version: 1,
         name: "baseline",
-        sql: SCHEMA_HEAD,
+        body: MigrationBody::Sql(SCHEMA_HEAD),
     },
     MigrationStep {
         version: 2,
         name: "lfj_pools",
-        sql: "CREATE TABLE IF NOT EXISTS lfj_pools (\n\tpool_id INTEGER NOT NULL, \n\tbin_step INTEGER NOT NULL, \n\tPRIMARY KEY (pool_id), \n\tFOREIGN KEY(pool_id) REFERENCES pools (id)\n);",
+        body: MigrationBody::Sql(
+            "CREATE TABLE IF NOT EXISTS lfj_pools (\n\tpool_id INTEGER NOT NULL, \n\tbin_step INTEGER NOT NULL, \n\tPRIMARY KEY (pool_id), \n\tFOREIGN KEY(pool_id) REFERENCES pools (id)\n);",
+        ),
     },
     MigrationStep {
         version: 3,
         name: "drop_word_bitmap_tables",
-        sql: "DROP TABLE IF EXISTS initialization_maps;\nDROP TABLE IF EXISTS managed_pool_initialization_maps;",
+        body: MigrationBody::Sql(
+            "DROP TABLE IF EXISTS initialization_maps;\nDROP TABLE IF EXISTS managed_pool_initialization_maps;",
+        ),
     },
     MigrationStep {
         version: 4,
         name: "projection_cursors_and_delta_journal",
-        sql: PROJECTION_PERSISTENCE_DDL,
+        body: MigrationBody::Sql(PROJECTION_PERSISTENCE_DDL),
     },
     MigrationStep {
         version: 5,
         name: "projection_checkpoints",
-        sql: PROJECTION_CHECKPOINTS_DDL,
+        body: MigrationBody::Sql(PROJECTION_CHECKPOINTS_DDL),
     },
     MigrationStep {
         version: 6,
         name: "projection_checkpoint_resume_state",
-        sql: PROJECTION_CHECKPOINT_RESUME_DDL,
+        body: MigrationBody::Sql(PROJECTION_CHECKPOINT_RESUME_DDL),
     },
     MigrationStep {
         version: 7,
         name: "projection_checkpoint_restore_fidelity",
-        sql: PROJECTION_CHECKPOINT_FIDELITY_DDL,
+        body: MigrationBody::Sql(PROJECTION_CHECKPOINT_FIDELITY_DDL),
     },
     MigrationStep {
         version: 8,
         name: "projection_checkpoint_collateral_and_emode_state",
-        sql: PROJECTION_CHECKPOINT_COLLATERAL_EMODE_DDL,
+        body: MigrationBody::Sql(PROJECTION_CHECKPOINT_COLLATERAL_EMODE_DDL),
     },
     MigrationStep {
         version: 9,
         name: "updater_run_registry",
-        sql: RUN_REGISTRY_DDL,
+        body: MigrationBody::Sql(RUN_REGISTRY_DDL),
+    },
+    MigrationStep {
+        version: 10,
+        name: "updater_cursor_state",
+        body: MigrationBody::CursorState,
     },
 ];
 
@@ -592,7 +636,8 @@ pub(crate) fn apply_forward_migrations(
         // `unchecked_transaction` borrows `&Connection`; the tx is rolled back
         // if it is dropped without committing (error path below).
         let tx = conn.unchecked_transaction()?;
-        tx.execute_batch(step.sql)
+        step.body
+            .apply(&tx)
             .map_err(|cause| DbError::MigrationStepFailed {
                 version,
                 name: step.name,
@@ -681,17 +726,17 @@ mod tests {
         MigrationStep {
             version: 1,
             name: "base",
-            sql: "CREATE TABLE base (x INTEGER);",
+            body: MigrationBody::Sql("CREATE TABLE base (x INTEGER);"),
         },
         MigrationStep {
             version: 2,
             name: "add_b",
-            sql: "CREATE TABLE b (x INTEGER);",
+            body: MigrationBody::Sql("CREATE TABLE b (x INTEGER);"),
         },
         MigrationStep {
             version: 3,
             name: "seed_b",
-            sql: "INSERT INTO b (x) VALUES (42);",
+            body: MigrationBody::Sql("INSERT INTO b (x) VALUES (42);"),
         },
     ];
 
@@ -768,17 +813,17 @@ mod tests {
             MigrationStep {
                 version: 1,
                 name: "base",
-                sql: "CREATE TABLE base (x INTEGER);",
+                body: MigrationBody::Sql("CREATE TABLE base (x INTEGER);"),
             },
             MigrationStep {
                 version: 2,
                 name: "add_b",
-                sql: "CREATE TABLE b (x INTEGER);",
+                body: MigrationBody::Sql("CREATE TABLE b (x INTEGER);"),
             },
             MigrationStep {
                 version: 3,
                 name: "poison",
-                sql: "SYNTAX ERROR;",
+                body: MigrationBody::Sql("SYNTAX ERROR;"),
             },
         ];
         let conn = Connection::open_in_memory().unwrap();
@@ -811,12 +856,12 @@ mod tests {
             MigrationStep {
                 version: 1,
                 name: "base",
-                sql: "CREATE TABLE base (x INTEGER);",
+                body: MigrationBody::Sql("CREATE TABLE base (x INTEGER);"),
             },
             MigrationStep {
                 version: 3,
                 name: "c",
-                sql: "CREATE TABLE c (x INTEGER);",
+                body: MigrationBody::Sql("CREATE TABLE c (x INTEGER);"),
             },
         ];
         let conn = Connection::open_in_memory().unwrap();

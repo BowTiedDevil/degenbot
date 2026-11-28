@@ -22,9 +22,11 @@ pub const SCHEMA_HEAD: &str = include_str!("schema_head.sql");
 /// 1. **Bump this constant** (`RUST_SCHEMA_VERSION = N + 1`).
 /// 2. **Append the step** to [`crate::migrations::RUST_MIGRATIONS`]: a
 ///    [`crate::migrations::MigrationStep`] with `version = N + 1` and the
-///    `ALTER`/DDL SQL that upgrades schema `N` to `N + 1`. The
-///    registry must stay contiguous from `1` — `apply_forward_migrations`
-///    refuses a gap with [`crate::error::DbError::MissingMigrationStep`].
+///    typed body that upgrades schema `N` to `N + 1` — plain `ALTER`/DDL
+///    SQL, or a step whose work is code (v10's cursor-state classification).
+///    The registry must stay contiguous from `1` —
+///    `apply_forward_migrations` refuses a gap with
+///    [`crate::error::DbError::MissingMigrationStep`].
 /// 3. **Extend the release matrix** (ADR-052 D5): add the `N`-stamped fixture
 ///    so the explicit upgrade → current chain is proven for the prior release.
 ///
@@ -33,7 +35,7 @@ pub const SCHEMA_HEAD: &str = include_str!("schema_head.sql");
 /// this constant refuses [`crate::error::DbError::MigrationRequired`], and a
 /// binary older than the DB refuses
 /// [`crate::error::DbError::SchemaAhead`], each writing nothing.
-pub const RUST_SCHEMA_VERSION: u32 = 9;
+pub const RUST_SCHEMA_VERSION: u32 = 10;
 
 /// Name of the private Rust-owned schema stamp table.
 pub const SCHEMA_VERSION_TABLE: &str = "_degenbot_db_schema_version";

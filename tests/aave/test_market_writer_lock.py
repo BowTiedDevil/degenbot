@@ -1,11 +1,12 @@
-"""The PyO3 update seam takes the market's shared writer lock.
+"""The PyO3 update seam refuses a market whose projection fence is held.
 
-`degenbot._ffi.aave.run_aave_update` acquires `AaveMarketWriter` for
-(database path, market id) BEFORE it builds the live transport, so the same
-advisory file lock the CLI and every Rust consumer take also excludes the
-Python seam. Python holds a competing `flock` on that exact lock file here: the
-refusal proves the seam goes through the shared writer, and the dead RPC
-endpoint proves the refusal lands before any transport work.
+`degenbot._ffi.aave.run_aave_update` runs the forward backfill driver, which
+takes the market's ONE `ProjectionWriterGuard` fence — the same advisory file
+lock the CLI and every Rust consumer take, and the same path `AaveMarketWriter`
+acquires. Python holds a competing `flock` on that exact file here: the
+refusal proves the seam goes through that one fence (so no second writer gets
+in), and the dead RPC endpoint proves the refusal lands before the run's first
+chain read.
 """
 
 from __future__ import annotations
@@ -52,15 +53,15 @@ def test_the_pyo3_seam_refuses_a_market_another_writer_holds(tmp_path: Path) -> 
 
     with lock_path.open("a+") as holder:
         fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with pytest.raises(ValueError, match="held by another Aave writer"):
+        with pytest.raises(ValueError, match="held by another writer"):
             run_aave_update(
                 database_path=str(db_path),
                 chain_id=1,
                 market_id=MARKET_ID,
                 to_block=1010,
                 chunk_size=10,
-                # Unreachable on purpose: the refusal must land before the
-                # transport is built, so reaching the network here is a
+                # Unreachable on purpose: the fence refusal must land before
+                # the run's first chain read, so reaching the network here is a
                 # failure of the contract under test, not a flake.
                 rpc_url="http://127.0.0.1:1",
                 cancel_handle=CancelHandle(),

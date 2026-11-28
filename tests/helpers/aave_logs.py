@@ -43,10 +43,17 @@ BOOTSTRAP_BLOCK = 1000
 # The fixture events live at this block (one chunk, one event).
 FIXTURE_BLOCK = 1001
 
-# The block identity every canned log carries: the mock RPC serves this hash as
-# the terminal header's own hash, so a resolved anchor and the logs it fences
-# name one block (ADR-105 D1).
-DEFAULT_BLOCK_HASH = "0x" + (b"bk" + b"\x00" * 30).hex()
+
+def header_hash(number: int) -> str:
+    """The fixture chain's block hash at `number`.
+
+    One hash per height, encoding the height itself so a hash-pinned (EIP-1898)
+    read resolves back to the block it names: the mock RPC serves this hash as
+    the header's own hash, so a resolved anchor and the logs it fences name one
+    block (ADR-105 D1), and a later chunk's parent link names the previous
+    height's hash.
+    """
+    return "0x" + number.to_bytes(32, "big").hex()
 
 
 def _hex(n: int) -> str:
@@ -95,7 +102,7 @@ def _make_log(
         "logIndex": _hex(log_index),
         "transactionIndex": _hex(tx_index),
         "transactionHash": tx_hash,
-        "blockHash": DEFAULT_BLOCK_HASH,
+        "blockHash": header_hash(block),
         "removed": False,
     }
 

@@ -270,6 +270,11 @@ CREATE TABLE IF NOT EXISTS aave_v3_markets (
 	name TEXT NOT NULL,
 	active BOOLEAN NOT NULL,
 	last_update_block INTEGER,
+	last_update_block_hash VARCHAR(66) CHECK (last_update_block_hash IS NULL OR (substr(last_update_block_hash, 1, 2) = '0x' AND length(last_update_block_hash) = 66)),
+	cursor_origin TEXT NOT NULL DEFAULT 'unknown' CHECK (cursor_origin IN ('cold_boot', 'forward', 'continuous', 'unknown')),
+	continuous_eligibility TEXT NOT NULL DEFAULT 'not_evaluated' CHECK (continuous_eligibility IN ('not_evaluated', 'eligible', 'continuous_reset_required')),
+	continuous_observed_finalized INTEGER,
+	continuous_observed_at_ms INTEGER,
 	PRIMARY KEY (id)
 );
 CREATE TABLE IF NOT EXISTS aave_v3_projection_checkpoints (
@@ -399,6 +404,7 @@ CREATE TABLE IF NOT EXISTS exchanges (
 	last_update_block INTEGER,
 	factory VARCHAR(42) NOT NULL,
 	deployer VARCHAR(42),
+	cursor_origin TEXT CHECK (cursor_origin IS NULL OR cursor_origin IN ('cold_boot', 'forward')),
 	PRIMARY KEY (id)
 );
 CREATE TABLE IF NOT EXISTS lfj_pools (

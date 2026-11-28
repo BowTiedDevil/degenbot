@@ -20,13 +20,15 @@ pub enum ChunkRefusal {
     #[error("the claim is continuous: a backfill chunk cannot advance it")]
     ModeMismatch,
 
-    /// `ColdBoot` claims no position, so a numeric claim or a hash beside it
-    /// contradicts the origin.
+    /// `ColdBoot` claims no position, so a terminal hash beside it contradicts the
+    /// origin. The numeric column is not a completeness claim here: activation stamps
+    /// the deployment block into it as the "activated here" marker, and the first
+    /// chunk's commit writes over that stamp.
     #[error(
         "a cold-boot chunk needs no claim, but the row holds height {height:?} and hash {hash:?}"
     )]
     ColdBootClaim {
-        /// The stored numeric claim, which a bootstrap start must not carry.
+        /// The stored numeric column, which is only an activation stamp here.
         height: Option<u64>,
         /// The stored terminal hash, which a bootstrap start must not carry.
         hash: Option<B256>,

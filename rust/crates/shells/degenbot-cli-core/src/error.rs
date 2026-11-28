@@ -281,8 +281,8 @@ pub enum CliError {
     /// refuses rather than registering one: a mistyped market name must not
     /// silently create a market to then wipe.
     UnknownAaveMarket { chain_id: u64, market_name: String },
-    /// An `aave reset` target that another process may be mid-update. The reset
-    /// refuses rather than racing a concurrent writer's chunk.
+    /// An Aave market another process may be mid-update or mid-reset. The arm
+    /// refuses rather than racing a concurrent writer's chunk or purge.
     AaveMarketMidUpdate {
         market_id: i64,
         /// The distributor lock path another process holds.
@@ -370,7 +370,7 @@ impl CliError {
                 lock_path,
             } => format!(
                 "Aave market {market_id} is mid-update (another process holds {lock_path}); \
-                 refusing to reset it."
+                 refusing to proceed."
             ),
             Self::PoolUpdate(failure) => failure.message(),
             Self::AaveUpdate(err) => err.to_string(),

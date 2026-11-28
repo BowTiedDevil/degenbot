@@ -660,9 +660,12 @@ fn the_new_columns_declare_their_types_not_null_contract_and_defaults() {
         column(&conn, "aave_v3_markets", "continuous_observed_at_ms"),
         ("INTEGER".to_string(), false, None)
     );
+    // Pool exchanges carry no adoption protocol, so an insert that does not state an
+    // origin stays unclassified; the cutover writes the classification for stored
+    // evidence and the CHECK admits only the two pool origins.
     assert_eq!(
         column(&conn, "exchanges", "cursor_origin"),
-        ("TEXT".to_string(), true, Some("'cold_boot'".to_string()))
+        ("TEXT".to_string(), false, None)
     );
     assert_integrity(&conn);
 }

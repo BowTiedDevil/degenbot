@@ -61,40 +61,25 @@ const MARKET_TABLES: &[&str] = &[
     "aave_v3_users",
 ];
 
-/// The substrate the activation seam seeds for a fresh market: the bare market
-/// row, the `POOL_ADDRESS_PROVIDER` contract row, the GHO `erc20_tokens` row
-/// with its metadata, and the bare `aave_gho_tokens` row. Mirrors
-/// `activate_aave_market_on_conn`'s fresh-insert branch (crate-private).
+/// The production activation at the DB layer: the market row, the substrate the
+/// activation seeds (`POOL_ADDRESS_PROVIDER`, the GHO token rows), and the
+/// cold-boot cursor triple it states.
 fn fresh_activated() -> (FixtureDb, i64) {
     let db = FixtureDb::create("fresh-activated.db");
     let market_id = {
         let conn = db.lock();
-        conn.execute(
-            "INSERT INTO aave_v3_markets (chain_id, name, active, last_update_block) \
-             VALUES (?1, ?2, 1, ?3)",
-            params![CHAIN_ID, MARKET_NAME, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK],
-        )
-        .unwrap();
-        let market_id = conn.last_insert_rowid();
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
-            &conn,
-            market_id,
-            "POOL_ADDRESS_PROVIDER",
-            POOL_ADDRESS_PROVIDER,
-            None,
-        )
-        .unwrap();
-        DegenbotDb::get_or_create_erc20_token_on_conn(
+        crate::activate_aave_market_on_conn(
             &conn,
             CHAIN_ID,
+            MARKET_NAME,
+            POOL_ADDRESS_PROVIDER,
             GHO,
             Some("Gho Token"),
             Some("GHO"),
             Some(18),
+            ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
         )
-        .unwrap();
-        DegenbotDb::get_or_create_gho_token_on_conn(&conn, CHAIN_ID, GHO).unwrap();
-        market_id
+        .unwrap()
     };
     (db, market_id)
 }

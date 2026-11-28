@@ -33,6 +33,7 @@ from tests.helpers.aave_logs import (
     _make_log,
     _pad_address,
     _u256,
+    header_hash,
 )
 from tests.helpers.database import sqlite_connection
 from tests.helpers.seam import CancelHandle, run_aave_update
@@ -85,10 +86,18 @@ def _seed_cold_boot_db(db_path: Path, *, market_id: int = 1, last_update_block: 
     """
     db_upgrade_database(str(db_path))
     with sqlite_connection(db_path) as connection:
+        # A Forward claim at the seeded stamp: the driver proves the anchor at
+        # that height canonical (the mock serves its height-encoded hash) and
+        # starts one block after it.
         connection.execute(
             "INSERT INTO aave_v3_markets (id, chain_id, name, active, "
-            "last_update_block) VALUES (:id, 1, 'aave', 1, :block)",
-            {"id": market_id, "block": last_update_block},
+            "last_update_block, last_update_block_hash, cursor_origin) "
+            "VALUES (:id, 1, 'aave', 1, :block, :hash, 'forward')",
+            {
+                "id": market_id,
+                "block": last_update_block,
+                "hash": header_hash(last_update_block),
+            },
         )
         connection.execute(
             "INSERT INTO aave_v3_contracts (market_id, name, address) "

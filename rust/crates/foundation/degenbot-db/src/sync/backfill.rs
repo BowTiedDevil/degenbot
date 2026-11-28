@@ -145,10 +145,10 @@ impl MarketCursor {
 
     fn continues(&self, expected: ResumableCursor) -> bool {
         match expected {
-            ResumableCursor::ColdBoot { chain } => {
+            ResumableCursor::ColdBoot { chain, stamped } => {
                 self.chain_id == chain
                     && matches!(self.origin, CursorOrigin::ColdBoot)
-                    && self.height.is_none()
+                    && self.height == stamped
                     && self.hash.is_none()
             }
             ResumableCursor::Forward {
@@ -169,14 +169,14 @@ impl MarketCursor {
 /// it can resume at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResumableCursor {
-    ColdBoot { chain: u64 },
+    ColdBoot { chain: u64, stamped: Option<u64> },
     Forward { chain: u64, height: u64, hash: B256 },
 }
 
 impl ResumableCursor {
     const fn chain(self) -> u64 {
         match self {
-            Self::ColdBoot { chain } | Self::Forward { chain, .. } => chain,
+            Self::ColdBoot { chain, .. } | Self::Forward { chain, .. } => chain,
         }
     }
 
@@ -187,9 +187,16 @@ impl ResumableCursor {
         }
     }
 
+    /// The numeric column this cursor expects to find on the row — the value the
+    /// commit's compare-and-swap names, not a completeness claim.
+    ///
+    /// A cold boot claims no position, but activation stamps the deployment block
+    /// into the numeric column as the "activated here" marker. That stamp is inert
+    /// for resumption (the run's start is the deployment block itself, never the
+    /// stamp) and the commit writes over it.
     const fn height(self) -> Option<u64> {
         match self {
-            Self::ColdBoot { .. } => None,
+            Self::ColdBoot { stamped, .. } => stamped,
             Self::Forward { height, .. } => Some(height),
         }
     }
@@ -725,7 +732,10 @@ fn resumable_cursor(
 ) -> Result<ResumableCursor, SyncError> {
     let chain = cursor.chain_id;
     match (cursor.origin, cursor.height, cursor.hash) {
-        (CursorOrigin::ColdBoot, None, None) => Ok(ResumableCursor::ColdBoot { chain }),
+        // A cold boot claims no position. The numeric column may carry the
+        // activation's deployment stamp; a terminal hash may not, because a hash is
+        // a completeness claim this origin cannot make.
+        (CursorOrigin::ColdBoot, stamped, None) => Ok(ResumableCursor::ColdBoot { chain, stamped }),
         (CursorOrigin::Forward, Some(height), Some(hash)) => Ok(ResumableCursor::Forward {
             chain,
             height,
