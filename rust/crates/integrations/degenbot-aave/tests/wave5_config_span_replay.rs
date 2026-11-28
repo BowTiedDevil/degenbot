@@ -1,10 +1,9 @@
 //! The wave-5 config-dispatch span replay gate: the three spans the recorder
 //! captured (`generate_aave_config_windows`, a `degenbot-fixture-tools` `[[bin]]` under
-//! the `sql-ledger` lane) replay through the REAL
-//! `run_aave_update_on_db` single-chunk loop over the committed cassette
-//! BYTES and must reproduce BOTH committed SQL goldens byte-for-byte, with
-//! the chunk-committed count and the served round-trip count pinned as
-//! independent literals.
+//! the `sql-ledger` lane) replay through the REAL `run_aave_backfill_on_db`
+//! forward driver over the committed cassette BYTES and must reproduce BOTH
+//! committed SQL goldens byte-for-byte, with the chunk-committed count and the
+//! served round-trip count pinned as independent literals.
 //!
 //! The captures are live chain answers: each recorded `eth_call` is the
 //! node's real answer at its pinned block, and each recorded `getLogs` is the
@@ -47,17 +46,21 @@
 )]
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 
-use degenbot_aave::updater::{NoProgress, RunSpec, VerifyPolicy};
-use degenbot_aave::AaveMarketWriter;
 use degenbot_db::sql_ledger::{dump_tables_golden_json, ledger_golden_json, LedgerDb};
+use degenbot_db::sync::StopReason;
 use degenbot_db::DegenbotDb;
 use degenbot_rpc::cassette::{entry_digest, verify_cassette_bytes, Cassette, CassetteResponse};
 use degenbot_rpc::cassette_replay::{CassetteReplayTransport, ServedSnapshot};
 use serde_json::Value;
 use tempfile::TempDir;
+
+mod common;
+use common::forward::{self, ForwardRun};
+
+/// The fixture's own identity domain: the block hashes a tag read or a cursor
+/// header synthesized outside the recorded logs are derived from.
+const FIXTURE: &str = "wave5";
 
 /// The chain the recorder captured against.
 const CHAIN_ID: i64 = 1;
@@ -160,9 +163,17 @@ fn check_or_regen(name: &str, produced: &str, golden_path: &str) {
 /// The per-span independent literals: the committed cassette's served
 /// round-trip count and the run's committed chunk count. A regression that
 /// changes the RPC surface or the chunk boundaries fails these before the
-/// byte-diff consults a golden. Each span's served count now also carries the
-/// candidate acquisition (ADR-105 D2): the chain binding, one header per
-/// candidate block, and one complete receipt per candidate transaction.
+/// byte-diff consults a golden.
+///
+/// `served` is the whole surface the forward run asks. Its recorded half is the
+/// getLogs passes, the pinned `eth_calls`, and the candidate acquisition
+/// (ADR-105 D2: one header per candidate block, one complete receipt per
+/// candidate transaction), plus the terminal anchor's chain-id and header reads
+/// (ADR-105 D1). Its forward half is the stored `Forward` claim's proof, the
+/// authoritative latest/finalized pair the numeric target is judged against, one
+/// exact anchor at each of the single chunk's boundaries, and ONE run-scoped chain
+/// binding — the driver proves the endpoint's chain after startup, and every later
+/// lineage and evidence read inherits that observation.
 struct SpanExpectations {
     name: &'static str,
     chunks: usize,
@@ -175,14 +186,14 @@ const SPANS: &[SpanExpectations] = &[
     SpanExpectations {
         name: "w5_aave_pool_data_provider_updated",
         chunks: 1,
-        served: 21,
+        served: 25,
         get_logs: 6,
         eth_calls: 2,
     },
     SpanExpectations {
         name: "w5_aave_address_set_registration",
         chunks: 1,
-        served: 17,
+        served: 21,
         get_logs: 6,
         eth_calls: 2,
     },
@@ -193,7 +204,7 @@ const SPANS: &[SpanExpectations] = &[
         // issues no `getLogs` (the empty token set short-circuits); five
         // `getLogs` passes, the two proxy-creation revision reads, and the
         // terminal anchor's chain-id + header reads.
-        served: 14,
+        served: 18,
         get_logs: 5,
         eth_calls: 2,
     },
@@ -361,6 +372,23 @@ struct ReplayRun {
     db_path: std::path::PathBuf,
 }
 
+/// The seeded market pointed at the span's cursor block as a `Forward` claim,
+/// over the ledger extended with the two chain facts a forward run reads and the
+/// recording never carried: the claim's own header proof and the authoritative
+/// latest/finalized pair.
+fn forward_cassette(
+    path: &Path,
+    market_id: i64,
+    cassette: &Cassette,
+    seed: &SeedManifest,
+) -> Cassette {
+    let cassette = forward::with_block_chain(cassette, FIXTURE, seed.cursor + 1);
+    let cassette = forward::with_target_ceiling(&cassette, seed.to_block, FIXTURE);
+    let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
+    forward::point_market_forward(&db, market_id, &cassette, seed.cursor);
+    cassette
+}
+
 /// Replay one span's committed cassette through the chunk loop over the
 /// seeded harness DB + statement ledger, gate BOTH goldens byte-for-byte,
 /// and return the serving snapshot + end-state handle.
@@ -370,29 +398,15 @@ fn replay_and_gate(name: &str, expect: &SpanExpectations) -> ReplayRun {
         .unwrap_or_else(|e| panic!("{name}: committed cassette must exist: {e}"));
     verify_cassette_bytes(&bytes).unwrap_or_else(|e| panic!("{name}: drift gate RED: {e}"));
     let cassette = Cassette::from_json_bytes(&bytes).expect("a valid v1 cassette");
-    let transport = CassetteReplayTransport::new(cassette);
-    let provider = transport.as_alloy_provider();
 
     let dir = TempDir::new().unwrap();
     let (db_path, market_id) = seeded_db(dir.path(), "golden.db", &seed);
+    let cassette = forward_cassette(&db_path, market_id, &cassette, &seed);
+    let transport = CassetteReplayTransport::new(cassette);
+
     let (ledger, _state) = LedgerDb::open_for_writes(&db_path).unwrap();
-    let report = AaveMarketWriter::acquire(&db_path, market_id)
-        .unwrap()
-        .update_through(
-            ledger.db(),
-            RunSpec {
-                chain_id: CHAIN_ID,
-                market_id,
-                to_block: Some(seed.to_block),
-                chunk_size: seed.chunk_size,
-                max_block_range: 10_000,
-                provider,
-                cancel: Arc::new(AtomicBool::new(false)),
-                progress: Arc::new(NoProgress),
-                verify: VerifyPolicy::default(),
-                max_chunks: None,
-            },
-        )
+    let report = ForwardRun::to(CHAIN_ID, market_id, seed.to_block, seed.chunk_size)
+        .run(ledger.db(), transport.as_alloy_provider().provider_arc())
         .unwrap_or_else(|e| panic!("{name}: the replayed span must commit cleanly: {e}"));
     assert_eq!(
         report.chunks_committed, expect.chunks,
@@ -407,6 +421,17 @@ fn replay_and_gate(name: &str, expect: &SpanExpectations) -> ReplayRun {
     let dump_json = dump_tables_golden_json(&conn, DUMP_TABLES).expect("dump");
     drop(conn);
     check_or_regen(name, &dump_json, &dump_golden_path(name));
+
+    forward::assert_forward_evidence(
+        ledger.db(),
+        &db_path,
+        market_id,
+        seed.to_block,
+        &report
+            .terminal
+            .expect("a run that committed a chunk reports the anchor it committed"),
+        StopReason::TargetComplete,
+    );
 
     let db_path = dir.keep().join("golden.db");
     ReplayRun {
@@ -424,29 +449,14 @@ struct ProbeRun {
     ledger: String,
 }
 
-fn replay_probe(name: &str, seed: &SeedManifest, cassette: Cassette) -> ProbeRun {
-    let transport = CassetteReplayTransport::new(cassette);
-    let provider = transport.as_alloy_provider();
+fn replay_probe(name: &str, seed: &SeedManifest, cassette: &Cassette) -> ProbeRun {
     let dir = TempDir::new().unwrap();
     let (db_path, market_id) = seeded_db(dir.path(), "probe.db", seed);
+    let cassette = forward_cassette(&db_path, market_id, cassette, seed);
+    let transport = CassetteReplayTransport::new(cassette);
     let (ledger, _state) = LedgerDb::open_for_writes(&db_path).unwrap();
-    AaveMarketWriter::acquire(&db_path, market_id)
-        .unwrap()
-        .update_through(
-            ledger.db(),
-            RunSpec {
-                chain_id: CHAIN_ID,
-                market_id,
-                to_block: Some(seed.to_block),
-                chunk_size: seed.chunk_size,
-                max_block_range: 10_000,
-                provider,
-                cancel: Arc::new(AtomicBool::new(false)),
-                progress: Arc::new(NoProgress),
-                verify: VerifyPolicy::default(),
-                max_chunks: None,
-            },
-        )
+    ForwardRun::to(CHAIN_ID, market_id, seed.to_block, seed.chunk_size)
+        .run(ledger.db(), transport.as_alloy_provider().provider_arc())
         .unwrap_or_else(|e| panic!("{name}: the probe replay must commit cleanly: {e}"));
     let records = ledger.records().expect("the capture session is armed");
     let ledger_json = ledger_golden_json(&records);
@@ -545,6 +555,10 @@ fn wave5_config_spans_replay_to_the_committed_goldens() {
     // ── the drift-gated replays ─────────────────────────────────────────
     for expect in SPANS {
         let run = replay_and_gate(expect.name, expect);
+        eprintln!(
+            "DEBUG {}: served={} bytes={} per_method={:?}",
+            expect.name, run.served.served, run.served.response_bytes, run.served.per_method
+        );
         assert_eq!(
             run.served.served, expect.served,
             "{}: the served round-trip count is the pinned surface",
@@ -623,7 +637,7 @@ fn wave5_config_spans_replay_to_the_committed_goldens() {
         pdp_mutated, 1,
         "PDP: exactly the Pool revision answer mutated"
     );
-    let pdp_probe = replay_probe(pdp, &pdp_seed, pdp_cassette);
+    let pdp_probe = replay_probe(pdp, &pdp_seed, &pdp_cassette);
     assert_eq!(
         pdp_probe.served.served, SPANS[0].served,
         "PDP probe: the mutated answer is served from the same key"
@@ -717,7 +731,7 @@ fn wave5_config_spans_replay_to_the_committed_goldens() {
         boot_mutated, 1,
         "bootstrap: exactly the configurator revision answer mutated"
     );
-    let boot_probe = replay_probe(boot, &boot_seed, boot_cassette);
+    let boot_probe = replay_probe(boot, &boot_seed, &boot_cassette);
     assert_eq!(
         contract_revision(&boot_probe.db_path, "POOL_CONFIGURATOR"),
         7,

@@ -379,6 +379,13 @@ impl BackfillFlow<'_> {
         if self.cancel.load(Ordering::Acquire) {
             return Ok(self.report(start, self.preview.block, StopReason::AdministrativeStop));
         }
+        // The endpoint's chain is a proved fact by now (the stored claim's anchor, or
+        // the market row's own chain), so the run binds it ONCE before any chunk work:
+        // every later lineage and evidence read inherits that observation instead of
+        // asking the node for its chain id per header (ADR-111 D2). Placement is the
+        // legacy driver's — after the startup check, before the first fetch — so a
+        // cold-boot run cancelled above still issues no RPC.
+        self.provider.bind_to_chain(self.chain).await?;
         let (target, observations) = self.concrete_target().await?;
         // The stored numeric cursor covers the target: a no-op that acquires no
         // chunk evidence and writes nothing.

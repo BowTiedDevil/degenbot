@@ -95,35 +95,14 @@ const LEDGER_GOLDEN_PATH: &str = concat!(
     "/../../../../tests/fixtures/sql_goldens/aave_update_chunk_26130440-26130445.statement-ledger.json"
 );
 
-/// The forward commit's SQL surface: one statement count for the whole chunk's
-/// capability transaction (the cursor triple, the registry record, the fence
-/// reconciliation) over the protocol's own relational apply — where the legacy pipeline
-/// also journaled every delta, checkpointed its cursor, and stamped a global anchor.
-const FORWARD_STATEMENTS: usize = 68;
-
-/// The first-mint arm's own resolution reads and their payload bytes.
-const FIRST_MINT_FORWARD_READS: u64 = 4;
-const FIRST_MINT_FORWARD_BYTES: u64 = 13_688;
-
-/// The first-mint arm's forward statement count, on the same terms: the authority's
-/// `sql.statements` states the legacy pipeline's journal-and-checkpoint surface for this
-/// capture too.
-const FIRST_MINT_FORWARD_STATEMENTS: usize = 42;
-
-/// The forward driver's own reads over the recorded corpus: the stored `Forward` claim's
-/// chain binding and header proof, the authoritative latest/finalized pair, and one exact
-/// anchor (a chain binding plus a header) per chunk boundary.
-const FORWARD_RESOLUTION_READS: u64 = 8;
-
-/// The payload bytes those reads add to the recorded corpus's served total.
-const FORWARD_HEADER_BYTES: u64 = 3_056;
-
-/// The per-method split of the run's served surface.
+/// The per-method split of the run's served surface — an INDEPENDENT literal
+/// beside the authority's totals, so a drift that distributes itself across
+/// methods cannot hide behind a constant sum.
 const FORWARD_SURFACE: [(&str, u64); 4] = [
     ("eth_getLogs", 6),
     ("eth_getTransactionReceipt", EXPECTED_CANDIDATE_TRANSACTIONS),
     ("eth_getBlockByNumber", EXPECTED_BLOCK_HEADER_READS),
-    ("eth_chainId", 6),
+    ("eth_chainId", 2),
 ];
 
 /// The committed canonical DB-dump golden (post-run DB state).
@@ -193,8 +172,8 @@ const BALANCE_OF_SELECTOR: &str = "0x70a08231";
 /// The chunk's acquisition-surface composition (ADR-105 D2/D5), pinned
 /// per method below:
 ///
-/// - `eth_chainId` 1 (the terminal anchor's endpoint check) + 1 (the binding the
-///   candidate-header reads inherit),
+/// - `eth_chainId` 1 (the stored claim's anchor proof) + 1 (the run-scoped
+///   binding every later candidate-header read inherits),
 /// - `eth_getBlockByNumber` 1 (the terminal anchor) + 3 (the span's OTHER
 ///   candidate blocks: 26130441/2/4; 26130445 is the terminal anchor already read),
 /// - `eth_getLogs` 6 (this span dispatches no config events and no GHO-discount
@@ -653,8 +632,9 @@ fn first_mint_delta_stream_matches_the_committed_golden() {
     let records = ledger.records().expect("the capture session is armed");
     assert_eq!(
         records.len(),
-        FIRST_MINT_FORWARD_STATEMENTS,
-        "statement count drifted - an N+1 regression added or removed a statement per chunk apply"
+        capture.sql.statements,
+        "statement count drifted from the replay-surface authority - an N+1 regression \
+         added or removed a statement per chunk apply"
     );
 
     // The reserve the run resolved is the row the seed restored: its
@@ -679,17 +659,16 @@ fn first_mint_delta_stream_matches_the_committed_golden() {
         "every request must be a served ledger entry - a fixture gap is a loud error, not a silent miss"
     );
     assert_eq!(
-        served.served,
-        capture.rpc.round_trips + FIRST_MINT_FORWARD_READS,
-        "RPC round-trip count drifted - the recorded corpus's surface plus the forward \
-         driver's own resolution (the claim's proof, the ceiling pair, and the chunk's exact \
-         anchor) added or removed a read"
+        served.served, capture.rpc.round_trips,
+        "RPC round-trip count drifted from the replay-surface authority - a changed pass \
+         or the forward resolution (the claim's proof, the ceiling pair, the chunk's exact \
+         anchor, and the run-scoped chain binding) added or removed a read"
     );
     assert_eq!(
-        served.response_bytes,
-        capture.rpc.response_bytes + FIRST_MINT_FORWARD_BYTES,
-        "served response bytes drifted - the first-mint corpus's recorded answers changed \
-         shape, or the forward resolution's own headers changed"
+        served.response_bytes, capture.rpc.response_bytes,
+        "served response bytes drifted from the replay-surface authority - the first-mint \
+         corpus's recorded answers changed shape, or the forward resolution's own headers \
+         changed"
     );
 
     let chunks = sink.chunks.lock().unwrap().clone();
@@ -1061,11 +1040,10 @@ fn aave_chunk_replay_commits_the_recorded_span_offline_and_restarts_clean() {
         "every request must be a served ledger entry - a fixture gap is a loud error, not a silent miss"
     );
     assert_eq!(
-        served.served,
-        capture.rpc.round_trips + FORWARD_RESOLUTION_READS,
-        "RPC round-trip count drifted - the recorded corpus's surface plus the forward \
-         driver's own resolution (the claim's proof, the ceiling pair, and one exact \
-         anchor per chunk boundary) added or removed a pass"
+        served.served, capture.rpc.round_trips,
+        "RPC round-trip count drifted from the replay-surface authority - a changed pass \
+         or the forward resolution (the claim's proof, the ceiling pair, one exact anchor \
+         per chunk boundary, and the run-scoped chain binding) added or removed a read"
     );
     for (method, count) in FORWARD_SURFACE {
         assert_eq!(
@@ -1075,10 +1053,9 @@ fn aave_chunk_replay_commits_the_recorded_span_offline_and_restarts_clean() {
         );
     }
     assert_eq!(
-        served.response_bytes,
-        capture.rpc.response_bytes + FORWARD_HEADER_BYTES,
-        "served response bytes drifted - the corpus's recorded answers changed shape, or \
-         the forward resolution's own headers changed"
+        served.response_bytes, capture.rpc.response_bytes,
+        "served response bytes drifted from the replay-surface authority - the corpus's \
+         recorded answers changed shape, or the forward resolution's own headers changed"
     );
     // The acquisition shape, per method: one complete receipt per candidate
     // transaction, one header per candidate block (terminal reused), and NO call
@@ -1123,9 +1100,9 @@ fn aave_chunk_replay_commits_the_recorded_span_offline_and_restarts_clean() {
     let after_restart = transport.served_snapshot();
     assert_eq!(
         after_restart.served - served.served,
-        4,
-        "the restart serves the stored claim's chain binding and header proof, then the \
-         authoritative latest/finalized pair, and no chunk evidence"
+        5,
+        "the restart serves the stored claim's anchor proof, the run-scoped chain \
+         binding, then the authoritative latest/finalized pair, and no chunk evidence"
     );
 }
 
@@ -1276,19 +1253,17 @@ fn aave_chunk_ledger_and_db_dump_match_the_committed_goldens() {
     assert_eq!(report.chunks_committed, 1);
     assert_eq!(report.total_events_applied, events);
 
-    // Gate 1: the statement-count assertion (an independent literal - the plain N+1
-    // tripwire). The replay-surface authority's `sql.statements` states the LEGACY
-    // pipeline's count: the forward commit writes the cursor triple, the registry
-    // record, and the fence reconciliation where the journal, the checkpoint, and the
-    // global anchor used to be (ADR-111 D4), so the count is stated here until the
-    // retirement card converts the shared benchmark.
+    // Gate 1: the statement-count assertion (the plain N+1 tripwire). The
+    // authority's `sql.statements` is the FORWARD pipeline's count: the forward
+    // commit writes the cursor triple, the registry record, and the fence
+    // reconciliation where the journal, the checkpoint, and the global anchor
+    // used to be (ADR-111 D4).
     let records = ledger.records().expect("the capture session is armed");
-    eprintln!("aave chunk statement count: {}", records.len());
     assert_eq!(
         records.len(),
-        FORWARD_STATEMENTS,
-        "statement count drifted - an N+1 regression added or removed a \
-         statement per chunk apply"
+        capture.sql.statements,
+        "statement count drifted from the replay-surface authority - an N+1 regression \
+         added or removed a statement per chunk apply"
     );
 
     // Gate 2: the ledger golden (byte-identical regen-and-diff).
@@ -1702,7 +1677,7 @@ fn a_recorded_null_terminal_header_is_a_typed_missing_header() {
 }
 
 #[test]
-fn a_cross_chain_terminal_header_refuses_before_any_chunk_work() {
+fn a_cross_chain_endpoint_refuses_at_the_run_scoped_binding_before_any_chunk_work() {
     let mut cassette = committed_cassette();
     cassette
         .entries
@@ -1710,17 +1685,17 @@ fn a_cross_chain_terminal_header_refuses_before_any_chunk_work() {
 
     let (result, served) = run_recorded(&cassette, Some(SPAN_TO));
 
-    let error = result.expect_err("a terminal block on another chain is not this market's");
+    let error = result.expect_err("an endpoint on another chain is not this market's");
     assert!(
         matches!(
             error,
-            RunError::TerminalAnchor(ChainEvidenceError::CrossChainTerminal {
-                number: SPAN_FROM,
+            RunError::Provider(degenbot_core::errors::ProviderError::ChainMismatch {
                 expected: 1,
-                served: 2,
+                actual: 2,
+                ..
             })
         ),
-        "a cross-chain anchor is a typed refusal, got {error:?}"
+        "a cross-chain endpoint is a typed refusal at the run-scoped binding, got {error:?}"
     );
     assert!(!served.per_method.contains_key("eth_getLogs"));
 }

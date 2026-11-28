@@ -30,11 +30,11 @@
         "to_block": 17699253
       },
       "rpc": {
-        "round_trips": 14,
-        "response_bytes": 31845
+        "round_trips": 17,
+        "response_bytes": 45528
       },
       "sql": {
-        "statements": 54
+        "statements": 42
       },
       "applied": {
         "events_applied": 5
@@ -49,11 +49,11 @@
         "to_block": 26130445
       },
       "rpc": {
-        "round_trips": 19,
-        "response_bytes": 203117
+        "round_trips": 23,
+        "response_bytes": 206153
       },
       "sql": {
-        "statements": 80
+        "statements": 68
       },
       "applied": {
         "events_applied": 20
@@ -68,11 +68,11 @@
         "to_block": 19091059
       },
       "rpc": {
-        "round_trips": 21,
-        "response_bytes": 252230
+        "round_trips": 25,
+        "response_bytes": 283961
       },
       "sql": {
-        "statements": 82
+        "statements": 70
       },
       "applied": {
         "events_applied": 32

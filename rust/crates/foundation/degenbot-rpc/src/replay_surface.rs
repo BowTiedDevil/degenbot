@@ -20,6 +20,17 @@
 //! documented in `docs/updater-rpc-sql-survey.md`, "The replay-surface
 //! authority".
 //!
+//! An `aave_update` entry states the FORWARD pipeline's surface — the one
+//! `run_aave_backfill_on_db` produces (ADR-111 D1-D4). Its RPC count carries the
+//! stored `Forward` claim's proof, the run-scoped chain binding, the
+//! authoritative latest/finalized ceiling pair, and one exact anchor per chunk
+//! boundary — where the legacy driver also re-read its terminal per chunk; its SQL
+//! count carries the cursor triple, the run registry record, and the fence
+//! reconciliation, where the legacy pipeline also journaled every delta,
+//! checkpointed its cursor, and stamped a global anchor. Stale legacy numbers are
+//! not carried for continuity: an Aave counter moves only with its replay suite
+//! and the shared benchmark, in one reviewed diff.
+//!
 //! Parse-time validation keeps the authority self-consistent: the schema tag
 //! must match, capture ids are unique, spans are forward, and an entry's
 //! `kind` must agree with the applied counts it carries (a pool capture

@@ -222,6 +222,16 @@ fn hash_at(number: u64) -> B256 {
     B256::from(U256::from(number))
 }
 
+/// The `eth_chainId` observations a run issued: the wire's own count, not a
+/// cache-internal one.
+fn chain_id_reads(chain: &ScriptedChain) -> usize {
+    chain
+        .issued()
+        .iter()
+        .filter(|issued| issued.method == "eth_chainId")
+        .count()
+}
+
 /// The scripted chain every run reads: the tag heights above the processed
 /// window and a coherent header identity across it.
 fn chain(over: u64) -> ScriptedChain {
@@ -331,6 +341,52 @@ fn a_two_chunk_cold_boot_run_commits_only_the_range_end_triple_and_its_mirror() 
             "{evidence} is the journaled pipeline's evidence; a backfill chunk writes none"
         );
     }
+}
+
+/// The run-scoped chain binding: the driver binds its own provider after startup and
+/// before any chunk work, so every later lineage read inherits the observation instead
+/// of paying `eth_chainId` per header. A `ColdBoot` start has proved nothing over RPC
+/// before the binding (one observation); a Forward start resolves its claim's anchor
+/// first, then binds (two). A multi-chunk run over the scripted window would otherwise
+/// pay one observation per header, which is the surface a replayed corpus measured as
+/// one read per candidate block.
+#[test]
+fn a_multi_chunk_run_binds_its_chain_once_and_never_per_header() {
+    let cold_end = DEPLOY_BLOCK + 10;
+    let cold = Fixture::create("cold-boot-binding.db", Cursor::ColdBoot);
+    let cold_chain = chain(cold_end);
+    let cold_report = run(&cold, &cold_chain, cold_end, VerifyPolicy::default()).unwrap();
+    assert_eq!(cold_report.chunks_committed, 3, "three five-block chunks");
+    assert_eq!(
+        chain_id_reads(&cold_chain),
+        1,
+        "a ColdBoot start reads no anchor before the binding: one eth_chainId serves the run"
+    );
+
+    let height = DEPLOY_BLOCK + 5;
+    let forward_end = height + 10;
+    let forward = Fixture::create(
+        "forward-binding.db",
+        Cursor::Forward {
+            height,
+            hash: hash_at(height),
+        },
+    );
+    let forward_chain = chain(forward_end);
+    let forward_report = run(
+        &forward,
+        &forward_chain,
+        forward_end,
+        VerifyPolicy::default(),
+    )
+    .unwrap();
+    assert_eq!(forward_report.chunks_committed, 2, "two five-block chunks");
+    assert!(
+        chain_id_reads(&forward_chain) <= 2,
+        "a Forward start pays its claim's anchor observation and the binding's, and no \
+         later lineage read pays another: got {}",
+        chain_id_reads(&forward_chain)
+    );
 }
 
 #[test]

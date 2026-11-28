@@ -2,7 +2,7 @@
 //! per-chunk baseline measurement the perf program re-ranks against.
 //!
 //! One fixed workload per committed golden capture: the REAL chunk loop
-//! (`run_pool_update_on_db` / `AaveMarketWriter::update_through`) over the committed
+//! (`run_pool_update_on_db` / `run_aave_backfill_on_db`) over the committed
 //! cassette through the replay transport (D5 injection, zero network),
 //! writing to a temp SQLite DB wrapped in the statement ledger ([`LedgerDb`]).
 //! Per chunk it reports:
@@ -35,7 +35,14 @@
 //! deltas/events against the committed replay-surface authority
 //! (`tests/fixtures/replay_surfaces/manifest.json`) — the same entry the
 //! replay suites assert, so a bench row and a test literal cannot drift into
-//! two independently maintained numbers.
+//! two independently maintained numbers. The Aave workloads drive the forward
+//! backfill driver, so their rows are the FORWARD surface: the stored `Forward`
+//! claim's proof and the authoritative ceiling pair on the RPC side, the cursor
+//! triple and run registry record on the SQL side (ADR-111 D3/D4). Each
+//! iteration states those chain facts itself (`forward_cassette` /
+//! `point_market_forward`) exactly as the console's `aave update` reads them
+//! from a live node — a bench-local statement of the seed, never a production
+//! test hook.
 
 #![expect(clippy::print_stdout)]
 // reason: the printed table IS the bench's interface (the recorder example's
@@ -51,19 +58,24 @@ use std::time::{Duration, Instant};
 
 use alloy::primitives::Address;
 use degenbot_aave::updater::{
-    AaveChunkProgress, ProgressSink as AaveProgressSink, RunSpec, VerifyPolicy,
+    run_aave_backfill_on_db, AaveChunkProgress, BackfillSpec, ProgressSink as AaveProgressSink,
+    VerifyPolicy,
 };
-use degenbot_aave::AaveMarketWriter;
 use degenbot_db::sql_ledger::LedgerDb;
+use degenbot_db::sync::StopReason;
 use degenbot_db::DegenbotDb;
 use degenbot_pool_updater::{
     run_pool_update_on_db, ChunkProgress, ProgressSink as PoolProgressSink,
 };
-use degenbot_rpc::cassette::{verify_cassette_bytes, Cassette};
+use degenbot_rpc::block_target::{BlockTargetRequest, DEFAULT_REORG_HORIZON};
+use degenbot_rpc::cassette::{
+    entry_digest, entry_key, verify_cassette_bytes, Cassette, CassetteEntry, CassetteResponse,
+};
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
 use degenbot_rpc::replay_surface::{
     ReplayCapture, ReplaySurface, AAVE_CONFIG_CAPTURE, AAVE_UPDATE_CAPTURE, POOL_UPDATE_CAPTURE,
 };
+use serde_json::json;
 use tempfile::TempDir;
 
 /// Warm-up iterations (dropped: page cache, allocator, the ledger's first-arm
@@ -101,6 +113,166 @@ fn load_cassette(capture: &ReplayCapture) -> Cassette {
         .unwrap_or_else(|e| panic!("capture {}: cassette {}: {e}", capture.id, path.display()));
     verify_cassette_bytes(&bytes).expect("the committed cassette must pass the drift gate");
     Cassette::from_json_bytes(&bytes).unwrap()
+}
+
+// ── the forward facts an Aave iteration states itself (ADR-111 D2/D4) ───────
+//
+// A recorded corpus was captured by the legacy numeric driver, which proved no
+// cursor and read no ceiling. The forward run reads both before it fetches a
+// single log, so each iteration states them: the stored `Forward` claim's header
+// proof, the chunk's first-block header, and the authoritative latest/finalized
+// pair above the target. The identities come from the corpus wherever it names
+// them and are otherwise the deterministic synthesis the committed resume
+// artifacts also state for a numeric-cursor pipeline's unread block.
+
+/// The clock the benchmark's registry writes are stated against.
+const BENCH_NOW_MS: i64 = 1_000;
+
+/// The ledger extended with the two chain facts a forward Aave run reads and the
+/// recording never carried.
+fn forward_cassette(cassette: &Cassette, domain: &str, cursor: u64, target: u64) -> Cassette {
+    let named = named_hashes(cassette);
+    let synthesized = |number: u64| {
+        format!(
+            "0x{}",
+            alloy::hex::encode(alloy::primitives::keccak256(format!(
+                "{domain}:derived-block:{number}"
+            )))
+        )
+    };
+    let hash_of = |number: u64| {
+        named
+            .get(&number)
+            .cloned()
+            .unwrap_or_else(|| synthesized(number))
+    };
+    let mut out = cassette.clone();
+    for number in [cursor, cursor + 1] {
+        let response = CassetteResponse::Success {
+            result: json!({
+                "number": format!("0x{number:x}"),
+                "hash": hash_of(number),
+                "parentHash": hash_of(number.saturating_sub(1)),
+            }),
+        };
+        out.entries
+            .entry(entry_key(
+                "eth_getBlockByNumber",
+                &json!([format!("0x{number:x}"), false]),
+            ))
+            .or_insert(CassetteEntry {
+                digest: entry_digest(&response),
+                response,
+            });
+    }
+    for (tag, number) in [
+        ("finalized", target + 10),
+        ("latest", target + DEFAULT_REORG_HORIZON + 10),
+    ] {
+        let response = CassetteResponse::Success {
+            result: tagged_block(domain, number),
+        };
+        out.entries.insert(
+            entry_key("eth_getBlockByNumber", &json!([tag, false])),
+            CassetteEntry {
+                digest: entry_digest(&response),
+                response,
+            },
+        );
+    }
+    out
+}
+
+/// Every height the corpus's recorded headers name: a header's own height, and
+/// the parent height its `parentHash` names.
+fn named_hashes(cassette: &Cassette) -> std::collections::BTreeMap<u64, String> {
+    let mut named = std::collections::BTreeMap::new();
+    for entry in cassette.entries.values() {
+        let CassetteResponse::Success { result } = &entry.response else {
+            continue;
+        };
+        let (Some(number), Some(hash), Some(parent_hash)) = (
+            result["number"].as_str().and_then(|text| {
+                text.strip_prefix("0x").map_or_else(
+                    || text.parse().ok(),
+                    |hex| u64::from_str_radix(hex, 16).ok(),
+                )
+            }),
+            result["hash"].as_str(),
+            result["parentHash"].as_str(),
+        ) else {
+            continue;
+        };
+        named.entry(number).or_insert_with(|| hash.to_string());
+        if let Some(parent) = number.checked_sub(1) {
+            named
+                .entry(parent)
+                .or_insert_with(|| parent_hash.to_string());
+        }
+    }
+    named
+}
+
+/// A COMPLETE block body for a tag's height (alloy's block deserialization needs
+/// every header field; a numeric height read needs only its identity).
+fn tagged_block(domain: &str, number: u64) -> serde_json::Value {
+    let hash = |height: u64| {
+        format!(
+            "0x{}",
+            alloy::hex::encode(alloy::primitives::keccak256(format!(
+                "{domain}:tag-block:{height}"
+            )))
+        )
+    };
+    json!({
+        "number": format!("0x{number:x}"),
+        "hash": hash(number),
+        "parentHash": hash(number.saturating_sub(1)),
+        "sha3Uncles": format!("0x{}", "11".repeat(32)),
+        "miner": format!("0x{}", "ee".repeat(20)),
+        "stateRoot": format!("0x{}", "22".repeat(32)),
+        "transactionsRoot": format!("0x{}", "33".repeat(32)),
+        "receiptsRoot": format!("0x{}", "44".repeat(32)),
+        "logsBloom": format!("0x{}", "00".repeat(256)),
+        "difficulty": "0x0",
+        "gasLimit": "0x1c9c380",
+        "gasUsed": "0x0",
+        "timestamp": "0x64",
+        "extraData": "0x",
+        "mixHash": format!("0x{}", "55".repeat(32)),
+        "nonce": "0x0000000000000000",
+        "totalDifficulty": "0x1",
+        "size": "0x20a",
+    })
+}
+
+/// State a seeded market's cursor triple — the numeric range end, its terminal
+/// hash, and the `Forward` origin — against the ledger's own header at `number`.
+fn point_market_forward(path: &Path, market_id: i64, cassette: &Cassette, number: u64) {
+    let key = entry_key(
+        "eth_getBlockByNumber",
+        &json!([format!("0x{number:x}"), false]),
+    );
+    let entry = cassette
+        .entries
+        .get(&key)
+        .unwrap_or_else(|| panic!("the forward ledger records the cursor header at {number}"));
+    let CassetteResponse::Success { result } = &entry.response else {
+        panic!("the recorded cursor header at {number} is an answer");
+    };
+    let hash = result["hash"]
+        .as_str()
+        .expect("a stated header names its hash");
+    let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
+    let changed = db
+        .lock()
+        .execute(
+            "UPDATE aave_v3_markets SET last_update_block = ?1, last_update_block_hash = ?2, \
+             cursor_origin = 'forward' WHERE id = ?3",
+            rusqlite::params![i64::try_from(number).unwrap(), hash, market_id],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "the seed states its own cursor");
 }
 
 // ── seeding (mirrors the replay suites' harness DBs row for row) ────────────
@@ -663,33 +835,37 @@ fn aave_iteration(
     from_block: u64,
     to_block: u64,
 ) -> (u64, u64, usize, StageTimes) {
-    let transport = CassetteReplayTransport::new(cassette.clone());
-    let provider = transport.as_alloy_provider();
     let dir = TempDir::new().unwrap();
     let (path, market_id) = seed_aave_db(dir.path());
+    let cassette = forward_cassette(cassette, capture.id.as_str(), from_block - 1, to_block);
+    point_market_forward(&path, market_id, &cassette, from_block - 1);
+    let transport = CassetteReplayTransport::new(cassette);
+    let provider = transport.as_alloy_provider();
+    let target_text = to_block.to_string();
 
     let collector = Arc::new(AaveCollector::default());
     let started = Instant::now();
     let (report, statements, sql_us) = {
         let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
-        let report = AaveMarketWriter::acquire(&path, market_id)
-            .expect("the benchmark's market writer")
-            .update_through(
-                ledger.db(),
-                RunSpec {
-                    chain_id,
-                    market_id,
-                    to_block: Some(to_block),
-                    chunk_size: to_block - from_block + 1,
-                    max_block_range: 10_000,
-                    provider,
-                    cancel: Arc::new(AtomicBool::new(false)),
-                    progress: collector.clone(),
-                    verify: VerifyPolicy::default(),
-                    max_chunks: None,
-                },
-            )
-            .unwrap_or_else(|e| panic!("the replayed aave run must commit cleanly: {e}"));
+        let report = run_aave_backfill_on_db(
+            ledger.db(),
+            BackfillSpec {
+                chain_id,
+                market_id,
+                target: BlockTargetRequest::parse(Some(target_text.as_str()))
+                    .expect("the workload's numeric target parses"),
+                target_text: Some(target_text),
+                chunk_size: to_block - from_block + 1,
+                max_block_range: 10_000,
+                max_chunks: None,
+                verify: VerifyPolicy::default(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                progress: collector.clone(),
+                provider: provider.provider_arc(),
+                now_ms: BENCH_NOW_MS,
+            },
+        )
+        .unwrap_or_else(|e| panic!("the replayed aave run must commit cleanly: {e}"));
         let records = ledger.records().expect("the capture session is armed");
         let sql_us = records.iter().map(|r| r.profile_us).sum::<u64>();
         (report, records.len(), sql_us)
@@ -698,6 +874,19 @@ fn aave_iteration(
     assert_eq!(
         report.chunks_committed, 1,
         "the whole recorded span is one chunk"
+    );
+    assert_eq!(
+        report.outcome,
+        StopReason::TargetComplete,
+        "the run reached its target"
+    );
+    assert_eq!(
+        report
+            .terminal
+            .expect("a run that committed a chunk reports its terminal anchor")
+            .number(),
+        to_block,
+        "the committed cursor triple names the target block"
     );
     let events = capture.aave_applied().unwrap_or_else(|| {
         panic!(
@@ -752,33 +941,37 @@ fn aave_config_iteration(
     from_block: u64,
     to_block: u64,
 ) -> (u64, u64, usize, StageTimes) {
-    let transport = CassetteReplayTransport::new(cassette.clone());
-    let provider = transport.as_alloy_provider();
     let dir = TempDir::new().unwrap();
     let (path, market_id) = seed_aave_config_db(dir.path());
+    let cassette = forward_cassette(cassette, capture.id.as_str(), from_block - 1, to_block);
+    point_market_forward(&path, market_id, &cassette, from_block - 1);
+    let transport = CassetteReplayTransport::new(cassette);
+    let provider = transport.as_alloy_provider();
+    let target_text = to_block.to_string();
 
     let collector = Arc::new(AaveCollector::default());
     let started = Instant::now();
     let (report, statements, sql_us) = {
         let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
-        let report = AaveMarketWriter::acquire(&path, market_id)
-            .expect("the benchmark's market writer")
-            .update_through(
-                ledger.db(),
-                RunSpec {
-                    chain_id,
-                    market_id,
-                    to_block: Some(to_block),
-                    chunk_size: to_block - from_block + 1,
-                    max_block_range: 10_000,
-                    provider,
-                    cancel: Arc::new(AtomicBool::new(false)),
-                    progress: collector.clone(),
-                    verify: VerifyPolicy::default(),
-                    max_chunks: None,
-                },
-            )
-            .unwrap_or_else(|e| panic!("the replayed aave run must commit cleanly: {e}"));
+        let report = run_aave_backfill_on_db(
+            ledger.db(),
+            BackfillSpec {
+                chain_id,
+                market_id,
+                target: BlockTargetRequest::parse(Some(target_text.as_str()))
+                    .expect("the workload's numeric target parses"),
+                target_text: Some(target_text),
+                chunk_size: to_block - from_block + 1,
+                max_block_range: 10_000,
+                max_chunks: None,
+                verify: VerifyPolicy::default(),
+                cancel: Arc::new(AtomicBool::new(false)),
+                progress: collector.clone(),
+                provider: provider.provider_arc(),
+                now_ms: BENCH_NOW_MS,
+            },
+        )
+        .unwrap_or_else(|e| panic!("the replayed aave run must commit cleanly: {e}"));
         let records = ledger.records().expect("the capture session is armed");
         let sql_us = records.iter().map(|r| r.profile_us).sum::<u64>();
         (report, records.len(), sql_us)
@@ -787,6 +980,19 @@ fn aave_config_iteration(
     assert_eq!(
         report.chunks_committed, 1,
         "the whole recorded span is one chunk"
+    );
+    assert_eq!(
+        report.outcome,
+        StopReason::TargetComplete,
+        "the run reached its target"
+    );
+    assert_eq!(
+        report
+            .terminal
+            .expect("a run that committed a chunk reports its terminal anchor")
+            .number(),
+        to_block,
+        "the committed cursor triple names the target block"
     );
     let events = capture.aave_applied().unwrap_or_else(|| {
         panic!(
@@ -963,7 +1169,7 @@ fn print_table(measurements: &[Measurement]) {
 /// timing caveat, the per-tick columns' meaning, and the reproduce command.
 fn print_legend() {
     println!(
-        "stages: fetch = RPC log fetches; dc+cmp = in-transaction decode+compute (pool: map read+compute; aave: per-tx discount pre-pass + config-dispatch reads — both under the write lock); verify = pre-commit on-chain gate (0 when off); apply = remaining in-transaction SQL; lock-hold = transaction() open → commit/drop."
+        "stages: fetch = RPC log fetches; dc+cmp = in-transaction decode+compute (pool: map read+compute; aave: the relational apply's decode+compute — the per-tx discount pre-pass and config-dispatch reads resolve BEFORE the transaction opens, ADR-105 D3); verify = pre-commit on-chain gate (0 when off); apply = remaining in-transaction SQL; lock-hold = transaction() open → commit/drop."
     );
     println!(
         "sql µs = the statement ledger's summed profile times — SQLite's legacy CurrentTimeInt64 profile path quantizes each statement to whole milliseconds, so treat sql µs as a coarse floor (the Instant stage spans carry the fine timing)."

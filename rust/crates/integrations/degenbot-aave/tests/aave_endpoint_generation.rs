@@ -393,10 +393,10 @@ fn address_set_pool_rotation_fetches_new_pool_logs_next_chunk() {
     // wire surface, including chunk 2's new-address Pool pass.
     let snapshot = transport.served_snapshot();
     assert_eq!(
-        snapshot.requests, 26,
+        snapshot.requests, 22,
         "eleven filters issued, none repeated, plus the forward driver's own resolution: \
-         the stored Forward claim's chain binding and header proof, the authoritative \
-         latest/finalized ceiling pair, one chain binding and exact header per chunk \
+         the stored Forward claim's anchor proof, the run-scoped chain binding, the \
+         authoritative latest/finalized ceiling pair, one exact anchor per chunk \
          boundary, the candidate acquisition's complete receipt, and the second chunk's \
          one-header recovery fence"
     );
@@ -404,7 +404,7 @@ fn address_set_pool_rotation_fetches_new_pool_logs_next_chunk() {
         ("eth_getLogs", 11),
         ("eth_getBlockByNumber", 8),
         ("eth_getTransactionReceipt", 1),
-        ("eth_chainId", 6),
+        ("eth_chainId", 2),
     ] {
         assert_eq!(
             snapshot.per_method.get(method).map(|m| m.served),

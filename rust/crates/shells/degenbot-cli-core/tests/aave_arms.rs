@@ -15,7 +15,7 @@ use std::thread;
 use std::time::Duration;
 
 use alloy::primitives::Address;
-use degenbot_aave::AaveMarketWriter;
+use degenbot_aave::{AaveMarketWriter, RunError};
 use degenbot_cli_core::{
     resolve_aave_deployment, run, AaveCommand, AaveReport, AaveUpdateOutcome, CliContext, CliError,
     Command, DeactivateOutcome, ExitCode, PromptPlan, Prompter,
@@ -868,10 +868,11 @@ fn market_stamp(path: &Path) -> i64 {
 
 /// The live update path takes the driver's OWN projection fence and no other:
 /// the run is admitted, records its own terminal disposition, and fails only at
-/// its first chain read. A nested `AaveMarketWriter` — the SAME advisory path
-/// — would have refused this run as mid-update before any of that, so this is
-/// the no-self-conflict proof. A second identical run proves the first released
-/// the fence.
+/// its first chain read — the run-scoped binding's `eth_chainId` against the
+/// unreachable endpoint, reported as a typed provider failure. A nested
+/// `AaveMarketWriter` — the SAME advisory path — would have refused this run as
+/// mid-update before any of that, so this is the no-self-conflict proof. A second
+/// identical run proves the first released the fence.
 #[test]
 fn the_live_update_path_takes_its_own_fence_without_conflicting_with_itself() {
     let dir = TempDir::new().unwrap();
@@ -890,16 +891,23 @@ fn the_live_update_path_takes_its_own_fence_without_conflicting_with_itself() {
         assert!(
             matches!(
                 outcome.error(),
-                Some(CliError::FinalizedObservationFailed(_))
+                Some(CliError::AaveUpdate(RunError::Provider(_)))
             ),
-            "attempt {attempt}: the run fails at its first chain read, not at a \
-             self-held fence: {:?}",
+            "attempt {attempt}: the run fails at its first chain read — the run-scoped \
+             binding's eth_chainId against an unreachable endpoint — as a typed provider \
+             failure, not at a self-held fence: {:?}",
+            outcome.error()
+        );
+        assert!(
+            !matches!(outcome.error(), Some(CliError::AaveMarketMidUpdate { .. })),
+            "attempt {attempt}: the run never refuses itself as mid-update: {:?}",
             outcome.error()
         );
     }
 
     // The admitted run recorded the backfill mode and its own stop reason: the
-    // registry only mirrors a run that held the projection fence.
+    // registry only mirrors a run that held the projection fence, and an
+    // unreachable endpoint's chain read is an exhausted observation.
     let conn = rusqlite::Connection::open(&db).unwrap();
     let (mode, reason): (Option<String>, Option<String>) = conn
         .query_row(
@@ -910,7 +918,7 @@ fn the_live_update_path_takes_its_own_fence_without_conflicting_with_itself() {
         )
         .unwrap();
     assert_eq!(mode.as_deref(), Some("backfill"));
-    assert_eq!(reason.as_deref(), Some("finalized_observation_failed"));
+    assert_eq!(reason.as_deref(), Some("observation_exhausted"));
     assert_eq!(market_stamp(&db), 16_291_070, "nothing advanced");
 }
 

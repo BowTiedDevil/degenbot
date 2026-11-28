@@ -728,15 +728,15 @@ fn a_reset_market_syncs_normally_over_the_fixture_window() {
     // bootstrap-window fetch passes (bootstrap + chunk), the revision call per
     // proxy id per dispatch phase (the bootstrap's memo and the chunk's), the
     // three empty passes + the chain-wide oracle pass, and the candidate
-    // acquisition the bootstrap window's own logs force (the chain binding, the
-    // candidate block header, and one complete receipt per candidate
-    // transaction), plus the two exact-anchor header reads the bootstrap's
-    // `ProxyCreated` revision reads now resolve first (ADR-105 D3: the revision
-    // is read at that block's hash, so the block's identity is a request), and the
-    // forward driver's own resolution (the authoritative latest/finalized ceiling pair
-    // and one chain binding plus exact header per chunk boundary).
-    assert_eq!(requests, 29);
-    assert_eq!(served, 29);
+    // acquisition the bootstrap window's own logs force (the candidate block
+    // header, and one complete receipt per candidate transaction), plus the two
+    // exact-anchor header reads the bootstrap's `ProxyCreated` revision reads now
+    // resolve first (ADR-105 D3: the revision is read at that block's hash, so the
+    // block's identity is a request), and the forward driver's own resolution (the
+    // run-scoped chain binding, the authoritative latest/finalized ceiling pair, and
+    // one exact header per chunk boundary).
+    assert_eq!(requests, 23);
+    assert_eq!(served, 23);
     forward::assert_forward_evidence(
         &db,
         db.path(),

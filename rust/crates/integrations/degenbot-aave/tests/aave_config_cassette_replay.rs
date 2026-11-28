@@ -81,28 +81,16 @@ const LEDGER_GOLDEN_PATH: &str = concat!(
     "/../../../../tests/fixtures/sql_goldens/aave_config_chunk_19091050-19091059.statement-ledger.json"
 );
 
-/// The forward driver's own reads over the recorded corpus: the stored `Forward`
-/// claim's chain binding and header proof, the authoritative latest/finalized pair, and
-/// one exact anchor (a chain binding plus a header) per chunk boundary.
-const FORWARD_RESOLUTION_READS: u64 = 12;
-
-/// The payload bytes those reads add to the recorded corpus's served total.
-const FORWARD_HEADER_BYTES: u64 = 31_771;
-
-/// The per-method split of that surface.
+/// The per-method split of the run's served surface — an INDEPENDENT literal beside
+/// the authority's totals, so a drift that distributes itself across methods cannot
+/// hide behind a constant sum.
 const FORWARD_SURFACE: [(&str, u64); 5] = [
     ("eth_getLogs", 6),
     ("eth_call", 1),
     ("eth_getTransactionReceipt", 4),
     ("eth_getBlockByNumber", 12),
-    ("eth_chainId", 10),
+    ("eth_chainId", 2),
 ];
-
-/// The forward commit's SQL surface: one statement count for the whole chunk's
-/// capability transaction (the cursor triple, the registry record, the fence
-/// reconciliation) over the protocol's own relational apply — where the legacy pipeline
-/// also journaled every delta, checkpointed its cursor, and stamped a global anchor.
-const FORWARD_STATEMENTS: usize = 70;
 
 /// The committed canonical DB-dump golden (post-run DB state).
 const DUMP_GOLDEN_PATH: &str = concat!(
@@ -129,10 +117,11 @@ const SPAN_TO: u64 = 19_091_059;
 ///
 /// The rest of the surface: the 6 getLogs passes, the terminal-anchor reads
 /// every run resolves before it fetches (the endpoint's `eth_chainId` and the
-/// terminal block's header), the candidate acquisition (ADR-105 D2: the chain
-/// binding, one header per candidate block, one complete receipt per candidate
-/// transaction), and the three pre-block stkAAVE seed parent headers the
-/// exact-read migration added (ADR-105 D3).
+/// terminal block's header), ONE run-scoped chain binding the driver proves after
+/// startup (every later lineage and candidate-header read inherits it), the
+/// candidate acquisition (ADR-105 D2: one header per candidate block, one complete
+/// receipt per candidate transaction), and the three pre-block stkAAVE seed parent
+/// headers the exact-read migration added (ADR-105 D3).
 fn surface_capture() -> ReplayCapture {
     let surface = ReplaySurface::load_committed(&repo_root())
         .expect("the committed replay-surface authority must load");
@@ -574,11 +563,10 @@ fn aave_config_chunk_replay_commits_the_recorded_span_offline_and_restarts_clean
         "every request must be a served ledger entry - a fixture gap is a loud error, not a silent miss"
     );
     assert_eq!(
-        served.served,
-        capture.rpc.round_trips + FORWARD_RESOLUTION_READS,
-        "RPC round-trip count drifted - the recorded corpus's surface plus the forward \
-         driver's own resolution (the claim's proof, the ceiling pair, and one exact \
-         anchor per chunk boundary) added or removed a call"
+        served.served, capture.rpc.round_trips,
+        "RPC round-trip count drifted from the replay-surface authority - a changed pass \
+         or the forward resolution (the claim's proof, the ceiling pair, one exact anchor \
+         per chunk boundary, and the run-scoped chain binding) added or removed a call"
     );
     for (method, count) in FORWARD_SURFACE {
         assert_eq!(
@@ -594,10 +582,9 @@ fn aave_config_chunk_replay_commits_the_recorded_span_offline_and_restarts_clean
          exactly ONE getDiscountPercent call serves the whole chunk"
     );
     assert_eq!(
-        served.response_bytes,
-        capture.rpc.response_bytes + FORWARD_HEADER_BYTES,
-        "served response bytes drifted - the corpus's recorded answers changed shape, or \
-         the forward resolution's own headers changed"
+        served.response_bytes, capture.rpc.response_bytes,
+        "served response bytes drifted from the replay-surface authority - the corpus's \
+         recorded answers changed shape, or the forward resolution's own headers changed"
     );
 
     assert_restart_no_op(
@@ -643,8 +630,9 @@ fn assert_restart_no_op(
     let after_restart = transport.served_snapshot();
     assert_eq!(
         after_restart.served - served_before,
-        4,
-        "the restart serves the claim's proof and the ceiling pair, and no chunk evidence"
+        5,
+        "the restart serves the claim's proof, the run-scoped chain binding, and the \
+         ceiling pair, and no chunk evidence"
     );
     assert_eq!(
         after_restart
@@ -706,19 +694,17 @@ fn aave_config_chunk_ledger_and_db_dump_match_the_committed_goldens() {
     assert_eq!(report.chunks_committed, 1);
     assert_eq!(report.total_events_applied, events);
 
-    // Gate 1: the statement-count assertion (an independent literal - the plain N+1
-    // tripwire). The replay-surface authority's `sql.statements` states the LEGACY
-    // pipeline's count: the forward commit writes the cursor triple, the registry
-    // record, and the fence reconciliation where the journal, the checkpoint, and the
-    // global anchor used to be (ADR-111 D4), so the count is stated here until the
-    // retirement card converts the shared benchmark.
+    // Gate 1: the statement-count assertion (the plain N+1 tripwire). The
+    // authority's `sql.statements` is the FORWARD pipeline's count: the forward
+    // commit writes the cursor triple, the registry record, and the fence
+    // reconciliation where the journal, the checkpoint, and the global anchor
+    // used to be (ADR-111 D4).
     let records = ledger.records().expect("the capture session is armed");
-    eprintln!("aave config chunk statement count: {}", records.len());
     assert_eq!(
         records.len(),
-        FORWARD_STATEMENTS,
-        "statement count drifted - an N+1 regression added or removed a \
-         statement per chunk apply"
+        capture.sql.statements,
+        "statement count drifted from the replay-surface authority - an N+1 regression \
+         added or removed a statement per chunk apply"
     );
 
     // Gate 2: the ledger golden (byte-identical regen-and-diff).

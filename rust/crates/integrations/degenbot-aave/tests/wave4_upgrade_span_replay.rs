@@ -1,10 +1,9 @@
 //! The wave-4 upgrade-span replay gate: every window the recorder captured
 //! (`generate_aave_upgrade_windows`, a `degenbot-fixture-tools` `[[bin]]` under the
-//! `sql-ledger` lane) replays through the REAL
-//! `run_aave_update_on_db` multi-chunk loop over the committed cassette BYTES
-//! and must reproduce BOTH committed SQL goldens byte-for-byte, with the
-//! chunk-committed count and the served round-trip count pinned as
-//! independent literals.
+//! `sql-ledger` lane) replays through the REAL `run_aave_backfill_on_db`
+//! forward driver over the committed cassette BYTES and must reproduce BOTH
+//! committed SQL goldens byte-for-byte, with the chunk-committed count and the
+//! served round-trip count pinned as independent literals.
 //!
 //! The captures are live chain answers: each recorded `eth_call` is the
 //! node's real answer at its pinned block, and each recorded `getLogs` is the
@@ -54,17 +53,21 @@
 )]
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
 
-use degenbot_aave::updater::{NoProgress, RunSpec, VerifyPolicy};
-use degenbot_aave::AaveMarketWriter;
 use degenbot_db::sql_ledger::{dump_tables_golden_json, ledger_golden_json, LedgerDb};
+use degenbot_db::sync::StopReason;
 use degenbot_db::DegenbotDb;
 use degenbot_rpc::cassette::{entry_digest, verify_cassette_bytes, Cassette, CassetteResponse};
 use degenbot_rpc::cassette_replay::{CassetteReplayTransport, ServedSnapshot};
 use serde_json::Value;
 use tempfile::TempDir;
+
+mod common;
+use common::forward::{self, ForwardRun};
+
+/// The fixture's own identity domain: the block hashes a tag read or a cursor
+/// header synthesized outside the recorded logs are derived from.
+const FIXTURE: &str = "wave4";
 
 /// The chain the recorder captured against.
 const CHAIN_ID: i64 = 1;
@@ -160,18 +163,29 @@ fn check_or_regen(name: &str, produced: &str, golden_path: &str) {
 /// changes the RPC surface or the chunk boundaries fails these before the
 /// byte-diff consults a golden.
 ///
-/// `served` is the whole surface the run asks: the getLogs passes, the pinned
-/// `eth_calls`, the terminal anchor's chain-id and header reads (ADR-105 D1 — a
-/// run resolves its terminal block before it fetches anything), and the candidate
-/// acquisition every chunk now performs (ADR-105 D2): the chain binding, one
-/// header per candidate block, one complete receipt per candidate transaction,
-/// and — in the wide window — one call trace per liquidation transaction.
+/// `served` is the whole surface the forward run asks. Its recorded half is the
+/// getLogs passes, the pinned `eth_calls`, the candidate acquisition every chunk
+/// performs (ADR-105 D2: one header per candidate block, one complete receipt per
+/// candidate transaction, and — in the wide window — one call trace per
+/// liquidation transaction), and the terminal anchor's chain-id and header reads
+/// (ADR-105 D1). Its forward half is the stored `Forward` claim's proof, the
+/// authoritative latest/finalized pair the numeric target is judged against, and
+/// one exact anchor at each of the two chunks' boundaries, and ONE run-scoped
+/// chain binding: the driver proves the endpoint's chain after startup, so every
+/// later lineage and evidence read — the wide window's 2,098 candidate heights
+/// included — inherits that single observation. The recorded corpus carries no
+/// such read: the legacy numeric driver resolved its terminal once and never
+/// proved a cursor.
 struct WindowExpectations {
     name: &'static str,
     chunks: usize,
     served: u64,
     get_logs: u64,
     eth_calls: u64,
+    /// The `eth_chainId` observations: the stored claim's anchor proof plus the
+    /// run-scoped binding, and NOT one per candidate height — the wide window's
+    /// 2,098 candidate blocks are what this pin holds flat.
+    chain_ids: u64,
     /// The call-trace acquisitions: one per transaction carrying a
     /// `LiquidationCall` (ADR-105 D2). Zero on every receipt-only window —
     /// tracing every transaction is not required, and a receipt-only window that
@@ -183,49 +197,55 @@ const WINDOWS: &[WindowExpectations] = &[
     WindowExpectations {
         name: "w4_aave_pre_upgrade_control",
         chunks: 2,
-        served: 23,
+        served: 27,
         get_logs: 12,
         eth_calls: 0,
+        chain_ids: 2,
         traces: 0,
     },
     WindowExpectations {
         name: "w4_aave_atoken_upgrade_in_chunk",
         chunks: 2,
-        served: 20,
+        served: 24,
         get_logs: 12,
         eth_calls: 1,
+        chain_ids: 2,
         traces: 0,
     },
     WindowExpectations {
         name: "w4_aave_upgrade_plus_same_block_config",
         chunks: 2,
-        served: 39,
+        served: 42,
         get_logs: 12,
         eth_calls: 5,
+        chain_ids: 2,
         traces: 0,
     },
     WindowExpectations {
         name: "w4_aave_multi_upgrade_one_chunk",
         chunks: 2,
-        served: 34,
+        served: 37,
         get_logs: 12,
         eth_calls: 6,
+        chain_ids: 2,
         traces: 0,
     },
     WindowExpectations {
         name: "w4_aave_gho_deprecation_at_chunk_boundary",
         chunks: 2,
-        served: 32,
+        served: 35,
         get_logs: 12,
         eth_calls: 7,
+        chain_ids: 2,
         traces: 0,
     },
     WindowExpectations {
         name: "w4_aave_gho_deprecation_then_discount_read_in_chunk",
         chunks: 2,
-        served: 5113,
+        served: 5116,
         get_logs: 12,
         eth_calls: 7,
+        chain_ids: 2,
         traces: 3,
     },
 ];
@@ -392,6 +412,31 @@ struct ReplayRun {
     db_path: std::path::PathBuf,
 }
 
+/// The seeded market pointed at the window's cursor block as a `Forward`
+/// claim, over the ledger extended with the two chain facts a forward run reads
+/// and the recording never carried: the claim's own header proof plus one exact
+/// anchor per chunk boundary, and the authoritative latest/finalized pair.
+fn forward_cassette(
+    path: &Path,
+    market_id: i64,
+    cassette: &Cassette,
+    seed: &SeedManifest,
+) -> Cassette {
+    let mut cassette = forward::with_block_chain(cassette, FIXTURE, seed.cursor + 1);
+    let mut start = seed.cursor + 1;
+    while start <= seed.to_block {
+        let end = (start + seed.chunk_size - 1).min(seed.to_block);
+        if end < seed.to_block {
+            cassette = forward::with_block_chain(&cassette, FIXTURE, end + 1);
+        }
+        start = end + 1;
+    }
+    let cassette = forward::with_target_ceiling(&cassette, seed.to_block, FIXTURE);
+    let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
+    forward::point_market_forward(&db, market_id, &cassette, seed.cursor);
+    cassette
+}
+
 /// Replay one window's committed cassette through the chunk loop over the
 /// seeded harness DB + statement ledger, gate BOTH goldens byte-for-byte,
 /// and return the serving snapshot + end-state handle.
@@ -401,29 +446,15 @@ fn replay_and_gate(name: &str, expect: &WindowExpectations) -> ReplayRun {
         .unwrap_or_else(|e| panic!("{name}: committed cassette must exist: {e}"));
     verify_cassette_bytes(&bytes).unwrap_or_else(|e| panic!("{name}: drift gate RED: {e}"));
     let cassette = Cassette::from_json_bytes(&bytes).expect("a valid v1 cassette");
-    let transport = CassetteReplayTransport::new(cassette);
-    let provider = transport.as_alloy_provider();
 
     let dir = TempDir::new().unwrap();
     let (db_path, market_id) = seeded_db(dir.path(), "golden.db", &seed);
+    let cassette = forward_cassette(&db_path, market_id, &cassette, &seed);
+    let transport = CassetteReplayTransport::new(cassette);
+
     let (ledger, _state) = LedgerDb::open_for_writes(&db_path).unwrap();
-    let report = AaveMarketWriter::acquire(&db_path, market_id)
-        .unwrap()
-        .update_through(
-            ledger.db(),
-            RunSpec {
-                chain_id: CHAIN_ID,
-                market_id,
-                to_block: Some(seed.to_block),
-                chunk_size: seed.chunk_size,
-                max_block_range: 10_000,
-                provider,
-                cancel: Arc::new(AtomicBool::new(false)),
-                progress: Arc::new(NoProgress),
-                verify: VerifyPolicy::default(),
-                max_chunks: None,
-            },
-        )
+    let report = ForwardRun::to(CHAIN_ID, market_id, seed.to_block, seed.chunk_size)
+        .run(ledger.db(), transport.as_alloy_provider().provider_arc())
         .unwrap_or_else(|e| panic!("{name}: the replayed span must commit cleanly: {e}"));
     assert_eq!(
         report.chunks_committed, expect.chunks,
@@ -439,6 +470,17 @@ fn replay_and_gate(name: &str, expect: &WindowExpectations) -> ReplayRun {
     drop(conn);
     check_or_regen(name, &dump_json, &dump_golden_path(name));
 
+    forward::assert_forward_evidence(
+        ledger.db(),
+        &db_path,
+        market_id,
+        seed.to_block,
+        &report
+            .terminal
+            .expect("a run that committed a chunk reports the anchor it committed"),
+        StopReason::TargetComplete,
+    );
+
     let db_path = dir.keep().join("golden.db");
     ReplayRun {
         served: transport.served_snapshot(),
@@ -449,7 +491,7 @@ fn replay_and_gate(name: &str, expect: &WindowExpectations) -> ReplayRun {
 /// A probe replay through the statement ledger: no golden gates (the probe
 /// mutates inputs on purpose), but the ledger trace IS captured so a probe
 /// can compare its SQL shape against the committed golden.
-fn replay_probe(name: &str, seed: &SeedManifest, cassette: Cassette) -> ProbeRun {
+fn replay_probe(name: &str, seed: &SeedManifest, cassette: &Cassette) -> ProbeRun {
     replay_probe_capture(name, seed, cassette)
         .unwrap_or_else(|(e, _)| panic!("{name}: the probe replay must commit cleanly: {e}"))
 }
@@ -461,30 +503,15 @@ fn replay_probe(name: &str, seed: &SeedManifest, cassette: Cassette) -> ProbeRun
 fn replay_probe_capture(
     name: &str,
     seed: &SeedManifest,
-    cassette: Cassette,
+    cassette: &Cassette,
 ) -> Result<ProbeRun, (String, ServedSnapshot)> {
-    let transport = CassetteReplayTransport::new(cassette);
-    let provider = transport.as_alloy_provider();
     let dir = TempDir::new().unwrap();
     let (db_path, market_id) = seeded_db(dir.path(), "probe.db", seed);
+    let cassette = forward_cassette(&db_path, market_id, cassette, seed);
+    let transport = CassetteReplayTransport::new(cassette);
     let (ledger, _state) = LedgerDb::open_for_writes(&db_path).unwrap();
-    let run = AaveMarketWriter::acquire(&db_path, market_id)
-        .unwrap()
-        .update_through(
-            ledger.db(),
-            RunSpec {
-                chain_id: CHAIN_ID,
-                market_id,
-                to_block: Some(seed.to_block),
-                chunk_size: seed.chunk_size,
-                max_block_range: 10_000,
-                provider,
-                cancel: Arc::new(AtomicBool::new(false)),
-                progress: Arc::new(NoProgress),
-                verify: VerifyPolicy::default(),
-                max_chunks: None,
-            },
-        );
+    let run = ForwardRun::to(CHAIN_ID, market_id, seed.to_block, seed.chunk_size)
+        .run(ledger.db(), transport.as_alloy_provider().provider_arc());
     match run {
         Ok(_) => {
             let records = ledger.records().expect("the capture session is armed");
@@ -609,41 +636,58 @@ fn wave4_upgrade_span_replays_to_the_committed_goldens() {
             "{}: traces are acquired only for the transactions whose legs are named by a call",
             expect.name
         );
+        assert_eq!(
+            run.served
+                .per_method
+                .get("eth_chainId")
+                .map_or(0, |m| m.served),
+            expect.chain_ids,
+            "{}: the run-scoped chain binding is paid once per run (the stored claim's \
+             proof plus the binding), never once per candidate height",
+            expect.name
+        );
         if expect.name == "w4_aave_gho_deprecation_then_discount_read_in_chunk" {
             gho_run = Some(run);
         }
     }
 
-    // ── the sealed pre-upgrade lineage survives the multi-chunk span ─────
+    // ── the multi-chunk span's upgrade revisions land on the assets ──────
     //
-    // Every leg the span upgrades keeps BOTH generations in the lineage: the
-    // seed row for the revision the chunk began under (sealed by the event that
-    // replaced it) and the seed/event rows for the revision it now reads under.
-    // A migration that drops the pre-upgrade rows loses the replacement history
-    // ADR-105 D6 requires a checkpoint to state, so this count is an acceptance
-    // pin, not a convenience.
+    // Every leg the span upgrades carries the revision its event resolved: the
+    // 48 aTokens and 47 of the 48 vTokens at revision 3, and the GHO vToken at
+    // the deprecation revision 4. The generation lineage the legacy pipeline
+    // journaled is not a forward chunk's evidence (ADR-111 D3/D4), so the
+    // revision columns — not generation rows — are the forward run's observable.
     let gho_run = gho_run.expect("the GHO/discount window replayed");
     assert_eq!(
         scalar(
             &gho_run.db_path,
-            "SELECT COUNT(*) FROM aave_v3_generations s \
-             WHERE s.activation_kind = 'seed' AND s.revision = 1 \
-               AND EXISTS (SELECT 1 FROM aave_v3_generations e \
-                           WHERE e.market_id = s.market_id AND e.entity = s.entity \
-                             AND e.activation_kind = 'event' AND e.revision != s.revision)"
+            "SELECT COUNT(*) FROM aave_v3_assets WHERE a_token_revision = 3"
         ),
-        96,
-        "every collateral and debt leg the span upgrades keeps its pre-upgrade seed row \
-         beside the event that replaced it"
+        48,
+        "every aToken the span upgrades carries its event's revision"
     );
     assert_eq!(
         scalar(
             &gho_run.db_path,
-            "SELECT COUNT(*) FROM aave_v3_generations \
-             WHERE activation_kind = 'seed' AND revision = 3"
+            "SELECT COUNT(*) FROM aave_v3_assets WHERE v_token_revision = 3"
         ),
-        95,
-        "the post-upgrade generation is recorded for the same legs"
+        47,
+        "every non-GHO vToken the span upgrades carries its event's revision"
+    );
+    assert_eq!(
+        scalar(
+            &gho_run.db_path,
+            "SELECT COUNT(*) FROM aave_v3_assets WHERE v_token_revision = 4"
+        ),
+        1,
+        "the GHO vToken lands at the deprecation revision"
+    );
+    assert_eq!(
+        scalar(&gho_run.db_path, "SELECT COUNT(*) FROM aave_v3_generations"),
+        0,
+        "a forward chunk writes no generation lineage: the journaled pipeline's evidence \
+         is not a completeness claim (ADR-111 D3/D4)"
     );
 
     // ── control: no Upgraded in the span, revisions unchanged ────────────
@@ -671,7 +715,7 @@ fn wave4_upgrade_span_replays_to_the_committed_goldens() {
         1,
     );
     assert_eq!(mutated, 1, "W1: exactly the one upgrade answer was mutated");
-    let w1_probe = replay_probe(w1, &w1_seed, w1_cassette);
+    let w1_probe = replay_probe(w1, &w1_seed, &w1_cassette);
     assert_eq!(
         w1_probe.served.served, WINDOWS[1].served,
         "W1 probe: the mutated answer is served from the same key (same round trips)"
@@ -699,7 +743,7 @@ fn wave4_upgrade_span_replays_to_the_committed_goldens() {
         3,
     );
     assert_eq!(w4_mutated, 1, "W4: exactly one vToken answer was mutated");
-    let w4_probe = replay_probe(w4, &w4_seed, w4_cassette);
+    let w4_probe = replay_probe(w4, &w4_seed, &w4_cassette);
     assert_eq!(
         scalar(
             &w4_probe.db_path,
@@ -745,7 +789,7 @@ fn wave4_upgrade_span_replays_to_the_committed_goldens() {
         w2_mutated, 1,
         "W2: exactly the GHO vToken answer was mutated"
     );
-    let w2_probe = replay_probe(w2, &w2_seed, w2_cassette);
+    let w2_probe = replay_probe(w2, &w2_seed, &w2_cassette);
     assert_eq!(
         ledger_statement_count(&w2_probe.ledger, "v_gho_discount_token = NULL"),
         0,
@@ -816,7 +860,7 @@ fn wave4_upgrade_span_replays_to_the_committed_goldens() {
         w6_mutated, 1,
         "W6: exactly the GHO vToken revision answer was mutated"
     );
-    let (w6_err, w6_served) = replay_probe_capture(w6, &w6_seed, w6_cassette)
+    let (w6_err, w6_served) = replay_probe_capture(w6, &w6_seed, &w6_cassette)
         .err()
         .unwrap_or_else(|| {
             panic!("W6: the stale-revision mutation must fail the replay on the unrecorded call")
@@ -849,7 +893,7 @@ fn wave4_upgrade_span_replays_to_the_committed_goldens() {
         .clone();
     let mut missing_trace = Cassette::from_json_bytes(&w6_bytes).unwrap();
     missing_trace.entries.remove(&trace_key);
-    let (missing_err, missing_served) = replay_probe_capture(w6, &w6_seed, missing_trace)
+    let (missing_err, missing_served) = replay_probe_capture(w6, &w6_seed, &missing_trace)
         .err()
         .unwrap_or_else(|| panic!("W6: a liquidation with no trace cannot be parsed receipt-only"));
     assert!(
@@ -882,7 +926,7 @@ fn wave4_upgrade_span_replays_to_the_committed_goldens() {
     };
     entry.digest = entry_digest(&response);
     entry.response = response;
-    let (unsupported_err, _) = replay_probe_capture(w6, &w6_seed, unsupported_trace)
+    let (unsupported_err, _) = replay_probe_capture(w6, &w6_seed, &unsupported_trace)
         .err()
         .unwrap_or_else(|| panic!("W6: a tracer-less endpoint cannot serve a liquidation"));
     assert!(
