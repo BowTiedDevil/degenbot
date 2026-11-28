@@ -237,8 +237,9 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool, DbError> {
 /// lives (ADR-070 D8's serialization idiom).
 ///
 /// Callers are the file-level admin operations that must not interleave on one
-/// DB (heal's build-and-swap, the backup's publish) and the per-market writer
-/// that serializes a durable update (`degenbot_aave::AaveMarketWriter`). The
+/// DB (heal's build-and-swap, the backup's publish) and each backfill run's
+/// [`crate::sync::ProjectionWriterGuard`], whose market scope fence serializes
+/// one market's durable update. The
 /// lock file is created if absent and never unlinked: unlinking a held `flock`
 /// reopens the classic race where a waiter blocked on the unlinked inode and a
 /// newcomer re-creating the path hold locks on two different inodes. The kernel

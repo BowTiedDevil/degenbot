@@ -104,21 +104,6 @@ impl CanonicalDeltaWriteReport {
     }
 }
 
-/// One chunk's write outcome: the per-effect delta counts plus the
-/// end-of-chunk cleanup and stamp facts.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct ChunkWriteReport {
-    /// Every effect this chunk applied, by variant.
-    pub deltas: CanonicalDeltaWriteReport,
-    /// Zero-balance collateral + debt rows deleted by the end-of-chunk
-    /// cleanup (`delete_zero_balance_positions_on_conn`).
-    pub zero_balances_cleared: usize,
-    /// The `chunk_end_block` stamped onto
-    /// `aave_v3_markets.last_update_block` as the LAST write in the
-    /// transaction. Set on commit.
-    pub stamped_block: Option<u64>,
-}
-
 /// Apply one configuration effect to its `DegenbotDb::apply_*_on_conn` writer
 /// under the caller's `Transaction` (borrowed as a `&Connection`).
 ///
@@ -623,90 +608,6 @@ pub fn apply_canonical_deltas_on_conn(
     Ok(report)
 }
 
-/// Apply a chunk's worth of pre-decoded Aave V3 events under the caller's
-/// `Transaction` (borrowed as a `&Connection`), then stamp
-/// `aave_v3_markets.last_update_block = chunk_end_block` as the LAST write.
-///
-/// Thin wrapper over the ONE delta writer,
-/// [`apply_canonical_deltas_on_conn`] — both families persist through it —
-/// that then stamps the block. Kept as the batched-apply entrypoint so the
-/// chunk-atomicity tests drive the same order the chunk loop uses.
-///
-/// # The chunk-atomicity invariant
-///
-/// All `apply_*` calls + the `last_update_block` stamp go through `_on_conn`
-/// fns on this one connection. Any `?` early-return (a `UNIQUE` violation, a
-/// constraint failure, ...) leaves the caller's `Transaction` uncommitted →
-/// it drops → the whole chunk reverts → the stamp does NOT advance → a
-/// restart re-processes the chunk clean (restart-invariant).
-///
-/// # Errors
-///
-/// Returns [`degenbot_db::DbError`] on any apply/lookup failure — the caller
-/// drops the `Transaction` (rollback) on `Err`.
-pub fn apply_aave_chunk_writes_on_conn(
-    conn: &Connection,
-    market_id: i64,
-    deltas: &[CanonicalDelta],
-    chunk_end_block: u64,
-) -> Result<ChunkWriteReport, degenbot_db::DbError> {
-    // The batched entrypoint runs WITHOUT the chunk seed (the chunk loop loads
-    // its starting point through `ChunkSeed`): a lazy cache — every read
-    // probes SQL once and caches, every apply records its overlay — so the
-    // observable DB outcome matches the chunk-loop path byte-for-byte.
-    // `chain_id` is never read here (this entrypoint issues no GHO re-resolve).
-    let mut substrate = ChunkSubstrate::lazy(0);
-    let mut report = ChunkWriteReport {
-        deltas: apply_canonical_deltas_on_conn(conn, deltas, &mut substrate)?,
-        ..Default::default()
-    };
-
-    // Flush the deferred `ReserveDataUpdated` writes (one sorted
-    // multi-row UPDATE) BEFORE the cleanup + the stamp — the stamp stays the
-    // LAST write (the restart invariant), and the flush sits inside the
-    // caller's transaction (a rollback reverts it with the chunk).
-    substrate.flush_reserve_data_updates(conn)?;
-
-    // End-of-chunk zero-balance cleanup: the chunk's apply may have zeroed
-    // scaled-token balances (full withdrawals / repays / bad-debt resets);
-    // delete those rows BEFORE the stamp so they do not accumulate as
-    // permanent '0' rows. Inside the chunk's transaction — a rollback reverts
-    // it with the chunk (the restart invariant).
-    report.zero_balances_cleared =
-        DegenbotDb::delete_zero_balance_positions_on_conn(conn, market_id)?;
-
-    // The projection unit: journal every delta and advance the market's exact
-    // cursor (ADR-105 D8), inside the same transaction as the rows and the
-    // stamp. This batched entrypoint derives its anchor token from the row the
-    // current transaction holds; the chunk loop passes the token it read before
-    // the chunk opened, which additionally refuses a competing advance between
-    // chunks.
-    let projection = crate::projection::market_projection(conn, market_id)
-        .map_err(degenbot_db::DbError::from)?;
-    // This entrypoint applies already-reduced deltas without a reducing view,
-    // so it has no resume state to capture: it journals every delta and advances
-    // the cursor, and schedules no checkpoint (ADR-105 D9: correctness never
-    // depends on the cadence).
-    super::process::commit_projection_unit_on_conn(
-        conn,
-        market_id,
-        projection.chain_id,
-        chunk_end_block,
-        projection.anchor,
-        deltas,
-        None,
-    )?;
-
-    // Stamp `last_update_block` as the LAST write (restart invariant:
-    // on rollback the stamp does NOT advance, so a restart re-processes the
-    // chunk clean).
-    let chunk_end_i64 = i64::try_from(chunk_end_block).unwrap_or(i64::MAX);
-    DegenbotDb::set_market_last_update_block_on_conn(conn, market_id, chunk_end_i64)?;
-    report.stamped_block = Some(chunk_end_block);
-
-    Ok(report)
-}
-
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
@@ -770,21 +671,23 @@ mod tests {
         db
     }
 
-    /// Read the market's `last_update_block` back (independent read path).
-    fn market_stamp(db: &DegenbotDb) -> Option<i64> {
-        let conn = db.lock();
-        conn.query_row(
-            "SELECT last_update_block FROM aave_v3_markets WHERE id = 1",
-            [],
-            |r| r.get::<_, Option<i64>>(0),
-        )
-        .unwrap()
+    /// Apply one test chunk's deltas through the chunk's ONE delta writer, then
+    /// flush the deferred reserve-data writes: the write stage of a chunk
+    /// commit, on the caller's transaction.
+    fn apply_chunk(
+        conn: &Connection,
+        deltas: &[CanonicalDelta],
+    ) -> Result<CanonicalDeltaWriteReport, degenbot_db::DbError> {
+        let mut substrate = ChunkSubstrate::lazy(0);
+        let report = apply_canonical_deltas_on_conn(conn, deltas, &mut substrate)?;
+        substrate.flush_reserve_data_updates(conn)?;
+        Ok(report)
     }
 
-    // ── chunk atomicity: commit path writes the rows + stamps together ──────
+    // ── chunk atomicity: the delta writer's rows land together on commit ────
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_commits_events_and_stamp_together() {
+    fn apply_canonical_deltas_commits_the_chunk_rows() {
         let db = fresh_db();
         // Seed an `aave_v3_assets` parent (FK target for `asset_configs`) +
         // its erc20 parents so `apply_collateral_configuration_changed` can
@@ -812,19 +715,16 @@ mod tests {
             config_bitmap: U256::ZERO, // all-zero bitmap → all-default decode + create the asset_config row
         }];
 
-        // ONE transaction wraps the apply + the stamp.
+        // ONE transaction wraps the chunk's writes.
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let report =
-                apply_aave_chunk_writes_on_conn(&tx, 1, &configuration_deltas(&events), 1_000)
-                    .unwrap();
-            assert_eq!(report.deltas.collateral_configuration_changed, 1);
-            assert_eq!(report.stamped_block, Some(1_000));
+            let report = apply_chunk(&tx, &configuration_deltas(&events)).unwrap();
+            assert_eq!(report.collateral_configuration_changed, 1);
             tx.commit().unwrap();
         }
 
-        // Both the asset_config row + the stamp landed (atomicity).
+        // The asset_config row landed.
         {
             let conn = db.lock();
             let n: i64 = conn
@@ -836,21 +736,15 @@ mod tests {
                 .unwrap();
             assert_eq!(n, 1, "the apply must persist its asset_config row");
         }
-        assert_eq!(
-            market_stamp(&db),
-            Some(1_000),
-            "the stamp must land on commit"
-        );
     }
 
-    // ── chunk atomicity: rollback path writes NOTHING + stamp unchanged ─────
+    // ── chunk atomicity: a half-built chunk leaves nothing behind ───────────
 
     #[test]
-    fn apply_aave_chunk_writes_clears_zero_balance_positions_at_end_of_chunk() {
+    fn cleanup_deletes_zero_balance_positions_at_end_of_chunk() {
         // The end-of-chunk zero-balance cleanup (the ported Python
         // cleanup_zero_balance_positions): zero-balance collateral + debt rows
-        // are deleted inside the chunk's transaction, BEFORE the stamp (the
-        // chunk-atomicity stamp stays the last write); nonzero balances stay.
+        // are deleted inside the chunk's transaction; nonzero balances stay.
         let db = fresh_db();
         {
             let conn = db.lock();
@@ -909,8 +803,7 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let report = apply_aave_chunk_writes_on_conn(&tx, 1, &[], 2_000).unwrap();
-            assert_eq!(report.stamped_block, Some(2_000));
+            DegenbotDb::delete_zero_balance_positions_on_conn(&tx, 1).unwrap();
             tx.commit().unwrap();
         }
 
@@ -940,11 +833,10 @@ mod tests {
                 "the zero-balance debt row is cleared"
             );
         }
-        assert_eq!(market_stamp(&db), Some(2_000));
     }
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_rolls_back_on_injected_failure() {
+    fn apply_canonical_deltas_rolls_back_on_injected_failure() {
         // The Aave apply fns are idempotent get-or-create (check-existing then
         // UPDATE-or-INSERT), so they never naturally hit a UNIQUE violation in
         // single-connection flow. To inject a deterministic `Err` we enable
@@ -958,9 +850,8 @@ mod tests {
         // fires wherever `aave_v3_markets` is FK-owned, regardless of the
         // apply fns' idempotence.
         let db = fresh_db();
-        // Seed the asset parent (so the first chunk's collateral-config apply
-        // succeeds) + seed the market's stamp at 100 (the prior chunk's
-        // committed stamp).
+        // Seed the asset parent so the first delta's collateral-config apply
+        // succeeds.
         {
             let conn = db.lock();
             conn.execute(
@@ -974,11 +865,6 @@ mod tests {
                      v_token_id, v_token_revision, liquidity_index, liquidity_rate, \
                      borrow_index, borrow_rate) \
                  VALUES (1, 1, 1, 1, 1, 1, 1, '0', '0', '1', '0')",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "UPDATE aave_v3_markets SET last_update_block = 100 WHERE id = 1",
                 [],
             )
             .unwrap();
@@ -1005,22 +891,15 @@ mod tests {
             // FK enforcement must be set OUTSIDE a transaction (SQLite quirk).
             guard.execute_batch("PRAGMA foreign_keys=ON;").unwrap();
             let tx = guard.transaction().unwrap();
-            let result =
-                apply_aave_chunk_writes_on_conn(&tx, 1, &configuration_deltas(&events), 200);
+            let result = apply_chunk(&tx, &configuration_deltas(&events));
             assert!(result.is_err(), "the FK violation must surface as Err");
             drop(tx); // ← rollback (the `?` already returned).
             result.err()
         };
         let _ = err;
 
-        // (a) The stamp stayed at 100 (the 200 advance rolled back).
-        assert_eq!(
-            market_stamp(&db),
-            Some(100),
-            "rolled-back chunk's stamp advance must not be durable (restart-safe)",
-        );
-        // (b) The asset_config row that was written before the failure did NOT
-        // land (whole-chunk revert).
+        // The asset_config row that was written before the failure did NOT land
+        // (whole-chunk revert).
         {
             let conn = db.lock();
             let n: i64 = conn
@@ -1034,33 +913,10 @@ mod tests {
         }
     }
 
-    // ── chunk atomicity: empty events still stamps (chunk-end semantics) ─────
-
-    #[test]
-    fn apply_aave_chunk_writes_on_conn_empty_events_stamps_block() {
-        // Degenerate but correct: a chunk with no decoded events still advances
-        // the cursor (the driver's "no changes this chunk" path stamps + commits
-        // so the next chunk starts at working_end_block + 1). Mirrors how the
-        // Python `aave_update` driver stamps `market.last_update_block` even
-        // when `update_aave_market` produced no writes.
-        let db = fresh_db();
-        let events: Vec<ConfigurationEffect> = vec![];
-        {
-            let mut guard = db.lock();
-            let tx = guard.transaction().unwrap();
-            let report =
-                apply_aave_chunk_writes_on_conn(&tx, 1, &configuration_deltas(&events), 500)
-                    .unwrap();
-            assert_eq!(report.stamped_block, Some(500));
-            tx.commit().unwrap();
-        }
-        assert_eq!(market_stamp(&db), Some(500));
-    }
-
     // ── the apply fns reach the substrate (a representative dispatch) ──────
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_dispatches_user_e_mode_set() {
+    fn apply_canonical_deltas_dispatches_user_e_mode_set() {
         let db = fresh_db();
         // Seed a user (FK parent) at e_mode=0.
         {
@@ -1082,10 +938,8 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let report =
-                apply_aave_chunk_writes_on_conn(&tx, 1, &configuration_deltas(&events), 1_000)
-                    .unwrap();
-            assert_eq!(report.deltas.user_e_mode_set, 1);
+            let report = apply_chunk(&tx, &configuration_deltas(&events)).unwrap();
+            assert_eq!(report.user_e_mode_set, 1);
             tx.commit().unwrap();
         }
 
@@ -1098,13 +952,12 @@ mod tests {
             .unwrap()
         };
         assert_eq!(e_mode, 2);
-        assert_eq!(market_stamp(&db), Some(1_000));
     }
 
     // ── the two direct-write Pool events ────────────────────────────
 
     /// Seed the erc20 parents (underlying + aToken + vToken) + return the
-    /// seeded asset's id. Mirrors the Aave-writer `fresh_db` seeding shape.
+    /// seeded asset's id.
     fn seed_asset_row(db: &DegenbotDb, asset_pk: i64) {
         let conn = db.lock();
         for id in 1..=3 {
@@ -1149,7 +1002,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_dispatches_reserve_data_updated() {
+    fn apply_canonical_deltas_dispatches_reserve_data_updated() {
         let db = fresh_db();
         seed_asset_row(&db, 1);
 
@@ -1166,10 +1019,8 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let report =
-                apply_aave_chunk_writes_on_conn(&tx, 1, &configuration_deltas(&events), 2_000)
-                    .unwrap();
-            assert_eq!(report.deltas.reserve_data_updated, 1);
+            let report = apply_chunk(&tx, &configuration_deltas(&events)).unwrap();
+            assert_eq!(report.reserve_data_updated, 1);
             tx.commit().unwrap();
         }
 
@@ -1182,11 +1033,10 @@ mod tests {
         assert_eq!(li, "1000000007", "liquidity_index stored raw");
         assert_eq!(bi, "1000000009", "borrow_index = variable borrow index");
         assert_eq!(lub, Some(1_234), "last_update_block stamped from the event");
-        assert_eq!(market_stamp(&db), Some(2_000), "chunk-end stamp advanced");
     }
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_dispatches_reserve_initialized_create() {
+    fn apply_canonical_deltas_dispatches_reserve_initialized_create() {
         let db = fresh_db();
         // Pre-seed ONLY the erc20 token parents (the orchestrator resolves
         // these before constructing the event). The asset row itself should
@@ -1215,10 +1065,8 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let report =
-                apply_aave_chunk_writes_on_conn(&tx, 1, &configuration_deltas(&events), 5_000)
-                    .unwrap();
-            assert_eq!(report.deltas.reserve_initialized, 1);
+            let report = apply_chunk(&tx, &configuration_deltas(&events)).unwrap();
+            assert_eq!(report.reserve_initialized, 1);
             tx.commit().unwrap();
         }
 
@@ -1233,11 +1081,10 @@ mod tests {
             lub, None,
             "create-path leaves last_update_block NULL (RDU owns it)"
         );
-        assert_eq!(market_stamp(&db), Some(5_000));
     }
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_dispatches_reserve_initialized_update_existing() {
+    fn apply_canonical_deltas_dispatches_reserve_initialized_update_existing() {
         // A reserve can be re-initialized across a Pool revision upgrade: the
         // get-or-create path must UPDATE the a/v token ids + revisions +
         // price_source on the existing row WITHOUT touching the indices/rates
@@ -1273,10 +1120,8 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let report =
-                apply_aave_chunk_writes_on_conn(&tx, 1, &configuration_deltas(&events), 6_000)
-                    .unwrap();
-            assert_eq!(report.deltas.reserve_initialized, 1);
+            let report = apply_chunk(&tx, &configuration_deltas(&events)).unwrap();
+            assert_eq!(report.reserve_initialized, 1);
             tx.commit().unwrap();
         }
 
@@ -1313,18 +1158,18 @@ mod tests {
         assert_eq!(li, "0", "index left alone on re-init (RDU owns it)");
     }
 
-    // ── chunk atomicity: a Pool-event variant rolls back with the stamp ───────
+    // ── chunk atomicity: a Pool-event variant rolls back whole ───────────────
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_rolls_back_reserve_data_updated_on_missing_asset() {
+    fn apply_canonical_deltas_rolls_back_reserve_data_updated_on_missing_asset() {
         // ReserveDataUpdated targets an asset_id that has NO row → the UPDATE
         // affects zero rows → Err(MissingRow) → the caller drops the tx →
-        // rollback. Asserts the stamp does NOT advance + no stray write landed.
-        // This is the Pool-event counterpart to the Aave-writer FK-violation
+        // rollback. Asserts no stray write landed.
+        // This is the Pool-event counterpart to the FK-violation
         // rollback test (the apply fns are idempotent get-or-create, so the
         // deterministic injected failure is the MissingRow path here).
         let db = fresh_db();
-        // Pre-seed the market stamp at 100 (the prior chunk's committed stamp).
+        // Pre-seed the market with the prior chunk's committed state.
         // Do NOT seed any asset row — asset_id=999 is missing.
         {
             let conn = db.lock();
@@ -1375,21 +1220,14 @@ mod tests {
         let err = {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let result =
-                apply_aave_chunk_writes_on_conn(&tx, 1, &configuration_deltas(&events), 200);
+            let result = apply_chunk(&tx, &configuration_deltas(&events));
             assert!(result.is_err(), "the MissingRow must surface as Err");
             drop(tx); // ← rollback.
             result.err()
         };
         let _ = err;
 
-        // (a) The stamp stayed at 100 (the 200 advance rolled back).
-        assert_eq!(
-            market_stamp(&db),
-            Some(100),
-            "rolled-back chunk's stamp advance must not be durable (restart-safe)",
-        );
-        // (b) The ReserveInitialized-written asset row did NOT land (whole-chunk revert).
+        // The ReserveInitialized-written asset row did NOT land (whole-chunk revert).
         {
             let conn = db.lock();
             let n: i64 = conn
@@ -1467,7 +1305,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_dispatches_scaled_token_mint() {
+    fn apply_canonical_deltas_dispatches_scaled_token_mint() {
         let db = fresh_db();
         seed_collateral_position_with_balance(&db, 1, "0", None);
 
@@ -1486,8 +1324,8 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let report = apply_aave_chunk_writes_on_conn(&tx, 1, &deltas, 9_000).unwrap();
-            assert_eq!(report.deltas.scaled_balance, 1);
+            let report = apply_chunk(&tx, &deltas).unwrap();
+            assert_eq!(report.scaled_balance, 1);
             tx.commit().unwrap();
         }
 
@@ -1502,11 +1340,10 @@ mod tests {
             Some(RAY.to_string()),
             "last_index set to event index (was NULL → first event)"
         );
-        assert_eq!(market_stamp(&db), Some(9_000));
     }
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_dispatches_scaled_token_burn() {
+    fn apply_canonical_deltas_dispatches_scaled_token_burn() {
         let db = fresh_db();
         // Pre-credit with 5 RAY + last_index=RAY, so a burn of -3 RAY leaves 2 RAY.
         seed_collateral_position_with_balance(
@@ -1530,8 +1367,8 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let report = apply_aave_chunk_writes_on_conn(&tx, 1, &deltas, 10_000).unwrap();
-            assert_eq!(report.deltas.scaled_balance, 1);
+            let report = apply_chunk(&tx, &deltas).unwrap();
+            assert_eq!(report.scaled_balance, 1);
             tx.commit().unwrap();
         }
 
@@ -1544,7 +1381,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_dispatches_scaled_token_transfer() {
+    fn apply_canonical_deltas_dispatches_scaled_token_transfer() {
         let db = fresh_db();
         // Seed two collateral positions: from (id=1, balance=5 RAY) + to (id=2, balance=0).
         seed_collateral_position_with_balance(
@@ -1593,8 +1430,8 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let report = apply_aave_chunk_writes_on_conn(&tx, 1, &deltas, 11_000).unwrap();
-            assert_eq!(report.deltas.scaled_transfer, 1);
+            let report = apply_chunk(&tx, &deltas).unwrap();
+            assert_eq!(report.scaled_transfer, 1);
             tx.commit().unwrap();
         }
 
@@ -1630,7 +1467,7 @@ mod tests {
     /// `to_position_id: None` when `to_addr == ZERO_ADDRESS`, and the apply fn
     /// skips the recipient write.
     #[test]
-    fn apply_aave_chunk_writes_on_conn_skips_zero_address_recipient_leg() {
+    fn apply_canonical_deltas_skips_zero_address_recipient_leg() {
         let db = fresh_db();
         // Seed only the SENDER (id=1, balance=5 RAY). The recipient position
         // is intentionally absent — the test asserts the apply path does NOT
@@ -1660,8 +1497,8 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let report = apply_aave_chunk_writes_on_conn(&tx, 1, &deltas, 11_000).unwrap();
-            assert_eq!(report.deltas.scaled_transfer, 1);
+            let report = apply_chunk(&tx, &deltas).unwrap();
+            assert_eq!(report.scaled_transfer, 1);
             tx.commit().unwrap();
         }
 
@@ -1694,7 +1531,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_last_index_max_with_prev() {
+    fn apply_canonical_deltas_last_index_max_with_prev() {
         // An incoming event with a LOWER index than the position's current
         // last_index must NOT clobber it (the max-with-prev guard).
         let db = fresh_db();
@@ -1720,7 +1557,7 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            apply_aave_chunk_writes_on_conn(&tx, 1, &deltas, 12_000).unwrap();
+            apply_chunk(&tx, &deltas).unwrap();
             tx.commit().unwrap();
         }
 
@@ -1733,7 +1570,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_rolls_back_scaled_token_on_missing_position() {
+    fn apply_canonical_deltas_rolls_back_scaled_token_on_missing_position() {
         // A ScaledTokenMint targeting a non-existent position_id → MissingRow
         // → whole-chunk revert. We pair it with a valid asset row-creating
         // ReserveInitialized event to verify the rollback is all-or-nothing.
@@ -1766,23 +1603,15 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let result = apply_aave_chunk_writes_on_conn(
+            let result = apply_chunk(
                 &tx,
-                1,
                 &[configuration_deltas(&events), deltas.clone()].concat(),
-                13_000,
             );
             assert!(result.is_err(), "missing-position chunk must fail");
             // Don't commit — the dropped tx rolls back.
         }
 
-        // (a) The stamp stayed at the seed value (None).
-        assert_eq!(
-            market_stamp(&db),
-            None,
-            "rolled-back chunk's stamp must not land"
-        );
-        // (b) The ReserveInitialized-written asset row did NOT land.
+        // The ReserveInitialized-written asset row did NOT land.
         let n: i64 = {
             let conn = db.lock();
             conn.query_row(
@@ -1796,7 +1625,7 @@ mod tests {
             n, 0,
             "rolled-back chunk's asset-row creation must not be durable"
         );
-        // (c) The collateral position's balance is still '0' (no mint landed).
+        // The collateral position's balance is still '0' (no mint landed).
         let (balance, _) = position_state(&db, 1);
         assert_eq!(balance, "0", "rolled-back chunk's mint must not be durable");
     }
@@ -1804,7 +1633,7 @@ mod tests {
     // ── GHO + stkAAVE + Rewards apply fns ──────────
 
     /// Seed a bare `aave_v3_users` row at `user_id` (in market 1) with the
-    /// Aave-writer seeding defaults (`e_mode=0`, `gho_discount=0`, `stk_aave_balance=NULL`).
+    /// The seeding defaults (`e_mode=0`, `gho_discount=0`, `stk_aave_balance=NULL`).
     /// Lighter than `seed_collateral_position_with_balance` (no erc20/asset
     /// parents) — the GHO/stkAAVE tests don't need them.
     fn seed_aave_v3_user(db: &DegenbotDb, user_id: i64) {
@@ -1875,7 +1704,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_dispatches_gho_discount_percent_updated() {
+    fn apply_canonical_deltas_dispatches_gho_discount_percent_updated() {
         let db = fresh_db();
         seed_aave_v3_user(&db, 1);
 
@@ -1886,20 +1715,17 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let report =
-                apply_aave_chunk_writes_on_conn(&tx, 1, &configuration_deltas(&events), 1_000)
-                    .unwrap();
-            assert_eq!(report.deltas.gho_discount_percent_updated, 1);
+            let report = apply_chunk(&tx, &configuration_deltas(&events)).unwrap();
+            assert_eq!(report.gho_discount_percent_updated, 1);
             tx.commit().unwrap();
         }
 
         let (discount, _) = user_gho_stk_state(&db, 1);
         assert_eq!(discount, 42, "gho_discount set to the new percent");
-        assert_eq!(market_stamp(&db), Some(1_000));
     }
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_dispatches_gho_discount_rate_strategy_updated() {
+    fn apply_canonical_deltas_dispatches_gho_discount_rate_strategy_updated() {
         let db = fresh_db();
         seed_gho_token_row(&db, 1, Some("0xold_strategy"), None);
 
@@ -1910,10 +1736,8 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let report =
-                apply_aave_chunk_writes_on_conn(&tx, 1, &configuration_deltas(&events), 1_000)
-                    .unwrap();
-            assert_eq!(report.deltas.gho_discount_rate_strategy_updated, 1);
+            let report = apply_chunk(&tx, &configuration_deltas(&events)).unwrap();
+            assert_eq!(report.gho_discount_rate_strategy_updated, 1);
             tx.commit().unwrap();
         }
 
@@ -1922,7 +1746,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_dispatches_gho_discount_token_updated() {
+    fn apply_canonical_deltas_dispatches_gho_discount_token_updated() {
         let db = fresh_db();
         seed_gho_token_row(&db, 1, None, Some("0xold_token"));
 
@@ -1934,10 +1758,8 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let report =
-                apply_aave_chunk_writes_on_conn(&tx, 1, &configuration_deltas(&events), 1_000)
-                    .unwrap();
-            assert_eq!(report.deltas.gho_discount_token_updated, 1);
+            let report = apply_chunk(&tx, &configuration_deltas(&events)).unwrap();
+            assert_eq!(report.gho_discount_token_updated, 1);
             tx.commit().unwrap();
         }
 
@@ -1954,7 +1776,7 @@ mod tests {
     /// `stk_aave_balance` stuck at the pre-burn cache value — that event does
     /// not always fire.
     #[test]
-    fn apply_aave_chunk_writes_on_conn_stk_aave_transfer_to_zero_decrements_sender() {
+    fn apply_canonical_deltas_stk_aave_transfer_to_zero_decrements_sender() {
         let db = fresh_db();
         seed_aave_v3_user(&db, 1);
         // Pre-set stk_aave_balance = 9086 (the on-chain-stale cache value at
@@ -1979,10 +1801,8 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let report =
-                apply_aave_chunk_writes_on_conn(&tx, 1, &configuration_deltas(&events), 17_859_255)
-                    .unwrap();
-            assert_eq!(report.deltas.stk_aave_transfer, 1);
+            let report = apply_chunk(&tx, &configuration_deltas(&events)).unwrap();
+            assert_eq!(report.stk_aave_transfer, 1);
             tx.commit().unwrap();
         }
 
@@ -1997,10 +1817,10 @@ mod tests {
     }
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_stk_aave_transfer_from_zero_increments_recipient() {
+    fn apply_canonical_deltas_stk_aave_transfer_from_zero_increments_recipient() {
         let db = fresh_db();
         seed_aave_v3_user(&db, 1);
-        // Pre-set stk_aave_balance = NULL (the Aave-writer default — a never-touched user).
+        // Pre-set stk_aave_balance = NULL (the default — a never-touched user).
 
         // Transfer(0x0 → user) — the mint-from-zero leg (Staked pattern).
         let events = vec![ConfigurationEffect::StkAaveTransfer {
@@ -2011,10 +1831,8 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let report =
-                apply_aave_chunk_writes_on_conn(&tx, 1, &configuration_deltas(&events), 1_000)
-                    .unwrap();
-            assert_eq!(report.deltas.stk_aave_transfer, 1);
+            let report = apply_chunk(&tx, &configuration_deltas(&events)).unwrap();
+            assert_eq!(report.stk_aave_transfer, 1);
             tx.commit().unwrap();
         }
 
@@ -2027,7 +1845,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_stk_aave_transfer_both_zero_is_noop() {
+    fn apply_canonical_deltas_stk_aave_transfer_both_zero_is_noop() {
         let db = fresh_db();
         seed_aave_v3_user(&db, 1);
         // Degenerate Transfer(0x0 → 0x0) — neither side mutated, no error.
@@ -2039,11 +1857,9 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let report =
-                apply_aave_chunk_writes_on_conn(&tx, 1, &configuration_deltas(&events), 5_000)
-                    .unwrap();
+            let report = apply_chunk(&tx, &configuration_deltas(&events)).unwrap();
             assert_eq!(
-                report.deltas.stk_aave_transfer, 1,
+                report.stk_aave_transfer, 1,
                 "the event still counts — no mutation only"
             );
             tx.commit().unwrap();
@@ -2054,7 +1870,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_dispatches_stk_aave_transfer_both_legs() {
+    fn apply_canonical_deltas_dispatches_stk_aave_transfer_both_legs() {
         let db = fresh_db();
         seed_aave_v3_user(&db, 1);
         seed_aave_v3_user(&db, 2);
@@ -2082,10 +1898,8 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let report =
-                apply_aave_chunk_writes_on_conn(&tx, 1, &configuration_deltas(&events), 1_000)
-                    .unwrap();
-            assert_eq!(report.deltas.stk_aave_transfer, 1);
+            let report = apply_chunk(&tx, &configuration_deltas(&events)).unwrap();
+            assert_eq!(report.stk_aave_transfer, 1);
             tx.commit().unwrap();
         }
 
@@ -2096,7 +1910,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_stk_aave_transfer_from_leg_underflow_errors() {
+    fn apply_canonical_deltas_stk_aave_transfer_from_leg_underflow_errors() {
         let db = fresh_db();
         seed_aave_v3_user(&db, 1);
         seed_aave_v3_user(&db, 2);
@@ -2118,8 +1932,7 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let result =
-                apply_aave_chunk_writes_on_conn(&tx, 1, &configuration_deltas(&events), 1_000);
+            let result = apply_chunk(&tx, &configuration_deltas(&events));
             assert!(
                 result.is_err(),
                 "transfer from-leg underflow must error (mirrors Redeem)"
@@ -2139,11 +1952,10 @@ mod tests {
             None,
             "recipient balance untouched on error"
         );
-        assert_eq!(market_stamp(&db), None, "stamp untouched on rollback");
     }
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_dispatches_rewards_claimed_noop() {
+    fn apply_canonical_deltas_dispatches_rewards_claimed_noop() {
         let db = fresh_db();
         seed_aave_v3_user(&db, 1);
 
@@ -2158,19 +1970,16 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let report =
-                apply_aave_chunk_writes_on_conn(&tx, 1, &configuration_deltas(&events), 7_777)
-                    .unwrap();
-            assert_eq!(report.deltas.rewards_claimed, 1, "counter incremented");
+            let report = apply_chunk(&tx, &configuration_deltas(&events)).unwrap();
+            assert_eq!(report.rewards_claimed, 1, "counter incremented");
             tx.commit().unwrap();
         }
 
         // Stamp advances (the no-op still counts as a processed event in the chunk).
-        assert_eq!(market_stamp(&db), Some(7_777));
     }
 
     #[test]
-    fn apply_aave_chunk_writes_on_conn_rolls_back_gho_on_missing_user() {
+    fn apply_canonical_deltas_rolls_back_gho_on_missing_user() {
         // A GhoDiscountPercentUpdated targeting a non-existent user_id →
         // MissingRow → whole-chunk revert. Paired with a valid StkAaveStaked
         // to verify the rollback is all-or-nothing.
@@ -2196,18 +2005,11 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            let result =
-                apply_aave_chunk_writes_on_conn(&tx, 1, &configuration_deltas(&events), 9_000);
+            let result = apply_chunk(&tx, &configuration_deltas(&events));
             assert!(result.is_err(), "missing-user chunk must fail");
         }
 
-        // (a) The stamp stayed at the seed value (None).
-        assert_eq!(
-            market_stamp(&db),
-            None,
-            "rolled-back chunk's stamp must not land"
-        );
-        // (b) The StkAaveStaked write did NOT land.
+        // The StkAaveStaked write did NOT land.
         let (_, stk_balance) = user_gho_stk_state(&db, 1);
         assert_eq!(
             stk_balance, None,

@@ -15,7 +15,7 @@ use std::thread;
 use std::time::Duration;
 
 use alloy::primitives::Address;
-use degenbot_aave::{AaveMarketWriter, RunError};
+use degenbot_aave::RunError;
 use degenbot_cli_core::{
     resolve_aave_deployment, run, AaveCommand, AaveReport, AaveUpdateOutcome, CliContext, CliError,
     Command, DeactivateOutcome, ExitCode, PromptPlan, Prompter,
@@ -619,17 +619,25 @@ fn update_skips_a_market_needing_bootstrap() {
 
 const UNKNOWN_MARKET: &str = "No Such Aave Market";
 
-/// A market another writer holds refuses BOTH arms before either costs a
-/// transport build: the CLI is one of the writers the market's lock excludes,
-/// never a path around it.
+/// A market another writer holds refuses BOTH arms before either's first chain
+/// read: the CLI is one of the writers the market's fences exclude, never a
+/// path around it. The holder is a run's projection writer guard — its shared
+/// global participation excludes the reset's exclusive maintenance hold, and
+/// its scope fence excludes the update run's own acquisition.
 #[test]
 fn the_cli_refuses_a_market_another_writer_holds() {
+    use degenbot_db::sync::{ProjectionId, ProjectionWriterGuard};
+
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());
     seed_market(&db, 1, "Aave Ethereum Market", true, Some(26_130_445));
     seed_user(&db, 1, 1);
-    let holder = AaveMarketWriter::acquire(&db, 1).unwrap();
-    let e = MapEnv::new(BTreeMap::new());
+    let projection = ProjectionId::aave_market(&db, 1).unwrap();
+    let holder = ProjectionWriterGuard::acquire(&db, std::slice::from_ref(&projection)).unwrap();
+    // Both arms build a transport (no I/O) before taking their fences; the
+    // refusal lands before the arm's first chain read, so the endpoint here
+    // never answering is immaterial.
+    let e = env_with_rpc();
 
     let reset = run_aave(
         AaveCommand::Reset {
@@ -650,10 +658,7 @@ fn the_cli_refuses_a_market_another_writer_holds() {
         reset.error()
     );
 
-    // The update arm builds a transport (no I/O) and opens the write handle
-    // before the driver runs; the fence refusal lands before the run's first
-    // chain read, so the endpoint here never answering is immaterial.
-    let update = run_aave(update_command(Some("1000"), false), &db, &env_with_rpc());
+    let update = run_aave(update_command(Some("1000"), false), &db, &e);
     assert_eq!(update.exit_code, ExitCode::Failure);
     assert!(
         matches!(
@@ -869,9 +874,9 @@ fn market_stamp(path: &Path) -> i64 {
 /// The live update path takes the driver's OWN projection fence and no other:
 /// the run is admitted, records its own terminal disposition, and fails only at
 /// its first chain read — the run-scoped binding's `eth_chainId` against the
-/// unreachable endpoint, reported as a typed provider failure. A nested
-/// `AaveMarketWriter` — the SAME advisory path — would have refused this run as
-/// mid-update before any of that, so this is the no-self-conflict proof. A second
+/// unreachable endpoint, reported as a typed provider failure. A second
+/// acquisition of that SAME fence would have refused this run as mid-update
+/// before any of that, so this is the no-self-conflict proof. A second
 /// identical run proves the first released the fence.
 #[test]
 fn the_live_update_path_takes_its_own_fence_without_conflicting_with_itself() {

@@ -5,15 +5,16 @@
 //!   [`deactivate_aave_market`] row flip.
 //! - `aave update` — the active-market walk over the forward-only
 //!   [`run_aave_backfill_on_db`] driver, with the post-run zero-balance
-//!   cleanup and the opt-in completion backup. The arm never acquires
-//!   [`AaveMarketWriter`] for an update: the driver's own projection fence is
-//!   that advisory path, so a nested acquisition would refuse itself.
+//!   cleanup and the opt-in completion backup. The arm takes no fence of its
+//!   own: the driver's projection fence is that advisory path, so a nested
+//!   acquisition would refuse itself.
 //! - `aave position show` — the market/user scalar row reads over the
 //!   `degenbot-db::aave` read surface.
 //! - `aave reset` — the market-scoped purge and the cold-boot substrate
-//!   re-seed committed in ONE transaction through the market-reset module,
-//!   so the NEXT update run takes the cold-boot path an empty database
-//!   takes.
+//!   re-seed committed in ONE transaction through the market-reset capability
+//!   (which owns the exclusive global maintenance fence, so no reader, preview,
+//!   or run is active while it writes), so the NEXT update run takes the
+//!   cold-boot path an empty database takes.
 //! - `aave digest` — one market's completed-market record: per-table row
 //!   counts + digests over the market tables, rendered as the manifest
 //!   JSON a drive pins.
@@ -23,8 +24,8 @@ use std::sync::Arc;
 use alloy::primitives::{address, Address};
 use degenbot_aave::updater::verify::cleanup_zero_balance_positions_on_conn;
 use degenbot_aave::{
-    activate_aave_market, deactivate_aave_market, run_aave_backfill_on_db, AaveBackfillReport,
-    AaveMarketWriter, BackfillSpec, MarketReset, NoProgress, RunError, VerifyPolicy,
+    activate_aave_market, deactivate_aave_market, reset_aave_market, run_aave_backfill_on_db,
+    AaveBackfillReport, BackfillSpec, MarketReset, NoProgress, RunError, VerifyPolicy,
 };
 use degenbot_db::sync::{StopReason, SyncError};
 use degenbot_db::{
@@ -541,13 +542,13 @@ fn acquisition_ms() -> Result<i64, CliError> {
 ///
 /// Resolves the market by name, defaulting to the shipped deployment's market
 /// when none is given; reads and prints the purge's per-relation counts as the
-/// plan, then — under the market's writer lock — purges the market and
-/// re-seeds its cold-boot substrate in ONE transaction
-/// ([`AaveMarketWriter::reset_to_cold_boot`]): the purge and the activate
-/// seam's completion commit together, so nothing can land between them. The
-/// report renders the facts that transaction read back. No update run here: the
-/// command returns in seconds, and the next `aave update` takes the cold-boot
-/// path from the stamped cursor.
+/// plan, then — under the database's exclusive maintenance fence — purges the
+/// market and re-seeds its cold-boot substrate in ONE transaction
+/// ([`reset_aave_market`]): the
+/// purge and the activate seam's completion commit together, so nothing can
+/// land between them. The report renders the facts that transaction read back.
+/// No update run here: the command returns in seconds, and the next
+/// `aave update` takes the cold-boot path from the stamped cursor.
 fn reset(
     ctx: &CliContext<'_>,
     _cancel: &CancelHandle,
@@ -605,11 +606,6 @@ fn reset(
         });
     }
 
-    // The market's ONE writer: held from here through the reset transaction, so
-    // no reset or update of this market anywhere (this CLI, the PyO3 seam, a
-    // Rust consumer) can interleave a purge with a re-seed or a chunk with it.
-    let writer = acquire_market_writer(&database_path, market.id)?;
-
     // The module's activation RPC needs a live transport; the shipped
     // deployment constants supply the two addresses it reads (the on-chain
     // market name + the GHO token's metadata). The build is the same thin
@@ -623,21 +619,23 @@ fn reset(
         Err(cli_err) => return Err(cli_err),
     };
 
-    // ONE open + ONE transaction: the writer purges the market and re-seeds
-    // its cold-boot substrate on this same transaction — the rewind block is
-    // the shipped deployment's bootstrap block, where `aave activate` stamps a
-    // fresh market — and returns the facts it read back from it. A single
-    // commit is what removes the old kill-between-transactions window; a
-    // failure drops the transaction and the database stays byte-identical. The
-    // counts are read on this transaction ahead of the write, so they are the
-    // rows the purge removes.
-    let MarketReset { removed, facts } = writer
-        .reset_to_cold_boot(
-            &deployment.pool_address_provider.to_checksum(None),
-            &deployment.gho_token_address.to_checksum(None),
-            &provider,
-        )
-        .map_err(map_run_error)?;
+    // ONE capability + ONE transaction: it takes the exclusive global
+    // maintenance fence, purges the market and re-seeds its cold-boot substrate
+    // on one transaction — the rewind block is the shipped
+    // deployment's bootstrap block, where `aave activate` stamps a fresh
+    // market — and returns the facts it read back from it. A single commit is
+    // what removes the old kill-between-transactions window; a failure drops
+    // the transaction and the database stays byte-identical. The counts are
+    // read on this transaction ahead of the write, so they are the rows the
+    // purge removes. Both fences are released when the capability returns.
+    let MarketReset { removed, facts } = reset_aave_market(
+        &database_path,
+        market.id,
+        &deployment.pool_address_provider.to_checksum(None),
+        &deployment.gho_token_address.to_checksum(None),
+        &provider,
+    )
+    .map_err(|error| map_market_run_error(error, market.id))?;
     tracing::info!(
         chain_id,
         market_id = market.id,
@@ -660,49 +658,23 @@ fn reset(
     })
 }
 
-/// Take `market_id`'s writer for `database_path`.
+/// The Aave run's CLI face.
 ///
-/// Only the reset arm takes it: an update runs under the forward-only driver's
-/// own projection fence, which is this same advisory path, so acquiring this
-/// writer around an update would refuse itself.
-fn acquire_market_writer(
-    database_path: &std::path::Path,
-    market_id: i64,
-) -> Result<AaveMarketWriter, CliError> {
-    AaveMarketWriter::acquire(database_path, market_id).map_err(map_run_error)
-}
-
-/// The core run error's CLI face: a market another writer holds is the
-/// operator-facing mid-update refusal (the writer's lock path included),
-/// everything else stays the wrapped core failure.
-fn map_run_error(err: RunError) -> CliError {
+/// The driver resolves its own target, so a target refusal arrives wrapped here
+/// and keeps the console's typed target arm (its variant, message, and exit
+/// code) rather than becoming an opaque core failure. A held fence — a run's
+/// projection fence for the update arm, or the exclusive global maintenance
+/// fence for the reset arm — is the operator-facing mid-update refusal, named
+/// with this market and the held lock path.
+fn map_market_run_error(err: RunError, market_id: i64) -> CliError {
     match err {
-        RunError::MarketHeld {
-            market_id,
-            lock_path,
-        } => CliError::AaveMarketMidUpdate {
+        RunError::Target(error) => CliError::from(error),
+        RunError::Sync(SyncError::MarketHeld { lock_path, .. })
+        | RunError::Db(DbError::MaintenanceHeld { lock_path }) => CliError::AaveMarketMidUpdate {
             market_id,
             lock_path,
         },
         other => CliError::AaveUpdate(other),
-    }
-}
-
-/// The backfill run's CLI face.
-///
-/// The driver resolves its own target, so a target refusal arrives wrapped here
-/// and keeps the console's typed target arm (its variant, message, and exit
-/// code) rather than becoming an opaque core failure; a projection fence another
-/// writer holds is the same operator-facing mid-update refusal the legacy
-/// writer's lock raised, named with this run's market.
-fn map_market_run_error(err: RunError, market_id: i64) -> CliError {
-    match err {
-        RunError::Target(error) => CliError::from(error),
-        RunError::Sync(SyncError::MarketHeld { lock_path, .. }) => CliError::AaveMarketMidUpdate {
-            market_id,
-            lock_path,
-        },
-        other => map_run_error(other),
     }
 }
 

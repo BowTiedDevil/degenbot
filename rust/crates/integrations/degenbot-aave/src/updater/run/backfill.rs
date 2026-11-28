@@ -5,14 +5,14 @@
 //! [`BackfillWriter`], decides the run's startup mode from the STORED cursor
 //! origin before any target comparison, takes the authoritative latest/finalized
 //! observation that wins any preview disagreement, bootstraps the market's
-//! cold-boot substrate when it is missing, and then drives the legacy
+//! cold-boot substrate when it is missing, and then drives the shared
 //! fetch/evidence/seed/resolve/verify pipeline chunk by chunk. Every chunk
 //! commits through [`BackfillChunkTx`], whose one transaction carries the
 //! protocol's relational apply, the authoritative cursor triple, the registry
 //! mirror, and the fence reconciliation.
 //!
-//! What this driver deliberately does NOT do is the legacy loop's durability
-//! work: there is no journal, no checkpoint, no global anchor, no reorg restore
+//! What this driver deliberately does NOT do is the journaled pipeline's
+//! durability work: there is no journal, no checkpoint, no global anchor, no reorg restore
 //! or replay, and no separate market stamp. Backfill's recovery contract is
 //! detect-and-reset (ADR-111 D4), and its completeness claim is the numeric
 //! cursor plus one terminal hash (ADR-111 D3).
@@ -20,9 +20,8 @@
 //! The module is the SUPPORTED Rust entry point ([`BackfillSpec`],
 //! [`AaveBackfillReport`], [`run_aave_backfill_on_db`]) and the LIVE pipeline:
 //! the console's `aave update` arm and the `PyO3` `run_aave_update` seam call it
-//! directly, and the cross-chunk equivalence oracle drives the same surface instead
-//! of a test-only hook. The legacy driver remains only for its own replay suites
-//! until the retirement card removes it.
+//! directly, and the cross-chunk equivalence oracle drives the same surface
+//! instead of a test-only hook.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,7 +49,6 @@ use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 use super::activate::ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK;
 use super::fetch::{bootstrap_pool_contracts, build_fetch_spec};
 use super::process::{self, ChunkScope, ChunkStage, PreparedChunk};
-use super::resolver::ProjectionEvidence;
 use super::{AaveChunkProgress, ProgressSink, RunError, VerifyPolicy};
 use crate::aave_fetch::AaveFetchSpec;
 
@@ -128,9 +126,8 @@ pub struct AaveBackfillReport {
 }
 
 /// Run one forward-only backfill over an already-open handle. The sync entry
-/// point: ONE `block_on` of the process-wide shared runtime, exactly as the
-/// legacy entry point does, so the fleet's bare worker threads poll the whole
-/// driver future on their own thread.
+/// point: ONE `block_on` of the process-wide shared runtime, so the fleet's bare
+/// worker threads poll the whole driver future on their own thread.
 ///
 /// # Errors
 ///
@@ -382,8 +379,8 @@ impl BackfillFlow<'_> {
         // The endpoint's chain is a proved fact by now (the stored claim's anchor, or
         // the market row's own chain), so the run binds it ONCE before any chunk work:
         // every later lineage and evidence read inherits that observation instead of
-        // asking the node for its chain id per header (ADR-111 D2). Placement is the
-        // legacy driver's — after the startup check, before the first fetch — so a
+        // asking the node for its chain id per header (ADR-111 D2). Placement is
+        // deliberate — after the startup check, before the first fetch — so a
         // cold-boot run cancelled above still issues no RPC.
         self.provider.bind_to_chain(self.chain).await?;
         let (target, observations) = self.concrete_target().await?;
@@ -658,7 +655,6 @@ impl BackfillFlow<'_> {
             fence_terminal: true,
             is_final,
             verify: self.verify,
-            evidence: ProjectionEvidence::JournalFree,
         }
     }
 

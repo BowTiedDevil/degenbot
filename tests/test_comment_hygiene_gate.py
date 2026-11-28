@@ -19,6 +19,10 @@ path:
     and bare six-character tokens.
   * `test_legitimate_prose_passes` pins the shapes the patterns must not trip on.
   * `test_the_scan_scope_is_the_index_not_the_working_tree` proves the population.
+  * `test_a_worktree_deletion_does_not_fail_the_gate` pins the deletion edge: an
+    indexed path whose worktree file is gone is dropped before the scan, while a
+    staged violation still fails. `test_an_all_deleted_index_refuses_rather_than_walking_the_tree`
+    pins the boundary — no surviving path refuses instead of walking the directory.
   * `test_the_trigger_covers_every_scanned_file_class` reconciles the registry
     trigger, the rendered hook line and the script's own enumeration.
   * `test_the_committed_tree_is_clean` runs the real gate over the real tree.
@@ -239,6 +243,12 @@ def _git_fixture(tmp_path: Path) -> Path:
     (repo / "src" / "lib.rs").write_text("// nothing to see here\n", encoding="utf-8")
     subprocess.run(["git", "init", "-q", str(repo)], check=True)  # ruff: ignore[subprocess-without-shell-equals-true]
     subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    _commit(repo, "probe fixture")
+    return repo
+
+
+def _commit(repo: Path, message: str) -> None:
+    """Commit `repo`'s index under a throwaway identity."""
     subprocess.run(
         [
             "git",
@@ -250,11 +260,10 @@ def _git_fixture(tmp_path: Path) -> Path:
             "user.name=probe",
             "commit",
             "-qm",
-            "probe fixture",
+            message,
         ],
         check=True,
     )
-    return repo
 
 
 def _run_in_repo(repo: Path) -> subprocess.CompletedProcess[str]:
@@ -293,6 +302,41 @@ def test_the_scan_scope_is_the_index_not_the_working_tree(tmp_path: Path) -> Non
     assert gate.pass_filenames is False
     assert gate.data == ()
     assert "git ls-files -z --cached" in _HOOK.read_text(encoding="utf-8")
+
+
+def test_a_worktree_deletion_does_not_fail_the_gate(tmp_path: Path) -> None:
+    """An indexed path deleted from the worktree is dropped, not handed to rg."""
+    repo = _git_fixture(tmp_path)
+    (repo / "src" / "survivor.rs").write_text("// nothing to see here\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    _commit(repo, "add a surviving file")
+
+    (repo / "src" / "lib.rs").unlink()
+
+    deleted = _run_in_repo(repo)
+    assert deleted.returncode == 0, deleted.stderr
+
+    violating = repo / "src" / "in_progress.rs"
+    violating.write_text("// er" + f"go {_ID}\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", str(violating)], check=True)
+
+    staged = _run_in_repo(repo)
+    assert staged.returncode == 1, staged.stderr
+    assert "in_progress.rs" in staged.stderr, staged.stderr
+
+
+def test_an_all_deleted_index_refuses_rather_than_walking_the_tree(tmp_path: Path) -> None:
+    """No surviving indexed path is an empty scope, never a directory walk."""
+    repo = _git_fixture(tmp_path)
+    (repo / "src" / "lib.rs").unlink()
+    untracked = repo / "untracked.rs"
+    untracked.write_text("// er" + f"go {_ID}\n", encoding="utf-8")
+
+    result = _run_in_repo(repo)
+
+    assert result.returncode == 1, result.stderr
+    assert "empty scope" in result.stderr, result.stderr
+    assert "untracked.rs" not in result.stderr, result.stderr
 
 
 def _scanned_classes() -> tuple[str, ...]:

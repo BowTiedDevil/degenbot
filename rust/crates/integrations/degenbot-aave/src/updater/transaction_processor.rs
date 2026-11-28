@@ -49,10 +49,9 @@
 //! Moving reduction behind [`OperationReducer`] is an INTERFACE refactor with no
 //! storage-format change. Every delta the reducer emits is the
 //! [`CanonicalDelta`] the pre-reducer dispatch produced: same source position,
-//! same generation, same effect bytes. [`crate::projection::DELTA_ENCODING_VERSION`]
-//! is unchanged because the journal, checkpoint, and recovery vocabularies are
-//! unchanged, so an upgraded deployment replays, checkpoints, and recovers
-//! byte-identically and needs no data migration.
+//! same generation, same effect bytes, so
+//! [`crate::projection::DELTA_ENCODING_VERSION`] is unchanged and no stored
+//! delta needs migration.
 
 use crate::gho_processor::{GhoProcessorError, UnifiedGhoProcessor};
 use crate::operations::{

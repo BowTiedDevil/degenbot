@@ -15,8 +15,9 @@
 //!   crate's updater maintains, so a session can read one account's position
 //!   without the engine depending on this integration.
 //!
-//! The updater is the standalone-Rust `aave_update` core: exact-read resolution
-//! plus the transactional apply (mirroring `degenbot-pool-updater`'s chunk loop).
+//! The updater is the standalone-Rust Aave V3 forward backfill: exact-read
+//! resolution plus the transactional apply (mirroring
+//! `degenbot-pool-updater`'s chunk loop).
 //!
 //! # The chunk-boundary commit invariant (inviolable)
 //!
@@ -32,44 +33,41 @@
 //! (the whole point)
 //!
 //! ONE `rusqlite::Connection`, ONE `Transaction` per chunk. Every apply of a
-//! chunk goes through [`apply_aave_chunk_writes_on_conn`] on ONE borrowed
-//! `Connection` (the caller's `Transaction` derefs to one) + the caller's
-//! `Transaction::commit` / drop-rollback is the single point of durability.
-//! Any `?` early-return (a `UNIQUE` violation, a decode failure, ...) leaves
-//! the caller's `Transaction` uncommitted → it drops → the whole chunk
-//! reverts → `last_update_block` unchanged → a restart re-processes the chunk
+//! chunk goes through [`updater::apply_canonical_deltas_on_conn`] on ONE
+//! borrowed `Connection` (the caller's `Transaction` derefs to one) + the
+//! caller's `Transaction::commit` / drop-rollback is the single point of
+//! durability. Any `?` early-return (a `UNIQUE` violation, a decode failure,
+//! ...) leaves the caller's `Transaction` uncommitted → it drops → the whole
+//! chunk reverts → the cursor is unchanged → a restart re-processes the chunk
 //! clean (no skipped blocks, no partial commit).
 //!
-//! # Why this design (the two-writer hazard it fixes)
+//! # Why this design (the one-writer invariant it fixes)
 //!
-//! The earlier per-`#[pyfunction]` `PyO3` seam (the `db_get_or_create_*` /
-//! `db_apply_*` pyfunctions in `degenbot-python/src/db/aave.rs`) opened
-//! `DegenbotDb::open_for_writes(database_path)` PER CALL + committed
-//! immediately on its OWN connection. That was a SECOND writer on the `SQLite`
-//! file while the `aave_update` driver's `SQLAlchemy` `Session` held an open
-//! mid-chunk write transaction (pending ORM flushes) — empirically proven to
-//! silently corrupt: wrong-row re-fetch via the `SQLAlchemy` identity-map,
-//! silently-lost ORM writes, no `SQLITE_BUSY` serialization. The "one
-//! state owner" invariant was violated.
+//! An earlier per-`#[pyfunction]` seam opened a SECOND writeable handle per
+//! call and committed on its OWN connection while a chunk's write transaction
+//! was open on the same file — empirically proven to silently corrupt (a
+//! re-fetch through another handle's view, silently lost writes, no
+//! `SQLITE_BUSY` serialization). The "one state owner" invariant was violated.
 //!
-//! The fix is structural: route the chunk's projection writes through ONE
+//! The fix is structural: the chunk's projection writes travel through ONE
 //! `Transaction` via the `_on_conn` variants of the `write.rs` apply fns. The
 //! identity rows resolution needs are interned synchronously by the chunk seed
 //! on the caller's connection before that transaction opens, so a rolled-back
 //! chunk leaves only inert rows behind (ADR-105 D4). This crate owns nothing
-//! about the connection lifecycle — the caller (`AaveMarketWriter::update`
-//! orchestrator) opens ONE `DegenbotDb`, loads the seed, begins ONE
-//! `Transaction`, calls [`apply_aave_chunk_writes_on_conn`], and commits.
+//! about the connection lifecycle — the caller
+//! ([`updater::run_aave_backfill_on_db`] through its backfill writer) opens
+//! ONE `DegenbotDb`, and the chunk's capability commits the relational state
+//! and the cursor in one transaction.
 //!
 //! # The TWO roles the [`updater`] module plays
 //!
-//! - **Transactional apply core** ([`updater::apply_aave_chunk_writes_on_conn`]):
-//!   the pure apply loop, callable on any `&Connection`, fixture-tested with
-//!   atomicity round-trip tests.
-//! - **`AaveMarketWriter::update` orchestrator** ([`crate::AaveMarketWriter::update`]): RPC
-//!   fetch + decode into canonical deltas (configuration and operation effects
-//!   alike) + the outer chunk-advance loop over
-//!   the `aave_v3_markets.last_update_block` cursor.
+//! - **Transactional apply core**
+//!   ([`updater::apply_canonical_deltas_on_conn`]): the pure apply loop,
+//!   callable on any `&Connection`, fixture-tested with atomicity round-trip
+//!   tests.
+//! - **The forward backfill driver** ([`updater::run_aave_backfill_on_db`]):
+//!   RPC fetch + decode into canonical deltas (configuration and operation
+//!   effects alike) + the chunk loop over the market's committed cursor.
 //!
 //! No `pyo3` (enforced by `just check-no-pyo3-in-cores`). The `PyO3` seam lives
 //! in `degenbot-python`.
@@ -81,7 +79,6 @@ pub mod analysis;
 // unknown-schema capture is a harness defect that must stop the test, never
 // shrink its coverage.
 pub(crate) mod fixtures;
-pub mod market_writer;
 pub mod percentage_math;
 pub mod positions;
 pub mod updater;
@@ -102,8 +99,8 @@ pub use wad_ray_math::{
 };
 
 // Re-export the updater surface at the crate root so the PyO3 seam +
-// standalone consumers resolve `degenbot_aave::AaveMarketWriter::update` etc. without
-// the `updater::` prefix. The analysis surface is likewise re-exported.
-pub use market_writer::{market_lock_path, AaveMarketWriter, MarketReset};
+// standalone consumers resolve `degenbot_aave::run_aave_backfill_on_db` etc.
+// without the `updater::` prefix. The analysis surface is likewise
+// re-exported.
 pub use positions::AavePositionObserver;
 pub use updater::*;

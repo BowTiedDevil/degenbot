@@ -8,7 +8,7 @@
 //! (`TransactionOperationsParser::amounts_match`), then
 //! emits typed [`Operation`] objects the apply dispatch glue consumes
 //! to construct canonical delta effects and dispatch via
-//! [`crate::run::apply_aave_chunk_writes_on_conn`].
+//! [`crate::run::apply_canonical_deltas_on_conn`].
 //!
 //! This module is the **pure-data contract** the parser fills and the apply
 //! dispatch consumes, including the [`LiquidationPatternContext`] that

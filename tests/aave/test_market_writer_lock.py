@@ -2,11 +2,10 @@
 
 `degenbot._ffi.aave.run_aave_update` runs the forward backfill driver, which
 takes the market's ONE `ProjectionWriterGuard` fence — the same advisory file
-lock the CLI and every Rust consumer take, and the same path `AaveMarketWriter`
-acquires. Python holds a competing `flock` on that exact file here: the
-refusal proves the seam goes through that one fence (so no second writer gets
-in), and the dead RPC endpoint proves the refusal lands before the run's first
-chain read.
+lock the CLI and every Rust consumer take. Python holds a competing `flock` on
+that exact file here: the refusal proves the seam goes through that one fence
+(so no second writer gets in), and the dead RPC endpoint proves the refusal
+lands before the run's first chain read.
 """
 
 from __future__ import annotations
@@ -37,9 +36,10 @@ def _seed_db(db_path: Path) -> None:
 
 def _lock_path(db_path: Path) -> Path:
     """The lock file one (database, market) pair names, exactly as
-    `degenbot_aave::market_lock_path` builds it: a sibling of the database.
+    `degenbot_db::sync::ProjectionId::aave_market` builds it: a sibling of the
+    database.
 
-    The canonical parent directory is what the writer keys on, so the fixture
+    The canonical parent directory is what the scope keys on, so the fixture
     resolves the temp path before naming the file it competes on.
     """
     canonical = db_path.resolve()

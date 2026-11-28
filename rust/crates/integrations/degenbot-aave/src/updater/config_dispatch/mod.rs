@@ -1,5 +1,5 @@
 //! The config-event direct-decode dispatch for the Rust-owned Aave V3 chunk
-//! loop (`AaveMarketWriter::update`).
+//! loop (`run_aave_backfill_on_db`).
 //!
 //! This module owns the orchestrator's per-transaction configuration
 //! handling: loop over a tx's logs, decode each via

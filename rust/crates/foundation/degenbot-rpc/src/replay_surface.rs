@@ -73,7 +73,7 @@ pub struct ReplaySurface {
 pub enum CaptureKind {
     /// `run_pool_update` / `run_pool_update_on_db`.
     PoolUpdate,
-    /// `run_aave_update` / `run_aave_update_on_db`.
+    /// `run_aave_update` / `run_aave_backfill_on_db`.
     AaveUpdate,
 }
 

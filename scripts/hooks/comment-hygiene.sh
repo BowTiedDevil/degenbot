@@ -42,8 +42,15 @@
 # Scope: git's INDEX, not the working tree — the commit being certified contains
 # the index, so a brand-new staged source file is examined while another lane's
 # untracked work-in-progress cannot fail this commit (prek's stash hides tracked
-# dirt but leaves untracked files in place). The scanned classes are the code-ish
-# ones (*.py, *.rs, *.pyi, *.toml, *.yml, *.yaml, *.sh, *.sol) plus the
+# dirt but leaves untracked files in place). The index decides the population; a
+# path it lists whose worktree file is gone — another lane's retirement, a commit
+# that only deletes — is dropped before either pass, because a scanner handed an
+# absent path reports a scan failure, not an empty file; a path that is no longer
+# a regular file is dropped for the same reason, since a directory there would
+# turn the scan into a recursive walk. An index with no surviving path refuses
+# rather than falling back to a directory walk, which would put untracked files
+# back in scope. The scanned classes are the code-ish ones (*.py, *.rs, *.pyi,
+# *.toml, *.yml, *.yaml, *.sh, *.sol) plus the
 # extensionless justfile; the trigger in scripts/gates.toml names the same set and
 # tests/test_comment_hygiene_gate.py reconciles the two. Build recipes (justfile,
 # CI workflows, prek.toml, the root Cargo.toml) carry the same prose a code
@@ -85,9 +92,19 @@ pathspecs+=('justfile' ':(exclude)rust/vendor/**' ':(exclude)tier3-oracle/src*/*
 
 paths=()
 if [ -z "${HCR:-}" ]; then
-  mapfile -d '' -t paths < <(git ls-files -z --cached -- "${pathspecs[@]}")
-  if [ "${#paths[@]}" -eq 0 ]; then
+  indexed=()
+  mapfile -d '' -t indexed < <(git ls-files -z --cached -- "${pathspecs[@]}")
+  if [ "${#indexed[@]}" -eq 0 ]; then
     echo "comment-hygiene: git's index lists no scannable file; refusing to certify an empty scope" >&2
+    exit 1
+  fi
+  for path in "${indexed[@]}"; do
+    if [ -f "$path" ]; then
+      paths+=("$path")
+    fi
+  done
+  if [ "${#paths[@]}" -eq 0 ]; then
+    echo "comment-hygiene: every indexed file is deleted from the worktree; refusing to certify an empty scope" >&2
     exit 1
   fi
 fi

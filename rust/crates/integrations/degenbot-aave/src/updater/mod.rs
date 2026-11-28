@@ -7,8 +7,8 @@
 //!   owns the reduction's per-transaction provider reads; acquisition and
 //!   verification own their own documented reads.
 //! - **The chunk write** (`run::process`, `run::apply`, `projection`): the
-//!   chunk's ONE `rusqlite::Transaction` over the reduction's deltas, journal,
-//!   checkpoint, and cursor. Synchronous and RPC-free.
+//!   chunk's ONE `rusqlite::Transaction` over the reduction's deltas and the
+//!   capability's cursor. Synchronous and RPC-free.
 //!
 //! The chunk-atomicity invariant and the two-writer hazard this structure fixes
 //! are the crate-root docs'. Nothing here owns `pyo3`, `database_path`, or
@@ -55,11 +55,11 @@ pub use protocol_events::{
 };
 pub use revision::{gho_discount_retired, scaled_amount_flooring, RevisionChange, RevisionRange};
 pub use run::{
-    activate_aave_market, activate_aave_market_on_conn, apply_aave_chunk_writes_on_conn,
-    deactivate_aave_market, fetch_activation_metadata_at, run_aave_backfill_on_db,
-    AaveBackfillReport, AaveChunkProgress, AaveUpdateReport, ActivatedMarket, ActivationMetadata,
-    ActivationMetadataError, BackfillSpec, CanonicalDeltaWriteReport, ChunkWriteReport,
-    EvidenceAcquisitionError, MarketResetFacts, NoProgress, ProgressSink, RunError, RunSpec,
+    activate_aave_market, activate_aave_market_on_conn, apply_canonical_deltas_on_conn,
+    deactivate_aave_market, fetch_activation_metadata_at, reset_aave_market,
+    run_aave_backfill_on_db, AaveBackfillReport, AaveChunkProgress, ActivatedMarket,
+    ActivationMetadata, ActivationMetadataError, BackfillSpec, CanonicalDeltaWriteReport,
+    EvidenceAcquisitionError, MarketReset, MarketResetFacts, NoProgress, ProgressSink, RunError,
     VerifyPolicy, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
 };
 pub use transaction_processor::ProcessTxError;

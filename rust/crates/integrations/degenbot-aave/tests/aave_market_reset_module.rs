@@ -1,7 +1,7 @@
-//! The market-reset module through its real interface: a seeded database plus
-//! the cassette transport for the activation RPC, so
-//! [`reset_market_to_cold_boot`] runs purge + activate in ONE transaction and
-//! reports the facts it read back.
+//! The market-reset capability through its real interface: a seeded database
+//! plus the cassette transport for the activation RPC, so
+//! `reset_aave_market` runs purge + activate in ONE transaction under the
+//! database's exclusive maintenance fence and reports the facts it read back.
 //!
 //! The fixtures mirror `aave_market_reset.rs`'s seeded market; the cassette
 //! answers the activation RPC (the head block, `getMarketId()`, and the GHO
@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use degenbot_aave::updater::{MarketResetFacts, RunError};
-use degenbot_aave::{AaveMarketWriter, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK};
+use degenbot_aave::{reset_aave_market, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK};
 use degenbot_db::DegenbotDb;
 use degenbot_rpc::cassette::{
     entry_digest, entry_key, Cassette, CassetteEntry, CassetteProvenance, CassetteResponse,
@@ -169,12 +169,9 @@ fn populated() -> (FixtureDb, i64) {
     (db, market_id)
 }
 
-/// Run the market's reset through its ONE writer and report the facts the
-/// transaction read back.
+/// Run the market's reset and report the facts the transaction read back.
 fn reset(db: &FixtureDb, market_id: i64, provider: &AlloyProvider) -> MarketResetFacts {
-    AaveMarketWriter::acquire(db.path(), market_id)
-        .unwrap()
-        .reset_to_cold_boot(POOL_ADDRESS_PROVIDER, GHO, provider)
+    reset_aave_market(db.path(), market_id, POOL_ADDRESS_PROVIDER, GHO, provider)
         .unwrap()
         .facts
 }
@@ -373,9 +370,7 @@ fn reset_completes_a_bare_inactive_market_and_reports_it() {
     let transport = activation_cassette(MARKET_NAME);
     let provider = transport.as_alloy_provider();
 
-    let facts = AaveMarketWriter::acquire(&path, market_id)
-        .unwrap()
-        .reset_to_cold_boot(POOL_ADDRESS_PROVIDER, GHO, &provider)
+    let facts = reset_aave_market(&path, market_id, POOL_ADDRESS_PROVIDER, GHO, &provider)
         .unwrap()
         .facts;
 
@@ -393,11 +388,9 @@ fn reset_refuses_and_rolls_back_when_the_onchain_name_names_another_row() {
     let transport = activation_cassette("Some Other Market");
     let provider = transport.as_alloy_provider();
 
-    // The writer's transaction is the one that must roll back: the refusal
+    // The reset's transaction is the one that must roll back: the refusal
     // happens before its commit, so the database keeps the warm market.
-    let result = AaveMarketWriter::acquire(db.path(), market_id)
-        .unwrap()
-        .reset_to_cold_boot(POOL_ADDRESS_PROVIDER, GHO, &provider);
+    let result = reset_aave_market(db.path(), market_id, POOL_ADDRESS_PROVIDER, GHO, &provider);
 
     assert!(matches!(result, Err(RunError::Db(_))), "got {result:?}");
 
@@ -425,16 +418,80 @@ fn reset_refuses_and_rolls_back_when_the_onchain_name_names_another_row() {
     );
 }
 
+/// A reset owns the exclusive global maintenance fence, which conflicts with
+/// every participant's shared hold: a run of this market refuses it, a read
+/// participant refuses it, another maintenance operation refuses it, and a
+/// completed reset releases it so a run or a maintenance operation proceeds.
+#[test]
+fn a_reset_excludes_participants_under_the_global_fence_and_releases_it() {
+    use degenbot_db::maintenance::{MaintenanceGuard, ParticipantGuard};
+    use degenbot_db::sync::{ProjectionId, ProjectionWriterGuard};
+    use degenbot_db::DbError;
+
+    let (db, market_id) = populated();
+    let transport = activation_cassette(MARKET_NAME);
+    let provider = transport.as_alloy_provider();
+    let path = db.path();
+    let projection = ProjectionId::aave_market(path, market_id).unwrap();
+
+    // A run of this market holds the shared global participation first, and
+    // the reset's exclusive hold conflicts with it.
+    let run = ProjectionWriterGuard::acquire(path, std::slice::from_ref(&projection)).unwrap();
+    let refused =
+        reset_aave_market(path, market_id, POOL_ADDRESS_PROVIDER, GHO, &provider).unwrap_err();
+    assert!(
+        matches!(refused, RunError::Db(DbError::MaintenanceHeld { .. })),
+        "got {refused:?}"
+    );
+    drop(run);
+    assert_eq!(
+        transport.served_snapshot().served,
+        0,
+        "a refused fence costs no chain read"
+    );
+
+    // A read participant holds the shared global participation, which the
+    // reset's exclusive hold excludes.
+    let participant = ParticipantGuard::acquire(path).unwrap();
+    let refused =
+        reset_aave_market(path, market_id, POOL_ADDRESS_PROVIDER, GHO, &provider).unwrap_err();
+    assert!(
+        matches!(refused, RunError::Db(DbError::MaintenanceHeld { .. })),
+        "got {refused:?}"
+    );
+    drop(participant);
+
+    // Another maintenance operation holds the exclusive global fence.
+    let maintenance = MaintenanceGuard::acquire(path).unwrap();
+    let refused =
+        reset_aave_market(path, market_id, POOL_ADDRESS_PROVIDER, GHO, &provider).unwrap_err();
+    assert!(
+        matches!(refused, RunError::Db(DbError::MaintenanceHeld { .. })),
+        "got {refused:?}"
+    );
+    drop(maintenance);
+    assert_eq!(
+        transport.served_snapshot().served,
+        0,
+        "a refused fence costs no chain read"
+    );
+
+    // The completed reset releases the hold: a run can take the shared
+    // participation its writer guard needs, and maintenance can take the
+    // exclusive one.
+    reset_aave_market(path, market_id, POOL_ADDRESS_PROVIDER, GHO, &provider).unwrap();
+    let run = ProjectionWriterGuard::acquire(path, std::slice::from_ref(&projection)).unwrap();
+    drop(run);
+    MaintenanceGuard::acquire(path).unwrap();
+}
+
 #[test]
 fn reset_of_an_unknown_market_is_a_typed_failure_before_any_rpc() {
     let (db, _market_id) = populated();
     let transport = activation_cassette(MARKET_NAME);
     let provider = transport.as_alloy_provider();
 
-    let err = AaveMarketWriter::acquire(db.path(), 999)
-        .unwrap()
-        .reset_to_cold_boot(POOL_ADDRESS_PROVIDER, GHO, &provider)
-        .unwrap_err();
+    let err = reset_aave_market(db.path(), 999, POOL_ADDRESS_PROVIDER, GHO, &provider).unwrap_err();
     assert!(matches!(err, RunError::MarketNotFound(999)), "got {err:?}");
 
     assert_eq!(

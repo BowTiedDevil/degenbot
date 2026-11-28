@@ -1,5 +1,5 @@
 //! Typed async fetcher wrappers for the Rust-owned Aave V3 chunk loop
-//! (`AaveMarketWriter::update`).
+//! (`run_aave_backfill_on_db`).
 //!
 //! These wrap [`degenbot_rpc::provider::LogFetcher::fetch_logs_chunked`] with
 //! the Aave V3 topic groups for the 7 fetch passes (pool, reserve-init,

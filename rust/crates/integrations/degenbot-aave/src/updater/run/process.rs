@@ -1,7 +1,7 @@
-//! The driver's per-transaction log grouping and chunk write stages. `persist_chunk`
-//! applies resolved deltas before verification; `finalize_chunk` cleans verified
-//! zero-balance rows, journals the resulting projection, and stamps the chunk end.
-//! Resolution lives in `run::resolver`, outside the transaction.
+//! The driver's per-transaction log grouping and chunk write stages.
+//! `persist_chunk` applies resolved deltas before verification, and the chunk's
+//! commit closure cleans the verified zero-balance rows. Resolution lives in
+//! `run::resolver`, outside the transaction.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -10,12 +10,12 @@ use alloy::primitives::{Address, B256};
 use alloy::rpc::types::Log;
 use degenbot_core::canonical_head::{ChainAnchor, TxRef};
 use degenbot_core::updater_telemetry::{UpdaterKind, UpdaterStage};
-use degenbot_db::{CursorAnchor, DegenbotDb, ProjectionCursor, ProjectionUnit};
+use degenbot_db::DegenbotDb;
 use degenbot_rpc::chain_evidence::BlockReads;
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 use rusqlite::Connection;
 
-use super::resolver::{ChunkResolution, ChunkResolver, ProjectionEvidence};
+use super::resolver::{ChunkResolution, ChunkResolver};
 use super::substrate::ChunkSubstrate;
 use super::{AaveChunkProgress, ProgressSink, RunError, VerifyPolicy};
 use crate::updater::aave_fetch::{
@@ -201,88 +201,7 @@ pub(super) fn persist_chunk(
         decode_compute_time: resolution.decode_compute_time,
         apply_time,
         verify_time: Duration::ZERO,
-        projection_cursor: None,
     })
-}
-
-/// Delete verified zero-balance rows, commit the resulting projection state,
-/// and stamp the chunk cursor last.
-///
-/// # Errors
-///
-/// Returns [`RunError::Db`] on any write failure; the caller drops the
-/// transaction, rolling the whole chunk back.
-#[hotpath::measure(label = "aave.apply.finalize")]
-pub(super) fn finalize_chunk(
-    conn: &Connection,
-    resolution: &ChunkResolution,
-    market_id: i64,
-    chain_id: i64,
-    chunk_end: u64,
-    anchor: CursorAnchor,
-) -> Result<Option<ProjectionCursor>, RunError> {
-    cleanup_zero_balances(conn, market_id)?;
-    let projection_cursor = hotpath::measure_block!("aave.apply.projection_journal", {
-        commit_projection_unit_on_conn(
-            conn,
-            market_id,
-            chain_id,
-            chunk_end,
-            anchor,
-            &resolution.deltas,
-            resolution.checkpoint.as_ref(),
-        )
-    })?;
-    let chunk_end_i64 = i64::try_from(chunk_end).unwrap_or(i64::MAX);
-    hotpath::measure_block!("aave.apply.stamp", {
-        DegenbotDb::set_market_last_update_block_on_conn(conn, market_id, chunk_end_i64)
-    })?;
-    Ok(projection_cursor)
-}
-
-/// Journal the chunk's canonical deltas and advance the market's exact cursor
-/// under the caller's transaction (ADR-105 D8).
-///
-/// A chunk that journaled nothing claims no exact anchor: it has no position of
-/// its own to establish or continue, so it leaves the cursor untouched and only
-/// the numeric range claim (the `last_update_block` stamp) advances. A chunk
-/// with deltas commits its journal rows and its exact cursor together.
-///
-/// # Errors
-///
-/// [`degenbot_db::DbError::Projection`] for any refusal — the caller drops the
-/// transaction, so the chunk's state rows, its journal, and its cursor all roll
-/// back.
-pub(super) fn commit_projection_unit_on_conn(
-    conn: &Connection,
-    market_id: i64,
-    chain_id: i64,
-    chunk_end: u64,
-    anchor: CursorAnchor,
-    deltas: &[crate::projection::CanonicalDelta],
-    checkpoint: Option<&crate::projection::CheckpointState>,
-) -> Result<Option<ProjectionCursor>, degenbot_db::DbError> {
-    let entries = hotpath::measure_block!(
-        "aave.journal.encode",
-        crate::projection::journal_entries(deltas)
-    );
-    let anchor = match anchor {
-        CursorAnchor::First { .. } if entries.is_empty() => CursorAnchor::Unchanged,
-        other => other,
-    };
-    let checkpoint = checkpoint
-        .filter(|_| !entries.is_empty())
-        .map(crate::projection::CheckpointState::wire);
-    let unit = ProjectionUnit {
-        market_id,
-        chain_id,
-        encoding_version: crate::projection::DELTA_ENCODING_VERSION,
-        entries: &entries,
-        range_end_block: chunk_end,
-        anchor,
-        checkpoint,
-    };
-    Ok(degenbot_db::write_projection_unit_on_conn(conn, &unit)?)
 }
 
 /// The per-chunk core's outcome: the applied event count, the two stage
@@ -295,7 +214,7 @@ pub(super) struct ChunkCoreReport {
     /// transaction opens: resolution holds no connection and issues no SQL.
     pub(super) decode_compute_time: Duration,
     /// Wall time of the chunk's write stage: the delta apply, the reserve-data
-    /// flush, the zero-balance cleanup, the projection unit, and the stamp.
+    /// flush, and the zero-balance cleanup.
     pub(super) apply_time: Duration,
     /// Wall time of the chunk's pre-commit comparisons (the touched-position
     /// gate and the market-wide gate), measured on the uncommitted rows.
@@ -304,8 +223,7 @@ pub(super) struct ChunkCoreReport {
     /// transaction: the configuration family as it was dispatched, then the
     /// operation family) — the chunk's write product. Each delta states its
     /// exact position, so a consumer can order the stream itself (the replay
-    /// bench and the cross-chunk equality gate read it; a journal consumes it
-    /// later).
+    /// bench and the cross-chunk equality gates read it).
     pub(super) deltas: Vec<crate::projection::CanonicalDelta>,
     /// User addresses touched by ANY event in the chunk (topics[1]/[2] of every
     /// log extracted as addresses — cheap `O(num_logs * 2)` scan). Drives the
@@ -314,8 +232,6 @@ pub(super) struct ChunkCoreReport {
     /// keeps the per-chunk RPC count bounded — multicall3 batching is the
     /// market-wide extension).
     pub(super) touched_user_addresses: HashSet<Address>,
-    /// The market's exact projection cursor after this chunk, when it has one.
-    pub(super) projection_cursor: Option<ProjectionCursor>,
 }
 
 // ── the chunk's read phase, shared by every driver ──
@@ -383,18 +299,13 @@ pub(super) struct ChunkStage<'a> {
     /// chunk — which is why the two travel separately.
     pub(super) run_terminal: ChainAnchor,
     /// Whether this chunk's terminal-height evidence is fenced by
-    /// [`Self::terminal`]. The legacy loop fences only the run's final chunk; a
-    /// backfill run fences every chunk, because every chunk's terminal anchor is
-    /// the cursor it commits.
+    /// [`Self::terminal`]. A chunk's terminal anchor is the cursor it commits, so
+    /// every chunk is fenced, not only the run's last one.
     pub(super) fence_terminal: bool,
     /// Whether this is the run's final chunk (the completion-verification
     /// boundary).
     pub(super) is_final: bool,
     pub(super) verify: VerifyPolicy,
-    /// Whether resolution captures the projection resume state. Backfill keeps
-    /// no journal and no checkpoint, so it captures nothing at all (ADR-111
-    /// D3/D4).
-    pub(super) evidence: ProjectionEvidence,
 }
 
 impl ChunkStage<'_> {
@@ -459,10 +370,7 @@ impl ChunkStage<'_> {
 
         // The chunk's relational seed: its chain facts first, then the complete
         // relational starting point, synchronously and outside any transaction.
-        let mut resolver = match self.evidence {
-            ProjectionEvidence::JournalFree => ChunkResolver::journal_free(),
-            ProjectionEvidence::Journaled => ChunkResolver::new(),
-        };
+        let mut resolver = ChunkResolver::new();
         let seed = if candidates.is_empty() {
             super::seed::ChunkSeed::empty(chain_id)
         } else {

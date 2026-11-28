@@ -52,9 +52,9 @@ pub const ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK: i64 = 16_291_070;
 ///
 /// Returns the market `id`. Pure substrate — NO RPC. The orchestrator
 /// [`activate_aave_market`] fetches the market name + GHO metadata via RPC
-/// then calls this; the market-reset module
-/// ([`reset_market_to_cold_boot`](super::reset_market_to_cold_boot)) reuses
-/// that same fetch, then calls this on the caller's transaction.
+/// then calls this; the market-reset capability
+/// ([`reset_aave_market`](super::reset::reset_aave_market)) reuses that same
+/// fetch, then calls this on its transaction.
 ///
 /// # Errors
 ///
@@ -196,8 +196,8 @@ pub struct ActivatedMarket {
     pub created: bool,
 }
 
-/// Activate (or re-activate) an Aave V3 market — the ONE-TIME seed the chunk
-/// loop's `AaveMarketWriter::update` bootstraps from.
+/// Activate (or re-activate) an Aave V3 market — the ONE-TIME seed the forward
+/// backfill run bootstraps from.
 ///
 /// RPC fetches (`getMarketId()` on the pool address provider + the GHO
 /// token's `name()`/`symbol()`/`decimals()`), then ONE transaction seeds the
@@ -229,7 +229,7 @@ pub struct ActivatedMarket {
 ///
 /// The RPC half runs as ONE future under
 /// `degenbot_core::runtime::get_runtime().block_on` at this entry fn
-/// (mirrors `AaveMarketWriter::update`'s shape). That `block_on` is legal on the bare
+/// (the shape every core entry shares). That `block_on` is legal on the bare
 /// `PyO3` fleet threads + the CLI main thread (no ambient tokio context); it
 /// MUST NOT be called from within ANY `tokio` runtime context — nested
 /// `block_on` panics, the shared runtime included.

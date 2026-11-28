@@ -7,7 +7,7 @@
 //! point (`run_aave_backfill_on_db`) reads, exactly as the console and the `PyO3`
 //! seam do. A capture recorded by the numeric-cursor pipeline never read its own
 //! cursor's block, so a converted arm states that height's identity itself — the
-//! same deliberate synthesis the committed resume artifacts state — and the
+//! same deliberate synthesis the fixture's own span states — and the
 //! authoritative latest/finalized pair the numeric target's post-acquisition
 //! recheck reads.
 
@@ -190,8 +190,7 @@ pub fn with_default_target_ceiling(cassette: &Cassette, target: u64, domain: &st
 /// its PARENT: a capture names a predecessor height it never answered as a height read,
 /// and the chunk's parent-continuity fence compares against that exact hash rather than
 /// against a fresh identity. Only a height neither header names gets the deterministic
-/// synthesis the committed resume artifacts also state for the numeric-cursor pipeline's
-/// unread pre-span block.
+/// synthesis a numeric-cursor pipeline states for its unread pre-span block.
 #[must_use]
 pub fn with_block_chain(cassette: &Cassette, domain: &str, first_block: u64) -> Cassette {
     let named = named_hashes(cassette);
@@ -344,8 +343,8 @@ pub fn recorded_header_hash(cassette: &Cassette, number: u64) -> String {
 /// recorded header at `number` wins, and otherwise the recorded header at
 /// `number + 1` names its own predecessor — the exact hash the chunk's
 /// parent-continuity fence demands of the claim. Only a height neither header
-/// names gets the deterministic identity the committed resume artifacts also state
-/// for a numeric-cursor pipeline's unread pre-span block.
+/// names gets the deterministic identity a numeric-cursor pipeline states for its
+/// unread pre-span block.
 #[must_use]
 pub fn with_cursor_header(cassette: &Cassette, domain: &str, number: u64) -> Cassette {
     let synthesized = |height: u64| {
