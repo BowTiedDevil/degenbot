@@ -1,0 +1,59 @@
+{
+  "fixture": "aave_update_chunk_26130440-26130445",
+  "market_stamp": {
+    "last_update_block": 26130445
+  },
+  "serialization": "degenbot-natural-key/v1",
+  "tables": {
+    "aave_gho_tokens": {
+      "digest": "58356ed2aadb62c61a49557771d3714d241f11b8e2861ae4e5060a0d6abea471",
+      "rows": 1
+    },
+    "aave_v3_asset_configs": {
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "rows": 0
+    },
+    "aave_v3_assets": {
+      "digest": "5ed52dc5d0deeb404aa221a6089c9272515f6e593d1a13db637b64b9c42b5bf1",
+      "rows": 3
+    },
+    "aave_v3_collateral_positions": {
+      "digest": "b0870fe5a3bee7168e03f57d03cd2601c4717da5d2ec079758e5e50a4c6fb94f",
+      "rows": 3
+    },
+    "aave_v3_contracts": {
+      "digest": "eebfebe329583ea723a195a53c06879898115f31807b408b27a9fe80699edb41",
+      "rows": 4
+    },
+    "aave_v3_debt_positions": {
+      "digest": "ab354af6b1e587da3887ac9aaee066fcbaf778de3a5a40a5dc6e18c33b5691c3",
+      "rows": 1
+    },
+    "aave_v3_emode_categories": {
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "rows": 0
+    },
+    "aave_v3_markets": {
+      "digest": "d4a7997ce1a7f814f420debcf0f14a11a65bc900b571fccafeaadda5ba51a899",
+      "rows": 1
+    },
+    "aave_v3_user_collateral_configs": {
+      "digest": "cfb3ef810fe0147f602eae2af7d4142c757764e5d8e2a1846a8d632d333bcba6",
+      "rows": 1
+    },
+    "aave_v3_users": {
+      "digest": "978ef69600ab9675037862b39eea8720d3791c4a4657236594c5df47e3668b93",
+      "rows": 6
+    },
+    "erc20_tokens": {
+      "digest": "2a3830e7f8dccf4d4d627a7d8e2f69f3667c251561704cbd32fc66310bf6abf6",
+      "rows": 10
+    }
+  },
+  "terminal_anchor": {
+    "chain_id": 1,
+    "hash": "0xb32cc8a11b75cc6645f1971eee0ee4eed9cfc7bd360657a80f87d0b7455cebde",
+    "number": 26130445,
+    "parent_hash": "0xc6f9d0f4c34914324086553cd237c930dbf2f944a265d75287578a0625a3a8e5"
+  }
+}

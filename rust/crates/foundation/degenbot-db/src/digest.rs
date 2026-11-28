@@ -40,6 +40,17 @@
 //! Manifests digested under different serialization versions carry
 //! different digest bytes by construction; the manifest's `serialization`
 //! key names the writer whose digests it carries.
+//!
+//! # Natural-key projections (`NATURAL_KEY_SERIALIZATION`)
+//!
+//! A natural-key projection digests one row per logical entity, in an order the
+//! caller's `ORDER BY` states — a surrogate row id appears in neither order nor
+//! content — under the SAME field encoding and row-boundary rule above.
+//! [`encode_field`] and [`digest_encoded_rows`] are that seam: the projection
+//! owns its SQL, and this module owns the bytes it hashes.
+//! [`NATURAL_KEY_SERIALIZATION`] is a version stamp of its own because a
+//! projection's column population and row order are the projection's contract,
+//! not the table's declared layout — the market manifest's stamp cannot name it.
 
 use std::fmt::Write as _;
 
@@ -53,6 +64,12 @@ use crate::error::DbError;
 /// Bump when the canonical serialization changes in a way that changes any
 /// digest byte.
 pub const MARKET_DIGEST_SERIALIZATION: &str = "degenbot-market-digest/v1";
+
+/// The version stamped on a natural-key relational digest artifact (a
+/// projection's row order + content selection, hashed by [`encode_field`] /
+/// [`digest_encoded_rows`]). Bump when a projection's natural key, its content
+/// selection, or the encoding changes any digest byte.
+pub const NATURAL_KEY_SERIALIZATION: &str = "degenbot-natural-key/v1";
 
 /// The ten Aave market tables the completed-market record digests, sorted.
 pub const MARKET_DIGEST_TABLES: [&str; 10] = [
@@ -829,12 +846,12 @@ fn declared_layout(conn: &Connection, table: &str) -> Result<(Vec<String>, Vec<S
     }
     if columns.is_empty() {
         return Err(DbError::MissingRow(format!(
-            "market-digest table {table:?} is not in the schema"
+            "digest table {table:?} is not in the schema"
         )));
     }
     if key.is_empty() {
         return Err(DbError::Decode(format!(
-            "market-digest table {table:?} declares no primary key; the digest row \
+            "digest table {table:?} declares no primary key; the digest row \
              order is undefined"
         )));
     }
@@ -843,7 +860,17 @@ fn declared_layout(conn: &Connection, table: &str) -> Result<(Vec<String>, Vec<S
 }
 
 /// Encode one field under the canonical serialization (see the module docs).
-fn encode_field(
+///
+/// The public seam a natural-key projection builds its rows through: the
+/// projection selects its own columns with `ORDER BY` of its own natural key,
+/// and every field of every row is encoded here — so both digest families share
+/// one escaping and one row-boundary rule instead of a re-implementation.
+///
+/// # Errors
+///
+/// [`DbError::Decode`] for a `REAL`/`BLOB` value (a column kind the
+/// serialization does not define) or TEXT that is not valid UTF-8.
+pub fn encode_field(
     value: ValueRef<'_>,
     table: &str,
     column: &str,
@@ -857,13 +884,13 @@ fn encode_field(
         ValueRef::Text(text) => encode_text(text, table, column, out)?,
         ValueRef::Real(_) => {
             return Err(DbError::Decode(format!(
-                "market-digest table {table} column {column}: REAL values are not \
+                "digest table {table} column {column}: REAL values are not \
                  defined in the canonical serialization"
             )));
         }
         ValueRef::Blob(_) => {
             return Err(DbError::Decode(format!(
-                "market-digest table {table} column {column}: BLOB values are not \
+                "digest table {table} column {column}: BLOB values are not \
                  defined in the canonical serialization"
             )));
         }
@@ -871,12 +898,26 @@ fn encode_field(
     Ok(())
 }
 
+/// SHA-256 of already-encoded rows, lowercase hex: every row is followed by
+/// one `\n` and fed to the hasher, so row boundaries are unambiguous (the
+/// field encoder escapes a bare LF). The empty row set digests the empty
+/// stream.
+#[must_use]
+pub fn digest_encoded_rows(rows: &[String]) -> String {
+    let mut hasher = Sha256::new();
+    for row in rows {
+        hasher.update(row.as_bytes());
+        hasher.update(b"\n");
+    }
+    to_hex(&hasher.finalize())
+}
+
 /// TEXT fields escape the encoding's metacharacters — the backslash first,
 /// so nothing inserted later is itself re-escaped on decode.
 fn encode_text(text: &[u8], table: &str, column: &str, out: &mut String) -> Result<(), DbError> {
     let text = std::str::from_utf8(text).map_err(|_| {
         DbError::Decode(format!(
-            "market-digest table {table} column {column}: TEXT is not valid UTF-8"
+            "digest table {table} column {column}: TEXT is not valid UTF-8"
         ))
     })?;
     for character in text.chars() {
@@ -1025,6 +1066,62 @@ mod tests {
             aave_market_digest(&conn).unwrap()
         };
         assert_ne!(null_digest, empty_digest);
+    }
+
+    #[test]
+    fn the_natural_key_stamp_is_its_own_version() {
+        assert_ne!(
+            NATURAL_KEY_SERIALIZATION, MARKET_DIGEST_SERIALIZATION,
+            "a projection's row order and content selection are not the table's declared layout"
+        );
+    }
+
+    #[test]
+    fn natural_key_row_digests_are_row_bounded_and_deterministic() {
+        let rows = vec!["1|x".to_string(), "2|y".to_string()];
+        assert_eq!(
+            digest_encoded_rows(&rows),
+            digest_encoded_rows(&rows.clone())
+        );
+        assert_eq!(digest_encoded_rows(&[]), to_hex(&Sha256::new().finalize()));
+        assert_eq!(digest_encoded_rows(&rows).len(), 64);
+        // The row boundary is part of the hashed bytes: two rows never encode
+        // like one row of the same text.
+        assert_ne!(
+            digest_encoded_rows(&["1|x2|y".to_string()]),
+            digest_encoded_rows(&rows)
+        );
+    }
+
+    #[test]
+    fn a_natural_key_projection_encodes_fields_through_the_one_encoder() {
+        let encodings: [(&str, &str); 5] = [
+            ("\\N", "a NULL field"),
+            ("", "an empty TEXT field"),
+            ("x\\|y", "an escaped pipe"),
+            ("x\\ny", "an escaped newline"),
+            ("-7", "a negative integer"),
+        ];
+        let values: [ValueRef<'_>; 5] = [
+            ValueRef::Null,
+            ValueRef::Text(b""),
+            ValueRef::Text(b"x|y"),
+            ValueRef::Text(b"x\ny"),
+            ValueRef::Integer(-7),
+        ];
+        for ((expected, what), value) in encodings.into_iter().zip(values) {
+            let mut out = String::new();
+            encode_field(value, "t", "c", &mut out).unwrap();
+            assert_eq!(out, expected, "{what}");
+        }
+        let mut out = String::new();
+        assert!(
+            matches!(
+                encode_field(ValueRef::Real(1.5), "t", "c", &mut out),
+                Err(DbError::Decode(_))
+            ),
+            "REAL is outside the serialization"
+        );
     }
 
     #[test]

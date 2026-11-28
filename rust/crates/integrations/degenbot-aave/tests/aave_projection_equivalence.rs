@@ -49,9 +49,10 @@ use degenbot_aave::AaveMarketWriter;
 use degenbot_core::canonical_head::{ChainAnchor, LogRef, TxRef};
 use degenbot_db::sql_ledger::{dump_tables_golden_json, restore_aave_seed_json};
 use degenbot_db::{
-    read_journal_on_conn, read_latest_checkpoint_on_conn, write_projection_unit_on_conn,
-    CheckpointContract, CheckpointGho, CursorAnchor, DegenbotDb, DeltaJournalEntry,
-    ProjectionCheckpoint, ProjectionCheckpointRow, ProjectionUnit,
+    digest_encoded_rows, encode_field, read_journal_on_conn, read_latest_checkpoint_on_conn,
+    write_projection_unit_on_conn, CheckpointContract, CheckpointGho, CursorAnchor, DbError,
+    DegenbotDb, DeltaJournalEntry, ProjectionCheckpoint, ProjectionCheckpointRow, ProjectionUnit,
+    TableDigest, NATURAL_KEY_SERIALIZATION,
 };
 use degenbot_rpc::cassette::{
     entry_digest, entry_key, read_artifact, verify_cassette_bytes, Cassette, CassetteEntry,
@@ -1318,9 +1319,29 @@ fn run_span(
     Vec<AaveChunkProgress>,
     CassetteReplayTransport,
 ) {
+    let (from, to) = fixture.span();
+    run_span_with(db, db_path, cassette, fixture, to - from + 1, None, verify)
+}
+
+/// The same run driver with the chunking named explicitly: the cross-chunking
+/// arms differ in the commit granularity and in whether the run stops after a
+/// bounded number of committed chunks (the reopened arm's first half).
+fn run_span_with(
+    db: &DegenbotDb,
+    db_path: &Path,
+    cassette: &Cassette,
+    fixture: Fixture,
+    chunk_size: u64,
+    max_chunks: Option<usize>,
+    verify: VerifyPolicy,
+) -> (
+    Result<AaveUpdateReport, RunError>,
+    Vec<AaveChunkProgress>,
+    CassetteReplayTransport,
+) {
     let transport = CassetteReplayTransport::new(cassette.clone());
     let sink = Arc::new(Collector::default());
-    let (from, to) = fixture.span();
+    let (_, to) = fixture.span();
     let result = AaveMarketWriter::acquire(db_path, MARKET_ID)
         .unwrap()
         .update_through(
@@ -1329,13 +1350,13 @@ fn run_span(
                 chain_id: CHAIN_ID,
                 market_id: MARKET_ID,
                 to_block: Some(to),
-                chunk_size: to - from + 1,
+                chunk_size,
                 max_block_range: 10_000,
                 provider: transport.as_alloy_provider(),
                 cancel: Arc::new(AtomicBool::new(false)),
                 progress: sink.clone(),
                 verify,
-                max_chunks: None,
+                max_chunks,
             },
         );
     let chunks = sink.take();
@@ -2017,4 +2038,1587 @@ fn a_one_delta_mutation_fails_with_its_exact_source_position() {
         error.contains(&position_text(source)),
         "the decode refusal names the row's exact source position: {error}"
     );
+}
+
+// ── the natural-key relational oracle (M1.3) ──────────────────────────────
+//
+// The three-path suite above proves the DELTA streams agree. This section pins
+// the other half of the old pipeline: the relational state those streams settle,
+// as a versioned natural-key digest the replacement path must reproduce (plan
+// section 8.2, steps 4-7), plus the cross-chunking arms that prove the state does
+// not depend on the commit granularity.
+//
+// The observer is the existing in-memory stream (AaveChunkProgress.deltas): no
+// second production observer and no journal dependence. The row digests reuse
+// degenbot-db::digest's field encoding and SHA-256, so this suite carries no hash
+// implementation of its own.
+
+/// One natural-key projection: the table it reads, the SQL that projects one row
+/// per logical entity in natural-key order, and the declared columns the
+/// projection leaves out.
+///
+/// A surrogate row id appears in neither the content nor the ordering, so two
+/// runs that assign ids in a different order digest identically. Every surrogate
+/// reference RESOLVES through its natural identity: a market through its
+/// (chain, name) pair, an asset through its underlying token address, an e-mode
+/// category through its `category_id`, and a position through its user's address
+/// and its asset's underlying address.
+struct Projection {
+    table: &'static str,
+    sql: &'static str,
+    /// The declared columns this projection excludes: the surrogate primary key
+    /// every projection drops, plus the run stamps a content hash must not carry
+    /// (the market's and the assets' `last_update_block`, asserted separately).
+    excluded: &'static [&'static str],
+}
+
+const PROJECTIONS: [Projection; 11] = [
+    Projection {
+        table: "erc20_tokens",
+        sql: "SELECT t.chain, t.address, t.name, t.symbol, t.decimals \
+              FROM erc20_tokens t \
+              ORDER BY t.chain, t.address",
+        excluded: &["id"],
+    },
+    Projection {
+        table: "aave_gho_tokens",
+        sql: "SELECT tt.chain, tt.address, tv.address, g.v_gho_discount_rate_strategy, \
+                     g.v_gho_discount_token \
+              FROM aave_gho_tokens g \
+              JOIN erc20_tokens tt ON tt.id = g.token_id \
+              LEFT JOIN erc20_tokens tv ON tv.id = g.v_token_id \
+              ORDER BY tt.chain, tt.address",
+        excluded: &["id"],
+    },
+    Projection {
+        table: "aave_v3_markets",
+        sql: "SELECT m.chain_id, m.name, m.active \
+              FROM aave_v3_markets m \
+              ORDER BY m.chain_id, m.name",
+        excluded: &["id", "last_update_block"],
+    },
+    Projection {
+        table: "aave_v3_assets",
+        sql: "SELECT m.chain_id, m.name, tu.address, ta.address, a.a_token_revision, \
+                     tv.address, a.v_token_revision, e.category_id, a.price_source, \
+                     a.liquidity_index, a.liquidity_rate, a.borrow_index, a.borrow_rate \
+              FROM aave_v3_assets a \
+              JOIN aave_v3_markets m ON m.id = a.market_id \
+              JOIN erc20_tokens tu ON tu.id = a.underlying_asset_id \
+              JOIN erc20_tokens ta ON ta.id = a.a_token_id \
+              JOIN erc20_tokens tv ON tv.id = a.v_token_id \
+              LEFT JOIN aave_v3_emode_categories e ON e.id = a.e_mode_category_id \
+              ORDER BY m.chain_id, m.name, tu.address",
+        excluded: &["id", "last_update_block"],
+    },
+    Projection {
+        table: "aave_v3_asset_configs",
+        sql: "SELECT m.chain_id, m.name, tu.address, ac.ltv, ac.liquidation_threshold, \
+                     ac.liquidation_bonus, e.category_id, ac.borrowing_enabled, \
+                     ac.stable_borrowing_enabled, ac.flash_loan_enabled, ac.isolation_mode, \
+                     ac.borrowable_in_isolation, ac.debt_ceiling \
+              FROM aave_v3_asset_configs ac \
+              JOIN aave_v3_assets a ON a.id = ac.asset_id \
+              JOIN aave_v3_markets m ON m.id = a.market_id \
+              JOIN erc20_tokens tu ON tu.id = a.underlying_asset_id \
+              LEFT JOIN aave_v3_emode_categories e ON e.id = ac.e_mode_category_id \
+              ORDER BY m.chain_id, m.name, tu.address",
+        excluded: &["id"],
+    },
+    Projection {
+        table: "aave_v3_emode_categories",
+        sql: "SELECT m.chain_id, m.name, e.category_id, e.label, e.ltv, \
+                     e.liquidation_threshold, e.liquidation_bonus, e.price_source \
+              FROM aave_v3_emode_categories e \
+              JOIN aave_v3_markets m ON m.id = e.market_id \
+              ORDER BY m.chain_id, m.name, e.category_id",
+        excluded: &["id"],
+    },
+    Projection {
+        table: "aave_v3_users",
+        sql: "SELECT m.chain_id, m.name, u.address, u.e_mode, u.gho_discount, \
+                     u.stk_aave_balance, tic.address, u.isolation_mode_debt \
+              FROM aave_v3_users u \
+              JOIN aave_v3_markets m ON m.id = u.market_id \
+              LEFT JOIN aave_v3_assets ia ON ia.id = u.isolation_mode_collateral_asset_id \
+              LEFT JOIN erc20_tokens tic ON tic.id = ia.underlying_asset_id \
+              ORDER BY m.chain_id, m.name, u.address",
+        excluded: &["id"],
+    },
+    Projection {
+        table: "aave_v3_collateral_positions",
+        sql: "SELECT m.chain_id, m.name, u.address, tu.address, c.balance, c.last_index \
+              FROM aave_v3_collateral_positions c \
+              JOIN aave_v3_users u ON u.id = c.user_id \
+              JOIN aave_v3_markets m ON m.id = u.market_id \
+              JOIN aave_v3_assets a ON a.id = c.asset_id \
+              JOIN erc20_tokens tu ON tu.id = a.underlying_asset_id \
+              ORDER BY m.chain_id, m.name, u.address, tu.address",
+        excluded: &["id"],
+    },
+    Projection {
+        table: "aave_v3_debt_positions",
+        sql: "SELECT m.chain_id, m.name, u.address, tu.address, d.balance, d.last_index \
+              FROM aave_v3_debt_positions d \
+              JOIN aave_v3_users u ON u.id = d.user_id \
+              JOIN aave_v3_markets m ON m.id = u.market_id \
+              JOIN aave_v3_assets a ON a.id = d.asset_id \
+              JOIN erc20_tokens tu ON tu.id = a.underlying_asset_id \
+              ORDER BY m.chain_id, m.name, u.address, tu.address",
+        excluded: &["id"],
+    },
+    Projection {
+        table: "aave_v3_user_collateral_configs",
+        sql: "SELECT m.chain_id, m.name, u.address, tu.address, uc.enabled \
+              FROM aave_v3_user_collateral_configs uc \
+              JOIN aave_v3_users u ON u.id = uc.user_id \
+              JOIN aave_v3_markets m ON m.id = u.market_id \
+              JOIN aave_v3_assets a ON a.id = uc.asset_id \
+              JOIN erc20_tokens tu ON tu.id = a.underlying_asset_id \
+              ORDER BY m.chain_id, m.name, u.address, tu.address",
+        excluded: &["id"],
+    },
+    Projection {
+        table: "aave_v3_contracts",
+        sql: "SELECT m.chain_id, m.name, c.name, c.address, c.revision \
+              FROM aave_v3_contracts c \
+              JOIN aave_v3_markets m ON m.id = c.market_id \
+              ORDER BY m.chain_id, m.name, c.name",
+        excluded: &["id"],
+    },
+];
+
+/// The market stamp carried BESIDE the table digests: the run's own
+/// `aave_v3_markets` cursor, which no table content hash carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MarketStamp {
+    last_update_block: Option<i64>,
+}
+
+/// The run's exact terminal `ChainAnchor`, carried verbatim and separately (plan
+/// section 8.2, step 7): an arm that lands the same state on a different block is
+/// not the same landing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TerminalAnchor {
+    chain_id: u64,
+    number: u64,
+    hash: String,
+    parent_hash: String,
+}
+
+/// One run's natural-key relational landing: the per-table row counts and
+/// digests, the carried market stamp, and the exact terminal anchor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NaturalKeyOracle {
+    fixture: String,
+    terminal: TerminalAnchor,
+    market: MarketStamp,
+    tables: Vec<TableDigest>,
+}
+
+impl NaturalKeyOracle {
+    const fn version() -> &'static str {
+        NATURAL_KEY_SERIALIZATION
+    }
+
+    fn to_json(&self) -> String {
+        let tables: serde_json::Map<String, Value> = self
+            .tables
+            .iter()
+            .map(|table| {
+                (
+                    table.table.clone(),
+                    json!({"digest": table.digest, "rows": table.rows}),
+                )
+            })
+            .collect();
+        let value = json!({
+            "fixture": self.fixture,
+            "market_stamp": {"last_update_block": self.market.last_update_block},
+            "serialization": Self::version(),
+            "tables": tables,
+            "terminal_anchor": {
+                "chain_id": self.terminal.chain_id,
+                "hash": self.terminal.hash,
+                "number": self.terminal.number,
+                "parent_hash": self.terminal.parent_hash,
+            },
+        });
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&canonical_json(value))
+                .expect("the natural-key oracle serializes")
+        )
+    }
+
+    fn load(path: &Path) -> Self {
+        let text_value = std::fs::read_to_string(path).unwrap_or_else(|error| {
+            panic!(
+                "the committed natural-key oracle {} must exist: {error}",
+                path.display()
+            )
+        });
+        let value: Value = serde_json::from_str(&text_value).expect("a natural-key oracle is JSON");
+        assert_eq!(
+            value["serialization"].as_str(),
+            Some(Self::version()),
+            "{}: the oracle names the serialization version it was emitted under",
+            path.display()
+        );
+        let anchor = value["terminal_anchor"]
+            .as_object()
+            .expect("an oracle states its terminal anchor");
+        let tables = value["tables"]
+            .as_object()
+            .expect("an oracle states its table records");
+        let mut records: Vec<TableDigest> = tables
+            .iter()
+            .map(|(name, record)| TableDigest {
+                table: name.clone(),
+                rows: record["rows"]
+                    .as_u64()
+                    .expect("a table record states its row count"),
+                digest: record["digest"]
+                    .as_str()
+                    .expect("a table record states its digest")
+                    .to_string(),
+            })
+            .collect();
+        records.sort_by(|left, right| left.table.cmp(&right.table));
+        Self {
+            fixture: value["fixture"]
+                .as_str()
+                .expect("an oracle states its fixture")
+                .to_string(),
+            terminal: TerminalAnchor {
+                chain_id: anchor["chain_id"]
+                    .as_u64()
+                    .expect("an anchor states its chain"),
+                number: anchor["number"]
+                    .as_u64()
+                    .expect("an anchor states its height"),
+                hash: anchor["hash"]
+                    .as_str()
+                    .expect("an anchor states its hash")
+                    .to_string(),
+                parent_hash: anchor["parent_hash"]
+                    .as_str()
+                    .expect("an anchor states its parent")
+                    .to_string(),
+            },
+            market: MarketStamp {
+                last_update_block: value["market_stamp"]["last_update_block"].as_i64(),
+            },
+            tables: records,
+        }
+    }
+}
+
+/// The projection's SELECT items, in projection order: every item is an
+/// alias-qualified column reference, so the field label is the column name.
+fn select_items(sql: &str) -> Vec<String> {
+    let head = sql
+        .strip_prefix("SELECT ")
+        .expect("a projection states its select list");
+    let list = head
+        .split_once(" FROM ")
+        .expect("a projection selects from exactly one table")
+        .0;
+    list.split(',')
+        .map(|item| {
+            item.trim()
+                .rsplit_once('.')
+                .expect("a projection names its columns by alias")
+                .1
+                .to_string()
+        })
+        .collect()
+}
+
+/// A projection's ORDER BY clause — the natural key, in natural-key order.
+fn order_by(sql: &str) -> &str {
+    sql.split_once(" ORDER BY ")
+        .expect("a projection states its natural key")
+        .1
+}
+
+/// The table's declared columns, in declaration order.
+fn declared_columns(conn: &rusqlite::Connection, table: &str) -> Vec<String> {
+    let mut statement = conn
+        .prepare(&format!("PRAGMA table_info(\"{table}\")"))
+        .unwrap();
+    statement
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+/// One projection's natural-key record: the row count and the SHA-256 of every
+/// row's canonically encoded fields, in the projection's own order.
+fn natural_key_table(
+    conn: &rusqlite::Connection,
+    projection: &Projection,
+) -> Result<TableDigest, DbError> {
+    let columns = select_items(projection.sql);
+    let mut statement = conn.prepare(projection.sql)?;
+    let mut rows = statement.query([])?;
+    let mut encoded: Vec<String> = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut line = String::new();
+        for (index, column) in columns.iter().enumerate() {
+            if index > 0 {
+                line.push('|');
+            }
+            encode_field(row.get_ref(index)?, projection.table, column, &mut line)?;
+        }
+        encoded.push(line);
+    }
+    Ok(TableDigest {
+        table: projection.table.to_string(),
+        rows: u64::try_from(encoded.len()).unwrap_or(u64::MAX),
+        digest: digest_encoded_rows(&encoded),
+    })
+}
+
+fn terminal_anchor(anchor: ChainAnchor) -> TerminalAnchor {
+    TerminalAnchor {
+        chain_id: anchor.chain_id(),
+        number: anchor.number(),
+        hash: hex_of(*anchor.hash()),
+        parent_hash: hex_of(*anchor.parent_hash()),
+    }
+}
+
+/// The market's carried stamp, read from the row the run advanced — never from a
+/// table content hash.
+fn market_stamp_on_conn(conn: &rusqlite::Connection) -> MarketStamp {
+    let last_update_block = conn
+        .query_row(
+            "SELECT last_update_block FROM aave_v3_markets WHERE id = ?1",
+            rusqlite::params![MARKET_ID],
+            |row| row.get::<_, Option<i64>>(0),
+        )
+        .expect("the fixture's market row states its stamp");
+    MarketStamp { last_update_block }
+}
+
+fn natural_key_oracle(
+    db: &DegenbotDb,
+    fixture: Fixture,
+    terminal: ChainAnchor,
+) -> NaturalKeyOracle {
+    let conn = db.lock();
+    let mut tables: Vec<TableDigest> = PROJECTIONS
+        .iter()
+        .map(|projection| {
+            natural_key_table(&conn, projection).unwrap_or_else(|error| {
+                panic!("{}: {} digests: {error}", fixture.id(), projection.table)
+            })
+        })
+        .collect();
+    tables.sort_by(|left, right| left.table.cmp(&right.table));
+    NaturalKeyOracle {
+        fixture: fixture.id().to_string(),
+        terminal: terminal_anchor(terminal),
+        market: market_stamp_on_conn(&conn),
+        tables,
+    }
+}
+
+fn oracle_path(fixture: Fixture) -> PathBuf {
+    repo_root().join(format!(
+        "tests/fixtures/aave_projection/{}.natural-key.json",
+        fixture.id()
+    ))
+}
+
+fn delta_stream_path(fixture: Fixture) -> PathBuf {
+    repo_root().join(format!(
+        "tests/fixtures/sql_goldens/{}.delta-stream.json",
+        fixture.id()
+    ))
+}
+
+/// The oracle's own regeneration switch, deliberately distinct from the resume
+/// artifact's: a re-pin of the relational oracle is a separate reviewed change
+/// from a resume-artifact re-derivation, and neither ever regenerates silently.
+fn oracle_regen_requested() -> bool {
+    std::env::var("REGENERATE_BACKFILL_ORACLE").is_ok_and(|value| value != "0")
+}
+
+fn check_or_regen_oracle(name: &str, produced: &str, path: &Path) {
+    if oracle_regen_requested() {
+        std::fs::write(path, produced)
+            .unwrap_or_else(|e| panic!("write the regenerated {name} at {}: {e}", path.display()));
+        eprintln!("regenerated {name} at {}", path.display());
+    } else {
+        let committed = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("the committed {name} {} must exist: {e}", path.display()));
+        assert_eq!(
+            produced, committed,
+            "{name} drift: the natural-key oracle must be byte-identical to the committed \
+             one; re-run with REGENERATE_BACKFILL_ORACLE=1 after reviewing the change"
+        );
+    }
+}
+
+/// A run's chunks' canonical delta stream, encoded the committed goldens' way
+/// (one encoded delta per line, terminated by a single dot).
+fn encoded_stream(chunks: &[AaveChunkProgress]) -> String {
+    let encoded: Vec<String> = chunks
+        .iter()
+        .flat_map(|chunk| chunk.deltas.iter().map(CanonicalDelta::encode))
+        .collect();
+    format!("{}.\n", encoded.join("\n"))
+}
+
+fn committed_delta_stream(fixture: Fixture) -> String {
+    let path = delta_stream_path(fixture);
+    std::fs::read_to_string(&path).unwrap_or_else(|error| {
+        panic!(
+            "the committed stream {} must exist: {error}",
+            path.display()
+        )
+    })
+}
+
+/// Old-pipeline surrogate-identity drift, and the DIAGNOSTIC that isolates it.
+///
+/// The old encoding names a scaled-token position by its SETTLED SURROGATE ROW ID
+/// (`scaled-balance{aave_v3_collateral_positions:<id>...}`,
+/// `scaled-transfer{...:<id>->...:<id>}`, `debt-position-reset{<id>}`,
+/// `gho-refresh-discount{<id>}`), and the per-chunk zero-balance cleanup frees and
+/// reuses those ids at every chunk boundary. Two chunkings of the same span
+/// therefore encode one logical position with different integers: the RAW streams
+/// drift apart, and the natural-key row digests are the representation that carries
+/// row identity across chunkings (plan section 8.2, step 5).
+///
+/// This function removes those ids so a test can show the drift is exactly the
+/// surrogate identity and nothing else — every source position, generation, effect
+/// family, and payload value stays compared. It is a DIAGNOSTIC, never an
+/// equivalence claim: no old-pipeline stream equality rests on it.
+fn stream_without_position_row_ids(deltas: &[CanonicalDelta]) -> String {
+    let mut stream = deltas
+        .iter()
+        .map(|delta| without_position_row_ids(&delta.encode()))
+        .collect::<Vec<String>>()
+        .join("\n");
+    stream.push_str(".\n");
+    stream
+}
+
+/// The ordinals at which two encodings of one delta stream differ.
+fn drifted_ordinals(expected: &[CanonicalDelta], produced: &[CanonicalDelta]) -> Vec<usize> {
+    (0..expected.len().min(produced.len()))
+        .filter(|index| expected[*index].encode() != produced[*index].encode())
+        .collect()
+}
+
+/// Remove the integer that follows each position-identity marker in one encoded
+/// delta. Every marker names a position the effect reads or moves; an encoding that
+/// carries no marker leaves the delta untouched, so the diagnostic compares
+/// byte-identically where it can.
+fn without_position_row_ids(encoded: &str) -> String {
+    const MARKERS: [&str; 4] = [
+        "aave_v3_collateral_positions:",
+        "aave_v3_debt_positions:",
+        "debt-position-reset{",
+        "gho-refresh-discount{",
+    ];
+    let mut out = String::with_capacity(encoded.len());
+    let mut rest = encoded;
+    loop {
+        let next = MARKERS
+            .iter()
+            .filter_map(|marker| rest.find(marker).map(|index| (index, *marker)))
+            .min_by_key(|(index, _)| *index);
+        let Some((index, marker)) = next else {
+            out.push_str(rest);
+            return out;
+        };
+        let head = index + marker.len();
+        out.push_str(&rest[..head]);
+        out.push('#');
+        rest = rest[head..].trim_start_matches(|character: char| character.is_ascii_digit());
+    }
+}
+
+/// One run's landing: the in-memory observer's exact encoded delta stream, the
+/// deltas themselves (so a comparison can name the ordinals where two runs' streams
+/// drift), and the relational oracle the same run settled.
+struct Landing {
+    stream: String,
+    deltas: Vec<CanonicalDelta>,
+    oracle: NaturalKeyOracle,
+}
+
+impl Landing {
+    /// The stream with each position's surrogate row id removed — a DIAGNOSTIC,
+    /// never an equivalence claim.
+    fn stream_without_position_row_ids(&self) -> String {
+        stream_without_position_row_ids(&self.deltas)
+    }
+}
+
+fn landing_of(
+    db: &DegenbotDb,
+    chunks: &[AaveChunkProgress],
+    fixture: Fixture,
+    terminal: ChainAnchor,
+) -> Landing {
+    let deltas: Vec<CanonicalDelta> = chunks
+        .iter()
+        .flat_map(|chunk| chunk.deltas.iter().cloned())
+        .collect();
+    Landing {
+        stream: encoded_stream(chunks),
+        deltas,
+        oracle: natural_key_oracle(db, fixture, terminal),
+    }
+}
+
+fn terminal_of(report: &AaveUpdateReport, fixture: Fixture) -> ChainAnchor {
+    report.terminal.unwrap_or_else(|| {
+        panic!(
+            "{}: a run that fetched the span resolves its terminal anchor",
+            fixture.id()
+        )
+    })
+}
+
+/// One fixture's one-chunk landing IS the committed old-pipeline baseline: first
+/// the encoded delta stream (plan step 4), then the relational rows (step 5), with
+/// the market stamp and the terminal anchor carried separately (steps 6-7).
+fn assert_one_chunk_matches_the_committed_oracle(fixture: Fixture) {
+    let dir = TempDir::new().unwrap();
+    let (db, db_path) = fixture.prepare(dir.path(), "oracle");
+    let (result, chunks, _) = run_span(
+        &db,
+        &db_path,
+        &fixture.cassette(),
+        fixture,
+        VerifyPolicy::default(),
+    );
+    let report = result.unwrap_or_else(|error| {
+        panic!(
+            "{}: the one-chunk oracle run commits: {error}",
+            fixture.id()
+        )
+    });
+    assert_eq!(
+        report.chunks_committed,
+        1,
+        "{}: the baseline is one chunk over the whole span",
+        fixture.id()
+    );
+
+    let produced = landing_of(&db, &chunks, fixture, terminal_of(&report, fixture));
+
+    // 4. The encoded canonical delta stream, before any relational state.
+    assert_eq!(
+        produced.stream,
+        committed_delta_stream(fixture),
+        "{}: the in-memory observer's stream must be the committed canonical delta stream",
+        fixture.id()
+    );
+
+    // 5. The natural-key relational rows, machine-emitted and drift-gated.
+    check_or_regen_oracle(
+        &format!("{} natural-key oracle", fixture.id()),
+        &produced.oracle.to_json(),
+        &oracle_path(fixture),
+    );
+    let committed = NaturalKeyOracle::load(&oracle_path(fixture));
+    assert_eq!(
+        produced.oracle,
+        committed,
+        "{}: the one-chunk landing must be the committed natural-key oracle",
+        fixture.id()
+    );
+
+    // 6-7. The stamp and the anchor are carried, not hashed into content.
+    let (_, to) = fixture.span();
+    assert_eq!(
+        committed.market.last_update_block,
+        Some(i64::try_from(to).unwrap()),
+        "{}: the run advances the market stamp to the span end",
+        fixture.id()
+    );
+    assert_eq!(
+        committed.terminal.number,
+        to,
+        "{}: the carried terminal anchor is the span's last block",
+        fixture.id()
+    );
+}
+
+#[test]
+fn the_update_cassette_matches_its_committed_natural_key_oracle() {
+    assert_one_chunk_matches_the_committed_oracle(Fixture::Update);
+}
+
+#[test]
+fn the_config_cassette_matches_its_committed_natural_key_oracle() {
+    assert_one_chunk_matches_the_committed_oracle(Fixture::Config);
+}
+
+#[test]
+fn the_first_mint_cassette_matches_its_committed_natural_key_oracle() {
+    assert_one_chunk_matches_the_committed_oracle(Fixture::FirstMint);
+}
+
+#[test]
+fn the_synthetic_two_refresh_fixture_matches_its_committed_natural_key_oracle() {
+    assert_one_chunk_matches_the_committed_oracle(Fixture::Synthetic);
+}
+
+/// Every projection must state HOW its rows are keyed and WHAT they carry: the
+/// natural key orders by natural identities, no surrogate row id reaches either
+/// the content or the ordering, and every declared column is either projected or
+/// explicitly excluded (so a schema addition cannot silently escape the digest).
+#[test]
+fn natural_key_projections_project_every_column_and_no_surrogate_row_id() {
+    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let conn = db.lock();
+
+    let mut tables: Vec<&str> = PROJECTIONS
+        .iter()
+        .map(|projection| projection.table)
+        .collect();
+    tables.sort_unstable();
+    assert_eq!(
+        tables,
+        vec![
+            "aave_gho_tokens",
+            "aave_v3_asset_configs",
+            "aave_v3_assets",
+            "aave_v3_collateral_positions",
+            "aave_v3_contracts",
+            "aave_v3_debt_positions",
+            "aave_v3_emode_categories",
+            "aave_v3_markets",
+            "aave_v3_user_collateral_configs",
+            "aave_v3_users",
+            "erc20_tokens",
+        ],
+        "the projections cover the market's whole relational family"
+    );
+
+    for projection in &PROJECTIONS {
+        let declared = declared_columns(&conn, projection.table);
+        assert!(
+            projection.excluded.contains(&"id"),
+            "{}: every table's surrogate primary key is excluded",
+            projection.table
+        );
+        for excluded in projection.excluded {
+            assert!(
+                declared.contains(&(*excluded).to_string()),
+                "{}: excluded column {excluded} is a declared column",
+                projection.table
+            );
+        }
+        let stamps: Vec<&str> = projection
+            .excluded
+            .iter()
+            .copied()
+            .filter(|column| *column != "id")
+            .collect();
+        match projection.table {
+            "aave_v3_markets" | "aave_v3_assets" => assert_eq!(
+                stamps,
+                vec!["last_update_block"],
+                "{}: only the run stamp is excluded from content",
+                projection.table
+            ),
+            table => assert!(stamps.is_empty(), "{table}: no stamp column to exclude"),
+        }
+        for column in &declared {
+            if projection.excluded.contains(&column.as_str()) {
+                continue;
+            }
+            assert!(
+                projection.sql.contains(&format!(".{column}")),
+                "{}: column {column} is neither projected nor declared excluded",
+                projection.table
+            );
+        }
+        for item in select_items(projection.sql) {
+            let natural_identity = item == "chain_id" || item == "category_id";
+            assert!(
+                natural_identity || !(item == "id" || item.ends_with("_id")),
+                "{}: {item} is a surrogate reference, not a natural identity",
+                projection.table
+            );
+        }
+        for term in order_by(projection.sql).split(',') {
+            let term = term.trim();
+            let natural_identity = term == "m.chain_id" || term == "e.category_id";
+            assert!(
+                natural_identity || !(term == ".id" || term.ends_with("_id")),
+                "{}: {term} is a surrogate reference, not a natural key",
+                projection.table
+            );
+        }
+    }
+}
+
+/// Every named fixture commits a natural-key oracle, and every oracle names the
+/// same version, the same projection family, and its own span.
+#[test]
+fn every_named_fixture_has_a_committed_natural_key_oracle() {
+    let mut expected: Vec<&str> = PROJECTIONS
+        .iter()
+        .map(|projection| projection.table)
+        .collect();
+    expected.sort_unstable();
+    for fixture in Fixture::ALL {
+        let oracle = NaturalKeyOracle::load(&oracle_path(fixture));
+        assert_eq!(oracle.fixture, fixture.id());
+        let produced: Vec<&str> = oracle
+            .tables
+            .iter()
+            .map(|table| table.table.as_str())
+            .collect();
+        assert_eq!(
+            produced,
+            expected,
+            "{}: the oracle covers every projection",
+            fixture.id()
+        );
+        for table in &oracle.tables {
+            assert_eq!(
+                table.digest.len(),
+                64,
+                "{}: {} digests as lowercase hex",
+                fixture.id(),
+                table.table
+            );
+        }
+        let (_, to) = fixture.span();
+        assert_eq!(oracle.terminal.number, to);
+        assert_eq!(
+            oracle.market.last_update_block,
+            Some(i64::try_from(to).unwrap())
+        );
+    }
+}
+
+// ── the old pipeline at several commit granularities ─────────────────────
+
+/// The EVENT-BEARING REDUCED SPAN a several-chunk arm runs over: its starting
+/// numeric cursor and its one-block commit ranges.
+///
+/// These arms run only the event-bearing suffix of the capture span. An arm
+/// cannot open on an event-free block: a chunk that journals no delta
+/// establishes no first exact anchor — the market keeps claiming the pre-run numeric
+/// cursor that anchor would replace — so the next delta-bearing chunk is refused as
+/// unproven (`ProjectionError::FirstAnchorUnproven`, pinned by
+/// `an_event_free_first_chunk_cannot_establish_the_first_exact_anchor`). The arms
+/// therefore start where the capture's evidence starts, with their copied seed's
+/// cursor moved to that block's predecessor (`point_seed_at_the_arm_cursor`): the
+/// update capture's leading event-free block (`26_130_440`) lands no delta and no row,
+/// so skipping that block changes no state; the config capture's first block
+/// carries events and its seed cursor is unchanged.
+fn event_bearing_reduced_span_arm(fixture: Fixture, cassette: &Cassette) -> (u64, Vec<(u64, u64)>) {
+    let (from, to) = fixture.span();
+    let first_evidence = cassette
+        .entries
+        .values()
+        .filter_map(|entry| match &entry.response {
+            CassetteResponse::Success { result } => result.as_array(),
+            CassetteResponse::Failure { .. } => None,
+        })
+        .flatten()
+        .filter_map(|log| log["blockNumber"].as_str()?.parse::<u64>().ok())
+        .min()
+        .unwrap_or(from)
+        .clamp(from, to);
+    let cursor = first_evidence.saturating_sub(1);
+    let ranges: Vec<(u64, u64)> = (first_evidence..=to).map(|block| (block, block)).collect();
+    (cursor, ranges)
+}
+
+/// Point a copied seed at the numeric cursor its reduced-span arm starts after.
+///
+/// This is the deliberate, arm-only cursor adjustment: the reduced arms start after
+/// the capture's leading event-free block, so they do not run from the fixtures'
+/// untouched seed. The one-chunk baseline arm runs that seed untouched.
+fn point_seed_at_the_arm_cursor(db: &DegenbotDb, block: u64) {
+    let conn = db.lock();
+    let changed = conn
+        .execute(
+            "UPDATE aave_v3_markets SET last_update_block = ?1 WHERE id = ?2",
+            rusqlite::params![i64::try_from(block).unwrap(), MARKET_ID],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "the arm's seed states its own numeric cursor");
+}
+
+/// The frozen seed the arms are copied from: ONE seeded DB file per fixture. The
+/// one-chunk baseline arm runs it untouched; every reduced-span arm moves the
+/// copy's cursor first (`point_seed_at_the_arm_cursor`).
+fn copied_seed(seed: &Path, dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(format!("{name}.db"));
+    std::fs::copy(seed, &path)
+        .unwrap_or_else(|error| panic!("copy the seeded DB to {}: {error}", path.display()));
+    path
+}
+
+/// The committed capture re-sliced for a different commit granularity.
+///
+/// A recorded `eth_getLogs` answer is the span's logs for one pass, so a request for
+/// a SUB-RANGE is that answer's own logs inside the range: the same chain, the
+/// same pass, a narrower window. Recorded headers are indexed for every height the
+/// corpus names (a header's own height, and the parent height its parentHash
+/// names). A height neither names gets a fixture-synthesized identity — the same
+/// deliberate synthesis the resume artifact states for its pre-span cursor — and
+/// the returned list names those heights, so a test can assert exactly which chain
+/// facts the committed corpus cannot state.
+#[expect(clippy::too_many_lines)]
+fn resliced_cassette(
+    fixture: Fixture,
+    cassette: &Cassette,
+    ranges: &[(u64, u64)],
+) -> (Cassette, Vec<u64>) {
+    let (from, to) = fixture.span();
+    let mut named: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
+    for (key, entry) in &cassette.entries {
+        let Ok(request) = serde_json::from_str::<Value>(key) else {
+            continue;
+        };
+        if request.get(0).and_then(Value::as_str) != Some("eth_getBlockByNumber") {
+            continue;
+        }
+        let CassetteResponse::Success { result } = &entry.response else {
+            continue;
+        };
+        let Some(number) = result
+            .get("number")
+            .and_then(Value::as_str)
+            .and_then(|number| number.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        named.insert(
+            number,
+            result["hash"]
+                .as_str()
+                .expect("a recorded header states its hash")
+                .to_string(),
+        );
+        if let Some(parent) = number.checked_sub(1) {
+            named.insert(
+                parent,
+                result["parentHash"]
+                    .as_str()
+                    .expect("a recorded header states its parent")
+                    .to_string(),
+            );
+        }
+    }
+
+    let synthesize = |number: u64| -> String {
+        hex_of(keccak256(format!(
+            "{}:derived-block:{number}",
+            fixture.id()
+        )))
+    };
+    let heights: Vec<u64> = (from.saturating_sub(1)..=to).collect();
+    let synthesized: Vec<u64> = heights
+        .iter()
+        .copied()
+        .filter(|number| !named.contains_key(number))
+        .collect();
+    let chain: std::collections::BTreeMap<u64, String> = heights
+        .iter()
+        .map(|number| {
+            (
+                *number,
+                named
+                    .get(number)
+                    .cloned()
+                    .unwrap_or_else(|| synthesize(*number)),
+            )
+        })
+        .collect();
+    let hash_of = |number: u64| -> String {
+        chain
+            .get(&number)
+            .cloned()
+            .unwrap_or_else(|| synthesize(number))
+    };
+
+    let mut out = cassette.clone();
+    for number in &heights {
+        let response = CassetteResponse::Success {
+            result: json!({
+                "hash": hash_of(*number),
+                "number": number.to_string(),
+                "parentHash": hash_of(number.saturating_sub(1)),
+            }),
+        };
+        out.entries
+            .entry(entry_key(
+                "eth_getBlockByNumber",
+                &json!([number.to_string(), false]),
+            ))
+            .or_insert(CassetteEntry {
+                digest: entry_digest(&response),
+                response,
+            });
+    }
+
+    let mut additions: Vec<(String, CassetteEntry)> = Vec::new();
+    for (range_from, range_to) in ranges {
+        for (key, entry) in &cassette.entries {
+            let Ok(request) = serde_json::from_str::<Value>(key) else {
+                continue;
+            };
+            if request.get(0).and_then(Value::as_str) != Some("eth_getLogs") {
+                continue;
+            }
+            let CassetteResponse::Success { result } = &entry.response else {
+                continue;
+            };
+            let Some(logs) = result.as_array() else {
+                continue;
+            };
+            let mut filter = request[1][0].clone();
+            filter["fromBlock"] = json!(range_from.to_string());
+            filter["toBlock"] = json!(range_to.to_string());
+            let logs: Vec<Value> = logs
+                .iter()
+                .filter(|log| {
+                    log["blockNumber"]
+                        .as_str()
+                        .and_then(|block| block.parse::<u64>().ok())
+                        .is_some_and(|block| block >= *range_from && block <= *range_to)
+                })
+                .cloned()
+                .collect();
+            let response = CassetteResponse::Success {
+                result: Value::Array(logs),
+            };
+            additions.push((
+                entry_key("eth_getLogs", &json!([filter])),
+                CassetteEntry {
+                    digest: entry_digest(&response),
+                    response,
+                },
+            ));
+        }
+    }
+    out.entries.extend(additions);
+    (out, synthesized)
+}
+
+/// One arm of the cross-chunking comparison.
+struct Arm {
+    name: &'static str,
+    chunks_committed: usize,
+    landing: Landing,
+}
+
+fn open_seeded(path: &Path) -> DegenbotDb {
+    DegenbotDb::open_for_writes(path)
+        .unwrap_or_else(|error| panic!("reopen the arm's DB at {}: {error}", path.display()))
+        .0
+}
+
+/// The two non-degenerate captures (the six-block update and the ten-block config
+/// spans) land the SAME RELATIONAL STATE at whatever granularity the old pipeline
+/// can commit — one chunk over the whole span, one block per chunk over the
+/// EVENT-BEARING REDUCED SPAN, or that reduced span stopped and reopened — and the
+/// baseline arm is the committed old-pipeline oracle, byte for byte.
+///
+/// The old pipeline's RAW delta streams are NOT chunk-invariant (see
+/// `stream_without_position_row_ids`): the encoding names a position by its
+/// surrogate row id, which the chunk-boundary zero-balance cleanup reallocates. The
+/// stream claims here are therefore exactly three — the baseline's stream is the
+/// committed golden, the reopened arm's stream is the several-chunk arm's, and the
+/// measured baseline-versus-several drift is named per fixture with its pinned
+/// positional ordinals — while the state claim is the natural-key oracle.
+#[expect(clippy::too_many_lines)]
+fn assert_event_bearing_reduced_span_landing(fixture: Fixture) {
+    let (from, to) = fixture.span();
+    let width = to - from + 1;
+    let dir = TempDir::new().unwrap();
+    let seed = {
+        let (db, path) = fixture.prepare(dir.path(), "seed");
+        drop(db);
+        path
+    };
+
+    let committed_cassette = fixture.cassette();
+    let (arm_cursor, ranges) = event_bearing_reduced_span_arm(fixture, &committed_cassette);
+    assert_eq!(
+        arm_cursor,
+        ranges[0].0 - 1,
+        "{}: the reduced span's seed cursor sits immediately before its first block",
+        fixture.id()
+    );
+    assert_eq!(
+        ranges[ranges.len() - 1].1,
+        to,
+        "{}: the reduced span still ends at the fixture's last block",
+        fixture.id()
+    );
+    assert!(
+        ranges.len() > 1,
+        "{}: the several-chunk arm must commit several chunks",
+        fixture.id()
+    );
+    let (chunked_cassette, synthesized) = resliced_cassette(fixture, &committed_cassette, &ranges);
+
+    // The only chain facts the committed corpus cannot name: no recorded header
+    // and no recorded parentHash reaches them. Nothing an arm compares carries
+    // them — no delta position (the blocks carry no logs), no table content, and
+    // not the terminal anchor.
+    let mut unnamed: Vec<u64> = Vec::new();
+    match fixture {
+        Fixture::Update => unnamed.push(from - 1),
+        Fixture::Config => unnamed.push(19_091_054),
+        Fixture::FirstMint | Fixture::Synthetic => {}
+    }
+    assert_eq!(
+        synthesized,
+        unnamed,
+        "{}: the heights the committed headers cannot name",
+        fixture.id()
+    );
+
+    let mut arms: Vec<Arm> = Vec::new();
+
+    // (1) One chunk over the fixture's whole span, from the untouched seed: the
+    // committed old-pipeline baseline.
+    {
+        let path = copied_seed(&seed, dir.path(), "one-chunk");
+        let db = open_seeded(&path);
+        let (result, chunks, _) = run_span_with(
+            &db,
+            &path,
+            &committed_cassette,
+            fixture,
+            width,
+            None,
+            VerifyPolicy::default(),
+        );
+        let report = result.unwrap_or_else(|error| {
+            panic!("{}: one chunk over the full span: {error}", fixture.id())
+        });
+        assert_eq!(report.chunks_committed, 1);
+        arms.push(Arm {
+            name: "one chunk over the full span",
+            chunks_committed: report.chunks_committed,
+            landing: landing_of(&db, &chunks, fixture, terminal_of(&report, fixture)),
+        });
+    }
+
+    // (2) One block per chunk over the EVENT-BEARING REDUCED SPAN: the copied
+    // seed's cursor moves first, so the arm opens on a delta-bearing block.
+    {
+        let path = copied_seed(&seed, dir.path(), "reduced-span-chunks");
+        let db = open_seeded(&path);
+        point_seed_at_the_arm_cursor(&db, arm_cursor);
+        let (result, chunks, _) = run_span_with(
+            &db,
+            &path,
+            &chunked_cassette,
+            fixture,
+            1,
+            None,
+            VerifyPolicy::default(),
+        );
+        let report = result.unwrap_or_else(|error| {
+            panic!(
+                "{}: the several-chunk reduced-span arm: {error}",
+                fixture.id()
+            )
+        });
+        assert_eq!(report.chunks_committed, ranges.len());
+        arms.push(Arm {
+            name: "one block per chunk over the event-bearing reduced span",
+            chunks_committed: report.chunks_committed,
+            landing: landing_of(&db, &chunks, fixture, terminal_of(&report, fixture)),
+        });
+    }
+
+    // (3) The same reduced span, stopped after one committed chunk and reopened.
+    {
+        let path = copied_seed(&seed, dir.path(), "reopened");
+        let db = open_seeded(&path);
+        point_seed_at_the_arm_cursor(&db, arm_cursor);
+        let (partial, partial_chunks, _) = run_span_with(
+            &db,
+            &path,
+            &chunked_cassette,
+            fixture,
+            1,
+            Some(1),
+            VerifyPolicy::default(),
+        );
+        let partial_report =
+            partial.unwrap_or_else(|error| panic!("{}: the stopped run: {error}", fixture.id()));
+        assert_eq!(
+            partial_report.chunks_committed,
+            1,
+            "{}: the first half commits exactly one chunk",
+            fixture.id()
+        );
+        drop(db);
+        let db = open_seeded(&path);
+        let (result, rest_chunks, _) = run_span_with(
+            &db,
+            &path,
+            &chunked_cassette,
+            fixture,
+            1,
+            None,
+            VerifyPolicy::default(),
+        );
+        let report =
+            result.unwrap_or_else(|error| panic!("{}: the reopened resume: {error}", fixture.id()));
+        assert_eq!(
+            report.chunks_committed + 1,
+            ranges.len(),
+            "{}: the reopened run commits the remaining chunks",
+            fixture.id()
+        );
+        let chunks: Vec<AaveChunkProgress> =
+            partial_chunks.into_iter().chain(rest_chunks).collect();
+        arms.push(Arm {
+            name: "event-bearing reduced span, stopped and reopened",
+            chunks_committed: partial_report.chunks_committed + report.chunks_committed,
+            landing: landing_of(&db, &chunks, fixture, terminal_of(&report, fixture)),
+        });
+    }
+
+    // ── the stream claims ────────────────────────────────────────────────
+    let baseline = &arms[0];
+    assert_eq!(
+        baseline.landing.stream,
+        committed_delta_stream(fixture),
+        "{}: the one-chunk arm's RAW stream is the committed canonical delta stream",
+        fixture.id()
+    );
+    assert_eq!(
+        arms[2].landing.stream,
+        arms[1].landing.stream,
+        "{}: {} must journal {}'s RAW byte-identical stream — the same commit boundaries across a reopen",
+        fixture.id(),
+        arms[2].name,
+        arms[1].name
+    );
+    assert_eq!(
+        arms[2].landing.oracle,
+        arms[1].landing.oracle,
+        "{}: {} must land {}'s oracle",
+        fixture.id(),
+        arms[2].name,
+        arms[1].name
+    );
+    for arm in &arms[1..] {
+        assert_eq!(
+            arm.landing.deltas.len(),
+            baseline.landing.deltas.len(),
+            "{}: {} reduces the same delta count as the whole span",
+            fixture.id(),
+            arm.name
+        );
+    }
+
+    // The MEASURED old-pipeline RAW drift against the one-chunk baseline, pinned per
+    // fixture to the deltas that name a reallocated position row id: the
+    // chunk-boundary zero-balance cleanup frees an id the later delta then names
+    // differently from the one-chunk run.
+    let drift: Vec<String> = drifted_ordinals(&baseline.landing.deltas, &arms[1].landing.deltas)
+        .into_iter()
+        .map(|index| position_text(arms[1].landing.deltas[index].source()))
+        .collect();
+    let reopened_drift: Vec<String> =
+        drifted_ordinals(&baseline.landing.deltas, &arms[2].landing.deltas)
+            .into_iter()
+            .map(|index| position_text(arms[2].landing.deltas[index].source()))
+            .collect();
+    assert_eq!(
+        drift,
+        reopened_drift,
+        "{}: the reopen reproduces the baseline drift exactly: {drift:?}",
+        fixture.id()
+    );
+    match fixture {
+        Fixture::Update => {
+            assert_eq!(
+                drift.len(),
+                2,
+                "{}: the measured old-pipeline surrogate-ID drift is two deltas: {drift:?}",
+                fixture.id()
+            );
+            for block in [26_130_442, 26_130_445] {
+                assert!(
+                    drift
+                        .iter()
+                        .any(|position| position.contains(&format!("block {block} "))),
+                    "{}: the drift covers block {block}: {drift:?}",
+                    fixture.id()
+                );
+            }
+        }
+        Fixture::Config => {
+            assert_eq!(
+                drift.len(),
+                1,
+                "{}: the measured old-pipeline surrogate-ID drift is one delta: {drift:?}",
+                fixture.id()
+            );
+            assert!(
+                drift[0].contains("block 19091056 "),
+                "{}: the drift sits at the 19_091_056 collateral burn, whose position row id the cleanup reallocated: {drift:?}",
+                fixture.id()
+            );
+        }
+        Fixture::FirstMint | Fixture::Synthetic => {}
+    }
+
+    // DIAGNOSTIC, never the equivalence claim: where the RAW streams drift, the
+    // surrogate position row id is the whole of the difference.
+    for arm in &arms[1..] {
+        assert_ne!(
+            arm.landing.stream_without_position_row_ids(),
+            arm.landing.stream,
+            "{}: {} names a position identity the diagnostic removes",
+            fixture.id(),
+            arm.name
+        );
+        assert_eq!(
+            arm.landing.stream_without_position_row_ids(),
+            baseline.landing.stream_without_position_row_ids(),
+            "{}: {} disagrees with the baseline in the surrogate position row id only — every source position, generation, effect family, and payload agrees (diagnostic)",
+            fixture.id(),
+            arm.name
+        );
+    }
+
+    // ── the relational-landing claim ─────────────────────────────────────
+    let committed_oracle = NaturalKeyOracle::load(&oracle_path(fixture));
+    assert_eq!(
+        baseline.landing.oracle,
+        committed_oracle,
+        "{}: the one-chunk arm is the committed natural-key oracle",
+        fixture.id()
+    );
+    for arm in &arms[1..] {
+        assert!(
+            arm.chunks_committed > 1,
+            "{}: {} commits several chunks",
+            fixture.id(),
+            arm.name
+        );
+        assert_eq!(
+            arm.landing.oracle.tables,
+            baseline.landing.oracle.tables,
+            "{}: {} settles the same natural-key row counts and digests",
+            fixture.id(),
+            arm.name
+        );
+        assert_eq!(
+            arm.landing.oracle.market,
+            baseline.landing.oracle.market,
+            "{}: {} carries the same market stamp",
+            fixture.id(),
+            arm.name
+        );
+        assert_eq!(
+            arm.landing.oracle.terminal,
+            baseline.landing.oracle.terminal,
+            "{}: {} returns the same terminal anchor",
+            fixture.id(),
+            arm.name
+        );
+        assert_eq!(
+            arm.landing.oracle,
+            baseline.landing.oracle,
+            "{}: {} lands the one-chunk arm's relational oracle",
+            fixture.id(),
+            arm.name
+        );
+    }
+}
+
+#[test]
+fn the_update_capture_event_bearing_reduced_span_preserves_the_relational_landing() {
+    assert_event_bearing_reduced_span_landing(Fixture::Update);
+}
+
+#[test]
+fn the_config_capture_event_bearing_reduced_span_preserves_the_relational_landing() {
+    assert_event_bearing_reduced_span_landing(Fixture::Config);
+}
+
+/// The old pipeline cannot open a one-block-chunk run on an event-free block.
+///
+/// The update capture's first block (`26_130_440`) carries no log at any pass, so its
+/// chunk journals no delta and therefore claims no first exact anchor
+/// (`commit_projection_unit_on_conn` claims nothing for an empty chunk). The market
+/// keeps its pre-run numeric cursor as the claim's replacement, and the next
+/// delta-bearing chunk (`26_130_441`) is refused as `FirstAnchorUnproven`.
+///
+/// This pins the CONSTRAINT the reduced-span arms work around, from the fixture's
+/// UNCHANGED seed.
+#[test]
+fn an_event_free_first_chunk_cannot_establish_the_first_exact_anchor() {
+    let dir = TempDir::new().unwrap();
+    let fixture = Fixture::Update;
+    let (from, to) = fixture.span();
+    let seed = {
+        let (db, path) = fixture.prepare(dir.path(), "event-free-first-chunk");
+        drop(db);
+        path
+    };
+    let cassette = fixture.cassette();
+    let ranges: Vec<(u64, u64)> = (from..=to).map(|block| (block, block)).collect();
+    let (chunked, _) = resliced_cassette(fixture, &cassette, &ranges);
+
+    // The fixture's own seed, untouched: no cursor adjustment anywhere here.
+    let path = copied_seed(&seed, dir.path(), "unchanged-seed");
+    let db = open_seeded(&path);
+    let (result, chunks, _) = run_span_with(
+        &db,
+        &path,
+        &chunked,
+        fixture,
+        1,
+        None,
+        VerifyPolicy::default(),
+    );
+    let error = result.expect_err("an event-free first chunk leaves the first anchor unproven");
+    let RunError::Db(DbError::Projection(projection)) = &error else {
+        panic!(
+            "{}: the refusal is the first-anchor proof, got {error}",
+            fixture.id()
+        );
+    };
+    let degenbot_db::ProjectionError::FirstAnchorUnproven {
+        market_id,
+        named,
+        held,
+    } = projection
+    else {
+        panic!(
+            "{}: the refusal is the first-anchor proof, got {error}",
+            fixture.id()
+        );
+    };
+    assert_eq!(*market_id, MARKET_ID);
+    assert_eq!(
+        *named,
+        Some(from - 1),
+        "the claim still names the run's pre-span numeric cursor"
+    );
+    assert_eq!(
+        *held,
+        Some(from),
+        "the market already committed the event-free chunk's stamp"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("cannot establish its first anchor"),
+        "the refusal states the unproven first anchor: {error}"
+    );
+
+    // The event-free chunk committed; the delta-bearing chunk rolled back whole.
+    assert_eq!(
+        chunks.len(),
+        2,
+        "one committed chunk and one rolled-back chunk report"
+    );
+    assert!(chunks[0].committed, "the event-free chunk commits");
+    assert!(
+        chunks[0].deltas.is_empty(),
+        "the event-free chunk reduces no delta"
+    );
+    assert_eq!((chunks[0].chunk_start, chunks[0].chunk_end), (from, from));
+    assert!(!chunks[1].committed, "the delta-bearing chunk rolls back");
+    assert!(
+        chunks[1].deltas.is_empty(),
+        "a rolled-back chunk reports no delta"
+    );
+    assert_eq!(
+        (chunks[1].chunk_start, chunks[1].chunk_end),
+        (from + 1, from + 1)
+    );
+
+    assert_no_exact_evidence(&db, from);
+}
+
+/// The evidence state a refused run leaves: only the committed event-free chunk's
+/// numeric stamp is durable, and no exact cursor, journal row, or checkpoint
+/// exists — the refused chunk wrote none of them.
+fn assert_no_exact_evidence(db: &DegenbotDb, stamp: u64) {
+    let conn = db.lock();
+    assert_eq!(
+        market_stamp_on_conn(&conn).last_update_block,
+        Some(i64::try_from(stamp).unwrap()),
+        "the event-free chunk advanced the numeric cursor by exactly one block"
+    );
+    assert!(
+        degenbot_db::read_projection_cursor_on_conn(&conn, MARKET_ID)
+            .expect("the cursor read")
+            .is_none(),
+        "no exact cursor was established"
+    );
+    assert!(
+        read_journal_on_conn(&conn, MARKET_ID)
+            .expect("the journal read")
+            .is_empty(),
+        "no journal row survived the refused chunk"
+    );
+    assert!(
+        read_latest_checkpoint_on_conn(&conn, MARKET_ID)
+            .expect("the checkpoint read")
+            .is_none(),
+        "no checkpoint survived the refused chunk"
+    );
+}
+
+// ── the oracle's own mutation probes ──────────────────────────────────────
+
+/// The tables whose digest differs between two landings, for a refusal that names
+/// the family rather than merely detecting a difference.
+fn moved_tables<'a>(left: &'a NaturalKeyOracle, right: &'a NaturalKeyOracle) -> Vec<&'a str> {
+    left.tables
+        .iter()
+        .zip(&right.tables)
+        .filter(|(left, right)| left.digest != right.digest)
+        .map(|(left, _)| left.table.as_str())
+        .collect()
+}
+
+/// A relational CONTENT change moves exactly the table that carries it, while
+/// every other table's digest and every row count stay put.
+#[test]
+fn a_relational_content_change_moves_the_natural_digest() {
+    let dir = TempDir::new().unwrap();
+    let fixture = Fixture::Update;
+    let (db, db_path) = fixture.prepare(dir.path(), "content-mutation");
+    let (result, _chunks, _) = run_span(
+        &db,
+        &db_path,
+        &fixture.cassette(),
+        fixture,
+        VerifyPolicy::default(),
+    );
+    let report = result.expect("the baseline run commits");
+    let terminal = terminal_of(&report, fixture);
+    let baseline = natural_key_oracle(&db, fixture, terminal);
+
+    {
+        let conn = db.lock();
+        let changed = conn
+            .execute(
+                "UPDATE aave_v3_users SET gho_discount = gho_discount + 1 \
+                 WHERE id = (SELECT MIN(id) FROM aave_v3_users)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1, "the fixture settles at least one user");
+    }
+    let after_discount = natural_key_oracle(&db, fixture, terminal);
+    assert_eq!(
+        moved_tables(&baseline, &after_discount),
+        vec!["aave_v3_users"],
+        "{}: the discount column moves the users family and nothing else",
+        fixture.id()
+    );
+    assert_eq!(after_discount.market, baseline.market);
+    assert_eq!(after_discount.terminal, baseline.terminal);
+
+    {
+        let conn = db.lock();
+        let changed = conn
+            .execute(
+                "UPDATE aave_v3_collateral_positions SET last_index = '1' \
+                 WHERE id = (SELECT MIN(id) FROM aave_v3_collateral_positions)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(changed, 1, "the fixture settles at least one position");
+    }
+    let after_position = natural_key_oracle(&db, fixture, terminal);
+    assert_eq!(
+        moved_tables(&after_discount, &after_position),
+        vec!["aave_v3_collateral_positions"],
+        "{}: a position field moves the position family and nothing else",
+        fixture.id()
+    );
+    for (left, right) in after_position.tables.iter().zip(&after_discount.tables) {
+        if left.table == "aave_v3_collateral_positions" {
+            continue;
+        }
+        assert_eq!(
+            (left.table.as_str(), left.rows, left.digest.as_str()),
+            (right.table.as_str(), right.rows, right.digest.as_str()),
+            "{}: row counts stay put",
+            fixture.id()
+        );
+    }
+}
+
+/// The run stamps are OUTSIDE table content: advancing the market's and the
+/// assets' `last_update_block` leaves every table digest alone, while the carried
+/// market stamp moves — the stamp is compared, not hashed.
+#[test]
+fn a_stamp_only_change_moves_only_the_carried_market_stamp() {
+    let dir = TempDir::new().unwrap();
+    let fixture = Fixture::Update;
+    let (db, db_path) = fixture.prepare(dir.path(), "stamp-mutation");
+    let (result, _chunks, _) = run_span(
+        &db,
+        &db_path,
+        &fixture.cassette(),
+        fixture,
+        VerifyPolicy::default(),
+    );
+    let report = result.expect("the baseline run commits");
+    let terminal = terminal_of(&report, fixture);
+    let baseline = natural_key_oracle(&db, fixture, terminal);
+    let stamped = baseline
+        .market
+        .last_update_block
+        .expect("the run stamped the market");
+
+    {
+        let conn = db.lock();
+        let markets = conn
+            .execute(
+                "UPDATE aave_v3_markets SET last_update_block = last_update_block + 100 \
+                 WHERE id = ?1",
+                rusqlite::params![MARKET_ID],
+            )
+            .unwrap();
+        assert_eq!(markets, 1);
+        conn.execute(
+            "UPDATE aave_v3_assets SET last_update_block = COALESCE(last_update_block, 0) + 100",
+            [],
+        )
+        .unwrap();
+    }
+    let mutated = natural_key_oracle(&db, fixture, terminal);
+    assert_eq!(
+        mutated.tables,
+        baseline.tables,
+        "{}: the excluded stamps never reach a table content hash",
+        fixture.id()
+    );
+    assert_eq!(
+        mutated.market.last_update_block,
+        Some(stamped + 100),
+        "{}: the carried market stamp moves",
+        fixture.id()
+    );
+    assert_ne!(mutated.market, baseline.market);
+    assert_eq!(mutated.terminal, baseline.terminal);
 }

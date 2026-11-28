@@ -91,9 +91,10 @@ pub use degenbot_math::concentrated_liquidity::liquidity_mapping::LiquidityAtTic
 /// same vocabulary without a direct dependency on the zero-dependency leaf.
 pub use degenbot_pathfinding::PoolKind;
 pub use digest::{
-    aave_market_digest, aave_market_digest_for, parse_completed_market_manifest,
-    render_completed_market_manifest, CompletedMarketDrive, CompletedMarketManifest, MarketDigest,
-    MarketFacts, TableDigest, MARKET_DIGEST_SERIALIZATION, MARKET_DIGEST_TABLES,
+    aave_market_digest, aave_market_digest_for, digest_encoded_rows, encode_field,
+    parse_completed_market_manifest, render_completed_market_manifest, CompletedMarketDrive,
+    CompletedMarketManifest, MarketDigest, MarketFacts, TableDigest, MARKET_DIGEST_SERIALIZATION,
+    MARKET_DIGEST_TABLES, NATURAL_KEY_SERIALIZATION,
 };
 pub use discovery::{V2PoolRowInput, V3PoolRowInput, V4PoolRowInput};
 pub use discovery_read::{
