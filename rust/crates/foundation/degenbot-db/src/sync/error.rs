@@ -1,7 +1,135 @@
+use alloy::primitives::B256;
 use thiserror::Error;
 
 use crate::error::DbError;
-use crate::sync::lifecycle::{DeclaredClear, Lifecycle, PendingAction, TerminalDisposition};
+use crate::sync::lifecycle::{
+    CursorOrigin, DeclaredClear, Lifecycle, PendingAction, StopReason, TerminalDisposition,
+};
+
+/// Why a backfill capability refused the claim it was handed, decided before the
+/// relational apply runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ChunkRefusal {
+    /// The stored origin is `Unknown`: the numeric claim is ambiguous, and an
+    /// administrative reset must establish a bootstrap start first.
+    #[error("the stored cursor origin is unknown: an Aave reset is required")]
+    ResetRequired,
+
+    /// A continuous claim — the stored origin, or the mode the caller asked for —
+    /// cannot advance through a backfill chunk.
+    #[error("the claim is continuous: a backfill chunk cannot advance it")]
+    ModeMismatch,
+
+    /// `ColdBoot` claims no position, so a numeric claim or a hash beside it
+    /// contradicts the origin.
+    #[error(
+        "a cold-boot chunk needs no claim, but the row holds height {height:?} and hash {hash:?}"
+    )]
+    ColdBootClaim {
+        /// The stored numeric claim, which a bootstrap start must not carry.
+        height: Option<u64>,
+        /// The stored terminal hash, which a bootstrap start must not carry.
+        hash: Option<B256>,
+    },
+
+    /// `Forward` names an exact position, so the pair must be complete.
+    #[error("a forward chunk needs a height and its terminal hash, but the row holds height {height:?} and hash {hash:?}")]
+    ForwardClaim {
+        /// The stored numeric claim, which a forward cursor requires.
+        height: Option<u64>,
+        /// The stored terminal hash, which a forward cursor requires.
+        hash: Option<B256>,
+    },
+
+    /// The chunk's whole range sits at or below the stored cursor: the target is
+    /// already covered, so the run stops clean instead of replaying it.
+    #[error("the terminal block {terminal} is at or below the stored cursor {stored}")]
+    AlreadyAdvanced {
+        /// The chunk's terminal height.
+        terminal: u64,
+        /// The stored authoritative height.
+        stored: u64,
+    },
+
+    /// The chunk straddles the stored position: part of it is already covered, so
+    /// it is neither a forward chunk nor an already-advanced one.
+    #[error("the first block {first} does not advance past the stored cursor {stored}")]
+    NotForward {
+        /// The chunk's first block height.
+        first: u64,
+        /// The stored authoritative height.
+        stored: u64,
+    },
+
+    /// A forward chunk continues at the very next height, so a gap is a violated
+    /// evidence invariant even when the parent hash happens to match.
+    #[error("the first block {first} does not continue {stored}: a chunk starts at the stored height plus one")]
+    Gap {
+        /// The chunk's first block height.
+        first: u64,
+        /// The stored authoritative height.
+        stored: u64,
+    },
+
+    /// The first block must belong to the market's own chain.
+    #[error("the first block is on chain {chain}, but the market is on chain {market}")]
+    FirstChain {
+        /// The first block's chain.
+        chain: u64,
+        /// The market's chain.
+        market: u64,
+    },
+
+    /// The terminal block must belong to the market's own chain.
+    #[error("the terminal block is on chain {chain}, but the market is on chain {market}")]
+    TerminalChain {
+        /// The terminal block's chain.
+        chain: u64,
+        /// The market's chain.
+        market: u64,
+    },
+
+    /// The first block must build on the stored terminal hash, so a mid-run chain
+    /// replacement is caught before the apply.
+    #[error("the first block builds on {parent:?}, not the stored terminal hash {expected:?}")]
+    ParentMismatch {
+        /// The first block's parent hash.
+        parent: B256,
+        /// The stored terminal hash.
+        expected: B256,
+    },
+
+    /// The committed range end is the terminal height, so it cannot sit below the
+    /// chunk's first block.
+    #[error("the terminal block {terminal} sits below the first block {first}")]
+    TerminalBelowFirst {
+        /// The chunk's first block height.
+        first: u64,
+        /// The chunk's terminal height.
+        terminal: u64,
+    },
+}
+
+impl ChunkRefusal {
+    /// The terminal stop reason this refusal maps to: an unresumable origin stops
+    /// the run, and evidence that is not a continuation is a violated invariant.
+    #[must_use]
+    pub const fn stop_reason(self) -> StopReason {
+        match self {
+            Self::ResetRequired => StopReason::ResetRequired,
+            Self::ModeMismatch => StopReason::ModeMismatch,
+            Self::AlreadyAdvanced { .. } => StopReason::AlreadyAdvanced,
+            Self::ColdBootClaim { .. }
+            | Self::ForwardClaim { .. }
+            | Self::NotForward { .. }
+            | Self::Gap { .. }
+            | Self::FirstChain { .. }
+            | Self::TerminalChain { .. }
+            | Self::ParentMismatch { .. }
+            | Self::TerminalBelowFirst { .. } => StopReason::InternalFailure,
+        }
+    }
+}
 
 /// A refusal from the coordination substrate: fence acquisition, run
 /// admission, or a compare-and-swap that no longer holds.
@@ -166,6 +294,79 @@ pub enum SyncError {
     /// A multi-scope acquisition named no scopes.
     #[error("a run needs at least one projection scope")]
     NoScopes,
+
+    /// A capability was handed the wrong scope shape: a backfill writer drives
+    /// exactly one Aave market, because a chunk commits one market's cursor.
+    #[error("a backfill writer holds exactly one Aave market scope, not {scopes:?}")]
+    ScopeShape {
+        /// The held scopes' registry keys.
+        scopes: Vec<String>,
+    },
+
+    /// A backfill capability refused the claim it was handed, before any write.
+    #[error("{projection} refused the claim: {refusal}")]
+    Refused {
+        /// The refused projection's key.
+        projection: String,
+        /// The typed refusal.
+        refusal: ChunkRefusal,
+    },
+
+    /// The authoritative cursor moved after the chunk named it: an
+    /// expected-parent or expected-cursor mismatch inside a valid epoch, which
+    /// backfill answers by re-reading and verifying canonicity rather than
+    /// adopting the new position.
+    #[error("{0}")]
+    CursorMoved(Box<CursorMove>),
+}
+
+/// One side of a moved-cursor refusal. A dimension its source does not carry is
+/// `None`: the run registry mirror has no chain, while the market row always does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorClaim {
+    /// The chain the cursor belongs to, for an authoritative market row.
+    pub chain: Option<u64>,
+    /// The numeric range end, in the stored column's own domain.
+    pub height: Option<i64>,
+    /// The terminal hash as its source spells it.
+    pub hash: Option<String>,
+    /// The completeness claim.
+    pub origin: Option<CursorOrigin>,
+}
+
+/// The two cursors a moved-cursor refusal names: the one the chunk expected, and
+/// the one it found. Boxed inside [`SyncError::CursorMoved`] so every error the
+/// coordination substrate returns stays small.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorMove {
+    /// The projection whose cursor moved.
+    pub projection: String,
+    /// The cursor the chunk named.
+    pub expected: CursorClaim,
+    /// The cursor the source now holds.
+    pub current: CursorClaim,
+}
+
+impl std::fmt::Display for CursorMove {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{} cursor moved (expected {:?}, found {:?})",
+            self.projection, self.expected, self.current
+        )
+    }
+}
+
+impl SyncError {
+    /// The [`Self::CursorMoved`] outcome for one expected/found pair.
+    #[must_use]
+    pub fn cursor_moved(projection: &str, expected: CursorClaim, current: CursorClaim) -> Self {
+        Self::CursorMoved(Box::new(CursorMove {
+            projection: projection.to_string(),
+            expected,
+            current,
+        }))
+    }
 }
 
 impl From<rusqlite::Error> for SyncError {

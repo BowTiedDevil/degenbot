@@ -4,7 +4,7 @@ use rusqlite::{named_params, Connection, OptionalExtension};
 
 use crate::maintenance::MaintenanceGuard;
 use crate::schema::table;
-use crate::sync::error::SyncError;
+use crate::sync::error::{CursorClaim, SyncError};
 use crate::sync::fence::{
     FenceIdentity, FenceProbe, PreviewGuard, ProjectionScope, ProjectionWriterGuard,
 };
@@ -417,15 +417,39 @@ impl RunRegistry {
         guard: &ProjectionWriterGuard,
         request: RunStart,
     ) -> Result<StartedRun, SyncError> {
+        let transaction = conn.transaction()?;
+        let started = self.start_on(&transaction, guard, &request)?;
+        transaction.commit()?;
+        Ok(started)
+    }
+
+    /// Admit a run on a connection the caller already holds a transaction on:
+    /// the same admission gates and the same record writes as [`Self::start`],
+    /// with the commit left to the caller.
+    ///
+    /// This is the primitive a typed capability composes into its acquisition, so
+    /// a failed authoritative read or mirror refresh cannot leave an active run
+    /// record behind.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::ClearRequired`], [`SyncError::OperatorActionPending`],
+    /// [`SyncError::FenceCompromised`], [`SyncError::GuardMismatch`], or
+    /// [`SyncError::Db`].
+    pub(crate) fn start_on(
+        &self,
+        conn: &Connection,
+        guard: &ProjectionWriterGuard,
+        request: &RunStart,
+    ) -> Result<StartedRun, SyncError> {
         self.check_guard(guard)?;
         let run_id = RunId::mint();
         let writer_epoch = WriterEpoch::next();
-        let transaction = conn.transaction()?;
         let mut records = Vec::with_capacity(guard.scopes().len());
         for scope in guard.scopes() {
-            let previous = load_on(&transaction, &scope.projection.key())?;
+            let previous = load_on(conn, &scope.projection.key())?;
             if let Some(previous) = previous.as_ref() {
-                admit(previous, &request, scope)?;
+                admit(previous, request, scope)?;
             }
             let record = started_record(
                 &self.identity,
@@ -433,12 +457,11 @@ impl RunRegistry {
                 previous.as_ref(),
                 run_id,
                 writer_epoch,
-                &request,
+                request,
             );
-            store_on(&transaction, &record)?;
+            store_on(conn, &record)?;
             records.push(record);
         }
-        transaction.commit()?;
         Ok(StartedRun {
             run_id,
             writer_epoch,
@@ -462,13 +485,88 @@ impl RunRegistry {
         now_ms: i64,
     ) -> Result<Vec<RunRecord>, SyncError> {
         Self::write_scoped(conn, run, |record| {
-            if let Some(next) = update.lifecycle {
-                let machine = record.mode.map_or(Machine::Manual, Machine::for_mode);
-                machine.transition(record.lifecycle, next)?;
-            }
-            record.apply_status(&update);
-            record.heartbeat_at_ms = Some(now_ms);
-            Ok(())
+            apply_status_update(record, &update, now_ms)
+        })
+    }
+
+    /// Write one chunk's status into every scoped record on a connection the
+    /// caller already holds a transaction on: the same lifecycle transition,
+    /// run-identity/epoch compare-and-swap, record-version increment, and
+    /// heartbeat as [`Self::record_status`], with the commit left to the caller.
+    ///
+    /// This is the primitive a typed capability composes into its own chunk
+    /// transaction, so the registry mirror can never advance separately from the
+    /// relational state it describes.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::StaleWriter`] when a successor superseded the run,
+    /// [`SyncError::RecordMissing`], [`SyncError::Transition`] when the mode's
+    /// machine refuses the edge, or [`SyncError::Db`].
+    pub(crate) fn status_on(
+        conn: &Connection,
+        run: &StartedRun,
+        update: &StatusUpdate,
+        now_ms: i64,
+    ) -> Result<Vec<RunRecord>, SyncError> {
+        Self::write_scoped_on(conn, run, |record| {
+            apply_status_update(record, update, now_ms)
+        })
+    }
+
+    /// Validate a chunk's registry contract without writing anything: every
+    /// scoped record must still carry the run identity and epoch, and the cursor
+    /// mirror the chunk expected.
+    ///
+    /// This is the pre-apply half of the chunk's registry contract, so a
+    /// superseded run or a moved mirror refuses before the relational apply runs.
+    /// The writing half ([`Self::chunk_status_on`]) revalidates through the same
+    /// check, so nothing can move the record between the two.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::StaleWriter`] when a successor superseded the run,
+    /// [`SyncError::CursorMoved`] when the mirrored cursor is not the expected
+    /// one, [`SyncError::RecordMissing`], or [`SyncError::Db`].
+    pub(crate) fn preflight_on(
+        conn: &Connection,
+        run: &StartedRun,
+        expected: &CursorClaim,
+    ) -> Result<(), SyncError> {
+        for started in &run.records {
+            let record =
+                load_on(conn, &started.projection)?.ok_or_else(|| SyncError::RecordMissing {
+                    projection: started.projection.clone(),
+                })?;
+            check_chunk_contract(run, &record, expected)?;
+        }
+        Ok(())
+    }
+
+    /// Write one chunk's status on a connection the caller already holds a
+    /// transaction on, revalidating the run identity/epoch and the mirrored
+    /// cursor the chunk expected before advancing it: a mirror that moved is
+    /// [`SyncError::CursorMoved`], never a silently advanced record.
+    ///
+    /// The run-identity and epoch compare-and-swap stays distinct: a superseded
+    /// writer is [`SyncError::StaleWriter`] whether or not the mirror also moved.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::StaleWriter`] when a successor superseded the run,
+    /// [`SyncError::CursorMoved`] when the mirrored cursor is not the expected
+    /// one, [`SyncError::RecordMissing`], [`SyncError::Transition`], or
+    /// [`SyncError::Db`].
+    pub(crate) fn chunk_status_on(
+        conn: &Connection,
+        run: &StartedRun,
+        expected: &CursorClaim,
+        update: &StatusUpdate,
+        now_ms: i64,
+    ) -> Result<Vec<RunRecord>, SyncError> {
+        Self::write_scoped_on(conn, run, |record| {
+            check_chunk_contract(run, record, expected)?;
+            apply_status_update(record, update, now_ms)
         })
     }
 
@@ -705,30 +803,87 @@ impl RunRegistry {
         F: Fn(&mut RunRecord) -> Result<(), SyncError>,
     {
         let transaction = conn.transaction()?;
-        let mut records = Vec::with_capacity(run.records.len());
-        for started in &run.records {
-            let mut current = load_on(&transaction, &started.projection)?.ok_or_else(|| {
-                SyncError::RecordMissing {
-                    projection: started.projection.clone(),
-                }
-            })?;
-            if current.run_id != Some(run.run_id) || current.writer_epoch != Some(run.writer_epoch)
-            {
-                return Err(SyncError::StaleWriter {
-                    projection: current.projection,
-                    expected_run: run.run_id.get(),
-                    expected_epoch: run.writer_epoch.get(),
-                });
-            }
-            mutate(&mut current)?;
-            current.record_version += 1;
-            current.clear_ack = None;
-            store_on(&transaction, &current)?;
-            records.push(current);
-        }
+        let records = Self::write_scoped_on(&transaction, run, mutate)?;
         transaction.commit()?;
         Ok(records)
     }
+
+    fn write_scoped_on<F>(
+        conn: &Connection,
+        run: &StartedRun,
+        mutate: F,
+    ) -> Result<Vec<RunRecord>, SyncError>
+    where
+        F: Fn(&mut RunRecord) -> Result<(), SyncError>,
+    {
+        let mut records = Vec::with_capacity(run.records.len());
+        for started in &run.records {
+            let mut current =
+                load_on(conn, &started.projection)?.ok_or_else(|| SyncError::RecordMissing {
+                    projection: started.projection.clone(),
+                })?;
+            check_run_identity(run, &current)?;
+            mutate(&mut current)?;
+            current.record_version += 1;
+            current.clear_ack = None;
+            store_on(conn, &current)?;
+            records.push(current);
+        }
+        Ok(records)
+    }
+}
+
+fn check_run_identity(run: &StartedRun, record: &RunRecord) -> Result<(), SyncError> {
+    if record.run_id == Some(run.run_id) && record.writer_epoch == Some(run.writer_epoch) {
+        return Ok(());
+    }
+    Err(SyncError::StaleWriter {
+        projection: record.projection.clone(),
+        expected_run: run.run_id.get(),
+        expected_epoch: run.writer_epoch.get(),
+    })
+}
+
+fn check_chunk_contract(
+    run: &StartedRun,
+    record: &RunRecord,
+    expected: &CursorClaim,
+) -> Result<(), SyncError> {
+    check_run_identity(run, record)?;
+    if record.cursor == expected.height
+        && record.cursor_hash == expected.hash
+        && record.cursor_origin == expected.origin
+    {
+        return Ok(());
+    }
+    Err(SyncError::cursor_moved(
+        &record.projection,
+        expected.clone(),
+        mirrored_claim(record),
+    ))
+}
+
+fn mirrored_claim(record: &RunRecord) -> CursorClaim {
+    CursorClaim {
+        chain: None,
+        height: record.cursor,
+        hash: record.cursor_hash.clone(),
+        origin: record.cursor_origin,
+    }
+}
+
+fn apply_status_update(
+    record: &mut RunRecord,
+    update: &StatusUpdate,
+    now_ms: i64,
+) -> Result<(), SyncError> {
+    if let Some(next) = update.lifecycle {
+        let machine = record.mode.map_or(Machine::Manual, Machine::for_mode);
+        machine.transition(record.lifecycle, next)?;
+    }
+    record.apply_status(update);
+    record.heartbeat_at_ms = Some(now_ms);
+    Ok(())
 }
 
 fn admit(

@@ -1,0 +1,1279 @@
+//! Red-first acceptance for the typed atomic backfill chunk writer (ADR-111
+//! D3/D4/D7, ADR-112 D5) against real post-cutover v9 SQLite files: the exact
+//! cursor triple, the refreshed and compare-and-swapped registry mirror, the
+//! typed evidence refusals, and the rollback every failure owes.
+
+#![expect(clippy::unwrap_used, clippy::expect_used)]
+
+use std::cell::Cell;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use alloy::primitives::{B256, U256};
+use degenbot_core::canonical_head::ChainAnchor;
+use rusqlite::{params, Connection};
+use tempfile::TempDir;
+
+use crate::sync::backfill::{BackfillWriter, ChunkEvidence};
+use crate::sync::cursor_migration::apply_cursor_cutover;
+use crate::sync::error::{ChunkRefusal, SyncError};
+use crate::sync::registry::{ContinuousObservation, RunOutcome, RunRecord, RunRegistry, RunStart};
+use crate::sync::{
+    ContinuousEligibility, CursorOrigin, Lifecycle, Mode, ProjectionId, ProjectionWriterGuard,
+    StopReason, TerminalDisposition,
+};
+use crate::DbError;
+
+const CHAIN: u64 = 1;
+
+fn chain_column() -> i64 {
+    i64::try_from(CHAIN).unwrap()
+}
+
+fn hash_at(number: u64) -> B256 {
+    B256::from(U256::from(number).to_be_bytes::<32>())
+}
+
+fn rendered(value: B256) -> String {
+    alloy::hex::encode_prefixed(value)
+}
+
+fn linked(number: u64) -> ChainAnchor {
+    ChainAnchor::new(CHAIN, number, hash_at(number), hash_at(number - 1)).unwrap()
+}
+
+fn on_chain(chain_id: u64, number: u64) -> ChainAnchor {
+    ChainAnchor::new(chain_id, number, hash_at(number), hash_at(number - 1)).unwrap()
+}
+
+fn market(db: &Path, market_id: i64) -> ProjectionId {
+    ProjectionId::aave_market(db, market_id).unwrap()
+}
+
+fn request(now_ms: i64) -> RunStart {
+    RunStart {
+        mode: Mode::Backfill,
+        target_spec: Some("finalized".to_string()),
+        family: Some("aave".to_string()),
+        now_ms,
+    }
+}
+
+/// A real v9 file whose cursor cutover has already committed: the fifteen
+/// retired projection tables are gone, and the market row carries the
+/// post-cutover cursor triple.
+fn post_cutover(dir: &Path, market_id: i64, numeric: Option<i64>) -> (PathBuf, Connection) {
+    let path = dir.join("degenbot.db");
+    crate::create_new_database(&path).unwrap();
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    conn.execute(
+        "INSERT INTO aave_v3_markets (id, chain_id, name, active, last_update_block) \
+         VALUES (?1, ?2, 'market', 1, ?3)",
+        params![market_id, chain_column(), numeric],
+    )
+    .unwrap();
+    let transaction = conn.unchecked_transaction().unwrap();
+    apply_cursor_cutover(&transaction).unwrap();
+    transaction.commit().unwrap();
+    (path, conn)
+}
+
+fn set_forward(conn: &Connection, market_id: i64, height: u64, hash: B256) {
+    conn.execute(
+        "UPDATE aave_v3_markets SET last_update_block = ?2, last_update_block_hash = ?3, \
+         cursor_origin = 'forward' WHERE id = ?1",
+        params![market_id, i64::try_from(height).unwrap(), rendered(hash)],
+    )
+    .unwrap();
+}
+
+fn acquire(
+    conn: &mut Connection,
+    registry: &RunRegistry,
+    db: &Path,
+    market_id: i64,
+    now_ms: i64,
+) -> BackfillWriter {
+    let guard = ProjectionWriterGuard::acquire(db, &[market(db, market_id)]).unwrap();
+    BackfillWriter::acquire(conn, registry, guard, &request(now_ms)).unwrap()
+}
+
+fn cursor_row(conn: &Connection, market_id: i64) -> (Option<i64>, Option<String>, String) {
+    conn.query_row(
+        "SELECT last_update_block, last_update_block_hash, cursor_origin \
+         FROM aave_v3_markets WHERE id = ?1",
+        params![market_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .unwrap()
+}
+
+fn continuous_row(conn: &Connection, market_id: i64) -> (String, Option<i64>, Option<i64>) {
+    conn.query_row(
+        "SELECT continuous_eligibility, continuous_observed_finalized, \
+         continuous_observed_at_ms FROM aave_v3_markets WHERE id = ?1",
+        params![market_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .unwrap()
+}
+
+fn record(registry: &RunRegistry, conn: &Connection, db: &Path, market_id: i64) -> RunRecord {
+    registry
+        .load(conn, &market(db, market_id))
+        .unwrap()
+        .expect("a registry record")
+}
+
+fn digest(conn: &Connection, query: &str) -> String {
+    let mut statement = conn.prepare(query).unwrap();
+    let columns = statement.column_count();
+    let mut rows = statement.query([]).unwrap();
+    let mut out = String::new();
+    while let Some(row) = rows.next().unwrap() {
+        for column in 0..columns {
+            let value: rusqlite::types::Value = row.get(column).unwrap();
+            write!(out, "{value:?},").unwrap();
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Every row a chunk may touch: the market cursor, the run registry, and the
+/// relational table the tests' closures write.
+fn committed_state(conn: &Connection) -> String {
+    [
+        digest(conn, "SELECT * FROM aave_v3_markets ORDER BY id"),
+        digest(
+            conn,
+            "SELECT * FROM updater_run_registry ORDER BY projection_key",
+        ),
+        digest(conn, "SELECT * FROM aave_v3_users ORDER BY id"),
+    ]
+    .join("\n")
+}
+
+fn apply_user(conn: &Connection, user_id: i64, market_id: i64) {
+    conn.execute(
+        "INSERT INTO aave_v3_users (id, market_id, address, e_mode, gho_discount, \
+         stk_aave_balance, isolation_mode_collateral_asset_id, isolation_mode_debt) \
+         VALUES (?1, ?2, ?3, 0, 0, NULL, NULL, '0')",
+        params![user_id, market_id, format!("0x{user_id:040x}")],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_cold_boot_chunk_commits_the_range_end_triple_and_the_registry_mirror() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    assert_eq!(writer.cursor().origin(), CursorOrigin::ColdBoot);
+    assert_eq!(writer.cursor().height(), None);
+    assert_eq!(writer.cursor().chain_id(), CHAIN);
+
+    let committed = writer
+        .chunk(ChunkEvidence::new(linked(1000), linked(1010)))
+        .unwrap()
+        .commit(&mut conn, |_conn| Ok(()), 1_500)
+        .unwrap();
+
+    assert_eq!(committed.cursor().origin(), CursorOrigin::Forward);
+    assert_eq!(committed.cursor().height(), Some(1010));
+    assert_eq!(committed.cursor().hash(), Some(hash_at(1010)));
+    assert_eq!(writer.cursor(), committed.cursor());
+
+    assert_eq!(
+        cursor_row(&conn, 1),
+        (
+            Some(1010),
+            Some(rendered(hash_at(1010))),
+            "forward".to_string()
+        ),
+        "the numeric range end is the terminal height, never a last event position"
+    );
+
+    let mirrored = record(&registry, &conn, &db, 1);
+    assert_eq!(mirrored.cursor, Some(1010));
+    assert_eq!(mirrored.cursor_hash, Some(rendered(hash_at(1010))));
+    assert_eq!(mirrored.cursor_origin, Some(CursorOrigin::Forward));
+    assert_eq!(mirrored.lifecycle, Lifecycle::CatchingUp);
+    assert_eq!(mirrored.heartbeat_at_ms, Some(1_500));
+    assert_eq!(mirrored.run_id, Some(committed.record().run_id.unwrap()));
+    assert_eq!(mirrored.evidence.rows, None, "backfill writes no evidence");
+    assert_eq!(mirrored.evidence.checkpoint, None);
+    assert_eq!(
+        continuous_row(&conn, 1),
+        ("not_evaluated".to_string(), None, None),
+        "backfill claims no continuous eligibility"
+    );
+    assert_eq!(
+        mirrored.continuous.eligibility,
+        ContinuousEligibility::NotEvaluated
+    );
+}
+
+#[test]
+fn a_forward_chunk_continues_the_stored_terminal_hash() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, Some(1000));
+    set_forward(&conn, 1, 1000, hash_at(1000));
+    let registry = RunRegistry::new(&db).unwrap();
+
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    assert_eq!(writer.cursor().origin(), CursorOrigin::Forward);
+    assert_eq!(writer.cursor().height(), Some(1000));
+
+    writer
+        .chunk(ChunkEvidence::new(linked(1001), linked(1030)))
+        .unwrap()
+        .commit(&mut conn, |_conn| Ok(()), 2_000)
+        .unwrap();
+
+    assert_eq!(
+        cursor_row(&conn, 1),
+        (
+            Some(1030),
+            Some(rendered(hash_at(1030))),
+            "forward".to_string()
+        )
+    );
+    let mirrored = record(&registry, &conn, &db, 1);
+    assert_eq!(mirrored.cursor, Some(1030));
+    assert_eq!(mirrored.cursor_hash, Some(rendered(hash_at(1030))));
+    assert_eq!(mirrored.cursor_origin, Some(CursorOrigin::Forward));
+}
+
+#[test]
+fn an_empty_relational_chunk_commits_and_needs_no_legacy_evidence() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+
+    writer
+        .chunk(ChunkEvidence::new(linked(500), linked(500)))
+        .unwrap()
+        .commit(&mut conn, |_conn| Ok(()), 1_100)
+        .unwrap();
+
+    assert_eq!(cursor_row(&conn, 1).0, Some(500));
+}
+
+#[test]
+fn the_relational_apply_shares_the_chunk_transaction() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let applied = Cell::new(false);
+
+    writer
+        .chunk(ChunkEvidence::new(linked(700), linked(720)))
+        .unwrap()
+        .commit(
+            &mut conn,
+            |transaction| {
+                apply_user(transaction, 1, 1);
+                applied.set(true);
+                Ok(())
+            },
+            1_200,
+        )
+        .unwrap();
+
+    assert!(applied.get());
+    let users: i64 = conn
+        .query_row("SELECT COUNT(*) FROM aave_v3_users", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(users, 1, "the apply committed with the cursor");
+    assert_eq!(cursor_row(&conn, 1).0, Some(720));
+}
+
+#[test]
+fn acquisition_repairs_a_stale_registry_mirror_from_the_market_row() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, Some(130));
+    set_forward(&conn, 1, 130, hash_at(130));
+    conn.execute(
+        "UPDATE aave_v3_markets SET continuous_eligibility = 'eligible', \
+         continuous_observed_finalized = 128, continuous_observed_at_ms = 999 WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO updater_run_registry (projection_key, database_identity, lifecycle, \
+         stop_reason, cursor, cursor_hash, cursor_origin, heartbeat_at_ms, disposition, \
+         continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, \
+         record_origin, record_version) \
+         VALUES (?1, 'identity', 'stopped', 'target_complete', 99, ?2, 'forward', 10, \
+         'clean', 'continuous_reset_required', NULL, NULL, 'run_owned', 4)",
+        params!["aave-market:1", rendered(hash_at(99))],
+    )
+    .unwrap();
+    let registry = RunRegistry::new(&db).unwrap();
+
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+
+    assert_eq!(writer.cursor().height(), Some(130));
+    assert_eq!(
+        writer.cursor().continuous(),
+        &ContinuousObservation {
+            eligibility: ContinuousEligibility::Eligible,
+            observed_finalized: Some(128),
+            observed_at_ms: Some(999),
+        }
+    );
+    let mirrored = record(&registry, &conn, &db, 1);
+    assert_eq!(
+        mirrored.cursor,
+        Some(130),
+        "the mirror is refreshed from the authoritative row, not the previous mirror"
+    );
+    assert_eq!(mirrored.cursor_hash, Some(rendered(hash_at(130))));
+    assert_eq!(mirrored.cursor_origin, Some(CursorOrigin::Forward));
+    assert_eq!(
+        mirrored.continuous,
+        ContinuousObservation {
+            eligibility: ContinuousEligibility::Eligible,
+            observed_finalized: Some(128),
+            observed_at_ms: Some(999),
+        },
+        "the mirror carries the row's continuous observation too"
+    );
+    assert_eq!(mirrored.predecessor_run_id, None);
+
+    writer
+        .chunk(ChunkEvidence::new(linked(131), linked(140)))
+        .unwrap()
+        .commit(&mut conn, |_conn| Ok(()), 1_500)
+        .unwrap();
+    assert_eq!(
+        continuous_row(&conn, 1),
+        ("eligible".to_string(), Some(128), Some(999)),
+        "backfill never rewrites the market's continuous columns"
+    );
+}
+
+#[test]
+fn an_unknown_origin_refuses_toward_reset() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, Some(120));
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    assert_eq!(writer.cursor().origin(), CursorOrigin::Unknown);
+
+    let error = writer
+        .chunk(ChunkEvidence::new(linked(121), linked(130)))
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        SyncError::Refused {
+            refusal: ChunkRefusal::ResetRequired,
+            ..
+        }
+    ));
+    assert_eq!(
+        ChunkRefusal::ResetRequired.stop_reason(),
+        StopReason::ResetRequired
+    );
+}
+
+#[test]
+fn a_continuous_origin_returns_a_mode_mismatch() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    set_forward(&conn, 1, 100, hash_at(100));
+    conn.execute(
+        "UPDATE aave_v3_markets SET cursor_origin = 'continuous' WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+
+    let error = writer
+        .chunk(ChunkEvidence::new(linked(101), linked(110)))
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        SyncError::Refused {
+            refusal: ChunkRefusal::ModeMismatch,
+            ..
+        }
+    ));
+    assert_eq!(
+        ChunkRefusal::ModeMismatch.stop_reason(),
+        StopReason::ModeMismatch
+    );
+    assert_eq!(cursor_row(&conn, 1).0, Some(100), "nothing moved");
+}
+
+#[test]
+fn a_chunk_that_does_not_advance_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, Some(1000));
+    set_forward(&conn, 1, 1000, hash_at(1000));
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+
+    let overlap = writer
+        .chunk(ChunkEvidence::new(linked(1000), linked(1010)))
+        .unwrap_err();
+    assert!(matches!(
+        overlap,
+        SyncError::Refused {
+            refusal: ChunkRefusal::NotForward {
+                first: 1000,
+                stored: 1000
+            },
+            ..
+        }
+    ));
+    assert_eq!(
+        ChunkRefusal::NotForward {
+            first: 1000,
+            stored: 1000
+        }
+        .stop_reason(),
+        StopReason::InternalFailure
+    );
+}
+
+#[test]
+fn a_chunk_on_another_chain_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, Some(1000));
+    set_forward(&conn, 1, 1000, hash_at(1000));
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+
+    let first = writer
+        .chunk(ChunkEvidence::new(on_chain(5, 1001), linked(1010)))
+        .unwrap_err();
+    assert!(matches!(
+        first,
+        SyncError::Refused {
+            refusal: ChunkRefusal::FirstChain {
+                chain: 5,
+                market: 1
+            },
+            ..
+        }
+    ));
+
+    let terminal = writer
+        .chunk(ChunkEvidence::new(linked(1001), on_chain(5, 1010)))
+        .unwrap_err();
+    assert!(matches!(
+        terminal,
+        SyncError::Refused {
+            refusal: ChunkRefusal::TerminalChain {
+                chain: 5,
+                market: 1
+            },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_chunk_that_does_not_build_on_the_stored_hash_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, Some(1000));
+    set_forward(&conn, 1, 1000, hash_at(1000));
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+
+    let forked = ChainAnchor::new(CHAIN, 1001, hash_at(1001), hash_at(999)).unwrap();
+    let error = writer
+        .chunk(ChunkEvidence::new(forked, linked(1010)))
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        SyncError::Refused {
+            refusal: ChunkRefusal::ParentMismatch { parent, expected },
+            ..
+        } if parent == hash_at(999) && expected == hash_at(1000)
+    ));
+}
+
+#[test]
+fn a_forward_claim_without_its_terminal_hash_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, Some(1000));
+    set_forward(&conn, 1, 1000, hash_at(1000));
+    conn.execute(
+        "UPDATE aave_v3_markets SET last_update_block_hash = NULL WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+
+    let error = writer
+        .chunk(ChunkEvidence::new(linked(1001), linked(1010)))
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        SyncError::Refused {
+            refusal: ChunkRefusal::ForwardClaim {
+                height: Some(1000),
+                hash: None
+            },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_cold_boot_claim_beside_a_numeric_cursor_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    conn.execute(
+        "UPDATE aave_v3_markets SET last_update_block = 40 WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+
+    let error = writer
+        .chunk(ChunkEvidence::new(linked(41), linked(50)))
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        SyncError::Refused {
+            refusal: ChunkRefusal::ColdBootClaim {
+                height: Some(40),
+                hash: None
+            },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_terminal_block_below_the_first_block_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+
+    let error = writer
+        .chunk(ChunkEvidence::new(linked(900), linked(800)))
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        SyncError::Refused {
+            refusal: ChunkRefusal::TerminalBelowFirst {
+                first: 900,
+                terminal: 800
+            },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_failing_apply_rolls_back_the_relational_and_cursor_writes() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let before = committed_state(&conn);
+
+    let error = writer
+        .chunk(ChunkEvidence::new(linked(600), linked(610)))
+        .unwrap()
+        .commit(
+            &mut conn,
+            |transaction| {
+                apply_user(transaction, 7, 1);
+                Err(DbError::Decode("relational apply failed".to_string()))
+            },
+            1_400,
+        )
+        .unwrap_err();
+
+    assert!(matches!(error, SyncError::Db(DbError::Decode(_))));
+    assert_eq!(committed_state(&conn), before);
+    assert_eq!(writer.cursor().height(), None);
+}
+
+#[test]
+fn a_moved_market_cursor_rolls_back_without_applying() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, Some(1000));
+    set_forward(&conn, 1, 1000, hash_at(1000));
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let chunk = writer
+        .chunk(ChunkEvidence::new(linked(1001), linked(1010)))
+        .unwrap();
+    set_forward(&conn, 1, 1200, hash_at(1200));
+    let before = committed_state(&conn);
+    let applied = Cell::new(false);
+
+    let error = chunk
+        .commit(
+            &mut conn,
+            |_conn| {
+                applied.set(true);
+                Ok(())
+            },
+            2_000,
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            SyncError::CursorMoved(ref moved)
+                if moved.expected.height == Some(1000)
+                    && moved.expected.origin == Some(CursorOrigin::Forward)
+                    && moved.current.height == Some(1200)
+                    && moved.current.origin == Some(CursorOrigin::Forward)
+        ),
+        "a moved cursor is distinct from a superseded writer, got {error:?}"
+    );
+    assert!(!applied.get(), "the apply must not run on a moved cursor");
+    assert_eq!(committed_state(&conn), before);
+    assert_eq!(writer.cursor().height(), Some(1000));
+}
+
+#[test]
+fn a_superseded_run_identity_rolls_back_without_applying() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, Some(1000));
+    set_forward(&conn, 1, 1000, hash_at(1000));
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let chunk = writer
+        .chunk(ChunkEvidence::new(linked(1001), linked(1010)))
+        .unwrap();
+    conn.execute(
+        "UPDATE updater_run_registry SET run_id = 424242, writer_epoch = 424242 \
+         WHERE projection_key = 'aave-market:1'",
+        [],
+    )
+    .unwrap();
+    let before = committed_state(&conn);
+    let applied = Cell::new(false);
+
+    let error = chunk
+        .commit(
+            &mut conn,
+            |_conn| {
+                applied.set(true);
+                Ok(())
+            },
+            2_000,
+        )
+        .unwrap_err();
+
+    assert!(matches!(error, SyncError::StaleWriter { .. }));
+    assert!(
+        !applied.get(),
+        "the apply must not run for a superseded run"
+    );
+    assert_eq!(committed_state(&conn), before);
+    assert_eq!(cursor_row(&conn, 1).0, Some(1000));
+}
+
+#[test]
+fn a_replaced_fence_rolls_back_every_write() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let chunk = writer
+        .chunk(ChunkEvidence::new(linked(800), linked(810)))
+        .unwrap();
+    let path = market(&db, 1).lock_path();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    let before = committed_state(&conn);
+    let applied = Cell::new(false);
+
+    let error = chunk
+        .commit(
+            &mut conn,
+            |_conn| {
+                applied.set(true);
+                Ok(())
+            },
+            2_000,
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(error, SyncError::FenceCompromised { .. }),
+        "a recreated fence is compromised, got {error:?}"
+    );
+    assert!(!applied.get());
+    assert_eq!(committed_state(&conn), before);
+}
+
+#[test]
+fn a_missing_fence_rolls_back_every_write() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let chunk = writer
+        .chunk(ChunkEvidence::new(linked(800), linked(810)))
+        .unwrap();
+    std::fs::remove_file(market(&db, 1).lock_path()).unwrap();
+    let before = committed_state(&conn);
+
+    let error = chunk.commit(&mut conn, |_conn| Ok(()), 2_000).unwrap_err();
+
+    assert!(matches!(error, SyncError::FenceCompromised { .. }));
+    assert_eq!(committed_state(&conn), before);
+}
+
+#[test]
+fn a_clean_terminal_stop_lands_the_outcome_and_releases_the_fence() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    writer
+        .chunk(ChunkEvidence::new(linked(100), linked(110)))
+        .unwrap()
+        .commit(&mut conn, |_conn| Ok(()), 1_500)
+        .unwrap();
+
+    let records = writer
+        .stop(
+            &mut conn,
+            RunOutcome {
+                reason: StopReason::TargetComplete,
+                last_error: None,
+            },
+            3_000,
+        )
+        .unwrap();
+
+    assert_eq!(records.len(), 1);
+    let stopped = &records[0];
+    assert_eq!(stopped.lifecycle, Lifecycle::Stopped);
+    assert_eq!(stopped.stop_reason, Some(StopReason::TargetComplete));
+    assert_eq!(stopped.disposition, TerminalDisposition::Clean);
+    assert_eq!(stopped.stopped_at_ms, Some(3_000));
+    assert_eq!(stopped.cursor, Some(110));
+    assert_eq!(stopped.cursor_origin, Some(CursorOrigin::Forward));
+    assert_eq!(record(&registry, &conn, &db, 1), *stopped);
+    assert_eq!(cursor_row(&conn, 1).0, Some(110), "a stop moves no cursor");
+
+    ProjectionWriterGuard::acquire_with_retry(&db, &[market(&db, 1)], Duration::ZERO)
+        .expect("the writer's fence is released when it stops");
+}
+
+#[test]
+fn a_guard_that_is_not_one_aave_market_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+
+    let pool = ProjectionId::pool_exchange(&db, 1, 1).unwrap();
+    let guard = ProjectionWriterGuard::acquire(&db, &[pool]).unwrap();
+    let error = BackfillWriter::acquire(&mut conn, &registry, guard, &request(1_000)).unwrap_err();
+    assert!(matches!(error, SyncError::ScopeShape { .. }));
+
+    let guard = ProjectionWriterGuard::acquire(&db, &[market(&db, 1), market(&db, 2)]).unwrap();
+    let error = BackfillWriter::acquire(&mut conn, &registry, guard, &request(1_000)).unwrap_err();
+    assert!(matches!(error, SyncError::ScopeShape { .. }));
+
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM updater_run_registry", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 0, "a refused acquisition writes no run record");
+}
+
+#[test]
+fn a_continuous_request_is_refused_by_the_backfill_capability() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let guard = ProjectionWriterGuard::acquire(&db, &[market(&db, 1)]).unwrap();
+    let mut continuous = request(1_000);
+    continuous.mode = Mode::Continuous;
+
+    let error = BackfillWriter::acquire(&mut conn, &registry, guard, &continuous).unwrap_err();
+
+    assert!(matches!(
+        error,
+        SyncError::Refused {
+            refusal: ChunkRefusal::ModeMismatch,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_backward_or_replayed_whole_chunk_is_already_advanced() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, Some(1000));
+    set_forward(&conn, 1, 1000, hash_at(1000));
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+
+    let replayed = writer
+        .chunk(ChunkEvidence::new(linked(1000), linked(1000)))
+        .unwrap_err();
+    assert!(matches!(
+        replayed,
+        SyncError::Refused {
+            refusal: ChunkRefusal::AlreadyAdvanced {
+                terminal: 1000,
+                stored: 1000
+            },
+            ..
+        }
+    ));
+
+    let backward = writer
+        .chunk(ChunkEvidence::new(linked(900), linked(950)))
+        .unwrap_err();
+    assert!(matches!(
+        backward,
+        SyncError::Refused {
+            refusal: ChunkRefusal::AlreadyAdvanced {
+                terminal: 950,
+                stored: 1000
+            },
+            ..
+        }
+    ));
+    assert_eq!(
+        ChunkRefusal::AlreadyAdvanced {
+            terminal: 950,
+            stored: 1000
+        }
+        .stop_reason(),
+        StopReason::AlreadyAdvanced
+    );
+}
+
+#[test]
+fn the_stored_height_plus_one_is_a_forward_chunk() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, Some(1000));
+    set_forward(&conn, 1, 1000, hash_at(1000));
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+
+    writer
+        .chunk(ChunkEvidence::new(linked(1001), linked(1001)))
+        .unwrap()
+        .commit(&mut conn, |_conn| Ok(()), 2_000)
+        .unwrap();
+
+    assert_eq!(cursor_row(&conn, 1).0, Some(1001));
+}
+
+#[test]
+fn a_height_gap_with_the_matching_parent_hash_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, Some(1000));
+    set_forward(&conn, 1, 1000, hash_at(1000));
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+
+    let gap = ChainAnchor::new(CHAIN, 1002, hash_at(1002), hash_at(1000)).unwrap();
+    let error = writer
+        .chunk(ChunkEvidence::new(gap, linked(1010)))
+        .unwrap_err();
+
+    assert!(matches!(
+        error,
+        SyncError::Refused {
+            refusal: ChunkRefusal::Gap {
+                first: 1002,
+                stored: 1000
+            },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_zero_stored_forward_hash_is_malformed() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, Some(1000));
+    set_forward(&conn, 1, 1000, hash_at(1000));
+    conn.execute(
+        "UPDATE aave_v3_markets SET last_update_block_hash = ?1 WHERE id = 1",
+        params![rendered(B256::ZERO)],
+    )
+    .unwrap();
+    let registry = RunRegistry::new(&db).unwrap();
+    let guard = ProjectionWriterGuard::acquire(&db, &[market(&db, 1)]).unwrap();
+
+    let error = BackfillWriter::acquire(&mut conn, &registry, guard, &request(1_000)).unwrap_err();
+
+    assert!(
+        matches!(error, SyncError::Unknown { field, .. } if field == "aave_v3_markets.last_update_block_hash"),
+        "the zero hash names no block, got {error:?}"
+    );
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM updater_run_registry", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 0, "a refused acquisition leaves no run record");
+}
+
+#[test]
+fn a_chain_move_after_chunk_creation_rolls_back_without_applying() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let chunk = writer
+        .chunk(ChunkEvidence::new(linked(600), linked(610)))
+        .unwrap();
+    conn.execute("UPDATE aave_v3_markets SET chain_id = 5 WHERE id = 1", [])
+        .unwrap();
+    let before = committed_state(&conn);
+    let applied = Cell::new(false);
+
+    let error = chunk
+        .commit(
+            &mut conn,
+            |_conn| {
+                applied.set(true);
+                Ok(())
+            },
+            2_000,
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            SyncError::CursorMoved(ref moved)
+                if moved.expected.chain == Some(CHAIN) && moved.current.chain == Some(5)
+        ),
+        "a chain move is a moved cursor, got {error:?}"
+    );
+    assert!(!applied.get());
+    assert_eq!(committed_state(&conn), before);
+}
+
+#[test]
+fn a_chain_move_during_the_apply_rolls_the_chunk_back() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let chunk = writer
+        .chunk(ChunkEvidence::new(linked(700), linked(710)))
+        .unwrap();
+    let before = committed_state(&conn);
+
+    let error = chunk
+        .commit(
+            &mut conn,
+            |transaction| {
+                transaction
+                    .execute("UPDATE aave_v3_markets SET chain_id = 5 WHERE id = 1", [])
+                    .unwrap();
+                Ok(())
+            },
+            2_000,
+        )
+        .unwrap_err();
+
+    assert!(matches!(error, SyncError::CursorMoved(_)));
+    assert_eq!(committed_state(&conn), before);
+}
+
+#[test]
+fn an_origin_move_during_the_apply_rolls_the_chunk_back() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, Some(1000));
+    set_forward(&conn, 1, 1000, hash_at(1000));
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let chunk = writer
+        .chunk(ChunkEvidence::new(linked(1001), linked(1010)))
+        .unwrap();
+    let before = committed_state(&conn);
+
+    let error = chunk
+        .commit(
+            &mut conn,
+            |transaction| {
+                transaction
+                    .execute(
+                        "UPDATE aave_v3_markets SET cursor_origin = 'continuous' WHERE id = 1",
+                        [],
+                    )
+                    .unwrap();
+                Ok(())
+            },
+            2_000,
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(error, SyncError::CursorMoved(_)),
+        "an origin the apply moved is a moved cursor, got {error:?}"
+    );
+    assert_eq!(
+        committed_state(&conn),
+        before,
+        "the origin-conditioned compare-and-swap rolls the apply back too"
+    );
+}
+
+#[test]
+fn a_registry_only_cursor_move_rolls_back_without_applying() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let chunk = writer
+        .chunk(ChunkEvidence::new(linked(400), linked(410)))
+        .unwrap();
+    conn.execute(
+        "UPDATE updater_run_registry SET cursor = 399, cursor_hash = ?1 WHERE projection_key = 'aave-market:1'",
+        params![rendered(hash_at(399))],
+    )
+    .unwrap();
+    let before = committed_state(&conn);
+    let applied = Cell::new(false);
+
+    let error = chunk
+        .commit(
+            &mut conn,
+            |_conn| {
+                applied.set(true);
+                Ok(())
+            },
+            2_000,
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            SyncError::CursorMoved(ref moved)
+                if moved.expected.chain.is_none()
+                    && moved.expected.height.is_none()
+                    && moved.current.height == Some(399)
+        ),
+        "a moved mirror is a moved cursor, got {error:?}"
+    );
+    assert!(!applied.get(), "a mismatched mirror never advances");
+    assert_eq!(committed_state(&conn), before);
+    assert_eq!(cursor_row(&conn, 1), (None, None, "cold_boot".to_string()));
+}
+
+#[test]
+fn a_registry_cursor_move_during_the_apply_rolls_the_chunk_back() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let chunk = writer
+        .chunk(ChunkEvidence::new(linked(400), linked(410)))
+        .unwrap();
+    let before = committed_state(&conn);
+
+    let error = chunk
+        .commit(
+            &mut conn,
+            |transaction| {
+                transaction
+                    .execute(
+                        "UPDATE updater_run_registry SET cursor = 399, cursor_hash = ?1 \
+                         WHERE projection_key = 'aave-market:1'",
+                        params![rendered(hash_at(399))],
+                    )
+                    .unwrap();
+                Ok(())
+            },
+            2_000,
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            SyncError::CursorMoved(ref moved) if moved.current.height == Some(399)
+        ),
+        "the last-before-commit registry write catches the move, got {error:?}"
+    );
+    assert_eq!(
+        committed_state(&conn),
+        before,
+        "the closure's registry move rolls back with the chunk"
+    );
+    assert_eq!(cursor_row(&conn, 1), (None, None, "cold_boot".to_string()));
+}
+
+#[test]
+fn a_run_identity_move_during_the_apply_rolls_the_chunk_back() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let chunk = writer
+        .chunk(ChunkEvidence::new(linked(450), linked(460)))
+        .unwrap();
+    let before = committed_state(&conn);
+
+    let error = chunk
+        .commit(
+            &mut conn,
+            |transaction| {
+                transaction
+                    .execute(
+                        "UPDATE updater_run_registry SET run_id = 424242, writer_epoch = 424242 \
+                         WHERE projection_key = 'aave-market:1'",
+                        [],
+                    )
+                    .unwrap();
+                Ok(())
+            },
+            2_000,
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(error, SyncError::StaleWriter { .. }),
+        "the last-before-commit registry write catches the supersession, got {error:?}"
+    );
+    assert_eq!(
+        committed_state(&conn),
+        before,
+        "the closure's identity move rolls back with the chunk"
+    );
+}
+
+#[test]
+fn a_fence_replacement_during_the_apply_rolls_back_every_write() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let chunk = writer
+        .chunk(ChunkEvidence::new(linked(800), linked(810)))
+        .unwrap();
+    let path = market(&db, 1).lock_path();
+    let before = committed_state(&conn);
+
+    let error = chunk
+        .commit(
+            &mut conn,
+            |transaction| {
+                apply_user(transaction, 3, 1);
+                std::fs::remove_file(&path).unwrap();
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(true)
+                    .write(true)
+                    .open(&path)
+                    .unwrap();
+                Ok(())
+            },
+            2_000,
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(error, SyncError::FenceCompromised { .. }),
+        "a fence replaced during the apply is compromised, got {error:?}"
+    );
+    assert_eq!(
+        committed_state(&conn),
+        before,
+        "the relational and registry writes roll back with the fence refusal"
+    );
+}
+
+#[test]
+fn a_mirror_refresh_failure_rolls_back_the_new_run_row() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, Some(130));
+    set_forward(&conn, 1, 130, hash_at(130));
+    conn.execute_batch(
+        "CREATE TRIGGER refuse_mirror_refresh BEFORE INSERT ON updater_run_registry
+         WHEN NEW.cursor IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'mirror refresh refused'); END;",
+    )
+    .unwrap();
+    let registry = RunRegistry::new(&db).unwrap();
+    let guard = ProjectionWriterGuard::acquire(&db, &[market(&db, 1)]).unwrap();
+
+    let error = BackfillWriter::acquire(&mut conn, &registry, guard, &request(1_000)).unwrap_err();
+
+    assert!(matches!(error, SyncError::Db(_)), "got {error:?}");
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM updater_run_registry", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 0, "the admitted run row rolls back with the refresh");
+}
+
+#[test]
+fn a_cursor_that_moves_during_the_apply_rolls_the_chunk_back() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let chunk = writer
+        .chunk(ChunkEvidence::new(linked(300), linked(310)))
+        .unwrap();
+    let before = committed_state(&conn);
+
+    let error = chunk
+        .commit(
+            &mut conn,
+            |transaction| {
+                transaction
+                    .execute(
+                        "UPDATE aave_v3_markets SET last_update_block = 250 WHERE id = 1",
+                        [],
+                    )
+                    .unwrap();
+                Ok(())
+            },
+            2_000,
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(error, SyncError::CursorMoved(_)),
+        "a cursor the apply moved is a moved cursor, got {error:?}"
+    );
+    assert_eq!(
+        committed_state(&conn),
+        before,
+        "the compare-and-swap failure rolls the apply back too"
+    );
+    assert_eq!(writer.cursor().height(), None);
+}

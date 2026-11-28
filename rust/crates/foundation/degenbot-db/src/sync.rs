@@ -15,11 +15,16 @@
 //!   heartbeat compare-and-swap on the run identity and epoch, terminal
 //!   outcomes, guarded clear acknowledgements pinned to a record version, and
 //!   run-less diagnostics that carry a predecessor instead of an epoch.
+//! - [`backfill`] is the typed atomic chunk capability over that substrate: one
+//!   market's fence and run, and one transaction per chunk combining the
+//!   protocol's relational apply with the authoritative cursor, the registry
+//!   mirror, and the fence reconciliation (ADR-111 D3/D4).
 //!
 //! [`lifecycle`] holds the vocabulary those layers share: modes, the two
 //! lifecycle machines, stop reasons and their dispositions, cursor origins,
 //! continuous eligibility, record origins, and the reader-time health judgment.
 
+pub mod backfill;
 /// Deterministic v9→v10 cursor migration evidence (ADR-111 D3/D4/D7); the
 /// M1.4b writer and M1.4c apply consume this one evaluator.
 #[cfg_attr(
@@ -33,7 +38,8 @@ pub mod identity;
 pub mod lifecycle;
 pub mod registry;
 
-pub use error::SyncError;
+pub use backfill::{BackfillChunkTx, BackfillWriter, ChunkEvidence, CommittedChunk, MarketCursor};
+pub use error::{ChunkRefusal, CursorMove, SyncError};
 pub use fence::{
     hold_shared, probe, FenceIdentity, FenceProbe, PreviewGuard, ProjectionScope,
     ProjectionWriterGuard, SharedFenceHold, FENCE_ACQUIRE_RETRY,
