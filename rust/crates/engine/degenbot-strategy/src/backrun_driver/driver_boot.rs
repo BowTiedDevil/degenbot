@@ -16,11 +16,14 @@ use crate::backrun::{BackrunConfig, MevblockerBackrun, TxpoolBackrun};
 use crate::execution_context::ExecutionContext;
 use crate::strategy_kit::StrategyKit;
 use degenbot_db::connection::DegenbotDb;
+use degenbot_db::held_read::HeldRead;
+use degenbot_db::read_session::Observe;
 use degenbot_eventhub::HeadSubscription;
 use degenbot_rpc::provider::AlloyProvider;
 use degenbot_rpc::AlloyTickWordSource;
 use degenbot_substrate::connector_index::{OnChainLiquidityRanker, V2ConnectorIndex};
 use degenbot_substrate::driver_spawn::{DriverExit, DriverFuture, DriverSpawnFactory};
+use degenbot_substrate::held_tick_maps::HeldTickMaps;
 use degenbot_substrate::pool_ingress::{AlloyLiquidityLogSource, AlloySampleVerifier, DbArm};
 use degenbot_substrate::RouteRegistry;
 
@@ -48,9 +51,13 @@ pub struct BackrunStrategyBoot {
     pub(crate) registry: Arc<RouteRegistry>,
     pub(crate) execution: ExecutionContext,
     /// The boot DB handle behind the registry's token joins; `None` leaves
-    /// the discovery lane shut. The same held connection the kit's ingress
-    /// was built over.
+    /// the discovery lane shut.
     pub(crate) connector_db: Option<Arc<DegenbotDb>>,
+    /// The connector DB's frozen cut. The kit's ingress seeds its tick maps
+    /// through a tracked holder of it ([`HeldTickMaps`]), so the owner rides
+    /// with the product: dropping it would close the cut under that holder.
+    /// `None` whenever the connector DB built no arm.
+    pub(crate) connector_held: Option<Arc<HeldRead<Observe>>>,
     /// The boot-resolved strategy kit: the provisioning ingress with its
     /// chain arm + chain-sample policy attached, and the discovery handles.
     pub(crate) kit: StrategyKit,
@@ -227,6 +234,7 @@ pub struct BackrunBootResources {
     config: Arc<degenbot_config::BotConfig>,
     join: Option<BackrunNodeJoin>,
     connector_db: Option<Arc<DegenbotDb>>,
+    connector_held: Option<Arc<HeldRead<Observe>>>,
     registry: Arc<RouteRegistry>,
     boot_error: Option<BackrunBootError>,
 }
@@ -278,12 +286,15 @@ impl BackrunBootResources {
         let cfg = ecosystem.config(&self.config, rpc_url);
         let provider = self.join.as_ref().map(|join| Arc::clone(&join.provider));
         let db_arm = self
-            .connector_db
-            .clone()
+            .connector_held
+            .as_ref()
             .zip(provider.as_ref())
-            .map(|(db, provider)| {
+            .map(|(held, provider)| {
+                let holder = held
+                    .acquire()
+                    .expect("the boot's held read admits a holder until it is closed");
                 DbArm::new(
-                    db,
+                    Arc::new(HeldTickMaps::new(holder)),
                     Arc::new(AlloyLiquidityLogSource::new(
                         Arc::clone(provider),
                         BACKFILL_LOG_CHUNK_BLOCKS,
@@ -323,6 +334,7 @@ impl BackrunBootResources {
             registry: Arc::clone(&self.registry),
             execution: ExecutionContext::ethereum(executor),
             connector_db: self.connector_db.clone(),
+            connector_held: self.connector_held.clone(),
             kit,
             head_ws_url,
             provider,
@@ -487,6 +499,7 @@ pub async fn resolve_backrun_boot(
                 config,
                 join: Some(join),
                 connector_db: None,
+                connector_held: None,
                 registry: empty_registry(),
             };
         }
@@ -508,6 +521,7 @@ pub async fn resolve_backrun_boot(
             config,
             join: Some(join),
             connector_db: None,
+            connector_held: None,
             registry: empty_registry(),
             boot_error: Some(BackrunBootError::ConnectorIndex {
                 chain_id,
@@ -521,6 +535,7 @@ pub async fn resolve_backrun_boot(
         config,
         join: Some(join),
         connector_db: roster.connector_db,
+        connector_held: roster.connector_held,
         registry: roster.registry,
         boot_error: roster.boot_error,
     }
@@ -549,6 +564,7 @@ const OVERSIZED_CHAIN_COLUMN_REASON: &str =
 struct ChainRoster {
     registry: Arc<RouteRegistry>,
     connector_db: Option<Arc<DegenbotDb>>,
+    connector_held: Option<Arc<HeldRead<Observe>>>,
     boot_error: Option<BackrunBootError>,
 }
 
@@ -567,6 +583,7 @@ async fn load_chain_roster(
     config: &degenbot_config::BotConfig,
 ) -> ChainRoster {
     let mut connector_db = None;
+    let mut connector_held = None;
     let mut registry = empty_registry();
     let mut boot_error = None;
     if db_path.is_file() {
@@ -619,8 +636,14 @@ async fn load_chain_roster(
                                 }
                             }
                         }
-                        registry = next_registry;
-                        connector_db = Some(Arc::new(db));
+                        match connector_held_read(db_path, chain_id) {
+                            Ok(held) => {
+                                registry = next_registry;
+                                connector_db = Some(Arc::new(db));
+                                connector_held = Some(held);
+                            }
+                            Err(refusal) => boot_error = Some(refusal),
+                        }
                     }
                 }
                 Err(reason) => {
@@ -652,8 +675,25 @@ async fn load_chain_roster(
     ChainRoster {
         registry,
         connector_db,
+        connector_held,
         boot_error,
     }
+}
+
+/// The connector DB's frozen cut, or the typed refusal when the database opens
+/// but cannot serve one (an exclusive maintenance hold, or a schema this binary
+/// does not read).
+fn connector_held_read(
+    db_path: &Path,
+    chain_id: u64,
+) -> Result<Arc<HeldRead<Observe>>, BackrunBootError> {
+    HeldRead::open(db_path)
+        .map(|(held, _)| Arc::new(held))
+        .map_err(|error| BackrunBootError::ConnectorIndex {
+            chain_id,
+            path: db_path.display().to_string(),
+            reason: format!("the connector DB cannot serve a held read: {error}"),
+        })
 }
 
 /// The whole connector roster for `chain_id`: the V2 scan, then its V3, V4 and
@@ -680,6 +720,7 @@ impl BackrunBootResources {
             config,
             join: None,
             connector_db: None,
+            connector_held: None,
             registry: Arc::new(RouteRegistry::new(V2ConnectorIndex::default())),
             boot_error: Some(error),
         }

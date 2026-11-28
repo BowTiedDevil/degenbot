@@ -21,6 +21,7 @@ use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const DB_REL: &str = "../../crates/foundation/degenbot-db/tests/fixtures/parity.db";
 
@@ -28,18 +29,47 @@ fn db_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(DB_REL)
 }
 
+/// A writable copy of the frozen fixture for one boot.
+///
+/// A boot opens the database through a held read, which takes the database's
+/// shared maintenance participation and creates a lock file beside the file, so
+/// the committed fixture is never opened in place.
+struct StagedFixture {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl StagedFixture {
+    fn stage() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "degenbot-telemetry-boot-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create the telemetry-boot scratch directory");
+        let path = dir.join("parity.db");
+        std::fs::copy(db_path(), &path).expect("stage a copy of the parity fixture");
+        Self { dir, path }
+    }
+}
+
+impl Drop for StagedFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 /// The offline fixture boot command: no RPC, hermetic HOME, ephemeral metrics
 /// port. Matches `boot_gate.rs`'s environment discipline so the two suites
 /// cannot interfere.
-fn base_command() -> Command {
+fn base_command(fixture: &StagedFixture) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_degenbot-settlement-bot-example"));
     command.env_clear();
     command.env("HOME", std::env::temp_dir());
     command.env("PATH", std::env::var("PATH").unwrap_or_default());
-    command.env("DEGENBOT_FIXTURE_DB", db_path());
-    // The committed fixture is Alembic-head-stamped and shared by four
-    // parallel shell-outs; the plain opens never heal (opening never
-    // mutates), so nothing here can rewrite the shared file.
+    command.env("DEGENBOT_FIXTURE_DB", &fixture.path);
+    // The copy is this boot's alone, so the shared fixture stays frozen.
     command.env("DEGENBOT_RPC_HTTP_CHAINID_1", "http://127.0.0.1:1");
     command.env("DEGENBOT_RPC_WS_CHAINID_1", "ws://127.0.0.1:1");
     command.env("DEGENBOT_DISCOVERY_CHAIN_ID", "8453");
@@ -53,7 +83,8 @@ fn base_command() -> Command {
 }
 
 fn run(extra_env: &[(&str, &str)]) -> (String, String) {
-    let mut command = base_command();
+    let fixture = StagedFixture::stage();
+    let mut command = base_command(&fixture);
     for (key, value) in extra_env {
         command.env(key, value);
     }
@@ -190,7 +221,8 @@ fn otlp_endpoint_env_activates_the_span_layer() {
 fn prometheus_endpoint_serves_real_metrics_mid_run() {
     let port = free_port();
     let socket = std::env::temp_dir().join(format!("settlement-telemetry-{port}.sock"));
-    let mut child = base_command()
+    let fixture = StagedFixture::stage();
+    let mut child = base_command(&fixture)
         .env("DEGENBOT_METRICS_ADDR", format!("127.0.0.1:{port}"))
         .args(["--operator-inert", "--operator-socket"])
         .arg(&socket)

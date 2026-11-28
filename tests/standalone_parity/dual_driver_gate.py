@@ -296,36 +296,40 @@ def run_live(fork_rpc: str, fork_block: int) -> int:
     rust_stream = Path(f"{stream_base}.rust.jsonl")
     for stream in (python_stream, rust_stream):
         stream.unlink(missing_ok=True)
-    runtime_env = {
-        "DEGENBOT_RPC_HTTP_CHAINID_1": f"http://127.0.0.1:{port}",
-        "DEGENBOT_RPC_WS_CHAINID_1": f"ws://127.0.0.1:{port}",
-        "SMOKE_RPC_URL": f"ws://127.0.0.1:{port}",
-        "DEGENBOT_FIXTURE_DB": str(_DB_PATH),
-        "DEGENBOT_DISCOVERY_CHAIN_ID": str(DISCOVERY_CHAIN_ID),
-    }
     try:
         _wait_for_rpc(port)
-        # Dry-run both drivers against the pinned fork for a bounded window.
-        _run_driver(
-            [
-                "cargo",
-                "run",
-                "--manifest-path",
-                str(_REPO / "rust/Cargo.toml"),
-                "-p",
-                "degenbot-settlement-bot-example",
-            ],
-            {**os.environ, **runtime_env, STREAM_ENV: str(rust_stream)},
-        )
-        _run_driver(
-            [
-                "uv",
-                "run",
-                "python",
-                str(_REPO / "examples/eth_settlement_arbitrage_v2_v3_v4_rust.py"),
-            ],
-            {**os.environ, **runtime_env, STREAM_ENV: str(python_stream)},
-        )
+        # Both drivers read the throwaway copy, never the frozen fixture: a boot
+        # takes the database's shared maintenance participation, which creates a
+        # lock file beside the file.
+        with fixture_db_copy() as fixture_db:
+            runtime_env = {
+                "DEGENBOT_RPC_HTTP_CHAINID_1": f"http://127.0.0.1:{port}",
+                "DEGENBOT_RPC_WS_CHAINID_1": f"ws://127.0.0.1:{port}",
+                "SMOKE_RPC_URL": f"ws://127.0.0.1:{port}",
+                "DEGENBOT_FIXTURE_DB": str(fixture_db),
+                "DEGENBOT_DISCOVERY_CHAIN_ID": str(DISCOVERY_CHAIN_ID),
+            }
+            # Dry-run both drivers against the pinned fork for a bounded window.
+            _run_driver(
+                [
+                    "cargo",
+                    "run",
+                    "--manifest-path",
+                    str(_REPO / "rust/Cargo.toml"),
+                    "-p",
+                    "degenbot-settlement-bot-example",
+                ],
+                {**os.environ, **runtime_env, STREAM_ENV: str(rust_stream)},
+            )
+            _run_driver(
+                [
+                    "uv",
+                    "run",
+                    "python",
+                    str(_REPO / "examples/eth_settlement_arbitrage_v2_v3_v4_rust.py"),
+                ],
+                {**os.environ, **runtime_env, STREAM_ENV: str(python_stream)},
+            )
         python_decisions = _read_decision_stream(python_stream)
         rust_decisions = _read_decision_stream(rust_stream)
     finally:

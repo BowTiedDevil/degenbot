@@ -1067,7 +1067,7 @@ mod tests {
                 schema_version: RUST_SCHEMA_VERSION
             }
         );
-        let (_snap, state) = crate::snapshot_db::SnapshotDb::open(&current).unwrap();
+        let (_held, state) = crate::held_read::HeldRead::open(&current).unwrap();
         assert_eq!(
             state,
             SchemaState::RustOwned {
@@ -1084,7 +1084,7 @@ mod tests {
                 if db == RUST_SCHEMA_VERSION + 1 && binary == RUST_SCHEMA_VERSION
         ));
         assert!(matches!(
-            crate::snapshot_db::SnapshotDb::open(&ahead),
+            crate::held_read::HeldRead::open(&ahead),
             Err(DbError::SchemaAhead { .. })
         ));
         assert_eq!(stamp_in(&ahead), RUST_SCHEMA_VERSION + 1);
@@ -1098,7 +1098,7 @@ mod tests {
                 if current == RUST_SCHEMA_VERSION - 1 && required == RUST_SCHEMA_VERSION
         ));
         assert!(matches!(
-            crate::snapshot_db::SnapshotDb::open(&behind),
+            crate::held_read::HeldRead::open(&behind),
             Err(DbError::MigrationRequired { .. })
         ));
         assert_eq!(stamp_in(&behind), RUST_SCHEMA_VERSION - 1);

@@ -25,6 +25,7 @@ use degenbot_db::discovery::{V3PoolRowInput, V4PoolRowInput};
 use degenbot_db::ApplyLiquidityAtTick;
 
 use super::{assemble_v3_tick_map, assemble_v4_tick_map, TickMapAssemblyError};
+use crate::tick_map_fixture::tests::SeededDb;
 use crate::{PoolTickCoverage, TickInfo};
 use degenbot_pools::{FetchedTickWord, TickWordFetchError, TickWordKey, TickWordSource};
 
@@ -63,32 +64,34 @@ fn sample_tick_info(tick: i32) -> TickInfo {
     }
 }
 
-/// Seed a V3 pool in the DB; return the DB handle + internal `pool_id` so the
-/// test can also seed ticks (init maps + liq positions) and the helper's
+/// Seed a V3 pool in the DB; return the seeded fixture + internal `pool_id` so
+/// the test can also seed ticks (init maps + liq positions) and the helper's
 /// `fetch_liquidity_map` will find them.
-fn v3_db_with_pool() -> (DegenbotDb, i64) {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+fn v3_db_with_pool() -> (SeededDb, i64) {
+    let fx = SeededDb::empty();
     let factory = make_factory();
-    db.upsert_exchange(CHAIN, "uniswap_v3", factory, None)
+    fx.writer
+        .upsert_exchange(CHAIN, "uniswap_v3", factory, None)
         .unwrap();
     let pool_address = make_pool_addr();
-    db.upsert_v3_pools(
-        CHAIN,
-        "uniswap_v3",
-        1, // the first-inserted exchange's id; mirrors liquidity_updater tests.
-        1_000_000,
-        &[V3PoolRowInput {
-            address: pool_address,
-            token0_address: make_token0(),
-            token1_address: make_token1(),
-            fee: 0,
-            tick_spacing: 10,
-        }],
-    )
-    .unwrap();
+    fx.writer
+        .upsert_v3_pools(
+            CHAIN,
+            "uniswap_v3",
+            1, // the first-inserted exchange's id; mirrors liquidity_updater tests.
+            1_000_000,
+            &[V3PoolRowInput {
+                address: pool_address,
+                token0_address: make_token0(),
+                token1_address: make_token1(),
+                fee: 0,
+                tick_spacing: 10,
+            }],
+        )
+        .unwrap();
     let addr_s = pool_address.to_checksum(None);
     let pool_id: i64 = {
-        let conn = db.lock();
+        let conn = fx.writer.lock();
         conn.query_row(
             "SELECT id FROM pools WHERE address = ?1 LIMIT 1",
             [&addr_s],
@@ -96,16 +99,18 @@ fn v3_db_with_pool() -> (DegenbotDb, i64) {
         )
         .unwrap()
     };
-    (db, pool_id)
+    (fx, pool_id)
 }
 
-/// Seed a V4 manager + pool in the DB; return the DB handle + `managed_pool_id` + `pool_id_hash`.
-fn v4_db_with_pool() -> (DegenbotDb, i64, [u8; 32]) {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+/// Seed a V4 manager + pool in the DB; return the seeded fixture + `managed_pool_id` + `pool_id_hash`.
+fn v4_db_with_pool() -> (SeededDb, i64, [u8; 32]) {
+    let fx = SeededDb::empty();
     let manager = make_manager();
-    db.upsert_exchange(CHAIN, "uniswap_v4", manager, None)
+    fx.writer
+        .upsert_exchange(CHAIN, "uniswap_v4", manager, None)
         .unwrap();
-    db.upsert_pool_manager(manager, CHAIN, "uniswap_v4", None, 1)
+    fx.writer
+        .upsert_pool_manager(manager, CHAIN, "uniswap_v4", None, 1)
         .unwrap();
     let pool_id: [u8; 32] = [0xcc; 32];
     let mut pool_hash = String::from("0x");
@@ -113,22 +118,23 @@ fn v4_db_with_pool() -> (DegenbotDb, i64, [u8; 32]) {
         use std::fmt::Write as _;
         let _ = write!(pool_hash, "{b:02x}");
     }
-    db.upsert_v4_pools(
-        CHAIN,
-        &manager.to_checksum(None),
-        1_000_000,
-        &[V4PoolRowInput {
-            pool_hash: pool_hash.clone(),
-            hooks: Address::ZERO,
-            currency0_address: make_token0(),
-            currency1_address: make_token1(),
-            fee: 0,
-            tick_spacing: 10,
-        }],
-    )
-    .unwrap();
+    fx.writer
+        .upsert_v4_pools(
+            CHAIN,
+            &manager.to_checksum(None),
+            1_000_000,
+            &[V4PoolRowInput {
+                pool_hash: pool_hash.clone(),
+                hooks: Address::ZERO,
+                currency0_address: make_token0(),
+                currency1_address: make_token1(),
+                fee: 0,
+                tick_spacing: 10,
+            }],
+        )
+        .unwrap();
     let managed_pool_id: i64 = {
-        let conn = db.lock();
+        let conn = fx.writer.lock();
         conn.query_row(
             "SELECT managed_pool_id FROM uniswap_v4_pools WHERE pool_hash = ?1",
             [&pool_hash],
@@ -136,7 +142,7 @@ fn v4_db_with_pool() -> (DegenbotDb, i64, [u8; 32]) {
         )
         .unwrap()
     };
-    (db, managed_pool_id, pool_id)
+    (fx, managed_pool_id, pool_id)
 }
 
 /// Seed V3 tick ROWS (the liquidity positions).
@@ -180,14 +186,15 @@ fn seed_v4_ticks(db: &DegenbotDb, managed_pool_id: i64, ticks: &[i32], _spacing:
 
 #[test]
 fn v3_store_miss_db_hit_non_empty_returns_tracked_ticks() {
-    let (db, pool_id) = v3_db_with_pool();
-    seed_v3_ticks(&db, pool_id, &[10, 20], 10);
+    let (fx, pool_id) = v3_db_with_pool();
+    seed_v3_ticks(&fx.writer, pool_id, &[10, 20], 10);
     let addr = make_pool_addr();
 
     // The Db arm's non-empty Tracked map is reconciled against CHAIN truth, so
     // the chain word 0 (bits 1,2 = the two seeded rows at spacing 10) is wired.
     let rpc = chain_word_rpc((U256::from(1u64) << 1) | (U256::from(1u64) << 2));
-    let result = assemble_v3_tick_map(Some(&db), addr, 0, 10, 0, Some(&rpc)).unwrap();
+    let result =
+        assemble_v3_tick_map(Some(&fx.tick_maps().seam), addr, 0, 10, 0, Some(&rpc)).unwrap();
     let Some((ticks, coverage)) = result else {
         panic!("Db hit should return Some");
     };
@@ -203,9 +210,10 @@ fn v3_store_miss_db_hit_empty_map_returns_tracked_empty() {
     // is a legitimately-empty TRACKED pool (authoritative: it came from the
     // DB, so no Chain/RPC probe), not a miss; a later liquidity event
     // reactivates it via the tracked tick-data path.
-    let (db, _pool_id) = v3_db_with_pool();
+    let (fx, _pool_id) = v3_db_with_pool();
 
-    let result = assemble_v3_tick_map(Some(&db), make_pool_addr(), 0, 10, 0, None).unwrap();
+    let result =
+        assemble_v3_tick_map(Some(&fx.tick_maps().seam), make_pool_addr(), 0, 10, 0, None).unwrap();
     let Some((ticks, coverage)) = result else {
         panic!("empty Db snapshot should resolve to Tracked-empty, not a miss");
     };
@@ -216,9 +224,10 @@ fn v3_store_miss_db_hit_empty_map_returns_tracked_empty() {
 #[test]
 fn v3_store_miss_db_miss_pool_not_found_returns_miss() {
     // A fresh DB with no pools at all — `fetch_liquidity_map` returns Ok(None).
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let fx = SeededDb::empty();
 
-    let result = assemble_v3_tick_map(Some(&db), make_pool_addr(), 0, 10, 0, None).unwrap();
+    let result =
+        assemble_v3_tick_map(Some(&fx.tick_maps().seam), make_pool_addr(), 0, 10, 0, None).unwrap();
     assert!(result.is_none(), "pool not in DB → miss");
 }
 
@@ -227,10 +236,10 @@ fn v3_store_miss_db_error_is_propagated_not_swallowed() {
     // Corrupt the `liquidity_gross` column with an undecodable string. The Db
     // query returns `Err(DbError::Decode)`; the helper MUST propagate it
     // (Decision 8 (A) — behavior change from Python's contextlib.suppress).
-    let (db, pool_id) = v3_db_with_pool();
-    seed_v3_ticks(&db, pool_id, &[10], 10);
+    let (fx, pool_id) = v3_db_with_pool();
+    seed_v3_ticks(&fx.writer, pool_id, &[10], 10);
     {
-        let conn = db.lock();
+        let conn = fx.writer.lock();
         conn.execute(
             "UPDATE liquidity_positions SET liquidity_gross = 'not-a-number' \
              WHERE pool_id = ?1",
@@ -239,7 +248,7 @@ fn v3_store_miss_db_error_is_propagated_not_swallowed() {
         .unwrap();
     }
 
-    let result = assemble_v3_tick_map(Some(&db), make_pool_addr(), 0, 10, 0, None);
+    let result = assemble_v3_tick_map(Some(&fx.tick_maps().seam), make_pool_addr(), 0, 10, 0, None);
     assert!(
         result.is_err(),
         "Db error must propagate (Decision 8 (A)) — helper must NOT swallow"
@@ -264,8 +273,8 @@ fn v3_db_none_cold_start_returns_miss() {
 
 #[test]
 fn v4_store_miss_db_hit_non_empty_returns_tracked_ticks() {
-    let (db, managed_id, pool_id) = v4_db_with_pool();
-    seed_v4_ticks(&db, managed_id, &[-10, 10], 10);
+    let (fx, managed_id, pool_id) = v4_db_with_pool();
+    seed_v4_ticks(&fx.writer, managed_id, &[-10, 10], 10);
     let mgr = make_manager();
 
     // Rows at ticks -10 (word -1, bit 255) and 10 (word 0, bit 1) span two
@@ -276,7 +285,7 @@ fn v4_store_miss_db_hit_non_empty_returns_tracked_ticks() {
             .collect(),
     };
     let result = assemble_v4_tick_map(
-        Some(&db),
+        Some(&fx.tick_maps().seam),
         mgr,
         make_state_view(),
         pool_id,
@@ -299,9 +308,9 @@ fn v4_store_miss_db_hit_non_empty_returns_tracked_ticks() {
 fn v4_store_miss_db_hit_empty_map_returns_tracked_empty() {
     // V4 twin: a DB-registered pool with an empty snapshot is a legitimately-
     // empty TRACKED pool (no Chain probe; a ModifyLiquidity event reactivates).
-    let (db, _managed_id, pool_id) = v4_db_with_pool();
+    let (fx, _managed_id, pool_id) = v4_db_with_pool();
     let result = assemble_v4_tick_map(
-        Some(&db),
+        Some(&fx.tick_maps().seam),
         make_manager(),
         make_state_view(),
         pool_id,
@@ -320,10 +329,10 @@ fn v4_store_miss_db_hit_empty_map_returns_tracked_empty() {
 
 #[test]
 fn v4_store_miss_db_miss_pool_not_found_returns_miss() {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let fx = SeededDb::empty();
     let pool_id = [0xee; 32];
     let result = assemble_v4_tick_map(
-        Some(&db),
+        Some(&fx.tick_maps().seam),
         make_manager(),
         make_state_view(),
         pool_id,
@@ -338,10 +347,10 @@ fn v4_store_miss_db_miss_pool_not_found_returns_miss() {
 
 #[test]
 fn v4_store_miss_db_error_is_propagated_not_swallowed() {
-    let (db, managed_id, pool_id) = v4_db_with_pool();
-    seed_v4_ticks(&db, managed_id, &[10], 10);
+    let (fx, managed_id, pool_id) = v4_db_with_pool();
+    seed_v4_ticks(&fx.writer, managed_id, &[10], 10);
     {
-        let conn = db.lock();
+        let conn = fx.writer.lock();
         conn.execute(
             "UPDATE managed_pool_liquidity_positions SET liquidity_gross = 'bad' \
              WHERE managed_pool_id = ?1",
@@ -351,7 +360,7 @@ fn v4_store_miss_db_error_is_propagated_not_swallowed() {
     }
 
     let result = assemble_v4_tick_map(
-        Some(&db),
+        Some(&fx.tick_maps().seam),
         make_manager(),
         make_state_view(),
         pool_id,
@@ -467,7 +476,7 @@ fn v3_chain_hit_after_store_db_miss_returns_sparse_ticks() {
     // (a) Genuine Db miss (pool NOT in DB) + Chain hit → Some((ticks, Sparse)).
     // Sparse (NOT Tracked): only one word's ticks seeded. An EMPTY Db map is
     // now a Tracked-empty pool, so it no longer exercises the Chain arm.
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let fx = SeededDb::empty();
     let addr = make_pool_addr();
     let chain_hit = FetchedTickWord {
         bitmap: Some(U256::ZERO),
@@ -481,7 +490,8 @@ fn v3_chain_hit_after_store_db_miss_returns_sparse_ticks() {
         fail_rpc: false,
     };
 
-    let result = assemble_v3_tick_map(Some(&db), addr, 10, 1, 100, Some(&rpc)).unwrap();
+    let result =
+        assemble_v3_tick_map(Some(&fx.tick_maps().seam), addr, 10, 1, 100, Some(&rpc)).unwrap();
     let Some((ticks, coverage)) = result else {
         panic!("Chain hit should return Some");
     };
@@ -496,14 +506,15 @@ fn v3_chain_zero_bitmap_returns_none() {
     // (b) Genuine Db miss + Chain returns None (all-zero bitmap) → Ok(None).
     // An EMPTY Db map would be Tracked-empty, so a fresh DB (pool absent)
     // exercises the Chain arm.
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let fx = SeededDb::empty();
     let addr = make_pool_addr();
     let rpc = FakeChainRpc {
         hit: None,
         fail_rpc: false,
     };
 
-    let result = assemble_v3_tick_map(Some(&db), addr, 10, 1, 100, Some(&rpc)).unwrap();
+    let result =
+        assemble_v3_tick_map(Some(&fx.tick_maps().seam), addr, 10, 1, 100, Some(&rpc)).unwrap();
     assert!(result.is_none(), "all-zero bitmap → Ok(None)");
 }
 
@@ -511,14 +522,14 @@ fn v3_chain_zero_bitmap_returns_none() {
 fn v3_chain_rpc_error_is_propagated_not_swallowed() {
     // (c) Genuine Db miss (pool absent) + TickWordFetchError::FetchFailed surfaces as
     // TickMapAssemblyError::Chain — NOT swallowed (Decision 8 (A)).
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let fx = SeededDb::empty();
     let addr = make_pool_addr();
     let rpc = FakeChainRpc {
         hit: None,
         fail_rpc: true,
     };
 
-    let result = assemble_v3_tick_map(Some(&db), addr, 10, 1, 100, Some(&rpc));
+    let result = assemble_v3_tick_map(Some(&fx.tick_maps().seam), addr, 10, 1, 100, Some(&rpc));
     let err = result.expect_err("Chain Rpc error must propagate (Decision 8 (A))");
     assert!(
         matches!(
@@ -533,10 +544,10 @@ fn v3_chain_rpc_error_is_propagated_not_swallowed() {
 fn v3_chain_none_falls_through_returns_none() {
     // (d) chain=None → Chain arm doesn't fire; true Db miss (pool absent) →
     // Ok(None). An EMPTY Db map is Tracked-empty, so it does not reach here.
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let fx = SeededDb::empty();
     let addr = make_pool_addr();
 
-    let result = assemble_v3_tick_map(Some(&db), addr, 10, 1, 100, None).unwrap();
+    let result = assemble_v3_tick_map(Some(&fx.tick_maps().seam), addr, 10, 1, 100, None).unwrap();
     assert!(result.is_none(), "chain=None + Db miss → Ok(None)");
 }
 
@@ -544,7 +555,7 @@ fn v3_chain_none_falls_through_returns_none() {
 fn v4_chain_hit_after_store_db_miss_returns_sparse_ticks() {
     // V4 Chain hit — twin of the V3 one. Pool ABSENT from the DB (genuine
     // miss) so the Chain arm fires; an empty Db map is Tracked-empty.
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let fx = SeededDb::empty();
     let pool_id = [0xee; 32];
     let mgr = make_manager();
     let chain_hit = FetchedTickWord {
@@ -560,7 +571,7 @@ fn v4_chain_hit_after_store_db_miss_returns_sparse_ticks() {
     };
 
     let result = assemble_v4_tick_map(
-        Some(&db),
+        Some(&fx.tick_maps().seam),
         mgr,
         make_state_view(),
         pool_id,
@@ -583,7 +594,7 @@ fn v4_chain_hit_after_store_db_miss_returns_sparse_ticks() {
 fn v4_chain_rpc_error_is_propagated_not_swallowed() {
     // V4 Chain-error propagation — twin of the V3 test (c). Pool ABSENT from
     // the DB (genuine miss) so the Chain arm runs.
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let fx = SeededDb::empty();
     let pool_id = [0xee; 32];
     let mgr = make_manager();
     let rpc = FakeChainRpc {
@@ -592,7 +603,7 @@ fn v4_chain_rpc_error_is_propagated_not_swallowed() {
     };
 
     let result = assemble_v4_tick_map(
-        Some(&db),
+        Some(&fx.tick_maps().seam),
         mgr,
         make_state_view(),
         pool_id,
@@ -675,11 +686,23 @@ fn seed_v4_divergent(db: &DegenbotDb, managed_pool_id: i64, _bitmap: U256, rows:
 fn v3_tracked_chain_bit_without_row_rejected_at_intake() {
     // The snapshot has one row at tick 20 (word 0 bit 2), but the CHAIN word 0
     // reports bits 2 AND 3 — bit 3 (tick 30) has no gross>0 snapshot row.
-    let (db, pool_id) = v3_db_with_pool();
-    seed_v3_divergent(&db, pool_id, U256::from(1u64) << 2, &[(20, 1_000_000)]);
+    let (fx, pool_id) = v3_db_with_pool();
+    seed_v3_divergent(
+        &fx.writer,
+        pool_id,
+        U256::from(1u64) << 2,
+        &[(20, 1_000_000)],
+    );
     let rpc = chain_word_rpc((U256::from(1u64) << 2) | (U256::from(1u64) << 3));
-    let err = assemble_v3_tick_map(Some(&db), make_pool_addr(), 0, 10, 0, Some(&rpc))
-        .expect_err("a chain bit without a row must be rejected at intake");
+    let err = assemble_v3_tick_map(
+        Some(&fx.tick_maps().seam),
+        make_pool_addr(),
+        0,
+        10,
+        0,
+        Some(&rpc),
+    )
+    .expect_err("a chain bit without a row must be rejected at intake");
     assert!(
         matches!(err, TickMapAssemblyError::InconsistentTickMap { .. }),
         "expected InconsistentTickMap, got {err:?}"
@@ -690,11 +713,23 @@ fn v3_tracked_chain_bit_without_row_rejected_at_intake() {
 fn v3_tracked_row_without_chain_bit_rejected_at_intake() {
     // The snapshot has a gross>0 row at tick 10 (bit 1), but the CHAIN word 0
     // reports only bit 2 — the row has no chain bit.
-    let (db, pool_id) = v3_db_with_pool();
-    seed_v3_divergent(&db, pool_id, U256::from(1u64) << 1, &[(10, 1_000_000)]);
+    let (fx, pool_id) = v3_db_with_pool();
+    seed_v3_divergent(
+        &fx.writer,
+        pool_id,
+        U256::from(1u64) << 1,
+        &[(10, 1_000_000)],
+    );
     let rpc = chain_word_rpc(U256::from(1u64) << 2);
-    let err = assemble_v3_tick_map(Some(&db), make_pool_addr(), 0, 10, 0, Some(&rpc))
-        .expect_err("a gross>0 row without its chain bit must be rejected at intake");
+    let err = assemble_v3_tick_map(
+        Some(&fx.tick_maps().seam),
+        make_pool_addr(),
+        0,
+        10,
+        0,
+        Some(&rpc),
+    )
+    .expect_err("a gross>0 row without its chain bit must be rejected at intake");
     assert!(
         matches!(err, TickMapAssemblyError::InconsistentTickMap { .. }),
         "expected InconsistentTickMap, got {err:?}"
@@ -704,15 +739,23 @@ fn v3_tracked_row_without_chain_bit_rejected_at_intake() {
 #[test]
 fn v3_tracked_consistent_snapshot_accepted() {
     // Snapshot rows at 10, 20 ⇔ the CHAIN word 0 bits 1, 2.
-    let (db, pool_id) = v3_db_with_pool();
+    let (fx, pool_id) = v3_db_with_pool();
     seed_v3_divergent(
-        &db,
+        &fx.writer,
         pool_id,
         (U256::from(1u64) << 1) | (U256::from(1u64) << 2),
         &[(10, 1_000_000), (20, 2_000_000)],
     );
     let rpc = chain_word_rpc((U256::from(1u64) << 1) | (U256::from(1u64) << 2));
-    let result = assemble_v3_tick_map(Some(&db), make_pool_addr(), 0, 10, 0, Some(&rpc)).unwrap();
+    let result = assemble_v3_tick_map(
+        Some(&fx.tick_maps().seam),
+        make_pool_addr(),
+        0,
+        10,
+        0,
+        Some(&rpc),
+    )
+    .unwrap();
     let Some((ticks, coverage)) = result else {
         panic!("a consistent snapshot must return Some");
     };
@@ -732,15 +775,23 @@ fn v3_tracked_consistent_snapshot_accepted() {
 fn v3_tracked_gross_zero_row_is_ignored_by_chain_truth() {
     // CHAIN word 0 bit 1 (tick 10). The tick 20 row has gross == 0 (fully
     // de-initialized) — the row side skips it, so the map is consistent.
-    let (db, pool_id) = v3_db_with_pool();
+    let (fx, pool_id) = v3_db_with_pool();
     seed_v3_divergent(
-        &db,
+        &fx.writer,
         pool_id,
         U256::from(1u64) << 1,
         &[(10, 1_000_000), (20, 0)],
     );
     let rpc = chain_word_rpc(U256::from(1u64) << 1);
-    let result = assemble_v3_tick_map(Some(&db), make_pool_addr(), 0, 10, 0, Some(&rpc)).unwrap();
+    let result = assemble_v3_tick_map(
+        Some(&fx.tick_maps().seam),
+        make_pool_addr(),
+        0,
+        10,
+        0,
+        Some(&rpc),
+    )
+    .unwrap();
     let Some((ticks, coverage)) = result else {
         panic!("a gross=0 row with no chain bit is consistent");
     };
@@ -753,11 +804,18 @@ fn v3_tracked_chain_bit_over_gross_zero_row_rejected() {
     // CHAIN word 0 bit 2 (tick 20) is set, but the snapshot's only tick-20 row
     // has gross == 0 — on the chain the bit means a live position the snapshot
     // does not carry.
-    let (db, pool_id) = v3_db_with_pool();
-    seed_v3_divergent(&db, pool_id, U256::from(1u64) << 2, &[(20, 0)]);
+    let (fx, pool_id) = v3_db_with_pool();
+    seed_v3_divergent(&fx.writer, pool_id, U256::from(1u64) << 2, &[(20, 0)]);
     let rpc = chain_word_rpc(U256::from(1u64) << 2);
-    let err = assemble_v3_tick_map(Some(&db), make_pool_addr(), 0, 10, 0, Some(&rpc))
-        .expect_err("a chain bit over a gross=0 row must be rejected at intake");
+    let err = assemble_v3_tick_map(
+        Some(&fx.tick_maps().seam),
+        make_pool_addr(),
+        0,
+        10,
+        0,
+        Some(&rpc),
+    )
+    .expect_err("a chain bit over a gross=0 row must be rejected at intake");
     assert!(
         matches!(err, TickMapAssemblyError::InconsistentTickMap { .. }),
         "expected InconsistentTickMap, got {err:?}"
@@ -768,9 +826,14 @@ fn v3_tracked_chain_bit_over_gross_zero_row_rejected() {
 fn v3_tracked_chain_unavailable_is_a_typed_failure() {
     // A non-empty Tracked snapshot with no chain transport cannot be
     // reconciled — the gate refuses rather than registering unverified.
-    let (db, pool_id) = v3_db_with_pool();
-    seed_v3_divergent(&db, pool_id, U256::from(1u64) << 2, &[(20, 1_000_000)]);
-    let err = assemble_v3_tick_map(Some(&db), make_pool_addr(), 0, 10, 0, None)
+    let (fx, pool_id) = v3_db_with_pool();
+    seed_v3_divergent(
+        &fx.writer,
+        pool_id,
+        U256::from(1u64) << 2,
+        &[(20, 1_000_000)],
+    );
+    let err = assemble_v3_tick_map(Some(&fx.tick_maps().seam), make_pool_addr(), 0, 10, 0, None)
         .expect_err("no chain transport → typed failure, never a silent pass");
     assert!(
         matches!(err, TickMapAssemblyError::ChainUnavailable),
@@ -782,14 +845,26 @@ fn v3_tracked_chain_unavailable_is_a_typed_failure() {
 fn v3_tracked_chain_fetch_error_is_a_typed_failure() {
     // The chain transport is wired but the word fetch fails — a loud typed
     // refusal, not a silent pass.
-    let (db, pool_id) = v3_db_with_pool();
-    seed_v3_divergent(&db, pool_id, U256::from(1u64) << 2, &[(20, 1_000_000)]);
+    let (fx, pool_id) = v3_db_with_pool();
+    seed_v3_divergent(
+        &fx.writer,
+        pool_id,
+        U256::from(1u64) << 2,
+        &[(20, 1_000_000)],
+    );
     let rpc = FakeChainRpc {
         hit: None,
         fail_rpc: true,
     };
-    let err = assemble_v3_tick_map(Some(&db), make_pool_addr(), 0, 10, 0, Some(&rpc))
-        .expect_err("a chain fetch failure must be a typed refusal");
+    let err = assemble_v3_tick_map(
+        Some(&fx.tick_maps().seam),
+        make_pool_addr(),
+        0,
+        10,
+        0,
+        Some(&rpc),
+    )
+    .expect_err("a chain fetch failure must be a typed refusal");
     assert!(
         matches!(
             err,
@@ -803,16 +878,16 @@ fn v3_tracked_chain_fetch_error_is_a_typed_failure() {
 fn v4_tracked_chain_bit_without_row_rejected_at_intake() {
     // V4 twin: the snapshot has a row at tick 10 (bit 1); the CHAIN word 0
     // reports bits 1 AND 2 — bit 2 has no row.
-    let (db, managed_pool_id, pool_id) = v4_db_with_pool();
+    let (fx, managed_pool_id, pool_id) = v4_db_with_pool();
     seed_v4_divergent(
-        &db,
+        &fx.writer,
         managed_pool_id,
         U256::from(1u64) << 1,
         &[(10, 1_000_000)],
     );
     let rpc = chain_word_rpc((U256::from(1u64) << 1) | (U256::from(1u64) << 2));
     let err = assemble_v4_tick_map(
-        Some(&db),
+        Some(&fx.tick_maps().seam),
         make_manager(),
         make_state_view(),
         pool_id,
@@ -830,16 +905,16 @@ fn v4_tracked_chain_bit_without_row_rejected_at_intake() {
 
 #[test]
 fn v4_tracked_consistent_snapshot_accepted() {
-    let (db, managed_pool_id, pool_id) = v4_db_with_pool();
+    let (fx, managed_pool_id, pool_id) = v4_db_with_pool();
     seed_v4_divergent(
-        &db,
+        &fx.writer,
         managed_pool_id,
         (U256::from(1u64) << 1) | (U256::from(1u64) << 2),
         &[(10, 1_000_000), (20, 2_000_000)],
     );
     let rpc = chain_word_rpc((U256::from(1u64) << 1) | (U256::from(1u64) << 2));
     let result = assemble_v4_tick_map(
-        Some(&db),
+        Some(&fx.tick_maps().seam),
         make_manager(),
         make_state_view(),
         pool_id,

@@ -33,9 +33,9 @@
 //! //! # Lock protocol (must-read before editing)
 //!
 //! The Db arm reads through `Option<&dyn TickMapDb>` (a handle to a
-//! *separate* `Mutex<Connection>` — the `SnapshotDb` held-tx or a per-call
-//! `DegenbotDb`), decoupled from `BotState`. The Chain arm is an RPC trait
-//! object, also with no `BotState` guard. The former `Store` arm's closure
+//! *separate* read seam — the host's `HeldTickMaps` over a held read's frozen
+//! cut, or a test fake), decoupled from `BotState`. The Chain arm is an RPC
+//! trait object, also with no `BotState` guard. The former `Store` arm's closure
 //! (which briefly held a `BotState` read guard) is retired — the
 //! per-pool `fetch_liquidity_map` reads the DB directly with no `BotState`
 //! guard held across an `SQLite` read or an RPC `eth_call`. During
@@ -243,7 +243,7 @@ where
     E: From<TickMapAssemblyError>,
     FDb: FnOnce() -> Result<Option<LiquidityMap>, E>,
 {
-    // 1. Db arm — held `SnapshotDb` tx (or per-call `DegenbotDb`), no BotState
+    // 1. Db arm — the tick-map seam over a held read's frozen cut, no BotState
     // guard.
     let Some(map) = db_read()? else {
         return Ok(None); // pool not in Db -> caller runs the Chain transport

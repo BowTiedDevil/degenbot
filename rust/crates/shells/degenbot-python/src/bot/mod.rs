@@ -174,7 +174,7 @@ pub struct PyBot {
     /// (Decisions 5 (B) + 9 (A)). `None` for cold-start (no DB) or before the
     /// snapshot load is attempted. The registration-path `PyO3` functions ask
     /// this slot for a tracked holder of the cut
-    /// ([`degenbot_bot::bot_core::HeldTickMaps`]) to feed `&dyn TickMapDb` to
+    /// ([`degenbot_substrate::held_tick_maps::HeldTickMaps`]) to feed `&dyn TickMapDb` to
     /// the tick-map assembly helper's Db arm.
     ///
     /// The slot is shared (`Arc<Mutex<…>>`) because a consumer that runs its own
@@ -212,12 +212,12 @@ impl PyBot {
     /// The answered holder is a tracked reader: the close waits for it, so a
     /// call in flight never races the commit.
     #[must_use]
-    pub(crate) fn db_handle(&self) -> Option<degenbot_bot::bot_core::HeldTickMaps> {
+    pub(crate) fn db_handle(&self) -> Option<degenbot_substrate::held_tick_maps::HeldTickMaps> {
         self.db
             .lock()
             .as_ref()
             .and_then(|held| held.acquire())
-            .map(degenbot_bot::bot_core::HeldTickMaps::new)
+            .map(degenbot_substrate::held_tick_maps::HeldTickMaps::new)
     }
 
     /// The snapshot SLOT itself — the handle source a consumer that runs its own
@@ -1668,7 +1668,7 @@ impl PyBot {
         let addr = parse_address(address)?;
         // The DB tick-map holder (the V3 `Tracked` arm) lives as long as the
         // request that borrows it, and the close waits for it.
-        let db_handle: Option<degenbot_bot::bot_core::HeldTickMaps> =
+        let db_handle: Option<degenbot_substrate::held_tick_maps::HeldTickMaps> =
             if matches!(family, RequestFamily::ConcentratedLiquidity) && db {
                 self.db_handle()
             } else {

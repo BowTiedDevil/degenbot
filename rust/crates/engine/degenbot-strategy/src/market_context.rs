@@ -21,6 +21,8 @@ use hashbrown::HashMap;
 
 use alloy::primitives::Address;
 use degenbot_db::connection::DegenbotDb;
+use degenbot_db::held_read::HeldRead;
+use degenbot_db::read_session::Observe;
 use degenbot_simulation::sim::evm2::warm_code_cache::DeltaDispatchConfig;
 use degenbot_simulation::WarmCodeCacheInner;
 use degenbot_substrate::connector_index::V2ConnectorIndex;
@@ -48,6 +50,9 @@ pub struct MarketContext {
     /// Shared behind an `Arc` so the ingress and the token joins read the same
     /// held connection.
     db: Option<Arc<DegenbotDb>>,
+    /// The boot's frozen cut, kept alive for the lifetime of the ingress that
+    /// seeds its tick maps through a tracked holder of it.
+    connector_held: Option<Arc<HeldRead<Observe>>>,
     /// The boot-resolved composition the context views over.
     kit: StrategyKit,
     token_ids: Mutex<HashMap<Address, u64>>,
@@ -79,10 +84,20 @@ impl MarketContext {
             cycle_max_hops,
             warm_cache: warm_cache_for(degenbot_config::holder::config().simulation.delta_dispatch),
             db,
+            connector_held: None,
             kit,
             token_ids: Mutex::new(HashMap::new()),
             token_addrs: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Carry the boot's frozen cut beside the ingress built over it: the
+    /// ingress seeds tick maps through a tracked holder, and the owner must
+    /// outlive that holder.
+    #[must_use]
+    pub fn with_connector_held(mut self, held: Option<Arc<HeldRead<Observe>>>) -> Self {
+        self.connector_held = held;
+        self
     }
 
     /// The provisioning ingress view (the kit's provision cell).

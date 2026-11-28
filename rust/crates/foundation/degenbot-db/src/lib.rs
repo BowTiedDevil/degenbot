@@ -88,7 +88,6 @@ pub mod read_session;
 pub mod rows;
 pub mod schema;
 pub mod snapshot;
-pub mod snapshot_db;
 pub mod species;
 /// The statement-ledger + canonical DB-dump golden machinery (ADR-068 D3).
 /// Test/bench-only: compiled ONLY under the `sql-ledger` feature (default

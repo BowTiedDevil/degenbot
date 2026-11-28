@@ -15,12 +15,13 @@
 //! # Read-only + held-snapshot discipline
 //!
 //! The single SELECT surface is [`fetch_discovery_rows_on_conn`], which takes a
-//! borrowed [`rusqlite::Connection`] so it composes with the
-//! [`crate::snapshot_db::SnapshotDb`] held-deferred-tx handle (the same
-//! discipline [`crate::read::fetch_newest_update_block_on_conn`] follows).
+//! borrowed [`rusqlite::Connection`] so it composes with the transactional
+//! readers (the same discipline
+//! [`crate::read::fetch_newest_update_block_on_conn`] follows).
 //! [`crate::connection::DegenbotDb::fetch_discovery_rows`] is the
-//! self-locking wrapper and [`crate::snapshot_db::SnapshotDb::fetch_discovery_rows`]
-//! is the frozen-snapshot variant. No writes; the schema stays Rust-DDL-owned.
+//! self-locking per-call wrapper, and a held read answers the same rows through
+//! [`crate::held_read::HeldRead::pool_construction_input`], whose discovery set
+//! is read inside the frozen cut. No writes; the schema stays Rust-DDL-owned.
 //!
 //! # Family coverage
 //!
@@ -387,9 +388,8 @@ pub fn fetch_v2_discovery_rows_on_conn(
 /// Read every candidate pool for `chain_id` on a borrowed connection.
 ///
 /// The single read surface: [`DegenbotDb::fetch_discovery_rows`] wraps it with
-/// the handle's connection lock, and
-/// [`crate::snapshot_db::SnapshotDb::fetch_discovery_rows`] runs it inside the
-/// held deferred read transaction (so discovery sees one frozen DB cut — the
+/// the handle's connection lock, and a held read runs it inside one frozen DB
+/// cut through [`crate::held_read::HeldRead::pool_construction_input`] (the
 /// `build_paths.py` snapshot discipline). Read-only by construction.
 ///
 /// Result order: all V2/V3 rows ascending by `pools.id`, then all V4 rows
@@ -466,7 +466,7 @@ impl DegenbotDb {
     /// enumeration surface, self-locking on this handle's connection.
     ///
     /// For the frozen-startup-cut discipline use
-    /// [`crate::snapshot_db::SnapshotDb::fetch_discovery_rows`] instead.
+    /// [`crate::held_read::HeldRead::pool_construction_input`] instead.
     ///
     /// # Errors
     ///

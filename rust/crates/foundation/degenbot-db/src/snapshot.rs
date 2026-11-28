@@ -398,10 +398,13 @@ impl DegenbotDb {
 
 // === _on_conn factored read bodies + TickMapDb trait =========================
 //
-// Extracted so a held-tx connection (see `SnapshotDb`) reuses the SAME SQL as
-// the per-call `DegenbotDb` reads — the tick-map assembly Db arm works against
-// either handle. The held read transaction (`SnapshotDb`) freezes the DB view
-// across `build_paths`.
+// The `_on_conn` bodies are extracted so every transactional reader reuses the
+// SAME SQL as the per-call `DegenbotDb` reads: a held read
+// (`crate::held_read::HeldRead`) freezes the DB view across `build_paths`, and
+// a closure-scoped session reads its one transaction through them.
+//
+// The raw production surface around these bodies — `DegenbotDb::lock()`, the
+// per-call `_on_conn` doors, and the writer handles — is later M1.8 work.
 
 /// The chain a pool-identity lookup is restricted to: `None` is the raw door's
 /// address-only spelling, `Some(chain_id)` the chain-scoped one.
@@ -550,8 +553,7 @@ fn tick_data_from_rows(
 }
 
 /// `fetch_liquidity_map` body taking a borrowed `&Connection` (works on either
-/// a freshly-locked `DegenbotDb` connection or a `SnapshotDb`'s held-tx
-/// connection).
+/// a freshly-locked `DegenbotDb` connection or a held read's transaction).
 ///
 /// # Errors
 /// [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a malformed column.
@@ -765,13 +767,17 @@ fn v4_update_block_on_conn(
     Ok(block)
 }
 
-/// The tick-map-DB surface the `assemble_*_tick_map` Db arm reads against.
-/// Implemented by [`DegenbotDb`] (per-call `lock()` — each read its own
-/// snapshot) AND [`crate::snapshot_db::SnapshotDb`] (held read transaction —
-/// every read shares one frozen DB view across `build_paths`).
+/// The tick-map surface the `assemble_*_tick_map` Db arm reads against.
 ///
-/// `fetch_newest_update_block` is included so the snapshot-seed block `S` can
-/// be read on the SAME held tx as the per-pool data (so `S` matches the data).
+/// It is a consumer seam, not a database handle: `degenbot-substrate`'s
+/// `HeldTickMaps` is the production implementation, owning one tracked holder
+/// of a held read so every call answers from that cut's typed `pool_snapshot`
+/// door, and pool assembly's tests implement it over canned maps. No database
+/// handle implements it: the raw per-call and held-transaction implementations
+/// were retired at M1.8a.
+///
+/// `fetch_newest_update_block` is included so the snapshot-seed block `S` reads
+/// through the same seam as the per-pool data (so `S` matches the data).
 pub trait TickMapDb: Send + Sync {
     /// The V3 [`LiquidityMap`] for `pool_address` (mirrors
     /// `DatabaseSnapshot.get_liquidity_map`).
@@ -820,42 +826,13 @@ pub trait TickMapDb: Send + Sync {
     ) -> Result<Option<i64>, DbError>;
 }
 
-impl TickMapDb for DegenbotDb {
-    fn fetch_liquidity_map(&self, pool_address: Address) -> Result<Option<LiquidityMap>, DbError> {
-        DegenbotDb::fetch_liquidity_map(self, pool_address)
-    }
-    fn fetch_liquidity_map_v4(
-        &self,
-        pool_manager: Address,
-        pool_id_hash: B256,
-    ) -> Result<Option<LiquidityMap>, DbError> {
-        DegenbotDb::fetch_liquidity_map_v4(self, pool_manager, pool_id_hash)
-    }
-    fn fetch_newest_update_block(
-        &self,
-        chain: i64,
-        family: ExchangeFamily,
-    ) -> Result<Option<i64>, DbError> {
-        DegenbotDb::fetch_newest_update_block(self, chain, family)
-    }
-    fn fetch_liquidity_update_block(&self, pool_address: Address) -> Result<Option<i64>, DbError> {
-        DegenbotDb::fetch_liquidity_update_block(self, pool_address)
-    }
-    fn fetch_liquidity_update_block_v4(
-        &self,
-        pool_manager: Address,
-        pool_id_hash: B256,
-    ) -> Result<Option<i64>, DbError> {
-        DegenbotDb::fetch_liquidity_update_block_v4(self, pool_manager, pool_id_hash)
-    }
-}
 /// The snapshot seed block `S = min(newest_update_block(V3), newest_update_block(V4))`
 /// over a chain's two exchange families, ignoring a family with no stamp.
 /// `None` when neither family carries one (the cold-start path).
 ///
 /// The one clamp every seed reader shares: the typed held read's
-/// [`crate::held_read::HeldRead::snapshot_seed_block`] door and the raw
-/// `TickMapDb` path a standalone consumer drives.
+/// [`crate::held_read::HeldRead::snapshot_seed_block`] door and the
+/// `TickMapDb` seam a tick-map consumer reads its clocks through.
 ///
 /// # Errors
 ///

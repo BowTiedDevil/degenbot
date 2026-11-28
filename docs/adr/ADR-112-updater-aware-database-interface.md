@@ -1,7 +1,7 @@
 # ADR-112: The database interface is updater-aware — typed read policies, domain doors, and runtime fences
 
-**Status: accepted (milestone-one scope implemented through M1.7 — M1.7a-M1.7k; M1.8 and M2 pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7k `63D26H`.) Extends
+**Status: accepted (milestone-one scope implemented through M1.8a — M1.7a-M1.7k, M1.8a; the M1.8 remainder and M2 pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8a `PVGKYJ`.) Extends
 [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) (updater-owned writes, read-only opens) and
 [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup), records the read and runtime
 coordination half of [ADR-111](ADR-111-mode-scoped-updater-durability.md) (mode-scoped updater
@@ -80,7 +80,22 @@ function; the write-capable handles they open supply the typed runners and the s
 and the progress collectors' own locks stay. The generator's golden bytes and the benchmark's
 counters, applied deltas, events, and replay-surface assertions are unchanged.
 
-What remains of milestone one: **M1.8** deletes the raw production API and closes the
+M1.8a retired the read-side snapshot handle and the raw tick-map adapters. `SnapshotDb`
+— the module, its export, its held deferred-read handle, and its `TickMapDb`
+implementation — is deleted, and `DegenbotDb` no longer implements `TickMapDb`. The
+tick-map seam survives as a consumer trait: `degenbot-substrate`'s `HeldTickMaps` implements it
+over one tracked holder of a held read, answering every call through that cut's typed
+`pool_snapshot` and `exchange_clocks` doors, and pool assembly's tests implement it over
+canned maps. Every consumer converted rather than renamed: the standalone Rust consumer and
+the settlement-bot boot open a `HeldRead`, wrap a tracked holder as `HeldTickMaps`, and
+read the seed block through a typed door; the discovery parity, WAL-isolation, schema-state,
+and bot snapshot tests assert their original values through `HeldRead` and read-only
+`DegenbotDb` inspection, with no assertion weakened. No raw connection or transaction
+replacement was introduced: `lock()`, the `_on_conn` read bodies, and the write-capable
+handles are untouched, and their retirement is the rest of **M1.8**.
+
+What remains of milestone one: the rest of **M1.8** deletes the raw production API
+(`lock()`, the `_on_conn` doors, and the writer/raw connection handles) and closes the
 milestone-one gates.
 Continuous sync is **M2** work.
 
@@ -547,8 +562,11 @@ implementation, and the continuous evidence schema is a later forward step rathe
 milestone-one DDL.
 
 No dual read/write API and no compatibility layer survives the cutover: raw production
-`lock()`, `_on_conn` doors, `SnapshotDb`, and raw `TickMapDb` adapters are deleted, and
-production commands, examples, benches, and fixture tools use typed capabilities. Explicit test-only
+`lock()`, the `_on_conn` doors, and the write-capable handles are deleted at **M1.8**, and
+production commands, examples, benches, and fixture tools use typed capabilities. The
+read-side snapshot handle is already gone: `SnapshotDb` and the raw `TickMapDb`
+implementations were deleted at **M1.8a**, leaving that trait as the consumer seam
+`HeldTickMaps` and pool-assembly test fakes implement. Explicit test-only
 fixtures may use gated test support; a fixture executable gets no production raw-write escape hatch.
 
 ### D14 — Not claimed here

@@ -32,12 +32,18 @@ fn endpoints_and_db_resolve_from_the_operator_file_ipc_entry() {
     std::fs::create_dir_all(&dir).expect("create temp operator dir");
     let socket = dir.join("anvil.ipc");
     let operator = dir.join("config.toml");
+    // A boot opens its database through a held read, which takes the database's
+    // shared maintenance participation and creates a lock file beside the file,
+    // so the committed fixture is copied and the copy shares this test's
+    // throwaway directory.
+    let database = dir.join("parity.db");
+    std::fs::copy(db_path(), &database).expect("stage a copy of the parity fixture");
     // `{:?}` renders a quoted, escaped TOML string for each path.
     std::fs::write(
         &operator,
         format!(
             "[database]\npath = {:?}\n\n[nodes]\nipc = {{ 1 = {:?} }}\n",
-            db_path().display().to_string(),
+            database.display().to_string(),
             socket.display().to_string(),
         ),
     )

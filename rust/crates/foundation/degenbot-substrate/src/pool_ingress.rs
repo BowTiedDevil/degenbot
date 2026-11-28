@@ -2421,9 +2421,9 @@ mod tests {
 
     #[test]
     fn v4_db_to_head_map_equals_existing_db_updater_compute_result() {
-        let (db, _) = DegenbotDb::open_in_memory_for_writes().unwrap();
+        let fx = crate::tick_map_fixture::tests::SeededDb::empty();
         {
-            let conn = db.lock();
+            let conn = fx.writer.lock();
             conn.execute_batch(&format!(
                 "PRAGMA foreign_keys=OFF;
                  INSERT INTO exchanges (id, chain_id, name, active, factory) VALUES
@@ -2451,7 +2451,9 @@ mod tests {
                 block: 0,
             },
         );
-        db.upsert_v4_liquidity_positions(902, &ticks).unwrap();
+        fx.writer
+            .upsert_v4_liquidity_positions(902, &ticks)
+            .unwrap();
         let events = vec![
             LiquidityUpdateEvent {
                 block_number: 201,
@@ -2468,7 +2470,7 @@ mod tests {
                 liquidity_delta: -I256::try_from(200_i64).unwrap(),
             },
         ];
-        let conn = db.lock();
+        let conn = fx.writer.lock();
         let expected = DegenbotDb::compute_v4_liquidity_update_on_conn(
             &conn,
             &V4_POOL_ID.to_string(),
@@ -2479,10 +2481,12 @@ mod tests {
         .expect("seeded managed pool computes");
         drop(conn);
 
-        let db = Arc::new(db);
+        // The Db arm reads the seeded rows through one tracked holder of a
+        // frozen cut: the same seam the host wraps as `HeldTickMaps`.
+        let maps = fx.tick_maps();
         let ingress = PoolIngress::new(
             Some(DbArm::new(
-                db,
+                Arc::new(maps.seam),
                 Arc::new(FakeV4Source {
                     calls: Arc::new(Mutex::new(Vec::new())),
                 }),

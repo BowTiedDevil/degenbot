@@ -45,7 +45,6 @@ use degenbot::arbitrage::{
     SimulationBlock, SolveStep,
 };
 use degenbot::cmd_executor::composers::EncodeOptions;
-use degenbot::db::snapshot_db::SnapshotDb;
 use degenbot::dex_identity::UNISWAP_V2;
 use degenbot::execution::{HopInfo, PathInfo, V2HopInfo};
 use degenbot::math::balancer::{mul_down, ONE};
@@ -70,6 +69,7 @@ use degenbot::bot_core::{
 use degenbot::bot_core::{ConstructionIo, NoDb, RpcConstruction};
 use degenbot::errors::ProviderError;
 use degenbot::rpc::provider::EthBlock;
+use degenbot::substrate::held_tick_maps::HeldTickMaps;
 
 /// A preset's declared fee as the registration ratio it converts to.
 ///
@@ -147,7 +147,7 @@ fn fixture_db_path() -> PathBuf {
     // `degenbot-db`'s parity tests; that it is read-only is load-bearing.
     // The plain opens never heal, so this smoke cannot rewrite it (the
     // read fns in `degenbot-bot`/`degenbot-db` open it through the same
-    // `SnapshotDb::open` path every consumer uses).
+    // held-read path every consumer uses).
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../foundation")
         .join("degenbot-db")
@@ -160,9 +160,9 @@ fn fixture_db_path() -> PathBuf {
 ///
 /// Proves the end-state contract with zero Python: a
 /// `cargo add degenbot` consumer can
-///   a. open a `SnapshotDb` (file-backed — here the `parity.db` fixture
-///      read handle with a held deferred read tx so `S` + per-pool reads
-///      share one frozen DB snapshot) from the bot's
+///   a. open a held read (`HeldRead` — here over the `parity.db` fixture,
+///      one frozen cut so `S` + per-pool reads share one DB snapshot) and wrap
+///      one tracked holder as the tick-map seam `HeldTickMaps` from the bot's
 ///      `-pl fixtures/parity.db` path,
 ///      shipped alongside `degenbot-db`, chain 8453, which carries an
 ///      `aerodrome_v3` exchange with V3 tick rows + an empty `uniswap_v4`
@@ -192,12 +192,27 @@ fn fixture_db_path() -> PathBuf {
 /// consumers wire (d)+(e) from their own tokio runtime +
 /// sink/reorg/engine setup.
 fn fixture_snapshot_seed_block() -> Option<u64> {
-    let db_path = fixture_db_path();
-    let snap = SnapshotDb::open(&db_path)
-        .unwrap_or_else(|e| panic!("open fixture DB at {}: {e}", db_path.display()));
+    let fixture = fixture_db_path();
+    // A held read takes the database's shared maintenance participation, which
+    // creates a lock file beside the file, so the frozen fixture is never
+    // opened in place.
+    let db_path = std::env::temp_dir().join(format!(
+        "degenbot-standalone-consumer-{}.db",
+        std::process::id()
+    ));
+    std::fs::copy(&fixture, &db_path).unwrap_or_else(|e| {
+        panic!(
+            "copy fixture DB {} to {}: {e}",
+            fixture.display(),
+            db_path.display()
+        )
+    });
+    let (held, _state) = degenbot::db::HeldRead::open(&db_path)
+        .unwrap_or_else(|e| panic!("open the held read on {}: {e}", db_path.display()));
+    let tick_maps = HeldTickMaps::new(held.acquire().expect("an open cut admits holders"));
     let snapshot_bot = Bot::new(8453);
     snapshot_bot
-        .load_snapshot_from_db(&snap.0, 8453)
+        .load_snapshot_from_db(&tick_maps, 8453)
         .expect("load_snapshot_from_db on the fixture DB returns Ok");
     let seed_block = snapshot_bot
         .state_arc()
@@ -213,8 +228,19 @@ fn fixture_snapshot_seed_block() -> Option<u64> {
         Some(12_340_000),
         "fixture DB at chain 8453 has V3+V4 exchanges → S = MIN(12345000, 12340000) = 12_340_000"
     );
+    // The seam's clocks and the held read's own typed seed door answer the same
+    // number, because both read the one frozen cut.
+    let typed_seed = held
+        .snapshot_seed_block(8453)
+        .expect("the held read's typed seed door answers inside the cut");
+    assert_eq!(
+        typed_seed, seed_block,
+        "the TickMapDb seam and the held read's seed door answer one cut"
+    );
+    drop(tick_maps);
     drop(snapshot_bot);
-    drop(snap);
+    held.close().expect("the sole holder releases the cut");
+    std::fs::remove_file(&db_path).expect("the temp copy is removable");
     seed_block
 }
 

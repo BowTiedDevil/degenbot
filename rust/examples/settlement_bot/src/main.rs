@@ -384,13 +384,13 @@ fn print_parity_ledger(snapshot_seed_block: Option<u64>) {
         ("02-driver-config", "DRIVER-POLICY", "build (mirrors runner/config.py)"),
         ("03-rpc-cascade", "REACHABLE", "degenbot::config::{resolve_node_request_uri,resolve_node_subscription_uri} (ADR-062 capability-scoped, file+env)"),
         ("04-db-path", "REACHABLE", "degenbot::config::resolve_database_path (+ offline.fixture_db typed key)"),
-        ("05-snapshot-load", "REACHABLE", "SnapshotDb::open + Bot::load_snapshot_from_db"),
+        ("05-snapshot-load", "REACHABLE", "HeldRead::open + Bot::load_snapshot_from_held_read"),
         ("06-engine-subscribe-resume", "REACHED-via-EngineDriver", "EngineDriver::connect (handshake + first complete block, stops before production) then run(claim), which owns the S+1..W auto-backfill via BlockPump::backfill_with_drain; close() is the total teardown"),
         ("07-result-batch-stream", "REACHED-via-EngineDriver", "EngineDriver::claim_consumer hands out ONE ordered SessionEvent stream (Block precedes that epoch's Batch) with its non-cloneable ConsumerClaim"),
         ("08-register-and-solve-path", "REACHED-via-EngineStages", "EngineStages::register_path / register_and_solve_path / set_path_cap (through the driver's stages() handle); the crawl reaches the same seam through Registration admission"),
         ("09-verify-lifecycles", "REACHABLE", "bot_core::{VerifyLifecycle, run_verify_lifecycle, run_registration_lifecycle} own the lifecycle with its at-most-once claim (bot_core::VerifyClaims, ZTEUTA); the outcome ledger is the core's (bot_core::registration_ledger, ZTEUTA); the bounded retry dance is the core's (bot_core::verification_retry); a driver reads its verify home with EngineDriver::verify()"),
         ("10-pool-construction", "REACHABLE", "probe_pool_type + build_v2/v3/v4/... (umbrella)"),
-        ("11-discovery-db-enumeration", "REACHABLE", "degenbot::db::SnapshotDb::fetch_discovery_rows (degenbot-db::discovery_read) + tests/discovery_read_parity.rs"),
+        ("11-discovery-db-enumeration", "REACHABLE", "degenbot::db::DegenbotDb::fetch_discovery_rows (degenbot-db::discovery_read) + tests/discovery_read_parity.rs"),
         ("12-path-discovery-batching", "REACHABLE", "discovery.rs: graph build over G2 rows + batched lazy OwnedPathFinder (batch_size<=1 per-path; one cooperative async hop per batch)"),
         ("13-path-policy", "DRIVER-POLICY", "policy.rs (hop bounds 2/3, allow/deny, duplicate-pool, permutation); discovery admits every token as an intermediate hop"),
         ("14-in-process-sim", "REACHABLE", "simulate_in_process_with_db + SimulateContext"),
@@ -534,13 +534,13 @@ fn run() -> Result<(), String> {
         .as_deref()
         .and_then(Path::to_str);
     let db_path = degenbot::config::resolve_database_path(&loaded, fixture_db).value;
-    let (snap, _schema) = degenbot::db::snapshot_db::SnapshotDb::open(&db_path)
-        .map_err(|e| format!("open snapshot DB {}: {e}", db_path.display()))?;
+    let (held, _schema) = degenbot::db::HeldRead::open(&db_path)
+        .map_err(|e| format!("open the held read on {}: {e}", db_path.display()))?;
     let bot = degenbot::bot_core::Bot::new(CHAIN_ID);
-    // SnapshotDb holds the deferred read tx; it implements TickMapDb directly
-    // (degenbot_db::snapshot::TickMapDb is the trait the bot reads S through).
-    bot.load_snapshot_from_db(&snap, CHAIN_ID)
-        .map_err(|e| format!("load_snapshot_from_db on {}: {e}", db_path.display()))?;
+    // The held read owns the one frozen cut; its typed seed door reads S inside
+    // it, so the stamp and every later per-pool read describe one snapshot.
+    bot.load_snapshot_from_held_read(&held, CHAIN_ID)
+        .map_err(|e| format!("load_snapshot_from_held_read on {}: {e}", db_path.display()))?;
     let seed_block = bot
         .state_arc()
         .read_at(degenbot::substrate::state_lock::LockSite::Core)
@@ -554,10 +554,13 @@ fn run() -> Result<(), String> {
 
     // ── Candidate-pool discovery (ledger row 11): the read-only enumeration
     // `build_paths.py` performs over its SQLAlchemy ORM, now reachable through
-    // the umbrella on the SAME held-tx snapshot handle (Gap G2,).
+    // the umbrella (Gap G2,).
     // The call is the compile-time proof that a `cargo add degenbot` consumer
-    // reaches `degenbot::db::SnapshotDb::fetch_discovery_rows`; the count is
-    // the runtime witness.
+    // reaches `degenbot::db::DegenbotDb::fetch_discovery_rows`; the count is
+    // the runtime witness. The typed held-cut discovery door
+    // (`HeldRead::pool_construction_input`) needs a chain observation, and this
+    // boot must run with no node, so the enumeration takes the per-call read
+    // door the M1.8 retirement will replace.
     // `DEGENBOT_DISCOVERY_CHAIN_ID` is a test seam (the `DEGENBOT_FIXTURE_DB`
     // precedent): the parity fixture is chain 8453 while the driver's settled
     // chain is 1. Defaults to CHAIN_ID (the Python driver reads the chain from
@@ -568,11 +571,13 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("DEGENBOT_DISCOVERY_CHAIN_ID: {e}"))?,
         _ => i64::try_from(CHAIN_ID).map_err(|e| format!("chain id: {e}"))?,
     };
-    let discovered = snap
+    let (read_db, _read_schema) = degenbot::db::DegenbotDb::open(&db_path)
+        .map_err(|e| format!("open discovery DB {}: {e}", db_path.display()))?;
+    let discovered = read_db
         .fetch_discovery_rows(discovery_chain)
         .map_err(|e| format!("discovery enumeration from {}: {e}", db_path.display()))?;
     println!(
-        "[boot] discovery enumerated {} candidate pools (chain {discovery_chain}, read-only, held-tx)",
+        "[boot] discovery enumerated {} candidate pools (chain {discovery_chain}, read-only)",
         discovered.len()
     );
     degenbot::op_info!(
@@ -953,6 +958,13 @@ fn run() -> Result<(), String> {
                 state_block: None,
             }),
         );
+        // The tick-map seam the live crawl seeds its maps through: one tracked
+        // holder of the boot's frozen cut, so every candidate reads the same
+        // snapshot block S was read from.
+        let holder = held
+            .acquire()
+            .ok_or_else(|| "the boot's held read refused a holder".to_string())?;
+        let tick_maps = degenbot::substrate::held_tick_maps::HeldTickMaps::new(holder);
         // The time-throttled registration-progress summary
         // (`pathfinding.reg_progress_secs`, declared default 30s) keeps the
         // crawl visible even when path_count never crosses a 1000-boundary.
@@ -966,7 +978,7 @@ fn run() -> Result<(), String> {
             &policy,
             &weth_lower,
             &weth_lower,
-            Some(&snap),
+            Some(&tick_maps),
             &mut reg_progress,
         )
         .await;

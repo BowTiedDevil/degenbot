@@ -44,6 +44,8 @@ pub mod pool_registry;
 pub mod pool_table;
 
 pub use pool_lookup::PoolLookup;
+/// The assembler-facing and ingress-facing tick-map seam over a held read.
+pub mod held_tick_maps;
 pub mod quarantine_gate;
 pub mod registration_anchor;
 pub mod registration_door;
@@ -61,6 +63,9 @@ pub mod swap_encoding;
 pub mod swap_simulation;
 pub mod telemetry_port;
 pub mod tick_assembly;
+/// The test-only seeded fixture the substrate's held-read tests read through.
+#[cfg(test)]
+pub(crate) mod tick_map_fixture;
 
 // Re-export the pool-registry + family-state types the substrate modules
 // share (the same set `degenbot-bot::bot_core` re-exports at its historical

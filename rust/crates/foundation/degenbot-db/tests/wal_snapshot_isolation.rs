@@ -1,16 +1,17 @@
 #![cfg(feature = "writer")]
-//! Pins the WAL held-read-tx concurrency model:
-//! `SnapshotDb::open` acquires one deferred read transaction at bot startup and
-//! holds it across `build_paths` so every per-pool `fetch_liquidity_map` + the
-//! `fetch_newest_update_block` read share a single DB snapshot, immune to
-//! concurrent `pool_updater` commits.
+//! Pins the WAL held-read-tx concurrency model: the bot's held read
+//! (`degenbot_db::HeldRead::open`) acquires one deferred read transaction at
+//! startup and holds it across `build_paths` so every per-pool tick map and the
+//! snapshot seed block read share a single DB snapshot, immune to concurrent
+//! `pool_updater` commits.
 //!
 //! The guarantee under test: a single consistent DB cut frozen at bot startup
 //! that concurrent writer commits cannot perturb, for the lifetime of
 //! `build_paths` — WAL snapshot isolation, a primitive `SQLite` provides.
 //!
 //! Setup mirrors the bot's deployment shape:
-//! - one **reader** connection (the bot's `DegenbotDb`: WAL + `query_only=on`)
+//! - one **reader** connection (the held read's: WAL + `query_only=on` + one
+//!   `BEGIN`)
 //! - one **writer** connection (the separate `pool_updater` process: WAL,
 //!   not read-only) to the SAME file.
 //!

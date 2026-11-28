@@ -23,7 +23,6 @@ pub(crate) mod curve_state;
 /// facade: the held-read snapshot open, the driver connect/run/close wrappers,
 /// and the once-only block-stream hand-off. The cluster's typed errors are door
 /// items of this module, beside the `Bot` facade they belong to.
-pub(crate) mod held_tick_maps;
 pub(crate) mod lifecycle;
 pub(crate) mod liquidity_verifier;
 pub(crate) mod pool_builder;
@@ -178,11 +177,6 @@ pub use construction_io::{
 
 /// The `Bot` facade's snapshot + block-stream error vocabulary.
 pub use lifecycle::SnapshotOpenError;
-
-/// The assembler-facing tick-map seam over a held read: the tick-map assembly's
-/// `TickMapDb` arm reads through this adapter, never through a raw snapshot
-/// handle.
-pub use held_tick_maps::HeldTickMaps;
 
 /// Liquidity verification against a live tick map.
 pub use liquidity_verifier::verify_live_map;

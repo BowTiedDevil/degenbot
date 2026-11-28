@@ -10,20 +10,71 @@
 //! `exchanges` row (factory + `last_update_block`), and the per-family
 //! fee / tick-spacing / Aerodrome `stable` / V4 `PoolManager` detail.
 //!
-//! The held-deferred-tx variant is exercised through `SnapshotDb` — the
-//! discipline `build_paths.py` relies on for a frozen startup DB cut.
+//! The frozen-cut variant is exercised through `HeldRead` — the discipline
+//! `build_paths.py` relies on for a frozen startup DB cut.
 
 #![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // parity/integration test harness
+use std::future::Future;
 use std::path::PathBuf;
+use std::task::{Context, Poll, Waker};
 
-use degenbot_db::snapshot_db::SnapshotDb;
-use degenbot_db::{DegenbotDb, DiscoveryPoolRow, SchemaState};
+use degenbot_db::read_session::{
+    CursorPeek, FinalityFacts, Observation, ObservationError, ObservationFacts, ObservationProvider,
+};
+use degenbot_db::{DegenbotDb, DiscoveryPoolRow, HeldRead, SchemaState};
 
 const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 const CHAIN_ID: i64 = 8453;
 
 fn fixture_db_path() -> PathBuf {
     PathBuf::from(FIXTURE_DIR).join("parity.db")
+}
+
+/// A writable copy of the parity fixture: a held read takes the database's
+/// shared maintenance participation, which creates a lock file beside the file,
+/// so the frozen fixture itself is never opened.
+fn fixture_copy() -> PathBuf {
+    let copy = std::env::temp_dir().join(format!(
+        "degenbot-discovery-parity-{}.db",
+        std::process::id()
+    ));
+    std::fs::copy(fixture_db_path(), &copy).expect("copy the parity fixture");
+    copy
+}
+
+/// The head facts this harness reports. The discovery read is an `Observe`
+/// read, so the evidence names the fixture's chain head and nothing else.
+struct FixtureHead;
+
+impl ObservationProvider for FixtureHead {
+    type Observe<'a> = std::future::Ready<Result<ObservationFacts, ObservationError>>;
+    type Finalize<'a> = std::future::Ready<Result<FinalityFacts, ObservationError>>;
+
+    fn observe(&self) -> Self::Observe<'_> {
+        std::future::ready(Ok(ObservationFacts {
+            observed_at_ms: 0,
+            chain_head: 12_345_000,
+            finalized: None,
+        }))
+    }
+
+    fn finalize(&self, _peek: CursorPeek) -> Self::Finalize<'_> {
+        std::future::ready(Err(ObservationError::Provider {
+            fault: "this harness reads no finalized cursor".into(),
+        }))
+    }
+}
+
+/// The evidence the held read is judged against, minted through the same
+/// validation a production provider's facts go through.
+fn observation() -> Observation {
+    let mut future = std::pin::pin!(Observation::acquire(&FixtureHead));
+    let mut context = Context::from_waker(Waker::noop());
+    match future.as_mut().poll(&mut context) {
+        Poll::Ready(Ok(observation)) => observation,
+        Poll::Ready(Err(error)) => panic!("the fixture head mints no evidence: {error}"),
+        Poll::Pending => panic!("a ready-provider observation resolves on its first poll"),
+    }
 }
 
 fn open_db() -> DegenbotDb {
@@ -148,16 +199,19 @@ fn discovery_rows_for_unknown_chain_are_empty() {
 }
 
 #[test]
-fn snapshot_db_discovery_uses_held_tx_and_matches_direct_read() {
+fn held_read_discovery_matches_the_per_call_read() {
+    let database = fixture_copy();
     let direct = open_db().fetch_discovery_rows(CHAIN_ID).unwrap();
-    let (snap, state) = SnapshotDb::open(&fixture_db_path()).expect("open SnapshotDb");
+    let (held, state) = HeldRead::open(&database).expect("open the held read");
     assert!(matches!(state, SchemaState::RustOwned { .. }));
-    let from_snapshot = snap
-        .fetch_discovery_rows(CHAIN_ID)
-        .expect("held-tx discovery read");
+    let input = held
+        .pool_construction_input(CHAIN_ID, &[], observation())
+        .expect("held-cut discovery read");
     assert_eq!(
-        from_snapshot, direct,
-        "SnapshotDb discovery must match the direct DegenbotDb read"
+        input.discovery(),
+        direct.as_slice(),
+        "the held cut's discovery set must match the direct DegenbotDb read"
     );
-    snap.commit().unwrap();
+    held.close().expect("the sole owner releases the cut");
+    std::fs::remove_file(&database).expect("the temp copy is removable");
 }

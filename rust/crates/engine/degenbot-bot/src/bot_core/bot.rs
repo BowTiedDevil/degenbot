@@ -216,11 +216,12 @@ impl Bot {
         })
     }
 
-    /// Record the snapshot seed block `S` on `BotState` from a raw held-tx DB
-    /// handle. The entry point a standalone Rust consumer drives when it holds a
-    /// [`degenbot_db::snapshot_db::SnapshotDb`] or a
-    /// [`degenbot_db::DegenbotDb`] itself; the driver shell goes through
-    /// [`Self::load_snapshot_from_held_read`] instead.
+    /// Record the snapshot seed block `S` on `BotState` through the tick-map
+    /// seam — the entry point a consumer drives when it holds one (the
+    /// production implementation is
+    /// [`HeldTickMaps`](degenbot_substrate::held_tick_maps::HeldTickMaps),
+    /// one tracked holder of a held read's frozen cut). The driver shell goes
+    /// through [`Self::load_snapshot_from_held_read`] instead.
     ///
     /// Records `S = min(fetch_newest_update_block(V3), V4)`. `None` for a
     /// family with no pools / NULL `last_update_block`; if BOTH families are

@@ -14,6 +14,8 @@
     clippy::similar_names
 )]
 
+mod common;
+
 use alloy::primitives::{address, aliases::U112, Address, B256, I256, U256};
 
 use degenbot_core::fee::V2FeePair;
@@ -69,7 +71,10 @@ fn market_context(
     verifier: Option<std::sync::Arc<dyn TickMapSampleVerifier>>,
 ) -> MarketContext {
     let db_arm = db.clone().map(|db| {
-        degenbot_substrate::pool_ingress::DbArm::new(db, std::sync::Arc::new(NoBackfill))
+        degenbot_substrate::pool_ingress::DbArm::new(
+            std::sync::Arc::new(common::PerCallTickMaps::new(db)),
+            std::sync::Arc::new(NoBackfill),
+        )
     });
     let kit = degenbot_strategy::strategy_kit::StrategyKit::resolve(
         registry, db_arm, None, None, verify, verifier,

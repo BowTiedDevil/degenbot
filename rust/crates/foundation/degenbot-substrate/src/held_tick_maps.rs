@@ -2,13 +2,18 @@
 //!
 //! A held read hands out typed values only ([`degenbot_db::held_read::HeldRead`]
 //! exposes no connection, transaction, or snapshot handle), while the tick-map
-//! assembly's Db arm still speaks `TickMapDb`. [`HeldTickMaps`] is that seam: it
-//! owns one tracked holder of the shared cut and answers every `TickMapDb` call
-//! through the holder's `pool_snapshot` door, which is the same body the
-//! closure-scoped read session runs.
+//! assembly's Db arm and the provisioning ingress speak `TickMapDb`.
+//! [`HeldTickMaps`] is that seam: it owns one tracked holder of the shared cut
+//! and answers every `TickMapDb` call through the holder's `pool_snapshot`
+//! door, which is the same body the closure-scoped read session runs.
 //!
-//! The raw `TickMapDb` surface itself stays until M1.8 retires it; nothing here
-//! widens the held read's own API.
+//! It lives beside the assembly and the ingress that read the seam, so any host
+//! holding a held read can hand one over without depending on the bot crate.
+//!
+//! `TickMapDb` stays as the consumer-facing vocabulary seam — pool assembly reads
+//! through it and test fakes implement it — while the raw database
+//! implementations were retired at M1.8a. This adapter is the only production
+//! implementation, and nothing here widens the held read's own API.
 
 use alloy::primitives::{Address, B256};
 
@@ -44,8 +49,8 @@ impl HeldTickMaps {
 
 /// The typed doors fail on the database, or refuse once the cut is closing.
 /// Row reads have no coordination or policy arm, so a non-database error is
-/// rendered into this seam's own error type rather than dropped: the raw
-/// `TickMapDb` vocabulary has no closed arm until M1.8 retires it.
+/// rendered into this seam's own error type rather than dropped: the
+/// consumer-facing `TickMapDb` vocabulary has no closed arm.
 fn db_cause(error: ReadError) -> DbError {
     match error {
         ReadError::Db(error) => error,

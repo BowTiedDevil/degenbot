@@ -337,7 +337,9 @@ impl SnapshotArm for PySnapshotArm {
             .as_ref()
             .and_then(|held| held.acquire())
             .map(|holder| {
-                Arc::new(degenbot_bot::bot_core::HeldTickMaps::new(holder)) as Arc<dyn TickMapDb>
+                Arc::new(degenbot_substrate::held_tick_maps::HeldTickMaps::new(
+                    holder,
+                )) as Arc<dyn TickMapDb>
             })
     }
 }

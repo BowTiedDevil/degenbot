@@ -36,8 +36,9 @@
 //! the gate observes the binary, not itself.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::Value;
 
@@ -54,6 +55,26 @@ fn oracle_path() -> PathBuf {
 
 fn db_path() -> PathBuf {
     manifest_dir().join(DB_REL)
+}
+
+/// A writable copy of the frozen fixture: a snapshot load takes the database's
+/// shared maintenance participation, which creates a lock file beside the file,
+/// so the committed fixture is never opened in place.
+fn staged_fixture() -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "degenbot-boot-gate-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("create the boot-gate scratch directory");
+    let copy = dir.join("parity.db");
+    std::fs::copy(db_path(), &copy).expect("stage a copy of the parity fixture");
+    copy
+}
+
+fn staged_dir(copy: &Path) -> &Path {
+    copy.parent().expect("the staged fixture has a directory")
 }
 
 fn load_oracle() -> Value {
@@ -240,11 +261,12 @@ fn compare(expected: &Value, actual: &BootReport) -> Vec<String> {
 /// Run the built binary; discovery_chain_id None omits the test seam so the
 /// driver falls back to its settled chain 1 (the live-divergence knob).
 fn run_binary(discovery_chain_id: Option<&str>) -> String {
+    let fixture = staged_fixture();
     let mut command = Command::new(env!("CARGO_BIN_EXE_degenbot-settlement-bot-example"));
     command.env_clear();
     command.env("HOME", std::env::temp_dir());
     command.env("PATH", std::env::var("PATH").unwrap_or_default());
-    command.env("DEGENBOT_FIXTURE_DB", db_path());
+    command.env("DEGENBOT_FIXTURE_DB", &fixture);
     // The committed chain-8453 fixture is Alembic-head-stamped. Pin the
     // ADR-052 D1 heal-at-open killswitch so the spawned drivers read it
     // read-only: the three #[test]s run on parallel threads and would
@@ -276,6 +298,7 @@ fn run_binary(discovery_chain_id: Option<&str>) -> String {
     let output = command
         .output()
         .expect("spawn degenbot-settlement-bot-example");
+    std::fs::remove_dir_all(staged_dir(&fixture)).expect("the staged fixture is removable");
     assert!(
         output.status.success(),
         "offline boot failed: {}",

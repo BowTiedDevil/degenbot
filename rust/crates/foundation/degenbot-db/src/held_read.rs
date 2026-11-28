@@ -95,7 +95,8 @@ use degenbot_core::{op_info, op_warn};
 
 use crate::error::DbError;
 use crate::maintenance::ParticipantGuard;
-use crate::migrate::SchemaState;
+use crate::migrate::{ensure_schema_at_open, SchemaState};
+use crate::pragma::apply_open_pragmas;
 use crate::read::{exchange_clocks_on_conn, ExchangeClocks};
 use crate::read_session::now_ms;
 use crate::read_session::{
@@ -103,7 +104,6 @@ use crate::read_session::{
     token_catalog_on, ExchangeStatuses, Observation, Observe, PathGraph, Policy,
     PoolConstructionInput, PoolRef, PoolSnapshot, ReadError, TokenCatalog,
 };
-use crate::snapshot_db::open_held_connection;
 use crate::sync::identity::ProjectionId;
 use crate::sync::registry::RunRegistry;
 
@@ -645,6 +645,46 @@ impl HeldReadHolder<Observe> {
         self.inner
             .pool_construction_input(chain_id, exchange_scopes, observation, now_ms())
     }
+}
+
+/// A connection to `path` with the open PRAGMAs applied, the schema gate run
+/// (never healing), `query_only=on` set, and one deferred read transaction
+/// begun — the open every held read starts from.
+///
+/// # Errors
+///
+/// [`DbError::Sqlite`] on a connection/PRAGMA/DDL failure and
+/// [`DbError::UnrecognizedSchema`] for an unrecognized file.
+pub(crate) fn open_held_connection(path: &Path) -> Result<(Connection, SchemaState), DbError> {
+    let (conn, state) = ensure_schema_at_open(path, false, primed_connection)?;
+    conn.pragma_update(None, "query_only", "on")?;
+    // `query_only=on` blocks INSERT/UPDATE/DELETE but NOT transaction control
+    // (BEGIN/COMMIT) — verified by `tests/wal_snapshot_isolation.rs`. The
+    // snapshot is established at the first SELECT inside (deferred behavior).
+    conn.execute_batch("BEGIN;")?;
+    match state {
+        SchemaState::Unrecognized => Err(DbError::UnrecognizedSchema),
+        other => Ok((conn, other)),
+    }
+}
+
+/// A raw connection to `path` (`:memory:` supported) with the three
+/// concurrency PRAGMAs already applied — the connection factory
+/// [`ensure_schema_at_open`] takes, used for the initial open.
+///
+/// # Errors
+///
+/// [`DbError::Sqlite`] on a connection or PRAGMA failure.
+fn primed_connection(path: &Path) -> Result<Connection, DbError> {
+    let conn = if path == Path::new(":memory:") {
+        Connection::open_in_memory()?
+    } else {
+        Connection::open(path)?
+    };
+    // The shared helper retries the fresh-file WAL switch, which SQLite's busy
+    // handler does NOT cover.
+    apply_open_pragmas(&conn)?;
+    Ok(conn)
 }
 
 #[cfg(test)]

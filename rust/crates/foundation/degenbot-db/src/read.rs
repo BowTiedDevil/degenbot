@@ -684,8 +684,8 @@ impl DegenbotDb {
 }
 
 /// `fetch_newest_update_block` body taking a borrowed `&Connection` (works on
-/// either a freshly-locked `DegenbotDb` connection or a `SnapshotDb`'s
-/// held-tx connection — see `crate::snapshot::TickMapDb`).
+/// either a freshly-locked `DegenbotDb` connection or a held read's
+/// transaction — see `crate::snapshot::TickMapDb`).
 ///
 /// # Errors
 ///

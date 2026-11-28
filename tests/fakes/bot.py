@@ -95,7 +95,7 @@ class RecordingPyBot:
         if self.in_flight:
             msg = (
                 "close_snapshot_tx: tick-map assemblies still hold the "
-                "SnapshotDb after the quiescence drain"
+                "the held read after the quiescence drain"
             )
             raise RuntimeError(msg)
         self._events.append("close_snapshot_tx")

@@ -8,6 +8,8 @@
 //! ```
 #![expect(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout)]
 
+mod common;
+
 use std::sync::Arc;
 
 use alloy::primitives::{address, Address, U256};
@@ -62,7 +64,10 @@ fn market_context(
     db: Option<std::sync::Arc<degenbot_db::connection::DegenbotDb>>,
 ) -> MarketContext {
     let db_arm = db.clone().map(|db| {
-        degenbot_substrate::pool_ingress::DbArm::new(db, std::sync::Arc::new(NoBackfill))
+        degenbot_substrate::pool_ingress::DbArm::new(
+            std::sync::Arc::new(common::PerCallTickMaps::new(db)),
+            std::sync::Arc::new(NoBackfill),
+        )
     });
     let kit = degenbot_strategy::strategy_kit::StrategyKit::resolve(
         registry,

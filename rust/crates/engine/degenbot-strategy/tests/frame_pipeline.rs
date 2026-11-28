@@ -14,6 +14,8 @@
     clippy::items_after_statements
 )]
 
+mod common;
+
 use alloy::eips::BlockId;
 use alloy::primitives::{address, aliases::U112, Address, B256, U256};
 use degenbot_db::connection::DegenbotDb;
@@ -113,7 +115,10 @@ fn market_context(
     db: Option<std::sync::Arc<degenbot_db::connection::DegenbotDb>>,
 ) -> MarketContext {
     let db_arm = db.clone().map(|db| {
-        degenbot_substrate::pool_ingress::DbArm::new(db, std::sync::Arc::new(NoBackfill))
+        degenbot_substrate::pool_ingress::DbArm::new(
+            std::sync::Arc::new(common::PerCallTickMaps::new(db)),
+            std::sync::Arc::new(NoBackfill),
+        )
     });
     let kit = degenbot_strategy::strategy_kit::StrategyKit::resolve(
         registry,
