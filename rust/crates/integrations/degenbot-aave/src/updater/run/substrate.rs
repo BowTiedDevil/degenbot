@@ -1674,42 +1674,6 @@ impl ChunkSubstrate {
         }
     }
 
-    /// The contract endpoints and revisions this resolution cache holds, in role
-    /// order — the checkpoint's endpoint family.
-    pub(crate) fn capture_contracts(&self) -> Vec<degenbot_db::CheckpointContract> {
-        let mut contracts: Vec<degenbot_db::CheckpointContract> = self
-            .contract_addresses
-            .iter()
-            .map(
-                |((market_id, name), address)| degenbot_db::CheckpointContract {
-                    name: name.clone(),
-                    address: address.clone(),
-                    revision: self
-                        .contract_revisions
-                        .get(&(*market_id, name.clone()))
-                        .copied()
-                        .flatten(),
-                },
-            )
-            .collect();
-        contracts.sort_by(|left, right| left.name.cmp(&right.name));
-        contracts
-    }
-
-    /// The chain's GHO row as resolution read it, if the chain has one — the
-    /// checkpoint's GHO family.
-    pub(crate) fn capture_gho(&self) -> Option<degenbot_db::CheckpointGho> {
-        self.gho.as_ref().map(|gho| degenbot_db::CheckpointGho {
-            gho_id: gho.id,
-            token_id: gho.token_id,
-            v_token_id: gho.v_token_id,
-            gho_token_address: gho.gho_token_address.clone(),
-            v_token_address: gho.v_token_address.clone(),
-            discount_rate_strategy: gho.v_gho_discount_rate_strategy.clone(),
-            discount_token: gho.v_gho_discount_token.clone(),
-        })
-    }
-
     /// The substrate lookup kinds are the two `token_type` strings plus the
     /// underlying-JOIN kind; anything else is a caller error, reported as an
     /// unknown-kind seed refusal.

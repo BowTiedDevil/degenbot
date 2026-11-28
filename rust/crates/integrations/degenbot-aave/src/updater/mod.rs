@@ -43,11 +43,10 @@ pub use processors::{
     ScaledTokenMintResult, ScaledTokenProcessor,
 };
 pub use projection::{
-    checkpoint_due, classify_discount_prepass, journal_entries, journal_entry, market_projection,
-    CanonicalDelta, CheckpointState, ConfigurationEffect, ContractRole, DeltaEffect, DiscountPath,
-    DiscountPrepassInputs, GenerationActivation, GenerationEntity, GenerationRef, MarketProjection,
-    PositionSubject, ProjectionError, ProjectionView, CHECKPOINT_ENCODING_VERSION,
-    DELTA_ENCODING_VERSION,
+    classify_discount_prepass, journal_entries, journal_entry, CanonicalDelta, ConfigurationEffect,
+    ContractRole, DeltaEffect, DeltaJournalEntry, DiscountPath, DiscountPrepassInputs,
+    GenerationActivation, GenerationEntity, GenerationRecord, GenerationRef, LogCoordinate,
+    PositionSubject, ProjectionError, ProjectionView, DELTA_ENCODING_VERSION,
 };
 pub use protocol_events::{
     catalog_entry, EmitterRole, ProtocolContext, ProtocolReport, ReportAnswer, ReportCatalogEntry,

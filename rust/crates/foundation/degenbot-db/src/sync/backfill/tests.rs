@@ -1,5 +1,5 @@
 //! Red-first acceptance for the typed atomic backfill chunk writer (ADR-111
-//! D3/D4/D7, ADR-112 D5) against real post-cutover v9 SQLite files: the exact
+//! D3/D4/D7, ADR-112 D5) against real post-cutover SQLite files: the exact
 //! cursor triple, the refreshed and compare-and-swapped registry mirror, the
 //! typed evidence refusals, and the rollback every failure owes.
 
@@ -16,7 +16,6 @@ use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
 use crate::sync::backfill::{BackfillCommitError, BackfillWriter, ChunkEvidence};
-use crate::sync::cursor_migration::apply_cursor_cutover;
 use crate::sync::error::{ChunkRefusal, SyncError};
 use crate::sync::registry::{ContinuousObservation, RunOutcome, RunRecord, RunRegistry, RunStart};
 use crate::sync::{
@@ -61,23 +60,26 @@ fn request(now_ms: i64) -> RunStart {
     }
 }
 
-/// A real v9 file whose cursor cutover has already committed: the fifteen
-/// retired projection tables are gone, and the market row carries the
-/// post-cutover cursor triple.
+/// A fresh post-cutover file: the schema head already carries the cursor columns,
+/// so the fixture states the triple the cutover would have classified — a market
+/// with no claim is a bootstrap start, and a numeric claim with no exact cursor
+/// beside it is the ambiguous migrated state that needs a reset.
 fn post_cutover(dir: &Path, market_id: i64, numeric: Option<i64>) -> (PathBuf, Connection) {
     let path = dir.join("degenbot.db");
     crate::create_new_database(&path).unwrap();
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    let origin = match numeric {
+        None => CursorOrigin::ColdBoot,
+        Some(_) => CursorOrigin::Unknown,
+    };
     conn.execute(
-        "INSERT INTO aave_v3_markets (id, chain_id, name, active, last_update_block) \
-         VALUES (?1, ?2, 'market', 1, ?3)",
-        params![market_id, chain_column(), numeric],
+        "INSERT INTO aave_v3_markets \
+         (id, chain_id, name, active, last_update_block, cursor_origin) \
+         VALUES (?1, ?2, 'market', 1, ?3, ?4)",
+        params![market_id, chain_column(), numeric, origin.as_str()],
     )
     .unwrap();
-    let transaction = conn.unchecked_transaction().unwrap();
-    apply_cursor_cutover(&transaction).unwrap();
-    transaction.commit().unwrap();
     (path, conn)
 }
 

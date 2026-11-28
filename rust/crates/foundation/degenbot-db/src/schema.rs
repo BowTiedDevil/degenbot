@@ -23,7 +23,8 @@ pub const SCHEMA_HEAD: &str = include_str!("schema_head.sql");
 /// 2. **Append the step** to [`crate::migrations::RUST_MIGRATIONS`]: a
 ///    [`crate::migrations::MigrationStep`] with `version = N + 1` and the
 ///    typed body that upgrades schema `N` to `N + 1` — plain `ALTER`/DDL
-///    SQL, or a step whose work is code (v10's cursor-state classification).
+///    SQL, or a step whose work is code (v10's cursor-state classification,
+///    v11's cursor cutover).
 ///    The registry must stay contiguous from `1` —
 ///    `apply_forward_migrations` refuses a gap with
 ///    [`crate::error::DbError::MissingMigrationStep`].
@@ -35,7 +36,7 @@ pub const SCHEMA_HEAD: &str = include_str!("schema_head.sql");
 /// this constant refuses [`crate::error::DbError::MigrationRequired`], and a
 /// binary older than the DB refuses
 /// [`crate::error::DbError::SchemaAhead`], each writing nothing.
-pub const RUST_SCHEMA_VERSION: u32 = 10;
+pub const RUST_SCHEMA_VERSION: u32 = 11;
 
 /// Name of the private Rust-owned schema stamp table.
 pub const SCHEMA_VERSION_TABLE: &str = "_degenbot_db_schema_version";
@@ -120,33 +121,6 @@ pub mod table {
     pub const MANAGED_POOL_LIQUIDITY_POSITIONS: &str = "managed_pool_liquidity_positions";
     pub const UNISWAP_V3_POOLS: &str = "uniswap_v3_pools";
 
-    /// The exact per-market Projection cursor (ADR-105 D8): the terminal chain
-    /// position a market's projection is complete through.
-    pub const AAVE_V3_PROJECTION_CURSORS: &str = "aave_v3_projection_cursors";
-    /// The per-market canonical delta journal (ADR-105 D7, D8).
-    pub const AAVE_V3_DELTA_JOURNAL: &str = "aave_v3_delta_journal";
-    pub const AAVE_V3_CHECKPOINT_ASSET_CONFIGS: &str = "aave_v3_checkpoint_asset_configs";
-    /// The generation relationships a journaled delta was reduced under.
-    pub const AAVE_V3_GENERATIONS: &str = "aave_v3_generations";
-    /// The exact block identities the projection has recorded.
-    pub const AAVE_V3_BLOCK_ANCHORS: &str = "aave_v3_block_anchors";
-    /// The exact transaction identities the projection has recorded.
-    pub const AAVE_V3_TRANSACTION_ANCHORS: &str = "aave_v3_transaction_anchors";
-    /// The per-market relational Projection checkpoint (ADR-105 D8, D9): one
-    /// row per checkpointed exact cursor.
-    pub const AAVE_V3_PROJECTION_CHECKPOINTS: &str = "aave_v3_projection_checkpoints";
-    /// The generation relationships a checkpoint's projection read under.
-    pub const AAVE_V3_CHECKPOINT_GENERATIONS: &str = "aave_v3_checkpoint_generations";
-    /// The settled per-position state a checkpoint restores.
-    pub const AAVE_V3_CHECKPOINT_POSITIONS: &str = "aave_v3_checkpoint_positions";
-    /// The reserve identities (address mappings and revisions) a checkpoint restores.
-    pub const AAVE_V3_CHECKPOINT_ASSETS: &str = "aave_v3_checkpoint_assets";
-    /// The contract endpoints and revisions a checkpoint restores.
-    pub const AAVE_V3_CHECKPOINT_CONTRACTS: &str = "aave_v3_checkpoint_contracts";
-    /// The GHO row (vToken link, discount token and strategy) a checkpoint restores.
-    pub const AAVE_V3_CHECKPOINT_GHO: &str = "aave_v3_checkpoint_gho";
-    /// The per-user discount state a checkpoint restores.
-    pub const AAVE_V3_CHECKPOINT_USERS: &str = "aave_v3_checkpoint_users";
     /// The collateral leg of a market's scaled-token positions.
     pub const AAVE_V3_COLLATERAL_POSITIONS: &str = "aave_v3_collateral_positions";
     /// The debt leg of a market's scaled-token positions.

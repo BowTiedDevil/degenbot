@@ -17,13 +17,11 @@
 
 use alloy::primitives::{I256, U256};
 use degenbot_core::canonical_head::{ChainAnchor, LogRef};
-use degenbot_db::{GenerationRecord, ScaledTokenPosition};
+use degenbot_db::ScaledTokenPosition;
 
-use super::checkpoint::log_ref;
 use super::configuration::ConfigurationEffect;
 use super::{
-    CanonicalDelta, DeltaEffect, GenerationActivation, GenerationEntity, GenerationRef,
-    PositionSubject, ProjectionError,
+    CanonicalDelta, DeltaEffect, GenerationEntity, GenerationRef, PositionSubject, ProjectionError,
 };
 
 /// What a journal row states: the exact position, the generation relationship,
@@ -33,7 +31,7 @@ pub struct JournaledDelta<'a> {
     /// The row's exact chain position.
     pub source: LogRef,
     /// The generation relationship the row states.
-    pub generation: Option<GenerationRecord>,
+    pub generation: Option<super::GenerationRecord>,
     /// The market whose journal holds the row.
     pub market_id: i64,
     /// The delta's canonical encoding.
@@ -217,13 +215,13 @@ fn position_text(source: LogRef) -> String {
 }
 
 /// The generation relationship a journal row states, in the view's vocabulary.
-fn generation_ref(record: &GenerationRecord) -> Result<GenerationRef, ProjectionError> {
+fn generation_ref(record: &super::GenerationRecord) -> Result<GenerationRef, ProjectionError> {
     let entity = GenerationEntity::decode(&record.entity)?;
-    let activation = match record.activation {
-        degenbot_db::GenerationActivation::Seed => GenerationActivation::Seed,
-        degenbot_db::GenerationActivation::Event(at) => GenerationActivation::Event(log_ref(at)?),
-    };
-    Ok(GenerationRef::restored(entity, activation, record.revision))
+    Ok(GenerationRef::restored(
+        entity,
+        record.activation,
+        record.revision,
+    ))
 }
 
 /// The effect a canonical encoding states, with the two facts the encoding elides

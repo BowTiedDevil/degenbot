@@ -109,26 +109,6 @@
     },
     {
       "columns": [
-        "checkpoint_id",
-        "market_id",
-        "generation_id"
-      ],
-      "rows": [],
-      "table": "aave_v3_checkpoint_generations"
-    },
-    {
-      "columns": [
-        "checkpoint_id",
-        "position",
-        "position_id",
-        "balance",
-        "last_index"
-      ],
-      "rows": [],
-      "table": "aave_v3_checkpoint_positions"
-    },
-    {
-      "columns": [
         "id",
         "user_id",
         "asset_id",
@@ -206,24 +186,6 @@
     {
       "columns": [
         "id",
-        "market_id",
-        "entity",
-        "activation_kind",
-        "revision",
-        "chain_id",
-        "block_number",
-        "block_hash",
-        "parent_hash",
-        "tx_hash",
-        "tx_index",
-        "log_index"
-      ],
-      "rows": [],
-      "table": "aave_v3_generations"
-    },
-    {
-      "columns": [
-        "id",
         "chain_id",
         "name",
         "active",
@@ -249,40 +211,6 @@
         ]
       ],
       "table": "aave_v3_markets"
-    },
-    {
-      "columns": [
-        "id",
-        "market_id",
-        "journal_sequence",
-        "chain_id",
-        "block_number",
-        "block_hash",
-        "parent_hash",
-        "tx_hash",
-        "tx_index",
-        "log_index",
-        "range_end_block",
-        "encoding_version"
-      ],
-      "rows": [],
-      "table": "aave_v3_projection_checkpoints"
-    },
-    {
-      "columns": [
-        "market_id",
-        "chain_id",
-        "block_number",
-        "block_hash",
-        "parent_hash",
-        "tx_hash",
-        "tx_index",
-        "log_index",
-        "journal_sequence",
-        "range_end_block"
-      ],
-      "rows": [],
-      "table": "aave_v3_projection_cursors"
     },
     {
       "columns": [

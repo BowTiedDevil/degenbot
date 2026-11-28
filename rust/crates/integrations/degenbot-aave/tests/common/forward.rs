@@ -43,17 +43,6 @@ use serde_json::{json, Value};
 /// still under the test clock.
 pub const RUN_NOW_MS: i64 = 1_000;
 
-/// The journaled pipeline's evidence tables. A forward chunk writes none of them:
-/// its commit carries the cursor triple, the registry record, and the fence
-/// reconciliation instead (ADR-111 D4).
-const JOURNALED_EVIDENCE: [&str; 5] = [
-    "aave_v3_block_anchors",
-    "aave_v3_delta_journal",
-    "aave_v3_projection_checkpoints",
-    "aave_v3_projection_cursors",
-    "aave_v3_transaction_anchors",
-];
-
 /// One forward run's knobs, with the replay suites' defaults stated once: a
 /// ten-thousand-block grant window, the default verification policy, no chunk
 /// cap, and a sink that reports nothing.
@@ -427,17 +416,6 @@ pub fn assert_forward_evidence(
     );
     {
         let conn = db.lock();
-        for table in JOURNALED_EVIDENCE {
-            let rows: i64 = conn
-                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
-                .expect("the evidence table is readable");
-            assert_eq!(
-                rows, 0,
-                "{table} is the journaled pipeline's evidence: a forward chunk writes none"
-            );
-        }
         let triple: (Option<i64>, Option<String>, String) = conn
             .query_row(
                 "SELECT last_update_block, last_update_block_hash, cursor_origin \

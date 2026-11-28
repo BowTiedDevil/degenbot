@@ -135,14 +135,14 @@ The load-bearing decisions behind the two-consumer architecture:
 | [102](ADR-102-gate-registry-with-generated-wiring.md) | One registry for the gate tier — generated wiring, identity facts, and one validated CI coverage form per hook | accepted (implemented) |
 | [103](ADR-103-fork-spawn-failure-vocabulary.md) | The fork spawn-failure vocabulary — cause-named at the seam, typed across the FFI, retried only by typed cause | accepted (implemented) |
 | [104](ADR-104-typed-eventhub-intake-and-engine-session-stream.md) | Typed event-hub intake — a permanent head claim, an engine-owned session stream, and no named-channel seam | accepted (implemented) |
-| [105](ADR-105-block-anchored-event-sourced-chain-state.md) | Block-anchored event-sourced chain state — exact lineage, position-aware projections, total receipt ownership, neutral decoder module homes | accepted (implemented; exact simulation transport, execution-aware BLOCKHASH, seed/resolution, diagnostics, replay authority, deliberate number/tag lanes, and deferred choices are recorded in the ADR) |
+| [105](ADR-105-block-anchored-event-sourced-chain-state.md) | Block-anchored event-sourced chain state — exact lineage, position-aware projections, total receipt ownership, neutral decoder module homes | accepted (implemented; D7's recovery paragraph, D8, D9, D13, and Appendix B partially superseded by ADR-111 at M1.4 — exact simulation transport, execution-aware BLOCKHASH, seed/resolution, diagnostics, replay authority, deliberate number/tag lanes, and deferred choices are recorded in the ADR) |
 | [106](ADR-106-pinned-snapshot-atomic-backup.md) | Pinned-snapshot atomic backup — one read-pinned image copy, verified, atomically published; zero knobs | implemented |
 | [107](ADR-107-compose-capable-path-admission.md) | Compose-capable path admission — execution-only registry, target-relative execution | accepted (implemented) |
 | [108](ADR-108-bound-certified-search-scope.md) | Bound-certified search is scoped to piecewise-Möbius classes | proposed (research complete; no production cutover) |
 | [109](ADR-109-mechanically-verified-feature-lanes.md) | Feature-gated test lanes are mechanically inventoried and filtered | accepted (implemented) |
 | [110](ADR-110-env-surface-scan-shared-python-ast.md) | The environment surface is scanned once, as a syntax tree | accepted (implemented) |
-| [111](ADR-111-mode-scoped-updater-durability.md) | Mode-scoped updater durability — forward-only backfill, finality-bounded continuous recovery | proposed |
-| [112](ADR-112-updater-aware-database-interface.md) | The updater-aware database interface — typed read policies, domain doors, runtime fences | proposed |
+| [111](ADR-111-mode-scoped-updater-durability.md) | Mode-scoped updater durability — forward-only backfill, finality-bounded continuous recovery | accepted (milestone-one scope implemented through M1.4; M1.5-M1.8 and M2 pending) |
+| [112](ADR-112-updater-aware-database-interface.md) | The updater-aware database interface — typed read policies, domain doors, runtime fences | accepted (milestone-one scope implemented through M1.4; M1.5-M1.8 and M2 pending) |
 
 ## Historical — provenance only
 

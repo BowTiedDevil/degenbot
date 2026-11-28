@@ -1,14 +1,27 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: proposed (design accepted through adversarial review; no production implementation).**
-(2026-11-27; ergo task `JKBOLA`.) This record authorizes no implementation work. Builds on
+**Status: accepted (milestone-one scope implemented through M1.4; M1.5-M1.8 and M2 pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.4m `PH3JL2`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
-coherence), and [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup). The
-clause-level partial supersession of ADR-105 in D10 takes effect only at the implementation
-cards named there; until then ADR-105 remains the live decision for the shipped projection
-updater, and this record describes the target architecture.
+coherence), and [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup).
+
+What is implemented is the backfill half of the decision: D1-D4 as the forward-only Aave driver
+and its atomic typed backfill writer (M1.4c-e, cut over at M1.4g-l), D7-D9's backfill clauses,
+and the D10 clause-level partial supersession of ADR-105 at the M1.4 cards it names. The retired
+projection-persistence tables are dropped and the delta vocabulary survives as the forward apply
+contract (M1.4m).
+
+The rest of milestone one is planned, not implemented: **M1.5** converts the pool, token, and
+discovery families to the typed read and write paths; **M1.6** covers the bot's held reads, the
+metadata capability, and pool strategy policy; **M1.7** converts maintenance, backup, PyO3, and
+the fixture tools; **M1.8** deletes the raw production API and closes the milestone-one gates.
+
+Continuous sync is the only part of this record outside milestone one: D5 (exact one-block
+progress with bounded evidence), D6 (recovery evidence bounded by the finalized watermark), the
+D9 replay clause, and the continuous arms of D8 are **M2** work. `degenbot aave sync` does not
+exist.
 
 ## Context
 
@@ -250,14 +263,15 @@ concurrently. There is no whole-database rollback.
 ### D10 — Clause-level partial supersession of ADR-105
 
 This record does not retire ADR-105. It replaces named persistence clauses and preserves the rest.
-The ADR-105 status line and its README row change at the implementing card, not here.
+The ADR-105 status line and its README row changed at M1.4m, the implementing card for the M1.4
+clauses below; the M2.5 replay clause moves them again when continuous reorg recovery lands.
 
 | ADR-105 clause | Preserved | Replaced, and when |
 |---|---|---|
 | **D8** — projection persistence is per market and hash-aware | Per-market ownership; cursor terminal-anchor identity; atomic current-state/journal/cursor commit against the expected parent; one market cannot rewrite another | The clause that each market persists "canonical delta journal, and relational checkpoints" unconditionally: backfill persists none. The clause that number-only `last_update_block` "ceases to be the canonical completeness claim" is rescoped: it is the authoritative backfill completeness claim, paired with `cursor_origin` and a terminal resume anchor, while continuous sync keeps the exact branch cursor. Effective at the Aave forward-only cutover (**M1.4**). |
 | **D9** — reorgs restore a common ancestor and replay forward | Common-ancestor restore and forward replay for continuous state; rejection of an unexpected-parent commit; no inverse protocol arithmetic; a deeper reorg requires explicit recovery or reset | "Journals are mandatory at every committed projection unit" and the unconditional alignment of retention with the session reorg window. Backfill has no journal and no restore: it detects and resets. Effective at **M1.4** for backfill and at the continuous reorg-recovery card (**M2.5**) for the replay clause. |
 | **D7** — the recovery paragraph | Canonical deltas remain the only projection write product; replay acceptance still resolves and reduces facts and requires byte-identical deltas; no inverse SQL semantics | "Recovery applies retained validated deltas forward" as a universal statement. Backfill retains no deltas, so its recovery is detect-and-reset rather than forward apply. Effective at **M1.4**. |
-| **D13** — journal acceptance | Red-first case per commit; evolving cassettes; budgets derived from a baseline; the replay-surface authority | Journal and checkpoint storage as unconditional acceptance surfaces measured for every projection unit. Backfill acceptance instead asserts that zero journal, checkpoint, or global-anchor evidence was written; continuous acceptance asserts bounded evidence, rehearsed restore, and measured caps. Effective at **M1.4**. |
+| **D13** — journal acceptance | Red-first case per commit; evolving cassettes; budgets derived from a baseline; the replay-surface authority | Journal and checkpoint storage as unconditional acceptance surfaces measured for every projection unit. Backfill acceptance is instead the forward one: the committed cassettes replay to byte-identical canonical delta streams and natural-key relational digests, and a migrated database carries no retired persistence tables (the fifteen relations this record's clause replaced are dropped, so their emptiness is no longer observable or asserted). Continuous acceptance keeps the bounded-evidence, rehearsed-restore, and measured-cap surface for when continuous sync exists. Effective at **M1.4**. |
 | **Appendix B** — the closing paragraph ("Aave has no equivalent of the pool branch journal: its durable recovery is numeric resume or explicit market reset. The per-market hash cursor, journal, and checkpoint fill that gap.") | The observation that numeric resume and reset are the pre-existing alternatives | The claim that the gap is filled by a per-market hash cursor, journal, and checkpoint as one unconditional mechanism. The gap is filled mode-scoped: origin plus terminal resume anchor for backfill, exact branch cursor with bounded frames, deltas, and checkpoints for continuous sync. Effective at **M1.4**. |
 
 ADR-105's non-goals, invariant ownership rows, read-position classification, receipt ownership,

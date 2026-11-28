@@ -1276,16 +1276,6 @@ fn landing_of(
 // raw delta stream and the natural-key landing are the committed old-pipeline
 // baseline's, byte for byte, with no golden regenerated.
 
-/// The journaled pipeline's evidence tables: a forward chunk writes none of them
-/// (its own commit carries the cursor triple and the run registry instead).
-const JOURNALED_EVIDENCE: [&str; 5] = [
-    "aave_v3_block_anchors",
-    "aave_v3_delta_journal",
-    "aave_v3_projection_checkpoints",
-    "aave_v3_projection_cursors",
-    "aave_v3_transaction_anchors",
-];
-
 /// One forward arm's seed: a copy of the fixture's substrate, whose schema head
 /// already carries the cursor triple the arm then states itself.
 fn forward_seed(seed: &Path, dir: &Path, name: &str) -> (DegenbotDb, PathBuf) {
@@ -1438,29 +1428,14 @@ fn run_record(db: &DegenbotDb, path: &Path) -> RunRecord {
         .expect("the forward run records its terminal outcome")
 }
 
-/// The forward path's committed evidence: the journaled pipeline's tables stay
-/// empty while the numeric/hash/Forward triple is committed and the registry
-/// states the run's terminal outcome.
+/// The forward path's committed evidence: the numeric/hash/Forward triple and the
+/// registry's terminal record, which together are the run's whole durability claim.
 fn assert_forward_landing_evidence(
     db: &DegenbotDb,
     path: &Path,
     anchor: &TerminalAnchor,
     reason: StopReason,
 ) {
-    {
-        let conn = db.lock();
-        for table in JOURNALED_EVIDENCE {
-            let rows: i64 = conn
-                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-                    row.get(0)
-                })
-                .unwrap();
-            assert_eq!(
-                rows, 0,
-                "{table} is the journaled pipeline's evidence: a forward chunk writes none"
-            );
-        }
-    }
     assert_eq!(
         forward_triple(db),
         (

@@ -296,8 +296,8 @@ pub(super) async fn build_discount_snapshot(
             continue; // first-encounter wins (matches the Python `if user_address not in user_discounts`)
         }
         // The one classification (path #1 settled / #2 chain read / #3
-        // deprecated): a checkpoint restates its three inputs, so the restored
-        // driver and this loop cannot disagree about which path answers a user.
+        // deprecated): every caller states the same three inputs, so no two of
+        // them can disagree about which path answers a user.
         let user_str = checksum(&user);
         let settled = substrate.user_gho_discount(&user_str)?;
         match crate::projection::classify_discount_prepass(

@@ -1,12 +1,14 @@
-//! The production schema v10 cursor-state migration, end to end.
+//! The production schema v10 cursor-state step and the v11 cursor cutover, end
+//! to end (ADR-111 D3/D7).
 //!
 //! The live Aave driver reads `aave_v3_markets.last_update_block_hash`,
 //! `cursor_origin`, and the continuous-observation triple, so a database the
-//! production head creates — or one an operator upgrades from v9 — must carry them.
-//! These tests use the real paths (`create_new_database`, `upgrade_database`,
-//! `DegenbotDb::open`) against genuine v9-shaped files: the columns are dropped and
-//! the stamp rewound to 9, so the upgrade has to add them itself rather than rely on
-//! a head that already declared them.
+//! production head creates — or one an operator upgrades from v9 — must carry them;
+//! and the retirement pass must leave no projection-persistence table behind. These
+//! tests use the real paths (`create_new_database`, `upgrade_database`,
+//! `DegenbotDb::open`) against genuine v9- and v10-shaped files: the columns are
+//! dropped and the stamp rewound, so the upgrade has to add them itself rather than
+//! rely on a head that already declared them.
 
 #![expect(clippy::unwrap_used)]
 
@@ -29,25 +31,11 @@ const CURSOR_COLUMNS: [&str; 5] = [
     "continuous_observed_at_ms",
 ];
 
-/// The legacy projection-persistence tables the retirement card still owns: the
-/// schema bump must leave every one of them in place.
-const LEGACY_TABLES: [&str; 15] = [
-    "aave_v3_checkpoint_asset_configs",
-    "aave_v3_checkpoint_user_collaterals",
-    "aave_v3_checkpoint_emode_categories",
-    "aave_v3_checkpoint_positions",
-    "aave_v3_checkpoint_generations",
-    "aave_v3_checkpoint_assets",
-    "aave_v3_checkpoint_contracts",
-    "aave_v3_checkpoint_gho",
-    "aave_v3_checkpoint_users",
-    "aave_v3_projection_checkpoints",
-    "aave_v3_projection_cursors",
-    "aave_v3_delta_journal",
-    "aave_v3_generations",
-    "aave_v3_transaction_anchors",
-    "aave_v3_block_anchors",
-];
+/// The projection-persistence relations a pre-cutover database carries, as steps
+/// 4-8 of the migration registry declared them. A head past v11 creates none of
+/// them, so a v9-shaped fixture states the four the classifier reads directly.
+const LEGACY_PROJECTION_DDL: &str = "\
+CREATE TABLE IF NOT EXISTS aave_v3_block_anchors (\n\tchain_id INTEGER NOT NULL,\n\tblock_number INTEGER NOT NULL,\n\tblock_hash VARCHAR(66) NOT NULL,\n\tparent_hash VARCHAR(66) NOT NULL,\n\tPRIMARY KEY (chain_id, block_hash),\n\tUNIQUE (chain_id, block_hash, block_number, parent_hash)\n);\nCREATE TABLE IF NOT EXISTS aave_v3_transaction_anchors (\n\tchain_id INTEGER NOT NULL,\n\ttx_hash VARCHAR(66) NOT NULL,\n\tblock_hash VARCHAR(66) NOT NULL,\n\ttx_index INTEGER NOT NULL,\n\tPRIMARY KEY (chain_id, tx_hash),\n\tUNIQUE (chain_id, tx_hash, block_hash, tx_index),\n\tUNIQUE (chain_id, block_hash, tx_index)\n);\nCREATE TABLE IF NOT EXISTS aave_v3_delta_journal (\n\tid INTEGER NOT NULL,\n\tmarket_id INTEGER NOT NULL,\n\tsequence INTEGER NOT NULL,\n\tposition_ordinal INTEGER NOT NULL,\n\tchain_id INTEGER NOT NULL,\n\tblock_number INTEGER NOT NULL,\n\tblock_hash VARCHAR(66) NOT NULL,\n\tparent_hash VARCHAR(66) NOT NULL,\n\ttx_hash VARCHAR(66) NOT NULL,\n\ttx_index INTEGER NOT NULL,\n\tlog_index INTEGER NOT NULL,\n\tgeneration_id INTEGER,\n\tencoding_version TEXT NOT NULL,\n\tdelta_encoding TEXT NOT NULL,\n\tPRIMARY KEY (id),\n\tUNIQUE (market_id, sequence)\n);\nCREATE TABLE IF NOT EXISTS aave_v3_projection_cursors (\n\tmarket_id INTEGER NOT NULL,\n\tchain_id INTEGER NOT NULL,\n\tblock_number INTEGER NOT NULL,\n\tblock_hash VARCHAR(66) NOT NULL,\n\tparent_hash VARCHAR(66) NOT NULL,\n\ttx_hash VARCHAR(66) NOT NULL,\n\ttx_index INTEGER NOT NULL,\n\tlog_index INTEGER NOT NULL,\n\tjournal_sequence INTEGER NOT NULL,\n\trange_end_block INTEGER NOT NULL,\n\tPRIMARY KEY (market_id)\n);";
 
 fn hash_at(branch: u64, number: u64) -> B256 {
     B256::from(U256::from(number | (branch << 40)).to_be_bytes::<32>())
@@ -93,22 +81,27 @@ fn columns(path: &Path, table: &str) -> Vec<(String, String, i64, Option<String>
         .unwrap()
 }
 
-fn table_exists(path: &Path, table: &str) -> bool {
+/// The file's complete table set: the schema statement is the set itself, never a
+/// subtraction of names a past release owned.
+fn tables(path: &Path) -> Vec<String> {
     let conn = Connection::open(path).unwrap();
-    let count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
-            params![table],
-            |row| row.get(0),
-        )
+    let mut statement = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
         .unwrap();
-    count > 0
+    statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<Vec<String>, _>>()
+        .unwrap()
 }
 
 /// Rewind `path`'s two cursor-bearing tables to their v9 shape and restamp it at 9,
-/// so the upgrade has to add the columns the way a real v9 file needs them.
+/// so the upgrade has to add the columns the way a real v9 file needs them. The
+/// projection-persistence relations the classifier reads are stated alongside, as
+/// the v9 file's steps 4-8 left them.
 fn as_v9(path: &Path) {
     let conn = Connection::open(path).unwrap();
+    conn.execute_batch(LEGACY_PROJECTION_DDL).unwrap();
     conn.execute_batch(
         "PRAGMA foreign_keys=OFF;
          CREATE TABLE aave_v3_markets_v9 (
@@ -221,7 +214,7 @@ fn registry_row(conn: &Connection, projection: &str, cursor: i64) {
 }
 
 #[test]
-fn the_fresh_head_carries_the_cursor_state_and_keeps_the_legacy_tables() {
+fn the_fresh_head_carries_the_cursor_state_and_no_projection_persistence() {
     let dir = TempDir::new().unwrap();
     let path = fresh(dir.path(), "fresh.db");
 
@@ -242,12 +235,6 @@ fn the_fresh_head_carries_the_cursor_state_and_keeps_the_legacy_tables() {
             .any(|(name, ..)| name == "cursor_origin"),
         "a fresh exchange row states its cursor origin"
     );
-    for table in LEGACY_TABLES {
-        assert!(
-            table_exists(&path, table),
-            "{table} is the retirement card's to drop, not the schema bump's"
-        );
-    }
 
     // A row the writer does not classify states the migration-safe origin, and the
     // head's CHECK constraints are live.
@@ -277,10 +264,18 @@ fn the_fresh_head_carries_the_cursor_state_and_keeps_the_legacy_tables() {
 }
 
 #[test]
-fn upgrading_a_genuine_v9_file_adds_the_state_classifies_it_and_preserves_the_rest() {
+fn upgrading_a_genuine_v9_file_classifies_it_and_converges_on_the_head() {
     let dir = TempDir::new().unwrap();
     let path = fresh(dir.path(), "v9.db");
 
+    as_v9(&path);
+    assert_eq!(stamp(&path), 9, "the fixture is a genuine v9 file");
+    assert!(
+        !columns(&path, "aave_v3_markets")
+            .iter()
+            .any(|(name, ..)| name == "cursor_origin"),
+        "the v9 shape has no cursor columns"
+    );
     {
         let conn = Connection::open(&path).unwrap();
         conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
@@ -294,21 +289,19 @@ fn upgrading_a_genuine_v9_file_adds_the_state_classifies_it_and_preserves_the_re
         )
         .unwrap();
     }
-    as_v9(&path);
-    assert_eq!(stamp(&path), 9, "the fixture is a genuine v9 file");
-    assert!(
-        !columns(&path, "aave_v3_markets")
-            .iter()
-            .any(|(name, ..)| name == "cursor_origin"),
-        "the v9 shape has no cursor columns"
+
+    assert_eq!(
+        upgrade_database(&path).unwrap(),
+        UpgradeOutcome::Migrated {
+            from: 9,
+            to: degenbot_db::schema::RUST_SCHEMA_VERSION
+        }
     );
 
-    let outcome = upgrade_database(&path).unwrap();
-    assert_eq!(outcome, UpgradeOutcome::Migrated { from: 9, to: 10 });
-    assert_eq!(stamp(&path), 10);
-
-    // The migrated shape is the fresh head's shape, column for column.
+    // The migrated shape is the fresh head's shape, table for table and column
+    // for column: fresh-standalone and v9-to-head converge.
     let fresh_path = fresh(dir.path(), "head.db");
+    assert_eq!(tables(&path), tables(&fresh_path));
     assert_eq!(
         columns(&path, "aave_v3_markets"),
         columns(&fresh_path, "aave_v3_markets")
@@ -370,13 +363,6 @@ fn upgrading_a_genuine_v9_file_adds_the_state_classifies_it_and_preserves_the_re
         .unwrap();
     assert_eq!(registry, ("stopped".to_string(), Some(1_010), 3));
 
-    for table in LEGACY_TABLES {
-        assert!(
-            table_exists(&path, table),
-            "{table} must survive the schema bump"
-        );
-    }
-
     // The migration is idempotent at the stamp: a second upgrade does nothing.
     assert_eq!(
         upgrade_database(&path).unwrap(),
@@ -385,14 +371,94 @@ fn upgrading_a_genuine_v9_file_adds_the_state_classifies_it_and_preserves_the_re
 }
 
 #[test]
-fn the_state_step_is_idempotent_on_a_head_that_already_declares_the_columns() {
+fn upgrading_a_v10_file_preserves_a_forward_drivers_exact_triple() {
+    let dir = TempDir::new().unwrap();
+    let path = fresh(dir.path(), "v10.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        let hash = rendered(hash_at(0xabc, 1_010));
+        for (id, numeric, origin, terminal) in [
+            (1_i64, Some(1_010_i64), "forward", Some(hash.as_str())),
+            (2, None, "cold_boot", None),
+        ] {
+            conn.execute(
+                "INSERT INTO aave_v3_markets \
+                 (id, chain_id, name, active, last_update_block, last_update_block_hash, \
+                  cursor_origin, continuous_eligibility, continuous_observed_finalized, \
+                  continuous_observed_at_ms) \
+                 VALUES (?1, ?2, 'market', 1, ?3, ?4, ?5, 'eligible', 1_008, 42)",
+                params![id, CHAIN, numeric, terminal, origin],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "UPDATE _degenbot_db_schema_version SET schema_version = 10",
+            [],
+        )
+        .unwrap();
+    }
+
+    assert_eq!(
+        upgrade_database(&path).unwrap(),
+        UpgradeOutcome::Migrated {
+            from: 10,
+            to: degenbot_db::schema::RUST_SCHEMA_VERSION
+        }
+    );
+
+    let conn = Connection::open(&path).unwrap();
+    let forward: (Option<i64>, Option<String>, String) = conn
+        .query_row(
+            "SELECT last_update_block, last_update_block_hash, cursor_origin \
+             FROM aave_v3_markets WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        forward,
+        (
+            Some(1_010),
+            Some(rendered(hash_at(0xabc, 1_010))),
+            "forward".to_string()
+        ),
+        "a classified row's exact triple is authoritative: the retirement pass keeps it"
+    );
+    let observation: (String, Option<i64>, Option<i64>) = conn
+        .query_row(
+            "SELECT continuous_eligibility, continuous_observed_finalized, \
+             continuous_observed_at_ms FROM aave_v3_markets WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        observation,
+        ("eligible".to_string(), Some(1_008), Some(42)),
+        "the continuous observation survives the retirement pass"
+    );
+    let cold_boot: (Option<i64>, Option<String>, String) = conn
+        .query_row(
+            "SELECT last_update_block, last_update_block_hash, cursor_origin \
+             FROM aave_v3_markets WHERE id = 2",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(cold_boot, (None, None, "cold_boot".to_string()));
+}
+
+#[test]
+fn the_state_step_leaves_a_head_that_already_declares_the_columns_alone() {
     let dir = TempDir::new().unwrap();
     let path = fresh(dir.path(), "head.db");
     {
         let conn = Connection::open(&path).unwrap();
         market(&conn, 1, None);
-        // A head file stamped behind the binary replays the step against columns the
-        // head already declared: the ALTERs are skipped and the row is classified.
+        // A head file stamped behind the binary replays the steps against columns
+        // the head already declared. The origin column therefore existed before
+        // the step, which means the row's stated origin is a decision it may not
+        // overwrite — the ALTERs are skipped and nothing is reclassified.
         conn.execute(
             "UPDATE _degenbot_db_schema_version SET schema_version = 9",
             [],
@@ -402,7 +468,10 @@ fn the_state_step_is_idempotent_on_a_head_that_already_declares_the_columns() {
 
     assert_eq!(
         upgrade_database(&path).unwrap(),
-        UpgradeOutcome::Migrated { from: 9, to: 10 }
+        UpgradeOutcome::Migrated {
+            from: 9,
+            to: degenbot_db::schema::RUST_SCHEMA_VERSION
+        }
     );
     let conn = Connection::open(&path).unwrap();
     let origin: String = conn
@@ -413,7 +482,13 @@ fn the_state_step_is_idempotent_on_a_head_that_already_declares_the_columns() {
         )
         .unwrap();
     assert_eq!(
-        origin, "cold_boot",
-        "a market with no claim is a bootstrap start"
+        origin, "unknown",
+        "a stated origin is never reclassified, and unknown is a stated origin"
+    );
+    let fresh_path = fresh(dir.path(), "head_reference.db");
+    assert_eq!(
+        columns(&path, "aave_v3_markets"),
+        columns(&fresh_path, "aave_v3_markets"),
+        "the column additions are idempotent against a head that declares them"
     );
 }

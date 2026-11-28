@@ -208,14 +208,6 @@ impl Fixture {
         let conn = self.db.lock();
         registry.load(&conn, &self.projection()).unwrap()
     }
-
-    fn count(&self, table: &str) -> i64 {
-        let conn = self.db.lock();
-        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-            row.get(0)
-        })
-        .unwrap()
-    }
 }
 
 fn hash_at(number: u64) -> B256 {
@@ -327,20 +319,6 @@ fn a_two_chunk_cold_boot_run_commits_only_the_range_end_triple_and_its_mirror() 
     assert_eq!(record.lifecycle, Lifecycle::Stopped);
     assert_eq!(record.stop_reason, Some(StopReason::TargetComplete));
     assert_eq!(record.disposition, TerminalDisposition::Clean);
-
-    for evidence in [
-        "aave_v3_delta_journal",
-        "aave_v3_projection_checkpoints",
-        "aave_v3_projection_cursors",
-        "aave_v3_block_anchors",
-        "aave_v3_transaction_anchors",
-    ] {
-        assert_eq!(
-            fixture.count(evidence),
-            0,
-            "{evidence} is the journaled pipeline's evidence; a backfill chunk writes none"
-        );
-    }
 }
 
 /// The run-scoped chain binding: the driver binds its own provider after startup and

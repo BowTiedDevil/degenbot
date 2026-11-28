@@ -1199,9 +1199,12 @@ fn the_view_records_the_generations_resolution_observed() {
         "a later observation replaces the generation the view is reading under"
     );
 
-    let mut census: HashMap<GenerationEntity, GenerationRef> = HashMap::new();
-    for (entity, generation) in view.generations() {
-        census.insert(entity, generation);
-    }
-    assert_eq!(census.len(), 1);
+    assert_eq!(
+        view.generation(GenerationEntity::Contract {
+            market_id: 1,
+            role: ContractRole::Pool,
+        }),
+        Some(contract_generation(10)),
+        "one observed entity keeps one generation"
+    );
 }

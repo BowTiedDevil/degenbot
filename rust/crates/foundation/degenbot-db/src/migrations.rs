@@ -86,6 +86,10 @@ pub enum MigrationBody {
     /// each classification. It preserves every registry and relational row and
     /// keeps the legacy projection tables — their retirement is a later step.
     CursorState,
+    /// The cursor cutover (ADR-111 D3/D7): the same classification and column
+    /// writes as [`Self::CursorState`], followed by the drop of every retired
+    /// projection table inside the same transaction.
+    CursorCutover,
 }
 
 impl MigrationBody {
@@ -100,6 +104,9 @@ impl MigrationBody {
         match self {
             Self::Sql(sql) => conn.execute_batch(sql),
             Self::CursorState => crate::sync::cursor_migration::apply_cursor_state(conn)
+                .map(|_plan| ())
+                .map_err(rusqlite::Error::from),
+            Self::CursorCutover => crate::sync::cursor_migration::apply_cursor_cutover(conn)
                 .map(|_plan| ())
                 .map_err(rusqlite::Error::from),
         }
@@ -183,15 +190,18 @@ pub const RUST_MIGRATIONS: &[MigrationStep] = &[
         name: "updater_cursor_state",
         body: MigrationBody::CursorState,
     },
+    MigrationStep {
+        version: 11,
+        name: "retire_projection_persistence",
+        body: MigrationBody::CursorCutover,
+    },
 ];
 
 /// The v4 → v5 step: the per-market relational Projection checkpoint — the exact
 /// cursor it captures, the generation relationships the projection read under,
 /// and the settled per-position state (ADR-105 D8, D9).
 ///
-/// The same DDL is carried by [`SCHEMA_HEAD`], so a fresh standalone file and a
-/// migrated v4 file converge on one schema; the mirror is asserted in this
-/// module's tests.
+/// History only, on the same terms as [`PROJECTION_PERSISTENCE_DDL`].
 const PROJECTION_CHECKPOINTS_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS aave_v3_projection_checkpoints (
 \tid INTEGER NOT NULL,
@@ -246,9 +256,7 @@ CREATE TABLE IF NOT EXISTS aave_v3_checkpoint_positions (
 /// and revisions, the GHO row's link and discount columns, and the per-user
 /// discount state (ADR-105 D8, D9).
 ///
-/// The same DDL is carried by [`SCHEMA_HEAD`], so a fresh standalone file and a
-/// migrated v5 file converge on one schema; the mirror is asserted in this
-/// module's tests.
+/// History only, on the same terms as [`PROJECTION_PERSISTENCE_DDL`].
 const PROJECTION_CHECKPOINT_RESUME_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS aave_v3_checkpoint_assets (
 \tcheckpoint_id INTEGER NOT NULL,
@@ -311,9 +319,9 @@ CREATE TABLE IF NOT EXISTS aave_v3_checkpoint_users (
 /// the reserve's bitmap decodes into.
 ///
 /// The two payload tables are re-created rather than altered: the payload's
-/// version advanced with them, so a v6 checkpoint was already unreadable, and a
-/// re-created table keeps the migrated file's schema text identical to
-/// [`SCHEMA_HEAD`] (the mirror this module asserts).
+/// version advanced with them, so a v6 checkpoint was already unreadable.
+///
+/// History only, on the same terms as [`PROJECTION_PERSISTENCE_DDL`].
 const PROJECTION_CHECKPOINT_FIDELITY_DDL: &str = "\
 DROP TABLE IF EXISTS aave_v3_checkpoint_assets;
 DROP TABLE IF EXISTS aave_v3_checkpoint_users;
@@ -375,9 +383,7 @@ CREATE TABLE IF NOT EXISTS aave_v3_checkpoint_asset_configs (
 /// (`ReserveUsedAsCollateral`) and the e-mode category definitions
 /// (`EModeCategoryAdded`), both of which an abandoned branch rewrites.
 ///
-/// The same DDL is carried by [`SCHEMA_HEAD`], so a fresh standalone file and a
-/// migrated v7 file converge on one schema; the mirror is asserted in this
-/// module's tests.
+/// History only, on the same terms as [`PROJECTION_PERSISTENCE_DDL`].
 const PROJECTION_CHECKPOINT_COLLATERAL_EMODE_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS aave_v3_checkpoint_user_collaterals (
 	checkpoint_id INTEGER NOT NULL,
@@ -472,9 +478,10 @@ CREATE TABLE IF NOT EXISTS updater_run_registry (
 /// journal, the generation relationships, and the block/transaction identities
 /// they reference (ADR-105 D7, D8).
 ///
-/// The same DDL is carried by [`SCHEMA_HEAD`], so a fresh standalone file and a
-/// migrated v3 file converge on one schema; the mirror is asserted in this
-/// module's tests.
+/// History only: v11 drops every table this step creates, so a file replaying the
+/// registry from scratch converges on the schema head all the same. The DDL is
+/// kept verbatim because a v4-stamped database must still reach the head from
+/// here.
 const PROJECTION_PERSISTENCE_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS aave_v3_block_anchors (
 \tchain_id INTEGER NOT NULL,
@@ -710,6 +717,25 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool, DbError> {
     Ok(exists > 0)
 }
 
+/// Materialize the retired projection tables a pre-v11 database carries, exactly
+/// as steps 4-8 declared them.
+///
+/// A schema head past v11 no longer creates them, so a test that needs a
+/// v4-to-v10-shaped file states them directly instead of rewinding the head.
+#[cfg(test)]
+pub(crate) fn install_legacy_projection_schema(conn: &Connection) -> rusqlite::Result<()> {
+    for ddl in [
+        PROJECTION_PERSISTENCE_DDL,
+        PROJECTION_CHECKPOINTS_DDL,
+        PROJECTION_CHECKPOINT_RESUME_DDL,
+        PROJECTION_CHECKPOINT_FIDELITY_DDL,
+        PROJECTION_CHECKPOINT_COLLATERAL_EMODE_DDL,
+    ] {
+        conn.execute_batch(ddl)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[expect(clippy::unwrap_used, clippy::panic)]
 mod tests {
@@ -717,6 +743,7 @@ mod tests {
     use crate::migrate::{ensure_schema_at_open, SchemaState};
     use crate::ops::{upgrade_database, UpgradeOutcome};
     use crate::schema::table;
+    use crate::sync::cursor_migration::RETIRED_PROJECTION_TABLES;
     use std::path::Path;
 
     /// Synthetic three-step registry. Step 3 inserts into the table step 2
@@ -1104,169 +1131,108 @@ mod tests {
         );
     }
 
-    /// A v3-stamped file has no projection tables: drop the ones the head DDL
-    /// creates, so the forward step is what puts them back.
-    fn v3_projectionless_file(path: &Path) {
+    /// The retired projection tables a pre-v11 file could still hold: the
+    /// classification evidence the cutover has to read before it drops them.
+    fn retired_tables() -> Vec<String> {
+        RETIRED_PROJECTION_TABLES.map(str::to_string).to_vec()
+    }
+
+    /// An old-version fixture: the current head's live tables plus whatever
+    /// retired projection tables that stamp's steps had created, stamped behind
+    /// the binary.
+    fn old_version_file(path: &Path, stamp: u32, legacy: &[&str]) {
         let conn = Connection::open(path).unwrap();
         crate::migrate::ensure_schema(&conn).unwrap();
-        conn.execute_batch(
-            "DROP TABLE aave_v3_delta_journal;\n             DROP TABLE aave_v3_projection_cursors;\n             DROP TABLE aave_v3_generations;\n             DROP TABLE aave_v3_transaction_anchors;\n             DROP TABLE aave_v3_block_anchors;",
-        )
-        .unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        for ddl in legacy {
+            conn.execute_batch(ddl).unwrap();
+        }
         conn.execute_batch(&format!(
-            "DELETE FROM {SCHEMA_VERSION_TABLE}; INSERT INTO {SCHEMA_VERSION_TABLE} (schema_version) VALUES (3);"
+            "DELETE FROM {SCHEMA_VERSION_TABLE}; \
+             INSERT INTO {SCHEMA_VERSION_TABLE} (schema_version) VALUES ({stamp});"
         ))
         .unwrap();
     }
 
-    #[test]
-    fn projection_step_creates_the_tables_on_a_v3_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("projection.db");
-        v3_projectionless_file(&path);
-
-        assert_eq!(
-            upgrade_database(&path).unwrap(),
-            UpgradeOutcome::Migrated {
-                from: 3,
-                to: RUST_SCHEMA_VERSION
-            }
-        );
-        let conn = Connection::open(&path).unwrap();
-        for name in [
-            table::AAVE_V3_BLOCK_ANCHORS,
-            table::AAVE_V3_DELTA_JOURNAL,
-            table::AAVE_V3_GENERATIONS,
-            table::AAVE_V3_PROJECTION_CURSORS,
-            table::AAVE_V3_TRANSACTION_ANCHORS,
-        ] {
-            assert!(table_exists(&conn, name).unwrap(), "{name} after v4");
-        }
-        drop(conn);
-        assert_eq!(stamp_in(&path), RUST_SCHEMA_VERSION);
+    fn table_sql(conn: &Connection, name: &str) -> String {
+        conn.query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1",
+            rusqlite::params![name],
+            |row| row.get(0),
+        )
+        .unwrap()
     }
 
-    #[test]
-    fn a_migrated_v3_file_carries_the_fresh_head_ddl() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("mirror.db");
-        v3_projectionless_file(&path);
-        upgrade_database(&path).unwrap();
-        let migrated = Connection::open(&path).unwrap();
-        let fresh = Connection::open_in_memory().unwrap();
-        crate::migrate::ensure_schema(&fresh).unwrap();
-        let sql_of = |conn: &Connection, name: &str| -> String {
-            conn.query_row(
-                "SELECT sql FROM sqlite_master WHERE type='table' AND name=?1",
-                rusqlite::params![name],
-                |row| row.get(0),
-            )
+    fn table_names(conn: &Connection) -> Vec<String> {
+        let mut statement = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
             .unwrap()
-        };
-        for name in [
-            table::AAVE_V3_BLOCK_ANCHORS,
-            table::AAVE_V3_CHECKPOINT_ASSETS,
-            table::AAVE_V3_CHECKPOINT_CONTRACTS,
-            table::AAVE_V3_CHECKPOINT_GENERATIONS,
-            table::AAVE_V3_CHECKPOINT_GHO,
-            table::AAVE_V3_CHECKPOINT_POSITIONS,
-            table::AAVE_V3_CHECKPOINT_USERS,
-            table::AAVE_V3_DELTA_JOURNAL,
-            table::AAVE_V3_GENERATIONS,
-            table::AAVE_V3_PROJECTION_CHECKPOINTS,
-            table::AAVE_V3_PROJECTION_CURSORS,
-            table::AAVE_V3_TRANSACTION_ANCHORS,
-        ] {
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn every_old_version_fixture_upgrades_to_the_head_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh_path = dir.path().join("fresh.db");
+        crate::ops::create_new_database(&fresh_path).unwrap();
+        let fresh = Connection::open(&fresh_path).unwrap();
+        let head_tables = table_names(&fresh);
+
+        let fixtures: [(u32, &[&str]); 5] = [
+            (3, &[]),
+            (4, &[PROJECTION_PERSISTENCE_DDL]),
+            (5, &[PROJECTION_PERSISTENCE_DDL, PROJECTION_CHECKPOINTS_DDL]),
+            (
+                7,
+                &[
+                    PROJECTION_PERSISTENCE_DDL,
+                    PROJECTION_CHECKPOINTS_DDL,
+                    PROJECTION_CHECKPOINT_RESUME_DDL,
+                    PROJECTION_CHECKPOINT_FIDELITY_DDL,
+                ],
+            ),
+            (10, &[]),
+        ];
+        for (stamp, legacy) in fixtures {
+            let path = dir.path().join(format!("v{stamp}.db"));
+            old_version_file(&path, stamp, legacy);
+            if legacy.is_empty() {
+                let conn = Connection::open(&path).unwrap();
+                install_legacy_projection_schema(&conn).unwrap();
+            }
             assert_eq!(
-                sql_of(&migrated, name),
-                sql_of(&fresh, name),
-                "the forward steps and the schema head must declare {name} identically"
+                upgrade_database(&path).unwrap(),
+                UpgradeOutcome::Migrated {
+                    from: stamp,
+                    to: RUST_SCHEMA_VERSION
+                },
+                "a v{stamp} file reaches the head"
             );
-        }
-    }
+            assert_eq!(stamp_in(&path), RUST_SCHEMA_VERSION);
 
-    /// A v4-stamped file has no checkpoint tables: drop the ones the head DDL
-    /// creates, so the v5 forward step is what puts them back.
-    fn v4_checkpointless_file(path: &Path) {
-        let conn = Connection::open(path).unwrap();
-        crate::migrate::ensure_schema(&conn).unwrap();
-        conn.execute_batch(
-            "DROP TABLE aave_v3_checkpoint_generations;\n             DROP TABLE aave_v3_checkpoint_positions;\n             DROP TABLE aave_v3_projection_checkpoints;",
-        )
-        .unwrap();
-        conn.execute_batch(&format!(
-            "DELETE FROM {SCHEMA_VERSION_TABLE}; INSERT INTO {SCHEMA_VERSION_TABLE} (schema_version) VALUES (4);"
-        ))
-        .unwrap();
-    }
-
-    #[test]
-    fn checkpoint_step_creates_the_tables_on_a_v4_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("checkpoints.db");
-        v4_checkpointless_file(&path);
-
-        assert_eq!(
-            upgrade_database(&path).unwrap(),
-            UpgradeOutcome::Migrated {
-                from: 4,
-                to: RUST_SCHEMA_VERSION
+            let conn = Connection::open(&path).unwrap();
+            assert_eq!(
+                table_names(&conn),
+                head_tables,
+                "a v{stamp} file converges on the head's table set"
+            );
+            for name in &head_tables {
+                assert_eq!(
+                    table_sql(&conn, name),
+                    table_sql(&fresh, name),
+                    "a v{stamp} file carries the head's DDL for {name}"
+                );
             }
-        );
-        let conn = Connection::open(&path).unwrap();
-        for name in [
-            table::AAVE_V3_CHECKPOINT_ASSETS,
-            table::AAVE_V3_CHECKPOINT_CONTRACTS,
-            table::AAVE_V3_CHECKPOINT_GENERATIONS,
-            table::AAVE_V3_CHECKPOINT_GHO,
-            table::AAVE_V3_CHECKPOINT_POSITIONS,
-            table::AAVE_V3_CHECKPOINT_USERS,
-            table::AAVE_V3_PROJECTION_CHECKPOINTS,
-        ] {
-            assert!(table_exists(&conn, name).unwrap(), "{name} after v6");
-        }
-        drop(conn);
-        assert_eq!(stamp_in(&path), RUST_SCHEMA_VERSION);
-    }
-
-    /// A v5-stamped file carries the checkpoint family but not its resume state:
-    /// drop the v6 tables so the forward step is what puts them back.
-    fn v5_resumeless_file(path: &Path) {
-        let conn = Connection::open(path).unwrap();
-        crate::migrate::ensure_schema(&conn).unwrap();
-        conn.execute_batch(
-            "DROP TABLE aave_v3_checkpoint_assets;\n             DROP TABLE aave_v3_checkpoint_contracts;\n             DROP TABLE aave_v3_checkpoint_gho;\n             DROP TABLE aave_v3_checkpoint_users;",
-        )
-        .unwrap();
-        conn.execute_batch(&format!(
-            "DELETE FROM {SCHEMA_VERSION_TABLE}; INSERT INTO {SCHEMA_VERSION_TABLE} (schema_version) VALUES (5);"
-        ))
-        .unwrap();
-    }
-
-    #[test]
-    fn checkpoint_resume_step_creates_the_state_tables_on_a_v5_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("resume.db");
-        v5_resumeless_file(&path);
-
-        assert_eq!(
-            upgrade_database(&path).unwrap(),
-            UpgradeOutcome::Migrated {
-                from: 5,
-                to: RUST_SCHEMA_VERSION
+            for retired in retired_tables() {
+                assert!(
+                    !head_tables.contains(&retired),
+                    "{retired} is retired and must not be in the head"
+                );
             }
-        );
-        let conn = Connection::open(&path).unwrap();
-        for name in [
-            table::AAVE_V3_CHECKPOINT_ASSETS,
-            table::AAVE_V3_CHECKPOINT_CONTRACTS,
-            table::AAVE_V3_CHECKPOINT_GHO,
-            table::AAVE_V3_CHECKPOINT_USERS,
-        ] {
-            assert!(table_exists(&conn, name).unwrap(), "{name} after v6");
         }
-        drop(conn);
-        assert_eq!(stamp_in(&path), RUST_SCHEMA_VERSION);
     }
 }

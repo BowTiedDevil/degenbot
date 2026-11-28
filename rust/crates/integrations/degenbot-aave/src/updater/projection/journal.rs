@@ -1,83 +1,129 @@
-//! A canonical delta's journal projection: the delta vocabulary mapped onto the
-//! generic persistence vocabulary (ADR-105 D7, D8).
+//! A canonical delta's journaled evidence: the exact chain position it was emitted
+//! at, the generation relationship its reduction consumed, and its versioned
+//! encoding (ADR-105 D7).
 //!
-//! The delta vocabulary owns meaning, encoding, and the mapping to Aave rows;
-//! `degenbot-db` owns the schema, the constraints, and the atomic storage
-//! primitives and never learns what a delta means. This module is the seam: it
-//! states a delta's exact chain position, the generation relationship its
-//! reduction consumed, and its versioned encoding in the terms a journal row
-//! stores.
+//! The delta vocabulary owns meaning, encoding, and this vocabulary's shapes. The
+//! position is stated flat ([`LogCoordinate`]) rather than as a [`LogRef`] because
+//! it is the journal's identity unit: two entries at one position differ only by
+//! their ordinal, and a same-height peer block is a different position because its
+//! block hash is part of the identity (ADR-105 D1). Moving between the two is
+//! lossless in both directions.
 
+use alloy::primitives::B256;
+use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_core::canonical_head::LogRef;
-use degenbot_db::{
-    read_projection_cursor_on_conn, CursorAnchor, DeltaJournalEntry,
-    GenerationActivation as PersistedActivation, GenerationRecord, LogCoordinate, ProjectionError,
-};
-use rusqlite::{Connection, OptionalExtension};
 
 use super::{CanonicalDelta, GenerationActivation, GenerationRef};
 
 /// The encoding version every journaled delta states. A vocabulary change that
-/// alters what `[CanonicalDelta::encode]` emits advances this tag, so a reader
+/// alters what [`CanonicalDelta::encode`] emits advances this tag, so a reader
 /// can tell two encodings apart without guessing (ADR-105 D7).
 pub const DELTA_ENCODING_VERSION: &str = "aave.canonical-delta/v1";
 
-/// The market's chain and the anchor its next projection unit must continue.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MarketProjection {
-    /// The chain the market lives on (`aave_v3_markets.chain_id`).
-    pub chain_id: i64,
-    /// The token the next unit is checked against.
-    pub anchor: CursorAnchor,
-}
-
-/// Read `market_id`'s projection state: its exact cursor when one is
-/// established, the numeric claim that must be replaced when one is not, and
-/// `Unchanged` for a market that has never completed a range.
+/// One exact chain position: the block identity, the transaction identity, and
+/// the block-wide log index.
 ///
-/// # Errors
+/// A position is the journal's identity unit: two entries at one position differ
+/// only by their [`DeltaJournalEntry`] ordinal (one log can carry more than one
+/// delta), and a same-height peer block is a different position because its
+/// block hash is part of the identity (ADR-105 D1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LogCoordinate {
+    anchor: ChainAnchor,
+    tx_hash: B256,
+    tx_index: u64,
+    log_index: u64,
+}
+
+impl LogCoordinate {
+    /// The position of `log_index` in transaction `tx_hash` (at `tx_index`)
+    /// inside `anchor`'s block.
+    #[must_use]
+    pub const fn new(anchor: ChainAnchor, tx_hash: B256, tx_index: u64, log_index: u64) -> Self {
+        Self {
+            anchor,
+            tx_hash,
+            tx_index,
+            log_index,
+        }
+    }
+
+    /// The exact block identity this position sits in.
+    #[must_use]
+    pub const fn anchor(&self) -> ChainAnchor {
+        self.anchor
+    }
+
+    /// The transaction's own hash.
+    #[must_use]
+    pub const fn tx_hash(&self) -> B256 {
+        self.tx_hash
+    }
+
+    /// The transaction's index within its block.
+    #[must_use]
+    pub const fn tx_index(&self) -> u64 {
+        self.tx_index
+    }
+
+    /// The log's block-wide index.
+    #[must_use]
+    pub const fn log_index(&self) -> u64 {
+        self.log_index
+    }
+}
+
+impl From<LogRef> for LogCoordinate {
+    fn from(at: LogRef) -> Self {
+        let tx = at.tx();
+        Self::new(*tx.anchor(), tx.hash(), tx.index(), at.index())
+    }
+}
+
+impl TryFrom<LogCoordinate> for LogRef {
+    type Error = super::ProjectionError;
+
+    fn try_from(at: LogCoordinate) -> Result<Self, Self::Error> {
+        let tx =
+            degenbot_core::canonical_head::TxRef::new(at.anchor(), at.tx_hash(), at.tx_index())
+                .map_err(|error| super::ProjectionError::EntityKey {
+                    key: error.to_string(),
+                })?;
+        Ok(Self::new(tx, at.log_index()))
+    }
+}
+
+/// One generation-qualified relationship a delta was reduced under.
 ///
-/// [`ProjectionError::MissingMarket`] when no market row matches, and the read
-/// path's own refusals for a corrupt cursor row.
-pub fn market_projection(
-    conn: &Connection,
-    market_id: i64,
-) -> Result<MarketProjection, ProjectionError> {
-    let row: Option<(i64, Option<i64>)> = conn
-        .query_row(
-            "SELECT chain_id, last_update_block FROM aave_v3_markets WHERE id = ?1",
-            rusqlite::params![market_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?;
-    let (chain_id, numeric) = row.ok_or(ProjectionError::MissingMarket(market_id))?;
-    let anchor = match read_projection_cursor_on_conn(conn, market_id)? {
-        Some(cursor) => CursorAnchor::At(cursor),
-        None => CursorAnchor::First {
-            replaces_numeric_cursor: numeric
-                .map(|numeric| {
-                    u64::try_from(numeric).map_err(|_| {
-                        ProjectionError::Decode(format!("last_update_block {numeric}"))
-                    })
-                })
-                .transpose()?,
-        },
-    };
-    Ok(MarketProjection { chain_id, anchor })
+/// Identity is the entity key plus the activation (ADR-105 D6): a same-height
+/// replacement activates a different generation rather than mutating one, and a
+/// role or link entity with no revision contract carries `revision: None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationRecord {
+    /// The stable logical entity key (`"scaled-token{asset=2,leg=collateral}"`).
+    pub entity: String,
+    /// Where the generation came into being.
+    pub activation: GenerationActivation,
+    /// The entity's revision fact, where it has one.
+    pub revision: Option<u32>,
 }
 
-fn log_coordinate(at: LogRef) -> LogCoordinate {
-    let tx = at.tx();
-    LogCoordinate::new(*tx.anchor(), tx.hash(), tx.index(), at.index())
+/// One canonical delta's journaled evidence: the exact position it was emitted
+/// at, the generation it was reduced under, and its versioned encoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeltaJournalEntry {
+    /// The delta's exact chain position.
+    pub position: LogCoordinate,
+    /// The generation relationship, when the delta consumed one.
+    pub generation: Option<GenerationRecord>,
+    /// The delta's canonical encoding (owned by the delta's vocabulary).
+    pub encoding: String,
 }
 
-pub(super) fn generation_record(generation: GenerationRef) -> GenerationRecord {
+fn generation_record(generation: GenerationRef) -> GenerationRecord {
     GenerationRecord {
         entity: generation.entity().encode(),
-        activation: match generation.activation() {
-            GenerationActivation::Seed => PersistedActivation::Seed,
-            GenerationActivation::Event(at) => PersistedActivation::Event(log_coordinate(at)),
-        },
+        activation: generation.activation(),
         revision: generation.revision(),
     }
 }
@@ -87,14 +133,13 @@ pub(super) fn generation_record(generation: GenerationRef) -> GenerationRecord {
 #[must_use]
 pub fn journal_entry(delta: &CanonicalDelta) -> DeltaJournalEntry {
     DeltaJournalEntry {
-        position: log_coordinate(delta.source()),
+        position: LogCoordinate::from(delta.source()),
         generation: delta.generation().map(generation_record),
         encoding: delta.encode(),
     }
 }
 
-/// A chunk's deltas in emission order, as the journal entries its projection
-/// unit persists.
+/// A chunk's deltas in emission order, as the journal entries it persists.
 #[must_use]
 pub fn journal_entries(deltas: &[CanonicalDelta]) -> Vec<DeltaJournalEntry> {
     deltas.iter().map(journal_entry).collect()
@@ -104,7 +149,6 @@ pub fn journal_entries(deltas: &[CanonicalDelta]) -> Vec<DeltaJournalEntry> {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use alloy::primitives::B256;
     use degenbot_core::canonical_head::{ChainAnchor, TxRef};
     use degenbot_db::ScaledTokenPosition;
 
@@ -150,7 +194,7 @@ mod tests {
         assert_eq!(entry.encoding, delta.encode());
         let record = entry.generation.unwrap();
         assert_eq!(record.entity, "scaled-token{asset=2,leg=collateral}");
-        assert_eq!(record.activation, PersistedActivation::Seed);
+        assert_eq!(record.activation, GenerationActivation::Seed);
         assert_eq!(record.revision, Some(1));
     }
 
@@ -172,15 +216,7 @@ mod tests {
         let record = journal_entry(&delta).generation.unwrap();
         assert_eq!(record.entity, "contract{market=1,role=pool}");
         assert_eq!(record.revision, Some(2));
-        assert_eq!(
-            record.activation,
-            PersistedActivation::Event(LogCoordinate::new(
-                *at.tx().anchor(),
-                at.tx().hash(),
-                at.tx().index(),
-                at.index()
-            ))
-        );
+        assert_eq!(record.activation, GenerationActivation::Event(at));
     }
 
     #[test]
@@ -192,5 +228,12 @@ mod tests {
         );
         assert_eq!(journal_entry(&delta).generation, None);
         assert_eq!(journal_entries(std::slice::from_ref(&delta)).len(), 1);
+    }
+
+    #[test]
+    fn a_coordinate_round_trips_through_its_exact_position() {
+        let at = source();
+        let coordinate = LogCoordinate::from(at);
+        assert_eq!(LogRef::try_from(coordinate).unwrap(), at);
     }
 }

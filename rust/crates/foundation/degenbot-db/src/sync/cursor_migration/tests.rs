@@ -34,6 +34,7 @@ fn database(dir: &Path) -> Connection {
     let path: PathBuf = dir.join("degenbot.db");
     crate::create_new_database(&path).unwrap();
     let conn = Connection::open(path).unwrap();
+    crate::migrations::install_legacy_projection_schema(&conn).unwrap();
     // The evaluator classifies whatever the file holds, and the malformed,
     // missing, and contradicting arms exist precisely for rows the live writer's
     // referential integrity would have refused: the fixture states them directly.
@@ -631,5 +632,69 @@ fn the_retire_list_targets_the_fifteen_present_projection_tables() {
         "exchanges",
     ] {
         assert!(!RETIRED_PROJECTION_TABLES.contains(&preserved));
+    }
+}
+
+/// One projection-cursor row with an explicit transaction/log identity, on an
+/// otherwise complete branch: the block identity and numeric claim are valid, so
+/// the transaction and log coordinates are the fixture's only variable.
+fn exact_cursor_with_identity(
+    conn: &Connection,
+    market_id: i64,
+    number: i64,
+    tx_hash: &str,
+    tx_index: i64,
+    log_index: i64,
+    range_end: i64,
+) {
+    conn.execute(
+        "INSERT INTO aave_v3_projection_cursors (market_id, chain_id, block_number, block_hash, \
+         parent_hash, tx_hash, tx_index, log_index, journal_sequence, range_end_block) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9)",
+        params![
+            market_id,
+            CHAIN,
+            number,
+            rendered(hash_at(1, number.unsigned_abs())),
+            rendered(hash_at(1, number.unsigned_abs() - 1)),
+            tx_hash,
+            tx_index,
+            log_index,
+            range_end
+        ],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_malformed_transaction_or_log_identity_is_unknown_evidence() {
+    let dir = TempDir::new().unwrap();
+    let conn = database(dir.path());
+    // The block evidence is complete and provable for every market: the stored
+    // parent chain reaches the exact cursor's anchor and the numeric claim names
+    // that anchor's range end. Only the transaction/log identity is defective, so
+    // a classification that accepted the row on its block fields would answer
+    // Forward — the retired reader decoded the whole position and answered
+    // MalformedIdentity. The v9 CHECK forbids a negative transaction or log index,
+    // so the fixture bypasses the constraints the arm exists for.
+    conn.execute_batch("PRAGMA ignore_check_constraints=ON")
+        .unwrap();
+    linked_chain(&conn, 1, 95, 130);
+    let valid_tx = rendered(hash_at(0xfeed, 100));
+    let probes: [(i64, &str, i64, i64); 3] = [
+        (1, "0x1234", 0, 0),
+        (2, &valid_tx, -1, 0),
+        (3, &valid_tx, 0, -1),
+    ];
+    for (id, tx_hash, tx_index, log_index) in probes {
+        market(&conn, id, CHAIN, Some(130));
+        exact_cursor_with_identity(&conn, id, 100, tx_hash, tx_index, log_index, 130);
+    }
+
+    let plan = evaluate(&conn);
+    assert_eq!(plan.markets.len(), probes.len());
+    for (update, (id, ..)) in plan.markets.iter().zip(probes) {
+        assert_eq!(update.market_id, id);
+        assert_unknown(update, UnknownReason::MalformedIdentity, Some(130));
     }
 }

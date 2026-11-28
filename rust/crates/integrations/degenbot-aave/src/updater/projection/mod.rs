@@ -21,21 +21,19 @@ pub(crate) use super::run::substrate::PositionState;
 use alloy::primitives::{I256, U256};
 use degenbot_core::canonical_head::LogRef;
 
-mod checkpoint;
 mod configuration;
 mod decode;
+mod discount;
 mod journal;
 mod reduce;
 
-pub use checkpoint::{
-    checkpoint_due, classify_discount_prepass, CheckpointState, DiscountPath,
-    DiscountPrepassInputs, CHECKPOINT_ENCODING_VERSION,
-};
 pub use configuration::ConfigurationEffect;
 pub use decode::JournaledDelta;
 pub use degenbot_db::ScaledTokenPosition;
+pub use discount::{classify_discount_prepass, DiscountPath, DiscountPrepassInputs};
 pub use journal::{
-    journal_entries, journal_entry, market_projection, MarketProjection, DELTA_ENCODING_VERSION,
+    journal_entries, journal_entry, DeltaJournalEntry, GenerationRecord, LogCoordinate,
+    DELTA_ENCODING_VERSION,
 };
 
 #[cfg(test)]
@@ -125,13 +123,13 @@ impl GenerationEntity {
     /// The stable logical key a journaled generation relationship states,
     /// decoded back into the entity it names (the inverse of [`Self::encode`]).
     ///
-    /// A restore reads a checkpoint's generation family as text, so the inverse
+    /// A journaled generation record states its entity as text, so the inverse
     /// exists once, here, beside the encoding it inverts — and refuses an entity
     /// key it cannot reconstruct rather than guessing.
     ///
     /// # Errors
     ///
-    /// [`crate::projection::ProjectionError::Decode`] for an entity key the
+    /// [`crate::projection::ProjectionError::EntityKey`] for an entity key the
     /// vocabulary does not define.
     pub fn decode(key: &str) -> Result<Self, crate::projection::ProjectionError> {
         let bad = || crate::projection::ProjectionError::EntityKey {
@@ -644,10 +642,6 @@ pub enum ProjectionError {
     /// states: the text and the row disagree, or an effect body is malformed.
     #[error("journaled delta {encoding:?} is not the delta its row states")]
     DeltaEncoding { encoding: String },
-    /// A retained checkpoint states another payload version than the vocabulary
-    /// reads.
-    #[error("checkpoint payload version {version:?} is not {expected:?}")]
-    CheckpointEncodingVersion { version: String, expected: String },
 }
 
 /// The forward-only projection read position: the exact transaction/log event
@@ -666,12 +660,6 @@ impl ProjectionView {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Take the exact position a restored checkpoint states as the view's
-    /// cursor, so a resumed reduction refuses a delta behind it.
-    pub fn seed_cursor(&mut self, cursor: LogRef) {
-        self.cursor = Some(cursor);
     }
 
     /// The exact position the view has advanced to; `None` before its first
@@ -741,29 +729,6 @@ impl ProjectionView {
     #[must_use]
     pub fn generation(&self, entity: GenerationEntity) -> Option<GenerationRef> {
         self.generations.get(&entity).copied()
-    }
-
-    /// Every observed generation.
-    pub fn generations(&self) -> impl Iterator<Item = (GenerationEntity, GenerationRef)> + '_ {
-        self.generations
-            .iter()
-            .map(|(entity, generation)| (*entity, *generation))
-    }
-
-    /// Every position state the view holds, keyed by its subject — the state a
-    /// retained delta may move next, which is what a checkpoint captures.
-    pub fn positions(&self) -> impl Iterator<Item = (PositionSubject, PositionState)> + '_ {
-        self.positions
-            .iter()
-            .map(|((position, position_id), state)| {
-                (
-                    PositionSubject {
-                        position: *position,
-                        position_id: *position_id,
-                    },
-                    *state,
-                )
-            })
     }
 
     /// The generation a delta must be interpreted under, refusing a delta whose

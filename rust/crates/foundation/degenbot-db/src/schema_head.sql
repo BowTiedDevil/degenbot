@@ -46,135 +46,6 @@ CREATE TABLE IF NOT EXISTS aave_v3_assets (
 	FOREIGN KEY(v_token_id) REFERENCES erc20_tokens (id),
 	FOREIGN KEY(e_mode_category_id) REFERENCES aave_v3_emode_categories (id)
 );
-CREATE TABLE IF NOT EXISTS aave_v3_block_anchors (
-	chain_id INTEGER NOT NULL,
-	block_number INTEGER NOT NULL,
-	block_hash VARCHAR(66) NOT NULL,
-	parent_hash VARCHAR(66) NOT NULL,
-	PRIMARY KEY (chain_id, block_hash),
-	UNIQUE (chain_id, block_hash, block_number, parent_hash),
-	CHECK (block_number >= 0),
-	CHECK (substr(block_hash, 1, 2) = '0x' AND length(block_hash) = 66),
-	CHECK (substr(parent_hash, 1, 2) = '0x' AND length(parent_hash) = 66),
-	CHECK (block_hash <> parent_hash)
-);
-CREATE TABLE IF NOT EXISTS aave_v3_checkpoint_assets (
-	checkpoint_id INTEGER NOT NULL,
-	asset_id INTEGER NOT NULL,
-	underlying_address VARCHAR(42) NOT NULL,
-	a_token_address VARCHAR(42) NOT NULL,
-	v_token_address VARCHAR(42) NOT NULL,
-	a_token_revision INTEGER NOT NULL,
-	v_token_revision INTEGER NOT NULL,
-	e_mode_category_id INTEGER,
-	price_source VARCHAR(42),
-	last_update_block INTEGER,
-	liquidity_index VARCHAR(78) NOT NULL DEFAULT '0',
-	liquidity_rate VARCHAR(78) NOT NULL DEFAULT '0',
-	borrow_index VARCHAR(78) NOT NULL DEFAULT '0',
-	borrow_rate VARCHAR(78) NOT NULL DEFAULT '0',
-	PRIMARY KEY (checkpoint_id, asset_id),
-	FOREIGN KEY(checkpoint_id) REFERENCES aave_v3_projection_checkpoints (id),
-	CHECK (length(underlying_address) > 0 AND length(a_token_address) > 0 AND length(v_token_address) > 0),
-	CHECK (a_token_revision >= 0 AND v_token_revision >= 0)
-);
-CREATE TABLE IF NOT EXISTS aave_v3_checkpoint_contracts (
-	checkpoint_id INTEGER NOT NULL,
-	name TEXT NOT NULL,
-	address VARCHAR(42) NOT NULL,
-	revision INTEGER,
-	PRIMARY KEY (checkpoint_id, name),
-	FOREIGN KEY(checkpoint_id) REFERENCES aave_v3_projection_checkpoints (id),
-	CHECK (length(name) > 0 AND length(address) > 0),
-	CHECK (revision IS NULL OR revision >= 0)
-);
-CREATE TABLE IF NOT EXISTS aave_v3_checkpoint_generations (
-	checkpoint_id INTEGER NOT NULL,
-	market_id INTEGER NOT NULL,
-	generation_id INTEGER NOT NULL,
-	PRIMARY KEY (checkpoint_id, generation_id),
-	FOREIGN KEY(checkpoint_id, market_id) REFERENCES aave_v3_projection_checkpoints (id, market_id),
-	FOREIGN KEY(market_id, generation_id) REFERENCES aave_v3_generations (market_id, id)
-);
-CREATE TABLE IF NOT EXISTS aave_v3_checkpoint_gho (
-	checkpoint_id INTEGER NOT NULL,
-	gho_id INTEGER NOT NULL,
-	token_id INTEGER NOT NULL,
-	v_token_id INTEGER,
-	gho_token_address VARCHAR(42) NOT NULL,
-	v_token_address VARCHAR(42),
-	discount_rate_strategy VARCHAR(42),
-	discount_token VARCHAR(42),
-	PRIMARY KEY (checkpoint_id),
-	FOREIGN KEY(checkpoint_id) REFERENCES aave_v3_projection_checkpoints (id),
-	CHECK (length(gho_token_address) > 0),
-	CHECK ((v_token_id IS NULL) = (v_token_address IS NULL)),
-	CHECK (discount_rate_strategy IS NULL OR length(discount_rate_strategy) > 0),
-	CHECK (discount_token IS NULL OR length(discount_token) > 0)
-);
-CREATE TABLE IF NOT EXISTS aave_v3_checkpoint_positions (
-	checkpoint_id INTEGER NOT NULL,
-	position TEXT NOT NULL,
-	position_id INTEGER NOT NULL,
-	balance VARCHAR(78) NOT NULL,
-	last_index VARCHAR(78),
-	PRIMARY KEY (checkpoint_id, position, position_id),
-	FOREIGN KEY(checkpoint_id) REFERENCES aave_v3_projection_checkpoints (id),
-	CHECK (position IN ('collateral', 'debt')),
-	CHECK (length(balance) > 0 AND (last_index IS NULL OR length(last_index) > 0))
-);
-CREATE TABLE IF NOT EXISTS aave_v3_checkpoint_users (
-	checkpoint_id INTEGER NOT NULL,
-	user_id INTEGER NOT NULL,
-	address VARCHAR(42) NOT NULL,
-	gho_discount INTEGER NOT NULL,
-	stk_aave_balance VARCHAR(78),
-	e_mode INTEGER NOT NULL,
-	isolation_mode_collateral_asset_id INTEGER,
-	isolation_mode_debt VARCHAR(78) NOT NULL,
-	PRIMARY KEY (checkpoint_id, user_id),
-	UNIQUE (checkpoint_id, address),
-	FOREIGN KEY(checkpoint_id) REFERENCES aave_v3_projection_checkpoints (id),
-	CHECK (length(address) > 0),
-	CHECK (gho_discount >= 0),
-	CHECK (stk_aave_balance IS NULL OR length(stk_aave_balance) > 0)
-);
-CREATE TABLE IF NOT EXISTS aave_v3_checkpoint_asset_configs (
-	checkpoint_id INTEGER NOT NULL,
-	asset_id INTEGER NOT NULL,
-	ltv INTEGER NOT NULL,
-	liquidation_threshold INTEGER NOT NULL,
-	liquidation_bonus INTEGER NOT NULL,
-	e_mode_category_id INTEGER,
-	borrowing_enabled BOOLEAN NOT NULL,
-	stable_borrowing_enabled BOOLEAN NOT NULL,
-	flash_loan_enabled BOOLEAN NOT NULL,
-	isolation_mode BOOLEAN NOT NULL,
-	borrowable_in_isolation BOOLEAN NOT NULL,
-	debt_ceiling VARCHAR(78),
-	PRIMARY KEY (checkpoint_id, asset_id),
-	FOREIGN KEY(checkpoint_id) REFERENCES aave_v3_projection_checkpoints (id)
-);
-CREATE TABLE IF NOT EXISTS aave_v3_checkpoint_user_collaterals (
-	checkpoint_id INTEGER NOT NULL,
-	user_id INTEGER NOT NULL,
-	asset_id INTEGER NOT NULL,
-	enabled BOOLEAN NOT NULL,
-	PRIMARY KEY (checkpoint_id, user_id, asset_id),
-	FOREIGN KEY(checkpoint_id) REFERENCES aave_v3_projection_checkpoints (id)
-);
-CREATE TABLE IF NOT EXISTS aave_v3_checkpoint_emode_categories (
-	checkpoint_id INTEGER NOT NULL,
-	category_id INTEGER NOT NULL,
-	label TEXT,
-	ltv INTEGER NOT NULL,
-	liquidation_threshold INTEGER NOT NULL,
-	liquidation_bonus INTEGER NOT NULL,
-	price_source VARCHAR(42),
-	PRIMARY KEY (checkpoint_id, category_id),
-	FOREIGN KEY(checkpoint_id) REFERENCES aave_v3_projection_checkpoints (id),
-	CHECK (category_id > 0)
-);
 CREATE TABLE IF NOT EXISTS aave_v3_collateral_positions (
 	id INTEGER NOT NULL,
 	user_id INTEGER NOT NULL,
@@ -204,32 +75,6 @@ CREATE TABLE IF NOT EXISTS aave_v3_debt_positions (
 	FOREIGN KEY(user_id) REFERENCES aave_v3_users (id),
 	FOREIGN KEY(asset_id) REFERENCES aave_v3_assets (id)
 );
-CREATE TABLE IF NOT EXISTS aave_v3_delta_journal (
-	id INTEGER NOT NULL,
-	market_id INTEGER NOT NULL,
-	sequence INTEGER NOT NULL,
-	position_ordinal INTEGER NOT NULL,
-	chain_id INTEGER NOT NULL,
-	block_number INTEGER NOT NULL,
-	block_hash VARCHAR(66) NOT NULL,
-	parent_hash VARCHAR(66) NOT NULL,
-	tx_hash VARCHAR(66) NOT NULL,
-	tx_index INTEGER NOT NULL,
-	log_index INTEGER NOT NULL,
-	generation_id INTEGER,
-	encoding_version TEXT NOT NULL,
-	delta_encoding TEXT NOT NULL,
-	PRIMARY KEY (id),
-	UNIQUE (market_id, sequence),
-	UNIQUE (market_id, chain_id, tx_hash, log_index, position_ordinal),
-	FOREIGN KEY (market_id) REFERENCES aave_v3_markets (id),
-	FOREIGN KEY (chain_id, block_hash, block_number, parent_hash) REFERENCES aave_v3_block_anchors (chain_id, block_hash, block_number, parent_hash),
-	FOREIGN KEY (chain_id, tx_hash, block_hash, tx_index) REFERENCES aave_v3_transaction_anchors (chain_id, tx_hash, block_hash, tx_index),
-	FOREIGN KEY (market_id, generation_id) REFERENCES aave_v3_generations (market_id, id),
-	CHECK (sequence > 0 AND position_ordinal > 0),
-	CHECK (block_number >= 0 AND tx_index >= 0 AND log_index >= 0),
-	CHECK (length(encoding_version) > 0 AND length(delta_encoding) > 0)
-);
 CREATE TABLE IF NOT EXISTS aave_v3_emode_categories (
 	id INTEGER NOT NULL,
 	market_id INTEGER NOT NULL,
@@ -241,28 +86,6 @@ CREATE TABLE IF NOT EXISTS aave_v3_emode_categories (
 	price_source VARCHAR(42),
 	PRIMARY KEY (id),
 	FOREIGN KEY(market_id) REFERENCES aave_v3_markets (id)
-);
-CREATE TABLE IF NOT EXISTS aave_v3_generations (
-	id INTEGER NOT NULL,
-	market_id INTEGER NOT NULL,
-	entity TEXT NOT NULL,
-	activation_kind TEXT NOT NULL,
-	revision INTEGER,
-	chain_id INTEGER,
-	block_number INTEGER,
-	block_hash VARCHAR(66),
-	parent_hash VARCHAR(66),
-	tx_hash VARCHAR(66),
-	tx_index INTEGER,
-	log_index INTEGER,
-	PRIMARY KEY (id),
-	UNIQUE (market_id, id),
-	UNIQUE (market_id, entity, activation_kind, revision, chain_id, block_hash, tx_hash, log_index),
-	FOREIGN KEY (market_id) REFERENCES aave_v3_markets (id),
-	CHECK (activation_kind IN ('seed', 'event')),
-	CHECK (length(entity) > 0),
-	CHECK (revision IS NULL OR revision >= 0),
-	CHECK ((activation_kind = 'seed' AND chain_id IS NULL AND block_number IS NULL AND block_hash IS NULL AND parent_hash IS NULL AND tx_hash IS NULL AND tx_index IS NULL AND log_index IS NULL) OR (activation_kind = 'event' AND chain_id IS NOT NULL AND block_number IS NOT NULL AND block_hash IS NOT NULL AND parent_hash IS NOT NULL AND tx_hash IS NOT NULL AND tx_index IS NOT NULL AND log_index IS NOT NULL))
 );
 CREATE TABLE IF NOT EXISTS aave_v3_markets (
 	id INTEGER NOT NULL,
@@ -276,66 +99,6 @@ CREATE TABLE IF NOT EXISTS aave_v3_markets (
 	continuous_observed_finalized INTEGER,
 	continuous_observed_at_ms INTEGER,
 	PRIMARY KEY (id)
-);
-CREATE TABLE IF NOT EXISTS aave_v3_projection_checkpoints (
-	id INTEGER NOT NULL,
-	market_id INTEGER NOT NULL,
-	journal_sequence INTEGER NOT NULL,
-	chain_id INTEGER NOT NULL,
-	block_number INTEGER NOT NULL,
-	block_hash VARCHAR(66) NOT NULL,
-	parent_hash VARCHAR(66) NOT NULL,
-	tx_hash VARCHAR(66) NOT NULL,
-	tx_index INTEGER NOT NULL,
-	log_index INTEGER NOT NULL,
-	range_end_block INTEGER NOT NULL,
-	encoding_version TEXT NOT NULL,
-	PRIMARY KEY (id),
-	UNIQUE (id, market_id),
-	UNIQUE (market_id, journal_sequence),
-	FOREIGN KEY(market_id) REFERENCES aave_v3_markets (id),
-	FOREIGN KEY(market_id, journal_sequence) REFERENCES aave_v3_delta_journal (market_id, sequence),
-	FOREIGN KEY(chain_id, block_hash, block_number, parent_hash) REFERENCES aave_v3_block_anchors (chain_id, block_hash, block_number, parent_hash),
-	FOREIGN KEY(chain_id, tx_hash, block_hash, tx_index) REFERENCES aave_v3_transaction_anchors (chain_id, tx_hash, block_hash, tx_index),
-	CHECK (journal_sequence > 0),
-	CHECK (block_number >= 0 AND tx_index >= 0 AND log_index >= 0),
-	CHECK (range_end_block >= block_number),
-	CHECK (substr(block_hash, 1, 2) = '0x' AND length(block_hash) = 66),
-	CHECK (substr(parent_hash, 1, 2) = '0x' AND length(parent_hash) = 66),
-	CHECK (substr(tx_hash, 1, 2) = '0x' AND length(tx_hash) = 66),
-	CHECK (length(encoding_version) > 0)
-);
-CREATE TABLE IF NOT EXISTS aave_v3_projection_cursors (
-	market_id INTEGER NOT NULL,
-	chain_id INTEGER NOT NULL,
-	block_number INTEGER NOT NULL,
-	block_hash VARCHAR(66) NOT NULL,
-	parent_hash VARCHAR(66) NOT NULL,
-	tx_hash VARCHAR(66) NOT NULL,
-	tx_index INTEGER NOT NULL,
-	log_index INTEGER NOT NULL,
-	journal_sequence INTEGER NOT NULL,
-	range_end_block INTEGER NOT NULL,
-	PRIMARY KEY (market_id),
-	FOREIGN KEY (market_id) REFERENCES aave_v3_markets (id),
-	FOREIGN KEY (chain_id, block_hash, block_number, parent_hash) REFERENCES aave_v3_block_anchors (chain_id, block_hash, block_number, parent_hash),
-	FOREIGN KEY (chain_id, tx_hash, block_hash, tx_index) REFERENCES aave_v3_transaction_anchors (chain_id, tx_hash, block_hash, tx_index),
-	FOREIGN KEY (market_id, journal_sequence) REFERENCES aave_v3_delta_journal (market_id, sequence),
-	CHECK (journal_sequence > 0),
-	CHECK (block_number >= 0 AND tx_index >= 0 AND log_index >= 0),
-	CHECK (range_end_block >= block_number)
-);
-CREATE TABLE IF NOT EXISTS aave_v3_transaction_anchors (
-	chain_id INTEGER NOT NULL,
-	tx_hash VARCHAR(66) NOT NULL,
-	block_hash VARCHAR(66) NOT NULL,
-	tx_index INTEGER NOT NULL,
-	PRIMARY KEY (chain_id, tx_hash),
-	UNIQUE (chain_id, tx_hash, block_hash, tx_index),
-	UNIQUE (chain_id, block_hash, tx_index),
-	FOREIGN KEY (chain_id, block_hash) REFERENCES aave_v3_block_anchors (chain_id, block_hash),
-	CHECK (tx_index >= 0),
-	CHECK (substr(tx_hash, 1, 2) = '0x' AND length(tx_hash) = 66)
 );
 CREATE TABLE IF NOT EXISTS aave_v3_user_collateral_configs (
 	id INTEGER NOT NULL,
@@ -550,10 +313,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS ix_aave_assets_underlying_asset_market ON aave
 CREATE UNIQUE INDEX IF NOT EXISTS ix_aave_collateral_position_user_asset ON aave_v3_collateral_positions (user_id, asset_id);
 CREATE UNIQUE INDEX IF NOT EXISTS ix_aave_debt_position_user_asset ON aave_v3_debt_positions (user_id, asset_id);
 CREATE UNIQUE INDEX IF NOT EXISTS ix_aave_emode_category_market_cat ON aave_v3_emode_categories (market_id, category_id);
-CREATE INDEX IF NOT EXISTS ix_aave_delta_journal_block ON aave_v3_delta_journal (market_id, block_number);
-CREATE UNIQUE INDEX IF NOT EXISTS ix_aave_generations_event ON aave_v3_generations (market_id, entity, chain_id, tx_hash, log_index) WHERE activation_kind = 'event';
-CREATE UNIQUE INDEX IF NOT EXISTS ix_aave_generations_seed ON aave_v3_generations (market_id, entity, COALESCE(revision, -1)) WHERE activation_kind = 'seed';
-CREATE INDEX IF NOT EXISTS ix_aave_transaction_anchors_block ON aave_v3_transaction_anchors (chain_id, block_hash);
 CREATE INDEX IF NOT EXISTS ix_aave_gho_tokens_token_id ON aave_gho_tokens (token_id);
 CREATE INDEX IF NOT EXISTS ix_aave_gho_tokens_v_token_id ON aave_gho_tokens (v_token_id);
 CREATE INDEX IF NOT EXISTS ix_aave_user_collateral_config_enabled ON aave_v3_user_collateral_configs (enabled);

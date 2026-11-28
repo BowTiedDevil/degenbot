@@ -18,18 +18,64 @@ use tempfile::TempDir;
 
 use super::{asset, exchange, hash_at, linked_chain, market, rendered, schema_stamp, CHAIN};
 use crate::sync::cursor_migration::{
-    apply_cursor_cutover, decode_hash, AaveCursorEvidence, CursorCutoverError,
+    apply_cursor_cutover, decode_hash, evaluate_cursor_migration, AaveCursorEvidence,
+    CursorCutoverError,
 };
 use crate::sync::{ContinuousEligibility, CursorOrigin};
 
+/// A genuine v9 file: the head's live relations, the five legacy projection DDL
+/// batches a v4-v8 file carried, and neither cursor-origin column — a v9 file has
+/// no cursor state at all, so every market and exchange is a classification
+/// candidate.
 fn enforced_database(dir: &Path) -> Connection {
     let path: PathBuf = dir.join("v9.db");
     crate::create_new_database(&path).unwrap();
     let conn = Connection::open(path).unwrap();
+    crate::migrations::install_legacy_projection_schema(&conn).unwrap();
+    rebuild_without_cursor_columns(&conn);
     // The cutover runs under the relations the live file enforces: the retired
     // tables are dropped with foreign keys on, in their FK-safe order.
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
     conn
+}
+
+/// Rewind `aave_v3_markets` and `exchanges` to the columns a v9 file carried.
+///
+/// The tables are re-created rather than altered: a v9 file never had a cursor
+/// column, and `ALTER TABLE ... DROP COLUMN` refuses a column a `CHECK` names.
+fn rebuild_without_cursor_columns(conn: &Connection) {
+    conn.execute_batch(
+        "PRAGMA foreign_keys=OFF;
+         CREATE TABLE aave_v3_markets_v9 (
+             id INTEGER NOT NULL,
+             chain_id INTEGER NOT NULL,
+             name TEXT NOT NULL,
+             active BOOLEAN NOT NULL,
+             last_update_block INTEGER,
+             PRIMARY KEY (id)
+         );
+         INSERT INTO aave_v3_markets_v9 (id, chain_id, name, active, last_update_block)
+             SELECT id, chain_id, name, active, last_update_block FROM aave_v3_markets;
+         DROP TABLE aave_v3_markets;
+         ALTER TABLE aave_v3_markets_v9 RENAME TO aave_v3_markets;
+         CREATE TABLE exchanges_v9 (
+             id INTEGER NOT NULL,
+             chain_id INTEGER NOT NULL,
+             name TEXT NOT NULL,
+             active BOOLEAN NOT NULL,
+             last_update_block INTEGER,
+             factory VARCHAR(42) NOT NULL,
+             deployer VARCHAR(42),
+             PRIMARY KEY (id)
+         );
+         INSERT INTO exchanges_v9
+             (id, chain_id, name, active, last_update_block, factory, deployer)
+             SELECT id, chain_id, name, active, last_update_block, factory, deployer
+             FROM exchanges;
+         DROP TABLE exchanges;
+         ALTER TABLE exchanges_v9 RENAME TO exchanges;",
+    )
+    .unwrap();
 }
 
 fn token(conn: &Connection, id: i64) {
@@ -835,6 +881,172 @@ fn the_post_cutover_file_holds_exactly_the_live_schema() {
     transaction.commit().unwrap();
 
     assert_forward_cursor(&market_cursor(&conn, 1), 130, hash_at(1, 130));
+    assert_eq!(tables(&conn), live_schema());
+    assert_integrity(&conn);
+}
+
+// ── the authority rule: a stated cursor is never reclassified ──────────────
+
+/// A v10 file: the cursor columns already exist (head DDL) beside the legacy
+/// projection tables the cutover drops, so every stored origin is a decision a
+/// previous run made.
+fn v10_database(dir: &Path) -> Connection {
+    let path: PathBuf = dir.join("v10.db");
+    crate::create_new_database(&path).unwrap();
+    let conn = Connection::open(path).unwrap();
+    crate::migrations::install_legacy_projection_schema(&conn).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+    conn
+}
+
+#[test]
+fn a_stated_cursor_survives_stale_legacy_evidence_it_has_already_overtaken() {
+    let dir = TempDir::new().unwrap();
+    let conn = v10_database(dir.path());
+    market(&conn, 1, CHAIN, Some(1_000));
+    linked_chain(&conn, 1, 950, 1_000);
+    exact_cursor(&conn, 1, 1, 980, 1_000);
+    exchange(&conn, 1, None);
+
+    // The live driver has since committed three hundred blocks further, on a
+    // branch the retired cursor row never saw, and recorded its own observation.
+    let advanced = hash_at(0xbbb, 1_200);
+    conn.execute(
+        "UPDATE aave_v3_markets SET last_update_block = 1200, last_update_block_hash = ?1, \
+         cursor_origin = 'forward', continuous_eligibility = 'eligible', \
+         continuous_observed_finalized = 1190, continuous_observed_at_ms = 7 WHERE id = 1",
+        params![rendered(advanced)],
+    )
+    .unwrap();
+    // The pool's origin is stated too, and states the opposite of what its NULL
+    // marker alone would classify.
+    conn.execute(
+        "UPDATE exchanges SET cursor_origin = 'forward' WHERE id = 1",
+        [],
+    )
+    .unwrap();
+
+    let transaction = conn.unchecked_transaction().unwrap();
+    apply_cursor_cutover(&transaction).unwrap();
+    transaction.commit().unwrap();
+
+    let cursor = market_cursor(&conn, 1);
+    assert_eq!(
+        (cursor.origin, cursor.height, cursor.hash),
+        (CursorOrigin::Forward, Some(1_200), Some(advanced)),
+        "the stated triple is authoritative: the stale legacy cursor cannot rewind it"
+    );
+    assert_eq!(
+        (
+            cursor.eligibility,
+            cursor.observed_finalized,
+            cursor.observed_at_ms
+        ),
+        (ContinuousEligibility::Eligible, Some(1_190), Some(7)),
+        "the stated continuous observation is preserved too"
+    );
+    assert_eq!(
+        exchange_origin(&conn, 1),
+        (CursorOrigin::Forward, None),
+        "a stated pool origin is preserved over its marker's classification"
+    );
+    assert_eq!(tables(&conn), live_schema());
+    assert_integrity(&conn);
+}
+
+#[test]
+fn a_v9_file_is_classified_from_evidence_before_the_column_exists() {
+    let dir = TempDir::new().unwrap();
+    let conn = enforced_database(dir.path());
+    market(&conn, 1, CHAIN, Some(130));
+    linked_chain(&conn, 1, 95, 130);
+    exact_cursor(&conn, 1, 1, 100, 130);
+    exchange(&conn, 1, Some(130));
+
+    // The v9 shape has no cursor column at all, so the evaluator must read only
+    // the retired evidence and the numeric claim.
+    assert!(
+        !columns(&conn, "aave_v3_markets")
+            .iter()
+            .any(|name| name == "cursor_origin"),
+        "a v9 file states no cursor origin"
+    );
+    let plan = evaluate_cursor_migration(&conn).unwrap();
+    assert_eq!(
+        plan.markets[0].evidence,
+        AaveCursorEvidence::Forward {
+            height: 130,
+            terminal_hash: hash_at(1, 130),
+        },
+        "the linked range end is proved without a cursor column"
+    );
+
+    let transaction = conn.unchecked_transaction().unwrap();
+    apply_cursor_cutover(&transaction).unwrap();
+    transaction.commit().unwrap();
+
+    assert_forward_cursor(&market_cursor(&conn, 1), 130, hash_at(1, 130));
+    assert_eq!(
+        exchange_origin(&conn, 1),
+        (CursorOrigin::Forward, Some(130)),
+        "a non-NULL marker is forward progress"
+    );
+    assert_eq!(tables(&conn), live_schema());
+    assert_integrity(&conn);
+}
+
+#[test]
+fn a_persisted_unknown_survives_legacy_evidence_that_would_classify_it_forward() {
+    let dir = TempDir::new().unwrap();
+    let conn = v10_database(dir.path());
+    // The legacy evidence is complete and provable: the parent chain reaches the
+    // exact cursor's anchor and the numeric claim names that anchor's range end.
+    market(&conn, 1, CHAIN, Some(130));
+    linked_chain(&conn, 1, 95, 130);
+    exact_cursor(&conn, 1, 1, 100, 130);
+    // An earlier upgrade already decided this market is ambiguous. That decision is
+    // a persisted reset requirement, not a blank for the next upgrade to fill.
+    conn.execute(
+        "UPDATE aave_v3_markets SET cursor_origin = 'unknown' WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    // A pool that already states an origin its marker alone would not choose.
+    exchange(&conn, 1, Some(130));
+    conn.execute(
+        "UPDATE exchanges SET cursor_origin = 'cold_boot' WHERE id = 1",
+        [],
+    )
+    .unwrap();
+
+    // The stored evidence alone WOULD prove Forward, so a reclassifying step would
+    // silently upgrade the reset requirement into a forward claim.
+    let plan = evaluate_cursor_migration(&conn).unwrap();
+    assert_eq!(
+        plan.markets[0].evidence,
+        AaveCursorEvidence::Forward {
+            height: 130,
+            terminal_hash: hash_at(1, 130),
+        },
+        "the fixture's legacy evidence is a provable forward position"
+    );
+    assert_eq!(plan.pools[0].origin(), CursorOrigin::Forward);
+
+    let transaction = conn.unchecked_transaction().unwrap();
+    apply_cursor_cutover(&transaction).unwrap();
+    transaction.commit().unwrap();
+
+    let cursor = market_cursor(&conn, 1);
+    assert_eq!(
+        (cursor.origin, cursor.height, cursor.hash),
+        (CursorOrigin::Unknown, Some(130), None),
+        "a persisted Unknown is a reset requirement and stays one"
+    );
+    assert_eq!(
+        exchange_origin(&conn, 1),
+        (CursorOrigin::ColdBoot, Some(130)),
+        "a stated pool origin survives its marker's classification"
+    );
     assert_eq!(tables(&conn), live_schema());
     assert_integrity(&conn);
 }

@@ -186,7 +186,7 @@ fn effects() -> Vec<DeltaEffect> {
 
 fn journaled<'a>(
     source: LogRef,
-    generation: Option<degenbot_db::GenerationRecord>,
+    generation: Option<crate::projection::GenerationRecord>,
     encoding: &'a str,
     version: &'a str,
 ) -> JournaledDelta<'a> {
@@ -265,9 +265,9 @@ fn a_row_and_its_encoding_that_disagree_are_refused() {
     assert!(matches!(
         CanonicalDelta::decode(&journaled(
             at,
-            Some(degenbot_db::GenerationRecord {
+            Some(crate::projection::GenerationRecord {
                 entity: "contract{market=1,role=pool}".to_string(),
-                activation: degenbot_db::GenerationActivation::Seed,
+                activation: GenerationActivation::Seed,
                 revision: Some(1),
             }),
             &entry.encoding,
