@@ -116,10 +116,11 @@ pub use ops::{
 pub use pathfinding::{is_protocol_native_sentinel, PathEdge, PathGraphData};
 pub use read::{ExchangeFamily, GraphEdition};
 pub use read_session::{
-    CursorError, CursorHashConflict, CursorPeek, CursorSource, FinalityEvidence, FinalityFacts,
-    FinalizedAt, FinalizedProof, Observation, ObservationError, ObservationFacts,
-    ObservationProvider, Observe, Policy, ReadError, ReadSession, Refusal, RequireCurrent,
-    RequireFinalized, ScopeStatus, StaleCause, OBSERVATION_MAX_AGE_MS,
+    CursorError, CursorHashConflict, CursorPeek, CursorSource, ExchangeStatuses, FinalityEvidence,
+    FinalityFacts, FinalizedAt, FinalizedProof, Observation, ObservationError, ObservationFacts,
+    ObservationProvider, Observe, PathGraph, Policy, PoolConstructionInput, PoolRef, PoolSnapshot,
+    ReadError, ReadSession, Refusal, RequireCurrent, RequireFinalized, ScopeError, ScopeStatus,
+    StaleCause, TokenCatalog, OBSERVATION_MAX_AGE_MS,
 };
 pub use rows::{
     LfjPoolRow, LiquidityPoolRow, LiquidityPositionRow, ManagedLiquidityPoolRow,

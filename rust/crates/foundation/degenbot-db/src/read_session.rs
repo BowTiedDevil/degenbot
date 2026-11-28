@@ -27,6 +27,14 @@
 //!   and no held writer fence, so a stopped record whose cursor is settled still
 //!   proves finalized state.
 //!
+//! One session exposes the domain-family reads beside the policy doors: a
+//! pool's liquidity snapshot ([`PoolSnapshot`]), the chain's token catalog
+//! ([`TokenCatalog`]), the discovered construction input with the exact status
+//! of every pool-exchange scope it belongs to ([`PoolConstructionInput`],
+//! [`ExchangeStatuses`]), and the path graph with its candidate-token set
+//! ([`PathGraph`]). Each is one value read in the session's one transaction, so
+//! no caller can assemble a related fact pair from two snapshots.
+//!
 //! Evidence is minted from the injected [`ObservationProvider`]'s raw facts,
 //! never by a door: acquisition happens before a read transaction opens, so no
 //! provider call can run inside `SQLite`.
@@ -85,25 +93,37 @@
 //! }
 //! ```
 
+mod construction;
 mod error;
+mod exchange;
 mod finalized;
 mod observation;
+mod path_graph;
 mod peek;
 mod policy;
+mod pools;
 mod provider;
 mod status;
 mod terminal;
+mod tokens;
 
 #[cfg(test)]
 mod tests;
 
-pub use error::{CursorError, CursorHashConflict, CursorSource, ReadError, Refusal, StaleCause};
+pub use construction::PoolConstructionInput;
+pub use error::{
+    CursorError, CursorHashConflict, CursorSource, ReadError, Refusal, ScopeError, StaleCause,
+};
+pub use exchange::ExchangeStatuses;
 pub use finalized::{FinalityEvidence, FinalizedAt, FinalizedProof};
 pub use observation::Observation;
+pub use path_graph::PathGraph;
 pub use peek::CursorPeek;
 pub use policy::{Observe, Policy, RequireCurrent, RequireFinalized};
+pub use pools::{PoolRef, PoolSnapshot};
 pub use provider::{FinalityFacts, ObservationError, ObservationFacts, ObservationProvider};
 pub use status::ScopeStatus;
+pub use tokens::TokenCatalog;
 
 use std::marker::PhantomData;
 use std::time::{SystemTime, UNIX_EPOCH};

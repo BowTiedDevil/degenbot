@@ -150,112 +150,8 @@ impl DegenbotDb {
         chain_id: i64,
         pool_kinds: &[PoolKind],
     ) -> Result<PathGraphData, DbError> {
-        let want_v2 = pool_kinds.contains(&PoolKind::V2);
-        let want_v3 = pool_kinds.contains(&PoolKind::V3);
-        let want_v4 = pool_kinds.contains(&PoolKind::V4);
-
-        let mut data = PathGraphData::default();
         let conn = self.lock();
-
-        // ── V2/V3 edges: the unified `pools` table ──────────────────────
-        // token0_id / token1_id / id are INTEGER columns (SQLAlchemy
-        // ForeignKey / PrimaryKeyInt); address is VARCHAR(42) checksum.
-        if want_v2 || want_v3 {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT id, token0_id, token1_id, address, kind \
-                 FROM {POOLS} WHERE chain = ?1"
-            ))?;
-            let mut rows = stmt.query(rusqlite::params![chain_id])?;
-            while let Some(row) = rows.next()? {
-                let id: i64 = row.get(0)?;
-                let token0_id: i64 = row.get(1)?;
-                let token1_id: i64 = row.get(2)?;
-                let address: String = row.get(3)?;
-                let kind: String = row.get(4)?;
-
-                let pool_kind = match PoolKind::try_from(kind.as_str()) {
-                    Ok(PoolKind::V2) => PoolKind::V2,
-                    Ok(PoolKind::V3) => PoolKind::V3,
-                    // A `pools` row whose family the graph cannot represent
-                    // (including a V4 kind, which lives in `managed_pools`,
-                    // and any kind the vocabulary does not know — an unknown
-                    // kind is schema drift): refuse instead of dropping it,
-                    // so a forward-kind row cannot silently vanish from every
-                    // consumer's graph.
-                    _ => return Err(DbError::UnknownPoolKind { kind, pool_id: id }),
-                };
-
-                let included = match pool_kind {
-                    PoolKind::V2 => want_v2,
-                    PoolKind::V3 => want_v3,
-                    _ => false, // V4 not in the `pools` table
-                };
-                if !included {
-                    continue;
-                }
-
-                let pool_id = u64::try_from(id)
-                    .map_err(|e| DbError::Decode(format!("pool id {id} out of u64 range: {e}")))?;
-                let t0 = u64::try_from(token0_id).map_err(|e| {
-                    DbError::Decode(format!("token0_id {token0_id} out of u64 range: {e}"))
-                })?;
-                let t1 = u64::try_from(token1_id).map_err(|e| {
-                    DbError::Decode(format!("token1_id {token1_id} out of u64 range: {e}"))
-                })?;
-                data.edges.push((t0, t1, pool_id, pool_kind));
-                data.v2v3_addresses
-                    .insert(pool_id, decode_address(&address)?);
-                data.pool_id_to_kind.insert(pool_id, pool_kind);
-                data.pool_id_to_kind_string.insert(pool_id, kind.clone());
-            }
-        }
-
-        // ── V4 edges: `uniswap_v4_pools` × `managed_pools` × `pool_managers`
-        // The V4 `pool_id` is `managed_pools.id` (= the polymorphic base PK,
-        // = `uniswap_v4_pools.managed_pool_id`). The `pool_hash` is stored
-        // as a `0x`-prefixed lowercase hex `VARCHAR`. `manager.address` is
-        // VARCHAR(42) checksum.
-        if want_v4 {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT {MANAGED_POOLS}.id, \
-                 {UNISWAP_V4_POOLS}.currency0_id, {UNISWAP_V4_POOLS}.currency1_id, \
-                 {POOL_MANAGERS}.address, {UNISWAP_V4_POOLS}.pool_hash \
-                 FROM {UNISWAP_V4_POOLS} \
-                 JOIN {MANAGED_POOLS} ON {MANAGED_POOLS}.id = {UNISWAP_V4_POOLS}.managed_pool_id \
-                 JOIN {POOL_MANAGERS} ON {POOL_MANAGERS}.id = {MANAGED_POOLS}.manager_id \
-                 WHERE {POOL_MANAGERS}.chain = ?1"
-            ))?;
-            let mut rows = stmt.query(rusqlite::params![chain_id])?;
-            while let Some(row) = rows.next()? {
-                let id: i64 = row.get(0)?;
-                let currency0_id: i64 = row.get(1)?;
-                let currency1_id: i64 = row.get(2)?;
-                let manager_address: String = row.get(3)?;
-                let pool_hash: String = row.get(4)?;
-
-                let pool_id = u64::try_from(id).map_err(|e| {
-                    DbError::Decode(format!("v4 pool id {id} out of u64 range: {e}"))
-                })?;
-                let c0 = u64::try_from(currency0_id).map_err(|e| {
-                    DbError::Decode(format!("currency0_id {currency0_id} out of u64 range: {e}"))
-                })?;
-                let c1 = u64::try_from(currency1_id).map_err(|e| {
-                    DbError::Decode(format!("currency1_id {currency1_id} out of u64 range: {e}"))
-                })?;
-                // Namespace the V4 id above every possible `pools.id` so a
-                // collided V2/V3 row cannot alias this pool's edges or maps
-                // (see [`V4_POOL_ID_OFFSET`]).
-                let graph_id = pool_id + V4_POOL_ID_OFFSET;
-                data.edges.push((c0, c1, graph_id, PoolKind::V4));
-                data.v4_lookups
-                    .insert(graph_id, (decode_address(&manager_address)?, pool_hash));
-                data.pool_id_to_kind.insert(graph_id, PoolKind::V4);
-                data.pool_id_to_kind_string
-                    .insert(graph_id, "uniswap_v4".to_string());
-            }
-        }
-
-        Ok(data)
+        fetch_path_graph_edges_on_conn(&conn, chain_id, pool_kinds)
     }
 
     /// The `GROUP BY token HAVING count(*) >= degree` candidate-token set.
@@ -274,64 +170,8 @@ impl DegenbotDb {
         degree: u32,
         pool_kinds: &[PoolKind],
     ) -> Result<HashSet<u64>, DbError> {
-        if pool_kinds.is_empty() {
-            return Ok(HashSet::new());
-        }
-        let want_v2 = pool_kinds.contains(&PoolKind::V2);
-        let want_v3 = pool_kinds.contains(&PoolKind::V3);
-        let want_vu4 = pool_kinds.contains(&PoolKind::V4);
-        let want_v2v3 = want_v2 || want_v3;
-
-        if !want_v2v3 && !want_vu4 {
-            return Ok(HashSet::new());
-        }
-
-        // Build the UNION ALL of token columns. Each sub-select yields one
-        // `token_id` column. The outer query groups + counts.
-        let mut sub_selects: Vec<String> = Vec::new();
-        if want_v2v3 {
-            sub_selects.push(format!(
-                "SELECT token0_id AS token_id FROM {POOLS} WHERE chain = ?1"
-            ));
-            sub_selects.push(format!(
-                "SELECT token1_id AS token_id FROM {POOLS} WHERE chain = ?1"
-            ));
-        }
-        if want_vu4 {
-            sub_selects.push(format!(
-                "SELECT currency0_id AS token_id \
-                 FROM {UNISWAP_V4_POOLS} \
-                 JOIN {MANAGED_POOLS} ON {MANAGED_POOLS}.id = {UNISWAP_V4_POOLS}.managed_pool_id \
-                 JOIN {POOL_MANAGERS} ON {POOL_MANAGERS}.id = {MANAGED_POOLS}.manager_id \
-                 WHERE {POOL_MANAGERS}.chain = ?1"
-            ));
-            sub_selects.push(format!(
-                "SELECT currency1_id AS token_id \
-                 FROM {UNISWAP_V4_POOLS} \
-                 JOIN {MANAGED_POOLS} ON {MANAGED_POOLS}.id = {UNISWAP_V4_POOLS}.managed_pool_id \
-                 JOIN {POOL_MANAGERS} ON {POOL_MANAGERS}.id = {MANAGED_POOLS}.manager_id \
-                 WHERE {POOL_MANAGERS}.chain = ?1"
-            ));
-        }
-
-        let union = sub_selects.join(" UNION ALL ");
-        let sql = format!(
-            "SELECT token_id, COUNT(*) AS c FROM ({union}) \
-             GROUP BY token_id HAVING c >= ?2"
-        );
-
         let conn = self.lock();
-        let mut stmt = conn.prepare(&sql)?;
-        let degree_val = i64::from(degree);
-        let rows = stmt.query_map(rusqlite::params![chain_id, degree_val], |row| {
-            let id: i64 = row.get(0)?;
-            u64::try_from(id).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
-        })?;
-        let mut out = HashSet::new();
-        for tid in rows {
-            out.insert(tid?);
-        }
-        Ok(out)
+        fetch_tokens_with_min_degree_on_conn(&conn, chain_id, degree, pool_kinds)
     }
 
     /// Resolve `Address` → `TokenId` (`erc20_tokens.id`) for a batch of
@@ -354,32 +194,8 @@ impl DegenbotDb {
         chain_id: i64,
         addresses: &[Address],
     ) -> Result<HashMap<Address, u64>, DbError> {
-        if addresses.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let placeholders = (0..addresses.len())
-            .map(|_| "?")
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "SELECT id, address FROM erc20_tokens \
-             WHERE chain = ?1 AND address IN ({placeholders})"
-        );
         let conn = self.lock();
-        let mut stmt = conn.prepare(&sql)?;
-        let params: Vec<String> = std::iter::once(chain_id.to_string())
-            .chain(addresses.iter().map(|a| a.to_checksum(None)))
-            .collect();
-        let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
-        let mut out = HashMap::with_capacity(addresses.len());
-        while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
-            let addr: String = row.get(1)?;
-            let token_id = u64::try_from(id)
-                .map_err(|e| DbError::Decode(format!("token id {id} out of u64 range: {e}")))?;
-            out.insert(decode_address(&addr)?, token_id);
-        }
-        Ok(out)
+        fetch_token_ids_by_address_on_conn(&conn, chain_id, addresses)
     }
 
     /// Resolve the chain's PROTOCOL SENTINEL token rows: the `erc20_tokens`
@@ -404,22 +220,272 @@ impl DegenbotDb {
     /// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`]
     /// on a malformed address column.
     pub fn fetch_native_sentinel_token_ids(&self, chain_id: i64) -> Result<Vec<u64>, DbError> {
-        let spellings = [V4_NATIVE_SENTINEL, CURVE_NATIVE_SENTINEL];
         let conn = self.lock();
-        let mut out = Vec::with_capacity(spellings.len());
-        for spelling in spellings {
-            let mut stmt =
-                conn.prepare("SELECT id FROM erc20_tokens WHERE chain = ?1 AND address = ?2")?;
-            let mut rows = stmt.query(rusqlite::params![chain_id, spelling.to_checksum(None)])?;
-            while let Some(row) = rows.next()? {
-                let id: i64 = row.get(0)?;
-                let token_id = u64::try_from(id)
-                    .map_err(|e| DbError::Decode(format!("token id {id} out of u64 range: {e}")))?;
-                out.push(token_id);
-            }
-        }
-        Ok(out)
+        fetch_native_sentinel_token_ids_on_conn(&conn, chain_id)
     }
+}
+
+/// Bulk-select the flat pathfinding edge list + address lookups for `chain_id`
+/// on a borrowed `&Connection` (a held read transaction, or a freshly-locked
+/// handle). See [`DegenbotDb::fetch_path_graph_edges`] for the row transforms,
+/// the kind mapping, and the `V4_POOL_ID_OFFSET` namespacing.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlite`] on a query failure, [`DbError::Decode`] on a
+/// malformed address column, or [`DbError::UnknownPoolKind`] on a
+/// `pools.kind` the graph cannot represent.
+pub fn fetch_path_graph_edges_on_conn(
+    conn: &rusqlite::Connection,
+    chain_id: i64,
+    pool_kinds: &[PoolKind],
+) -> Result<PathGraphData, DbError> {
+    let want_v2 = pool_kinds.contains(&PoolKind::V2);
+    let want_v3 = pool_kinds.contains(&PoolKind::V3);
+    let want_v4 = pool_kinds.contains(&PoolKind::V4);
+
+    let mut data = PathGraphData::default();
+
+    // ── V2/V3 edges: the unified `pools` table ──────────────────────
+    // token0_id / token1_id / id are INTEGER columns (SQLAlchemy
+    // ForeignKey / PrimaryKeyInt); address is VARCHAR(42) checksum.
+    if want_v2 || want_v3 {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, token0_id, token1_id, address, kind \
+             FROM {POOLS} WHERE chain = ?1"
+        ))?;
+        let mut rows = stmt.query(rusqlite::params![chain_id])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let token0_id: i64 = row.get(1)?;
+            let token1_id: i64 = row.get(2)?;
+            let address: String = row.get(3)?;
+            let kind: String = row.get(4)?;
+
+            let pool_kind = match PoolKind::try_from(kind.as_str()) {
+                Ok(PoolKind::V2) => PoolKind::V2,
+                Ok(PoolKind::V3) => PoolKind::V3,
+                // A `pools` row whose family the graph cannot represent
+                // (including a V4 kind, which lives in `managed_pools`,
+                // and any kind the vocabulary does not know — an unknown
+                // kind is schema drift): refuse instead of dropping it,
+                // so a forward-kind row cannot silently vanish from every
+                // consumer's graph.
+                _ => return Err(DbError::UnknownPoolKind { kind, pool_id: id }),
+            };
+
+            let included = match pool_kind {
+                PoolKind::V2 => want_v2,
+                PoolKind::V3 => want_v3,
+                _ => false, // V4 not in the `pools` table
+            };
+            if !included {
+                continue;
+            }
+
+            let pool_id = u64::try_from(id)
+                .map_err(|e| DbError::Decode(format!("pool id {id} out of u64 range: {e}")))?;
+            let t0 = u64::try_from(token0_id).map_err(|e| {
+                DbError::Decode(format!("token0_id {token0_id} out of u64 range: {e}"))
+            })?;
+            let t1 = u64::try_from(token1_id).map_err(|e| {
+                DbError::Decode(format!("token1_id {token1_id} out of u64 range: {e}"))
+            })?;
+            data.edges.push((t0, t1, pool_id, pool_kind));
+            data.v2v3_addresses
+                .insert(pool_id, decode_address(&address)?);
+            data.pool_id_to_kind.insert(pool_id, pool_kind);
+            data.pool_id_to_kind_string.insert(pool_id, kind.clone());
+        }
+    }
+
+    // ── V4 edges: `uniswap_v4_pools` × `managed_pools` × `pool_managers`
+    // The V4 `pool_id` is `managed_pools.id` (= the polymorphic base PK,
+    // = `uniswap_v4_pools.managed_pool_id`). The `pool_hash` is stored
+    // as a `0x`-prefixed lowercase hex `VARCHAR`. `manager.address` is
+    // VARCHAR(42) checksum.
+    if want_v4 {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MANAGED_POOLS}.id, \
+             {UNISWAP_V4_POOLS}.currency0_id, {UNISWAP_V4_POOLS}.currency1_id, \
+             {POOL_MANAGERS}.address, {UNISWAP_V4_POOLS}.pool_hash \
+             FROM {UNISWAP_V4_POOLS} \
+             JOIN {MANAGED_POOLS} ON {MANAGED_POOLS}.id = {UNISWAP_V4_POOLS}.managed_pool_id \
+             JOIN {POOL_MANAGERS} ON {POOL_MANAGERS}.id = {MANAGED_POOLS}.manager_id \
+             WHERE {POOL_MANAGERS}.chain = ?1"
+        ))?;
+        let mut rows = stmt.query(rusqlite::params![chain_id])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let currency0_id: i64 = row.get(1)?;
+            let currency1_id: i64 = row.get(2)?;
+            let manager_address: String = row.get(3)?;
+            let pool_hash: String = row.get(4)?;
+
+            let pool_id = u64::try_from(id)
+                .map_err(|e| DbError::Decode(format!("v4 pool id {id} out of u64 range: {e}")))?;
+            let c0 = u64::try_from(currency0_id).map_err(|e| {
+                DbError::Decode(format!("currency0_id {currency0_id} out of u64 range: {e}"))
+            })?;
+            let c1 = u64::try_from(currency1_id).map_err(|e| {
+                DbError::Decode(format!("currency1_id {currency1_id} out of u64 range: {e}"))
+            })?;
+            // Namespace the V4 id above every possible `pools.id` so a
+            // collided V2/V3 row cannot alias this pool's edges or maps
+            // (see [`V4_POOL_ID_OFFSET`]).
+            let graph_id = pool_id + V4_POOL_ID_OFFSET;
+            data.edges.push((c0, c1, graph_id, PoolKind::V4));
+            data.v4_lookups
+                .insert(graph_id, (decode_address(&manager_address)?, pool_hash));
+            data.pool_id_to_kind.insert(graph_id, PoolKind::V4);
+            data.pool_id_to_kind_string
+                .insert(graph_id, "uniswap_v4".to_string());
+        }
+    }
+
+    Ok(data)
+}
+
+/// The `GROUP BY token HAVING count(*) >= degree` candidate-token set for
+/// `chain_id` on a borrowed `&Connection`. See
+/// [`DegenbotDb::fetch_tokens_with_min_degree`] for the composed statement.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlite`] on a query failure.
+pub fn fetch_tokens_with_min_degree_on_conn(
+    conn: &rusqlite::Connection,
+    chain_id: i64,
+    degree: u32,
+    pool_kinds: &[PoolKind],
+) -> Result<HashSet<u64>, DbError> {
+    if pool_kinds.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let want_v2 = pool_kinds.contains(&PoolKind::V2);
+    let want_v3 = pool_kinds.contains(&PoolKind::V3);
+    let want_vu4 = pool_kinds.contains(&PoolKind::V4);
+    let want_v2v3 = want_v2 || want_v3;
+
+    if !want_v2v3 && !want_vu4 {
+        return Ok(HashSet::new());
+    }
+
+    // Build the UNION ALL of token columns. Each sub-select yields one
+    // `token_id` column. The outer query groups + counts.
+    let mut sub_selects: Vec<String> = Vec::new();
+    if want_v2v3 {
+        sub_selects.push(format!(
+            "SELECT token0_id AS token_id FROM {POOLS} WHERE chain = ?1"
+        ));
+        sub_selects.push(format!(
+            "SELECT token1_id AS token_id FROM {POOLS} WHERE chain = ?1"
+        ));
+    }
+    if want_vu4 {
+        sub_selects.push(format!(
+            "SELECT currency0_id AS token_id \
+             FROM {UNISWAP_V4_POOLS} \
+             JOIN {MANAGED_POOLS} ON {MANAGED_POOLS}.id = {UNISWAP_V4_POOLS}.managed_pool_id \
+             JOIN {POOL_MANAGERS} ON {POOL_MANAGERS}.id = {MANAGED_POOLS}.manager_id \
+             WHERE {POOL_MANAGERS}.chain = ?1"
+        ));
+        sub_selects.push(format!(
+            "SELECT currency1_id AS token_id \
+             FROM {UNISWAP_V4_POOLS} \
+             JOIN {MANAGED_POOLS} ON {MANAGED_POOLS}.id = {UNISWAP_V4_POOLS}.managed_pool_id \
+             JOIN {POOL_MANAGERS} ON {POOL_MANAGERS}.id = {MANAGED_POOLS}.manager_id \
+             WHERE {POOL_MANAGERS}.chain = ?1"
+        ));
+    }
+
+    let union = sub_selects.join(" UNION ALL ");
+    let sql = format!(
+        "SELECT token_id, COUNT(*) AS c FROM ({union}) \
+         GROUP BY token_id HAVING c >= ?2"
+    );
+
+    let mut stmt = conn.prepare(&sql)?;
+    let degree_val = i64::from(degree);
+    let rows = stmt.query_map(rusqlite::params![chain_id, degree_val], |row| {
+        let id: i64 = row.get(0)?;
+        u64::try_from(id).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+    })?;
+    let mut out = HashSet::new();
+    for tid in rows {
+        out.insert(tid?);
+    }
+    Ok(out)
+}
+
+/// Resolve `Address` → `erc20_tokens.id` for a batch of addresses on
+/// `chain_id` on a borrowed `&Connection`. See
+/// [`DegenbotDb::fetch_token_ids_by_address`] for the checksummed lookup
+/// contract.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a
+/// malformed address column.
+pub fn fetch_token_ids_by_address_on_conn(
+    conn: &rusqlite::Connection,
+    chain_id: i64,
+    addresses: &[Address],
+) -> Result<HashMap<Address, u64>, DbError> {
+    if addresses.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let placeholders = (0..addresses.len())
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT id, address FROM erc20_tokens \
+         WHERE chain = ?1 AND address IN ({placeholders})"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let params: Vec<String> = std::iter::once(chain_id.to_string())
+        .chain(addresses.iter().map(|a| a.to_checksum(None)))
+        .collect();
+    let mut rows = stmt.query(rusqlite::params_from_iter(params))?;
+    let mut out = HashMap::with_capacity(addresses.len());
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let addr: String = row.get(1)?;
+        let token_id = u64::try_from(id)
+            .map_err(|e| DbError::Decode(format!("token id {id} out of u64 range: {e}")))?;
+        out.insert(decode_address(&addr)?, token_id);
+    }
+    Ok(out)
+}
+
+/// The chain's protocol-sentinel token ids in protocol order (V4, Curve) on a
+/// borrowed `&Connection`, one id per row that exists. See
+/// [`DegenbotDb::fetch_native_sentinel_token_ids`] for the identity rules
+/// (ADR-097 D4).
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a
+/// malformed address column.
+pub fn fetch_native_sentinel_token_ids_on_conn(
+    conn: &rusqlite::Connection,
+    chain_id: i64,
+) -> Result<Vec<u64>, DbError> {
+    let spellings = [V4_NATIVE_SENTINEL, CURVE_NATIVE_SENTINEL];
+    let mut out = Vec::with_capacity(spellings.len());
+    for spelling in spellings {
+        let mut stmt =
+            conn.prepare("SELECT id FROM erc20_tokens WHERE chain = ?1 AND address = ?2")?;
+        let mut rows = stmt.query(rusqlite::params![chain_id, spelling.to_checksum(None)])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let token_id = u64::try_from(id)
+                .map_err(|e| DbError::Decode(format!("token id {id} out of u64 range: {e}")))?;
+            out.push(token_id);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

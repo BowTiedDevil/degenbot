@@ -3,6 +3,7 @@
 
 #![expect(clippy::unwrap_used, clippy::panic)]
 
+mod aggregates;
 mod finalized;
 mod multiprocess;
 

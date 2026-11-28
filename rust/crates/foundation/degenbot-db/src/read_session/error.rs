@@ -130,6 +130,40 @@ impl std::fmt::Display for CursorHashConflict {
     }
 }
 
+/// Why a scope cannot join a multi-scope read on one session.
+///
+/// A status set is only coherent when every scope it names is read from the
+/// session's own database, so a foreign scope is refused rather than silently
+/// judged against the wrong file.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ScopeError {
+    /// The scope belongs to a different database than the session's.
+    #[error("the {scope} scope is not on the session's database {}", session.display())]
+    ForeignDatabase {
+        /// The canonical database the session reads.
+        session: std::path::PathBuf,
+        /// The scope the caller asked for.
+        scope: ProjectionId,
+    },
+
+    /// The scope's family is not one a pool-exchange read covers.
+    #[error("the {family:?} scope family is not a pool exchange")]
+    UnsupportedFamily {
+        /// The family the caller asked for.
+        family: ProjectionFamily,
+    },
+
+    /// The scope belongs to another chain than the relational read it
+    /// accompanies.
+    #[error("the {scope} scope is not on chain {chain_id}")]
+    ForeignChain {
+        /// The chain the relational read names.
+        chain_id: i64,
+        /// The scope the caller asked for.
+        scope: ProjectionId,
+    },
+}
+
 /// Which side of the cursor agreement a fault names: the authoritative
 /// `aave_v3_markets` row, or the run registry's mirror of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +270,10 @@ pub enum ReadError {
     /// The scope's committed cursor cannot be read as one exact position.
     #[error(transparent)]
     Cursor(#[from] CursorError),
+
+    /// A scope cannot join the read this session performs.
+    #[error(transparent)]
+    Scope(#[from] ScopeError),
 
     /// The evidence is older than the policy's bound. The policy reads the
     /// scope's status first, so this refusal carries the snapshot the stale

@@ -644,6 +644,28 @@ pub fn fetch_newest_update_block_on_conn(
     }
 }
 
+/// Every `erc20_tokens` row for `chain_id`, ordered by `id` — the token
+/// catalog's row body, taking a borrowed `&Connection` so a held read
+/// transaction and a freshly-locked handle run the same statement.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a
+/// malformed address column.
+pub fn fetch_tokens_for_chain_on_conn(
+    conn: &rusqlite::Connection,
+    chain_id: i64,
+) -> Result<Vec<crate::rows::Erc20TokenRow>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, chain, address, name, symbol, decimals \
+         FROM erc20_tokens WHERE chain = ?1 ORDER BY id",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![chain_id], |row| {
+        crate::rows::Erc20TokenRow::from_row(row).map_err(rusqlite::Error::from)
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, rusqlite::Error>>()?)
+}
+
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
