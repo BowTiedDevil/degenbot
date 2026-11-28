@@ -50,8 +50,17 @@
 //! is outside the substrate by construction rather than by exemption: one
 //! connection, shared maintenance participation, and a single token-metadata
 //! update, with no general write door over it (see [`metadata`]).
+//!
+//! [`aave_seed::AaveSeedWriter`] is the FIXTURE capability, compiled only under
+//! `sql-ledger`: one participant-guarded write handle that seeds the synthetic
+//! Aave market a recorded capture replays against, one transaction per seed, no
+//! raw connection or transaction escaping (see [`aave_seed`]).
 
 pub mod aave;
+/// The fixture-only synthetic Aave seed capability; see [`aave_seed`] for the
+/// `sql-ledger` gate and the one-transaction seed contract.
+#[cfg(feature = "sql-ledger")]
+pub mod aave_seed;
 pub mod backup;
 pub mod connection;
 pub mod digest;

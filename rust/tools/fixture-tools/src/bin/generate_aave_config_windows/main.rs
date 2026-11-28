@@ -74,6 +74,9 @@ use std::sync::Arc;
 use alloy::primitives::Address;
 use degenbot_aave::updater::aave_fetch::resolve_aave_substrate;
 use degenbot_aave::updater::{run_aave_backfill_on_db, BackfillSpec, NoProgress, VerifyPolicy};
+use degenbot_db::aave_seed::{
+    AaveContractSeed, AaveForwardCursor, AaveMarketSeed, AaveReserveSeed, AaveSeedWriter,
+};
 use degenbot_db::sql_ledger::LedgerDb;
 use degenbot_db::DegenbotDb;
 use degenbot_fixture_tools::{forward, ledger, paths};
@@ -200,116 +203,82 @@ struct WindowArtifacts {
     seed: String,
 }
 
-/// Seed the harness DB the forward run bootstraps from: the market row (at the
-/// bootstrap stamp), the `POOL_ADDRESS_PROVIDER` row, the warm-boot contract
-/// rows with their chain-resolved revisions, the `Forward` cursor triple
-/// (`cursor` and the exact hash the capture records for it, which the run proves
-/// before it compares any target), and the resolved reserve set (each reserve's
-/// erc20 rows + `aave_v3_assets` row). The GHO reserve carries the GHO-vToken FK
-/// link. Returns `(db path, market id)`.
+/// Seed the harness DB the forward run bootstraps from through the fixture-only
+/// typed capability (`degenbot_db::aave_seed`): the market row (at the bootstrap
+/// stamp), the `POOL_ADDRESS_PROVIDER` row, the warm-boot contract rows with
+/// their chain-resolved revisions, the `Forward` claim the run proves before it
+/// compares any target, and the resolved reserve set (each reserve's erc20 rows
+/// + `aave_v3_assets` row). The GHO reserve carries the GHO-vToken FK link. The
+/// whole seed is one transaction, so a failed one leaves no partial harness DB.
+/// Returns `(db path, market id)`.
 fn seed_db(
     dir: &Path,
     file_name: &str,
     substrate: &degenbot_aave::updater::aave_fetch::AaveSubstrate,
-    cursor: u64,
-    cursor_hash: &str,
+    cursor: AaveForwardCursor,
 ) -> (PathBuf, i64) {
     let path = dir.join(file_name);
-    let (db, _state) = DegenbotDb::open_for_writes(&path).expect("seed db opens");
     let gho: Address = GHO_TOKEN.parse().expect("GHO literal");
-    let market_id = {
-        let conn = db.lock();
-        conn.execute(
-            "INSERT INTO aave_v3_markets (chain_id, name, active, last_update_block) \
-             VALUES (?1, ?2, 1, ?3)",
-            rusqlite::params![CHAIN_ID, MARKET_NAME, BOOTSTRAP_BLOCK],
-        )
-        .expect("market row inserts");
-        let market_id = conn.last_insert_rowid();
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
-            &conn,
-            market_id,
-            "POOL_ADDRESS_PROVIDER",
-            POOL_ADDRESS_PROVIDER,
-            None,
-        )
-        .expect("AP row inserts");
-        for (name, address, revision) in [
-            ("POOL", substrate.pool, Some(substrate.pool_revision)),
-            (
-                "POOL_CONFIGURATOR",
-                substrate.configurator,
-                Some(substrate.configurator_revision),
-            ),
-            ("PRICE_ORACLE", substrate.price_oracle, None),
-            ("POOL_DATA_PROVIDER", substrate.data_provider, None),
-        ] {
-            DegenbotDb::apply_contract_inserted_if_absent_on_conn(
-                &conn,
-                market_id,
-                name,
-                &address.to_checksum(None),
-                revision.map(|r| i64::try_from(r).expect("revision fits i64")),
-            )
-            .expect("contract row inserts");
-        }
-        forward::set_forward_cursor(&conn, market_id, cursor, cursor_hash)
-            .expect("the Forward cursor triple stamps");
-        for reserve in &substrate.reserves {
-            let underlying_id = DegenbotDb::get_or_create_erc20_token_on_conn(
-                &conn,
-                CHAIN_ID,
-                &reserve.underlying.to_checksum(None),
-                None,
-                None,
-                None,
-            )
-            .expect("underlying row inserts");
-            let a_token_id = DegenbotDb::get_or_create_erc20_token_on_conn(
-                &conn,
-                CHAIN_ID,
-                &reserve.a_token.to_checksum(None),
-                None,
-                None,
-                None,
-            )
-            .expect("aToken row inserts");
-            let v_token_id = DegenbotDb::get_or_create_erc20_token_on_conn(
-                &conn,
-                CHAIN_ID,
-                &reserve.v_token.to_checksum(None),
-                None,
-                None,
-                None,
-            )
-            .expect("vToken row inserts");
-            let gho_link = if reserve.underlying == gho {
-                Some(
-                    DegenbotDb::get_or_create_gho_token_on_conn(
-                        &conn,
-                        CHAIN_ID,
-                        &gho.to_checksum(None),
-                    )
-                    .expect("gho row inserts"),
-                )
-            } else {
-                None
-            };
-            DegenbotDb::apply_reserve_initialized_on_conn(
-                &conn,
-                market_id,
-                underlying_id,
-                a_token_id,
-                1,
-                v_token_id,
-                1,
-                None,
-                gho_link,
-            )
-            .expect("asset row inserts");
-        }
-        market_id
+    let seed = AaveMarketSeed {
+        chain_id: CHAIN_ID,
+        name: MARKET_NAME,
+        bootstrap_block: BOOTSTRAP_BLOCK,
+        contracts: vec![
+            AaveContractSeed {
+                name: "POOL_ADDRESS_PROVIDER",
+                address: POOL_ADDRESS_PROVIDER.parse().expect("AP literal"),
+                revision: None,
+            },
+            AaveContractSeed {
+                name: "POOL",
+                address: substrate.pool,
+                revision: Some(
+                    substrate
+                        .pool_revision
+                        .try_into()
+                        .expect("the pool revision fits u32"),
+                ),
+            },
+            AaveContractSeed {
+                name: "POOL_CONFIGURATOR",
+                address: substrate.configurator,
+                revision: Some(
+                    substrate
+                        .configurator_revision
+                        .try_into()
+                        .expect("the configurator revision fits u32"),
+                ),
+            },
+            AaveContractSeed {
+                name: "PRICE_ORACLE",
+                address: substrate.price_oracle,
+                revision: None,
+            },
+            AaveContractSeed {
+                name: "POOL_DATA_PROVIDER",
+                address: substrate.data_provider,
+                revision: None,
+            },
+        ],
+        cursor,
+        reserves: substrate
+            .reserves
+            .iter()
+            .map(|reserve| AaveReserveSeed {
+                underlying: reserve.underlying,
+                a_token: reserve.a_token,
+                v_token: reserve.v_token,
+                a_token_revision: 1,
+                v_token_revision: 1,
+                gho_link: reserve.underlying == gho,
+                underlying_metadata: None,
+            })
+            .collect(),
     };
+    let market_id = AaveSeedWriter::open(&path)
+        .expect("seed db opens")
+        .seed(&seed)
+        .expect("the synthetic market seed commits");
     (path, market_id)
 }
 
@@ -368,7 +337,7 @@ fn record_window(node_uri: &str, window: &Window) -> WindowArtifacts {
         .expect("substrate resolution");
         (substrate, cursor)
     });
-    let cursor_hash = cursor_anchor.hash().to_string();
+    let cursor = AaveForwardCursor::at(cursor_anchor);
 
     // The recording seam: the live endpoint behind the pinned ceiling tags, so the
     // ledger records the two tag reads the forward driver's authoritative ceiling
@@ -385,13 +354,7 @@ fn record_window(node_uri: &str, window: &Window) -> WindowArtifacts {
         .boxed(),
     );
     let dir = TempDir::new().expect("temp dir");
-    let (db_path, market_id) = seed_db(
-        dir.path(),
-        "record.db",
-        &substrate,
-        window.cursor,
-        &cursor_hash,
-    );
+    let (db_path, market_id) = seed_db(dir.path(), "record.db", &substrate, cursor);
     let report = {
         let (db, _state) = DegenbotDb::open_for_writes(&db_path).expect("record db opens");
         run_aave_backfill_on_db(
@@ -425,13 +388,7 @@ fn record_window(node_uri: &str, window: &Window) -> WindowArtifacts {
     let parsed = Cassette::from_json_bytes(&cassette_bytes).expect("reparse");
     let replay = CassetteReplayTransport::new(parsed).as_alloy_provider();
     let dir2 = TempDir::new().expect("golden temp dir");
-    let (db2, market_id2) = seed_db(
-        dir2.path(),
-        "golden.db",
-        &substrate,
-        window.cursor,
-        &cursor_hash,
-    );
+    let (db2, market_id2) = seed_db(dir2.path(), "golden.db", &substrate, cursor);
     let (ledger, _state) = LedgerDb::open_for_writes(&db2).expect("ledger opens");
     run_aave_backfill_on_db(
         ledger.db(),

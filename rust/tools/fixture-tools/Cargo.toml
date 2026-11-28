@@ -64,8 +64,9 @@ workspace = true
 [dependencies]
 # The concrete product edges each program's source names — no umbrella facade
 # edge: `degenbot-db` (the harness DBs, the `sql_ledger` module the four
-# ledger binaries replay through, and the replay-seed codec the cassette
-# recorder's `--seed-out`/`--check-seed` arms call), `degenbot-rpc` (the providers, cassettes, and
+# ledger binaries replay through, the `aave_seed` fixture capability the three
+# Aave generators seed their harness DBs through, and the replay-seed codec the
+# cassette recorder's `--seed-out`/`--check-seed` arms call), `degenbot-rpc` (the providers, cassettes, and
 # replay transports), `degenbot-aave` (the `run_aave_update` chunk loop the
 # recorders drive), `degenbot-pool-updater` (the pool-update recorder and its
 # fetch half), `degenbot-config` (the typed-config node resolution),

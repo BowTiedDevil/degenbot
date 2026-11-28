@@ -108,6 +108,10 @@ use degenbot_aave::updater::{
     run_aave_backfill_on_db, AaveBackfillReport, BackfillSpec, NoProgress, RevisionChange,
     VerifyPolicy,
 };
+use degenbot_db::aave_seed::{
+    AaveContractSeed, AaveForwardCursor, AaveMarketSeed, AaveReserveSeed, AaveSeedWriter,
+    Erc20SeedMetadata,
+};
 use degenbot_db::sql_ledger::LedgerDb;
 use degenbot_db::DegenbotDb;
 use degenbot_fixture_tools::{forward, ledger, paths};
@@ -170,13 +174,13 @@ fn erc20_transfer_topic() -> B256 {
 
 /// The seeded aToken/vToken revision (the recorder's `AAVE_SEED_TOKEN_REVISION`
 /// convention): era-accurate for the discount-era fixture chain.
-const SEED_TOKEN_REVISION: i64 = 1;
+const SEED_TOKEN_REVISION: u32 = 1;
 
 /// The seeded POOL contract revision (chain-verified for the QR7QVT corpus
 /// era; drives the parser's scaled-amount tolerance gate).
-const SEED_POOL_REVISION: i64 = 11;
+const SEED_POOL_REVISION: u32 = 11;
 /// The seeded `POOL_CONFIGURATOR` revision (the recorder's seed shape).
-const SEED_CONFIGURATOR_REVISION: i64 = 8;
+const SEED_CONFIGURATOR_REVISION: u32 = 8;
 
 /// RAY (1e27) — the index every first event carries, so the scaled-amount
 /// math reduces to the raw amounts (deterministic literals).
@@ -482,121 +486,62 @@ fn s3_actors(user: Address, gho: Address) -> (Vec<u8>, Vec<u8>) {
 
 // ── the seed (the replay-suite substrate shape, per scenario) ────────────
 
-/// One reserve asset's seed row set: `(underlying, a_token, v_token)` plus
-/// the GHO link flag (the FK that makes the discount pre-pass resolve the
-/// GHO vToken).
-struct ReserveSeed {
-    underlying: String,
-    a_token: String,
-    v_token: String,
-    gho_link: bool,
+/// The address one pinned fixture literal names (the seed values are scenario
+/// constants, so a malformed literal is a generator bug).
+fn fixture_address(literal: &str) -> Address {
+    literal.parse().expect("fixture address literal parses")
 }
 
 /// Seed the harness DB the recorder's `--kind aave-run` flow builds (the
-/// `aave_config_cassette_replay` seeding shape): the market row at the
-/// bootstrap block, the warm-boot contract rows with their revisions, the
-/// `Forward` cursor triple (`span_from - 1` and the exact hash the recorded run
-/// proves), and the reserve assets via the `ReserveInitialized` substrate.
-/// Returns `(db path, market id)`.
+/// `aave_config_cassette_replay` seeding shape) through the fixture-only typed
+/// capability (`degenbot_db::aave_seed`): the market row at the bootstrap
+/// block, the warm-boot contract rows with their revisions, the `Forward` claim
+/// the recorded run proves, and the reserve assets via the `ReserveInitialized`
+/// substrate. The whole seed is one transaction, so a failed one leaves no
+/// partial harness DB. Returns `(db path, market id)`.
 fn seeded_db(
     dir: &Path,
     file_name: &str,
-    pool: &str,
-    reserves: &[ReserveSeed],
-    span_from: u64,
-    cursor_hash: &str,
+    pool: Address,
+    reserves: &[AaveReserveSeed<'_>],
+    cursor: AaveForwardCursor,
 ) -> (PathBuf, i64) {
     let path = dir.join(file_name);
-    let (db, _state) = DegenbotDb::open_for_writes(&path).expect("seed db opens");
-    let market_id = {
-        let conn = db.lock();
-        conn.execute(
-            "INSERT INTO aave_v3_markets (chain_id, name, active, last_update_block) \
-             VALUES (?1, ?2, 1, ?3)",
-            rusqlite::params![1i64, "Aave Ethereum Market", 16_291_070i64],
-        )
-        .expect("market row inserts");
-        let market_id = conn.last_insert_rowid();
-
+    let seed = AaveMarketSeed {
+        chain_id: 1,
+        name: "Aave Ethereum Market",
+        bootstrap_block: 16_291_070,
         // The warm-boot contract rows (bootstrap_pool_contracts no-ops on
         // both POOL + POOL_CONFIGURATOR being present — no RPC).
-        for (name, address, revision) in [
-            ("POOL_ADDRESS_PROVIDER", W3_ADDRESS_PROVIDER, None),
-            ("POOL", pool, Some(SEED_POOL_REVISION)),
-            (
-                "POOL_CONFIGURATOR",
-                W3_CONFIGURATOR,
-                Some(SEED_CONFIGURATOR_REVISION),
-            ),
-            ("PRICE_ORACLE", W3_PRICE_ORACLE, None),
-        ] {
-            DegenbotDb::apply_contract_inserted_if_absent_on_conn(
-                &conn, market_id, name, address, revision,
-            )
-            .expect("contract row inserts");
-        }
-
-        // The span cursor.
-        forward::set_forward_cursor(&conn, market_id, span_from - 1, cursor_hash)
-            .expect("the Forward cursor triple stamps");
-
-        // The reserve assets (the GHO reserve carries the gho_link FK).
-        for reserve in reserves {
-            let (underlying_name, underlying_symbol, underlying_decimals) = if reserve.gho_link {
-                (Some("Gho Token"), Some("GHO"), Some(18))
-            } else {
-                (None, None, None)
-            };
-            let underlying_id = DegenbotDb::get_or_create_erc20_token_on_conn(
-                &conn,
-                1,
-                &reserve.underlying,
-                underlying_name,
-                underlying_symbol,
-                underlying_decimals,
-            )
-            .expect("underlying row inserts");
-            let a_token_id = DegenbotDb::get_or_create_erc20_token_on_conn(
-                &conn,
-                1,
-                &reserve.a_token,
-                None,
-                None,
-                None,
-            )
-            .expect("aToken row inserts");
-            let v_token_id = DegenbotDb::get_or_create_erc20_token_on_conn(
-                &conn,
-                1,
-                &reserve.v_token,
-                None,
-                None,
-                None,
-            )
-            .expect("vToken row inserts");
-            let gho_link = if reserve.gho_link {
-                Some(
-                    DegenbotDb::get_or_create_gho_token_on_conn(&conn, 1, &reserve.underlying)
-                        .expect("gho row inserts"),
-                )
-            } else {
-                None
-            };
-            DegenbotDb::apply_reserve_initialized_on_conn(
-                &conn,
-                market_id,
-                underlying_id,
-                a_token_id,
-                SEED_TOKEN_REVISION,
-                v_token_id,
-                SEED_TOKEN_REVISION,
-                None,
-                gho_link,
-            )
-            .expect("asset row inserts");
-        }
-        market_id
+        contracts: vec![
+            AaveContractSeed {
+                name: "POOL_ADDRESS_PROVIDER",
+                address: fixture_address(W3_ADDRESS_PROVIDER),
+                revision: None,
+            },
+            AaveContractSeed {
+                name: "POOL",
+                address: pool,
+                revision: Some(SEED_POOL_REVISION),
+            },
+            AaveContractSeed {
+                name: "POOL_CONFIGURATOR",
+                address: fixture_address(W3_CONFIGURATOR),
+                revision: Some(SEED_CONFIGURATOR_REVISION),
+            },
+            AaveContractSeed {
+                name: "PRICE_ORACLE",
+                address: fixture_address(W3_PRICE_ORACLE),
+                revision: None,
+            },
+        ],
+        cursor,
+        reserves: reserves.to_vec(),
     };
+    let market_id = AaveSeedWriter::open(&path)
+        .expect("seed db opens")
+        .seed(&seed)
+        .expect("the synthetic market seed commits");
     (path, market_id)
 }
 
@@ -656,16 +601,16 @@ fn scenario_spec(
 /// (`finalized`), so the ledger records the two reads the forward driver's
 /// authoritative ceiling check makes. Returns the recorder and the exact hash the
 /// seeded `Forward` claim names (the block below the first frame).
-fn scripted_recorder(driver: &mut ScratchDriver) -> (RecordingTransport, String) {
+fn scripted_recorder(driver: &mut ScratchDriver) -> (RecordingTransport, AaveForwardCursor) {
     let chain = driver.chain().clone();
-    let cursor_hash = degenbot_core::runtime::get_runtime()
-        .block_on(forward::forward_cursor_anchor(
-            &chain.as_alloy_provider(),
-            DEPLOY_BLOCK - 1,
-        ))
-        .expect("the scripted chain serves the block below its first frame")
-        .hash()
-        .to_string();
+    let cursor = AaveForwardCursor::at(
+        degenbot_core::runtime::get_runtime()
+            .block_on(forward::forward_cursor_anchor(
+                &chain.as_alloy_provider(),
+                DEPLOY_BLOCK - 1,
+            ))
+            .expect("the scripted chain serves the block below its first frame"),
+    );
     // The fixture chain states the window's ceiling itself: it serves `latest` at
     // its head and `finalized` one finality lag below, so advancing the head to the
     // span end plus that lag makes the span end exactly the ceiling the capture
@@ -674,7 +619,7 @@ fn scripted_recorder(driver: &mut ScratchDriver) -> (RecordingTransport, String)
         .advance_to(SPAN_TO + FINALITY_LAG)
         .expect("the served head advances to the window's ceiling");
     let recorder = RecordingTransport::new(chain.boxed());
-    (recorder, cursor_hash)
+    (recorder, cursor)
 }
 
 /// Run the REAL forward backfill over the recording transport, one chunk
@@ -776,22 +721,28 @@ fn generate_s1() -> ScenarioArtifacts {
     }
     // The recording run over the seeded harness DB (one chunk [1000..1002]).
     let dir = TempDir::new().expect("temp dir");
-    let reserves = |v_token: &str| {
-        vec![ReserveSeed {
-            underlying: W3_GHO.to_string(),
-            a_token: W3_ATOKEN.to_string(),
-            v_token: v_token.to_string(),
+    let reserves = |v_token: Address| {
+        vec![AaveReserveSeed {
+            underlying: fixture_address(W3_GHO),
+            a_token: fixture_address(W3_ATOKEN),
+            v_token,
+            a_token_revision: SEED_TOKEN_REVISION,
+            v_token_revision: SEED_TOKEN_REVISION,
             gho_link: true,
+            underlying_metadata: Some(Erc20SeedMetadata {
+                name: "Gho Token",
+                symbol: "GHO",
+                decimals: 18,
+            }),
         }]
     };
-    let (recorder, cursor_hash) = scripted_recorder(&mut driver);
+    let (recorder, cursor) = scripted_recorder(&mut driver);
     let (db_path, market_id) = seeded_db(
         dir.path(),
         "record.db",
-        &pool_actor.to_checksum(None),
-        &reserves(&v_token_actor.to_checksum(None)),
-        DEPLOY_BLOCK,
-        &cursor_hash,
+        pool_actor,
+        &reserves(v_token_actor),
+        cursor,
     );
     let provider = recorder.as_alloy_provider();
     let report = run_recorded_chunk(&db_path, market_id, provider);
@@ -809,14 +760,7 @@ fn generate_s1() -> ScenarioArtifacts {
     );
     let cassette_bytes = cassette.canonical_bytes().expect("canonical bytes");
     let (ledger, dump) = golden_pass(&cassette_bytes, |dir, file| {
-        seeded_db(
-            dir,
-            file,
-            &pool_actor.to_checksum(None),
-            &reserves(&v_token_actor.to_checksum(None)),
-            DEPLOY_BLOCK,
-            &cursor_hash,
-        )
+        seeded_db(dir, file, pool_actor, &reserves(v_token_actor), cursor)
     });
     ScenarioArtifacts {
         name,
@@ -873,30 +817,35 @@ fn generate_s2() -> ScenarioArtifacts {
     // two assets whose vTokens are the proxies — no GHO row, the discount
     // path is inert here).
     let dir = TempDir::new().expect("temp dir");
-    let reserves = |p1: &str, p2: &str| {
+    let reserves = |p1: Address, p2: Address| {
         vec![
-            ReserveSeed {
-                underlying: W3_S2_UNDERLYING_1.to_string(),
-                a_token: W3_S2_ATOKEN_1.to_string(),
-                v_token: p1.to_string(),
+            AaveReserveSeed {
+                underlying: fixture_address(W3_S2_UNDERLYING_1),
+                a_token: fixture_address(W3_S2_ATOKEN_1),
+                v_token: p1,
+                a_token_revision: SEED_TOKEN_REVISION,
+                v_token_revision: SEED_TOKEN_REVISION,
                 gho_link: false,
+                underlying_metadata: None,
             },
-            ReserveSeed {
-                underlying: W3_S2_UNDERLYING_2.to_string(),
-                a_token: W3_S2_ATOKEN_2.to_string(),
-                v_token: p2.to_string(),
+            AaveReserveSeed {
+                underlying: fixture_address(W3_S2_UNDERLYING_2),
+                a_token: fixture_address(W3_S2_ATOKEN_2),
+                v_token: p2,
+                a_token_revision: SEED_TOKEN_REVISION,
+                v_token_revision: SEED_TOKEN_REVISION,
                 gho_link: false,
+                underlying_metadata: None,
             },
         ]
     };
-    let (recorder, cursor_hash) = scripted_recorder(&mut driver);
+    let (recorder, cursor) = scripted_recorder(&mut driver);
     let (db_path, market_id) = seeded_db(
         dir.path(),
         "record.db",
-        W3_S2_POOL,
-        &reserves(&proxy_1.to_checksum(None), &proxy_2.to_checksum(None)),
-        DEPLOY_BLOCK,
-        &cursor_hash,
+        fixture_address(W3_S2_POOL),
+        &reserves(proxy_1, proxy_2),
+        cursor,
     );
     let provider = recorder.as_alloy_provider();
     let report = run_recorded_chunk(&db_path, market_id, provider);
@@ -917,10 +866,9 @@ fn generate_s2() -> ScenarioArtifacts {
         seeded_db(
             dir,
             file,
-            W3_S2_POOL,
-            &reserves(&proxy_1.to_checksum(None), &proxy_2.to_checksum(None)),
-            DEPLOY_BLOCK,
-            &cursor_hash,
+            fixture_address(W3_S2_POOL),
+            &reserves(proxy_1, proxy_2),
+            cursor,
         )
     });
     ScenarioArtifacts {
@@ -981,22 +929,28 @@ fn generate_s3() -> ScenarioArtifacts {
 
     // The recording run over the seeded harness DB (one chunk [1000..1002]).
     let dir = TempDir::new().expect("temp dir");
-    let reserves = |v_token: &str| {
-        vec![ReserveSeed {
-            underlying: W3_GHO.to_string(),
-            a_token: W3_ATOKEN.to_string(),
-            v_token: v_token.to_string(),
+    let reserves = |v_token: Address| {
+        vec![AaveReserveSeed {
+            underlying: fixture_address(W3_GHO),
+            a_token: fixture_address(W3_ATOKEN),
+            v_token,
+            a_token_revision: SEED_TOKEN_REVISION,
+            v_token_revision: SEED_TOKEN_REVISION,
             gho_link: true,
+            underlying_metadata: Some(Erc20SeedMetadata {
+                name: "Gho Token",
+                symbol: "GHO",
+                decimals: 18,
+            }),
         }]
     };
-    let (recorder, cursor_hash) = scripted_recorder(&mut driver);
+    let (recorder, cursor) = scripted_recorder(&mut driver);
     let (db_path, market_id) = seeded_db(
         dir.path(),
         "record.db",
-        &pool_actor.to_checksum(None),
-        &reserves(&v_token_actor.to_checksum(None)),
-        DEPLOY_BLOCK,
-        &cursor_hash,
+        pool_actor,
+        &reserves(v_token_actor),
+        cursor,
     );
     let provider = recorder.as_alloy_provider();
     let report = run_recorded_chunk(&db_path, market_id, provider);
@@ -1018,14 +972,7 @@ fn generate_s3() -> ScenarioArtifacts {
     );
     let cassette_bytes = cassette.canonical_bytes().expect("canonical bytes");
     let (ledger, dump) = golden_pass(&cassette_bytes, |dir, file| {
-        seeded_db(
-            dir,
-            file,
-            &pool_actor.to_checksum(None),
-            &reserves(&v_token_actor.to_checksum(None)),
-            DEPLOY_BLOCK,
-            &cursor_hash,
-        )
+        seeded_db(dir, file, pool_actor, &reserves(v_token_actor), cursor)
     });
     ScenarioArtifacts {
         name,
