@@ -61,8 +61,8 @@ pub use lifecycle::{
     Machine, Mode, PendingAction, RecordOrigin, StopReason, TerminalDisposition,
 };
 pub use pool_backfill::{
-    PoolBackfillChunkTx, PoolBackfillWriter, PoolChunkEvidence, PoolCommittedChunk, PoolCursor,
-    PoolScope,
+    run_pool_chunk, PoolBackfillChunkTx, PoolBackfillWriter, PoolChunkCompletion, PoolChunkError,
+    PoolChunkEvidence, PoolCommittedChunk, PoolCursor, PoolScope,
 };
 pub use registry::{
     Acknowledge, ClearAck, ContinuousObservation, DiagnosticWrite, EvidenceUsage, RefusedRequest,

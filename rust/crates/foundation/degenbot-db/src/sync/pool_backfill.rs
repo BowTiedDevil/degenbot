@@ -26,17 +26,24 @@
 //! The relational apply is a parameter of the commit, never a method of its own,
 //! so the driver's delta semantics reach the database only through a chunk that
 //! also moves every cursor, every mirror, and every fence it names.
+//!
+//! [`run_pool_chunk`] is the one-scope runner a shell uses when its own request
+//! IS one forward chunk: it acquires one exchange's fence and run, commits one
+//! chunk, and records the run's terminal outcome before the fence is released,
+//! so an admitted run is never abandoned. The multi-scope acquire/chunk/commit
+//! form above stays the native driver's loop.
 
 use std::path::Path;
 
 use rusqlite::{named_params, params, Connection, OptionalExtension};
 
+use crate::connection::DegenbotDb;
 use crate::error::DbError;
 use crate::sync::backfill::BackfillCommitError;
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
 use crate::sync::fence::ProjectionWriterGuard;
 use crate::sync::identity::{ProjectionFamily, ProjectionId};
-use crate::sync::lifecycle::{CursorOrigin, Lifecycle, Mode};
+use crate::sync::lifecycle::{CursorOrigin, Lifecycle, Mode, StopReason};
 use crate::sync::registry::{
     RunOutcome, RunRecord, RunRegistry, RunStart, StartedRun, StatusUpdate,
 };
@@ -380,6 +387,187 @@ impl PoolBackfillWriter {
         now_ms: i64,
     ) -> Result<Vec<RunRecord>, SyncError> {
         self.registry.stop(conn, &self.run, outcome, now_ms)
+    }
+}
+
+/// What one completed one-scope chunk run left behind: the committed chunk and
+/// the terminal records its stop wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolChunkCompletion {
+    committed: PoolCommittedChunk,
+    records: Vec<RunRecord>,
+}
+
+impl PoolChunkCompletion {
+    /// The committed chunk: every scope's new authoritative cursor and the
+    /// registry records that mirror them.
+    #[must_use]
+    pub const fn chunk(&self) -> &PoolCommittedChunk {
+        &self.committed
+    }
+
+    /// The terminal records the run's stop wrote.
+    #[must_use]
+    pub fn records(&self) -> &[RunRecord] {
+        &self.records
+    }
+}
+
+/// Why one one-scope chunk run failed.
+///
+/// Every variant but [`Self::Sync`] describes a run that had already been
+/// admitted, and the two admitted variants state opposite things about its
+/// terminal record: [`Self::Commit`] means the refusal was recorded first, while
+/// [`Self::Stop`] means the terminal write was attempted and failed, so the run's
+/// outcome is unrecorded and its record may still read as active.
+#[derive(Debug)]
+pub enum PoolChunkError<E> {
+    /// The acquisition refused the run before it was admitted: the handle does
+    /// not name the projection's database, the fence is held elsewhere, or the
+    /// registry declined. Admission is all-or-nothing, so no record is left
+    /// active and no terminal outcome is owed.
+    Sync(SyncError),
+
+    /// The admitted run's chunk was refused: a chunk validation, a cursor,
+    /// fence, or registry refusal, or the apply's own failure. The chunk's
+    /// transaction rolled back, and the run recorded `InternalFailure` carrying
+    /// this error's text before releasing its fence.
+    Commit {
+        /// The capability's or the apply's own refusal.
+        attempt: Box<BackfillCommitError<E>>,
+    },
+
+    /// The terminal write failed, so the run's outcome is unrecorded — not
+    /// recorded-failed: a committed chunk leaves its rows and cursor landed with
+    /// no `TargetComplete` beside them. `attempt` is the chunk's own refusal when
+    /// the chunk failed too, so neither half is lost.
+    Stop {
+        /// The chunk's refusal, when it failed before the stop did.
+        attempt: Option<Box<BackfillCommitError<E>>>,
+        /// The terminal record's own refusal.
+        stop: SyncError,
+    },
+}
+
+impl<E> PoolChunkError<E> {
+    /// The chunk's own refusal, when the chunk failed.
+    #[must_use]
+    pub fn attempt(&self) -> Option<&BackfillCommitError<E>> {
+        match self {
+            Self::Sync(_) => None,
+            Self::Commit { attempt } => Some(attempt),
+            Self::Stop { attempt, .. } => attempt.as_deref(),
+        }
+    }
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for PoolChunkError<E> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Sync(error) => error.fmt(formatter),
+            Self::Commit { attempt } => attempt.fmt(formatter),
+            Self::Stop {
+                attempt: None,
+                stop,
+            } => write!(
+                formatter,
+                "the committed chunk's terminal record failed: {stop}"
+            ),
+            Self::Stop {
+                attempt: Some(attempt),
+                stop,
+            } => write!(
+                formatter,
+                "{attempt} (and its terminal record failed: {stop})"
+            ),
+        }
+    }
+}
+
+impl<E> From<SyncError> for PoolChunkError<E> {
+    fn from(error: SyncError) -> Self {
+        Self::Sync(error)
+    }
+}
+
+impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for PoolChunkError<E> {}
+
+/// Run ONE pool-exchange chunk through the typed capability: acquire that
+/// exchange's fence, its run, and its authoritative cursor, commit the caller's
+/// relational apply with the cursor in one transaction, and record the run's
+/// terminal outcome before the fence is released.
+///
+/// This is the door a shell uses when its own request IS one forward chunk: the
+/// rows it decoded and the range end it reached cannot land separately. The
+/// multi-scope [`PoolBackfillWriter`] form stays the native driver's loop;
+/// nothing here changes what acquire, chunk, and commit mean.
+///
+/// # Errors
+///
+/// [`PoolChunkError::Sync`] when the handle, the fence, or the registry refuses
+/// the run outright; [`PoolChunkError::Commit`] when the admitted run's chunk is
+/// refused, with `InternalFailure` and the refusal's text already recorded; and
+/// [`PoolChunkError::Stop`] when the terminal write itself fails — a chunk that
+/// already committed stays committed, with no terminal outcome beside it.
+pub fn run_pool_chunk<F, E>(
+    db: &DegenbotDb,
+    projection: &ProjectionId,
+    evidence: PoolChunkEvidence,
+    request: &RunStart,
+    apply: F,
+) -> Result<PoolChunkCompletion, PoolChunkError<E>>
+where
+    F: FnOnce(&Connection) -> Result<(), E>,
+    E: std::fmt::Display,
+{
+    let database = db.main_database_file().ok_or_else(|| {
+        PoolChunkError::Sync(SyncError::Db(DbError::Decode(
+            "a pool chunk run needs a file-backed database: its fence names a path".to_string(),
+        )))
+    })?;
+    let guarded = crate::ops::canonical_database_path(&database).map_err(SyncError::from)?;
+    if guarded != projection.database() {
+        return Err(PoolChunkError::Sync(SyncError::DatabaseMismatch {
+            subject: "the open handle".to_string(),
+            database: guarded.display().to_string(),
+            registry: projection.database().display().to_string(),
+        }));
+    }
+    let registry = RunRegistry::new(projection.database())?;
+    let guard =
+        ProjectionWriterGuard::acquire(projection.database(), std::slice::from_ref(projection))?;
+    let mut writer = {
+        let mut conn = db.lock();
+        PoolBackfillWriter::acquire(&mut conn, &registry, guard, request)?
+    };
+    let mut conn = db.lock();
+    let attempt = match writer.chunk(evidence) {
+        Ok(chunk) => chunk.commit_with(&mut conn, apply, request.now_ms),
+        Err(error) => Err(BackfillCommitError::Sync(error)),
+    };
+    let terminal = RunOutcome {
+        reason: if attempt.is_ok() {
+            StopReason::TargetComplete
+        } else {
+            StopReason::InternalFailure
+        },
+        last_error: attempt.as_ref().err().map(ToString::to_string),
+    };
+    let stopped = writer.stop(&mut conn, terminal, request.now_ms);
+    drop(conn);
+    match (attempt, stopped) {
+        (Ok(committed), Ok(records)) => Ok(PoolChunkCompletion { committed, records }),
+        (Ok(_), Err(stop)) => Err(PoolChunkError::Stop {
+            attempt: None,
+            stop,
+        }),
+        (Err(attempt), Ok(_)) => Err(PoolChunkError::Commit {
+            attempt: Box::new(attempt),
+        }),
+        (Err(attempt), Err(stop)) => Err(PoolChunkError::Stop {
+            attempt: Some(Box::new(attempt)),
+            stop,
+        }),
     }
 }
 

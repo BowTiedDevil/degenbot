@@ -24,14 +24,14 @@ import pytest
 
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.db import DatabaseSnapshot as EngineSnapshot
-from degenbot.db import (
-    db_set_exchange_last_update_block,
-    db_upsert_exchange,
-    db_upsert_v3_pools,
-)
+from degenbot.db import db_apply_v3_pool_chunk
 from degenbot.uniswap.v3_snapshot import DatabaseSnapshot as V3DatabaseSnapshot
 from degenbot.uniswap.v4_snapshot import DatabaseSnapshot as V4DatabaseSnapshot
-from tests.helpers.database import seed_liquidity_positions, sqlite_connection
+from tests.helpers.database import (
+    seed_active_exchange,
+    seed_liquidity_positions,
+    sqlite_connection,
+)
 from tests.helpers.fake_head_node import FakeHeadNode
 from tests.helpers.seam import V3PoolRowInput
 
@@ -270,17 +270,24 @@ SECOND_POOL_BLOCK = 5_000
 
 @pytest.fixture
 def two_pool_database(tmp_path: pathlib.Path) -> pathlib.Path:
-    """Two V3 pools at different update blocks under one exchange stamp."""
+    """Two V3 pools at different update blocks, landed as one backfill chunk.
+
+    The exchange marker is the chunk's terminal block: the rows and the range end
+    commit together, so the pool rows cannot outlive a refused chunk.
+    """
     database_path = tmp_path / "two_pools.sqlite3"
-    exchange = db_upsert_exchange(str(database_path), CHAIN, "uniswap_v3", FACTORY_ADDRESS, None)
-    db_set_exchange_last_update_block(str(database_path), CHAIN, exchange.id, EXCHANGE_BLOCK)
-    db_upsert_v3_pools(
-        str(database_path),
-        CHAIN,
-        "uniswap_v3",
-        exchange.id,
-        10000,
-        [
+    exchange = seed_active_exchange(
+        database_path, chain_id=CHAIN, name="uniswap_v3", factory=FACTORY_ADDRESS
+    )
+    db_apply_v3_pool_chunk(
+        database_path=str(database_path),
+        chain_id=CHAIN,
+        kind="uniswap_v3",
+        exchange_id=exchange.id,
+        fee_denominator=10000,
+        first_block=1,
+        terminal_block=EXCHANGE_BLOCK,
+        rows=[
             V3PoolRowInput(FIRST_POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60),
             V3PoolRowInput(SECOND_POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60),
         ],
@@ -371,17 +378,18 @@ class TestPerPoolUpdateBlock:
             (CHAIN, 100, 1_000, [(-120, 10**18, 10**18), (120, -(10**18), 10**18)]),
             (other_chain, 700, 5_000, [(-60, 10**17, 10**17), (60, -(10**17), 10**17)]),
         ):
-            exchange = db_upsert_exchange(
-                str(database_path), chain, "uniswap_v3", FACTORY_ADDRESS, None
+            exchange = seed_active_exchange(
+                database_path, chain_id=chain, name="uniswap_v3", factory=FACTORY_ADDRESS
             )
-            db_set_exchange_last_update_block(str(database_path), chain, exchange.id, factory_block)
-            db_upsert_v3_pools(
-                str(database_path),
-                chain,
-                "uniswap_v3",
-                exchange.id,
-                10000,
-                [V3PoolRowInput(FIRST_POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60)],
+            db_apply_v3_pool_chunk(
+                database_path=str(database_path),
+                chain_id=chain,
+                kind="uniswap_v3",
+                exchange_id=exchange.id,
+                fee_denominator=10000,
+                first_block=1,
+                terminal_block=factory_block,
+                rows=[V3PoolRowInput(FIRST_POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60)],
             )
             seed_liquidity_positions(
                 database_path,
@@ -414,17 +422,18 @@ class TestPerPoolUpdateBlock:
     ) -> None:
         """A pool whose own row carries no stamp reports None, never a global block."""
         database_path = tmp_path / "unstamped.sqlite3"
-        exchange = db_upsert_exchange(
-            str(database_path), CHAIN, "uniswap_v3", FACTORY_ADDRESS, None
+        exchange = seed_active_exchange(
+            database_path, chain_id=CHAIN, name="uniswap_v3", factory=FACTORY_ADDRESS
         )
-        db_set_exchange_last_update_block(str(database_path), CHAIN, exchange.id, EXCHANGE_BLOCK)
-        db_upsert_v3_pools(
-            str(database_path),
-            CHAIN,
-            "uniswap_v3",
-            exchange.id,
-            10000,
-            [V3PoolRowInput(FIRST_POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60)],
+        db_apply_v3_pool_chunk(
+            database_path=str(database_path),
+            chain_id=CHAIN,
+            kind="uniswap_v3",
+            exchange_id=exchange.id,
+            fee_denominator=10000,
+            first_block=1,
+            terminal_block=EXCHANGE_BLOCK,
+            rows=[V3PoolRowInput(FIRST_POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60)],
         )
         seed_liquidity_positions(
             database_path,

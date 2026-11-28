@@ -17,6 +17,12 @@ core crate; the ``db_`` prefix is retained on the submodule names (unlike
 the math submodules which dropped their prefix) because ``db_`` is a clear
 functional namespace marker for the ~45 database operations.
 
+Pool creation and cursor advancement reach the database as ONE atomic backfill
+chunk per request (``db_apply_v*_pool_chunk`` / ``db_advance_pool_cursor``):
+the rows a ``PoolCreated`` batch decoded and the range end it reached commit or
+roll back together, through the same ``PoolBackfillWriter`` capability the
+native pool updater uses (ADR-111 D3/D4, ADR-112 D5/D6).
+
 The classes are ADR-005 ``Py*`` aliases / ``*Row``/``*RowInput`` types.
 
 This is the sole Python database mirror: it owns the Rust-backed row types and
@@ -37,19 +43,19 @@ from degenbot._ffi.db import (
     PoolManagerRow,
     UserPositionSummary,
     analyze_aave_user_position,
+    db_advance_pool_cursor,
+    db_apply_v2_pool_chunk,
+    db_apply_v3_pool_chunk,
+    db_apply_v4_pool_chunk,
     db_backup_database,
     db_compact_database,
     db_heal_database,
     db_inspect_schema_state,
     db_schema_version,
     db_set_exchange_active,
-    db_set_exchange_last_update_block,
     db_upgrade_database,
     db_upsert_exchange,
     db_upsert_pool_manager,
-    db_upsert_v2_pools,
-    db_upsert_v3_pools,
-    db_upsert_v4_pools,
 )
 
 __all__ = [
@@ -65,17 +71,17 @@ __all__ = [
     "PoolManagerRow",
     "UserPositionSummary",
     "analyze_aave_user_position",
+    "db_advance_pool_cursor",
+    "db_apply_v2_pool_chunk",
+    "db_apply_v3_pool_chunk",
+    "db_apply_v4_pool_chunk",
     "db_backup_database",
     "db_compact_database",
     "db_heal_database",
     "db_inspect_schema_state",
     "db_schema_version",
     "db_set_exchange_active",
-    "db_set_exchange_last_update_block",
     "db_upgrade_database",
     "db_upsert_exchange",
     "db_upsert_pool_manager",
-    "db_upsert_v2_pools",
-    "db_upsert_v3_pools",
-    "db_upsert_v4_pools",
 ]

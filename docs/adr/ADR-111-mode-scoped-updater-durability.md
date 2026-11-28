@@ -1,7 +1,7 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a-M1.7f; the remaining M1.7 fixture-tool conversion and M1.8, and M2, pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7f `CGV5KF`.) Builds on
+**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a-M1.7g; the remaining M1.7 exchange-configuration and fixture/bench writers, and M1.8, and M2, pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7g `BQMZ3Y`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
@@ -19,11 +19,16 @@ capability, and pool strategy policy. **M1.7** has landed its observation-provid
 (M1.7a), its typed maintenance and backup guards (M1.7b), its guarded `clear-updater` path
 (M1.7c), its Aave position-read conversion to policy-marked `Observe` sessions with typed
 market and account aggregates (M1.7d), its pool-snapshot conversion to the read-only
-chain-family session with per-pool and chain aggregates (M1.7e), and its conversion of the
+chain-family session with per-pool and chain aggregates (M1.7e), its conversion of the
 remaining PyO3 row reads to one owned observation-backed `DatabaseChainReader` over chain-scoped
-session doors, the seven free raw-read functions retired (M1.7f). What remains of milestone one:
-the rest of **M1.7** converts the fixture, example, and bench writers; **M1.8** deletes the raw
-production API and closes the milestone-one gates.
+session doors, the seven free raw-read functions retired (M1.7f), and its conversion of Python
+pool creation and cursor advancement to atomic backfill chunks (M1.7g): one request is one forward
+chunk through `PoolBackfillWriter`, the rows a `PoolCreated` batch decoded and the range end it
+reached commit or roll back together, an empty batch advances through an empty chunk rather than
+returning without moving, and the raw pool-upsert and standalone exchange-stamp doors are retired
+with no shims. What remains of milestone one: the rest of **M1.7** converts the exchange and
+pool-manager configuration writers, the fixture tools its cards name, and the facade benches;
+**M1.8** deletes the raw production API and closes the milestone-one gates.
 
 Continuous sync is the only part of this record outside milestone one: D5 (exact one-block
 progress with bounded evidence), D6 (recovery evidence bounded by the finalized watermark), the

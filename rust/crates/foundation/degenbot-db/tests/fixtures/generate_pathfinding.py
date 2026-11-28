@@ -10,14 +10,13 @@ from contextlib import closing
 
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.db import (
-    db_upgrade_database,
+    db_apply_v2_pool_chunk,
+    db_apply_v3_pool_chunk,
+    db_apply_v4_pool_chunk,
     db_set_exchange_active,
-    db_set_exchange_last_update_block,
+    db_upgrade_database,
     db_upsert_exchange,
     db_upsert_pool_manager,
-    db_upsert_v2_pools,
-    db_upsert_v3_pools,
-    db_upsert_v4_pools,
 )
 from degenbot.pathfinding import PoolKind, build_path_graph
 from degenbot.updater import V2PoolRowInput, V3PoolRowInput, V4PoolRowInput
@@ -44,6 +43,20 @@ def _addr(value: str) -> str:
     return get_checksum_address(value)
 
 
+def _seed_exchange(name: str, factory: str) -> int:
+    """Get-or-create + activate an exchange row at its cold-boot cursor."""
+    exchange = db_upsert_exchange(str(DB_PATH), CHAIN, name, factory, None)
+    db_set_exchange_active(str(DB_PATH), exchange_id=exchange.id, active=True)
+    with closing(sqlite3.connect(DB_PATH)) as connection:
+        connection.execute(
+            "UPDATE exchanges SET cursor_origin = 'cold_boot', last_update_block = NULL "
+            "WHERE id = ?",
+            (exchange.id,),
+        )
+        connection.commit()
+    return exchange.id
+
+
 def _build_db() -> None:
     for suffix in ("", "-wal", "-shm"):
         DB_PATH.with_name(DB_PATH.name + suffix).unlink(missing_ok=True)
@@ -54,17 +67,16 @@ def _build_db() -> None:
         ("uniswap_v3", V3_FACTORY, 11_000_000),
         ("uniswap_v4", V4_FACTORY, 12_000_000),
     ):
-        exchange = db_upsert_exchange(str(DB_PATH), CHAIN, name, factory, None)
-        db_set_exchange_active(str(DB_PATH), exchange_id=exchange.id, active=True)
-        db_set_exchange_last_update_block(str(DB_PATH), CHAIN, exchange.id, block)
-        exchanges[name] = exchange
+        exchanges[name] = (_seed_exchange(name, factory), block)
 
-    db_upsert_v2_pools(
+    db_apply_v2_pool_chunk(
         str(DB_PATH),
         CHAIN,
         "uniswap_v2",
-        exchanges["uniswap_v2"].id,
+        exchanges["uniswap_v2"][0],
         10_000,
+        1,
+        exchanges["uniswap_v2"][1],
         [
             V2PoolRowInput(_addr("0xAaAa000000000000000000000000000000000001"), WETH, USDC, 30, 30),
             V2PoolRowInput(_addr("0xAaAa000000000000000000000000000000000002"), WETH, USDT, 30, 30),
@@ -72,12 +84,14 @@ def _build_db() -> None:
             V2PoolRowInput(_addr("0xAaAa000000000000000000000000000000000004"), WETH, DEAD, 30, 30),
         ],
     )
-    db_upsert_v3_pools(
+    db_apply_v3_pool_chunk(
         str(DB_PATH),
         CHAIN,
         "uniswap_v3",
-        exchanges["uniswap_v3"].id,
+        exchanges["uniswap_v3"][0],
         1000,
+        1,
+        exchanges["uniswap_v3"][1],
         [
             V3PoolRowInput(_addr("0xBbBb000000000000000000000000000000000005"), USDC, DAI, 3, 60),
             V3PoolRowInput(_addr("0xBbBb000000000000000000000000000000000006"), USDT, DAI, 3, 60),
@@ -90,13 +104,16 @@ def _build_db() -> None:
         CHAIN,
         "uniswap_v4",
         _addr("0x0000000000000000000000000000000000000001"),
-        exchanges["uniswap_v4"].id,
+        exchanges["uniswap_v4"][0],
     )
-    db_upsert_v4_pools(
+    db_apply_v4_pool_chunk(
         str(DB_PATH),
         CHAIN,
+        exchanges["uniswap_v4"][0],
         V4_MANAGER,
         1000,
+        1,
+        exchanges["uniswap_v4"][1],
         [
             V4PoolRowInput("0x" + "11" * 32, ZERO, WETH, USDC, 3, 60),
             V4PoolRowInput("0x" + "22" * 32, ZERO, USDT, DAI, 3, 60),

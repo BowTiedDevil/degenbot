@@ -11,13 +11,10 @@ from collections.abc import Callable, Iterator
 
 import pytest
 
-from degenbot.db import (
-    db_set_exchange_last_update_block,
-    db_upgrade_database,
-    db_upsert_exchange,
-)
+from degenbot.db import db_advance_pool_cursor, db_upgrade_database, db_upsert_exchange
 from degenbot.uniswap.v3_snapshot import DatabaseSnapshot as V3DatabaseSnapshot
 from degenbot.uniswap.v4_snapshot import DatabaseSnapshot as V4DatabaseSnapshot
+from tests.helpers.database import seed_active_exchange
 from tests.helpers.fake_head_node import FakeHeadNode
 
 CHAIN = 1
@@ -41,19 +38,25 @@ def governed(governed_holder: Callable[[dict[str, str]], None], node: FakeHeadNo
 
 
 def _create_database_with_exchange(db_path: pathlib.Path) -> None:
+    """Create the exchange and advance its cursor to ``EXCHANGE_BLOCK``.
+
+    The advance is an empty backfill chunk: the range carried no pool rows, and
+    the exchange still moves to the range end through the same capability a run
+    with rows uses.
+    """
     db_upgrade_database(str(db_path))
-    exchange = db_upsert_exchange(
-        database_path=str(db_path),
+    exchange_id = seed_active_exchange(
+        db_path,
         chain_id=CHAIN,
         name="uniswap_v3",
         factory="0x1F98431c8aD98523631AE4a59f267346ea31F984",
-        deployer=None,
-    )
-    db_set_exchange_last_update_block(
+    ).id
+    db_advance_pool_cursor(
         database_path=str(db_path),
         chain_id=CHAIN,
-        exchange_id=exchange.id,
-        block=EXCHANGE_BLOCK,
+        exchange_id=exchange_id,
+        first_block=1,
+        terminal_block=EXCHANGE_BLOCK,
     )
 
 

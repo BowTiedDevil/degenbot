@@ -13,12 +13,12 @@ use std::time::Duration;
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
-use super::{PoolBackfillWriter, PoolChunkEvidence};
+use super::{run_pool_chunk, PoolBackfillWriter, PoolChunkError, PoolChunkEvidence};
 use crate::sync::backfill::BackfillCommitError;
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
 use crate::sync::lifecycle::{CursorOrigin, Lifecycle, Mode, StopReason};
 use crate::sync::registry::{RunOutcome, RunRecord, RunRegistry, RunStart, StatusUpdate};
-use crate::sync::{ProjectionId, ProjectionWriterGuard, TerminalDisposition};
+use crate::sync::{probe, FenceProbe, ProjectionId, ProjectionWriterGuard, TerminalDisposition};
 use crate::DbError;
 
 const CHAIN: i64 = 1;
@@ -1455,4 +1455,407 @@ fn the_typed_commit_error_states_the_half_that_failed() {
     assert_eq!(apply.to_string(), "diverged at 810");
     let sync: BackfillCommitError<&str> = BackfillCommitError::Sync(SyncError::NoScopes);
     assert_eq!(sync.to_string(), SyncError::NoScopes.to_string());
+}
+
+fn handle(db: &Path) -> crate::DegenbotDb {
+    let (db, _state) = crate::DegenbotDb::open_for_writes(db).unwrap();
+    db
+}
+
+fn token_rows(conn: &Connection) -> String {
+    digest(conn, "SELECT * FROM erc20_tokens ORDER BY id")
+}
+
+const ONE_SCOPE: i64 = 1;
+
+#[test]
+fn one_scope_chunk_commits_its_rows_and_cursor_together() {
+    let dir = TempDir::new().unwrap();
+    let (db, conn) = fresh(dir.path());
+    cold_boot(&conn, ONE_SCOPE);
+    let handle = handle(&db);
+    let projection = exchange(&db, ONE_SCOPE);
+
+    let completion = run_pool_chunk(
+        &handle,
+        &projection,
+        PoolChunkEvidence::new(900).starting(projection.clone(), 1),
+        &request(1_000),
+        |transaction| {
+            apply_token(transaction, 7);
+            Ok::<(), DbError>(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        exchange_row(&conn, ONE_SCOPE),
+        (chain_column(), Some(900), Some("forward".to_string())),
+        "the rows and the range end land in one chunk"
+    );
+    assert!(!token_rows(&conn).is_empty(), "the apply's rows committed");
+    assert_eq!(
+        completion.chunk().cursor(&projection).unwrap().height(),
+        Some(900)
+    );
+    let terminal = &completion.records()[0];
+    assert_eq!(terminal.lifecycle, Lifecycle::Stopped);
+    assert_eq!(terminal.stop_reason, Some(StopReason::TargetComplete));
+    assert_eq!(terminal.disposition, TerminalDisposition::Clean);
+    assert!(
+        matches!(probe(&projection.lock_path()).unwrap(), FenceProbe::Free(_)),
+        "a stopped run releases its fence"
+    );
+}
+
+#[test]
+fn an_empty_chunk_advances_the_cursor_alone() {
+    let dir = TempDir::new().unwrap();
+    let (db, conn) = fresh(dir.path());
+    cold_boot(&conn, ONE_SCOPE);
+    let handle = handle(&db);
+    let projection = exchange(&db, ONE_SCOPE);
+
+    run_pool_chunk(
+        &handle,
+        &projection,
+        PoolChunkEvidence::new(900).starting(projection.clone(), 1),
+        &request(1_000),
+        |_transaction| Ok::<(), DbError>(()),
+    )
+    .unwrap();
+
+    assert_eq!(
+        exchange_row(&conn, ONE_SCOPE),
+        (chain_column(), Some(900), Some("forward".to_string()))
+    );
+    assert_eq!(token_rows(&conn), "", "an empty chunk writes no rows");
+}
+
+#[test]
+fn a_refused_apply_rolls_every_row_back_and_records_the_failure() {
+    let dir = TempDir::new().unwrap();
+    let (db, conn) = fresh(dir.path());
+    cold_boot(&conn, ONE_SCOPE);
+    let handle = handle(&db);
+    let projection = exchange(&db, ONE_SCOPE);
+    let before = exchange_row(&conn, ONE_SCOPE);
+    let refusal = DbError::Decode("the driver refused the chunk".to_string());
+    let stated = refusal.to_string();
+
+    let failure = run_pool_chunk(
+        &handle,
+        &projection,
+        PoolChunkEvidence::new(900).starting(projection.clone(), 1),
+        &request(1_000),
+        |transaction| {
+            apply_token(transaction, 7);
+            Err::<(), DbError>(refusal)
+        },
+    )
+    .unwrap_err();
+
+    assert!(matches!(failure, PoolChunkError::Commit { .. }));
+    assert_eq!(failure.to_string(), stated);
+    assert_eq!(token_rows(&conn), "", "the apply's rows rolled back");
+    assert_eq!(
+        exchange_row(&conn, ONE_SCOPE),
+        before,
+        "the cursor stayed put"
+    );
+    let record = record(&registry(&db), &conn, &db, &projection);
+    assert_eq!(record.lifecycle, Lifecycle::Failed);
+    assert_eq!(record.stop_reason, Some(StopReason::InternalFailure));
+    assert_eq!(
+        record.disposition,
+        TerminalDisposition::InterventionRequired
+    );
+    assert_eq!(
+        record.last_error.as_deref(),
+        Some(stated.as_str()),
+        "the terminal record carries the original error text"
+    );
+    assert!(
+        matches!(probe(&projection.lock_path()).unwrap(), FenceProbe::Free(_)),
+        "no active run is abandoned with its fence released"
+    );
+}
+
+#[test]
+fn a_refused_chunk_validation_records_its_terminal_outcome() {
+    let dir = TempDir::new().unwrap();
+    let (db, conn) = fresh(dir.path());
+    forward(&conn, ONE_SCOPE, 500);
+    let handle = handle(&db);
+    let projection = exchange(&db, ONE_SCOPE);
+    let applied = Cell::new(false);
+
+    let failure = run_pool_chunk(
+        &handle,
+        &projection,
+        PoolChunkEvidence::new(500).starting(projection.clone(), 499),
+        &request(1_000),
+        |_transaction| {
+            applied.set(true);
+            Ok::<(), DbError>(())
+        },
+    )
+    .unwrap_err();
+
+    assert!(!applied.get(), "a refused chunk never reaches the apply");
+    match failure.attempt() {
+        Some(BackfillCommitError::Sync(SyncError::Refused {
+            refusal: ChunkRefusal::AlreadyAdvanced { terminal, stored },
+            ..
+        })) => assert_eq!((*terminal, *stored), (500, 500)),
+        other => panic!("a validation refusal must be its own typed refusal, got {other:?}"),
+    }
+    assert_eq!(
+        exchange_row(&conn, ONE_SCOPE),
+        (chain_column(), Some(500), Some("forward".to_string()))
+    );
+    let record = record(&registry(&db), &conn, &db, &projection);
+    assert_eq!(record.stop_reason, Some(StopReason::InternalFailure));
+    assert!(
+        record
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("at or below the stored cursor")),
+        "the refusal's own words reach the record, got {:?}",
+        record.last_error
+    );
+}
+
+#[test]
+fn a_second_forward_chunk_runs_after_a_clean_one() {
+    let dir = TempDir::new().unwrap();
+    let (db, conn) = fresh(dir.path());
+    cold_boot(&conn, ONE_SCOPE);
+    let handle = handle(&db);
+    let projection = exchange(&db, ONE_SCOPE);
+
+    run_pool_chunk(
+        &handle,
+        &projection,
+        PoolChunkEvidence::new(10).starting(projection.clone(), 1),
+        &request(1_000),
+        |transaction| {
+            apply_token(transaction, 7);
+            Ok::<(), DbError>(())
+        },
+    )
+    .unwrap();
+    let second = run_pool_chunk(
+        &handle,
+        &projection,
+        PoolChunkEvidence::new(20).starting(projection.clone(), 11),
+        &request(2_000),
+        |transaction| {
+            apply_token(transaction, 8);
+            Ok::<(), DbError>(())
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        exchange_row(&conn, ONE_SCOPE),
+        (chain_column(), Some(20), Some("forward".to_string()))
+    );
+    assert_eq!(
+        second.records()[0].stop_reason,
+        Some(StopReason::TargetComplete)
+    );
+    assert_eq!(
+        token_rows(&conn).lines().count(),
+        2,
+        "both chunks' rows are present"
+    );
+}
+
+#[test]
+fn a_non_file_handle_is_refused_before_any_fence() {
+    let dir = TempDir::new().unwrap();
+    let (memory, _state) = crate::DegenbotDb::open_in_memory_for_writes().unwrap();
+    let projection = exchange(dir.path(), ONE_SCOPE);
+
+    let failure = run_pool_chunk(
+        &memory,
+        &projection,
+        PoolChunkEvidence::new(10).starting(projection.clone(), 1),
+        &request(1_000),
+        |_transaction| Ok::<(), DbError>(()),
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(failure, PoolChunkError::Sync(_)),
+        "a handle with no file identity owes no terminal record, got {failure:?}"
+    );
+    assert!(
+        matches!(probe(&projection.lock_path()).unwrap(), FenceProbe::Missing),
+        "no fence is taken"
+    );
+}
+
+#[test]
+fn a_handle_for_another_database_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let (first, conn) = fresh(dir.path());
+    cold_boot(&conn, ONE_SCOPE);
+    let handle = handle(&first);
+    let other = dir.path().join("other.db");
+    crate::create_new_database(&other).unwrap();
+    let projection = exchange(&other, ONE_SCOPE);
+
+    let failure = run_pool_chunk(
+        &handle,
+        &projection,
+        PoolChunkEvidence::new(10).starting(projection.clone(), 1),
+        &request(1_000),
+        |_transaction| Ok::<(), DbError>(()),
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(
+            failure,
+            PoolChunkError::Sync(SyncError::DatabaseMismatch { .. })
+        ),
+        "the handle and the projection must name one file, got {failure:?}"
+    );
+}
+
+#[test]
+fn the_typed_runner_error_retains_both_halves() {
+    let commit: PoolChunkError<&str> = PoolChunkError::Commit {
+        attempt: Box::new(BackfillCommitError::Apply("diverged at 810")),
+    };
+    assert_eq!(commit.to_string(), "diverged at 810");
+    let stop_only: PoolChunkError<&str> = PoolChunkError::Stop {
+        attempt: None,
+        stop: SyncError::NoScopes,
+    };
+    assert_eq!(
+        stop_only.to_string(),
+        format!(
+            "the committed chunk's terminal record failed: {}",
+            SyncError::NoScopes
+        )
+    );
+    let both: PoolChunkError<&str> = PoolChunkError::Stop {
+        attempt: Some(Box::new(BackfillCommitError::Apply("diverged at 810"))),
+        stop: SyncError::NoScopes,
+    };
+    let stated = both.to_string();
+    assert!(stated.contains("diverged at 810"), "got {stated}");
+    assert!(
+        stated.contains(&SyncError::NoScopes.to_string()),
+        "got {stated}"
+    );
+}
+
+/// The successor identity a stop can actually meet: the record moves WITH the
+/// chunk's own commit, because the fence admits no second writer while this run
+/// lives and an apply-side rewrite alone is revalidated by the chunk's status
+/// write before the commit. The trigger states that ordering deterministically.
+const SUCCESSOR_TAKES_THE_RECORD: &str = "\
+CREATE TRIGGER a_successor_takes_the_record AFTER INSERT ON updater_run_registry \
+BEGIN \
+  UPDATE updater_run_registry \
+     SET run_id = run_id + 1, writer_epoch = writer_epoch + 1 \
+   WHERE projection_key = NEW.projection_key; \
+END";
+
+#[test]
+fn a_stop_that_finds_a_successor_reports_it_and_leaves_the_chunk_committed() {
+    let dir = TempDir::new().unwrap();
+    let (db, conn) = fresh(dir.path());
+    cold_boot(&conn, ONE_SCOPE);
+    let handle = handle(&db);
+    let projection = exchange(&db, ONE_SCOPE);
+
+    let failure = run_pool_chunk(
+        &handle,
+        &projection,
+        PoolChunkEvidence::new(900).starting(projection.clone(), 1),
+        &request(1_000),
+        |transaction| {
+            apply_token(transaction, 7);
+            transaction
+                .execute_batch(SUCCESSOR_TAKES_THE_RECORD)
+                .map_err(DbError::Sqlite)
+        },
+    )
+    .unwrap_err();
+
+    match failure {
+        PoolChunkError::Stop {
+            attempt: None,
+            stop: SyncError::StaleWriter { .. },
+        } => {}
+        other => panic!("a superseded terminal write must keep the chunk, got {other:?}"),
+    }
+    assert_eq!(
+        exchange_row(&conn, ONE_SCOPE),
+        (chain_column(), Some(900), Some("forward".to_string())),
+        "the chunk committed before the terminal write was attempted"
+    );
+    assert!(!token_rows(&conn).is_empty(), "the apply's rows committed");
+    let record = record(&registry(&db), &conn, &db, &projection);
+    assert_eq!(record.stop_reason, None, "no terminal outcome was recorded");
+    assert_eq!(record.lifecycle, Lifecycle::CatchingUp);
+    assert_eq!(record.stopped_at_ms, None);
+    assert!(
+        matches!(probe(&projection.lock_path()).unwrap(), FenceProbe::Free(_)),
+        "the failed terminal write still releases the fence"
+    );
+}
+
+#[test]
+fn an_apply_that_moves_the_record_rolls_back_and_records_the_failure() {
+    let dir = TempDir::new().unwrap();
+    let (db, conn) = fresh(dir.path());
+    cold_boot(&conn, ONE_SCOPE);
+    let handle = handle(&db);
+    let projection = exchange(&db, ONE_SCOPE);
+
+    let failure = run_pool_chunk(
+        &handle,
+        &projection,
+        PoolChunkEvidence::new(900).starting(projection.clone(), 1),
+        &request(1_000),
+        |transaction| {
+            apply_token(transaction, 7);
+            transaction
+                .execute_batch(
+                    "UPDATE updater_run_registry                      SET run_id = run_id + 1, writer_epoch = writer_epoch + 1",
+                )
+                .map_err(DbError::Sqlite)
+        },
+    )
+    .unwrap_err();
+
+    assert!(
+        matches!(
+            failure.attempt(),
+            Some(BackfillCommitError::Sync(SyncError::StaleWriter { .. }))
+        ),
+        "the chunk's own status write revalidates the run identity, got {failure:?}"
+    );
+    assert_eq!(
+        token_rows(&conn),
+        "",
+        "a tampered chunk rolls every row back"
+    );
+    assert_eq!(
+        exchange_row(&conn, ONE_SCOPE),
+        (chain_column(), None, Some("cold_boot".to_string())),
+        "the cursor stayed put"
+    );
+    let record = record(&registry(&db), &conn, &db, &projection);
+    assert_eq!(record.stop_reason, Some(StopReason::InternalFailure));
+    assert_eq!(
+        record.disposition,
+        TerminalDisposition::InterventionRequired
+    );
 }

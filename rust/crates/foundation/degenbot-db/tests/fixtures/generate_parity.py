@@ -11,13 +11,12 @@ from typing import Any
 
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.db import (
-    db_upgrade_database,
+    db_apply_v3_pool_chunk,
+    db_apply_v4_pool_chunk,
     db_set_exchange_active,
-    db_set_exchange_last_update_block,
+    db_upgrade_database,
     db_upsert_exchange,
     db_upsert_pool_manager,
-    db_upsert_v3_pools,
-    db_upsert_v4_pools,
 )
 from degenbot.uniswap.v3_snapshot import DatabaseSnapshot as V3DatabaseSnapshot
 from degenbot.uniswap.v4_snapshot import DatabaseSnapshot as V4DatabaseSnapshot
@@ -40,32 +39,47 @@ V4_STATE_VIEW = get_checksum_address("0x0000000000000000000000000000000000000001
 V4_HASH = "0x96d4b53a38337a5733179751781178a2613306063c511b78cd02684739288c0a"
 
 
+def _seed_exchange(name: str, factory: str) -> int:
+    """Get-or-create + activate an exchange row at its cold-boot cursor."""
+    exchange = db_upsert_exchange(str(DB_PATH), CHAIN, name, factory, None)
+    db_set_exchange_active(str(DB_PATH), exchange_id=exchange.id, active=True)
+    with closing(sqlite3.connect(DB_PATH)) as connection:
+        connection.execute(
+            "UPDATE exchanges SET cursor_origin = 'cold_boot', last_update_block = NULL "
+            "WHERE id = ?",
+            (exchange.id,),
+        )
+        connection.commit()
+    return exchange.id
+
+
 def _build_db() -> None:
     for suffix in ("", "-wal", "-shm"):
         DB_PATH.with_name(DB_PATH.name + suffix).unlink(missing_ok=True)
     db_upgrade_database(str(DB_PATH))
-    exchange_v3 = db_upsert_exchange(str(DB_PATH), CHAIN, "aerodrome_v3", V3_FACTORY, None)
-    db_set_exchange_active(str(DB_PATH), exchange_id=exchange_v3.id, active=True)
-    db_set_exchange_last_update_block(str(DB_PATH), CHAIN, exchange_v3.id, 12_345_000)
-    exchange_v4 = db_upsert_exchange(str(DB_PATH), CHAIN, "uniswap_v4", V4_FACTORY, None)
-    db_set_exchange_active(str(DB_PATH), exchange_id=exchange_v4.id, active=True)
-    db_set_exchange_last_update_block(str(DB_PATH), CHAIN, exchange_v4.id, 12_340_000)
+    exchange_v3 = _seed_exchange("aerodrome_v3", V3_FACTORY)
+    exchange_v4 = _seed_exchange("uniswap_v4", V4_FACTORY)
     db_upsert_pool_manager(
-        str(DB_PATH), V4_MANAGER, CHAIN, "uniswap_v4", V4_STATE_VIEW, exchange_v4.id
+        str(DB_PATH), V4_MANAGER, CHAIN, "uniswap_v4", V4_STATE_VIEW, exchange_v4
     )
-    db_upsert_v3_pools(
+    db_apply_v3_pool_chunk(
         str(DB_PATH),
         CHAIN,
         "uniswap_v3",
-        exchange_v3.id,
+        exchange_v3,
         1000,
+        1,
+        12_345_000,
         [V3PoolRowInput(V3_ADDRESS, V3_TOKEN0, V3_TOKEN1, 3, 60)],
     )
-    db_upsert_v4_pools(
+    db_apply_v4_pool_chunk(
         str(DB_PATH),
         CHAIN,
+        exchange_v4,
         V4_MANAGER,
         1_000_000,
+        1,
+        12_340_000,
         [V4PoolRowInput(V4_HASH, "0x" + "00" * 20, V3_TOKEN0, V4_TOKEN1, 0, 60)],
     )
     with closing(sqlite3.connect(DB_PATH)) as connection:

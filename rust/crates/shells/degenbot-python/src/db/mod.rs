@@ -16,6 +16,7 @@ pub mod chain_reader;
 pub mod discovery;
 pub mod discovery_read;
 pub mod observation;
+pub mod pool_chunk;
 pub mod pool_read;
 pub mod snapshot;
 
@@ -240,7 +241,7 @@ pub(crate) fn db_open_err_to_py(path: &std::path::Path, err: &degenbot_db::DbErr
 }
 
 /// The `degenbot._ffi.db` Python submodule (declarative `#[pymodule]`),
-/// registering 13 `db_*` pyfunctions (plus the gated
+/// registering 12 `db_*` pyfunctions (plus the gated
 /// `analyze_aave_user_position`) + 13 pyclasses. The `db_` prefix
 /// is retained on the submodule names (unlike the math submodules'
 /// unprefixed names) because (a) the blast radius is much larger (8 Rust
@@ -275,12 +276,19 @@ pub mod db {
     #[pymodule_export]
     use super::discovery_read::PyDiscoveryPoolRow;
 
-    // Discovery seam: upsert/write functions + the pool-row input builders.
+    // Discovery seam: the exchange configuration writers + the pool-row inputs.
     #[pymodule_export]
     use super::discovery::{
-        db_set_exchange_active, db_set_exchange_last_update_block, db_upsert_exchange,
-        db_upsert_pool_manager, db_upsert_v2_pools, db_upsert_v3_pools, db_upsert_v4_pools,
-        PyV2PoolRowInput, PyV3PoolRowInput, PyV4PoolRowInput,
+        db_set_exchange_active, db_upsert_exchange, db_upsert_pool_manager, PyV2PoolRowInput,
+        PyV3PoolRowInput, PyV4PoolRowInput,
+    };
+
+    // Pool chunk seam: ONE forward chunk per door, rows and cursor committed
+    // together (ADR-111 D3/D4, ADR-112 D5/D6).
+    #[pymodule_export]
+    use super::pool_chunk::{
+        db_advance_pool_cursor, db_apply_v2_pool_chunk, db_apply_v3_pool_chunk,
+        db_apply_v4_pool_chunk,
     };
 
     // Aave analysis seam: the pure `analyze_user_position`

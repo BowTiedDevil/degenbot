@@ -56,8 +56,8 @@ use crate::fetch::PoolFamily;
 /// Python.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExchangeSpec {
-    /// The `exchanges.id` PK (the `exchange_id` threaded into the V2/V3/V4
-    /// pool-row upserts — `db_upsert_v2_pools(exchange_id=…)`, etc.).
+    /// The `exchanges.id` PK — the `PoolExchange` scope every chunk of this
+    /// exchange's run is fenced and advanced under.
     pub id: i64,
     /// The `exchanges.chain_id` (the chain to fetch logs from + the
     /// `chain_id` threaded into the row upserts).

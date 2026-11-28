@@ -7,13 +7,14 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from degenbot.db import (
+    ExchangeRow,
+    db_apply_v2_pool_chunk,
+    db_apply_v3_pool_chunk,
+    db_apply_v4_pool_chunk,
     db_set_exchange_active,
     db_upgrade_database,
     db_upsert_exchange,
     db_upsert_pool_manager,
-    db_upsert_v2_pools,
-    db_upsert_v3_pools,
-    db_upsert_v4_pools,
 )
 from degenbot.updater import V2PoolRowInput, V3PoolRowInput, V4PoolRowInput
 
@@ -35,13 +36,27 @@ def sqlite_connection(database_path: Path):
         connection.close()
 
 
-def _v2_exchange(database_path: Path, *, chain_id: int, name: str) -> int:
-    """Get-or-create + activate an exchange row, returning its id."""
+def seed_active_exchange(
+    database_path: Path,
+    *,
+    chain_id: int = 1,
+    name: str,
+    factory: str = ZERO_ADDRESS,
+) -> ExchangeRow:
+    """Get-or-create an exchange row, activate it, and state its cold-boot cursor.
+
+    A row with no processed range claims no position yet, so the fixture states
+    the `cold_boot` origin and the empty marker the first chunk continues from.
+    Exchange activation owns that write in production (the pool chunk doors only
+    ever advance a resumable cursor), so the fixture states the precondition
+    directly rather than through a write seam that no longer exists. Returns the
+    activated row.
+    """
     exchange = db_upsert_exchange(
         database_path=str(database_path),
         chain_id=chain_id,
         name=name,
-        factory=ZERO_ADDRESS,
+        factory=factory,
         deployer=None,
     )
     db_set_exchange_active(
@@ -49,7 +64,13 @@ def _v2_exchange(database_path: Path, *, chain_id: int, name: str) -> int:
         exchange_id=exchange.id,
         active=True,
     )
-    return exchange.id
+    with sqlite_connection(database_path) as connection:
+        connection.execute(
+            "UPDATE exchanges SET cursor_origin = 'cold_boot', last_update_block = NULL "
+            "WHERE id = ?",
+            (exchange.id,),
+        )
+    return exchange
 
 
 def seed_v2_topology(
@@ -62,16 +83,23 @@ def seed_v2_topology(
     fee_token1: int = 3,
     fee_denominator: int = 1000,
     kind: str = "uniswap_v2",
+    terminal_block: int = 1,
 ) -> None:
-    """Create a Rust-owned database and write a V2 topology through Rust seams."""
+    """Create a Rust-owned database and write a V2 topology as one backfill chunk.
+
+    The rows and the exchange's range end land together: `terminal_block` is the
+    marker the chunk advances to.
+    """
     db_upgrade_database(str(database_path))
-    exchange_id = _v2_exchange(database_path, chain_id=chain_id, name=exchange_name)
-    db_upsert_v2_pools(
+    exchange_id = seed_active_exchange(database_path, chain_id=chain_id, name=exchange_name).id
+    db_apply_v2_pool_chunk(
         database_path=str(database_path),
         chain_id=chain_id,
         kind=kind,
         exchange_id=exchange_id,
         fee_denominator=fee_denominator,
+        first_block=1,
+        terminal_block=terminal_block,
         rows=[
             V2PoolRowInput(
                 address=pool_address,
@@ -93,21 +121,25 @@ def seed_v3_topology(
     exchange_name: str = "uniswap_v3",
     fee_denominator: int = 1_000_000,
     kind: str = "uniswap_v3",
+    terminal_block: int = 1,
 ) -> None:
-    """Write a V3 topology through Rust seams into a database.
+    """Write a V3 topology as one backfill chunk into a database.
 
     ``pools`` rows are ``(address, token0, token1, fee, tick_spacing)``.
     ``db_upgrade_database`` runs first, so a caller may compose a mixed
-    V2 + V3 + V4 topology by chaining the ``seed_*_topology`` helpers.
+    V2 + V3 + V4 topology by chaining the ``seed_*_topology`` helpers; each
+    helper's chunk advances its own exchange to ``terminal_block``.
     """
     db_upgrade_database(str(database_path))
-    exchange_id = _v2_exchange(database_path, chain_id=chain_id, name=exchange_name)
-    db_upsert_v3_pools(
+    exchange_id = seed_active_exchange(database_path, chain_id=chain_id, name=exchange_name).id
+    db_apply_v3_pool_chunk(
         database_path=str(database_path),
         chain_id=chain_id,
         kind=kind,
         exchange_id=exchange_id,
         fee_denominator=fee_denominator,
+        first_block=1,
+        terminal_block=terminal_block,
         rows=[
             V3PoolRowInput(
                 address=pool_address,
@@ -129,17 +161,18 @@ def seed_v4_topology(
     chain_id: int = 1,
     exchange_name: str = "uniswap_v4",
     fee_denominator: int = 1_000_000,
+    terminal_block: int = 1,
 ) -> None:
-    """Write a V4 topology through Rust seams into a database.
+    """Write a V4 topology as one backfill chunk into a database.
 
     ``pools`` rows are ``(pool_hash, currency0, currency1, hooks, fee)``. A
     ``PoolManager`` row is created for ``pool_manager_address`` first (the V4
-    upsert resolves the manager by ``(chain, address)``). ``db_upgrade_database``
-    runs first, so the V4 helper composes with the V2/V3 helpers for a mixed
-    topology.
+    chunk resolves the manager by ``(chain, address)`` and takes its scope's
+    exchange id explicitly). ``db_upgrade_database`` runs first, so the V4 helper
+    composes with the V2/V3 helpers for a mixed topology.
     """
     db_upgrade_database(str(database_path))
-    exchange_id = _v2_exchange(database_path, chain_id=chain_id, name=exchange_name)
+    exchange_id = seed_active_exchange(database_path, chain_id=chain_id, name=exchange_name).id
     db_upsert_pool_manager(
         database_path=str(database_path),
         address=pool_manager_address,
@@ -148,11 +181,14 @@ def seed_v4_topology(
         state_view=None,
         exchange_id=exchange_id,
     )
-    db_upsert_v4_pools(
+    db_apply_v4_pool_chunk(
         database_path=str(database_path),
         chain_id=chain_id,
+        exchange_id=exchange_id,
         pool_manager_address=pool_manager_address,
         fee_denominator=fee_denominator,
+        first_block=1,
+        terminal_block=terminal_block,
         rows=[
             V4PoolRowInput(
                 pool_hash=pool_hash,

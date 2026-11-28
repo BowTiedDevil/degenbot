@@ -21,13 +21,9 @@ import pytest
 
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.constants import ZERO_ADDRESS
-from degenbot.db import (
-    db_set_exchange_last_update_block,
-    db_upsert_exchange,
-    db_upsert_v3_pools,
-)
+from degenbot.db import db_advance_pool_cursor, db_apply_v3_pool_chunk
 from degenbot.uniswap.v3_snapshot import DatabaseSnapshot, UniswapV3LiquiditySnapshot
-from tests.helpers.database import seed_liquidity_positions
+from tests.helpers.database import seed_active_exchange, seed_liquidity_positions
 from tests.helpers.fake_head_node import FakeHeadNode
 from tests.helpers.seam import V3PoolRowInput
 
@@ -40,21 +36,26 @@ SEED_BLOCK = 1_000
 
 
 def _seed_exchange(database_path: Path) -> int:
-    """Create the schema at the path and an initialized exchange row."""
-    exchange = db_upsert_exchange(str(database_path), CHAIN_ID, "uniswap_v3", FACTORY_ADDRESS, None)
-    db_set_exchange_last_update_block(str(database_path), CHAIN_ID, exchange.id, SEED_BLOCK)
-    return exchange.id
+    """Create the schema at the path and an activated cold-boot exchange row."""
+    return seed_active_exchange(
+        database_path,
+        chain_id=CHAIN_ID,
+        name="uniswap_v3",
+        factory=FACTORY_ADDRESS,
+    ).id
 
 
 def _seed_pool(database_path: Path, exchange_id: int) -> None:
-    """Insert one V3 pool row and one in-range liquidity position."""
-    db_upsert_v3_pools(
-        str(database_path),
-        CHAIN_ID,
-        "uniswap_v3",
-        exchange_id,
-        10000,
-        [V3PoolRowInput(POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60)],
+    """Land one V3 pool row as the exchange's first chunk, at ``SEED_BLOCK``."""
+    db_apply_v3_pool_chunk(
+        database_path=str(database_path),
+        chain_id=CHAIN_ID,
+        kind="uniswap_v3",
+        exchange_id=exchange_id,
+        fee_denominator=10000,
+        first_block=1,
+        terminal_block=SEED_BLOCK,
+        rows=[V3PoolRowInput(POOL_ADDRESS, TOKEN0_ADDRESS, TOKEN1_ADDRESS, 3000, 60)],
     )
     # One in-range position (-120..120, 10**18): the two boundary ticks the
     # seeded map carries (gross = the position's liquidity, net = the signed
@@ -78,7 +79,14 @@ def seeded_v3_database(tmp_path: Path) -> Path:
 @pytest.fixture
 def empty_v3_database(tmp_path: Path) -> Path:
     database_path = tmp_path / "empty_v3.sqlite3"
-    _seed_exchange(database_path)
+    exchange_id = _seed_exchange(database_path)
+    db_advance_pool_cursor(
+        database_path=str(database_path),
+        chain_id=CHAIN_ID,
+        exchange_id=exchange_id,
+        first_block=1,
+        terminal_block=SEED_BLOCK,
+    )
     return database_path
 
 

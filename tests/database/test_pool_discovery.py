@@ -19,18 +19,14 @@ import pytest
 
 from degenbot.bot import Bot
 from degenbot.checksum_cache import get_checksum_address
-from degenbot.db import (
-    db_set_exchange_active,
-    db_upgrade_database,
-    db_upsert_exchange,
-    db_upsert_v2_pools,
-)
+from degenbot.db import db_apply_v2_pool_chunk, db_upgrade_database
 from degenbot.discovery import V4_POOL_ID_OFFSET, PoolRef, pools_for_tokens
 from degenbot.pathfinding import PoolKind
 from degenbot.updater import V2PoolRowInput
 from tests.fakes.pools import FakeSessionPool
 from tests.helpers.bot_factory import offline_provider
 from tests.helpers.database import (
+    seed_active_exchange,
     seed_liquidity_positions,
     seed_v2_topology,
     seed_v3_topology,
@@ -257,24 +253,15 @@ def test_pools_for_tokens_reports_the_aerodrome_stable_flag(tmp_path: pathlib.Pa
     pool = get_checksum_address("0x" + "8a" * 20)
     db_path = tmp_path / "aerodrome.db"
     db_upgrade_database(str(db_path))
-    exchange = db_upsert_exchange(
-        database_path=str(db_path),
-        chain_id=CHAIN_ID,
-        name="aerodrome_v2",
-        factory=ZERO_ADDRESS,
-        deployer=None,
-    )
-    db_set_exchange_active(
-        database_path=str(db_path),
-        exchange_id=exchange.id,
-        active=True,
-    )
-    db_upsert_v2_pools(
+    exchange_id = seed_active_exchange(db_path, chain_id=CHAIN_ID, name="aerodrome_v2").id
+    db_apply_v2_pool_chunk(
         database_path=str(db_path),
         chain_id=CHAIN_ID,
         kind="aerodrome_v2",
-        exchange_id=exchange.id,
+        exchange_id=exchange_id,
         fee_denominator=10_000,
+        first_block=1,
+        terminal_block=1,
         rows=[
             V2PoolRowInput(
                 address=pool,

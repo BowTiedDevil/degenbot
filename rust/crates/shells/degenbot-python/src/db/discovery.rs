@@ -1,18 +1,14 @@
-//! `PyO3` seam for the pool discovery writers.
+//! `PyO3` seam for the pool discovery row inputs and the exchange configuration
+//! writers.
 //!
-//! Wraps `degenbot-db`'s `discovery` substrate
-//! ([`degenbot_db::DegenbotDb::upsert_v2_pools`] / [`upsert_v3_pools`] /
-//! [`upsert_v4_pools`] / [`set_exchange_last_update_block`]) as module-level
-//! `#[pyfunction]`s taking a `database_path` (same pattern as the discovery
-//! `db_apply_v3/v4_liquidity_updates` seam). The Python
-//! `update_v2/v3/v4_pools` shells decode the raw `PoolCreated` `LogReceipt`s
-//! (topics/data → addresses/fee/tick-spacing) + do the RPC fee lookup, then
-//! build [`PyV2PoolRowInput`] / [`PyV3PoolRowInput`]
-//! / [`PyV4PoolRowInput`] lists + delegate here — the `Rust` core owns the
-//! `erc20_tokens` get-or-create escalate + the polymorphic pool-row insert +
-//! the `ExchangeTable.last_update_block` stamp.
-//!
-//! `py.detach()` wraps the DB I/O (no `GIL` held during the upsert loop).
+//! The row inputs ([`PyV2PoolRowInput`] / [`PyV3PoolRowInput`] /
+//! [`PyV4PoolRowInput`]) are the Python constructor surface over the core's
+//! `*PoolRowInput` structs; the pool-updater shells build them and hand them to
+//! [`crate::db::pool_chunk`], whose doors write rows and the exchange cursor as
+//! one atomic backfill chunk. Exchange and pool-manager configuration
+//! ([`db_upsert_exchange`] / [`db_set_exchange_active`] /
+//! [`db_upsert_pool_manager`]) stays here: those rows are configuration, not a
+//! projection chunk.
 
 use std::path::PathBuf;
 
@@ -44,7 +40,7 @@ pub struct PyV2PoolRowInput(degenbot_db::V2PoolRowInput);
 impl PyV2PoolRowInput {
     /// Copy the carried core row out — the writer takes `&[V2PoolRowInput]` and
     /// each batch owns its rows.
-    fn to_core(&self) -> degenbot_db::V2PoolRowInput {
+    pub(crate) fn to_core(&self) -> degenbot_db::V2PoolRowInput {
         self.0.clone()
     }
 }
@@ -84,7 +80,7 @@ pub struct PyV3PoolRowInput(degenbot_db::V3PoolRowInput);
 
 impl PyV3PoolRowInput {
     /// Copy the carried core row out (see [`PyV2PoolRowInput::to_core`]).
-    fn to_core(&self) -> degenbot_db::V3PoolRowInput {
+    pub(crate) fn to_core(&self) -> degenbot_db::V3PoolRowInput {
         self.0.clone()
     }
 }
@@ -125,7 +121,7 @@ pub struct PyV4PoolRowInput(degenbot_db::V4PoolRowInput);
 
 impl PyV4PoolRowInput {
     /// Copy the carried core row out (see [`PyV2PoolRowInput::to_core`]).
-    fn to_core(&self) -> degenbot_db::V4PoolRowInput {
+    pub(crate) fn to_core(&self) -> degenbot_db::V4PoolRowInput {
         self.0.clone()
     }
 }
@@ -154,117 +150,6 @@ impl PyV4PoolRowInput {
             tick_spacing,
         }))
     }
-}
-
-/// `degenbot._ffi.db.db_upsert_v2_pools(database_path, chain_id, kind, exchange_id,
-/// fee_denominator, rows) -> None`
-///
-/// Insert a batch of V2 pool rows. The `Rust` core get-or-create's the two
-/// `erc20_tokens` per row + inserts the polymorphic base `pools` row (kind) +
-/// the subclass detail row (`fee_token0`/`fee_token1`/`fee_denominator`, +
-/// `stable` for `aerodrome_v2`). Raises `ValueError` if `kind` is not a known
-/// V2 family discriminator, taken from the exchange config's database type. The
-/// address uniqueness constraint raises
-/// `ValueError` (`SQLITE_CONSTRAINT`) on a duplicate `(address, chain)`,
-/// matching the Python `session.add` `IntegrityError` trajectory.
-#[pyfunction]
-pub(crate) fn db_upsert_v2_pools(
-    py: Python<'_>,
-    database_path: &str,
-    chain_id: i64,
-    kind: &str,
-    exchange_id: i64,
-    fee_denominator: i64,
-    rows: Vec<Py<PyV2PoolRowInput>>,
-) -> PyResult<()> {
-    let path = PathBuf::from(database_path);
-    let rust_rows: Vec<degenbot_db::V2PoolRowInput> =
-        rows.into_iter().map(|r| r.borrow(py).to_core()).collect();
-    py.detach(|| {
-        let (db, _state) =
-            degenbot_db::DegenbotDb::open_for_writes(&path).map_err(|e| db_err_to_py(&e))?;
-        db.upsert_v2_pools(chain_id, kind, exchange_id, fee_denominator, &rust_rows)
-            .map_err(|e| db_err_to_py(&e))
-    })
-}
-
-/// `degenbot._ffi.db.db_upsert_v3_pools(database_path, chain_id, kind, exchange_id,
-/// fee_denominator, rows) -> None`
-///
-/// Insert a batch of V3 pool rows. Same shape as [`db_upsert_v2_pools`];
-/// subclass detail row carries `tick_spacing` + the fee columns
-/// (`liquidity_update_block`/`log_index` left `NULL` until the liquidity
-/// updater stamps them). Raises `ValueError` if `kind` is not a V3 family.
-#[pyfunction]
-pub(crate) fn db_upsert_v3_pools(
-    py: Python<'_>,
-    database_path: &str,
-    chain_id: i64,
-    kind: &str,
-    exchange_id: i64,
-    fee_denominator: i64,
-    rows: Vec<Py<PyV3PoolRowInput>>,
-) -> PyResult<()> {
-    let path = PathBuf::from(database_path);
-    let rust_rows: Vec<degenbot_db::V3PoolRowInput> =
-        rows.into_iter().map(|r| r.borrow(py).to_core()).collect();
-    py.detach(|| {
-        let (db, _state) =
-            degenbot_db::DegenbotDb::open_for_writes(&path).map_err(|e| db_err_to_py(&e))?;
-        db.upsert_v3_pools(chain_id, kind, exchange_id, fee_denominator, &rust_rows)
-            .map_err(|e| db_err_to_py(&e))
-    })
-}
-
-/// `degenbot._ffi.db.db_upsert_v4_pools(database_path, chain_id, pool_manager_address,
-/// fee_denominator, rows) -> None`
-///
-/// Insert a batch of V4 pool rows. The `Rust` core resolves the
-/// `PoolManagerTable` id from `(chain_id, pool_manager_address)` (one
-/// `SELECT`), then per row: get-or-create the two currency tokens + insert
-/// the `managed_pools` polymorphic base (`kind='uniswap_v4', manager_id`) +
-/// the `uniswap_v4_pools` detail row. Raises `ValueError` if no
-/// `PoolManager` row matches.
-#[pyfunction]
-pub(crate) fn db_upsert_v4_pools(
-    py: Python<'_>,
-    database_path: &str,
-    chain_id: i64,
-    pool_manager_address: &str,
-    fee_denominator: i64,
-    rows: Vec<Py<PyV4PoolRowInput>>,
-) -> PyResult<()> {
-    let path = PathBuf::from(database_path);
-    let rust_rows: Vec<degenbot_db::V4PoolRowInput> =
-        rows.into_iter().map(|r| r.borrow(py).to_core()).collect();
-    py.detach(|| {
-        let (db, _state) =
-            degenbot_db::DegenbotDb::open_for_writes(&path).map_err(|e| db_err_to_py(&e))?;
-        db.upsert_v4_pools(chain_id, pool_manager_address, fee_denominator, &rust_rows)
-            .map_err(|e| db_err_to_py(&e))
-    })
-}
-
-/// `degenbot._ffi.db.db_set_exchange_last_update_block(database_path, chain_id,
-/// exchange_id, block) -> None`
-///
-/// Stamp an `ExchangeTable.last_update_block` — the discovery-writer
-/// close-out marker every pool row written by the run is read against.
-#[pyfunction]
-pub(crate) fn db_set_exchange_last_update_block(
-    py: Python<'_>,
-    database_path: &str,
-    chain_id: i64,
-    exchange_id: i64,
-    block: i64,
-) -> PyResult<()> {
-    let path = PathBuf::from(database_path);
-    py.detach(|| {
-        let (db, _state) =
-            degenbot_db::DegenbotDb::open_for_writes(&path).map_err(|e| db_err_to_py(&e))?;
-        db.set_exchange_last_update_block(chain_id, exchange_id, block)
-            .map_err(|e| db_err_to_py(&e))
-    })
 }
 
 /// `degenbot._ffi.db.db_upsert_exchange(database_path, chain_id, name, factory,

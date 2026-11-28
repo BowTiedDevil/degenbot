@@ -1,4 +1,11 @@
-"""Parameterized pool creation event updaters."""
+"""Parameterized pool creation event updaters.
+
+Each request IS one forward backfill chunk: the rows its `PoolCreated` batch
+decoded and the range end the request names are written in one transaction, so a
+request either lands rows AND its cursor or lands neither. An empty batch still
+advances the exchange through an empty chunk, because the request's range has
+been processed whether or not it produced a pool.
+"""
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -7,9 +14,10 @@ from degenbot import abi_decode
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.db import (
     ExchangeRow,
-    db_upsert_v2_pools,
-    db_upsert_v3_pools,
-    db_upsert_v4_pools,
+    db_advance_pool_cursor,
+    db_apply_v2_pool_chunk,
+    db_apply_v3_pool_chunk,
+    db_apply_v4_pool_chunk,
 )
 from degenbot.provider import AlloyProvider
 from degenbot.provider.call_helpers import encode_function_calldata, raw_call
@@ -117,6 +125,13 @@ def update_v2_pools(request: PoolUpdateRequest[V2PoolUpdateConfig]) -> None:
     )
 
     if not new_pool_events:
+        db_advance_pool_cursor(
+            database_path=request.database_path,
+            chain_id=request.exchange.chain_id,
+            exchange_id=request.exchange.id,
+            first_block=request.start_block,
+            terminal_block=request.end_block,
+        )
         return
 
     rows: list[V2PoolRowInput] = []
@@ -167,12 +182,14 @@ def update_v2_pools(request: PoolUpdateRequest[V2PoolUpdateConfig]) -> None:
             ),
         )
 
-    db_upsert_v2_pools(
+    db_apply_v2_pool_chunk(
         database_path=request.database_path,
         chain_id=request.exchange.chain_id,
         kind=request.exchange.name,
         exchange_id=request.exchange.id,
         fee_denominator=request.config.fee_denominator,
+        first_block=request.start_block,
+        terminal_block=request.end_block,
         rows=rows,
     )
 
@@ -188,6 +205,13 @@ def update_v3_pools(request: PoolUpdateRequest[V3PoolUpdateConfig]) -> None:
     )
 
     if not new_pool_events:
+        db_advance_pool_cursor(
+            database_path=request.database_path,
+            chain_id=request.exchange.chain_id,
+            exchange_id=request.exchange.id,
+            first_block=request.start_block,
+            terminal_block=request.end_block,
+        )
         return
 
     rows: list[V3PoolRowInput] = []
@@ -227,12 +251,14 @@ def update_v3_pools(request: PoolUpdateRequest[V3PoolUpdateConfig]) -> None:
             ),
         )
 
-    db_upsert_v3_pools(
+    db_apply_v3_pool_chunk(
         database_path=request.database_path,
         chain_id=request.exchange.chain_id,
         kind=request.exchange.name,
         exchange_id=request.exchange.id,
         fee_denominator=request.config.fee_denominator,
+        first_block=request.start_block,
+        terminal_block=request.end_block,
         rows=rows,
     )
 
@@ -248,6 +274,13 @@ def update_v4_pools(request: PoolUpdateRequest[V4PoolUpdateConfig]) -> None:
     )
 
     if not new_pool_events:
+        db_advance_pool_cursor(
+            database_path=request.database_path,
+            chain_id=request.exchange.chain_id,
+            exchange_id=request.exchange.id,
+            first_block=request.start_block,
+            terminal_block=request.end_block,
+        )
         return
 
     rows: list[V4PoolRowInput] = []
@@ -277,10 +310,13 @@ def update_v4_pools(request: PoolUpdateRequest[V4PoolUpdateConfig]) -> None:
             ),
         )
 
-    db_upsert_v4_pools(
+    db_apply_v4_pool_chunk(
         database_path=request.database_path,
         chain_id=request.exchange.chain_id,
+        exchange_id=request.exchange.id,
         pool_manager_address=get_checksum_address(request.exchange.factory),
         fee_denominator=request.config.fee_denominator,
+        first_block=request.start_block,
+        terminal_block=request.end_block,
         rows=rows,
     )

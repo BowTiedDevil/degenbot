@@ -1,7 +1,7 @@
 # ADR-112: The database interface is updater-aware — typed read policies, domain doors, and runtime fences
 
-**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a-M1.7f; the remaining M1.7 fixture-tool conversion and M1.8, and M2, pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7f `CGV5KF`.) Extends
+**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a-M1.7g; the remaining M1.7 exchange-configuration and fixture/bench writers, and M1.8, and M2, pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7g `BQMZ3Y`.) Extends
 [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) (updater-owned writes, read-only opens) and
 [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup), records the read and runtime
 coordination half of [ADR-111](ADR-111-mode-scoped-updater-durability.md) (mode-scoped updater
@@ -31,10 +31,20 @@ the token catalog, the graph edition, an exchange row by id or name, a pool row 
 its one transaction, and one owned observation-backed `DatabaseChainReader` is their only Python
 consumer — the seven free raw-read functions retired with no shims. An exchange id that names a
 row on another chain answers none, and pathfinding resolves both the boundary ids and the native
-sentinels from one token catalog.
+sentinels from one token catalog. M1.7g converted Python pool creation and cursor advancement to
+D5's atomic chunk: one `run_pool_chunk` door acquires one exchange scope's fence and run, commits
+the caller's rows with that exchange's cursor in one transaction, and records the run's terminal
+outcome before the fence is released — `target_complete` on success and `internal_failure`
+carrying the refusal's own text on any post-acquisition failure, with both errors retained when the
+terminal record itself fails. The four raw pool-write PyO3 functions are retired: the doors are
+`db_apply_v2_pool_chunk` / `db_apply_v3_pool_chunk` / `db_apply_v4_pool_chunk` (the V4 scope is
+an explicit `exchange_id`, never inferred from a manager address) and `db_advance_pool_cursor`
+for a range that produced no rows, so no cursor can move outside a chunk and no rows can land
+without one.
 
-What remains of milestone one: the rest of **M1.7** converts the fixture, example, and bench
-writers; **M1.8** deletes the raw production API and closes the milestone-one gates.
+What remains of milestone one: the rest of **M1.7** converts the exchange and pool-manager
+configuration writers, the fixture tools its cards name, and the facade benches; **M1.8** deletes
+the raw production API and closes the milestone-one gates.
 Continuous sync is **M2** work.
 
 The maintenance fence and the eligibility/status machinery are live decisions, not pending work:

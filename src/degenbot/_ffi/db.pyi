@@ -3,7 +3,7 @@
 
 """
 The `degenbot._ffi.db` Python submodule (declarative `#[pymodule]`),
-registering 13 `db_*` pyfunctions (plus the gated
+registering 12 `db_*` pyfunctions (plus the gated
 `analyze_aave_user_position`) + 13 pyclasses. The `db_` prefix
 is retained on the submodule names (unlike the math submodules'
 unprefixed names) because (a) the blast radius is much larger (8 Rust
@@ -35,19 +35,19 @@ __all__ = [
     "V3PoolRowInput",
     "V4PoolRowInput",
     "analyze_aave_user_position",
+    "db_advance_pool_cursor",
+    "db_apply_v2_pool_chunk",
+    "db_apply_v3_pool_chunk",
+    "db_apply_v4_pool_chunk",
     "db_backup_database",
     "db_compact_database",
     "db_heal_database",
     "db_inspect_schema_state",
     "db_schema_version",
     "db_set_exchange_active",
-    "db_set_exchange_last_update_block",
     "db_upgrade_database",
     "db_upsert_exchange",
     "db_upsert_pool_manager",
-    "db_upsert_v2_pools",
-    "db_upsert_v3_pools",
-    "db_upsert_v4_pools",
 ]
 
 @final
@@ -628,6 +628,95 @@ def analyze_aave_user_position(
             balance computation overflow.
     """
 
+def db_advance_pool_cursor(
+    database_path: str,
+    chain_id: SupportsIndex,
+    exchange_id: SupportsIndex,
+    first_block: SupportsIndex,
+    terminal_block: SupportsIndex,
+) -> None:
+    """
+    `degenbot._ffi.db.db_advance_pool_cursor(database_path, chain_id, exchange_id,
+    first_block, terminal_block) -> None`
+
+    Advance one exchange's cursor to `terminal_block` through an EMPTY chunk: the
+    range the request covered produced no rows, and the exchange still moves to
+    the range end in the transaction an apply would have used. This is the one
+    door a run without pool-creation events has, replacing the standalone stamp
+    that could land without a chunk.
+    """
+
+def db_apply_v2_pool_chunk(
+    database_path: str,
+    chain_id: SupportsIndex,
+    kind: str,
+    exchange_id: SupportsIndex,
+    fee_denominator: SupportsIndex,
+    first_block: SupportsIndex,
+    terminal_block: SupportsIndex,
+    rows: SupportsGetItem[int, V2PoolRowInput],
+) -> None:
+    """
+    `degenbot._ffi.db.db_apply_v2_pool_chunk(database_path, chain_id, kind,
+    exchange_id, fee_denominator, first_block, terminal_block, rows) -> None`
+
+    Decode a batch of V2 pool rows into the exchange's next forward chunk: the
+    core get-or-creates the two `erc20_tokens` per row, inserts the polymorphic
+    `pools` row (kind) plus the subclass detail row, and advances
+    `exchanges.last_update_block` to `terminal_block` in the SAME transaction.
+
+    Raises `ValueError` when `kind` is not a known V2 family discriminator, when
+    the address uniqueness constraint refuses a row, when either block height is
+    negative, or when the chunk's run refuses the claim (an unknown cursor origin
+    needs an administrative reset; a range at or below the stored marker is
+    already advanced). A refused chunk rolls back every row and leaves the
+    exchange's cursor where it was.
+    """
+
+def db_apply_v3_pool_chunk(
+    database_path: str,
+    chain_id: SupportsIndex,
+    kind: str,
+    exchange_id: SupportsIndex,
+    fee_denominator: SupportsIndex,
+    first_block: SupportsIndex,
+    terminal_block: SupportsIndex,
+    rows: SupportsGetItem[int, V3PoolRowInput],
+) -> None:
+    """
+    `degenbot._ffi.db.db_apply_v3_pool_chunk(database_path, chain_id, kind,
+    exchange_id, fee_denominator, first_block, terminal_block, rows) -> None`
+
+    The V3 sibling of [`db_apply_v2_pool_chunk`]: the subclass detail row carries
+    `tick_spacing` plus the fee columns (`liquidity_update_block` /
+    `liquidity_update_log_index` stay `NULL` until the liquidity updater stamps
+    them), and the exchange cursor advances to `terminal_block` in the same
+    transaction.
+    """
+
+def db_apply_v4_pool_chunk(
+    database_path: str,
+    chain_id: SupportsIndex,
+    exchange_id: SupportsIndex,
+    pool_manager_address: str,
+    fee_denominator: SupportsIndex,
+    first_block: SupportsIndex,
+    terminal_block: SupportsIndex,
+    rows: SupportsGetItem[int, V4PoolRowInput],
+) -> None:
+    """
+    `degenbot._ffi.db.db_apply_v4_pool_chunk(database_path, chain_id, exchange_id,
+    pool_manager_address, fee_denominator, first_block, terminal_block, rows) ->
+    None`
+
+    The V4 sibling: the core resolves the `pool_managers` row from
+    `(chain_id, pool_manager_address)` and inserts the `managed_pools` base plus
+    the `uniswap_v4_pools` detail row per `(pool_hash, hooks, currency0,
+    currency1, fee, tick_spacing)`. The scope is `exchange_id`, stated by the
+    caller — never inferred from the manager address — and the exchange cursor
+    advances to `terminal_block` in the same transaction.
+    """
+
 def db_backup_database(src: str, dst: str) -> None:
     """
     `degenbot._ffi.db.db_backup_database(src: str, dst: str) -> None`
@@ -709,17 +798,6 @@ def db_set_exchange_active(database_path: str, exchange_id: SupportsIndex, activ
     [`degenbot_db::DbError::MissingRow`]) if no row matches `exchange_id`.
     """
 
-def db_set_exchange_last_update_block(
-    database_path: str, chain_id: SupportsIndex, exchange_id: SupportsIndex, block: SupportsIndex
-) -> None:
-    """
-    `degenbot._ffi.db.db_set_exchange_last_update_block(database_path, chain_id,
-    exchange_id, block) -> None`
-
-    Stamp an `ExchangeTable.last_update_block` — the discovery-writer
-    close-out marker every pool row written by the run is read against.
-    """
-
 def db_upgrade_database(path: str) -> str:
     """
     `degenbot._ffi.db.db_upgrade_database(path: str) -> str`
@@ -773,65 +851,6 @@ def db_upsert_pool_manager(
     EIP-55-checksummed. Raises `ValueError` on a parse or DB failure.
     """
 
-def db_upsert_v2_pools(
-    database_path: str,
-    chain_id: SupportsIndex,
-    kind: str,
-    exchange_id: SupportsIndex,
-    fee_denominator: SupportsIndex,
-    rows: SupportsGetItem[int, V2PoolRowInput],
-) -> None:
-    """
-    `degenbot._ffi.db.db_upsert_v2_pools(database_path, chain_id, kind, exchange_id,
-    fee_denominator, rows) -> None`
-
-    Insert a batch of V2 pool rows. The `Rust` core get-or-create's the two
-    `erc20_tokens` per row + inserts the polymorphic base `pools` row (kind) +
-    the subclass detail row (`fee_token0`/`fee_token1`/`fee_denominator`, +
-    `stable` for `aerodrome_v2`). Raises `ValueError` if `kind` is not a known
-    V2 family discriminator, taken from the exchange config's database type. The
-    address uniqueness constraint raises
-    `ValueError` (`SQLITE_CONSTRAINT`) on a duplicate `(address, chain)`,
-    matching the Python `session.add` `IntegrityError` trajectory.
-    """
-
-def db_upsert_v3_pools(
-    database_path: str,
-    chain_id: SupportsIndex,
-    kind: str,
-    exchange_id: SupportsIndex,
-    fee_denominator: SupportsIndex,
-    rows: SupportsGetItem[int, V3PoolRowInput],
-) -> None:
-    """
-    `degenbot._ffi.db.db_upsert_v3_pools(database_path, chain_id, kind, exchange_id,
-    fee_denominator, rows) -> None`
-
-    Insert a batch of V3 pool rows. Same shape as [`db_upsert_v2_pools`];
-    subclass detail row carries `tick_spacing` + the fee columns
-    (`liquidity_update_block`/`log_index` left `NULL` until the liquidity
-    updater stamps them). Raises `ValueError` if `kind` is not a V3 family.
-    """
-
-def db_upsert_v4_pools(
-    database_path: str,
-    chain_id: SupportsIndex,
-    pool_manager_address: str,
-    fee_denominator: SupportsIndex,
-    rows: SupportsGetItem[int, V4PoolRowInput],
-) -> None:
-    """
-    `degenbot._ffi.db.db_upsert_v4_pools(database_path, chain_id, pool_manager_address,
-    fee_denominator, rows) -> None`
-
-    Insert a batch of V4 pool rows. The `Rust` core resolves the
-    `PoolManagerTable` id from `(chain_id, pool_manager_address)` (one
-    `SELECT`), then per row: get-or-create the two currency tokens + insert
-    the `managed_pools` polymorphic base (`kind='uniswap_v4', manager_id`) +
-    the `uniswap_v4_pools` detail row. Raises `ValueError` if no
-    `PoolManager` row matches.
-    """
-
 __all__ = [
     "CollateralPositionData",
     "DatabaseChainReader",
@@ -847,17 +866,17 @@ __all__ = [
     "V3PoolRowInput",
     "V4PoolRowInput",
     "analyze_aave_user_position",
+    "db_advance_pool_cursor",
+    "db_apply_v2_pool_chunk",
+    "db_apply_v3_pool_chunk",
+    "db_apply_v4_pool_chunk",
     "db_backup_database",
     "db_compact_database",
     "db_heal_database",
     "db_inspect_schema_state",
     "db_schema_version",
     "db_set_exchange_active",
-    "db_set_exchange_last_update_block",
     "db_upgrade_database",
     "db_upsert_exchange",
     "db_upsert_pool_manager",
-    "db_upsert_v2_pools",
-    "db_upsert_v3_pools",
-    "db_upsert_v4_pools",
 ]
