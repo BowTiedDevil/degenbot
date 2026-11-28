@@ -255,8 +255,8 @@ impl PyDebtPositionData {
     }
 }
 
-/// Extract an [`AaveUserRecord`] from a Python `dict` (the
-/// `PyDatabasePositionQuery.get_users_with_debt` row shape).
+/// Extract an [`AaveUserRecord`] from a Python `dict` (the user-row shape the
+/// position-query aggregates return).
 fn extract_user_record(obj: &Bound<'_, PyAny>) -> PyResult<AaveUserRecord> {
     let d = obj.cast::<PyDict>()?;
     let id: i64 = d
@@ -451,11 +451,12 @@ fn missing_key(key: &str) -> PyErr {
 /// Args:
 ///     user: A `dict` with keys `id`, `address`, `market_id`, `e_mode`,
 ///         `is_isolation_mode`, `isolation_mode_debt`,
-///         `isolation_debt_ceiling` (the shape
-///         `PyDatabasePositionQuery.get_users_with_debt` returns).
-///     `collateral_positions`: A `list[dict]` (the
-///         `get_collateral_positions` row shape).
-///     `debt_positions`: A `list[dict]` (the `get_debt_positions` row shape).
+///         `isolation_debt_ceiling` (the user-row shape a position-query
+///         snapshot carries).
+///     `collateral_positions`: A `list[dict]` (the account snapshot's
+///         `collateral` row shape).
+///     `debt_positions`: A `list[dict]` (the account snapshot's `debt` row
+///         shape).
 ///     `collateral_config_map`: A `dict[int, bool]` (`asset_id` -> enabled).
 ///     `price_map`: An optional `dict[str, int]` (address -> oracle price in 8
 ///         decimals). When `None`, prices are treated as 1.

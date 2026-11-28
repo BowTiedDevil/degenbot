@@ -90,51 +90,53 @@ class DatabasePositionQuery:
     """
     A read-only Aave V3 position-query handle over a degenbot `SQLite` DB file.
 
-    Opens its own connection (WAL, `query_only=on`) from `database_path`; the
-    Python `DatabasePositionQuery` shell constructs one per query and delegates
-    every read to it.
+    Opens its own connection (WAL, `query_only=on`) from `database_path` and
+    holds the one observation its aggregate doors are read against; the Python
+    `DatabasePositionQuery` shell constructs one per query and delegates every
+    read to it.
     """
-    def __new__(cls, /, database_path: str) -> DatabasePositionQuery:
+    def __new__(cls, /, database_path: str, rpc_url: str) -> DatabasePositionQuery:
         """
-        Open a `query_only` read handle over `database_path`.
+        Open a `query_only` read handle over `database_path`, with one chain
+        observation acquired over `rpc_url`.
+
+        The observation is taken before the database is opened, so no `SQLite`
+        connection exists while the endpoint is read.
 
         Raises:
-            `ValueError`: On a connection / PRAGMA / schema-gate failure.
+            `ValueError`: On an observation-adapter or observation-acquisition
+                failure, or on a connection / PRAGMA / schema-gate failure.
         """
-    def get_asset_addresses(self, /, market_id: SupportsIndex) -> list[str]:
+    def get_account(self, /, market_id: SupportsIndex, user_id: SupportsIndex) -> dict | None:
         """
-        `get_asset_addresses(market_id: int) -> list[str]` — distinct
-        underlying-token addresses (the Python shell wraps into a `set`).
+        `get_account(market_id: int, user_id: int) -> dict | None` — one
+        account's whole read from one `Observe` session.
+
+        Keys: `user` (`id`, `address`, `market_id`, `e_mode`,
+        `is_isolation_mode`, `isolation_mode_debt`, `isolation_debt_ceiling`),
+        `collateral` (`asset_id`, `balance`, `underlying_address`,
+        `underlying_symbol`, `liquidity_index`, `e_mode_category_id`,
+        `asset_lt`, `asset_ltv`, `emode_lt`, `emode_ltv`), `debt`
+        (`asset_id`, `balance`, `underlying_address`, `underlying_symbol`,
+        `borrow_index`, `e_mode_category_id`), and `collateral_config`
+        (`dict[int, bool]`).
+
+        `None` when `market_id` holds no such account — a user id belonging to
+        another market on the same database misses rather than reading that
+        market's positions.
         """
-    def get_collateral_config_map(self, /, user_id: SupportsIndex) -> dict:
+    def get_market_snapshot(
+        self, /, market_id: SupportsIndex, limit: SupportsIndex | None = None
+    ) -> dict:
         """
-        `get_collateral_config_map(user_id: int) -> dict[int, bool]` — the
-        `asset_id` to `enabled` map.
-        """
-    def get_collateral_positions(self, /, user_id: SupportsIndex) -> list:
-        """
-        `get_collateral_positions(user_id: int) -> list[dict]` — keys:
-        `asset_id`, `balance`, `underlying_address`, `underlying_symbol`,
-        `liquidity_index`, `e_mode_category_id`, `asset_lt`, `asset_ltv`,
-        `emode_lt`, `emode_ltv`.
-        """
-    def get_debt_positions(self, /, user_id: SupportsIndex) -> list:
-        """
-        `get_debt_positions(user_id: int) -> list[dict]` — keys: `asset_id`,
-        `balance`, `underlying_address`, `underlying_symbol`, `borrow_index`,
-        `e_mode_category_id`.
-        """
-    def get_oracle_address(self, /, market_id: SupportsIndex) -> str | None:
-        """
-        `get_oracle_address(market_id: int) -> str | None` — the
-        `PRICE_ORACLE` contract address.
-        """
-    def get_users_with_debt(self, /, market_id: SupportsIndex, limit: SupportsIndex | None) -> list:
-        """
-        `get_users_with_debt(market_id: int, limit: int | None = None) ->
-        list[dict]` — one dict per user (keys: `id`, `address`, `market_id`,
-        `e_mode`, `is_isolation_mode`, `isolation_mode_debt`,
-        `isolation_debt_ceiling`).
+        `get_market_snapshot(market_id: int, limit: int | None = None) -> dict` —
+        the market's whole read population from one `Observe` session.
+
+        Keys: `users_with_debt` (one dict per user holding debt: `id`,
+        `address`, `market_id`, `e_mode`, `is_isolation_mode`,
+        `isolation_mode_debt`, `isolation_debt_ceiling`), `oracle_address`
+        (`str | None`), and `asset_addresses` (`list[str]`, deduplicated and
+        sorted).
         """
 
 @final
@@ -535,11 +537,12 @@ def analyze_aave_user_position(
     Args:
         user: A `dict` with keys `id`, `address`, `market_id`, `e_mode`,
             `is_isolation_mode`, `isolation_mode_debt`,
-            `isolation_debt_ceiling` (the shape
-            `PyDatabasePositionQuery.get_users_with_debt` returns).
-        `collateral_positions`: A `list[dict]` (the
-            `get_collateral_positions` row shape).
-        `debt_positions`: A `list[dict]` (the `get_debt_positions` row shape).
+            `isolation_debt_ceiling` (the user-row shape a position-query
+            snapshot carries).
+        `collateral_positions`: A `list[dict]` (the account snapshot's
+            `collateral` row shape).
+        `debt_positions`: A `list[dict]` (the account snapshot's `debt` row
+            shape).
         `collateral_config_map`: A `dict[int, bool]` (`asset_id` -> enabled).
         `price_map`: An optional `dict[str, int]` (address -> oracle price in 8
             decimals). When `None`, prices are treated as 1.

@@ -15,10 +15,11 @@ The ``PositionAnalysisResult`` bucket-sorter stays here (it's trivial Python, no
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from degenbot.aave import AavePriceOracle
 from degenbot.checksum_cache import get_checksum_address
+from degenbot.config import resolve_chain_id, resolve_http_rpc_uri
 from degenbot.db import DatabasePositionQuery as _EnginePositionQuery
 from degenbot.db import (
     UserPositionSummary,
@@ -36,72 +37,57 @@ if TYPE_CHECKING:
 class DatabasePositionQuery:
     """PositionQuery backed by the Rust ``_EnginePositionQuery`` reader.
 
-    Routes every read through the PyO3 seam (ADR-005) over one explicit,
-    file-backed database path.
+    Every read is one policy-marked ``Observe`` session over one explicit,
+    file-backed database path (ADR-112 D3/D4), read against the chain
+    observation the Rust handle acquires from ``rpc_url`` at construction.
+    There is no per-field read surface: the related facts a position analysis
+    needs come as the market aggregate and one account aggregate per user.
     """
 
-    def __init__(self, database_path: pathlib.Path) -> None:
-        """Open the Rust read handle over ``database_path``."""
-        self._rust = _EnginePositionQuery(str(database_path))
+    def __init__(self, database_path: pathlib.Path, rpc_url: str) -> None:
+        """Open the Rust read handle over ``database_path``, observing ``rpc_url``."""
+        self._rust = _EnginePositionQuery(str(database_path), rpc_url)
 
     def _handle(self) -> _EnginePositionQuery:
         return self._rust
 
-    def get_users_with_debt(self, market_id: int, limit: int | None = None) -> list[dict[str, Any]]:
-        """Get all users with debt positions in a market, as flat dicts.
+    def get_market_snapshot(self, market_id: int, limit: int | None = None) -> dict[str, Any]:
+        """Get one market's users-with-debt, price oracle, and asset addresses.
 
         Returns:
-            The Rust-backed row dicts (address checksummed to match the
-            price-map keys the analysis seam consumes).
+            The nested market snapshot (``users_with_debt``,
+            ``oracle_address``, ``asset_addresses``), addresses checksummed to
+            match the price-map keys the analysis seam consumes.
 
         """
-        return [_checksum_user(r) for r in self._handle().get_users_with_debt(market_id, limit)]
+        snapshot = self._handle().get_market_snapshot(market_id, limit)
+        oracle_address = snapshot["oracle_address"]
+        return {
+            "users_with_debt": [_checksum_user(u) for u in snapshot["users_with_debt"]],
+            "oracle_address": (
+                get_checksum_address(oracle_address) if oracle_address is not None else None
+            ),
+            "asset_addresses": [get_checksum_address(a) for a in snapshot["asset_addresses"]],
+        }
 
-    def get_collateral_positions(self, user_id: int) -> list[dict[str, Any]]:
-        """Get collateral positions for a user, as flat dicts.
+    def get_account(self, market_id: int, user_id: int) -> dict[str, Any] | None:
+        """Get one account's user row, positions, and collateral configuration.
 
         Returns:
-            The Rust-backed row dicts (address checksummed).
+            The nested account snapshot (``user``, ``collateral``, ``debt``,
+            ``collateral_config``) with addresses checksummed, or ``None`` when
+            ``market_id`` holds no such account.
 
         """
-        return [_checksum_collateral(r) for r in self._handle().get_collateral_positions(user_id)]
-
-    def get_debt_positions(self, user_id: int) -> list[dict[str, Any]]:
-        """Get debt positions for a user, as flat dicts.
-
-        Returns:
-            The Rust-backed row dicts (address checksummed).
-
-        """
-        return [_checksum_debt(r) for r in self._handle().get_debt_positions(user_id)]
-
-    def get_collateral_config_map(self, user_id: int) -> dict[int, bool]:
-        """Get map of asset_id to enabled status for a user.
-
-        Returns:
-            The computed value.
-
-        """
-        return cast("dict[int, bool]", self._handle().get_collateral_config_map(user_id))
-
-    def get_oracle_address(self, market_id: int) -> ChecksummedAddress | None:
-        """Get the price oracle address for a market.
-
-        Returns:
-            The computed value.
-
-        """
-        addr = self._handle().get_oracle_address(market_id)
-        return get_checksum_address(addr) if addr is not None else None
-
-    def get_asset_addresses(self, market_id: int) -> set[ChecksummedAddress]:
-        """Get all unique underlying asset addresses for a market.
-
-        Returns:
-            The computed value.
-
-        """
-        return {get_checksum_address(a) for a in self._handle().get_asset_addresses(market_id)}
+        account = self._handle().get_account(market_id, user_id)
+        if account is None:
+            return None
+        return {
+            "user": _checksum_user(account["user"]),
+            "collateral": [_checksum_collateral(r) for r in account["collateral"]],
+            "debt": [_checksum_debt(r) for r in account["debt"]],
+            "collateral_config": account["collateral_config"],
+        }
 
 
 class OraclePriceFetcher:
@@ -202,9 +188,10 @@ def analyze_positions_for_market(
 ) -> PositionAnalysisResult:
     """Analyze all users-with-debt in a market for liquidation risk.
 
-    Thin driver shell: fetches users + prices via Rust-backed readers, drives
-    the per-user ``analyze_aave_user_position`` Rust seam, and buckets the
-    results. The pure math (HF / LTV / scaled-balance) lives in Rust
+    Thin driver shell: reads one market aggregate for the users, oracle, and
+    assets, one account aggregate per user, drives the per-user
+    ``analyze_aave_user_position`` Rust seam, and buckets the results. The
+    pure math (HF / LTV / scaled-balance) lives in Rust
     (``degenbot-aave::analysis``).
 
     Args:
@@ -218,20 +205,26 @@ def analyze_positions_for_market(
     Returns:
         The bucketed analysis result.
 
+    Raises:
+        ValueError: When a user the market snapshot listed is missing from its
+            account read.
+
     """
-    position_query = DatabasePositionQuery(database_path)
+    rpc_url = resolve_http_rpc_uri(resolve_chain_id())
+    position_query = DatabasePositionQuery(database_path, rpc_url)
+    market = position_query.get_market_snapshot(market_id, limit)
 
     price_map: dict[ChecksummedAddress, int] = {}
     if provider is not None:
-        oracle_address = position_query.get_oracle_address(market_id)
+        oracle_address = market["oracle_address"]
         if oracle_address is None:
             logger.warning("Price oracle not found for market, prices will not be applied")
         else:
             price_map = OraclePriceFetcher(provider, oracle_address).fetch(
-                position_query.get_asset_addresses(market_id)
+                set(market["asset_addresses"])
             )
 
-    users = position_query.get_users_with_debt(market_id, limit)
+    users = market["users_with_debt"]
     logger.info(f"Analyzing {len(users)} users with debt positions")
 
     result = PositionAnalysisResult()
@@ -244,11 +237,17 @@ def analyze_positions_for_market(
     )
 
     for user in users:
-        collateral = position_query.get_collateral_positions(user["id"])
-        debt = position_query.get_debt_positions(user["id"])
-        cfg = position_query.get_collateral_config_map(user["id"])
-
-        summary = analyze_aave_user_position(user, collateral, debt, cfg, seam_prices)
+        account = position_query.get_account(market_id, user["id"])
+        if account is None:
+            msg = f"user {user['id']} left market {market_id} between its snapshots"
+            raise ValueError(msg)
+        summary = analyze_aave_user_position(
+            account["user"],
+            account["collateral"],
+            account["debt"],
+            account["collateral_config"],
+            seam_prices,
+        )
         result.categorize(summary, health_factor_threshold)
 
     result.sort_by_risk()

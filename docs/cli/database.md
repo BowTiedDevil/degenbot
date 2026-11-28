@@ -334,6 +334,54 @@ There is no `bot.db()` session API. The database schema upgrades itself at
 open, and the `degenbot.db` mirror is the only supported Python database
 interface.
 
+### Typed read sessions and coherent aggregates
+
+A multi-fact read goes through a closure-scoped read session rather than a
+sequence of independent calls (ADR-112 D3/D4). The session holds one SQLite
+read transaction for its whole lifetime and a policy decides what the scope
+must prove before any row reaches it:
+
+- **Observe** returns coherent data plus status without an availability
+  requirement. This is what position inspection uses; a stale projection is
+  reported, never refused.
+- **RequireCurrent** admits only a following, live scope.
+- **RequireFinalized** admits only state at or below the actual finalized
+  watermark.
+
+Related facts whose separate reads would be unsafe come back as one typed
+aggregate per session: a pool's liquidity map with its update stamp, a chain's
+token catalog, a path graph with its candidate-token set, and — for Aave — a
+market's read population (`users_with_debt`, `oracle_address`,
+`asset_addresses`) and one account's whole read (`collateral`, `debt`,
+`collateral_config`). The chain evidence a policy judges against is acquired
+by the caller before the transaction opens, so no RPC runs inside SQLite.
+
+The Python Aave position reader is that seam's first consumer:
+
+```python
+from pathlib import Path
+
+from degenbot.aave.analysis.orchestrator import DatabasePositionQuery
+from degenbot.config import (
+    resolve_chain_id,
+    resolve_database_path,
+    resolve_http_rpc_uri,
+)
+
+query = DatabasePositionQuery(
+    Path(resolve_database_path()),
+    resolve_http_rpc_uri(resolve_chain_id()),
+)
+market = query.get_market_snapshot(market_id, limit=100)
+account = query.get_account(market_id, market["users_with_debt"][0]["id"])
+```
+
+Construction acquires one chain observation from `rpc_url` before the database
+is opened and keeps it for every later call, so a query is one observation and
+one `Observe` session per aggregate. `get_account` returns `None` for a user id
+the market does not hold — including one that belongs to another market on the
+same database. There are no independent per-field read methods.
+
 ## Dependencies
 
 - **Database**: SQLite 3.x

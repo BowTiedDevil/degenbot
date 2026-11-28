@@ -1,7 +1,7 @@
 # ADR-112: The database interface is updater-aware — typed read policies, domain doors, and runtime fences
 
-**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a/M1.7b/M1.7c; the remaining M1.7 conversion tasks and M1.8, and M2, pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7c `GRYMFY`.) Extends
+**Status: accepted (milestone-one scope implemented through M1.6 plus M1.7a-M1.7d; the remaining M1.7 conversion tasks and M1.8, and M2, pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.7d `UWY5AU`.) Extends
 [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) (updater-owned writes, read-only opens) and
 [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup), records the read and runtime
 coordination half of [ADR-111](ADR-111-mode-scoped-updater-durability.md) (mode-scoped updater
@@ -16,12 +16,16 @@ discovery backfill and read aggregates; M1.6 added the policy-marked held reads 
 metadata-only write capability (the D12 supersessions effective at M1.6); M1.7a injected the
 production observation provider, M1.7b made compact, cutover, heal, and upgrade take a
 `MaintenanceGuard` by type with backup taking a `BackupGuard` (the D12 ADR-070 D8 supersession
-effective at M1.7), and M1.7c landed D10's three-case guarded clear as
+effective at M1.7), M1.7c landed D10's three-case guarded clear as
 `degenbot database clear-updater` through `RunRegistry::acknowledge`, with D11's `TempFail` 75
-value reaching the console.
+value reaching the console, and M1.7d converted the Aave position reads to policy-marked
+`Observe` sessions: the Python position query holds one injected observation acquired outside
+`SQLite` and answers a market aggregate and one account aggregate per user, its independent
+per-field read surface retired.
 
-What remains of milestone one: the rest of **M1.7** converts the PyO3 read sessions and the
-fixture tools; **M1.8** deletes the raw production API and closes the milestone-one gates.
+What remains of milestone one: the rest of **M1.7** converts the remaining PyO3 read seams (the
+pool snapshot and row reads) and the fixture tools; **M1.8** deletes the raw production API and
+closes the milestone-one gates.
 Continuous sync is **M2** work.
 
 The maintenance fence and the eligibility/status machinery are live decisions, not pending work:
@@ -153,7 +157,14 @@ Simple lookups stay simple. Related facts whose separation would be unsafe retur
 aggregates: `PoolSnapshot` (liquidity map and its update stamp), `MarketSnapshot<P>` (market rows,
 cursor, sync status), `MarketSeedFacts` (complete writer-scoped resolution input), `Inspection`
 (coherent operator report), `Audit<FinalizedAt>` (settled export with an unforgeable witness),
-`TokenCatalog`, `PathGraph`, and `PoolConstructionInput`.
+`TokenCatalog`, `PathGraph`, `PoolConstructionInput`, `AaveMarketSnapshot` (users with debt, price
+oracle, asset set), and `AaveAccountSnapshot` (user row, collateral positions, debt positions,
+collateral configuration).
+
+An Aave account read is scoped by the session's own market: the user row resolves by
+`(market_id, user_id)`, so a user id from another market on the same database misses rather than
+crossing scopes. The PyO3 position query owns one injected observation and exposes exactly those
+two doors; its per-field read methods do not exist.
 
 Bot construction uses closure-scoped one-shot reads and a policy-marked held read. The held form
 generalizes `RetainedSnapshotTx`: all assembler handles share one frozen cut, new holders are

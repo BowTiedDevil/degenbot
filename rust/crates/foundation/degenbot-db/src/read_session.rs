@@ -31,9 +31,11 @@
 //! pool's liquidity snapshot ([`PoolSnapshot`]), the chain's token catalog
 //! ([`TokenCatalog`]), the discovered construction input with the exact status
 //! of every pool-exchange scope it belongs to ([`PoolConstructionInput`],
-//! [`ExchangeStatuses`]), and the path graph with its candidate-token set
-//! ([`PathGraph`]). Each is one value read in the session's one transaction, so
-//! no caller can assemble a related fact pair from two snapshots.
+//! [`ExchangeStatuses`]), the path graph with its candidate-token set
+//! ([`PathGraph`]), and one Aave market's read population with one of its
+//! accounts' positions ([`AaveMarketSnapshot`], [`AaveAccountSnapshot`]). Each
+//! is one value read in the session's one transaction, so no caller can
+//! assemble a related fact pair from two snapshots.
 //!
 //! Evidence is minted from the injected [`ObservationProvider`]'s raw facts,
 //! never by a door: acquisition happens before a read transaction opens, so no
@@ -93,6 +95,7 @@
 //! }
 //! ```
 
+mod aave;
 mod construction;
 mod error;
 mod exchange;
@@ -110,6 +113,7 @@ mod tokens;
 #[cfg(test)]
 mod tests;
 
+pub use aave::{AaveAccountSnapshot, AaveMarketSnapshot};
 pub use construction::PoolConstructionInput;
 pub use error::{
     CursorError, CursorHashConflict, CursorSource, ReadError, Refusal, ScopeError, StaleCause,

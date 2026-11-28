@@ -153,6 +153,13 @@ pub enum ScopeError {
         family: ProjectionFamily,
     },
 
+    /// The scope's family is not the Aave market family an Aave read covers.
+    #[error("the {family:?} scope family is not an Aave market")]
+    NotAnAaveMarket {
+        /// The family the caller asked for.
+        family: ProjectionFamily,
+    },
+
     /// The scope belongs to another chain than the relational read it
     /// accompanies.
     #[error("the {scope} scope is not on chain {chain_id}")]

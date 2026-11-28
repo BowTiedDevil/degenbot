@@ -5,9 +5,11 @@
 //! `aave_v3_user_collateral_configs`, `aave_v3_contracts` (`PRICE_ORACLE`),
 //! `aave_v3_assets` underlying addresses.
 //!
-//! These mirror Python `aave/analysis/orchestrator.py::DatabasePositionQuery`
-//! (`select(...).where(...).joinedload(...)` chains) so the cross-implementation
-//! parity fixture asserts identical user/position/asset graphs, including the
+//! Each read is one arm of a coherent aggregate: the `_on_conn` bodies are what
+//! `ReadSession::<Observe>::aave_market_snapshot` and `aave_account` run inside
+//! their one transaction (ADR-112 D4), so the raw door and the session aggregate
+//! cannot answer different rows. The cross-implementation parity fixture asserts
+//! identical user/position/asset graphs, including the
 //! `VARCHAR(78)` to [`alloy::primitives::U256`] boundary (debt/balance/index
 //! values) and `VARCHAR(42)` to raw stored address strings.
 //!
@@ -130,11 +132,39 @@ fn chain_context(chain_id: Option<i64>) -> String {
     chain_id.map_or_else(|| "unresolved".to_owned(), |id| id.to_string())
 }
 
+/// The user-row projection and its isolation-debt-ceiling join chain, shared by
+/// every read that materializes an [`AaveUserRecord`].
+const USER_RECORD_SELECT: &str = "\
+SELECT u.id, u.address, u.market_id, u.e_mode, \
+       (u.isolation_mode_collateral_asset_id IS NOT NULL) AS is_isolation_mode, \
+       u.isolation_mode_debt, ac.debt_ceiling \
+FROM aave_v3_users u \
+LEFT JOIN aave_v3_assets iso ON iso.id = u.isolation_mode_collateral_asset_id \
+LEFT JOIN aave_v3_asset_configs ac ON ac.asset_id = iso.id";
+
+/// Decode one [`USER_RECORD_SELECT`] row.
+///
+/// # Errors
+///
+/// Returns [`DbError`] on a `SQLite` access / `U256` decode failure.
+fn decode_user_record(row: &rusqlite::Row<'_>) -> Result<AaveUserRecord, DbError> {
+    let debt_str: String = row.get(5)?;
+    let ceiling_str: Option<String> = row.get(6)?;
+    Ok(AaveUserRecord {
+        id: row.get(0)?,
+        address: row.get(1)?,
+        market_id: row.get(2)?,
+        e_mode: row.get(3)?,
+        is_isolation_mode: row.get(4)?,
+        isolation_mode_debt: decode_u256(&debt_str)?,
+        isolation_debt_ceiling: ceiling_str.as_deref().map(decode_u256).transpose()?,
+    })
+}
+
 impl DegenbotDb {
-    /// Users with at least one debt position in `market_id` (mirrors Python
-    /// `get_users_with_debt`: `select(AaveV3User).where(market_id)`
-    /// `.joinedload(debt_positions)` then `[u for u in users if
-    /// len(debt_positions) > 0]`).
+    /// Users with at least one debt position in `market_id` — the
+    /// `users_with_debt` arm of
+    /// [`ReadSession::aave_market_snapshot`](crate::read_session::ReadSession::aave_market_snapshot).
     ///
     /// `isolation_debt_ceiling` comes from the LEFT JOIN through the isolation
     /// collateral asset's `asset_config.debt_ceiling` (`None` when the user is
@@ -151,42 +181,33 @@ impl DegenbotDb {
         market_id: i64,
         limit: Option<i64>,
     ) -> Result<Vec<AaveUserRecord>, DbError> {
-        let conn = self.lock();
+        Self::fetch_aave_users_with_debt_on_conn(&self.lock(), market_id, limit)
+    }
+
+    /// The `&Connection`-bound body of
+    /// [`Self::fetch_aave_users_with_debt`], shared verbatim with the read
+    /// session's market aggregate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError`] on a `SQLite` query / `U256` decode failure.
+    pub fn fetch_aave_users_with_debt_on_conn(
+        conn: &Connection,
+        market_id: i64,
+        limit: Option<i64>,
+    ) -> Result<Vec<AaveUserRecord>, DbError> {
         // EXISTS semi-join = "users with len(debt_positions) > 0".
         // LEFT JOIN users.isolation_mode_collateral_asset_id → assets.id →
         // asset_configs.asset_id → debt_ceiling (None when not in isolation mode).
-        let mut stmt = conn.prepare(
-            "SELECT u.id, u.address, u.market_id, u.e_mode, \
-                    (u.isolation_mode_collateral_asset_id IS NOT NULL) AS is_isolation_mode, \
-                    u.isolation_mode_debt, ac.debt_ceiling \
-             FROM aave_v3_users u \
-             LEFT JOIN aave_v3_assets iso ON iso.id = u.isolation_mode_collateral_asset_id \
-             LEFT JOIN aave_v3_asset_configs ac ON ac.asset_id = iso.id \
+        let mut stmt = conn.prepare(&format!(
+            "{USER_RECORD_SELECT} \
              WHERE u.market_id = ?1 \
-               AND EXISTS (SELECT 1 FROM aave_v3_debt_positions dp WHERE dp.user_id = u.id)",
-        )?;
-        let rows = stmt.query_map(params![market_id], |r| {
-            let id: i64 = r.get(0)?;
-            let address: String = r.get(1)?;
-            let mid: i64 = r.get(2)?;
-            let emode: i64 = r.get(3)?;
-            let is_iso: bool = r.get(4)?;
-            let debt_str: String = r.get(5)?;
-            let ceiling_str: Option<String> = r.get(6)?;
-            Ok((id, address, mid, emode, is_iso, debt_str, ceiling_str))
-        })?;
+               AND EXISTS (SELECT 1 FROM aave_v3_debt_positions dp WHERE dp.user_id = u.id)"
+        ))?;
+        let mut rows = stmt.query(params![market_id])?;
         let mut out: Vec<AaveUserRecord> = Vec::new();
-        for row in rows {
-            let (id, address, mid, emode, is_iso, debt_str, ceiling_str) = row?;
-            out.push(AaveUserRecord {
-                id,
-                address,
-                market_id: mid,
-                e_mode: emode,
-                is_isolation_mode: is_iso,
-                isolation_mode_debt: decode_u256(&debt_str)?,
-                isolation_debt_ceiling: ceiling_str.as_deref().map(decode_u256).transpose()?,
-            });
+        while let Some(row) = rows.next()? {
+            out.push(decode_user_record(row)?);
         }
         if let Some(n) = limit {
             if n >= 0 {
@@ -196,9 +217,10 @@ impl DegenbotDb {
         Ok(out)
     }
 
-    /// Collateral positions for `user_id` (mirrors Python
-    /// `get_collateral_positions`: joinedloads `asset.underlying_token`,
-    /// `asset.asset_config`, `asset.e_mode_category`).
+    /// Collateral positions for `user_id` — the `collateral_positions` arm of
+    /// [`ReadSession::aave_account`](crate::read_session::ReadSession::aave_account),
+    /// joinedloaded with `asset.underlying_token`, `asset.asset_config`, and
+    /// `asset.e_mode_category`.
     ///
     /// The underlying-token and market joins are `LEFT JOIN`s so a position
     /// whose `underlying_asset_id` no longer resolves is reported as a
@@ -221,7 +243,22 @@ impl DegenbotDb {
         &self,
         user_id: i64,
     ) -> Result<Vec<AaveCollateralPositionRecord>, DbError> {
-        let conn = self.lock();
+        Self::fetch_aave_collateral_positions_on_conn(&self.lock(), user_id)
+    }
+
+    /// The `&Connection`-bound body of
+    /// [`Self::fetch_aave_collateral_positions`], shared verbatim with the read
+    /// session's account aggregate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on a query failure, [`DbError::MissingRow`]
+    /// when the position's underlying token (or its asset's market) has no row,
+    /// or [`DbError::Decode`] on a `U256` decode failure.
+    pub fn fetch_aave_collateral_positions_on_conn(
+        conn: &Connection,
+        user_id: i64,
+    ) -> Result<Vec<AaveCollateralPositionRecord>, DbError> {
         let mut stmt = conn.prepare(
             "SELECT cp.asset_id, cp.balance, \
                     et.address AS underlying_address, \
@@ -296,8 +333,9 @@ impl DegenbotDb {
         Ok(out)
     }
 
-    /// Debt positions for `user_id` (mirrors Python `get_debt_positions`:
-    /// joinedloads `asset.underlying_token`, `asset.e_mode_category`).
+    /// Debt positions for `user_id` — the `debt_positions` arm of
+    /// [`ReadSession::aave_account`](crate::read_session::ReadSession::aave_account),
+    /// joinedloaded with `asset.underlying_token` and `asset.e_mode_category`.
     ///
     /// The same required-relationship contract as
     /// [`Self::fetch_aave_collateral_positions`]: the underlying-token and
@@ -313,7 +351,21 @@ impl DegenbotDb {
         &self,
         user_id: i64,
     ) -> Result<Vec<AaveDebtPositionRecord>, DbError> {
-        let conn = self.lock();
+        Self::fetch_aave_debt_positions_on_conn(&self.lock(), user_id)
+    }
+
+    /// The `&Connection`-bound body of [`Self::fetch_aave_debt_positions`],
+    /// shared verbatim with the read session's account aggregate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on a query failure, [`DbError::MissingRow`]
+    /// when the position's underlying token (or its asset's market) has no row,
+    /// or [`DbError::Decode`] on a `U256` decode failure.
+    pub fn fetch_aave_debt_positions_on_conn(
+        conn: &Connection,
+        user_id: i64,
+    ) -> Result<Vec<AaveDebtPositionRecord>, DbError> {
         let mut stmt = conn.prepare(
             "SELECT dp.asset_id, dp.balance, \
                     et.address AS underlying_address, \
@@ -370,8 +422,9 @@ impl DegenbotDb {
         Ok(out)
     }
 
-    /// Map of `asset_id` to `enabled` for `user_id` (mirrors Python
-    /// `get_collateral_config_map`).
+    /// Map of `asset_id` to `enabled` for `user_id` — the
+    /// `collateral_config` arm of
+    /// [`ReadSession::aave_account`](crate::read_session::ReadSession::aave_account).
     ///
     /// # Errors
     ///
@@ -380,7 +433,20 @@ impl DegenbotDb {
         &self,
         user_id: i64,
     ) -> Result<HashMap<i64, bool>, DbError> {
-        let conn = self.lock();
+        Self::fetch_aave_collateral_config_map_on_conn(&self.lock(), user_id)
+    }
+
+    /// The `&Connection`-bound body of
+    /// [`Self::fetch_aave_collateral_config_map`], shared verbatim with the read
+    /// session's account aggregate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError`] on a `SQLite` query failure.
+    pub fn fetch_aave_collateral_config_map_on_conn(
+        conn: &Connection,
+        user_id: i64,
+    ) -> Result<HashMap<i64, bool>, DbError> {
         let mut stmt = conn.prepare(
             "SELECT asset_id, enabled FROM aave_v3_user_collateral_configs WHERE user_id = ?1",
         )?;
@@ -457,36 +523,47 @@ impl DegenbotDb {
         address: &str,
     ) -> Result<Option<AaveUserRecord>, DbError> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT u.id, u.address, u.market_id, u.e_mode, \
-                    (u.isolation_mode_collateral_asset_id IS NOT NULL) AS is_isolation_mode, \
-                    u.isolation_mode_debt, ac.debt_ceiling \
-             FROM aave_v3_users u \
-             LEFT JOIN aave_v3_assets iso ON iso.id = u.isolation_mode_collateral_asset_id \
-             LEFT JOIN aave_v3_asset_configs ac ON ac.asset_id = iso.id \
-             WHERE u.market_id = ?1 AND u.address = ?2 COLLATE NOCASE",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "{USER_RECORD_SELECT} WHERE u.market_id = ?1 AND u.address = ?2 COLLATE NOCASE"
+        ))?;
         let mut rows = stmt.query(params![market_id, address])?;
         match rows.next()? {
-            Some(row) => {
-                let debt_str: String = row.get(5)?;
-                let ceiling_str: Option<String> = row.get(6)?;
-                Ok(Some(AaveUserRecord {
-                    id: row.get(0)?,
-                    address: row.get(1)?,
-                    market_id: row.get(2)?,
-                    e_mode: row.get(3)?,
-                    is_isolation_mode: row.get(4)?,
-                    isolation_mode_debt: decode_u256(&debt_str)?,
-                    isolation_debt_ceiling: ceiling_str.as_deref().map(decode_u256).transpose()?,
-                }))
-            }
+            Some(row) => Ok(Some(decode_user_record(row)?)),
             None => Ok(None),
         }
     }
 
-    /// The `PRICE_ORACLE` contract address for `market_id` (mirrors Python
-    /// `get_oracle_address`). Returns `None` when no such contract row exists.
+    /// One user's [`AaveUserRecord`] (with the same isolation-debt-ceiling join)
+    /// by the `(market_id, user_id)` identity
+    /// [`ReadSession::aave_account`](crate::read_session::ReadSession::aave_account)
+    /// resolves.
+    ///
+    /// The market is part of the lookup, so a user id belonging to another
+    /// market on the same database resolves to `None` instead of reading that
+    /// market's positions under this market's scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError`] on a `SQLite` query / `U256` decode failure.
+    pub fn fetch_aave_user_record_by_id_on_conn(
+        conn: &Connection,
+        market_id: i64,
+        user_id: i64,
+    ) -> Result<Option<AaveUserRecord>, DbError> {
+        let mut stmt = conn.prepare(&format!(
+            "{USER_RECORD_SELECT} WHERE u.market_id = ?1 AND u.id = ?2"
+        ))?;
+        let mut rows = stmt.query(params![market_id, user_id])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(decode_user_record(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The `PRICE_ORACLE` contract address for `market_id` — the
+    /// `oracle_address` arm of
+    /// [`ReadSession::aave_market_snapshot`](crate::read_session::ReadSession::aave_market_snapshot).
+    /// Returns `None` when no such contract row exists.
     ///
     /// # Errors
     ///
@@ -524,8 +601,10 @@ impl DegenbotDb {
         }
     }
 
-    /// The distinct underlying-token addresses of `market_id`, deduplicated by
-    /// address and sorted so the read is deterministic.
+    /// The distinct underlying-token addresses of `market_id` — the
+    /// `asset_addresses` arm of
+    /// [`ReadSession::aave_market_snapshot`](crate::read_session::ReadSession::aave_market_snapshot)
+    /// — deduplicated by address and sorted so the read is deterministic.
     ///
     /// `aave_v3_assets.underlying_asset_id` is a `NOT NULL` FK, so an asset whose
     /// underlying-token row does not resolve is a [`DbError::MissingRow`] naming
@@ -537,7 +616,20 @@ impl DegenbotDb {
     /// Returns [`DbError::Sqlite`] on a query failure, or [`DbError::MissingRow`]
     /// when an asset in `market_id` has no underlying-token row.
     pub fn fetch_aave_asset_addresses(&self, market_id: i64) -> Result<Vec<String>, DbError> {
-        let conn = self.lock();
+        Self::fetch_aave_asset_addresses_on_conn(&self.lock(), market_id)
+    }
+
+    /// The `&Connection`-bound body of [`Self::fetch_aave_asset_addresses`],
+    /// shared verbatim with the read session's market aggregate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on a query failure, or [`DbError::MissingRow`]
+    /// when an asset in `market_id` has no underlying-token row.
+    pub fn fetch_aave_asset_addresses_on_conn(
+        conn: &Connection,
+        market_id: i64,
+    ) -> Result<Vec<String>, DbError> {
         let mut stmt = conn.prepare(
             "SELECT a.id, a.underlying_asset_id, et.address \
              FROM aave_v3_assets a \

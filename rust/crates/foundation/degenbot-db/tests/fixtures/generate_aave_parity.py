@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Generate the frozen Aave V3 position-query fixture and JSON oracle."""
+"""Generate the frozen Aave V3 position-query fixture and JSON oracle.
+
+The oracle is dumped through the production position-query aggregates, which
+acquire one chain observation when they open, so regenerating needs the
+fixture chain's request endpoint configured (the ``DEGENBOT_RPC_HTTP_CHAINID_8453``
+environment name or the operator file's ``[nodes] http`` entry). The
+observation only stamps the read; no fixture value comes from the chain.
+"""
 
 from __future__ import annotations
 
@@ -11,6 +18,7 @@ from typing import Any
 
 from degenbot.aave.analysis.orchestrator import DatabasePositionQuery
 from degenbot.checksum_cache import get_checksum_address
+from degenbot.config import resolve_http_rpc_uri
 from degenbot.db import db_upgrade_database
 
 FIXTURE_DIR = pathlib.Path(__file__).resolve().parent
@@ -127,13 +135,16 @@ def _build_db() -> None:
 
 
 def _dump_oracle() -> dict[str, Any]:
-    query = DatabasePositionQuery(DB_PATH)
+    query = DatabasePositionQuery(DB_PATH, resolve_http_rpc_uri(CHAIN))
     market_id = 1
+    market = query.get_market_snapshot(market_id)
     users = []
-    for user in query.get_users_with_debt(market_id):
-        user_id = user["id"]
+    for user in market["users_with_debt"]:
+        account = query.get_account(market_id, user["id"])
+        if account is None:
+            raise RuntimeError(f"user {user['id']} left market {market_id}")
         users.append({
-            "id": user_id,
+            "id": user["id"],
             "address": user["address"],
             "market_id": user["market_id"],
             "e_mode": user["e_mode"],
@@ -157,7 +168,7 @@ def _dump_oracle() -> dict[str, Any]:
                     "emode_lt": position["emode_lt"],
                     "emode_ltv": position["emode_ltv"],
                 }
-                for position in query.get_collateral_positions(user_id)
+                for position in account["collateral"]
             ],
             "debt": [
                 {
@@ -168,18 +179,18 @@ def _dump_oracle() -> dict[str, Any]:
                     "borrow_index": str(position["borrow_index"]),
                     "e_mode_category_id": position["e_mode_category_id"],
                 }
-                for position in query.get_debt_positions(user_id)
+                for position in account["debt"]
             ],
             "collateral_config_map": {
-                str(key): value for key, value in query.get_collateral_config_map(user_id).items()
+                str(key): value for key, value in account["collateral_config"].items()
             },
         })
     return {
         "chain_id": CHAIN,
         "market_id": market_id,
         "users": users,
-        "oracle_address": query.get_oracle_address(market_id),
-        "asset_addresses": sorted(query.get_asset_addresses(market_id)),
+        "oracle_address": market["oracle_address"],
+        "asset_addresses": sorted(market["asset_addresses"]),
     }
 
 
