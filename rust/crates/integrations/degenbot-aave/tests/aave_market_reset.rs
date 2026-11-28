@@ -8,16 +8,12 @@
 //! address-provider fetch + revision calls, then the chunk loop's fetch passes —
 //! and lands a normal sync from the stamped cursor, while a warm market issues
 //! none of the bootstrap's requests.
-#![expect(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, clippy::panic)]
 
-use std::sync::Arc;
-
-use degenbot_aave::updater::{
-    activate_aave_market_on_conn, AaveUpdateReport, NoProgress, RunError, RunSpec, VerifyPolicy,
-};
-use degenbot_aave::AaveMarketWriter;
+use degenbot_aave::updater::{activate_aave_market_on_conn, AaveBackfillReport, RunError};
 use degenbot_aave::ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK;
 use degenbot_db::sql_ledger::dump_tables_golden_json;
+use degenbot_db::sync::StopReason;
 use degenbot_db::{DbError, DegenbotDb};
 use degenbot_rpc::cassette::{
     entry_digest, entry_key, Cassette, CassetteEntry, CassetteProvenance, CassetteResponse,
@@ -29,10 +25,14 @@ use rusqlite::params;
 mod common;
 #[path = "common/fixture_db.rs"]
 mod fixture_db;
+use common::forward::{self, ForwardRun};
 use fixture_db::FixtureDb;
-use std::sync::atomic::AtomicBool;
 
 const CHAIN_ID: i64 = 1;
+
+/// The fixture's own identity domain: the block hashes a tag read or a cursor
+/// header synthesized outside the recorded logs are derived from.
+const FIXTURE: &str = "aave_market_reset";
 const MARKET_NAME: &str = "Aave Ethereum Market";
 const POOL_ADDRESS_PROVIDER: &str = "0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e";
 const GHO: &str = "0x40D16FC0246aD3160Ccc09B8D0D3A2cD28aE6C2f";
@@ -430,7 +430,7 @@ fn terminal_header(terminal: u64) -> serde_json::Value {
 /// window carries no operation events), so the chunk commits with the two
 /// contract inserts and stamps the cursor at the window end.
 #[expect(clippy::too_many_lines)]
-fn completing_sync_cassette() -> CassetteReplayTransport {
+fn completing_sync_cassette() -> Cassette {
     let from_block = FIXTURE_START_BLOCK;
     let boot_end = from_block + BOOTSTRAP_WINDOW;
     let span = CassetteSpan {
@@ -477,10 +477,11 @@ fn completing_sync_cassette() -> CassetteReplayTransport {
         ]),
     );
 
-    // The bootstrap resolves each `ProxyCreated` log's block to its exact
-    // anchor before reading the revision, so the capture owes those heights'
-    // headers (ADR-105 D3).
-    for number in [POOL_PROXY_CREATED_BLOCK, CONFIGURATOR_PROXY_CREATED_BLOCK] {
+    // Every height the run anchors a chunk on owes a header: the cold-boot chunk's
+    // FIRST block and its terminal, plus the bootstrap's `ProxyCreated` heights,
+    // whose revision reads resolve to an exact anchor before the read (ADR-105 D3).
+    // One coherent identity per height keeps the fence's parent continuity true.
+    for number in FIXTURE_START_BLOCK..=FIXTURE_END_BLOCK {
         add(
             "eth_getBlockByNumber",
             serde_json::json!([format!("0x{number:x}"), false]),
@@ -621,7 +622,7 @@ fn completing_sync_cassette() -> CassetteReplayTransport {
     let evidence = common::candidate_evidence_entries(&entries, terminal_header);
     entries.extend(evidence);
 
-    CassetteReplayTransport::new(Cassette {
+    Cassette {
         schema: degenbot_rpc::cassette::CASSETTE_SCHEMA_V1.to_string(),
         chain_id: 1,
         provenance: CassetteProvenance {
@@ -630,14 +631,14 @@ fn completing_sync_cassette() -> CassetteReplayTransport {
             span,
         },
         entries,
-    })
+    }
 }
 
 /// A one-entry ledger carrying exactly the bootstrap's address-provider
 /// `eth_getLogs`, keyed through the cassette's own canonical key. Its recorded
 /// answer is empty, so the bootstrap resolves nothing and reports its failure —
 /// the observable that a reset market re-entered the cold boot.
-fn bootstrap_only_cassette(terminal: u64) -> CassetteReplayTransport {
+fn bootstrap_only_cassette(terminal: u64) -> Cassette {
     let from_block = FIXTURE_START_BLOCK;
     let boot_end = from_block + BOOTSTRAP_WINDOW;
     let span = CassetteSpan {
@@ -681,7 +682,7 @@ fn bootstrap_only_cassette(terminal: u64) -> CassetteReplayTransport {
             },
         );
     }
-    CassetteReplayTransport::new(Cassette {
+    Cassette {
         schema: degenbot_rpc::cassette::CASSETTE_SCHEMA_V1.to_string(),
         chain_id: 1,
         provenance: CassetteProvenance {
@@ -690,32 +691,17 @@ fn bootstrap_only_cassette(terminal: u64) -> CassetteReplayTransport {
             span,
         },
         entries,
-    })
+    }
 }
 
 fn run_once(
     db: &FixtureDb,
     transport: &CassetteReplayTransport,
     to_block: u64,
-) -> (Result<AaveUpdateReport, RunError>, u64, u64) {
-    let provider = transport.as_alloy_provider();
-    let result = AaveMarketWriter::acquire(db.path(), 1)
-        .unwrap()
-        .update_through(
-            db,
-            RunSpec {
-                chain_id: CHAIN_ID,
-                market_id: 1,
-                to_block: Some(to_block),
-                chunk_size: BOOTSTRAP_WINDOW + 1,
-                max_block_range: 10_000,
-                provider,
-                cancel: Arc::new(AtomicBool::new(false)),
-                progress: Arc::new(NoProgress),
-                verify: VerifyPolicy::default(),
-                max_chunks: Some(1),
-            },
-        );
+) -> (Result<AaveBackfillReport, RunError>, u64, u64) {
+    let result = ForwardRun::to(CHAIN_ID, 1, to_block, BOOTSTRAP_WINDOW + 1)
+        .with_max_chunks(1)
+        .run(db, transport.as_alloy_provider().provider_arc());
     let snapshot = transport.served_snapshot();
     (result, snapshot.requests, snapshot.served)
 }
@@ -724,7 +710,10 @@ fn run_once(
 fn a_reset_market_syncs_normally_over_the_fixture_window() {
     let (db, market_id) = populated();
     reset_market(&db, market_id);
-    let (result, requests, served) = run_once(&db, &completing_sync_cassette(), FIXTURE_END_BLOCK);
+    let cassette =
+        forward::with_target_ceiling(&completing_sync_cassette(), FIXTURE_END_BLOCK, FIXTURE);
+    let transport = CassetteReplayTransport::new(cassette);
+    let (result, requests, served) = run_once(&db, &transport, FIXTURE_END_BLOCK);
     assert!(result.is_ok(), "the cold boot must complete: {result:?}");
     let report = result.unwrap();
     assert_eq!(report.chunks_committed, 1);
@@ -743,9 +732,21 @@ fn a_reset_market_syncs_normally_over_the_fixture_window() {
     // candidate block header, and one complete receipt per candidate
     // transaction), plus the two exact-anchor header reads the bootstrap's
     // `ProxyCreated` revision reads now resolve first (ADR-105 D3: the revision
-    // is read at that block's hash, so the block's identity is a request).
-    assert_eq!(requests, 21);
-    assert_eq!(served, 21);
+    // is read at that block's hash, so the block's identity is a request), and the
+    // forward driver's own resolution (the authoritative latest/finalized ceiling pair
+    // and one chain binding plus exact header per chunk boundary).
+    assert_eq!(requests, 29);
+    assert_eq!(served, 29);
+    forward::assert_forward_evidence(
+        &db,
+        db.path(),
+        market_id,
+        FIXTURE_END_BLOCK,
+        &report.terminal.unwrap_or_else(|| {
+            panic!("a run that committed a chunk reports the anchor it committed")
+        }),
+        StopReason::TargetComplete,
+    );
 
     let conn = db.lock();
     let stamp: Option<i64> = conn
@@ -785,18 +786,24 @@ fn a_warm_market_skips_the_bootstrap_and_reaches_the_chunk_fetch() {
     // The cursor still sits where a prior sync left it (the populated seed's
     // stamp), so the run starts one block past it rather than at the
     // activation block the reset test uses.
-    let (db, _market_id) = populated();
+    let (db, market_id) = populated();
     let terminal = 26_130_446;
-    let (result, requests, served) = run_once(&db, &bootstrap_only_cassette(terminal), terminal);
+    let cassette = bootstrap_only_cassette(terminal);
+    let cassette = forward::with_cursor_header(&cassette, FIXTURE, terminal - 1);
+    let cassette = forward::with_target_ceiling(&cassette, terminal, FIXTURE);
+    forward::point_market_forward(&db, market_id, &cassette, terminal - 1);
+    let transport = CassetteReplayTransport::new(cassette);
+    let (result, requests, served) = run_once(&db, &transport, terminal);
     assert!(
         !matches!(result, Err(RunError::BootstrapFailed(_))),
         "a warm market's bootstrap is a no-op, so the run reaches the chunk fetch \
          instead of reporting the bootstrap failed; got {result:?}"
     );
     assert_eq!(
-        served, 3,
-        "only the terminal anchor and the chain binding are served: the ledger's single \
-         getLogs entry is the bootstrap filter, which a warm market never issues"
+        served, 6,
+        "the cursor claim's chain binding and header proof, the authoritative ceiling pair, \
+         and the chunk's own first-block and terminal anchors are served: the ledger's \
+         single getLogs entry is the bootstrap filter, which a warm market never issues"
     );
     assert!(
         requests >= 1,

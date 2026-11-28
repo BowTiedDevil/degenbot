@@ -9,11 +9,7 @@
 //! advance over a stale endpoint generation.
 #![expect(clippy::unwrap_used, clippy::panic)]
 
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
-
-use degenbot_aave::updater::{NoProgress, RunSpec, VerifyPolicy};
-use degenbot_aave::AaveMarketWriter;
+use degenbot_db::sync::StopReason;
 use degenbot_db::DegenbotDb;
 use degenbot_rpc::cassette::{
     entry_digest, entry_key, Cassette, CassetteEntry, CassetteProvenance, CassetteResponse,
@@ -24,6 +20,7 @@ use degenbot_rpc::cassette_replay::CassetteReplayTransport;
 mod common;
 #[path = "common/fixture_db.rs"]
 mod fixture_db;
+use common::forward::{self, ForwardRun};
 use fixture_db::FixtureDb;
 
 /// The chain the fixture runs on.
@@ -43,6 +40,10 @@ const CONFIGURATOR: &str = "0x64b761d848206f447fe2dd461b0c635ec39ebb27";
 /// The chunk-1 window `[100, 109]` and the chunk-2 window `[110, 119]`.
 const CHUNK1_START: u64 = 100;
 const CHUNK_END: u64 = 119;
+
+/// The fixture's own identity domain: the block hashes a tag read or a cursor
+/// header synthesized outside the recorded logs are derived from.
+const FIXTURE: &str = "aave_endpoint_generation";
 
 /// The event topics `fetch_address_provider_logs` unions (one nested
 /// position).
@@ -131,11 +132,18 @@ fn warm_boot_db() -> FixtureDb {
     db
 }
 
+/// The synthetic captures' block identity: one hash per height, each naming the
+/// previous height as its parent, so a chunk's parent-continuity fence and a
+/// hash-pinned read resolve against the same chain the logs state.
+fn block_hash(number: u64) -> String {
+    format!("0x{number:064x}")
+}
+
 fn address_set_rotation_log(block: u64, log_index: u64) -> serde_json::Value {
     let word = |addr: &str| format!("0x000000000000000000000000{}", &addr["0x".len()..]);
     serde_json::json!({
         "address": PROVIDER.to_lowercase(),
-        "blockHash": "0xc698c93cdbe7ab12221088ec36e9ee86f85e11048876814b84cb0a5d558d3314",
+        "blockHash": block_hash(block),
         "blockNumber": block.to_string(),
         "blockTimestamp": "0",
         "data": "0x",
@@ -182,7 +190,7 @@ fn chunk_filter(
 /// MUST. Nothing else reaches the wire (empty scaled-token + stkAAVE passes
 /// short-circuit; no `PRICE_ORACLE` row keeps the oracle pass in discovery).
 #[expect(clippy::too_many_lines)] // one entry per pass per chunk, naturally linear
-fn two_chunk_rotation_cassette() -> CassetteReplayTransport {
+fn two_chunk_rotation_cassette() -> Cassette {
     let c1_end = CHUNK1_START + 9;
     let c2_start = c1_end + 1;
     let span = CassetteSpan {
@@ -289,75 +297,51 @@ fn two_chunk_rotation_cassette() -> CassetteReplayTransport {
         serde_json::json!([]),
     );
 
-    // The run's terminal evidence: the endpoint's chain id and the header of
-    // the block the span closes on. A run resolves both before it fetches
-    // (ADR-105 D1), and the synthetic fixtures serve one block hash at every
-    // height, so the header names that hash.
-    let anchors = [
-        (
-            "eth_chainId",
-            serde_json::Value::Null,
-            serde_json::json!("0x1"),
-        ),
-        (
-            "eth_getBlockByNumber",
-            serde_json::json!([format!("0x{CHUNK_END:x}"), false]),
-            serde_json::json!({
-                "number": CHUNK_END.to_string(),
-                "hash": "0xc698c93cdbe7ab12221088ec36e9ee86f85e11048876814b84cb0a5d558d3314",
-                "parentHash": format!("0x{:064x}", CHUNK_END - 1),
+    // The endpoint's chain id: the terminal anchor's own endpoint check.
+    let chain = CassetteResponse::Success {
+        result: serde_json::json!("0x1"),
+    };
+    entries.insert(
+        entry_key("eth_chainId", &serde_json::Value::Null),
+        CassetteEntry {
+            digest: entry_digest(&chain),
+            response: chain,
+        },
+    );
+    // Every height the run anchors a chunk on owes a header: each chunk's FIRST
+    // block and its terminal, plus the parent the cursor claim is proved against
+    // (an exact anchor is a block identity, not a height, ADR-105 D1). One
+    // coherent identity per height keeps the fence's parent continuity true.
+    for number in (CHUNK1_START - 1)..=CHUNK_END {
+        let response = CassetteResponse::Success {
+            result: serde_json::json!({
+                "number": number.to_string(),
+                "hash": block_hash(number),
+                "parentHash": block_hash(number.saturating_sub(1)),
             }),
-        ),
-    ];
-    for (method, params, result) in anchors {
-        let response = CassetteResponse::Success { result };
+        };
         entries.insert(
-            entry_key(method, &params),
+            entry_key(
+                "eth_getBlockByNumber",
+                &serde_json::json!([format!("0x{number:x}"), false]),
+            ),
             CassetteEntry {
                 digest: entry_digest(&response),
                 response,
             },
         );
     }
-    // Every NON-final chunk resolves its own terminal anchor for the chunk's
-    // verification gates (the final chunk reuses the run's terminal), so the
-    // capture owes those heights a header as well (ADR-105 D3).
-    let chunk_width = 10;
-    let mut working_start = CHUNK1_START;
-    while working_start <= CHUNK_END {
-        let chunk_end = CHUNK_END.min(working_start + chunk_width - 1);
-        if chunk_end != CHUNK_END {
-            let response = CassetteResponse::Success {
-                result: serde_json::json!({
-                    "number": chunk_end.to_string(),
-                    "hash": format!("0x{chunk_end:064x}"),
-                    "parentHash": format!("0x{:064x}", chunk_end - 1),
-                }),
-            };
-            entries.insert(
-                entry_key(
-                    "eth_getBlockByNumber",
-                    &serde_json::json!([format!("0x{chunk_end:x}"), false]),
-                ),
-                CassetteEntry {
-                    digest: entry_digest(&response),
-                    response,
-                },
-            );
-        }
-        working_start = chunk_end + 1;
-    }
 
     let evidence = common::candidate_evidence_entries(&entries, |block| {
         serde_json::json!({
             "number": block.to_string(),
-            "hash": "0xc698c93cdbe7ab12221088ec36e9ee86f85e11048876814b84cb0a5d558d3314",
-            "parentHash": format!("0x{:064x}", block.saturating_sub(1)),
+            "hash": block_hash(block),
+            "parentHash": block_hash(block.saturating_sub(1)),
         })
     });
     entries.extend(evidence);
 
-    CassetteReplayTransport::new(Cassette {
+    Cassette {
         schema: degenbot_rpc::cassette::CASSETTE_SCHEMA_V1.to_string(),
         chain_id: 1,
         provenance: CassetteProvenance {
@@ -366,7 +350,7 @@ fn two_chunk_rotation_cassette() -> CassetteReplayTransport {
             span,
         },
         entries,
-    })
+    }
 }
 
 /// A committed `AddressSet` POOL rotation must repoint the NEXT chunk's
@@ -377,45 +361,57 @@ fn two_chunk_rotation_cassette() -> CassetteReplayTransport {
 #[test]
 fn address_set_pool_rotation_fetches_new_pool_logs_next_chunk() {
     let db = warm_boot_db();
-    let transport = two_chunk_rotation_cassette();
-    let provider = transport.as_alloy_provider();
-    let result = AaveMarketWriter::acquire(db.path(), 1)
-        .unwrap()
-        .update_through(
-            &db,
-            RunSpec {
-                chain_id: CHAIN_ID,
-                market_id: 1,
-                to_block: Some(CHUNK_END),
-                chunk_size: 10,
-                max_block_range: 10_000,
-                provider,
-                cancel: Arc::new(AtomicBool::new(false)),
-                progress: Arc::new(NoProgress),
-                verify: VerifyPolicy::default(),
-                max_chunks: None,
-            },
-        );
-    let report = result.unwrap_or_else(|e| {
-        panic!(
-            "the two-chunk run must commit: {e} — a stale-generation chunk 2 would have \
-             requested the OLD pool address and missed the ledger"
-        )
-    });
+    let cassette = two_chunk_rotation_cassette();
+    let cassette = forward::with_cursor_header(&cassette, FIXTURE, CHUNK1_START - 1);
+    let cassette = forward::with_target_ceiling(&cassette, CHUNK_END, FIXTURE);
+    forward::point_market_forward(&db, 1, &cassette, CHUNK1_START - 1);
+    let transport = CassetteReplayTransport::new(cassette);
+    let report = ForwardRun::to(CHAIN_ID, 1, CHUNK_END, 10)
+        .run(&db, transport.as_alloy_provider().provider_arc())
+        .unwrap_or_else(|e| {
+            panic!(
+                "the two-chunk run must commit: {e} — a stale-generation chunk 2 would have \
+                 requested the OLD pool address and missed the ledger"
+            )
+        });
     assert_eq!(report.chunks_committed, 2);
     assert_eq!(report.to_block, CHUNK_END);
+    assert_eq!(report.outcome, StopReason::TargetComplete);
+    let terminal = report
+        .terminal
+        .unwrap_or_else(|| panic!("a run that committed a chunk reports the anchor it committed"));
+    forward::assert_forward_evidence(
+        &db,
+        db.path(),
+        1,
+        CHUNK_END,
+        &terminal,
+        StopReason::TargetComplete,
+    );
 
     // Every ledger entry served exactly once: the request set IS the tracked
     // wire surface, including chunk 2's new-address Pool pass.
     let snapshot = transport.served_snapshot();
     assert_eq!(
-        snapshot.requests, 18,
-        "eleven filters issued, none repeated, plus the terminal anchor's chain-id \
-         and header reads, the candidate acquisition (chain binding, block header, \
-         complete receipt), the second chunk's one-header recovery fence, and the \
-         first (non-final) chunk's own terminal-anchor header read — the anchor its \
-         verification gates pin"
+        snapshot.requests, 26,
+        "eleven filters issued, none repeated, plus the forward driver's own resolution: \
+         the stored Forward claim's chain binding and header proof, the authoritative \
+         latest/finalized ceiling pair, one chain binding and exact header per chunk \
+         boundary, the candidate acquisition's complete receipt, and the second chunk's \
+         one-header recovery fence"
     );
+    for (method, served) in [
+        ("eth_getLogs", 11),
+        ("eth_getBlockByNumber", 8),
+        ("eth_getTransactionReceipt", 1),
+        ("eth_chainId", 6),
+    ] {
+        assert_eq!(
+            snapshot.per_method.get(method).map(|m| m.served),
+            Some(served),
+            "{method}: the run's served surface"
+        );
+    }
     assert_eq!(
         snapshot.per_method.get("eth_getLogs").map(|m| m.served),
         Some(11),

@@ -113,63 +113,7 @@
         "market_id",
         "generation_id"
       ],
-      "rows": [
-        [
-          1,
-          1,
-          10
-        ],
-        [
-          1,
-          1,
-          11
-        ],
-        [
-          1,
-          1,
-          1
-        ],
-        [
-          1,
-          1,
-          2
-        ],
-        [
-          1,
-          1,
-          3
-        ],
-        [
-          1,
-          1,
-          4
-        ],
-        [
-          1,
-          1,
-          5
-        ],
-        [
-          1,
-          1,
-          6
-        ],
-        [
-          1,
-          1,
-          7
-        ],
-        [
-          1,
-          1,
-          8
-        ],
-        [
-          1,
-          1,
-          9
-        ]
-      ],
+      "rows": [],
       "table": "aave_v3_checkpoint_generations"
     },
     {
@@ -180,36 +124,7 @@
         "balance",
         "last_index"
       ],
-      "rows": [
-        [
-          1,
-          "collateral",
-          1,
-          "0",
-          "1019105130430253680437055887"
-        ],
-        [
-          1,
-          "collateral",
-          2,
-          "0",
-          "1019105130430253680437055887"
-        ],
-        [
-          1,
-          "collateral",
-          3,
-          "0",
-          "1041055453138317101477888683"
-        ],
-        [
-          1,
-          "debt",
-          1,
-          "0",
-          "1018239987895689161153357951"
-        ]
-      ],
+      "rows": [],
       "table": "aave_v3_checkpoint_positions"
     },
     {
@@ -303,162 +218,7 @@
         "tx_index",
         "log_index"
       ],
-      "rows": [
-        [
-          1,
-          1,
-          "scaled-token{asset=1,leg=debt}",
-          "seed",
-          1,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null
-        ],
-        [
-          10,
-          1,
-          "scaled-token{asset=2,leg=debt}",
-          "seed",
-          1,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null
-        ],
-        [
-          11,
-          1,
-          "scaled-token{asset=3,leg=debt}",
-          "seed",
-          1,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null
-        ],
-        [
-          2,
-          1,
-          "scaled-token{asset=2,leg=collateral}",
-          "seed",
-          1,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null
-        ],
-        [
-          3,
-          1,
-          "scaled-token{asset=3,leg=collateral}",
-          "seed",
-          1,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null
-        ],
-        [
-          4,
-          1,
-          "contract{market=1,role=pool-address-provider}",
-          "seed",
-          null,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null
-        ],
-        [
-          5,
-          1,
-          "contract{market=1,role=pool-configurator}",
-          "seed",
-          8,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null
-        ],
-        [
-          6,
-          1,
-          "contract{market=1,role=pool}",
-          "seed",
-          11,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null
-        ],
-        [
-          7,
-          1,
-          "contract{market=1,role=price-oracle}",
-          "seed",
-          null,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null
-        ],
-        [
-          8,
-          1,
-          "gho-discount-link{chain=1}",
-          "seed",
-          null,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null
-        ],
-        [
-          9,
-          1,
-          "scaled-token{asset=1,leg=collateral}",
-          "seed",
-          1,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null,
-          null
-        ]
-      ],
+      "rows": [],
       "table": "aave_v3_generations"
     },
     {
@@ -481,8 +241,8 @@
           "Aave Ethereum Market",
           1,
           19091059,
-          null,
-          "unknown",
+          "0x7ad2157427f8e64ae6ba561e9c8068e983dbcf8c30d6c8b1f529dd8ea304a007",
+          "forward",
           "not_evaluated",
           null,
           null
@@ -505,22 +265,7 @@
         "range_end_block",
         "encoding_version"
       ],
-      "rows": [
-        [
-          1,
-          1,
-          32,
-          1,
-          19091057,
-          "0xa70d71c7eb10f056b3a79ba503f006c3cf82484b34d79bfaf80d977688c2457c",
-          "0x7ad56989b5ea326c1cc35ee01c728f8c552a3a58d36e8754f40cb95c83573327",
-          "0x4c9af2fd6070af90fad8517d624e94b649ed0887a9b35edcbe1edd3cc4ea4b06",
-          4,
-          77,
-          19091059,
-          "aave.projection-checkpoint/v4"
-        ]
-      ],
+      "rows": [],
       "table": "aave_v3_projection_checkpoints"
     },
     {
@@ -536,20 +281,7 @@
         "journal_sequence",
         "range_end_block"
       ],
-      "rows": [
-        [
-          1,
-          1,
-          19091057,
-          "0xa70d71c7eb10f056b3a79ba503f006c3cf82484b34d79bfaf80d977688c2457c",
-          "0x7ad56989b5ea326c1cc35ee01c728f8c552a3a58d36e8754f40cb95c83573327",
-          "0x4c9af2fd6070af90fad8517d624e94b649ed0887a9b35edcbe1edd3cc4ea4b06",
-          4,
-          77,
-          32,
-          19091059
-        ]
-      ],
+      "rows": [],
       "table": "aave_v3_projection_cursors"
     },
     {

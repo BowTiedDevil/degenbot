@@ -20,14 +20,12 @@
     clippy::panic
 )]
 
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use degenbot_aave::updater::{
-    AaveChunkProgress, AaveUpdateReport, CanonicalDelta, NoProgress, ProgressSink, RunSpec,
-    VerifyPolicy,
+    AaveBackfillReport, AaveChunkProgress, CanonicalDelta, NoProgress, ProgressSink,
 };
-use degenbot_aave::AaveMarketWriter;
+use degenbot_db::sync::StopReason;
 use degenbot_db::DegenbotDb;
 use degenbot_rpc::cassette::{
     entry_digest, entry_key, Cassette, CassetteEntry, CassetteProvenance, CassetteResponse,
@@ -38,8 +36,13 @@ use degenbot_rpc::cassette_replay::CassetteReplayTransport;
 mod common;
 #[path = "common/fixture_db.rs"]
 mod fixture_db;
+use common::forward::{self, ForwardRun};
 use fixture_db::FixtureDb;
 use serde_json::{json, Value};
+
+/// The fixture's own identity domain: the block hashes a tag read or a cursor
+/// header synthesized outside the recorded logs are derived from.
+const FIXTURE: &str = "aave_discount_token_generation";
 
 /// The chain the fixtures run on.
 const CHAIN_ID: i64 = 1;
@@ -503,7 +506,7 @@ impl Ledger {
         );
     }
 
-    fn into_transport(mut self) -> CassetteReplayTransport {
+    fn into_cassette(mut self) -> Cassette {
         self.add_terminal_anchor();
         let evidence = common::candidate_evidence_entries(&self.entries, |block| {
             json!({
@@ -513,7 +516,27 @@ impl Ledger {
             })
         });
         self.entries.extend(evidence);
-        CassetteReplayTransport::new(Cassette {
+        // The stored cursor's own height: the header a `Forward` claim at the block
+        // before this ledger's first one is proved against, and the identity the
+        // chunk's parent-continuity fence demands.
+        let cursor = self.from_block.saturating_sub(1);
+        let header = CassetteResponse::Success {
+            result: json!({
+                "number": cursor.to_string(),
+                "hash": synthetic_block_hash(cursor),
+                "parentHash": synthetic_block_hash(cursor.saturating_sub(1)),
+            }),
+        };
+        self.entries
+            .entry(entry_key(
+                "eth_getBlockByNumber",
+                &json!([format!("0x{cursor:x}"), false]),
+            ))
+            .or_insert(CassetteEntry {
+                digest: entry_digest(&header),
+                response: header,
+            });
+        Cassette {
             schema: degenbot_rpc::cassette::CASSETTE_SCHEMA_V1.to_string(),
             chain_id: 1,
             provenance: CassetteProvenance {
@@ -525,11 +548,27 @@ impl Ledger {
                 },
             },
             entries: self.entries,
-        })
+        }
     }
 }
 
-fn run_update(db: &FixtureDb, transport: &CassetteReplayTransport) -> AaveUpdateReport {
+/// One arm's ledger as the forward driver reads it: the stored cursor's header proof
+/// at `cursor` (the block before the ledger's first) and the authoritative
+/// latest/finalized pair above `target`. The seed's cursor triple is stated by the
+/// same call, so no arm can claim a start its ledger cannot answer.
+fn forward_ready(
+    db: &FixtureDb,
+    cassette: &Cassette,
+    cursor: u64,
+    target: u64,
+) -> CassetteReplayTransport {
+    let cassette = forward::with_cursor_header(cassette, FIXTURE, cursor);
+    let cassette = forward::with_target_ceiling(&cassette, target, FIXTURE);
+    forward::point_market_forward(db, 1, &cassette, cursor);
+    CassetteReplayTransport::new(cassette)
+}
+
+fn run_update(db: &FixtureDb, transport: &CassetteReplayTransport) -> AaveBackfillReport {
     run_update_to(db, transport, CHUNK_END, 10)
 }
 
@@ -538,7 +577,7 @@ fn run_update_to(
     transport: &CassetteReplayTransport,
     to_block: u64,
     chunk_size: u64,
-) -> AaveUpdateReport {
+) -> AaveBackfillReport {
     run_update_with_progress(db, transport, to_block, chunk_size, Arc::new(NoProgress))
 }
 
@@ -548,24 +587,10 @@ fn run_update_with_progress(
     to_block: u64,
     chunk_size: u64,
     progress: Arc<dyn ProgressSink>,
-) -> AaveUpdateReport {
-    AaveMarketWriter::acquire(db.path(), 1)
-        .unwrap()
-        .update_through(
-            db,
-            RunSpec {
-                chain_id: CHAIN_ID,
-                market_id: 1,
-                to_block: Some(to_block),
-                chunk_size,
-                max_block_range: 10_000,
-                provider: transport.as_alloy_provider(),
-                cancel: Arc::new(AtomicBool::new(false)),
-                progress,
-                verify: VerifyPolicy::default(),
-                max_chunks: None,
-            },
-        )
+) -> AaveBackfillReport {
+    ForwardRun::to(CHAIN_ID, 1, to_block, chunk_size)
+        .with_progress(progress)
+        .run(db, transport.as_alloy_provider().provider_arc())
         .unwrap_or_else(|e| panic!("the run must commit: {e}"))
 }
 
@@ -605,7 +630,7 @@ fn discount_token_replacement_fetches_old_and_new_token_streams() {
     );
     ledger.stk_aave_pass(T0, json!([]));
     ledger.stk_aave_pass(T1, json!([]));
-    let transport = ledger.into_transport();
+    let transport = forward_ready(&db, &ledger.into_cassette(), CHUNK_START - 1, CHUNK_END);
 
     let report = run_update(&db, &transport);
 
@@ -613,11 +638,13 @@ fn discount_token_replacement_fetches_old_and_new_token_streams() {
     assert_eq!(report.to_block, CHUNK_END);
     let snapshot = transport.served_snapshot();
     assert_eq!(
-        snapshot.requests, 12,
+        snapshot.requests, 18,
         "five main passes + the committed T0 pass + the ONE uncovered \
-         generation (T1) + the terminal anchor's chain-id and header reads \
-         + the candidate acquisition (chain binding, block header, complete \
-         receipt) — a committed-token insert would re-request T0"
+         generation (T1) + the candidate acquisition (chain binding, block header, \
+         complete receipt) + the forward driver's own resolution (the stored claim's \
+         chain binding and header proof, the authoritative latest/finalized pair, and \
+         the chunk's exact first-block anchor) — a committed-token insert would \
+         re-request T0"
     );
     assert_eq!(
         snapshot.per_method.get("eth_getLogs").map(|m| m.served),
@@ -627,6 +654,16 @@ fn discount_token_replacement_fetches_old_and_new_token_streams() {
         committed_discount_token(&db).as_deref(),
         Some(checksum(T1).as_str()),
         "the replacement committed"
+    );
+    forward::assert_forward_evidence(
+        &db,
+        db.path(),
+        1,
+        CHUNK_END,
+        &report
+            .terminal
+            .expect("a run that committed a chunk reports the anchor it committed"),
+        StopReason::TargetComplete,
     );
 }
 
@@ -650,18 +687,19 @@ fn multiple_discount_token_updates_fetch_every_generation() {
     ledger.stk_aave_pass(T0, json!([]));
     ledger.stk_aave_pass(T1, json!([]));
     ledger.stk_aave_pass(T2, json!([]));
-    let transport = ledger.into_transport();
+    let transport = forward_ready(&db, &ledger.into_cassette(), CHUNK_START - 1, CHUNK_END);
 
     let report = run_update(&db, &transport);
 
     assert_eq!(report.chunks_committed, 1);
     let snapshot = transport.served_snapshot();
     assert_eq!(
-        snapshot.requests, 15,
+        snapshot.requests, 22,
         "five main passes + the committed T0 pass + the TWO uncovered \
-         generations (T1, T2) + the terminal anchor's chain-id and header reads \
-         + the candidate acquisition (chain binding, block headers, complete \
-         receipts)"
+         generations (T1, T2) + the candidate acquisition (chain binding, block \
+         headers, complete receipts) + the forward driver's own resolution (the stored \
+         claim's chain binding and header proof, the authoritative latest/finalized \
+         pair, and the chunk's exact first-block anchor)"
     );
     assert_eq!(
         committed_discount_token(&db).as_deref(),
@@ -692,7 +730,7 @@ fn initial_set_none_to_some_matches_current_behavior() {
         None,
     );
     ledger.stk_aave_pass(T1, json!([stk_aave_mint_transfer_log(TX_A, 100, 1, T1, 5)]));
-    let transport = ledger.into_transport();
+    let transport = forward_ready(&db, &ledger.into_cassette(), CHUNK_START - 1, CHUNK_END);
 
     let report = run_update(&db, &transport);
 
@@ -709,10 +747,12 @@ fn initial_set_none_to_some_matches_current_behavior() {
     );
     let snapshot = transport.served_snapshot();
     assert_eq!(
-        snapshot.requests, 11,
-        "five main passes + the introduced T1 pass + the terminal anchor's \
-         chain-id and header reads + the candidate acquisition (chain binding, \
-         block header, complete receipt) — the current wire shape"
+        snapshot.requests, 17,
+        "five main passes + the introduced T1 pass + the candidate acquisition \
+         (chain binding, block header, complete receipt) + the forward driver's own \
+         resolution (the stored claim's chain binding and header proof, the \
+         authoritative latest/finalized pair, and the chunk's exact first-block \
+         anchor) — the current wire shape"
     );
 }
 
@@ -739,7 +779,7 @@ fn discount_token_replacement_reseeds_balances_from_the_new_ledger() {
         json!([stk_aave_mint_transfer_log(TX_B, 101, 0, T1, 100)]),
     );
     ledger.add_balance_of(T1, USER, 101, 1_000);
-    let transport = ledger.into_transport();
+    let transport = forward_ready(&db, &ledger.into_cassette(), CHUNK_START - 1, CHUNK_END);
 
     let report = run_update(&db, &transport);
 
@@ -756,11 +796,13 @@ fn discount_token_replacement_reseeds_balances_from_the_new_ledger() {
     );
     let snapshot = transport.served_snapshot();
     assert_eq!(
-        snapshot.requests, 16,
+        snapshot.requests, 24,
         "five main passes + committed T0 + the uncovered T1 pass + the T1 \
          balanceOf backfill call + the PARENT header read that anchors it + the \
-         terminal anchor's chain-id and header reads + the candidate acquisition \
-         (chain binding, block headers, complete receipts)"
+         candidate acquisition (chain binding, block headers, complete receipts) + \
+         the forward driver's own resolution (the stored claim's chain binding and \
+         header proof, the authoritative latest/finalized pair, and the chunk's exact \
+         first-block anchor)"
     );
 }
 
@@ -784,7 +826,7 @@ fn same_tx_rotation_refresh_uses_new_contract() {
     // The refresh's block is the mint tx's block (100) — the call reads
     // block 99.
     ledger.add_balance_of(T1, USER, 100, 750);
-    let transport = ledger.into_transport();
+    let transport = forward_ready(&db, &ledger.into_cassette(), CHUNK_START - 1, CHUNK_END);
 
     let report = run_update(&db, &transport);
 
@@ -801,8 +843,12 @@ fn same_tx_rotation_refresh_uses_new_contract() {
     );
     let snapshot = transport.served_snapshot();
     assert_eq!(
-        snapshot.requests, 15,
-        "the pre-change 14 plus the refresh's PARENT header read"
+        snapshot.requests, 22,
+        "the five main passes + the committed T0 and uncovered T1 passes + the \
+         refresh's T1 balanceOf call and the PARENT header that anchors it + the \
+         candidate acquisition + the forward driver's own resolution (the stored \
+         claim's chain binding and header proof, the authoritative latest/finalized \
+         pair, and the chunk's exact first-block anchor)"
     );
     assert_eq!(
         snapshot.per_method.get("eth_call").map(|m| m.served),
@@ -863,14 +909,6 @@ fn synthetic_two_refresh_stream() -> Vec<CanonicalDelta> {
     let db = warm_boot_db(Some(T0));
     seed_gho_reserve_asset(&db);
     seed_user(&db, 0, None);
-    {
-        let conn = db.lock();
-        conn.execute(
-            "UPDATE aave_v3_markets SET last_update_block = ?1 WHERE id = 1",
-            rusqlite::params![i64::try_from(early_block - 1).unwrap()],
-        )
-        .unwrap();
-    }
     let mut ledger = Ledger::new(early_block, late_block);
     ledger.add_main_passes(
         Some(json!([
@@ -882,7 +920,7 @@ fn synthetic_two_refresh_stream() -> Vec<CanonicalDelta> {
     );
     ledger.add_balance_of(T0, USER, early_block, 0);
     ledger.add_balance_of(T0, USER, late_block, 909_764_547_577_110_203);
-    let transport = ledger.into_transport();
+    let transport = forward_ready(&db, &ledger.into_cassette(), early_block - 1, late_block);
 
     let collector = Arc::new(DeltaCollector::default());
     let report = run_update_with_progress(
@@ -1059,7 +1097,7 @@ fn unchanged_discount_token_preserves_cached_balances_and_wire_shape() {
         json!([discount_token_updated_log(TX_A, 100, 0, T0, T0)]),
         Some(json!([])),
     );
-    let transport = ledger.into_transport();
+    let transport = forward_ready(&db, &ledger.into_cassette(), CHUNK_START - 1, CHUNK_END);
 
     let report = run_update(&db, &transport);
 
@@ -1076,10 +1114,11 @@ fn unchanged_discount_token_preserves_cached_balances_and_wire_shape() {
     );
     let snapshot = transport.served_snapshot();
     assert_eq!(
-        snapshot.requests, 11,
-        "five main passes + the committed T0 pass + the terminal anchor's chain-id \
-         and header reads + the candidate acquisition (chain binding, block \
-         header, complete receipt) — the supplemental plan is empty (every \
-         generation already covered)"
+        snapshot.requests, 17,
+        "five main passes + the committed T0 pass + the candidate acquisition \
+         (chain binding, block header, complete receipt) + the forward driver's own \
+         resolution (the stored claim's chain binding and header proof, the \
+         authoritative latest/finalized pair, and the chunk's exact first-block \
+         anchor) — the supplemental plan is empty (every generation already covered)"
     );
 }

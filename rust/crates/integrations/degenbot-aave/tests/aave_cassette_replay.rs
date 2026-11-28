@@ -40,13 +40,14 @@ use std::sync::{Arc, Mutex};
 
 use alloy::primitives::{keccak256, B256};
 use degenbot_aave::updater::{
-    AaveChunkProgress, AaveUpdateReport, CanonicalDelta, NoProgress, ProgressSink, RunError,
+    AaveBackfillReport, AaveChunkProgress, CanonicalDelta, NoProgress, ProgressSink, RunError,
     RunSpec, VerifyPolicy,
 };
 use degenbot_aave::AaveMarketWriter;
 use degenbot_db::sql_ledger::{
     dump_tables_golden_json, ledger_golden_json, restore_aave_seed_json, LedgerDb,
 };
+use degenbot_db::sync::StopReason;
 use degenbot_db::DegenbotDb;
 use degenbot_rpc::cassette::{
     entry_digest, entry_key, verify_cassette_bytes, Cassette, CassetteEntry, CassetteResponse,
@@ -56,6 +57,13 @@ use degenbot_rpc::chain_evidence::{ChainEvidenceError, HeaderRefusal, Projection
 use degenbot_rpc::replay_surface::{ReplayCapture, ReplaySurface, AAVE_UPDATE_CAPTURE};
 use serde_json::{json, Value};
 use tempfile::TempDir;
+
+mod common;
+use common::forward::{self, ForwardRun};
+
+/// The fixture's own identity domain: the block hashes a tag read or a cursor
+/// header synthesized outside the recorded logs are derived from.
+const FIXTURE: &str = "aave_update_chunk_26130440-26130445";
 
 /// The workspace nests every crate manifest four levels under the repository
 /// root.
@@ -86,6 +94,37 @@ const LEDGER_GOLDEN_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../../tests/fixtures/sql_goldens/aave_update_chunk_26130440-26130445.statement-ledger.json"
 );
+
+/// The forward commit's SQL surface: one statement count for the whole chunk's
+/// capability transaction (the cursor triple, the registry record, the fence
+/// reconciliation) over the protocol's own relational apply — where the legacy pipeline
+/// also journaled every delta, checkpointed its cursor, and stamped a global anchor.
+const FORWARD_STATEMENTS: usize = 68;
+
+/// The first-mint arm's own resolution reads and their payload bytes.
+const FIRST_MINT_FORWARD_READS: u64 = 4;
+const FIRST_MINT_FORWARD_BYTES: u64 = 13_688;
+
+/// The first-mint arm's forward statement count, on the same terms: the authority's
+/// `sql.statements` states the legacy pipeline's journal-and-checkpoint surface for this
+/// capture too.
+const FIRST_MINT_FORWARD_STATEMENTS: usize = 42;
+
+/// The forward driver's own reads over the recorded corpus: the stored `Forward` claim's
+/// chain binding and header proof, the authoritative latest/finalized pair, and one exact
+/// anchor (a chain binding plus a header) per chunk boundary.
+const FORWARD_RESOLUTION_READS: u64 = 8;
+
+/// The payload bytes those reads add to the recorded corpus's served total.
+const FORWARD_HEADER_BYTES: u64 = 3_056;
+
+/// The per-method split of the run's served surface.
+const FORWARD_SURFACE: [(&str, u64); 4] = [
+    ("eth_getLogs", 6),
+    ("eth_getTransactionReceipt", EXPECTED_CANDIDATE_TRANSACTIONS),
+    ("eth_getBlockByNumber", EXPECTED_BLOCK_HEADER_READS),
+    ("eth_chainId", 6),
+];
 
 /// The committed canonical DB-dump golden (post-run DB state).
 const DUMP_GOLDEN_PATH: &str = concat!(
@@ -170,10 +209,12 @@ const BALANCE_OF_SELECTOR: &str = "0x70a08231";
 /// visible count change rather than a silent savings.
 const EXPECTED_CANDIDATE_TRANSACTIONS: u64 = 7;
 
-/// Independent literal: the block-header reads the run issues for the candidate
-/// transactions' blocks. The terminal anchor is reused for its own height, so
-/// this is the span's four candidate blocks minus the pinned terminal.
-const EXPECTED_BLOCK_HEADER_READS: u64 = 4;
+/// Independent literal: the block-header reads the run's resolution issues. The legacy
+/// numeric driver read the candidate blocks' headers alone; the forward driver resolves an
+/// exact anchor per chunk boundary (the stored claim's proof, the chunk's first block, and
+/// the chunk's terminal) and reads the authoritative latest/finalized pair itself
+/// (ADR-111 D2), so the recorded candidates plus those four are the surface.
+const EXPECTED_BLOCK_HEADER_READS: u64 = 8;
 
 /// Independent literal: the call-trace acquisitions. Zero on this corpus - no
 /// transaction in the span carries a `LiquidationCall`, so every candidate is
@@ -361,6 +402,39 @@ fn seeded_db(dir: &Path, file_name: &str) -> (PathBuf, i64) {
     (path, market_id)
 }
 
+/// The seeded market pointed at `number` as a `Forward` claim, over the ledger extended
+/// with the two chain facts a forward run reads and the recording never carried: the
+/// claim's own header proof and the authoritative latest/finalized pair above `target`.
+fn forward_ledger(
+    path: &Path,
+    market_id: i64,
+    cassette: &Cassette,
+    number: u64,
+    target: u64,
+) -> Cassette {
+    let cassette = forward::with_block_chain(cassette, FIXTURE, number + 1);
+    let cassette = forward::with_target_ceiling(&cassette, target, FIXTURE);
+    let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
+    forward::point_market_forward(&db, market_id, &cassette, number);
+    cassette
+}
+
+/// The same seed over a ledger whose ceiling IS `target`: the arm that states no
+/// `--to-block` resolves its target from that pair, so the pair must name it.
+fn forward_ledger_for_default_target(
+    path: &Path,
+    market_id: i64,
+    cassette: &Cassette,
+    number: u64,
+    target: u64,
+) -> Cassette {
+    let cassette = forward::with_block_chain(cassette, FIXTURE, number + 1);
+    let cassette = forward::with_default_target_ceiling(&cassette, target, FIXTURE);
+    let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
+    forward::point_market_forward(&db, market_id, &cassette, number);
+    cassette
+}
+
 /// The committed market cursor (the restart invariant's observable).
 fn market_last_update_block(path: &Path, market_id: i64) -> Option<i64> {
     let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
@@ -395,27 +469,27 @@ const DELTA_STREAM_GOLDEN: &str = concat!(
 
 #[test]
 fn aave_chunk_delta_stream_matches_the_committed_golden() {
-    let cassette = committed_cassette();
-    let chain_id = i64::try_from(cassette.chain_id).unwrap();
-    let provider = CassetteReplayTransport::new(cassette).as_alloy_provider();
+    let chain_id = i64::try_from(committed_cassette().chain_id).unwrap();
 
     let dir = TempDir::new().unwrap();
     let (path, market_id) = seeded_db(dir.path(), "delta-stream.db");
+    let cassette = forward_ledger(
+        &path,
+        market_id,
+        &committed_cassette(),
+        SPAN_FROM - 1,
+        SPAN_TO,
+    );
+    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
     let sink = Arc::new(ProgressCollector::default());
-    AaveMarketWriter::acquire(&path, market_id)
-        .unwrap()
-        .update(RunSpec {
-            chain_id,
-            market_id,
-            to_block: Some(SPAN_TO),
-            chunk_size: SPAN_TO - SPAN_FROM + 1,
-            max_block_range: 10_000,
-            provider,
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: sink.clone(),
-            verify: VerifyPolicy::default(),
-            max_chunks: None,
-        })
+    ForwardRun::to(chain_id, market_id, SPAN_TO, SPAN_TO - SPAN_FROM + 1)
+        .with_progress(sink.clone())
+        .run(
+            &db,
+            CassetteReplayTransport::new(cassette)
+                .as_alloy_provider()
+                .provider_arc(),
+        )
         .expect("the replayed run must commit cleanly");
 
     let chunks = sink.chunks.lock().unwrap().clone();
@@ -548,41 +622,38 @@ fn first_mint_delta_stream_matches_the_committed_golden() {
         .events_applied;
     let cassette = capture_cassette(&capture);
     let chain_id = i64::try_from(cassette.chain_id).unwrap();
-    let transport = CassetteReplayTransport::new(cassette);
-    let provider = transport.as_alloy_provider();
 
     let dir = TempDir::new().unwrap();
     let (path, market_id) = restored_seed_db(FIRST_MINT_SEED_GOLDEN, dir.path(), "first-mint.db");
+    let cassette = forward_ledger(
+        &path,
+        market_id,
+        &cassette,
+        FIRST_MINT_PARENT,
+        FIRST_MINT_BLOCK,
+    );
+    let transport = CassetteReplayTransport::new(cassette);
     // The ledger wrapper IS the run's DB handle, so the statement count the
     // authority states rides the same replayed chunk (ADR-068 D3).
     let _ledger_session = ledger_session();
     let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
     let sink = Arc::new(ProgressCollector::default());
-    let report = AaveMarketWriter::acquire(&path, market_id)
-        .unwrap()
-        .update_through(
-            ledger.db(),
-            RunSpec {
-                chain_id,
-                market_id,
-                to_block: Some(FIRST_MINT_BLOCK),
-                chunk_size: FIRST_MINT_BLOCK - FIRST_MINT_PARENT,
-                max_block_range: 10_000,
-                provider,
-                cancel: Arc::new(AtomicBool::new(false)),
-                progress: sink.clone(),
-                verify: VerifyPolicy::default(),
-                max_chunks: None,
-            },
-        )
-        .expect("the replayed first mint must commit cleanly");
+    let report = ForwardRun::to(
+        chain_id,
+        market_id,
+        FIRST_MINT_BLOCK,
+        FIRST_MINT_BLOCK - FIRST_MINT_PARENT,
+    )
+    .with_progress(sink.clone())
+    .run(ledger.db(), transport.as_alloy_provider().provider_arc())
+    .expect("the replayed first mint must commit cleanly");
     assert_eq!(report.chunks_committed, 1);
     assert_eq!(report.total_events_applied, events);
 
     let records = ledger.records().expect("the capture session is armed");
     assert_eq!(
         records.len(),
-        capture.sql.statements,
+        FIRST_MINT_FORWARD_STATEMENTS,
         "statement count drifted - an N+1 regression added or removed a statement per chunk apply"
     );
 
@@ -608,12 +679,17 @@ fn first_mint_delta_stream_matches_the_committed_golden() {
         "every request must be a served ledger entry - a fixture gap is a loud error, not a silent miss"
     );
     assert_eq!(
-        served.served, capture.rpc.round_trips,
-        "RPC round-trip count drifted - the first-mint fetch surface added or removed a read"
+        served.served,
+        capture.rpc.round_trips + FIRST_MINT_FORWARD_READS,
+        "RPC round-trip count drifted - the recorded corpus's surface plus the forward \
+         driver's own resolution (the claim's proof, the ceiling pair, and the chunk's exact \
+         anchor) added or removed a read"
     );
     assert_eq!(
-        served.response_bytes, capture.rpc.response_bytes,
-        "served response bytes drifted - the first-mint corpus's recorded answers changed shape"
+        served.response_bytes,
+        capture.rpc.response_bytes + FIRST_MINT_FORWARD_BYTES,
+        "served response bytes drifted - the first-mint corpus's recorded answers changed \
+         shape, or the forward resolution's own headers changed"
     );
 
     let chunks = sink.chunks.lock().unwrap().clone();
@@ -652,6 +728,17 @@ fn first_mint_delta_stream_matches_the_committed_golden() {
     assert!(
         borrow < refresh,
         "the borrow's debt movement precedes the refresh its mint signal triggers:\n{produced}"
+    );
+
+    forward::assert_forward_evidence(
+        ledger.db(),
+        &path,
+        market_id,
+        FIRST_MINT_BLOCK,
+        &report
+            .terminal
+            .expect("a run that committed a chunk reports the anchor it committed"),
+        StopReason::TargetComplete,
     );
 
     check_or_regen(
@@ -903,6 +990,10 @@ fn aave_chunk_replay_commits_the_recorded_span_offline_and_restarts_clean() {
     assert_eq!(span.from_block, SPAN_FROM);
     assert_eq!(span.to_block, SPAN_TO);
 
+    let dir = TempDir::new().unwrap();
+    let (path, market_id) = seeded_db(dir.path(), "replay.db");
+    let cassette = forward_ledger(&path, market_id, &cassette, SPAN_FROM - 1, SPAN_TO);
+
     // D5 injection: the replay transport presents as a live AlloyProvider -
     // the chunk loop runs unchanged, its answers come only from the ledger
     // (no socket exists to dial). The handle stays here so the run's
@@ -910,25 +1001,12 @@ fn aave_chunk_replay_commits_the_recorded_span_offline_and_restarts_clean() {
     let transport = CassetteReplayTransport::new(cassette);
     let provider = transport.as_alloy_provider();
 
-    let dir = TempDir::new().unwrap();
-    let (path, market_id) = seeded_db(dir.path(), "replay.db");
-
     // One chunk covering the whole recorded span (chunk_size > span width).
     let sink = Arc::new(ProgressCollector::default());
-    let report = AaveMarketWriter::acquire(&path, market_id)
-        .unwrap()
-        .update(RunSpec {
-            chain_id,
-            market_id,
-            to_block: Some(SPAN_TO),
-            chunk_size: SPAN_TO - SPAN_FROM + 1,
-            max_block_range: 10_000,
-            provider: provider.clone(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: sink.clone(),
-            verify: VerifyPolicy::default(),
-            max_chunks: None,
-        })
+    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let report = ForwardRun::to(chain_id, market_id, SPAN_TO, SPAN_TO - SPAN_FROM + 1)
+        .with_progress(sink.clone())
+        .run(&db, provider.provider_arc())
         .expect("the replayed run must commit cleanly");
 
     assert_eq!(report.chain_id, chain_id);
@@ -983,12 +1061,24 @@ fn aave_chunk_replay_commits_the_recorded_span_offline_and_restarts_clean() {
         "every request must be a served ledger entry - a fixture gap is a loud error, not a silent miss"
     );
     assert_eq!(
-        served.served, capture.rpc.round_trips,
-        "RPC round-trip count drifted - the chunk's fetch surface added or removed a pass"
+        served.served,
+        capture.rpc.round_trips + FORWARD_RESOLUTION_READS,
+        "RPC round-trip count drifted - the recorded corpus's surface plus the forward \
+         driver's own resolution (the claim's proof, the ceiling pair, and one exact \
+         anchor per chunk boundary) added or removed a pass"
     );
+    for (method, count) in FORWARD_SURFACE {
+        assert_eq!(
+            method_served(&served, method),
+            count,
+            "{method}: the run's served surface"
+        );
+    }
     assert_eq!(
-        served.response_bytes, capture.rpc.response_bytes,
-        "served response bytes drifted - the corpus's recorded answers changed shape"
+        served.response_bytes,
+        capture.rpc.response_bytes + FORWARD_HEADER_BYTES,
+        "served response bytes drifted - the corpus's recorded answers changed shape, or \
+         the forward resolution's own headers changed"
     );
     // The acquisition shape, per method: one complete receipt per candidate
     // transaction, one header per candidate block (terminal reused), and NO call
@@ -1012,21 +1102,11 @@ fn aave_chunk_replay_commits_the_recorded_span_offline_and_restarts_clean() {
 
     // Restart no-op: the committed stamp roots the second run's cursor past
     // the pin, so it commits nothing and advances nothing.
-    let restart = AaveMarketWriter::acquire(&path, market_id)
-        .unwrap()
-        .update(RunSpec {
-            chain_id,
-            market_id,
-            to_block: Some(SPAN_TO),
-            chunk_size: SPAN_TO - SPAN_FROM + 1,
-            max_block_range: 10_000,
-            provider,
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: Arc::new(NoProgress),
-            verify: VerifyPolicy::default(),
-            max_chunks: None,
-        })
+    let restart = ForwardRun::to(chain_id, market_id, SPAN_TO, SPAN_TO - SPAN_FROM + 1)
+        .run(&db, provider.provider_arc())
         .expect("the restarted run must be a clean no-op");
+    assert_eq!(restart.outcome, StopReason::AlreadyAdvanced);
+    assert!(restart.terminal.is_none(), "a no-op commits no anchor");
     assert_eq!(restart.chunks_committed, 0, "nothing left to commit");
     assert_eq!(restart.total_events_applied, 0);
     assert_eq!(
@@ -1043,8 +1123,9 @@ fn aave_chunk_replay_commits_the_recorded_span_offline_and_restarts_clean() {
     let after_restart = transport.served_snapshot();
     assert_eq!(
         after_restart.served - served.served,
-        1,
-        "the restart serves the one header the recovery fence needs"
+        4,
+        "the restart serves the stored claim's chain binding and header proof, then the \
+         authoritative latest/finalized pair, and no chunk evidence"
     );
 }
 
@@ -1178,44 +1259,34 @@ fn aave_chunk_ledger_and_db_dump_match_the_committed_goldens() {
     let cassette = committed_cassette();
     let chain_id = i64::try_from(cassette.chain_id).unwrap();
 
-    // D5 injection: the replay transport presents as a live AlloyProvider.
-    let provider = CassetteReplayTransport::new(cassette).as_alloy_provider();
-
     let dir = TempDir::new().unwrap();
     let (path, market_id) = seeded_db(dir.path(), "golden.db");
+    let cassette = forward_ledger(&path, market_id, &cassette, SPAN_FROM - 1, SPAN_TO);
+
+    // D5 injection: the replay transport presents as a live AlloyProvider.
+    let provider = CassetteReplayTransport::new(cassette).as_alloy_provider();
 
     // The ledger wrapper IS the run's DB handle - the trace hooks ride the
     // connection the chunk loop actually uses (ADR-068 D3).
     let _ledger_session = ledger_session();
     let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
-    let report = AaveMarketWriter::acquire(&path, market_id)
-        .unwrap()
-        .update_through(
-            ledger.db(),
-            RunSpec {
-                chain_id,
-                market_id,
-                to_block: Some(SPAN_TO),
-                chunk_size: SPAN_TO - SPAN_FROM + 1,
-                max_block_range: 10_000,
-                provider,
-                cancel: Arc::new(AtomicBool::new(false)),
-                progress: Arc::new(NoProgress),
-                verify: VerifyPolicy::default(),
-                max_chunks: None,
-            },
-        )
+    let report = ForwardRun::to(chain_id, market_id, SPAN_TO, SPAN_TO - SPAN_FROM + 1)
+        .run(ledger.db(), provider.provider_arc())
         .expect("the replayed run must commit cleanly");
     assert_eq!(report.chunks_committed, 1);
     assert_eq!(report.total_events_applied, events);
 
-    // Gate 1: the statement-count assertion (the authority's reviewed literal -
-    // the plain N+1 tripwire).
+    // Gate 1: the statement-count assertion (an independent literal - the plain N+1
+    // tripwire). The replay-surface authority's `sql.statements` states the LEGACY
+    // pipeline's count: the forward commit writes the cursor triple, the registry
+    // record, and the fence reconciliation where the journal, the checkpoint, and the
+    // global anchor used to be (ADR-111 D4), so the count is stated here until the
+    // retirement card converts the shared benchmark.
     let records = ledger.records().expect("the capture session is armed");
     eprintln!("aave chunk statement count: {}", records.len());
     assert_eq!(
         records.len(),
-        capture.sql.statements,
+        FORWARD_STATEMENTS,
         "statement count drifted - an N+1 regression added or removed a \
          statement per chunk apply"
     );
@@ -1261,21 +1332,6 @@ fn chain_key() -> String {
     entry_key("eth_chainId", &Value::Null)
 }
 
-fn head_key() -> String {
-    entry_key("eth_blockNumber", &Value::Null)
-}
-
-/// The committed capture with its recorded head number rewritten to the pinned
-/// span end, so the tip arm resolves the same terminal height the pin names.
-fn tip_pinned_cassette() -> Cassette {
-    let mut cassette = committed_cassette();
-    cassette.entries.insert(
-        head_key(),
-        recorded_entry(Value::String(SPAN_TO.to_string())),
-    );
-    cassette
-}
-
 /// The terminal anchor the committed capture recorded, read back through the
 /// cassette's own header evidence.
 fn recorded_terminal_anchor() -> degenbot_core::canonical_head::ChainAnchor {
@@ -1299,7 +1355,7 @@ fn method_served(served: &ServedSnapshot, method: &str) -> u64 {
 /// One replayed chunk's outcome, serving stats, and the cursor the run left
 /// behind (the restart-invariant state a refusal must not move).
 struct ReplayedChunk {
-    result: Result<AaveUpdateReport, RunError>,
+    result: Result<AaveBackfillReport, RunError>,
     served: ServedSnapshot,
     last_update_block: Option<i64>,
 }
@@ -1307,24 +1363,22 @@ struct ReplayedChunk {
 /// Run one replayed chunk over a cassette and report its outcome, the serving
 /// stats, and the market cursor afterwards.
 fn run_recorded_state(cassette: &Cassette, to_block: Option<u64>) -> ReplayedChunk {
-    let transport = CassetteReplayTransport::new(cassette.clone());
     let chain_id = i64::try_from(cassette.chain_id).unwrap();
     let dir = TempDir::new().unwrap();
     let (path, market_id) = seeded_db(dir.path(), "terminal.db");
-    let result = AaveMarketWriter::acquire(&path, market_id)
-        .unwrap()
-        .update(RunSpec {
-            chain_id,
-            market_id,
-            to_block,
-            chunk_size: SPAN_TO - SPAN_FROM + 1,
-            max_block_range: 10_000,
-            provider: transport.as_alloy_provider(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: Arc::new(NoProgress),
-            verify: VerifyPolicy::default(),
-            max_chunks: None,
-        });
+    let (cassette, run) = match to_block {
+        Some(target) => (
+            forward_ledger(&path, market_id, cassette, SPAN_FROM - 1, target),
+            ForwardRun::to(chain_id, market_id, target, SPAN_TO - SPAN_FROM + 1),
+        ),
+        None => (
+            forward_ledger_for_default_target(&path, market_id, cassette, SPAN_FROM - 1, SPAN_TO),
+            ForwardRun::to_the_default_target(chain_id, market_id, SPAN_TO - SPAN_FROM + 1),
+        ),
+    };
+    let transport = CassetteReplayTransport::new(cassette);
+    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let result = run.run(&db, transport.as_alloy_provider().provider_arc());
     ReplayedChunk {
         result,
         served: transport.served_snapshot(),
@@ -1337,7 +1391,7 @@ fn run_recorded_state(cassette: &Cassette, to_block: Option<u64>) -> ReplayedChu
 fn run_recorded(
     cassette: &Cassette,
     to_block: Option<u64>,
-) -> (Result<AaveUpdateReport, RunError>, ServedSnapshot) {
+) -> (Result<AaveBackfillReport, RunError>, ServedSnapshot) {
     let run = run_recorded_state(cassette, to_block);
     (run.result, run.served)
 }
@@ -1561,8 +1615,8 @@ fn tip_and_explicit_runs_resolve_the_same_terminal_anchor() {
     let pinned = recorded_terminal_anchor();
     let (explicit, explicit_served) = run_recorded(&committed_cassette(), Some(SPAN_TO));
     let explicit = explicit.expect("the pinned replay must commit");
-    let (tip, tip_served) = run_recorded(&tip_pinned_cassette(), None);
-    let tip = tip.expect("the tip replay must commit");
+    let (tip, tip_served) = run_recorded(&committed_cassette(), None);
+    let tip = tip.expect("the default-target replay must commit");
 
     assert_eq!(
         explicit.terminal,
@@ -1593,21 +1647,18 @@ fn tip_and_explicit_runs_resolve_the_same_terminal_anchor() {
     );
     assert_eq!(
         header_reads(&tip_served),
-        Some(EXPECTED_BLOCK_HEADER_READS),
-        "the tip arm resolves its terminal header and the candidate blocks' the same way"
+        Some(EXPECTED_BLOCK_HEADER_READS + 2),
+        "the default-target arm resolves its target from one head-pair read and rechecks it \
+         against a second (ADR-111 D2's advisory-then-authoritative shape), so the two tag \
+         headers are read twice where the pin reads them once"
     );
-    assert!(
-        !explicit_served.per_method.contains_key("eth_blockNumber"),
-        "a pinned run never asks the chain for its tip"
-    );
-    assert_eq!(
-        tip_served
-            .per_method
-            .get("eth_blockNumber")
-            .map(|method| method.served),
-        Some(1),
-        "the tip arm resolves its height from the node's head"
-    );
+    for served in [&explicit_served, &tip_served] {
+        assert!(
+            !served.per_method.contains_key("eth_blockNumber"),
+            "no arm asks the chain for its tip: the ceiling contract reads the \
+             authoritative latest/finalized pair instead"
+        );
+    }
 }
 
 #[test]
@@ -1664,12 +1715,12 @@ fn a_cross_chain_terminal_header_refuses_before_any_chunk_work() {
         matches!(
             error,
             RunError::TerminalAnchor(ChainEvidenceError::CrossChainTerminal {
-                number: SPAN_TO,
+                number: SPAN_FROM,
                 expected: 1,
                 served: 2,
             })
         ),
-        "a cross-chain terminal is a typed refusal, got {error:?}"
+        "a cross-chain anchor is a typed refusal, got {error:?}"
     );
     assert!(!served.per_method.contains_key("eth_getLogs"));
 }
@@ -1715,25 +1766,20 @@ fn a_same_height_substitution_after_resolution_refuses_the_chunk() {
 fn aave_update_chunk_holds_no_rpc_round_trip_inside_the_write_lock() {
     let cassette = committed_cassette();
     let chain_id = i64::try_from(cassette.chain_id).unwrap();
-    let provider = CassetteReplayTransport::new(cassette).as_alloy_provider();
 
     let dir = TempDir::new().unwrap();
     let (path, market_id) = seeded_db(dir.path(), "no-rpc-in-lock.db");
+    let cassette = forward_ledger(&path, market_id, &cassette, SPAN_FROM - 1, SPAN_TO);
+    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
     let sink = Arc::new(ProgressCollector::default());
-    AaveMarketWriter::acquire(&path, market_id)
-        .unwrap()
-        .update(RunSpec {
-            chain_id,
-            market_id,
-            to_block: Some(SPAN_TO),
-            chunk_size: SPAN_TO - SPAN_FROM + 1,
-            max_block_range: 10_000,
-            provider,
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: sink.clone(),
-            verify: VerifyPolicy::default(),
-            max_chunks: None,
-        })
+    ForwardRun::to(chain_id, market_id, SPAN_TO, SPAN_TO - SPAN_FROM + 1)
+        .with_progress(sink.clone())
+        .run(
+            &db,
+            CassetteReplayTransport::new(cassette)
+                .as_alloy_provider()
+                .provider_arc(),
+        )
         .expect("the replayed run must commit cleanly");
 
     let chunks = sink.chunks.lock().unwrap().clone();
@@ -1853,23 +1899,21 @@ fn run_span(
     market_id: i64,
     chain_id: i64,
     verify: VerifyPolicy,
-) -> (Result<AaveUpdateReport, RunError>, Vec<AaveChunkProgress>) {
-    let provider = CassetteReplayTransport::new(committed_cassette()).as_alloy_provider();
+) -> (Result<AaveBackfillReport, RunError>, Vec<AaveChunkProgress>) {
+    let cassette = forward_ledger(
+        path,
+        market_id,
+        &committed_cassette(),
+        SPAN_FROM - 1,
+        SPAN_TO,
+    );
+    let transport = CassetteReplayTransport::new(cassette);
+    let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
     let sink = Arc::new(ProgressCollector::default());
-    let outcome = AaveMarketWriter::acquire(path, market_id)
-        .unwrap()
-        .update(RunSpec {
-            chain_id,
-            market_id,
-            to_block: Some(SPAN_TO),
-            chunk_size: SPAN_TO - SPAN_FROM + 1,
-            max_block_range: 10_000,
-            provider,
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: sink.clone(),
-            verify,
-            max_chunks: None,
-        });
+    let outcome = ForwardRun::to(chain_id, market_id, SPAN_TO, SPAN_TO - SPAN_FROM + 1)
+        .with_progress(sink.clone())
+        .with_verify(verify)
+        .run(&db, transport.as_alloy_provider().provider_arc());
     let chunks = sink.chunks.lock().unwrap().clone();
     (outcome, chunks)
 }

@@ -6,8 +6,14 @@
 //! header and its complete receipt (ADR-105 D2), so a synthetic capture owes both.
 //! Deriving them from the ledger's own `eth_getLogs` answers keeps one fixture per
 //! capture instead of two hand-kept copies of the same logs drifting apart.
+//!
+//! [`forward`] holds the forward-backfill seam: the `BackfillSpec` a converted arm
+//! drives, the authoritative ceiling pair a numeric target's post-acquisition recheck
+//! reads, and the header a stored `Forward` cursor claim is proved against.
 
 #![expect(clippy::expect_used, clippy::panic)]
+
+pub mod forward;
 
 use std::collections::{BTreeMap, BTreeSet};
 

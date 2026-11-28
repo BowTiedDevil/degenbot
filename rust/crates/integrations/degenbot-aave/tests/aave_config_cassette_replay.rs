@@ -51,19 +51,23 @@
 )]
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use degenbot_aave::updater::{
-    AaveChunkProgress, CanonicalDelta, NoProgress, ProgressSink, RunSpec, VerifyPolicy,
-};
-use degenbot_aave::AaveMarketWriter;
+use degenbot_aave::updater::{AaveChunkProgress, CanonicalDelta, ProgressSink};
 use degenbot_db::sql_ledger::{dump_tables_golden_json, ledger_golden_json, LedgerDb};
+use degenbot_db::sync::StopReason;
 use degenbot_db::DegenbotDb;
 use degenbot_rpc::cassette::{verify_cassette_bytes, Cassette, CassetteResponse};
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
 use degenbot_rpc::replay_surface::{ReplayCapture, ReplaySurface, AAVE_CONFIG_CAPTURE};
 use tempfile::TempDir;
+
+mod common;
+use common::forward::{self, ForwardRun};
+
+/// The fixture's own identity domain: the block hashes a tag read or a cursor
+/// header synthesized outside the recorded logs are derived from.
+const FIXTURE: &str = "aave_config_chunk_19091050-19091059";
 
 /// The workspace nests every crate manifest four levels under the repository
 /// root.
@@ -76,6 +80,29 @@ const LEDGER_GOLDEN_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../../../tests/fixtures/sql_goldens/aave_config_chunk_19091050-19091059.statement-ledger.json"
 );
+
+/// The forward driver's own reads over the recorded corpus: the stored `Forward`
+/// claim's chain binding and header proof, the authoritative latest/finalized pair, and
+/// one exact anchor (a chain binding plus a header) per chunk boundary.
+const FORWARD_RESOLUTION_READS: u64 = 12;
+
+/// The payload bytes those reads add to the recorded corpus's served total.
+const FORWARD_HEADER_BYTES: u64 = 31_771;
+
+/// The per-method split of that surface.
+const FORWARD_SURFACE: [(&str, u64); 5] = [
+    ("eth_getLogs", 6),
+    ("eth_call", 1),
+    ("eth_getTransactionReceipt", 4),
+    ("eth_getBlockByNumber", 12),
+    ("eth_chainId", 10),
+];
+
+/// The forward commit's SQL surface: one statement count for the whole chunk's
+/// capability transaction (the cursor triple, the registry record, the fence
+/// reconciliation) over the protocol's own relational apply — where the legacy pipeline
+/// also journaled every delta, checkpointed its cursor, and stamped a global anchor.
+const FORWARD_STATEMENTS: usize = 70;
 
 /// The committed canonical DB-dump golden (post-run DB state).
 const DUMP_GOLDEN_PATH: &str = concat!(
@@ -318,6 +345,18 @@ fn seeded_db(dir: &Path, file_name: &str) -> (PathBuf, i64) {
     (path, market_id)
 }
 
+/// The seeded market pointed at the capture's pre-span block as a `Forward` claim, over
+/// the ledger extended with the two chain facts a forward run reads and the recording
+/// never carried: the claim's own header proof and the authoritative latest/finalized
+/// pair.
+fn forward_cassette(path: &Path, market_id: i64, cassette: &Cassette) -> Cassette {
+    let cassette = forward::with_block_chain(cassette, FIXTURE, SPAN_FROM);
+    let cassette = forward::with_target_ceiling(&cassette, SPAN_TO, FIXTURE);
+    let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
+    forward::point_market_forward(&db, market_id, &cassette, SPAN_FROM - 1);
+    cassette
+}
+
 /// The committed market cursor (the restart invariant's observable).
 fn market_last_update_block(path: &Path, market_id: i64) -> Option<i64> {
     let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
@@ -402,27 +441,16 @@ const DELTA_STREAM_GOLDEN: &str = concat!(
 /// exact source positions the fact-dependence argument depends on.
 #[test]
 fn aave_config_chunk_delta_stream_matches_the_committed_golden() {
-    let cassette = committed_cassette();
-    let chain_id = i64::try_from(cassette.chain_id).unwrap();
-    let provider = CassetteReplayTransport::new(cassette).as_alloy_provider();
-
+    let chain_id = i64::try_from(committed_cassette().chain_id).unwrap();
     let dir = TempDir::new().unwrap();
     let (path, market_id) = seeded_db(dir.path(), "config-delta-stream.db");
+    let cassette = forward_cassette(&path, market_id, &committed_cassette());
+    let transport = CassetteReplayTransport::new(cassette);
+    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
     let sink = Arc::new(ProgressCollector::default());
-    AaveMarketWriter::acquire(&path, market_id)
-        .unwrap()
-        .update(RunSpec {
-            chain_id,
-            market_id,
-            to_block: Some(SPAN_TO),
-            chunk_size: SPAN_TO - SPAN_FROM + 1,
-            max_block_range: 10_000,
-            provider,
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: sink.clone(),
-            verify: VerifyPolicy::default(),
-            max_chunks: None,
-        })
+    ForwardRun::to(chain_id, market_id, SPAN_TO, SPAN_TO - SPAN_FROM + 1)
+        .with_progress(sink.clone())
+        .run(&db, transport.as_alloy_provider().provider_arc())
         .expect("the replayed config chunk must commit cleanly");
 
     let chunks = sink.chunks.lock().unwrap().clone();
@@ -480,6 +508,10 @@ fn aave_config_chunk_replay_commits_the_recorded_span_offline_and_restarts_clean
         discount_calls[0]
     );
 
+    let dir = TempDir::new().unwrap();
+    let (path, market_id) = seeded_db(dir.path(), "replay.db");
+    let cassette = forward_cassette(&path, market_id, &cassette);
+
     // D5 injection: the replay transport presents as a live AlloyProvider -
     // the chunk loop runs unchanged, its answers come only from the ledger
     // (no socket exists to dial). The handle stays here so the run's
@@ -487,25 +519,12 @@ fn aave_config_chunk_replay_commits_the_recorded_span_offline_and_restarts_clean
     let transport = CassetteReplayTransport::new(cassette);
     let provider = transport.as_alloy_provider();
 
-    let dir = TempDir::new().unwrap();
-    let (path, market_id) = seeded_db(dir.path(), "replay.db");
-
     // One chunk covering the whole recorded span (chunk_size > span width).
     let sink = Arc::new(ProgressCollector::default());
-    let report = AaveMarketWriter::acquire(&path, market_id)
-        .unwrap()
-        .update(RunSpec {
-            chain_id,
-            market_id,
-            to_block: Some(SPAN_TO),
-            chunk_size: SPAN_TO - SPAN_FROM + 1,
-            max_block_range: 10_000,
-            provider: provider.clone(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: sink.clone(),
-            verify: VerifyPolicy::default(),
-            max_chunks: None,
-        })
+    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let report = ForwardRun::to(chain_id, market_id, SPAN_TO, SPAN_TO - SPAN_FROM + 1)
+        .with_progress(sink.clone())
+        .run(&db, provider.provider_arc())
         .expect("the replayed run must commit cleanly");
 
     assert_eq!(report.chain_id, chain_id);
@@ -555,19 +574,37 @@ fn aave_config_chunk_replay_commits_the_recorded_span_offline_and_restarts_clean
         "every request must be a served ledger entry - a fixture gap is a loud error, not a silent miss"
     );
     assert_eq!(
-        served.served, capture.rpc.round_trips,
-        "RPC round-trip count drifted - the chunk's fetch+discount surface added or removed a call"
+        served.served,
+        capture.rpc.round_trips + FORWARD_RESOLUTION_READS,
+        "RPC round-trip count drifted - the recorded corpus's surface plus the forward \
+         driver's own resolution (the claim's proof, the ceiling pair, and one exact \
+         anchor per chunk boundary) added or removed a call"
+    );
+    for (method, count) in FORWARD_SURFACE {
+        assert_eq!(
+            served.per_method.get(method).map(|entry| entry.served),
+            Some(count),
+            "{method}: the run's served surface"
+        );
+    }
+    assert_eq!(
+        served.per_method.get("eth_call").map(|entry| entry.served),
+        Some(1),
+        "THE CROSS-TX GATE: the later same-user burn txs took the DB-cache path, so \
+         exactly ONE getDiscountPercent call serves the whole chunk"
     );
     assert_eq!(
-        served.response_bytes, capture.rpc.response_bytes,
-        "served response bytes drifted - the corpus's recorded answers changed shape"
+        served.response_bytes,
+        capture.rpc.response_bytes + FORWARD_HEADER_BYTES,
+        "served response bytes drifted - the corpus's recorded answers changed shape, or \
+         the forward resolution's own headers changed"
     );
 
     assert_restart_no_op(
         &path,
         chain_id,
         market_id,
-        provider,
+        &provider,
         &transport,
         served.served,
     );
@@ -580,25 +617,16 @@ fn assert_restart_no_op(
     path: &Path,
     chain_id: i64,
     market_id: i64,
-    provider: degenbot_rpc::provider::AlloyProvider,
+    provider: &degenbot_rpc::provider::AlloyProvider,
     transport: &CassetteReplayTransport,
     served_before: u64,
 ) {
-    let restart = AaveMarketWriter::acquire(path, market_id)
-        .unwrap()
-        .update(RunSpec {
-            chain_id,
-            market_id,
-            to_block: Some(SPAN_TO),
-            chunk_size: SPAN_TO - SPAN_FROM + 1,
-            max_block_range: 10_000,
-            provider,
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: Arc::new(NoProgress),
-            verify: VerifyPolicy::default(),
-            max_chunks: None,
-        })
+    let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
+    let restart = ForwardRun::to(chain_id, market_id, SPAN_TO, SPAN_TO - SPAN_FROM + 1)
+        .run(&db, provider.provider_arc())
         .expect("the restarted run must be a clean no-op");
+    assert_eq!(restart.outcome, StopReason::AlreadyAdvanced);
+    assert!(restart.terminal.is_none(), "a no-op commits no anchor");
     assert_eq!(restart.chunks_committed, 0, "nothing left to commit");
     assert_eq!(restart.total_events_applied, 0);
     assert_eq!(
@@ -607,15 +635,28 @@ fn assert_restart_no_op(
         "the stamp did not move past the pin"
     );
 
-    // The no-op restart's serving stats: the recovery fence's ONE header read.
-    // A committed cursor can sit on an abandoned branch, and "the head has not
-    // moved past the cursor" is exactly the shape a reorg below the cursor
-    // produces (ADR-105 D9).
+    // The no-op restart's serving stats: the stored claim's chain binding and its
+    // header proof, then the authoritative latest/finalized pair the run compares its
+    // target against. A committed cursor can sit on an abandoned branch, and the claim's
+    // silence is exactly the case a reorg below the cursor produces (ADR-111 D4), so the
+    // restart pays for its proof and reads no chunk evidence.
     let after_restart = transport.served_snapshot();
     assert_eq!(
         after_restart.served - served_before,
-        1,
-        "the restart serves the one header the recovery fence needs"
+        4,
+        "the restart serves the claim's proof and the ceiling pair, and no chunk evidence"
+    );
+    assert_eq!(
+        after_restart
+            .per_method
+            .get("eth_getLogs")
+            .map(|entry| entry.served),
+        transport
+            .served_snapshot()
+            .per_method
+            .get("eth_getLogs")
+            .map(|entry| entry.served),
+        "a no-op fetches no logs"
     );
 }
 
@@ -649,43 +690,33 @@ fn aave_config_chunk_ledger_and_db_dump_match_the_committed_goldens() {
     let cassette = committed_cassette();
     let chain_id = i64::try_from(cassette.chain_id).unwrap();
 
-    // D5 injection: the replay transport presents as a live AlloyProvider.
-    let provider = CassetteReplayTransport::new(cassette).as_alloy_provider();
-
     let dir = TempDir::new().unwrap();
     let (path, market_id) = seeded_db(dir.path(), "golden.db");
+    let cassette = forward_cassette(&path, market_id, &cassette);
+
+    // D5 injection: the replay transport presents as a live AlloyProvider.
+    let provider = CassetteReplayTransport::new(cassette).as_alloy_provider();
 
     // The ledger wrapper IS the run's DB handle - the trace hooks ride the
     // connection the chunk loop actually uses (ADR-068 D3).
     let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
-    let report = AaveMarketWriter::acquire(&path, market_id)
-        .unwrap()
-        .update_through(
-            ledger.db(),
-            RunSpec {
-                chain_id,
-                market_id,
-                to_block: Some(SPAN_TO),
-                chunk_size: SPAN_TO - SPAN_FROM + 1,
-                max_block_range: 10_000,
-                provider,
-                cancel: Arc::new(AtomicBool::new(false)),
-                progress: Arc::new(NoProgress),
-                verify: VerifyPolicy::default(),
-                max_chunks: None,
-            },
-        )
+    let report = ForwardRun::to(chain_id, market_id, SPAN_TO, SPAN_TO - SPAN_FROM + 1)
+        .run(ledger.db(), provider.provider_arc())
         .expect("the replayed run must commit cleanly");
     assert_eq!(report.chunks_committed, 1);
     assert_eq!(report.total_events_applied, events);
 
-    // Gate 1: the statement-count assertion (the authority's reviewed literal -
-    // the plain N+1 tripwire).
+    // Gate 1: the statement-count assertion (an independent literal - the plain N+1
+    // tripwire). The replay-surface authority's `sql.statements` states the LEGACY
+    // pipeline's count: the forward commit writes the cursor triple, the registry
+    // record, and the fence reconciliation where the journal, the checkpoint, and the
+    // global anchor used to be (ADR-111 D4), so the count is stated here until the
+    // retirement card converts the shared benchmark.
     let records = ledger.records().expect("the capture session is armed");
     eprintln!("aave config chunk statement count: {}", records.len());
     assert_eq!(
         records.len(),
-        capture.sql.statements,
+        FORWARD_STATEMENTS,
         "statement count drifted - an N+1 regression added or removed a \
          statement per chunk apply"
     );
@@ -716,26 +747,15 @@ fn aave_config_chunk_holds_no_rpc_round_trip_inside_the_write_lock() {
         1,
         "the gate's span must carry the recorded discount resolution RPC"
     );
-    let transport = CassetteReplayTransport::new(cassette);
-    let provider = transport.as_alloy_provider();
-
     let dir = TempDir::new().unwrap();
     let (path, market_id) = seeded_db(dir.path(), "config-no-rpc-in-lock.db");
+    let cassette = forward_cassette(&path, market_id, &cassette);
+    let transport = CassetteReplayTransport::new(cassette);
+    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
     let sink = Arc::new(ProgressCollector::default());
-    AaveMarketWriter::acquire(&path, market_id)
-        .unwrap()
-        .update(RunSpec {
-            chain_id,
-            market_id,
-            to_block: Some(SPAN_TO),
-            chunk_size: SPAN_TO - SPAN_FROM + 1,
-            max_block_range: 10_000,
-            provider,
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: sink.clone(),
-            verify: VerifyPolicy::default(),
-            max_chunks: None,
-        })
+    ForwardRun::to(chain_id, market_id, SPAN_TO, SPAN_TO - SPAN_FROM + 1)
+        .with_progress(sink.clone())
+        .run(&db, transport.as_alloy_provider().provider_arc())
         .expect("the replayed run must commit cleanly");
 
     let chunks = sink.chunks.lock().unwrap().clone();
