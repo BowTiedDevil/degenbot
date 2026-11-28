@@ -84,7 +84,7 @@ pub mod write;
 pub use aave::{
     AaveCollateralPositionRecord, AaveDebtPositionRecord, AaveGhoAsset, AaveUserRecord,
 };
-pub use backup::{BackupProgress, BackupReport};
+pub use backup::{BackupGuard, BackupProgress, BackupReport};
 pub use connection::DegenbotDb;
 /// Re-export the concentrated-liquidity-math in-memory tick type
 /// (`liquidity_gross: U128`, `liquidity_net: I256`) the liquidity updater

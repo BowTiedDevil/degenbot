@@ -18,15 +18,17 @@ pub mod pool_read;
 pub mod read_seams;
 pub mod snapshot;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 pub use aave::PyDatabasePositionQuery;
+use degenbot_db::maintenance::MaintenanceGuard;
 use degenbot_db::ops::{self, UpgradeOutcome};
 use degenbot_db::schema::RUST_SCHEMA_VERSION;
+use degenbot_db::BackupGuard;
 pub use pool_read::{PyExchangeRow, PyLiquidityPoolRow, PyPoolManagerRow};
 pub use snapshot::PyDatabaseSnapshot;
 
@@ -34,24 +36,43 @@ pub use snapshot::PyDatabaseSnapshot;
 ///
 /// Pinned-snapshot online backup (ADR-106): the copy is one point-in-time
 /// snapshot, verified with `PRAGMA integrity_check`, and published atomically.
+/// The copy holds the source's `BackupGuard` (shared maintenance participation
+/// plus the source's `.backup.lock`), so exclusive maintenance is refused while
+/// it runs and the backup is refused while maintenance is exclusive.
 /// Raises `ValueError` on failure.
 #[pyfunction]
 fn db_backup_database(py: Python<'_>, src: &str, dst: &str) -> PyResult<()> {
     let src = PathBuf::from(src);
     let dst = PathBuf::from(dst);
-    py.detach(|| ops::backup_database(&src, &dst, &mut |_| true))
-        .map(|_report| ())
-        .map_err(|e| db_err_to_py(&e))
+    py.detach(|| {
+        let guard = BackupGuard::acquire(&src)?;
+        ops::backup_database(&guard, &dst, &mut |_| true)
+    })
+    .map(|_report| ())
+    .map_err(|e| db_err_to_py(&e))
 }
 
 /// `degenbot._ffi.db.db_compact_database(path: str) -> None`
 ///
-/// `VACUUM`. A no-op for `:memory:`. Raises `ValueError` on failure.
+/// `VACUUM` under the exclusive maintenance fence. A no-op for `:memory:`,
+/// which takes the in-memory hold and no lock file. Raises `ValueError` on
+/// failure, including a concurrent maintenance holder.
 #[pyfunction]
 fn db_compact_database(py: Python<'_>, path: &str) -> PyResult<()> {
     let path = PathBuf::from(path);
-    py.detach(|| ops::compact_database(&path))
+    py.detach(|| ops::compact_database(&maintenance_guard(&path)?))
         .map_err(|e| db_err_to_py(&e))
+}
+
+/// The exclusive maintenance hold for a Python-supplied database path: the
+/// file-backed fence, or the in-memory hold for `:memory:` — a database with
+/// no file identity to fence and no artifact to leave.
+fn maintenance_guard(path: &Path) -> Result<MaintenanceGuard, degenbot_db::DbError> {
+    if path == Path::new(MaintenanceGuard::IN_MEMORY) {
+        Ok(MaintenanceGuard::in_memory())
+    } else {
+        MaintenanceGuard::acquire(path)
+    }
 }
 
 /// `degenbot._ffi.db.db_schema_version() -> int`
@@ -71,13 +92,15 @@ fn db_schema_version() -> u32 {
 /// it was already there, `"migrated"` if a Rust-owned DB stamped behind the
 /// binary was brought forward under the ADR-052 D2 forward version-lock,
 /// `"created_fresh"` if an empty file was brought up, or `"healed_legacy"` if a
-/// legacy `alembic_version`-marked DB was healed out-of-place. Raises
-/// `ValueError` for an unrecognized schema.
+/// legacy `alembic_version`-marked DB was healed out-of-place. Runs under the
+/// exclusive maintenance fence, so a concurrent maintenance holder (or a live
+/// participant) raises `ValueError`; a legacy file's heal runs under the same
+/// hold. Raises `ValueError` for an unrecognized schema.
 #[pyfunction]
 fn db_upgrade_database(py: Python<'_>, path: &str) -> PyResult<String> {
     let path = PathBuf::from(path);
     let outcome = py
-        .detach(|| ops::upgrade_database(&path))
+        .detach(|| ops::upgrade_database(&maintenance_guard(&path)?))
         .map_err(|e| db_err_to_py(&e))?;
     Ok(match outcome {
         UpgradeOutcome::AlreadyCurrent => "already_current",
@@ -122,14 +145,16 @@ fn db_inspect_schema_state(py: Python<'_>, database_path: &str) -> PyResult<Stri
 /// - Refuses `Unrecognized` (foreign file) + any I/O / copy / verification
 ///   failure via `db_err_to_py` (`ValueError`).
 ///
-/// The GIL is released across the entire read-copy-swap (the
-/// `py.detach(|| ops::heal_database(&path))` call) so a long copy doesn't
-/// freeze Python threads.
+/// The heal holds the exclusive maintenance fence for the whole
+/// read-copy-swap, so a live participant or a competing maintenance operation
+/// raises `ValueError` instead of being raced. The GIL is released across the
+/// entire operation (the `py.detach(...)` call) so a long copy doesn't freeze
+/// Python threads.
 #[pyfunction]
 fn db_heal_database(py: Python<'_>, database_path: &str) -> PyResult<Py<PyDict>> {
     let path = PathBuf::from(database_path);
     let report = py
-        .detach(|| ops::heal_database(&path))
+        .detach(|| ops::heal_database(&maintenance_guard(&path)?))
         .map_err(|e| db_err_to_py(&e))?;
 
     let dict = PyDict::new(py);

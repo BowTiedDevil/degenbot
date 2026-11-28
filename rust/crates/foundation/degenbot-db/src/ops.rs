@@ -8,13 +8,22 @@
 //! [`backup_database`], [`compact_database`], [`inspect_schema_state`],
 //! [`convert_alembic_to_rust_owned`], and [`upgrade_database`].
 //!
-//! # Explicit, fenced schema application (ADR-112 D11)
+//! # Guarded, fenced file operations (ADR-112 D9/D11)
+//!
+//! Every mutation here takes the exclusive maintenance hold by type:
+//! [`compact_database`], [`convert_alembic_to_rust_owned`],
+//! [`upgrade_database`], and [`crate::heal::heal_database`] all accept a
+//! [`MaintenanceGuard`] and read its [`MaintenanceGuard::database`] as the
+//! only path they touch, so no path-first spelling of them compiles and no
+//! caller can reach one without holding the fence.
 //!
 //! [`upgrade_database`] is the only operation that applies forward schema
-//! steps, and it holds the exclusive sibling `.maintenance.lock` fence for
-//! the whole run. An ordinary open refuses an unmigrated file with
+//! steps. An ordinary open refuses an unmigrated file with
 //! `DbError::MigrationRequired` and writes nothing, so no consumer migrates
 //! by merely opening.
+//!
+//! [`inspect_schema_state`] is the read-only dry-run companion: it writes
+//! nothing, so it stays path-first and outside the guard.
 //!
 //! # Rust-owned from birth
 //!
@@ -28,7 +37,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::Connection;
 
-pub use crate::backup::{backup_database, BackupProgress, BackupReport};
+pub use crate::backup::{backup_database, BackupGuard, BackupProgress, BackupReport};
 pub use crate::error::DbError;
 use crate::maintenance::MaintenanceGuard;
 use crate::migrate::{
@@ -86,14 +95,15 @@ pub fn create_new_database(path: &Path) -> Result<(), DbError> {
     Ok(())
 }
 
-/// Compact `path` via `VACUUM`. A no-op (returns `Ok`) for `:memory:`, matching
-/// the Python `compact_sqlite_database` skip.
+/// Compact `maintenance`'s database via `VACUUM`. A no-op (returns `Ok`) for
+/// the in-memory hold, matching the Python `compact_sqlite_database` skip.
 ///
 /// # Errors
 ///
 /// [`DbError::Sqlite`] if the connection or `VACUUM` fails.
-pub fn compact_database(path: &Path) -> Result<(), DbError> {
-    if path == Path::new(":memory:") {
+pub fn compact_database(maintenance: &MaintenanceGuard) -> Result<(), DbError> {
+    let path = maintenance.database();
+    if path == Path::new(MaintenanceGuard::IN_MEMORY) {
         return Ok(());
     }
     let conn = open_raw(path)?;
@@ -101,14 +111,13 @@ pub fn compact_database(path: &Path) -> Result<(), DbError> {
     Ok(())
 }
 
-/// Ensure `path` is at the current Rust schema — the ONE operation that
-/// applies schema steps (ADR-112 D11/D13: an ordinary open refuses an
-/// unmigrated file instead of mutating it).
+/// Ensure `maintenance`'s database is at the current Rust schema — the ONE
+/// operation that applies schema steps (ADR-112 D11/D13: an ordinary open
+/// refuses an unmigrated file instead of mutating it).
 ///
-/// The whole operation runs under an exclusive sibling `.maintenance.lock`
-/// [`MaintenanceGuard`]: a concurrent maintenance holder is refused with
-/// [`DbError::MaintenanceHeld`] rather than queued, so two operations can
-/// never interleave on one file.
+/// The exclusive sibling `.maintenance.lock` [`MaintenanceGuard`] the caller
+/// holds IS the operation's right to run: a concurrent maintenance holder can
+/// never be constructed, so two operations never interleave on one file.
 ///
 /// - A Rust-owned DB at the current stamp → no-op
 ///   ([`UpgradeOutcome::AlreadyCurrent`]).
@@ -118,23 +127,17 @@ pub fn compact_database(path: &Path) -> Result<(), DbError> {
 /// - An empty file (no tables, no legacy history) → applies the full head DDL
 ///   + the Rust stamp ([`UpgradeOutcome::CreatedFresh`]).
 /// - A legacy `alembic_version`-marked DB → healed out-of-place to Rust
-///   ownership via [`crate::heal::heal_database`]
-///   ([`UpgradeOutcome::HealedLegacy`]).
+///   ownership via [`crate::heal::heal_database`] under the SAME hold
+///   ([`UpgradeOutcome::HealedLegacy`]) — no recursive fence acquisition.
 /// - A foreign file (tables present, neither Rust-owned nor legacy) →
 ///   [`DbError::UnrecognizedSchema`].
 ///
 /// # Errors
 ///
 /// See above; [`DbError::Sqlite`] on any I/O / SQL failure.
-pub fn upgrade_database(path: &Path) -> Result<UpgradeOutcome, DbError> {
+pub fn upgrade_database(maintenance: &MaintenanceGuard) -> Result<UpgradeOutcome, DbError> {
+    let path = maintenance.database();
     crate::migrate::ensure_parent_dir(path)?;
-    // An in-memory database has no file identity to fence: no second process
-    // can reach it, so there is no sibling lock file to hold.
-    let _maintenance = if path == Path::new(":memory:") {
-        None
-    } else {
-        Some(MaintenanceGuard::acquire(path)?)
-    };
     let conn = open_raw(path)?;
     apply_open_pragmas(&conn)?;
 
@@ -158,8 +161,10 @@ pub fn upgrade_database(path: &Path) -> Result<UpgradeOutcome, DbError> {
         }
         SchemaState::LegacyAlembic => {
             // The heal renames the file (atomic swap): drop this handle first.
+            // The same hold fences the heal — reacquiring the sibling fence here
+            // would refuse the upgrade's own lock.
             drop(conn);
-            heal_database(path)?;
+            heal_database(maintenance)?;
             Ok(UpgradeOutcome::HealedLegacy)
         }
         SchemaState::Unrecognized => Err(DbError::UnrecognizedSchema),
@@ -189,7 +194,7 @@ pub fn inspect_schema_state(path: &Path) -> Result<SchemaState, DbError> {
 // admin file operation in one place. The implementation lives in [`crate::heal`].
 pub use crate::heal::{heal_database, HealReport};
 
-/// The opt-in one-way cutover (ADR-010 §1+§2): flip a legacy
+/// The opt-in one-way cutover (ADR-010 §1+§2): flip `maintenance`'s
 /// `alembic_version`-marked DB into Rust ownership. Runs
 /// [`migrate::convert_alembic_to_rust_owned`] on a raw admin connection (drops
 /// the marker table, stamps `_degenbot_db_schema_version`), then reads the
@@ -202,8 +207,10 @@ pub use crate::heal::{heal_database, HealReport};
 /// # Errors
 ///
 /// See [`DbError::UnrecognizedSchema`] / [`DbError::Sqlite`].
-pub fn convert_alembic_to_rust_owned(path: &Path) -> Result<SchemaState, DbError> {
-    let conn = open_raw(path)?;
+pub fn convert_alembic_to_rust_owned(
+    maintenance: &MaintenanceGuard,
+) -> Result<SchemaState, DbError> {
+    let conn = open_raw(maintenance.database())?;
     apply_open_pragmas(&conn)?;
     run_cutover_on_conn(&conn)?;
     classify_schema(&conn)
@@ -388,6 +395,12 @@ mod tests {
     /// The private Rust-owned schema stamp table (not re-exported as a constant).
     const RUST_STAMP_TABLE: &str = "_degenbot_db_schema_version";
 
+    /// The exclusive maintenance hold over `path` — what every file operation
+    /// in this module requires by type.
+    fn maintenance(path: &Path) -> MaintenanceGuard {
+        MaintenanceGuard::acquire(path).unwrap()
+    }
+
     /// Flip a Rust-owned DB to the legacy `alembic_version`-marked shape.
     fn mark_legacy(path: &Path) {
         let conn = Connection::open(path).unwrap();
@@ -479,7 +492,7 @@ mod tests {
         let db_path = dir.path().join("compact.db");
         create_new_database(&db_path).unwrap();
         // compact is idempotent and must not error on a freshly-created DB
-        compact_database(&db_path).unwrap();
+        compact_database(&maintenance(&db_path)).unwrap();
         // still classifies as Rust-owned
         assert!(matches!(
             inspect_schema_state(&db_path).unwrap(),
@@ -487,9 +500,20 @@ mod tests {
         ));
     }
 
+    /// The in-memory hold carries the compact no-op and lands no fence file: a
+    /// `:memory:` database has no identity another process could reach.
     #[test]
-    fn compact_memory_is_noop() {
-        compact_database(Path::new(":memory:")).unwrap();
+    fn compact_memory_is_noop_and_leaves_no_maintenance_artifact() {
+        compact_database(&MaintenanceGuard::in_memory()).unwrap();
+        compact_database(&maintenance(Path::new(":memory:"))).unwrap();
+
+        assert!(
+            !std::env::current_dir()
+                .unwrap()
+                .join(":memory:.maintenance.lock")
+                .exists(),
+            "an in-memory maintenance hold creates no fence file"
+        );
     }
 
     #[test]
@@ -497,7 +521,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("current.db");
         create_new_database(&db_path).unwrap();
-        let outcome = upgrade_database(&db_path).unwrap();
+        let outcome = upgrade_database(&maintenance(&db_path)).unwrap();
         assert_eq!(outcome, UpgradeOutcome::AlreadyCurrent);
     }
 
@@ -507,7 +531,7 @@ mod tests {
         let db_path = dir.path().join("empty.db");
         // touch an empty file so the path exists but holds no tables
         std::fs::write(&db_path, b"").unwrap();
-        let outcome = upgrade_database(&db_path).unwrap();
+        let outcome = upgrade_database(&maintenance(&db_path)).unwrap();
         assert_eq!(outcome, UpgradeOutcome::CreatedFresh);
         // now at the current Rust schema
         let probe = Connection::open(&db_path).unwrap();
@@ -533,7 +557,7 @@ mod tests {
             SchemaState::LegacyAlembic
         );
 
-        let outcome = upgrade_database(&db_path).unwrap();
+        let outcome = upgrade_database(&maintenance(&db_path)).unwrap();
         assert_eq!(outcome, UpgradeOutcome::HealedLegacy);
         assert!(matches!(
             inspect_schema_state(&db_path).unwrap(),
@@ -549,7 +573,7 @@ mod tests {
             let c = Connection::open(&db_path).unwrap();
             c.execute_batch("CREATE TABLE other (x INTEGER);").unwrap();
         }
-        let err = upgrade_database(&db_path).unwrap_err();
+        let err = upgrade_database(&maintenance(&db_path)).unwrap_err();
         assert!(matches!(err, DbError::UnrecognizedSchema));
     }
 
@@ -590,7 +614,7 @@ mod tests {
             SchemaState::LegacyAlembic
         );
 
-        let state = convert_alembic_to_rust_owned(&db_path).unwrap();
+        let state = convert_alembic_to_rust_owned(&maintenance(&db_path)).unwrap();
         assert_eq!(
             state,
             SchemaState::RustOwned {
@@ -610,10 +634,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("already.db");
         create_new_database(&db_path).unwrap();
-        convert_alembic_to_rust_owned(&db_path).unwrap(); // first cutover
+        convert_alembic_to_rust_owned(&maintenance(&db_path)).unwrap(); // first cutover
 
         // second cutover is an idempotent no-op → still RustOwned.
-        let state = convert_alembic_to_rust_owned(&db_path).unwrap();
+        let state = convert_alembic_to_rust_owned(&maintenance(&db_path)).unwrap();
         assert_eq!(
             state,
             SchemaState::RustOwned {
@@ -621,15 +645,16 @@ mod tests {
             }
         );
     }
-    /// The sibling maintenance fence: held for the whole upgrade, never
-    /// unlinked, and acquirable again once the operation returns.
+    /// The sibling maintenance fence: the hold the caller passes IS the
+    /// upgrade's exclusion, the file survives its holder, and it is acquirable
+    /// again once the operation returns.
     #[test]
     fn upgrade_takes_and_keeps_the_sibling_maintenance_lock() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("fenced.db");
         create_new_database(&db_path).unwrap();
 
-        upgrade_database(&db_path).unwrap();
+        upgrade_database(&maintenance(&db_path)).unwrap();
 
         let lock_path = crate::maintenance::maintenance_lock_path(&db_path);
         assert!(lock_path.exists(), "the fence file survives its holder");
@@ -666,10 +691,10 @@ mod tests {
             .unwrap();
         holder.try_lock().unwrap();
 
-        let err = upgrade_database(&db_path).unwrap_err();
+        let err = MaintenanceGuard::acquire(&db_path).err();
         assert!(
-            matches!(err, DbError::MaintenanceHeld { ref lock_path } if lock_path == &crate::maintenance::maintenance_lock_path(&db_path).display().to_string()),
-            "a held fence refuses, got {err:?}"
+            matches!(err, Some(DbError::MaintenanceHeld { ref lock_path }) if *lock_path == crate::maintenance::maintenance_lock_path(&db_path).display().to_string()),
+            "a held fence refuses the upgrade's hold, got {err:?}"
         );
 
         let probe = Connection::open(&db_path).unwrap();
@@ -703,7 +728,7 @@ mod tests {
         drop(conn);
 
         assert_eq!(
-            upgrade_database(&db_path).unwrap(),
+            upgrade_database(&maintenance(&db_path)).unwrap(),
             UpgradeOutcome::Migrated {
                 from: 1,
                 to: RUST_SCHEMA_VERSION,
@@ -712,7 +737,7 @@ mod tests {
 
         // A second run is the idempotent no-op.
         assert_eq!(
-            upgrade_database(&db_path).unwrap(),
+            upgrade_database(&maintenance(&db_path)).unwrap(),
             UpgradeOutcome::AlreadyCurrent
         );
 

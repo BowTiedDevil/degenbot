@@ -4,6 +4,32 @@
 //! copy, and publishes it with a `rename`, so the destination path only ever
 //! holds a complete, checked file.
 //!
+//! # The backup is a participant (ADR-112 D9)
+//!
+//! A copy is a reader living for its whole run, so it takes a
+//! [`BackupGuard`]: the source's shared maintenance participation (the same
+//! [`ParticipantGuard`] a held read or a metadata writer holds) plus the
+//! backup-specific `<src>.backup.lock`. Exclusive maintenance is refused while
+//! a backup runs, the backup is refused while maintenance is exclusive, and two
+//! backups of one source serialize on the backup lock alone. The guard holds
+//! the source's canonical identity, so the copy reads exactly the file the
+//! participation was taken for.
+//!
+//! The type is the fence — there is no path-first spell of the copy left:
+//!
+//! ```compile_fail
+//! use degenbot_db::BackupProgress;
+//! use degenbot_db::ops::backup_database;
+//! use std::path::Path;
+//!
+//! fn copy_without_the_hold(
+//!     source: &Path,
+//!     destination: &Path,
+//! ) -> Result<degenbot_db::BackupReport, degenbot_db::DbError> {
+//!     backup_database(source, destination, &mut |_progress: BackupProgress| true)
+//! }
+//! ```
+//!
 //! # Why the source read transaction is the whole concurrency design
 //!
 //! SQLite restarts an online backup from page 1 whenever the source is modified
@@ -26,7 +52,11 @@ use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::error::DbError;
-use crate::ops::{file_ro_uri, remove_sidecar_if_present, sibling_with_suffix, AdvisoryLock};
+use crate::maintenance::ParticipantGuard;
+use crate::ops::{
+    canonical_database_path, file_ro_uri, remove_sidecar_if_present, sibling_with_suffix,
+    AdvisoryLock,
+};
 
 /// Bounded wait for a source lock, matching the open path's `busy_timeout`.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
@@ -69,6 +99,48 @@ pub struct BackupReport {
     pub wal_growth_bytes: u64,
 }
 
+/// One source's backup capability: the source's shared maintenance
+/// participation plus its `<src>.backup.lock`, both held for the copy's
+/// lifetime.
+///
+/// The participation is taken FIRST, so a backup refused by exclusive
+/// maintenance never reaches the backup lock and never creates one, and a
+/// backup holding it still queues behind another backup of the same source on
+/// the backup lock (a copy is a reader, so two of them can share the fence).
+pub struct BackupGuard {
+    source: PathBuf,
+    _participation: ParticipantGuard,
+    _backup_lock: AdvisoryLock,
+}
+
+impl BackupGuard {
+    /// Take `source`'s backup capability: shared participation, then the
+    /// source's backup lock, over the source's canonical identity.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::MaintenanceHeld`] when exclusive maintenance holds the
+    /// database, and [`DbError::Io`] when the source's fence or backup lock
+    /// cannot be opened.
+    pub fn acquire(source: &Path) -> Result<Self, DbError> {
+        let source = canonical_database_path(source)?;
+        let participation = ParticipantGuard::acquire(&source)?;
+        let backup_lock = AdvisoryLock::acquire(&sibling_with_suffix(&source, ".backup.lock"))?;
+        Ok(Self {
+            source,
+            _participation: participation,
+            _backup_lock: backup_lock,
+        })
+    }
+
+    /// The canonical source this hold fences: a copy through it reads that file
+    /// and no other.
+    #[must_use]
+    pub fn source(&self) -> &Path {
+        &self.source
+    }
+}
+
 /// Knobs the public entry point fixes and the tests vary.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BackupOptions {
@@ -79,13 +151,15 @@ pub(crate) struct BackupOptions {
     pub(crate) pages_per_step: i32,
 }
 
-/// Back up `src` into `dst`: one point-in-time snapshot, verified, published
-/// atomically.
+/// Back up `guard`'s source into `dst`: one point-in-time snapshot, verified,
+/// published atomically.
 ///
-/// `dst` is replaced only once the copy is complete and `PRAGMA integrity_check`
-/// passes on it; any failure leaves the previous `dst` untouched. `progress`
-/// receives every step and returns `false` to abort (the temp copy is removed,
-/// `dst` untouched, [`DbError::BackupAborted`] returned).
+/// The guard's source identity is the only file read, so the participation it
+/// holds covers exactly what the copy touches. `dst` is replaced only once the
+/// copy is complete and `PRAGMA integrity_check` passes on it; any failure
+/// leaves the previous `dst` untouched. `progress` receives every step and
+/// returns `false` to abort (the temp copy is removed, `dst` untouched,
+/// [`DbError::BackupAborted`] returned).
 ///
 /// # Errors
 ///
@@ -95,7 +169,7 @@ pub(crate) struct BackupOptions {
 /// [`DbError::IntegrityCheckFailed`] when the copy fails verification;
 /// [`DbError::Sqlite`] / [`DbError::Io`] on a copy or filesystem failure.
 pub fn backup_database(
-    src: &Path,
+    guard: &BackupGuard,
     dst: &Path,
     progress: &mut dyn FnMut(BackupProgress) -> bool,
 ) -> Result<BackupReport, DbError> {
@@ -104,7 +178,7 @@ pub fn backup_database(
         .filter(|dir| !dir.as_os_str().is_empty())
         .map_or_else(|| available_bytes(Path::new(".")), available_bytes);
     backup_with(
-        src,
+        guard,
         dst,
         BackupOptions {
             available_bytes: available,
@@ -115,11 +189,12 @@ pub fn backup_database(
 }
 
 pub(crate) fn backup_with(
-    src: &Path,
+    guard: &BackupGuard,
     dst: &Path,
     options: BackupOptions,
     progress: &mut dyn FnMut(BackupProgress) -> bool,
 ) -> Result<BackupReport, DbError> {
+    let src = guard.source();
     if let Some(available) = options.available_bytes {
         let source_bytes = std::fs::metadata(src).map_err(DbError::Io)?.len();
         let required = source_bytes
@@ -133,7 +208,6 @@ pub(crate) fn backup_with(
         }
     }
 
-    let _lock = AdvisoryLock::acquire(&sibling_with_suffix(src, ".backup.lock"))?;
     let started = Instant::now();
     let tmp = TempCopy::new(dst);
 
@@ -345,6 +419,7 @@ fn sync_dir(_path: &Path) -> Result<(), DbError> {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::maintenance::MaintenanceGuard;
     use crate::migrate::SchemaState;
     use crate::ops::{create_new_database, inspect_schema_state};
     use rusqlite::Connection as RawConnection;
@@ -357,6 +432,10 @@ mod tests {
             available_bytes: None,
             pages_per_step,
         }
+    }
+
+    fn guard(source: &Path) -> BackupGuard {
+        BackupGuard::acquire(source).unwrap()
     }
 
     fn temp_leftovers(dir: &Path) -> Vec<String> {
@@ -394,8 +473,8 @@ mod tests {
 
         let first = dir.path().join("first.db.bak");
         let second = dir.path().join("second.db.bak");
-        let report = backup_database(&src, &first, &mut |_| true).unwrap();
-        backup_database(&src, &second, &mut |_| true).unwrap();
+        let report = backup_database(&guard(&src), &first, &mut |_| true).unwrap();
+        backup_database(&guard(&src), &second, &mut |_| true).unwrap();
 
         assert_eq!(
             std::fs::read(&first).unwrap(),
@@ -432,7 +511,7 @@ mod tests {
         });
 
         let dst = dir.path().join("src.db.bak");
-        let report = backup_with(&src, &dst, options(1), &mut |_| true).unwrap();
+        let report = backup_with(&guard(&src), &dst, options(1), &mut |_| true).unwrap();
         stop.store(true, Ordering::SeqCst);
         writer.join().unwrap();
 
@@ -455,6 +534,126 @@ mod tests {
         );
     }
 
+    /// The pin blocks the checkpointer, so a writer committing mid-copy grows
+    /// the source WAL — reported, never hidden — and the copy still publishes
+    /// one coherent snapshot at the pinned instant.
+    #[test]
+    fn a_writer_commit_during_the_pinned_copy_grows_the_wal_and_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = seeded_source(dir.path());
+        let dst = dir.path().join("src.db.bak");
+
+        let writer_path = src.clone();
+        let mut committed = false;
+        let report = backup_with(&guard(&src), &dst, options(1), &mut |_| {
+            if !committed {
+                committed = true;
+                let writer = RawConnection::open(&writer_path).unwrap();
+                writer.busy_timeout(BUSY_TIMEOUT).unwrap();
+                writer
+                    .execute_batch(
+                        "BEGIN IMMEDIATE;\
+                         INSERT INTO blog(x) VALUES (randomblob(4000));\
+                         UPDATE counter SET v = v + 1;\
+                         COMMIT;",
+                    )
+                    .unwrap();
+            }
+            true
+        })
+        .unwrap();
+
+        assert!(committed, "the copy reported a step to the writer window");
+        assert_eq!(report.restarts, 0, "the pin held across the writer commit");
+        assert!(
+            report.wal_growth_bytes > 0,
+            "the pinned snapshot's blocked checkpoint must be reported: {report:?}"
+        );
+
+        let check = RawConnection::open(&dst).unwrap();
+        let rows: i64 = check
+            .query_row("SELECT count(*) FROM blog", [], |row| row.get(0))
+            .unwrap();
+        let counter: i64 = check
+            .query_row("SELECT v FROM counter", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, BASE_ROWS, "the copy picked up a writer commit");
+        assert_eq!(counter, 0, "the copy picked up a writer commit");
+    }
+
+    /// The backup hold is a shared participant plus the source's own backup
+    /// lock: it coexists with every other participant and serializes with a
+    /// second backup of the same source.
+    #[test]
+    fn the_guard_shares_participation_and_serializes_on_the_source_backup_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = seeded_source(dir.path());
+        let src_dir = dir.path().to_path_buf();
+
+        let held = guard(&src);
+        let (reader, _state) = crate::held_read::HeldRead::open(&src).unwrap();
+        let writer = crate::metadata::MetadataWriter::open(&src).unwrap();
+        let other_participant = ParticipantGuard::acquire(&src).unwrap();
+        assert!(
+            src_dir.join("src.db.backup.lock").exists(),
+            "the backup lock is the source's sibling artifact"
+        );
+
+        let acquired = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&acquired);
+        let queued_source = src.clone();
+        let queued = std::thread::spawn(move || {
+            let second = BackupGuard::acquire(&queued_source).unwrap();
+            flag.store(true, Ordering::SeqCst);
+            second
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !acquired.load(Ordering::SeqCst),
+            "a second backup of one source waits for the source's backup lock"
+        );
+
+        drop(other_participant);
+        drop(writer);
+        reader.close().unwrap();
+        drop(held);
+        let second = queued.join().unwrap();
+        assert!(
+            acquired.load(Ordering::SeqCst),
+            "the queued backup proceeds once the first releases"
+        );
+        drop(second);
+    }
+
+    /// Exclusive maintenance and a backup refuse each other in both
+    /// acquisition orders.
+    #[test]
+    fn maintenance_and_a_backup_exclude_each_other_in_both_orders() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = seeded_source(dir.path());
+
+        let maintenance = MaintenanceGuard::acquire(&src).unwrap();
+        assert!(
+            matches!(
+                BackupGuard::acquire(&src),
+                Err(DbError::MaintenanceHeld { .. })
+            ),
+            "a backup is refused while maintenance is exclusive"
+        );
+        drop(maintenance);
+
+        let backup = guard(&src);
+        assert!(
+            matches!(
+                MaintenanceGuard::acquire(&src),
+                Err(DbError::MaintenanceHeld { .. })
+            ),
+            "maintenance is refused while a backup participates"
+        );
+        drop(backup);
+        drop(MaintenanceGuard::acquire(&src).unwrap());
+    }
+
     #[test]
     fn an_interrupted_backup_keeps_the_previous_artifact_and_leaves_no_partial() {
         let dir = tempfile::tempdir().unwrap();
@@ -462,11 +661,19 @@ mod tests {
         let dst = dir.path().join("src.db.bak");
         std::fs::write(&dst, b"previous backup").unwrap();
 
-        let err = backup_with(&src, &dst, options(1), &mut |_| false).unwrap_err();
+        let err = backup_with(&guard(&src), &dst, options(1), &mut |_| false).unwrap_err();
 
         assert!(matches!(err, DbError::BackupAborted));
         assert_eq!(std::fs::read(&dst).unwrap(), b"previous backup");
         assert!(temp_leftovers(dir.path()).is_empty());
+
+        // The hold released with the failed copy, so the same source is
+        // backup-capable again and publishes a complete artifact.
+        backup_database(&guard(&src), &dst, &mut |_| true).unwrap();
+        assert!(matches!(
+            inspect_schema_state(&dst).unwrap(),
+            SchemaState::RustOwned { .. }
+        ));
     }
 
     #[test]
@@ -479,7 +686,7 @@ mod tests {
             .map(|_| {
                 let src = src.clone();
                 let dst = dst.clone();
-                std::thread::spawn(move || backup_database(&src, &dst, &mut |_| true))
+                std::thread::spawn(move || backup_database(&guard(&src), &dst, &mut |_| true))
             })
             .collect();
 
@@ -503,7 +710,7 @@ mod tests {
         let dst = dir.path().join("src.db.bak");
 
         let err = backup_with(
-            &src,
+            &guard(&src),
             &dst,
             BackupOptions {
                 available_bytes: Some(0),
@@ -531,7 +738,7 @@ mod tests {
         std::fs::write(&src, b"not a database").unwrap();
         let dst = dir.path().join("garbage.db.bak");
 
-        let err = backup_database(&src, &dst, &mut |_| true).unwrap_err();
+        let err = backup_database(&guard(&src), &dst, &mut |_| true).unwrap_err();
 
         assert!(matches!(
             err,

@@ -1850,11 +1850,12 @@ fn only_the_updater_shells_open_the_db_for_writes() {
     );
 }
 
-/// ADR-070 binding #2b: schema init accepts only (path, flags) — no
+/// ADR-070 binding #2b: schema init accepts only (path, capability, flags) — no
 /// data-bearing parameter. `ensure_schema_at_open` and `heal_database` are the
 /// two entry points that build/repair the schema; the DDL is the embedded
-/// constant and the heal reads the file it is handed, so neither may grow a
-/// bytes/rows/schema-content argument. A TEXT gate on the parameter types.
+/// constant and the heal reads the file its `MaintenanceGuard` holds, so
+/// neither may grow a bytes/rows/schema-content argument. A TEXT gate on the
+/// parameter types.
 /// live-invariant gate (ADR-087 D2): watches the signatures of the live `ensure_schema_at_open` and `heal_database`; not tripwire precedent.
 #[test]
 fn schema_init_functions_accept_only_path_and_flags() {
@@ -1863,7 +1864,7 @@ fn schema_init_functions_accept_only_path_and_flags() {
         ("migrate.rs", "ensure_schema_at_open"),
         ("heal.rs", "heal_database"),
     ];
-    let allowed = ["&Path", "bool", "F"];
+    let allowed = ["&Path", "&MaintenanceGuard", "bool", "F"];
     let mut violations = Vec::new();
     for (file, function) in cases {
         let path = db_src.join(file);

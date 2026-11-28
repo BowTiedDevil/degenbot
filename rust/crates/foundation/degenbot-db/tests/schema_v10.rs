@@ -15,11 +15,17 @@
 use std::path::{Path, PathBuf};
 
 use alloy::primitives::{B256, U256};
+use degenbot_db::maintenance::MaintenanceGuard;
 use degenbot_db::ops::{create_new_database, upgrade_database, UpgradeOutcome};
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
 const CHAIN: i64 = 1;
+
+/// The exclusive maintenance hold every upgrade requires by type.
+fn maintenance(path: &Path) -> MaintenanceGuard {
+    MaintenanceGuard::acquire(path).unwrap()
+}
 
 /// The five `aave_v3_markets` cursor columns the live driver reads, and the one
 /// `exchanges` column beside them.
@@ -291,7 +297,7 @@ fn upgrading_a_genuine_v9_file_classifies_it_and_converges_on_the_head() {
     }
 
     assert_eq!(
-        upgrade_database(&path).unwrap(),
+        upgrade_database(&maintenance(&path)).unwrap(),
         UpgradeOutcome::Migrated {
             from: 9,
             to: degenbot_db::schema::RUST_SCHEMA_VERSION
@@ -365,7 +371,7 @@ fn upgrading_a_genuine_v9_file_classifies_it_and_converges_on_the_head() {
 
     // The migration is idempotent at the stamp: a second upgrade does nothing.
     assert_eq!(
-        upgrade_database(&path).unwrap(),
+        upgrade_database(&maintenance(&path)).unwrap(),
         UpgradeOutcome::AlreadyCurrent
     );
 }
@@ -399,7 +405,7 @@ fn upgrading_a_v10_file_preserves_a_forward_drivers_exact_triple() {
     }
 
     assert_eq!(
-        upgrade_database(&path).unwrap(),
+        upgrade_database(&maintenance(&path)).unwrap(),
         UpgradeOutcome::Migrated {
             from: 10,
             to: degenbot_db::schema::RUST_SCHEMA_VERSION
@@ -467,7 +473,7 @@ fn the_state_step_leaves_a_head_that_already_declares_the_columns_alone() {
     }
 
     assert_eq!(
-        upgrade_database(&path).unwrap(),
+        upgrade_database(&maintenance(&path)).unwrap(),
         UpgradeOutcome::Migrated {
             from: 9,
             to: degenbot_db::schema::RUST_SCHEMA_VERSION

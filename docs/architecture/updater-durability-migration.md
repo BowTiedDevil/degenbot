@@ -55,10 +55,17 @@ backup is the rollback artifact and the migration refusal path: no backup, no mi
 The copy is also the rehearsal target. Every branch of step 3 is exercised on a copy of an operator
 DB before it is exercised on the operator DB.
 
+The copy runs under `BackupGuard`: the source's shared maintenance participation plus its
+`.backup.lock`, both held for the copy's lifetime. A backup therefore cannot start under an
+exclusive maintenance operation and cannot be running when one starts — the refusal is typed and
+names the held fence.
+
 ## Step 2 — Upgrade under exclusive maintenance
 
 `degenbot database upgrade` holds `MaintenanceGuard` with exclusive global maintenance for the
-whole operation. Behaviour at the boundary:
+whole operation — the same global fence `database heal` takes (the retired per-operation
+`.heal.lock` is gone), so a healer and an upgrade can never interleave on one file. Behaviour at
+the boundary:
 
 | Observed state | Result |
 |---|---|

@@ -7,6 +7,12 @@ use crate::migrate::SchemaState;
 use crate::ops::create_new_database;
 use crate::schema::RUST_SCHEMA_VERSION;
 
+/// The exclusive maintenance hold over `db_path` — what every heal call
+/// requires by type.
+fn maintenance(db_path: &std::path::Path) -> MaintenanceGuard {
+    MaintenanceGuard::acquire(db_path).unwrap()
+}
+
 /// Count rows in `table` on `conn`.
 fn count(conn: &Connection, table: &str) -> i64 {
     conn.query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |r| {
@@ -133,7 +139,7 @@ fn legacy_to_heal() {
         ("liquidity_positions", 1),
     ];
 
-    let report = heal_database(&db_path).unwrap();
+    let report = heal_database(&maintenance(&db_path)).unwrap();
 
     assert_eq!(
         report.new_state,
@@ -192,7 +198,7 @@ fn divergent_legacy_to_heal() {
         .unwrap();
     assert_eq!(ix_before, 0);
 
-    let report = heal_database(&db_path).unwrap();
+    let report = heal_database(&maintenance(&db_path)).unwrap();
     assert!(matches!(report.old_state, SchemaState::LegacyAlembic));
     assert_eq!(
         report.new_state,
@@ -236,7 +242,7 @@ fn unrecognized_refusal() {
             .unwrap();
     }
 
-    let err = heal_database(&db_path).unwrap_err();
+    let err = heal_database(&maintenance(&db_path)).unwrap_err();
     assert!(matches!(err, DbError::UnrecognizedSchema));
 
     assert!(db_path.exists());
@@ -260,7 +266,7 @@ fn already_rustowned_noop() {
     // Snapshot the file's mtime to prove it wasn't swapped.
     let mtime_before = std::fs::metadata(&db_path).unwrap().modified().unwrap();
 
-    let report = heal_database(&db_path).unwrap();
+    let report = heal_database(&maintenance(&db_path)).unwrap();
     assert!(matches!(report.old_state, SchemaState::RustOwned { .. }));
     assert!(report.rows_copied.is_empty());
     // bak_path == old_path (no backup taken for the no-op).
@@ -326,12 +332,16 @@ fn heal_failure_leaves_live_db_untouched_and_cleans_temp() {
         2
     );
 
-    let err = heal_database(&db_path).unwrap_err();
+    let err = heal_database(&maintenance(&db_path)).unwrap_err();
     // The copy fails mid-table (UNIQUE violation) → `copy_table` propagates the
     // `rusqlite` error immediately as `DbError::Sqlite`.
     assert!(
         matches!(err, DbError::Sqlite(_)),
         "expected Sqlite (copy failure), got {err:?}"
+    );
+    assert!(
+        MaintenanceGuard::acquire(&db_path).is_ok(),
+        "the fence is released after the failed heal"
     );
 
     let probe = Connection::open(&db_path).unwrap();
@@ -352,7 +362,7 @@ fn atomic_swap_keeps_bak() {
     }
     mark_legacy(&db_path);
 
-    let report = heal_database(&db_path).unwrap();
+    let report = heal_database(&maintenance(&db_path)).unwrap();
     assert_eq!(
         report.new_state,
         SchemaState::RustOwned {
@@ -395,7 +405,7 @@ fn heal_leaves_old_db_byte_identical_no_sidecars() {
     // exactly (proving the copy phase never wrote to or sidecar'd the old DB).
     let old_bytes = std::fs::read(&db_path).unwrap();
 
-    let _ = heal_database(&db_path).unwrap();
+    let _ = heal_database(&maintenance(&db_path)).unwrap();
 
     assert!(
         !db_path.with_extension("db-wal").exists(),
@@ -416,12 +426,13 @@ fn report_bak_exists(db_path: &std::path::Path) -> bool {
     db_path.with_file_name(s).exists()
 }
 
-/// Two healers racing one legacy fixture DB: the guard lets exactly one run the
-/// dump-and-restore; the other blocks on the lock, then re-inspects the swapped
-/// DB and no-ops. Neither corrupts the `.bak`, and both agree on the post-heal
-/// `SchemaState` (ADR-070 D8).
+/// Two healers, one file: the one global maintenance hold admits exactly one.
+/// The second acquisition is refused with the typed contention error rather
+/// than queued behind the running dump-and-restore (ADR-112 D9); the fence file
+/// persists, the temp build is cleaned up, and the healed file with its `.bak`
+/// carries every row with foreign keys intact.
 #[test]
-fn concurrent_heals_serialize_one_heals_one_noops() {
+fn one_global_maintenance_hold_admits_exactly_one_healer() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("race.db");
     create_new_database(&db_path).unwrap();
@@ -439,48 +450,34 @@ fn concurrent_heals_serialize_one_heals_one_noops() {
         ("liquidity_positions", 1),
     ];
 
-    let reports = std::thread::scope(|scope| {
-        // A barrier so both threads contend for the lock at the same moment.
-        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let handles: Vec<_> = (0..2)
-            .map(|_| {
-                let path = db_path.clone();
-                let barrier = std::sync::Arc::clone(&barrier);
-                scope.spawn(move || {
-                    barrier.wait();
-                    heal_database(&path).unwrap()
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap())
-            .collect::<Vec<_>>()
-    });
+    let maintenance = maintenance(&db_path);
+    let contender_path = db_path.clone();
+    let contender = std::thread::spawn(move || MaintenanceGuard::acquire(&contender_path));
 
-    let healed: Vec<&HealReport> = reports
-        .iter()
-        .filter(|r| matches!(r.old_state, SchemaState::LegacyAlembic))
-        .collect();
-    let noops: Vec<&HealReport> = reports
-        .iter()
-        .filter(|r| matches!(r.old_state, SchemaState::RustOwned { .. }))
-        .collect();
-    assert_eq!(healed.len(), 1, "exactly one heal: {reports:?}");
-    assert_eq!(noops.len(), 1, "exactly one no-op: {reports:?}");
-    assert!(!healed[0].rows_copied.is_empty(), "the healer copied rows");
-    assert!(noops[0].rows_copied.is_empty(), "the no-op copied nothing");
-    assert_eq!(noops[0].bak_path, db_path, "the no-op took no backup");
+    let report = heal_database(&maintenance).unwrap();
+    assert!(matches!(report.old_state, SchemaState::LegacyAlembic));
+    assert!(
+        !report.rows_copied.is_empty(),
+        "the admitted heal copied rows"
+    );
+    assert_eq!(
+        report.new_state,
+        SchemaState::RustOwned {
+            schema_version: RUST_SCHEMA_VERSION,
+        }
+    );
 
-    for report in &reports {
-        assert_eq!(
-            report.new_state,
-            SchemaState::RustOwned {
-                schema_version: RUST_SCHEMA_VERSION,
-            }
-        );
-    }
+    let refused = contender.join().unwrap().err();
+    assert!(
+        matches!(refused, Some(DbError::MaintenanceHeld { .. })),
+        "the competing heal must be refused, got {refused:?}"
+    );
+    drop(maintenance);
 
+    assert!(
+        crate::maintenance::maintenance_lock_path(&db_path).exists(),
+        "the one global fence file persists across the heal"
+    );
     assert!(!dir.path().join("race.db.heal-tmp").exists());
     let live = Connection::open(&db_path).unwrap();
     assert!(!has_table(&live, "alembic_version"));

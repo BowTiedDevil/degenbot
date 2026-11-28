@@ -58,7 +58,8 @@ Schema application is the one explicit operation,
 exclusive sibling `.maintenance.lock` fence. A legacy Alembic-era file is
 healed out-of-place to the current Rust `SCHEMA_HEAD` (preserving the old file
 as a `*.bak`) by the explicit `database heal` / `database upgrade` arms, not by
-merely opening it. See
+merely opening it. Both take that one global maintenance fence; heal holds
+no lock of its own. See
 [ADR-052](../adr/ADR-052-db-auto-upgrade-alembic-retirement.md) and
 [ADR-112](../adr/ADR-112-updater-aware-database-interface.md) for the
 supersession, refusal texts, and the maintenance fence.
@@ -77,10 +78,20 @@ degenbot database backup
 
 #### Behavior
 
-1. **Checkpoint WAL**: Performs a full WAL checkpoint to ensure data consistency
-2. **Create backup**: Copies database to `[database_path].bak`
-3. **Error handling**: Raises `BackupExists` if backup file already exists
-4. **Confirmation**: Prompts to overwrite existing backup if found
+1. **Take the backup hold**: acquires the source's `BackupGuard` — shared
+   maintenance participation (`[database_path].maintenance.lock`) plus the
+   backup-specific `[database_path].backup.lock` — for the copy's whole
+   lifetime. A backup therefore coexists with readers and writers, is refused
+   while exclusive maintenance holds the fence, and blocks maintenance while it
+   runs; two backups of one source serialize on the backup lock.
+2. **Pin one snapshot**: opens the read transaction that freezes the WAL
+   snapshot, so the copy never restarts and writers keep committing.
+3. **Create backup**: copies the pinned page image to `[database_path].bak`,
+   verifies it with `PRAGMA integrity_check`, and publishes it with an atomic
+   rename; a failed or aborted copy leaves the previous `.bak` in place.
+4. **Report WAL growth**: the source WAL grows while the snapshot is pinned and
+   the copy reports the growth alongside pages, bytes, and restarts.
+5. **Confirmation**: prompts to overwrite an existing backup if found.
 
 #### Example Usage
 
@@ -156,9 +167,15 @@ degenbot database compact
 
 #### Behavior
 
-1. **Connect to database**: Opens SQLite connection
-2. **Run VACUUM**: Rebuilds database file, removing free space and defragmenting
-3. **Log completion**: Records compaction completion in logs
+1. **Acquire the maintenance fence**: takes the exclusive sibling
+   `[database_path].maintenance.lock`, so no reader, writer, backup, or other
+   maintenance operation is active while the file is rebuilt.
+2. **Connect to database**: Opens SQLite connection
+3. **Run VACUUM**: Rebuilds database file, removing free space and defragmenting
+4. **Log completion**: Records compaction completion in logs
+
+An in-memory database (`:memory:`) takes the in-memory hold instead: no lock
+file is created and the compaction is the documented no-op.
 
 #### Example Usage
 
@@ -224,9 +241,15 @@ than the database (schema N > binary M)" — upgrade the binary, never the file.
 writes nothing. Run `degenbot database upgrade` — the explicit, fenced
 application.
 
-**Maintenance contention**: `database upgrade` refuses when another process
-holds `[database_path].maintenance.lock`, naming the held fence. Resolve the
-other operation and rerun; nothing was migrated.
+**Maintenance contention**: the sibling `[database_path].maintenance.lock`
+is the one global fence. Exclusive maintenance (`compact`, `cutover`, `heal`,
+`upgrade`, and reset) holds it exclusively: it refuses a second maintenance
+operation and every participant — read sessions, metadata writers, backups —
+with the typed contention error (`another maintenance operation holds …`,
+naming the held fence). A backup holds the fence shared: it refuses exclusive
+maintenance while it runs and is refused by it. Resolve the other operation
+and rerun; nothing was migrated, swapped, or published. Heal takes this one
+global fence and holds no lock of its own.
 
 A stale Alembic-era file is healed by `database heal` or `database upgrade`
 (ADR-052 D1), never by an ordinary open.

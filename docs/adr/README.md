@@ -101,7 +101,7 @@ The load-bearing decisions behind the two-consumer architecture:
 | [067](ADR-067-strategy-substrate-home.md) | The strategy substrate gets one home | accepted (nonce lane homed with its authority) |
 | [068](ADR-068-updater-golden-capture-replay.md) | Golden capture replay is the updater coherence harness | proposed |
 | [069](ADR-069-prepared-hop-entry-surface.md) | The prepared hop becomes one value | accepted |
-| [070](ADR-070-updaters-are-the-sole-db-writers.md) | Updaters are the sole DB writers — the `writer` cargo fence, read-only opens, path-only schema init | accepted |
+| [070](ADR-070-updaters-are-the-sole-db-writers.md) | Updaters are the sole DB writers — the `writer` cargo fence, read-only opens, path-only schema init | accepted (D8 superseded by [ADR-112](ADR-112-updater-aware-database-interface.md) at M1.7 — one global `.maintenance.lock` fence; the second healer is refused, not queued) |
 | [071](ADR-071-family-modules-and-concentrated-liquidity-kernel.md) | Family modules and the Concentrated Liquidity Kernel — one module, one row, one enum arm supersedes the eight-site family change | accepted |
 | [072](ADR-072-the-ci-only-failure-has-a-reproducer.md) | The CI-only failure has a reproducer — build-config divergence is accepted, `just test-rust-ci` is the contract | accepted |
 | [073](ADR-073-family-read-modules.md) | The family read module — one family, two homes, rows at the seams; `concentrated_liquidity` naming | accepted / implemented through A7 |
@@ -136,13 +136,13 @@ The load-bearing decisions behind the two-consumer architecture:
 | [103](ADR-103-fork-spawn-failure-vocabulary.md) | The fork spawn-failure vocabulary — cause-named at the seam, typed across the FFI, retried only by typed cause | accepted (implemented) |
 | [104](ADR-104-typed-eventhub-intake-and-engine-session-stream.md) | Typed event-hub intake — a permanent head claim, an engine-owned session stream, and no named-channel seam | accepted (implemented) |
 | [105](ADR-105-block-anchored-event-sourced-chain-state.md) | Block-anchored event-sourced chain state — exact lineage, position-aware projections, total receipt ownership, neutral decoder module homes | accepted (implemented; D7's recovery paragraph, D8, D9, D13, and Appendix B partially superseded by ADR-111 at M1.4 — exact simulation transport, execution-aware BLOCKHASH, seed/resolution, diagnostics, replay authority, deliberate number/tag lanes, and deferred choices are recorded in the ADR) |
-| [106](ADR-106-pinned-snapshot-atomic-backup.md) | Pinned-snapshot atomic backup — one read-pinned image copy, verified, atomically published; zero knobs | implemented |
+| [106](ADR-106-pinned-snapshot-atomic-backup.md) | Pinned-snapshot atomic backup — one read-pinned image copy, verified, atomically published; zero knobs | implemented (D1-D4 intact; shared maintenance participation through `BackupGuard` coordinated by ADR-112 at M1.7) |
 | [107](ADR-107-compose-capable-path-admission.md) | Compose-capable path admission — execution-only registry, target-relative execution | accepted (implemented) |
 | [108](ADR-108-bound-certified-search-scope.md) | Bound-certified search is scoped to piecewise-Möbius classes | proposed (research complete; no production cutover) |
 | [109](ADR-109-mechanically-verified-feature-lanes.md) | Feature-gated test lanes are mechanically inventoried and filtered | accepted (implemented) |
 | [110](ADR-110-env-surface-scan-shared-python-ast.md) | The environment surface is scanned once, as a syntax tree | accepted (implemented) |
-| [111](ADR-111-mode-scoped-updater-durability.md) | Mode-scoped updater durability — forward-only backfill, finality-bounded continuous recovery | accepted (milestone-one scope implemented through M1.4; M1.5-M1.8 and M2 pending) |
-| [112](ADR-112-updater-aware-database-interface.md) | The updater-aware database interface — typed read policies, domain doors, runtime fences | accepted (milestone-one scope implemented through M1.4; M1.5-M1.8 and M2 pending) |
+| [111](ADR-111-mode-scoped-updater-durability.md) | Mode-scoped updater durability — forward-only backfill, finality-bounded continuous recovery | accepted (milestone-one scope implemented through M1.6 plus M1.7a/M1.7b; remaining M1.7 and M1.8, and M2, pending) |
+| [112](ADR-112-updater-aware-database-interface.md) | The updater-aware database interface — typed read policies, domain doors, runtime fences | accepted (milestone-one scope implemented through M1.6 plus M1.7a/M1.7b; remaining M1.7 and M1.8, and M2, pending) |
 
 ## Historical — provenance only
 

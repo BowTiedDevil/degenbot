@@ -39,6 +39,7 @@ use rusqlite::Connection;
 
 use crate::error::DbError;
 use crate::heal::{heal_database, HealReport};
+use crate::maintenance::MaintenanceGuard;
 use crate::schema::{RUST_SCHEMA_VERSION, SCHEMA_HEAD, SCHEMA_VERSION_TABLE};
 
 /// The schema disposition [`ensure_schema`] reports for an opened DB.
@@ -160,7 +161,13 @@ where
     // connection lands on the healed file.
     drop(conn);
 
-    let report = heal_database(path)?;
+    // This open is the caller's explicit `auto_heal` opt-in, so it takes the
+    // exclusive maintenance fence itself: the heal is a maintenance operation,
+    // never a read. An in-memory database is never legacy-marked and has no
+    // file identity to fence.
+    let maintenance = MaintenanceGuard::acquire(path)?;
+    let report = heal_database(&maintenance)?;
+    drop(maintenance);
     log_heal_report(&report);
 
     let reopened = open(path)?;

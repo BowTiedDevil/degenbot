@@ -54,15 +54,18 @@
 //!    backup so the `.bak` is a complete recoverable snapshot. On any failure
 //!    the live DB is untouched and the partial temp file is cleaned up.
 //!
-//! # Concurrency — the heal-swap guard (ADR-070 D8)
+//! # Concurrency — the global maintenance fence (ADR-112 D9)
 //!
-//! The whole dump-and-restore is serialized by an exclusive advisory lock on a
-//! sibling `<db>.heal.lock` file. A second process healing the same DB **waits**
-//! for the lock and, on acquiring it, re-inspects the live DB — already swapped
-//! to `RustOwned` by the first — and returns the no-op report, so the two never
-//! race the temp build or the atomic swap. The kernel releases the lock with the
-//! holding process (no stale lock to clean up); the lock file is left in place
-//! so every opener flocks the same inode.
+//! The whole dump-and-restore runs under the exclusive global
+//! [`MaintenanceGuard`], the same sibling `<db>.maintenance.lock` fence every
+//! other maintenance operation takes. Heal holds no lock of its own: this fence
+//! is its only exclusion. The hold is the capability, so a
+//! second operation of any kind is refused with [`DbError::MaintenanceHeld`]
+//! rather than queued behind the healer, and a participant (held read, metadata
+//! writer, projection writer, backup) refuses the heal outright — a heal never
+//! swaps a file a participant is mid-read on. The kernel releases the fence
+//! with the holding process and the fence file is left in place so every opener
+//! flocks the same inode.
 
 use hashbrown::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -70,12 +73,13 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::error::DbError;
+use crate::maintenance::MaintenanceGuard;
 use crate::migrate::{
     classify_schema, convert_alembic_to_rust_owned as run_cutover_on_conn, SchemaState,
 };
 use crate::ops::{
     create_new_database, file_ro_uri, remove_sidecar_if_present, rename_sidecar_if_present,
-    sibling_with_suffix, AdvisoryLock,
+    sibling_with_suffix,
 };
 use crate::schema::RUST_SCHEMA_VERSION;
 
@@ -129,22 +133,19 @@ const RENAME_OVERRIDES: &[(&str, &str, &str)] = &[
     ("uniswap_v4_pools", "pool_hash_hex", "pool_hash"),
 ];
 
-/// Out-of-place dump-and-restore heal (ADR-011). See the module docs for the
-/// 7-step operation and the rugpull-protection guarantee.
+/// Out-of-place dump-and-restore heal (ADR-011) of `maintenance`'s database.
+/// See the module docs for the 7-step operation and the rugpull-protection
+/// guarantee.
 ///
 /// # Errors
 ///
-/// [`DbError::UnrecognizedSchema`] if `old_path` is a foreign `SQLite` file;
-/// [`DbError::HealVerificationFailed`] if a per-table row count mismatches
-/// after the copy (live DB untouched, temp file cleaned up);
+/// [`DbError::UnrecognizedSchema`] if the held database is a foreign `SQLite`
+/// file; [`DbError::HealVerificationFailed`] if a per-table row count
+/// mismatches after the copy (live DB untouched, temp file cleaned up);
 /// [`DbError::Sqlite`] on any I/O / SQL failure (mid-heal failure leaves the
 /// live DB untouched and cleans up the partial temp file).
-pub fn heal_database(old_path: &Path) -> Result<HealReport, DbError> {
-    // ── Preamble: take the heal-swap guard (ADR-070 D8). ─────────────────
-    // Serializes the dump-and-restore across processes: a second healer blocks
-    // here until the first finishes, then re-inspects the live DB in step 1 and
-    // — finding it already swapped to `RustOwned` — returns the no-op report.
-    let _guard = AdvisoryLock::acquire(&sibling_with_suffix(old_path, ".heal.lock"))?;
+pub fn heal_database(maintenance: &MaintenanceGuard) -> Result<HealReport, DbError> {
+    let old_path = maintenance.database();
 
     // ── Step 1: inspect old, read-only. ──────────────────────────────────
     // A read-only open never creates/extends the old DB's `-wal`/`-shm`, so the

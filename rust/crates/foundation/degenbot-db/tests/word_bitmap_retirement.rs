@@ -158,14 +158,16 @@ fn run_case(word_tables: bool) {
     }
 
     // The explicit upgrade under the maintenance fence applies the chain.
+    let maintenance = degenbot_db::MaintenanceGuard::acquire(&path).unwrap();
     assert_eq!(
-        ops::upgrade_database(&path).expect("explicit upgrade migrates the old DB"),
+        ops::upgrade_database(&maintenance).expect("explicit upgrade migrates the old DB"),
         UpgradeOutcome::Migrated {
             from: 2,
             to: RUST_SCHEMA_VERSION,
         },
         "migration advances the stamp to the current version",
     );
+    drop(maintenance);
 
     let (db, state) = DegenbotDb::open(&path).expect("migrated DB opens");
     assert_eq!(

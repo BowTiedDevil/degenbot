@@ -29,8 +29,8 @@ use degenbot_aave::{
 };
 use degenbot_db::sync::{StopReason, SyncError};
 use degenbot_db::{
-    aave_market_digest_for, ops, parse_completed_market_manifest, CompletedMarketDrive,
-    CompletedMarketManifest, DbError, DegenbotDb,
+    aave_market_digest_for, ops, parse_completed_market_manifest, BackupGuard,
+    CompletedMarketDrive, CompletedMarketManifest, DbError, DegenbotDb,
 };
 use degenbot_rpc::provider::AlloyProvider;
 
@@ -702,7 +702,9 @@ fn backup_for_block(
         .unwrap_or_default();
     let mut backup = database_path.to_path_buf();
     backup.set_file_name(format!("{stem}-{to_block}.db.bak"));
-    ops::backup_database(database_path, &backup, &mut |_| true)?;
+    ops::backup_database(&BackupGuard::acquire(database_path)?, &backup, &mut |_| {
+        true
+    })?;
     Ok(backup)
 }
 

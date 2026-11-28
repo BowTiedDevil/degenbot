@@ -128,13 +128,15 @@ fn the_v8_upgrade_generates_the_head_registry_ddl() {
     .unwrap();
     drop(conn);
 
+    let maintenance = MaintenanceGuard::acquire(&migrated_path).unwrap();
     assert_eq!(
-        upgrade_database(&migrated_path).unwrap(),
+        upgrade_database(&maintenance).unwrap(),
         UpgradeOutcome::Migrated {
             from: 8,
             to: RUST_SCHEMA_VERSION
         }
     );
+    drop(maintenance);
 
     let fresh_path = dir.path().join("fresh.db");
     degenbot_db::create_new_database(&fresh_path).unwrap();

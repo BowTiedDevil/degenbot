@@ -560,6 +560,9 @@ def db_backup_database(src: str, dst: str) -> None:
 
     Pinned-snapshot online backup (ADR-106): the copy is one point-in-time
     snapshot, verified with `PRAGMA integrity_check`, and published atomically.
+    The copy holds the source's `BackupGuard` (shared maintenance participation
+    plus the source's `.backup.lock`), so exclusive maintenance is refused while
+    it runs and the backup is refused while maintenance is exclusive.
     Raises `ValueError` on failure.
     """
 
@@ -567,7 +570,9 @@ def db_compact_database(path: str) -> None:
     """
     `degenbot._ffi.db.db_compact_database(path: str) -> None`
 
-    `VACUUM`. A no-op for `:memory:`. Raises `ValueError` on failure.
+    `VACUUM` under the exclusive maintenance fence. A no-op for `:memory:`,
+    which takes the in-memory hold and no lock file. Raises `ValueError` on
+    failure, including a concurrent maintenance holder.
     """
 
 def db_fetch_discovery_rows(database_path: str, chain_id: SupportsIndex) -> list[DiscoveryPoolRow]:
@@ -651,9 +656,11 @@ def db_heal_database(database_path: str) -> dict:
     - Refuses `Unrecognized` (foreign file) + any I/O / copy / verification
       failure via `db_err_to_py` (`ValueError`).
 
-    The GIL is released across the entire read-copy-swap (the
-    `py.detach(|| ops::heal_database(&path))` call) so a long copy doesn't
-    freeze Python threads.
+    The heal holds the exclusive maintenance fence for the whole
+    read-copy-swap, so a live participant or a competing maintenance operation
+    raises `ValueError` instead of being raced. The GIL is released across the
+    entire operation (the `py.detach(...)` call) so a long copy doesn't freeze
+    Python threads.
     """
 
 def db_inspect_schema_state(database_path: str) -> str:
@@ -731,8 +738,10 @@ def db_upgrade_database(path: str) -> str:
     it was already there, `"migrated"` if a Rust-owned DB stamped behind the
     binary was brought forward under the ADR-052 D2 forward version-lock,
     `"created_fresh"` if an empty file was brought up, or `"healed_legacy"` if a
-    legacy `alembic_version`-marked DB was healed out-of-place. Raises
-    `ValueError` for an unrecognized schema.
+    legacy `alembic_version`-marked DB was healed out-of-place. Runs under the
+    exclusive maintenance fence, so a concurrent maintenance holder (or a live
+    participant) raises `ValueError`; a legacy file's heal runs under the same
+    hold. Raises `ValueError` for an unrecognized schema.
     """
 
 def db_upsert_exchange(

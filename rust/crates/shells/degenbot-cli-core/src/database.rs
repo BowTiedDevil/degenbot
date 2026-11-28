@@ -13,8 +13,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use degenbot_db::maintenance::MaintenanceGuard;
 use degenbot_db::ops;
-use degenbot_db::SchemaState;
+use degenbot_db::{BackupGuard, SchemaState};
 
 use crate::command::DatabaseCommand;
 use crate::context::CliContext;
@@ -63,8 +64,9 @@ fn backup(
         return Err(CliError::Aborted);
     }
 
+    let guard = BackupGuard::acquire(path)?;
     let mut last_progress = Instant::now();
-    let report = ops::backup_database(path, &backup_path, &mut |progress| {
+    let report = ops::backup_database(&guard, &backup_path, &mut |progress| {
         if last_progress.elapsed() >= PROGRESS_INTERVAL {
             tracing::info!(
                 remaining_pages = progress.remaining,
@@ -128,7 +130,8 @@ fn upgrade(
     if plan.asks(force) && !prompter.confirm(&upgrade_prompt(path), false) {
         return Err(CliError::Aborted);
     }
-    let outcome = ops::upgrade_database(path)?;
+    let maintenance = MaintenanceGuard::acquire(path)?;
+    let outcome = ops::upgrade_database(&maintenance)?;
     tracing::info!(path = %path.display(), outcome = ?outcome, "upgraded SQLite schema");
     Ok(DatabaseReport::Upgraded {
         path: path.to_path_buf(),
@@ -136,9 +139,10 @@ fn upgrade(
     })
 }
 
-/// `compact`: `VACUUM` the database; never prompts.
+/// `compact`: `VACUUM` the database under the exclusive maintenance fence;
+/// never prompts.
 fn compact(path: &Path) -> Result<DatabaseReport, CliError> {
-    ops::compact_database(path)?;
+    ops::compact_database(&MaintenanceGuard::acquire(path)?)?;
     tracing::info!(path = %path.display(), "compacted SQLite database");
     Ok(DatabaseReport::Compacted {
         path: path.to_path_buf(),
@@ -175,7 +179,7 @@ fn cutover(
     } else {
         CutoverOutcome::Converted
     };
-    ops::convert_alembic_to_rust_owned(path)?;
+    ops::convert_alembic_to_rust_owned(&MaintenanceGuard::acquire(path)?)?;
     tracing::info!(path = %path.display(), "database schema ownership cutover");
     Ok(DatabaseReport::Cutover {
         path: path.to_path_buf(),
@@ -208,7 +212,7 @@ fn heal(
     if plan.asks(force) && !prompter.confirm(&heal_prompt(path), false) {
         return Err(CliError::Aborted);
     }
-    let report = ops::heal_database(path)?;
+    let report = ops::heal_database(&MaintenanceGuard::acquire(path)?)?;
     tracing::info!(path = %path.display(), "healed SQLite database");
     Ok(DatabaseReport::Healed {
         path: path.to_path_buf(),

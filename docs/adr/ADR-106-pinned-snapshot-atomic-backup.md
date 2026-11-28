@@ -1,12 +1,18 @@
 # ADR-106: Pinned-snapshot atomic backup
 
-**Status: implemented** (2026-11-23; ergo task `MWH6GE`).
+**Status: implemented** (2026-11-23; ergo task `MWH6GE`). D1-D4 stand as accepted; since M1.7 the copy's exclusion is a `BackupGuard` — shared global maintenance participation plus the `<db>.backup.lock` — coordinated by [ADR-112](ADR-112-updater-aware-database-interface.md) D12.
 
 Amends [ADR-051](ADR-051-rust-owned-console.md) D1 (the `database backup` arm's
 semantics). Consistent with [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updaters are the sole DB writers; this command is an admin file operation, not a
 data writer). Reuses the atomic-swap and advisory-lock discipline recorded in the
 [ADR-011](ADR-011-auto-healed-alembic-retirement.md) heal design record.
+
+Since M1.7 the copy also takes the source's shared maintenance participation, so
+exclusive maintenance cannot start under a running copy and the copy is refused
+while maintenance is exclusive. The pinned snapshot, the verification, the atomic
+publish, the artifact, and the `<db>.backup.lock` exclusion recorded below are
+unchanged.
 
 ## Context
 

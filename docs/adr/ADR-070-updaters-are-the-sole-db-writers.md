@@ -1,6 +1,6 @@
 # ADR-070: Updaters are the sole DB writers — the `writer` cargo fence, read-only opens, path-only schema init, and a serialized heal swap
 
-**Status: accepted (2026-10-12). Predecessors: ADR-052 (heal-at-open + the Alembic retirement), ADR-068 (the updater golden-capture harness), ADR-011 (the atomic heal swap).**
+**Status: accepted (2026-10-12). Predecessors: ADR-052 (heal-at-open + the Alembic retirement), ADR-068 (the updater golden-capture harness), ADR-011 (the atomic heal swap). D8 superseded at M1.7 by [ADR-112](ADR-112-updater-aware-database-interface.md) D12: one global `.maintenance.lock` fence, the second healer refused rather than queued.**
 
 ## Context
 
@@ -95,6 +95,8 @@ parameter** — no bytes, rows, or schema content. The DDL is the embedded
 constant and the heal reads the file it is handed. A signature gate enforces
 this.
 
+_Signature spelling since M1.7 (coordinated by [ADR-112](ADR-112-updater-aware-database-interface.md) D9/D12): `heal_database` takes the exclusive maintenance capability and reads the database that capability holds, `ensure_schema_at_open` keeps its (path, flags, factory) shape and acquires the capability itself when its heal runs, and the signature gate admits the capability type. The no-data-bearing-parameter rule is unchanged._
+
 **D5 — The cursor monotone-completeness invariant.** `ExchangeTable.last_update_block`
 advances only over a **complete** `PoolCreated` range: the discovery writer
 stamps the block only after the whole range's rows are upserted, so a restart
@@ -116,6 +118,9 @@ the write-capable handle for `attach_construction_io`. The engine never touches
 `open_for_writes`.
 
 **D8 — The heal dump-and-restore is serialized by an advisory lock.**
+
+_Superseded at M1.7 by [ADR-112](ADR-112-updater-aware-database-interface.md) D12. `heal_database` takes the global `.maintenance.lock` `MaintenanceGuard` every maintenance operation shares: a second healer or a live participant is refused (`MaintenanceHeld`), never queued behind the holder. The paragraph below is the decision as accepted._
+
 `heal_database` takes an exclusive advisory `flock` on a sibling `<db>.heal.lock`
 for the whole operation, so two processes cannot race the temp build or the
 atomic swap (ADR-011). The second healer **waits** on the lock (a blocking

@@ -740,6 +740,7 @@ pub(crate) fn install_legacy_projection_schema(conn: &Connection) -> rusqlite::R
 #[expect(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::maintenance::MaintenanceGuard;
     use crate::migrate::{ensure_schema_at_open, SchemaState};
     use crate::ops::{upgrade_database, UpgradeOutcome};
     use crate::schema::table;
@@ -1036,7 +1037,7 @@ mod tests {
         rust_owned_file_at(&path, RUST_SCHEMA_VERSION - 1);
 
         assert_eq!(
-            upgrade_database(&path).unwrap(),
+            upgrade_database(&MaintenanceGuard::acquire(&path).unwrap()).unwrap(),
             UpgradeOutcome::Migrated {
                 from: RUST_SCHEMA_VERSION - 1,
                 to: RUST_SCHEMA_VERSION,
@@ -1205,7 +1206,7 @@ mod tests {
                 install_legacy_projection_schema(&conn).unwrap();
             }
             assert_eq!(
-                upgrade_database(&path).unwrap(),
+                upgrade_database(&MaintenanceGuard::acquire(&path).unwrap()).unwrap(),
                 UpgradeOutcome::Migrated {
                     from: stamp,
                     to: RUST_SCHEMA_VERSION

@@ -235,8 +235,12 @@ collapse on retirement — every DB becomes `FreshStandalone` /
 ## Architectural placement (ADR-005 three-layer)
 
 - **Rust core** (`degenbot-db/src/ops.rs` + new `heal.rs`):
-  `heal_database(old_path) -> Result<HealReport, DbError>`. Owns all
-  logic. Zero `pyo3` (enforced by `just check-no-pyo3-in-cores`).
+  `heal_database(&MaintenanceGuard) -> Result<HealReport, DbError>`. Owns all
+  logic. Zero `pyo3` (enforced by `just check-no-pyo3-in-cores`). Since M1.7
+  (ADR-112 D9/D12) the hold is the exclusion: heal reads the database that hold
+  fences, takes no lock of its own, and refuses a competing holder instead of
+  waiting behind it. The 7-step operation, the auto-derived column mapping, and
+  the atomic swap are unchanged.
 - **PyO3 seam** (`degenbot-python/src/db/mod.rs` + `.pyi`):
   `db_heal_database(database_path) -> dict`. Thin — GIL released across
   the copy; no logic.

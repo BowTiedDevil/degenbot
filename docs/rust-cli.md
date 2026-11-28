@@ -62,12 +62,12 @@ provenance, with the file the BASE layer. The pre-0.6 `[rpc]`/`[ws]`/
 
 | Command | Flags | Behaviour |
 |---|---|---|
-| `database backup` | — | Write the `.db.bak` sibling; prompts for confirmation only when the backup target already exists. |
+| `database backup` | — | Write the `.db.bak` sibling; prompts for confirmation only when the backup target already exists. The copy holds the source's `BackupGuard` (shared maintenance participation plus the source's `.backup.lock`), so exclusive maintenance is refused while it runs and the copy is refused while maintenance is exclusive. |
 | `database reset` | `--force` | Remove and recreate the database at the current schema (prompts unless `--force`). |
 | `database upgrade` | `--force` | Apply the pending Rust schema steps (ADR-112 D11) — the only operation that migrates, under an exclusive sibling `.maintenance.lock`. A current schema is a no-op, a stale Rust-owned schema applies the ordered steps, an empty file is created fresh, a legacy Alembic-marker file is healed, a foreign file is refused, and a concurrent maintenance holder is refused. Prompts unless `--force`. |
-| `database compact` | — | `VACUUM` the database; never prompts. |
-| `database cutover` | `--dry-run`, `--force` | One-way flip of an Alembic-marker DB into Rust schema ownership (ADR-010). Refuses foreign/no-history DBs; prompts unless `--force`. |
-| `database heal` | `--dry-run`, `--force` | Out-of-place dump-and-restore rebuild into Rust ownership (ADR-011); accepts a legacy Alembic-marker DB, refuses a foreign file; prompts unless `--force`. |
+| `database compact` | — | `VACUUM` the database under the exclusive sibling `.maintenance.lock`; never prompts. |
+| `database cutover` | `--dry-run`, `--force` | One-way flip of an Alembic-marker DB into Rust schema ownership (ADR-010), under the exclusive sibling `.maintenance.lock`. Refuses foreign/no-history DBs; prompts unless `--force`. |
+| `database heal` | `--dry-run`, `--force` | Out-of-place dump-and-restore rebuild into Rust ownership (ADR-011), under that same exclusive `.maintenance.lock` fence (it holds no lock of its own); accepts a legacy Alembic-marker DB, refuses a foreign file; prompts unless `--force`. |
 | `database inspect` | — | Read-only schema-state report (`legacy_alembic` / `fresh_standalone` / `rust_owned` / `unrecognized`); never writes. |
 
 ### `degenbot exchange`
