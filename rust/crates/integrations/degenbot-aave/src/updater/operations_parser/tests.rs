@@ -253,7 +253,7 @@ fn parse_aborts_when_classification_is_outside_the_seed() {
         U256::from(5),
     );
     let events = vec![&log];
-    let mut substrate = crate::updater::run::seed::ChunkSeed::load(&conn, 1, 1, &[], &[])
+    let mut substrate = crate::updater::run::seed::ChunkSeed::load(&*conn, 1, 1, &[], &[])
         .expect("the classification fixture seed loads")
         .into_substrate();
     let mut parser = TransactionOperationsParser::new(
@@ -2878,7 +2878,7 @@ fn classify_token_type_propagates_a_seed_hole_as_the_typed_refusal() {
         Address::from([0x34; 20]),
     );
     let conn = db.lock();
-    let mut substrate = crate::updater::run::seed::ChunkSeed::load(&conn, 1, 1, &[], &[])
+    let mut substrate = crate::updater::run::seed::ChunkSeed::load(&*conn, 1, 1, &[], &[])
         .expect("the fixture market's families load")
         .into_substrate();
     let pool = Address::from([0x11; 20]);
@@ -2905,7 +2905,7 @@ fn mint_to_treasury_propagates_a_seed_hole_instead_of_the_zero_address() {
         Address::from([0x34; 20]),
     );
     let conn = db.lock();
-    let mut substrate = crate::updater::run::seed::ChunkSeed::load(&conn, 1, 1, &[], &[])
+    let mut substrate = crate::updater::run::seed::ChunkSeed::load(&*conn, 1, 1, &[], &[])
         .expect("the fixture market's families load")
         .into_substrate();
     let pool = Address::from([0x11; 20]);

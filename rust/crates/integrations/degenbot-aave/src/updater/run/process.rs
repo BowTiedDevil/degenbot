@@ -10,11 +10,12 @@ use alloy::primitives::{Address, B256};
 use alloy::rpc::types::Log;
 use degenbot_core::canonical_head::{ChainAnchor, TxRef};
 use degenbot_core::updater_telemetry::{UpdaterKind, UpdaterStage};
-use degenbot_db::sync::AaveChunkApply;
-use degenbot_db::DegenbotDb;
+use degenbot_db::sync::{AaveChunkApply, BackfillPreparationError, BackfillWriter};
+use degenbot_db::{DbError, DegenbotDb};
 use degenbot_rpc::chain_evidence::BlockReads;
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 
+use super::evidence::CandidateTransaction;
 use super::resolver::{ChunkResolution, ChunkResolver};
 use super::substrate::ChunkSubstrate;
 use super::{AaveChunkProgress, ProgressSink, RunError, VerifyPolicy};
@@ -310,19 +311,32 @@ pub(super) struct ChunkStage<'a> {
 
 impl ChunkStage<'_> {
     /// Fetch the chunk, bind its candidate evidence, load its relational seed,
-    /// resolve it, and acquire the chain truth its verification reads — every
-    /// RPC and every relational read of the chunk, with no transaction open and
-    /// no SQL issued on a caller-held connection.
+    /// resolve it, and acquire the chain truth its verification reads.
+    ///
+    /// The chunk's read phase runs in three separate steps, so no transaction is
+    /// ever stretched across a chain read:
+    ///
+    /// 1. the candidate and reserve-fact acquisition, over the chain,
+    /// 2. the seed's reads and interning, in the writer's own short preparation
+    ///    window — committed before resolution runs, so the identities resolution
+    ///    may name are durable even when the chunk later refuses, and rolled back
+    ///    whole when the seed itself refuses,
+    /// 3. the resolution's own exact reads, with no connection open.
+    ///
+    /// No transaction, connection guard, or statement is open during any chain
+    /// read: each window is entered and left inside one synchronous statement of
+    /// this future.
     ///
     /// # Errors
     ///
     /// The fetch, log-identity, evidence, seed, dispatch, parse, and exact-read
     /// refusals the stages below report. Every one of them is raised before the
     /// chunk's write transaction opens, so no refusal can move a cursor.
-    pub(super) async fn prepare(mut self) -> Result<PreparedChunk, RunError> {
-        let db = self.db;
+    pub(super) async fn prepare(
+        mut self,
+        writer: &mut BackfillWriter,
+    ) -> Result<PreparedChunk, RunError> {
         let provider = self.provider;
-        let chain_id = self.chain_id;
         let market_id = self.market_id;
         let start = self.start;
         let end = self.end;
@@ -368,33 +382,15 @@ impl ChunkStage<'_> {
             degenbot_rpc::provider::rpc_round_trips().saturating_sub(evidence_rt_start),
         );
 
-        // The chunk's relational seed: its chain facts first, then the complete
-        // relational starting point, synchronously and outside any transaction.
         let mut resolver = ChunkResolver::new();
-        let seed = if candidates.is_empty() {
-            super::seed::ChunkSeed::empty(chain_id)
-        } else {
-            let all_logs: Vec<&Log> = candidates
-                .iter()
-                .flat_map(|candidate| candidate.group.logs.iter().copied())
-                .collect();
-            let initializations = super::seed::collect_reserve_initializations(&candidates);
-            let reserve_facts = if initializations.is_empty() {
-                Vec::new()
-            } else {
-                super::seed::acquire_reserve_facts(provider, resolver.memo_mut(), &initializations)
-                    .await?
-            };
-            let read = db.lock();
-            super::seed::ChunkSeed::load(&read, market_id, chain_id, &all_logs, &reserve_facts)?
-        };
+        let seed = self.load_seed(writer, &mut resolver, &candidates).await?;
 
         let resolution = resolver
             .resolve(
                 provider,
                 seed,
                 market_id,
-                chain_id,
+                self.chain_id,
                 pool_address,
                 &candidates,
                 start,
@@ -403,7 +399,7 @@ impl ChunkStage<'_> {
             .await?;
 
         let truths = self
-            .acquire_truths(provider, terminal, &resolution, self.is_final)
+            .acquire_truths(writer, provider, terminal, &resolution, self.is_final)
             .await?;
 
         Ok(PreparedChunk {
@@ -412,6 +408,56 @@ impl ChunkStage<'_> {
             truths,
             endpoints_dirty,
         })
+    }
+
+    /// The chunk's relational seed: the reserve facts its identities carry are
+    /// acquired over the chain FIRST, and the seed's reads and interning then run
+    /// in the writer's own short preparation window — committed before resolution
+    /// begins, so the identities resolution may name outlive a chunk that later
+    /// refuses, and rolled back whole when the seed itself refuses.
+    ///
+    /// An empty chunk names no candidate, so its seed is the empty read position
+    /// and no preparation window opens at all.
+    ///
+    /// # Errors
+    ///
+    /// The reserve-fact acquisition's exact-read refusals (raised before the
+    /// window opens), the seed's own read/intern/decode refusals, and the
+    /// capability's coordination refusals.
+    async fn load_seed(
+        &self,
+        writer: &mut BackfillWriter,
+        resolver: &mut ChunkResolver,
+        candidates: &[CandidateTransaction<'_>],
+    ) -> Result<super::seed::ChunkSeed, RunError> {
+        let chain_id = self.chain_id;
+        if candidates.is_empty() {
+            return Ok(super::seed::ChunkSeed::empty(chain_id));
+        }
+        let all_logs: Vec<&Log> = candidates
+            .iter()
+            .flat_map(|candidate| candidate.group.logs.iter().copied())
+            .collect();
+        let initializations = super::seed::collect_reserve_initializations(candidates);
+        let reserve_facts = if initializations.is_empty() {
+            Vec::new()
+        } else {
+            super::seed::acquire_reserve_facts(self.provider, resolver.memo_mut(), &initializations)
+                .await?
+        };
+        let market_id = self.market_id;
+        let mut conn = self.db.lock();
+        writer
+            .prepare(&mut conn, |preparation| {
+                super::seed::ChunkSeed::load(
+                    preparation,
+                    market_id,
+                    chain_id,
+                    &all_logs,
+                    &reserve_facts,
+                )
+            })
+            .map_err(preparation_error)
     }
 
     /// The chunk's fetch passes: the main pass, the same-chunk staleness passes
@@ -532,8 +578,16 @@ impl ChunkStage<'_> {
 
     /// The verification gates' chain truth, acquired at the chunk's terminal
     /// anchor so the write transaction only compares rows it can already read.
+    ///
+    /// Both halves are prepared the same way, in the order the comparison
+    /// consumes them: the TOUCHED rows' preparation window, then their chain
+    /// read, then the FULL rows' preparation window, then its chain read. Each
+    /// window is its own short writer transaction — never one stretched across
+    /// the acquisition — and each is skipped entirely when its gate is off, so
+    /// an empty chunk still opens none.
     async fn acquire_truths(
         &self,
+        writer: &mut BackfillWriter,
         provider: &AlloyProvider,
         terminal: ChainAnchor,
         resolution: &ChunkResolution,
@@ -555,8 +609,16 @@ impl ChunkStage<'_> {
             let verify_guard = verify_span.enter();
             let touched: Vec<Address> = resolution.touched_user_addresses.iter().copied().collect();
             let positions = {
-                let read = self.db.lock();
-                crate::verify::load_verification_positions(&*read, self.market_id, Some(&touched))?
+                let mut conn = self.db.lock();
+                writer
+                    .prepare(&mut conn, |preparation| {
+                        crate::verify::load_verification_positions(
+                            preparation,
+                            self.market_id,
+                            Some(&touched),
+                        )
+                    })
+                    .map_err(preparation_error)?
             };
             let truth = crate::verify::acquire_position_truth(
                 &BlockReads::at(provider, terminal),
@@ -581,13 +643,17 @@ impl ChunkStage<'_> {
             let verify_rt_start = degenbot_rpc::provider::rpc_round_trips();
             let verify_guard = verify_span.enter();
             let rows = {
-                let read = self.db.lock();
-                crate::verify::load_verification_truth_rows(
-                    &*read,
-                    self.market_id,
-                    self.chain_id,
-                    None,
-                )?
+                let mut conn = self.db.lock();
+                writer
+                    .prepare(&mut conn, |preparation| {
+                        crate::verify::load_verification_truth_rows(
+                            preparation,
+                            self.market_id,
+                            self.chain_id,
+                            None,
+                        )
+                    })
+                    .map_err(preparation_error)?
             };
             let truth = crate::verify::acquire_verification_truth(
                 &rows,
@@ -604,6 +670,17 @@ impl ChunkStage<'_> {
             None
         };
         Ok(ChunkTruths { touched, full })
+    }
+}
+
+/// The driver's reading of a refused preparation phase (ADR-112 D5): the
+/// capability's own coordination verdict stays the coordination error it is, and
+/// the seed's or verification loader's own failure stays the database error it
+/// is, so a refused preparation is never reported as a divergence.
+fn preparation_error(error: BackfillPreparationError<DbError>) -> RunError {
+    match error {
+        BackfillPreparationError::Sync(error) => RunError::Sync(error),
+        BackfillPreparationError::Prepare(error) => RunError::Db(error),
     }
 }
 

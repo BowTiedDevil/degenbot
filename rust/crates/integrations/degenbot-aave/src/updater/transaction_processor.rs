@@ -4311,7 +4311,7 @@ mod tests {
             debt_to_cover: Some(U256::from(1_000u64)),
             validation_errors: Vec::new(),
         }];
-        let mut substrate = crate::updater::run::seed::ChunkSeed::load(&conn, 1, 1, &[], &[])
+        let mut substrate = crate::updater::run::seed::ChunkSeed::load(&*conn, 1, 1, &[], &[])
             .expect("the fixture market's families load")
             .into_substrate();
         let discounts = HashMap::new();

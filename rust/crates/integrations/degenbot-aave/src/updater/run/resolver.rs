@@ -363,7 +363,7 @@ mod tests {
         );
         let provider = degenbot_core::runtime::get_runtime().block_on(chain.provider());
         let conn = ledger.db().lock();
-        let seed = ChunkSeed::load(&conn, 1, 1, &log_refs, &[]).expect("the seed loads");
+        let seed = ChunkSeed::load(&*conn, 1, 1, &log_refs, &[]).expect("the seed loads");
         let groups =
             crate::updater::run::process::group_logs_by_tx(&logs).expect("the logs are one group");
         let anchor =

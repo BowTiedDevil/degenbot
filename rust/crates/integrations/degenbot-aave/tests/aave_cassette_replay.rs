@@ -1141,6 +1141,110 @@ fn aave_chunk_ledger_and_db_dump_match_the_committed_goldens() {
     check_or_regen("db dump", &dump_json, DUMP_GOLDEN_PATH);
 }
 
+/// A chunk's seed is one SHORT, CLOSED preparation window (ADR-112 D2, M1.8d).
+///
+/// The corpus ledger is the evidence: the seed's reads and interning sit between
+/// the window's own `BEGIN DEFERRED` and its `COMMIT`, the capability's fence and
+/// cursor preflight opens that window, and the chunk's write transaction opens
+/// only afterwards — contiguously, with no seed statement inside it. Because the
+/// window is a synchronous statement of the driver's future, no chain read can
+/// ever land inside it, and because it closes before resolution runs, the
+/// identities it interns are already durable when a later chunk refuses.
+#[test]
+fn the_seed_preparation_is_a_closed_window_before_the_chunk_apply() {
+    let cassette = committed_cassette();
+    let chain_id = i64::try_from(cassette.chain_id).unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let (path, market_id) = seeded_db(dir.path(), "window.db");
+    let cassette = forward_ledger(&path, market_id, &cassette, SPAN_FROM - 1);
+    let provider = CassetteReplayTransport::new(cassette).as_alloy_provider();
+
+    let _ledger_session = ledger_session();
+    let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
+    let report = ForwardRun::to(chain_id, market_id, SPAN_TO, SPAN_TO - SPAN_FROM + 1)
+        .run(ledger.db(), provider.provider_arc())
+        .expect("the replayed run must commit cleanly");
+    assert_eq!(report.chunks_committed, 1);
+
+    let records = ledger.records().expect("the capture session is armed");
+    let statements: Vec<&str> = records
+        .iter()
+        .map(|record| record.normalized_sql.as_str())
+        .collect();
+    let position = |needle: &str| {
+        statements
+            .iter()
+            .position(|sql| sql.starts_with(needle))
+            .unwrap_or_else(|| panic!("the ledger carries {needle}:\n{statements:#?}"))
+    };
+
+    // The seed's first read is the market's asset projection, and the window that
+    // carries it is opened by the capability's own two preflight reads.
+    let seed = position("SELECT a.id, a.a_token_revision");
+    assert!(
+        statements[seed - 1].starts_with("SELECT projection_key")
+            && statements[seed - 1].contains("FROM updater_run_registry"),
+        "the registry mirror preflight opens the seed window"
+    );
+    assert!(
+        statements[seed - 2].starts_with("SELECT chain_id, last_update_block"),
+        "the authoritative cursor preflight precedes the seed's own reads"
+    );
+    assert_eq!(
+        statements[seed - 3],
+        "BEGIN DEFERRED",
+        "the seed's reads open inside their own transaction"
+    );
+
+    // The window closes at the seed's first COMMIT, and every identity the seed
+    // interns lands inside it.
+    let window_end = statements[seed..]
+        .iter()
+        .position(|sql| *sql == "COMMIT")
+        .map(|offset| seed + offset)
+        .expect("the seed window commits");
+    let interned_users: Vec<usize> = statements
+        .iter()
+        .enumerate()
+        .filter(|(_, sql)| sql.starts_with("INSERT INTO aave_v3_users"))
+        .map(|(index, _)| index)
+        .collect();
+    assert!(!interned_users.is_empty(), "the corpus interns users");
+    for index in &interned_users {
+        assert!(
+            *index > seed - 3 && *index < window_end,
+            "every interned identity belongs to the seed's own window, not the chunk's"
+        );
+    }
+
+    // The chunk's write transaction opens immediately afterwards and carries none
+    // of the seed's reads or interning.
+    let apply = window_end + 1;
+    assert_eq!(
+        statements[apply], "BEGIN DEFERRED",
+        "the chunk's apply transaction follows the closed seed window"
+    );
+    let apply_end = statements[apply..]
+        .iter()
+        .position(|sql| *sql == "COMMIT")
+        .map(|offset| apply + offset)
+        .expect("the apply window commits");
+    for sql in &statements[apply..apply_end] {
+        assert!(
+            !sql.starts_with("SELECT a.id, a.a_token_revision")
+                && !sql.starts_with("INSERT INTO aave_v3_users"),
+            "no seed read or interning write crosses into the chunk's apply: {sql}"
+        );
+    }
+    assert!(
+        statements[apply..apply_end]
+            .iter()
+            .any(|sql| sql.starts_with("UPDATE aave_v3_markets SET last_update_block")),
+        "the apply's own window is the one that moves the cursor"
+    );
+}
+
 // ── the run's terminal anchor (ADR-105 D1/D2) ──────────────────────────────
 //
 // Both arms of the run's terminal selection — the chain tip and an explicit

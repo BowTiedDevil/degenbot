@@ -82,8 +82,16 @@ use crate::sync::registry::{
     ContinuousObservation, RunOutcome, RunRecord, RunRegistry, RunStart, StartedRun, StatusUpdate,
 };
 
+mod prepare;
 #[cfg(test)]
 mod tests;
+
+#[cfg(any(test, feature = "writer"))]
+pub use prepare::{
+    AaveCollateralConfigRow, AaveContractRoleRow, AavePreparation, AaveSeedPositionRow,
+    AaveSeedUserRow, ReserveIdentity,
+};
+pub use prepare::{AavePreparationTx, BackfillPreparationError};
 
 const MARKET_ROW_READ: &str = "SELECT chain_id, last_update_block, last_update_block_hash, \
      cursor_origin, continuous_eligibility, continuous_observed_finalized, \
@@ -410,6 +418,40 @@ impl BackfillWriter {
             evidence,
             expected,
         })
+    }
+
+    /// Run one SYNCHRONOUS preparation phase in its own short transaction: prove
+    /// the held fence, the authoritative cursor, and the registry mirror still
+    /// name this writer, run `prepare` over the typed
+    /// [`AavePreparationTx`], prove the fence again, and commit before
+    /// returning.
+    ///
+    /// The phase exists because a chunk's read side needs a relational starting
+    /// point (the seed, which also interns the identities resolution may name)
+    /// and the verification rows its comparisons judge, while ADR-112 D2 scopes
+    /// that work to the writer's transaction and the plan forbids RPC inside one.
+    /// So the window is short and synchronous: nothing it holds can cross an
+    /// `.await`, and it neither advances the cursor nor touches the registry —
+    /// the run's progress stays the chunk commit's to state.
+    ///
+    /// Every refusal rolls the phase back whole, including the identities the
+    /// body had already interned: a preparation that refuses leaves the database
+    /// as it found it, and a preparation that commits leaves only inert rows,
+    /// which a later refused chunk does not remove (ADR-105 D4).
+    ///
+    /// # Errors
+    ///
+    /// [`BackfillPreparationError::Sync`] when the held fence was replaced or
+    /// removed, the authoritative row or the registry mirror no longer carries
+    /// the cursor this writer expects, a successor superseded the run, or a
+    /// transaction fails; [`BackfillPreparationError::Prepare`] when the body
+    /// refuses.
+    pub fn prepare<T, E>(
+        &mut self,
+        conn: &mut Connection,
+        prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
+    ) -> Result<T, BackfillPreparationError<E>> {
+        prepare::prepare_phase(self, conn, prepare)
     }
 
     /// Record the run's terminal outcome through the registry. Consuming the

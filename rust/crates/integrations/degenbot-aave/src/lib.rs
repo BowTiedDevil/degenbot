@@ -2,10 +2,12 @@
 //! position-analysis math.
 //!
 //! Four sibling concerns live here, each in its own submodule:
-//! - [`updater`] — the chunk loop in two phases over one durability point:
+//! - [`updater`] — the chunk loop in phases over one durability point:
 //!   connection-free resolution (exact reads and pure reduction against the
-//!   chunk's `ChunkSeed` and `ProjectionView`) and the synchronous, RPC-free
-//!   transactional apply. NO `pyo3`, NO `database_path`, NO `open_for_writes`.
+//!   chunk's `ChunkSeed` and `ProjectionView`), the writer-scoped synchronous
+//!   preparation windows its seed and verification rows load through, and the
+//!   synchronous, RPC-free transactional apply. NO `pyo3`, NO `database_path`,
+//!   NO `open_for_writes`.
 //! - [`analysis`] — the pure position health-factor / LTV / eMode / isolation
 //!   math.
 //! - [`wad_ray_math`] + [`percentage_math`] — the Aave V3 fixed-point math
@@ -56,8 +58,9 @@
 //! The fix is structural: the chunk's projection writes travel through ONE
 //! `Transaction` via the `_on_conn` variants of the `write.rs` apply fns. The
 //! identity rows resolution needs are interned synchronously by the chunk seed
-//! on the caller's connection before that transaction opens, so a rolled-back
-//! chunk leaves only inert rows behind (ADR-105 D4). This crate owns nothing
+//! inside the writer's own short preparation transaction, which commits before
+//! resolution begins — so a rolled-back chunk leaves only inert rows behind, and
+//! no transaction of either kind spans a chain read (ADR-105 D4, ADR-112 D2). This crate owns nothing
 //! about the connection lifecycle — the caller
 //! ([`updater::run_aave_backfill_on_db`] through its backfill writer) opens
 //! ONE `DegenbotDb`, and the chunk's capability commits the relational state

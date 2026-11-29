@@ -15,7 +15,10 @@ use degenbot_core::canonical_head::ChainAnchor;
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
-use crate::sync::backfill::{BackfillCommitError, BackfillWriter, ChunkEvidence};
+use crate::sync::backfill::{
+    AavePreparation, AavePreparationTx, BackfillCommitError, BackfillPreparationError,
+    BackfillWriter, ChunkEvidence,
+};
 use crate::sync::error::{ChunkRefusal, SyncError};
 use crate::sync::registry::{ContinuousObservation, RunOutcome, RunRecord, RunRegistry, RunStart};
 use crate::sync::{
@@ -1592,4 +1595,330 @@ fn the_typed_commit_error_states_the_half_that_failed() {
     let sync: BackfillCommitError<&str> = BackfillCommitError::Sync(SyncError::NoScopes);
     assert_eq!(sync.to_string(), SyncError::NoScopes.to_string());
     assert!(std::error::Error::source(&apply).is_none());
+}
+
+// ── the preparation phase (M1.8d) ─────────────────────────────────────────
+//
+// A chunk's seed reads and interns in a short transaction of its own, minted by
+// the writer and closed before the driver returns to its chain reads. These
+// tests hold that capability to its contract: it commits what it interned and
+// nothing else, it refuses rather than write on stale state, and every refusal
+// rolls the interning back whole.
+
+fn user_count(conn: &Connection) -> i64 {
+    conn.query_row("SELECT COUNT(*) FROM aave_v3_users", [], |row| row.get(0))
+        .unwrap()
+}
+
+fn token_count(conn: &Connection) -> i64 {
+    conn.query_row("SELECT COUNT(*) FROM erc20_tokens", [], |row| row.get(0))
+        .unwrap()
+}
+
+fn asset_count(conn: &Connection) -> i64 {
+    conn.query_row("SELECT COUNT(*) FROM aave_v3_assets", [], |row| row.get(0))
+        .unwrap()
+}
+
+fn position_count(conn: &Connection) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM aave_v3_collateral_positions",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// The writer's coordination progress: the authoritative market row and the run
+/// registry. A preparation may move neither.
+fn progress_state(conn: &Connection) -> String {
+    [
+        digest(conn, "SELECT * FROM aave_v3_markets ORDER BY id"),
+        digest(
+            conn,
+            "SELECT * FROM updater_run_registry ORDER BY projection_key",
+        ),
+    ]
+    .join("\n")
+}
+
+/// One seed-shaped preparation: a reserve's three token rows and asset row, a
+/// demanded user, and that user's collateral position — the identities the chunk
+/// seed interns, in its own order.
+fn interning_preparation(prepare: &AavePreparationTx<'_>) -> Result<(), DbError> {
+    let underlying =
+        prepare.intern_erc20_token(chain_column(), "0xunderlying", None, None, None)?;
+    let a_token = prepare.intern_erc20_token(chain_column(), "0xatoken", None, None, None)?;
+    let v_token = prepare.intern_erc20_token(chain_column(), "0xvtoken", None, None, None)?;
+    let asset = prepare.intern_reserve(crate::sync::ReserveIdentity {
+        market_id: 1,
+        underlying_id: underlying,
+        a_token_id: a_token,
+        a_token_revision: 1,
+        v_token_id: v_token,
+        v_token_revision: 1,
+        gho_link_token_id: None,
+    })?;
+    let user = prepare.intern_user(1, "0xuser")?;
+    prepare.intern_position(crate::schema::ScaledTokenPosition::Collateral, user, asset)?;
+    Ok(())
+}
+
+#[test]
+fn a_preparation_commits_its_identities_and_leaves_progress_alone() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let before = progress_state(&conn);
+    let before_record = record(&registry, &conn, &db, 1);
+
+    writer
+        .prepare(&mut conn, interning_preparation)
+        .expect("the interning preparation commits");
+
+    assert_eq!(user_count(&conn), 1, "the demanded user is interned");
+    assert_eq!(asset_count(&conn), 1, "the reserve's asset row is interned");
+    assert_eq!(
+        token_count(&conn),
+        3,
+        "the reserve's token rows are interned"
+    );
+    assert_eq!(position_count(&conn), 1, "the user's position is interned");
+    assert_eq!(
+        cursor_row(&conn, 1),
+        (None, None, "cold_boot".to_string()),
+        "a preparation never advances the cursor"
+    );
+    let after_record = record(&registry, &conn, &db, 1);
+    assert_eq!(
+        after_record.record_version, before_record.record_version,
+        "a preparation writes no registry record"
+    );
+    assert_eq!(after_record.cursor, before_record.cursor);
+    assert_eq!(after_record.cursor_origin, before_record.cursor_origin);
+    assert_eq!(after_record.lifecycle, before_record.lifecycle);
+    assert_eq!(progress_state(&conn), before, "the market row is untouched");
+
+    // The transaction committed BEFORE the phase returned: a second connection to
+    // the same file sees the interned rows.
+    let observer = Connection::open(&db).unwrap();
+    assert_eq!(user_count(&observer), 1);
+    assert_eq!(asset_count(&observer), 1);
+}
+
+#[test]
+fn a_refused_preparation_rolls_back_every_identity_it_interned() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let before = progress_state(&conn);
+
+    let error = writer
+        .prepare(&mut conn, |prepare| {
+            interning_preparation(prepare)?;
+            Err::<(), DbError>(DbError::Decode(
+                "the seed refused after its interning".to_string(),
+            ))
+        })
+        .unwrap_err();
+
+    assert!(
+        matches!(error, BackfillPreparationError::Prepare(DbError::Decode(_))),
+        "the seed's own failure is the body's, got {error:?}"
+    );
+    assert_eq!(token_count(&conn), 0, "the interned tokens roll back");
+    assert_eq!(asset_count(&conn), 0, "the interned reserve rolls back");
+    assert_eq!(user_count(&conn), 0, "the interned user rolls back");
+    assert_eq!(position_count(&conn), 0, "the interned position rolls back");
+    assert_eq!(progress_state(&conn), before);
+}
+
+#[test]
+fn a_fence_replaced_during_a_preparation_rolls_back_its_interning() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let before = progress_state(&conn);
+
+    let error = writer
+        .prepare(&mut conn, |prepare| {
+            interning_preparation(prepare)?;
+            let path = market(&db, 1).lock_path();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            Ok::<(), DbError>(())
+        })
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            BackfillPreparationError::Sync(SyncError::FenceCompromised { .. })
+        ),
+        "a recreated fence is compromised, got {error:?}"
+    );
+    assert_eq!(
+        user_count(&conn),
+        0,
+        "the fence refusal rolls the interning back"
+    );
+    assert_eq!(token_count(&conn), 0);
+    assert_eq!(progress_state(&conn), before);
+}
+
+#[test]
+fn a_moved_cursor_refuses_the_preparation_before_its_body_runs() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    set_forward(&conn, 1, 1_000, hash_at(1_000));
+    let before = progress_state(&conn);
+    let ran = Cell::new(false);
+
+    let error = writer
+        .prepare(&mut conn, |_prepare| {
+            ran.set(true);
+            Ok::<(), DbError>(())
+        })
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            BackfillPreparationError::Sync(SyncError::CursorMoved(_))
+        ),
+        "a moved authoritative cursor refuses the phase, got {error:?}"
+    );
+    assert!(!ran.get(), "a stale preparation never runs its body");
+    assert_eq!(progress_state(&conn), before);
+}
+
+#[test]
+fn a_moved_registry_mirror_refuses_the_preparation_before_its_body_runs() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    conn.execute(
+        "UPDATE updater_run_registry SET cursor = 399, cursor_hash = ?1 \
+         WHERE projection_key = 'aave-market:1'",
+        params![rendered(hash_at(399))],
+    )
+    .unwrap();
+    let before = progress_state(&conn);
+    let ran = Cell::new(false);
+
+    let error = writer
+        .prepare(&mut conn, |_prepare| {
+            ran.set(true);
+            Ok::<(), DbError>(())
+        })
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            BackfillPreparationError::Sync(SyncError::CursorMoved(_))
+        ),
+        "a moved mirror is a moved cursor, got {error:?}"
+    );
+    assert!(!ran.get(), "a mismatched mirror never runs the body");
+    assert_eq!(progress_state(&conn), before);
+}
+
+#[test]
+fn a_superseded_run_refuses_the_preparation_before_its_body_runs() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    conn.execute(
+        "UPDATE updater_run_registry SET run_id = 424242, writer_epoch = 424242 \
+         WHERE projection_key = 'aave-market:1'",
+        [],
+    )
+    .unwrap();
+    let before = progress_state(&conn);
+    let ran = Cell::new(false);
+
+    let error = writer
+        .prepare(&mut conn, |_prepare| {
+            ran.set(true);
+            Ok::<(), DbError>(())
+        })
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            BackfillPreparationError::Sync(SyncError::StaleWriter { .. })
+        ),
+        "a superseded run is a stale writer, got {error:?}"
+    );
+    assert!(!ran.get());
+    assert_eq!(progress_state(&conn), before);
+}
+
+#[test]
+fn prepared_identities_survive_a_later_refused_chunk() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+
+    writer
+        .prepare(&mut conn, interning_preparation)
+        .expect("the seed preparation commits");
+
+    let error = writer
+        .chunk(ChunkEvidence::new(linked(800), linked(810)))
+        .unwrap()
+        .commit(
+            &mut conn,
+            |_apply| Err::<(), DbError>(DbError::Decode("the chunk refused".to_string())),
+            1_500,
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(error, SyncError::Db(_)),
+        "the chunk's refusal is a database refusal, got {error:?}"
+    );
+    assert_eq!(
+        user_count(&conn),
+        1,
+        "prepared identities are inert, not provisional"
+    );
+    assert_eq!(asset_count(&conn), 1);
+    assert_eq!(token_count(&conn), 3);
+    assert_eq!(
+        cursor_row(&conn, 1),
+        (None, None, "cold_boot".to_string()),
+        "the refused chunk advanced nothing"
+    );
+}
+
+/// The typed preparation error renders its halves as they are: a body refusal
+/// states its own message, and a coordination refusal states the capability's.
+#[test]
+fn the_typed_preparation_error_states_the_half_that_failed() {
+    let body: BackfillPreparationError<&str> =
+        BackfillPreparationError::Prepare("the seed refused");
+    assert_eq!(body.to_string(), "the seed refused");
+    let sync: BackfillPreparationError<&str> = BackfillPreparationError::Sync(SyncError::NoScopes);
+    assert_eq!(sync.to_string(), SyncError::NoScopes.to_string());
+    assert!(std::error::Error::source(&body).is_none());
+    assert!(matches!(
+        BackfillPreparationError::Prepare(DbError::Decode("boom".to_string())).into_sync(),
+        SyncError::Db(_)
+    ));
 }

@@ -27,7 +27,7 @@
 use std::collections::BTreeMap;
 
 use alloy::primitives::{Address, Bytes, U256};
-use degenbot_db::sync::AaveChunkApply;
+use degenbot_db::sync::{AaveChunkApply, AavePreparationTx};
 use degenbot_db::{
     AaveGhoAsset, AaveGhoDiscountHolderRow, AaveStkAaveHolderRow, AaveVerificationPositionRow,
     DbError, DegenbotDb, ScaledTokenPosition,
@@ -173,6 +173,42 @@ pub trait VerificationReads {
 }
 
 impl VerificationReads for AaveChunkApply<'_> {
+    fn gho_asset(&self, chain_id: i64) -> Result<Option<AaveGhoAsset>, DbError> {
+        self.gho_asset(chain_id)
+    }
+
+    fn v_token_revision(&self, market_id: i64, v_token_id: i64) -> Result<Option<i64>, DbError> {
+        self.asset_v_token_revision(market_id, v_token_id)
+    }
+
+    fn position_rows(
+        &self,
+        market_id: i64,
+        position: ScaledTokenPosition,
+        user_addresses: Option<&[Address]>,
+    ) -> Result<Vec<AaveVerificationPositionRow>, DbError> {
+        self.verification_position_rows(market_id, position, user_addresses)
+    }
+
+    fn stk_aave_rows(
+        &self,
+        market_id: i64,
+        user_addresses: Option<&[Address]>,
+    ) -> Result<Vec<AaveStkAaveHolderRow>, DbError> {
+        self.stk_aave_holder_rows(market_id, user_addresses)
+    }
+
+    fn gho_discount_rows(
+        &self,
+        market_id: i64,
+        v_token_id: i64,
+        user_addresses: Option<&[Address]>,
+    ) -> Result<Vec<AaveGhoDiscountHolderRow>, DbError> {
+        self.gho_discount_holder_rows(market_id, v_token_id, user_addresses)
+    }
+}
+
+impl VerificationReads for AavePreparationTx<'_> {
     fn gho_asset(&self, chain_id: i64) -> Result<Option<AaveGhoAsset>, DbError> {
         self.gho_asset(chain_id)
     }

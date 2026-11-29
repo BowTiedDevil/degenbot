@@ -7,10 +7,12 @@
 //! entry point is [`backfill::run_aave_backfill_on_db`] over a
 //! [`BackfillSpec`], and the market's own projection fence is the only
 //! exclusion a run takes. A chunk's read phase
-//! ([`process::ChunkStage`] → [`process::PreparedChunk`]) acquires every RPC
-//! and relational fact with no transaction open; its write phase commits the
-//! relational apply, the pre-commit comparisons, and the capability's cursor in
-//! ONE transaction.
+//! ([`process::ChunkStage`] → [`process::PreparedChunk`]) acquires every RPC and
+//! relational fact with no transaction open — its seed's reads and interning and
+//! its verification rows come from the writer's own short preparation
+//! transactions, each closed before the chain read beside it; its write phase
+//! commits the relational apply, the pre-commit comparisons, and the capability's
+//! cursor in ONE transaction.
 
 mod activate;
 mod apply;

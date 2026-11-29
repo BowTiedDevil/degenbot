@@ -9,7 +9,10 @@
 //! fetch/evidence/seed/resolve/verify pipeline chunk by chunk. Every chunk
 //! commits through [`BackfillChunkTx`], whose one transaction carries the
 //! protocol's relational apply, the authoritative cursor triple, the registry
-//! mirror, and the fence reconciliation.
+//! mirror, and the fence reconciliation; the relational work that must precede
+//! resolution — the seed's reads and interning, and the verification rows — runs
+//! in the writer's own short preparation transactions, each committed before the
+//! chain reads that follow it.
 //!
 //! What this driver deliberately does NOT do is the journaled pipeline's
 //! durability work: there is no journal, no checkpoint, no global anchor, no reorg restore
@@ -151,7 +154,12 @@ pub fn run_aave_backfill_on_db(
 ///
 /// No database guard is held across an `.await` in this future: acquisition, the
 /// chunk's read phase, and the chunk's commit each take their own synchronous
-/// window, and resolution itself holds no connection at all (ADR-105 D4).
+/// window, and resolution itself holds no connection at all (ADR-105 D4). The
+/// read phase's relational work is itself three short windows — the seed's reads
+/// and interning, then the touched verification rows, then the market-wide ones —
+/// each a [`BackfillWriter::prepare`] phase that commits before its own chain
+/// read begins, so the interning is durable when a later chunk refuses and no
+/// transaction ever spans an RPC.
 ///
 /// # Errors
 ///
@@ -547,7 +555,7 @@ impl BackfillFlow<'_> {
                 terminal,
                 is_final,
             )
-            .prepare()
+            .prepare(writer)
             .await?;
         let PreparedChunk {
             fetch_time,

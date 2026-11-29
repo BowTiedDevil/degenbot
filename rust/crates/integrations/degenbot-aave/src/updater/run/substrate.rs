@@ -6,11 +6,12 @@
 //! - **Seed loading** ([`ChunkSubstrate::load_market_families`],
 //!   [`ChunkSubstrate::intern_reserves`],
 //!   [`ChunkSubstrate::load_identity_families`],
-//!   [`ChunkSubstrate::intern_identities`]): synchronous, on the caller's
-//!   connection, BEFORE the chunk's write transaction opens. Every fact
-//!   resolution reads is loaded here, and every identity resolution may name
-//!   is interned here, so the rows are inert until a delta references them
-//!   (ADR-105 D4).
+//!   [`ChunkSubstrate::intern_identities`]): synchronous, through the writer's
+//!   typed preparation windows, BEFORE the chunk's write transaction opens.
+//!   Every fact resolution reads is loaded here, and every identity resolution
+//!   may name is interned here, so the rows are inert until a delta references
+//!   them (ADR-105 D4); the seed's window commits before resolution begins, so
+//!   they outlive a chunk that refuses, and a seed that refuses rolls them back.
 //! - **Resolution reads** ([`ChunkSubstrate::lookup_asset_row`],
 //!   [`ChunkSubstrate::user_id_or_create`],
 //!   [`ChunkSubstrate::position_id_or_create`],
@@ -41,10 +42,9 @@
 use std::collections::{HashMap, HashSet};
 
 use alloy::primitives::{Address, U256};
-use degenbot_db::sync::AaveChunkApply;
-use degenbot_db::{
-    AaveGhoAsset, AaveReserveDataUpdate, AssetRow, DbError, DegenbotDb, ScaledTokenPosition,
-};
+use degenbot_db::sync::{AaveChunkApply, AavePreparation, ReserveIdentity};
+use degenbot_db::{AaveGhoAsset, AaveReserveDataUpdate, AssetRow, DbError, ScaledTokenPosition};
+#[cfg(test)]
 use rusqlite::Connection;
 
 use super::seed::{ChunkReserve, IdentityDemands, IncompleteChunkSeed, SeedEntity};
@@ -75,6 +75,16 @@ impl From<ScaledTokenPosition> for PositionTable {
 }
 
 impl PositionTable {
+    /// The relation this table projects, as the preparation's typed doors name
+    /// it.
+    #[must_use]
+    pub(crate) const fn scaled(self) -> ScaledTokenPosition {
+        match self {
+            Self::Collateral => ScaledTokenPosition::Collateral,
+            Self::Debt => ScaledTokenPosition::Debt,
+        }
+    }
+
     /// The literal table name (the substrate fns' compile-time dispatch).
     #[must_use]
     pub(crate) const fn table(self) -> &'static str {
@@ -243,43 +253,27 @@ impl ChunkSubstrate {
     /// Returns [`DbError`] on any prefetch query failure.
     pub(crate) fn load_market_families(
         &mut self,
-        conn: &Connection,
+        reads: &impl AavePreparation,
         market_id: i64,
         chain_id: i64,
     ) -> Result<(), DbError> {
         self.market_id = market_id;
         self.chain_id = chain_id;
-        let mut stmt = conn.prepare(
-            "SELECT a.id, a.a_token_revision, a.v_token_revision, \
-                t_underlying.address AS underlying, t_a.address AS a_token, t_v.address AS v_token \
-             FROM aave_v3_assets a \
-             JOIN erc20_tokens t_underlying ON t_underlying.id = a.underlying_asset_id \
-             JOIN erc20_tokens t_a ON t_a.id = a.a_token_id \
-             JOIN erc20_tokens t_v ON t_v.id = a.v_token_id \
-             WHERE a.market_id = ?1",
-        )?;
-        let mut rows = stmt.query(rusqlite::params![market_id])?;
-        while let Some(row) = rows.next()? {
-            let asset = decode_asset_row(row)?;
+        for asset in reads.asset_rows(market_id)? {
             self.seed_asset_revisions
                 .insert(asset.id, (asset.a_token_revision, asset.v_token_revision));
             self.index_asset(asset);
         }
-        let mut stmt = conn.prepare(
-            "SELECT name, revision, address FROM aave_v3_contracts WHERE market_id = ?1",
-        )?;
-        let mut rows = stmt.query(rusqlite::params![market_id])?;
-        while let Some(row) = rows.next()? {
-            let name: String = row.get(0)?;
-            let address: String = row.get(2)?;
+        for role in reads.contract_roles(market_id)? {
             self.contract_addresses
-                .insert((market_id, name.clone()), address);
-            let revision: Option<i64> = row.get(1)?;
-            let revision = revision.map(|v| u32::try_from(v).unwrap_or(0));
-            self.seed_contract_revisions.insert(name.clone(), revision);
-            self.contract_revisions.insert((market_id, name), revision);
+                .insert((market_id, role.name.clone()), role.address);
+            let revision = role.revision.map(|v| u32::try_from(v).unwrap_or(0));
+            self.seed_contract_revisions
+                .insert(role.name.clone(), revision);
+            self.contract_revisions
+                .insert((market_id, role.name), revision);
         }
-        self.gho = DegenbotDb::fetch_aave_gho_asset_on_conn(conn, chain_id)?;
+        self.gho = reads.gho_asset(chain_id)?;
         Ok(())
     }
 
@@ -315,7 +309,7 @@ impl ChunkSubstrate {
     /// Returns [`DbError`] on any interning write failure.
     pub(crate) fn intern_reserves(
         &mut self,
-        conn: &Connection,
+        reads: &impl AavePreparation,
         chain_id: i64,
         reserves: &[super::seed::ReserveFacts],
     ) -> Result<(), DbError> {
@@ -324,8 +318,7 @@ impl ChunkSubstrate {
             let mut ids = [0_i64; 3];
             let tokens = [facts.underlying, facts.a_token, facts.v_token];
             for (index, (token, metadata)) in tokens.iter().zip(facts.metadata.iter()).enumerate() {
-                let id = DegenbotDb::get_or_create_erc20_token_on_conn(
-                    conn,
+                let id = reads.intern_erc20_token(
                     chain_id,
                     &addr_to_hex(*token),
                     metadata.0.as_deref(),
@@ -342,17 +335,15 @@ impl ChunkSubstrate {
                 .as_ref()
                 .filter(|gho| gho.gho_token_address.eq_ignore_ascii_case(&underlying_str))
                 .map(|gho| gho.id);
-            let asset_id = DegenbotDb::apply_reserve_initialized_on_conn(
-                conn,
-                self.market_id,
+            let asset_id = reads.intern_reserve(ReserveIdentity {
+                market_id: self.market_id,
                 underlying_id,
                 a_token_id,
-                facts.a_token_revision,
+                a_token_revision: facts.a_token_revision,
                 v_token_id,
-                facts.v_token_revision,
-                None,
+                v_token_revision: facts.v_token_revision,
                 gho_link_token_id,
-            )?;
+            })?;
             if gho_link_token_id.is_some() {
                 linked_gho = true;
             }
@@ -376,7 +367,7 @@ impl ChunkSubstrate {
             );
         }
         if linked_gho {
-            self.gho = DegenbotDb::fetch_aave_gho_asset_on_conn(conn, self.chain_id)?;
+            self.gho = reads.gho_asset(self.chain_id)?;
         }
         Ok(())
     }
@@ -384,125 +375,63 @@ impl ChunkSubstrate {
     /// Load the chunk's identity demands: the demanded users' chunk-start rows,
     /// the positions both families hold for them, and their collateral configs.
     ///
+    /// The addresses are the demand walk's own list, so the preparation's
+    /// preflight and the reads below describe one window: the seed states the
+    /// rows it asked for and no others.
+    ///
     /// # Errors
     ///
-    /// Returns [`DbError`] on any prefetch query failure.
-    #[expect(clippy::too_many_lines)]
+    /// Returns [`DbError`] on any prefetch query failure, or when a stored
+    /// balance column does not parse.
     pub(crate) fn load_identity_families(
         &mut self,
-        conn: &Connection,
+        reads: &impl AavePreparation,
         market_id: i64,
         demands: &IdentityDemands,
     ) -> Result<(), DbError> {
-        let candidates: Vec<&String> = demands.users.iter().collect();
-        if candidates.is_empty() {
+        if demands.users.is_empty() {
             return Ok(());
         }
-        let mut chunk_start = 0;
-        while chunk_start < candidates.len() {
-            let chunk_end = usize::min(chunk_start + SQLITE_MAX_VARIABLES - 1, candidates.len());
-            let slice = &candidates[chunk_start..chunk_end];
-            let placeholders = vec!["?"; slice.len()].join(", ");
-            let sql = format!(
-                "SELECT id, address, gho_discount, stk_aave_balance FROM aave_v3_users \
-                 WHERE market_id = ?1 AND address IN ({placeholders})"
+        for row in reads.user_rows(market_id, &demands.users)? {
+            let stk_aave_balance = row
+                .stk_aave_balance
+                .as_deref()
+                .map(parse_decimal_u256)
+                .transpose()?;
+            self.users.insert(
+                (market_id, row.address.clone()),
+                Some(UserProjection {
+                    id: row.id,
+                    gho_discount: row.gho_discount,
+                    stk_aave_balance,
+                }),
             );
-            let mut stmt = conn.prepare(&sql)?;
-            let mut bind: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(slice.len() + 1);
-            bind.push(&market_id);
-            for addr in slice {
-                bind.push(addr);
-            }
-            let mut rows = stmt.query(bind.as_slice())?;
-            while let Some(row) = rows.next()? {
-                let id: i64 = row.get(0)?;
-                let address: String = row.get(1)?;
-                let gho_discount: i64 = row.get(2)?;
-                let stk_aave_balance: Option<String> = row.get(3)?;
-                let stk_aave_balance = stk_aave_balance
-                    .as_deref()
-                    .map(parse_decimal_u256)
-                    .transpose()?;
-                self.users.insert(
-                    (market_id, address.clone()),
-                    Some(UserProjection {
-                        id,
-                        gho_discount,
-                        stk_aave_balance,
-                    }),
-                );
-                self.users_by_id.insert(id, (market_id, address));
-            }
-            chunk_start = chunk_end;
+            self.users_by_id.insert(row.id, (market_id, row.address));
         }
-        for addr in &candidates {
+        for address in &demands.users {
             self.users
-                .entry((market_id, (*addr).clone()))
+                .entry((market_id, address.clone()))
                 .or_insert(None);
         }
-        for table in [PositionTable::Collateral, PositionTable::Debt] {
-            chunk_start = 0;
-            while chunk_start < candidates.len() {
-                let chunk_end =
-                    usize::min(chunk_start + SQLITE_MAX_VARIABLES - 1, candidates.len());
-                let slice = &candidates[chunk_start..chunk_end];
-                let placeholders = vec!["?"; slice.len()].join(", ");
-                let sql = format!(
-                    "SELECT p.id, p.user_id, p.asset_id, p.balance, p.last_index \
-                     FROM {} p \
-                     JOIN aave_v3_users u ON u.id = p.user_id \
-                     WHERE u.market_id = ?1 AND u.address IN ({placeholders})",
-                    table.table(),
+        for position in [ScaledTokenPosition::Collateral, ScaledTokenPosition::Debt] {
+            let table = PositionTable::from(position);
+            for row in reads.position_rows(market_id, position, &demands.users)? {
+                let state = (
+                    parse_decimal_u256(&row.balance)?,
+                    row.last_index
+                        .as_deref()
+                        .map(parse_decimal_u256)
+                        .transpose()?,
                 );
-                let mut stmt = conn.prepare(&sql)?;
-                let mut bind: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(slice.len() + 1);
-                bind.push(&market_id);
-                for addr in slice {
-                    bind.push(addr);
-                }
-                let mut rows = stmt.query(bind.as_slice())?;
-                while let Some(row) = rows.next()? {
-                    let id: i64 = row.get(0)?;
-                    let user_id: i64 = row.get(1)?;
-                    let asset_id: i64 = row.get(2)?;
-                    let balance: String = row.get(3)?;
-                    let last_index: Option<String> = row.get(4)?;
-                    let state = (
-                        parse_decimal_u256(&balance)?,
-                        last_index.as_deref().map(parse_decimal_u256).transpose()?,
-                    );
-                    self.positions_by_key.insert((table, user_id, asset_id), id);
-                    self.position_state.insert((table, id), state);
-                    self.position_users.insert((table, id), user_id);
-                }
-                chunk_start = chunk_end;
+                self.positions_by_key
+                    .insert((table, row.user_id, row.asset_id), row.id);
+                self.position_state.insert((table, row.id), state);
+                self.position_users.insert((table, row.id), row.user_id);
             }
         }
-        chunk_start = 0;
-        while chunk_start < candidates.len() {
-            let chunk_end = usize::min(chunk_start + SQLITE_MAX_VARIABLES - 1, candidates.len());
-            let slice = &candidates[chunk_start..chunk_end];
-            let placeholders = vec!["?"; slice.len()].join(", ");
-            let sql = format!(
-                "SELECT cc.user_id, cc.asset_id, cc.id \
-                 FROM aave_v3_user_collateral_configs cc \
-                 JOIN aave_v3_users u ON u.id = cc.user_id \
-                 WHERE u.market_id = ?1 AND u.address IN ({placeholders})"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let mut bind: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(slice.len() + 1);
-            bind.push(&market_id);
-            for addr in slice {
-                bind.push(addr);
-            }
-            let mut rows = stmt.query(bind.as_slice())?;
-            while let Some(row) = rows.next()? {
-                let user_id: i64 = row.get(0)?;
-                let asset_id: i64 = row.get(1)?;
-                let id: i64 = row.get(2)?;
-                self.collateral_configs.insert((user_id, asset_id), id);
-            }
-            chunk_start = chunk_end;
+        for row in reads.collateral_config_rows(market_id, &demands.users)? {
+            self.collateral_configs
+                .insert((row.user_id, row.asset_id), row.id);
         }
         Ok(())
     }
@@ -520,6 +449,11 @@ impl ChunkSubstrate {
     /// the in-crate fixtures' seeds: a unit test's market is small, and loading
     /// it whole means a fixture that writes rows directly still gets a complete
     /// read position.
+    ///
+    /// FIXTURE-ONLY and deliberately raw: the production seed states a demanded
+    /// address set through the preparation's typed doors, while a unit fixture's
+    /// market has no logs to walk. This is the one whole-market loader, it is
+    /// compiled only for this crate's tests, and no production path can reach it.
     #[cfg(test)]
     pub(crate) fn load_all_identity_families(
         &mut self,
@@ -595,7 +529,7 @@ impl ChunkSubstrate {
     /// Returns [`DbError`] on any interning write failure.
     pub(crate) fn intern_identities(
         &mut self,
-        conn: &Connection,
+        reads: &impl AavePreparation,
         market_id: i64,
         demands: &IdentityDemands,
     ) -> Result<(), DbError> {
@@ -609,11 +543,7 @@ impl ChunkSubstrate {
                 self.users_by_id.insert(id, key);
                 continue;
             }
-            conn.execute(
-                "INSERT INTO aave_v3_users (market_id, address, e_mode, gho_discount, stk_aave_balance, isolation_mode_collateral_asset_id, isolation_mode_debt) VALUES (?1, ?2, 0, 0, NULL, NULL, '0')",
-                rusqlite::params![market_id, address],
-            )?;
-            let id = conn.last_insert_rowid();
+            let id = reads.intern_user(market_id, address)?;
             self.interned_users.insert(key.clone(), id);
             self.users_by_id.insert(id, key);
         }
@@ -632,14 +562,7 @@ impl ChunkSubstrate {
             {
                 continue;
             }
-            let id = match table {
-                PositionTable::Collateral => {
-                    DegenbotDb::get_or_create_collateral_position_on_conn(conn, user_id, *asset_id)?
-                }
-                PositionTable::Debt => {
-                    DegenbotDb::get_or_create_debt_position_on_conn(conn, user_id, *asset_id)?
-                }
-            };
+            let id = reads.intern_position(table.scaled(), user_id, *asset_id)?;
             self.positions_by_key
                 .insert((*table, user_id, *asset_id), id);
             self.position_state
@@ -1666,23 +1589,6 @@ enum PositionRead {
     Apply,
     /// The bad-debt reset's read (`reset_debt_position_to_zero_on_conn`).
     Reset,
-}
-
-/// Decode one row of the asset projection (the substrate lookups' exact column
-/// order + NULL-revision rule).
-fn decode_asset_row(row: &rusqlite::Row<'_>) -> Result<AssetRow, rusqlite::Error> {
-    Ok(AssetRow {
-        id: row.get(0)?,
-        a_token_revision: row
-            .get::<_, Option<i64>>(1)?
-            .map_or(0, |v| u32::try_from(v).unwrap_or(0)),
-        v_token_revision: row
-            .get::<_, Option<i64>>(2)?
-            .map_or(0, |v| u32::try_from(v).unwrap_or(0)),
-        underlying_token_address: row.get::<_, String>(3)?,
-        a_token_address: row.get::<_, String>(4)?,
-        v_token_address: row.get::<_, String>(5)?,
-    })
 }
 
 /// The chunk's candidate substrate-address strings: every `topics[1]`-

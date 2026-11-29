@@ -14,10 +14,11 @@
 //! - Resolution receives no Connection. An unanticipated dependency is an
 //!   IncompleteChunkSeed refusal naming the market and the entity, never a lazy
 //!   query (ADR-105 D4).
-//! - Interning happens here, on the caller's connection, before the chunk's
-//!   transaction opens. The rows it commits are inert until the chunk's deltas
-//!   reference them, so a rolled-back chunk leaves them behind exactly as
-//!   ADR-105 D4 requires.
+//! - Interning happens here, inside the writer's own short preparation
+//!   transaction, which commits before resolution begins and before the chunk's
+//!   write transaction opens. The rows it commits are inert until the chunk's
+//!   deltas reference them, so a rolled-back chunk leaves them behind exactly as
+//!   ADR-105 D4 requires, and a seed that refuses rolls them back whole.
 //!
 //! The chain facts a reserve's identity carries (its tokens' metadata and its
 //! two implementation revisions) are exact reads, acquired by
@@ -32,6 +33,7 @@
 use alloy::primitives::Address;
 use alloy::rpc::types::Log;
 use degenbot_core::canonical_head::TxRef;
+use degenbot_db::sync::AavePreparation;
 use degenbot_db::DbError;
 use degenbot_decoders::aave_event_decoder::{
     decode_aave_log, decode_aave_reserve_initialized_log, AaveV3ReserveInitializedEvent,
@@ -40,6 +42,7 @@ use degenbot_decoders::aave_event_decoder::{
 use degenbot_rpc::chain_evidence::BlockReads;
 use degenbot_rpc::erc20;
 use degenbot_rpc::provider::AlloyProvider;
+#[cfg(test)]
 use rusqlite::Connection;
 
 use super::evidence::CandidateTransaction;
@@ -193,28 +196,31 @@ pub(crate) struct ChunkSeed {
 
 impl ChunkSeed {
     /// Load the chunk's complete relational starting point and intern every
-    /// identity resolution may name.
+    /// identity resolution may name, over the writer's preparation transaction.
     ///
     /// # Errors
     ///
-    /// A prefetch, interning, or decode failure refuses the seed; the caller's
-    /// chunk transaction has not opened, so nothing rolls back.
+    /// A prefetch, interning, or decode failure refuses the seed, and the
+    /// preparation transaction that carried it rolls back — including the
+    /// identities it had already interned. A seed that succeeds commits those
+    /// identities before resolution runs, so a chunk that refuses afterwards
+    /// leaves them behind exactly as ADR-105 D4 requires.
     #[hotpath::measure(label = "aave.seed")]
     pub(crate) fn load(
-        conn: &Connection,
+        reads: &impl AavePreparation,
         market_id: i64,
         chain_id: i64,
         logs: &[&Log],
         reserves: &[ReserveFacts],
     ) -> Result<Self, DbError> {
         let mut substrate = ChunkSubstrate::lazy(chain_id);
-        substrate.load_market_families(conn, market_id, chain_id)?;
+        substrate.load_market_families(reads, market_id, chain_id)?;
         let (_, asset_candidates) = candidate_addresses(logs);
         substrate.cache_asset_absences(&asset_candidates);
-        substrate.intern_reserves(conn, chain_id, reserves)?;
+        substrate.intern_reserves(reads, chain_id, reserves)?;
         let demands = IdentityDemands::of_logs(logs, &substrate);
-        substrate.load_identity_families(conn, market_id, &demands)?;
-        substrate.intern_identities(conn, market_id, &demands)?;
+        substrate.load_identity_families(reads, market_id, &demands)?;
+        substrate.intern_identities(reads, market_id, &demands)?;
         Ok(Self { substrate })
     }
 
@@ -234,6 +240,10 @@ impl ChunkSeed {
     /// A seed over the chunk's loaded relational state, for the in-crate
     /// resolution fixtures: the same loading sequence the chunk loop runs, with
     /// the logs' identity demands as the only interning input.
+    ///
+    /// FIXTURE-ONLY: a unit fixture owns a raw connection and no writer, so the
+    /// typed doors are the `sql-ledger` fixture implementations and the
+    /// whole-market identity loader is the raw one beside them.
     #[cfg(test)]
     #[expect(clippy::expect_used)]
     pub(crate) fn for_tests(
@@ -261,6 +271,8 @@ impl ChunkSeed {
     /// A fixture seed that additionally interns the given reserve identities,
     /// for the in-crate dispatches whose `ReserveInitialized` events are decoded
     /// structs rather than logs.
+    ///
+    /// FIXTURE-ONLY, like [`Self::for_tests`].
     #[cfg(test)]
     #[expect(clippy::expect_used)]
     pub(crate) fn for_tests_reserve(
@@ -282,6 +294,8 @@ impl ChunkSeed {
     /// A fixture seed that additionally interns the given users, for the
     /// in-crate dispatches whose events are decoded structs rather than logs
     /// (so the demand walk cannot see them).
+    ///
+    /// FIXTURE-ONLY, like [`Self::for_tests`].
     #[cfg(test)]
     #[expect(clippy::expect_used)]
     pub(crate) fn for_tests_users(
@@ -661,7 +675,7 @@ mod tests {
     fn a_seed_without_a_loaded_role_refuses_by_name() {
         let db = market_db();
         let conn = db.lock();
-        let seed = ChunkSeed::load(&conn, 1, 1, &[], &[]).expect("the seed loads");
+        let seed = ChunkSeed::load(&*conn, 1, 1, &[], &[]).expect("the seed loads");
         let substrate = seed.into_substrate();
         let error = substrate
             .contract_address("PRICE_ORACLE")

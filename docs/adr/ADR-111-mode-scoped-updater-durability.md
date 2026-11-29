@@ -1,7 +1,7 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.8c — M1.7a-M1.7k, M1.8a-M1.8c; the M1.8 remainder and M2 pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8c `NU3EBA`.) Builds on
+**Status: accepted (milestone-one scope implemented through M1.8d — M1.7a-M1.7k, M1.8a-M1.8d; the M1.8 remainder and M2 pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8d `XTDDL3`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
@@ -94,35 +94,43 @@ reconciliation before and after the apply, the registry-last and cursor-last ord
 the protocol's own verification-divergence typing through `commit_with`, the canonical delta
 streams, the SQL goldens, and the replay counters are unchanged.
 
+M1.8d typed the chunk's preparation window. `BackfillWriter::prepare` mints an
+`AavePreparationTx` over a SHORT transaction of its own, only after the held fence, the
+authoritative market cursor, and the registry mirror are proved still to name that writer, and it
+reconciles the fence a second time before committing — so a stale or superseded run refuses before
+anything is written, and a fence replaced during the body rolls the whole window back.
+`ChunkSeed::load` now takes that value instead of a locked connection: its market, contract, GHO,
+user, position, and collateral-config reads and its ERC-20, asset, user, and position interning all
+run through the preparation's typed doors, whose SQL bodies are the write substrate's own. The same
+value serves `VerificationReads`, so `process.rs::acquire_truths` loads BOTH of its halves —
+the touched-position rows and the market-wide truth rows — through the writer rather than
+`db.lock()`.
+
+The three phases stay separate on purpose, in the order the chunk already ran them: the
+candidate/reserve-fact RPC, then the seed's own window (committed before resolution begins), then
+resolution; and, inside the verification acquisition, the touched rows' window, the touched chain
+read, the full rows' window, the full chain read. No window is stretched across an `.await` —
+each is one synchronous statement of the driver's future, which is what the workspace's
+`clippy::await_holding_lock` denial also backstops — so no rusqlite transaction or connection
+guard can cross a chain read, and an empty chunk still opens no window at all. The interning rule
+keeps its meaning: a seed that refuses rolls its own identities back, and a seed that commits
+leaves only inert identities that a chunk later refusing does not remove (ADR-105 D4).
+
 What remains of milestone one: the rest of **M1.8** deletes the raw production API — the `_on_conn`
 bodies, `lock()`, and the write-capable handles — and closes the milestone-one gates. Aave's
 remainder is explicit: market activation and reset still write through their own `_on_conn`
-substrate, the cold-boot contract bootstrap still opens its own driver-owned transaction, the
-chunk's seed still runs on the driver's own `lock()`ed connection (see below), the runners still
-own a write-capable handle and `lock()` it per chunk, and the raw helper bodies the typed doors
-delegate to are inventoried rather than deleted.
+substrate, the cold-boot contract bootstrap still opens its own driver-owned transaction (see
+below), the runners still own a write-capable handle and `lock()` it per chunk and per preparation
+window, the standalone post-commit verifier and the Python shell's zero-balance cleanup still read
+through raw connections, and the raw helper bodies the typed doors delegate to are inventoried
+rather than deleted.
 
-Two preparation-time surfaces sit outside the commit and are named rather than folded into it.
-`run/fetch.rs::bootstrap_pool_contracts` resolves the cold-boot `ProxyCreated` rows over RPC and
-then writes them with `apply_contract_inserted_if_absent_on_conn` inside a transaction the driver
-opens itself, so that bootstrap write is a market-bootstrap/lifecycle concern (it belongs to the
-activation arm's typed lifecycle work, not to a chunk's commit). `process.rs::acquire_truths`
-is the other: it loads the verification positions and truth rows on `db.lock()` **before** the
-chunk's RPC acquisition, so those are per-chunk preparation reads rather than the standalone
-post-commit verifier's. Only the compare-time half of that pair runs through the chunk's typed
-apply. Converting the preparation half needs the same writer-scoped transaction the seed needs —
-RPC stays outside it — so it lands with M1.8d's preparation/seed-lifetime design.
-
-The chunk seed is the boundary M1.8c deliberately leaves in place. `ChunkSeed::load` both reads
-its families and interns the identities resolution may name — ERC-20 rows, asset rows, users, and
-positions — so it is not a read pass: it writes on a `lock()`ed connection opened by the driver
-outside the writer's per-chunk transaction, and those interning statements are not rolled back by a
-chunk that later refuses. ADR-112 requires seeds to be scoped to the writer's transaction, and the
-plan forbids RPC inside a database transaction, so the fix is its own card (M1.8d): a typed seed
-transaction scoped to writer acquisition, with the reserve-fact RPC acquisition (already performed
-before the relational read) kept outside it, and the writer-acquisition lifetime settled at the
-same time. M1.8c therefore converts the commit-time apply surface only and claims nothing about
-the seed's transaction scope.
+One preparation-time surface stays outside both capabilities and is named rather than folded into
+them: `run/fetch.rs::bootstrap_pool_contracts` resolves the cold-boot `ProxyCreated` rows over RPC
+and then writes them with `apply_contract_inserted_if_absent_on_conn` inside a transaction the
+driver opens itself, so that bootstrap write is a market-bootstrap/lifecycle concern — the
+activation arm's typed lifecycle work, not a chunk's preparation or commit. Converting it is that
+arm's card; nothing about M1.8d's preparation window implies its withdrawal.
 
 Continuous sync is the only part of this record outside milestone one: D5 (exact one-block
 progress with bounded evidence), D6 (recovery evidence bounded by the finalized watermark), the

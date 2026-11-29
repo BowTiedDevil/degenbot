@@ -49,8 +49,13 @@ pub mod pool_backfill;
 pub mod registry;
 
 pub use backfill::{
-    AaveChunkApply, BackfillChunkTx, BackfillCommitError, BackfillWriter, ChunkEvidence,
-    CommittedChunk, MarketCursor,
+    AaveChunkApply, AavePreparationTx, BackfillChunkTx, BackfillCommitError,
+    BackfillPreparationError, BackfillWriter, ChunkEvidence, CommittedChunk, MarketCursor,
+};
+#[cfg(any(test, feature = "writer"))]
+pub use backfill::{
+    AaveCollateralConfigRow, AaveContractRoleRow, AavePreparation, AaveSeedPositionRow,
+    AaveSeedUserRow, ReserveIdentity,
 };
 pub use error::{ChunkRefusal, CursorMove, SyncError};
 pub use fence::{
