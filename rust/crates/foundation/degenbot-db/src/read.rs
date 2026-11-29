@@ -73,6 +73,16 @@ impl ExchangeClocks {
     }
 }
 
+/// One exchange's committed resume cursor: the `exchanges.name` slug and the
+/// `exchanges.last_update_block` cursor it will resume from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExchangeResumeState {
+    /// The `exchanges.name` slug.
+    pub name: String,
+    /// The committed cursor; `None` when the exchange was never updated.
+    pub last_update_block: Option<i64>,
+}
+
 /// One chain-scoped pool family the backrun arm cannot type: the on-chain
 /// address a frame would touch and the DB `kind` discriminator.
 ///
@@ -525,6 +535,36 @@ impl DegenbotDb {
         )?;
         let rows = stmt.query_map(rusqlite::params![chain_id], |row| {
             crate::rows::ExchangeRow::from_row(row).map_err(rusqlite::Error::from)
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, rusqlite::Error>>()?)
+    }
+
+    /// The chain's active exchanges' committed resume cursors, read inside the
+    /// caller's own transaction.
+    ///
+    /// `SELECT name, last_update_block FROM exchanges WHERE chain_id = ?1 AND
+    /// active = 1 ORDER BY name`: the operator-facing resume snapshot a failed
+    /// pool run leaves, ordered by name so a report reads deterministically. A
+    /// never-updated exchange answers a `None` cursor rather than being
+    /// skipped — the row exists, its cursor does not.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`]
+    /// on a malformed column.
+    pub fn fetch_exchange_resume_states_on_conn(
+        conn: &rusqlite::Connection,
+        chain_id: i64,
+    ) -> Result<Vec<ExchangeResumeState>, DbError> {
+        let mut stmt = conn.prepare(
+            "SELECT name, last_update_block FROM exchanges \
+             WHERE chain_id = ?1 AND active = 1 ORDER BY name",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![chain_id], |row| {
+            Ok(ExchangeResumeState {
+                name: row.get(0)?,
+                last_update_block: row.get(1)?,
+            })
         })?;
         Ok(rows.collect::<Result<Vec<_>, rusqlite::Error>>()?)
     }

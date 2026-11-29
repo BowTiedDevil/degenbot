@@ -343,7 +343,7 @@ fn verify_liquidity_map(
     pool_id: Option<&str>,
     block_number: u64,
 ) -> PyResult<Vec<Py<PyDict>>> {
-    use degenbot_db::{ComputedLiquidityUpdate, DegenbotDb};
+    use degenbot_db::{DbError, PoolUpdaterDb};
     use degenbot_pool_updater::verify_liquidity_map_on_chain;
     use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
 
@@ -359,69 +359,43 @@ fn verify_liquidity_map(
             // count is the raw core count — the dead tokio-rt-worker churn
             // source in the live process).
             crate::provider_seam::require_ambient_runtime()?;
-            let db = DegenbotDb::open(&path).map_err(RunError::Db)?.0;
-            let conn = db.lock();
+            // The diagnostic handle and its ONE read transaction: the pool's
+            // committed state and its full map are one snapshot, and the
+            // transaction is rolled back before the provider is built.
+            let (database, _schema_state) = PoolUpdaterDb::open_read_only(&path)?;
             let (computed, target) = match &identity {
                 VerifyIdentity::V3 {
                     pool_address,
                     db_key,
-                } => {
-                    let state =
-                        DegenbotDb::fetch_v3_pool_update_state_on_conn(&conn, chain_id, db_key)
-                            .map_err(RunError::Db)?
-                            .ok_or_else(|| {
-                                RunError::Db(degenbot_db::DbError::Decode(format!(
-                                    "v3 pool {db_key} not found on chain {chain_id}"
-                                )))
-                            })?;
-                    let tick_data = DegenbotDb::fetch_v3_liquidity_map_on_conn(
-                        &conn,
-                        state.pool_id,
-                        state.snapshot_block(),
-                    )
-                    .map_err(RunError::Db)?;
-                    (
-                        ComputedLiquidityUpdate {
-                            pool_id: state.pool_id,
-                            tick_spacing: state.tick_spacing,
-                            tick_data,
-                            last_event: None,
-                        },
-                        LiquidityMapTarget::V3(*pool_address),
-                    )
-                }
+                } => (
+                    database
+                        .verification(|tx| tx.v3_verification_state(chain_id, db_key))?
+                        .ok_or_else(|| {
+                            RunError::Db(DbError::Decode(format!(
+                                "v3 pool {db_key} not found on chain {chain_id}"
+                            )))
+                        })?
+                        .into_update(),
+                    LiquidityMapTarget::V3(*pool_address),
+                ),
                 VerifyIdentity::V4 {
                     pool_manager,
                     pool_id,
                     db_key,
-                } => {
-                    let state =
-                        DegenbotDb::fetch_v4_pool_update_state_on_conn(&conn, db_key, chain_id)
-                            .map_err(RunError::Db)?
-                            .ok_or_else(|| {
-                                RunError::Db(degenbot_db::DbError::Decode(format!(
-                                    "v4 pool {db_key} not found on chain {chain_id}"
-                                )))
-                            })?;
-                    let tick_data = DegenbotDb::fetch_v4_liquidity_map_on_conn(
-                        &conn,
-                        state.pool_id,
-                        state.snapshot_block(),
-                    )
-                    .map_err(RunError::Db)?;
-                    (
-                        ComputedLiquidityUpdate {
-                            pool_id: state.pool_id,
-                            tick_spacing: state.tick_spacing,
-                            tick_data,
-                            last_event: None,
-                        },
-                        LiquidityMapTarget::V4 {
-                            pool_manager: *pool_manager,
-                            pool_id: *pool_id,
-                        },
-                    )
-                }
+                } => (
+                    database
+                        .verification(|tx| tx.v4_verification_state(db_key, chain_id))?
+                        .ok_or_else(|| {
+                            RunError::Db(DbError::Decode(format!(
+                                "v4 pool {db_key} not found on chain {chain_id}"
+                            )))
+                        })?
+                        .into_update(),
+                    LiquidityMapTarget::V4 {
+                        pool_manager: *pool_manager,
+                        pool_id: *pool_id,
+                    },
+                ),
             };
             let provider = crate::provider_seam::drive(crate::provider_seam::live_provider(
                 rpc_url,

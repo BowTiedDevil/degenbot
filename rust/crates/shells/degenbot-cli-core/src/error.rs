@@ -13,6 +13,11 @@ use degenbot_aave::RunError as AaveRunError;
 use degenbot_config::ConfigError;
 use degenbot_db::sync::SyncError;
 use degenbot_db::DbError;
+
+/// One exchange's committed resume state, snapshotted read-only from the
+/// operator database's `exchanges.last_update_block` cursor column by the pool
+/// updater's diagnostic handle.
+pub use degenbot_db::read::ExchangeResumeState;
 use degenbot_pool_updater::{PoolBackfillError as PoolRunError, RunError as PoolDriverError};
 use degenbot_rpc::block_target::BlockTargetError;
 
@@ -77,16 +82,6 @@ impl fmt::Display for UnknownVariant {
 }
 
 impl std::error::Error for UnknownVariant {}
-
-/// One exchange's committed resume state, snapshotted read-only from the
-/// operator database's `exchanges.last_update_block` cursor column.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExchangeResumeState {
-    /// The `exchanges.name` slug.
-    pub name: String,
-    /// The committed cursor; `None` when the exchange was never updated.
-    pub last_update_block: Option<i64>,
-}
 
 /// A `pool update` (or `pool verify`) core failure plus the run context the
 /// arm held when the core returned it.

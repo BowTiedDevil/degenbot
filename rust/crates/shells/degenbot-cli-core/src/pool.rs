@@ -20,7 +20,7 @@ use std::sync::Arc;
 use alloy::primitives::{Address, B256};
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::sync::StopReason;
-use degenbot_db::{ComputedLiquidityUpdate, DegenbotDb, PoolUpdaterDb};
+use degenbot_db::{ComputedLiquidityUpdate, PoolUpdaterDb};
 use degenbot_pool_updater::{
     run_pool_backfill, verify_liquidity_map_on_chain, NoProgress, PoolBackfillError,
     PoolBackfillReport, PoolBackfillSpec, RunError,
@@ -300,27 +300,15 @@ fn pool_update_report(
 }
 
 /// The read-only per-exchange cursor snapshot for `chain_id` — the resume
-/// state a mid-run failure leaves committed. Plain `SELECT`, so it writes
-/// nothing; `None` cursors are the never-updated exchanges.
+/// state a mid-run failure leaves committed. The diagnostic handle reads it in
+/// ONE read transaction, so it writes nothing; `None` cursors are the
+/// never-updated exchanges.
 fn read_exchange_cursors(
     database_path: &Path,
     chain_id: i64,
-) -> Result<Vec<ExchangeResumeState>, rusqlite::Error> {
-    let conn = rusqlite::Connection::open_with_flags(
-        database_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
-    let mut statement = conn.prepare(
-        "SELECT name, last_update_block FROM exchanges \
-         WHERE chain_id = ?1 AND active = 1 ORDER BY name",
-    )?;
-    let rows = statement.query_map([chain_id], |row| {
-        Ok(ExchangeResumeState {
-            name: row.get(0)?,
-            last_update_block: row.get(1)?,
-        })
-    })?;
-    rows.collect()
+) -> Result<Vec<ExchangeResumeState>, degenbot_db::DbError> {
+    let (database, _schema_state) = PoolUpdaterDb::open_read_only(database_path)?;
+    database.exchange_resume_cursors(chain_id)
 }
 
 /// The run's intended start block, mirroring the core's own
@@ -351,9 +339,8 @@ fn verify(
 ) -> Result<PoolReport, CliError> {
     let database_path = ctx.database_path()?.value;
     let (computed, target) = {
-        let (db, _state) = DegenbotDb::open(&database_path)?;
-        let conn = db.lock();
-        fetch_verify_state(&conn, chain_id, pool, family, pool_manager)?
+        let (database, _schema_state) = PoolUpdaterDb::open_read_only(&database_path)?;
+        resolve_verify_target(&database, chain_id, pool, family, pool_manager)?
     };
     // The arm verifies a row stored for `chain_id` against the node, so the
     // provider is bound to that chain: an endpoint serving another chain is
@@ -441,9 +428,10 @@ pub fn reset_verify_provider_build_count() -> u64 {
     VERIFY_PROVIDER_BUILDS.swap(0, Ordering::Relaxed)
 }
 
-/// Fetch the pool's committed liquidity map + resolve the verify target.
-fn fetch_verify_state(
-    conn: &rusqlite::Connection,
+/// Resolve the verify target and load the pool's committed state + full
+/// liquidity map through ONE diagnostic read transaction.
+fn resolve_verify_target(
+    database: &PoolUpdaterDb<'_>,
     chain_id: i64,
     pool: &str,
     family: PoolFamily,
@@ -455,26 +443,15 @@ fn fetch_verify_state(
                 .parse()
                 .map_err(|_| CliError::InvalidAddress(pool.to_string()))?;
             let key = address.to_checksum(None);
-            let state = DegenbotDb::fetch_v3_pool_update_state_on_conn(conn, chain_id, &key)?
+            let computed = database
+                .verification(|tx| tx.v3_verification_state(chain_id, &key))?
                 .ok_or_else(|| {
                     CliError::InvalidArgument(format!(
                         "v3 pool {key} not found on chain {chain_id}"
                     ))
-                })?;
-            let tick_data = DegenbotDb::fetch_v3_liquidity_map_on_conn(
-                conn,
-                state.pool_id,
-                state.snapshot_block(),
-            )?;
-            Ok((
-                ComputedLiquidityUpdate {
-                    pool_id: state.pool_id,
-                    tick_spacing: state.tick_spacing,
-                    tick_data,
-                    last_event: None,
-                },
-                LiquidityMapTarget::V3(address),
-            ))
+                })?
+                .into_update();
+            Ok((computed, LiquidityMapTarget::V3(address)))
         }
         PoolFamily::V4 => {
             let manager = pool_manager.ok_or_else(|| {
@@ -488,24 +465,16 @@ fn fetch_verify_state(
                 .map_err(|_| CliError::InvalidAddress(manager.to_string()))?;
             let pool_id = B256::from_str(pool.strip_prefix("0x").unwrap_or(pool))
                 .map_err(|_| CliError::InvalidAddress(pool.to_string()))?;
-            let state = DegenbotDb::fetch_v4_pool_update_state_on_conn(conn, pool, chain_id)?
+            let computed = database
+                .verification(|tx| tx.v4_verification_state(pool, chain_id))?
                 .ok_or_else(|| {
                     CliError::InvalidArgument(format!(
                         "v4 pool {pool} not found on chain {chain_id}"
                     ))
-                })?;
-            let tick_data = DegenbotDb::fetch_v4_liquidity_map_on_conn(
-                conn,
-                state.pool_id,
-                state.snapshot_block(),
-            )?;
+                })?
+                .into_update();
             Ok((
-                ComputedLiquidityUpdate {
-                    pool_id: state.pool_id,
-                    tick_spacing: state.tick_spacing,
-                    tick_data,
-                    last_event: None,
-                },
+                computed,
                 LiquidityMapTarget::V4 {
                     pool_manager: manager,
                     pool_id,

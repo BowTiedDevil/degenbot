@@ -1,7 +1,7 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.8i — M1.7a-M1.7k, M1.8a-M1.8i; the M1.8 remainder and M2 pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8i `LSAFPF`.) Builds on
+**Status: accepted (milestone-one scope implemented through M1.8j — M1.7a-M1.7k, M1.8a-M1.8j; the M1.8 remainder and M2 pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8j `67S2XB`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
@@ -135,20 +135,21 @@ bodies, `lock()`, and the write-capable handles — and closes the milestone-one
 remainder is explicit, surface by surface:
 
 - The READ-ONLY production readers still served by raw connections: the strategy's
-  connector-roster reads, `degenbot_rs`'s per-pool update-state doors, `cli-core`'s pool
-  inspection, and Aave's operational digest / market / position reads.
-- The maintenance paths: `cli-core`'s clear-updater acknowledgement (the clear record written
-  under the held maintenance fence), the standalone CLI/Python pool verifier — the diagnostic path
-  that runs OUTSIDE a chunk, whose tick reads are the ones still raw — and the Aave post-commit
-  verifier plus the Python shell's zero-balance cleanup.
+  connector-roster reads, `degenbot_rs`'s per-pool update-state doors, and Aave's operational
+  digest / market / position reads.
+- The maintenance path: `cli-core`'s clear-updater acknowledgement (the clear record written
+  under the held maintenance fence).
 - The raw helper bodies the typed doors delegate to (the pool handle's read doors among them),
   inventoried rather than deleted — the lifecycle writer delegates to the same `_on_conn` purge
   and contract/token/substrate writers.
 
 Writer-internal verification is NOT on that list: the pool chunk's pre-commit gate reads through
 the run's handle and the Aave chunk's pre-commit comparison reads through its preparation window
-and its apply, both already converted. Each remaining surface is its own recorded step (ergo
-`LSAFPF`, `67S2XB`, `UVCV2X`, `ZNRH72`, `G3X7HA`).
+and its apply, both already converted. Neither is the standalone work on either family: the Aave
+post-commit verifier reads through `AaveVerificationTx`, and its post-run zero-balance cleanup runs
+`AaveUpdaterDb::cleanup_zero_balance_positions` on the write handle (M1.8i); the CLI/Python pool
+verifier reads through `PoolDiagnosticTx` (M1.8j). Each remaining surface is its own recorded step
+(ergo `UVCV2X`, `ZNRH72`, `G3X7HA`).
 
 M1.8f converted the cold-boot contract bootstrap. `run/fetch.rs::bootstrap_pool_contracts` still
 resolves the `ProxyCreated` roles over RPC — the current-row read, the address-provider log fetch,
@@ -223,6 +224,18 @@ same `Result<(), DbError>` the deleted standalone helper answered, so the consol
 arm and the Python seam open the typed handle and spell neither a lock nor a transaction. The
 committed cassettes, statement-ledger goldens, DB-dump goldens, delta streams, and replay counters
 are unchanged: the statements are the same, only the frame around them moved.
+
+M1.8j moved the standalone pool inspection onto the same handle, read-only.
+`PoolUpdaterDb::open_read_only` opens the diagnostic connection (`query_only=on`, no fence, no
+run), `PoolUpdaterDb::verification` runs a caller's load inside ONE deferred read transaction it
+rolls back before returning, and `PoolUpdaterDb::exchange_resume_cursors` reuses that frame, so
+the console's `pool verify` arm and its per-exchange resume snapshot — and the Python
+`verify_liquidity_map` seam — load committed state, the pool's full tick map, and the committed
+cursor rows with no connection, snapshot, or transaction held across the chain reads that follow.
+The diagnostic value carries the same `_on_conn` bodies the pre-commit gate reads, so a
+post-commit inspection and a chunk's gate name one statement each, and the verification anchor
+stays the caller's choice. The committed SQL statement-ledger goldens, DB-dump goldens, and replay
+counters are unchanged: the statements are the same, only the frame around them moved.
 
 Continuous sync is the only part of this record outside milestone one: D5 (exact one-block
 progress with bounded evidence), D6 (recovery evidence bounded by the finalized watermark), the
