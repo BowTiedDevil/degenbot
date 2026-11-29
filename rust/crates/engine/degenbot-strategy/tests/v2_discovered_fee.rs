@@ -4,6 +4,9 @@
 
 #![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[path = "common/connector.rs"]
+mod connector_support;
+
 use std::sync::Arc;
 
 use alloy::primitives::{address, aliases::U112, Address, Bytes, U256};
@@ -22,7 +25,6 @@ use degenbot_strategy::execution_context::{ExecutionContext, ETHEREUM_V4_POOL_MA
 use degenbot_strategy::frame_pipeline::MarketContext;
 use degenbot_strategy::project_candidate;
 use degenbot_strategy::strategy_kit::StrategyKit;
-use degenbot_substrate::connector_index::V2ConnectorIndex;
 use degenbot_substrate::path_info::build_path_info;
 use degenbot_substrate::{
     pool_ingress::{PoolAdmission, V2Identity, V2State, VerifyLevel},
@@ -56,7 +58,9 @@ fn post(address: Address, reserve0: u64, reserve1: u64) -> PoolPostState {
     reason = "the interface test keeps discovery, admission, both encoders, and golden bytes visible"
 )]
 fn discovered_non_default_v2_fee_reaches_executor_bytes_with_settlement_parity() {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("connectors.db");
+    let (db, _state) = DegenbotDb::open_for_writes(&db_path).unwrap();
     db.upsert_exchange(CHAIN_ID, "aerodrome_v2", FACTORY, None)
         .unwrap();
     db.upsert_v2_pools(
@@ -85,7 +89,7 @@ fn discovered_non_default_v2_fee_reaches_executor_bytes_with_settlement_parity()
     )
     .unwrap();
 
-    let index = V2ConnectorIndex::load(&db, CHAIN_ID).unwrap();
+    let index = connector_support::connector_index(&db, &db_path, CHAIN_ID);
     let registry = Arc::new(RouteRegistry::new(index));
     let kit = StrategyKit::resolve(
         Some(registry),

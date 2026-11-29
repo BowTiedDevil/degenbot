@@ -39,7 +39,7 @@ use crate::rows::decode::{decode_address, decode_opt_address};
 use crate::rows::pool::decode_pool_hash;
 use crate::rows::{Erc20TokenRow, ExchangeRow, LiquidityPoolRow, PoolManagerRow};
 use crate::schema::table::{
-    ERC20_TOKENS, EXCHANGES, MANAGED_POOLS, POOL_MANAGERS, UNISWAP_V4_POOLS,
+    ERC20_TOKENS, EXCHANGES, MANAGED_POOLS, POOLS, POOL_MANAGERS, UNISWAP_V4_POOLS,
 };
 
 /// A discovered V2-family pool (Uniswap / Sushi / Pancake / Camelot /
@@ -152,6 +152,28 @@ impl DiscoveryPoolRow {
             Self::V4(r) => &r.exchange,
         }
     }
+}
+
+/// One discovered V3-family pool as the connector roster reads it: the species
+/// whose subclass table holds the row, its identity, and the two subclass facts
+/// a V3 connector edge seeds (the `fee_token0` column and the tick spacing).
+///
+/// The fork's storage-slot layout is deliberately absent: the layout is the
+/// connector index's own fork table, which pairs a species with the slots its
+/// replay decodes, so the database never names a fork's EVM storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectorV3Row {
+    /// The V3 species `kind` (`uniswap_v3`, `pancakeswap_v3`, ...) whose
+    /// subclass table holds this row.
+    pub kind: String,
+    pub pool_id: i64,
+    pub token0_id: i64,
+    pub token1_id: i64,
+    /// The stored address string: the consumer parses only the rows it routes,
+    /// so a row it will not use never fails the scan.
+    pub address: String,
+    pub fee_token0: i64,
+    pub tick_spacing: i64,
 }
 
 /// `(kind, subclass table, has_stable_column)` for every V2 species, in
@@ -426,6 +448,47 @@ pub fn fetch_discovery_rows_on_conn(
     Ok(out)
 }
 
+/// Read every V3-family pool for `chain_id` as the connector roster sees it,
+/// on a borrowed connection: one statement per manifest V3 species, in manifest
+/// order, ascending `pools.id` within each species.
+///
+/// The statement joins the species' subclass table on `pool_id` and filters by
+/// the base row's chain — exactly the shape the connector index's V3 read has
+/// always used — so a row the `pools.kind` of which names another family still
+/// loads under the subclass table that holds it.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlite`] on a query failure.
+pub fn fetch_connector_v3_rows_on_conn(
+    conn: &Connection,
+    chain_id: i64,
+) -> Result<Vec<ConnectorV3Row>, DbError> {
+    let mut out = Vec::new();
+    for species in crate::species::species_of(crate::species::Family::V3) {
+        let sql = format!(
+            "SELECT p.id, p.token0_id, p.token1_id, p.address, v.fee_token0, v.tick_spacing \
+             FROM {POOLS} p JOIN {table} v ON v.pool_id = p.id \
+             WHERE p.chain = ?1 ORDER BY p.id",
+            table = species.table,
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params![chain_id])?;
+        while let Some(row) = rows.next()? {
+            out.push(ConnectorV3Row {
+                kind: species.kind.clone(),
+                pool_id: row.get(0)?,
+                token0_id: row.get(1)?,
+                token1_id: row.get(2)?,
+                address: row.get(3)?,
+                fee_token0: row.get(4)?,
+                tick_spacing: row.get(5)?,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// Read every V4 managed pool for `chain_id` on a borrowed connection.
 ///
 /// The V4 half of [`fetch_discovery_rows_on_conn`], sharing the SAME
@@ -451,17 +514,6 @@ pub fn fetch_v4_discovery_rows_on_conn(
 }
 
 impl DegenbotDb {
-    /// Read the canonical discovered V2-family rows for `chain_id`,
-    /// self-locking on this handle's connection.
-    ///
-    /// # Errors
-    ///
-    /// Same error conditions as [`fetch_v2_discovery_rows_on_conn`].
-    pub fn fetch_v2_discovery_rows(&self, chain_id: i64) -> Result<Vec<DiscoveryV2Row>, DbError> {
-        let conn = self.lock();
-        fetch_v2_discovery_rows_on_conn(&conn, chain_id)
-    }
-
     /// Read every candidate pool for `chain_id` — the `build_paths.py`
     /// enumeration surface, self-locking on this handle's connection.
     ///
@@ -474,18 +526,6 @@ impl DegenbotDb {
     pub fn fetch_discovery_rows(&self, chain_id: i64) -> Result<Vec<DiscoveryPoolRow>, DbError> {
         let conn = self.lock();
         fetch_discovery_rows_on_conn(&conn, chain_id)
-    }
-
-    /// Read every V4 managed pool for `chain_id` — the connector-index roster
-    /// surface, the V4 half of [`Self::fetch_discovery_rows`], self-locking on
-    /// this handle's connection.
-    ///
-    /// # Errors
-    ///
-    /// Same error conditions as [`fetch_v4_discovery_rows_on_conn`].
-    pub fn fetch_v4_discovery_rows(&self, chain_id: i64) -> Result<Vec<DiscoveryV4Row>, DbError> {
-        let conn = self.lock();
-        fetch_v4_discovery_rows_on_conn(&conn, chain_id)
     }
 }
 
@@ -603,7 +643,7 @@ mod tests {
     #[test]
     fn v4_roster_read_matches_the_v4_half_of_discovery() {
         let db = seed_v4_db();
-        let roster = db.fetch_v4_discovery_rows(1).unwrap();
+        let roster = fetch_v4_discovery_rows_on_conn(&db.lock(), 1).unwrap();
         assert_eq!(roster.len(), 1, "one chain-1 V4 pool");
         let row = &roster[0];
         assert_eq!(row.managed_pool_id, 7);
@@ -629,6 +669,63 @@ mod tests {
             .collect();
         assert_eq!(roster, v4);
 
-        assert!(db.fetch_v4_discovery_rows(8453).unwrap().is_empty());
+        assert!(fetch_v4_discovery_rows_on_conn(&db.lock(), 8453)
+            .unwrap()
+            .is_empty());
+    }
+
+    /// The connector roster's V3 read covers every manifest V3 species, in
+    /// manifest order, chain-filtered, ascending `pools.id` within a species.
+    /// A fork the manifest declares cannot be silently absent from the roster
+    /// (the regression this read replaced: a hand-listed fork table went stale
+    /// and Pancake/Sushi V3 pools were invisible descriptors).
+    #[test]
+    fn connector_v3_rows_cover_every_manifest_species_in_order() {
+        let db = seed_v2_db();
+        {
+            let conn = db.lock();
+            conn.execute_batch(
+                "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) VALUES
+                   (3, '0x00000000000000000000000000000000000000a3', 1, 'sushiswap_v3', 1, 2, 1),
+                   (4, '0x00000000000000000000000000000000000000a4', 1, 'uniswap_v3', 1, 2, 1),
+                   (5, '0x00000000000000000000000000000000000000a5', 1, 'pancakeswap_v3', 1, 2, 1),
+                   (6, '0x00000000000000000000000000000000000000a6', 8453, 'uniswap_v3', 1, 2, 1);
+                 INSERT INTO uniswap_v3_pools
+                   (pool_id, tick_spacing, fee_token0, fee_token1, fee_denominator)
+                   VALUES (4, 60, 3000, 3000, 1000000), (6, 60, 3000, 3000, 1000000);
+                 INSERT INTO sushiswap_v3_pools
+                   (pool_id, tick_spacing, fee_token0, fee_token1, fee_denominator)
+                   VALUES (3, 10, 500, 500, 1000000);
+                 INSERT INTO pancakeswap_v3_pools
+                   (pool_id, tick_spacing, fee_token0, fee_token1, fee_denominator)
+                   VALUES (5, 1, 100, 100, 1000000);",
+            )
+            .unwrap();
+        }
+
+        let rows = fetch_connector_v3_rows_on_conn(&db.lock(), 1).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.kind.as_str(), row.pool_id))
+                .collect::<Vec<_>>(),
+            vec![
+                ("uniswap_v3", 4),
+                ("sushiswap_v3", 3),
+                ("pancakeswap_v3", 5),
+            ],
+            "manifest order, chain-filtered, ascending id within a species"
+        );
+        assert_eq!(rows[0].fee_token0, 3000);
+        assert_eq!(rows[0].tick_spacing, 60);
+        assert_eq!(
+            rows[0].address, "0x00000000000000000000000000000000000000a4",
+            "the stored address string reaches the consumer unparsed"
+        );
+        assert!(
+            fetch_connector_v3_rows_on_conn(&db.lock(), 999_999)
+                .unwrap()
+                .is_empty(),
+            "the scan is chain-scoped"
+        );
     }
 }

@@ -16,6 +16,9 @@
 
 mod common;
 
+#[path = "common/connector.rs"]
+mod connector_support;
+
 use alloy::eips::BlockId;
 use alloy::primitives::{address, aliases::U112, Address, B256, U256};
 use degenbot_db::connection::DegenbotDb;
@@ -788,7 +791,9 @@ fn usdc_quoted_pair_admits_with_quote_orientation() {
 /// no-candidate. Positive path: a known V2 address still types as `V2Pair`.
 #[test]
 fn unsupported_family_observes_loudly_not_silently() {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("connectors.db");
+    let (db, _state) = DegenbotDb::open_for_writes(&db_path).unwrap();
     let tok_id = db
         .get_or_create_erc20_token(1, &TOK.to_checksum(None), None, None, None)
         .unwrap();
@@ -828,7 +833,7 @@ fn unsupported_family_observes_loudly_not_silently() {
         .unwrap();
     }
 
-    let mut index = degenbot_substrate::connector_index::V2ConnectorIndex::default();
+    let mut index = connector_support::connector_index(&db, &db_path, 1);
     index.push_edge(degenbot_substrate::connector_index::V2Edge {
         pool_id: 101,
         token0_id: tok_id,
@@ -836,7 +841,6 @@ fn unsupported_family_observes_loudly_not_silently() {
         address: P,
         fees: v2_fee_pair(),
     });
-    index.load_unsupported(&db, 1).unwrap();
     assert_eq!(
         index.unsupported_kind(LFJ),
         Some("lfj_binned"),
@@ -1163,10 +1167,11 @@ fn v3_fork_journal() -> Evm2ReplayOutcome {
 /// controls at 4/5.
 #[test]
 fn pancake_v3_frame_descriptor_extracts_from_the_fork_slots() {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("connectors.db");
+    let (db, _state) = DegenbotDb::open_for_writes(&db_path).unwrap();
     seed_v3_fork_pools(&db);
-    let mut index = V2ConnectorIndex::default();
-    index.load_v3(&db, 1).unwrap();
+    let index = connector_support::connector_index(&db, &db_path, 1);
 
     let outcome = v3_fork_journal();
     let descriptors = build_descriptors(Some(&index), &outcome.touched, &test_execution());
@@ -1223,10 +1228,11 @@ fn pancake_v3_frame_descriptor_extracts_from_the_fork_slots() {
 fn a_canonical_layout_descriptor_reads_the_pancake_words_as_empty() {
     use degenbot_pools::ConcentratedLiquiditySlotLayout;
 
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("connectors.db");
+    let (db, _state) = DegenbotDb::open_for_writes(&db_path).unwrap();
     seed_v3_fork_pools(&db);
-    let mut index = V2ConnectorIndex::default();
-    index.load_v3(&db, 1).unwrap();
+    let index = connector_support::connector_index(&db, &db_path, 1);
 
     let outcome = v3_fork_journal();
     let descriptors = build_descriptors(Some(&index), &outcome.touched, &test_execution());
@@ -1274,11 +1280,11 @@ fn a_canonical_layout_descriptor_reads_the_pancake_words_as_empty() {
 /// canonical-layout guess.
 #[test]
 fn an_unknown_v3_fork_fails_closed_before_candidate_discovery() {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("connectors.db");
+    let (db, _state) = DegenbotDb::open_for_writes(&db_path).unwrap();
     seed_v3_fork_pools(&db);
-    let mut index = V2ConnectorIndex::default();
-    index.load_v3(&db, 1).unwrap();
-    index.load_unsupported(&db, 1).unwrap();
+    let index = connector_support::connector_index(&db, &db_path, 1);
 
     let outcome = manager_journal_outcome(POOL_UNKNOWN_FORK, &[(U256::ZERO, U256::from(1u64))]);
     let descriptors = build_descriptors(Some(&index), &outcome.touched, &test_execution());

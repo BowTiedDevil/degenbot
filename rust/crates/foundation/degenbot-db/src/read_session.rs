@@ -103,6 +103,7 @@
 //! ```
 
 mod aave;
+mod connector;
 mod construction;
 mod error;
 mod exchange;
@@ -122,6 +123,7 @@ mod tokens;
 mod tests;
 
 pub use aave::{AaveAccountSnapshot, AaveMarketSnapshot};
+pub use connector::ConnectorRoster;
 pub use construction::PoolConstructionInput;
 pub use error::{
     CursorError, CursorHashConflict, CursorSource, ReadError, Refusal, ScopeError, StaleCause,
@@ -140,6 +142,7 @@ pub use provider::{FinalityFacts, ObservationError, ObservationFacts, Observatio
 pub use status::ScopeStatus;
 pub use tokens::TokenCatalog;
 
+pub(crate) use connector::connector_roster_on;
 pub(crate) use construction::pool_construction_input_on;
 pub(crate) use exchange::exchange_statuses_on;
 pub(crate) use path_graph::path_graph_on;

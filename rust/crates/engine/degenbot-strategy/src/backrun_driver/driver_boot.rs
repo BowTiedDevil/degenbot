@@ -17,8 +17,9 @@ use crate::execution_context::ExecutionContext;
 use crate::strategy_kit::StrategyKit;
 use degenbot_db::connection::DegenbotDb;
 use degenbot_db::held_read::HeldRead;
-use degenbot_db::read_session::Observe;
+use degenbot_db::read_session::{Observation, Observe, PoolChainScope};
 use degenbot_eventhub::HeadSubscription;
+use degenbot_rpc::observation::AlloyObservationProvider;
 use degenbot_rpc::provider::AlloyProvider;
 use degenbot_rpc::AlloyTickWordSource;
 use degenbot_substrate::connector_index::{OnChainLiquidityRanker, V2ConnectorIndex};
@@ -588,7 +589,7 @@ async fn load_chain_roster(
     let mut boot_error = None;
     if db_path.is_file() {
         match DegenbotDb::open(db_path) {
-            Ok((db, _)) => match load_connector_roster(&db, chain_column) {
+            Ok((db, _)) => match read_connector_roster(&db, db_path, chain_column, join).await {
                 Ok(ix) if ix.is_empty() => {
                     tracing::error!(
                         chain_id,
@@ -696,18 +697,56 @@ fn connector_held_read(
         })
 }
 
-/// The whole connector roster for `chain_id`: the V2 scan, then its V3, V4 and
-/// unsupported-family additions. Every load filters by the same chain, so the
-/// roster is a single chain's view of the database and never a merge of two.
-fn load_connector_roster(db: &DegenbotDb, chain_id: i64) -> Result<V2ConnectorIndex, String> {
-    let mut ix = V2ConnectorIndex::load(db, chain_id).map_err(|error| error.to_string())?;
-    ix.load_v3(db, chain_id)
-        .map_err(|error| error.to_string())?;
-    ix.load_v4(db, chain_id)
-        .map_err(|error| error.to_string())?;
-    ix.load_unsupported(db, chain_id)
-        .map_err(|error| error.to_string())?;
-    Ok(ix)
+/// The whole connector roster for `chain_id`: the V2, V3, V4 and
+/// unsupported-family populations read as ONE frozen cut through a chain-only
+/// observation session, then projected onto the index.
+///
+/// The chain's head evidence is acquired from the production observation
+/// provider BEFORE the read transaction opens, so no RPC can run inside
+/// `SQLite` and the session is gone before the layout probe and the ranker
+/// attach. A boot whose node does not answer still reads its database — an
+/// offline boot has always built the lane from the file — through the explicitly
+/// named unobserved door, and the session then reports that it observed nothing
+/// rather than fabricating a head.
+///
+/// # Errors
+///
+/// The scope or session refusal, carrying the database's own message.
+#[expect(
+    clippy::redundant_closure_for_method_calls,
+    reason = "the method path cannot satisfy the door's late-bound session lifetime, so the \
+              closures state the calls instead"
+)]
+async fn read_connector_roster(
+    db: &DegenbotDb,
+    db_path: &Path,
+    chain_id: i64,
+    join: &BackrunNodeJoin,
+) -> Result<V2ConnectorIndex, String> {
+    let scope = PoolChainScope::chain(db_path, chain_id).map_err(|error| error.to_string())?;
+    let observation = match Observation::acquire(&AlloyObservationProvider::new(
+        AlloyProvider::clone(&join.provider),
+    ))
+    .await
+    {
+        Ok(observation) => Some(observation),
+        Err(error) => {
+            tracing::warn!(
+                chain_id,
+                %error,
+                "connector roster read unobserved this boot: the node answered no head"
+            );
+            None
+        }
+    };
+    let roster = match observation {
+        Some(observation) => {
+            db.observe_pool_chain(&scope, observation, |session| session.connector_roster())
+        }
+        None => db.read_pool_chain(&scope, |session| session.connector_roster()),
+    }
+    .map_err(|error| error.to_string())?;
+    Ok(V2ConnectorIndex::from_connector_roster(&roster))
 }
 
 impl BackrunBootResources {

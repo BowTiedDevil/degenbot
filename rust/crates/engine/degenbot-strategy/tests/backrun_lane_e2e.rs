@@ -23,6 +23,9 @@
 
 mod common;
 
+#[path = "common/connector.rs"]
+mod connector_support;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -271,8 +274,8 @@ async fn runtime(
         ids.contains_key(&WETH) && ids.contains_key(&USDC),
         "WETH/USDC joined from the DB"
     );
-    let mut index = degenbot_substrate::connector_index::V2ConnectorIndex::load(&db, 1).unwrap();
-    index.load_v3(&db, 1).unwrap();
+    let db_path = std::env::var("DEGENBOT_DB_PATH").unwrap();
+    let mut index = connector_support::connector_index(&db, std::path::Path::new(&db_path), 1);
     index.set_ranker(Arc::new(
         degenbot_substrate::connector_index::OnChainLiquidityRanker::new(Arc::clone(provider)),
     ));

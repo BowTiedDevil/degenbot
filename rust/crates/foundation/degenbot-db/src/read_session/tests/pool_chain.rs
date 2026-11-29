@@ -25,6 +25,8 @@ const NOW_MS: i64 = 1_000_000;
 const CHAIN: i64 = 8453;
 const HEAD: i64 = 21_000_000;
 
+/// The evidence a production caller acquires before it opens the observed
+/// session door.
 fn observation() -> Observation {
     Observation::at(NOW_MS, HEAD)
 }
@@ -509,10 +511,10 @@ fn a_session_holds_shared_maintenance_participation_and_reports_its_observation(
 
     db.observe_pool_chain_at(&scope, stale, NOW_MS, |session| {
         assert_eq!(session.scope(), &scope);
-        assert_eq!(session.observation(), stale);
+        assert_eq!(session.observation(), Some(stale));
         assert_eq!(
             session.observation_age_ms(),
-            45_000,
+            Some(45_000),
             "the session displays the evidence's age rather than enforcing a policy"
         );
         assert!(

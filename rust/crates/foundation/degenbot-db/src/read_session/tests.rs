@@ -5,6 +5,7 @@
 
 mod aave;
 mod aggregates;
+mod connector;
 mod finalized;
 mod multiprocess;
 mod pool_chain;

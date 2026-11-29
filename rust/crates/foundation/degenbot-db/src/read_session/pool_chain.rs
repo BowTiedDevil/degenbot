@@ -8,13 +8,26 @@
 //!
 //! The consequence is that a chain-family read has no single status to judge:
 //! every exchange in the family carries its own run record. [`PoolChainReadSession`]
-//! therefore carries the caller's [`Observation`] and nothing else. It is
-//! observation-only inspection — no run-registry status, no
-//! `RequireCurrent`/`RequireFinalized` admission, no writer acquisition, no raw
+//! therefore carries the caller's [`Observation`], when the caller holds one,
+//! and nothing else. It is observation-only inspection — no run-registry status,
+//! no `RequireCurrent`/`RequireFinalized` admission, no writer acquisition, no raw
 //! connection — so it cannot be handed to a writer and cannot claim a coherence
 //! the family as a whole cannot prove.
 //!
-//! Its doors are the coherent aggregates the Python snapshot seam reads:
+//! The evidence is optional because one production caller reads a database it
+//! cannot observe: the strategy boot builds the connector roster against the
+//! operator's database whether or not the chain node answered, exactly as it
+//! always has, and the session then reports that it holds no evidence instead
+//! of manufacturing one. The two shapes are two NAMED doors, never one optional
+//! argument: a caller that observed the chain opens
+//! [`DegenbotDb::observe_pool_chain`] and must pass its [`Observation`], while a
+//! caller with no evidence states that by opening
+//! [`DegenbotDb::read_pool_chain`]. Both share this one session, so the cut,
+//! the participation, and every door are identical; only the evidence the
+//! session reports differs.
+//!
+//! Its doors are the coherent aggregates the Python snapshot seam reads and the
+//! connector roster the strategy boot builds its index from:
 //! [`PoolChainReadSession::pool_snapshot`] (one pool's tick map and that pool's
 //! OWN `liquidity_update_block`), [`PoolChainReadSession::chain_snapshot`] (the
 //! family's newest exchange stamp and the pool membership), and
@@ -56,7 +69,9 @@ use crate::read::{fetch_newest_update_block_on_conn, ExchangeFamily, GraphEditio
 use crate::read_session::error::ScopeError;
 use crate::read_session::now_ms;
 use crate::read_session::pools::{pool_snapshot_for_chain_on_conn, PoolRef, PoolSnapshot};
-use crate::read_session::{token_catalog_on, Observation, ReadError, TokenCatalog};
+use crate::read_session::{
+    token_catalog_on, ConnectorRoster, Observation, ReadError, TokenCatalog,
+};
 use crate::rows::{ExchangeRow, LiquidityPoolRow};
 use crate::snapshot::{fetch_all_liquidity_maps_on_conn, PoolKey, TickMap};
 use crate::sync::error::SyncError;
@@ -233,7 +248,7 @@ pub struct PoolChainReadSession<'tx> {
     transaction: Transaction<'tx>,
     _participant: ParticipantGuard,
     scope: PoolChainScope,
-    observation: Observation,
+    observation: Option<Observation>,
     now_ms: i64,
 }
 
@@ -244,16 +259,19 @@ impl PoolChainReadSession<'_> {
         &self.scope
     }
 
-    /// The evidence the caller acquired before this session opened.
+    /// The evidence the caller acquired before this session opened, or `None`
+    /// when the caller read the database without one (an offline boot).
     #[must_use]
-    pub fn observation(&self) -> Observation {
+    pub fn observation(&self) -> Option<Observation> {
         self.observation
     }
 
-    /// How old the caller's evidence is at this session's clock.
+    /// How old the caller's evidence is at this session's clock; `None` when
+    /// this session holds no evidence.
     #[must_use]
-    pub fn observation_age_ms(&self) -> i64 {
-        self.observation.age_ms(self.now_ms)
+    pub fn observation_age_ms(&self) -> Option<i64> {
+        self.observation
+            .map(|observation| observation.age_ms(self.now_ms))
     }
 
     /// Every candidate pool on this session's chain, in the raw discovery order
@@ -410,6 +428,21 @@ impl PoolChainReadSession<'_> {
         )
     }
 
+    /// This session's chain's complete connector roster — the V2, V3, V4 and
+    /// unsupported-family populations the backrun connector index is built from
+    /// — from this session's one transaction.
+    ///
+    /// The roster is chain-wide and family-agnostic, so it reads from a
+    /// chain-only scope exactly as [`Self::discovery_rows`] does; the four
+    /// populations are one value so no boot can assemble them from two cuts.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Db`] when a query fails or a stored column does not decode.
+    pub fn connector_roster(&self) -> Result<ConnectorRoster, ReadError> {
+        crate::read_session::connector_roster_on(&self.transaction, self.scope.chain_id())
+    }
+
     /// The pool family this session's scope names.
     ///
     /// # Errors
@@ -428,7 +461,7 @@ impl PoolChainReadSession<'_> {
 }
 
 impl DegenbotDb {
-    /// Run one read-only chain-family session over `scope`.
+    /// Run one OBSERVED read-only chain-family session over `scope`.
     ///
     /// The closure receives the session and returns the value the door hands
     /// back once the transaction has been rolled back and the participation
@@ -436,6 +469,11 @@ impl DegenbotDb {
     /// read transaction — the same discipline [`DegenbotDb::observe`] opens —
     /// and no provider is reachable from it, so no RPC can run inside
     /// `SQLite`.
+    ///
+    /// The evidence is not optional here: a caller that has observed the chain
+    /// passes the [`Observation`] it acquired, and the session reports that
+    /// evidence and its age. A caller with no evidence uses the explicitly named
+    /// [`Self::read_pool_chain`] instead.
     ///
     /// # Errors
     ///
@@ -447,7 +485,29 @@ impl DegenbotDb {
         observation: Observation,
         read: impl FnOnce(&PoolChainReadSession<'_>) -> Result<R, ReadError>,
     ) -> Result<R, ReadError> {
-        self.pool_chain_session(scope, observation, now_ms(), read)
+        self.pool_chain_session(scope, Some(observation), now_ms(), read)
+    }
+
+    /// Run one UNOBSERVED read-only chain-family session over `scope`.
+    ///
+    /// This is the same cut as [`Self::observe_pool_chain`] — shared maintenance
+    /// participation, one read transaction, the same doors, no provider — for a
+    /// caller that holds no chain evidence at all: the strategy boot reads its
+    /// connector roster whether or not the chain node answered, and an unreadable
+    /// head is not a reason to stop reading the operator's own database. The
+    /// session reports `None` from [`PoolChainReadSession::observation`]; it
+    /// never manufactures a head to stand in for the one the caller did not take.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Db`] when the maintenance participation or the read
+    /// transaction cannot be taken, and whatever the closure itself returns.
+    pub fn read_pool_chain<R>(
+        &self,
+        scope: &PoolChainScope,
+        read: impl FnOnce(&PoolChainReadSession<'_>) -> Result<R, ReadError>,
+    ) -> Result<R, ReadError> {
+        self.pool_chain_session(scope, None, now_ms(), read)
     }
 
     /// [`Self::observe_pool_chain`] against an explicit clock, so a test can
@@ -464,13 +524,28 @@ impl DegenbotDb {
         now_ms: i64,
         read: impl FnOnce(&PoolChainReadSession<'_>) -> Result<R, ReadError>,
     ) -> Result<R, ReadError> {
-        self.pool_chain_session(scope, observation, now_ms, read)
+        self.pool_chain_session(scope, Some(observation), now_ms, read)
+    }
+
+    /// [`Self::read_pool_chain`] against an explicit clock.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`Self::read_pool_chain`].
+    #[cfg(test)]
+    pub(crate) fn read_pool_chain_at<R>(
+        &self,
+        scope: &PoolChainScope,
+        now_ms: i64,
+        read: impl FnOnce(&PoolChainReadSession<'_>) -> Result<R, ReadError>,
+    ) -> Result<R, ReadError> {
+        self.pool_chain_session(scope, None, now_ms, read)
     }
 
     fn pool_chain_session<R>(
         &self,
         scope: &PoolChainScope,
-        observation: Observation,
+        observation: Option<Observation>,
         now_ms: i64,
         read: impl FnOnce(&PoolChainReadSession<'_>) -> Result<R, ReadError>,
     ) -> Result<R, ReadError> {

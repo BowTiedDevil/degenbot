@@ -95,23 +95,6 @@ pub struct UnsupportedPoolAddress {
     pub kind: String,
 }
 
-/// One `pools` row as the connector index sees it: identity, the raw on-chain
-/// address string, and the polymorphic `kind` discriminator (deliberately
-/// unclassified — the connector index routes V2 rows to edges and leaves every
-/// other family to [`UnsupportedPoolAddress`]).
-///
-/// The address stays the DB string so a row the index will not use (a
-/// non-checksummed V3 address from a fixture) never fails the scan: the
-/// consumer parses only the rows it routes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConnectorPoolRow {
-    pub pool_id: u64,
-    pub token0_id: u64,
-    pub token1_id: u64,
-    pub address: String,
-    pub kind: String,
-}
-
 /// Structural fingerprint of the discovery graph for one chain.
 ///
 /// The first pair describes the unified V2/V3 `pools` table and the second
@@ -617,110 +600,62 @@ impl DegenbotDb {
             v4_max_id,
         })
     }
+}
 
-    /// Every `pools` row on `chain_id` with its polymorphic `kind`, for the
-    /// connector index's V2 edge load.
-    ///
-    /// Unlike [`Self::fetch_path_graph_edges`], an unrecognized `kind` is
-    /// returned rather than refused: the connector index routes V2 rows to
-    /// edges and leaves every other family to
-    /// [`Self::fetch_unsupported_pool_addresses`], so a DB row for an
-    /// unsupported family cannot disable the whole lane at boot.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`]
-    /// on a malformed address column.
-    pub fn fetch_connector_pool_rows(
-        &self,
-        chain_id: i64,
-    ) -> Result<Vec<ConnectorPoolRow>, DbError> {
-        let conn = self.lock();
+/// Every chain-scoped pool row whose family the backrun descriptor seam cannot
+/// type, as `(touched address, kind)`, read from a borrowed connection.
+///
+/// Two scans: the unified `pools` table (address = the pool contract) and the
+/// `managed_pools` polymorphic base joined to `pool_managers` (address = the
+/// pool MANAGER, the account a frame touches for a managed family). A row whose
+/// `kind` is V2/V3-family or `uniswap_v4` is a supported family and does not
+/// appear.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a
+/// malformed address column.
+pub fn fetch_unsupported_pool_addresses_on_conn(
+    conn: &rusqlite::Connection,
+    chain_id: i64,
+) -> Result<Vec<UnsupportedPoolAddress>, DbError> {
+    let mut out = Vec::new();
+    {
         let mut stmt = conn.prepare(&format!(
-            "SELECT id, token0_id, token1_id, address, kind FROM {POOLS} WHERE chain = ?1"
+            "SELECT address, kind FROM {POOLS} WHERE chain = ?1"
         ))?;
         let mut rows = stmt.query(rusqlite::params![chain_id])?;
-        let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
-            let token0_id: i64 = row.get(1)?;
-            let token1_id: i64 = row.get(2)?;
-            let address: String = row.get(3)?;
-            let kind: String = row.get(4)?;
-            let (Ok(pool_id), Ok(token0_id), Ok(token1_id)) = (
-                u64::try_from(id),
-                u64::try_from(token0_id),
-                u64::try_from(token1_id),
-            ) else {
+            let address: String = row.get(0)?;
+            let kind: String = row.get(1)?;
+            if is_v2_kind(&kind) || is_v3_kind(&kind) {
                 continue;
-            };
-            out.push(ConnectorPoolRow {
-                pool_id,
-                token0_id,
-                token1_id,
-                address,
+            }
+            out.push(UnsupportedPoolAddress {
+                address: decode_address(&address)?,
                 kind,
             });
         }
-        Ok(out)
     }
-
-    /// Every chain-scoped pool row whose family the backrun descriptor seam
-    /// cannot type, as `(touched address, kind)`.
-    ///
-    /// Two scans: the unified `pools` table (address = the pool contract) and
-    /// the `managed_pools` polymorphic base joined to `pool_managers`
-    /// (address = the pool MANAGER, the account a frame touches for a managed
-    /// family). A row whose `kind` is V2/V3-family or `uniswap_v4` is a
-    /// supported family and does not appear.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`]
-    /// on a malformed address column.
-    pub fn fetch_unsupported_pool_addresses(
-        &self,
-        chain_id: i64,
-    ) -> Result<Vec<UnsupportedPoolAddress>, DbError> {
-        let conn = self.lock();
-        let mut out = Vec::new();
-        {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT address, kind FROM {POOLS} WHERE chain = ?1"
-            ))?;
-            let mut rows = stmt.query(rusqlite::params![chain_id])?;
-            while let Some(row) = rows.next()? {
-                let address: String = row.get(0)?;
-                let kind: String = row.get(1)?;
-                if is_v2_kind(&kind) || is_v3_kind(&kind) {
-                    continue;
-                }
-                out.push(UnsupportedPoolAddress {
-                    address: decode_address(&address)?,
-                    kind,
-                });
+    {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT m.address, mp.kind FROM {MANAGED_POOLS} mp \
+             JOIN {POOL_MANAGERS} m ON m.id = mp.manager_id WHERE m.chain = ?1"
+        ))?;
+        let mut rows = stmt.query(rusqlite::params![chain_id])?;
+        while let Some(row) = rows.next()? {
+            let address: String = row.get(0)?;
+            let kind: String = row.get(1)?;
+            if is_v4_kind(&kind) {
+                continue;
             }
+            out.push(UnsupportedPoolAddress {
+                address: decode_address(&address)?,
+                kind,
+            });
         }
-        {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT m.address, mp.kind FROM {MANAGED_POOLS} mp \
-                 JOIN {POOL_MANAGERS} m ON m.id = mp.manager_id WHERE m.chain = ?1"
-            ))?;
-            let mut rows = stmt.query(rusqlite::params![chain_id])?;
-            while let Some(row) = rows.next()? {
-                let address: String = row.get(0)?;
-                let kind: String = row.get(1)?;
-                if is_v4_kind(&kind) {
-                    continue;
-                }
-                out.push(UnsupportedPoolAddress {
-                    address: decode_address(&address)?,
-                    kind,
-                });
-            }
-        }
-        Ok(out)
     }
+    Ok(out)
 }
 
 /// `fetch_newest_update_block` body taking a borrowed `&Connection` (works on
@@ -975,7 +910,7 @@ mod tests {
             ))
             .unwrap();
         }
-        let rows = db.fetch_unsupported_pool_addresses(1).unwrap();
+        let rows = fetch_unsupported_pool_addresses_on_conn(&db.lock(), 1).unwrap();
         assert_eq!(rows.len(), 2);
         assert!(
             rows.iter()
@@ -996,7 +931,7 @@ mod tests {
             "uniswap_v4 is excluded"
         );
         assert!(
-            db.fetch_unsupported_pool_addresses(8453)
+            fetch_unsupported_pool_addresses_on_conn(&db.lock(), 8453)
                 .unwrap()
                 .is_empty(),
             "the scan is chain-scoped"

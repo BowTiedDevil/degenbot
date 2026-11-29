@@ -10,6 +10,9 @@
 
 mod common;
 
+#[path = "common/connector.rs"]
+mod connector_support;
+
 use std::sync::Arc;
 
 use alloy::primitives::{address, Address, U256};
@@ -106,8 +109,7 @@ async fn live_v3_anchor_ingress_solves_production_chain() {
     let provider = live_provider();
     let db_path = std::env::var("DEGENBOT_DB_PATH").unwrap();
     let (db, _state) = DegenbotDb::open(std::path::Path::new(&db_path)).unwrap();
-    let mut index = degenbot_substrate::connector_index::V2ConnectorIndex::load(&db, 1).unwrap();
-    index.load_v3(&db, 1).unwrap();
+    let mut index = connector_support::connector_index(&db, std::path::Path::new(&db_path), 1);
     index.set_ranker(Arc::new(
         degenbot_substrate::connector_index::OnChainLiquidityRanker::new(Arc::clone(&provider)),
     ));

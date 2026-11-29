@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use degenbot_core::errors::ProviderResult;
 use degenbot_core::fee::V2FeePair;
 use degenbot_db::connection::DegenbotDb;
-use degenbot_db::error::DbError;
+use degenbot_db::read_session::ConnectorRoster;
 use degenbot_pathfinding::PoolKind;
 use degenbot_pools::ConcentratedLiquiditySlotLayout;
 use degenbot_rpc::multicall3::{multicall3_batch, MulticallOutcome};
@@ -84,8 +84,8 @@ pub struct V4Edge {
     pub db_pool_id: u64,
 }
 
-/// Outcome counts of one [`V2ConnectorIndex::load_v4`] scan. Every fetched row
-/// lands in `loaded`, `excluded_hooked`, or `skipped`.
+/// Outcome counts of one [`V2ConnectorIndex::from_connector_roster`] V4 scan.
+/// Every fetched row lands in `loaded`, `excluded_hooked`, or `skipped`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct V4RosterLoad {
     /// Rows the chain-scoped scan returned.
@@ -330,7 +330,7 @@ pub struct V2ConnectorIndex {
     v4_by_pool_hash: HashMap<B256, usize>,
     v4_by_pair: HashMap<(Address, Address), Vec<usize>>,
     v4_by_manager: HashMap<Address, Vec<usize>>,
-    /// Outcome counts of the most recent [`Self::load_v4`] scan.
+    /// Outcome counts of the most recent V4 population projection.
     v4_last_load: V4RosterLoad,
     /// Chain-scoped pool families this index does NOT type, keyed by the
     /// address a frame touches: a unified `pools` row's address is the pool
@@ -373,18 +373,53 @@ impl fmt::Debug for V2ConnectorIndex {
     }
 }
 
+/// Every V3 fork this index decodes, in INDEX order, paired with the fork's
+/// storage-slot layout.
+///
+/// The order is the order a fan walks candidates for one pair, so it is part of
+/// the index's answer, not an implementation detail: it is the pre-ranking
+/// fallback for a pair no ranker has scored yet. A fork added to the species
+/// manifest MUST gain its row here — `every_manifest_v3_species_carries_a_layout`
+/// fails the moment the two disagree — because a variant without a layout is
+/// unindexed, and a MISLABELLED layout stages a garbage tick map and silently
+/// kills every anchored chain (`sequence_unavailable`).
+const V3_FORK_LAYOUTS: &[(&str, ConcentratedLiquiditySlotLayout)] = &[
+    ("uniswap_v3", ConcentratedLiquiditySlotLayout::UniswapV3),
+    ("pancakeswap_v3", ConcentratedLiquiditySlotLayout::PancakeV3),
+    ("sushiswap_v3", ConcentratedLiquiditySlotLayout::UniswapV3),
+    ("aerodrome_v3", ConcentratedLiquiditySlotLayout::UniswapV3),
+];
+
+/// The storage-slot layout this index decodes a V3 fork's rows under, or `None`
+/// for a fork it does not index.
+#[must_use]
+pub fn v3_fork_layout(kind: &str) -> Option<ConcentratedLiquiditySlotLayout> {
+    V3_FORK_LAYOUTS
+        .iter()
+        .find(|(fork, _)| *fork == kind)
+        .map(|(_, layout)| *layout)
+}
+
 impl V2ConnectorIndex {
-    /// Load the V2 edges for `chain_id` from the DB (one scan, no per-frame
-    /// queries).
+    /// Build the whole connector index from one coherent roster read: the V2
+    /// edges with their discovered fees, every supported V3 fork's edges with
+    /// its storage layout, the V4 managed-pool roster, and the
+    /// unsupported-family descriptor keys.
     ///
-    /// # Errors
+    /// The roster is ONE value read inside one database transaction
+    /// ([`degenbot_db::read_session::PoolChainReadSession::connector_roster`]),
+    /// so the four populations cannot come from four cuts. The projection below
+    /// keeps the per-family loads' conversions exactly: a column that does not
+    /// fit its target type is skipped and counted, never a boot failure.
     ///
-    /// DB failures propagate (`DbError`). A `kind` outside the V2 family is
-    /// skipped here — the unsupported-family roster captures it — so an
-    /// unrecognized row cannot disable the lane at boot.
-    pub fn load(db: &DegenbotDb, chain_id: i64) -> Result<Self, DbError> {
+    /// The V2 population is read before the V3, V4, and unsupported ones, which
+    /// is the edge order the pre-ranking fallback has always served. V3 rows are
+    /// grouped by this index's fork table, so a fork's own rows stay contiguous
+    /// in that table's order rather than the manifest's.
+    #[must_use]
+    pub fn from_connector_roster(roster: &ConnectorRoster) -> Self {
         let mut index = Self::default();
-        for row in db.fetch_v2_discovery_rows(chain_id)? {
+        for row in roster.v2() {
             let (Ok(pool_id), Ok(token0_id), Ok(token1_id)) = (
                 u64::try_from(row.pool.id),
                 u64::try_from(row.pool.token0_id),
@@ -404,7 +439,38 @@ impl V2ConnectorIndex {
                 ),
             });
         }
-        Ok(index)
+        for (fork, layout) in V3_FORK_LAYOUTS {
+            for row in roster.v3().iter().filter(|row| row.kind == *fork) {
+                let (Ok(pool_id), Ok(token0_id), Ok(token1_id)) = (
+                    u64::try_from(row.pool_id),
+                    u64::try_from(row.token0_id),
+                    u64::try_from(row.token1_id),
+                ) else {
+                    continue;
+                };
+                let (Ok(fee), Ok(tick_spacing)) = (
+                    u32::try_from(row.fee_token0),
+                    i32::try_from(row.tick_spacing),
+                ) else {
+                    continue;
+                };
+                let Ok(address) = row.address.parse() else {
+                    continue;
+                };
+                index.push_v3_edge(V3Edge {
+                    pool_id,
+                    token0_id,
+                    token1_id,
+                    address,
+                    fee,
+                    tick_spacing,
+                    layout: *layout,
+                });
+            }
+        }
+        index.load_v4_roster(roster);
+        index.load_unsupported_roster(roster);
+        index
     }
 
     /// In-memory edge insertion (the loader's body; pub so external
@@ -604,82 +670,6 @@ pub struct V3Edge {
 }
 
 impl V2ConnectorIndex {
-    /// Load the V3 edges (all v3-kind pools joined to their family table for
-    /// fee + tick spacing). One scan; call once at startup after `load`.
-    ///
-    /// # Errors
-    ///
-    /// DB failures propagate (`DbError`).
-    pub fn load_v3(&mut self, db: &DegenbotDb, chain_id: i64) -> Result<(), DbError> {
-        // Every supported V3 variant, WITH its fork's storage-slot layout. A
-        // variant without a row here is unindexed — a fork added to this
-        // table MUST carry its layout, because a layout mislabel stages a
-        // garbage tick map and silently kills every anchored chain
-        // (`sequence_unavailable`). Adding a V3 fork = one row, one layout.
-        const V3_VARIANTS: &[(&str, ConcentratedLiquiditySlotLayout)] = &[
-            (
-                "uniswap_v3_pools",
-                ConcentratedLiquiditySlotLayout::UniswapV3,
-            ),
-            (
-                "pancakeswap_v3_pools",
-                ConcentratedLiquiditySlotLayout::PancakeV3,
-            ),
-            (
-                "sushiswap_v3_pools",
-                ConcentratedLiquiditySlotLayout::UniswapV3,
-            ),
-            (
-                "aerodrome_v3_pools",
-                ConcentratedLiquiditySlotLayout::UniswapV3,
-            ),
-        ];
-        // The DB emits `0x`-prefixed checksum addresses; alloy parses those.
-        // (rows::decode::decode_address is pub(crate) to degenbot-db.)
-        let conn = db.lock();
-        for (table, layout) in V3_VARIANTS {
-            let sql = format!(
-                "SELECT p.id, p.token0_id, p.token1_id, p.address, v.fee_token0, v.tick_spacing \
-                 FROM pools p JOIN {table} v ON v.pool_id = p.id WHERE p.chain = ?1"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let mut rows = stmt.query([chain_id])?;
-            while let Some(row) = rows.next()? {
-                let id: i64 = row.get(0)?;
-                let t0: i64 = row.get(1)?;
-                let t1: i64 = row.get(2)?;
-                let address: String = row.get(3)?;
-                let fee: i64 = row.get(4)?;
-                let tick_spacing: i64 = row.get(5)?;
-                let (Ok(pool_id), Ok(token0_id), Ok(token1_id)) =
-                    (u64::try_from(id), u64::try_from(t0), u64::try_from(t1))
-                else {
-                    continue;
-                };
-                let (Ok(fee), Ok(tick_spacing)) = (u32::try_from(fee), i32::try_from(tick_spacing))
-                else {
-                    continue;
-                };
-                // The DB emits `0x`-prefixed checksum addresses; alloy parses
-                // those directly (rows::decode::decode_address is pub(crate)).
-                let address: Address = match address.parse() {
-                    Ok(a) => a,
-                    Err(_) => continue,
-                };
-                self.push_v3_edge(V3Edge {
-                    pool_id,
-                    token0_id,
-                    token1_id,
-                    address,
-                    fee,
-                    tick_spacing,
-                    layout: *layout,
-                });
-            }
-        }
-        Ok(())
-    }
-
     /// Boot-time provenance probe: for each fork layout in the loaded
     /// roster, sample one pool and assert the layout's `liquidity` storage
     /// slot actually holds the on-chain `liquidity()` value. A fork labeled
@@ -849,18 +839,14 @@ impl V2ConnectorIndex {
 // ───────────────────────── V4 edges (backrun roster) ─────────────────────────
 
 impl V2ConnectorIndex {
-    /// Load the chain-scoped V4 managed-pool roster (one scan; call once at
-    /// startup after [`Self::load_v3`]).
+    /// Project the roster's V4 population onto the managed-pool roster.
     ///
     /// Hooked pools are excluded: backrun replay does not model hook
     /// intervention, so their post-states cannot be replayed. One INFO line
     /// reports the totals (loaded rows, excluded hooked rows).
-    ///
-    /// # Errors
-    ///
-    /// DB failures propagate (`DbError`).
-    pub fn load_v4(&mut self, db: &DegenbotDb, chain_id: i64) -> Result<(), DbError> {
-        let rows = db.fetch_v4_discovery_rows(chain_id)?;
+    fn load_v4_roster(&mut self, roster: &ConnectorRoster) {
+        let chain_id = roster.chain_id();
+        let rows = roster.v4();
         let total = rows.len();
         let mut loaded = 0usize;
         let mut excluded_hooked = 0usize;
@@ -919,7 +905,6 @@ impl V2ConnectorIndex {
             skipped,
             "v4 connector roster loaded"
         );
-        Ok(())
     }
 
     /// The V4 edge of a known `pool_hash`.
@@ -961,31 +946,27 @@ impl V2ConnectorIndex {
         self.v4_edges.len()
     }
 
-    /// Outcome counts of the most recent [`Self::load_v4`] scan.
+    /// Outcome counts of the most recent V4 population projection.
     #[must_use]
     pub fn v4_last_load(&self) -> V4RosterLoad {
         self.v4_last_load
     }
 
-    /// Load the chain-scoped roster of pool families this index does NOT
-    /// type (one scan; call once at startup after [`Self::load_v4`]).
+    /// Project the roster's unsupported-family population onto the descriptor
+    /// keys.
     ///
     /// Keys are the address a frame touches: a unified `pools` row's address
     /// is the pool contract, a `managed_pools` row's is the pool MANAGER. An
     /// INFO line reports the total with a per-kind breakdown so a future
     /// family present in the DB is legible at boot.
-    ///
-    /// # Errors
-    ///
-    /// DB failures propagate (`DbError`).
-    pub fn load_unsupported(&mut self, db: &DegenbotDb, chain_id: i64) -> Result<(), DbError> {
-        let rows = db.fetch_unsupported_pool_addresses(chain_id)?;
+    fn load_unsupported_roster(&mut self, roster: &ConnectorRoster) {
+        let chain_id = roster.chain_id();
         let mut by_address = HashMap::new();
         let mut by_kind: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
-        for row in rows {
+        for row in roster.unsupported() {
             *by_kind.entry(row.kind.clone()).or_default() += 1;
-            by_address.insert(row.address, row.kind);
+            by_address.insert(row.address, row.kind.clone());
         }
         let total = by_address.len();
         let kinds = by_kind.len();
@@ -997,7 +978,6 @@ impl V2ConnectorIndex {
             ?by_kind,
             "unsupported-family roster loaded"
         );
-        Ok(())
     }
 
     /// The `kind` of an address whose pool family this index does not type
@@ -1066,6 +1046,110 @@ pub async fn deep_pair_ranking_evidence(
 mod tests {
     use super::*;
 
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use degenbot_db::read_session::{
+        CursorPeek, FinalityFacts, Observation, ObservationError, ObservationFacts,
+        ObservationProvider, PoolChainScope,
+    };
+
+    /// The head facts a fixture provider reports. The roster read is
+    /// evidence-class observation only, so these facts name a chain head and
+    /// carry no finalized watermark.
+    struct FixtureHead;
+
+    impl ObservationProvider for FixtureHead {
+        type Observe<'a> = std::future::Ready<Result<ObservationFacts, ObservationError>>;
+        type Finalize<'a> = std::future::Ready<Result<FinalityFacts, ObservationError>>;
+
+        fn observe(&self) -> Self::Observe<'_> {
+            std::future::ready(Ok(ObservationFacts {
+                observed_at_ms: 0,
+                chain_head: 21_000_000,
+                finalized: None,
+            }))
+        }
+
+        fn finalize(&self, _peek: CursorPeek) -> Self::Finalize<'_> {
+            std::future::ready(Err(ObservationError::Provider {
+                fault: "this harness reads no finalized cursor".into(),
+            }))
+        }
+    }
+
+    /// The evidence a fixture provider mints, through the same validation a
+    /// production provider's facts go through: a test cannot fabricate one.
+    #[expect(
+        clippy::panic,
+        reason = "a fixture provider that cannot mint evidence is a harness defect"
+    )]
+    fn observation() -> Observation {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
+        let mut future = std::pin::pin!(Observation::acquire(&FixtureHead));
+        match future
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(Ok(observation)) => observation,
+            Poll::Ready(Err(error)) => panic!("the fixture head mints no evidence: {error}"),
+            Poll::Pending => panic!("a ready-provider observation resolves on its first poll"),
+        }
+    }
+
+    /// A throwaway directory a seeded database lives in: the roster read is
+    /// path-scoped, so the seed and the read never share one in-memory handle.
+    struct TempDatabase {
+        dir: PathBuf,
+    }
+
+    impl TempDatabase {
+        fn new() -> (Self, PathBuf) {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "degenbot-connector-index-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("connector-index.db");
+            (Self { dir }, path)
+        }
+    }
+
+    impl Drop for TempDatabase {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// A fresh database file plus a write handle over it.
+    fn write_database() -> (TempDatabase, PathBuf, DegenbotDb) {
+        let (dir, path) = TempDatabase::new();
+        let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+        (dir, path, db)
+    }
+
+    /// The roster one chain-only session reads through the production door.
+    #[expect(
+        clippy::redundant_closure_for_method_calls,
+        reason = "the method path cannot satisfy the door's late-bound session lifetime, so the \
+                  closure states the call instead"
+    )]
+    fn roster_at(path: &Path, chain_id: i64) -> ConnectorRoster {
+        let (db, _state) = DegenbotDb::open(path).unwrap();
+        let scope = PoolChainScope::chain(path, chain_id).unwrap();
+        db.observe_pool_chain(&scope, observation(), |session| session.connector_roster())
+            .unwrap()
+    }
+
+    /// The index one roster read builds.
+    fn index_at(path: &Path, chain_id: i64) -> V2ConnectorIndex {
+        V2ConnectorIndex::from_connector_roster(&roster_at(path, chain_id))
+    }
+
     fn edge(pool_id: u64, t0: u64, t1: u64) -> V2Edge {
         V2Edge {
             pool_id,
@@ -1129,16 +1213,15 @@ mod tests {
     }
 
     /// A `pools` row under a family the index cannot type must not disable the
-    /// V2 load: the recognized row still indexes, and the unknown one is left
-    /// to `load_unsupported` rather than refused mid-scan.
+    /// V2 population: the recognized row still indexes, and the unknown one
+    /// reaches the unsupported-family keys rather than refusing the roster.
     #[test]
-    fn load_tolerates_unsupported_pool_kind() {
+    fn roster_tolerates_unsupported_pool_kind() {
         const TOK: Address = Address::new([0x31; 20]);
         const OTHER: Address = Address::new([0x32; 20]);
         const PAIR: Address = Address::new([0xB1; 20]);
         const LFJ: Address = Address::new([0xB2; 20]);
-        let (db, _state) =
-            degenbot_db::connection::DegenbotDb::open_in_memory_for_writes().unwrap();
+        let (_dir, path, db) = write_database();
         let tok_id = u64::try_from(
             db.get_or_create_erc20_token(1, &TOK.to_checksum(None), None, None, None)
                 .unwrap(),
@@ -1179,13 +1262,12 @@ mod tests {
             .unwrap();
         }
 
-        let mut ix =
-            V2ConnectorIndex::load(&db, 1).expect("an unsupported kind must not refuse the load");
+        drop(db);
+        let ix = index_at(&path, 1);
         assert!(
             ix.edge_by_address(PAIR).is_some(),
             "the recognized V2 pair still indexes"
         );
-        ix.load_unsupported(&db, 1).unwrap();
         assert_eq!(ix.unsupported_kind(LFJ), Some("lfj_binned"));
         assert!(
             degenbot_db::schema::table::is_lfj_kind("lfj_binned"),
@@ -1197,14 +1279,13 @@ mod tests {
     /// Aerodrome volatile pools are per-pool, so a 0.05% row must remain 0.05%
     /// instead of inheriting the historical 0.3% V2 lane default.
     #[test]
-    fn load_projects_the_discovered_non_default_v2_fee_onto_the_edge() {
+    fn roster_projects_the_discovered_non_default_v2_fee_onto_the_edge() {
         use degenbot_db::V2PoolRowInput;
 
         const TOKEN0: Address = Address::new([0x41; 20]);
         const TOKEN1: Address = Address::new([0x42; 20]);
         const PAIR: Address = Address::new([0x43; 20]);
-        let (db, _state) =
-            degenbot_db::connection::DegenbotDb::open_in_memory_for_writes().unwrap();
+        let (_dir, path, db) = write_database();
         {
             let conn = db.lock();
             conn.execute(
@@ -1231,24 +1312,24 @@ mod tests {
         )
         .unwrap();
 
-        let index = V2ConnectorIndex::load(&db, 8453).unwrap();
+        drop(db);
+        let index = index_at(&path, 8453);
         let edge = index.edge_by_address(PAIR).expect("discovered edge");
         let fees = edge.fees.resolve().expect("representable discovered fee");
         assert_eq!(fees.token0.executor_bips(), 5);
         assert_eq!(fees.token1.executor_bips(), 7);
     }
 
-    /// Every supported V3 variant table feeds `load_v3`, chain-filtered.
+    /// Every supported V3 variant table feeds the roster, chain-filtered.
     /// Regression (tx 0x3dcfe class): only `uniswap_v3_pools` was loaded, so
     /// Pancake/Sushi V3 pools were invisible descriptors — a frame swapping
     /// through one extracted as `Unsupported` and dropped before admission,
     /// producing zero path registrations with no signal anywhere.
     #[test]
-    fn load_v3_admits_every_v3_variant_table_for_the_chain() {
+    fn roster_v3_admits_every_v3_variant_table_for_the_chain() {
         const TOK: Address = Address::new([0x11; 20]);
         const OTHER: Address = Address::new([0x22; 20]);
-        let (db, _state) =
-            degenbot_db::connection::DegenbotDb::open_in_memory_for_writes().unwrap();
+        let (_dir, path, db) = write_database();
 
         let tok_id = db
             .get_or_create_erc20_token(1, &TOK.to_checksum(None), None, None, None)
@@ -1301,9 +1382,9 @@ mod tests {
             .unwrap();
         }
         drop(conn);
+        drop(db);
 
-        let mut ix = V2ConnectorIndex::load(&db, 1).unwrap();
-        ix.load_v3(&db, 1).unwrap();
+        let ix = index_at(&path, 1);
         for (i, (kind, _, _)) in variants.iter().take(3).enumerate() {
             let addr = Address::new([u8::try_from(i).unwrap() + 0xB0; 20]);
             let edge = ix.v3_edge_by_address(addr);
@@ -1319,8 +1400,7 @@ mod tests {
             "a chain-1 index must not carry the 8453 Aerodrome pool"
         );
 
-        let mut ix_base = V2ConnectorIndex::load(&db, 8453).unwrap();
-        ix_base.load_v3(&db, 8453).unwrap();
+        let ix_base = index_at(&path, 8453);
         assert!(
             ix_base.v3_edge_by_address(aerodrome).is_some(),
             "the 8453 index carries the Aerodrome pool"
@@ -1332,11 +1412,10 @@ mod tests {
     /// in the frame scratch and every anchored chain dies
     /// `sequence_unavailable`.
     #[test]
-    fn load_v3_labels_the_pancake_layout() {
+    fn roster_v3_labels_the_pancake_layout() {
         const TOK: Address = Address::new([0x11; 20]);
         const OTHER: Address = Address::new([0x22; 20]);
-        let (db, _state) =
-            degenbot_db::connection::DegenbotDb::open_in_memory_for_writes().unwrap();
+        let (_dir, path, db) = write_database();
 
         let tok_id = db
             .get_or_create_erc20_token(1, &TOK.to_checksum(None), None, None, None)
@@ -1351,9 +1430,12 @@ mod tests {
             [],
         )
         .unwrap();
-        for (i, kind) in ["uniswap_v3_pools", "pancakeswap_v3_pools"]
-            .iter()
-            .enumerate()
+        for (i, (kind, table)) in [
+            ("uniswap_v3", "uniswap_v3_pools"),
+            ("pancakeswap_v3", "pancakeswap_v3_pools"),
+        ]
+        .iter()
+        .enumerate()
         {
             let id = 60 + i64::try_from(i).unwrap();
             let addr = format!("{:?}", Address::new([u8::try_from(i).unwrap() + 0xC0; 20]));
@@ -1365,7 +1447,7 @@ mod tests {
             .unwrap();
             conn.execute(
                 &format!(
-                    "INSERT INTO {kind} (pool_id, tick_spacing, fee_token0, fee_token1, fee_denominator) \
+                    "INSERT INTO {table} (pool_id, tick_spacing, fee_token0, fee_token1, fee_denominator) \
                      VALUES (?1, 10, 500, 500, 1000000)"
                 ),
                 rusqlite::params![id],
@@ -1373,9 +1455,9 @@ mod tests {
             .unwrap();
         }
         drop(conn);
+        drop(db);
 
-        let mut ix = V2ConnectorIndex::load(&db, 1).unwrap();
-        ix.load_v3(&db, 1).unwrap();
+        let ix = index_at(&path, 1);
         let uni = ix
             .v3_edge_by_address(Address::new([0xC0; 20]))
             .expect("uni edge");
@@ -1411,8 +1493,7 @@ mod tests {
         const TOK: Address = Address::new([0x11; 20]);
         const OTHER: Address = Address::new([0x22; 20]);
         const UNKNOWN: Address = Address::new([0xD0; 20]);
-        let (db, _state) =
-            degenbot_db::connection::DegenbotDb::open_in_memory_for_writes().unwrap();
+        let (_dir, path, db) = write_database();
         let tok_id = db
             .get_or_create_erc20_token(1, &TOK.to_checksum(None), None, None, None)
             .unwrap();
@@ -1465,8 +1546,8 @@ mod tests {
             .unwrap();
         }
 
-        let mut ix = V2ConnectorIndex::default();
-        ix.load_v3(&db, 1).unwrap();
+        drop(db);
+        let ix = index_at(&path, 1);
 
         // Canonical-shape forks (Uniswap, Sushi, Aerodrome): one-word `slot0`,
         // `liquidity`@4, `ticks`@5.
@@ -1500,7 +1581,6 @@ mod tests {
         // discovery, and the unsupported roster names it instead.
         assert_eq!(ix.v3_len(), 4);
         assert!(ix.v3_edge_by_address(UNKNOWN).is_none());
-        ix.load_unsupported(&db, 1).unwrap();
         assert_eq!(ix.unsupported_kind(UNKNOWN), Some("zyberswap_v3"));
         assert_eq!(ix.unsupported_kind(Address::new([0xA2; 20])), None);
     }
@@ -1550,13 +1630,12 @@ mod tests {
     /// The V4 roster loader decodes a chain-scoped graph, drops hooked pools,
     /// and indexes by `pool_hash`, token pair, and manager.
     #[test]
-    fn load_v4_roster_decodes_indexes_and_excludes_hooked() {
-        let (db, _state) =
-            degenbot_db::connection::DegenbotDb::open_in_memory_for_writes().unwrap();
+    fn roster_v4_decodes_indexes_and_excludes_hooked() {
+        let (_dir, path, db) = write_database();
         seed_v4_roster(&db);
+        drop(db);
 
-        let mut ix = V2ConnectorIndex::default();
-        ix.load_v4(&db, 1).unwrap();
+        let ix = index_at(&path, 1);
 
         // Pool 10 loads; pool 11 (hooked) and pool 12 (chain 8453) do not.
         assert_eq!(ix.v4_len(), 1);
@@ -1602,8 +1681,7 @@ mod tests {
         assert_eq!(ix.v4_edges_for_manager(Address::new([0xbb; 20])).len(), 0);
 
         // The 8453 roster loads its own pool.
-        let mut ix_base = V2ConnectorIndex::default();
-        ix_base.load_v4(&db, 8453).unwrap();
+        let ix_base = index_at(&path, 8453);
         assert_eq!(ix_base.v4_len(), 1);
         assert_eq!(
             ix_base
@@ -1635,6 +1713,101 @@ mod tests {
                 excluded_hooked: 0,
                 skipped: 0,
             }
+        );
+    }
+
+    /// The connector fork table and the species manifest declare the same V3
+    /// forks. A fork added to one place only is the regression this pins: the
+    /// manifest's rows would load but no layout would decode them (silently
+    /// unindexed), or the index would decode a table the database never reads.
+    #[test]
+    fn every_manifest_v3_species_carries_a_layout() {
+        let manifest_forks = degenbot_db::species::species_of(degenbot_db::Family::V3)
+            .map(|species| species.kind.as_str())
+            .collect::<Vec<_>>();
+        for fork in &manifest_forks {
+            assert!(
+                v3_fork_layout(fork).is_some(),
+                "{fork}: a manifest V3 species must carry a connector-index layout"
+            );
+        }
+        for (fork, _) in V3_FORK_LAYOUTS {
+            assert!(
+                degenbot_db::species::manifest().get(fork).is_some(),
+                "{fork}: the connector index declares a fork the manifest does not"
+            );
+        }
+        assert_eq!(
+            V3_FORK_LAYOUTS.len(),
+            manifest_forks.len(),
+            "the connector fork table and the manifest declare the same forks"
+        );
+    }
+
+    /// The index keeps its own V3 fork ORDER, not the manifest's: a fork's rows
+    /// stay contiguous in the order the pre-ranking fallback has always walked
+    /// them, so swapping two forks' index order cannot silently reorder an
+    /// unranked fan.
+    #[test]
+    fn roster_v3_index_order_follows_the_fork_table() {
+        const TOK: Address = Address::new([0x11; 20]);
+        const OTHER: Address = Address::new([0x22; 20]);
+        let (_dir, path, db) = write_database();
+        let tok_id = db
+            .get_or_create_erc20_token(1, &TOK.to_checksum(None), None, None, None)
+            .unwrap();
+        let other_id = db
+            .get_or_create_erc20_token(1, &OTHER.to_checksum(None), None, None, None)
+            .unwrap();
+        {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) \
+                 VALUES (1, 1, 'test', 0, NULL, '0x0000000000000000000000000000000000000001')",
+                [],
+            )
+            .unwrap();
+            for (id, kind, table) in [
+                (1_i64, "sushiswap_v3", "sushiswap_v3_pools"),
+                (2, "uniswap_v3", "uniswap_v3_pools"),
+                (3, "aerodrome_v3", "aerodrome_v3_pools"),
+                (4, "pancakeswap_v3", "pancakeswap_v3_pools"),
+            ] {
+                conn.execute(
+                    "INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) \
+                     VALUES (?1, ?2, 1, ?3, ?4, ?5, 1)",
+                    rusqlite::params![
+                        id,
+                        Address::new([u8::try_from(id).unwrap() + 0x10; 20]).to_checksum(None),
+                        kind,
+                        tok_id,
+                        other_id
+                    ],
+                )
+                .unwrap();
+                conn.execute(
+                    &format!(
+                        "INSERT INTO {table} (pool_id, tick_spacing, fee_token0, fee_token1, \
+                         fee_denominator) VALUES (?1, 10, 500, 500, 1000000)"
+                    ),
+                    rusqlite::params![id],
+                )
+                .unwrap();
+            }
+        }
+        drop(db);
+
+        let ix = index_at(&path, 1);
+        let v3_order = ix
+            .path_edges()
+            .into_iter()
+            .filter(|(_, _, _, kind)| *kind == PoolKind::V3)
+            .map(|(_, _, pool_id, _)| pool_id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            v3_order,
+            vec![2, 4, 1, 3],
+            "uniswap, pancake, sushi, aerodrome: the fork table's order"
         );
     }
 }

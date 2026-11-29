@@ -1,7 +1,7 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.8j — M1.7a-M1.7k, M1.8a-M1.8j; the M1.8 remainder and M2 pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8j `67S2XB`.) Builds on
+**Status: accepted (milestone-one scope implemented through M1.8k — M1.7a-M1.7k, M1.8a-M1.8k; M1.8l/m/n and M2 pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8k `UVCV2X`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
@@ -134,9 +134,8 @@ What remains of milestone one: the rest of **M1.8** deletes the raw production A
 bodies, `lock()`, and the write-capable handles — and closes the milestone-one gates. That
 remainder is explicit, surface by surface:
 
-- The READ-ONLY production readers still served by raw connections: the strategy's
-  connector-roster reads, `degenbot_rs`'s per-pool update-state doors, and Aave's operational
-  digest / market / position reads.
+- The READ-ONLY production readers still served by raw connections: `degenbot_rs`'s
+  per-pool update-state doors and Aave's operational digest / market / position reads.
 - The maintenance path: `cli-core`'s clear-updater acknowledgement (the clear record written
   under the held maintenance fence).
 - The raw helper bodies the typed doors delegate to (the pool handle's read doors among them),
@@ -148,8 +147,10 @@ the run's handle and the Aave chunk's pre-commit comparison reads through its pr
 and its apply, both already converted. Neither is the standalone work on either family: the Aave
 post-commit verifier reads through `AaveVerificationTx`, and its post-run zero-balance cleanup runs
 `AaveUpdaterDb::cleanup_zero_balance_positions` on the write handle (M1.8i); the CLI/Python pool
-verifier reads through `PoolDiagnosticTx` (M1.8j). Each remaining surface is its own recorded step
-(ergo `UVCV2X`, `ZNRH72`, `G3X7HA`).
+verifier reads through `PoolDiagnosticTx` (M1.8j) and the strategy's connector roster reads through
+`PoolChainReadSession::connector_roster` (M1.8k). What remains is M1.8l (ergo `ZNRH72`, Aave's
+operational and maintenance reads), M1.8m (`G3X7HA`, raw production door retirement and the
+milestone-one close), and M1.8n (`KOYESD`, the acceptance rehearsal).
 
 M1.8f converted the cold-boot contract bootstrap. `run/fetch.rs::bootstrap_pool_contracts` still
 resolves the `ProxyCreated` roles over RPC — the current-row read, the address-provider log fetch,
@@ -236,6 +237,20 @@ The diagnostic value carries the same `_on_conn` bodies the pre-commit gate read
 post-commit inspection and a chunk's gate name one statement each, and the verification anchor
 stays the caller's choice. The committed SQL statement-ledger goldens, DB-dump goldens, and replay
 counters are unchanged: the statements are the same, only the frame around them moved.
+
+M1.8k typed the strategy's connector-roster read, the boot's one remaining chain-wide read. The
+whole roster — the V2 species rows, every V3 species' rows, the V4 managed pools, and the
+unsupported-family keys — is one `PoolChainReadSession::connector_roster` aggregate inside one
+read transaction: the chain head is acquired from the production `ObservationProvider` before that
+transaction opens, and the session is dropped before the fork-layout probe, the depth ranker, and
+the rank-evidence probe. A boot whose node does not answer still reads its database, exactly as
+before, through the separately named unobserved door (`DegenbotDb::read_pool_chain`) — the
+observed door keeps its observation argument — and the session then reports that it observed
+nothing instead of inventing a head. The lane's
+behavior is otherwise unchanged: the empty-roster refusal, the chain filter, the V3 fork layouts
+and their fail-closed probe, the V4 hook exclusion with its loaded/excluded/skipped counters, and
+the unsupported-family keys all answer as they did, and no cassette, golden, or replay counter
+byte changes.
 
 Continuous sync is the only part of this record outside milestone one: D5 (exact one-block
 progress with bounded evidence), D6 (recovery evidence bounded by the finalized watermark), the

@@ -160,8 +160,8 @@ pub use digest::{
 };
 pub use discovery::{V2PoolRowInput, V3PoolRowInput, V4PoolRowInput};
 pub use discovery_read::{
-    fetch_discovery_rows_on_conn, fetch_v4_discovery_rows_on_conn, DiscoveryPoolRow,
-    DiscoveryV2Row, DiscoveryV3Row, DiscoveryV4Row,
+    fetch_discovery_rows_on_conn, fetch_v4_discovery_rows_on_conn, ConnectorV3Row,
+    DiscoveryPoolRow, DiscoveryV2Row, DiscoveryV3Row, DiscoveryV4Row,
 };
 pub use error::DbError;
 #[cfg(any(test, feature = "writer"))]
@@ -182,14 +182,15 @@ pub use ops::{
 };
 pub use pathfinding::{is_protocol_native_sentinel, PathEdge, PathGraphData};
 pub use pool_updater::PoolUpdaterDb;
-pub use read::{ExchangeClocks, ExchangeFamily, GraphEdition};
+pub use read::{ExchangeClocks, ExchangeFamily, GraphEdition, UnsupportedPoolAddress};
 pub use read_session::{
-    AaveAccountSnapshot, AaveMarketSnapshot, CursorError, CursorHashConflict, CursorPeek,
-    CursorSource, ExchangeStatuses, FinalityEvidence, FinalityFacts, FinalizedAt, FinalizedProof,
-    Observation, ObservationError, ObservationFacts, ObservationProvider, Observe, PathGraph,
-    Policy, PoolChainLiquiditySnapshot, PoolChainReadSession, PoolChainScope, PoolChainSnapshot,
-    PoolConstructionInput, PoolRef, PoolSnapshot, ReadError, ReadSession, Refusal, RequireCurrent,
-    RequireFinalized, ScopeError, ScopeStatus, StaleCause, TokenCatalog, OBSERVATION_MAX_AGE_MS,
+    AaveAccountSnapshot, AaveMarketSnapshot, ConnectorRoster, CursorError, CursorHashConflict,
+    CursorPeek, CursorSource, ExchangeStatuses, FinalityEvidence, FinalityFacts, FinalizedAt,
+    FinalizedProof, Observation, ObservationError, ObservationFacts, ObservationProvider, Observe,
+    PathGraph, Policy, PoolChainLiquiditySnapshot, PoolChainReadSession, PoolChainScope,
+    PoolChainSnapshot, PoolConstructionInput, PoolRef, PoolSnapshot, ReadError, ReadSession,
+    Refusal, RequireCurrent, RequireFinalized, ScopeError, ScopeStatus, StaleCause, TokenCatalog,
+    OBSERVATION_MAX_AGE_MS,
 };
 pub use rows::{
     LfjPoolRow, LiquidityPoolRow, LiquidityPositionRow, ManagedLiquidityPoolRow,
