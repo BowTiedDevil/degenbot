@@ -1,7 +1,7 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.8g — M1.7a-M1.7k, M1.8a-M1.8g; the M1.8 remainder and M2 pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8g `BHDMNL`.) Builds on
+**Status: accepted (milestone-one scope implemented through M1.8h — M1.7a-M1.7k, M1.8a-M1.8h; the M1.8 remainder and M2 pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8h `AZQ3CT`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
@@ -48,7 +48,7 @@ typed fixture value seeded in one transaction by `degenbot-aave`'s default-OFF `
 capability. The last raw fixture helper, `forward::set_forward_cursor`, is deleted, so the
 recorder performs no fixture SQL, fixture connection, lock, or transaction; the write-capable
 handles it opens supply the typed drivers and nothing else. Real backfill still runs on
-`run_aave_backfill` and `run_pool_backfill_on_db` and the typed chunk writers, and the
+`run_aave_backfill` and `run_pool_backfill` and the typed chunk writers, and the
 committed seed, cassette, and delta bytes are unchanged — an offline restore/re-export and
 cassette replay reproduce them, and a live re-record reproduces the committed seed byte-for-byte.
 None of this retires a production door: production activation and its raw `_on_conn` substrate,
@@ -131,12 +131,24 @@ one-transaction body is the only raw entry left, gated to the fixture lane (`sql
 own seed transaction.
 
 What remains of milestone one: the rest of **M1.8** deletes the raw production API — the `_on_conn`
-bodies, `lock()`, and the write-capable handles — and closes the milestone-one gates. Aave's
-remainder is explicit: the POOL runner still owns a write-capable handle and `lock()`s it per
-chunk (its conversion is its own step, with `PoolBackfillWriter`), the standalone post-commit
-verifier and the Python shell's zero-balance cleanup still read through raw connections, and the
-raw helper bodies the typed doors delegate to are inventoried rather than deleted (the lifecycle
-writer delegates to the same `_on_conn` purge and contract/token/substrate writers).
+bodies, `lock()`, and the write-capable handles — and closes the milestone-one gates. That
+remainder is explicit, surface by surface:
+
+- The READ-ONLY production readers still served by raw connections: the strategy's
+  connector-roster reads, `degenbot_rs`'s per-pool update-state doors, `cli-core`'s pool
+  inspection, and Aave's operational digest / market / position reads.
+- The maintenance paths: `cli-core`'s clear-updater acknowledgement (the clear record written
+  under the held maintenance fence), the standalone CLI/Python pool verifier — the diagnostic path
+  that runs OUTSIDE a chunk, whose tick reads are the ones still raw — and the Aave post-commit
+  verifier plus the Python shell's zero-balance cleanup.
+- The raw helper bodies the typed doors delegate to (the pool handle's read doors among them),
+  inventoried rather than deleted — the lifecycle writer delegates to the same `_on_conn` purge
+  and contract/token/substrate writers.
+
+Writer-internal verification is NOT on that list: the pool chunk's pre-commit gate reads through
+the run's handle and the Aave chunk's pre-commit comparison reads through its preparation window
+and its apply, both already converted. Each remaining surface is its own recorded step (ergo
+`LSAFPF`, `67S2XB`, `UVCV2X`, `ZNRH72`, `G3X7HA`).
 
 M1.8f converted the cold-boot contract bootstrap. `run/fetch.rs::bootstrap_pool_contracts` still
 resolves the `ProxyCreated` roles over RPC — the current-row read, the address-provider log fetch,
@@ -172,6 +184,29 @@ preparation window, the bootstrap interning, the transaction windows, and the re
 cursor-last ordering are unchanged, and the committed cassettes, statement-ledger goldens, DB-dump
 goldens, and delta streams reproduce byte-for-byte: only the frame the lock is taken in moved, not
 the statements that run under it.
+
+M1.8h gave the pool updater the same handle. `degenbot_db::pool_updater::PoolUpdaterDb` owns
+the ONE connection a forward-only pool backfill run writes through — `open` takes
+`DegenbotDb::open_for_writes`, and the `sql-ledger`-only `borrow_fixture` borrows the
+instrumented handle a capture suite armed — and `PoolBackfillWriter` borrows it for the run's
+lifetime, taking the lock only inside acquisition, each chunk commit, and the terminal stop. So
+`PoolBackfillWriter::acquire`, `PoolBackfillChunkTx::commit`/`commit_with`,
+`PoolBackfillWriter::stop`, and `run_pool_chunk` take no `Connection` and no write-capable
+`DegenbotDb`, the native entry point is `run_pool_backfill` over the handle rather than
+`run_pool_backfill_on_db`, `run_pool_update` takes the handle it writes through, and the PyO3
+V2/V3/V4 and empty-cursor chunk doors open one instead of a `DegenbotDb`. The handle's typed read
+doors are the run's OWN reads — the active exchange rows, the per-pool rows and V3/V4 liquidity
+computes the read pass plans from, the V3/V4 address, update-state, and tick-map reads the
+pre-commit gate collects, and the two registry doors a preview refusal needs — each delegating to
+the `_on_conn` body it names and taking the lock only for the duration of that one synchronous
+read operation (a door's body may issue several statements inside it; there is no SQLite read
+transaction either way); no read holds the connection across an RPC. It has no `lock`, no connection accessor, and no general execute door, and
+`compile_fail` doctests pin those three plus the writer's and the chunk's connection parameters.
+The fence ordering (multi-scope reconcile, per-exchange cursor compare-and-swap, registry-last),
+the rollback contract, the empty-chunk cursor advance, the run's terminal recording, and every
+result shape are unchanged; the committed SQL statement-ledger goldens, DB-dump goldens, replay
+counters, and wave-2 captures reproduce byte-for-byte, because the reads still ride the ONE
+connection the chunk commits on.
 
 Continuous sync is the only part of this record outside milestone one: D5 (exact one-block
 progress with bounded evidence), D6 (recovery evidence bounded by the finalized watermark), the

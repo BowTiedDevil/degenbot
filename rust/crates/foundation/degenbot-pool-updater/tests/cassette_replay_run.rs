@@ -5,7 +5,7 @@
 //! (`tests/fixtures/cassettes/pool_update_chunk_26102622-26102626.json.zst` —
 //! machine-emitted by `record_updater_cassette --kind pool` against the live
 //! node, drift-gated) serves the SUPPORTED entry point
-//! (`run_pool_backfill_on_db`) its whole surface for the pinned span through the
+//! (`run_pool_backfill`) its whole surface for the pinned span through the
 //! real provider seam: the fetch passes, the pre-commit gate's tick/bitmap
 //! reads, the ONE run-scoped `eth_chainId` binding, and the numeric target's
 //! authoritative latest/finalized pair. Zero network.
@@ -97,7 +97,7 @@ impl Replay {
             span.to_block,
             span.to_block - span.from_block + 1,
         )
-        .run(&self.db, self.transport.as_alloy_provider().provider_arc())
+        .run_on_fixture(&self.db, self.transport.as_alloy_provider().provider_arc())
     }
 
     fn record(&self) -> degenbot_db::sync::RunRecord {
@@ -275,7 +275,7 @@ fn the_default_target_resolves_the_recorded_ceiling_not_the_tip() {
 
     let report =
         forward::ForwardRun::to_the_default_target(chain_id, span.to_block - span.from_block + 1)
-            .run(&db, provider.provider_arc())
+            .run_on_fixture(&db, provider.provider_arc())
             .expect("the default-target run must commit cleanly");
 
     assert_eq!(
@@ -326,7 +326,7 @@ fn a_numeric_target_above_the_recorded_ceiling_is_refused_and_moves_nothing() {
 
     let error =
         forward::ForwardRun::to(chain_id, span.to_block, span.to_block - span.from_block + 1)
-            .run(&db, provider.provider_arc())
+            .run_on_fixture(&db, provider.provider_arc())
             .expect_err("a target above the observed ceiling has no fallback");
 
     match error {
@@ -402,7 +402,7 @@ fn an_unsupported_finalized_tag_refuses_a_default_run_with_a_diagnostic() {
 
     let error =
         forward::ForwardRun::to_the_default_target(chain_id, span.to_block - span.from_block + 1)
-            .run(&db, provider.provider_arc())
+            .run_on_fixture(&db, provider.provider_arc())
             .expect_err("a chain that cannot answer finalized refuses the default target");
 
     match error {
@@ -460,7 +460,7 @@ fn a_null_finalized_answer_refuses_a_numeric_run_after_acquisition() {
 
     let error =
         forward::ForwardRun::to(chain_id, span.to_block, span.to_block - span.from_block + 1)
-            .run(&db, provider.provider_arc())
+            .run_on_fixture(&db, provider.provider_arc())
             .expect_err("a null finalized answer is a failed observation, not a fallback");
 
     match error {

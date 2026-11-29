@@ -2,7 +2,7 @@
 //! per-chunk baseline measurement the perf program re-ranks against.
 //!
 //! One fixed workload per committed golden capture: the REAL forward backfill
-//! (`run_pool_backfill_on_db` / `run_aave_backfill`) over the committed
+//! (`run_pool_backfill` / `run_aave_backfill`) over the committed
 //! cassette through the replay transport (D5 injection, zero network),
 //! writing to a temp SQLite DB wrapped in the statement ledger ([`LedgerDb`]).
 //! Per chunk it reports:
@@ -70,10 +70,11 @@ use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_db::aave_seed::{AaveContractSeed, AaveForwardCursor, AaveReserveSeed};
 use degenbot_db::aave_updater::AaveUpdaterDb;
 use degenbot_db::exchange_config::{ExchangeConfigWriter, PoolForwardFixture};
+use degenbot_db::pool_updater::PoolUpdaterDb;
 use degenbot_db::sql_ledger::LedgerDb;
 use degenbot_db::sync::StopReason;
 use degenbot_pool_updater::{
-    run_pool_backfill_on_db, ChunkProgress, PoolBackfillSpec, ProgressSink as PoolProgressSink,
+    run_pool_backfill, ChunkProgress, PoolBackfillSpec, ProgressSink as PoolProgressSink,
 };
 use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::cassette::{entry_key, verify_cassette_bytes, Cassette, CassetteResponse};
@@ -480,8 +481,8 @@ fn pool_iteration(
         // next iteration arms it again.
         let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
         let target_text = to_block.to_string();
-        let report = run_pool_backfill_on_db(
-            ledger.db(),
+        let report = run_pool_backfill(
+            &PoolUpdaterDb::borrow_fixture(ledger.db()),
             PoolBackfillSpec {
                 chain_id,
                 target: BlockTargetRequest::parse(Some(target_text.as_str()))

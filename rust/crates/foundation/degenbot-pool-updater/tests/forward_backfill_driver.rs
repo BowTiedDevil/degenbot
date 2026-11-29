@@ -28,10 +28,10 @@ use degenbot_db::sync::{
     CursorOrigin, Lifecycle, ProjectionId, ProjectionWriterGuard, RecordOrigin, RefusedRequest,
     RunRecord, RunRegistry, StopReason, SyncError, TerminalDisposition,
 };
-use degenbot_db::DegenbotDb;
+use degenbot_db::{DegenbotDb, PoolUpdaterDb};
 use degenbot_pool_updater::{
-    run_pool_backfill_on_db, LiquidityDivergence, NoProgress, PoolBackfillError,
-    PoolBackfillReport, PoolBackfillSpec, RunError, POOL_BACKFILL_FAMILY,
+    run_pool_backfill, LiquidityDivergence, NoProgress, PoolBackfillError, PoolBackfillReport,
+    PoolBackfillSpec, RunError, POOL_BACKFILL_FAMILY,
 };
 use degenbot_rpc::block_target::{BlockTargetError, BlockTargetRequest, DEFAULT_REORG_HORIZON};
 use degenbot_rpc::chain_evidence::ChainEvidenceError;
@@ -642,7 +642,10 @@ fn run(
     target: (BlockTargetRequest, Option<String>),
     chunk_size: u64,
 ) -> Result<PoolBackfillReport, PoolBackfillError> {
-    run_pool_backfill_on_db(&fixture.db, spec(stub, target.0, target.1, chunk_size))
+    run_pool_backfill(
+        &PoolUpdaterDb::borrow_fixture(&fixture.db),
+        spec(stub, target.0, target.1, chunk_size),
+    )
 }
 
 /// The tag heights every ordinary fixture observes: far above the processed
@@ -1069,7 +1072,7 @@ fn a_cancelled_run_stops_before_its_first_chunk() {
     let mut cancelled = spec(&stub, numeric(50).0, numeric(50).1, 10);
     cancelled.cancel = Arc::new(AtomicBool::new(true));
 
-    let report = run_pool_backfill_on_db(&fixture.db, cancelled).unwrap();
+    let report = run_pool_backfill(&PoolUpdaterDb::borrow_fixture(&fixture.db), cancelled).unwrap();
 
     assert_eq!(report.outcome, StopReason::AdministrativeStop);
     assert_eq!(report.chunks_committed, 0);
@@ -1096,7 +1099,7 @@ fn a_max_chunks_cap_below_the_target_stops_administratively() {
     let mut capped = spec(&stub, numeric(50).0, numeric(50).1, 10);
     capped.max_chunks = Some(1);
 
-    let report = run_pool_backfill_on_db(&fixture.db, capped).unwrap();
+    let report = run_pool_backfill(&PoolUpdaterDb::borrow_fixture(&fixture.db), capped).unwrap();
 
     assert_eq!(report.chunks_committed, 1);
     assert_eq!(report.committed_through, Some(20));
@@ -1299,8 +1302,11 @@ fn a_file_backed_database_is_required() {
     let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
     let stub = StubNode::spawn(head(), Vec::new());
 
-    let error =
-        run_pool_backfill_on_db(&db, spec(&stub, numeric(10).0, numeric(10).1, 5)).unwrap_err();
+    let error = run_pool_backfill(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        spec(&stub, numeric(10).0, numeric(10).1, 5),
+    )
+    .unwrap_err();
 
     assert!(
         matches!(error, PoolBackfillError::Run(RunError::Db(_))),
@@ -1331,7 +1337,7 @@ fn progress_reports_every_committed_chunk() {
     let mut observed = spec(&stub, numeric(10).0, numeric(10).1, 5);
     observed.progress = sink.clone();
 
-    let report = run_pool_backfill_on_db(&fixture.db, observed).unwrap();
+    let report = run_pool_backfill(&PoolUpdaterDb::borrow_fixture(&fixture.db), observed).unwrap();
 
     assert_eq!(report.chunks_committed, 2);
     let reported = sink.0.lock().unwrap();

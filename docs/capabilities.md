@@ -45,7 +45,7 @@ implementor · **(v)** console operator (`degenbot`).
 | **Persistence** | `degenbot_db` | `degenbot._ffi.db` | crate root | production: updaters; Aave update in pure Rust | no pyo3 |
 | **Run artifacts** | `degenbot_runs` | Rust-only | crate root | production: session logging | std-only |
 | **Aave updater** | `degenbot_aave` | `degenbot.aave` | `run_aave_backfill` over a `degenbot_db::AaveUpdaterDb` handle + a `BackfillSpec` | (i) a `cargo add degenbot` consumer opens `degenbot::db::AaveUpdaterDb` and runs `run_aave_backfill` over a `BackfillSpec`, updating with no Python | no pyo3; the handle owns the write connection, the writer locks it internally |
-| **Standalone pool updater** | `degenbot_pool_updater` | Rust-only | crate root | production: Aave-shaped update in pure Rust | foundation-resident (W4) |
+| **Standalone pool updater** | `degenbot_pool_updater` | Rust-only | `run_pool_backfill` over a `degenbot_db::PoolUpdaterDb` handle + a `PoolBackfillSpec` | (i) a `cargo add degenbot` consumer opens `degenbot::db::PoolUpdaterDb` and runs `run_pool_backfill` over a `PoolBackfillSpec`, advancing every active exchange with no Python | foundation-resident (W4); the handle owns the write connection, the writer locks it internally |
 | **Fork management** | `degenbot_fork` | `degenbot._ffi.fork` | crate root | production: fork lanes | no pyo3 |
 | **External command executor** | `degenbot_executor` | `degenbot._ffi.executor` | crate root | production: strategy `CmdExecutorAdapter` | no pyo3 |
 | **Price feeds** | `degenbot_price` | `degenbot._ffi.price` | crate root | production: engine pricing | no pyo3 |

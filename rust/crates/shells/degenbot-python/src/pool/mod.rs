@@ -204,8 +204,10 @@ fn run_pool_update_injected(
     verify_all_interval: Option<u64>,
     verify_all_at_completion: bool,
 ) -> Result<UpdateReport, RunError> {
+    let (handle, _state) =
+        degenbot_db::PoolUpdaterDb::open(database_path).map_err(RunError::from)?;
     run::run_pool_update(
-        database_path,
+        &handle,
         chain_id,
         to_block,
         chunk_size,

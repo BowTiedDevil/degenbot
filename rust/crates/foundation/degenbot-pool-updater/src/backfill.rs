@@ -27,8 +27,14 @@
 //! endpoint serving another chain is refused before any chain-local evidence is
 //! fetched and no chunk pays its own chain observation.
 //!
-//! This driver IS the pool updater's chunk loop. The public entry points
-//! ([`crate::run::run_pool_update`] / `run_pool_update_on_db`) state one
+//! The driver writes through the run's [`PoolUpdaterDb`] handle and never
+//! through a connection of its own: [`PoolBackfillWriter`] borrows that handle
+//! for the run's lifetime and takes its lock inside acquisition, each chunk
+//! commit, and the terminal stop, so no lock, connection, or transaction here
+//! crosses an RPC.
+//!
+//! This driver IS the pool updater's chunk loop. The public entry point
+//! ([`crate::run::run_pool_update`]) states one
 //! [`PoolBackfillSpec`] and map this driver's report onto their own report
 //! shape; the relational apply it persists through
 //! ([`crate::run::apply_chunk_relations`]) is the one the replay goldens
@@ -49,7 +55,7 @@ use degenbot_db::sync::{
     PoolChunkEvidence, PoolCursor, PreviewGuard, ProjectionFamily, ProjectionId,
     ProjectionWriterGuard, RunOutcome, RunRecord, RunRegistry, RunStart, StopReason, SyncError,
 };
-use degenbot_db::{DbError, DegenbotDb};
+use degenbot_db::{DbError, PoolUpdaterDb};
 use degenbot_rpc::block_target::{
     observe_target_ceiling, resolve_target, BlockTargetError, BlockTargetRequest, ResolvedTarget,
     TargetObservations,
@@ -176,16 +182,22 @@ impl From<DbError> for PoolBackfillError {
     }
 }
 
-/// Run one forward-only pool backfill over an already-open handle. The sync entry
-/// point: the driver blocks on the process-wide shared runtime for its RPC
+/// Run one forward-only pool backfill over the run's own write handle. The sync
+/// entry point: the driver blocks on the process-wide shared runtime for its RPC
 /// phases, so it MUST NOT be called from within any tokio runtime context (the
 /// same constraint every pool entry point carries).
+///
+/// [`PoolUpdaterDb`] is the run's write authority: it owns the ONE connection
+/// the run's reads and its chunk commits use, and [`PoolBackfillWriter`] takes
+/// that connection's lock inside acquisition, each chunk commit, and the
+/// terminal stop. Nothing here holds a lock, a connection, or a transaction
+/// across an RPC.
 ///
 /// # Errors
 ///
 /// See [`PoolBackfillError`].
-pub fn run_pool_backfill_on_db(
-    db: &DegenbotDb,
+pub fn run_pool_backfill(
+    db: &PoolUpdaterDb<'_>,
     spec: PoolBackfillSpec,
 ) -> Result<PoolBackfillReport, PoolBackfillError> {
     if spec.chunk_size == 0 || spec.max_block_range == 0 {
@@ -198,14 +210,15 @@ pub fn run_pool_backfill_on_db(
     drive(db, specs, spec)
 }
 
-/// The driver body of [`run_pool_backfill_on_db`].
+/// The driver body of [`run_pool_backfill`].
 ///
 /// No database guard is held across an RPC: the preview and the fetch phases run
-/// with no connection, the read pass drops the guard it takes, and the chunk's
-/// commit takes its own synchronous window.
+/// with no lock, the read pass takes the handle's lock only inside short
+/// synchronous read windows, and the chunk's commit takes its own synchronous
+/// window.
 #[expect(clippy::too_many_lines)]
 fn drive(
-    db: &DegenbotDb,
+    db: &PoolUpdaterDb<'_>,
     specs: Vec<ExchangeSpec>,
     spec: PoolBackfillSpec,
 ) -> Result<PoolBackfillReport, PoolBackfillError> {
@@ -227,11 +240,11 @@ fn drive(
         .main_database_file()
         .ok_or_else(|| PoolBackfillError::from(no_database()))?;
     let rt = get_runtime();
-    let registry = RunRegistry::new(&database)?;
+    let registry = RunRegistry::new(database)?;
     let request = RequestIdentity::new(target_text.as_deref());
     let projections = specs
         .iter()
-        .map(|exchange| ProjectionId::pool_exchange(&database, chain_id, exchange.id))
+        .map(|exchange| ProjectionId::pool_exchange(database, chain_id, exchange.id))
         .collect::<Result<Vec<_>, _>>()?;
 
     // ADR-111 D2: the advisory preview, taken BEFORE any fence is held. A numeric
@@ -243,7 +256,7 @@ fn drive(
         Err(error) => {
             return Err(record_preview_refusal(
                 db,
-                &database,
+                database,
                 &registry,
                 &projections,
                 chain_id,
@@ -274,7 +287,7 @@ fn drive(
     }
     let selected_projections = selected
         .iter()
-        .map(|exchange| ProjectionId::pool_exchange(&database, chain_id, exchange.id))
+        .map(|exchange| ProjectionId::pool_exchange(database, chain_id, exchange.id))
         .collect::<Result<Vec<_>, _>>()?;
     let previous = previous_records(db, &registry, &selected_projections)?;
     let pending_action_resolved = previous
@@ -284,7 +297,7 @@ fn drive(
         if let Err(error) = eligibility(&provider, target, preview) {
             return Err(record_preview_refusal(
                 db,
-                &database,
+                database,
                 &registry,
                 &projections,
                 chain_id,
@@ -295,22 +308,19 @@ fn drive(
         }
     }
 
-    let guard = ProjectionWriterGuard::acquire(&database, &selected_projections)?;
-    let mut writer = {
-        let mut conn = db.lock();
-        PoolBackfillWriter::acquire(
-            &mut conn,
-            &registry,
-            guard,
-            &RunStart {
-                mode: Mode::Backfill,
-                target_spec: Some(request.target_spec.clone()),
-                family: Some(request.family.clone()),
-                pending_action_resolved,
-                now_ms,
-            },
-        )?
-    };
+    let guard = ProjectionWriterGuard::acquire(database, &selected_projections)?;
+    let mut writer = PoolBackfillWriter::acquire(
+        db,
+        &registry,
+        guard,
+        &RunStart {
+            mode: Mode::Backfill,
+            target_spec: Some(request.target_spec.clone()),
+            family: Some(request.family.clone()),
+            pending_action_resolved,
+            now_ms,
+        },
+    )?;
 
     let alloy_provider = Arc::new(AlloyProvider::from_provider(Arc::clone(&provider)));
     let fetcher = LogFetcher::new(Arc::clone(&alloy_provider), max_block_range);
@@ -338,10 +348,7 @@ fn drive(
         Err(error) => stop_reason(error),
     };
     let last_error = outcome.as_ref().err().map(ToString::to_string);
-    let stopped = {
-        let mut conn = db.lock();
-        writer.stop(&mut conn, RunOutcome { reason, last_error }, flow.now_ms())
-    };
+    let stopped = writer.stop(RunOutcome { reason, last_error }, flow.now_ms());
     terminal_exit(outcome, stopped, chain_id)
 }
 
@@ -355,7 +362,7 @@ fn no_database() -> RunError {
 /// One run's flow: the chunk loop, its cursor classification, and the clock its
 /// registry writes are stated against.
 struct BackfillFlow<'a> {
-    db: &'a DegenbotDb,
+    db: &'a PoolUpdaterDb<'a>,
     /// The provider the target API resolves over.
     provider: &'a Arc<dyn Provider<Ethereum>>,
     alloy_provider: &'a Arc<AlloyProvider>,
@@ -603,10 +610,10 @@ impl BackfillFlow<'_> {
         }
 
         let mut applied = None;
-        let mut conn = self.db.lock();
+        // The window the capability owns: `commit_with` takes the handle's lock,
+        // opens the chunk's transaction, and releases both before it returns.
         let lock_started = Instant::now();
         let outcome = writer.chunk(evidence)?.commit_with(
-            &mut conn,
             |apply| {
                 applied = Some(apply_chunk_relations(
                     apply,
@@ -620,7 +627,6 @@ impl BackfillFlow<'_> {
             self.now_ms(),
         );
         let write_lock_hold_time = lock_started.elapsed();
-        drop(conn);
 
         let applied = match outcome {
             Ok(_) => applied.ok_or_else(|| PoolBackfillError::from(no_applied_report()))?,
@@ -884,14 +890,13 @@ impl RequestIdentity {
 }
 
 fn previous_records(
-    db: &DegenbotDb,
+    db: &PoolUpdaterDb<'_>,
     registry: &RunRegistry,
     projections: &[ProjectionId],
 ) -> Result<Vec<Option<RunRecord>>, SyncError> {
-    let conn = db.lock();
     projections
         .iter()
-        .map(|projection| registry.load(&conn, projection))
+        .map(|projection| db.run_record(registry, projection))
         .collect()
 }
 
@@ -932,7 +937,7 @@ fn eligibility(
 /// refusal, so no exchange is left suggesting an untouched healthy run.
 #[expect(clippy::too_many_arguments)]
 fn record_preview_refusal(
-    db: &DegenbotDb,
+    db: &PoolUpdaterDb<'_>,
     database: &Path,
     registry: &RunRegistry,
     projections: &[ProjectionId],
@@ -957,9 +962,7 @@ fn record_preview_refusal(
             })
             .collect();
         let guard = PreviewGuard::acquire(database, projections)?;
-        let mut conn = db.lock();
-        registry
-            .record_diagnostics(&mut conn, &guard, &writes)
+        db.record_diagnostics(registry, &guard, &writes)
             .map(|_records| ())
     });
     if let Err(bookkeeping) = recorded {
@@ -1077,6 +1080,7 @@ mod tests {
     use alloy::rpc::client::ClientBuilder;
     use alloy::transports::mock::{Asserter, MockTransport};
     use degenbot_db::sync::{Lifecycle, RunOutcome, RunRegistry, TerminalDisposition};
+    use degenbot_db::DegenbotDb;
     use tempfile::TempDir;
 
     use crate::run::NoProgress;
@@ -1186,13 +1190,14 @@ mod tests {
     fn an_all_covered_run_reads_no_ceiling_and_records_its_clean_outcome() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("all-covered.db");
-        let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
-        let exchange = db
+        let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
+        let (storage, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+        let exchange = storage
             .upsert_exchange(CHAIN, "uniswap_v2", Address::repeat_byte(0xf1), None)
             .unwrap();
-        db.set_exchange_active(exchange.id, true).unwrap();
+        storage.set_exchange_active(exchange.id, true).unwrap();
         {
-            let conn = db.lock();
+            let conn = storage.lock();
             conn.execute(
                 "UPDATE exchanges SET last_update_block = 10, cursor_origin = 'forward' \
                  WHERE id = ?1",
@@ -1205,9 +1210,8 @@ mod tests {
         let mut writer = {
             let guard =
                 ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection)).unwrap();
-            let mut conn = db.lock();
             PoolBackfillWriter::acquire(
-                &mut conn,
+                &db,
                 &registry,
                 guard,
                 &RunStart {
@@ -1267,24 +1271,17 @@ mod tests {
             asserter.requests().len()
         );
 
-        let stopped = {
-            let mut conn = db.lock();
-            writer
-                .stop(
-                    &mut conn,
-                    RunOutcome {
-                        reason: report.outcome,
-                        last_error: None,
-                    },
-                    2_000,
-                )
-                .unwrap()
-        };
+        let stopped = writer
+            .stop(
+                RunOutcome {
+                    reason: report.outcome,
+                    last_error: None,
+                },
+                2_000,
+            )
+            .unwrap();
         assert_eq!(stopped.len(), 1);
-        let record = {
-            let conn = db.lock();
-            registry.load(&conn, &projection).unwrap().unwrap()
-        };
+        let record = db.run_record(&registry, &projection).unwrap().unwrap();
         assert_eq!(record.stop_reason, Some(StopReason::AlreadyAdvanced));
         assert_eq!(record.lifecycle, Lifecycle::Stopped);
         assert_eq!(record.disposition, TerminalDisposition::Clean);

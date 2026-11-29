@@ -16,6 +16,7 @@ use tempfile::TempDir;
 use super::{
     run_pool_chunk, PoolBackfillWriter, PoolChunkApply, PoolChunkError, PoolChunkEvidence,
 };
+use crate::pool_updater::PoolUpdaterDb;
 use crate::sync::backfill::BackfillCommitError;
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
 use crate::sync::lifecycle::{CursorOrigin, Lifecycle, Mode, StopReason};
@@ -47,12 +48,20 @@ fn market(db: &Path, market_id: i64) -> ProjectionId {
     ProjectionId::aave_market(db, market_id).unwrap()
 }
 
-fn fresh(dir: &Path) -> (PathBuf, Connection) {
+/// The run's own write handle, plus a second connection the assertions read
+/// through: the handle is the only door to the writer, so a test that needs the
+/// committed state reads it the way an operator's read-only handle would.
+fn fresh(dir: &Path) -> (PathBuf, PoolUpdaterDb<'static>, Connection) {
     let path = dir.join("degenbot.db");
     crate::create_new_database(&path).unwrap();
+    let (handle, _state) = PoolUpdaterDb::open(&path).unwrap();
+    handle
+        .lock()
+        .execute_batch("PRAGMA foreign_keys=ON")
+        .unwrap();
     let conn = Connection::open(&path).unwrap();
     conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-    (path, conn)
+    (path, handle, conn)
 }
 
 fn insert_exchange(
@@ -102,15 +111,15 @@ fn registry(db: &Path) -> RunRegistry {
     RunRegistry::new(db).unwrap()
 }
 
-fn acquire(
-    conn: &mut Connection,
+fn acquire<'db>(
+    handle: &'db PoolUpdaterDb<'db>,
     registry: &RunRegistry,
-    db: &Path,
+    database: &Path,
     scopes: &[ProjectionId],
     now_ms: i64,
-) -> PoolBackfillWriter {
-    let guard = ProjectionWriterGuard::acquire(db, scopes).unwrap();
-    PoolBackfillWriter::acquire(conn, registry, guard, &request(now_ms)).unwrap()
+) -> PoolBackfillWriter<'db> {
+    let guard = ProjectionWriterGuard::acquire(database, scopes).unwrap();
+    PoolBackfillWriter::acquire(handle, registry, guard, &request(now_ms)).unwrap()
 }
 
 fn exchange_row(conn: &Connection, exchange_id: i64) -> (i64, Option<i64>, Option<String>) {
@@ -196,13 +205,13 @@ fn keys(scopes: &[super::PoolScope]) -> Vec<String> {
 #[test]
 fn mixed_initial_heights_commit_to_one_common_end() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     forward(&conn, 2, 5_000);
     let registry = registry(&db);
 
     let mut writer = acquire(
-        &mut conn,
+        &handle,
         &registry,
         &db,
         &[exchange(&db, 1), exchange(&db, 2)],
@@ -225,7 +234,6 @@ fn mixed_initial_heights_commit_to_one_common_end() {
         )
         .unwrap()
         .commit(
-            &mut conn,
             |apply| {
                 apply_token(raw(apply), 1);
                 Ok(())
@@ -283,15 +291,15 @@ fn mixed_initial_heights_commit_to_one_common_end() {
 #[test]
 fn a_cold_boot_exchange_starts_at_block_one_and_commits_forward() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     let registry = registry(&db);
-    let mut writer = acquire(&mut conn, &registry, &db, &[exchange(&db, 1)], 1_000);
+    let mut writer = acquire(&handle, &registry, &db, &[exchange(&db, 1)], 1_000);
 
     writer
         .chunk(PoolChunkEvidence::new(10).starting(exchange(&db, 1), 1))
         .unwrap()
-        .commit(&mut conn, |_apply| Ok(()), 1_100)
+        .commit(|_apply| Ok(()), 1_100)
         .unwrap();
 
     assert_eq!(
@@ -307,12 +315,12 @@ fn a_cold_boot_exchange_starts_at_block_one_and_commits_forward() {
 #[test]
 fn an_empty_relational_apply_still_advances_every_cursor() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     forward(&conn, 2, 900);
     let registry = registry(&db);
     let mut writer = acquire(
-        &mut conn,
+        &handle,
         &registry,
         &db,
         &[exchange(&db, 2), exchange(&db, 1)],
@@ -326,7 +334,7 @@ fn an_empty_relational_apply_still_advances_every_cursor() {
                 .starting(exchange(&db, 2), 901),
         )
         .unwrap()
-        .commit(&mut conn, |_apply| Ok(()), 1_500)
+        .commit(|_apply| Ok(()), 1_500)
         .unwrap();
 
     assert_eq!(committed.records().len(), 2);
@@ -337,12 +345,12 @@ fn an_empty_relational_apply_still_advances_every_cursor() {
 #[test]
 fn a_moved_per_scope_mirror_refuses_before_the_apply() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     forward(&conn, 2, 5_000);
     let registry = registry(&db);
     let mut writer = acquire(
-        &mut conn,
+        &handle,
         &registry,
         &db,
         &[exchange(&db, 1), exchange(&db, 2)],
@@ -366,7 +374,6 @@ fn a_moved_per_scope_mirror_refuses_before_the_apply() {
 
     let error = chunk
         .commit(
-            &mut conn,
             |_apply| {
                 applied.set(true);
                 Ok(())
@@ -396,12 +403,12 @@ fn a_moved_per_scope_mirror_refuses_before_the_apply() {
 #[test]
 fn a_mirror_moved_during_the_apply_rolls_back_every_exchange() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     cold_boot(&conn, 2);
     let registry = registry(&db);
     let mut writer = acquire(
-        &mut conn,
+        &handle,
         &registry,
         &db,
         &[exchange(&db, 1), exchange(&db, 2)],
@@ -418,7 +425,6 @@ fn a_mirror_moved_during_the_apply_rolls_back_every_exchange() {
 
     let error = chunk
         .commit(
-            &mut conn,
             |apply| {
                 apply_token(raw(apply), 3);
                 raw(apply)
@@ -448,12 +454,12 @@ fn a_mirror_moved_during_the_apply_rolls_back_every_exchange() {
 #[test]
 fn a_superseded_run_identity_rolls_back_without_applying() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     cold_boot(&conn, 2);
     let registry = registry(&db);
     let mut writer = acquire(
-        &mut conn,
+        &handle,
         &registry,
         &db,
         &[exchange(&db, 1), exchange(&db, 2)],
@@ -477,7 +483,6 @@ fn a_superseded_run_identity_rolls_back_without_applying() {
 
     let error = chunk
         .commit(
-            &mut conn,
             |_apply| {
                 applied.set(true);
                 Ok(())
@@ -497,12 +502,12 @@ fn a_superseded_run_identity_rolls_back_without_applying() {
 #[test]
 fn a_replaced_fence_in_one_scope_rolls_back_every_exchange() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     cold_boot(&conn, 2);
     let registry = registry(&db);
     let mut writer = acquire(
-        &mut conn,
+        &handle,
         &registry,
         &db,
         &[exchange(&db, 1), exchange(&db, 2)],
@@ -528,7 +533,6 @@ fn a_replaced_fence_in_one_scope_rolls_back_every_exchange() {
 
     let error = chunk
         .commit(
-            &mut conn,
             |_apply| {
                 applied.set(true);
                 Ok(())
@@ -548,12 +552,12 @@ fn a_replaced_fence_in_one_scope_rolls_back_every_exchange() {
 #[test]
 fn a_fence_replaced_during_the_apply_rolls_back_every_exchange() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     cold_boot(&conn, 2);
     let registry = registry(&db);
     let mut writer = acquire(
-        &mut conn,
+        &handle,
         &registry,
         &db,
         &[exchange(&db, 1), exchange(&db, 2)],
@@ -571,7 +575,6 @@ fn a_fence_replaced_during_the_apply_rolls_back_every_exchange() {
 
     let error = chunk
         .commit(
-            &mut conn,
             |apply| {
                 apply_token(raw(apply), 8);
                 std::fs::remove_file(&path).unwrap();
@@ -597,12 +600,12 @@ fn a_fence_replaced_during_the_apply_rolls_back_every_exchange() {
 #[test]
 fn one_exchange_marker_move_rolls_back_every_exchange() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     forward(&conn, 2, 5_000);
     let registry = registry(&db);
     let mut writer = acquire(
-        &mut conn,
+        &handle,
         &registry,
         &db,
         &[exchange(&db, 1), exchange(&db, 2)],
@@ -625,7 +628,6 @@ fn one_exchange_marker_move_rolls_back_every_exchange() {
 
     let error = chunk
         .commit(
-            &mut conn,
             |_apply| {
                 applied.set(true);
                 Ok(())
@@ -654,12 +656,12 @@ fn one_exchange_marker_move_rolls_back_every_exchange() {
 #[test]
 fn a_marker_moved_during_the_apply_rolls_back_the_other_exchange() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     forward(&conn, 2, 4_000);
     let registry = registry(&db);
     let mut writer = acquire(
-        &mut conn,
+        &handle,
         &registry,
         &db,
         &[exchange(&db, 1), exchange(&db, 2)],
@@ -676,7 +678,6 @@ fn a_marker_moved_during_the_apply_rolls_back_the_other_exchange() {
 
     let error = chunk
         .commit(
-            &mut conn,
             |apply| {
                 apply_token(raw(apply), 9);
                 raw(apply)
@@ -702,12 +703,12 @@ fn a_marker_moved_during_the_apply_rolls_back_the_other_exchange() {
 #[test]
 fn a_multi_scope_stop_finishes_every_record_and_releases_every_fence() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     cold_boot(&conn, 2);
     let registry = registry(&db);
     let mut writer = acquire(
-        &mut conn,
+        &handle,
         &registry,
         &db,
         &[exchange(&db, 1), exchange(&db, 2)],
@@ -720,12 +721,11 @@ fn a_multi_scope_stop_finishes_every_record_and_releases_every_fence() {
                 .starting(exchange(&db, 2), 1),
         )
         .unwrap()
-        .commit(&mut conn, |_apply| Ok(()), 1_500)
+        .commit(|_apply| Ok(()), 1_500)
         .unwrap();
 
     let records = writer
         .stop(
-            &mut conn,
             RunOutcome {
                 reason: StopReason::TargetComplete,
                 last_error: None,
@@ -766,7 +766,7 @@ fn a_multi_scope_stop_finishes_every_record_and_releases_every_fence() {
 #[test]
 fn a_sorted_guard_dedups_the_scopes_it_holds() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     cold_boot(&conn, 2);
     let registry = registry(&db);
@@ -776,7 +776,7 @@ fn a_sorted_guard_dedups_the_scopes_it_holds() {
     )
     .unwrap();
 
-    let writer = PoolBackfillWriter::acquire(&mut conn, &registry, guard, &request(1_000)).unwrap();
+    let writer = PoolBackfillWriter::acquire(&handle, &registry, guard, &request(1_000)).unwrap();
 
     assert_eq!(
         keys(writer.scopes()),
@@ -792,7 +792,7 @@ fn a_sorted_guard_dedups_the_scopes_it_holds() {
 #[test]
 fn missing_and_duplicate_scope_updates_are_scope_shape_refusals() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, _handle, mut conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     cold_boot(&conn, 2);
     let registry = registry(&db);
@@ -864,13 +864,13 @@ fn missing_and_duplicate_scope_updates_are_scope_shape_refusals() {
 #[test]
 fn a_guard_with_foreign_or_mixed_chain_scopes_is_refused() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     let registry = registry(&db);
 
     let guard = ProjectionWriterGuard::acquire(&db, &[market(&db, 1)]).unwrap();
     let foreign =
-        PoolBackfillWriter::acquire(&mut conn, &registry, guard, &request(1_000)).unwrap_err();
+        PoolBackfillWriter::acquire(&handle, &registry, guard, &request(1_000)).unwrap_err();
     assert!(
         matches!(foreign, SyncError::ScopeShape { .. }),
         "got {foreign:?}"
@@ -880,7 +880,7 @@ fn a_guard_with_foreign_or_mixed_chain_scopes_is_refused() {
     let five = ProjectionId::pool_exchange(&db, 5, 2).unwrap();
     let guard = ProjectionWriterGuard::acquire(&db, &[one, five]).unwrap();
     let mixed =
-        PoolBackfillWriter::acquire(&mut conn, &registry, guard, &request(1_000)).unwrap_err();
+        PoolBackfillWriter::acquire(&handle, &registry, guard, &request(1_000)).unwrap_err();
     assert!(
         matches!(mixed, SyncError::ScopeShape { .. }),
         "one run drives one chain, got {mixed:?}"
@@ -895,13 +895,13 @@ fn a_guard_with_foreign_or_mixed_chain_scopes_is_refused() {
 #[test]
 fn an_exchange_row_on_another_chain_refuses_acquisition() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     insert_exchange(&conn, 1, 5, None, Some(CursorOrigin::ColdBoot));
     let registry = registry(&db);
     let guard = ProjectionWriterGuard::acquire(&db, &[exchange(&db, 1)]).unwrap();
 
     let error =
-        PoolBackfillWriter::acquire(&mut conn, &registry, guard, &request(1_000)).unwrap_err();
+        PoolBackfillWriter::acquire(&handle, &registry, guard, &request(1_000)).unwrap_err();
 
     assert!(
         matches!(
@@ -917,12 +917,12 @@ fn an_exchange_row_on_another_chain_refuses_acquisition() {
 #[test]
 fn a_missing_exchange_row_rolls_back_the_admission() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     let registry = registry(&db);
     let guard = ProjectionWriterGuard::acquire(&db, &[exchange(&db, 9)]).unwrap();
 
     let error =
-        PoolBackfillWriter::acquire(&mut conn, &registry, guard, &request(1_000)).unwrap_err();
+        PoolBackfillWriter::acquire(&handle, &registry, guard, &request(1_000)).unwrap_err();
 
     assert!(
         matches!(error, SyncError::Db(DbError::MissingRow(_))),
@@ -938,10 +938,10 @@ fn a_missing_exchange_row_rolls_back_the_admission() {
 #[test]
 fn an_unresumable_origin_refuses_toward_a_reset() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     insert_exchange(&conn, 1, chain_column(), None, None);
     let registry = registry(&db);
-    let mut writer = acquire(&mut conn, &registry, &db, &[exchange(&db, 1)], 1_000);
+    let mut writer = acquire(&handle, &registry, &db, &[exchange(&db, 1)], 1_000);
     assert_eq!(
         writer.cursor(&exchange(&db, 1)).unwrap().origin(),
         CursorOrigin::Unknown,
@@ -969,7 +969,7 @@ fn an_unresumable_origin_refuses_toward_a_reset() {
 #[test]
 fn a_continuous_origin_is_a_mode_mismatch() {
     let dir = TempDir::new().unwrap();
-    let (db, _conn) = fresh(dir.path());
+    let (db, _handle, _conn) = fresh(dir.path());
     let scope = super::PoolScope {
         projection: exchange(&db, 1),
         cursor: super::PoolCursor {
@@ -998,7 +998,7 @@ fn a_continuous_origin_is_a_mode_mismatch() {
 #[test]
 fn malformed_markers_fail_closed() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     insert_exchange(
         &conn,
         1,
@@ -1007,7 +1007,7 @@ fn malformed_markers_fail_closed() {
         Some(CursorOrigin::ColdBoot),
     );
     let store = registry(&db);
-    let mut writer = acquire(&mut conn, &store, &db, &[exchange(&db, 1)], 1_000);
+    let mut writer = acquire(&handle, &store, &db, &[exchange(&db, 1)], 1_000);
 
     let stamped = writer
         .chunk(PoolChunkEvidence::new(100).starting(exchange(&db, 1), 1))
@@ -1028,10 +1028,10 @@ fn malformed_markers_fail_closed() {
     );
 
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     insert_exchange(&conn, 1, chain_column(), None, Some(CursorOrigin::Forward));
     let store = registry(&db);
-    let mut writer = acquire(&mut conn, &store, &db, &[exchange(&db, 1)], 1_000);
+    let mut writer = acquire(&handle, &store, &db, &[exchange(&db, 1)], 1_000);
     let missing = writer
         .chunk(PoolChunkEvidence::new(100).starting(exchange(&db, 1), 1))
         .unwrap_err();
@@ -1050,7 +1050,7 @@ fn malformed_markers_fail_closed() {
 #[test]
 fn a_negative_marker_is_malformed_instead_of_clamped() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     insert_exchange(
         &conn,
         1,
@@ -1062,7 +1062,7 @@ fn a_negative_marker_is_malformed_instead_of_clamped() {
     let guard = ProjectionWriterGuard::acquire(&db, &[exchange(&db, 1)]).unwrap();
 
     let error =
-        PoolBackfillWriter::acquire(&mut conn, &registry, guard, &request(1_000)).unwrap_err();
+        PoolBackfillWriter::acquire(&handle, &registry, guard, &request(1_000)).unwrap_err();
 
     assert!(
         matches!(
@@ -1078,14 +1078,14 @@ fn a_negative_marker_is_malformed_instead_of_clamped() {
 #[test]
 fn a_continuous_request_is_refused_by_the_pool_capability() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     let registry = registry(&db);
     let guard = ProjectionWriterGuard::acquire(&db, &[exchange(&db, 1)]).unwrap();
     let mut continuous = request(1_000);
     continuous.mode = Mode::Continuous;
 
-    let error = PoolBackfillWriter::acquire(&mut conn, &registry, guard, &continuous).unwrap_err();
+    let error = PoolBackfillWriter::acquire(&handle, &registry, guard, &continuous).unwrap_err();
 
     assert!(matches!(
         error,
@@ -1100,11 +1100,11 @@ fn a_continuous_request_is_refused_by_the_pool_capability() {
 #[test]
 fn an_overlapping_acquisition_refuses_the_whole_guard_and_leaks_no_fence() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     cold_boot(&conn, 2);
     let registry = registry(&db);
-    let _second = acquire(&mut conn, &registry, &db, &[exchange(&db, 2)], 1_000);
+    let _second = acquire(&handle, &registry, &db, &[exchange(&db, 2)], 1_000);
 
     let refused = ProjectionWriterGuard::acquire_with_retry(
         &db,
@@ -1134,22 +1134,22 @@ fn an_overlapping_acquisition_refuses_the_whole_guard_and_leaks_no_fence() {
 #[test]
 fn disjoint_pool_runs_proceed_independently() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     forward(&conn, 2, 7_000);
     let registry = registry(&db);
-    let mut first = acquire(&mut conn, &registry, &db, &[exchange(&db, 1)], 1_000);
-    let mut second = acquire(&mut conn, &registry, &db, &[exchange(&db, 2)], 1_100);
+    let mut first = acquire(&handle, &registry, &db, &[exchange(&db, 1)], 1_000);
+    let mut second = acquire(&handle, &registry, &db, &[exchange(&db, 2)], 1_100);
 
     first
         .chunk(PoolChunkEvidence::new(20).starting(exchange(&db, 1), 1))
         .unwrap()
-        .commit(&mut conn, |_apply| Ok(()), 1_500)
+        .commit(|_apply| Ok(()), 1_500)
         .unwrap();
     second
         .chunk(PoolChunkEvidence::new(7_010).starting(exchange(&db, 2), 7_001))
         .unwrap()
-        .commit(&mut conn, |_apply| Ok(()), 1_600)
+        .commit(|_apply| Ok(()), 1_600)
         .unwrap();
 
     assert_eq!(exchange_row(&conn, 1).1, Some(20));
@@ -1164,12 +1164,12 @@ fn disjoint_pool_runs_proceed_independently() {
 #[test]
 fn a_second_chunk_resumes_every_scope_from_the_committed_marker() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     forward(&conn, 2, 50);
     let registry = registry(&db);
     let mut writer = acquire(
-        &mut conn,
+        &handle,
         &registry,
         &db,
         &[exchange(&db, 1), exchange(&db, 2)],
@@ -1183,7 +1183,7 @@ fn a_second_chunk_resumes_every_scope_from_the_committed_marker() {
                 .starting(exchange(&db, 2), 51),
         )
         .unwrap()
-        .commit(&mut conn, |_apply| Ok(()), 1_100)
+        .commit(|_apply| Ok(()), 1_100)
         .unwrap();
     assert_eq!(writer.cursor(&exchange(&db, 1)).unwrap().height(), Some(60));
 
@@ -1195,7 +1195,7 @@ fn a_second_chunk_resumes_every_scope_from_the_committed_marker() {
         )
         .unwrap();
 
-    resumed.commit(&mut conn, |_apply| Ok(()), 1_200).unwrap();
+    resumed.commit(|_apply| Ok(()), 1_200).unwrap();
 
     assert_eq!(exchange_row(&conn, 1).1, Some(70));
     assert_eq!(exchange_row(&conn, 2).1, Some(70));
@@ -1209,12 +1209,12 @@ fn a_second_chunk_resumes_every_scope_from_the_committed_marker() {
 #[test]
 fn a_pool_chunk_names_each_scope_exactly_once() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     cold_boot(&conn, 2);
     let registry = registry(&db);
     let mut writer = acquire(
-        &mut conn,
+        &handle,
         &registry,
         &db,
         &[exchange(&db, 1), exchange(&db, 2)],
@@ -1248,12 +1248,12 @@ fn a_pool_chunk_names_each_scope_exactly_once() {
 #[test]
 fn every_scope_is_validated_forward_from_its_own_cursor() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     forward(&conn, 1, 1_000);
     forward(&conn, 2, 5_000);
     let registry = registry(&db);
     let mut writer = acquire(
-        &mut conn,
+        &handle,
         &registry,
         &db,
         &[exchange(&db, 1), exchange(&db, 2)],
@@ -1323,10 +1323,10 @@ fn every_scope_is_validated_forward_from_its_own_cursor() {
 #[test]
 fn a_terminal_below_a_scopes_first_block_is_refused() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     let registry = registry(&db);
-    let mut writer = acquire(&mut conn, &registry, &db, &[exchange(&db, 1)], 1_000);
+    let mut writer = acquire(&handle, &registry, &db, &[exchange(&db, 1)], 1_000);
 
     let error = writer
         .chunk(PoolChunkEvidence::new(50).starting(exchange(&db, 1), 100))
@@ -1347,7 +1347,7 @@ fn a_terminal_below_a_scopes_first_block_is_refused() {
 #[test]
 fn acquisition_drops_a_stale_hash_from_the_pool_mirror() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     forward(&conn, 1, 130);
     conn.execute(
         "INSERT INTO updater_run_registry (projection_key, database_identity, lifecycle, \
@@ -1360,7 +1360,7 @@ fn acquisition_drops_a_stale_hash_from_the_pool_mirror() {
     .unwrap();
     let registry = registry(&db);
 
-    let writer = acquire(&mut conn, &registry, &db, &[exchange(&db, 1)], 1_000);
+    let writer = acquire(&handle, &registry, &db, &[exchange(&db, 1)], 1_000);
 
     let mirrored = record(&registry, &conn, &db, &exchange(&db, 1));
     assert_eq!(mirrored.cursor, Some(130), "the mirror follows the row");
@@ -1378,7 +1378,7 @@ fn acquisition_drops_a_stale_hash_from_the_pool_mirror() {
 #[test]
 fn acquisition_mirrors_a_null_marker_as_no_position() {
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     conn.execute(
         "INSERT INTO updater_run_registry (projection_key, database_identity, lifecycle, \
@@ -1391,7 +1391,7 @@ fn acquisition_mirrors_a_null_marker_as_no_position() {
     .unwrap();
     let registry = registry(&db);
 
-    let mut writer = acquire(&mut conn, &registry, &db, &[exchange(&db, 1)], 1_000);
+    let mut writer = acquire(&handle, &registry, &db, &[exchange(&db, 1)], 1_000);
 
     let mirrored = record(&registry, &conn, &db, &exchange(&db, 1));
     assert_eq!(
@@ -1404,7 +1404,7 @@ fn acquisition_mirrors_a_null_marker_as_no_position() {
     writer
         .chunk(PoolChunkEvidence::new(10).starting(exchange(&db, 1), 1))
         .unwrap()
-        .commit(&mut conn, |_apply| Ok(()), 1_500)
+        .commit(|_apply| Ok(()), 1_500)
         .unwrap();
     assert_eq!(exchange_row(&conn, 1).1, Some(10));
 }
@@ -1417,12 +1417,12 @@ fn a_typed_apply_refusal_keeps_its_own_error_and_rolls_back_every_exchange() {
     }
 
     let dir = TempDir::new().unwrap();
-    let (db, mut conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
     cold_boot(&conn, 2);
     let registry = registry(&db);
     let mut writer = acquire(
-        &mut conn,
+        &handle,
         &registry,
         &db,
         &[exchange(&db, 1), exchange(&db, 2)],
@@ -1438,7 +1438,6 @@ fn a_typed_apply_refusal_keeps_its_own_error_and_rolls_back_every_exchange() {
         )
         .unwrap()
         .commit_with(
-            &mut conn,
             |apply| {
                 apply_token(raw(apply), 1);
                 Err(DriverRefusal::VerificationFailed(810))
@@ -1464,11 +1463,6 @@ fn the_typed_commit_error_states_the_half_that_failed() {
     assert_eq!(sync.to_string(), SyncError::NoScopes.to_string());
 }
 
-fn handle(db: &Path) -> crate::DegenbotDb {
-    let (db, _state) = crate::DegenbotDb::open_for_writes(db).unwrap();
-    db
-}
-
 fn token_rows(conn: &Connection) -> String {
     digest(conn, "SELECT * FROM erc20_tokens ORDER BY id")
 }
@@ -1478,9 +1472,8 @@ const ONE_SCOPE: i64 = 1;
 #[test]
 fn one_scope_chunk_commits_its_rows_and_cursor_together() {
     let dir = TempDir::new().unwrap();
-    let (db, conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, ONE_SCOPE);
-    let handle = handle(&db);
     let projection = exchange(&db, ONE_SCOPE);
 
     let completion = run_pool_chunk(
@@ -1518,9 +1511,8 @@ fn one_scope_chunk_commits_its_rows_and_cursor_together() {
 #[test]
 fn an_empty_chunk_advances_the_cursor_alone() {
     let dir = TempDir::new().unwrap();
-    let (db, conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, ONE_SCOPE);
-    let handle = handle(&db);
     let projection = exchange(&db, ONE_SCOPE);
 
     run_pool_chunk(
@@ -1542,9 +1534,8 @@ fn an_empty_chunk_advances_the_cursor_alone() {
 #[test]
 fn a_refused_apply_rolls_every_row_back_and_records_the_failure() {
     let dir = TempDir::new().unwrap();
-    let (db, conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, ONE_SCOPE);
-    let handle = handle(&db);
     let projection = exchange(&db, ONE_SCOPE);
     let before = exchange_row(&conn, ONE_SCOPE);
     let refusal = DbError::Decode("the driver refused the chunk".to_string());
@@ -1591,9 +1582,8 @@ fn a_refused_apply_rolls_every_row_back_and_records_the_failure() {
 #[test]
 fn a_refused_chunk_validation_records_its_terminal_outcome() {
     let dir = TempDir::new().unwrap();
-    let (db, conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     forward(&conn, ONE_SCOPE, 500);
-    let handle = handle(&db);
     let projection = exchange(&db, ONE_SCOPE);
     let applied = Cell::new(false);
 
@@ -1636,9 +1626,8 @@ fn a_refused_chunk_validation_records_its_terminal_outcome() {
 #[test]
 fn a_second_forward_chunk_runs_after_a_clean_one() {
     let dir = TempDir::new().unwrap();
-    let (db, conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, ONE_SCOPE);
-    let handle = handle(&db);
     let projection = exchange(&db, ONE_SCOPE);
 
     run_pool_chunk(
@@ -1682,7 +1671,7 @@ fn a_second_forward_chunk_runs_after_a_clean_one() {
 #[test]
 fn a_non_file_handle_is_refused_before_any_fence() {
     let dir = TempDir::new().unwrap();
-    let (memory, _state) = crate::DegenbotDb::open_in_memory_for_writes().unwrap();
+    let (memory, _state) = PoolUpdaterDb::open(Path::new(":memory:")).unwrap();
     let projection = exchange(dir.path(), ONE_SCOPE);
 
     let failure = run_pool_chunk(
@@ -1707,9 +1696,8 @@ fn a_non_file_handle_is_refused_before_any_fence() {
 #[test]
 fn a_handle_for_another_database_is_refused() {
     let dir = TempDir::new().unwrap();
-    let (first, conn) = fresh(dir.path());
+    let (_first, handle, conn) = fresh(dir.path());
     cold_boot(&conn, ONE_SCOPE);
-    let handle = handle(&first);
     let other = dir.path().join("other.db");
     crate::create_new_database(&other).unwrap();
     let projection = exchange(&other, ONE_SCOPE);
@@ -1776,9 +1764,8 @@ END";
 #[test]
 fn a_stop_that_finds_a_successor_reports_it_and_leaves_the_chunk_committed() {
     let dir = TempDir::new().unwrap();
-    let (db, conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, ONE_SCOPE);
-    let handle = handle(&db);
     let projection = exchange(&db, ONE_SCOPE);
 
     let failure = run_pool_chunk(
@@ -1821,9 +1808,8 @@ fn a_stop_that_finds_a_successor_reports_it_and_leaves_the_chunk_committed() {
 #[test]
 fn an_apply_that_moves_the_record_rolls_back_and_records_the_failure() {
     let dir = TempDir::new().unwrap();
-    let (db, conn) = fresh(dir.path());
+    let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, ONE_SCOPE);
-    let handle = handle(&db);
     let projection = exchange(&db, ONE_SCOPE);
 
     let failure = run_pool_chunk(

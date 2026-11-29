@@ -2,7 +2,7 @@
 //! pass, the pre-commit gate, and the public `run_pool_update` entry points.
 //!
 //! The chunk loop itself is the forward-only backfill driver
-//! ([`crate::backfill::run_pool_backfill_on_db`], ADR-111): it owns the
+//! ([`crate::backfill::run_pool_backfill`], ADR-111): it owns the
 //! exchange fences, the stored cursor classification, the target's
 //! authoritative observation, and the ONE transaction per chunk that carries
 //! the relational apply, every exchange marker/origin, every registry mirror,
@@ -15,10 +15,9 @@
 //!   upserts + V3/V4 liquidity applies on the caller's transaction,
 //! - [`compute_preverified_liquidity`] and [`verify_precomputed_maps`], the
 //!   read pass and the on-chain-truth gate that runs with no lock held,
-//! - [`run_pool_update`] / [`run_pool_update_on_db`], the provider-injected
-//!   and pre-opened-handle entry points that state one
-//!   [`PoolBackfillSpec`](crate::PoolBackfillSpec) and map the driver's report
-//!   onto [`UpdateReport`].
+//! - [`run_pool_update`], the provider-injected entry point that states one
+//!   [`PoolBackfillSpec`](crate::PoolBackfillSpec) over the run's own write
+//!   handle and maps the driver's report onto [`UpdateReport`].
 //!
 //! # The chunk-atomicity invariants (`docs/architecture/chunk-atomicity.md`)
 //!
@@ -66,7 +65,6 @@
 //! runtime), so the constraint holds.
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -77,7 +75,7 @@ use degenbot_core::errors::ProviderError;
 use degenbot_db::sync::{PoolChunkApply, StopReason, SyncError};
 use degenbot_db::{
     derive_liquidity_delta_from_computed, ComputedLiquidityUpdate, DegenbotDb, LiquidityDelta,
-    LiquidityUpdateEvent, V2PoolRowInput, V3PoolRowInput, V4PoolRowInput,
+    LiquidityUpdateEvent, PoolUpdaterDb, V2PoolRowInput, V3PoolRowInput, V4PoolRowInput,
 };
 use degenbot_rpc::abi::ContractRead;
 use degenbot_rpc::block_target::{BlockTargetError, BlockTargetRequest};
@@ -742,9 +740,10 @@ fn chunk_new_v4_pool_id(
 /// The pre-transaction read pass: compute every in-scope
 /// pool's post-chunk liquidity state BEFORE the chunk `Transaction` opens.
 /// The per-pool map SELECTs (the baseline's in-lock compute) and the per-pool
-/// scope fetches run on the plain guarded connection - a WAL reader takes no
-/// write lock - and the plans come back owned by the caller, so the verify
-/// RPC and the apply's persists run with the write lock free.
+/// scope fetches run through the run handle's typed read doors - each takes the
+/// connection's lock only for its own short synchronous read and drops it, and a
+/// WAL reader takes no write lock - so the plans come back owned by the caller
+/// and the verify RPC and the apply's persists run with the write lock free.
 ///
 /// **The map read is the FULL map.** The per-chunk gate's contract is a
 /// complete map vs chain, so every existing in-scope pool's read is the
@@ -761,14 +760,12 @@ fn chunk_new_v4_pool_id(
 /// Unknown/out-of-scope pools are dropped here (the apply skips them without
 /// re-fetching).
 pub(crate) fn compute_preverified_liquidity(
-    db: &DegenbotDb,
+    db: &PoolUpdaterDb<'_>,
     chain_id: i64,
     chunk_specs: &[ExchangeSpec],
     inputs: &ChunkInputs,
 ) -> Result<PreVerifiedLiquidity, degenbot_db::DbError> {
     let mut preverified = PreVerifiedLiquidity::default();
-    let guard = db.lock();
-    let conn = &*guard;
 
     let mut v3_pools: Vec<(Address, &Vec<LiquidityUpdateEvent>)> =
         inputs.v3_liquidity.iter().map(|(a, e)| (*a, e)).collect();
@@ -801,8 +798,7 @@ pub(crate) fn compute_preverified_liquidity(
             );
             continue;
         }
-        let Some(pool) = DegenbotDb::fetch_pool_by_address_on_conn(conn, *pool_address, chain_id)?
-        else {
+        let Some(pool) = db.pool_by_address(*pool_address, chain_id)? else {
             continue; // unknown pool - the apply skips it without re-fetching
         };
         if !chunk_specs.iter().any(|s| s.id == pool.exchange_id) {
@@ -810,12 +806,7 @@ pub(crate) fn compute_preverified_liquidity(
         }
         // The gate consumes the FULL map: the full-map read + compute, with
         // the delta derived from it in memory.
-        let Some(c) = DegenbotDb::compute_v3_liquidity_update_on_conn(
-            conn,
-            chain_id,
-            &pool_address.to_checksum(None),
-            events,
-        )?
+        let Some(c) = db.v3_liquidity_update(chain_id, &pool_address.to_checksum(None), events)?
         else {
             continue;
         };
@@ -854,13 +845,7 @@ pub(crate) fn compute_preverified_liquidity(
             );
             continue;
         }
-        let Some(c) = DegenbotDb::compute_v4_liquidity_update_on_conn(
-            conn,
-            pool_hash,
-            inputs.pool_manager_chain,
-            events,
-        )?
-        else {
+        let Some(c) = db.v4_liquidity_update(pool_hash, inputs.pool_manager_chain, events)? else {
             continue; // unknown managed pool - the apply skips it too
         };
         let delta = derive_liquidity_delta_from_computed(&c, events);
@@ -1063,8 +1048,10 @@ impl From<crate::backfill::PoolBackfillError> for RunError {
 ///
 /// # Arguments
 ///
-/// - `database_path` — the writeable `DegenbotDb` path (must already be
-///   migrated to the Rust-owned schema; the run does NOT migrate).
+/// - `db` — the run's write handle (`PoolUpdaterDb`): it owns the ONE
+///   connection the run's reads and its chunk commits use, and it names the
+///   file the run advances (already migrated to the Rust-owned schema; the run
+///   does NOT migrate).
 /// - `chain_id` — the chain to advance.
 /// - `to_block` — `Some(n)` to advance to exactly block `n`; `None` for the
 ///   finalized-bounded default target, never the bare tip.
@@ -1097,47 +1084,9 @@ impl From<crate::backfill::PoolBackfillError> for RunError {
 /// rolled back before returning — the committed chunks stay durable). A
 /// `cancel` flag set at a chunk boundary is NOT an error: the returned report
 /// carries [`RunTerminal::Cancelled`] and the progress the run committed.
-#[expect(clippy::too_many_arguments)]
-pub fn run_pool_update(
-    database_path: &Path,
-    chain_id: i64,
-    to_block: Option<u64>,
-    chunk_size: u64,
-    max_block_range: u64,
-    provider: AlloyProvider,
-    cancel: Arc<AtomicBool>,
-    progress: Arc<dyn ProgressSink>,
-    verify_all_interval: Option<u64>,
-    verify_all_at_completion: bool,
-) -> Result<UpdateReport, RunError> {
-    let (db, _schema_state) = DegenbotDb::open_for_writes(database_path)?;
-    run_pool_update_on_db(
-        &db,
-        chain_id,
-        to_block,
-        chunk_size,
-        max_block_range,
-        provider,
-        cancel,
-        progress,
-        verify_all_interval,
-        verify_all_at_completion,
-    )
-}
-
-/// Pre-opened-handle variant of [`run_pool_update`] — behaviorally identical
-/// (same driver, same PRAGMA/open contract minus the open itself). The
-/// statement-ledger golden machinery ([`degenbot_db::sql_ledger::LedgerDb`],
-/// ADR-068 D3) needs to hand the run ITS traced connection, so the driver must
-/// accept a handle it did not open. [`run_pool_update`] opens then delegates
-/// here.
-///
-/// # Errors
-///
-/// Same conditions as [`run_pool_update`].
 #[expect(clippy::too_many_arguments, clippy::needless_pass_by_value)]
-pub fn run_pool_update_on_db(
-    db: &DegenbotDb,
+pub fn run_pool_update(
+    db: &PoolUpdaterDb<'_>,
     chain_id: i64,
     to_block: Option<u64>,
     chunk_size: u64,
@@ -1163,7 +1112,7 @@ pub fn run_pool_update_on_db(
         provider: provider.provider_arc(),
         now_ms: acquisition_ms(),
     };
-    let report = crate::backfill::run_pool_backfill_on_db(db, spec)?;
+    let report = crate::backfill::run_pool_backfill(db, spec)?;
     Ok(update_report(report))
 }
 
@@ -1230,6 +1179,8 @@ pub async fn map_pool_creations(
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use crate::fetch::decode_pool_created_log;
     use crate::spec::load_active_exchange_specs;
@@ -1302,7 +1253,7 @@ mod tests {
     /// exchange scope, its fence and run, and the caller's relational apply
     /// through the chunk's typed `PoolChunkApply`, returning what it reported.
     fn run_apply_chunk<R, F>(
-        db: &DegenbotDb,
+        db: &PoolUpdaterDb<'_>,
         path: &Path,
         chain_id: i64,
         exchange_id: i64,
@@ -1436,7 +1387,8 @@ mod tests {
             ..Default::default()
         };
 
-        let report = run_apply_chunk(ledger.db(), &path, 1, spec.id, |apply| {
+        let db = PoolUpdaterDb::borrow_fixture(ledger.db());
+        let report = run_apply_chunk(&db, &path, 1, spec.id, |apply| {
             apply_chunk_relations(apply, 1, &[spec], &inputs, &preverified)
         });
         assert_eq!(report.liquidity_apply_count, 1, "one liquidity apply");
@@ -1535,7 +1487,8 @@ mod tests {
             )]),
             ..Default::default()
         };
-        run_apply_chunk(ledger.db(), &path, 1, spec.id, |apply| {
+        let db = PoolUpdaterDb::borrow_fixture(ledger.db());
+        run_apply_chunk(&db, &path, 1, spec.id, |apply| {
             apply_chunk_relations(apply, 1, &[spec], &inputs, &preverified).map(|_report| ())
         });
 
@@ -1794,8 +1747,9 @@ mod tests {
         let provider = degenbot_core::runtime::get_runtime()
             .block_on(AlloyProvider::new(&node.url, 5))
             .unwrap();
+        let (db, _state) = PoolUpdaterDb::open(path).unwrap();
         run_pool_update(
-            path,
+            &db,
             TEST_CHAIN,
             Some(to_block),
             chunk_size,
@@ -1887,14 +1841,16 @@ mod tests {
     fn aerodrome_v3_cl_pool_created_log_lands_an_aerodrome_v3_row() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("aerodrome_v3.db");
-        let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+        let (storage, _state) = DegenbotDb::open_for_writes(&path).unwrap();
         let chain = 8453;
         let factory = Address::from([0x5e; 20]);
-        let exchange = db
+        let exchange = storage
             .upsert_exchange(chain, "aerodrome_v3", factory, None)
             .unwrap();
-        db.set_exchange_active(exchange.id, true).unwrap();
-        let spec = load_active_exchange_specs(&db, chain).unwrap().remove(0);
+        storage.set_exchange_active(exchange.id, true).unwrap();
+        let spec = load_active_exchange_specs(&PoolUpdaterDb::borrow_fixture(&storage), chain)
+            .unwrap()
+            .remove(0);
 
         let pool = Address::from([0x99; 20]);
         let log = cl_pool_created_log(
@@ -1914,18 +1870,24 @@ mod tests {
             ..Default::default()
         };
 
-        run_apply_chunk(&db, &path, chain, exchange.id, |apply| {
-            apply_chunk_relations(
-                apply,
-                chain,
-                std::slice::from_ref(&spec),
-                &inputs,
-                &PreVerifiedLiquidity::default(),
-            )
-            .map(|_report| ())
-        });
+        run_apply_chunk(
+            &PoolUpdaterDb::borrow_fixture(&storage),
+            &path,
+            chain,
+            exchange.id,
+            |apply| {
+                apply_chunk_relations(
+                    apply,
+                    chain,
+                    std::slice::from_ref(&spec),
+                    &inputs,
+                    &PreVerifiedLiquidity::default(),
+                )
+                .map(|_report| ())
+            },
+        );
 
-        let conn = db.lock();
+        let conn = storage.lock();
         let (fee_token0, fee_token1, fee_denominator, tick_spacing): (i64, i64, i64, i64) = conn
             .query_row(
                 "SELECT a.fee_token0, a.fee_token1, a.fee_denominator, a.tick_spacing

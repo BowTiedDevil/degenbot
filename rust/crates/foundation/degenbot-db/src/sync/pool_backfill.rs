@@ -47,6 +47,53 @@
 //! fn roll(apply: &PoolChunkApply<'_>) { apply.rollback(); }
 //! ```
 //!
+//! The writer borrows the run's [`PoolUpdaterDb`] handle for its whole lifetime
+//! and takes that handle's lock only inside its own synchronous windows:
+//! acquisition, each chunk commit, and the terminal stop. No public door takes a
+//! connection, a lock, or a transaction, so a driver can neither hold the write
+//! connection across an `.await` nor open a transaction of its own beside the
+//! writer's.
+//!
+//! ```compile_fail
+//! # use degenbot_db::pool_updater::PoolUpdaterDb;
+//! # use degenbot_db::sync::{ProjectionWriterGuard, RunRegistry, RunStart};
+//! # use degenbot_db::sync::PoolBackfillWriter;
+//! # use rusqlite::Connection;
+//! // The writer acquires the handle, never a caller-held connection.
+//! fn acquire(
+//!     conn: &mut Connection,
+//!     db: &PoolUpdaterDb<'_>,
+//!     registry: &RunRegistry,
+//!     guard: ProjectionWriterGuard,
+//!     request: &RunStart,
+//! ) {
+//!     let _writer = PoolBackfillWriter::acquire(conn, registry, guard, request);
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! # use degenbot_db::sync::PoolBackfillWriter;
+//! // The handle owns the connection; the writer cannot hand it back out.
+//! fn connection<'a>(writer: &'a PoolBackfillWriter<'_>) -> &'a rusqlite::Connection {
+//!     writer.connection()
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! # use degenbot_db::sync::PoolBackfillWriter;
+//! # use degenbot_db::sync::PoolChunkEvidence;
+//! # use rusqlite::Connection;
+//! // A chunk commit takes the lock itself; a caller cannot hand it a transaction.
+//! fn commit(
+//!     writer: &mut PoolBackfillWriter<'_>,
+//!     conn: &mut Connection,
+//! ) {
+//!     let _ = writer
+//!         .chunk(PoolChunkEvidence::new(10))
+//!         .map(|chunk| chunk.commit(conn, |_apply| Ok(()), 0));
+//! }
+//! ```
+//!
 //! [`run_pool_chunk`] is the one-scope runner a shell uses when its own request
 //! IS one forward chunk: it acquires one exchange's fence and run, commits one
 //! chunk, and records the run's terminal outcome before the fence is released,
@@ -60,6 +107,7 @@ use rusqlite::{named_params, params, Connection, OptionalExtension};
 
 use crate::connection::DegenbotDb;
 use crate::error::DbError;
+use crate::pool_updater::PoolUpdaterDb;
 use crate::rows::LiquidityPoolRow;
 use crate::sync::backfill::BackfillCommitError;
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
@@ -258,10 +306,17 @@ impl PoolCommittedChunk {
     }
 }
 
-/// One chain's pool backfill capability: the held fences, the admitted run, and
-/// the per-scope authoritative cursors every chunk is validated against.
+/// One chain's pool backfill capability: the run's write handle, the held
+/// fences, the admitted run, and the per-scope authoritative cursors every chunk
+/// is validated against.
+///
+/// The handle is borrowed for the writer's whole lifetime, so the connection a
+/// chunk commit or the terminal stop writes through is this capability's and
+/// never a caller's; the lock is taken inside each of those synchronous windows
+/// and dropped before the writer returns.
 #[derive(Debug)]
-pub struct PoolBackfillWriter {
+pub struct PoolBackfillWriter<'db> {
+    db: &'db PoolUpdaterDb<'db>,
     registry: RunRegistry,
     guard: ProjectionWriterGuard,
     chain_id: u64,
@@ -269,7 +324,7 @@ pub struct PoolBackfillWriter {
     run: StartedRun,
 }
 
-impl PoolBackfillWriter {
+impl<'db> PoolBackfillWriter<'db> {
     /// Acquire one chain's exchange scopes in one transaction: admit a single
     /// run over every scope the guard holds, read each exchange's row, and
     /// refresh that scope's mirror from it.
@@ -277,7 +332,8 @@ impl PoolBackfillWriter {
     /// A failed row read, chain mismatch, or mirror write rolls the new run
     /// records back, so acquisition never leaves an active `Starting` record
     /// behind. The guard is held for the writer's lifetime, so the fences it
-    /// captured are the fences every chunk reconciles against.
+    /// captured are the fences every chunk reconciles against. The handle's lock
+    /// is taken for this transaction and dropped before the writer is returned.
     ///
     /// # Errors
     ///
@@ -289,7 +345,7 @@ impl PoolBackfillWriter {
     /// [`SyncError::Unknown`] when a stored chain or marker cannot be decoded,
     /// or [`SyncError::Db`] when a row is missing or a write fails.
     pub fn acquire(
-        conn: &mut Connection,
+        db: &'db PoolUpdaterDb<'db>,
         registry: &RunRegistry,
         guard: ProjectionWriterGuard,
         request: &RunStart,
@@ -302,6 +358,7 @@ impl PoolBackfillWriter {
             return Err(refused(announced, ChunkRefusal::ModeMismatch));
         }
         let now_ms = request.now_ms;
+        let mut conn = db.lock();
         let transaction = conn.transaction()?;
         let run = registry.start_on(&transaction, &guard, request)?;
         let mut scopes = Vec::with_capacity(projections.len());
@@ -320,7 +377,9 @@ impl PoolBackfillWriter {
         }
         RunRegistry::scope_status_on(&transaction, &run, &mirrors, now_ms)?;
         transaction.commit()?;
+        drop(conn);
         Ok(Self {
+            db,
             registry: registry.clone(),
             guard,
             chain_id,
@@ -380,7 +439,7 @@ impl PoolBackfillWriter {
     pub fn chunk(
         &mut self,
         evidence: PoolChunkEvidence,
-    ) -> Result<PoolBackfillChunkTx<'_>, SyncError> {
+    ) -> Result<PoolBackfillChunkTx<'_, 'db>, SyncError> {
         let expected: Vec<PoolResume> = self
             .scopes
             .iter()
@@ -398,20 +457,16 @@ impl PoolBackfillWriter {
     }
 
     /// Record the run's terminal outcome on every scoped record in one
-    /// transaction. Consuming the writer releases every held fence after the
-    /// outcome lands.
+    /// transaction, under the handle's lock, for this call only. Consuming the
+    /// writer releases every held fence after the outcome lands.
     ///
     /// # Errors
     ///
     /// [`SyncError::StaleWriter`] when a successor superseded the run, or
     /// [`SyncError::Db`] when the outcome cannot be written.
-    pub fn stop(
-        self,
-        conn: &mut Connection,
-        outcome: RunOutcome,
-        now_ms: i64,
-    ) -> Result<Vec<RunRecord>, SyncError> {
-        self.registry.stop(conn, &self.run, outcome, now_ms)
+    pub fn stop(self, outcome: RunOutcome, now_ms: i64) -> Result<Vec<RunRecord>, SyncError> {
+        let mut conn = self.db.lock();
+        self.registry.stop(&mut conn, &self.run, outcome, now_ms)
     }
 }
 
@@ -536,7 +591,7 @@ impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for PoolChunkErro
 /// [`PoolChunkError::Stop`] when the terminal write itself fails — a chunk that
 /// already committed stays committed, with no terminal outcome beside it.
 pub fn run_pool_chunk<F, E>(
-    db: &DegenbotDb,
+    db: &PoolUpdaterDb<'_>,
     projection: &ProjectionId,
     evidence: PoolChunkEvidence,
     request: &RunStart,
@@ -551,7 +606,7 @@ where
             "a pool chunk run needs a file-backed database: its fence names a path".to_string(),
         )))
     })?;
-    let guarded = crate::ops::canonical_database_path(&database).map_err(SyncError::from)?;
+    let guarded = crate::ops::canonical_database_path(database).map_err(SyncError::from)?;
     if guarded != projection.database() {
         return Err(PoolChunkError::Sync(SyncError::DatabaseMismatch {
             subject: "the open handle".to_string(),
@@ -562,13 +617,9 @@ where
     let registry = RunRegistry::new(projection.database())?;
     let guard =
         ProjectionWriterGuard::acquire(projection.database(), std::slice::from_ref(projection))?;
-    let mut writer = {
-        let mut conn = db.lock();
-        PoolBackfillWriter::acquire(&mut conn, &registry, guard, request)?
-    };
-    let mut conn = db.lock();
+    let mut writer = PoolBackfillWriter::acquire(db, &registry, guard, request)?;
     let attempt = match writer.chunk(evidence) {
-        Ok(chunk) => chunk.commit_with(&mut conn, apply, request.now_ms),
+        Ok(chunk) => chunk.commit_with(apply, request.now_ms),
         Err(error) => Err(BackfillCommitError::Sync(error)),
     };
     let terminal = RunOutcome {
@@ -579,8 +630,7 @@ where
         },
         last_error: attempt.as_ref().err().map(ToString::to_string),
     };
-    let stopped = writer.stop(&mut conn, terminal, request.now_ms);
-    drop(conn);
+    let stopped = writer.stop(terminal, request.now_ms);
     match (attempt, stopped) {
         (Ok(committed), Ok(records)) => Ok(PoolChunkCompletion { committed, records }),
         (Ok(_), Err(stop)) => Err(PoolChunkError::Stop {
@@ -788,13 +838,13 @@ impl PoolChunkApply<'_> {
 /// The type has no other constructor and no other operation, so the driver's
 /// relational apply is only reachable through [`Self::commit`].
 #[derive(Debug)]
-pub struct PoolBackfillChunkTx<'writer> {
-    writer: &'writer mut PoolBackfillWriter,
+pub struct PoolBackfillChunkTx<'writer, 'db> {
+    writer: &'writer mut PoolBackfillWriter<'db>,
     evidence: PoolChunkEvidence,
     expected: Vec<PoolResume>,
 }
 
-impl PoolBackfillChunkTx<'_> {
+impl PoolBackfillChunkTx<'_, '_> {
     /// Commit the chunk in one transaction, in this order: reconcile every fence,
     /// validate every scope's expected exchange row, preflight every scope's
     /// registry identity/epoch and mirror **without writing**, run the driver's
@@ -813,7 +863,8 @@ impl PoolBackfillChunkTx<'_> {
     /// surface over this transaction, minted here and nowhere else. It is the
     /// driver's, so this form flattens a failed apply into [`SyncError::Db`]: a
     /// caller whose apply has its own typed failure uses [`Self::commit_with`]
-    /// instead.
+    /// instead. The handle's lock is taken for this transaction and dropped
+    /// before the committed chunk is returned.
     ///
     /// # Errors
     ///
@@ -823,16 +874,11 @@ impl PoolBackfillChunkTx<'_> {
     /// [`SyncError::StaleWriter`] when a successor superseded the run,
     /// [`SyncError::Db`] when the apply or a write fails, and
     /// [`SyncError::Unknown`] when a height or chain does not fit its column.
-    pub fn commit<F>(
-        self,
-        conn: &mut Connection,
-        apply: F,
-        now_ms: i64,
-    ) -> Result<PoolCommittedChunk, SyncError>
+    pub fn commit<F>(self, apply: F, now_ms: i64) -> Result<PoolCommittedChunk, SyncError>
     where
         F: FnOnce(&PoolChunkApply<'_>) -> Result<(), DbError>,
     {
-        self.commit_with(conn, apply, now_ms)
+        self.commit_with(apply, now_ms)
             .map_err(BackfillCommitError::into_sync)
     }
 
@@ -847,7 +893,6 @@ impl PoolBackfillChunkTx<'_> {
     /// when the closure refuses.
     pub fn commit_with<F, E>(
         self,
-        conn: &mut Connection,
         apply: F,
         now_ms: i64,
     ) -> Result<PoolCommittedChunk, BackfillCommitError<E>>
@@ -860,6 +905,7 @@ impl PoolBackfillChunkTx<'_> {
             expected,
         } = self;
         let terminal = evidence.terminal();
+        let mut conn = writer.db.lock();
         let transaction = conn
             .transaction()
             .map_err(|error| BackfillCommitError::Sync(SyncError::from(error)))?;
@@ -909,6 +955,7 @@ impl PoolBackfillChunkTx<'_> {
         transaction
             .commit()
             .map_err(|error| BackfillCommitError::Sync(SyncError::from(error)))?;
+        drop(conn);
         for scope in &mut writer.scopes {
             scope.cursor = scope.cursor.advanced(terminal);
         }

@@ -7,7 +7,7 @@
 
 use alloy::primitives::{Address, B256, U128, U256};
 use degenbot_core::errors::ProviderError;
-use degenbot_db::{ComputedLiquidityUpdate, DegenbotDb};
+use degenbot_db::{ComputedLiquidityUpdate, PoolUpdaterDb};
 use degenbot_rpc::liquidity_verifier::{
     verify_liquidity_map, LiquidityMap, LiquidityMapDivergence, LiquidityMapTarget,
     LiquidityMapVerifyError,
@@ -236,8 +236,9 @@ pub(crate) fn gate_liquidity_map_on_chain(
 /// hoisted full verify needs, bundled so the hoist adds no new wide fn
 /// signatures.
 pub struct PreCommitFullVerifyCtx<'a> {
-    /// The run's DB handle (committed maps are read under a short guard).
-    pub db: &'a DegenbotDb,
+    /// The run's write handle: the committed maps are read through the same
+    /// connection the chunk commits on, in short synchronous read windows.
+    pub db: &'a PoolUpdaterDb<'a>,
     /// Chain containing V3 pools.
     pub chain_id: i64,
     /// Chain key used to resolve V4 manager rows.
@@ -256,7 +257,8 @@ pub struct PreCommitFullVerifyCtx<'a> {
 }
 
 /// The check set for [`verify_all_pools_pre_commit`]: one
-/// `(identifier, target, map)` triple per pool, collected under a short guard
+/// `(identifier, target, map)` triple per pool, collected in short synchronous
+/// read windows
 /// (committed maps + the planned-map overlays), so the RPC runs with the
 /// lock long dropped.
 type PoolCheck = (String, Address, ComputedLiquidityUpdate);
@@ -266,8 +268,7 @@ fn collect_pre_commit_checks(
 ) -> Result<(Vec<PoolCheck>, Vec<PoolCheck>), RunError> {
     let mut v3_checks: Vec<PoolCheck> = Vec::new();
     let mut v4_checks: Vec<PoolCheck> = Vec::new();
-    let conn = ctx.db.lock();
-    let v3_addresses = DegenbotDb::fetch_v3_pool_addresses_on_conn(&conn, ctx.chain_id)?;
+    let v3_addresses = ctx.db.v3_pool_addresses(ctx.chain_id)?;
     for addr in &v3_addresses {
         let addr_str = addr.to_checksum(None);
         if let Some(plan) = ctx.preverified.v3.get(addr) {
@@ -275,16 +276,12 @@ fn collect_pre_commit_checks(
             v3_checks.push((addr_str, *addr, plan.computed.clone()));
             continue;
         }
-        let Some(state) =
-            DegenbotDb::fetch_v3_pool_update_state_on_conn(&conn, ctx.chain_id, &addr_str)?
-        else {
+        let Some(state) = ctx.db.v3_pool_update_state(ctx.chain_id, &addr_str)? else {
             continue;
         };
-        let tick_data = DegenbotDb::fetch_v3_liquidity_map_on_conn(
-            &conn,
-            state.pool_id,
-            state.snapshot_block(),
-        )?;
+        let tick_data = ctx
+            .db
+            .v3_liquidity_map(state.pool_id, state.snapshot_block())?;
         v3_checks.push((
             addr_str,
             *addr,
@@ -306,25 +303,21 @@ fn collect_pre_commit_checks(
         }
     }
 
-    let v4_hashes = DegenbotDb::fetch_v4_pool_hashes_on_conn(&conn, ctx.chain_id)?;
+    let v4_hashes = ctx.db.v4_pool_hashes(ctx.chain_id)?;
     for (pool_hash, manager) in &v4_hashes {
         if let Some(plan) = ctx.preverified.v4.get(pool_hash) {
             v4_checks.push((pool_hash.clone(), *manager, plan.computed.clone()));
             continue;
         }
-        let Some(state) = DegenbotDb::fetch_v4_pool_update_state_on_conn(
-            &conn,
-            pool_hash,
-            ctx.pool_manager_chain,
-        )?
+        let Some(state) = ctx
+            .db
+            .v4_pool_update_state(pool_hash, ctx.pool_manager_chain)?
         else {
             continue;
         };
-        let tick_data = DegenbotDb::fetch_v4_liquidity_map_on_conn(
-            &conn,
-            state.pool_id,
-            state.snapshot_block(),
-        )?;
+        let tick_data = ctx
+            .db
+            .v4_liquidity_map(state.pool_id, state.snapshot_block())?;
         v4_checks.push((
             pool_hash.clone(),
             *manager,
@@ -360,8 +353,9 @@ fn collect_pre_commit_checks(
 
 /// The market-wide full-verify gate (Perf A): it runs before the chunk's
 /// transaction opens, so its RPC runs with NO lock held. The verified
-/// state is the committed DB maps (read under a short-lived guard on the
-/// plain connection - a WAL reader takes no write lock) OVERLAID with the
+/// state is the committed DB maps (read through the run handle's typed doors, one
+/// short synchronous read window each - a WAL reader takes no write lock)
+/// OVERLAID with the
 /// read pass's planned maps for this chunk's touched pools, plus the
 /// chunk-new planned pools - the same state the in-transaction gate saw
 /// post-apply (a touched pool's post-apply map IS its planned map; an

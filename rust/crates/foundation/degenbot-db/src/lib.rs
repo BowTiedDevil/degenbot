@@ -66,6 +66,15 @@
 //! borrows the handle for its lifetime and takes the lock inside its own
 //! synchronous windows (see [`aave_updater`]).
 //!
+//! [`pool_updater::PoolUpdaterDb`] is the pool updater's twin of that handle:
+//! the connection a forward-only pool backfill run writes through, opened by
+//! `PoolUpdaterDb::open` and — in the `sql-ledger` lane only — borrowed from the
+//! capture suite's instrumented handle. Its typed read doors are the run's own
+//! reads on that one connection (the read pass's planned maps and the pre-commit
+//! gate's committed maps), and it exposes no lock, connection, or transaction:
+//! [`sync::PoolBackfillWriter`] borrows it and takes the lock inside each of its
+//! synchronous windows (see [`pool_updater`]).
+//!
 //! [`aave_seed::AaveSeedWriter`] is the FIXTURE capability, compiled only under
 //! `sql-ledger`: one participant-guarded write handle that seeds the synthetic
 //! Aave market a recorded capture replays against and is the replay-seed codec's
@@ -103,6 +112,8 @@ pub mod migrate;
 pub mod migrations;
 pub mod ops;
 pub mod pathfinding;
+/// The pool updater's write handle; see [`pool_updater`].
+pub mod pool_updater;
 pub(crate) mod pragma;
 pub mod read;
 pub mod read_session;
@@ -170,6 +181,7 @@ pub use ops::{
     inspect_schema_state, upgrade_database, UpgradeOutcome,
 };
 pub use pathfinding::{is_protocol_native_sentinel, PathEdge, PathGraphData};
+pub use pool_updater::PoolUpdaterDb;
 pub use read::{ExchangeClocks, ExchangeFamily, GraphEdition};
 pub use read_session::{
     AaveAccountSnapshot, AaveMarketSnapshot, CursorError, CursorHashConflict, CursorPeek,

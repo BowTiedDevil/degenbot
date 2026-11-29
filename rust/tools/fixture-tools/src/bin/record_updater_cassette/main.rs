@@ -44,7 +44,7 @@
 //!         --from 26130440 --to 26130445 --out tests/fixtures/cassettes/…
 //!
 //! The `--kind pool` capture is the REAL forward backfill
-//! (`run_pool_backfill_on_db`) over a freshly seeded temp DB whose exchange
+//! (`run_pool_backfill`) over a freshly seeded temp DB whose exchange
 //! states a `Forward` cursor at `from - 1`, so the cassette holds everything the
 //! run asks: the fetch surface, the pre-commit gate's tick/bitmap reads at the
 //! chunk end (the gate runs on every chunk), the run-scoped chain binding, and
@@ -130,10 +130,10 @@ use degenbot_db::aave_seed::{
 };
 use degenbot_db::aave_updater::AaveUpdaterDb;
 use degenbot_db::exchange_config::{ExchangeConfigWriter, PoolForwardFixture};
-use degenbot_db::DegenbotDb;
+use degenbot_db::{DegenbotDb, PoolUpdaterDb};
 use degenbot_fixture_tools::forward;
 use degenbot_pool_updater::{
-    run_pool_backfill_on_db, NoProgress as PoolNoProgress, PoolBackfillReport, PoolBackfillSpec,
+    run_pool_backfill, NoProgress as PoolNoProgress, PoolBackfillReport, PoolBackfillSpec,
 };
 use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::cassette::{
@@ -667,7 +667,7 @@ fn pool_spec(
     })
 }
 
-/// `run_pool_backfill_on_db` on a plain OS thread - the driver blocks on the
+/// `run_pool_backfill` on a plain OS thread - the driver blocks on the
 /// shared runtime for its RPC phases and MUST NOT run inside any tokio context
 /// (this example's `#[tokio::main]` is one), so the blocking call hops to a bare
 /// thread.
@@ -680,12 +680,12 @@ fn run_pool_backfill_off_runtime(
 ) -> Result<PoolBackfillReport, String> {
     std::thread::spawn(move || {
         let (db, _state) =
-            DegenbotDb::open_for_writes(&database_path).map_err(|e| format!("db open: {e}"))?;
+            PoolUpdaterDb::open(&database_path).map_err(|e| format!("db open: {e}"))?;
         let spec = pool_spec(chain_id, to_block, chunk_size, provider)?;
-        run_pool_backfill_on_db(&db, spec).map_err(|e| format!("run_pool_backfill_on_db: {e}"))
+        run_pool_backfill(&db, spec).map_err(|e| format!("run_pool_backfill: {e}"))
     })
     .join()
-    .map_err(|_| "run_pool_backfill_on_db worker thread panicked".to_string())?
+    .map_err(|_| "run_pool_backfill worker thread panicked".to_string())?
 }
 
 /// The capture parent every seeded substrate read is pinned to: the block
@@ -1244,7 +1244,7 @@ async fn record(args: RecordSpec) -> Result<usize, String> {
             // The pool capture: seed the pool-update harness DB (one ACTIVE
             // uniswap_v3 exchange stating a Forward cursor at from-1 - the same
             // rows the replay suites seed) and run the REAL forward backfill
-            // (`run_pool_backfill_on_db`, the supported entry point). Everything
+            // (`run_pool_backfill`, the supported entry point). Everything
             // the run asks lands in the recording ledger: the fetch passes, the
             // pre-commit verification gate's per-pool tick/bitmap reads (the gate
             // runs on every chunk - it is not an option), the ONE run-scoped

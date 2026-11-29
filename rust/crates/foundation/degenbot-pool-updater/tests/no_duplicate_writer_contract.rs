@@ -30,7 +30,7 @@ use degenbot_db::sync::{
     CursorOrigin, Mode, PoolBackfillWriter, PoolCursor, ProjectionId, ProjectionWriterGuard,
     RunOutcome, RunRegistry, RunStart, StopReason, SyncError,
 };
-use degenbot_db::{DbError, DegenbotDb};
+use degenbot_db::{DbError, DegenbotDb, PoolUpdaterDb};
 use degenbot_pool_updater::{PoolBackfillError, POOL_BACKFILL_FAMILY};
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
 use tempfile::TempDir;
@@ -74,12 +74,12 @@ fn a_held_scope_fence_refuses_a_second_writer_and_admits_it_when_released() {
 
     // The first writer: the typed acquisition the driver performs, holding the
     // scope's fence and one admitted run.
+    let handle = PoolUpdaterDb::borrow_fixture(&db);
     let holder = {
         let guard = ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection))
             .expect("the scope is free");
-        let mut conn = db.lock();
         PoolBackfillWriter::acquire(
-            &mut conn,
+            &handle,
             &registry,
             guard,
             &run_start(&span.to_block.to_string()),
@@ -95,7 +95,7 @@ fn a_held_scope_fence_refuses_a_second_writer_and_admits_it_when_released() {
     // The competitor: the SUPPORTED entry point over the committed capture.
     let transport = CassetteReplayTransport::new(cassette);
     let refused = forward::ForwardRun::to(chain_id, span.to_block, chunk_size)
-        .run(&db, transport.as_alloy_provider().provider_arc())
+        .run_on_fixture(&db, transport.as_alloy_provider().provider_arc())
         .expect_err("a held scope refuses the second writer");
     match refused {
         PoolBackfillError::Sync(SyncError::MarketHeld {
@@ -124,21 +124,17 @@ fn a_held_scope_fence_refuses_a_second_writer_and_admits_it_when_released() {
 
     // The holder stops cleanly; the fence is released and the same request
     // commits — one writer at a time, never two.
-    {
-        let mut conn = db.lock();
-        holder
-            .stop(
-                &mut conn,
-                RunOutcome {
-                    reason: StopReason::AdministrativeStop,
-                    last_error: None,
-                },
-                forward::RUN_NOW_MS,
-            )
-            .expect("the holder records its own outcome");
-    }
+    holder
+        .stop(
+            RunOutcome {
+                reason: StopReason::AdministrativeStop,
+                last_error: None,
+            },
+            forward::RUN_NOW_MS,
+        )
+        .expect("the holder records its own outcome");
     let committed = forward::ForwardRun::to(chain_id, span.to_block, chunk_size)
-        .run(&db, transport.as_alloy_provider().provider_arc())
+        .run_on_fixture(&db, transport.as_alloy_provider().provider_arc())
         .expect("the released scope admits the run");
     assert_eq!(committed.outcome, StopReason::TargetComplete);
     assert_eq!(
@@ -178,17 +174,15 @@ fn a_held_chunk_transaction_serializes_a_second_writer_via_the_file_level_lock()
         )
         .expect("the held transaction is a write transaction");
 
-    // A second DegenbotDb instance on the same file: its own mutex, so the
-    // in-process guard does NOT serialize it — `SQLite` does. The bounded
-    // acquisition retry is shortened so the refusal is prompt.
+    // A second updater handle on the same file: its own mutex, so the in-process
+    // guard does NOT serialize it — `SQLite` does, through the handle's own busy
+    // timeout, and the refusal is the typed `DatabaseBusy` error.
     let (second, _second_state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let second_handle = PoolUpdaterDb::borrow_fixture(&second);
     let refused = {
         let guard = ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection))
             .expect("the fence file itself is free");
-        let mut conn = second.lock();
-        conn.pragma_update(None, "busy_timeout", "50")
-            .expect("the short busy timeout applies");
-        PoolBackfillWriter::acquire(&mut conn, &registry, guard, &run_start("20"))
+        PoolBackfillWriter::acquire(&second_handle, &registry, guard, &run_start("20"))
     };
     match refused {
         Err(SyncError::Db(DbError::Sqlite(rusqlite::Error::SqliteFailure(error, _))))
@@ -209,11 +203,9 @@ fn a_held_chunk_transaction_serializes_a_second_writer_via_the_file_level_lock()
     {
         let guard = ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection))
             .expect("the fence file is free");
-        let mut conn = second.lock();
-        conn.pragma_update(None, "busy_timeout", "5000")
-            .expect("the default busy timeout returns");
-        let writer = PoolBackfillWriter::acquire(&mut conn, &registry, guard, &run_start("20"))
-            .expect("the released database admits the writer");
+        let writer =
+            PoolBackfillWriter::acquire(&second_handle, &registry, guard, &run_start("20"))
+                .expect("the released database admits the writer");
         assert_eq!(
             writer.cursor(&projection).and_then(PoolCursor::height),
             Some(10),

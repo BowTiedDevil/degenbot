@@ -1,6 +1,6 @@
 //! Verification-gate negative probes (ADR-068 D4; GLOSSARY "negative probe").
 //!
-//! The pre-commit on-chain-truth gate (`run_pool_backfill_on_db`'s per-chunk
+//! The pre-commit on-chain-truth gate (`run_pool_backfill`'s per-chunk
 //! gate, which runs on every chunk) is the production coherence mechanism - and
 //! each probe here deliberately faults a COMMITTED golden capture IN MEMORY (the
 //! committed files stay untouched) and asserts the exact red the gate must
@@ -147,7 +147,7 @@ fn probe_a_mutated_verification_answer_rolls_the_chunk_back() {
     let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
 
     let err = forward::ForwardRun::to(chain_id, span.to_block, span.to_block - span.from_block + 1)
-        .run(&db, provider.provider_arc())
+        .run_on_fixture(&db, provider.provider_arc())
         .expect_err("a lying chain answer MUST fail the gated run");
 
     // (1) The exact red: RunError::Verification carrying the diverging pool,
@@ -259,7 +259,7 @@ fn probe_b_dropped_log_turns_the_run_outcome_and_dump_red() {
     // committed corpus's 1 - an independent literal).
     let report =
         forward::ForwardRun::to(chain_id, span.to_block, span.to_block - span.from_block + 1)
-            .run(&db, provider.provider_arc())
+            .run_on_fixture(&db, provider.provider_arc())
             .expect("the run itself completes - the OUTCOME is the red");
     let committed_pools = capture
         .pool_applied()
@@ -357,7 +357,7 @@ fn probe_c_mutated_apply_input_turns_the_dump_golden_red() {
     // The run COMMITS (61 is a valid tick spacing) - the red is the dump.
     let report =
         forward::ForwardRun::to(chain_id, span.to_block, span.to_block - span.from_block + 1)
-            .run(&db, provider.provider_arc())
+            .run_on_fixture(&db, provider.provider_arc())
             .expect("the mutated input still decodes to a valid pool");
     assert_eq!(
         report.total_pools_written,

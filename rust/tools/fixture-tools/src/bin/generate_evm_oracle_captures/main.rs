@@ -68,9 +68,9 @@ use std::sync::Arc;
 use alloy::primitives::{keccak256, Address, Bytes, U256};
 use degenbot_db::exchange_config::{ExchangeConfigWriter, PoolForwardFixture};
 use degenbot_db::sql_ledger::LedgerDb;
-use degenbot_db::DegenbotDb;
+use degenbot_db::PoolUpdaterDb;
 use degenbot_fixture_tools::{ledger, paths};
-use degenbot_pool_updater::{run_pool_backfill_on_db, NoProgress, PoolBackfillSpec};
+use degenbot_pool_updater::{run_pool_backfill, NoProgress, PoolBackfillSpec};
 use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::cassette::{
     rfc3339_utc, write_artifact, Cassette, CassetteProvenance, CassetteSpan, RecordingTransport,
@@ -626,13 +626,13 @@ fn chunk_spec(
 /// Run one chunk through the REAL forward backfill driver over the caller's own
 /// handle (the golden pass hands the statement ledger's traced connection).
 fn run_chunk(
-    db: &DegenbotDb,
+    db: &PoolUpdaterDb<'_>,
     from: u64,
     to: u64,
     provider: degenbot_rpc::provider::AlloyProvider,
     scenario: &str,
 ) -> Result<(), String> {
-    run_pool_backfill_on_db(db, chunk_spec(to, to - from + 1, provider.provider_arc()))
+    run_pool_backfill(db, chunk_spec(to, to - from + 1, provider.provider_arc()))
         .map(|_report| ())
         .map_err(|e| {
             format!(
@@ -710,7 +710,7 @@ fn generate_scenario(
 
     let dir = TempDir::new().map_err(|e| format!("temp dir: {e}"))?;
     let db_path = seeded_db(dir.path(), facts.harness, scenario.chunks[0].0, "record.db");
-    let (record_db, _state) = DegenbotDb::open_for_writes(&db_path)
+    let (record_db, _state) = PoolUpdaterDb::open(&db_path)
         .map_err(|e| format!("{}: record db open: {e}", scenario.name))?;
     for (from, to) in &scenario.chunks {
         execute_until(&mut driver, &facts, &mut pending, *to)?;
@@ -758,7 +758,7 @@ fn generate_scenario(
         .map_err(|e| format!("{}: ledger open: {e}", scenario.name))?;
     for (from, to) in &scenario.chunks {
         run_chunk(
-            ledger.db(),
+            &PoolUpdaterDb::borrow_fixture(ledger.db()),
             *from,
             *to,
             replay_provider.clone(),

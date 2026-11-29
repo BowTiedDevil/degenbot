@@ -258,7 +258,8 @@ impl LedgerDb {
         Ok((Self { db }, state))
     }
 
-    /// The traced handle to hand the run seam (`run_pool_update_on_db`).
+    /// The traced handle a fixture-lane run borrows (`PoolUpdaterDb::borrow_fixture`
+    /// / `AaveUpdaterDb::borrow_fixture`).
     pub fn db(&self) -> &DegenbotDb {
         &self.db
     }

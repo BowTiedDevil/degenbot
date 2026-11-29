@@ -3,7 +3,7 @@
 //! ADR-111 D3/D4, ADR-112 D5/D6).
 //!
 //! Three invariants, each stated over the SUPPORTED forward path
-//! (`run_pool_backfill_on_db` and the typed `PoolBackfillWriter` /
+//! (`run_pool_backfill` and the typed `PoolBackfillWriter` /
 //! `ProjectionWriterGuard` capability it drives):
 //!
 //! 1. **A divergent chunk rolls back completely.** The pre-commit on-chain-truth
@@ -32,7 +32,7 @@ use degenbot_db::sync::{
     PoolBackfillWriter, PoolChunkEvidence, PoolCursor, ProjectionId, ProjectionWriterGuard,
     RunRecord, RunRegistry, RunStart, StopReason, SyncError, TerminalDisposition,
 };
-use degenbot_db::{DegenbotDb, MaintenanceGuard};
+use degenbot_db::{DegenbotDb, MaintenanceGuard, PoolUpdaterDb};
 use degenbot_pool_updater::{PoolBackfillError, RunError, POOL_BACKFILL_FAMILY};
 use degenbot_rpc::cassette::{Cassette, CassetteResponse};
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
@@ -177,7 +177,7 @@ fn a_divergent_chunk_rolls_back_every_cursor_and_a_clean_retry_matches_the_golde
     // ---- 1. The divergent chunk: refused, and every cursor stays put. ----
     let liar = CassetteReplayTransport::new(divergent_verification_cassette()).as_alloy_provider();
     let error = forward::ForwardRun::to(chain_id, span.to_block, chunk_size)
-        .run(&db, liar.provider_arc())
+        .run_on_fixture(&db, liar.provider_arc())
         .expect_err("a lying chain answer MUST fail the gated chunk");
     let PoolBackfillError::Run(RunError::Verification {
         pool, divergences, ..
@@ -197,7 +197,7 @@ fn a_divergent_chunk_rolls_back_every_cursor_and_a_clean_retry_matches_the_golde
 
     let clean = CassetteReplayTransport::new(committed).as_alloy_provider();
     let retried = forward::ForwardRun::to(chain_id, span.to_block, chunk_size)
-        .run(&db, clean.provider_arc())
+        .run_on_fixture(&db, clean.provider_arc())
         .expect("the retry over clean truth commits");
     let applied = capture
         .pool_applied()
@@ -245,7 +245,7 @@ fn a_competing_scope_fence_refuses_before_any_chain_read_and_records_no_partial_
 
     let transport = CassetteReplayTransport::new(cassette);
     let error = forward::ForwardRun::to(chain_id, span.to_block, chunk_size)
-        .run(&db, transport.as_alloy_provider().provider_arc())
+        .run_on_fixture(&db, transport.as_alloy_provider().provider_arc())
         .expect_err("a held scope refuses the run");
 
     match error {
@@ -288,7 +288,7 @@ fn a_competing_scope_fence_refuses_before_any_chain_read_and_records_no_partial_
     // Releasing the fence admits the very same request.
     drop(holder);
     let committed = forward::ForwardRun::to(chain_id, span.to_block, chunk_size)
-        .run(&db, transport.as_alloy_provider().provider_arc())
+        .run_on_fixture(&db, transport.as_alloy_provider().provider_arc())
         .expect("the released scope admits the run");
     assert_eq!(committed.outcome, StopReason::TargetComplete);
     assert_eq!(
@@ -352,13 +352,11 @@ fn the_chunk_commit_refuses_a_moved_marker_and_preserves_the_apply_refusal() {
     let (db, exchange_id, projection) = v2_exchange(&path, 10);
     let registry = RunRegistry::new(&path).expect("the registry opens beside the database");
 
+    let handle = PoolUpdaterDb::borrow_fixture(&db);
     let guard = ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection))
         .expect("the scope is free");
-    let mut writer = {
-        let mut conn = db.lock();
-        PoolBackfillWriter::acquire(&mut conn, &registry, guard, &run_start("20"))
-            .expect("the run is admitted")
-    };
+    let mut writer = PoolBackfillWriter::acquire(&handle, &registry, guard, &run_start("20"))
+        .expect("the run is admitted");
     assert_eq!(
         writer.cursor(&projection).and_then(PoolCursor::height),
         Some(10),
@@ -375,13 +373,10 @@ fn the_chunk_commit_refuses_a_moved_marker_and_preserves_the_apply_refusal() {
         )
         .expect("the peer moves the marker");
     }
-    let refused = {
-        let mut conn = db.lock();
-        writer
-            .chunk(PoolChunkEvidence::new(20).starting(projection.clone(), 11))
-            .expect("the evidence names the held scope")
-            .commit_with::<_, ApplyRefusal>(&mut conn, |_| Ok(()), forward::RUN_NOW_MS)
-    };
+    let refused = writer
+        .chunk(PoolChunkEvidence::new(20).starting(projection.clone(), 11))
+        .expect("the evidence names the held scope")
+        .commit_with::<_, ApplyRefusal>(|_| Ok(()), forward::RUN_NOW_MS);
     match refused {
         Err(BackfillCommitError::Sync(SyncError::CursorMoved(moved))) => {
             assert_eq!(moved.projection, projection.key());
@@ -418,13 +413,10 @@ fn the_chunk_commit_refuses_a_moved_marker_and_preserves_the_apply_refusal() {
         )
         .expect("the peer restores the marker");
     }
-    let apply_refused = {
-        let mut conn = db.lock();
-        writer
-            .chunk(PoolChunkEvidence::new(20).starting(projection.clone(), 11))
-            .expect("the chunk names the held scope")
-            .commit_with(&mut conn, |_| Err(ApplyRefusal), forward::RUN_NOW_MS)
-    };
+    let apply_refused = writer
+        .chunk(PoolChunkEvidence::new(20).starting(projection.clone(), 11))
+        .expect("the chunk names the held scope")
+        .commit_with(|_| Err(ApplyRefusal), forward::RUN_NOW_MS);
     match apply_refused {
         Err(BackfillCommitError::Apply(ApplyRefusal)) => {}
         other => panic!("the capability preserves the apply's own failure type, got {other:?}"),

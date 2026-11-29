@@ -33,8 +33,8 @@ use std::time::Duration;
 
 use alloy::primitives::Address;
 use degenbot_core::runtime::get_runtime;
-use degenbot_db::DegenbotDb;
-use degenbot_pool_updater::{run_pool_backfill_on_db, NoProgress, PoolBackfillSpec, ProgressSink};
+use degenbot_db::{DegenbotDb, PoolUpdaterDb};
+use degenbot_pool_updater::{run_pool_backfill, NoProgress, PoolBackfillSpec, ProgressSink};
 use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::provider::AlloyProvider;
 use tempfile::TempDir;
@@ -262,7 +262,11 @@ fn injected_provider_serves_a_multi_chunk_run_and_a_no_work_run() {
     let dir = TempDir::new().unwrap();
     let path = seeded_db(dir.path(), "multi_chunk.db");
     let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
-    let report = run_pool_backfill_on_db(&db, spec(50, 10, Arc::clone(&provider))).unwrap();
+    let report = run_pool_backfill(
+        &PoolUpdaterDb::borrow_fixture(&db),
+        spec(50, 10, Arc::clone(&provider)),
+    )
+    .unwrap();
 
     assert_eq!(
         report.chunks_committed, 5,
@@ -280,7 +284,11 @@ fn injected_provider_serves_a_multi_chunk_run_and_a_no_work_run() {
     let empty = TempDir::new().unwrap();
     let empty_path = empty.path().join("empty.db");
     let (empty_db, _state) = DegenbotDb::open_for_writes(&empty_path).unwrap();
-    let report = run_pool_backfill_on_db(&empty_db, spec(50, 10, provider)).unwrap();
+    let report = run_pool_backfill(
+        &PoolUpdaterDb::borrow_fixture(&empty_db),
+        spec(50, 10, provider),
+    )
+    .unwrap();
     assert_eq!(report.chunks_committed, 0);
     assert_eq!(
         report.outcome,
@@ -289,10 +297,10 @@ fn injected_provider_serves_a_multi_chunk_run_and_a_no_work_run() {
     );
 }
 
-/// The legacy provider-injected entry point keeps its call shape and states one
-/// forward run's report: a completed run maps onto `RunTerminal::Completed` with
-/// the run's durable progress, and a cancel maps onto `RunTerminal::Cancelled`
-/// with the chunks that committed.
+/// The provider-injected entry point states one forward run's report over the
+/// run's own write handle: a completed run maps onto `RunTerminal::Completed`
+/// with the run's durable progress, and a cancel maps onto
+/// `RunTerminal::Cancelled` with the chunks that committed.
 #[test]
 fn the_legacy_entry_point_maps_a_forward_run_onto_its_report() {
     let stub = StubNode::spawn(CHAIN as u64);
@@ -302,8 +310,9 @@ fn the_legacy_entry_point_maps_a_forward_run_onto_its_report() {
 
     let dir = TempDir::new().unwrap();
     let path = seeded_db(dir.path(), "legacy.db");
+    let (handle, _state) = PoolUpdaterDb::open(&path).unwrap();
     let report = degenbot_pool_updater::run_pool_update(
-        &path,
+        &handle,
         CHAIN,
         Some(50),
         10,
@@ -326,9 +335,10 @@ fn the_legacy_entry_point_maps_a_forward_run_onto_its_report() {
 
     let cancelled_dir = TempDir::new().unwrap();
     let cancelled_path = seeded_db(cancelled_dir.path(), "legacy_cancel.db");
+    let (cancelled_handle, _state) = PoolUpdaterDb::open(&cancelled_path).unwrap();
     let cancel = Arc::new(AtomicBool::new(true));
     let report = degenbot_pool_updater::run_pool_update(
-        &cancelled_path,
+        &cancelled_handle,
         CHAIN,
         Some(50),
         10,

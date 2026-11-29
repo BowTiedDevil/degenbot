@@ -20,9 +20,9 @@ use std::sync::Arc;
 use alloy::primitives::{Address, B256};
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::sync::StopReason;
-use degenbot_db::{ComputedLiquidityUpdate, DegenbotDb};
+use degenbot_db::{ComputedLiquidityUpdate, DegenbotDb, PoolUpdaterDb};
 use degenbot_pool_updater::{
-    run_pool_backfill_on_db, verify_liquidity_map_on_chain, NoProgress, PoolBackfillError,
+    run_pool_backfill, verify_liquidity_map_on_chain, NoProgress, PoolBackfillError,
     PoolBackfillReport, PoolBackfillSpec, RunError,
 };
 use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
@@ -218,8 +218,8 @@ fn update(
         provider: provider.provider_arc(),
         now_ms: acquisition_ms()?,
     };
-    let (database, _schema_state) = DegenbotDb::open_for_writes(&database_path)?;
-    match run_pool_backfill_on_db(&database, spec) {
+    let (database, _schema_state) = PoolUpdaterDb::open(&database_path)?;
+    match run_pool_backfill(&database, spec) {
         Ok(report) => Ok(pool_update_report(
             report,
             cancel.is_cancelled(),

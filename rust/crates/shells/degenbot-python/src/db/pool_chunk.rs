@@ -8,10 +8,13 @@
 //! therefore cannot land separately, and an empty batch still advances through an
 //! empty chunk instead of leaving the exchange at an older height.
 //!
-//! The apply closures write only through the chunk's typed `PoolChunkApply`, so no
-//! handle is re-locked, no SQL crosses the boundary, and no standalone stamp
-//! exists to write a cursor outside a chunk. `py.detach()` wraps the whole run
-//! (no `GIL` held during the database work).
+//! The door opens the run's own write handle (`degenbot_db::PoolUpdaterDb`) and
+//! hands it to the capability, which takes its lock inside the chunk's
+//! transaction window: the seam spells no lock, no connection, and no
+//! transaction. The apply closures write only through the chunk's typed
+//! `PoolChunkApply`, so no SQL crosses the boundary either, and no standalone
+//! stamp exists to write a cursor outside a chunk. `py.detach()` wraps the whole
+//! run (no `GIL` held during the database work).
 
 use std::path::PathBuf;
 
@@ -23,7 +26,7 @@ use crate::db::discovery::{PyV2PoolRowInput, PyV3PoolRowInput, PyV4PoolRowInput}
 use degenbot_db::sync::{
     run_pool_chunk, Mode, PoolChunkError, PoolChunkEvidence, ProjectionId, RunStart,
 };
-use degenbot_db::{DbError, DegenbotDb};
+use degenbot_db::{DbError, PoolUpdaterDb};
 
 /// The command family every pool chunk records: one request per chunk, so the
 /// registry compares a repeated refusal by its block range alone.
@@ -252,9 +255,11 @@ impl Chunk {
         })
     }
 
-    /// The write-capable handle this chunk commits through.
-    fn open(&self) -> PyResult<DegenbotDb> {
-        let (db, _state) = DegenbotDb::open_for_writes(&self.path).map_err(|e| db_err_to_py(&e))?;
+    /// The write handle this chunk commits through: it owns the connection the
+    /// chunk's rows and its cursor advance land on, and the capability takes its
+    /// lock inside the chunk's own transaction window.
+    fn open(&self) -> PyResult<PoolUpdaterDb<'static>> {
+        let (db, _state) = PoolUpdaterDb::open(&self.path).map_err(|e| db_err_to_py(&e))?;
         Ok(db)
     }
 }

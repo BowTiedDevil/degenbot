@@ -197,7 +197,12 @@ pub use degenbot_aave as aave;
 /// in `$PATH` at runtime).
 pub use degenbot_fork as fork;
 
-/// Standalone-Rust core mirroring the Aave updater shape.
+/// The standalone-Rust pool updater. A `cargo add degenbot` consumer opens
+/// `db::PoolUpdaterDb` and drives `pool_updater::run_pool_backfill` over a
+/// `pool_updater::PoolBackfillSpec` — the same shape the Aave updater states:
+/// the handle owns the ONE write connection, and the chunk capability takes its
+/// lock inside each commit, so the consumer never spells a lock or a
+/// transaction.
 pub use degenbot_pool_updater as pool_updater;
 
 /// The role-switching worker fleet (ADR-042): the `WorkerRole` FSM, the

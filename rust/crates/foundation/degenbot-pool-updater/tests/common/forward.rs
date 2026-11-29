@@ -4,7 +4,7 @@
 //! states.
 //!
 //! Nothing here is a harness hook: every helper states a fact the SUPPORTED entry
-//! point (`run_pool_backfill_on_db`) reads. A pool cursor is origin-first and
+//! point (`run_pool_backfill`) reads. A pool cursor is origin-first and
 //! hash-free, so a seed states only the numeric marker and the `Forward` origin
 //! it resumes from, and the target evidence a numeric run is judged against is
 //! the committed capture's own recorded `latest`/`finalized` pair.
@@ -24,9 +24,9 @@ use alloy::network::Ethereum;
 use alloy::primitives::{keccak256, Address};
 use alloy::providers::Provider;
 use degenbot_db::sync::{ProjectionId, RunRecord, RunRegistry};
-use degenbot_db::DegenbotDb;
+use degenbot_db::{DegenbotDb, PoolUpdaterDb};
 use degenbot_pool_updater::{
-    run_pool_backfill_on_db, NoProgress, PoolBackfillError, PoolBackfillReport, PoolBackfillSpec,
+    run_pool_backfill, NoProgress, PoolBackfillError, PoolBackfillReport, PoolBackfillSpec,
     ProgressSink,
 };
 use degenbot_rpc::block_target::{BlockTargetRequest, TargetObservations};
@@ -194,8 +194,8 @@ impl ForwardRun {
         }
     }
 
-    /// Drive the run over an already-open handle — the caller's own, so a suite
-    /// that armed the statement ledger runs against that connection.
+    /// Drive the run over an already-open write handle — the caller's own, so a
+    /// suite that armed the statement ledger runs against that connection.
     ///
     /// # Errors
     ///
@@ -204,10 +204,24 @@ impl ForwardRun {
     /// refusals.
     pub fn run(
         &self,
+        db: &PoolUpdaterDb<'_>,
+        provider: Arc<dyn Provider<Ethereum>>,
+    ) -> Result<PoolBackfillReport, PoolBackfillError> {
+        run_pool_backfill(db, self.spec(provider))
+    }
+
+    /// Drive the run over a seeded write-capable handle: the fixture lane's own
+    /// construction, which borrows that handle rather than opening a second one.
+    ///
+    /// # Errors
+    ///
+    /// See [`Self::run`].
+    pub fn run_on_fixture(
+        &self,
         db: &DegenbotDb,
         provider: Arc<dyn Provider<Ethereum>>,
     ) -> Result<PoolBackfillReport, PoolBackfillError> {
-        run_pool_backfill_on_db(db, self.spec(provider))
+        run_pool_backfill(&PoolUpdaterDb::borrow_fixture(db), self.spec(provider))
     }
 }
 

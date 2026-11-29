@@ -5,7 +5,7 @@
 //! the fixture-tools migration, run by `just check-evm-captures`; it was the facade's
 //! `--example` before that, and this suite's fixtures are the same bytes either way)
 //! replays through the REAL forward pool backfill driver
-//! (`run_pool_backfill_on_db`) and must reproduce BOTH committed SQL goldens
+//! (`run_pool_backfill`) and must reproduce BOTH committed SQL goldens
 //! byte-for-byte — the same drift gate the live-recorded corpus runs under.
 //!
 //! The captures are execution products of the real canonical `UniswapV3Pool`
@@ -30,7 +30,8 @@ use std::sync::Arc;
 use alloy::network::Ethereum;
 use alloy::providers::Provider;
 use degenbot_db::sql_ledger::{dump_tables_golden_json, ledger_golden_json, LedgerDb};
-use degenbot_pool_updater::{run_pool_backfill_on_db, NoProgress, PoolBackfillSpec, ProgressSink};
+use degenbot_db::PoolUpdaterDb;
+use degenbot_pool_updater::{run_pool_backfill, NoProgress, PoolBackfillSpec, ProgressSink};
 use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::cassette::{verify_cassette_bytes, Cassette};
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
@@ -194,8 +195,8 @@ fn replay_and_gate(scenario: &Scenario, chain_id: i64) -> std::path::PathBuf {
     let db = seeded_db(dir.path(), chain_id, "golden.db");
     let (ledger, _state) = LedgerDb::open_for_writes(&db).unwrap();
     for (from, to) in scenario.chunks {
-        run_pool_backfill_on_db(
-            ledger.db(),
+        run_pool_backfill(
+            &PoolUpdaterDb::borrow_fixture(ledger.db()),
             chunk_spec(chain_id, *from, *to, provider.provider_arc()),
         )
         .unwrap_or_else(|e| {

@@ -91,8 +91,11 @@ rather than falling back to a tip-relative target.
 #### Behavior
 
 The arm drives the forward-only pool backfill driver
-([`run_pool_backfill_on_db`](../../rust/crates/foundation/degenbot-pool-updater/src/backfill.rs)
-over one [`PoolBackfillSpec`](../../rust/crates/foundation/degenbot-pool-updater/src/backfill.rs)):
+([`run_pool_backfill`](../../rust/crates/foundation/degenbot-pool-updater/src/backfill.rs)
+over one [`PoolBackfillSpec`](../../rust/crates/foundation/degenbot-pool-updater/src/backfill.rs)
+and the run's own
+[`PoolUpdaterDb`](../../rust/crates/foundation/degenbot-db/src/pool_updater.rs) write
+handle, which owns the ONE connection the run's reads and chunk commits use):
 
 1. **Resolve the target**: the console resolves `--to-block` (the default is the
    finalized-bounded ceiling) before the run, and the driver re-reads the
@@ -133,10 +136,12 @@ recorded cursors.
 
 #### Entry points
 
-- **Rust**: `degenbot_pool_updater::run_pool_backfill_on_db(&db, spec)` is the
-  driver. `run_pool_update` / `run_pool_update_on_db` keep their
-  provider-injected call shape and state one `PoolBackfillSpec` internally, so a
-  pure-Rust caller can use either.
+- **Rust**: `degenbot_pool_updater::run_pool_backfill(&handle, spec)` is the
+  driver, over a `degenbot_db::PoolUpdaterDb` the caller opens
+  (`PoolUpdaterDb::open`, or the `sql-ledger`-only `borrow_fixture` for a
+  ledger-armed replay).
+  `run_pool_update(&handle, ...)` is the provider-injected form: it states one
+  `PoolBackfillSpec` internally and returns the same report.
 - **Python**: `degenbot._ffi.pool.run_pool_update(...)` is the seam; `to_block=None`
   selects the finalized-bounded default target, never the bare chain tip.
 

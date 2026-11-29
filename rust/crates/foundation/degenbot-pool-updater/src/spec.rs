@@ -4,8 +4,8 @@
 //! Per ADR-005 + AGENTS.md "Rust owns the state": Rust reads the `exchanges`
 //! table itself at run start (the DB is the source of truth) rather than
 //! receiving a Python-built exchange list through FFI. This module joins the
-//! DB row ([`degenbot_db::ExchangeRow`], read via
-//! [`DegenbotDb::fetch_active_exchanges_by_chain`]) with a **static
+//! DB row ([`degenbot_db::ExchangeRow`], read through the run's own write
+//! handle via [`degenbot_db::PoolUpdaterDb::active_exchanges`]) with a **static
 //! event-config map** — this crate's per-family tables below — to build a single
 //! [`ExchangeSpec`] carrying everything the chunk fn needs to
 //! dispatch per exchange: the resolved [`PoolFamily`] (decode-leaf
@@ -36,7 +36,7 @@
 
 use alloy::primitives::{Address, B256};
 use degenbot_db::rows::ExchangeRow;
-use degenbot_db::DegenbotDb;
+use degenbot_db::PoolUpdaterDb;
 use degenbot_decoders::pool_created_decoder::{
     AERODROME_V2_POOL_CREATED_TOPIC, AERODROME_V3_POOL_CREATED_TOPIC, V2_PAIR_CREATED_TOPIC,
     V3_POOL_CREATED_TOPIC, V4_INITIALIZE_TOPIC,
@@ -269,10 +269,10 @@ fn build_spec(row: ExchangeRow) -> Result<ExchangeSpec, degenbot_db::DbError> {
 /// Returns [`DbError`](degenbot_db::DbError) on a query failure, a malformed
 /// row column, or an active exchange whose `name` has no static config.
 pub fn load_active_exchange_specs(
-    db: &DegenbotDb,
+    db: &PoolUpdaterDb<'_>,
     chain_id: i64,
 ) -> Result<Vec<ExchangeSpec>, degenbot_db::DbError> {
-    let rows = db.fetch_active_exchanges_by_chain(chain_id)?;
+    let rows = db.active_exchanges(chain_id)?;
     rows.into_iter().map(build_spec).collect()
 }
 
@@ -281,11 +281,12 @@ pub fn load_active_exchange_specs(
 mod tests {
     use super::*;
     use alloy::primitives::address;
-    use degenbot_db::SchemaState;
+    use degenbot_db::{DegenbotDb, SchemaState};
 
     /// A fresh in-memory **write-capable** DB (mirrors the `degenbot-db`
     /// `read`/`discovery` test helpers — `upsert_exchange`/`set_exchange_active`
-    /// need the writable handle).
+    /// need the writable handle). The seeded rows are then read back through the
+    /// updater's own write handle, which is the door the loader is given.
     fn write_db() -> DegenbotDb {
         let (db, state) = DegenbotDb::open_in_memory_for_writes().unwrap();
         assert!(matches!(state, SchemaState::FreshStandalone { .. }));
@@ -391,13 +392,15 @@ mod tests {
             .upsert_exchange(8453, "uniswap_v3", v3_factory, None)
             .unwrap();
 
+        let handle = PoolUpdaterDb::borrow_fixture(&db);
+
         // Initially empty (neither chain-1 exchange is active).
-        assert!(load_active_exchange_specs(&db, 1).unwrap().is_empty());
+        assert!(load_active_exchange_specs(&handle, 1).unwrap().is_empty());
 
         db.set_exchange_active(v2.id, true).unwrap();
         db.set_exchange_active(v3.id, true).unwrap();
 
-        let specs = load_active_exchange_specs(&db, 1).unwrap();
+        let specs = load_active_exchange_specs(&handle, 1).unwrap();
         assert_eq!(specs.len(), 2);
 
         // Ordered by id (v2 inserted first).
@@ -438,7 +441,7 @@ mod tests {
         let v3 = db.upsert_exchange(1, "uniswap_v3", factory, None).unwrap();
         db.set_exchange_active(v3.id, true).unwrap();
 
-        let err = load_active_exchange_specs(&db, 1).unwrap_err();
+        let err = load_active_exchange_specs(&PoolUpdaterDb::borrow_fixture(&db), 1).unwrap_err();
         assert!(
             matches!(
                 err,
@@ -457,7 +460,7 @@ mod tests {
             .unwrap();
         db.set_exchange_active(row.id, true).unwrap();
 
-        let specs = load_active_exchange_specs(&db, 1).unwrap();
+        let specs = load_active_exchange_specs(&PoolUpdaterDb::borrow_fixture(&db), 1).unwrap();
         assert_eq!(specs.len(), 1);
         let spec = &specs[0];
         assert_eq!(spec.family, PoolFamily::AerodromeV2);
@@ -476,7 +479,7 @@ mod tests {
             .unwrap();
         db.set_exchange_active(row.id, true).unwrap();
 
-        let specs = load_active_exchange_specs(&db, 1).unwrap();
+        let specs = load_active_exchange_specs(&PoolUpdaterDb::borrow_fixture(&db), 1).unwrap();
         assert_eq!(specs.len(), 1);
         let spec = &specs[0];
         // The CL declaration is its own family, matching its own topic0.

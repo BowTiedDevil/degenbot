@@ -2,7 +2,7 @@
 //! (ADR-068 D3/D4; GLOSSARY "statement ledger").
 //!
 //! The workload is the SAME forward-backfilled run as `cassette_replay_run.rs`:
-//! the supported entry point (`run_pool_backfill_on_db`) over the committed
+//! the supported entry point (`run_pool_backfill`) over the committed
 //! cassette through the cassette replay provider — zero network. Here the run's
 //! DB handle is the statement-ledger wrapper (`LedgerDb`), so the goldens are
 //! its SQL trace and post-run DB state:
@@ -95,7 +95,7 @@ fn pool_chunk_ledger_and_db_dump_match_the_committed_goldens() {
     let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
     let report =
         forward::ForwardRun::to(chain_id, span.to_block, span.to_block - span.from_block + 1)
-            .run(ledger.db(), provider.provider_arc())
+            .run_on_fixture(ledger.db(), provider.provider_arc())
             .expect("the replayed run must commit cleanly");
     assert_eq!(report.chunks_committed, 1, "one chunk apply");
     let applied = capture
