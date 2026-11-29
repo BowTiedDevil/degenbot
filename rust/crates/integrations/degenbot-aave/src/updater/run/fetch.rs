@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use alloy::primitives::Address;
 use degenbot_db::aave::AaveGhoAsset;
+use degenbot_db::sync::BackfillWriter;
 use degenbot_db::{DbError, DegenbotDb};
 use degenbot_rpc::chain_evidence::{resolve_anchor_at, BlockReads};
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
@@ -33,25 +34,32 @@ const BOOTSTRAP_WINDOW: u64 = 2_000;
 /// `ProxyCreated` events from the `POOL_ADDRESS_PROVIDER` address over the
 /// bootstrap window `[from_block, from_block + BOOTSTRAP_WINDOW]`, decodes each
 /// via [`match_proxy_id`] (which RPCs the `POOL_REVISION()`/`CONFIGURATOR_REVISION()`
-/// on the implementation address), and applies the resolved rows via
-/// [`DegenbotDb::apply_contract_inserted_if_absent_on_conn`] (idempotent — so the
-/// chunk loop's later re-encounter of the same `ProxyCreated` events is a
-/// no-op). No-op on a warm boot (both rows already present): the first-pass
-/// bootstrap that seeds a market's contracts before the chunk loop runs.
+/// on the implementation address), and interns the resolved rows in ONE
+/// [`BackfillWriter::prepare`] window through
+/// `AavePreparationTx::intern_contract_role` (idempotent — so the chunk loop's
+/// later re-encounter of the same `ProxyCreated` events finds the rows instead
+/// of duplicating them). The window opens after every resolution's RPC has
+/// landed and closes before the completeness re-read, so no transaction spans a
+/// chain read and a refusal rolls every bootstrap row back whole. No-op on a
+/// warm boot (both rows already present): the first-pass bootstrap that seeds a
+/// market's contracts before the chunk loop runs, and it opens no window at all.
 ///
 /// # Errors
 ///
 /// Returns [`RunError::NotBootstrapped`] if the `POOL_ADDRESS_PROVIDER` row is
 /// missing (the caller must seed it via `activate`), or [`RunError::BootstrapFailed`]
 /// if `POOL`/`POOL_CONFIGURATOR` remain missing after the fetch (e.g. the
-/// bootstrap window was too small for a non-mainnet market).
+/// bootstrap window was too small for a non-mainnet market). The market is the
+/// writer's own, so the fence the window holds and the rows it interns cannot
+/// name two different markets.
 pub(super) async fn bootstrap_pool_contracts(
     db: &DegenbotDb,
+    writer: &mut BackfillWriter,
     provider: &AlloyProvider,
     fetcher: &LogFetcher,
-    market_id: i64,
     from_block: u64,
 ) -> Result<(), RunError> {
+    let market_id = writer.market_id();
     // 1. Read the current contracts; skip if both bootstrap rows are present.
     let contracts = db.fetch_aave_contracts(market_id)?;
     let has_pool = contracts.iter().any(|c| c.name == "POOL");
@@ -116,21 +124,25 @@ pub(super) async fn bootstrap_pool_contracts(
         }
     }
 
-    // 4. Apply the resolved rows idempotently in ONE transaction (so a partial
-    //    bootstrap either commits all or none).
+    // 4. Intern the resolved rows idempotently in ONE preparation window (so a
+    //    partial bootstrap either commits all or none). Every resolution has
+    //    already paid its RPC, so the window is synchronous end to end and holds
+    //    no transaction across a chain read.
     if !resolutions.is_empty() {
-        let mut guard = db.lock();
-        let tx = guard.transaction().map_err(DbError::from)?;
-        for r in &resolutions {
-            DegenbotDb::apply_contract_inserted_if_absent_on_conn(
-                &tx,
-                market_id,
-                &r.name,
-                &r.address,
-                Some(r.revision),
-            )?;
-        }
-        tx.commit().map_err(DbError::from)?;
+        let mut conn = db.lock();
+        writer
+            .prepare(&mut conn, |preparation| {
+                for resolution in &resolutions {
+                    preparation.intern_contract_role(
+                        market_id,
+                        &resolution.name,
+                        &resolution.address,
+                        Some(resolution.revision),
+                    )?;
+                }
+                Ok(())
+            })
+            .map_err(super::process::preparation_error)?;
     }
 
     // 5. Re-verify: if either bootstrap row is STILL missing, the window was

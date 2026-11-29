@@ -1,7 +1,7 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.8e — M1.7a-M1.7k, M1.8a-M1.8e; the M1.8 remainder and M2 pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8e `F6MQ22`.) Builds on
+**Status: accepted (milestone-one scope implemented through M1.8f — M1.7a-M1.7k, M1.8a-M1.8f; the M1.8 remainder and M2 pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8f `3UW4FW`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
@@ -132,20 +132,26 @@ own seed transaction.
 
 What remains of milestone one: the rest of **M1.8** deletes the raw production API — the `_on_conn`
 bodies, `lock()`, and the write-capable handles — and closes the milestone-one gates. Aave's
-remainder is explicit: the cold-boot contract bootstrap still opens its own driver-owned
-transaction (see below), the runners still own a write-capable handle and `lock()` it per chunk and
+remainder is explicit: the runners still own a write-capable handle and `lock()` it per chunk and
 per preparation window, the standalone post-commit verifier and the Python shell's zero-balance
 cleanup still read through raw connections, and the raw helper bodies the typed doors delegate to
 are inventoried rather than deleted (the lifecycle writer delegates to the same `_on_conn` purge
 and contract/token/substrate writers).
 
-One preparation-time surface stays outside both capabilities and is named rather than folded into
-them: `run/fetch.rs::bootstrap_pool_contracts` resolves the cold-boot `ProxyCreated` rows over RPC
-and then writes them with `apply_contract_inserted_if_absent_on_conn` inside a transaction the
-driver opens itself. That write is a bootstrap concern of its own, not a chunk's preparation or
-commit and not the lifecycle capability's: M1.8e typed the market lifecycle and deliberately left
-`bootstrap_pool_contracts` where it is, so the cold-boot resolution keeps the driver-owned
-transaction this record names.
+M1.8f converted the cold-boot contract bootstrap. `run/fetch.rs::bootstrap_pool_contracts` still
+resolves the `ProxyCreated` roles over RPC — the current-row read, the address-provider log fetch,
+each log's exact-anchor validation, and the implementation revision calls all land before any
+transaction opens — and it now interns the resolved roles in ONE `BackfillWriter::prepare` window
+through `AavePreparationTx::intern_contract_role`, the idempotent contract door the chunk
+dispatch's `ContractInserted` arm already takes for the two proxy roles. The window belongs to the
+capability that already holds the market's fence, so the bootstrap's insert set is protected by the
+same held fence, authoritative cursor, and registry mirror a chunk commit reconciles; it advances
+no cursor, writes no registry record, and commits all of a bootstrap's rows or none. Its body is
+synchronous and every resolution has already been paid for, so no transaction spans a chain read,
+and the completeness re-read that turns a too-small window into `BootstrapFailed` runs after the
+window closes. A warm boot — both roles already present — returns before any fetch, so it opens no
+window at all. The write stays a bootstrap concern of its own, neither a chunk's preparation nor
+the lifecycle capability's; what changed is which capability mints the transaction that carries it.
 
 Continuous sync is the only part of this record outside milestone one: D5 (exact one-block
 progress with bounded evidence), D6 (recovery evidence bounded by the finalized watermark), the

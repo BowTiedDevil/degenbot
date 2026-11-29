@@ -460,8 +460,7 @@ impl BackfillFlow<'_> {
         // a freshly activated market carries only POOL_ADDRESS_PROVIDER, and the
         // fetch spec cannot be built until the ProxyCreated bootstrap seeds POOL
         // and POOL_CONFIGURATOR. Idempotent, and a no-op on a warm boot.
-        bootstrap_pool_contracts(self.db, self.provider, self.fetcher, self.market_id, start)
-            .await?;
+        bootstrap_pool_contracts(self.db, writer, self.provider, self.fetcher, start).await?;
         let mut spec = build_fetch_spec(self.db, self.market_id, self.chain_id)?.0;
         let mut endpoints_dirty = false;
         let mut report = self.report(start, target, StopReason::TargetComplete);

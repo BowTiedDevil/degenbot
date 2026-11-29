@@ -772,6 +772,109 @@ fn a_reset_market_syncs_normally_over_the_fixture_window() {
     assert_eq!(users, 0, "the empty window carries no users");
 }
 
+/// The bootstrap's rows as stored: `(name, address, revision)` per row.
+fn contract_rows(db: &DegenbotDb) -> Vec<(String, String, Option<i64>)> {
+    let conn = db.lock();
+    let mut statement = conn
+        .prepare("SELECT name, address, revision FROM aave_v3_contracts ORDER BY name, address")
+        .unwrap();
+    let rows = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap();
+    rows.collect::<Result<Vec<_>, _>>().unwrap()
+}
+
+/// The cold boot's interning is one idempotent window: the two resolved proxies
+/// land once, and the chunk loop's own re-encounter of the same
+/// `ProxyCreated` events interns nothing further.
+#[test]
+fn a_cold_boot_interns_the_bootstrap_roles_exactly_once() {
+    let (db, market_id) = fresh_activated();
+    let cassette =
+        forward::with_target_ceiling(&completing_sync_cassette(), FIXTURE_END_BLOCK, FIXTURE);
+    let transport = CassetteReplayTransport::new(cassette);
+    let (result, requests, served) = run_once(&db, &transport, FIXTURE_END_BLOCK);
+    assert!(result.is_ok(), "the cold boot must complete: {result:?}");
+    let report = result.unwrap();
+
+    assert_eq!(
+        contract_rows(&db),
+        vec![
+            ("POOL".to_string(), POOL.to_string(), Some(11)),
+            (
+                "POOL_ADDRESS_PROVIDER".to_string(),
+                POOL_ADDRESS_PROVIDER.to_string(),
+                None
+            ),
+            (
+                "POOL_CONFIGURATOR".to_string(),
+                CONFIGURATOR.to_string(),
+                Some(8)
+            ),
+        ],
+        "each proxy role is interned once, with the revision its own ProxyCreated \
+         resolution read; the chunk's re-encounter adds no row"
+    );
+    forward::assert_forward_evidence(
+        &db,
+        db.path(),
+        market_id,
+        FIXTURE_END_BLOCK,
+        &report.terminal.unwrap_or_else(|| {
+            panic!("a run that committed a chunk reports the anchor it committed")
+        }),
+        StopReason::TargetComplete,
+    );
+    assert_eq!(
+        (requests, served),
+        (23, 23),
+        "the bootstrap's write boundary added no chain read: the surface is the one the \
+         reset cold boot issues"
+    );
+}
+
+/// A cold boot whose window resolves no proxy reports the miss and interns
+/// nothing: the bootstrap's rows are all-or-none, and its failure keeps the
+/// cursor where the activation stamped it.
+#[test]
+fn a_cold_boot_that_resolves_no_proxy_reports_the_miss_and_interns_nothing() {
+    let (db, market_id) = fresh_activated();
+    let cassette = forward::with_target_ceiling(
+        &bootstrap_only_cassette(FIXTURE_END_BLOCK),
+        FIXTURE_END_BLOCK,
+        FIXTURE,
+    );
+    let transport = CassetteReplayTransport::new(cassette);
+    let (result, _requests, _served) = run_once(&db, &transport, FIXTURE_END_BLOCK);
+
+    assert!(
+        matches!(&result, Err(RunError::BootstrapFailed(id)) if *id == market_id),
+        "an unresolvable bootstrap window reports its miss, got {result:?}"
+    );
+    assert_eq!(
+        contract_rows(&db),
+        vec![(
+            "POOL_ADDRESS_PROVIDER".to_string(),
+            POOL_ADDRESS_PROVIDER.to_string(),
+            None
+        )],
+        "nothing resolved, so nothing is interned — not even a partial bootstrap"
+    );
+    let conn = db.lock();
+    let stamp: Option<i64> = conn
+        .query_row(
+            "SELECT last_update_block FROM aave_v3_markets WHERE id = ?1",
+            params![market_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        stamp,
+        Some(ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK),
+        "a refused bootstrap never advances the cursor"
+    );
+}
+
 #[test]
 fn a_warm_market_skips_the_bootstrap_and_reaches_the_chunk_fetch() {
     // The control: with the pool/configurator rows present the bootstrap is a
@@ -786,6 +889,7 @@ fn a_warm_market_skips_the_bootstrap_and_reaches_the_chunk_fetch() {
     let cassette = forward::with_cursor_header(&cassette, FIXTURE, terminal - 1);
     let cassette = forward::with_target_ceiling(&cassette, terminal, FIXTURE);
     forward::point_market_forward(&db, market_id, &cassette, terminal - 1);
+    let before = contract_rows(&db);
     let transport = CassetteReplayTransport::new(cassette);
     let (result, requests, served) = run_once(&db, &transport, terminal);
     assert!(
@@ -802,6 +906,12 @@ fn a_warm_market_skips_the_bootstrap_and_reaches_the_chunk_fetch() {
     assert!(
         requests >= 1,
         "the warm market still issues the chunk's log fetch"
+    );
+    assert_eq!(
+        contract_rows(&db),
+        before,
+        "a warm market's bootstrap interns nothing: it returns before the window, so no \
+         role is re-resolved and no row is written"
     );
 }
 

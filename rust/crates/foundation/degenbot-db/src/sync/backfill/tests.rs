@@ -1664,6 +1664,118 @@ fn interning_preparation(prepare: &AavePreparationTx<'_>) -> Result<(), DbError>
     Ok(())
 }
 
+/// The market's contract rows as stored, ordered by role name.
+fn contract_rows(conn: &Connection) -> Vec<(String, String, Option<i64>)> {
+    let mut statement = conn
+        .prepare("SELECT name, address, revision FROM aave_v3_contracts ORDER BY name")
+        .unwrap();
+    let rows = statement
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap();
+    rows.collect::<Result<Vec<_>, _>>().unwrap()
+}
+
+/// The cold boot's interning: the two proxy roles `bootstrap_pool_contracts`
+/// resolves over RPC, then interns in one preparation window.
+fn bootstrap_interning(prepare: &AavePreparationTx<'_>) -> Result<(), DbError> {
+    prepare.intern_contract_role(1, "POOL", "0xpool", Some(11))?;
+    prepare.intern_contract_role(1, "POOL_CONFIGURATOR", "0xconfigurator", Some(8))?;
+    Ok(())
+}
+
+#[test]
+fn a_preparation_interns_the_bootstrap_roles_once_and_never_rewrites_them() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let before = progress_state(&conn);
+
+    writer
+        .prepare(&mut conn, bootstrap_interning)
+        .expect("the bootstrap preparation commits");
+    assert_eq!(
+        contract_rows(&conn),
+        vec![
+            ("POOL".to_string(), "0xpool".to_string(), Some(11)),
+            (
+                "POOL_CONFIGURATOR".to_string(),
+                "0xconfigurator".to_string(),
+                Some(8)
+            ),
+        ],
+        "the resolved roles are interned with the revisions resolution read"
+    );
+
+    // The chunk loop re-encounters the same ProxyCreated events and interns them
+    // again in its own window: nothing lands twice, and the first resolution's
+    // revisions stay canonical.
+    let inserted = writer
+        .prepare(&mut conn, |prepare| {
+            Ok::<Vec<bool>, DbError>(vec![
+                prepare.intern_contract_role(1, "POOL", "0xpool", Some(99))?,
+                prepare.intern_contract_role(1, "POOL_CONFIGURATOR", "0xrotated", Some(99))?,
+            ])
+        })
+        .expect("the re-encounter preparation commits");
+    assert_eq!(
+        inserted,
+        vec![false, true],
+        "the same role is found; a different address is a new row"
+    );
+    assert_eq!(
+        contract_rows(&conn),
+        vec![
+            ("POOL".to_string(), "0xpool".to_string(), Some(11)),
+            (
+                "POOL_CONFIGURATOR".to_string(),
+                "0xconfigurator".to_string(),
+                Some(8)
+            ),
+            (
+                "POOL_CONFIGURATOR".to_string(),
+                "0xrotated".to_string(),
+                Some(99)
+            ),
+        ],
+        "a pre-existing role keeps its stored revision"
+    );
+    assert_eq!(
+        cursor_row(&conn, 1),
+        (None, None, "cold_boot".to_string()),
+        "interning a bootstrap role advances no cursor"
+    );
+    assert_eq!(progress_state(&conn), before, "the market row is untouched");
+}
+
+#[test]
+fn a_refused_bootstrap_preparation_rolls_back_every_resolved_role() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let before = progress_state(&conn);
+
+    let error = writer
+        .prepare(&mut conn, |prepare| {
+            bootstrap_interning(prepare)?;
+            Err::<(), DbError>(DbError::Decode(
+                "the bootstrap refused after its interning".to_string(),
+            ))
+        })
+        .unwrap_err();
+
+    assert!(
+        matches!(error, BackfillPreparationError::Prepare(DbError::Decode(_))),
+        "the bootstrap's own failure is the body's, got {error:?}"
+    );
+    assert!(
+        contract_rows(&conn).is_empty(),
+        "a refused window inserts none of the resolved roles"
+    );
+    assert_eq!(progress_state(&conn), before);
+}
+
 #[test]
 fn a_preparation_commits_its_identities_and_leaves_progress_alone() {
     let dir = TempDir::new().unwrap();

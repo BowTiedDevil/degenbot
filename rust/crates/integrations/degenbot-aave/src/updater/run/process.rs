@@ -677,7 +677,7 @@ impl ChunkStage<'_> {
 /// capability's own coordination verdict stays the coordination error it is, and
 /// the seed's or verification loader's own failure stays the database error it
 /// is, so a refused preparation is never reported as a divergence.
-fn preparation_error(error: BackfillPreparationError<DbError>) -> RunError {
+pub(super) fn preparation_error(error: BackfillPreparationError<DbError>) -> RunError {
     match error {
         BackfillPreparationError::Sync(error) => RunError::Sync(error),
         BackfillPreparationError::Prepare(error) => RunError::Db(error),

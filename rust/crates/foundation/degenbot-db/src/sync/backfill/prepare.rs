@@ -514,6 +514,39 @@ impl AavePreparationTx<'_> {
     }
 }
 
+// The bootstrap's interning write is the chunk dispatch's own idempotent contract
+// door: a cold boot resolves the ProxyCreated roles over RPC and the chunk loop
+// then re-encounters the same events, so the second encounter must find the row
+// rather than duplicate it.
+#[cfg(any(test, feature = "writer"))]
+impl AavePreparationTx<'_> {
+    /// Intern one chain-resolved contract role, idempotent by
+    /// `(market, name, address)`.
+    ///
+    /// Returns `true` when the row was inserted and `false` when a matching row
+    /// already existed, whose stored revision is left as it stands: the first
+    /// resolution of a role is canonical.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] on a query or write failure.
+    pub fn intern_contract_role(
+        &self,
+        market_id: i64,
+        name: &str,
+        address: &str,
+        revision: Option<i64>,
+    ) -> Result<bool, DbError> {
+        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+            self.transaction,
+            market_id,
+            name,
+            address,
+            revision,
+        )
+    }
+}
+
 #[cfg(any(test, feature = "writer"))]
 impl AavePreparation for AavePreparationTx<'_> {
     fn asset_rows(&self, market_id: i64) -> Result<Vec<AssetRow>, DbError> {
