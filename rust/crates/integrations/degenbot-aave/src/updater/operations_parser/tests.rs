@@ -4,6 +4,7 @@ use super::*;
 use crate::operations::{LiquidationGroup, LiquidationPattern};
 use alloy::primitives::B256;
 use degenbot_core::canonical_head::{CallRef, ChainAnchor, TxRef};
+use degenbot_db::fixture::FixtureDb;
 
 // ── the call-census fixtures ──────────────────────────────────────────────
 
@@ -186,9 +187,8 @@ fn erc20_transfer_log(idx: u64, token: Address, from: Address, to: Address, valu
 
 /// A market + POOL contract row — the minimum the parser's constructor
 /// resolves (`pool_revision`) before any classification lookup runs.
-fn fresh_db_for_classification() -> degenbot_db::DegenbotDb {
-    use degenbot_db::DegenbotDb;
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+fn fresh_db_for_classification() -> FixtureDb {
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
     let conn = db.lock();
     conn.execute(
         "INSERT INTO aave_v3_markets (id, chain_id, name, active, last_update_block) \
@@ -1675,9 +1675,8 @@ fn fresh_db_with_liquidation_reserves(
     a_token: Address,
     debt_asset: Address,
     v_token: Address,
-) -> degenbot_db::DegenbotDb {
-    use degenbot_db::DegenbotDb;
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+) -> FixtureDb {
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
     {
         let conn = db.lock();
         conn.execute(
@@ -1685,7 +1684,7 @@ fn fresh_db_with_liquidation_reserves(
             [],
         )
         .unwrap();
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+        FixtureDb::apply_contract_inserted_if_absent_on_conn(
             &conn,
             1,
             "POOL",
@@ -1693,7 +1692,7 @@ fn fresh_db_with_liquidation_reserves(
             Some(9),
         )
         .unwrap();
-        let a_token_id = DegenbotDb::get_or_create_erc20_token_on_conn(
+        let a_token_id = FixtureDb::get_or_create_erc20_token_on_conn(
             &conn,
             1,
             &a_token.to_checksum(None),
@@ -1702,7 +1701,7 @@ fn fresh_db_with_liquidation_reserves(
             None,
         )
         .unwrap();
-        let v_token_id = DegenbotDb::get_or_create_erc20_token_on_conn(
+        let v_token_id = FixtureDb::get_or_create_erc20_token_on_conn(
             &conn,
             1,
             &v_token.to_checksum(None),
@@ -1712,7 +1711,7 @@ fn fresh_db_with_liquidation_reserves(
         )
         .unwrap();
         for underlying in [collateral_asset, debt_asset] {
-            let underlying_id = DegenbotDb::get_or_create_erc20_token_on_conn(
+            let underlying_id = FixtureDb::get_or_create_erc20_token_on_conn(
                 &conn,
                 1,
                 &underlying.to_checksum(None),
@@ -1721,7 +1720,7 @@ fn fresh_db_with_liquidation_reserves(
                 None,
             )
             .unwrap();
-            DegenbotDb::apply_reserve_initialized_on_conn(
+            FixtureDb::apply_reserve_initialized_on_conn(
                 &conn,
                 1,
                 underlying_id,
@@ -2280,9 +2279,8 @@ fn liquidation_group_detect_pattern() {
 // (`dispatch_mint_to_treasury`), asserting the FINAL `balance_delta` ==
 // Python gold's SINGLE conversion; a pre-scaling builder produces the
 // DOUBLE-conversion value instead.
-fn fresh_db_with_mint_to_treasury_asset() -> degenbot_db::DegenbotDb {
-    use degenbot_db::DegenbotDb;
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+fn fresh_db_with_mint_to_treasury_asset() -> FixtureDb {
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
     {
         let conn = db.lock();
         conn.execute(
@@ -2547,7 +2545,7 @@ fn mint_to_treasury_dp3_does_not_pre_scale_then_dispatch_single_converts() {
 
 /// A market whose single reserve's aToken is `a_token` — the classification
 /// lookup every aToken log resolves through.
-fn fresh_db_with_aave_reserve(a_token: Address) -> degenbot_db::DegenbotDb {
+fn fresh_db_with_aave_reserve(a_token: Address) -> FixtureDb {
     use degenbot_core::address_utils::address_to_checksum_string;
     let db = fresh_db_for_classification();
     {

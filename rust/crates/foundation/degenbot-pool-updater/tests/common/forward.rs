@@ -23,8 +23,9 @@ use std::sync::Arc;
 use alloy::network::Ethereum;
 use alloy::primitives::{keccak256, Address};
 use alloy::providers::Provider;
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{ProjectionId, RunRecord, RunRegistry};
-use degenbot_db::{DegenbotDb, PoolUpdaterDb};
+use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{
     run_pool_backfill, NoProgress, PoolBackfillError, PoolBackfillReport, PoolBackfillSpec,
     ProgressSink,
@@ -218,7 +219,7 @@ impl ForwardRun {
     /// See [`Self::run`].
     pub fn run_on_fixture(
         &self,
-        db: &DegenbotDb,
+        db: &FixtureDb,
         provider: Arc<dyn Provider<Ethereum>>,
     ) -> Result<PoolBackfillReport, PoolBackfillError> {
         run_pool_backfill(&PoolUpdaterDb::borrow_fixture(db), self.spec(provider))
@@ -229,7 +230,7 @@ impl ForwardRun {
 /// `from - 1`, so the run's fetch window is exactly the cassette's recorded span.
 pub fn seeded_db(dir: &Path, chain_id: i64, from: u64, file_name: &str) -> (PathBuf, i64) {
     let path = dir.join(file_name);
-    let (db, _state) = DegenbotDb::open_for_writes(&path).expect("the harness DB opens");
+    let (db, _state) = FixtureDb::open_for_writes(&path).expect("the harness DB opens");
     let factory: Address = V3_FACTORY.parse().expect("the corpus factory parses");
     let exchange = db
         .upsert_exchange(chain_id, "uniswap_v3", factory, None)

@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use degenbot_db::connection::DegenbotDb;
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::held_read::HeldRead;
 use degenbot_db::read_session::Observe;
 
@@ -27,7 +27,7 @@ pub(crate) struct TickMaps {
 pub(crate) struct SeededDb {
     dir: PathBuf,
     path: PathBuf,
-    pub(crate) writer: DegenbotDb,
+    pub(crate) writer: FixtureDb,
 }
 
 impl SeededDb {
@@ -41,7 +41,7 @@ impl SeededDb {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("tick-maps.db");
-        let (writer, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+        let (writer, _state) = FixtureDb::open_for_writes(&path).unwrap();
         Self { dir, path, writer }
     }
 

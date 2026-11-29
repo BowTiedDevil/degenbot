@@ -9,8 +9,8 @@
 //! advance over a stale endpoint generation.
 #![expect(clippy::unwrap_used, clippy::panic)]
 
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::StopReason;
-use degenbot_db::DegenbotDb;
 use degenbot_rpc::cassette::{
     entry_digest, entry_key, Cassette, CassetteEntry, CassetteProvenance, CassetteResponse,
     CassetteSpan,
@@ -21,7 +21,7 @@ mod common;
 #[path = "common/fixture_db.rs"]
 mod fixture_db;
 use common::forward::{self, ForwardRun};
-use fixture_db::FixtureDb;
+use fixture_db::FixtureDatabase;
 
 /// The chain the fixture runs on.
 const CHAIN_ID: i64 = 1;
@@ -97,8 +97,8 @@ const ADDRESS_SET_TOPIC: &str =
 /// A warm-boot substrate: the market cursor at 99 plus the three endpoint
 /// rows (no `PRICE_ORACLE` — the oracle pass stays in chain-wide discovery,
 /// which a rotation does not repoint).
-fn warm_boot_db() -> FixtureDb {
-    let db = FixtureDb::create("endpoint-generation.db");
+fn warm_boot_db() -> FixtureDatabase {
+    let db = FixtureDatabase::create("endpoint-generation.db");
     {
         let conn = db.lock();
         conn.execute(
@@ -119,7 +119,7 @@ fn warm_boot_db() -> FixtureDb {
                 degenbot_core::address_utils::address_to_checksum_string(&address.parse().unwrap());
             // The ops parser reads the POOL row's revision per transaction —
             // seed the warm-boot revision the substrate expects.
-            DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+            FixtureDb::apply_contract_inserted_if_absent_on_conn(
                 &conn,
                 market_id,
                 name,

@@ -24,11 +24,12 @@ use alloy::primitives::{keccak256, Address, I256, U128, U256};
 use alloy::providers::Provider;
 use degenbot_core::errors::ProviderError;
 use degenbot_core::runtime::get_runtime;
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{
     CursorOrigin, Lifecycle, ProjectionId, ProjectionWriterGuard, RecordOrigin, RefusedRequest,
     RunRecord, RunRegistry, StopReason, SyncError, TerminalDisposition,
 };
-use degenbot_db::{DegenbotDb, PoolUpdaterDb};
+use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{
     run_pool_backfill, LiquidityDivergence, NoProgress, PoolBackfillError, PoolBackfillReport,
     PoolBackfillSpec, RunError, POOL_BACKFILL_FAMILY,
@@ -518,7 +519,7 @@ fn int24_argument(word: &[u8]) -> Option<i32> {
 }
 
 struct Fixture {
-    db: DegenbotDb,
+    db: FixtureDb,
     path: PathBuf,
     _dir: TempDir,
 }
@@ -527,7 +528,7 @@ impl Fixture {
     fn create(name: &str) -> Self {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join(name);
-        let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
         Self {
             db,
             path,
@@ -1299,7 +1300,7 @@ fn an_unknown_origin_fails_closed_before_any_chain_observation() {
 
 #[test]
 fn a_file_backed_database_is_required() {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
     let stub = StubNode::spawn(head(), Vec::new());
 
     let error = run_pool_backfill(

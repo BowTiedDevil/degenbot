@@ -57,7 +57,8 @@ tokio-tungstenite = { version = "^0.30", default-features = false, features = ["
 futures-util = "^0.3"
 # Fixture construction (fresh / Alembic-stamped / stale / foreign SQLite DBs).
 # `bundled` is already unified in via degenbot-db; named explicitly so a cold
-# test build never needs a system SQLite.
-degenbot-db.workspace = true
+# test build never needs a system SQLite. The `sql-ledger` feature carries the
+# probe suites' `degenbot-db::fixture::FixtureDb` capability.
+degenbot-db = { workspace = true, features = ["sql-ledger"] }
 rusqlite = { version = "^0.43", features = ["bundled"] }
 tempfile = { version = "^3.27" }

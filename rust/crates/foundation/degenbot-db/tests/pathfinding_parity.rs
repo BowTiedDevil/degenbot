@@ -1,4 +1,4 @@
-#![cfg(feature = "writer")]
+#![cfg(feature = "sql-ledger")]
 //! Parity gate (`docs/architecture/parity-gate.md`) for the pathfinding
 //! graph-construction read fns.
 //!
@@ -21,7 +21,9 @@ use alloy::primitives::Address;
 use degenbot_pathfinding::PoolKind;
 use serde::Deserialize;
 
-use degenbot_db::{DbError, DegenbotDb, SchemaState};
+use degenbot_db::fixture::FixtureDb;
+
+use degenbot_db::{DbError, SchemaState};
 use tempfile::TempDir;
 
 const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
@@ -56,8 +58,8 @@ struct Expected {
     token_by_address: HashMap<String, u64>,
 }
 
-fn open_db() -> DegenbotDb {
-    let (db, state) = DegenbotDb::open(&fixture_db_path())
+fn open_db() -> FixtureDb {
+    let (db, state) = FixtureDb::open(&fixture_db_path())
         .unwrap_or_else(|e| panic!("open {}: {e}", fixture_db_path().display()));
     assert!(matches!(state, SchemaState::RustOwned { .. }));
     db
@@ -249,7 +251,7 @@ fn unknown_pool_kind_is_refused_not_dropped() {
     let dir = TempDir::new().unwrap();
     let dst = dir.path().join("pathfinding.db");
     std::fs::copy(fixture_db_path(), &dst).unwrap();
-    let (db, _state) = DegenbotDb::open_for_writes(&dst).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&dst).unwrap();
     {
         let conn = db.lock();
         conn.execute(

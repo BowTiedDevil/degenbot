@@ -9,9 +9,9 @@
 use std::sync::Arc;
 
 use alloy::primitives::{Address, B256};
-use degenbot_db::connection::DegenbotDb;
 use degenbot_db::error::DbError;
 use degenbot_db::snapshot::{LiquidityMap, TickMapDb};
+use degenbot_db::DegenbotDb;
 
 /// The probe's tick-map seam over a seeded write handle's per-call reads.
 pub(crate) struct PerCallTickMaps {

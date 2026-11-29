@@ -11,15 +11,18 @@
 //!    stamp table and refused the file as `Unrecognized` — closed by applying
 //!    the DDL + stamp in one transaction (`migrate::apply_fresh_standalone`).
 //!
-//! This drives all three through the production `DegenbotDb::open` seam (the
+//! This drives all three through the production `FixtureDb::open` seam (the
 //! path a boot takes) with a `Barrier` to maximize overlap.
 
+#![cfg(feature = "sql-ledger")]
 #![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use degenbot_db::{DegenbotDb, SchemaState};
+use degenbot_db::fixture::FixtureDb;
+
+use degenbot_db::SchemaState;
 use tempfile::TempDir;
 
 const RACERS: usize = 8;
@@ -40,7 +43,7 @@ fn concurrent_fresh_open_of_one_path_all_succeed() {
             let db_path = db_path.clone();
             thread::spawn(move || {
                 barrier.wait();
-                DegenbotDb::open(&db_path).map(|(_db, state)| state)
+                FixtureDb::open(&db_path).map(|(_db, state)| state)
             })
         })
         .collect();
@@ -60,7 +63,7 @@ fn concurrent_fresh_open_of_one_path_all_succeed() {
 
     // The file is a single valid Rust-owned DB: one stamp row, and the full
     // index set present exactly once (the DDL replay created no duplicates).
-    let (db, state) = DegenbotDb::open(&db_path).unwrap();
+    let (db, state) = FixtureDb::open(&db_path).unwrap();
     assert!(
         matches!(state, SchemaState::RustOwned { .. }),
         "the raced file must settle RustOwned, got {state:?}"

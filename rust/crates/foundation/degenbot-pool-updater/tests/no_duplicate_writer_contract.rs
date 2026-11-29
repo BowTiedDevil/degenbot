@@ -11,7 +11,7 @@
 //!   (`SyncError::MarketHeld`) when a competitor already holds one. A refused
 //!   acquisition rolls its own transaction back, so a second writer creates no
 //!   partial run record and no exchange-row change.
-//! - **The file-level write transaction.** Two `DegenbotDb` instances on one file
+//! - **The file-level write transaction.** Two `FixtureDb` instances on one file
 //!   have SEPARATE in-process mutexes (`parking_lot::Mutex` is per instance), so
 //!   the mutex is not the cross-process guard: the chunk's write transaction is,
 //!   and a second connection's acquisition blocks on `SQLite`'s file lock and
@@ -26,11 +26,12 @@
 mod common;
 
 use common::forward;
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{
     CursorOrigin, Mode, PoolBackfillWriter, PoolCursor, ProjectionId, ProjectionWriterGuard,
     RunOutcome, RunRegistry, RunStart, StopReason, SyncError,
 };
-use degenbot_db::{DbError, DegenbotDb, PoolUpdaterDb};
+use degenbot_db::{DbError, PoolUpdaterDb};
 use degenbot_pool_updater::{PoolBackfillError, POOL_BACKFILL_FAMILY};
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
 use tempfile::TempDir;
@@ -66,7 +67,7 @@ fn a_held_scope_fence_refuses_a_second_writer_and_admits_it_when_released() {
     let dir = TempDir::new().unwrap();
     let (path, exchange_id) =
         forward::seeded_db(dir.path(), chain_id, span.from_block, "one-writer.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
     let projection =
         ProjectionId::pool_exchange(&path, chain_id, exchange_id).expect("the scope's identity");
     let held_key = projection.key();
@@ -148,7 +149,7 @@ fn a_held_scope_fence_refuses_a_second_writer_and_admits_it_when_released() {
 fn a_held_chunk_transaction_serializes_a_second_writer_via_the_file_level_lock() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("one-chunk-tx.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
     let exchange = db
         .upsert_exchange(
             CHAIN,
@@ -177,7 +178,7 @@ fn a_held_chunk_transaction_serializes_a_second_writer_via_the_file_level_lock()
     // A second updater handle on the same file: its own mutex, so the in-process
     // guard does NOT serialize it — `SQLite` does, through the handle's own busy
     // timeout, and the refusal is the typed `DatabaseBusy` error.
-    let (second, _second_state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (second, _second_state) = FixtureDb::open_for_writes(&path).unwrap();
     let second_handle = PoolUpdaterDb::borrow_fixture(&second);
     let refused = {
         let guard = ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection))
@@ -228,8 +229,8 @@ fn two_separate_degenbot_db_instances_do_not_share_the_in_process_mutex() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("mutex-scope.db");
 
-    let (db1, _state1) = DegenbotDb::open_for_writes(&path).unwrap();
-    let (db2, _state2) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db1, _state1) = FixtureDb::open_for_writes(&path).unwrap();
+    let (db2, _state2) = FixtureDb::open_for_writes(&path).unwrap();
 
     let mut guard1 = db1.lock();
     let held_tx = guard1.transaction().expect("db1's transaction opens");

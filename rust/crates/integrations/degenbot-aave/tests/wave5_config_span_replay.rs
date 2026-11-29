@@ -47,9 +47,9 @@
 
 use std::path::Path;
 
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sql_ledger::{dump_tables_golden_json, ledger_golden_json, LedgerDb};
 use degenbot_db::sync::StopReason;
-use degenbot_db::DegenbotDb;
 use degenbot_rpc::cassette::{entry_digest, verify_cassette_bytes, Cassette, CassetteResponse};
 use degenbot_rpc::cassette_replay::{CassetteReplayTransport, ServedSnapshot};
 use serde_json::Value;
@@ -271,7 +271,7 @@ fn read_seed(name: &str) -> SeedManifest {
 /// manifest. Returns `(db path, market id)`.
 fn seeded_db(dir: &Path, file_name: &str, seed: &SeedManifest) -> (std::path::PathBuf, i64) {
     let path = dir.join(file_name);
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
     let market_id = {
         let conn = db.lock();
         conn.execute(
@@ -292,19 +292,19 @@ fn seeded_db(dir: &Path, file_name: &str, seed: &SeedManifest) -> (std::path::Pa
             ("PRICE_ORACLE", seed.price_oracle.as_str(), None),
             ("POOL_DATA_PROVIDER", seed.data_provider.as_str(), None),
         ] {
-            DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+            FixtureDb::apply_contract_inserted_if_absent_on_conn(
                 &conn, market_id, name, address, revision,
             )
             .unwrap();
         }
-        DegenbotDb::set_market_last_update_block_on_conn(
+        FixtureDb::set_market_last_update_block_on_conn(
             &conn,
             market_id,
             i64::try_from(seed.cursor).unwrap(),
         )
         .unwrap();
         for reserve in &seed.reserves {
-            let underlying_id = DegenbotDb::get_or_create_erc20_token_on_conn(
+            let underlying_id = FixtureDb::get_or_create_erc20_token_on_conn(
                 &conn,
                 CHAIN_ID,
                 &reserve.underlying,
@@ -313,7 +313,7 @@ fn seeded_db(dir: &Path, file_name: &str, seed: &SeedManifest) -> (std::path::Pa
                 None,
             )
             .unwrap();
-            let a_token_id = DegenbotDb::get_or_create_erc20_token_on_conn(
+            let a_token_id = FixtureDb::get_or_create_erc20_token_on_conn(
                 &conn,
                 CHAIN_ID,
                 &reserve.a_token,
@@ -322,7 +322,7 @@ fn seeded_db(dir: &Path, file_name: &str, seed: &SeedManifest) -> (std::path::Pa
                 None,
             )
             .unwrap();
-            let v_token_id = DegenbotDb::get_or_create_erc20_token_on_conn(
+            let v_token_id = FixtureDb::get_or_create_erc20_token_on_conn(
                 &conn,
                 CHAIN_ID,
                 &reserve.v_token,
@@ -333,13 +333,12 @@ fn seeded_db(dir: &Path, file_name: &str, seed: &SeedManifest) -> (std::path::Pa
             .unwrap();
             let gho_link = if reserve.underlying == GHO_TOKEN {
                 Some(
-                    DegenbotDb::get_or_create_gho_token_on_conn(&conn, CHAIN_ID, GHO_TOKEN)
-                        .unwrap(),
+                    FixtureDb::get_or_create_gho_token_on_conn(&conn, CHAIN_ID, GHO_TOKEN).unwrap(),
                 )
             } else {
                 None
             };
-            DegenbotDb::apply_reserve_initialized_on_conn(
+            FixtureDb::apply_reserve_initialized_on_conn(
                 &conn,
                 market_id,
                 underlying_id,
@@ -374,7 +373,7 @@ fn forward_cassette(
     cassette: &Cassette,
     seed: &SeedManifest,
 ) -> Cassette {
-    let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(path).unwrap();
     forward::point_market_forward(&db, market_id, cassette, seed.cursor);
     cassette.clone()
 }

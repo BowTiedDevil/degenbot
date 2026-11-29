@@ -31,10 +31,10 @@ use degenbot_aave::updater::{
 };
 use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_db::aave_updater::AaveUpdaterDb;
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{
     CursorOrigin, Lifecycle, ProjectionId, RunRegistry, StopReason, TerminalDisposition,
 };
-use degenbot_db::DegenbotDb;
 use degenbot_rpc::block_target::{BlockTargetRequest, DEFAULT_REORG_HORIZON};
 use degenbot_rpc::cassette::{entry_digest, entry_key, Cassette, CassetteEntry, CassetteResponse};
 use serde_json::{json, Value};
@@ -140,7 +140,7 @@ impl ForwardRun {
     /// stored-state refusals, the coordination refusals, and the stage refusals.
     pub fn run(
         &self,
-        db: &DegenbotDb,
+        db: &FixtureDb,
         provider: Arc<dyn Provider<Ethereum>>,
     ) -> Result<AaveBackfillReport, RunError> {
         run_aave_backfill(&AaveUpdaterDb::borrow_fixture(db), self.spec(provider))
@@ -372,7 +372,7 @@ pub fn with_cursor_header(cassette: &Cassette, domain: &str, number: u64) -> Cas
 /// When the seed carries no market row of that id, or the ledger names no header
 /// at `number`.
 pub fn point_market_forward(
-    db: &DegenbotDb,
+    db: &FixtureDb,
     market_id: i64,
     cassette: &Cassette,
     number: u64,
@@ -403,7 +403,7 @@ pub fn point_market_forward(
 /// When the cursor's numeric end is not `target`, when the terminal anchor is not
 /// the block it names, or when a journaled-evidence table carries a row.
 pub fn assert_forward_evidence(
-    db: &DegenbotDb,
+    db: &FixtureDb,
     path: &Path,
     market_id: i64,
     target: u64,
@@ -457,7 +457,7 @@ pub fn assert_forward_evidence(
 /// When the registry cannot be read or records no terminal outcome — a run that
 /// did its work but recorded nothing is not a state a suite may pass over.
 #[must_use]
-pub fn run_record(db: &DegenbotDb, path: &Path, market_id: i64) -> degenbot_db::sync::RunRecord {
+pub fn run_record(db: &FixtureDb, path: &Path, market_id: i64) -> degenbot_db::sync::RunRecord {
     let registry = RunRegistry::new(path).expect("the run registry opens beside the database");
     let projection =
         ProjectionId::aave_market(path, market_id).expect("the market's projection identity");

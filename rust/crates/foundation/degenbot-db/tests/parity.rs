@@ -16,6 +16,7 @@
 //! To regenerate the fixture (after changing seed data):
 //!   `uv run python rust/crates/foundation/degenbot-db/tests/fixtures/generate_parity.py`
 
+#![cfg(feature = "sql-ledger")]
 #![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // parity/integration test harness
 use hashbrown::HashMap;
 use std::path::PathBuf;
@@ -23,8 +24,9 @@ use std::path::PathBuf;
 use alloy::primitives::{Address, B256, U256};
 use serde::Deserialize;
 
-use degenbot_db::{DegenbotDb, ExchangeFamily, SchemaState};
+use degenbot_db::fixture::FixtureDb;
 
+use degenbot_db::{ExchangeFamily, SchemaState};
 /// Local alias for the streamed result accumulator (mirrors the private
 /// `TickMap`). Keeps clippy's `type_complexity` lint quiet in the parity tests.
 type StreamedMap = HashMap<i32, (U256, i128)>;
@@ -106,7 +108,7 @@ fn parse_tick(s: &str) -> i32 {
 #[test]
 fn opens_rust_owned_db_as_current_and_writes_nothing() {
     let (db, state) =
-        DegenbotDb::open(&fixture_db_path()).expect("parity.db should open as RustOwned");
+        FixtureDb::open(&fixture_db_path()).expect("parity.db should open as RustOwned");
     assert!(matches!(state, SchemaState::RustOwned { .. }));
     // Opening the current Rust-owned fixture must not create or alter its
     // private schema stamp.
@@ -126,7 +128,7 @@ fn opens_rust_owned_db_as_current_and_writes_nothing() {
 
 #[test]
 fn fetch_token_by_known_address_round_trips() {
-    let (db, _state) = DegenbotDb::open(&fixture_db_path()).unwrap();
+    let (db, _state) = FixtureDb::open(&fixture_db_path()).unwrap();
     let exp = fixture_expected();
     let tok_a_addr = "0x236aa50979D5f3De3Bd1Eeb40E81137F22ab794b";
     let tok = db
@@ -139,7 +141,7 @@ fn fetch_token_by_known_address_round_trips() {
 
 #[test]
 fn fetch_pool_by_address_matches_python() {
-    let (db, _state) = DegenbotDb::open(&fixture_db_path()).unwrap();
+    let (db, _state) = FixtureDb::open(&fixture_db_path()).unwrap();
     let exp = fixture_expected();
     let pool = db
         .fetch_pool_by_address(parse_addr(&exp.v3_pool_address), exp.chain_id)
@@ -152,7 +154,7 @@ fn fetch_pool_by_address_matches_python() {
 
 #[test]
 fn fetch_pool_kind_v3_matches_shape() {
-    let (db, _state) = DegenbotDb::open(&fixture_db_path()).unwrap();
+    let (db, _state) = FixtureDb::open(&fixture_db_path()).unwrap();
     let exp = fixture_expected();
     let pool = db
         .fetch_pool_by_address(parse_addr(&exp.v3_pool_address), exp.chain_id)
@@ -172,7 +174,7 @@ fn fetch_pool_kind_v3_matches_shape() {
 
 #[test]
 fn fetch_liquidity_map_v3_matches_python_oracle() {
-    let (db, _state) = DegenbotDb::open(&fixture_db_path()).unwrap();
+    let (db, _state) = FixtureDb::open(&fixture_db_path()).unwrap();
     let exp = fixture_expected();
     let map = db
         .fetch_liquidity_map(parse_addr(&exp.v3_pool_address))
@@ -198,7 +200,7 @@ fn fetch_liquidity_map_v3_matches_python_oracle() {
 
 #[test]
 fn fetch_liquidity_map_v4_matches_python_oracle() {
-    let (db, _state) = DegenbotDb::open(&fixture_db_path()).unwrap();
+    let (db, _state) = FixtureDb::open(&fixture_db_path()).unwrap();
     let exp = fixture_expected();
     let pool_hash =
         B256::from_slice(&alloy::hex::decode(exp.v4_pool_hash.trim_start_matches("0x")).unwrap());
@@ -225,7 +227,7 @@ fn fetch_liquidity_map_v4_matches_python_oracle() {
 
 #[test]
 fn fetch_all_liquidity_maps_v3_matches_python_oracle() {
-    let (db, _state) = DegenbotDb::open(&fixture_db_path()).unwrap();
+    let (db, _state) = FixtureDb::open(&fixture_db_path()).unwrap();
     let exp = fixture_expected();
     let all = db
         .fetch_all_liquidity_maps(exp.chain_id, ExchangeFamily::V3)
@@ -271,7 +273,7 @@ fn fetch_all_liquidity_maps_v3_matches_python_oracle() {
 /// the ASCII checksummed strings — so JSON key order == SQL `ORDER BY` order.
 #[test]
 fn fetch_all_liquidity_maps_v3_address_sequence_matches_json_key_order() {
-    let (db, _state) = DegenbotDb::open(&fixture_db_path()).unwrap();
+    let (db, _state) = FixtureDb::open(&fixture_db_path()).unwrap();
     let exp = fixture_expected();
     let all = db
         .fetch_all_liquidity_maps(exp.chain_id, ExchangeFamily::V3)
@@ -317,7 +319,7 @@ fn fetch_all_liquidity_maps_v3_address_sequence_matches_json_key_order() {
 
 #[test]
 fn fetch_all_liquidity_maps_v4_matches_python_oracle() {
-    let (db, _state) = DegenbotDb::open(&fixture_db_path()).unwrap();
+    let (db, _state) = FixtureDb::open(&fixture_db_path()).unwrap();
     let exp = fixture_expected();
     let all = db
         .fetch_all_liquidity_maps(exp.chain_id, ExchangeFamily::V4)
@@ -370,7 +372,7 @@ fn fetch_all_liquidity_maps_v4_matches_python_oracle() {
 /// satisfied on the single-pool fixture but scales when the fixture grows.
 #[test]
 fn fetch_all_liquidity_maps_v4_sequence_matches_json_array_order() {
-    let (db, _state) = DegenbotDb::open(&fixture_db_path()).unwrap();
+    let (db, _state) = FixtureDb::open(&fixture_db_path()).unwrap();
     let exp = fixture_expected();
     let all = db
         .fetch_all_liquidity_maps(exp.chain_id, ExchangeFamily::V4)
@@ -401,7 +403,7 @@ fn fetch_all_liquidity_maps_v4_sequence_matches_json_array_order() {
 
 #[test]
 fn stream_liquidity_maps_v3_matches_materialized() {
-    let (db, _state) = DegenbotDb::open(&fixture_db_path()).unwrap();
+    let (db, _state) = FixtureDb::open(&fixture_db_path()).unwrap();
     let exp = fixture_expected();
     let materialized = db
         .fetch_all_liquidity_maps(exp.chain_id, ExchangeFamily::V3)
@@ -420,7 +422,7 @@ fn stream_liquidity_maps_v3_matches_materialized() {
 
 #[test]
 fn stream_liquidity_maps_v4_matches_materialized() {
-    let (db, _state) = DegenbotDb::open(&fixture_db_path()).unwrap();
+    let (db, _state) = FixtureDb::open(&fixture_db_path()).unwrap();
     let exp = fixture_expected();
     let materialized = db
         .fetch_all_liquidity_maps(exp.chain_id, ExchangeFamily::V4)
@@ -439,7 +441,7 @@ fn stream_liquidity_maps_v4_matches_materialized() {
 
 #[test]
 fn stream_liquidity_maps_empty_chain_no_callbacks() {
-    let (db, _state) = DegenbotDb::open(&fixture_db_path()).unwrap();
+    let (db, _state) = FixtureDb::open(&fixture_db_path()).unwrap();
     // chain_id with no pools — the callback must never fire.
     let mut calls = 0usize;
     db.stream_liquidity_maps(999_999, ExchangeFamily::V3, |_key, _ticks| {
@@ -451,7 +453,7 @@ fn stream_liquidity_maps_empty_chain_no_callbacks() {
 
 #[test]
 fn fetch_newest_update_block_matches_python() {
-    let (db, _state) = DegenbotDb::open(&fixture_db_path()).unwrap();
+    let (db, _state) = FixtureDb::open(&fixture_db_path()).unwrap();
     let exp = fixture_expected();
     assert_eq!(
         db.fetch_newest_update_block(exp.chain_id, ExchangeFamily::V3)
@@ -467,7 +469,7 @@ fn fetch_newest_update_block_matches_python() {
 
 #[test]
 fn fetch_pools_for_chain_matches_python_v3_pools() {
-    let (db, _state) = DegenbotDb::open(&fixture_db_path()).unwrap();
+    let (db, _state) = FixtureDb::open(&fixture_db_path()).unwrap();
     let exp = fixture_expected();
     let pools = db.fetch_pools_for_chain(exp.chain_id).unwrap();
     // the fixture has exactly one V3 pool; Python's get_pools() V3 returns it.
@@ -484,7 +486,7 @@ fn fetch_pools_for_chain_matches_python_v3_pools() {
 
 #[test]
 fn fetch_v3_pool_addresses_matches_python() {
-    let (db, _state) = DegenbotDb::open(&fixture_db_path()).unwrap();
+    let (db, _state) = FixtureDb::open(&fixture_db_path()).unwrap();
     let exp = fixture_expected();
     let mut v3: Vec<String> = db
         .fetch_v3_pool_addresses(exp.chain_id)
@@ -501,7 +503,7 @@ fn fetch_v3_pool_addresses_matches_python() {
 
 #[test]
 fn fetch_v4_pool_hashes_matches_python() {
-    let (db, _state) = DegenbotDb::open(&fixture_db_path()).unwrap();
+    let (db, _state) = FixtureDb::open(&fixture_db_path()).unwrap();
     let exp = fixture_expected();
     let mut v4: Vec<String> = db
         .fetch_v4_pool_hashes(exp.chain_id)
@@ -523,7 +525,7 @@ fn fetch_v4_pool_hashes_includes_pool_manager_address_via_fk() {
     // in-memory map). This test pins that the DB reader returns the address
     // alongside the hash, matching the committed PoolManager for the fixture's
     // single V4 pool.
-    let (db, _state) = DegenbotDb::open(&fixture_db_path()).unwrap();
+    let (db, _state) = FixtureDb::open(&fixture_db_path()).unwrap();
     let exp = fixture_expected();
     let rows = db.fetch_v4_pool_hashes(exp.chain_id).unwrap();
     assert_eq!(rows.len(), 1, "fixture has exactly one V4 pool");
@@ -542,7 +544,7 @@ fn fetch_v4_pool_hashes_includes_pool_manager_address_via_fk() {
 #[test]
 fn query_only_blocks_writes_on_parity_db() {
     // Asserts ADR-070 binding #2 in-context: the parity connection is read-only.
-    let (db, _state) = DegenbotDb::open(&fixture_db_path()).unwrap();
+    let (db, _state) = FixtureDb::open(&fixture_db_path()).unwrap();
     let conn = db.lock();
     let write: rusqlite::Result<usize> = conn.execute("CREATE TABLE should_fail (a INT)", []);
     assert!(

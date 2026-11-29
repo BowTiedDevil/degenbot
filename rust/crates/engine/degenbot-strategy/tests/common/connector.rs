@@ -11,7 +11,7 @@ use std::future::Future;
 use std::path::Path;
 use std::task::{Context, Poll, Waker};
 
-use degenbot_db::connection::DegenbotDb;
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::read_session::{
     CursorPeek, FinalityFacts, Observation, ObservationError, ObservationFacts,
     ObservationProvider, PoolChainScope,
@@ -58,7 +58,7 @@ fn observation() -> Observation {
     reason = "the method path cannot satisfy the door's late-bound session lifetime, so the \
               closure states the call instead"
 )]
-pub(crate) fn connector_index(db: &DegenbotDb, db_path: &Path, chain_id: i64) -> V2ConnectorIndex {
+pub(crate) fn connector_index(db: &FixtureDb, db_path: &Path, chain_id: i64) -> V2ConnectorIndex {
     let scope = PoolChainScope::chain(db_path, chain_id).expect("the chain scope");
     let roster = db
         .observe_pool_chain(&scope, observation(), |session| session.connector_roster())

@@ -13,9 +13,10 @@ mod common;
 use alloy::primitives::aliases::U128;
 use alloy::primitives::{address, Address, I256, U256};
 use degenbot_core::fee::{V2FeePair, V2Fees};
-use degenbot_db::connection::DegenbotDb;
 use degenbot_db::discovery::V3PoolRowInput;
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::ApplyLiquidityAtTick;
+use degenbot_db::DegenbotDb;
 use degenbot_pools::ConcentratedLiquiditySlotLayout;
 use degenbot_simulation::sim::journal_pools::{
     PoolFamily, PoolPostKind, PoolPostState, TypedPoolPost,
@@ -54,7 +55,7 @@ const SQRT_ONE: u128 = 79_228_162_514_264_337_593_543_950_336;
 /// Seed the anchor pool row + its initialized ticks into the in-memory DB, the
 /// complete map the ingestion pump maintains. With no ticks the pool is a
 /// legitimately-empty `Tracked` anchor (the RED case).
-fn seed_anchor(db: &DegenbotDb, ticks: &[i32]) {
+fn seed_anchor(db: &FixtureDb, ticks: &[i32]) {
     db.upsert_exchange(1, "uniswap_v3", FACTORY, None).unwrap();
     db.upsert_v3_pools(
         1,
@@ -124,7 +125,7 @@ impl degenbot_substrate::pool_ingress::LiquidityLogSource for NoBackfill {
 
 fn market_context(
     registry: Option<std::sync::Arc<degenbot_substrate::RouteRegistry>>,
-    db: Option<std::sync::Arc<degenbot_db::connection::DegenbotDb>>,
+    db: Option<std::sync::Arc<DegenbotDb>>,
 ) -> MarketContext {
     let db_arm = db.clone().map(|db| {
         degenbot_substrate::pool_ingress::DbArm::new(
@@ -144,7 +145,7 @@ fn market_context(
 }
 
 fn runtime(ticks: &[i32]) -> (MarketContext, u64, u64) {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
     let tok_id = db
         .get_or_create_erc20_token(1, &TOK.to_checksum(None), None, None, None)
         .unwrap();
@@ -178,7 +179,7 @@ fn runtime(ticks: &[i32]) -> (MarketContext, u64, u64) {
             Some(std::sync::Arc::new(degenbot_substrate::RouteRegistry::new(
                 index,
             ))),
-            Some(std::sync::Arc::new(db)),
+            Some(std::sync::Arc::new(db.into_handle())),
         ),
         tok_id,
         weth_id,

@@ -35,9 +35,10 @@ use std::sync::Arc;
 use alloy::primitives::aliases::U128;
 use alloy::primitives::{Address, U256};
 use degenbot_core::fee::{V2FeePair, V2Fees};
-use degenbot_db::connection::DegenbotDb;
 use degenbot_db::discovery::V3PoolRowInput;
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::ApplyLiquidityAtTick;
+use degenbot_db::DegenbotDb;
 use degenbot_pools::ConcentratedLiquiditySlotLayout;
 use degenbot_pools::RegisterV3PoolParams;
 use degenbot_pools::TickInfo;
@@ -90,7 +91,7 @@ impl degenbot_substrate::pool_ingress::LiquidityLogSource for NoBackfill {
 
 fn market_context(
     registry: Option<std::sync::Arc<degenbot_substrate::RouteRegistry>>,
-    db: Option<std::sync::Arc<degenbot_db::connection::DegenbotDb>>,
+    db: Option<std::sync::Arc<DegenbotDb>>,
 ) -> MarketContext {
     let db_arm = db.clone().map(|db| {
         degenbot_substrate::pool_ingress::DbArm::new(
@@ -206,7 +207,7 @@ fn to_tickinfo(map: &BTreeMap<i32, (u128, i128)>, head: u64) -> HbMap<i32, TickI
 /// Seed a captured map into the in-memory DB as the pool's maintained tick
 /// ledger: the exact content production now stages (`Db` arm).
 fn seed_db_map(
-    db: &DegenbotDb,
+    db: &FixtureDb,
     pool: Address,
     token: Address,
     spacing: i32,
@@ -306,7 +307,7 @@ fn runtime_for(
     v2: Address,
     map: &BTreeMap<i32, (u128, i128)>,
 ) -> MarketContext {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
     let tok_id = db
         .get_or_create_erc20_token(1, &token.to_checksum(None), None, None, None)
         .unwrap();
@@ -337,7 +338,7 @@ fn runtime_for(
     });
     market_context(
         Some(Arc::new(degenbot_substrate::RouteRegistry::new(index))),
-        Some(Arc::new(db)),
+        Some(Arc::new(db.into_handle())),
     )
 }
 

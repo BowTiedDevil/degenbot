@@ -28,8 +28,8 @@
 mod common;
 
 use common::forward;
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{CursorOrigin, Lifecycle, RecordOrigin, StopReason, TerminalDisposition};
-use degenbot_db::DegenbotDb;
 use degenbot_pool_updater::{PoolBackfillError, PoolBackfillReport};
 use degenbot_rpc::block_target::{BlockTargetError, DEFAULT_REORG_HORIZON};
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
@@ -60,7 +60,7 @@ fn seeded_claim(span_from: u64) -> (Option<i64>, Option<String>) {
 /// span.
 struct Replay {
     transport: CassetteReplayTransport,
-    db: DegenbotDb,
+    db: FixtureDb,
     path: PathBuf,
     chain_id: i64,
     exchange_id: i64,
@@ -77,7 +77,7 @@ impl Replay {
         let dir = TempDir::new().unwrap();
         let (path, exchange_id) =
             forward::seeded_db(dir.path(), chain_id, capture.span.from_block, name);
-        let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
         Self {
             transport: CassetteReplayTransport::new(cassette),
             db,
@@ -271,7 +271,7 @@ fn the_default_target_resolves_the_recorded_ceiling_not_the_tip() {
     let dir = TempDir::new().unwrap();
     let (path, exchange_id) =
         forward::seeded_db(dir.path(), chain_id, span.from_block, "default.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
 
     let report =
         forward::ForwardRun::to_the_default_target(chain_id, span.to_block - span.from_block + 1)
@@ -322,7 +322,7 @@ fn a_numeric_target_above_the_recorded_ceiling_is_refused_and_moves_nothing() {
 
     let dir = TempDir::new().unwrap();
     let (path, exchange_id) = forward::seeded_db(dir.path(), chain_id, span.from_block, "above.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
 
     let error =
         forward::ForwardRun::to(chain_id, span.to_block, span.to_block - span.from_block + 1)
@@ -398,7 +398,7 @@ fn an_unsupported_finalized_tag_refuses_a_default_run_with_a_diagnostic() {
     let dir = TempDir::new().unwrap();
     let (path, exchange_id) =
         forward::seeded_db(dir.path(), chain_id, span.from_block, "unsupported.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
 
     let error =
         forward::ForwardRun::to_the_default_target(chain_id, span.to_block - span.from_block + 1)
@@ -456,7 +456,7 @@ fn a_null_finalized_answer_refuses_a_numeric_run_after_acquisition() {
     let dir = TempDir::new().unwrap();
     let (path, exchange_id) =
         forward::seeded_db(dir.path(), chain_id, span.from_block, "failed.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
 
     let error =
         forward::ForwardRun::to(chain_id, span.to_block, span.to_block - span.from_block + 1)

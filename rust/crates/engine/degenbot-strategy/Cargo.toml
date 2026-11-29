@@ -38,6 +38,10 @@ tokio = { version = "^1.54", features = ["rt-multi-thread", "sync", "time", "mac
 tracing = { version = "^0.1" }
 
 [dev-dependencies]
+# The lane fixtures seed the substrate rows a frame pipeline reads, so they name
+# `degenbot-db::fixture::FixtureDb` (the `sql-ledger` lane's fixture
+# capability). Dev-only: no strategy build carries a fixture door.
+degenbot-db = { workspace = true, features = ["sql-ledger"] }
 async-trait = "0.1"
 degenbot-rpc = { workspace = true, features = ["test-utils"] }
 proptest = "^1.12"

@@ -333,11 +333,13 @@ test-rust-nextest *args: check-toolchain
     # to what those packages own.
     selection="--workspace"
     # Fixture-corpus and lab features ride every lane (ADR-084): the golden
-    # corpora, the simulation harness, and the cache-lab strategies behind
-    # their gated module are executed here, never silently skipped behind
-    # required-features. Every entry is tagged with its owning package, the
-    # text before the first `/` (the same prefix cargo binds a feature spec to).
-    fixed_features="degenbot-pools/capture-fixtures,degenbot-pools/cache-lab,degenbot-bot/executor-ab-probe,degenbot-simulation/test-harness"
+    # corpora, the simulation harness, the cache-lab strategies behind their
+    # gated module, and degenbot-db's statement-ledger fixture capability (its
+    # integration tests name `fixture::FixtureDb`) are executed here, never
+    # silently skipped behind required-features. Every entry is tagged with its
+    # owning package, the text before the first `/` (the same prefix cargo
+    # binds a feature spec to).
+    fixed_features="degenbot-pools/capture-fixtures,degenbot-pools/cache-lab,degenbot-bot/executor-ab-probe,degenbot-simulation/test-harness,degenbot-db/sql-ledger"
     packages=""
     pending_package=""
     for arg in "$@"; do

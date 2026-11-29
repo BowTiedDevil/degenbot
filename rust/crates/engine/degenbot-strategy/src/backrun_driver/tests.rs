@@ -9,6 +9,7 @@ use crate::frame_pipeline::predecessor_observe_reason;
 use crate::gap_quarantine::{ParkedFrame, Quarantine, QuarantineDecision};
 use crate::gap_quarantine_journal::{ParkRecord, QuarantineJournal};
 use alloy::primitives::{Address, B256};
+use degenbot_db::fixture::FixtureDb;
 use degenbot_rpc::provider::{AlloyProvider, DEFAULT_MAX_RETRIES};
 use degenbot_submission::dispatcher::Dispatcher;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,7 +43,7 @@ async fn one_boot_product_shares_db_registry_graph_and_policy_facts() {
     let dir = tempfile::tempdir().expect("temp dir");
     let db_path = dir.path().join("connectors.db");
     {
-        let (db, _) = degenbot_db::DegenbotDb::open_for_writes(&db_path).expect("seed db");
+        let (db, _) = FixtureDb::open_for_writes(&db_path).expect("seed db");
         db.lock()
             .execute(
                 "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, \
@@ -1213,7 +1214,7 @@ fn seed_v2_connector(
     token0: alloy::primitives::Address,
     token1: alloy::primitives::Address,
 ) {
-    let (db, _) = degenbot_db::DegenbotDb::open_for_writes(db_path).expect("seed db");
+    let (db, _) = FixtureDb::open_for_writes(db_path).expect("seed db");
 
     db.lock()
 

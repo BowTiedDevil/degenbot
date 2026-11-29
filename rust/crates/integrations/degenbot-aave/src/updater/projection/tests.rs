@@ -6,7 +6,8 @@ use std::collections::HashMap;
 
 use alloy::primitives::{B256, I256, U256};
 use degenbot_core::canonical_head::{ChainAnchor, LogRef, TxRef};
-use degenbot_db::{DegenbotDb, ScaledTokenPosition};
+use degenbot_db::fixture::FixtureDb;
+use degenbot_db::ScaledTokenPosition;
 
 use super::reduce::{
     reduce_configuration, reduce_debt_reset, reduce_gho_refresh, reduce_scaled_balance,
@@ -263,7 +264,7 @@ fn the_reducer_module_holds_no_transport_or_storage_reach() {
     for forbidden in [
         "rusqlite",
         "Connection",
-        "DegenbotDb",
+        "FixtureDb",
         "Provider",
         "execute(",
         "prepare(",
@@ -1041,7 +1042,7 @@ fn supporting_deltas_encode_identically_across_chunk_boundaries() {
 #[test]
 #[expect(clippy::unwrap_used, clippy::too_many_lines)]
 fn the_view_advance_matches_the_persisted_state() {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
     {
         let conn = db.lock();
         conn.execute(
@@ -1105,7 +1106,7 @@ fn the_view_advance_matches_the_persisted_state() {
             [],
         )
         .unwrap();
-        DegenbotDb::apply_scaled_token_balance_delta_with_current_on_conn(
+        FixtureDb::apply_scaled_token_balance_delta_with_current_on_conn(
             &conn,
             ScaledTokenPosition::Collateral,
             1,

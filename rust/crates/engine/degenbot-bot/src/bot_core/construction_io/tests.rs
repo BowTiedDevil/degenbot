@@ -8,7 +8,7 @@ use std::sync::Arc;
 use alloy::primitives::{Address, Bytes, U256};
 use async_trait::async_trait;
 use degenbot_core::errors::ProviderError;
-use degenbot_db::connection::DegenbotDb;
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::metadata::MetadataWriter;
 use degenbot_db::rows::{
     Erc20TokenRow, ExchangeRow, LiquidityPoolRow, LiquidityPositionRow,
@@ -323,14 +323,14 @@ impl Drop for ScratchDir {
 
 /// A file-backed database with the Rust schema, plus the metadata capability
 /// over it: the two halves one boot opens from one path.
-fn adapter_over(path: &std::path::Path) -> (DegenbotDb, std::sync::Arc<DegenbotDbConstruction>) {
-    let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
+fn adapter_over(path: &std::path::Path) -> (FixtureDb, std::sync::Arc<DegenbotDbConstruction>) {
+    let (db, _state) = FixtureDb::open_for_writes(path).unwrap();
     let metadata = MetadataWriter::open(path).unwrap();
     let adapter = std::sync::Arc::new(DegenbotDbConstruction::new(
-        std::sync::Arc::new(db),
+        std::sync::Arc::new(db.into_handle()),
         metadata,
     ));
-    (DegenbotDb::open(path).unwrap().0, adapter)
+    (FixtureDb::open(path).unwrap().0, adapter)
 }
 
 /// The native DB adapter holds a persistent `DegenbotDb` and delegates 1:1.
@@ -347,7 +347,7 @@ async fn degenbot_db_construction_round_trips_erc20_row() {
         .unwrap();
     let addr_str = addr.to_checksum(None);
     {
-        let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
         db.get_or_create_erc20_token(1, &addr_str, Some("Test"), Some("TST"), Some(18))
             .unwrap();
     }
@@ -377,7 +377,7 @@ async fn degenbot_db_construction_updates_erc20_metadata() {
         .unwrap();
     let addr_str = addr.to_checksum(None);
     {
-        let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
         db.get_or_create_erc20_token(1, &addr_str, None, None, None)
             .unwrap();
     }

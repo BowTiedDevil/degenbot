@@ -1,4 +1,4 @@
-#![cfg(feature = "writer")]
+#![cfg(feature = "sql-ledger")]
 //! Integration test for the per-pool DB liquidity clock (`fetch_liquidity_update_block`
 //! / `fetch_liquidity_update_block_v4`).
 //!
@@ -10,7 +10,7 @@
 #![expect(clippy::unwrap_used)]
 
 use alloy::primitives::{Address, B256};
-use degenbot_db::connection::DegenbotDb;
+use degenbot_db::fixture::FixtureDb;
 
 fn addr_word(address: Address) -> B256 {
     B256::from(address.into_word())
@@ -19,7 +19,7 @@ fn addr_word(address: Address) -> B256 {
 /// Seed a minimal `pools` row + a `liquidity_update_block` in `table` for
 /// `pool_id`, with `foreign_keys=OFF` (fixture needs no parent rows).
 fn seed_v3_pool(
-    db: &DegenbotDb,
+    db: &FixtureDb,
     pool_id: i64,
     address: Address,
     kind: &str,
@@ -46,7 +46,7 @@ fn seed_v3_pool(
 
 #[test]
 fn fetch_liquidity_update_block_reads_v3_pool_row() {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
     seed_v3_pool(
         &db,
         1,
@@ -68,7 +68,7 @@ fn fetch_liquidity_update_block_reads_nondex_v3_kinds() {
     // A pancake/sushi/aerodrome V3 pool stores its liquidity clock in its OWN
     // per-dex table; a uniswap-only lookup returns None and the seed verify falls
     // back to head.
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
     seed_v3_pool(
         &db,
         100,
@@ -113,7 +113,7 @@ fn fetch_liquidity_update_block_reads_nondex_v3_kinds() {
 #[test]
 fn fetch_liquidity_update_block_none_for_non_v3_kind() {
     // A V2-kind pool (or unknown) yields no V3 liquidity clock — miss (None).
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
     {
         let conn = db.lock();
         conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
@@ -139,7 +139,7 @@ fn fetch_liquidity_update_block_none_for_non_v3_kind() {
 
 #[test]
 fn fetch_liquidity_update_block_none_for_unknown_pool() {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
     // No pools rows inserted → miss (None), matching fetch_liquidity_map's miss.
     assert_eq!(
         db.fetch_liquidity_update_block(Address::from([0x22u8; 20]))
@@ -150,7 +150,7 @@ fn fetch_liquidity_update_block_none_for_unknown_pool() {
 
 #[test]
 fn fetch_liquidity_update_block_v4_reads_v4_pool_row() {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
     let manager: Address = Address::from([0x33u8; 20]);
     let pool_hash: B256 = addr_word(Address::from([0x44u8; 20]));
     let hash_hex = format!("{pool_hash}");

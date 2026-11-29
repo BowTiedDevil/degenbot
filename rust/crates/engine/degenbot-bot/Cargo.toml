@@ -138,6 +138,10 @@ libc = "^0.2"
 # bot_core pump scenarios need: they live outside the substrate crate, so its
 # `cfg(test)` does not reach them.
 degenbot-substrate = { workspace = true, features = ["test-fixtures"] }
+# The construction fixtures seed and read a throwaway database directly, so
+# they name `degenbot-db::fixture::FixtureDb` (the `sql-ledger` lane's
+# fixture capability). Dev-only: no bot build carries a fixture door.
+degenbot-db = { workspace = true, features = ["sql-ledger"] }
 
 
 # `start_paused` runtime for the early-slice gap-stream tests

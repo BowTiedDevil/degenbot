@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 use alloy::primitives::{address, aliases::U112, Address, Bytes, U256};
 use degenbot_core::fee::fee_ratio;
-use degenbot_db::{DegenbotDb, V2PoolRowInput};
+use degenbot_db::fixture::FixtureDb;
+use degenbot_db::V2PoolRowInput;
 use degenbot_execution::{solve_result::HopDescriptor, SolveResult};
 use degenbot_pools::solve::{HopType, MixedPoolRef};
 use degenbot_pools::V2ReservesParts;
@@ -60,7 +61,7 @@ fn post(address: Address, reserve0: u64, reserve1: u64) -> PoolPostState {
 fn discovered_non_default_v2_fee_reaches_executor_bytes_with_settlement_parity() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("connectors.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&db_path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&db_path).unwrap();
     db.upsert_exchange(CHAIN_ID, "aerodrome_v2", FACTORY, None)
         .unwrap();
     db.upsert_v2_pools(
@@ -99,7 +100,7 @@ fn discovered_non_default_v2_fee_reaches_executor_bytes_with_settlement_parity()
         VerifyLevel::default(),
         None,
     );
-    let runtime = MarketContext::new(CHAIN_ID, Some(Arc::new(db)), kit, 8, 4);
+    let runtime = MarketContext::new(CHAIN_ID, Some(Arc::new(db.into_handle())), kit, 8, 4);
     let mut solver = BackrunSolver::new();
     let affected = admit_extracted(
         &runtime,

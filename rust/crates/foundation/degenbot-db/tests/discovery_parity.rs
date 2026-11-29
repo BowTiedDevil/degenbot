@@ -1,4 +1,4 @@
-#![cfg(feature = "writer")]
+#![cfg(feature = "sql-ledger")]
 //! Parity gate (`docs/architecture/parity-gate.md`) for the pool discovery
 //! writers. Seed an in-memory
 //! write-capable DB with an exchange + a `PoolManager` + the V2/V3/V4
@@ -13,8 +13,8 @@
 #![expect(clippy::unwrap_used)]
 use alloy::primitives::Address;
 use degenbot_core::fee::V2FeePair;
-use degenbot_db::{DegenbotDb, V2PoolRowInput, V3PoolRowInput, V4PoolRowInput};
-
+use degenbot_db::fixture::FixtureDb;
+use degenbot_db::{V2PoolRowInput, V3PoolRowInput, V4PoolRowInput};
 /// Parse a 0x-prefixed hex address into an alloy [`Address`].
 fn addr(hex: &str) -> Address {
     hex.parse::<Address>().unwrap()
@@ -25,8 +25,8 @@ fn addr(hex: &str) -> Address {
 ///   pool rows + the `PoolManager`'s exchange.
 /// - one `PoolManager` (id 1, chain 1, address `0xb…b`, `exchange_id` 1) — the V4
 ///   `FK` parent.
-fn fresh_seeded_db() -> DegenbotDb {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+fn fresh_seeded_db() -> FixtureDb {
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
     {
         let conn = db.lock();
         conn.execute(

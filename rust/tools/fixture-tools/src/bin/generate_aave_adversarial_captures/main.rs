@@ -112,8 +112,8 @@ use degenbot_db::aave_seed::{
     Erc20SeedMetadata,
 };
 use degenbot_db::aave_updater::AaveUpdaterDb;
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sql_ledger::LedgerDb;
-use degenbot_db::DegenbotDb;
 use degenbot_fixture_tools::{forward, ledger, paths};
 use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::cassette::{
@@ -630,7 +630,7 @@ fn run_recorded_chunk(
     market_id: i64,
     provider: degenbot_rpc::provider::AlloyProvider,
 ) -> AaveBackfillReport {
-    let (db, _state) = DegenbotDb::open_for_writes(db_path).expect("record db opens");
+    let (db, _state) = FixtureDb::open_for_writes(db_path).expect("record db opens");
     run_aave_backfill(
         &AaveUpdaterDb::borrow_fixture(&db),
         scenario_spec(market_id, provider.provider_arc()),

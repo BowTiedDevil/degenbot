@@ -16,17 +16,18 @@
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
-use degenbot_db::DegenbotDb;
+use degenbot_db::fixture::FixtureDb;
 use tempfile::TempDir;
 
-/// A file-backed fixture database plus the writer key it names.
-pub struct FixtureDb {
-    db: DegenbotDb,
+/// A file-backed fixture database plus the writer key it names: this suite's
+/// own temp-directory ownership over the crate's [`FixtureDb`].
+pub struct FixtureDatabase {
+    db: FixtureDb,
     path: PathBuf,
     _dir: TempDir,
 }
 
-impl FixtureDb {
+impl FixtureDatabase {
     /// A fresh empty database named `name` in its own temp directory.
     ///
     /// # Panics
@@ -37,7 +38,7 @@ impl FixtureDb {
     pub fn create(name: &str) -> Self {
         let dir = TempDir::new().expect("the fixture temp dir");
         let path = dir.path().join(name);
-        let (db, _state) = DegenbotDb::open_for_writes(&path).expect("the fixture database opens");
+        let (db, _state) = FixtureDb::open_for_writes(&path).expect("the fixture database opens");
         Self {
             db,
             path,
@@ -52,10 +53,10 @@ impl FixtureDb {
     }
 }
 
-impl Deref for FixtureDb {
-    type Target = DegenbotDb;
+impl Deref for FixtureDatabase {
+    type Target = FixtureDb;
 
-    fn deref(&self) -> &DegenbotDb {
+    fn deref(&self) -> &FixtureDb {
         &self.db
     }
 }

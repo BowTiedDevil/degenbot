@@ -16,6 +16,7 @@
 //! Every case copies its committed fixture into a temp dir first — the
 //! committed files are never mutated.
 
+#![cfg(feature = "sql-ledger")]
 #![expect(clippy::unwrap_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
@@ -23,9 +24,9 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags};
 use tempfile::TempDir;
 
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::schema::RUST_SCHEMA_VERSION;
-use degenbot_db::{DegenbotDb, SchemaState};
-
+use degenbot_db::SchemaState;
 /// Committed fixture directory (never mutated — every case copies out first).
 const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/alembic_revs");
 
@@ -133,7 +134,7 @@ fn run_fixture(rev: &str) {
     {
         let (_dir, path) = copy_fixture(rev);
 
-        let (db, state) = DegenbotDb::open_with(&path, true, true)
+        let (db, state) = FixtureDb::open_with(&path, true, true)
             .unwrap_or_else(|e| panic!("{rev}: explicit heal open failed: {e}"));
         match state {
             SchemaState::RustOwned { schema_version } => assert_eq!(
@@ -203,7 +204,7 @@ fn run_fixture(rev: &str) {
         // Legacy marker present → opens LegacyAlembic read-only, writes
         // nothing. The revision is never inspected (ADR-052 D6).
         let (db, state) =
-            DegenbotDb::open(&path).unwrap_or_else(|e| panic!("{rev}: default open failed: {e}"));
+            FixtureDb::open(&path).unwrap_or_else(|e| panic!("{rev}: default open failed: {e}"));
         assert_eq!(
             state,
             SchemaState::LegacyAlembic,

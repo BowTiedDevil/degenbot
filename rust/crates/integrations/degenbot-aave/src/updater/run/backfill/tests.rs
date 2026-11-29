@@ -20,11 +20,12 @@ use alloy::providers::{Provider, ProviderBuilder};
 use alloy::rpc::client::ClientBuilder;
 use degenbot_core::address_utils::address_to_checksum_string;
 use degenbot_core::canonical_head::ChainAnchor;
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{
     CursorOrigin, Lifecycle, ProjectionId, RecordOrigin, RefusedRequest, RunRecord, RunRegistry,
     StopReason, SyncError, TerminalDisposition,
 };
-use degenbot_db::{AaveUpdaterDb, DegenbotDb};
+use degenbot_db::AaveUpdaterDb;
 use degenbot_rpc::block_target::{BlockTargetError, BlockTargetRequest, DEFAULT_REORG_HORIZON};
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
@@ -66,7 +67,7 @@ enum Cursor {
 
 /// A real file-backed post-cutover database.
 struct Fixture {
-    db: DegenbotDb,
+    db: FixtureDb,
     path: PathBuf,
     _dir: TempDir,
 }
@@ -75,7 +76,7 @@ impl Fixture {
     fn create(name: &str, cursor: Cursor) -> Self {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join(name);
-        let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
         {
             let conn = db.lock();
             conn.execute(
@@ -90,7 +91,7 @@ impl Fixture {
                 ("POOL_ADDRESS_PROVIDER", ADDRESS_PROVIDER),
                 ("PRICE_ORACLE", ORACLE),
             ] {
-                DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+                FixtureDb::apply_contract_inserted_if_absent_on_conn(
                     &conn,
                     MARKET_ID,
                     name,
@@ -159,7 +160,7 @@ impl Fixture {
     fn with_stk_aave_user(self, stored: u64) -> Self {
         {
             let conn = self.db.lock();
-            let token_id = DegenbotDb::get_or_create_erc20_token_on_conn(
+            let token_id = FixtureDb::get_or_create_erc20_token_on_conn(
                 &conn,
                 CHAIN,
                 &address_to_checksum_string(&STK_AAVE),
@@ -1032,7 +1033,7 @@ fn a_fresh_activation_is_a_cold_boot_the_live_run_advances() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("activated.db");
     degenbot_db::create_new_database(&path).unwrap();
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
     let gho = Address::repeat_byte(0x77);
     {
         let conn = db.lock();
@@ -1058,7 +1059,7 @@ fn a_fresh_activation_is_a_cold_boot_the_live_run_advances() {
             ("POOL_CONFIGURATOR", CONFIGURATOR),
             ("PRICE_ORACLE", ORACLE),
         ] {
-            DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+            FixtureDb::apply_contract_inserted_if_absent_on_conn(
                 &conn,
                 market_id,
                 name,
@@ -1142,7 +1143,7 @@ fn a_reset_leaves_a_usable_cold_boot_triple() {
     {
         let mut conn = fixture.db.lock();
         let tx = conn.transaction().unwrap();
-        DegenbotDb::reset_aave_market_on_conn(
+        FixtureDb::reset_aave_market_on_conn(
             &tx,
             MARKET_ID,
             i64::try_from(DEPLOY_BLOCK - 1).unwrap(),
@@ -1169,7 +1170,7 @@ fn a_reset_leaves_a_usable_cold_boot_triple() {
             ("POOL_CONFIGURATOR", CONFIGURATOR),
             ("PRICE_ORACLE", ORACLE),
         ] {
-            DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+            FixtureDb::apply_contract_inserted_if_absent_on_conn(
                 &conn,
                 MARKET_ID,
                 name,

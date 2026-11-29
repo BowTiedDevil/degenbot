@@ -32,6 +32,8 @@ use std::sync::{Arc, OnceLock};
 
 use alloy::primitives::{address, keccak256, Bytes, U256};
 use alloy::sol_types::SolCall as _;
+use degenbot_db::fixture::FixtureDb;
+use degenbot_db::DegenbotDb;
 use degenbot_eventhub::PendingTx;
 use degenbot_executor::composers::ICommandExecutor::executeCall;
 use degenbot_rpc::provider::AlloyProvider;
@@ -71,7 +73,7 @@ impl degenbot_substrate::pool_ingress::LiquidityLogSource for NoBackfill {
 
 fn market_context(
     registry: Option<std::sync::Arc<degenbot_substrate::RouteRegistry>>,
-    db: Option<std::sync::Arc<degenbot_db::connection::DegenbotDb>>,
+    db: Option<std::sync::Arc<DegenbotDb>>,
 ) -> MarketContext {
     let db_arm = db.clone().map(|db| {
         degenbot_substrate::pool_ingress::DbArm::new(
@@ -114,11 +116,9 @@ fn live_provider() -> Arc<AlloyProvider> {
     Arc::new(AlloyProvider::from_provider(Arc::new(inner)))
 }
 
-fn live_db() -> degenbot_db::connection::DegenbotDb {
+fn live_db() -> FixtureDb {
     let db_path = std::env::var("DEGENBOT_DB_PATH").unwrap();
-    degenbot_db::connection::DegenbotDb::open(std::path::Path::new(&db_path))
-        .unwrap()
-        .0
+    FixtureDb::open(std::path::Path::new(&db_path)).unwrap().0
 }
 
 /// The trace sink the pipeline writes its composed-profit events to. Both
@@ -286,7 +286,7 @@ async fn runtime(
     let head = provider.get_block_number().await.unwrap();
     let rt = market_context(
         Some(Arc::new(degenbot_substrate::RouteRegistry::new(index))),
-        Some(Arc::new(live_db())),
+        Some(Arc::new(live_db().into_handle())),
     );
     (rt, head, ids)
 }

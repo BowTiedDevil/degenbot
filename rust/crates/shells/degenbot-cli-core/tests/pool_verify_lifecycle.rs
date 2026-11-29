@@ -26,7 +26,8 @@ use alloy::primitives::{Address, B256};
 use degenbot_cli_core::pool::{reset_verify_provider_build_count, verify_provider_build_count};
 use degenbot_cli_core::{run, CliContext, Command, ExitCode, PoolCommand, PoolFamily, Prompter};
 use degenbot_config::MapEnv;
-use degenbot_db::{DegenbotDb, V3PoolRowInput, V4PoolRowInput};
+use degenbot_db::fixture::FixtureDb;
+use degenbot_db::{V3PoolRowInput, V4PoolRowInput};
 use tempfile::TempDir;
 
 const CHAIN: i64 = 8453;
@@ -187,7 +188,7 @@ fn ctx_for(rpc_url: &str, db: &Path) -> CliContext<'static> {
 /// tracked map, which the shared verifier checks GREEN without RPC) and its
 /// exchange. Returns the pool address the verify arm should name.
 fn seed_v3_pool(db_path: &Path) -> Address {
-    let (db, _state) = DegenbotDb::open_for_writes(db_path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(db_path).unwrap();
     let factory = Address::repeat_byte(0xf1);
     let exchange = db
         .upsert_exchange(CHAIN, "uniswap_v3", factory, None)
@@ -213,7 +214,7 @@ fn seed_v3_pool(db_path: &Path) -> Address {
 /// A migrated temp DB with one V4 pool row + its `PoolManager`. Returns the
 /// `(pool_hash, manager_checksum)` the verify arm should name.
 fn seed_v4_pool(db_path: &Path) -> (String, String) {
-    let (db, _state) = DegenbotDb::open_for_writes(db_path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(db_path).unwrap();
     let factory = Address::repeat_byte(0xf1);
     let exchange = db
         .upsert_exchange(CHAIN, "uniswap_v4", factory, None)

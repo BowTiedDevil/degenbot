@@ -12,10 +12,11 @@
 
 use degenbot_aave::updater::{AaveBackfillReport, RunError};
 use degenbot_aave::ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK;
-use degenbot_db::aave_lifecycle::{seed_market_activation_on_conn, AaveActivationSeed};
+use degenbot_db::aave_lifecycle::AaveActivationSeed;
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sql_ledger::dump_tables_golden_json;
 use degenbot_db::sync::StopReason;
-use degenbot_db::{DbError, DegenbotDb};
+use degenbot_db::DbError;
 use degenbot_rpc::cassette::{
     entry_digest, entry_key, Cassette, CassetteEntry, CassetteProvenance, CassetteResponse,
     CassetteSpan,
@@ -27,7 +28,7 @@ mod common;
 #[path = "common/fixture_db.rs"]
 mod fixture_db;
 use common::forward::{self, ForwardRun};
-use fixture_db::FixtureDb;
+use fixture_db::FixtureDatabase;
 
 const CHAIN_ID: i64 = 1;
 
@@ -60,11 +61,11 @@ const MARKET_TABLES: &[&str] = &[
 /// The production activation at the DB layer: the market row, the substrate the
 /// activation seeds (`POOL_ADDRESS_PROVIDER`, the GHO token rows), and the
 /// cold-boot cursor triple it states.
-fn fresh_activated() -> (FixtureDb, i64) {
-    let db = FixtureDb::create("fresh-activated.db");
+fn fresh_activated() -> (FixtureDatabase, i64) {
+    let db = FixtureDatabase::create("fresh-activated.db");
     let market_id = {
         let conn = db.lock();
-        seed_market_activation_on_conn(
+        FixtureDb::seed_market_activation_on_conn(
             &conn,
             &AaveActivationSeed {
                 chain_id: CHAIN_ID,
@@ -85,7 +86,7 @@ fn fresh_activated() -> (FixtureDb, i64) {
 /// The post-sync shape: the activation seed plus everything an update run
 /// populates (the remaining contract rows, a reserve, a user, both position
 /// kinds, an e-mode category, and the GHO discount columns).
-fn populated() -> (FixtureDb, i64) {
+fn populated() -> (FixtureDatabase, i64) {
     let (db, market_id) = fresh_activated();
     {
         let conn = db.lock();
@@ -94,7 +95,7 @@ fn populated() -> (FixtureDb, i64) {
             ("POOL_CONFIGURATOR", CONFIGURATOR),
             ("PRICE_ORACLE", "0x54586bE62E3c3580375aE3723C145253060Ca0C2"),
         ] {
-            DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+            FixtureDb::apply_contract_inserted_if_absent_on_conn(
                 &conn,
                 market_id,
                 name,
@@ -103,7 +104,7 @@ fn populated() -> (FixtureDb, i64) {
             )
             .unwrap();
         }
-        let underlying = DegenbotDb::get_or_create_erc20_token_on_conn(
+        let underlying = FixtureDb::get_or_create_erc20_token_on_conn(
             &conn,
             CHAIN_ID,
             "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
@@ -112,7 +113,7 @@ fn populated() -> (FixtureDb, i64) {
             None,
         )
         .unwrap();
-        let a_token = DegenbotDb::get_or_create_erc20_token_on_conn(
+        let a_token = FixtureDb::get_or_create_erc20_token_on_conn(
             &conn,
             CHAIN_ID,
             "0x98C23E9d8f34FEFb1B7BD6a91B7FF122F4e16F5c",
@@ -121,7 +122,7 @@ fn populated() -> (FixtureDb, i64) {
             None,
         )
         .unwrap();
-        let v_token = DegenbotDb::get_or_create_erc20_token_on_conn(
+        let v_token = FixtureDb::get_or_create_erc20_token_on_conn(
             &conn,
             CHAIN_ID,
             "0x72E95b8931767C79bA4EeE721354d6E99a61D004",
@@ -130,7 +131,7 @@ fn populated() -> (FixtureDb, i64) {
             None,
         )
         .unwrap();
-        let asset_id = DegenbotDb::apply_reserve_initialized_on_conn(
+        let asset_id = FixtureDb::apply_reserve_initialized_on_conn(
             &conn, market_id, underlying, a_token, 1, v_token, 1, None, None,
         )
         .unwrap();
@@ -172,7 +173,7 @@ fn populated() -> (FixtureDb, i64) {
         )
         .unwrap();
         // A cursor advanced by a prior sync.
-        DegenbotDb::set_market_last_update_block_on_conn(&conn, market_id, 26_130_445).unwrap();
+        FixtureDb::set_market_last_update_block_on_conn(&conn, market_id, 26_130_445).unwrap();
     }
     (db, market_id)
 }
@@ -181,12 +182,11 @@ fn populated() -> (FixtureDb, i64) {
 /// the bootstrap block) and the activation completion in ONE transaction — what
 /// [`AaveLifecycleWriter::reset`][degenbot_db::aave_lifecycle::AaveLifecycleWriter::reset]
 /// composes.
-fn reset_market(db: &DegenbotDb, market_id: i64) {
+fn reset_market(db: &FixtureDatabase, market_id: i64) {
     let mut guard = db.lock();
     let tx = guard.transaction().unwrap();
-    DegenbotDb::reset_aave_market_on_conn(&tx, market_id, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK)
-        .unwrap();
-    let id = seed_market_activation_on_conn(
+    FixtureDb::reset_aave_market_on_conn(&tx, market_id, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK).unwrap();
+    let id = FixtureDb::seed_market_activation_on_conn(
         &tx,
         &AaveActivationSeed {
             chain_id: CHAIN_ID,
@@ -204,7 +204,7 @@ fn reset_market(db: &DegenbotDb, market_id: i64) {
     assert_eq!(id, market_id, "the completion reuses the purged market row");
 }
 
-fn dump(db: &DegenbotDb) -> String {
+fn dump(db: &FixtureDatabase) -> String {
     let conn = db.lock();
     dump_tables_golden_json(&conn, MARKET_TABLES).unwrap()
 }
@@ -689,7 +689,7 @@ fn bootstrap_only_cassette(terminal: u64) -> Cassette {
 }
 
 fn run_once(
-    db: &FixtureDb,
+    db: &FixtureDatabase,
     transport: &CassetteReplayTransport,
     to_block: u64,
 ) -> (Result<AaveBackfillReport, RunError>, u64, u64) {
@@ -773,7 +773,7 @@ fn a_reset_market_syncs_normally_over_the_fixture_window() {
 }
 
 /// The bootstrap's rows as stored: `(name, address, revision)` per row.
-fn contract_rows(db: &DegenbotDb) -> Vec<(String, String, Option<i64>)> {
+fn contract_rows(db: &FixtureDatabase) -> Vec<(String, String, Option<i64>)> {
     let conn = db.lock();
     let mut statement = conn
         .prepare("SELECT name, address, revision FROM aave_v3_contracts ORDER BY name, address")
@@ -920,6 +920,6 @@ fn purging_an_unknown_market_is_a_typed_db_failure() {
     let (db, _market_id) = populated();
     let mut guard = db.lock();
     let tx = guard.transaction().unwrap();
-    let err = DegenbotDb::purge_aave_market_on_conn(&tx, 999).unwrap_err();
+    let err = FixtureDb::purge_aave_market_on_conn(&tx, 999).unwrap_err();
     assert!(matches!(err, DbError::MissingRow(_)), "got {err:?}");
 }

@@ -12,10 +12,10 @@
 //! production build carries no synthetic-market door at all.
 //!
 //! [`AaveCassetteSeedWriter`] is the capability. It holds one write-capable
-//! [`DegenbotDb`] plus one shared [`ParticipantGuard`] for its lifetime and hands
+//! [`FixtureDb`] plus one shared [`ParticipantGuard`] for its lifetime and hands
 //! out neither: [`AaveCassetteSeedWriter::seed`] is ONE transaction over typed
 //! seed values — the production activation substrate
-//! ([`seed_market_activation_on_conn`], the same body
+//! ([`FixtureDb::seed_market_activation_on_conn`], the same body
 //! [`AaveLifecycleWriter::activate`][degenbot_db::aave_lifecycle::AaveLifecycleWriter::activate]
 //! owns) plus the fixture warm boot — so no partial synthetic state is ever visible and
 //! a seed that fails part-way leaves the database exactly as it found it. No
@@ -56,12 +56,13 @@
 use std::path::{Path, PathBuf};
 
 use alloy::primitives::Address;
-use degenbot_db::aave_lifecycle::{seed_market_activation_on_conn, AaveActivationSeed};
+use degenbot_db::aave_lifecycle::AaveActivationSeed;
 use degenbot_db::aave_seed::{
     AaveContractSeed, AaveForwardClaim, AaveForwardCursor, AaveReserveSeed,
 };
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::maintenance::{MaintenanceGuard, ParticipantGuard};
-use degenbot_db::{DbError, DegenbotDb};
+use degenbot_db::DbError;
 use rusqlite::{params, Connection, OptionalExtension};
 
 /// State the market's `Forward` resume claim — the numeric range end, its
@@ -143,7 +144,7 @@ pub struct AaveCassetteSeed<'a> {
 /// See this module's documentation for what one seed states; the type is the
 /// boundary, not a convention.
 pub struct AaveCassetteSeedWriter {
-    handle: DegenbotDb,
+    handle: FixtureDb,
     database: PathBuf,
     _participation: ParticipantGuard,
 }
@@ -176,7 +177,7 @@ impl AaveCassetteSeedWriter {
             ));
         }
         let participation = ParticipantGuard::acquire(path)?;
-        let (handle, _state) = DegenbotDb::open_for_writes(path)?;
+        let (handle, _state) = FixtureDb::open_for_writes(path)?;
         Ok(Self {
             handle,
             database: path.to_path_buf(),
@@ -216,7 +217,7 @@ impl AaveCassetteSeedWriter {
         }
         let mut connection = self.handle.lock();
         let transaction = connection.transaction()?;
-        let market_id = seed_market_activation_on_conn(
+        let market_id = FixtureDb::seed_market_activation_on_conn(
             &transaction,
             &AaveActivationSeed {
                 chain_id: seed.chain_id,
@@ -230,7 +231,7 @@ impl AaveCassetteSeedWriter {
             },
         )?;
         for contract in &seed.contracts {
-            DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+            FixtureDb::apply_contract_inserted_if_absent_on_conn(
                 &transaction,
                 market_id,
                 contract.name,
@@ -248,18 +249,18 @@ impl AaveCassetteSeedWriter {
                 reserve,
             )?;
         }
-        let gho_token_id = DegenbotDb::get_or_create_gho_token_on_conn(
+        let gho_token_id = FixtureDb::get_or_create_gho_token_on_conn(
             &transaction,
             seed.chain_id,
             &seed.market.gho.to_checksum(None),
         )?;
         if let Some(discount) = seed.discount {
-            DegenbotDb::apply_gho_discount_rate_strategy_updated_on_conn(
+            FixtureDb::apply_gho_discount_rate_strategy_updated_on_conn(
                 &transaction,
                 gho_token_id,
                 Some(&discount.rate_strategy.to_checksum(None)),
             )?;
-            DegenbotDb::apply_gho_discount_token_updated_on_conn(
+            FixtureDb::apply_gho_discount_token_updated_on_conn(
                 &transaction,
                 gho_token_id,
                 Some(&discount.token.to_checksum(None)),
@@ -333,7 +334,7 @@ fn seed_reserve(
 ) -> Result<(), DbError> {
     let underlying = reserve.underlying.to_checksum(None);
     let metadata = reserve.underlying_metadata;
-    let underlying_id = DegenbotDb::get_or_create_erc20_token_on_conn(
+    let underlying_id = FixtureDb::get_or_create_erc20_token_on_conn(
         conn,
         chain_id,
         &underlying,
@@ -341,7 +342,7 @@ fn seed_reserve(
         metadata.map(|meta| meta.symbol),
         metadata.map(|meta| meta.decimals),
     )?;
-    let a_token_id = DegenbotDb::get_or_create_erc20_token_on_conn(
+    let a_token_id = FixtureDb::get_or_create_erc20_token_on_conn(
         conn,
         chain_id,
         &reserve.a_token.to_checksum(None),
@@ -349,7 +350,7 @@ fn seed_reserve(
         None,
         None,
     )?;
-    let v_token_id = DegenbotDb::get_or_create_erc20_token_on_conn(
+    let v_token_id = FixtureDb::get_or_create_erc20_token_on_conn(
         conn,
         chain_id,
         &reserve.v_token.to_checksum(None),
@@ -358,7 +359,7 @@ fn seed_reserve(
         None,
     )?;
     let gho_link = if reserve.gho_link {
-        Some(DegenbotDb::get_or_create_gho_token_on_conn(
+        Some(FixtureDb::get_or_create_gho_token_on_conn(
             conn,
             chain_id,
             &gho.to_checksum(None),
@@ -366,7 +367,7 @@ fn seed_reserve(
     } else {
         None
     };
-    DegenbotDb::apply_reserve_initialized_on_conn(
+    FixtureDb::apply_reserve_initialized_on_conn(
         conn,
         market_id,
         underlying_id,

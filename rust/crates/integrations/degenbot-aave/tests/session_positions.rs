@@ -18,6 +18,7 @@ use degenbot_aave::AavePositionObserver;
 use degenbot_core::session_positions::{
     Freshness, HealthFactor, PositionIdentity, PositionObserver, PositionRefusal,
 };
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::DegenbotDb;
 use rusqlite::{params, Connection};
 
@@ -55,17 +56,17 @@ fn account_checksum() -> String {
 /// A file-backed writer handle, so a test can hold a second connection to the
 /// same database and make a read genuinely contended. The handle is returned
 /// with its path so a caller can clean up after itself.
-fn open_write_db(name: &str) -> (Arc<DegenbotDb>, PathBuf) {
+fn open_write_db(name: &str) -> (FixtureDb, PathBuf) {
     let path = std::env::temp_dir().join(format!(
         "degenbot-aave-position-{name}-{}.db",
         std::process::id()
     ));
     let _ = std::fs::remove_file(&path);
-    let (db, _state) = DegenbotDb::open_for_writes(&path).expect("open a fresh Aave DB");
-    (Arc::new(db), path)
+    let (db, _state) = FixtureDb::open_for_writes(&path).expect("open a fresh Aave DB");
+    (db, path)
 }
 
-fn seed_market(db: &DegenbotDb, last_update_block: Option<u64>) {
+fn seed_market(db: &FixtureDb, last_update_block: Option<u64>) {
     let conn = db.lock();
     conn.execute(
         "INSERT INTO aave_v3_markets (id, chain_id, name, active, last_update_block) \
@@ -84,7 +85,7 @@ fn seed_market(db: &DegenbotDb, last_update_block: Option<u64>) {
 
 /// One supplied/borrowed pair with a real liquidation threshold, so the
 /// analysis reports a finite health factor rather than "no debt".
-fn seed_position(db: &DegenbotDb, debt_balance: &str) {
+fn seed_position(db: &FixtureDb, debt_balance: &str) {
     let conn = db.lock();
     conn.execute(
         "INSERT INTO erc20_tokens (id, chain, address) \
@@ -145,7 +146,7 @@ fn a_supplied_and_borrowed_account_reads_back_a_finite_risk_ratio() {
     let (db, path) = open_write_db("healthy");
     seed_market(&db, Some(APPLIED_AT));
     seed_position(&db, "1000000000000000000000");
-    let observer = aave_observer(Arc::clone(&db));
+    let observer = aave_observer(Arc::new(db.into_handle()));
 
     let reading = observer
         .read_position(&identity(account()), &Freshness::Any)
@@ -172,7 +173,6 @@ fn a_supplied_and_borrowed_account_reads_back_a_finite_risk_ratio() {
     assert!(reading.health_factor().is_liquidatable());
 
     drop(observer);
-    drop(db);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -191,7 +191,7 @@ fn an_account_with_no_debt_is_not_liquidatable() {
         )
         .expect("seed the user");
     }
-    let observer = aave_observer(Arc::clone(&db));
+    let observer = aave_observer(Arc::new(db.into_handle()));
 
     let reading = observer
         .read_position(&identity(account()), &Freshness::Any)
@@ -201,7 +201,6 @@ fn an_account_with_no_debt_is_not_liquidatable() {
     assert!(!reading.health_factor().is_liquidatable());
 
     drop(observer);
-    drop(db);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -212,7 +211,7 @@ fn an_account_with_no_debt_is_not_liquidatable() {
 fn an_unserved_market_an_absent_position_and_an_unadvanced_market_are_distinct_refusals() {
     let (db, _path) = open_write_db("refusals");
     seed_market(&db, None);
-    let observer = aave_observer(Arc::clone(&db));
+    let observer = aave_observer(Arc::new(db.into_handle()));
 
     // The market exists but has never been advanced, so there is no block to
     // report — refused as stale even though the caller asked for no freshness
@@ -248,7 +247,7 @@ fn an_unserved_market_an_absent_position_and_an_unadvanced_market_are_distinct_r
     let (db, path) = open_write_db("refusals-2");
     seed_market(&db, Some(APPLIED_AT));
     seed_position(&db, "1000000000000000000000");
-    let observer = aave_observer(Arc::clone(&db));
+    let observer = aave_observer(Arc::new(db.into_handle()));
     assert_eq!(
         observer
             .read_position(&identity(absent_account()), &Freshness::Any)
@@ -271,7 +270,6 @@ fn an_unserved_market_an_absent_position_and_an_unadvanced_market_are_distinct_r
     );
 
     drop(observer);
-    drop(db);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -282,7 +280,7 @@ fn an_unserved_market_an_absent_position_and_an_unadvanced_market_are_distinct_r
 fn a_read_older_than_the_required_freshness_is_refused_before_the_position_rows() {
     let (db, path) = open_write_db("stale");
     seed_market(&db, Some(APPLIED_AT));
-    let observer = aave_observer(Arc::clone(&db));
+    let observer = aave_observer(Arc::new(db.into_handle()));
 
     assert_eq!(
         observer
@@ -315,7 +313,6 @@ fn a_read_older_than_the_required_freshness_is_refused_before_the_position_rows(
     );
 
     drop(observer);
-    drop(db);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -334,7 +331,7 @@ fn a_contended_read_is_a_typed_retryable_refusal() {
         .expect("run the file on the rollback journal with a short busy timeout");
     seed_market(&db, Some(APPLIED_AT));
     seed_position(&db, "1000000000000000000000");
-    let observer = aave_observer(Arc::clone(&db));
+    let observer = aave_observer(Arc::new(db.into_handle()));
 
     let before = observer
         .read_position(&identity(account()), &Freshness::Any)
@@ -367,7 +364,6 @@ fn a_contended_read_is_a_typed_retryable_refusal() {
     assert_eq!(after, before);
 
     drop(observer);
-    drop(db);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -379,7 +375,7 @@ fn a_row_that_will_not_decode_is_refused_as_unreadable_and_never_retried() {
     let (db, path) = open_write_db("unreadable");
     seed_market(&db, Some(APPLIED_AT));
     seed_position(&db, "not-a-number");
-    let observer = aave_observer(Arc::clone(&db));
+    let observer = aave_observer(Arc::new(db.into_handle()));
 
     let refusal = observer
         .read_position(&identity(account()), &Freshness::Any)
@@ -394,6 +390,5 @@ fn a_row_that_will_not_decode_is_refused_as_unreadable_and_never_retried() {
     );
 
     drop(observer);
-    drop(db);
     let _ = std::fs::remove_file(&path);
 }

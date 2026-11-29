@@ -20,9 +20,9 @@ use std::sync::Arc;
 
 use alloy::primitives::Address;
 use degenbot::{
-    aave::AavePositionObserver, db::DegenbotDb, Freshness, HealthFactor, PositionRefusal,
-    SessionObjectRegistry,
+    aave::AavePositionObserver, Freshness, HealthFactor, PositionRefusal, SessionObjectRegistry,
 };
+use degenbot_db::fixture::FixtureDb;
 
 const CHAIN_ID: u64 = 1;
 const APPLIED_AT: u64 = 21_000_000;
@@ -39,9 +39,9 @@ fn account() -> Address {
 /// read whose freshness requirement the caller states.
 #[test]
 fn a_consumer_installs_the_aave_position_reader_on_a_session_and_reads() {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().expect("open an Aave DB");
-    let db = Arc::new(db);
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().expect("open an Aave DB");
     seed_position(&db);
+    let db = Arc::new(db.into_handle());
 
     let session = SessionObjectRegistry::new(CHAIN_ID);
     let identity = session.position_identity(market(), account());
@@ -105,7 +105,7 @@ fn a_consumer_installs_the_aave_position_reader_on_a_session_and_reads() {
 /// One market, one supplied-and-borrowed account, applied at `APPLIED_AT`.
 /// Written through the handle the database crate exposes, so the consumer path
 /// needs no dependency of its own beyond the umbrella.
-fn seed_position(db: &DegenbotDb) {
+fn seed_position(db: &FixtureDb) {
     let user = account().to_checksum(None);
     let conn = db.lock();
     conn.execute_batch(&format!(

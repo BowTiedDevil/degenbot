@@ -33,7 +33,8 @@ use std::time::Duration;
 
 use alloy::primitives::Address;
 use degenbot_core::runtime::get_runtime;
-use degenbot_db::{DegenbotDb, PoolUpdaterDb};
+use degenbot_db::fixture::FixtureDb;
+use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{run_pool_backfill, NoProgress, PoolBackfillSpec, ProgressSink};
 use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::provider::AlloyProvider;
@@ -210,7 +211,7 @@ fn write_response(stream: &mut TcpStream, response: &serde_json::Value) -> std::
 /// cursor, so the run starts at block 1.
 fn seeded_db(dir: &Path, file_name: &str) -> PathBuf {
     let path = dir.join(file_name);
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
     let factory = Address::repeat_byte(0xf1);
     let exchange = db
         .upsert_exchange(CHAIN, "uniswap_v2", factory, None)
@@ -261,7 +262,7 @@ fn injected_provider_serves_a_multi_chunk_run_and_a_no_work_run() {
 
     let dir = TempDir::new().unwrap();
     let path = seeded_db(dir.path(), "multi_chunk.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
     let report = run_pool_backfill(
         &PoolUpdaterDb::borrow_fixture(&db),
         spec(50, 10, Arc::clone(&provider)),
@@ -283,7 +284,7 @@ fn injected_provider_serves_a_multi_chunk_run_and_a_no_work_run() {
 
     let empty = TempDir::new().unwrap();
     let empty_path = empty.path().join("empty.db");
-    let (empty_db, _state) = DegenbotDb::open_for_writes(&empty_path).unwrap();
+    let (empty_db, _state) = FixtureDb::open_for_writes(&empty_path).unwrap();
     let report = run_pool_backfill(
         &PoolUpdaterDb::borrow_fixture(&empty_db),
         spec(50, 10, provider),

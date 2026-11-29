@@ -3,15 +3,17 @@
 //! open is a no-op; and the pre-existing dispositions (empty file, Alembic
 //! stamp) reach the ADR-052 head at open.
 //!
-//! These exercise the public [`DegenbotDb::open`] seam rather than the
+//! These exercise the public [`FixtureDb::open`] seam rather than the
 //! `ops::create_new_database` admin verb, because a boot's database comes into
 //! existence through an open, not through a separate create call the driver
 //! would have to remember to make.
 
+#![cfg(feature = "sql-ledger")]
 #![expect(clippy::unwrap_used)]
 
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::schema::RUST_SCHEMA_VERSION;
-use degenbot_db::{DegenbotDb, SchemaState};
+use degenbot_db::SchemaState;
 use rusqlite::Connection;
 use tempfile::TempDir;
 
@@ -62,7 +64,7 @@ fn first_open_creates_the_database_and_a_second_open_is_a_noop() {
         "precondition: the parent directory is absent too"
     );
 
-    let (db, state) = DegenbotDb::open(&db_path).unwrap();
+    let (db, state) = FixtureDb::open(&db_path).unwrap();
     assert!(
         matches!(state, SchemaState::FreshStandalone { .. }),
         "the first open of an absent path is a fresh standalone, got {state:?}"
@@ -88,7 +90,7 @@ fn first_open_creates_the_database_and_a_second_open_is_a_noop() {
     }
     drop(db);
 
-    let (_db, second) = DegenbotDb::open(&db_path).unwrap();
+    let (_db, second) = FixtureDb::open(&db_path).unwrap();
     assert!(
         matches!(second, SchemaState::RustOwned { .. }),
         "the second open must find the database already Rust-owned, got {second:?}"
@@ -107,7 +109,7 @@ fn open_brings_an_existing_empty_file_up_to_the_schema() {
     let db_path = dir.path().join("empty.db");
     std::fs::write(&db_path, b"").unwrap();
 
-    let (db, state) = DegenbotDb::open(&db_path).unwrap();
+    let (db, state) = FixtureDb::open(&db_path).unwrap();
     assert!(matches!(state, SchemaState::FreshStandalone { .. }));
     let conn = db.lock();
     assert!(has_table(&conn, "pools"));
@@ -133,7 +135,7 @@ fn explicit_heal_migrates_an_alembic_stamped_file() {
         .unwrap();
     }
 
-    let (db, state) = DegenbotDb::open_with(&db_path, true, true).unwrap();
+    let (db, state) = FixtureDb::open_with(&db_path, true, true).unwrap();
     assert!(
         matches!(state, SchemaState::RustOwned { .. }),
         "the explicit heal must land Rust-owned, got {state:?}"

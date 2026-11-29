@@ -62,8 +62,8 @@ use std::sync::Mutex;
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::Connection;
 
-use crate::connection::DegenbotDb;
 use crate::error::DbError;
+use crate::fixture::FixtureDb;
 use crate::migrate::SchemaState;
 
 /// Schema tag of the statement-ledger golden JSON.
@@ -213,7 +213,7 @@ fn trace_hook(evt: TraceEvent<'_>) {
     }
 }
 
-/// A [`DegenbotDb`] write handle with the statement-ledger trace hooks
+/// A [`FixtureDb`] write handle with the statement-ledger trace hooks
 /// installed on its underlying connection. The ONLY hook install site in the
 /// crate (module docs: structural zero-overhead when the `sql-ledger` feature
 /// is off — production builds compile none of this).
@@ -222,7 +222,7 @@ fn trace_hook(evt: TraceEvent<'_>) {
 /// not captured: the ledger starts at the caller's first post-open statement
 /// (the run seam's specs load, the chunk apply, the stamp advance).
 pub struct LedgerDb {
-    db: DegenbotDb,
+    db: FixtureDb,
 }
 
 impl LedgerDb {
@@ -232,10 +232,10 @@ impl LedgerDb {
     ///
     /// # Errors
     ///
-    /// Same conditions as [`DegenbotDb::open_for_writes`], plus
+    /// Same conditions as [`FixtureDb::open_for_writes`], plus
     /// [`DbError::LedgerArmed`] for a double arm.
     pub fn open_for_writes(path: &Path) -> Result<(Self, SchemaState), DbError> {
-        let (db, state) = DegenbotDb::open_for_writes(path)?;
+        let (db, state) = FixtureDb::open_for_writes(path)?;
         {
             let mut guard = db.lock();
             let handle = unsafe { guard.handle() };
@@ -260,7 +260,7 @@ impl LedgerDb {
 
     /// The traced handle a fixture-lane run borrows (`PoolUpdaterDb::borrow_fixture`
     /// / `AaveUpdaterDb::borrow_fixture`).
-    pub fn db(&self) -> &DegenbotDb {
+    pub fn db(&self) -> &FixtureDb {
         &self.db
     }
 

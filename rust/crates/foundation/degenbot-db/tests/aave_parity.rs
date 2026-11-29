@@ -10,6 +10,7 @@
 //! To regenerate the fixture:
 //!   `uv run python rust/crates/foundation/degenbot-db/tests/fixtures/generate_aave_parity.py`
 
+#![cfg(feature = "sql-ledger")]
 #![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // parity/integration test harness
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -17,8 +18,9 @@ use std::path::PathBuf;
 use alloy::primitives::U256;
 use serde::Deserialize;
 
-use degenbot_db::{DegenbotDb, SchemaState};
+use degenbot_db::fixture::FixtureDb;
 
+use degenbot_db::SchemaState;
 const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 
 fn fixture_db_path() -> PathBuf {
@@ -32,7 +34,7 @@ fn fixture_expected() -> Expected {
     serde_json::from_str(&text).expect("aave_parity_expected.json is well-formed")
 }
 
-fn open_db() -> DegenbotDb {
+fn open_db() -> FixtureDb {
     let path = fixture_db_path();
     // Fail loudly if the fixture is missing. Without this, `Connection::open`
     // silently creates an EMPTY file, `ensure_schema` classifies it as
@@ -49,7 +51,7 @@ fn open_db() -> DegenbotDb {
          `generate_aave_parity.py` script (see header comment).",
         path.display(),
     );
-    let (db, state) = DegenbotDb::open(&path).expect("open aave_parity.db fixture");
+    let (db, state) = FixtureDb::open(&path).expect("open aave_parity.db fixture");
     assert!(
         matches!(state, SchemaState::RustOwned { .. }),
         "fixture DB should be RustOwned, got {state:?}"

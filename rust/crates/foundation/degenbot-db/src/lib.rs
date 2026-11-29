@@ -117,6 +117,10 @@ pub mod error;
 /// and this crate's writer-fence section (ADR-070).
 #[cfg(any(test, feature = "writer"))]
 pub mod exchange_config;
+/// The fixture/test lane's raw database capability; see [`fixture`] for the
+/// `sql-ledger` gate that keeps it out of every production shape.
+#[cfg(any(test, feature = "sql-ledger"))]
+pub mod fixture;
 pub mod heal;
 pub mod held_read;
 pub mod liquidity_updater;

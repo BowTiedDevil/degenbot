@@ -193,8 +193,8 @@ impl<'db> PoolUpdaterDb<'db> {
         ))
     }
 
-    /// Borrow a write-capable [`DegenbotDb`] as the run's handle: the fixture
-    /// lane's constructor.
+    /// Borrow a fixture lane's write-capable [`DegenbotDb`] (`FixtureDb::handle`)
+    /// as the run's handle: the fixture constructor.
     ///
     /// A recorded cassette is captured through a
     /// [`LedgerDb`][crate::sql_ledger::LedgerDb] whose `db()` this handle

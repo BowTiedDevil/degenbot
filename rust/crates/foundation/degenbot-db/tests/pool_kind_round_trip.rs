@@ -11,14 +11,16 @@
 //! `managed_pools` → `uniswap_v4_pools` chain whose `managed_pools.kind`
 //! carries the discriminator).
 
+#![cfg(feature = "sql-ledger")]
 #![expect(
     clippy::unwrap_used,
     clippy::panic,
     reason = "fixture test: every unwrap/panic is a hard precondition of the round-trip"
 )]
 
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::schema::table::{is_lfj_kind, v2_v3_subclass_table, LFJ_POOLS};
-use degenbot_db::{DegenbotDb, PoolKind, PoolKindRow, SchemaState};
+use degenbot_db::{PoolKind, PoolKindRow, SchemaState};
 use rusqlite::Connection;
 use tempfile::TempDir;
 
@@ -131,7 +133,7 @@ fn persisted_kind_strings_round_trip_through_the_vocabulary() {
 
     // 1. Bootstrap the head schema through the public open seam.
     {
-        let (_db, state) = DegenbotDb::open(&db_path).unwrap();
+        let (_db, state) = FixtureDb::open(&db_path).unwrap();
         // A fresh standalone file reports the one-shot creation disposition.
         assert!(matches!(state, SchemaState::FreshStandalone { .. }));
     }
@@ -165,7 +167,7 @@ fn persisted_kind_strings_round_trip_through_the_vocabulary() {
 
     // 3. Read back through the canonical vocabulary and prove the on-disk
     //    strings survived it untouched.
-    let (db, state) = DegenbotDb::open(&db_path).unwrap();
+    let (db, state) = FixtureDb::open(&db_path).unwrap();
     assert!(
         matches!(state, SchemaState::RustOwned { .. }),
         "second open is a no-op"

@@ -25,8 +25,8 @@ use std::sync::Arc;
 use degenbot_aave::updater::{
     AaveBackfillReport, AaveChunkProgress, CanonicalDelta, NoProgress, ProgressSink,
 };
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::StopReason;
-use degenbot_db::DegenbotDb;
 use degenbot_rpc::cassette::{
     entry_digest, entry_key, Cassette, CassetteEntry, CassetteProvenance, CassetteResponse,
     CassetteSpan,
@@ -37,7 +37,7 @@ mod common;
 #[path = "common/fixture_db.rs"]
 mod fixture_db;
 use common::forward::{self, ForwardRun};
-use fixture_db::FixtureDb;
+use fixture_db::FixtureDatabase;
 use serde_json::{json, Value};
 
 /// The fixture's own identity domain: the block hashes a tag read or a cursor
@@ -148,8 +148,8 @@ fn data_word(n: u64) -> String {
 /// and the chain's GHO row linked to its vToken with `v_gho_discount_token`
 /// set to `discount_token` (`None` = the cold-boot pre-initialization
 /// state).
-fn warm_boot_db(discount_token: Option<&str>) -> FixtureDb {
-    let db = FixtureDb::create("warm-boot.db");
+fn warm_boot_db(discount_token: Option<&str>) -> FixtureDatabase {
+    let db = FixtureDatabase::create("warm-boot.db");
     {
         let conn = db.lock();
         conn.execute(
@@ -163,7 +163,7 @@ fn warm_boot_db(discount_token: Option<&str>) -> FixtureDb {
             ("POOL", POOL),
             ("POOL_CONFIGURATOR", CONFIGURATOR),
         ] {
-            DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+            FixtureDb::apply_contract_inserted_if_absent_on_conn(
                 &conn,
                 1,
                 name,
@@ -189,7 +189,7 @@ fn warm_boot_db(discount_token: Option<&str>) -> FixtureDb {
 
 /// Seed the GHO reserve asset (aToken + vToken, revision 1 — the discount
 /// pre-pass's `v_token_revision` read + the parser's GHO classification).
-fn seed_gho_reserve_asset(db: &DegenbotDb) {
+fn seed_gho_reserve_asset(db: &FixtureDatabase) {
     let conn = db.lock();
     conn.execute(
         "INSERT INTO erc20_tokens (id, chain, address) VALUES (3, ?1, ?2)",
@@ -205,7 +205,7 @@ fn seed_gho_reserve_asset(db: &DegenbotDb) {
     .unwrap();
 }
 
-fn seed_user(db: &DegenbotDb, gho_discount: i64, stk_aave_balance: Option<&str>) {
+fn seed_user(db: &FixtureDatabase, gho_discount: i64, stk_aave_balance: Option<&str>) {
     let conn = db.lock();
     conn.execute(
         "INSERT INTO aave_v3_users (id, market_id, address, e_mode, gho_discount, \
@@ -557,7 +557,7 @@ impl Ledger {
 /// latest/finalized pair above `target`. The seed's cursor triple is stated by the
 /// same call, so no arm can claim a start its ledger cannot answer.
 fn forward_ready(
-    db: &FixtureDb,
+    db: &FixtureDatabase,
     cassette: &Cassette,
     cursor: u64,
     target: u64,
@@ -568,12 +568,12 @@ fn forward_ready(
     CassetteReplayTransport::new(cassette)
 }
 
-fn run_update(db: &FixtureDb, transport: &CassetteReplayTransport) -> AaveBackfillReport {
+fn run_update(db: &FixtureDatabase, transport: &CassetteReplayTransport) -> AaveBackfillReport {
     run_update_to(db, transport, CHUNK_END, 10)
 }
 
 fn run_update_to(
-    db: &FixtureDb,
+    db: &FixtureDatabase,
     transport: &CassetteReplayTransport,
     to_block: u64,
     chunk_size: u64,
@@ -582,7 +582,7 @@ fn run_update_to(
 }
 
 fn run_update_with_progress(
-    db: &FixtureDb,
+    db: &FixtureDatabase,
     transport: &CassetteReplayTransport,
     to_block: u64,
     chunk_size: u64,
@@ -594,7 +594,7 @@ fn run_update_with_progress(
         .unwrap_or_else(|e| panic!("the run must commit: {e}"))
 }
 
-fn committed_discount_token(db: &DegenbotDb) -> Option<String> {
+fn committed_discount_token(db: &FixtureDatabase) -> Option<String> {
     let conn = db.lock();
     conn.query_row(
         "SELECT v_gho_discount_token FROM aave_gho_tokens WHERE id = 1",
@@ -604,7 +604,7 @@ fn committed_discount_token(db: &DegenbotDb) -> Option<String> {
     .unwrap()
 }
 
-fn user_stk_aave_balance(db: &DegenbotDb) -> Option<String> {
+fn user_stk_aave_balance(db: &FixtureDatabase) -> Option<String> {
     let conn = db.lock();
     conn.query_row(
         "SELECT stk_aave_balance FROM aave_v3_users WHERE id = 1",

@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 use alloy::network::Ethereum;
 use alloy::providers::Provider;
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sql_ledger::{dump_tables_golden_json, ledger_golden_json, LedgerDb};
 use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{run_pool_backfill, NoProgress, PoolBackfillSpec, ProgressSink};
@@ -139,7 +140,7 @@ const DUMP_TABLES: &[&str] = &[
 /// from there).
 fn seeded_db(dir: &Path, chain_id: i64, file_name: &str) -> std::path::PathBuf {
     let path = dir.join(file_name);
-    let (db, _state) = degenbot_db::DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
     let factory: alloy::primitives::Address = WAVE2_FACTORY.parse().unwrap();
     let exchange = db
         .upsert_exchange(chain_id, "uniswap_v3", factory, None)

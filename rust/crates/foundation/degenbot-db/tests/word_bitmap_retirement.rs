@@ -20,6 +20,7 @@
 //!    (plain `DROP TABLE`) makes THIS case fail loudly with
 //!    `DbError::MigrationStepFailed` — the recorded negative probe.
 
+#![cfg(feature = "sql-ledger")]
 #![expect(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::Path;
@@ -27,9 +28,9 @@ use std::path::Path;
 use rusqlite::Connection;
 use tempfile::TempDir;
 
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::schema::{RUST_SCHEMA_VERSION, SCHEMA_VERSION_TABLE};
-use degenbot_db::{ops, DbError, DegenbotDb, SchemaState, UpgradeOutcome};
-
+use degenbot_db::{ops, DbError, SchemaState, UpgradeOutcome};
 /// The word-value tables the head schema no longer defines.
 const RETIRED: &[&str] = &["initialization_maps", "managed_pool_initialization_maps"];
 
@@ -59,7 +60,7 @@ fn stamp(conn: &Connection) -> i64 {
 fn build_old_db(path: &Path, word_tables: bool) {
     // 1. Create a current-schema file (the word-value tables are not in the head
     //    DDL, so the old DB is reconstructed explicitly below).
-    let (db, state) = DegenbotDb::open(path).expect("fresh open");
+    let (db, state) = FixtureDb::open(path).expect("fresh open");
     assert!(matches!(state, SchemaState::FreshStandalone { .. }));
     drop(db);
 
@@ -139,7 +140,7 @@ fn run_case(word_tables: bool) {
     // panic/unwrap/expect may fire merely because the old tables exist.
     assert!(
         matches!(
-            DegenbotDb::open(&path).err(),
+            FixtureDb::open(&path).err(),
             Some(DbError::MigrationRequired { current: 2, required })
                 if required == RUST_SCHEMA_VERSION
         ),
@@ -169,7 +170,7 @@ fn run_case(word_tables: bool) {
     );
     drop(maintenance);
 
-    let (db, state) = DegenbotDb::open(&path).expect("migrated DB opens");
+    let (db, state) = FixtureDb::open(&path).expect("migrated DB opens");
     assert_eq!(
         state,
         SchemaState::RustOwned {

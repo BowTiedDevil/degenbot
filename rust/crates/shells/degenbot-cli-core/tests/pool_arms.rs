@@ -11,7 +11,8 @@ use degenbot_cli_core::{
     Command, CommandReport, ExitCode, PoolCommand, PoolFamily, PoolReport, PromptPlan, Prompter,
 };
 use degenbot_config::MapEnv;
-use degenbot_db::{ops, DegenbotDb};
+use degenbot_db::fixture::FixtureDb;
+use degenbot_db::ops;
 use tempfile::TempDir;
 
 struct NoPrompt {
@@ -159,7 +160,7 @@ fn pool_update_cancel_returns_a_cancelled_report_carrying_the_report_counts() {
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());
     {
-        let (handle, _state) = DegenbotDb::open_for_writes(&db).unwrap();
+        let (handle, _state) = FixtureDb::open_for_writes(&db).unwrap();
         let exchange = handle
             .upsert_exchange(8453, "uniswap_v3", Address::repeat_byte(0xf1), None)
             .unwrap();
@@ -655,7 +656,7 @@ fn block(number: u64) -> serde_json::Value {
 /// cursor (no position yet), so the run starts at block 1.
 fn seed_cold_boot_exchange(db_path: &Path) {
     ensure_supported_registrations(db_path).unwrap();
-    let (db, _state) = DegenbotDb::open_for_writes(db_path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(db_path).unwrap();
     let conn = db.lock();
     conn.execute(
         "UPDATE exchanges SET active = 1, cursor_origin = 'cold_boot' \

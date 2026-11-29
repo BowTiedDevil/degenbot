@@ -1,4 +1,4 @@
-#![cfg(feature = "writer")]
+#![cfg(feature = "sql-ledger")]
 //! End-to-end writer parity — the parity gate
 //! (`docs/architecture/parity-gate.md`): replay a representative Aave V3 event
 //! sequence through the Rust apply fns (`get_or_create_*` + `apply_*`) into an
@@ -20,8 +20,7 @@
 
 #![expect(clippy::unwrap_used)]
 use alloy::primitives::U256;
-
-use degenbot_db::DegenbotDb;
+use degenbot_db::fixture::FixtureDb;
 
 /// The canonical Aave V3 reserve-config bitmap used across the parity tests:
 /// a hand-assembled bitmap exercising every decoded field (ltv=7500,
@@ -48,8 +47,8 @@ fn known_config_bitmap() -> U256 {
 /// three erc20 tokens (underlying / aToken / vToken) + the asset row that
 /// every Aave writer references. Returns `(db, asset_id)` — the substrate the
 /// handlers operate over.
-fn fresh_seeded_db() -> (DegenbotDb, i64) {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+fn fresh_seeded_db() -> (FixtureDb, i64) {
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
     {
         let conn = db.lock();
         conn.execute(

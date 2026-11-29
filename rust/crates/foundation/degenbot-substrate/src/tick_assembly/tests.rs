@@ -20,8 +20,8 @@
 use hashbrown::HashMap;
 
 use alloy::primitives::{aliases::U128, Address, I256, U256};
-use degenbot_db::connection::DegenbotDb;
 use degenbot_db::discovery::{V3PoolRowInput, V4PoolRowInput};
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::ApplyLiquidityAtTick;
 
 use super::{assemble_v3_tick_map, assemble_v4_tick_map, TickMapAssemblyError};
@@ -146,7 +146,7 @@ fn v4_db_with_pool() -> (SeededDb, i64, [u8; 32]) {
 }
 
 /// Seed V3 tick ROWS (the liquidity positions).
-fn seed_v3_ticks(db: &DegenbotDb, pool_id: i64, ticks: &[i32], _spacing: i32) {
+fn seed_v3_ticks(db: &FixtureDb, pool_id: i64, ticks: &[i32], _spacing: i32) {
     let mut tick_data: HashMap<i32, ApplyLiquidityAtTick> = HashMap::new();
     for &tick in ticks {
         let info = sample_tick_info(tick);
@@ -164,7 +164,7 @@ fn seed_v3_ticks(db: &DegenbotDb, pool_id: i64, ticks: &[i32], _spacing: i32) {
 }
 
 /// Seed V4 tick ROWS (`managed_pool_id` version of `seed_v3_ticks`).
-fn seed_v4_ticks(db: &DegenbotDb, managed_pool_id: i64, ticks: &[i32], _spacing: i32) {
+fn seed_v4_ticks(db: &FixtureDb, managed_pool_id: i64, ticks: &[i32], _spacing: i32) {
     let mut tick_data: HashMap<i32, ApplyLiquidityAtTick> = HashMap::new();
     for &tick in ticks {
         let info = sample_tick_info(tick);
@@ -650,7 +650,7 @@ fn chain_word_rpc(bitmap: U256) -> FakeChainRpc {
 /// Seed a V3 pool with tick ROWS. `rows`: (tick, `liquidity_gross`); gross 0 =
 /// a de-initialized tick row still present in the table. The retired word-value
 /// map is no longer seeded — the chain-truth reconciliation reads CHAIN words.
-fn seed_v3_divergent(db: &DegenbotDb, pool_id: i64, _bitmap: U256, rows: &[(i32, u128)]) {
+fn seed_v3_divergent(db: &FixtureDb, pool_id: i64, _bitmap: U256, rows: &[(i32, u128)]) {
     let mut tick_data: HashMap<i32, ApplyLiquidityAtTick> = HashMap::new();
     for (tick, gross) in rows {
         tick_data.insert(
@@ -666,7 +666,7 @@ fn seed_v3_divergent(db: &DegenbotDb, pool_id: i64, _bitmap: U256, rows: &[(i32,
         .unwrap();
 }
 
-fn seed_v4_divergent(db: &DegenbotDb, managed_pool_id: i64, _bitmap: U256, rows: &[(i32, u128)]) {
+fn seed_v4_divergent(db: &FixtureDb, managed_pool_id: i64, _bitmap: U256, rows: &[(i32, u128)]) {
     let mut tick_data: HashMap<i32, ApplyLiquidityAtTick> = HashMap::new();
     for (tick, gross) in rows {
         tick_data.insert(

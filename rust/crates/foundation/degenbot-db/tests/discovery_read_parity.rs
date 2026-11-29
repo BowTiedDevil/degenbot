@@ -13,16 +13,17 @@
 //! The frozen-cut variant is exercised through `HeldRead` — the discipline
 //! `build_paths.py` relies on for a frozen startup DB cut.
 
+#![cfg(feature = "sql-ledger")]
 #![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // parity/integration test harness
 use std::future::Future;
 use std::path::PathBuf;
 use std::task::{Context, Poll, Waker};
 
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::read_session::{
     CursorPeek, FinalityFacts, Observation, ObservationError, ObservationFacts, ObservationProvider,
 };
-use degenbot_db::{DegenbotDb, DiscoveryPoolRow, HeldRead, SchemaState};
-
+use degenbot_db::{DiscoveryPoolRow, HeldRead, SchemaState};
 const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 const CHAIN_ID: i64 = 8453;
 
@@ -77,8 +78,8 @@ fn observation() -> Observation {
     }
 }
 
-fn open_db() -> DegenbotDb {
-    let (db, state) = DegenbotDb::open(&fixture_db_path())
+fn open_db() -> FixtureDb {
+    let (db, state) = FixtureDb::open(&fixture_db_path())
         .unwrap_or_else(|e| panic!("open {}: {e}", fixture_db_path().display()));
     assert!(matches!(state, SchemaState::RustOwned { .. }));
     db
@@ -210,7 +211,7 @@ fn held_read_discovery_matches_the_per_call_read() {
     assert_eq!(
         input.discovery(),
         direct.as_slice(),
-        "the held cut's discovery set must match the direct DegenbotDb read"
+        "the held cut's discovery set must match the direct FixtureDb read"
     );
     held.close().expect("the sole owner releases the cut");
     std::fs::remove_file(&database).expect("the temp copy is removable");

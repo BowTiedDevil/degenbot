@@ -3,6 +3,7 @@
 //! maintenance participation with readers, and leaves no projection fence or
 //! run-registry record behind.
 
+#![cfg(feature = "sql-ledger")]
 #![expect(clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};
@@ -12,13 +13,13 @@ use std::time::{Duration, Instant};
 use rusqlite::Connection;
 use tempfile::TempDir;
 
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::maintenance::{MaintenanceGuard, ParticipantGuard};
 use degenbot_db::metadata::MetadataWriter;
 use degenbot_db::sync::fence::{probe, FenceProbe};
 use degenbot_db::sync::identity::ProjectionId;
 use degenbot_db::sync::registry::RunRegistry;
-use degenbot_db::{DbError, DegenbotDb, HeldRead};
-
+use degenbot_db::{DbError, HeldRead};
 const CHAIN: i64 = 8453;
 const TOKEN_ID: i64 = 1;
 const TOKEN: &str = "0x236aa50979D5f3De3Bd1Eeb40E81137F22ab794b";
@@ -108,7 +109,7 @@ fn a_metadata_write_lands_beside_a_frozen_held_read() {
         (Some("Test".to_owned()), Some("TST".to_owned()), Some(6)),
         "the write is committed for every later reader"
     );
-    let (fresh, _state) = DegenbotDb::open(&db).unwrap();
+    let (fresh, _state) = FixtureDb::open(&db).unwrap();
     let row = fresh.fetch_token_by_id(TOKEN_ID).unwrap().unwrap();
     assert_eq!(row.name.as_deref(), Some("Test"));
     assert_eq!(row.symbol.as_deref(), Some("TST"));

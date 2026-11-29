@@ -45,6 +45,10 @@ tokio = { version = "^1.54", features = ["rt-multi-thread", "time", "macros", "s
 test-fixtures = []
 
 [dev-dependencies]
+# The tick-assembly and tick-map fixtures seed their own rows directly, so they
+# name `degenbot-db::fixture::FixtureDb` (the `sql-ledger` lane's fixture
+# capability). Dev-only: no substrate build carries a fixture door.
+degenbot-db = { workspace = true, features = ["sql-ledger"] }
 proptest = "^1.12"
 rusqlite = { version = "^0.43", features = ["bundled"] }
 tracing-subscriber = { version = "^0.3", default-features = false, features = ["std", "fmt", "env-filter", "registry"] }

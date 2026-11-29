@@ -17,7 +17,8 @@ use std::sync::Arc;
 
 use alloy::primitives::{address, Address, U256};
 use degenbot_core::fee::{V2FeePair, V2Fees};
-use degenbot_db::connection::DegenbotDb;
+use degenbot_db::fixture::FixtureDb;
+use degenbot_db::DegenbotDb;
 use degenbot_pools::ConcentratedLiquiditySlotLayout;
 use degenbot_simulation::sim::journal_pools::{
     PoolFamily, PoolPostKind, PoolPostState, TypedPoolPost,
@@ -64,7 +65,7 @@ impl degenbot_substrate::pool_ingress::LiquidityLogSource for NoBackfill {
 
 fn market_context(
     registry: Option<std::sync::Arc<degenbot_substrate::RouteRegistry>>,
-    db: Option<std::sync::Arc<degenbot_db::connection::DegenbotDb>>,
+    db: Option<std::sync::Arc<DegenbotDb>>,
 ) -> MarketContext {
     let db_arm = db.clone().map(|db| {
         degenbot_substrate::pool_ingress::DbArm::new(
@@ -108,7 +109,7 @@ fn live_provider() -> Arc<degenbot_rpc::provider::AlloyProvider> {
 async fn live_v3_anchor_ingress_solves_production_chain() {
     let provider = live_provider();
     let db_path = std::env::var("DEGENBOT_DB_PATH").unwrap();
-    let (db, _state) = DegenbotDb::open(std::path::Path::new(&db_path)).unwrap();
+    let (db, _state) = FixtureDb::open(std::path::Path::new(&db_path)).unwrap();
     let mut index = connector_support::connector_index(&db, std::path::Path::new(&db_path), 1);
     index.set_ranker(Arc::new(
         degenbot_substrate::connector_index::OnChainLiquidityRanker::new(Arc::clone(&provider)),
@@ -117,7 +118,7 @@ async fn live_v3_anchor_ingress_solves_production_chain() {
         Some(std::sync::Arc::new(degenbot_substrate::RouteRegistry::new(
             index,
         ))),
-        Some(std::sync::Arc::new(db)),
+        Some(std::sync::Arc::new(db.into_handle())),
     );
     let head = provider.get_block_number().await.unwrap();
 

@@ -1,4 +1,4 @@
-#![cfg(feature = "writer")]
+#![cfg(feature = "sql-ledger")]
 //! Parity gate (`docs/architecture/parity-gate.md`) for the V3/V4 DB-aware
 //! liquidity updater.
 //!
@@ -21,7 +21,8 @@
 use std::path::PathBuf;
 
 use alloy::primitives::{I256, U256};
-use degenbot_db::{DegenbotDb, SchemaState};
+use degenbot_db::fixture::FixtureDb;
+use degenbot_db::SchemaState;
 use serde::Deserialize;
 
 const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
@@ -108,14 +109,14 @@ fn to_event(packed: (u64, u64, i32, i32, I256)) -> degenbot_db::LiquidityUpdateE
 /// The relabelled-fork fixture is why this is separate from [`apply_v3`]: the
 /// dump half names the Uniswap subclass table, while the apply itself resolves
 /// the pool's family from `pools.kind`.
-fn apply_v3_events(db: &DegenbotDb, chain_id: i64, pool_address: &str) {
+fn apply_v3_events(db: &FixtureDb, chain_id: i64, pool_address: &str) {
     let events: Vec<_> = v3_events().into_iter().map(to_event).collect();
     let conn = db.lock();
     let computed =
-        DegenbotDb::compute_v3_liquidity_update_on_conn(&conn, chain_id, pool_address, &events)
+        FixtureDb::compute_v3_liquidity_update_on_conn(&conn, chain_id, pool_address, &events)
             .unwrap()
             .unwrap();
-    DegenbotDb::persist_v3_liquidity_update_on_conn(
+    FixtureDb::persist_v3_liquidity_update_on_conn(
         &conn,
         computed.pool_id,
         &computed.tick_data,
@@ -125,16 +126,16 @@ fn apply_v3_events(db: &DegenbotDb, chain_id: i64, pool_address: &str) {
 }
 
 /// [`apply_v3_events`] + the post-apply dump (the Uniswap-family fixture).
-fn apply_v3(db: &DegenbotDb, chain_id: i64, pool_address: &str) -> Dbdump {
+fn apply_v3(db: &FixtureDb, chain_id: i64, pool_address: &str) -> Dbdump {
     apply_v3_events(db, chain_id, pool_address);
     dump_v3(db)
 }
 
 /// The V4 mirror of [`apply_v3`].
-fn apply_v4(db: &DegenbotDb, pool_hash: &str, pool_manager_chain: i64) -> Dbdump {
+fn apply_v4(db: &FixtureDb, pool_hash: &str, pool_manager_chain: i64) -> Dbdump {
     let events: Vec<_> = v4_events().into_iter().map(to_event).collect();
     let conn = db.lock();
-    let computed = DegenbotDb::compute_v4_liquidity_update_on_conn(
+    let computed = FixtureDb::compute_v4_liquidity_update_on_conn(
         &conn,
         pool_hash,
         pool_manager_chain,
@@ -142,7 +143,7 @@ fn apply_v4(db: &DegenbotDb, pool_hash: &str, pool_manager_chain: i64) -> Dbdump
     )
     .unwrap()
     .unwrap();
-    DegenbotDb::persist_v4_liquidity_update_on_conn(
+    FixtureDb::persist_v4_liquidity_update_on_conn(
         &conn,
         computed.pool_id,
         &computed.tick_data,
@@ -158,7 +159,7 @@ type Dbdump = (i64, Vec<(i32, String, String)>, Option<i64>, Option<i64>);
 
 /// Dump the actual post-apply rows from the DB in the recorded fixture's shape,
 /// so the comparison is like-for-like.
-fn dump_v3(db: &DegenbotDb) -> Dbdump {
+fn dump_v3(db: &FixtureDb) -> Dbdump {
     let conn = db.lock();
     let row: (i64, Option<i64>, Option<i64>) = conn
         .query_row(
@@ -182,7 +183,7 @@ fn dump_v3(db: &DegenbotDb) -> Dbdump {
     (pool_id, positions, row.1, row.2)
 }
 
-fn dump_v4(db: &DegenbotDb) -> Dbdump {
+fn dump_v4(db: &FixtureDb) -> Dbdump {
     let conn = db.lock();
     let row: (i64, Option<i64>, Option<i64>) = conn
         .query_row(
@@ -219,7 +220,7 @@ fn expected_for(name: &str) -> Expected {
 #[test]
 fn v3_apply_matches_python_oracle() {
     let tmp = copy_fixture_to_tmp("liquidity_updater_v3_initial.db", "v3");
-    let (db, state) = DegenbotDb::open_for_writes(&tmp).unwrap();
+    let (db, state) = FixtureDb::open_for_writes(&tmp).unwrap();
     assert!(matches!(state, SchemaState::RustOwned { .. }));
 
     let exp = expected_for("liquidity_updater_v3_expected.json");
@@ -259,7 +260,7 @@ fn v3_apply_matches_python_oracle() {
 #[test]
 fn v4_apply_matches_python_oracle() {
     let tmp = copy_fixture_to_tmp("liquidity_updater_v4_initial.db", "v4");
-    let (db, state) = DegenbotDb::open_for_writes(&tmp).unwrap();
+    let (db, state) = FixtureDb::open_for_writes(&tmp).unwrap();
     assert!(matches!(state, SchemaState::RustOwned { .. }));
 
     let exp = expected_for("liquidity_updater_v4_expected.json");
@@ -379,7 +380,7 @@ fn v3_fork_pool_apply_matches_oracle() {
     // assert the apply still writes positions + stamps the marker on the FORK
     // table.
     let tmp = copy_fixture_to_tmp("liquidity_updater_v3_initial.db", "v3fork");
-    let (db, state) = DegenbotDb::open_for_writes(&tmp).unwrap();
+    let (db, state) = FixtureDb::open_for_writes(&tmp).unwrap();
     assert!(matches!(state, SchemaState::RustOwned { .. }));
 
     let exp = expected_for("liquidity_updater_v3_expected.json");

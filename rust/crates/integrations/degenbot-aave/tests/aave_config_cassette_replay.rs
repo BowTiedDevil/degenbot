@@ -54,9 +54,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use degenbot_aave::updater::{AaveChunkProgress, CanonicalDelta, ProgressSink};
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sql_ledger::{dump_tables_golden_json, ledger_golden_json, LedgerDb};
 use degenbot_db::sync::StopReason;
-use degenbot_db::DegenbotDb;
 use degenbot_rpc::cassette::{verify_cassette_bytes, Cassette, CassetteResponse};
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
 use degenbot_rpc::replay_surface::{ReplayCapture, ReplaySurface, AAVE_CONFIG_CAPTURE};
@@ -225,7 +225,7 @@ const DUMP_TABLES: &[&str] = &[
 /// recorder exactly (the dump golden carries ids).
 fn seeded_db(dir: &Path, file_name: &str) -> (PathBuf, i64) {
     let path = dir.join(file_name);
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
     let market_id = {
         let conn = db.lock();
         conn.execute(
@@ -237,7 +237,7 @@ fn seeded_db(dir: &Path, file_name: &str) -> (PathBuf, i64) {
         let market_id = conn.last_insert_rowid();
 
         // (1) activate's substrate.
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+        FixtureDb::apply_contract_inserted_if_absent_on_conn(
             &conn,
             market_id,
             "POOL_ADDRESS_PROVIDER",
@@ -245,7 +245,7 @@ fn seeded_db(dir: &Path, file_name: &str) -> (PathBuf, i64) {
             None,
         )
         .unwrap();
-        DegenbotDb::get_or_create_erc20_token_on_conn(
+        FixtureDb::get_or_create_erc20_token_on_conn(
             &conn,
             1,
             GHO,
@@ -254,10 +254,10 @@ fn seeded_db(dir: &Path, file_name: &str) -> (PathBuf, i64) {
             Some(GHO_DECIMALS),
         )
         .unwrap();
-        DegenbotDb::get_or_create_gho_token_on_conn(&conn, 1, GHO).unwrap();
+        FixtureDb::get_or_create_gho_token_on_conn(&conn, 1, GHO).unwrap();
 
         // (2) the warm-boot contract rows.
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+        FixtureDb::apply_contract_inserted_if_absent_on_conn(
             &conn,
             market_id,
             "POOL",
@@ -265,7 +265,7 @@ fn seeded_db(dir: &Path, file_name: &str) -> (PathBuf, i64) {
             Some(POOL_REVISION),
         )
         .unwrap();
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+        FixtureDb::apply_contract_inserted_if_absent_on_conn(
             &conn,
             market_id,
             "POOL_CONFIGURATOR",
@@ -273,7 +273,7 @@ fn seeded_db(dir: &Path, file_name: &str) -> (PathBuf, i64) {
             Some(CONFIGURATOR_REVISION),
         )
         .unwrap();
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+        FixtureDb::apply_contract_inserted_if_absent_on_conn(
             &conn,
             market_id,
             "PRICE_ORACLE",
@@ -283,7 +283,7 @@ fn seeded_db(dir: &Path, file_name: &str) -> (PathBuf, i64) {
         .unwrap();
 
         // (3) the span cursor.
-        DegenbotDb::set_market_last_update_block_on_conn(
+        FixtureDb::set_market_last_update_block_on_conn(
             &conn,
             market_id,
             i64::try_from(SPAN_FROM - 1).unwrap(),
@@ -292,22 +292,22 @@ fn seeded_db(dir: &Path, file_name: &str) -> (PathBuf, i64) {
 
         // (4) the span's reserve assets (the GHO reserve carries the gho_link).
         for (underlying, a_token, v_token) in RESERVES {
-            let underlying_id = DegenbotDb::get_or_create_erc20_token_on_conn(
+            let underlying_id = FixtureDb::get_or_create_erc20_token_on_conn(
                 &conn, 1, underlying, None, None, None,
             )
             .unwrap();
             let a_token_id =
-                DegenbotDb::get_or_create_erc20_token_on_conn(&conn, 1, a_token, None, None, None)
+                FixtureDb::get_or_create_erc20_token_on_conn(&conn, 1, a_token, None, None, None)
                     .unwrap();
             let v_token_id =
-                DegenbotDb::get_or_create_erc20_token_on_conn(&conn, 1, v_token, None, None, None)
+                FixtureDb::get_or_create_erc20_token_on_conn(&conn, 1, v_token, None, None, None)
                     .unwrap();
             let gho_link = if underlying == GHO {
-                Some(DegenbotDb::get_or_create_gho_token_on_conn(&conn, 1, GHO).unwrap())
+                Some(FixtureDb::get_or_create_gho_token_on_conn(&conn, 1, GHO).unwrap())
             } else {
                 None
             };
-            DegenbotDb::apply_reserve_initialized_on_conn(
+            FixtureDb::apply_reserve_initialized_on_conn(
                 &conn,
                 market_id,
                 underlying_id,
@@ -331,14 +331,14 @@ fn seeded_db(dir: &Path, file_name: &str) -> (PathBuf, i64) {
 /// boundary anchors, the run-scoped chain binding, and the authoritative
 /// latest/finalized pair — so the replay states none of them.
 fn forward_cassette(path: &Path, market_id: i64, cassette: &Cassette) -> Cassette {
-    let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(path).unwrap();
     forward::point_market_forward(&db, market_id, cassette, SPAN_FROM - 1);
     cassette.clone()
 }
 
 /// The committed market cursor (the restart invariant's observable).
 fn market_last_update_block(path: &Path, market_id: i64) -> Option<i64> {
-    let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(path).unwrap();
     db.fetch_aave_market_row(market_id)
         .unwrap()
         .expect("market row present")
@@ -425,7 +425,7 @@ fn aave_config_chunk_delta_stream_matches_the_committed_golden() {
     let (path, market_id) = seeded_db(dir.path(), "config-delta-stream.db");
     let cassette = forward_cassette(&path, market_id, &committed_cassette());
     let transport = CassetteReplayTransport::new(cassette);
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
     let sink = Arc::new(ProgressCollector::default());
     ForwardRun::to(chain_id, market_id, SPAN_TO, SPAN_TO - SPAN_FROM + 1)
         .with_progress(sink.clone())
@@ -500,7 +500,7 @@ fn aave_config_chunk_replay_commits_the_recorded_span_offline_and_restarts_clean
 
     // One chunk covering the whole recorded span (chunk_size > span width).
     let sink = Arc::new(ProgressCollector::default());
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
     let report = ForwardRun::to(chain_id, market_id, SPAN_TO, SPAN_TO - SPAN_FROM + 1)
         .with_progress(sink.clone())
         .run(&db, provider.provider_arc())
@@ -598,7 +598,7 @@ fn assert_restart_no_op(
     transport: &CassetteReplayTransport,
     served_before: u64,
 ) {
-    let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(path).unwrap();
     let restart = ForwardRun::to(chain_id, market_id, SPAN_TO, SPAN_TO - SPAN_FROM + 1)
         .run(&db, provider.provider_arc())
         .expect("the restarted run must be a clean no-op");
@@ -727,7 +727,7 @@ fn aave_config_chunk_holds_no_rpc_round_trip_inside_the_write_lock() {
     let (path, market_id) = seeded_db(dir.path(), "config-no-rpc-in-lock.db");
     let cassette = forward_cassette(&path, market_id, &cassette);
     let transport = CassetteReplayTransport::new(cassette);
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
     let sink = Arc::new(ProgressCollector::default());
     ForwardRun::to(chain_id, market_id, SPAN_TO, SPAN_TO - SPAN_FROM + 1)
         .with_progress(sink.clone())

@@ -32,12 +32,13 @@ use degenbot_aave::updater::{
     DeltaEffect, ProgressSink, RunError, VerifyPolicy,
 };
 use degenbot_core::canonical_head::{ChainAnchor, LogRef};
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sql_ledger::restore_aave_seed_json;
 use degenbot_db::sync::{
     CursorOrigin, Lifecycle, ProjectionId, RunRecord, RunRegistry, StopReason, TerminalDisposition,
 };
 use degenbot_db::{
-    digest_encoded_rows, encode_field, AaveUpdaterDb, DbError, DegenbotDb, TableDigest,
+    digest_encoded_rows, encode_field, AaveUpdaterDb, DbError, TableDigest,
     NATURAL_KEY_SERIALIZATION,
 };
 use degenbot_rpc::block_target::{BlockTargetRequest, DEFAULT_REORG_HORIZON};
@@ -98,7 +99,7 @@ impl Fixture {
 
     /// The fixture's substrate, seeded exactly as the capture's recorder built
     /// it. Each path gets its own file: the paths must not share a market.
-    fn prepare(self, dir: &Path, name: &str) -> (DegenbotDb, PathBuf) {
+    fn prepare(self, dir: &Path, name: &str) -> (FixtureDb, PathBuf) {
         let path = dir.join(format!("{name}.db"));
         let db = match self {
             Self::Update => seed_real_market(&path, self.span().0, UPDATE_RESERVES),
@@ -189,8 +190,8 @@ const SEED_TOKEN_REVISION: i64 = 1;
 /// read: `activate_aave_market`'s fresh-seed substrate, the warm-boot contract
 /// rows with their chain-verified revisions, the span cursor, and the span's
 /// reserves (the GHO reserve carrying the vToken link).
-fn seed_real_market(path: &Path, span_from: u64, reserves: [(&str, &str, &str); 3]) -> DegenbotDb {
-    let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
+fn seed_real_market(path: &Path, span_from: u64, reserves: [(&str, &str, &str); 3]) -> FixtureDb {
+    let (db, _state) = FixtureDb::open_for_writes(path).unwrap();
     let conn = db.lock();
     conn.execute(
         "INSERT INTO aave_v3_markets (chain_id, name, active, last_update_block)          VALUES (?1, ?2, 1, ?3)",
@@ -198,7 +199,7 @@ fn seed_real_market(path: &Path, span_from: u64, reserves: [(&str, &str, &str); 
     )
     .unwrap();
     let market_id = conn.last_insert_rowid();
-    DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+    FixtureDb::apply_contract_inserted_if_absent_on_conn(
         &conn,
         market_id,
         "POOL_ADDRESS_PROVIDER",
@@ -206,7 +207,7 @@ fn seed_real_market(path: &Path, span_from: u64, reserves: [(&str, &str, &str); 
         None,
     )
     .unwrap();
-    DegenbotDb::get_or_create_erc20_token_on_conn(
+    FixtureDb::get_or_create_erc20_token_on_conn(
         &conn,
         1,
         GHO,
@@ -215,7 +216,7 @@ fn seed_real_market(path: &Path, span_from: u64, reserves: [(&str, &str, &str); 
         Some(GHO_DECIMALS),
     )
     .unwrap();
-    DegenbotDb::get_or_create_gho_token_on_conn(&conn, 1, GHO).unwrap();
+    FixtureDb::get_or_create_gho_token_on_conn(&conn, 1, GHO).unwrap();
     for (name, address, revision) in [
         ("POOL", POOL, Some(POOL_REVISION)),
         (
@@ -225,12 +226,12 @@ fn seed_real_market(path: &Path, span_from: u64, reserves: [(&str, &str, &str); 
         ),
         ("PRICE_ORACLE", PRICE_ORACLE, None),
     ] {
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+        FixtureDb::apply_contract_inserted_if_absent_on_conn(
             &conn, market_id, name, address, revision,
         )
         .unwrap();
     }
-    DegenbotDb::set_market_last_update_block_on_conn(
+    FixtureDb::set_market_last_update_block_on_conn(
         &conn,
         market_id,
         i64::try_from(span_from - 1).unwrap(),
@@ -238,20 +239,20 @@ fn seed_real_market(path: &Path, span_from: u64, reserves: [(&str, &str, &str); 
     .unwrap();
     for (underlying, a_token, v_token) in reserves {
         let underlying_id =
-            DegenbotDb::get_or_create_erc20_token_on_conn(&conn, 1, underlying, None, None, None)
+            FixtureDb::get_or_create_erc20_token_on_conn(&conn, 1, underlying, None, None, None)
                 .unwrap();
         let a_token_id =
-            DegenbotDb::get_or_create_erc20_token_on_conn(&conn, 1, a_token, None, None, None)
+            FixtureDb::get_or_create_erc20_token_on_conn(&conn, 1, a_token, None, None, None)
                 .unwrap();
         let v_token_id =
-            DegenbotDb::get_or_create_erc20_token_on_conn(&conn, 1, v_token, None, None, None)
+            FixtureDb::get_or_create_erc20_token_on_conn(&conn, 1, v_token, None, None, None)
                 .unwrap();
         let gho_link = if underlying == GHO {
-            Some(DegenbotDb::get_or_create_gho_token_on_conn(&conn, 1, GHO).unwrap())
+            Some(FixtureDb::get_or_create_gho_token_on_conn(&conn, 1, GHO).unwrap())
         } else {
             None
         };
-        DegenbotDb::apply_reserve_initialized_on_conn(
+        FixtureDb::apply_reserve_initialized_on_conn(
             &conn,
             market_id,
             underlying_id,
@@ -270,12 +271,12 @@ fn seed_real_market(path: &Path, span_from: u64, reserves: [(&str, &str, &str); 
 
 /// The first-mint capture's committed replay seed (the recorder's
 /// `--seed-out`), restored through the case-preserving codec.
-fn seed_first_mint(path: &Path) -> DegenbotDb {
+fn seed_first_mint(path: &Path) -> FixtureDb {
     let seed_path =
         repo_root().join("tests/fixtures/cassettes/aave_gho_first_mint_17699253.seed.json");
     let seed = std::fs::read_to_string(&seed_path)
         .unwrap_or_else(|e| panic!("the committed seed {} must exist: {e}", seed_path.display()));
-    let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(path).unwrap();
     {
         let conn = db.lock();
         restore_aave_seed_json(&conn, &seed)
@@ -387,8 +388,8 @@ fn synthetic_block_hash(number: u64) -> String {
     format!("0x{number:064x}")
 }
 
-fn seed_synthetic(path: &Path) -> DegenbotDb {
-    let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
+fn seed_synthetic(path: &Path) -> FixtureDb {
+    let (db, _state) = FixtureDb::open_for_writes(path).unwrap();
     {
         let conn = db.lock();
         conn.execute(
@@ -401,7 +402,7 @@ fn seed_synthetic(path: &Path) -> DegenbotDb {
             ("POOL", SYNTHETIC_POOL),
             ("POOL_CONFIGURATOR", SYNTHETIC_CONFIGURATOR),
         ] {
-            DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+            FixtureDb::apply_contract_inserted_if_absent_on_conn(
                 &conn,
                 MARKET_ID,
                 name,
@@ -1184,11 +1185,7 @@ fn market_stamp_on_conn(conn: &rusqlite::Connection) -> MarketStamp {
     MarketStamp { last_update_block }
 }
 
-fn natural_key_oracle(
-    db: &DegenbotDb,
-    fixture: Fixture,
-    terminal: ChainAnchor,
-) -> NaturalKeyOracle {
+fn natural_key_oracle(db: &FixtureDb, fixture: Fixture, terminal: ChainAnchor) -> NaturalKeyOracle {
     let conn = db.lock();
     let mut tables: Vec<TableDigest> = PROJECTIONS
         .iter()
@@ -1251,7 +1248,7 @@ struct Landing {
 }
 
 fn landing_of(
-    db: &DegenbotDb,
+    db: &FixtureDb,
     chunks: &[AaveChunkProgress],
     fixture: Fixture,
     terminal: ChainAnchor,
@@ -1279,7 +1276,7 @@ fn landing_of(
 
 /// One forward arm's seed: a copy of the fixture's substrate, whose schema head
 /// already carries the cursor triple the arm then states itself.
-fn forward_seed(seed: &Path, dir: &Path, name: &str) -> (DegenbotDb, PathBuf) {
+fn forward_seed(seed: &Path, dir: &Path, name: &str) -> (FixtureDb, PathBuf) {
     let path = copied_seed(seed, dir, name);
     let db = open_seeded(&path);
     (db, path)
@@ -1291,7 +1288,7 @@ fn forward_seed(seed: &Path, dir: &Path, name: &str) -> (DegenbotDb, PathBuf) {
 /// cannot (the same evidence the corpus's pre-span cursor needs).
 /// The returned hash is the claim the driver must prove canonical before it
 /// compares any target.
-fn point_seed_forward(db: &DegenbotDb, cassette: &Cassette, height: u64) -> String {
+fn point_seed_forward(db: &FixtureDb, cassette: &Cassette, height: u64) -> String {
     let header = pre_span_header(cassette, height).unwrap_or_else(|| {
         panic!(
             "the arm's ledger states a header at {height}: its cursor triple has no other evidence"
@@ -1371,7 +1368,7 @@ fn tagged_block(fixture: Fixture, number: u64) -> Value {
 /// numeric target its old counterpart ran. `max_chunks` is the reopened arm's
 /// first half.
 fn run_forward_span(
-    db: &DegenbotDb,
+    db: &FixtureDb,
     cassette: &Cassette,
     target: u64,
     chunk_size: u64,
@@ -1407,7 +1404,7 @@ fn run_forward_span(
 
 /// The market's committed forward cursor triple: the numeric range end, its
 /// terminal hash, and the origin, which the chunk's ONE commit writes together.
-fn forward_triple(db: &DegenbotDb) -> (Option<i64>, Option<String>, String) {
+fn forward_triple(db: &FixtureDb) -> (Option<i64>, Option<String>, String) {
     let conn = db.lock();
     conn.query_row(
         "SELECT last_update_block, last_update_block_hash, cursor_origin \
@@ -1419,7 +1416,7 @@ fn forward_triple(db: &DegenbotDb) -> (Option<i64>, Option<String>, String) {
 }
 
 /// The run registry's terminal record for the market.
-fn run_record(db: &DegenbotDb, path: &Path) -> RunRecord {
+fn run_record(db: &FixtureDb, path: &Path) -> RunRecord {
     let registry = RunRegistry::new(path).unwrap();
     let projection = ProjectionId::aave_market(path, MARKET_ID).unwrap();
     let conn = db.lock();
@@ -1432,7 +1429,7 @@ fn run_record(db: &DegenbotDb, path: &Path) -> RunRecord {
 /// The forward path's committed evidence: the numeric/hash/Forward triple and the
 /// registry's terminal record, which together are the run's whole durability claim.
 fn assert_forward_landing_evidence(
-    db: &DegenbotDb,
+    db: &FixtureDb,
     path: &Path,
     anchor: &TerminalAnchor,
     reason: StopReason,
@@ -1458,7 +1455,7 @@ fn assert_forward_landing_evidence(
 /// One forward-only driver arm over a fixture's whole span, on a fresh copy of
 /// the fixture's seed.
 struct ForwardOneChunk {
-    db: DegenbotDb,
+    db: FixtureDb,
     path: PathBuf,
     /// The stored cursor's terminal hash, which the run proves canonical first.
     claimed: String,
@@ -1593,7 +1590,7 @@ fn the_synthetic_two_refresh_fixture_matches_its_committed_oracle_through_the_fo
 /// explicitly excluded (so a schema addition cannot silently escape the digest).
 #[test]
 fn natural_key_projections_project_every_column_and_no_surrogate_row_id() {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
     let conn = db.lock();
 
     let mut tables: Vec<&str> = PROJECTIONS
@@ -1894,8 +1891,8 @@ fn resliced_cassette(
     (out, synthesized)
 }
 
-fn open_seeded(path: &Path) -> DegenbotDb {
-    DegenbotDb::open_for_writes(path)
+fn open_seeded(path: &Path) -> FixtureDb {
+    FixtureDb::open_for_writes(path)
         .unwrap_or_else(|error| panic!("reopen the arm's DB at {}: {error}", path.display()))
         .0
 }

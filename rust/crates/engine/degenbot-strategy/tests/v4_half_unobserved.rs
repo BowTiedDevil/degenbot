@@ -13,7 +13,8 @@ mod common;
 use alloy::primitives::{address, aliases::U112, Address};
 
 use degenbot_core::fee::V2FeePair;
-use degenbot_db::connection::DegenbotDb;
+use degenbot_db::fixture::FixtureDb;
+use degenbot_db::DegenbotDb;
 use degenbot_pools::V2ReservesParts;
 use degenbot_simulation::sim::journal_pools::{
     PoolFamily, PoolPostKind, PoolPostState, TypedPoolPost, V4PoolSet,
@@ -56,7 +57,7 @@ impl degenbot_substrate::pool_ingress::LiquidityLogSource for NoBackfill {
 
 fn market_context(
     registry: Option<std::sync::Arc<degenbot_substrate::RouteRegistry>>,
-    db: Option<std::sync::Arc<degenbot_db::connection::DegenbotDb>>,
+    db: Option<std::sync::Arc<DegenbotDb>>,
 ) -> MarketContext {
     let db_arm = db.clone().map(|db| {
         degenbot_substrate::pool_ingress::DbArm::new(
@@ -80,7 +81,7 @@ const P: Address = address!("000000000000000000000000000000000000b001");
 const V4_MANAGER: Address = address!("000000000004444c5dc75cb358380d2e3de08a90");
 
 fn runtime_fixture() -> MarketContext {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
     let tok_id = db
         .get_or_create_erc20_token(1, &TOK.to_checksum(None), None, None, None)
         .unwrap();
@@ -99,7 +100,7 @@ fn runtime_fixture() -> MarketContext {
         Some(std::sync::Arc::new(degenbot_substrate::RouteRegistry::new(
             index,
         ))),
-        Some(std::sync::Arc::new(db)),
+        Some(std::sync::Arc::new(db.into_handle())),
     )
 }
 

@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 
 use degenbot_aave::updater::{MarketResetFacts, RunError};
 use degenbot_aave::{reset_aave_market, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK};
-use degenbot_db::DegenbotDb;
+use degenbot_db::fixture::FixtureDb;
 use degenbot_rpc::cassette::{
     entry_digest, entry_key, Cassette, CassetteEntry, CassetteProvenance, CassetteResponse,
     CassetteSpan,
@@ -26,7 +26,7 @@ use tempfile::TempDir;
 
 #[path = "common/fixture_db.rs"]
 mod fixture_db;
-use fixture_db::FixtureDb;
+use fixture_db::FixtureDatabase;
 
 const CHAIN_ID: i64 = 1;
 const MARKET_NAME: &str = "Aave Ethereum Market";
@@ -56,7 +56,7 @@ const SYMBOL_SELECTOR: &str = "0x95d89b41";
 const DECIMALS_SELECTOR: &str = "0x313ce567";
 
 /// The `(chain_id, name, active, cursor)` shape one reset leaves.
-fn market_row(db: &DegenbotDb, market_id: i64) -> (String, bool, Option<i64>) {
+fn market_row(db: &FixtureDatabase, market_id: i64) -> (String, bool, Option<i64>) {
     let conn = db.lock();
     conn.query_row(
         "SELECT name, active, last_update_block FROM aave_v3_markets WHERE id = ?1",
@@ -69,8 +69,8 @@ fn market_row(db: &DegenbotDb, market_id: i64) -> (String, bool, Option<i64>) {
 /// A market with the substrate `aave activate` seeds plus everything an update
 /// run populated: extra contract rows, a reserve, a user, both position kinds,
 /// and a warm cursor. Mirrors `aave_market_reset.rs`'s `populated` fixture.
-fn populated() -> (FixtureDb, i64) {
-    let db = FixtureDb::create("populated.db");
+fn populated() -> (FixtureDatabase, i64) {
+    let db = FixtureDatabase::create("populated.db");
     let market_id = {
         let conn = db.lock();
         conn.execute(
@@ -85,7 +85,7 @@ fn populated() -> (FixtureDb, i64) {
             ("POOL", POOL),
             ("POOL_CONFIGURATOR", CONFIGURATOR),
         ] {
-            DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+            FixtureDb::apply_contract_inserted_if_absent_on_conn(
                 &conn,
                 market_id,
                 name,
@@ -94,7 +94,7 @@ fn populated() -> (FixtureDb, i64) {
             )
             .unwrap();
         }
-        let underlying = DegenbotDb::get_or_create_erc20_token_on_conn(
+        let underlying = FixtureDb::get_or_create_erc20_token_on_conn(
             &conn,
             CHAIN_ID,
             "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
@@ -103,7 +103,7 @@ fn populated() -> (FixtureDb, i64) {
             None,
         )
         .unwrap();
-        let a_token = DegenbotDb::get_or_create_erc20_token_on_conn(
+        let a_token = FixtureDb::get_or_create_erc20_token_on_conn(
             &conn,
             CHAIN_ID,
             "0x98C23E9d8f34FEFb1B7BD6a91B7FF122F4e16F5c",
@@ -112,7 +112,7 @@ fn populated() -> (FixtureDb, i64) {
             None,
         )
         .unwrap();
-        let v_token = DegenbotDb::get_or_create_erc20_token_on_conn(
+        let v_token = FixtureDb::get_or_create_erc20_token_on_conn(
             &conn,
             CHAIN_ID,
             "0x72E95b8931767C79bA4EeE721354d6E99a61D004",
@@ -121,7 +121,7 @@ fn populated() -> (FixtureDb, i64) {
             None,
         )
         .unwrap();
-        let asset_id = DegenbotDb::apply_reserve_initialized_on_conn(
+        let asset_id = FixtureDb::apply_reserve_initialized_on_conn(
             &conn, market_id, underlying, a_token, 1, v_token, 1, None, None,
         )
         .unwrap();
@@ -148,7 +148,7 @@ fn populated() -> (FixtureDb, i64) {
             params![user_id, asset_id],
         )
         .unwrap();
-        DegenbotDb::get_or_create_erc20_token_on_conn(
+        FixtureDb::get_or_create_erc20_token_on_conn(
             &conn,
             CHAIN_ID,
             GHO,
@@ -157,20 +157,20 @@ fn populated() -> (FixtureDb, i64) {
             Some(18),
         )
         .unwrap();
-        DegenbotDb::get_or_create_gho_token_on_conn(&conn, CHAIN_ID, GHO).unwrap();
+        FixtureDb::get_or_create_gho_token_on_conn(&conn, CHAIN_ID, GHO).unwrap();
         conn.execute(
             "UPDATE aave_gho_tokens SET v_token_id = ?1",
             params![v_token],
         )
         .unwrap();
-        DegenbotDb::set_market_last_update_block_on_conn(&conn, market_id, WARM_CURSOR).unwrap();
+        FixtureDb::set_market_last_update_block_on_conn(&conn, market_id, WARM_CURSOR).unwrap();
         market_id
     };
     (db, market_id)
 }
 
 /// Run the market's reset and report the facts the transaction read back.
-fn reset(db: &FixtureDb, market_id: i64, provider: &AlloyProvider) -> MarketResetFacts {
+fn reset(db: &FixtureDatabase, market_id: i64, provider: &AlloyProvider) -> MarketResetFacts {
     reset_aave_market(db.path(), market_id, POOL_ADDRESS_PROVIDER, GHO, provider)
         .unwrap()
         .facts
@@ -353,7 +353,7 @@ fn reset_completes_a_bare_inactive_market_and_reports_it() {
     // completion back.
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("bare-market.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
     let market_id = db.register_aave_market(CHAIN_ID, MARKET_NAME).unwrap().0;
     {
         let conn = db.lock();

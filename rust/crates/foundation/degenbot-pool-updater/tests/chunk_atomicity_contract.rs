@@ -27,12 +27,13 @@
 mod common;
 
 use common::forward;
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{
     BackfillCommitError, CursorOrigin, Lifecycle, Mode, PoolBackfillWriter, PoolChunkEvidence,
     PoolCursor, ProjectionId, ProjectionWriterGuard, RunRecord, RunRegistry, RunStart, StopReason,
     SyncError, TerminalDisposition,
 };
-use degenbot_db::{DegenbotDb, PoolUpdaterDb};
+use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{PoolBackfillError, RunError, POOL_BACKFILL_FAMILY};
 use degenbot_rpc::cassette::{Cassette, CassetteResponse};
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
@@ -163,7 +164,7 @@ fn a_divergent_chunk_rolls_back_every_cursor_and_a_clean_retry_matches_the_golde
     let dir = TempDir::new().unwrap();
     let (path, exchange_id) =
         forward::seeded_db(dir.path(), chain_id, span.from_block, "atomicity.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
 
     // ---- 1. The divergent chunk: refused, and every cursor stays put. ----
     let liar = CassetteReplayTransport::new(divergent_verification_cassette()).as_alloy_provider();
@@ -227,7 +228,7 @@ fn a_competing_scope_fence_refuses_before_any_chain_read_and_records_no_partial_
     let dir = TempDir::new().unwrap();
     let (path, exchange_id) =
         forward::seeded_db(dir.path(), chain_id, span.from_block, "fenced.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
     let projection =
         ProjectionId::pool_exchange(&path, chain_id, exchange_id).expect("the scope's identity");
     let held_key = projection.key();
@@ -301,8 +302,8 @@ impl std::fmt::Display for ApplyRefusal {
 }
 
 /// A fresh v2 exchange stating a `Forward` marker at `marker`.
-fn v2_exchange(path: &std::path::Path, marker: i64) -> (DegenbotDb, i64, ProjectionId) {
-    let (db, _state) = DegenbotDb::open_for_writes(path).expect("the harness DB opens");
+fn v2_exchange(path: &std::path::Path, marker: i64) -> (FixtureDb, i64, ProjectionId) {
+    let (db, _state) = FixtureDb::open_for_writes(path).expect("the harness DB opens");
     let row = db
         .upsert_exchange(
             CHAIN,

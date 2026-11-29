@@ -21,7 +21,8 @@ mod connector_support;
 
 use alloy::eips::BlockId;
 use alloy::primitives::{address, aliases::U112, Address, B256, U256};
-use degenbot_db::connection::DegenbotDb;
+use degenbot_db::fixture::FixtureDb;
+use degenbot_db::DegenbotDb;
 use degenbot_pools::state::slot_layout;
 use degenbot_pools::{
     encode_v4_liquidity_slot, encode_v4_slot0, v4_liquidity_slot, v4_pool_state_base_slot,
@@ -115,7 +116,7 @@ impl degenbot_substrate::pool_ingress::LiquidityLogSource for NoBackfill {
 
 fn market_context(
     registry: Option<std::sync::Arc<degenbot_substrate::RouteRegistry>>,
-    db: Option<std::sync::Arc<degenbot_db::connection::DegenbotDb>>,
+    db: Option<std::sync::Arc<DegenbotDb>>,
 ) -> MarketContext {
     let db_arm = db.clone().map(|db| {
         degenbot_substrate::pool_ingress::DbArm::new(
@@ -169,7 +170,7 @@ fn golden_replay_outcome() -> Evm2ReplayOutcome {
 /// The in-memory runtime fixture: seeded DB (TOK/WETH ids) + index edges for
 /// P and Q in canonical (token0 = TOK) order.
 fn runtime_fixture() -> (MarketContext, u64, u64) {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
     let tok_id = db
         .get_or_create_erc20_token(1, &TOK.to_checksum(None), None, None, None)
         .unwrap();
@@ -197,7 +198,7 @@ fn runtime_fixture() -> (MarketContext, u64, u64) {
             Some(std::sync::Arc::new(degenbot_substrate::RouteRegistry::new(
                 index,
             ))),
-            Some(std::sync::Arc::new(db)),
+            Some(std::sync::Arc::new(db.into_handle())),
         ),
         u64::try_from(tok_id).unwrap(),
         u64::try_from(weth_id).unwrap(),
@@ -714,7 +715,7 @@ fn usdc_frame_replay_outcome() -> Evm2ReplayOutcome {
 /// USDC, USDT}, so this frame's settlement quote is USDC.
 #[test]
 fn usdc_quoted_pair_admits_with_quote_orientation() {
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
     let tok_id = db
         .get_or_create_erc20_token(1, &TOK.to_checksum(None), None, None, None)
         .unwrap();
@@ -749,7 +750,7 @@ fn usdc_quoted_pair_admits_with_quote_orientation() {
         Some(std::sync::Arc::new(degenbot_substrate::RouteRegistry::new(
             index,
         ))),
-        Some(std::sync::Arc::new(db)),
+        Some(std::sync::Arc::new(db.into_handle())),
     );
     let outcome = usdc_frame_replay_outcome();
 
@@ -793,7 +794,7 @@ fn usdc_quoted_pair_admits_with_quote_orientation() {
 fn unsupported_family_observes_loudly_not_silently() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("connectors.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&db_path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&db_path).unwrap();
     let tok_id = db
         .get_or_create_erc20_token(1, &TOK.to_checksum(None), None, None, None)
         .unwrap();
@@ -1021,7 +1022,7 @@ const POOL_UNKNOWN_FORK: Address = address!("00000000000000000000000000000000000
 
 /// Seed the fork fixture rows (see the `POOL_*` consts): one pool per indexed
 /// V3 fork table, plus the unknown-fork row.
-fn seed_v3_fork_pools(db: &DegenbotDb) {
+fn seed_v3_fork_pools(db: &FixtureDb) {
     let t0 = db
         .get_or_create_erc20_token(1, &TOK.to_checksum(None), None, None, None)
         .unwrap();
@@ -1169,7 +1170,7 @@ fn v3_fork_journal() -> Evm2ReplayOutcome {
 fn pancake_v3_frame_descriptor_extracts_from_the_fork_slots() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("connectors.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&db_path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&db_path).unwrap();
     seed_v3_fork_pools(&db);
     let index = connector_support::connector_index(&db, &db_path, 1);
 
@@ -1230,7 +1231,7 @@ fn a_canonical_layout_descriptor_reads_the_pancake_words_as_empty() {
 
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("connectors.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&db_path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&db_path).unwrap();
     seed_v3_fork_pools(&db);
     let index = connector_support::connector_index(&db, &db_path, 1);
 
@@ -1282,7 +1283,7 @@ fn a_canonical_layout_descriptor_reads_the_pancake_words_as_empty() {
 fn an_unknown_v3_fork_fails_closed_before_candidate_discovery() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("connectors.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&db_path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&db_path).unwrap();
     seed_v3_fork_pools(&db);
     let index = connector_support::connector_index(&db, &db_path, 1);
 

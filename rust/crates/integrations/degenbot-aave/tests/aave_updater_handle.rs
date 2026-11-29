@@ -14,8 +14,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use degenbot_aave::updater::{run_aave_backfill, BackfillSpec, NoProgress, RunError, VerifyPolicy};
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sql_ledger::LedgerDb;
-use degenbot_db::{AaveUpdaterDb, DegenbotDb};
+use degenbot_db::AaveUpdaterDb;
 use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::cassette::{Cassette, CassetteProvenance, CassetteSpan};
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
@@ -25,7 +26,7 @@ const CHAIN_ID: i64 = 1;
 const MARKET_ID: i64 = 7;
 
 fn seed_market(path: &std::path::Path, market_id: i64) {
-    let (db, _state) = DegenbotDb::open_for_writes(path).expect("the fixture database opens");
+    let (db, _state) = FixtureDb::open_for_writes(path).expect("the fixture database opens");
     db.lock()
         .execute(
             "INSERT INTO aave_v3_markets \

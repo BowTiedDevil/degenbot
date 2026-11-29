@@ -1796,7 +1796,7 @@ fn only_the_updater_shells_open_the_db_for_writes() {
         // `src` — so the fence now scans programs that run the REAL
         // `run_pool_update` / `run_aave_update` chunk loops and therefore need
         // a writer. Their write opens are TEMPORARY HARNESS DBs only:
-        // `DegenbotDb::open_for_writes` seeds the throwaway DB each recorded
+        // `FixtureDb::open_for_writes` seeds the throwaway DB each recorded
         // chunk applies to and `LedgerDb::open_for_writes` opens the replay DB
         // the SQL goldens are dumped from, both under a `TempDir`. The fixtures
         // themselves are written by plain `fs::write` (or not at all under

@@ -36,8 +36,8 @@
 mod common;
 
 use common::forward;
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{CursorOrigin, Lifecycle, StopReason, TerminalDisposition};
-use degenbot_db::DegenbotDb;
 use degenbot_pool_updater::{PoolBackfillError, RunError};
 use degenbot_rpc::cassette::CassetteResponse;
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
@@ -144,7 +144,7 @@ fn probe_a_mutated_verification_answer_rolls_the_chunk_back() {
     let dir = TempDir::new().unwrap();
     let (path, exchange_id) =
         forward::seeded_db(dir.path(), chain_id, span.from_block, "probe-a.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
 
     let err = forward::ForwardRun::to(chain_id, span.to_block, span.to_block - span.from_block + 1)
         .run_on_fixture(&db, provider.provider_arc())
@@ -253,7 +253,7 @@ fn probe_b_dropped_log_turns_the_run_outcome_and_dump_red() {
     let dir = TempDir::new().unwrap();
     let (path, exchange_id) =
         forward::seeded_db(dir.path(), chain_id, span.from_block, "probe-b.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
 
     // Run outcome red: nothing decodes/applies, 0 pools written (vs the
     // committed corpus's 1 - an independent literal).
@@ -352,7 +352,7 @@ fn probe_c_mutated_apply_input_turns_the_dump_golden_red() {
     let dir = TempDir::new().unwrap();
     let (path, _exchange_id) =
         forward::seeded_db(dir.path(), chain_id, span.from_block, "probe-c.db");
-    let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
 
     // The run COMMITS (61 is a valid tick spacing) - the red is the dump.
     let report =

@@ -78,8 +78,8 @@ use degenbot_db::aave_seed::{
     AaveContractSeed, AaveForwardCursor, AaveMarketSeed, AaveReserveSeed, AaveSeedWriter,
 };
 use degenbot_db::aave_updater::AaveUpdaterDb;
+use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sql_ledger::LedgerDb;
-use degenbot_db::DegenbotDb;
 use degenbot_fixture_tools::{forward, ledger, paths};
 use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::cassette::{
@@ -357,7 +357,7 @@ fn record_window(node_uri: &str, window: &Window) -> WindowArtifacts {
     let dir = TempDir::new().expect("temp dir");
     let (db_path, market_id) = seed_db(dir.path(), "record.db", &substrate, cursor);
     let report = {
-        let (db, _state) = DegenbotDb::open_for_writes(&db_path).expect("record db opens");
+        let (db, _state) = FixtureDb::open_for_writes(&db_path).expect("record db opens");
         run_aave_backfill(
             &AaveUpdaterDb::borrow_fixture(&db),
             backfill_spec(
