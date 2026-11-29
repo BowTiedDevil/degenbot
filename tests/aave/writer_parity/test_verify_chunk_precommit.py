@@ -1,7 +1,10 @@
 """Pre-commit verification (`verify_chunk=True`) aborts the commit on divergence.
 
-The Rust core runs ``verify_touched_positions_on_conn`` on the UNCOMMITTED
-transaction, BEFORE ``tx.commit()``. A divergence drops the tx (rollback) so
+The Rust core loads the touched-position rows through the writer's preparation
+window (an ``AavePreparationTx``), acquires chain truth outside the write
+transaction, and compares on the UNCOMMITTED transaction through the chunk's
+``AaveChunkApply`` — the same ``VerificationReads`` seam the post-commit
+verifier reads — BEFORE ``tx.commit()``. A divergence drops the tx (rollback) so
 ``last_update_block`` does NOT advance → the next run re-processes the same
 chunk. This test proves the fix: pre-commit verification prevents bad data from
 becoming durable (the regression: old code committed first, THEN verified in a

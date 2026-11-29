@@ -37,9 +37,8 @@ use degenbot_aave::{
     activate_aave_market as core_activate_aave_market,
     deactivate_aave_market as core_deactivate_aave_market, run_aave_backfill,
     verify::{
-        acquire_position_truth_at, acquire_verification_truth_at,
-        cleanup_zero_balance_positions_on_conn, compare_position_truth, compare_verification_truth,
-        load_verification_positions, load_verification_truth_rows,
+        acquire_position_truth_at, acquire_verification_truth_at, compare_position_truth,
+        compare_verification_truth, load_verification_positions, load_verification_truth_rows,
     },
     AaveBackfillReport, BackfillSpec, NoProgress, ProgressSink, RunError, VerifyPolicy,
 };
@@ -329,8 +328,6 @@ fn verify_touched_positions_on_chain(
     block_number: u64,
     touched_users: Option<Vec<String>>,
 ) -> PyResult<Vec<Py<PyDict>>> {
-    use degenbot_db::DegenbotDb;
-
     let path = PathBuf::from(database_path);
     let touched: Option<Vec<alloy::primitives::Address>> =
         touched_users.map(|addrs| addrs.iter().filter_map(|s| s.parse().ok()).collect());
@@ -345,14 +342,14 @@ fn verify_touched_positions_on_chain(
             // source in the live process).
             crate::provider_seam::require_ambient_runtime()?;
 
-            let db = DegenbotDb::open(&path)?.0;
-            // The relational load is one locked window: it takes no chain read,
-            // so the guard is dropped before the provider is built and before
-            // any header, batch, or code read runs.
-            let positions = {
-                let conn = db.lock();
-                load_verification_positions(&*conn, market_id, touched.as_deref())?
-            };
+            // The relational load is one read transaction on the diagnostic
+            // handle: it takes no chain read, and the door releases that
+            // transaction before the provider is built, so no snapshot is
+            // pinned across the header, batch, or code reads.
+            let (db, _state) = AaveUpdaterDb::open_read_only(&path)?;
+            let positions = db.verification(|tx| {
+                load_verification_positions(tx, market_id, touched.as_deref())
+            })?;
             let provider = crate::provider_seam::drive(crate::provider_seam::live_provider(
                 rpc_url,
                 crate::provider_seam::UPDATER_MAX_RETRIES,
@@ -435,8 +432,6 @@ fn verify_all_positions_on_chain(
     block_number: u64,
     touched_users: Option<Vec<String>>,
 ) -> PyResult<Vec<Py<PyDict>>> {
-    use degenbot_db::DegenbotDb;
-
     let path = PathBuf::from(database_path);
     let touched: Option<Vec<alloy::primitives::Address>> =
         touched_users.map(|addrs| addrs.iter().filter_map(|s| s.parse().ok()).collect());
@@ -448,15 +443,14 @@ fn verify_all_positions_on_chain(
             // per-call multi-thread build.
             crate::provider_seam::require_ambient_runtime()?;
 
-            let db = DegenbotDb::open(&path)?.0;
-            // Two locked windows with the chain reads between them: the full
-            // verification's read side (positions, stkAAVE balance rows, GHO
-            // discount rows) is loaded with the guard held, the guard is
-            // dropped, and the acquisition runs with no connection at all.
-            let rows = {
-                let conn = db.lock();
-                load_verification_truth_rows(&*conn, market_id, chain_id, touched.as_deref())?
-            };
+            // One read transaction for the full verification's read side
+            // (positions, stkAAVE balance rows, GHO discount rows), released
+            // before the acquisition, so the chain reads run with no connection
+            // and no snapshot held.
+            let (db, _state) = AaveUpdaterDb::open_read_only(&path)?;
+            let rows = db.verification(|tx| {
+                load_verification_truth_rows(tx, market_id, chain_id, touched.as_deref())
+            })?;
             let provider = crate::provider_seam::drive(crate::provider_seam::live_provider(
                 rpc_url,
                 crate::provider_seam::UPDATER_MAX_RETRIES,
@@ -547,16 +541,10 @@ fn cleanup_zero_balance_positions(
     database_path: &str,
     market_id: i64,
 ) -> PyResult<()> {
-    use degenbot_db::{DbError, DegenbotDb};
     let path = PathBuf::from(database_path);
     py.detach(move || -> Result<(), RunError> {
-        let (db, _state) = DegenbotDb::open_for_writes(&path)?;
-        {
-            let mut guard = db.lock();
-            let tx = guard.transaction().map_err(DbError::from)?;
-            cleanup_zero_balance_positions_on_conn(&tx, market_id)?;
-            tx.commit().map_err(DbError::from)?;
-        }
+        let (db, _state) = AaveUpdaterDb::open(&path)?;
+        db.cleanup_zero_balance_positions(market_id)?;
         Ok(())
     })
     .map_err(run_err_to_py)

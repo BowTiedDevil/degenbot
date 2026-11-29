@@ -22,7 +22,6 @@
 use std::sync::Arc;
 
 use alloy::primitives::{address, Address};
-use degenbot_aave::updater::verify::cleanup_zero_balance_positions_on_conn;
 use degenbot_aave::{
     activate_aave_market, deactivate_aave_market, reset_aave_market, run_aave_backfill,
     AaveBackfillReport, BackfillSpec, MarketReset, NoProgress, RunError, VerifyPolicy,
@@ -678,16 +677,14 @@ fn map_market_run_error(err: RunError, market_id: i64) -> CliError {
     }
 }
 
-/// Delete the market's zero-balance collateral + debt rows under one transaction.
+/// Delete the market's zero-balance collateral + debt rows through the write
+/// handle's own one-transaction sweep.
 fn cleanup_zero_balance_positions(
     database_path: &std::path::Path,
     market_id: i64,
 ) -> Result<(), CliError> {
-    let (db, _state) = DegenbotDb::open_for_writes(database_path)?;
-    let mut guard = db.lock();
-    let tx = guard.transaction().map_err(DbError::from)?;
-    cleanup_zero_balance_positions_on_conn(&tx, market_id)?;
-    tx.commit().map_err(DbError::from)?;
+    let (db, _state) = AaveUpdaterDb::open(database_path)?;
+    db.cleanup_zero_balance_positions(market_id)?;
     Ok(())
 }
 

@@ -368,6 +368,40 @@ impl DegenbotDb {
         Ok(deleted)
     }
 
+    /// Delete every zero-balance collateral + debt row owned by `market_id`'s
+    /// users: the standalone post-run sweep a committed database gets after a
+    /// backfill (`crate::aave_updater::AaveUpdaterDb::cleanup_zero_balance_positions`).
+    /// Its two statements are the ended chunk-inside sweep's sibling, not its
+    /// body: the column test is the stored `'0'` text alone.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] on a DELETE failure.
+    pub fn cleanup_zero_balance_positions_on_conn(
+        conn: &rusqlite::Connection,
+        market_id: i64,
+    ) -> Result<(), DbError> {
+        conn.execute(
+            "DELETE FROM aave_v3_collateral_positions \
+             WHERE id IN ( \
+                 SELECT p.id FROM aave_v3_collateral_positions p \
+                 JOIN aave_v3_users u ON u.id = p.user_id \
+                 WHERE u.market_id = ?1 AND p.balance = '0' \
+             )",
+            params![market_id],
+        )?;
+        conn.execute(
+            "DELETE FROM aave_v3_debt_positions \
+             WHERE id IN ( \
+                 SELECT p.id FROM aave_v3_debt_positions p \
+                 JOIN aave_v3_users u ON u.id = p.user_id \
+                 WHERE u.market_id = ?1 AND p.balance = '0' \
+             )",
+            params![market_id],
+        )?;
+        Ok(())
+    }
+
     /// Reset a debt position's balance to 0 + advance `last_index` (the
     /// bad-debt liquidation path): zero the balance and advance `last_index`
     /// only when the event's index is greater. The

@@ -532,10 +532,10 @@ follows the same split — `load_verification_positions` /
 `acquire_verification_truth_at` (header and batch reads, no connection
 parameter), and `compare_position_truth` / `compare_verification_truth` (pure).
 The production driver and the Python pre-commit seam both hold no guard across
-RPC: they load, release the guard, acquire with no connection, then compare. One
-public helper is outside that shape — `verify_touched_positions_on_conn` still
-borrows the connection it is given across its own anchor and truth reads; it has
-no production caller and is named under [Deferred choices](#deferred-choices).
+RPC: they load, release the guard, acquire with no connection, then compare. The
+standalone post-commit verifier follows the same shape from the other side: it
+loads inside the diagnostic handle's one read transaction and holds no
+connection at all by the time its anchor and truth reads run (ADR-112 M1.8i).
 The
 typed seed refusal propagates through every operation path (token
 classification, mint-to-treasury, liquidation patterns), so a hole cannot
@@ -644,11 +644,7 @@ Recorded here as future choices, not open deviations:
   identity, and a cross-database key is a separate research project.
 - Checkpoint cadence, journal retention, and storage-cost tuning; cadence
   cannot affect correctness (D9).
-- Public helper deletion and broad public-path renames beyond the
-  supersession-retired set above, explicitly including
-  `verify_touched_positions_on_conn`: the unused public verification helper
-  still borrows its connection across its own anchor and truth reads, so no
-  caller should treat it as the pre-commit gate.
+- Broad public-path renames beyond the supersession-retired set above.
 - A generic event-sourcing framework, event bus, or framework crate (non-goal).
 - Solver-eligibility, stale-batch, revalidation, and submission-targeting
   policy changes (non-goal).

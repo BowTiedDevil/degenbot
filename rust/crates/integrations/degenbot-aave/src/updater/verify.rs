@@ -8,8 +8,11 @@
 //! 4. GHO discount percent (`getDiscountPercent` on the GHO vToken, with a
 //!    revision-based skip guard — `v_token_revision >= 4` → skip).
 //!
-//! Plus `cleanup_zero_balance_positions_on_conn` — DELETEs zero-balance
-//! collateral + debt rows.
+//! Plus the diagnostics path the standalone verifier reads through: a committed
+//! market's rows load inside one read transaction
+//! (`degenbot_db::AaveUpdaterDb::verification`), and the post-run zero-balance
+//! sweep is `degenbot_db::AaveUpdaterDb::cleanup_zero_balance_positions` — no
+//! caller spells a lock, a connection, or a transaction.
 //!
 //! The verification pass reads each position's on-chain state and reconciles it
 //! against the committed rows; the `DEAD_ADDRESS` / `ZERO_ADDRESS` skip is part
@@ -30,12 +33,11 @@ use alloy::primitives::{Address, Bytes, U256};
 use degenbot_db::sync::{AaveChunkApply, AavePreparationTx};
 use degenbot_db::{
     AaveGhoAsset, AaveGhoDiscountHolderRow, AaveStkAaveHolderRow, AaveVerificationPositionRow,
-    DbError, DegenbotDb, ScaledTokenPosition,
+    AaveVerificationTx, DbError, ScaledTokenPosition,
 };
 use degenbot_rpc::chain_evidence::{resolve_anchor_at, BlockReads};
 use degenbot_rpc::provider::AlloyProvider;
 use degenbot_rpc::read_evidence::ReadEvidence;
-use rusqlite::Connection;
 
 use crate::RunError;
 use degenbot_rpc::multicall3::MulticallOutcome;
@@ -113,12 +115,13 @@ fn position_relation(kind: PositionKind) -> ScaledTokenPosition {
 }
 
 /// The relational read seam every verification loader runs through: a chunk's
-/// typed `AaveChunkApply` over its uncommitted transaction, or a standalone
-/// caller's read connection.
+/// typed `AaveChunkApply` over its uncommitted transaction, a preparation
+/// window's `AavePreparationTx`, or the standalone verifier's own read
+/// transaction (`AaveVerificationTx`).
 ///
-/// Both sides name the same SQL — the chunk's doors are the write substrate's
-/// own bodies — so a pre-commit comparison and a post-commit verification read
-/// the same rows by construction.
+/// All three name the same SQL — every door is a write-substrate
+/// `DegenbotDb` body — so a pre-commit comparison and a post-commit
+/// verification read the same rows by construction.
 pub trait VerificationReads {
     /// The chain's GHO row.
     ///
@@ -244,13 +247,13 @@ impl VerificationReads for AavePreparationTx<'_> {
     }
 }
 
-impl VerificationReads for Connection {
+impl VerificationReads for AaveVerificationTx<'_> {
     fn gho_asset(&self, chain_id: i64) -> Result<Option<AaveGhoAsset>, DbError> {
-        DegenbotDb::fetch_aave_gho_asset_on_conn(self, chain_id)
+        self.gho_asset(chain_id)
     }
 
     fn v_token_revision(&self, market_id: i64, v_token_id: i64) -> Result<Option<i64>, DbError> {
-        DegenbotDb::lookup_asset_v_token_revision_on_conn(self, market_id, v_token_id)
+        self.asset_v_token_revision(market_id, v_token_id)
     }
 
     fn position_rows(
@@ -259,7 +262,7 @@ impl VerificationReads for Connection {
         position: ScaledTokenPosition,
         user_addresses: Option<&[Address]>,
     ) -> Result<Vec<AaveVerificationPositionRow>, DbError> {
-        DegenbotDb::verification_position_rows_on_conn(self, market_id, position, user_addresses)
+        self.verification_position_rows(market_id, position, user_addresses)
     }
 
     fn stk_aave_rows(
@@ -267,7 +270,7 @@ impl VerificationReads for Connection {
         market_id: i64,
         user_addresses: Option<&[Address]>,
     ) -> Result<Vec<AaveStkAaveHolderRow>, DbError> {
-        DegenbotDb::stk_aave_holder_rows_on_conn(self, market_id, user_addresses)
+        self.stk_aave_holder_rows(market_id, user_addresses)
     }
 
     fn gho_discount_rows(
@@ -276,7 +279,59 @@ impl VerificationReads for Connection {
         v_token_id: i64,
         user_addresses: Option<&[Address]>,
     ) -> Result<Vec<AaveGhoDiscountHolderRow>, DbError> {
-        DegenbotDb::gho_discount_holder_rows_on_conn(self, market_id, v_token_id, user_addresses)
+        self.gho_discount_holder_rows(market_id, v_token_id, user_addresses)
+    }
+}
+
+/// This module's unit fixtures seed a minimal schema on a caller's own
+/// connection; they read it through the same `DegenbotDb::*_on_conn` bodies so a
+/// fixture proves the production read instead of a parallel copy. Nothing
+/// outside this crate's tests carries it: a production verification reads
+/// through the handle's `AaveVerificationTx`.
+#[cfg(test)]
+impl VerificationReads for rusqlite::Connection {
+    fn gho_asset(&self, chain_id: i64) -> Result<Option<AaveGhoAsset>, DbError> {
+        degenbot_db::DegenbotDb::fetch_aave_gho_asset_on_conn(self, chain_id)
+    }
+
+    fn v_token_revision(&self, market_id: i64, v_token_id: i64) -> Result<Option<i64>, DbError> {
+        degenbot_db::DegenbotDb::lookup_asset_v_token_revision_on_conn(self, market_id, v_token_id)
+    }
+
+    fn position_rows(
+        &self,
+        market_id: i64,
+        position: ScaledTokenPosition,
+        user_addresses: Option<&[Address]>,
+    ) -> Result<Vec<AaveVerificationPositionRow>, DbError> {
+        degenbot_db::DegenbotDb::verification_position_rows_on_conn(
+            self,
+            market_id,
+            position,
+            user_addresses,
+        )
+    }
+
+    fn stk_aave_rows(
+        &self,
+        market_id: i64,
+        user_addresses: Option<&[Address]>,
+    ) -> Result<Vec<AaveStkAaveHolderRow>, DbError> {
+        degenbot_db::DegenbotDb::stk_aave_holder_rows_on_conn(self, market_id, user_addresses)
+    }
+
+    fn gho_discount_rows(
+        &self,
+        market_id: i64,
+        v_token_id: i64,
+        user_addresses: Option<&[Address]>,
+    ) -> Result<Vec<AaveGhoDiscountHolderRow>, DbError> {
+        degenbot_db::DegenbotDb::gho_discount_holder_rows_on_conn(
+            self,
+            market_id,
+            v_token_id,
+            user_addresses,
+        )
     }
 }
 
@@ -382,55 +437,6 @@ fn build_call_data(selector: [u8; 4], user: Address) -> Bytes {
 const DEAD_ADDRESS: Address =
     alloy::primitives::address!("0x000000000000000000000000000000000000dEaD");
 const ZERO_ADDRESS: Address = Address::ZERO;
-
-/// Verify the on-chain scaled-token state matches the DB positions for
-/// `market_id` at `block_number` — iterates the
-/// collateral + debt positions (filtered by `user_addresses` when `Some`),
-/// skips `DEAD_ADDRESS` / `ZERO_ADDRESS` users, calls `scaledBalanceOf(user)` +
-/// `getPreviousIndex(user)` on each aToken / vToken at `block_number`, asserts
-/// equality.
-///
-/// Per-position `eth_call`s are batched through Multicall3 `aggregate3`
-/// (with `allowFailure = true` — a reverted sub-call is a typed
-/// [`MulticallOutcome::Reverted`], i.e. read EVIDENCE, and evidence that
-/// carries no word refuses the acquisition instead of reading the position as
-/// zero). The market-wide `--verify-all` path is the win; the per-chunk
-/// touched-set path is a wash but harmless.
-///
-/// # Read position
-///
-/// This is the standalone post-commit/public entry point: it loads the rows it
-/// will judge from the connection it is given, then resolves the anchor and
-/// acquires chain truth, so that connection stays borrowed across those reads.
-/// The chunk's pre-commit gate does not call it — that path loads rows,
-/// acquires with the guard released (`acquire_position_truth_at`), and compares
-/// inside the transaction (ADR-105 D3).
-///
-/// Returns the divergence list (empty = no divergence). Each row carries the
-/// human-readable fields needed by the drive harness to emit a NAMED,
-/// bisect-able divergence (`user_address`, `token_address`, `position_id`,
-/// expected vs actual `balance`/`last_index` at `block_number`).
-///
-/// # Errors
-///
-/// Returns [`RunError`] on a DB or RPC failure that prevents verification.
-/// [`RunError::VerificationEvidence`] refuses the acquisition when a tracked
-/// position's read carries no word (a revert, a short return, or a token with no
-/// code), and [`RunError::ExactRead`] refuses a read the node cannot serve at
-/// the anchor: neither is reported as a divergence, because the verifier has no
-/// evidence to compare either way.
-pub async fn verify_touched_positions_on_conn(
-    conn: &Connection,
-    provider: &AlloyProvider,
-    market_id: i64,
-    block_number: u64,
-    user_addresses: Option<&[Address]>,
-) -> Result<Vec<PositionDivergence>, RunError> {
-    let positions = load_verification_positions(conn, market_id, user_addresses)?;
-    let anchor = resolve_anchor_at(provider, block_number).await?;
-    let truth = acquire_position_truth(&BlockReads::at(provider, anchor), &positions).await?;
-    Ok(compare_position_truth(&positions, &truth, block_number))
-}
 
 /// The verify pass's read side: every position row the comparison will judge,
 /// collateral family first then debt, dead/zero-address users dropped (no call
@@ -1099,39 +1105,6 @@ pub async fn acquire_verification_truth_at(
     acquire_verification_truth(rows, &BlockReads::at(provider, anchor)).await
 }
 
-/// Delete all zero-balance collateral + debt positions for `market_id`.
-/// Delete every zero-balance collateral + debt row for the market. A WRITE
-/// operation — must be called on a writable
-/// connection; the caller commits.
-///
-/// # Errors
-///
-/// Returns [`DbError`] on any SQL failure.
-pub fn cleanup_zero_balance_positions_on_conn(
-    conn: &Connection,
-    market_id: i64,
-) -> Result<(), DbError> {
-    conn.execute(
-        "DELETE FROM aave_v3_collateral_positions \
-         WHERE id IN ( \
-             SELECT p.id FROM aave_v3_collateral_positions p \
-             JOIN aave_v3_users u ON u.id = p.user_id \
-             WHERE u.market_id = ?1 AND p.balance = '0' \
-         )",
-        rusqlite::params![market_id],
-    )?;
-    conn.execute(
-        "DELETE FROM aave_v3_debt_positions \
-         WHERE id IN ( \
-             SELECT p.id FROM aave_v3_debt_positions p \
-             JOIN aave_v3_users u ON u.id = p.user_id \
-             WHERE u.market_id = ?1 AND p.balance = '0' \
-         )",
-        rusqlite::params![market_id],
-    )?;
-    Ok(())
-}
-
 // Safety net: thiserror's `#[from]` on RunError::Db(#[from] DbError) +
 // RunError::Provider(#[from] ProviderError) generates the From impls — so the
 // `?` operator on DbError / ProviderError values in the fns above resolves to
@@ -1381,7 +1354,7 @@ mod tests {
     /// vToken revision retired `getDiscountPercent` reads no discount at all.
     #[test]
     fn a_deprecated_discount_revision_skips_the_getter() {
-        let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+        let (db, _state) = degenbot_db::DegenbotDb::open_in_memory_for_writes().unwrap();
         let conn = db.lock();
         seed_gho_substrate(
             &conn,
@@ -1579,9 +1552,9 @@ mod tests {
             .unwrap()
             .as_alloy_provider();
 
-        let result = degenbot_core::runtime::get_runtime().block_on(
-            verify_touched_positions_on_conn(&conn, &provider, 1, 100, None),
-        );
+        let positions = load_verification_positions(&conn, 1, None).expect("the seeded row loads");
+        let result = degenbot_core::runtime::get_runtime()
+            .block_on(acquire_position_truth_at(&provider, 100, &positions));
 
         // The terminal anchor resolves BEFORE any gate read, so a dead
         // transport aborts here — still an abort, never a fabricated fan of

@@ -1,7 +1,7 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.8h — M1.7a-M1.7k, M1.8a-M1.8h; the M1.8 remainder and M2 pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8h `AZQ3CT`.) Builds on
+**Status: accepted (milestone-one scope implemented through M1.8i — M1.7a-M1.7k, M1.8a-M1.8i; the M1.8 remainder and M2 pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8i `LSAFPF`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
@@ -207,6 +207,22 @@ the rollback contract, the empty-chunk cursor advance, the run's terminal record
 result shape are unchanged; the committed SQL statement-ledger goldens, DB-dump goldens, replay
 counters, and wave-2 captures reproduce byte-for-byte, because the reads still ride the ONE
 connection the chunk commits on.
+
+M1.8i moved the standalone Aave verification and the post-run zero-balance cleanup onto the same
+handle, read-only on the verification side. `AaveUpdaterDb::open_read_only` opens the handle over
+`DegenbotDb::open`, so the diagnostic connection is `query_only=on`, takes no fence and knows no
+run, and `AaveUpdaterDb::verification` runs a caller's load inside ONE deferred read transaction it
+rolls back before returning — which is what lets the Python shell's touched-position and market-wide
+verifiers load a coherent row set and then issue their anchor and batch reads with no connection,
+snapshot, or transaction held. That value carries the same five `_on_conn` bodies the writer's
+preparation window and the chunk apply read, so post-commit verification reads committed state
+exactly as the pre-commit gate reads uncommitted state, and no `Observation` is acquired.
+`AaveUpdaterDb::cleanup_zero_balance_positions` owns the completion sweep: it takes the lock, runs
+the collateral and then the debt zero-balance DELETE in one transaction, commits, and answers the
+same `Result<(), DbError>` the deleted standalone helper answered, so the console's `aave update`
+arm and the Python seam open the typed handle and spell neither a lock nor a transaction. The
+committed cassettes, statement-ledger goldens, DB-dump goldens, delta streams, and replay counters
+are unchanged: the statements are the same, only the frame around them moved.
 
 Continuous sync is the only part of this record outside milestone one: D5 (exact one-block
 progress with bounded evidence), D6 (recovery evidence bounded by the finalized watermark), the

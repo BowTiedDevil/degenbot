@@ -79,10 +79,12 @@ pub struct AaveChunkProgress {
     pub is_final: bool,
     /// The user addresses touched by ANY log in this chunk (topics\[1\]/\[2\]
     /// extracted as addresses). A programmatic [`ProgressSink`] consumer can
-    /// drive the per-chunk value-correctness gate from this list via
-    /// [`crate::verify::verify_touched_positions_on_conn`] against cand.db
-    /// after the commit (small-set per-position RPC verification — multicall3
-    /// batching is the market-wide extension).
+    /// drive the per-chunk value-correctness gate from this list after the
+    /// commit: load the rows through the committed database's own handle
+    /// (`AaveUpdaterDb::open_read_only` + `AaveUpdaterDb::verification`), then
+    /// [`crate::verify::acquire_position_truth_at`] and
+    /// [`crate::verify::compare_position_truth`] (small-set per-position RPC
+    /// verification — multicall3 batching is the market-wide extension).
     pub touched_user_addresses: Vec<Address>,
     /// Wall time of the chunk's RPC log fetches (the multi-pass fetch plus
     /// the same-chunk staleness re-fetches). Plain `Instant` spans (the

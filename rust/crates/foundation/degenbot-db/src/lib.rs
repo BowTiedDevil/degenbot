@@ -139,7 +139,7 @@ pub use aave_lifecycle::{
     AaveActivationSeed, AaveLifecycleWriter, AaveMarketActivated, AaveMarketReset,
     AaveMarketResetFacts,
 };
-pub use aave_updater::AaveUpdaterDb;
+pub use aave_updater::{AaveUpdaterDb, AaveVerificationTx};
 pub use backup::{BackupGuard, BackupProgress, BackupReport};
 pub use connection::DegenbotDb;
 /// Re-export the concentrated-liquidity-math in-memory tick type
