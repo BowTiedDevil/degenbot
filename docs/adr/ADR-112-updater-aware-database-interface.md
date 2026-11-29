@@ -1,7 +1,7 @@
 # ADR-112: The database interface is updater-aware — typed read policies, domain doors, and runtime fences
 
-**Status: accepted (milestone-one scope implemented through M1.8f — M1.7a-M1.7k, M1.8a-M1.8f; the M1.8 remainder and M2 pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8f `3UW4FW`.) Extends
+**Status: accepted (milestone-one scope implemented through M1.8g — M1.7a-M1.7k, M1.8a-M1.8g; the M1.8 remainder and M2 pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8g `BHDMNL`.) Extends
 [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) (updater-owned writes, read-only opens) and
 [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup), records the read and runtime
 coordination half of [ADR-111](ADR-111-mode-scoped-updater-durability.md) (mode-scoped updater
@@ -61,7 +61,7 @@ the restored row carries rather than one the caller asserts. The cassette record
 fixture helper (`forward::set_forward_cursor`) is deleted and the recorder performs no raw fixture
 connection or transaction: its fixture setup goes through the typed capabilities and its chain
 reads are read-only opens. The write-capable handles it does open supply
-`run_pool_backfill_on_db` and `run_aave_backfill_on_db` and nothing else — the typed drivers'
+`run_pool_backfill_on_db` and `run_aave_backfill` and nothing else — the typed drivers'
 own entry points, unchanged and not retired before **M1.8**. Production authority is otherwise
 unchanged: the fixture capabilities compile only under the fixture lanes and add no
 production-default surface, and retiring the raw production API is **M1.8**.
@@ -175,10 +175,9 @@ row reads, the Aave writers and loaders every typed door above delegates to — 
 capability's substrate included — and the `sql-ledger` seed codecs), the read-only production
 readers still served by them (`degenbot_rs`'s per-pool update-state reads, `cli-core`'s pool
 inspection, and the verifier's tick reads), the Python shell's standalone post-commit verifier and
-zero-balance cleanup, and connection ownership
-in the runners, where `run_pool_backfill_on_db` and `run_aave_backfill_on_db` take a
-write-capable `DegenbotDb` and `lock()` it per chunk and per preparation window. Continuous sync
-is **M2** work.
+zero-balance cleanup, and connection ownership in the POOL runner, where
+`run_pool_backfill_on_db` takes a write-capable `DegenbotDb` and `lock()`s it per chunk (its typed
+handle is its own step, with `PoolBackfillWriter`). Continuous sync is **M2** work.
 
 The verification reads are typed on both halves now. `process.rs::acquire_truths` loads the
 touched-position rows and the market-wide truth rows through the writer's preparation window (see
@@ -195,6 +194,25 @@ connection, no transaction, and no `_on_conn` write of its own. What it keeps is
 substrate it seeds is the `POOL`/`POOL_CONFIGURATOR` pair `build_fetch_spec` needs before the first
 chunk's seed can even be built, and its read-back completeness check runs after the window closes
 (see ADR-111 D1).
+
+M1.8g gave the Aave updater the handle interface this record's D2 requires.
+`degenbot_db::aave_updater::AaveUpdaterDb` is the run's ONE write authority: production's `open`
+owns a `DegenbotDb::open_for_writes` connection, and the `sql-ledger`-only `borrow_fixture`
+borrows the instrumented handle a capture suite armed, so the cassette's statement ledger is the
+run's own SQL. The connection is private — no `lock`, no accessor, no transaction or general
+execute door, pinned by three `compile_fail` doctests — and the type's other doors are the typed
+reads a driver needs (the market row, the tracked contract rows, the chain's scaled-token set, the
+GHO row) plus the two registry doors it needs outside a run (the predecessor record and the
+run-less preview diagnostic). The capability that writes borrows the handle for its lifetime:
+`BackfillWriter<'db>` holds it, and `acquire`, every `prepare` window, every
+`BackfillChunkTx::commit`/`commit_with`, and `stop` take the lock inside their own synchronous
+frames, so no caller can hold the write connection across an `.await` and no raw `Connection`
+parameter survives on the Aave writer surface. A read-only build still carries the handle type and
+the commit signatures beside it (the fixture borrow and `open` are the gated doors), so the writer
+feature's shape is unchanged: `open` is the writer build's constructor and `borrow_fixture` is the
+`sql-ledger` lane's. The Python seam, the console arm, the replay bench, the fixture recorders, and
+both Rust test seams construct the handle; `run_aave_backfill` is the run's one entry point and
+`run_aave_backfill_on_db` no longer exists.
 
 The Aave chunk seed is no longer a named boundary: `ChunkSeed::load` reads its families and
 interns the identities resolution may name inside the writer's own preparation transaction, which
@@ -654,7 +672,7 @@ and index row move at the implementing card.
 | ADR-052 **D4** | `database heal` and `database cutover` remain the explicit repair entry points, now under `MaintenanceGuard` | "`database upgrade` becomes a dead subcommand": reversed. The verb is the explicit upgrade path, and the pointed error text plus the Python retired-command error path are deleted. Effective at **M1.1**. |
 | ADR-052 **D1**, **D3**, **D5**, **D7** | Unaffected: explicit heal-at-open, the migration mechanism choice, the released-schema fixture matrix, and the completed SQLAlchemy retirement note stand | — |
 | [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) **D5** | Pool `ExchangeTable.last_update_block` advances only over a complete `PoolCreated` range | The Aave numeric mirror is not a D5 `ExchangeTable` claim: it is paired with `cursor_origin` and a terminal resume anchor (ADR-111 D3), and continuous progress uses the exact branch cursor. |
-| ADR-070 **D6** | Updaters remain the only writers of projection state through the migration | "Updaters are the sole writers" as a universal claim: a `MetadataWriter` is a legitimate non-updater writer class for token metadata. Effective at **M1.6**; the raw production API is deleted at **M1.8**, typed one protocol surface at a time (pool chunk apply at **M1.8b**, Aave chunk apply at **M1.8c**, Aave chunk preparation at **M1.8d**, Aave market lifecycle at **M1.8e**, cold-boot contract bootstrap at **M1.8f**). |
+| ADR-070 **D6** | Updaters remain the only writers of projection state through the migration | "Updaters are the sole writers" as a universal claim: a `MetadataWriter` is a legitimate non-updater writer class for token metadata. Effective at **M1.6**; the raw production API is deleted at **M1.8**, typed one protocol surface at a time (pool chunk apply at **M1.8b**, Aave chunk apply at **M1.8c**, Aave chunk preparation at **M1.8d**, Aave market lifecycle at **M1.8e**, cold-boot contract bootstrap at **M1.8f**, Aave updater write handle at **M1.8g**). |
 | ADR-070 **D7** | The engine still never opens the database for writing | "The shell opens the write-capable handle for `attach_construction_io`": construction receives a metadata-only capability instead, so no write-capable handle exists to open. Effective at **M1.6**. |
 | ADR-070 **D8** | The holder-never-unlinks invariant — every opener flocks the same inode, and a held `flock` is never unlinked — extended to every fence file; kernel-released locks leave no stale lock | The heal-specific lock file identity `<db>.heal.lock`: heal joins the global `.maintenance.lock` fence. D8's blocking-wait-then-no-op healer semantics are replaced by participant exclusion with a typed refusal naming the blocking registered participants; the second healer is refused, not queued. Fence recreation and missing files become `FenceCompromised` rather than assumed impossible. Effective at **M1.7**: the maintenance and backup guards landed at M1.7b, which also moved ADR-070's status line and index row; the PyO3 row reads landed at M1.7f; the typed fixture capabilities landed at M1.7i-M1.7j; and the `generate_evm_oracle_captures` and facade `updater_replay_bench` conversions landed at M1.7k. |
 | ADR-070 **D1**, **D2**, **D3**, **D4** | Unaffected as build-level and read-side fences: the `writer` feature gate, the owner set, `query_only=on` reads (strengthened: reader handles are physically query-only), and path-only schema init | — |

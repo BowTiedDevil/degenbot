@@ -4,7 +4,7 @@
 //! These spans pin the six formerly-fenced config-dispatch events
 //! (`ProxyCreated`, `AddressSet`, `PoolUpdated`, `PoolConfiguratorUpdated`,
 //! `PoolDataProviderUpdated`) with golden coverage. Each window drives the
-//! REAL multi-chunk forward backfill (`run_aave_backfill_on_db`, the supported
+//! REAL multi-chunk forward backfill (`run_aave_backfill`, the supported
 //! entry point the console and the `PyO3` seam call) over the recording
 //! transport (`degenbot_rpc::cassette::RecordingTransport`), so the cassette
 //! carries exactly the RPC surface an offline replay re-issues, plus the chain
@@ -35,7 +35,7 @@
 //! facade's `examples/`: it is fixture tooling, not a consumer starting point (the epic's
 //! taxonomy). Nothing about the recording is changed by that move — the windows (including
 //! each window's independent substrate-resolution block), the real forward
-//! backfill runs (`run_aave_backfill_on_db`),
+//! backfill runs (`run_aave_backfill`),
 //! the recorder writer, the statement-ledger replay, the two-pass determinism gate, the
 //! chain id / block pins / addresses / provenance string, and the argv surface all travel
 //! with the source. What changed is the invocation and the *path anchor*: the old source
@@ -73,10 +73,11 @@ use std::sync::Arc;
 
 use alloy::primitives::Address;
 use degenbot_aave::updater::aave_fetch::resolve_aave_substrate;
-use degenbot_aave::updater::{run_aave_backfill_on_db, BackfillSpec, NoProgress, VerifyPolicy};
+use degenbot_aave::updater::{run_aave_backfill, BackfillSpec, NoProgress, VerifyPolicy};
 use degenbot_db::aave_seed::{
     AaveContractSeed, AaveForwardCursor, AaveMarketSeed, AaveReserveSeed, AaveSeedWriter,
 };
+use degenbot_db::aave_updater::AaveUpdaterDb;
 use degenbot_db::sql_ledger::LedgerDb;
 use degenbot_db::DegenbotDb;
 use degenbot_fixture_tools::{forward, ledger, paths};
@@ -357,8 +358,8 @@ fn record_window(node_uri: &str, window: &Window) -> WindowArtifacts {
     let (db_path, market_id) = seed_db(dir.path(), "record.db", &substrate, cursor);
     let report = {
         let (db, _state) = DegenbotDb::open_for_writes(&db_path).expect("record db opens");
-        run_aave_backfill_on_db(
-            &db,
+        run_aave_backfill(
+            &AaveUpdaterDb::borrow_fixture(&db),
             backfill_spec(
                 market_id,
                 window,
@@ -390,8 +391,8 @@ fn record_window(node_uri: &str, window: &Window) -> WindowArtifacts {
     let dir2 = TempDir::new().expect("golden temp dir");
     let (db2, market_id2) = seed_db(dir2.path(), "golden.db", &substrate, cursor);
     let (ledger, _state) = LedgerDb::open_for_writes(&db2).expect("ledger opens");
-    run_aave_backfill_on_db(
-        ledger.db(),
+    run_aave_backfill(
+        &AaveUpdaterDb::borrow_fixture(ledger.db()),
         backfill_spec(market_id2, window, replay.provider_arc()),
     )
     .unwrap_or_else(|e| panic!("{}: golden replay must commit cleanly: {e}", window.name));

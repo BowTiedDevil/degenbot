@@ -21,7 +21,7 @@
 //! authority".
 //!
 //! An `aave_update` entry states the FORWARD pipeline's surface — the one
-//! `run_aave_backfill_on_db` produces (ADR-111 D1-D4). Its RPC count carries the
+//! `run_aave_backfill` produces (ADR-111 D1-D4). Its RPC count carries the
 //! stored `Forward` claim's proof, the run-scoped chain binding, the
 //! authoritative latest/finalized ceiling pair, and one exact anchor per chunk
 //! boundary — where the legacy driver also re-read its terminal per chunk; its SQL
@@ -73,7 +73,7 @@ pub struct ReplaySurface {
 pub enum CaptureKind {
     /// `run_pool_update` / `run_pool_update_on_db`.
     PoolUpdate,
-    /// `run_aave_update` / `run_aave_backfill_on_db`.
+    /// `run_aave_update` / `run_aave_backfill`.
     AaveUpdate,
 }
 

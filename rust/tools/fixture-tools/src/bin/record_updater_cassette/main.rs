@@ -66,7 +66,7 @@
 //!   (`degenbot_aave::fixture_seed::AaveCassetteSeed`) that the capability seeds
 //!   in ONE transaction: production's own activation substrate plus the warm boot
 //!   plus the exact `Forward` claim, so no harness state is ever half-built. The
-//!   REAL forward backfill (`run_aave_backfill_on_db`, the supported entry point
+//!   REAL forward backfill (`run_aave_backfill`, the supported entry point
 //!   the console and the `PyO3` seam call) then runs over the
 //!   recording transport — every
 //!   getLogs pass and per-tx config-dispatch call it issues is recorded, plus the
@@ -120,7 +120,7 @@ use degenbot_aave::fixture_seed::{
 };
 use degenbot_aave::updater::aave_fetch::fetch_pool_logs;
 use degenbot_aave::updater::{
-    fetch_activation_metadata_at, run_aave_backfill_on_db, AaveChunkProgress, ActivationMetadata,
+    fetch_activation_metadata_at, run_aave_backfill, AaveChunkProgress, ActivationMetadata,
     BackfillSpec, CanonicalDelta, NoProgress, ProgressSink, RevisionChange, VerifyPolicy,
     ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
 };
@@ -128,6 +128,7 @@ use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_db::aave_seed::{
     AaveContractSeed, AaveForwardCursor, AaveReserveSeed, AaveSeedWriter,
 };
+use degenbot_db::aave_updater::AaveUpdaterDb;
 use degenbot_db::exchange_config::{ExchangeConfigWriter, PoolForwardFixture};
 use degenbot_db::DegenbotDb;
 use degenbot_fixture_tools::forward;
@@ -217,7 +218,7 @@ enum Kind {
         pool: alloy::primitives::Address,
     },
     /// `--kind aave-run`: the full Aave forward-backfill capture (the real
-    /// `run_aave_backfill_on_db` over the recording transport).
+    /// `run_aave_backfill` over the recording transport).
     AaveRun {
         address_provider: alloy::primitives::Address,
         gho: alloy::primitives::Address,
@@ -537,7 +538,7 @@ fn check_seed_replay(path: &Path, replay: &SeedReplay) -> Result<String, String>
             transport.as_alloy_provider().provider_arc(),
         )?;
         spec.progress = collector;
-        run_aave_backfill_on_db(&db, spec)
+        run_aave_backfill(&AaveUpdaterDb::borrow_fixture(&db), spec)
             .map(|_report| ())
             .map_err(|e| format!("replay: {e}"))?;
         Ok(())
@@ -1068,7 +1069,7 @@ fn write_aave_seed(database_path: &Path, seed_out: &Path) -> Result<(), String> 
 /// warm-boot substrate at the capture parent, seed the whole harness market
 /// through ONE typed transaction, dump the seed, then run the REAL forward
 /// backfill
-/// (`run_aave_backfill_on_db`) over the recording transport - all on ONE plain OS
+/// (`run_aave_backfill`) over the recording transport - all on ONE plain OS
 /// thread (the run entries block on the shared runtime and MUST NOT run inside
 /// this tool's `#[tokio::main]` context).
 /// Returns `(market_id, events applied)`.
@@ -1166,8 +1167,8 @@ async fn record_aave_run_chunk(
             to_block - from_block + 1,
             recorder.as_alloy_provider().provider_arc(),
         )?;
-        let report = run_aave_backfill_on_db(&db, spec)
-            .map_err(|e| format!("run_aave_backfill_on_db: {e}"))?;
+        let report = run_aave_backfill(&AaveUpdaterDb::borrow_fixture(&db), spec)
+            .map_err(|e| format!("run_aave_backfill: {e}"))?;
         Ok((market_id, report.total_events_applied))
     });
     handle
@@ -1273,7 +1274,7 @@ async fn record(args: RecordSpec) -> Result<usize, String> {
         } => {
             // The full Aave forward-backfill capture: activate + seed the market
             // from facts read at the capture parent, dump the seed when asked, then
-            // run the REAL `run_aave_backfill_on_db` over the recording transport.
+            // run the REAL `run_aave_backfill` over the recording transport.
             // Everything the run asks - the chunk fetch passes, any per-tx
             // config-dispatch RPC, and its cursor/ceiling/binding chain reads -
             // lands in the recording ledger.

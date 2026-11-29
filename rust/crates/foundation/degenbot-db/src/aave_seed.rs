@@ -47,7 +47,7 @@
 //! # Not this capability's work
 //!
 //! A genuine backfill runs on the typed runners — [`BackfillWriter`]
-//! ([`crate::sync::backfill`]) and the `run_aave_backfill_on_db` driver above
+//! ([`crate::sync::backfill`]) and the `run_aave_backfill` driver above
 //! it — and the fixture seed only builds the state a recorded run starts from.
 //!
 //! [`BackfillWriter`]: crate::sync::backfill::BackfillWriter

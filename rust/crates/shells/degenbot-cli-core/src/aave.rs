@@ -4,7 +4,7 @@
 //! - `aave deactivate` — the `(chain, name)` market read + the
 //!   [`deactivate_aave_market`] row flip.
 //! - `aave update` — the active-market walk over the forward-only
-//!   [`run_aave_backfill_on_db`] driver, with the post-run zero-balance
+//!   [`run_aave_backfill`] driver, with the post-run zero-balance
 //!   cleanup and the opt-in completion backup. The arm takes no fence of its
 //!   own: the driver's projection fence is that advisory path, so a nested
 //!   acquisition would refuse itself.
@@ -24,12 +24,12 @@ use std::sync::Arc;
 use alloy::primitives::{address, Address};
 use degenbot_aave::updater::verify::cleanup_zero_balance_positions_on_conn;
 use degenbot_aave::{
-    activate_aave_market, deactivate_aave_market, reset_aave_market, run_aave_backfill_on_db,
+    activate_aave_market, deactivate_aave_market, reset_aave_market, run_aave_backfill,
     AaveBackfillReport, BackfillSpec, MarketReset, NoProgress, RunError, VerifyPolicy,
 };
 use degenbot_db::sync::{StopReason, SyncError};
 use degenbot_db::{
-    aave_market_digest_for, ops, parse_completed_market_manifest, BackupGuard,
+    aave_market_digest_for, ops, parse_completed_market_manifest, AaveUpdaterDb, BackupGuard,
     CompletedMarketDrive, CompletedMarketManifest, DbError, DegenbotDb,
 };
 use degenbot_rpc::provider::AlloyProvider;
@@ -491,8 +491,8 @@ fn run_market_backfill(
         Ok(Err(err)) => return Err(CliError::AaveUpdate(RunError::from(err))),
         Err(cli_err) => return Err(cli_err),
     };
-    let (db, _state) = DegenbotDb::open_for_writes(database_path)?;
-    run_aave_backfill_on_db(
+    let (db, _state) = AaveUpdaterDb::open(database_path)?;
+    run_aave_backfill(
         &db,
         BackfillSpec {
             chain_id,

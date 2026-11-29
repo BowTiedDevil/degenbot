@@ -11,7 +11,7 @@ use alloy::rpc::types::Log;
 use degenbot_core::canonical_head::{ChainAnchor, TxRef};
 use degenbot_core::updater_telemetry::{UpdaterKind, UpdaterStage};
 use degenbot_db::sync::{AaveChunkApply, BackfillPreparationError, BackfillWriter};
-use degenbot_db::{DbError, DegenbotDb};
+use degenbot_db::{AaveUpdaterDb, DbError};
 use degenbot_rpc::chain_evidence::BlockReads;
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 
@@ -275,7 +275,7 @@ pub(super) struct PreparedChunk {
 /// The per-chunk inputs one read phase borrows: the run's injected provider and
 /// fetcher, the loop-carried fetch plan, and the chunk's own geometry.
 pub(super) struct ChunkStage<'a> {
-    pub(super) db: &'a DegenbotDb,
+    pub(super) db: &'a AaveUpdaterDb<'a>,
     pub(super) provider: &'a AlloyProvider,
     pub(super) fetcher: &'a LogFetcher,
     /// The loop-carried fetch plan: refreshed in place from the committed rows
@@ -334,7 +334,7 @@ impl ChunkStage<'_> {
     /// chunk's write transaction opens, so no refusal can move a cursor.
     pub(super) async fn prepare(
         mut self,
-        writer: &mut BackfillWriter,
+        writer: &mut BackfillWriter<'_>,
     ) -> Result<PreparedChunk, RunError> {
         let provider = self.provider;
         let market_id = self.market_id;
@@ -426,7 +426,7 @@ impl ChunkStage<'_> {
     /// capability's coordination refusals.
     async fn load_seed(
         &self,
-        writer: &mut BackfillWriter,
+        writer: &mut BackfillWriter<'_>,
         resolver: &mut ChunkResolver,
         candidates: &[CandidateTransaction<'_>],
     ) -> Result<super::seed::ChunkSeed, RunError> {
@@ -446,9 +446,8 @@ impl ChunkStage<'_> {
                 .await?
         };
         let market_id = self.market_id;
-        let mut conn = self.db.lock();
         writer
-            .prepare(&mut conn, |preparation| {
+            .prepare(|preparation| {
                 super::seed::ChunkSeed::load(
                     preparation,
                     market_id,
@@ -587,7 +586,7 @@ impl ChunkStage<'_> {
     /// an empty chunk still opens none.
     async fn acquire_truths(
         &self,
-        writer: &mut BackfillWriter,
+        writer: &mut BackfillWriter<'_>,
         provider: &AlloyProvider,
         terminal: ChainAnchor,
         resolution: &ChunkResolution,
@@ -608,18 +607,15 @@ impl ChunkStage<'_> {
             let verify_rt_start = degenbot_rpc::provider::rpc_round_trips();
             let verify_guard = verify_span.enter();
             let touched: Vec<Address> = resolution.touched_user_addresses.iter().copied().collect();
-            let positions = {
-                let mut conn = self.db.lock();
-                writer
-                    .prepare(&mut conn, |preparation| {
-                        crate::verify::load_verification_positions(
-                            preparation,
-                            self.market_id,
-                            Some(&touched),
-                        )
-                    })
-                    .map_err(preparation_error)?
-            };
+            let positions = writer
+                .prepare(|preparation| {
+                    crate::verify::load_verification_positions(
+                        preparation,
+                        self.market_id,
+                        Some(&touched),
+                    )
+                })
+                .map_err(preparation_error)?;
             let truth = crate::verify::acquire_position_truth(
                 &BlockReads::at(provider, terminal),
                 &positions,
@@ -642,19 +638,16 @@ impl ChunkStage<'_> {
             );
             let verify_rt_start = degenbot_rpc::provider::rpc_round_trips();
             let verify_guard = verify_span.enter();
-            let rows = {
-                let mut conn = self.db.lock();
-                writer
-                    .prepare(&mut conn, |preparation| {
-                        crate::verify::load_verification_truth_rows(
-                            preparation,
-                            self.market_id,
-                            self.chain_id,
-                            None,
-                        )
-                    })
-                    .map_err(preparation_error)?
-            };
+            let rows = writer
+                .prepare(|preparation| {
+                    crate::verify::load_verification_truth_rows(
+                        preparation,
+                        self.market_id,
+                        self.chain_id,
+                        None,
+                    )
+                })
+                .map_err(preparation_error)?;
             let truth = crate::verify::acquire_verification_truth(
                 &rows,
                 &BlockReads::at(provider, terminal),

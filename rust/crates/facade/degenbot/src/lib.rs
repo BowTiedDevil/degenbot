@@ -176,7 +176,7 @@ pub use degenbot_uniswap::{dex_identity, v2_encoding};
 pub use degenbot_abi as abi;
 
 /// A `cargo add degenbot` consumer drives the forward backfill itself:
-/// `aave::run_aave_backfill_on_db` over an opened write handle with an
+/// `aave::run_aave_backfill` over a `db::AaveUpdaterDb` handle with an
 /// `aave::BackfillSpec` — the supported update surface. The spec carries the
 /// market, the parsed `BlockTargetRequest` plus its raw text, the chunking and
 /// verification policy, the cancel flag, the progress sink, and the erased

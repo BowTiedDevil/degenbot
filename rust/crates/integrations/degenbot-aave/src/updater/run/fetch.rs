@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use alloy::primitives::Address;
 use degenbot_db::aave::AaveGhoAsset;
 use degenbot_db::sync::BackfillWriter;
-use degenbot_db::{DbError, DegenbotDb};
+use degenbot_db::{AaveUpdaterDb, DbError};
 use degenbot_rpc::chain_evidence::{resolve_anchor_at, BlockReads};
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 
@@ -53,8 +53,8 @@ const BOOTSTRAP_WINDOW: u64 = 2_000;
 /// writer's own, so the fence the window holds and the rows it interns cannot
 /// name two different markets.
 pub(super) async fn bootstrap_pool_contracts(
-    db: &DegenbotDb,
-    writer: &mut BackfillWriter,
+    db: &AaveUpdaterDb<'_>,
+    writer: &mut BackfillWriter<'_>,
     provider: &AlloyProvider,
     fetcher: &LogFetcher,
     from_block: u64,
@@ -129,9 +129,8 @@ pub(super) async fn bootstrap_pool_contracts(
     //    already paid its RPC, so the window is synchronous end to end and holds
     //    no transaction across a chain read.
     if !resolutions.is_empty() {
-        let mut conn = db.lock();
         writer
-            .prepare(&mut conn, |preparation| {
+            .prepare(|preparation| {
                 for resolution in &resolutions {
                     preparation.intern_contract_role(
                         market_id,
@@ -166,7 +165,7 @@ pub(super) async fn bootstrap_pool_contracts(
 /// (`None` for non-GHO markets); the orchestrator passes it to the discount
 /// pre-pass + `OperationReducer::reduce_transaction`.
 pub(super) fn build_fetch_spec(
-    db: &DegenbotDb,
+    db: &AaveUpdaterDb<'_>,
     market_id: i64,
     chain_id: i64,
 ) -> Result<(AaveFetchSpec, Option<AaveGhoAsset>), RunError> {
@@ -230,7 +229,7 @@ pub(super) fn build_fetch_spec(
 ///
 /// Propagates the substrate read failure.
 pub(super) fn refresh_chunk_fetch_spec(
-    db: &DegenbotDb,
+    db: &AaveUpdaterDb<'_>,
     market_id: i64,
     spec: &mut AaveFetchSpec,
 ) -> Result<(), RunError> {

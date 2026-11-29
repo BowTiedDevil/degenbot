@@ -1,6 +1,6 @@
 //! `PyO3` seam for the `degenbot-aave` forward backfill driver.
 //!
-//! Thin `#[pyfunction]` wrapper over [`degenbot_aave::run_aave_backfill_on_db`]:
+//! Thin `#[pyfunction]` wrapper over [`degenbot_aave::run_aave_backfill`]:
 //! open the write handle, then run the driver, which takes the market's own
 //! projection fence. Arg extraction → GIL release (`py.detach`) → driver call →
 //! result wrap. No business logic (three-layer architecture, ADR-005). The
@@ -11,7 +11,7 @@
 //!
 //! # GIL discipline
 //!
-//! `py.detach(|| run_aave_backfill_on_db(...))` releases the GIL across the
+//! `py.detach(|| run_aave_backfill(...))` releases the GIL across the
 //! WHOLE run (long RPC polls hold NO GIL); the core
 //! never re-acquires it. A Python-side `KeyboardInterrupt` won't
 //! pre-empt mid-chunk (the GIL is released); the CLI signal handler calls
@@ -20,7 +20,7 @@
 //!
 //! # Owned-runtime constraint
 //!
-//! [`degenbot_aave::run_aave_backfill_on_db`] runs the driver on the
+//! [`degenbot_aave::run_aave_backfill`] runs the driver on the
 //! process-wide shared runtime (`get_runtime().block_on`). Calling it from
 //! within an existing tokio runtime panics ("Cannot start a runtime from within
 //! a runtime"). The CLI driver runs the update from a worker thread with NO
@@ -35,7 +35,7 @@ use pyo3::types::PyDict;
 
 use degenbot_aave::{
     activate_aave_market as core_activate_aave_market,
-    deactivate_aave_market as core_deactivate_aave_market, run_aave_backfill_on_db,
+    deactivate_aave_market as core_deactivate_aave_market, run_aave_backfill,
     verify::{
         acquire_position_truth_at, acquire_verification_truth_at,
         cleanup_zero_balance_positions_on_conn, compare_position_truth, compare_verification_truth,
@@ -44,7 +44,7 @@ use degenbot_aave::{
     AaveBackfillReport, BackfillSpec, NoProgress, ProgressSink, RunError, VerifyPolicy,
 };
 use degenbot_db::sync::StopReason;
-use degenbot_db::DegenbotDb;
+use degenbot_db::AaveUpdaterDb;
 use degenbot_rpc::block_target::{BlockTargetRequest, ToBlockSpec};
 
 use crate::cancel::CancelHandle;
@@ -72,7 +72,7 @@ fn aave_report_to_dict(py: Python<'_>, r: &AaveBackfillReport) -> PyResult<Py<Py
 /// Drive the Rust-owned forward-only Aave V3 backfill driver for `market_id`,
 /// advancing `aave_v3_markets.last_update_block` to `to_block` (or to the
 /// finalized-bounded ceiling if `to_block is None`). See
-/// [`degenbot_aave::run_aave_backfill_on_db`] for the chunk-atomicity
+/// [`degenbot_aave::run_aave_backfill`] for the chunk-atomicity
 /// invariant (`docs/architecture/chunk-atomicity.md`; one `Transaction` per
 /// chunk; failure mid-chunk → rollback → `last_update_block` unchanged →
 /// restart re-processes clean).
@@ -187,8 +187,8 @@ fn run_aave_update(
                 crate::provider_seam::UPDATER_MAX_RETRIES,
             ))
             .map_err(RunError::from)?;
-            let (db, _state) = DegenbotDb::open_for_writes(&path)?;
-            let report = run_aave_backfill_on_db(
+            let (db, _state) = AaveUpdaterDb::open(&path)?;
+            let report = run_aave_backfill(
                 &db,
                 BackfillSpec {
                     chain_id,

@@ -24,7 +24,7 @@ use degenbot_db::sync::{
     CursorOrigin, Lifecycle, ProjectionId, RecordOrigin, RefusedRequest, RunRecord, RunRegistry,
     StopReason, SyncError, TerminalDisposition,
 };
-use degenbot_db::DegenbotDb;
+use degenbot_db::{AaveUpdaterDb, DegenbotDb};
 use degenbot_rpc::block_target::{BlockTargetError, BlockTargetRequest, DEFAULT_REORG_HORIZON};
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
@@ -267,7 +267,10 @@ fn run(
     target: u64,
     verify: VerifyPolicy,
 ) -> Result<AaveBackfillReport, RunError> {
-    run_aave_backfill_on_db(&fixture.db, spec(provider(chain), target, verify, false))
+    run_aave_backfill(
+        &AaveUpdaterDb::borrow_fixture(&fixture.db),
+        spec(provider(chain), target, verify, false),
+    )
 }
 
 /// The market row's committed cursor triple at `height`.
@@ -598,7 +601,8 @@ fn a_full_verification_divergence_rolls_the_chunk_back_with_its_own_error() {
     let sink = Arc::new(CollectSink::default());
     let mut diverging = spec(provider(&chain), DEPLOY_BLOCK, verify, false);
     diverging.progress = sink.clone();
-    let error = run_aave_backfill_on_db(&fixture.db, diverging).unwrap_err();
+    let error =
+        run_aave_backfill(&AaveUpdaterDb::borrow_fixture(&fixture.db), diverging).unwrap_err();
 
     match error {
         RunError::FullVerification {
@@ -641,7 +645,7 @@ fn an_administrative_cancel_stops_before_the_first_chunk() {
         true,
     );
 
-    let report = run_aave_backfill_on_db(&fixture.db, cancelled).unwrap();
+    let report = run_aave_backfill(&AaveUpdaterDb::borrow_fixture(&fixture.db), cancelled).unwrap();
 
     assert_eq!(report.outcome, StopReason::AdministrativeStop);
     assert_eq!(report.chunks_committed, 0);
@@ -663,7 +667,7 @@ fn a_max_chunks_cap_below_the_target_stops_administratively() {
     let mut capped = spec(provider(&chain), end, VerifyPolicy::default(), false);
     capped.max_chunks = Some(1);
 
-    let report = run_aave_backfill_on_db(&fixture.db, capped).unwrap();
+    let report = run_aave_backfill(&AaveUpdaterDb::borrow_fixture(&fixture.db), capped).unwrap();
 
     assert_eq!(report.chunks_committed, 1);
     assert_eq!(report.to_block, DEPLOY_BLOCK + 4);
@@ -688,7 +692,7 @@ fn a_max_chunks_cap_exactly_on_target_completes() {
     let mut capped = spec(provider(&chain), end, VerifyPolicy::default(), false);
     capped.max_chunks = Some(1);
 
-    let report = run_aave_backfill_on_db(&fixture.db, capped).unwrap();
+    let report = run_aave_backfill(&AaveUpdaterDb::borrow_fixture(&fixture.db), capped).unwrap();
 
     assert_eq!(report.chunks_committed, 1);
     assert_eq!(report.to_block, end);
@@ -828,7 +832,7 @@ fn a_preview_refusal_records_a_run_less_diagnostic() {
     tagged.target = BlockTargetRequest::parse(Some("latest")).unwrap();
     tagged.target_text = Some("latest".to_string());
 
-    let error = run_aave_backfill_on_db(&fixture.db, tagged).unwrap_err();
+    let error = run_aave_backfill(&AaveUpdaterDb::borrow_fixture(&fixture.db), tagged).unwrap_err();
 
     match error {
         RunError::Target(BlockTargetError::TargetAboveAllowedCeiling { target, ceiling }) => {
@@ -882,7 +886,8 @@ fn a_default_request_records_its_canonical_identity() {
     request.target = BlockTargetRequest::parse(None).unwrap();
     request.target_text = None;
 
-    let error = run_aave_backfill_on_db(&fixture.db, request).unwrap_err();
+    let error =
+        run_aave_backfill(&AaveUpdaterDb::borrow_fixture(&fixture.db), request).unwrap_err();
 
     assert!(
         matches!(
@@ -1000,7 +1005,8 @@ fn a_successful_run_whose_terminal_write_fails_is_not_a_success() {
         projection: fixture.projection(),
     });
 
-    let error = run_aave_backfill_on_db(&fixture.db, breaking).unwrap_err();
+    let error =
+        run_aave_backfill(&AaveUpdaterDb::borrow_fixture(&fixture.db), breaking).unwrap_err();
 
     assert!(
         matches!(error, RunError::Sync(SyncError::RecordMissing { .. })),
@@ -1083,8 +1089,8 @@ fn a_fresh_activation_is_a_cold_boot_the_live_run_advances() {
 
     let end = DEPLOY_BLOCK + 4;
     let chain = chain(end);
-    let report = run_aave_backfill_on_db(
-        &db,
+    let report = run_aave_backfill(
+        &AaveUpdaterDb::borrow_fixture(&db),
         spec(provider(&chain), end, VerifyPolicy::default(), false),
     )
     .unwrap();

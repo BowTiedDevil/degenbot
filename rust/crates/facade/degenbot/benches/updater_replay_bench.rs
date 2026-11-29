@@ -2,7 +2,7 @@
 //! per-chunk baseline measurement the perf program re-ranks against.
 //!
 //! One fixed workload per committed golden capture: the REAL forward backfill
-//! (`run_pool_backfill_on_db` / `run_aave_backfill_on_db`) over the committed
+//! (`run_pool_backfill_on_db` / `run_aave_backfill`) over the committed
 //! cassette through the replay transport (D5 injection, zero network),
 //! writing to a temp SQLite DB wrapped in the statement ledger ([`LedgerDb`]).
 //! Per chunk it reports:
@@ -63,11 +63,12 @@ use std::time::{Duration, Instant};
 use alloy::primitives::{Address, B256};
 use degenbot_aave::fixture_seed::{AaveCassetteMarket, AaveCassetteSeed, AaveCassetteSeedWriter};
 use degenbot_aave::updater::{
-    run_aave_backfill_on_db, AaveChunkProgress, BackfillSpec, ProgressSink as AaveProgressSink,
+    run_aave_backfill, AaveChunkProgress, BackfillSpec, ProgressSink as AaveProgressSink,
     VerifyPolicy,
 };
 use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_db::aave_seed::{AaveContractSeed, AaveForwardCursor, AaveReserveSeed};
+use degenbot_db::aave_updater::AaveUpdaterDb;
 use degenbot_db::exchange_config::{ExchangeConfigWriter, PoolForwardFixture};
 use degenbot_db::sql_ledger::LedgerDb;
 use degenbot_db::sync::StopReason;
@@ -617,8 +618,8 @@ fn aave_iteration(
     let started = Instant::now();
     let (report, statements, sql_us) = {
         let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
-        let report = run_aave_backfill_on_db(
-            ledger.db(),
+        let report = run_aave_backfill(
+            &AaveUpdaterDb::borrow_fixture(ledger.db()),
             BackfillSpec {
                 chain_id,
                 market_id,
@@ -728,8 +729,8 @@ fn aave_config_iteration(
     let started = Instant::now();
     let (report, statements, sql_us) = {
         let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
-        let report = run_aave_backfill_on_db(
-            ledger.db(),
+        let report = run_aave_backfill(
+            &AaveUpdaterDb::borrow_fixture(ledger.db()),
             BackfillSpec {
                 chain_id,
                 market_id,

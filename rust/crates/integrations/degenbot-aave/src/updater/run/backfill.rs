@@ -21,7 +21,7 @@
 //! cursor plus one terminal hash (ADR-111 D3).
 //!
 //! The module is the SUPPORTED Rust entry point ([`BackfillSpec`],
-//! [`AaveBackfillReport`], [`run_aave_backfill_on_db`]) and the LIVE pipeline:
+//! [`AaveBackfillReport`], [`run_aave_backfill`]) and the LIVE pipeline:
 //! the console's `aave update` arm and the `PyO3` `run_aave_update` seam call it
 //! directly, and the cross-chunk equivalence oracle drives the same surface
 //! instead of a test-only hook.
@@ -41,7 +41,7 @@ use degenbot_db::sync::{
     DiagnosticWrite, MarketCursor, Mode, PreviewGuard, ProjectionId, ProjectionWriterGuard,
     RunOutcome, RunRecord, RunRegistry, RunStart, StopReason, SyncError, TerminalDisposition,
 };
-use degenbot_db::{DbError, DegenbotDb};
+use degenbot_db::{AaveUpdaterDb, DbError};
 use degenbot_rpc::block_target::{
     observe_target_ceiling, resolve_target, BlockTargetError, BlockTargetRequest, ResolvedTarget,
     TargetObservations,
@@ -128,15 +128,21 @@ pub struct AaveBackfillReport {
     pub outcome: StopReason,
 }
 
-/// Run one forward-only backfill over an already-open handle. The sync entry
-/// point: ONE `block_on` of the process-wide shared runtime, so the fleet's bare
-/// worker threads poll the whole driver future on their own thread.
+/// Run one forward-only backfill over an already-open updater handle. The sync
+/// entry point: ONE `block_on` of the process-wide shared runtime, so the fleet's
+/// bare worker threads poll the whole driver future on their own thread.
+///
+/// The handle is the run's write authority: [`degenbot_db::AaveUpdaterDb`] owns
+/// the connection the chunk commits and the preparation windows write through,
+/// and [`BackfillWriter`] takes its lock inside each of those synchronous
+/// windows. Nothing here holds a lock, a connection, or a transaction across an
+/// `.await`.
 ///
 /// # Errors
 ///
 /// See [`run_aave_backfill_driver`].
-pub fn run_aave_backfill_on_db(
-    db: &DegenbotDb,
+pub fn run_aave_backfill(
+    db: &AaveUpdaterDb<'_>,
     spec: BackfillSpec,
 ) -> Result<AaveBackfillReport, RunError> {
     if spec.chunk_size == 0 || spec.max_block_range == 0 {
@@ -148,7 +154,7 @@ pub fn run_aave_backfill_on_db(
     get_runtime().block_on(run_aave_backfill_driver(db, spec))
 }
 
-/// The async driver body of [`run_aave_backfill_on_db`].
+/// The async driver body of [`run_aave_backfill`].
 ///
 /// # The no-guard-across-RPC contract
 ///
@@ -168,7 +174,7 @@ pub fn run_aave_backfill_on_db(
 /// refusals ([`RunError::Sync`]), and every stage refusal the shared chunk
 /// pipeline reports.
 async fn run_aave_backfill_driver(
-    db: &DegenbotDb,
+    db: &AaveUpdaterDb<'_>,
     spec: BackfillSpec,
 ) -> Result<AaveBackfillReport, RunError> {
     let BackfillSpec {
@@ -191,10 +197,7 @@ async fn run_aave_backfill_driver(
     let projection = ProjectionId::aave_market(&database, market_id)?;
     let registry = RunRegistry::new(&database)?;
     let request = RequestIdentity::new(target_text.as_deref());
-    let previous = {
-        let conn = db.lock();
-        registry.load(&conn, &projection)?
-    };
+    let previous = db.run_record(&registry, &projection)?;
     let refusal = PreviewRefusal {
         db,
         database: &database,
@@ -225,21 +228,18 @@ async fn run_aave_backfill_driver(
 
     // The ONE guard and the ONE writer this run holds, over exactly one scope.
     let guard = ProjectionWriterGuard::acquire(&database, std::slice::from_ref(&projection))?;
-    let mut writer = {
-        let mut conn = db.lock();
-        BackfillWriter::acquire(
-            &mut conn,
-            &registry,
-            guard,
-            &RunStart {
-                mode: Mode::Backfill,
-                target_spec: Some(request.target_spec.clone()),
-                family: Some(request.family.clone()),
-                pending_action_resolved,
-                now_ms,
-            },
-        )?
-    };
+    let mut writer = BackfillWriter::acquire(
+        db,
+        &registry,
+        guard,
+        &RunStart {
+            mode: Mode::Backfill,
+            target_spec: Some(request.target_spec.clone()),
+            family: Some(request.family.clone()),
+            pending_action_resolved,
+            now_ms,
+        },
+    )?;
 
     let alloy_provider = Arc::new(AlloyProvider::from_provider(Arc::clone(&provider)));
     let fetcher = LogFetcher::new(Arc::clone(&alloy_provider), max_block_range);
@@ -268,27 +268,26 @@ async fn run_aave_backfill_driver(
         Err(error) => stop_reason(error),
     };
     let last_error = outcome.as_ref().err().map(ToString::to_string);
-    let stopped = writer.stop(
-        &mut db.lock(),
-        RunOutcome { reason, last_error },
-        flow.now_ms(),
-    );
+    let stopped = writer.stop(RunOutcome { reason, last_error }, flow.now_ms());
     terminal_exit(outcome, stopped, market_id)
 }
 
 /// The market's database file and chain, after proving the row names the chain
 /// the caller asked for.
 fn market_scope(
-    db: &DegenbotDb,
+    db: &AaveUpdaterDb<'_>,
     market_id: i64,
     chain_id: i64,
 ) -> Result<(PathBuf, u64), RunError> {
-    let database = db.main_database_file().ok_or_else(|| {
-        RunError::Db(DbError::Decode(
-            "a forward-only backfill needs a file-backed database: its fence names a path"
-                .to_string(),
-        ))
-    })?;
+    let database = db
+        .main_database_file()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
+            RunError::Db(DbError::Decode(
+                "a forward-only backfill needs a file-backed database: its fence names a path"
+                    .to_string(),
+            ))
+        })?;
     let market = db
         .fetch_aave_market_row(market_id)?
         .ok_or(RunError::MarketNotFound(market_id))?;
@@ -343,7 +342,7 @@ fn terminal_exit(
 /// The run's own flow: the chunk loop, its startup classification, and the
 /// clock its registry writes are stated against.
 struct BackfillFlow<'a> {
-    db: &'a DegenbotDb,
+    db: &'a AaveUpdaterDb<'a>,
     /// The provider the target API resolves over: the ERASED provider the console
     /// and cassette replay build.
     target_provider: &'a Arc<dyn Provider<Ethereum>>,
@@ -379,7 +378,7 @@ impl BackfillFlow<'_> {
     ///
     /// The startup and stage refusals; a clean no-op, a completed target, and an
     /// administrative stop are `Ok` reports carrying their disposition.
-    async fn drive(&self, writer: &mut BackfillWriter) -> Result<AaveBackfillReport, RunError> {
+    async fn drive(&self, writer: &mut BackfillWriter<'_>) -> Result<AaveBackfillReport, RunError> {
         let (start, stored) = self.startup(writer.cursor()).await?;
         if self.cancel.load(Ordering::Acquire) {
             return Ok(self.report(start, self.preview.block, StopReason::AdministrativeStop));
@@ -452,7 +451,7 @@ impl BackfillFlow<'_> {
     /// Commit every chunk from `start` through `target`.
     async fn drive_chunks(
         &self,
-        writer: &mut BackfillWriter,
+        writer: &mut BackfillWriter<'_>,
         start: u64,
         target: u64,
     ) -> Result<AaveBackfillReport, RunError> {
@@ -523,7 +522,7 @@ impl BackfillFlow<'_> {
     /// read phase, and its single transaction through the backfill capability.
     async fn drive_chunk(
         &self,
-        writer: &mut BackfillWriter,
+        writer: &mut BackfillWriter<'_>,
         spec: &mut AaveFetchSpec,
         endpoints_dirty: bool,
         working_start: u64,
@@ -573,12 +572,12 @@ impl BackfillFlow<'_> {
         let mut committed_core = None;
         let mut verify_time = Duration::ZERO;
         let rpc_round_trips_at_open = degenbot_rpc::provider::rpc_round_trips();
-        let mut conn = self.db.lock();
+        // The window the capability owns: `commit_with` takes the handle's lock,
+        // opens the chunk's transaction, and releases both before it returns.
         let lock_started = Instant::now();
         let outcome = writer
             .chunk(ChunkEvidence::new(first, terminal))?
             .commit_with(
-                &mut conn,
                 |transaction| {
                     let core = process::apply_journal_free_chunk(
                         transaction,
@@ -598,7 +597,6 @@ impl BackfillFlow<'_> {
                 self.now_ms(),
             );
         let lock_held = lock_started.elapsed();
-        drop(conn);
 
         let core = match outcome {
             Ok(_committed) => committed_core.ok_or_else(|| {
@@ -774,7 +772,7 @@ async fn eligibility(
 
 /// One advisory preview refusal, and everything its diagnostic write needs.
 struct PreviewRefusal<'a> {
-    db: &'a DegenbotDb,
+    db: &'a AaveUpdaterDb<'a>,
     database: &'a Path,
     registry: &'a RunRegistry,
     projection: &'a ProjectionId,
@@ -801,12 +799,7 @@ impl PreviewRefusal<'_> {
         };
         let recorded =
             match PreviewGuard::acquire(self.database, std::slice::from_ref(self.projection)) {
-                Ok(guard) => {
-                    let mut conn = self.db.lock();
-                    self.registry
-                        .record_diagnostic(&mut conn, &guard, write)
-                        .map(|_| ())
-                }
+                Ok(guard) => self.db.record_diagnostic(self.registry, &guard, write),
                 Err(error) => Err(error),
             };
         if let Err(bookkeeping) = recorded {

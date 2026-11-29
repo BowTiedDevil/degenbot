@@ -58,6 +58,14 @@
 //! transactions rather than a connection or transaction a caller could write
 //! through (see [`aave_lifecycle`]).
 //!
+//! [`aave_updater::AaveUpdaterDb`] is the run's write handle: the connection an
+//! Aave forward-backfill run writes through, opened by `AaveUpdaterDb::open`
+//! and — in the `sql-ledger` lane only — borrowed from the capture suite's
+//! instrumented handle. It exposes typed read doors and the registry doors the
+//! run needs, never a lock, connection, or transaction: [`sync::BackfillWriter`]
+//! borrows the handle for its lifetime and takes the lock inside its own
+//! synchronous windows (see [`aave_updater`]).
+//!
 //! [`aave_seed::AaveSeedWriter`] is the FIXTURE capability, compiled only under
 //! `sql-ledger`: one participant-guarded write handle that seeds the synthetic
 //! Aave market a recorded capture replays against and is the replay-seed codec's
@@ -74,6 +82,8 @@ pub mod aave_lifecycle;
 /// `sql-ledger` gate and the one-transaction seed contract.
 #[cfg(feature = "sql-ledger")]
 pub mod aave_seed;
+/// The Aave updater's write handle; see [`aave_updater`].
+pub mod aave_updater;
 pub mod backup;
 pub mod connection;
 pub mod digest;
@@ -118,6 +128,7 @@ pub use aave_lifecycle::{
     AaveActivationSeed, AaveLifecycleWriter, AaveMarketActivated, AaveMarketReset,
     AaveMarketResetFacts,
 };
+pub use aave_updater::AaveUpdaterDb;
 pub use backup::{BackupGuard, BackupProgress, BackupReport};
 pub use connection::DegenbotDb;
 /// Re-export the concentrated-liquidity-math in-memory tick type

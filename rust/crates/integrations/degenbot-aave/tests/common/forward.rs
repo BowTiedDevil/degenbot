@@ -4,7 +4,7 @@
 //! against.
 //!
 //! Nothing here is a harness hook: every helper states a fact the SUPPORTED entry
-//! point (`run_aave_backfill_on_db`) reads, exactly as the console and the `PyO3`
+//! point (`run_aave_backfill`) reads, exactly as the console and the `PyO3`
 //! seam do. A capture recorded by the numeric-cursor pipeline never read its own
 //! cursor's block, so a converted arm states that height's identity itself — the
 //! same deliberate synthesis the fixture's own span states — and the
@@ -26,10 +26,11 @@ use alloy::network::Ethereum;
 use alloy::primitives::keccak256;
 use alloy::providers::Provider;
 use degenbot_aave::updater::{
-    run_aave_backfill_on_db, AaveBackfillReport, BackfillSpec, NoProgress, ProgressSink, RunError,
+    run_aave_backfill, AaveBackfillReport, BackfillSpec, NoProgress, ProgressSink, RunError,
     VerifyPolicy,
 };
 use degenbot_core::canonical_head::ChainAnchor;
+use degenbot_db::aave_updater::AaveUpdaterDb;
 use degenbot_db::sync::{
     CursorOrigin, Lifecycle, ProjectionId, RunRegistry, StopReason, TerminalDisposition,
 };
@@ -142,7 +143,7 @@ impl ForwardRun {
         db: &DegenbotDb,
         provider: Arc<dyn Provider<Ethereum>>,
     ) -> Result<AaveBackfillReport, RunError> {
-        run_aave_backfill_on_db(db, self.spec(provider))
+        run_aave_backfill(&AaveUpdaterDb::borrow_fixture(db), self.spec(provider))
     }
 }
 

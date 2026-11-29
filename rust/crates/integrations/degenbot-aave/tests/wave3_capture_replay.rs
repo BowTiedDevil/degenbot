@@ -4,7 +4,7 @@
 //! `rust/tools/fixture-tools/src/bin/generate_aave_adversarial_captures/main.rs`
 //! by the fixture-tools migration, run by `just check-aave-captures`; it was the
 //! facade's `--example` before that, and this suite's fixtures are the same bytes
-//! either way) replays through the REAL `run_aave_backfill_on_db` forward
+//! either way) replays through the REAL `run_aave_backfill` forward
 //! driver over the committed cassette BYTES and must reproduce BOTH committed
 //! SQL goldens byte-for-byte — the same drift gate the live-recorded corpus and
 //! the wave-2 captures run under.

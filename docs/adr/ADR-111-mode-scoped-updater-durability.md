@@ -1,7 +1,7 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.8f — M1.7a-M1.7k, M1.8a-M1.8f; the M1.8 remainder and M2 pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8f `3UW4FW`.) Builds on
+**Status: accepted (milestone-one scope implemented through M1.8g — M1.7a-M1.7k, M1.8a-M1.8g; the M1.8 remainder and M2 pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8g `BHDMNL`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
@@ -48,7 +48,7 @@ typed fixture value seeded in one transaction by `degenbot-aave`'s default-OFF `
 capability. The last raw fixture helper, `forward::set_forward_cursor`, is deleted, so the
 recorder performs no fixture SQL, fixture connection, lock, or transaction; the write-capable
 handles it opens supply the typed drivers and nothing else. Real backfill still runs on
-`run_aave_backfill_on_db` and `run_pool_backfill_on_db` and the typed chunk writers, and the
+`run_aave_backfill` and `run_pool_backfill_on_db` and the typed chunk writers, and the
 committed seed, cassette, and delta bytes are unchanged — an offline restore/re-export and
 cassette replay reproduce them, and a live re-record reproduces the committed seed byte-for-byte.
 None of this retires a production door: production activation and its raw `_on_conn` substrate,
@@ -132,11 +132,11 @@ own seed transaction.
 
 What remains of milestone one: the rest of **M1.8** deletes the raw production API — the `_on_conn`
 bodies, `lock()`, and the write-capable handles — and closes the milestone-one gates. Aave's
-remainder is explicit: the runners still own a write-capable handle and `lock()` it per chunk and
-per preparation window, the standalone post-commit verifier and the Python shell's zero-balance
-cleanup still read through raw connections, and the raw helper bodies the typed doors delegate to
-are inventoried rather than deleted (the lifecycle writer delegates to the same `_on_conn` purge
-and contract/token/substrate writers).
+remainder is explicit: the POOL runner still owns a write-capable handle and `lock()`s it per
+chunk (its conversion is its own step, with `PoolBackfillWriter`), the standalone post-commit
+verifier and the Python shell's zero-balance cleanup still read through raw connections, and the
+raw helper bodies the typed doors delegate to are inventoried rather than deleted (the lifecycle
+writer delegates to the same `_on_conn` purge and contract/token/substrate writers).
 
 M1.8f converted the cold-boot contract bootstrap. `run/fetch.rs::bootstrap_pool_contracts` still
 resolves the `ProxyCreated` roles over RPC — the current-row read, the address-provider log fetch,
@@ -152,6 +152,26 @@ and the completeness re-read that turns a too-small window into `BootstrapFailed
 window closes. A warm boot — both roles already present — returns before any fetch, so it opens no
 window at all. The write stays a bootstrap concern of its own, neither a chunk's preparation nor
 the lifecycle capability's; what changed is which capability mints the transaction that carries it.
+
+M1.8g gave the Aave updater its own write handle. `degenbot_db::aave_updater::AaveUpdaterDb`
+owns the ONE connection a forward-backfill run writes through: `open` takes
+`DegenbotDb::open_for_writes`, and — in the `sql-ledger` lane only — `borrow_fixture` borrows the
+instrumented handle a capture suite armed, so a replayed cassette records exactly the statements
+the run issues. `BackfillWriter` borrows that handle for its whole lifetime and takes the lock only
+inside its own synchronous windows — acquisition, every preparation phase, every chunk commit, and
+the terminal stop — so `BackfillWriter::acquire`, `BackfillWriter::prepare`,
+`BackfillChunkTx::commit`/`commit_with`, and `BackfillWriter::stop` take no `Connection`, and the
+run's entry point is `run_aave_backfill` over the handle rather than `run_aave_backfill_on_db` over
+a write-capable `DegenbotDb`. The handle's other doors are typed reads (the market row, the tracked
+contract rows, the chain's scaled-token set, the GHO row) and the two registry doors the driver
+needs outside a run (the predecessor record a preview refusal names, and the run-less preview
+diagnostic itself); it has no `lock`, no connection accessor, and no general execute door, and
+`compile_fail` doctests pin all three. The Python seam, the console's `aave update` arm, the replay
+bench, the fixture recorders, and every suite now construct one. The typed chunk apply, the
+preparation window, the bootstrap interning, the transaction windows, and the registry-last and
+cursor-last ordering are unchanged, and the committed cassettes, statement-ledger goldens, DB-dump
+goldens, and delta streams reproduce byte-for-byte: only the frame the lock is taken in moved, not
+the statements that run under it.
 
 Continuous sync is the only part of this record outside milestone one: D5 (exact one-block
 progress with bounded evidence), D6 (recovery evidence bounded by the finalized watermark), the

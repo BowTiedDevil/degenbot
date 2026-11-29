@@ -7,7 +7,7 @@
 //! ([`ScratchDriver`](degenbot_simulation::capture::ScratchDriver)) with the
 //! scripted actor contracts (`degenbot_simulation::capture::actor` — the aave
 //! sibling of the wave-2 `V3CaptureHarness` precedent). Each drives the REAL
-//! forward backfill (`run_aave_backfill_on_db`, the supported entry point the
+//! forward backfill (`run_aave_backfill`, the supported entry point the
 //! console and the `PyO3` seam call) over a recording transport — the flushed
 //! cassette is the recorder's canonical writer's bytes, exactly what a live
 //! recording produces, and it carries every chain fact that run reads: the
@@ -105,13 +105,13 @@ use std::sync::Arc;
 use alloy::primitives::{keccak256, Address, Bytes, B256, U256};
 use alloy::transports::Transport as _;
 use degenbot_aave::updater::{
-    run_aave_backfill_on_db, AaveBackfillReport, BackfillSpec, NoProgress, RevisionChange,
-    VerifyPolicy,
+    run_aave_backfill, AaveBackfillReport, BackfillSpec, NoProgress, RevisionChange, VerifyPolicy,
 };
 use degenbot_db::aave_seed::{
     AaveContractSeed, AaveForwardCursor, AaveMarketSeed, AaveReserveSeed, AaveSeedWriter,
     Erc20SeedMetadata,
 };
+use degenbot_db::aave_updater::AaveUpdaterDb;
 use degenbot_db::sql_ledger::LedgerDb;
 use degenbot_db::DegenbotDb;
 use degenbot_fixture_tools::{forward, ledger, paths};
@@ -631,8 +631,11 @@ fn run_recorded_chunk(
     provider: degenbot_rpc::provider::AlloyProvider,
 ) -> AaveBackfillReport {
     let (db, _state) = DegenbotDb::open_for_writes(db_path).expect("record db opens");
-    run_aave_backfill_on_db(&db, scenario_spec(market_id, provider.provider_arc()))
-        .expect("the recording run of the scenario chunk must commit cleanly")
+    run_aave_backfill(
+        &AaveUpdaterDb::borrow_fixture(&db),
+        scenario_spec(market_id, provider.provider_arc()),
+    )
+    .expect("the recording run of the scenario chunk must commit cleanly")
 }
 
 /// The SQL golden pass: replay the committed cassette BYTES through the
@@ -646,8 +649,8 @@ fn golden_pass(
     let dir = TempDir::new().expect("golden temp dir");
     let (db2, market_id) = seed(dir.path(), "golden.db");
     let (ledger, _state) = LedgerDb::open_for_writes(&db2).expect("ledger opens");
-    run_aave_backfill_on_db(
-        ledger.db(),
+    run_aave_backfill(
+        &AaveUpdaterDb::borrow_fixture(ledger.db()),
         scenario_spec(market_id, replay_provider.provider_arc()),
     )
     .expect("the golden replay of the scenario chunk must commit cleanly");

@@ -17,23 +17,64 @@
 //! connection behind it. Backfill has no recovery evidence to write: no journal,
 //! checkpoint, frame, or global anchor exists here at all.
 //!
+//! The writer borrows the run's [`AaveUpdaterDb`] handle for its whole lifetime
+//! and takes that handle's lock only inside its own synchronous windows:
+//! acquisition, each preparation phase, each chunk commit, and the terminal
+//! stop. No public door takes a connection, a lock, or a transaction, so a
+//! driver can neither hold the write connection across an `.await` nor open a
+//! transaction of its own beside the writer's.
+//!
+//! ```compile_fail
+//! # use degenbot_db::aave_updater::AaveUpdaterDb;
+//! # use degenbot_db::sync::backfill::BackfillWriter;
+//! # use degenbot_db::sync::{ProjectionWriterGuard, RunRegistry, RunStart};
+//! # use rusqlite::Connection;
+//! // The writer acquires the handle, never a caller-held connection.
+//! fn acquire(
+//!     conn: &mut Connection,
+//!     handle: &AaveUpdaterDb<'_>,
+//!     registry: &RunRegistry,
+//!     guard: ProjectionWriterGuard,
+//!     request: &RunStart,
+//! ) {
+//!     let _writer = BackfillWriter::acquire(conn, registry, guard, request);
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! # use degenbot_db::aave_updater::AaveUpdaterDb;
+//! # use degenbot_db::sync::backfill::BackfillWriter;
+//! // The handle owns the connection; the writer cannot hand it back out.
+//! fn connection<'a>(writer: &'a BackfillWriter<'_>) -> &'a rusqlite::Connection {
+//!     writer.connection()
+//! }
+//! ```
+//!
+//! ```compile_fail
+//! # use degenbot_db::aave_updater::AaveUpdaterDb;
+//! // And the handle itself exposes no connection to acquire from.
+//! fn connection(handle: &AaveUpdaterDb<'_>) -> &rusqlite::Connection {
+//!     handle.connection()
+//! }
+//! ```
+//!
 //! ```compile_fail
 //! # use degenbot_db::sync::backfill::BackfillWriter;
 //! // Backfill carries no recovery-evidence surface.
-//! fn journal(writer: &mut BackfillWriter) { writer.journal(); }
+//! fn journal(writer: &mut BackfillWriter<'_>) { writer.journal(); }
 //! ```
 //!
 //! ```compile_fail
 //! # use degenbot_db::sync::backfill::BackfillWriter;
 //! // Backfill cannot mint a checkpoint or a continuous transaction.
-//! fn checkpoint(writer: &mut BackfillWriter) { writer.checkpoint(); }
+//! fn checkpoint(writer: &mut BackfillWriter<'_>) { writer.checkpoint(); }
 //! ```
 //!
 //! ```compile_fail
 //! # use degenbot_db::sync::backfill::BackfillChunkTx;
 //! // The relational apply is reachable only through the commit that also writes
 //! // the cursor, the registry mirror, and the fence reconciliation.
-//! fn apply_alone(chunk: &BackfillChunkTx<'_>) { chunk.apply(); }
+//! fn apply_alone(chunk: &BackfillChunkTx<'_, '_>) { chunk.apply(); }
 //! ```
 //!
 //! ```compile_fail
@@ -65,13 +106,14 @@
 //!     ChunkEvidence::new(first, terminal)
 //! }
 //!
-//! fn pending(_writer: &BackfillWriter, _chunk: &BackfillChunkTx<'_>) {}
+//! fn pending(_writer: &BackfillWriter<'_>, _chunk: &BackfillChunkTx<'_, '_>) {}
 //! ```
 
 use alloy::primitives::B256;
 use degenbot_core::canonical_head::ChainAnchor;
 use rusqlite::{named_params, params, Connection, OptionalExtension};
 
+use crate::aave_updater::AaveUpdaterDb;
 use crate::connection::DegenbotDb;
 use crate::error::DbError;
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
@@ -312,10 +354,17 @@ impl CommittedChunk {
     }
 }
 
-/// One Aave market's backfill capability: the held fence, the admitted run, and the
-/// refreshed authoritative cursor every chunk is validated against.
+/// One Aave market's backfill capability: the run's write handle, the held
+/// fence, the admitted run, and the refreshed authoritative cursor every chunk
+/// is validated against.
+///
+/// The handle is borrowed for the writer's whole lifetime, so the connection a
+/// chunk commit or a preparation phase writes through is this capability's and
+/// never a caller's; the lock is taken inside each of those synchronous
+/// windows and dropped before the writer returns.
 #[derive(Debug)]
-pub struct BackfillWriter {
+pub struct BackfillWriter<'db> {
+    db: &'db AaveUpdaterDb<'db>,
     registry: RunRegistry,
     guard: ProjectionWriterGuard,
     projection: ProjectionId,
@@ -324,7 +373,7 @@ pub struct BackfillWriter {
     cursor: MarketCursor,
 }
 
-impl BackfillWriter {
+impl<'db> BackfillWriter<'db> {
     /// Acquire one market's backfill capability in one transaction: admit a run
     /// over the guard's single Aave market scope, read the authoritative market
     /// row, and refresh the run's mirrored cursor and continuous observation from
@@ -343,7 +392,7 @@ impl BackfillWriter {
     /// [`SyncError::Db`]/[`SyncError::Unknown`] when the market row cannot be read
     /// or its claim does not decode.
     pub fn acquire(
-        conn: &mut Connection,
+        db: &'db AaveUpdaterDb<'db>,
         registry: &RunRegistry,
         guard: ProjectionWriterGuard,
         request: &RunStart,
@@ -353,12 +402,15 @@ impl BackfillWriter {
             return Err(refused(&projection, ChunkRefusal::ModeMismatch));
         }
         let now_ms = request.now_ms;
+        let mut conn = db.lock();
         let transaction = conn.transaction()?;
         let run = registry.start_on(&transaction, &guard, request)?;
         let cursor = read_market_cursor(&transaction, &projection, market_id)?;
         refresh_mirror_on(&transaction, &run, &cursor, now_ms)?;
         transaction.commit()?;
+        drop(conn);
         Ok(Self {
+            db,
             registry: registry.clone(),
             guard,
             projection,
@@ -410,7 +462,10 @@ impl BackfillWriter {
     /// [`ChunkRefusal::NotForward`], a height gap is [`ChunkRefusal::Gap`], and a
     /// chunk that leaves the market's chain or does not build on the stored
     /// terminal hash is refused before anything is written.
-    pub fn chunk(&mut self, evidence: ChunkEvidence) -> Result<BackfillChunkTx<'_>, SyncError> {
+    pub fn chunk(
+        &mut self,
+        evidence: ChunkEvidence,
+    ) -> Result<BackfillChunkTx<'_, 'db>, SyncError> {
         let expected = resumable_cursor(&self.projection, &self.cursor)?;
         validate_evidence(&self.projection, &self.cursor, expected, &evidence)?;
         Ok(BackfillChunkTx {
@@ -448,10 +503,9 @@ impl BackfillWriter {
     /// refuses.
     pub fn prepare<T, E>(
         &mut self,
-        conn: &mut Connection,
         prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
     ) -> Result<T, BackfillPreparationError<E>> {
-        prepare::prepare_phase(self, conn, prepare)
+        prepare::prepare_phase(self, prepare)
     }
 
     /// Record the run's terminal outcome through the registry. Consuming the
@@ -461,13 +515,9 @@ impl BackfillWriter {
     ///
     /// [`SyncError::StaleWriter`] when a successor superseded the run, or
     /// [`SyncError::Db`] when the outcome cannot be written.
-    pub fn stop(
-        self,
-        conn: &mut Connection,
-        outcome: RunOutcome,
-        now_ms: i64,
-    ) -> Result<Vec<RunRecord>, SyncError> {
-        self.registry.stop(conn, &self.run, outcome, now_ms)
+    pub fn stop(self, outcome: RunOutcome, now_ms: i64) -> Result<Vec<RunRecord>, SyncError> {
+        let mut conn = self.db.lock();
+        self.registry.stop(&mut conn, &self.run, outcome, now_ms)
     }
 }
 
@@ -1221,13 +1271,13 @@ impl<'tx> AaveChunkApply<'tx> {
 /// The type has no other constructor and no other operation, so the protocol's
 /// relational apply is only reachable through [`Self::commit`].
 #[derive(Debug)]
-pub struct BackfillChunkTx<'writer> {
-    writer: &'writer mut BackfillWriter,
+pub struct BackfillChunkTx<'writer, 'db> {
+    writer: &'writer mut BackfillWriter<'db>,
     evidence: ChunkEvidence,
     expected: ResumableCursor,
 }
 
-impl BackfillChunkTx<'_> {
+impl BackfillChunkTx<'_, '_> {
     /// Commit the chunk in one transaction, in this order: reconcile the fence,
     /// validate the expected authoritative cursor, preflight the run registry's
     /// identity/epoch and cursor mirror **without writing**, run the protocol's
@@ -1261,16 +1311,11 @@ impl BackfillChunkTx<'_> {
     /// chunk named, [`SyncError::StaleWriter`] when a successor superseded the run,
     /// [`SyncError::Db`] when the apply or a write fails, and [`SyncError::Unknown`]
     /// when a height does not fit its column.
-    pub fn commit<F>(
-        self,
-        conn: &mut Connection,
-        apply: F,
-        now_ms: i64,
-    ) -> Result<CommittedChunk, SyncError>
+    pub fn commit<F>(self, apply: F, now_ms: i64) -> Result<CommittedChunk, SyncError>
     where
         F: FnOnce(&AaveChunkApply<'_>) -> Result<(), DbError>,
     {
-        self.commit_with(conn, apply, now_ms)
+        self.commit_with(apply, now_ms)
             .map_err(BackfillCommitError::into_sync)
     }
 
@@ -1294,7 +1339,6 @@ impl BackfillChunkTx<'_> {
     /// closure refuses.
     pub fn commit_with<F, E>(
         self,
-        conn: &mut Connection,
         apply: F,
         now_ms: i64,
     ) -> Result<CommittedChunk, BackfillCommitError<E>>
@@ -1308,6 +1352,7 @@ impl BackfillChunkTx<'_> {
         let market_id = writer.market_id;
         let terminal = evidence.terminal;
         let mirror = expected.mirror_claim();
+        let mut conn = writer.db.lock();
         let transaction = conn
             .transaction()
             .map_err(|error| BackfillCommitError::Sync(SyncError::from(error)))?;
@@ -1342,6 +1387,7 @@ impl BackfillChunkTx<'_> {
         transaction
             .commit()
             .map_err(|error| BackfillCommitError::Sync(SyncError::from(error)))?;
+        drop(conn);
         let cursor = MarketCursor {
             chain_id: writer.cursor.chain_id,
             height: Some(terminal.number()),
@@ -1591,7 +1637,7 @@ fn validate_evidence(
     Ok(())
 }
 
-fn check_fence(writer: &BackfillWriter) -> Result<(), SyncError> {
+fn check_fence(writer: &BackfillWriter<'_>) -> Result<(), SyncError> {
     writer.guard.reconcile()
 }
 

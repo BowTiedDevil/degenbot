@@ -2,7 +2,7 @@
 //! forward-only backfill (ADR-105 D7, D8; ADR-111 D1-D4).
 //!
 //! Each captured fixture is driven through the supported forward entry
-//! ([`run_aave_backfill_on_db`]) and must land what the retired journaled
+//! ([`run_aave_backfill`]) and must land what the retired journaled
 //! pipeline landed, fact for fact:
 //!
 //! - **the canonical delta stream** — every reduced delta, encoded, byte for
@@ -28,7 +28,7 @@ use std::sync::{Arc, Mutex};
 
 use alloy::primitives::{keccak256, I256};
 use degenbot_aave::updater::{
-    run_aave_backfill_on_db, AaveBackfillReport, AaveChunkProgress, BackfillSpec, CanonicalDelta,
+    run_aave_backfill, AaveBackfillReport, AaveChunkProgress, BackfillSpec, CanonicalDelta,
     DeltaEffect, ProgressSink, RunError, VerifyPolicy,
 };
 use degenbot_core::canonical_head::{ChainAnchor, LogRef};
@@ -37,7 +37,8 @@ use degenbot_db::sync::{
     CursorOrigin, Lifecycle, ProjectionId, RunRecord, RunRegistry, StopReason, TerminalDisposition,
 };
 use degenbot_db::{
-    digest_encoded_rows, encode_field, DbError, DegenbotDb, TableDigest, NATURAL_KEY_SERIALIZATION,
+    digest_encoded_rows, encode_field, AaveUpdaterDb, DbError, DegenbotDb, TableDigest,
+    NATURAL_KEY_SERIALIZATION,
 };
 use degenbot_rpc::block_target::{BlockTargetRequest, DEFAULT_REORG_HORIZON};
 use degenbot_rpc::cassette::{
@@ -1382,8 +1383,8 @@ fn run_forward_span(
 ) {
     let transport = CassetteReplayTransport::new(cassette.clone());
     let sink = Arc::new(Collector::default());
-    let result = run_aave_backfill_on_db(
-        db,
+    let result = run_aave_backfill(
+        &AaveUpdaterDb::borrow_fixture(db),
         BackfillSpec {
             chain_id: CHAIN_ID,
             market_id: MARKET_ID,

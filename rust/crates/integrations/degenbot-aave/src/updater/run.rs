@@ -4,7 +4,7 @@
 //! `seed`, `resolver`, `process`, `apply`).
 //!
 //! One run is one market's forward-only backfill (ADR-111 D1-D4): the supported
-//! entry point is [`backfill::run_aave_backfill_on_db`] over a
+//! entry point is [`backfill::run_aave_backfill`] over a
 //! [`BackfillSpec`], and the market's own projection fence is the only
 //! exclusion a run takes. A chunk's read phase
 //! ([`process::ChunkStage`] → [`process::PreparedChunk`]) acquires every RPC and
@@ -31,7 +31,7 @@ pub use activate::{
     ActivationMetadata, ActivationMetadataError, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
 };
 pub use apply::{apply_canonical_deltas, CanonicalDeltaWriteReport};
-pub use backfill::{run_aave_backfill_on_db, AaveBackfillReport, BackfillSpec};
+pub use backfill::{run_aave_backfill, AaveBackfillReport, BackfillSpec};
 pub use evidence::EvidenceAcquisitionError;
 pub use reset::{reset_aave_market, MarketReset, MarketResetFacts};
 pub use seed::{IncompleteChunkSeed, SeedEntity};
@@ -101,9 +101,10 @@ pub struct AaveChunkProgress {
     /// apply, the reserve-data flush, and the zero-balance cleanup), measured on
     /// the write path itself.
     pub apply_time: Duration,
-    /// The write-lock hold: the span from `transaction()` open to
-    /// commit/drop. The headline number for keeping RPC reads out of the
-    /// chunk transaction (the `await_holding_lock` shape).
+    /// The write-lock hold: the span of the chunk commit's own window — the
+    /// capability takes the handle's lock, opens the transaction, and releases
+    /// both — to its commit or rollback. The headline number for keeping RPC
+    /// reads out of the chunk transaction (the `await_holding_lock` shape).
     pub write_lock_hold_time: Duration,
     /// The exact number of provider round trips taken while the chunk's write
     /// transaction was open (sampled from the process-global counter at
@@ -402,7 +403,8 @@ mod tests {
             .unwrap();
         }
         let mut spec = AaveFetchSpec::default();
-        fetch::refresh_chunk_fetch_spec(&db, 1, &mut spec).unwrap();
+        let handle = degenbot_db::AaveUpdaterDb::borrow_fixture(&db);
+        fetch::refresh_chunk_fetch_spec(&handle, 1, &mut spec).unwrap();
         assert_eq!(spec.pool_address, old_pool);
         {
             let conn = db.lock();
@@ -415,7 +417,7 @@ mod tests {
             )
             .unwrap();
         }
-        fetch::refresh_chunk_fetch_spec(&db, 1, &mut spec).unwrap();
+        fetch::refresh_chunk_fetch_spec(&handle, 1, &mut spec).unwrap();
         assert_eq!(
             spec.pool_address, new_pool,
             "chunk N+1's fetch plan must target the rotated POOL"

@@ -60,7 +60,7 @@
 //! ```no_run
 //! use degenbot_db::sync::backfill::{AavePreparationTx, BackfillPreparationError, BackfillWriter};
 //!
-//! fn pending(_writer: &BackfillWriter, _prepare: &AavePreparationTx<'_>) {}
+//! fn pending(_writer: &BackfillWriter<'_>, _prepare: &AavePreparationTx<'_>) {}
 //!
 //! fn body(error: BackfillPreparationError<degenbot_db::DbError>) -> Option<degenbot_db::DbError> {
 //!     match error {
@@ -170,8 +170,7 @@ impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for BackfillPrepa
 /// [`BackfillPreparationError::Prepare`] for the body's own refusal, whose
 /// transaction is dropped and rolled back.
 pub(super) fn prepare_phase<T, E>(
-    writer: &mut super::BackfillWriter,
-    conn: &mut Connection,
+    writer: &mut super::BackfillWriter<'_>,
     prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
 ) -> Result<T, BackfillPreparationError<E>> {
     let projection = writer.projection.clone();
@@ -179,6 +178,7 @@ pub(super) fn prepare_phase<T, E>(
     let expected = super::resumable_cursor(&projection, &writer.cursor)
         .map_err(BackfillPreparationError::Sync)?;
     let mirror = expected.mirror_claim();
+    let mut conn = writer.db.lock();
     let transaction = conn
         .transaction()
         .map_err(|error| BackfillPreparationError::Sync(SyncError::from(error)))?;
@@ -202,6 +202,7 @@ pub(super) fn prepare_phase<T, E>(
     transaction
         .commit()
         .map_err(|error| BackfillPreparationError::Sync(SyncError::from(error)))?;
+    drop(conn);
     Ok(prepared)
 }
 
