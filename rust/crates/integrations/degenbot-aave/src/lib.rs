@@ -37,10 +37,10 @@
 //! (the whole point)
 //!
 //! ONE `rusqlite::Connection`, ONE `Transaction` per chunk. Every apply of a
-//! chunk goes through [`updater::apply_canonical_deltas_on_conn`] on ONE
-//! borrowed `Connection` (the caller's `Transaction` derefs to one) + the
-//! caller's `Transaction::commit` / drop-rollback is the single point of
-//! durability. Any `?` early-return (a `UNIQUE` violation, a decode failure,
+//! chunk goes through [`updater::apply_canonical_deltas`] over the chunk's
+//! [`degenbot_db::sync::AaveChunkApply`] — a typed surface over the one
+//! transaction the backfill capability opened — and that transaction's
+//! commit / drop-rollback is the single point of durability. Any `?` early-return (a `UNIQUE` violation, a decode failure,
 //! ...) leaves the caller's `Transaction` uncommitted → it drops → the whole
 //! chunk reverts → the cursor is unchanged → a restart re-processes the chunk
 //! clean (no skipped blocks, no partial commit).
@@ -66,9 +66,8 @@
 //! # The TWO roles the [`updater`] module plays
 //!
 //! - **Transactional apply core**
-//!   ([`updater::apply_canonical_deltas_on_conn`]): the pure apply loop,
-//!   callable on any `&Connection`, fixture-tested with atomicity round-trip
-//!   tests.
+//!   ([`updater::apply_canonical_deltas`]): the pure apply loop over a chunk's
+//!   typed apply value, fixture-tested with atomicity round-trip tests.
 //! - **The forward backfill driver** ([`updater::run_aave_backfill_on_db`]):
 //!   RPC fetch + decode into canonical deltas (configuration and operation
 //!   effects alike) + the chunk loop over the market's committed cursor.

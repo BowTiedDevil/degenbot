@@ -27,7 +27,11 @@
 use std::collections::BTreeMap;
 
 use alloy::primitives::{Address, Bytes, U256};
-use degenbot_db::{DbError, DegenbotDb};
+use degenbot_db::sync::AaveChunkApply;
+use degenbot_db::{
+    AaveGhoAsset, AaveGhoDiscountHolderRow, AaveStkAaveHolderRow, AaveVerificationPositionRow,
+    DbError, DegenbotDb, ScaledTokenPosition,
+};
 use degenbot_rpc::chain_evidence::{resolve_anchor_at, BlockReads};
 use degenbot_rpc::provider::AlloyProvider;
 use degenbot_rpc::read_evidence::ReadEvidence;
@@ -100,12 +104,143 @@ pub struct PositionTruth {
     pub last_index: U256,
 }
 
-/// The token FK column on `aave_v3_assets` to resolve (collateral -> `a_token_id`,
-/// debt -> `v_token_id`).
-fn token_column(kind: PositionKind) -> &'static str {
+/// The position relation a verify-side `PositionKind` reads.
+fn position_relation(kind: PositionKind) -> ScaledTokenPosition {
     match kind {
-        PositionKind::Collateral => "a_token_id",
-        PositionKind::Debt => "v_token_id",
+        PositionKind::Collateral => ScaledTokenPosition::Collateral,
+        PositionKind::Debt => ScaledTokenPosition::Debt,
+    }
+}
+
+/// The relational read seam every verification loader runs through: a chunk's
+/// typed `AaveChunkApply` over its uncommitted transaction, or a standalone
+/// caller's read connection.
+///
+/// Both sides name the same SQL — the chunk's doors are the write substrate's
+/// own bodies — so a pre-commit comparison and a post-commit verification read
+/// the same rows by construction.
+pub trait VerificationReads {
+    /// The chain's GHO row.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] on a query failure.
+    fn gho_asset(&self, chain_id: i64) -> Result<Option<AaveGhoAsset>, DbError>;
+
+    /// The GHO vToken revision the discount check's applicability turns on.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] on a query failure.
+    fn v_token_revision(&self, market_id: i64, v_token_id: i64) -> Result<Option<i64>, DbError>;
+
+    /// The market's position rows for `position` (optionally limited to
+    /// `user_addresses`), undecoded.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] on a query failure.
+    fn position_rows(
+        &self,
+        market_id: i64,
+        position: ScaledTokenPosition,
+        user_addresses: Option<&[Address]>,
+    ) -> Result<Vec<AaveVerificationPositionRow>, DbError>;
+
+    /// The market's cached stkAAVE balance rows (optionally limited to
+    /// `user_addresses`).
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] on a query failure.
+    fn stk_aave_rows(
+        &self,
+        market_id: i64,
+        user_addresses: Option<&[Address]>,
+    ) -> Result<Vec<AaveStkAaveHolderRow>, DbError>;
+
+    /// The GHO discount rows of every user holding debt on `v_token_id`.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] on a query failure.
+    fn gho_discount_rows(
+        &self,
+        market_id: i64,
+        v_token_id: i64,
+        user_addresses: Option<&[Address]>,
+    ) -> Result<Vec<AaveGhoDiscountHolderRow>, DbError>;
+}
+
+impl VerificationReads for AaveChunkApply<'_> {
+    fn gho_asset(&self, chain_id: i64) -> Result<Option<AaveGhoAsset>, DbError> {
+        self.gho_asset(chain_id)
+    }
+
+    fn v_token_revision(&self, market_id: i64, v_token_id: i64) -> Result<Option<i64>, DbError> {
+        self.asset_v_token_revision(market_id, v_token_id)
+    }
+
+    fn position_rows(
+        &self,
+        market_id: i64,
+        position: ScaledTokenPosition,
+        user_addresses: Option<&[Address]>,
+    ) -> Result<Vec<AaveVerificationPositionRow>, DbError> {
+        self.verification_position_rows(market_id, position, user_addresses)
+    }
+
+    fn stk_aave_rows(
+        &self,
+        market_id: i64,
+        user_addresses: Option<&[Address]>,
+    ) -> Result<Vec<AaveStkAaveHolderRow>, DbError> {
+        self.stk_aave_holder_rows(market_id, user_addresses)
+    }
+
+    fn gho_discount_rows(
+        &self,
+        market_id: i64,
+        v_token_id: i64,
+        user_addresses: Option<&[Address]>,
+    ) -> Result<Vec<AaveGhoDiscountHolderRow>, DbError> {
+        self.gho_discount_holder_rows(market_id, v_token_id, user_addresses)
+    }
+}
+
+impl VerificationReads for Connection {
+    fn gho_asset(&self, chain_id: i64) -> Result<Option<AaveGhoAsset>, DbError> {
+        DegenbotDb::fetch_aave_gho_asset_on_conn(self, chain_id)
+    }
+
+    fn v_token_revision(&self, market_id: i64, v_token_id: i64) -> Result<Option<i64>, DbError> {
+        DegenbotDb::lookup_asset_v_token_revision_on_conn(self, market_id, v_token_id)
+    }
+
+    fn position_rows(
+        &self,
+        market_id: i64,
+        position: ScaledTokenPosition,
+        user_addresses: Option<&[Address]>,
+    ) -> Result<Vec<AaveVerificationPositionRow>, DbError> {
+        DegenbotDb::verification_position_rows_on_conn(self, market_id, position, user_addresses)
+    }
+
+    fn stk_aave_rows(
+        &self,
+        market_id: i64,
+        user_addresses: Option<&[Address]>,
+    ) -> Result<Vec<AaveStkAaveHolderRow>, DbError> {
+        DegenbotDb::stk_aave_holder_rows_on_conn(self, market_id, user_addresses)
+    }
+
+    fn gho_discount_rows(
+        &self,
+        market_id: i64,
+        v_token_id: i64,
+        user_addresses: Option<&[Address]>,
+    ) -> Result<Vec<AaveGhoDiscountHolderRow>, DbError> {
+        DegenbotDb::gho_discount_holder_rows_on_conn(self, market_id, v_token_id, user_addresses)
     }
 }
 
@@ -129,87 +264,26 @@ fn positions_table(kind: PositionKind) -> &'static str {
 /// pass would otherwise compare a position set the DB does not hold and
 /// report the dropped position as green.
 fn load_position_rows(
-    conn: &Connection,
+    reads: &impl VerificationReads,
     market_id: i64,
     kind: PositionKind,
     user_addresses: Option<&[Address]>,
 ) -> Result<Vec<VerificationPosition>, DbError> {
-    let token_col = token_column(kind);
     let table = positions_table(kind);
-    // Build the SELECT + the optional user-address IN-clause.
-    let placeholders = match user_addresses {
-        Some(addrs) if !addrs.is_empty() => {
-            // One "?" per address — bound after `market_id`.
-            let n = addrs.len();
-            vec!["?"; n].join(", ")
-        }
-        _ => String::new(),
-    };
-    let filtered = user_addresses
-        .as_ref()
-        .is_some_and(|addrs| !addrs.is_empty());
-    let sql = if filtered {
-        format!(
-            "SELECT p.id, u.address, et.address, p.balance, p.last_index \
-             FROM {table} p \
-             JOIN aave_v3_users u ON u.id = p.user_id \
-             JOIN aave_v3_assets a ON a.id = p.asset_id \
-             JOIN erc20_tokens et ON et.id = a.{token_col} \
-             WHERE u.market_id = ? AND LOWER(u.address) IN ({placeholders})"
-        )
-    } else {
-        format!(
-            "SELECT p.id, u.address, et.address, p.balance, p.last_index \
-             FROM {table} p \
-             JOIN aave_v3_users u ON u.id = p.user_id \
-             JOIN aave_v3_assets a ON a.id = p.asset_id \
-             JOIN erc20_tokens et ON et.id = a.{token_col} \
-             WHERE u.market_id = ?"
-        )
-    };
-    let mut stmt = conn.prepare(&sql)?;
-    // Build the bind params: market_id first, then (if filter given) the user
-    // addresses lowercased (the SQL uses LOWER(...) so this is also case-
-    // insensitive on the bind value — the DB stores erc20_tokens.address as
-    // EIP-55 checksummed + lower-cased comparisons unify both sides).
-    let user_addr_strs: Vec<String> = match user_addresses {
-        Some(addrs) if !addrs.is_empty() => addrs
-            .iter()
-            .map(|a| format!("{a:?}").to_lowercase())
-            .collect(),
-        _ => Vec::new(),
-    };
-    let mut bind_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + user_addr_strs.len());
-    bind_params.push(&market_id);
-    for s in &user_addr_strs {
-        bind_params.push(s);
-    }
-    let iter = stmt.query_map(bind_params.as_slice(), |r| {
-        let pid: i64 = r.get(0)?;
-        let user_addr_str: String = r.get(1)?;
-        let token_addr_str: String = r.get(2)?;
-        let balance_str: String = r.get(3)?;
-        let last_index_str: Option<String> = r.get(4)?;
-        Ok((
-            pid,
-            user_addr_str,
-            token_addr_str,
-            balance_str,
-            last_index_str,
-        ))
-    })?;
     let mut rows: Vec<VerificationPosition> = Vec::new();
-    for r in iter {
-        let (pid, user_addr_str, token_addr_str, balance_str, last_index_str) = r?;
-        let user_address = user_addr_str
+    for row in reads.position_rows(market_id, position_relation(kind), user_addresses)? {
+        let pid = row.position_id;
+        let user_address = row
+            .user_address
             .parse()
-            .map_err(|e| decode_position_row(table, pid, "address", &user_addr_str, e))?;
-        let token_address = token_addr_str
+            .map_err(|e| decode_position_row(table, pid, "address", &row.user_address, e))?;
+        let token_address = row
+            .token_address
             .parse()
-            .map_err(|e| decode_position_row(table, pid, "token_address", &token_addr_str, e))?;
-        let balance = parse_u256(&balance_str)
-            .map_err(|e| decode_position_row(table, pid, "balance", &balance_str, e))?;
-        let last_index = match last_index_str.as_deref() {
+            .map_err(|e| decode_position_row(table, pid, "token_address", &row.token_address, e))?;
+        let balance = parse_u256(&row.balance)
+            .map_err(|e| decode_position_row(table, pid, "balance", &row.balance, e))?;
+        let last_index = match row.last_index.as_deref() {
             None => None,
             Some(s) => Some(
                 parse_u256(s).map_err(|e| decode_position_row(table, pid, "last_index", s, e))?,
@@ -333,14 +407,14 @@ pub async fn verify_touched_positions_on_conn(
 /// A row whose address, balance or `last_index` column does not parse refuses
 /// the load (never a dropped row).
 pub fn load_verification_positions(
-    conn: &Connection,
+    reads: &impl VerificationReads,
     market_id: i64,
     user_addresses: Option<&[Address]>,
 ) -> Result<Vec<VerificationPosition>, DbError> {
     let mut positions: Vec<VerificationPosition> = Vec::new();
     for kind in [PositionKind::Collateral, PositionKind::Debt] {
         positions.extend(
-            load_position_rows(conn, market_id, kind, user_addresses)?
+            load_position_rows(reads, market_id, kind, user_addresses)?
                 .into_iter()
                 .filter(|row| row.user_address != DEAD_ADDRESS && row.user_address != ZERO_ADDRESS),
         );
@@ -602,21 +676,6 @@ pub enum VerificationDivergence {
     },
 }
 
-/// Build the optional user-address WHERE clause + bind params.
-fn user_address_clause(user_addresses: Option<&[Address]>) -> (String, Vec<String>) {
-    match user_addresses {
-        Some(addrs) if !addrs.is_empty() => {
-            let placeholders = vec!["?"; addrs.len()].join(", ");
-            let strs: Vec<String> = addrs
-                .iter()
-                .map(|a| format!("{a:?}").to_lowercase())
-                .collect();
-            (format!(" AND LOWER(u.address) IN ({placeholders})"), strs)
-        }
-        _ => (String::new(), Vec::new()),
-    }
-}
-
 /// The chain truth for one user's stkAAVE balance, joined by user id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StkAaveTruth {
@@ -676,21 +735,21 @@ pub struct VerificationTruthRows {
 /// A row whose address, balance or `last_index` column does not parse refuses
 /// the load (never a dropped row).
 pub fn load_verification_truth_rows(
-    conn: &Connection,
+    reads: &impl VerificationReads,
     market_id: i64,
     chain_id: i64,
     user_addresses: Option<&[Address]>,
 ) -> Result<VerificationTruthRows, DbError> {
-    let positions = load_verification_positions(conn, market_id, user_addresses)?;
-    let stk_aave_token = stk_aave_discount_token(conn, chain_id)?;
+    let positions = load_verification_positions(reads, market_id, user_addresses)?;
+    let stk_aave_token = stk_aave_discount_token(reads, chain_id)?;
     let stk_aave_rows = match stk_aave_token {
-        Some(_) => load_stk_aave_rows(conn, market_id, user_addresses)?,
+        Some(_) => load_stk_aave_rows(reads, market_id, user_addresses)?,
         None => Vec::new(),
     };
-    let gho_target = gho_discount_target(conn, market_id, chain_id)?;
+    let gho_target = gho_discount_target(reads, market_id, chain_id)?;
     let gho_rows = match gho_target {
         Some((v_token_id, _)) => {
-            load_gho_discount_rows(conn, market_id, v_token_id, user_addresses)?
+            load_gho_discount_rows(reads, market_id, v_token_id, user_addresses)?
         }
         None => Vec::new(),
     };
@@ -704,8 +763,11 @@ pub fn load_verification_truth_rows(
 }
 
 /// The stkAAVE token the balance check reads, when the market carries one.
-fn stk_aave_discount_token(conn: &Connection, chain_id: i64) -> Result<Option<Address>, DbError> {
-    let Some(gho_asset) = DegenbotDb::fetch_aave_gho_asset_on_conn(conn, chain_id)? else {
+fn stk_aave_discount_token(
+    reads: &impl VerificationReads,
+    chain_id: i64,
+) -> Result<Option<Address>, DbError> {
+    let Some(gho_asset) = reads.gho_asset(chain_id)? else {
         return Ok(None);
     };
     Ok(gho_asset
@@ -717,11 +779,11 @@ fn stk_aave_discount_token(conn: &Connection, chain_id: i64) -> Result<Option<Ad
 /// The GHO vToken's discount-check target, when the mechanism is live at the
 /// market's recorded revision.
 fn gho_discount_target(
-    conn: &Connection,
+    reads: &impl VerificationReads,
     market_id: i64,
     chain_id: i64,
 ) -> Result<Option<(i64, Address)>, DbError> {
-    let Some(gho_asset) = DegenbotDb::fetch_aave_gho_asset_on_conn(conn, chain_id)? else {
+    let Some(gho_asset) = reads.gho_asset(chain_id)? else {
         return Ok(None);
     };
     let Some(v_token_id) = gho_asset.v_token_id else {
@@ -734,14 +796,7 @@ fn gho_discount_target(
     else {
         return Ok(None);
     };
-    let revision: Option<i64> = conn
-        .query_row(
-            "SELECT a.v_token_revision FROM aave_v3_assets a WHERE a.market_id = ?1 AND a.v_token_id = ?2",
-            rusqlite::params![market_id, v_token_id],
-            |r| r.get::<_, Option<i64>>(0),
-        )
-        .ok()
-        .flatten();
+    let revision: Option<i64> = reads.v_token_revision(market_id, v_token_id)?;
     if revision
         .is_none_or(|r| u32::try_from(r).is_ok_and(crate::updater::revision::gho_discount_retired))
     {
@@ -751,40 +806,22 @@ fn gho_discount_target(
 }
 
 fn load_stk_aave_rows(
-    conn: &Connection,
+    reads: &impl VerificationReads,
     market_id: i64,
     user_addresses: Option<&[Address]>,
 ) -> Result<Vec<StkAaveRow>, DbError> {
-    let (addr_clause, addr_strs) = user_address_clause(user_addresses);
-    let sql = format!(
-        "SELECT u.id, u.address, u.stk_aave_balance FROM aave_v3_users u WHERE u.market_id = ?1 AND u.stk_aave_balance IS NOT NULL{addr_clause}"
-    );
-    let mut stmt = conn.prepare(&sql).map_err(DbError::from)?;
-    let mut bind_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + addr_strs.len());
-    bind_params.push(&market_id);
-    for s in &addr_strs {
-        bind_params.push(s);
-    }
-    let iter = stmt
-        .query_map(bind_params.as_slice(), |r| {
-            let id: i64 = r.get(0)?;
-            let addr: String = r.get(1)?;
-            let bal: Option<String> = r.get(2)?;
-            Ok((id, addr, bal))
-        })
-        .map_err(DbError::from)?;
     let mut rows = Vec::new();
-    for row in iter {
-        let (user_id, user_addr_str, bal_str) = row.map_err(DbError::from)?;
-        let Ok(user_address) = user_addr_str.parse() else {
+    for row in reads.stk_aave_rows(market_id, user_addresses)? {
+        let Ok(user_address) = row.user_address.parse() else {
             continue;
         };
-        let expected = bal_str
+        let expected = row
+            .stk_aave_balance
             .as_deref()
             .and_then(|s| parse_u256(s).ok())
             .unwrap_or(U256::ZERO);
         rows.push(StkAaveRow {
-            user_id,
+            user_id: row.user_id,
             user_address,
             expected,
         });
@@ -793,40 +830,20 @@ fn load_stk_aave_rows(
 }
 
 fn load_gho_discount_rows(
-    conn: &Connection,
+    reads: &impl VerificationReads,
     market_id: i64,
     v_token_id: i64,
     user_addresses: Option<&[Address]>,
 ) -> Result<Vec<GhoDiscountRow>, DbError> {
-    let (addr_clause, addr_strs) = user_address_clause(user_addresses);
-    let sql = format!(
-        "SELECT DISTINCT u.id, u.address, u.gho_discount FROM aave_v3_users u JOIN aave_v3_debt_positions dp ON dp.user_id = u.id JOIN aave_v3_assets a ON a.id = dp.asset_id WHERE a.market_id = ?1 AND a.v_token_id = ?2{addr_clause}"
-    );
-    let mut stmt = conn.prepare(&sql).map_err(DbError::from)?;
-    let mut bind_params: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(2 + addr_strs.len());
-    bind_params.push(&market_id);
-    bind_params.push(&v_token_id);
-    for s in &addr_strs {
-        bind_params.push(s);
-    }
-    let iter = stmt
-        .query_map(bind_params.as_slice(), |r| {
-            let id: i64 = r.get(0)?;
-            let addr: String = r.get(1)?;
-            let discount: i64 = r.get(2)?;
-            Ok((id, addr, discount))
-        })
-        .map_err(DbError::from)?;
     let mut rows = Vec::new();
-    for row in iter {
-        let (user_id, user_addr_str, expected) = row.map_err(DbError::from)?;
-        let Ok(user_address) = user_addr_str.parse() else {
+    for row in reads.gho_discount_rows(market_id, v_token_id, user_addresses)? {
+        let Ok(user_address) = row.user_address.parse() else {
             continue;
         };
         rows.push(GhoDiscountRow {
-            user_id,
+            user_id: row.user_id,
             user_address,
-            expected,
+            expected: row.gho_discount,
         });
     }
     Ok(rows)
@@ -1338,7 +1355,7 @@ mod tests {
         );
 
         assert_eq!(
-            gho_discount_target(&conn, 1, 1).unwrap(),
+            gho_discount_target(&*conn, 1, 1).unwrap(),
             None,
             "the retiring revision retired the getter"
         );
@@ -1349,7 +1366,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            gho_discount_target(&conn, 1, 1).unwrap().is_some(),
+            gho_discount_target(&*conn, 1, 1).unwrap().is_some(),
             "a live discount revision still reads the getter"
         );
     }
@@ -1887,7 +1904,7 @@ mod tests {
 
         let positions = {
             let conn = db.lock();
-            load_verification_positions(&conn, 1, None).unwrap()
+            load_verification_positions(&*conn, 1, None).unwrap()
         };
         assert_eq!(
             positions.len(),
@@ -1896,7 +1913,7 @@ mod tests {
         );
         let rows = {
             let conn = db.lock();
-            load_verification_truth_rows(&conn, 1, 1, None).unwrap()
+            load_verification_truth_rows(&*conn, 1, 1, None).unwrap()
         };
 
         let chain = ScriptedChain::new().stall_calls();

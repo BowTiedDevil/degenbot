@@ -41,9 +41,11 @@
 use std::collections::{HashMap, HashSet};
 
 use alloy::primitives::{Address, U256};
-use degenbot_db::{AaveGhoAsset, AssetRow, DbError, DegenbotDb, ScaledTokenPosition};
+use degenbot_db::sync::AaveChunkApply;
+use degenbot_db::{
+    AaveGhoAsset, AaveReserveDataUpdate, AssetRow, DbError, DegenbotDb, ScaledTokenPosition,
+};
 use rusqlite::Connection;
-use rusqlite::OptionalExtension;
 
 use super::seed::{ChunkReserve, IdentityDemands, IncompleteChunkSeed, SeedEntity};
 use crate::operations::TokenType;
@@ -995,11 +997,11 @@ impl ChunkSubstrate {
     /// error text.
     pub(crate) fn position_state_for_apply(
         &mut self,
-        conn: &Connection,
+        apply: &AaveChunkApply<'_>,
         position: ScaledTokenPosition,
         position_id: i64,
     ) -> Result<PositionState, DbError> {
-        self.position_state_inner(conn, position, position_id, PositionRead::Apply)
+        self.position_state_inner(apply, position, position_id, PositionRead::Apply)
     }
 
     /// The bad-debt reset's read (`reset_debt_position_to_zero_on_conn`'s
@@ -1012,11 +1014,11 @@ impl ChunkSubstrate {
     /// [`DbError`] on a probe/decode failure.
     pub(crate) fn debt_position_state_for_reset(
         &mut self,
-        conn: &Connection,
+        apply: &AaveChunkApply<'_>,
         position_id: i64,
     ) -> Result<PositionState, DbError> {
         self.position_state_inner(
-            conn,
+            apply,
             ScaledTokenPosition::Debt,
             position_id,
             PositionRead::Reset,
@@ -1048,21 +1050,16 @@ impl ChunkSubstrate {
     /// Returns [`DbError`] on a write failure.
     pub(crate) fn apply_reserve_used_as_collateral(
         &mut self,
-        conn: &Connection,
+        apply: &AaveChunkApply<'_>,
         user_id: i64,
         asset_id: i64,
         enabled: bool,
     ) -> Result<i64, DbError> {
         if let Some(id) = self.collateral_configs.get(&(user_id, asset_id)) {
-            conn.execute(
-                "UPDATE aave_v3_user_collateral_configs SET enabled = ?1 \
-                 WHERE user_id = ?2 AND asset_id = ?3",
-                rusqlite::params![enabled, user_id, asset_id],
-            )?;
+            apply.set_reserve_used_as_collateral_enabled(user_id, asset_id, enabled)?;
             return Ok(*id);
         }
-        let id =
-            DegenbotDb::apply_reserve_used_as_collateral_on_conn(conn, user_id, asset_id, enabled)?;
+        let id = apply.apply_reserve_used_as_collateral(user_id, asset_id, enabled)?;
         self.collateral_configs.insert((user_id, asset_id), id);
         Ok(id)
     }
@@ -1295,35 +1292,18 @@ impl ChunkSubstrate {
     /// has no row.
     pub(crate) fn require_asset(
         &mut self,
-        conn: &Connection,
+        apply: &AaveChunkApply<'_>,
         asset_id: i64,
     ) -> Result<(), DbError> {
         if self.assets_by_id.contains_key(&asset_id) {
             return Ok(());
         }
-        let found: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM aave_v3_assets WHERE id = ?1",
-                rusqlite::params![asset_id],
-                |r| r.get(0),
-            )
-            .map_err(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => DbError::MissingRow(format!(
-                    "aave_v3_assets id={asset_id} (ReserveDataUpdated target)"
-                )),
-                e => DbError::Sqlite(e),
-            })
-            .map(Some)
-            .or_else(|e| match e {
-                DbError::MissingRow(_) => Ok(None),
-                e => Err(e),
-            })?;
-        if found.is_none() {
-            return Err(DbError::MissingRow(format!(
-                "aave_v3_assets id={asset_id} (ReserveDataUpdated target)"
-            )));
+        if apply.asset_row_exists(asset_id)? {
+            return Ok(());
         }
-        Ok(())
+        Err(DbError::MissingRow(format!(
+            "aave_v3_assets id={asset_id} (ReserveDataUpdated target)"
+        )))
     }
 
     /// Buffer one `ReserveDataUpdated` write (later events on the same asset
@@ -1359,69 +1339,28 @@ impl ChunkSubstrate {
     /// # Errors
     ///
     /// Returns [`DbError`] on the UPDATE failure or a row-count shortfall.
-    pub(crate) fn flush_reserve_data_updates(&mut self, conn: &Connection) -> Result<(), DbError> {
+    pub(crate) fn flush_reserve_data_updates(
+        &mut self,
+        apply: &AaveChunkApply<'_>,
+    ) -> Result<(), DbError> {
         if self.reserve_data_updates.is_empty() {
             return Ok(());
         }
         let mut entries: Vec<ReserveDataUpdateEntry> = self.reserve_data_updates.drain().collect();
         entries.sort_by_key(|(id, _)| *id);
         for chunk in entries.chunks(SQLITE_MAX_VARIABLES / 6) {
-            let placeholders = chunk
+            let rows: Vec<AaveReserveDataUpdate> = chunk
                 .iter()
-                .enumerate()
-                .map(|(i, _)| {
-                    let base = i * 6;
-                    format!(
-                        "(?{}, ?{}, ?{}, ?{}, ?{}, ?{})",
-                        base + 1,
-                        base + 2,
-                        base + 3,
-                        base + 4,
-                        base + 5,
-                        base + 6
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            let sql = format!(
-                "UPDATE aave_v3_assets AS a SET \
-                    liquidity_rate = v.column2, borrow_rate = v.column3, \
-                    liquidity_index = v.column4, borrow_index = v.column5, \
-                    last_update_block = v.column6 \
-                 FROM (VALUES {placeholders}) AS v \
-                 WHERE a.id = v.column1"
-            );
-            let rows_data: Vec<(i64, [String; 4], i64)> = chunk
-                .iter()
-                .map(|(id, (lr, br, li, bi, block))| {
-                    (
-                        *id,
-                        [
-                            lr.to_string(),
-                            br.to_string(),
-                            li.to_string(),
-                            bi.to_string(),
-                        ],
-                        *block,
-                    )
+                .map(|(id, (lr, br, li, bi, block))| AaveReserveDataUpdate {
+                    asset_id: *id,
+                    liquidity_rate: lr.to_string(),
+                    borrow_rate: br.to_string(),
+                    liquidity_index: li.to_string(),
+                    borrow_index: bi.to_string(),
+                    block_number: *block,
                 })
                 .collect();
-            let mut bind: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(rows_data.len() * 6);
-            for (id, strs, block) in &rows_data {
-                bind.push(id);
-                bind.push(&strs[0]);
-                bind.push(&strs[1]);
-                bind.push(&strs[2]);
-                bind.push(&strs[3]);
-                bind.push(block);
-            }
-            let updated = conn.execute(&sql, bind.as_slice())?;
-            if updated != chunk.len() {
-                return Err(DbError::MissingRow(format!(
-                    "aave_v3_assets multi-row ReserveDataUpdated flush matched {updated} of {} rows",
-                    chunk.len()
-                )));
-            }
+            apply.apply_reserve_data_updates(&rows)?;
         }
         Ok(())
     }
@@ -1435,26 +1374,14 @@ impl ChunkSubstrate {
     /// Returns [`DbError`] on the refresh SELECT failure.
     pub(crate) fn refresh_asset_row(
         &mut self,
-        conn: &Connection,
+        apply: &AaveChunkApply<'_>,
         asset_id: i64,
     ) -> Result<(), DbError> {
-        let mut stmt = conn.prepare(
-            "SELECT a.id, a.a_token_revision, a.v_token_revision, \
-                t_underlying.address AS underlying, t_a.address AS a_token, t_v.address AS v_token \
-             FROM aave_v3_assets a \
-             JOIN erc20_tokens t_underlying ON t_underlying.id = a.underlying_asset_id \
-             JOIN erc20_tokens t_a ON t_a.id = a.a_token_id \
-             JOIN erc20_tokens t_v ON t_v.id = a.v_token_id \
-             WHERE a.id = ?1",
-        )?;
-        let row = stmt
-            .query_row(rusqlite::params![asset_id], decode_asset_row)
-            .map_err(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => DbError::MissingRow(format!(
-                    "aave_v3_assets id={asset_id} (ReserveInitialized overlay refresh target)"
-                )),
-                e => DbError::Sqlite(e),
-            })?;
+        let row = apply.asset_row(asset_id)?.ok_or_else(|| {
+            DbError::MissingRow(format!(
+                "aave_v3_assets id={asset_id} (ReserveInitialized overlay refresh target)"
+            ))
+        })?;
         self.unindex_asset(asset_id);
         self.index_asset(row);
         Ok(())
@@ -1693,7 +1620,7 @@ impl ChunkSubstrate {
     /// body's).
     fn position_state_inner(
         &mut self,
-        conn: &Connection,
+        apply: &AaveChunkApply<'_>,
         position: ScaledTokenPosition,
         position_id: i64,
         read: PositionRead,
@@ -1702,20 +1629,8 @@ impl ChunkSubstrate {
         if let Some(state) = self.position_state.get(&(table, position_id)) {
             return Ok(*state);
         }
-        let sql = format!(
-            "SELECT balance, last_index FROM {} WHERE id = ?1",
-            table.table()
-        );
-        let row: Option<(Option<String>, Option<String>)> = conn
-            .prepare_cached(&sql)?
-            .query_row(rusqlite::params![position_id], |r| {
-                Ok((
-                    r.get::<_, Option<String>>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                ))
-            })
-            .optional()?;
-        let Some((balance_str, last_index_str)) = row else {
+        let Some((balance_str, last_index_str)) = apply.position_state(position, position_id)?
+        else {
             return Err(match read {
                 PositionRead::Apply => DbError::MissingRow(format!(
                     "{} id={position_id} (ScaledToken apply target)",

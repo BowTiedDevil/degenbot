@@ -217,8 +217,8 @@ decision, so the ADR can be read against code instead of intent.
   from the chunk substrate and are journaled and checkpointed with the deltas; a
   same-block replacement activates a new generation rather than mutating one.
 - **D7** — `CanonicalDelta` is the only write product, persisted by
-  `apply_canonical_deltas_on_conn`. `AaveChunkEvent` and its per-family apply
-  entrypoints are gone.
+  `apply_canonical_deltas` over the chunk's `AaveChunkApply`. `AaveChunkEvent`
+  and its per-family apply entrypoints are gone.
 - **D8** — `aave_projection_cursors` (`ProjectionCursor{position, journal_sequence,
   range_end_block}`) plus the delta journal and relational checkpoints commit
   atomically under `CursorAnchor::{First, At, Unchanged}`, refusing an unexpected
@@ -713,7 +713,7 @@ _Scoping snapshot, recorded before the cutover. The rows below state what the tr
 | `run/resolution.rs::TransactionResolution` | `ChunkContext::begin_dispatch` (transaction-start GHO read, discount pre-pass), the configuration stage (per event: `resolve_config_log` → substrate projection → generation seal → POOL repoint → delta reduction), and `resolve_operation_identity` (post-config GHO read) | Event-interleaved resolve/reduce against Projection views preserves both intentional positions |
 | `verify.rs::verify_*` | `scaledBalanceOf` and `getPreviousIndex` at numeric `chunk_end` | Exact terminal anchor; verification remains a chain-truth check, not a second state implementation |
 
-`run/apply.rs` performs no RPC and no ABI decode, and it is now the chunk's only writer: `apply_canonical_deltas_on_conn` persists the configuration family (`ConfigurationEffect` deltas) and the operation family (scaled-balance, reset, discount-refresh deltas) through one loop.
+`run/apply.rs` performs no RPC and no ABI decode, and it is now the chunk's only writer: `apply_canonical_deltas` persists the configuration family (`ConfigurationEffect` deltas) and the operation family (scaled-balance, reset, discount-refresh deltas) through one loop, writing only through the typed `AaveChunkApply` the backfill chunk mints.
 
 ## Current DB transaction shape
 

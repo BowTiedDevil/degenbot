@@ -605,7 +605,11 @@ impl<'span> ChunkContext<'span> {
         conn: &Connection,
         deltas: &[crate::projection::CanonicalDelta],
     ) -> Result<crate::run::CanonicalDeltaWriteReport, DbError> {
-        crate::run::apply_canonical_deltas_on_conn(conn, deltas, &mut *self.substrate)
+        crate::run::apply_canonical_deltas(
+            &degenbot_db::sync::AaveChunkApply::fixture_over(conn),
+            deltas,
+            &mut *self.substrate,
+        )
     }
 
     /// Read `sig` on `target` at `block_number` through the memo — the one seam

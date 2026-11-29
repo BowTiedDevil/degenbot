@@ -340,6 +340,86 @@ impl DegenbotDb {
         }
     }
 
+    /// The stkAAVE balance check's read side: every user of `market_id` holding a
+    /// cached `stk_aave_balance` (optionally limited to `user_addresses`).
+    ///
+    /// The stored balance is returned as its SQL text: the verify pass decodes
+    /// it and reads an undecodable value as zero, as its own comparison states.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on a query failure.
+    pub fn stk_aave_holder_rows_on_conn(
+        conn: &rusqlite::Connection,
+        market_id: i64,
+        user_addresses: Option<&[alloy::primitives::Address]>,
+    ) -> Result<Vec<AaveStkAaveHolderRow>, DbError> {
+        let (addr_clause, addr_strs) = super::positions::user_address_filter(user_addresses);
+        let sql = format!(
+            "SELECT u.id, u.address, u.stk_aave_balance FROM aave_v3_users u \
+             WHERE u.market_id = ?1 AND u.stk_aave_balance IS NOT NULL{addr_clause}"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut bind: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + addr_strs.len());
+        bind.push(&market_id);
+        for address in &addr_strs {
+            bind.push(address);
+        }
+        let rows = stmt.query_map(bind.as_slice(), |r| {
+            Ok(AaveStkAaveHolderRow {
+                user_id: r.get(0)?,
+                user_address: r.get(1)?,
+                stk_aave_balance: r.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// The GHO discount check's read side: every distinct user of `market_id`
+    /// holding debt on the GHO vToken `v_token_id` (optionally limited to
+    /// `user_addresses`), with the discount percent the row stores.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on a query failure.
+    pub fn gho_discount_holder_rows_on_conn(
+        conn: &rusqlite::Connection,
+        market_id: i64,
+        v_token_id: i64,
+        user_addresses: Option<&[alloy::primitives::Address]>,
+    ) -> Result<Vec<AaveGhoDiscountHolderRow>, DbError> {
+        let (addr_clause, addr_strs) = super::positions::user_address_filter(user_addresses);
+        let sql = format!(
+            "SELECT DISTINCT u.id, u.address, u.gho_discount FROM aave_v3_users u \
+             JOIN aave_v3_debt_positions dp ON dp.user_id = u.id \
+             JOIN aave_v3_assets a ON a.id = dp.asset_id \
+             WHERE a.market_id = ?1 AND a.v_token_id = ?2{addr_clause}"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut bind: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(2 + addr_strs.len());
+        bind.push(&market_id);
+        bind.push(&v_token_id);
+        for address in &addr_strs {
+            bind.push(address);
+        }
+        let rows = stmt.query_map(bind.as_slice(), |r| {
+            Ok(AaveGhoDiscountHolderRow {
+                user_id: r.get(0)?,
+                user_address: r.get(1)?,
+                gho_discount: r.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// SET (not increment) the user's `stk_aave_balance` to the `balanceOf` RPC
     /// result. Used when `stk_aave_balance` is None (a user never touched by a
     /// stkAAVE `Staked`/`Transfer` event yet — `get_or_init_stk_aave_balance`).
@@ -357,4 +437,51 @@ impl DegenbotDb {
         .map_err(DbError::Sqlite)?;
         Ok(())
     }
+
+    /// The GHO vToken revision the discount mechanism's applicability turns on:
+    /// the `aave_v3_assets` row's `v_token_revision` for `(market_id,
+    /// v_token_id)`.
+    ///
+    /// A missing row and an unreadable revision are both read as "no recorded
+    /// revision": the discount check then treats the mechanism as not live.
+    ///
+    /// # Errors
+    ///
+    /// Never errors — the probe's own contract is to answer `None` instead.
+    pub fn lookup_asset_v_token_revision_on_conn(
+        conn: &rusqlite::Connection,
+        market_id: i64,
+        v_token_id: i64,
+    ) -> Result<Option<i64>, DbError> {
+        Ok(conn
+            .query_row(
+                "SELECT a.v_token_revision FROM aave_v3_assets a WHERE a.market_id = ?1 AND a.v_token_id = ?2",
+                rusqlite::params![market_id, v_token_id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .ok()
+            .flatten())
+    }
+}
+
+/// One `aave_v3_users` row as the stkAAVE balance check reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AaveStkAaveHolderRow {
+    /// `aave_v3_users.id`.
+    pub user_id: i64,
+    /// The user's stored address (`aave_v3_users.address`).
+    pub user_address: String,
+    /// The cached `stk_aave_balance` column, returned as its stored text.
+    pub stk_aave_balance: Option<String>,
+}
+
+/// One `aave_v3_users` row as the GHO discount check reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AaveGhoDiscountHolderRow {
+    /// `aave_v3_users.id`.
+    pub user_id: i64,
+    /// The user's stored address (`aave_v3_users.address`).
+    pub user_address: String,
+    /// The stored `gho_discount` column.
+    pub gho_discount: i64,
 }

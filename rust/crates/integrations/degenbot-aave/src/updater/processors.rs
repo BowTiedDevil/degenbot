@@ -28,7 +28,7 @@
 //! functions answer in. The results ([`ScaledTokenMintResult`] /
 //! [`ScaledTokenBurnResult`]) carry the delta plus the event's index, which the
 //! apply fn reconciles against the position's `last_index` by max-with-prev
-//! ([`crate::run::apply_canonical_deltas_on_conn`]).
+//! ([`crate::run::apply_canonical_deltas`]).
 //!
 //! The GHO vToken is not here: [`crate::gho_processor::UnifiedGhoProcessor`]
 //! owns the discount surface plus the per-revision rounding pair it shares with

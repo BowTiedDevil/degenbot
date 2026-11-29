@@ -351,7 +351,7 @@ fn verify_touched_positions_on_chain(
             // any header, batch, or code read runs.
             let positions = {
                 let conn = db.lock();
-                load_verification_positions(&conn, market_id, touched.as_deref())?
+                load_verification_positions(&*conn, market_id, touched.as_deref())?
             };
             let provider = crate::provider_seam::drive(crate::provider_seam::live_provider(
                 rpc_url,
@@ -455,7 +455,7 @@ fn verify_all_positions_on_chain(
             // dropped, and the acquisition runs with no connection at all.
             let rows = {
                 let conn = db.lock();
-                load_verification_truth_rows(&conn, market_id, chain_id, touched.as_deref())?
+                load_verification_truth_rows(&*conn, market_id, chain_id, touched.as_deref())?
             };
             let provider = crate::provider_seam::drive(crate::provider_seam::live_provider(
                 rpc_url,

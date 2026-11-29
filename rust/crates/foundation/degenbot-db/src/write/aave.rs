@@ -856,4 +856,162 @@ impl DegenbotDb {
             Ok((conn.last_insert_rowid(), true))
         }
     }
+
+    /// Enable or disable one user's use of an asset as collateral on a config
+    /// row the caller already holds the id for: one UPDATE, no probe and no
+    /// read-back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on a write failure.
+    pub fn set_reserve_used_as_collateral_enabled_on_conn(
+        conn: &rusqlite::Connection,
+        user_id: i64,
+        asset_id: i64,
+        enabled: bool,
+    ) -> Result<(), DbError> {
+        conn.execute(
+            "UPDATE aave_v3_user_collateral_configs SET enabled = ?1 \
+             WHERE user_id = ?2 AND asset_id = ?3",
+            rusqlite::params![enabled, user_id, asset_id],
+        )?;
+        Ok(())
+    }
+
+    /// An asset's full row (id + the token bindings and revisions), read by id:
+    /// the chunk apply's re-read after a `ReserveInitialized` create or re-point
+    /// changed the bindings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on a query failure.
+    pub fn lookup_asset_row_on_conn(
+        conn: &rusqlite::Connection,
+        asset_id: i64,
+    ) -> Result<Option<AssetRow>, DbError> {
+        let mut stmt = conn.prepare(
+            "SELECT a.id, a.a_token_revision, a.v_token_revision, \
+                t_underlying.address AS underlying, t_a.address AS a_token, t_v.address AS v_token \
+             FROM aave_v3_assets a \
+             JOIN erc20_tokens t_underlying ON t_underlying.id = a.underlying_asset_id \
+             JOIN erc20_tokens t_a ON t_a.id = a.a_token_id \
+             JOIN erc20_tokens t_v ON t_v.id = a.v_token_id \
+             WHERE a.id = ?1",
+        )?;
+        let row = stmt
+            .query_row(rusqlite::params![asset_id], |r| {
+                Ok(AssetRow {
+                    id: r.get(0)?,
+                    a_token_revision: r
+                        .get::<_, Option<i64>>(1)?
+                        .map_or(0, |v| u32::try_from(v).unwrap_or(0)),
+                    v_token_revision: r
+                        .get::<_, Option<i64>>(2)?
+                        .map_or(0, |v| u32::try_from(v).unwrap_or(0)),
+                    underlying_token_address: r.get::<_, String>(3)?,
+                    a_token_address: r.get::<_, String>(4)?,
+                    v_token_address: r.get::<_, String>(5)?,
+                })
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Whether an `aave_v3_assets` row holds `asset_id` — the existence probe a
+    /// deferred write's target is checked against at its own event.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on a query failure.
+    pub fn asset_row_exists_on_conn(
+        conn: &rusqlite::Connection,
+        asset_id: i64,
+    ) -> Result<bool, DbError> {
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM aave_v3_assets WHERE id = ?1",
+                rusqlite::params![asset_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Write a chunk's buffered `ReserveDataUpdated` values as ONE multi-row
+    /// `UPDATE ... FROM (VALUES ...)`, one statement per caller-sized slice.
+    ///
+    /// The values are written in the order `rows` states them, so deterministic
+    /// statement text is the caller's: it sorts by asset id before calling,
+    /// because the golden ledger replays the statement text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on the UPDATE failure, or
+    /// [`DbError::MissingRow`] when the UPDATE matched fewer rows than it was
+    /// given an asset id for.
+    pub fn apply_reserve_data_updates_on_conn(
+        conn: &rusqlite::Connection,
+        rows: &[AaveReserveDataUpdate],
+    ) -> Result<(), DbError> {
+        let placeholders = rows
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                let base = i * 6;
+                format!(
+                    "(?{}, ?{}, ?{}, ?{}, ?{}, ?{})",
+                    base + 1,
+                    base + 2,
+                    base + 3,
+                    base + 4,
+                    base + 5,
+                    base + 6
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "UPDATE aave_v3_assets AS a SET \
+                liquidity_rate = v.column2, borrow_rate = v.column3, \
+                liquidity_index = v.column4, borrow_index = v.column5, \
+                last_update_block = v.column6 \
+             FROM (VALUES {placeholders}) AS v \
+             WHERE a.id = v.column1"
+        );
+        let mut bind: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(rows.len() * 6);
+        for row in rows {
+            bind.push(&row.asset_id);
+            bind.push(&row.liquidity_rate);
+            bind.push(&row.borrow_rate);
+            bind.push(&row.liquidity_index);
+            bind.push(&row.borrow_index);
+            bind.push(&row.block_number);
+        }
+        let updated = conn.execute(&sql, bind.as_slice())?;
+        if updated != rows.len() {
+            return Err(DbError::MissingRow(format!(
+                "aave_v3_assets multi-row ReserveDataUpdated flush matched {updated} of {} rows",
+                rows.len()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// One buffered `ReserveDataUpdated` write: the asset id and the five columns
+/// the chunk's end-of-chunk flush overwrites.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AaveReserveDataUpdate {
+    /// `aave_v3_assets.id` the row's rates belong to.
+    pub asset_id: i64,
+    /// `liquidity_rate` column, as its decimal text.
+    pub liquidity_rate: String,
+    /// `borrow_rate` column, as its decimal text.
+    pub borrow_rate: String,
+    /// `liquidity_index` column, as its decimal text.
+    pub liquidity_index: String,
+    /// `borrow_index` column, as its decimal text.
+    pub borrow_index: String,
+    /// `last_update_block` column.
+    pub block_number: i64,
 }

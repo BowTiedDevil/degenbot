@@ -167,6 +167,9 @@ pub use sync::{
     RunStart, StartedRun, StatusUpdate, StopReason, SyncError, TerminalDisposition, WriterEpoch,
 };
 #[cfg(any(test, feature = "writer"))]
-pub use write::{decode_reserve_configuration_bitmap, AssetRow, ReserveConfiguration};
+pub use write::{
+    decode_reserve_configuration_bitmap, AaveGhoDiscountHolderRow, AaveReserveDataUpdate,
+    AaveStkAaveHolderRow, AaveVerificationPositionRow, AssetRow, ReserveConfiguration,
+};
 #[cfg(any(test, feature = "writer"))]
 pub use write::{AaveMarketPurgeCount, DebtPositionRefreshContext};

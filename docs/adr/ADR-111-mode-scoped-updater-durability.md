@@ -1,7 +1,7 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.8b — M1.7a-M1.7k, M1.8a-M1.8b; the M1.8 remainder and M2 pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8b `NWK3OI`.) Builds on
+**Status: accepted (milestone-one scope implemented through M1.8c — M1.7a-M1.7k, M1.8a-M1.8c; the M1.8 remainder and M2 pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8c `NU3EBA`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
@@ -78,10 +78,51 @@ driver's apply (`apply_chunk_relations`) and the Python chunk doors write pool c
 and V3/V4 deltas through its typed methods, so the only writes an apply can make are relational
 ones and the cursor, the registry mirrors, and the fences stay the capability's. The single
 transaction, the fence reconciliation before and after the apply, the registry-last and cursor-last
-ordering, the rollback, and the committed golden streams are unchanged. What remains of milestone
-one: the rest of **M1.8** deletes the raw production API — the `_on_conn` bodies, `lock()`, and the
-write-capable handles, which includes Aave's chunk surface and the runners' connection ownership —
-and closes the milestone-one gates.
+ordering, the rollback, and the committed golden streams are unchanged.
+
+M1.8c gave the Aave chunk the same shape. `BackfillChunkTx::commit` and `commit_with` hand the
+protocol's apply an `AaveChunkApply` — minted only after the fence reconciliation, the
+authoritative-cursor validation, and the registry mirror preflight — over the very transaction the
+capability then commits. The value has no constructor, no connection or transaction accessor, and no
+SQL text: its typed methods are the chunk apply's asset, configuration, GHO, and position writes,
+the reads those writes key (position state, an asset row and its existence, the chain's GHO row),
+and the verification pass's position, stkAAVE, and GHO-discount reads. `apply_canonical_deltas` and
+the chunk's persist/verify/cleanup stages run over it, and the Aave driver's commit closure receives
+it in place of the connection, so the only writes an apply can make are relational ones and the
+cursor, the registry mirror, and the fence stay the capability's. The single transaction, the fence
+reconciliation before and after the apply, the registry-last and cursor-last ordering, the rollback,
+the protocol's own verification-divergence typing through `commit_with`, the canonical delta
+streams, the SQL goldens, and the replay counters are unchanged.
+
+What remains of milestone one: the rest of **M1.8** deletes the raw production API — the `_on_conn`
+bodies, `lock()`, and the write-capable handles — and closes the milestone-one gates. Aave's
+remainder is explicit: market activation and reset still write through their own `_on_conn`
+substrate, the cold-boot contract bootstrap still opens its own driver-owned transaction, the
+chunk's seed still runs on the driver's own `lock()`ed connection (see below), the runners still
+own a write-capable handle and `lock()` it per chunk, and the raw helper bodies the typed doors
+delegate to are inventoried rather than deleted.
+
+Two preparation-time surfaces sit outside the commit and are named rather than folded into it.
+`run/fetch.rs::bootstrap_pool_contracts` resolves the cold-boot `ProxyCreated` rows over RPC and
+then writes them with `apply_contract_inserted_if_absent_on_conn` inside a transaction the driver
+opens itself, so that bootstrap write is a market-bootstrap/lifecycle concern (it belongs to the
+activation arm's typed lifecycle work, not to a chunk's commit). `process.rs::acquire_truths`
+is the other: it loads the verification positions and truth rows on `db.lock()` **before** the
+chunk's RPC acquisition, so those are per-chunk preparation reads rather than the standalone
+post-commit verifier's. Only the compare-time half of that pair runs through the chunk's typed
+apply. Converting the preparation half needs the same writer-scoped transaction the seed needs —
+RPC stays outside it — so it lands with M1.8d's preparation/seed-lifetime design.
+
+The chunk seed is the boundary M1.8c deliberately leaves in place. `ChunkSeed::load` both reads
+its families and interns the identities resolution may name — ERC-20 rows, asset rows, users, and
+positions — so it is not a read pass: it writes on a `lock()`ed connection opened by the driver
+outside the writer's per-chunk transaction, and those interning statements are not rolled back by a
+chunk that later refuses. ADR-112 requires seeds to be scoped to the writer's transaction, and the
+plan forbids RPC inside a database transaction, so the fix is its own card (M1.8d): a typed seed
+transaction scoped to writer acquisition, with the reserve-fact RPC acquisition (already performed
+before the relational read) kept outside it, and the writer-acquisition lifetime settled at the
+same time. M1.8c therefore converts the commit-time apply surface only and claims nothing about
+the seed's transaction scope.
 
 Continuous sync is the only part of this record outside milestone one: D5 (exact one-block
 progress with bounded evidence), D6 (recovery evidence bounded by the finalized watermark), the

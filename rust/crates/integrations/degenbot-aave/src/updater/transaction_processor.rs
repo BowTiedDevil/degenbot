@@ -1,7 +1,7 @@
 //! The per-tx reduction glue — the bridge from parsed `Operation`s to
 //! [`CanonicalDelta`]s, each reduced against the chunk's [`ProjectionView`] and
 //! applied to it before the next operation reads (ADR-105 D4). Persistence is
-//! [`crate::run::apply_canonical_deltas_on_conn`].
+//! [`crate::run::apply_canonical_deltas`].
 //!
 //! # One rounding precedence
 //!
@@ -480,7 +480,7 @@ impl<'a> OperationReducer<'a> {
     /// into [`CanonicalDelta`]s (the enricher → reducer pipeline), advancing the
     /// chunk's projection view as it goes. Returns the transaction's ordered
     /// deltas for the orchestrator to persist via
-    /// [`crate::run::apply_canonical_deltas_on_conn`].
+    /// [`crate::run::apply_canonical_deltas`].
     ///
     /// The view is the chunk's forward-only projection read position: every delta
     /// is applied to it as it is reduced, so a later operation in this transaction

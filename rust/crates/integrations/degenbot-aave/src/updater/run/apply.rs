@@ -4,7 +4,7 @@
 //!
 //! # One write vocabulary, one transaction
 //!
-//! [`apply_canonical_deltas_on_conn`] is the chunk's only writer. It persists
+//! [`apply_canonical_deltas`] is the chunk's only writer. It persists
 //! [`CanonicalDelta`]s, each stating its exact chain position and the
 //! generation its reduction consumed, for the configuration and operation
 //! families alike. It performs no acquisition and no identity resolution:
@@ -13,9 +13,13 @@
 //! D7).
 
 use alloy::primitives::{I256, U256};
-use degenbot_db::{DegenbotDb, ScaledTokenPosition};
+use degenbot_db::sync::AaveChunkApply;
+#[cfg(test)]
+use degenbot_db::DegenbotDb;
+use degenbot_db::ScaledTokenPosition;
 #[cfg(test)]
 use rusqlite::params;
+#[cfg(test)]
 use rusqlite::Connection;
 
 use super::substrate::ChunkSubstrate;
@@ -104,8 +108,8 @@ impl CanonicalDeltaWriteReport {
     }
 }
 
-/// Apply one configuration effect to its `DegenbotDb::apply_*_on_conn` writer
-/// under the caller's `Transaction` (borrowed as a `&Connection`).
+/// Apply one configuration effect through the chunk's [`AaveChunkApply`] writer
+/// doors.
 ///
 /// `substrate` is the chunk-level cache: the per-effect substrate
 /// reads ride its prefetch + write-overlay, and EVERY cache-visible write
@@ -128,7 +132,7 @@ impl CanonicalDeltaWriteReport {
 /// the `Transaction` (rollback) on `Err`.
 #[expect(clippy::too_many_lines)]
 fn apply_configuration_effect(
-    conn: &Connection,
+    apply: &AaveChunkApply<'_>,
     event: &ConfigurationEffect,
     substrate: &mut ChunkSubstrate,
     report: &mut CanonicalDeltaWriteReport,
@@ -139,11 +143,7 @@ fn apply_configuration_effect(
                 asset_id,
                 config_bitmap,
             } => {
-                DegenbotDb::apply_collateral_configuration_changed_on_conn(
-                    conn,
-                    *asset_id,
-                    *config_bitmap,
-                )?;
+                apply.apply_collateral_configuration_changed(*asset_id, *config_bitmap)?;
                 report.collateral_configuration_changed += 1;
             }
             ConfigurationEffect::EModeCategoryAdded {
@@ -155,8 +155,7 @@ fn apply_configuration_effect(
                 price_source,
                 label,
             } => {
-                DegenbotDb::apply_e_mode_category_added_on_conn(
-                    conn,
+                apply.apply_e_mode_category_added(
                     *ev_market_id,
                     *category_id,
                     *ltv,
@@ -171,11 +170,7 @@ fn apply_configuration_effect(
                 asset_id,
                 new_category_id,
             } => {
-                DegenbotDb::apply_emode_asset_category_changed_on_conn(
-                    conn,
-                    *asset_id,
-                    *new_category_id,
-                )?;
+                apply.apply_emode_asset_category_changed(*asset_id, *new_category_id)?;
                 report.e_mode_asset_category_changed += 1;
             }
             ConfigurationEffect::AssetCollateralInEModeChanged {
@@ -183,8 +178,7 @@ fn apply_configuration_effect(
                 category_id,
                 is_collateral,
             } => {
-                DegenbotDb::apply_asset_collateral_in_emode_changed_on_conn(
-                    conn,
+                apply.apply_asset_collateral_in_emode_changed(
                     *asset_id,
                     *category_id,
                     *is_collateral,
@@ -196,22 +190,18 @@ fn apply_configuration_effect(
                 asset_id,
                 enabled,
             } => {
-                substrate.apply_reserve_used_as_collateral(conn, *user_id, *asset_id, *enabled)?;
+                substrate.apply_reserve_used_as_collateral(apply, *user_id, *asset_id, *enabled)?;
                 report.reserve_used_as_collateral += 1;
             }
             ConfigurationEffect::UserEModeSet { user_id, e_mode } => {
-                DegenbotDb::apply_user_e_mode_set_on_conn(conn, *user_id, *e_mode)?;
+                apply.apply_user_e_mode_set(*user_id, *e_mode)?;
                 report.user_e_mode_set += 1;
             }
             ConfigurationEffect::PriceOracleUpdated {
                 market_id: ev_market_id,
                 new_oracle_address,
             } => {
-                DegenbotDb::apply_price_oracle_updated_on_conn(
-                    conn,
-                    *ev_market_id,
-                    new_oracle_address,
-                )?;
+                apply.apply_price_oracle_updated(*ev_market_id, new_oracle_address)?;
                 // A mid-chunk PRICE_ORACLE INSERT (the coldboot gap) is a new
                 // contract row — cache it (a pre-existing row keeps its cached
                 // revision; the upsert only rewrites the address).
@@ -222,7 +212,7 @@ fn apply_configuration_effect(
                 asset_id,
                 source_address,
             } => {
-                DegenbotDb::apply_asset_source_updated_on_conn(conn, *asset_id, source_address)?;
+                apply.apply_asset_source_updated(*asset_id, source_address)?;
                 report.asset_source_updated += 1;
             }
             ConfigurationEffect::ReserveDataUpdated {
@@ -241,7 +231,7 @@ fn apply_configuration_effect(
                 // fires HERE: byte-parity with the single-row UPDATE's
                 // `updated == 0 → DbError::MissingRow` contract, so a bad id
                 // aborts the chunk at its event, not at the flush.
-                substrate.require_asset(conn, *asset_id)?;
+                substrate.require_asset(apply, *asset_id)?;
                 substrate.buffer_reserve_data_update(
                     *asset_id,
                     *liquidity_rate,
@@ -262,8 +252,7 @@ fn apply_configuration_effect(
                 price_source,
                 gho_link_token_id,
             } => {
-                let asset_row_id = DegenbotDb::apply_reserve_initialized_on_conn(
-                    conn,
+                let asset_row_id = apply.apply_reserve_initialized(
                     *ev_market_id,
                     *underlying_asset_id,
                     *a_token_id,
@@ -279,26 +268,21 @@ fn apply_configuration_effect(
                 // re-initialized reserve's OLD addresses must stop resolving,
                 // exactly as the SQL JOIN would). The GHO link wrote
                 // `aave_gho_tokens` — the cached GHO row is stale.
-                substrate.refresh_asset_row(conn, asset_row_id)?;
+                substrate.refresh_asset_row(apply, asset_row_id)?;
                 report.reserve_initialized += 1;
             }
             ConfigurationEffect::GhoDiscountPercentUpdated {
                 user_id,
                 new_discount_percent,
             } => {
-                DegenbotDb::apply_gho_discount_percent_updated_on_conn(
-                    conn,
-                    *user_id,
-                    *new_discount_percent,
-                )?;
+                apply.apply_gho_discount_percent_updated(*user_id, *new_discount_percent)?;
                 report.gho_discount_percent_updated += 1;
             }
             ConfigurationEffect::GhoDiscountRateStrategyUpdated {
                 gho_token_id,
                 new_strategy,
             } => {
-                DegenbotDb::apply_gho_discount_rate_strategy_updated_on_conn(
-                    conn,
+                apply.apply_gho_discount_rate_strategy_updated(
                     *gho_token_id,
                     new_strategy.as_deref(),
                 )?;
@@ -311,8 +295,7 @@ fn apply_configuration_effect(
                 gho_token_id,
                 new_discount_token,
             } => {
-                DegenbotDb::apply_gho_discount_token_updated_on_conn(
-                    conn,
+                apply.apply_gho_discount_token_updated(
                     *gho_token_id,
                     new_discount_token.as_deref(),
                 )?;
@@ -326,12 +309,7 @@ fn apply_configuration_effect(
                 to_user_id,
                 amount,
             } => {
-                DegenbotDb::apply_stk_aave_transfer_on_conn(
-                    conn,
-                    *from_user_id,
-                    *to_user_id,
-                    *amount,
-                )?;
+                apply.apply_stk_aave_transfer(*from_user_id, *to_user_id, *amount)?;
                 report.stk_aave_transfer += 1;
             }
             ConfigurationEffect::RewardsClaimed {
@@ -340,8 +318,7 @@ fn apply_configuration_effect(
                 claimer_id,
                 claimed_amount,
             } => {
-                DegenbotDb::apply_rewards_claimed_on_conn(
-                    conn,
+                apply.apply_rewards_claimed(
                     *user_id,
                     *reward_token_id,
                     *claimer_id,
@@ -357,8 +334,7 @@ fn apply_configuration_effect(
                 new_revision,
                 deprecated_gho_token_id,
             } => {
-                DegenbotDb::apply_upgraded_on_conn(
-                    conn,
+                apply.apply_upgraded(
                     *asset_id,
                     *is_a_token,
                     *new_revision,
@@ -376,8 +352,7 @@ fn apply_configuration_effect(
                 contract_name,
                 new_revision,
             } => {
-                DegenbotDb::apply_contract_revision_updated_on_conn(
-                    conn,
+                apply.apply_contract_revision_updated(
                     *ev_market_id,
                     contract_name,
                     *new_revision,
@@ -390,8 +365,7 @@ fn apply_configuration_effect(
                 old_address,
                 new_address,
             } => {
-                DegenbotDb::apply_pool_data_provider_updated_on_conn(
-                    conn,
+                apply.apply_pool_data_provider_updated(
                     *ev_market_id,
                     old_address.as_deref(),
                     new_address,
@@ -416,8 +390,7 @@ fn apply_configuration_effect(
                 // unconditional INSERT — parity with the Python which
                 // unconditional-appends them.
                 if name == "POOL" || name == "POOL_CONFIGURATOR" {
-                    let inserted = DegenbotDb::apply_contract_inserted_if_absent_on_conn(
-                        conn,
+                    let inserted = apply.apply_contract_inserted_if_absent(
                         *ev_market_id,
                         name,
                         address,
@@ -427,13 +400,7 @@ fn apply_configuration_effect(
                         substrate.record_contract_insert(*ev_market_id, name, *revision);
                     }
                 } else {
-                    DegenbotDb::apply_contract_inserted_on_conn(
-                        conn,
-                        *ev_market_id,
-                        name,
-                        address,
-                        *revision,
-                    )?;
+                    apply.apply_contract_inserted(*ev_market_id, name, address, *revision)?;
                     substrate.record_contract_insert(*ev_market_id, name, *revision);
                 }
                 report.contract_inserted += 1;
@@ -444,8 +411,7 @@ fn apply_configuration_effect(
                 old_address,
                 new_address,
             } => {
-                DegenbotDb::apply_contract_address_changed_on_conn(
-                    conn,
+                apply.apply_contract_address_changed(
                     *ev_market_id,
                     name,
                     old_address,
@@ -477,8 +443,8 @@ fn apply_configuration_effect(
 /// Returns [`degenbot_db::DbError`] on any apply failure; the caller drops the
 /// transaction (rollback) on `Err`.
 #[expect(clippy::too_many_lines)] // one mapping arm per effect, deliberately flat
-pub fn apply_canonical_deltas_on_conn(
-    conn: &Connection,
+pub fn apply_canonical_deltas(
+    apply: &AaveChunkApply<'_>,
     deltas: &[CanonicalDelta],
     substrate: &mut ChunkSubstrate,
 ) -> Result<CanonicalDeltaWriteReport, degenbot_db::DbError> {
@@ -491,13 +457,12 @@ pub fn apply_canonical_deltas_on_conn(
                 index,
             } => {
                 let (current_balance, current_index) = substrate.position_state_for_apply(
-                    conn,
+                    apply,
                     subject.position,
                     subject.position_id,
                 )?;
-                let (new_balance, new_last_index) =
-                    DegenbotDb::apply_scaled_token_balance_delta_with_current_on_conn(
-                        conn,
+                let (new_balance, new_last_index) = apply
+                    .apply_scaled_token_balance_delta_with_current(
                         subject.position,
                         subject.position_id,
                         current_balance,
@@ -520,13 +485,12 @@ pub fn apply_canonical_deltas_on_conn(
                 index,
             } => {
                 let (from_balance, from_index) = substrate.position_state_for_apply(
-                    conn,
+                    apply,
                     ScaledTokenPosition::Collateral,
                     from.position_id,
                 )?;
-                let (from_new_balance, from_new_last_index) =
-                    DegenbotDb::apply_scaled_token_balance_delta_with_current_on_conn(
-                        conn,
+                let (from_new_balance, from_new_last_index) = apply
+                    .apply_scaled_token_balance_delta_with_current(
                         ScaledTokenPosition::Collateral,
                         from.position_id,
                         from_balance,
@@ -542,13 +506,12 @@ pub fn apply_canonical_deltas_on_conn(
                 );
                 if let Some(to) = to {
                     let (to_balance, to_index) = substrate.position_state_for_apply(
-                        conn,
+                        apply,
                         ScaledTokenPosition::Collateral,
                         to.position_id,
                     )?;
-                    let (to_new_balance, to_new_last_index) =
-                        DegenbotDb::apply_scaled_token_balance_delta_with_current_on_conn(
-                            conn,
+                    let (to_new_balance, to_new_last_index) = apply
+                        .apply_scaled_token_balance_delta_with_current(
                             ScaledTokenPosition::Collateral,
                             to.position_id,
                             to_balance,
@@ -567,9 +530,8 @@ pub fn apply_canonical_deltas_on_conn(
             }
             DeltaEffect::DebtPositionReset { position_id, index } => {
                 let (_, current_index) =
-                    substrate.debt_position_state_for_reset(conn, *position_id)?;
-                let new_last_index = DegenbotDb::reset_debt_position_to_zero_with_current_on_conn(
-                    conn,
+                    substrate.debt_position_state_for_reset(apply, *position_id)?;
+                let new_last_index = apply.reset_debt_position_to_zero_with_current(
                     *position_id,
                     current_index,
                     *index,
@@ -586,22 +548,18 @@ pub fn apply_canonical_deltas_on_conn(
                 report.gho_refresh_discount += 1;
             }
             DeltaEffect::StkAaveBalanceObserved { user_id, balance } => {
-                DegenbotDb::set_user_stk_aave_balance_on_conn(conn, *user_id, *balance)?;
+                apply.set_user_stk_aave_balance(*user_id, *balance)?;
                 report.stk_aave_balance_observed += 1;
             }
             DeltaEffect::GhoDiscountRefreshed {
                 user_id,
                 gho_discount,
             } => {
-                DegenbotDb::apply_gho_discount_percent_updated_on_conn(
-                    conn,
-                    *user_id,
-                    *gho_discount,
-                )?;
+                apply.apply_gho_discount_percent_updated(*user_id, *gho_discount)?;
                 report.gho_discount_refreshed += 1;
             }
             DeltaEffect::Configuration(effect) => {
-                apply_configuration_effect(conn, effect, substrate, &mut report)?;
+                apply_configuration_effect(apply, effect, substrate, &mut report)?;
             }
         }
     }
@@ -678,9 +636,10 @@ mod tests {
         conn: &Connection,
         deltas: &[CanonicalDelta],
     ) -> Result<CanonicalDeltaWriteReport, degenbot_db::DbError> {
+        let apply = AaveChunkApply::fixture_over(conn);
         let mut substrate = ChunkSubstrate::lazy(0);
-        let report = apply_canonical_deltas_on_conn(conn, deltas, &mut substrate)?;
-        substrate.flush_reserve_data_updates(conn)?;
+        let report = apply_canonical_deltas(&apply, deltas, &mut substrate)?;
+        substrate.flush_reserve_data_updates(&apply)?;
         Ok(report)
     }
 
@@ -2509,7 +2468,9 @@ mod tests {
                 "the reserve exists the moment its event resolves"
             );
 
-            substrate.require_asset(&conn, reserve.asset_id).unwrap();
+            substrate
+                .require_asset(&AaveChunkApply::fixture_over(&conn), reserve.asset_id)
+                .unwrap();
 
             ConfigurationEffect::ReserveDataUpdated {
                 asset_id: reserve.asset_id,

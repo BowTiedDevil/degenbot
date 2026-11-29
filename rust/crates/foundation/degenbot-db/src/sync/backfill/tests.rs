@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use alloy::primitives::{B256, U256};
+use alloy::primitives::{B256, I256, U256};
 use degenbot_core::canonical_head::ChainAnchor;
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
@@ -281,8 +281,8 @@ fn the_relational_apply_shares_the_chunk_transaction() {
         .unwrap()
         .commit(
             &mut conn,
-            |transaction| {
-                apply_user(transaction, 1, 1);
+            |apply| {
+                apply_user(apply.fixture_connection(), 1, 1);
                 applied.set(true);
                 Ok(())
             },
@@ -635,8 +635,8 @@ fn a_failing_apply_rolls_back_the_relational_and_cursor_writes() {
         .unwrap()
         .commit(
             &mut conn,
-            |transaction| {
-                apply_user(transaction, 7, 1);
+            |apply| {
+                apply_user(apply.fixture_connection(), 7, 1);
                 Err(DbError::Decode("relational apply failed".to_string()))
             },
             1_400,
@@ -1031,8 +1031,9 @@ fn a_chain_move_during_the_apply_rolls_the_chunk_back() {
     let error = chunk
         .commit(
             &mut conn,
-            |transaction| {
-                transaction
+            |apply| {
+                apply
+                    .fixture_connection()
                     .execute("UPDATE aave_v3_markets SET chain_id = 5 WHERE id = 1", [])
                     .unwrap();
                 Ok(())
@@ -1060,8 +1061,9 @@ fn an_origin_move_during_the_apply_rolls_the_chunk_back() {
     let error = chunk
         .commit(
             &mut conn,
-            |transaction| {
-                transaction
+            |apply| {
+                apply
+                    .fixture_connection()
                     .execute(
                         "UPDATE aave_v3_markets SET cursor_origin = 'continuous' WHERE id = 1",
                         [],
@@ -1141,8 +1143,9 @@ fn a_registry_cursor_move_during_the_apply_rolls_the_chunk_back() {
     let error = chunk
         .commit(
             &mut conn,
-            |transaction| {
-                transaction
+            |apply| {
+                apply
+                    .fixture_connection()
                     .execute(
                         "UPDATE updater_run_registry SET cursor = 399, cursor_hash = ?1 \
                          WHERE projection_key = 'aave-market:1'",
@@ -1184,8 +1187,9 @@ fn a_run_identity_move_during_the_apply_rolls_the_chunk_back() {
     let error = chunk
         .commit(
             &mut conn,
-            |transaction| {
-                transaction
+            |apply| {
+                apply
+                    .fixture_connection()
                     .execute(
                         "UPDATE updater_run_registry SET run_id = 424242, writer_epoch = 424242 \
                          WHERE projection_key = 'aave-market:1'",
@@ -1224,8 +1228,8 @@ fn a_fence_replacement_during_the_apply_rolls_back_every_write() {
     let error = chunk
         .commit(
             &mut conn,
-            |transaction| {
-                apply_user(transaction, 3, 1);
+            |apply| {
+                apply_user(apply.fixture_connection(), 3, 1);
                 std::fs::remove_file(&path).unwrap();
                 std::fs::OpenOptions::new()
                     .create(true)
@@ -1289,8 +1293,9 @@ fn a_cursor_that_moves_during_the_apply_rolls_the_chunk_back() {
     let error = chunk
         .commit(
             &mut conn,
-            |transaction| {
-                transaction
+            |apply| {
+                apply
+                    .fixture_connection()
                     .execute(
                         "UPDATE aave_v3_markets SET last_update_block = 250 WHERE id = 1",
                         [],
@@ -1336,8 +1341,8 @@ fn a_typed_apply_refusal_keeps_its_own_error_and_rolls_the_chunk_back() {
         .unwrap()
         .commit_with(
             &mut conn,
-            |transaction| {
-                apply_user(transaction, 1, 1);
+            |apply| {
+                apply_user(apply.fixture_connection(), 1, 1);
                 Err(ProtocolRefusal::VerificationFailed(810))
             },
             1_200,
@@ -1396,6 +1401,186 @@ fn a_coordination_refusal_stays_a_sync_error_and_never_runs_the_apply() {
         "a moved cursor is the capability's own refusal, got {error:?}"
     );
     assert!(!applied.get(), "a stale chunk never reaches the apply");
+}
+
+/// The typed apply is the chunk's own view of its transaction: a write through
+/// one door is readable through another before the commit, and lands with it.
+#[test]
+fn a_typed_apply_reads_its_own_uncommitted_writes() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    conn.execute(
+        "INSERT INTO erc20_tokens (id, chain, address) VALUES (1, 1, '0xu1')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO aave_v3_assets \
+            (id, market_id, underlying_asset_id, a_token_id, a_token_revision, \
+             v_token_id, v_token_revision, liquidity_index, liquidity_rate, \
+             borrow_index, borrow_rate) \
+         VALUES (1, 1, 1, 1, 1, 1, 1, '0', '0', '1', '0')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO aave_v3_users (id, market_id, address, e_mode, gho_discount, \
+         stk_aave_balance, isolation_mode_collateral_asset_id, isolation_mode_debt) \
+         VALUES (1, 1, '0xuser', 0, 0, NULL, NULL, '0')",
+        [],
+    )
+    .unwrap();
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let read_back = Cell::new(None);
+
+    writer
+        .chunk(ChunkEvidence::new(linked(500), linked(510)))
+        .unwrap()
+        .commit(
+            &mut conn,
+            |apply| {
+                let position_id = apply.get_or_create_collateral_position(1, 1)?;
+                let (balance, last_index) = apply.apply_scaled_token_balance_delta_with_current(
+                    crate::schema::ScaledTokenPosition::Collateral,
+                    position_id,
+                    U256::ZERO,
+                    None,
+                    I256::try_from(500_u64).unwrap(),
+                    U256::from(7),
+                )?;
+                assert_eq!(balance, U256::from(500_u64));
+                assert_eq!(last_index, Some(U256::from(7)));
+                read_back.set(
+                    apply.position_state(
+                        crate::schema::ScaledTokenPosition::Collateral,
+                        position_id,
+                    )?,
+                );
+                Ok(())
+            },
+            1_100,
+        )
+        .unwrap();
+
+    assert_eq!(
+        read_back.take(),
+        Some((Some("500".to_string()), Some("7".to_string()))),
+        "a typed read sees the write its own apply just made"
+    );
+    let stored: (String, Option<String>) = conn
+        .query_row(
+            "SELECT balance, last_index FROM aave_v3_collateral_positions WHERE user_id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(stored, ("500".to_string(), Some("7".to_string())));
+}
+
+/// A typed door's own refusal is the protocol's, and it rolls the chunk's
+/// relational writes and cursor back together — including the writes the same
+/// apply already made successfully.
+#[test]
+fn a_typed_door_refusal_rolls_the_chunk_back_with_its_own_error() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let before = committed_state(&conn);
+
+    let error = writer
+        .chunk(ChunkEvidence::new(linked(600), linked(610)))
+        .unwrap()
+        .commit_with(
+            &mut conn,
+            |apply| {
+                let token = apply.get_or_create_erc20_token(1, "0xrolledback", None, None, None)?;
+                assert!(token > 0, "the apply's first typed write lands");
+                apply.apply_contract_revision_updated(1, "POOL", 2)
+            },
+            1_200,
+        )
+        .unwrap_err();
+
+    assert!(
+        matches!(error, BackfillCommitError::Apply(DbError::MissingRow(_))),
+        "the typed door's own refusal reaches the caller unchanged, got {error:?}"
+    );
+    assert_eq!(
+        committed_state(&conn),
+        before,
+        "a refused typed write leaves the cursor and the registry where they were"
+    );
+    let rolled_back: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM erc20_tokens WHERE address = '0xrolledback'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        rolled_back, 0,
+        "the apply's successful typed write rolls back with the refused one"
+    );
+    assert_eq!(writer.cursor().height(), None);
+}
+
+/// The verification read seam on the chunk's own transaction sees the rows the
+/// apply has written and not yet committed.
+#[test]
+fn the_typed_apply_serves_the_verification_reads_its_own_writes() {
+    let dir = TempDir::new().unwrap();
+    let (db, mut conn) = post_cutover(dir.path(), 1, None);
+    conn.execute(
+        "INSERT INTO aave_v3_users (id, market_id, address, e_mode, gho_discount, \
+         stk_aave_balance, isolation_mode_collateral_asset_id, isolation_mode_debt) \
+         VALUES (1, 1, '0xuser', 0, 0, NULL, NULL, '0')",
+        [],
+    )
+    .unwrap();
+    let registry = RunRegistry::new(&db).unwrap();
+    let mut writer = acquire(&mut conn, &registry, &db, 1, 1_000);
+    let observed = Cell::new(None);
+
+    writer
+        .chunk(ChunkEvidence::new(linked(700), linked(710)))
+        .unwrap()
+        .commit(
+            &mut conn,
+            |apply| {
+                let underlying =
+                    apply.get_or_create_erc20_token(1, "0xunderlying", None, None, None)?;
+                let a_token = apply.get_or_create_erc20_token(1, "0xatoken", None, None, None)?;
+                let v_token = apply.get_or_create_erc20_token(1, "0xvtoken", None, None, None)?;
+                apply
+                    .apply_reserve_initialized(1, underlying, a_token, 1, v_token, 1, None, None)?;
+                apply.get_or_create_collateral_position(1, 1)?;
+                let rows = apply.verification_position_rows(
+                    1,
+                    crate::schema::ScaledTokenPosition::Collateral,
+                    None,
+                )?;
+                observed.set(Some(
+                    rows.into_iter()
+                        .map(|row| (row.user_address, row.token_address, row.balance))
+                        .collect::<Vec<_>>(),
+                ));
+                Ok(())
+            },
+            1_100,
+        )
+        .unwrap();
+
+    assert_eq!(
+        observed.take(),
+        Some(vec![(
+            "0xuser".to_string(),
+            "0xatoken".to_string(),
+            "0".to_string()
+        )]),
+        "the verification read sees the chunk's uncommitted position row"
+    );
 }
 
 /// The typed commit form renders its halves as they are: a protocol refusal

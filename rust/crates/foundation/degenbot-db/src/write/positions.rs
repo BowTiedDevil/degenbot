@@ -4,6 +4,11 @@ use super::util::parse_decimal_u256;
 use super::{params, DbError, DegenbotDb, OptionalExtension, U256};
 use crate::schema::ScaledTokenPosition;
 
+/// A position row's stored `balance`/`last_index` columns, undecoded: the
+/// writer's chunk-apply probe answers the substrate, whose own refusal names the
+/// apply target it was asked for.
+pub type PositionStateColumns = (Option<String>, Option<String>);
+
 /// The post-apply context the discount refresh reads: the GHO debt position's
 /// `scaled_balance`/`last_index` (POST-apply — the `ScaledTokenMint`/`Burn` apply
 /// landed them) + the user's `address` + `stk_aave_balance`. Built by
@@ -432,4 +437,122 @@ impl DegenbotDb {
         ])?;
         Ok(new_last_index)
     }
+
+    /// A position's stored `balance`/`last_index` columns as the writer's
+    /// chunk-apply probe reads them, or `None` when the id has no row.
+    ///
+    /// The chunk substrate serves this probe from its write overlay first, so
+    /// the raw columns are returned undecoded: the overlay's own refusal names
+    /// the apply target it was asked for.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on a query failure.
+    pub fn lookup_position_state_raw_on_conn(
+        conn: &rusqlite::Connection,
+        position: ScaledTokenPosition,
+        position_id: i64,
+    ) -> Result<Option<PositionStateColumns>, DbError> {
+        let sql = format!(
+            "SELECT balance, last_index FROM {} WHERE id = ?1",
+            position.table()
+        );
+        let row: Option<(Option<String>, Option<String>)> = conn
+            .prepare_cached(&sql)?
+            .query_row(rusqlite::params![position_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        Ok(row)
+    }
+
+    /// The verification pass's position read: every
+    /// `aave_v3_{collateral,debt}_positions` row of `market_id` (optionally
+    /// limited to `user_addresses`), joined to its user address and to the
+    /// aToken or vToken address its reserve scales by.
+    ///
+    /// Columns are returned as stored: the verify pass decodes them, so a
+    /// malformed cell refuses the load there with the table, row, and column
+    /// its own error text names.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sqlite`] on a query failure.
+    pub fn verification_position_rows_on_conn(
+        conn: &rusqlite::Connection,
+        market_id: i64,
+        position: ScaledTokenPosition,
+        user_addresses: Option<&[alloy::primitives::Address]>,
+    ) -> Result<Vec<AaveVerificationPositionRow>, DbError> {
+        let token_col = match position {
+            ScaledTokenPosition::Collateral => "a_token_id",
+            ScaledTokenPosition::Debt => "v_token_id",
+        };
+        let table = position.table();
+        let (addr_clause, addr_strs) = user_address_filter(user_addresses);
+        let sql = format!(
+            "SELECT p.id, u.address, et.address, p.balance, p.last_index \
+             FROM {table} p \
+             JOIN aave_v3_users u ON u.id = p.user_id \
+             JOIN aave_v3_assets a ON a.id = p.asset_id \
+             JOIN erc20_tokens et ON et.id = a.{token_col} \
+             WHERE u.market_id = ?{addr_clause}"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let mut bind: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + addr_strs.len());
+        bind.push(&market_id);
+        for address in &addr_strs {
+            bind.push(address);
+        }
+        let rows = stmt.query_map(bind.as_slice(), |r| {
+            Ok(AaveVerificationPositionRow {
+                position_id: r.get(0)?,
+                user_address: r.get(1)?,
+                token_address: r.get(2)?,
+                balance: r.get(3)?,
+                last_index: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+}
+
+/// The optional user-address filter's SQL suffix and its lowercased bind values
+/// (the `aave_v3_users.address` column is stored checksummed, so the comparison
+/// lowercases both sides).
+pub(crate) fn user_address_filter(
+    user_addresses: Option<&[alloy::primitives::Address]>,
+) -> (String, Vec<String>) {
+    match user_addresses {
+        Some(addresses) if !addresses.is_empty() => {
+            let placeholders = vec!["?"; addresses.len()].join(", ");
+            let values: Vec<String> = addresses
+                .iter()
+                .map(|address| format!("{address:?}").to_lowercase())
+                .collect();
+            (format!(" AND LOWER(u.address) IN ({placeholders})"), values)
+        }
+        _ => (String::new(), Vec::new()),
+    }
+}
+
+/// One `aave_v3_{collateral,debt}_positions` row as the verification pass reads
+/// it: the row id, the owning user's address, the token address the reserve
+/// scales by, and the stored balance columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AaveVerificationPositionRow {
+    /// `aave_v3_{collateral,debt}_positions.id`.
+    pub position_id: i64,
+    /// The owning user's address (`aave_v3_users.address`).
+    pub user_address: String,
+    /// The aToken (collateral) / vToken (debt) address the position scales by.
+    pub token_address: String,
+    /// The stored `balance` column.
+    pub balance: String,
+    /// The stored `last_index` column, absent for a fresh position.
+    pub last_index: Option<String>,
 }

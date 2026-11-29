@@ -10,10 +10,10 @@ use alloy::primitives::{Address, B256};
 use alloy::rpc::types::Log;
 use degenbot_core::canonical_head::{ChainAnchor, TxRef};
 use degenbot_core::updater_telemetry::{UpdaterKind, UpdaterStage};
+use degenbot_db::sync::AaveChunkApply;
 use degenbot_db::DegenbotDb;
 use degenbot_rpc::chain_evidence::BlockReads;
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
-use rusqlite::Connection;
 
 use super::resolver::{ChunkResolution, ChunkResolver};
 use super::substrate::ChunkSubstrate;
@@ -183,15 +183,15 @@ pub(super) fn guard_terminal_transaction_identity(
 /// transaction, rolling the whole chunk back.
 #[hotpath::measure(label = "aave.apply.persist")]
 pub(super) fn persist_chunk(
-    conn: &Connection,
+    apply: &AaveChunkApply<'_>,
     resolution: &mut ChunkResolution,
     chain_id: i64,
 ) -> Result<ChunkCoreReport, RunError> {
     let apply_started = Instant::now();
     let mut substrate =
         std::mem::replace(&mut resolution.substrate, ChunkSubstrate::lazy(chain_id));
-    crate::run::apply_canonical_deltas_on_conn(conn, &resolution.deltas, &mut substrate)?;
-    substrate.flush_reserve_data_updates(conn)?;
+    crate::run::apply_canonical_deltas(apply, &resolution.deltas, &mut substrate)?;
+    substrate.flush_reserve_data_updates(apply)?;
     let apply_time = apply_started.elapsed();
     resolution.substrate = substrate;
     Ok(ChunkCoreReport {
@@ -556,7 +556,7 @@ impl ChunkStage<'_> {
             let touched: Vec<Address> = resolution.touched_user_addresses.iter().copied().collect();
             let positions = {
                 let read = self.db.lock();
-                crate::verify::load_verification_positions(&read, self.market_id, Some(&touched))?
+                crate::verify::load_verification_positions(&*read, self.market_id, Some(&touched))?
             };
             let truth = crate::verify::acquire_position_truth(
                 &BlockReads::at(provider, terminal),
@@ -583,7 +583,7 @@ impl ChunkStage<'_> {
             let rows = {
                 let read = self.db.lock();
                 crate::verify::load_verification_truth_rows(
-                    &read,
+                    &*read,
                     self.market_id,
                     self.chain_id,
                     None,
@@ -678,16 +678,17 @@ fn guard_terminal_evidence(terminal: ChainAnchor, logs: &[Log]) -> Result<(), Ru
 /// Compare the uncommitted rows the chunk just wrote against the chain truth
 /// resolution acquired, returning the verification stage time.
 ///
-/// The comparisons read the caller's transaction and issue no RPC, so a
-/// divergence is caught BEFORE the commit while the lock is held by nothing but
-/// SQL: the chunk rolls back and the cursor does not advance.
+/// The comparisons read the chunk's transaction through its typed apply and
+/// issue no RPC, so a divergence is caught BEFORE the commit while the lock is
+/// held by nothing but SQL: the chunk rolls back and the cursor does not
+/// advance.
 ///
 /// # Errors
 ///
 /// [`RunError::Verification`] / [`RunError::FullVerification`] carrying the
 /// divergences, and [`RunError::Db`] when a comparison cannot read its rows.
-pub(super) fn verify_chunk_on_conn(
-    conn: &Connection,
+pub(super) fn verify_chunk(
+    apply: &AaveChunkApply<'_>,
     report: &ChunkCoreReport,
     truths: &ChunkTruths,
     scope: ChunkScope,
@@ -703,7 +704,7 @@ pub(super) fn verify_chunk_on_conn(
         let touched: Vec<Address> = report.touched_user_addresses.iter().copied().collect();
         let verify_started = Instant::now();
         let positions =
-            crate::verify::load_verification_positions(conn, market_id, Some(&touched))?;
+            crate::verify::load_verification_positions(apply, market_id, Some(&touched))?;
         let divergences = crate::verify::compare_position_truth(&positions, truth, chunk_end);
         *verify_time += verify_started.elapsed();
         if !divergences.is_empty() {
@@ -716,7 +717,7 @@ pub(super) fn verify_chunk_on_conn(
     }
     if let Some(truth) = &truths.full {
         let verify_started = Instant::now();
-        let rows = crate::verify::load_verification_truth_rows(conn, market_id, chain_id, None)?;
+        let rows = crate::verify::load_verification_truth_rows(apply, market_id, chain_id, None)?;
         let divergences = crate::verify::compare_verification_truth(&rows, truth, chunk_end);
         *verify_time += verify_started.elapsed();
         if !divergences.is_empty() {
@@ -736,9 +737,12 @@ pub(super) fn verify_chunk_on_conn(
 ///
 /// [`RunError::Db`] on a write failure; the caller drops its transaction, so the
 /// whole chunk rolls back.
-pub(super) fn cleanup_zero_balances(conn: &Connection, market_id: i64) -> Result<(), RunError> {
+pub(super) fn cleanup_zero_balances(
+    apply: &AaveChunkApply<'_>,
+    market_id: i64,
+) -> Result<(), RunError> {
     hotpath::measure_block!("aave.apply.zero_balance_cleanup", {
-        DegenbotDb::delete_zero_balance_positions_on_conn(conn, market_id)
+        apply.delete_zero_balance_positions(market_id)
     })?;
     Ok(())
 }
@@ -753,19 +757,19 @@ pub(super) fn cleanup_zero_balances(conn: &Connection, market_id: i64) -> Result
 ///
 /// # Errors
 ///
-/// Every [`persist_chunk`], [`verify_chunk_on_conn`], and
+/// Every [`persist_chunk`], [`verify_chunk`], and
 /// [`cleanup_zero_balances`] refusal, and the chunk's core report.
 pub(super) fn apply_journal_free_chunk(
-    conn: &Connection,
+    apply: &AaveChunkApply<'_>,
     resolution: &mut ChunkResolution,
     truths: &ChunkTruths,
     scope: ChunkScope,
     verify_time: &mut Duration,
 ) -> Result<ChunkCoreReport, RunError> {
-    let mut report = persist_chunk(conn, resolution, scope.chain_id)?;
-    verify_chunk_on_conn(conn, &report, truths, scope, verify_time)?;
+    let mut report = persist_chunk(apply, resolution, scope.chain_id)?;
+    verify_chunk(apply, &report, truths, scope, verify_time)?;
     report.verify_time = *verify_time;
-    cleanup_zero_balances(conn, scope.market_id)?;
+    cleanup_zero_balances(apply, scope.market_id)?;
     Ok(report)
 }
 

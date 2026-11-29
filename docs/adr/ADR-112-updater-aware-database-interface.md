@@ -1,7 +1,7 @@
 # ADR-112: The database interface is updater-aware — typed read policies, domain doors, and runtime fences
 
-**Status: accepted (milestone-one scope implemented through M1.8b — M1.7a-M1.7k, M1.8a-M1.8b; the M1.8 remainder and M2 pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8b `NWK3OI`.) Extends
+**Status: accepted (milestone-one scope implemented through M1.8c — M1.7a-M1.7k, M1.8a-M1.8c; the M1.8 remainder and M2 pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8c `NU3EBA`.) Extends
 [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) (updater-owned writes, read-only opens) and
 [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup), records the read and runtime
 coordination half of [ADR-111](ADR-111-mode-scoped-updater-durability.md) (mode-scoped updater
@@ -111,16 +111,55 @@ cassettes, the SQL goldens, and the replay counters are unchanged. `compile_fail
 three doors that do not exist: minting the apply, borrowing the connection out of it, and rolling
 its transaction back.
 
+M1.8c typed the Aave chunk apply boundary. `BackfillChunkTx::commit` and `commit_with` hand the
+protocol's apply an `AaveChunkApply`, minted only after the chunk's fence reconciliation, its
+authoritative-cursor validation, and its registry mirror preflight, over the very transaction the
+capability then commits. The value has no constructor, no connection or transaction accessor, and no
+SQL text: its typed methods are the Aave chunk apply's asset, configuration, GHO, and position
+writes, the reads those writes key, and the verification pass's reads. Both the write bodies and the
+reads are the write substrate's own `_on_conn` bodies, relocated where a read had lived beside the
+verifier; no statement text or order changed. `apply_canonical_deltas`, the chunk's
+persist/verify/cleanup stages, and the substrate's commit-time reads now run over that value, so no
+production Aave chunk apply path calls the raw `_on_conn` writers or the verifier's raw loaders
+directly. The single transaction, the fence and registry ordering, the cursor-last write, the
+rollback, the protocol's own verification-divergence typing, the committed cassettes, the SQL
+goldens, the delta streams, and the replay counters are unchanged. `compile_fail` doctests pin the
+three doors that do not exist: minting the apply, borrowing the connection out of it, and rolling
+its transaction back.
+
 What remains of milestone one: the rest of **M1.8** deletes the raw production API
 (`lock()`, the `_on_conn` doors, and the writer/raw connection handles) and closes the
 milestone-one gates. The raw surface that is still live is named: the `_on_conn` read and write
 bodies themselves (the pool `upsert_*` / `compute_*` / `persist_*` helpers, the `fetch_*_on_conn`
-row reads, and the `sql-ledger` seed codecs), the read-only production readers still served by
-them (`degenbot_rs`'s per-pool update-state reads, `cli-core`'s pool inspection, and the
-verifier's tick reads), Aave's chunk surface — `BackfillChunkTx` still hands its apply a
-`&Connection` — and connection ownership in the runners, where `run_pool_backfill_on_db` and
-`run_aave_backfill_on_db` take a write-capable `DegenbotDb` and `lock()` it per chunk.
-Continuous sync is **M2** work.
+row reads, the Aave writers and loaders every typed door above delegates to, and the `sql-ledger`
+seed codecs), the read-only production readers still served by them (`degenbot_rs`'s per-pool
+update-state reads, `cli-core`'s pool inspection, and the verifier's tick reads), Aave's
+market-activation and reset substrate, its cold-boot contract bootstrap (which writes
+`apply_contract_inserted_if_absent_on_conn` inside a driver-owned transaction of its own), its
+chunk-start seed, its chunk-preparation verification loads (see below), the Python shell's
+standalone post-commit verifier and zero-balance cleanup, and connection ownership in the runners,
+where `run_pool_backfill_on_db` and `run_aave_backfill_on_db` take a write-capable `DegenbotDb`
+and `lock()` it per chunk. Continuous sync is **M2** work.
+
+The verification reads have two halves and only one of them is typed. `process.rs::acquire_truths`
+loads the verification positions and truth rows on `db.lock()` before the chunk's RPC acquisition —
+per-chunk preparation reads on the driver's own connection, not the standalone post-commit
+verifier's — while the compare-time half runs through the chunk's `AaveChunkApply` by way of
+`VerificationReads`. The preparation half converts with the same writer-scoped transaction the seed
+needs (RPC stays outside it), so it belongs to M1.8d's preparation/seed-lifetime design. The
+cold-boot contract bootstrap is separate work: `run/fetch.rs::bootstrap_pool_contracts` resolves
+`ProxyCreated` rows over RPC and writes them in its own transaction, which is the market
+bootstrap/lifecycle arm's typed door, not a chunk's.
+
+The Aave chunk seed is named as its own remaining boundary because it is not a read pass.
+`ChunkSeed::load` loads the chunk's market and identity families **and** interns every identity
+resolution may name (ERC-20, asset, user, and position rows), so its writes land on the driver's
+`lock()`ed connection outside the writer's per-chunk transaction and survive a chunk that later
+refuses. That is the seed this ADR's writer-transaction-scoped requirement targets, and it cannot
+be closed by widening the commit-time apply: the plan forbids RPC inside a database transaction,
+and the seed's reserve facts are acquired over RPC before its relational read. M1.8d owns the
+typed, writer-transaction-scoped seed transaction and the writer-acquisition lifetime it implies;
+M1.8c converts the commit-time apply surface only.
 
 The maintenance fence and the eligibility/status machinery are live decisions, not pending work:
 fencing exists today, and `ContinuousResetRequired` is a reachable status today. Only continuous
@@ -574,7 +613,7 @@ and index row move at the implementing card.
 | ADR-052 **D4** | `database heal` and `database cutover` remain the explicit repair entry points, now under `MaintenanceGuard` | "`database upgrade` becomes a dead subcommand": reversed. The verb is the explicit upgrade path, and the pointed error text plus the Python retired-command error path are deleted. Effective at **M1.1**. |
 | ADR-052 **D1**, **D3**, **D5**, **D7** | Unaffected: explicit heal-at-open, the migration mechanism choice, the released-schema fixture matrix, and the completed SQLAlchemy retirement note stand | — |
 | [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) **D5** | Pool `ExchangeTable.last_update_block` advances only over a complete `PoolCreated` range | The Aave numeric mirror is not a D5 `ExchangeTable` claim: it is paired with `cursor_origin` and a terminal resume anchor (ADR-111 D3), and continuous progress uses the exact branch cursor. |
-| ADR-070 **D6** | Updaters remain the only writers of projection state through the migration | "Updaters are the sole writers" as a universal claim: a `MetadataWriter` is a legitimate non-updater writer class for token metadata. Effective at **M1.6**; the raw production API is deleted at **M1.8**. |
+| ADR-070 **D6** | Updaters remain the only writers of projection state through the migration | "Updaters are the sole writers" as a universal claim: a `MetadataWriter` is a legitimate non-updater writer class for token metadata. Effective at **M1.6**; the raw production API is deleted at **M1.8**, typed one protocol surface at a time (pool chunk apply at **M1.8b**, Aave chunk apply at **M1.8c**). |
 | ADR-070 **D7** | The engine still never opens the database for writing | "The shell opens the write-capable handle for `attach_construction_io`": construction receives a metadata-only capability instead, so no write-capable handle exists to open. Effective at **M1.6**. |
 | ADR-070 **D8** | The holder-never-unlinks invariant — every opener flocks the same inode, and a held `flock` is never unlinked — extended to every fence file; kernel-released locks leave no stale lock | The heal-specific lock file identity `<db>.heal.lock`: heal joins the global `.maintenance.lock` fence. D8's blocking-wait-then-no-op healer semantics are replaced by participant exclusion with a typed refusal naming the blocking registered participants; the second healer is refused, not queued. Fence recreation and missing files become `FenceCompromised` rather than assumed impossible. Effective at **M1.7**: the maintenance and backup guards landed at M1.7b, which also moved ADR-070's status line and index row; the PyO3 row reads landed at M1.7f; the typed fixture capabilities landed at M1.7i-M1.7j; and the `generate_evm_oracle_captures` and facade `updater_replay_bench` conversions landed at M1.7k. |
 | ADR-070 **D1**, **D2**, **D3**, **D4** | Unaffected as build-level and read-side fences: the `writer` feature gate, the owner set, `query_only=on` reads (strengthened: reader handles are physically query-only), and path-only schema init | — |

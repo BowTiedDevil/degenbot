@@ -29,7 +29,7 @@ pub use activate::{
     fetch_activation_metadata_at, ActivatedMarket, ActivationMetadata, ActivationMetadataError,
     ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
 };
-pub use apply::{apply_canonical_deltas_on_conn, CanonicalDeltaWriteReport};
+pub use apply::{apply_canonical_deltas, CanonicalDeltaWriteReport};
 pub use backfill::{run_aave_backfill_on_db, AaveBackfillReport, BackfillSpec};
 pub use evidence::EvidenceAcquisitionError;
 pub use reset::{reset_aave_market, MarketReset, MarketResetFacts};

@@ -18,7 +18,9 @@
 //! - [`backfill`] is the typed atomic chunk capability over that substrate: one
 //!   market's fence and run, and one transaction per chunk combining the
 //!   protocol's relational apply with the authoritative cursor, the registry
-//!   mirror, and the fence reconciliation (ADR-111 D3/D4).
+//!   mirror, and the fence reconciliation (ADR-111 D3/D4). The apply is the
+//!   chunk's own [`AaveChunkApply`] — typed asset, configuration, GHO and
+//!   position doors over that transaction and nothing else.
 //! - [`pool_backfill`] is the same capability across one chain's exchanges: one
 //!   sorted multi-scope guard, one run admitting every scope, and one
 //!   transaction per chunk combining the driver's relational apply with every
@@ -47,8 +49,8 @@ pub mod pool_backfill;
 pub mod registry;
 
 pub use backfill::{
-    BackfillChunkTx, BackfillCommitError, BackfillWriter, ChunkEvidence, CommittedChunk,
-    MarketCursor,
+    AaveChunkApply, BackfillChunkTx, BackfillCommitError, BackfillWriter, ChunkEvidence,
+    CommittedChunk, MarketCursor,
 };
 pub use error::{ChunkRefusal, CursorMove, SyncError};
 pub use fence::{

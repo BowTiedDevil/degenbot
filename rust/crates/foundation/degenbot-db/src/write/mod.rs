@@ -178,6 +178,7 @@ mod purge_tests;
 mod tests;
 
 pub use aave::*;
+pub use gho::{AaveGhoDiscountHolderRow, AaveStkAaveHolderRow};
 pub use positions::*;
 pub use purge::*;
 
