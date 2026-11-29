@@ -1,34 +1,25 @@
 //! The driver's activation stage: `activate_aave_market` /
-//! `deactivate_aave_market` + the one-transaction market-seed substrate fns.
+//! `deactivate_aave_market` — the chain metadata a market's lifecycle states,
+//! mapped onto the database's typed lifecycle capability.
+//!
+//! The substrate those operations write (the market row, the address-provider
+//! contract row, the GHO token rows, the cold-boot cursor triple) belongs to
+//! [`degenbot_db::aave_lifecycle::AaveLifecycleWriter`], which owns the write
+//! connection and the database's exclusive maintenance hold. This stage resolves
+//! the chain's facts and nothing else: no transaction, no SQL, no connection.
 
 use std::path::Path;
 
 use alloy::primitives::Address;
 use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_core::runtime::get_runtime;
-use degenbot_db::{DbError, DegenbotDb};
+use degenbot_db::aave_lifecycle::{AaveActivationSeed, AaveLifecycleWriter};
+use degenbot_db::DbError;
 use degenbot_rpc::chain_evidence::{resolve_terminal_anchor, BlockReads};
 use degenbot_rpc::provider::AlloyProvider;
 use degenbot_rpc::read_evidence::ReadEvidence;
-use rusqlite::Connection;
 
 use super::RunError;
-#[cfg(test)]
-use rusqlite::params;
-
-// ── Market activation / deactivation ─────────────────────────────
-//
-// The one-time market-activation path. These substrate fns seed the
-// `aave_v3_markets` row + the `POOL_ADDRESS_PROVIDER` contract row + the GHO
-// `erc20_tokens` row (with caller-supplied metadata) + a bare `aave_gho_tokens`
-// row (token_id only; the discount columns are filled later by the GHO-config
-// apply fns). Pure SQL — NO RPC. The orchestrator `activate_aave_market`
-// (below) does the RPC fetches (`getMarketId()` + ERC20 metadata) then calls
-// `activate_aave_market_on_conn` in ONE transaction.
-//
-// Idempotent: re-activating an existing market sets `active = true` + does
-// NOT insert duplicate contract / GHO rows: activation flips `market.active`
-// on an existing market instead.
 
 /// The block the Aave V3 Ethereum mainnet `PoolAddressProvider` was deployed
 /// (TX `0x75fb6e6b…`). The activation path stamps `last_update_block` to the
@@ -39,150 +30,6 @@ use rusqlite::params;
 /// A market reset rewinds `last_update_block` to this same block, which is what
 /// makes the following update run take the cold-boot path.
 pub const ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK: i64 = 16_291_070;
-
-/// Seed (or re-activate) an Aave V3 market in ONE transaction.
-///
-/// - If the market `(chain_id, market_name)` already exists: set `active =
-///   true` (no duplicate contract / GHO rows).
-/// - If new: INSERT `aave_v3_markets` (`active = true`, `last_update_block =
-///   bootstrap_block`), then INSERT the `POOL_ADDRESS_PROVIDER` contract row
-///   (idempotent), then get-or-create the GHO `erc20_tokens` row (with
-///   metadata `name`/`symbol`/`decimals`), then INSERT a bare
-///   `aave_gho_tokens` row referencing it (if absent).
-///
-/// Returns the market `id`. Pure substrate — NO RPC. The orchestrator
-/// [`activate_aave_market`] fetches the market name + GHO metadata via RPC
-/// then calls this; the market-reset capability
-/// ([`reset_aave_market`](super::reset::reset_aave_market)) reuses that same
-/// fetch, then calls this on its transaction.
-///
-/// # Errors
-///
-/// Returns [`DbError`] on a `SQLite` query failure.
-#[expect(clippy::too_many_arguments)]
-pub fn activate_aave_market_on_conn(
-    conn: &Connection,
-    chain_id: i64,
-    market_name: &str,
-    pool_address_provider: &str,
-    gho_token_address: &str,
-    gho_name: Option<&str>,
-    gho_symbol: Option<&str>,
-    gho_decimals: Option<i64>,
-    bootstrap_block: i64,
-) -> Result<i64, DbError> {
-    use rusqlite::OptionalExtension;
-
-    let existing: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM aave_v3_markets WHERE chain_id = ?1 AND name = ?2",
-            rusqlite::params![chain_id, market_name],
-            |row| row.get(0),
-        )
-        .optional()?;
-
-    if let Some(id) = existing {
-        conn.execute(
-            "UPDATE aave_v3_markets SET active = 1 WHERE id = ?1",
-            rusqlite::params![id],
-        )?;
-
-        // COMPLETE the row: the auto-registration seam
-        // (`DegenbotDb::register_aave_market`) adds supported markets as
-        // inactive BARE rows (no contract/GHO substrate, NULL stamp), so the
-        // re-activation path must ensure the same substrate the fresh-seed
-        // path writes — else an activated bare row reaches the chunk loop
-        // without its FK parents and with a NULL bootstrap stamp
-        // (`NeedsBootstrap`).
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
-            conn,
-            id,
-            "POOL_ADDRESS_PROVIDER",
-            pool_address_provider,
-            None,
-        )?;
-        let _gho_token_id = DegenbotDb::get_or_create_erc20_token_on_conn(
-            conn,
-            chain_id,
-            gho_token_address,
-            gho_name,
-            gho_symbol,
-            gho_decimals,
-        )?;
-        DegenbotDb::get_or_create_gho_token_on_conn(conn, chain_id, gho_token_address)?;
-
-        // Stamp the bootstrap block ONLY when the row is still bare — an
-        // already-bootstrapped market keeps its committed cursor (re-running
-        // `aave activate` must never rewind `last_update_block`). Completing a
-        // bare row also establishes the cold-boot cursor triple, so the freshly
-        // activated market is usable by the forward driver instead of inheriting
-        // the schema's migration-safe `unknown` origin.
-        let stamp: Option<i64> = conn.query_row(
-            "SELECT last_update_block FROM aave_v3_markets WHERE id = ?1",
-            rusqlite::params![id],
-            |row| row.get::<_, Option<i64>>(0),
-        )?;
-        if stamp.is_none() {
-            DegenbotDb::set_market_cold_boot_cursor_on_conn(conn, id, bootstrap_block)?;
-        }
-        Ok(id)
-    } else {
-        conn.execute(
-            "INSERT INTO aave_v3_markets \
-                 (chain_id, name, active, last_update_block, last_update_block_hash, \
-                  cursor_origin) \
-                 VALUES (?1, ?2, 1, ?3, NULL, 'cold_boot')",
-            rusqlite::params![chain_id, market_name, bootstrap_block],
-        )?;
-        let market_id = conn.last_insert_rowid();
-
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
-            conn,
-            market_id,
-            "POOL_ADDRESS_PROVIDER",
-            pool_address_provider,
-            None,
-        )?;
-
-        // Seed the GHO erc20 row WITH metadata (the orchestrator RPC-
-        // fetched it). Must precede the gho-token row (FK).
-        let _gho_token_id = DegenbotDb::get_or_create_erc20_token_on_conn(
-            conn,
-            chain_id,
-            gho_token_address,
-            gho_name,
-            gho_symbol,
-            gho_decimals,
-        )?;
-        // Bare `aave_gho_tokens` row (token_id only). `v_token_id` /
-        // discount columns are filled later by the GHO-config apply fns.
-        DegenbotDb::get_or_create_gho_token_on_conn(conn, chain_id, gho_token_address)?;
-        Ok(market_id)
-    }
-}
-
-/// Set `active = false` for `market_id` in ONE transaction. The deactivation
-/// path — pure substrate, NO RPC.
-///
-/// # Errors
-///
-/// Returns [`DbError::MissingRow`] if `market_id` doesn't exist, or
-/// [`DbError::Sqlite`] on a query failure.
-pub(crate) fn deactivate_aave_market_on_conn(
-    conn: &Connection,
-    market_id: i64,
-) -> Result<(), DbError> {
-    let updated = conn.execute(
-        "UPDATE aave_v3_markets SET active = 0 WHERE id = ?1",
-        rusqlite::params![market_id],
-    )?;
-    if updated == 0 {
-        return Err(DbError::MissingRow(format!(
-            "aave_v3_markets id={market_id} (deactivate target)"
-        )));
-    }
-    Ok(())
-}
 
 /// The result of a successful [`activate_aave_market`] call.
 #[derive(Debug, Clone)]
@@ -202,9 +49,10 @@ pub struct ActivatedMarket {
 /// RPC fetches (`getMarketId()` on the pool address provider + the GHO
 /// token's `name()`/`symbol()`/`decimals()`), then ONE transaction seeds the
 /// `aave_v3_markets` row (+ the `POOL_ADDRESS_PROVIDER` contract + the GHO
-/// `erc20_tokens` + `aave_gho_tokens` rows) via [`activate_aave_market_on_conn`].
-/// Idempotent: re-activating an existing market sets `active = true` + inserts
-/// no duplicate rows.
+/// `erc20_tokens` + `aave_gho_tokens` rows) through
+/// [`AaveLifecycleWriter::activate`], which owns the write connection and the
+/// database's exclusive maintenance hold. Idempotent: re-activating an existing
+/// market sets `active = true` + inserts no duplicate rows.
 ///
 /// A standalone Rust consumer (`cargo add degenbot`) can activate a market
 /// without Python: this fn owns the market-seeding write path.
@@ -222,8 +70,10 @@ pub struct ActivatedMarket {
 ///
 /// # Errors
 ///
-/// Returns [`RunError::Provider`] on an RPC failure or [`RunError::Db`] on a
-/// DB failure.
+/// Returns [`RunError::Provider`] on an RPC failure, or [`RunError::Db`] on a DB
+/// failure — including [`DbError::MaintenanceHeld`] while a participant (a run,
+/// a held read, a read session, a metadata write, a backup) or another
+/// maintenance operation holds the database's fence.
 ///
 /// # Shared runtime
 ///
@@ -240,7 +90,7 @@ pub fn activate_aave_market(
     gho_token_address: &str,
     provider: &AlloyProvider,
 ) -> Result<ActivatedMarket, RunError> {
-    let (db, _state) = DegenbotDb::open_for_writes(database_path)?;
+    let writer = AaveLifecycleWriter::open(database_path)?;
 
     let ap_address: Address = pool_address_provider.parse().map_err(|_| {
         RunError::Db(DbError::Decode(format!(
@@ -252,26 +102,46 @@ pub fn activate_aave_market(
             "invalid gho_token_address: {gho_token_address}"
         )))
     })?;
+    let chain = u64::try_from(chain_id).map_err(|_| {
+        RunError::Db(DbError::Decode(format!(
+            "chain id {chain_id} is not a chain identifier"
+        )))
+    })?;
 
-    // The ONE `get_runtime().block_on` — the RPC steps are `.await`s inside
-    // the driver future, not sequential ad-hoc `block_on`s.
-    get_runtime().block_on(activate_aave_market_rpc(
-        &db,
+    // The ONE `get_runtime().block_on`: the metadata read runs before the
+    // seed transaction opens, so no chain read is held across the DB write.
+    let metadata = get_runtime().block_on(fetch_activation_metadata(
+        provider,
+        chain,
+        &ap_address,
+        &gho_address,
+    ))?;
+
+    let activated = writer.activate(&AaveActivationSeed {
         chain_id,
+        market_name: &metadata.market_name,
         pool_address_provider,
         gho_token_address,
-        provider,
-        ap_address,
-        gho_address,
-    ))
+        gho_name: metadata.gho_name.as_deref(),
+        gho_symbol: metadata.gho_symbol.as_deref(),
+        gho_decimals: Some(metadata.gho_decimals),
+        bootstrap_block: ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
+    })?;
+
+    Ok(ActivatedMarket {
+        market_id: activated.market_id,
+        market_name: metadata.market_name,
+        created: activated.created,
+    })
 }
 
 /// The RPC-fetched metadata one market activation seeds from: the on-chain
 /// market name plus the GHO token's `name()` / `symbol()` / `decimals()`.
 ///
 /// Public so a caller that resolves its own anchor (the cassette recorder) can
-/// fetch the same facts at it through [`fetch_activation_metadata_at`] and hand
-/// them to [`activate_aave_market_on_conn`] itself.
+/// fetch the same facts at it through [`fetch_activation_metadata_at`] and state
+/// them as its own
+/// [`AaveActivationSeed`][degenbot_db::aave_lifecycle::AaveActivationSeed].
 #[derive(Debug, Clone)]
 pub struct ActivationMetadata {
     /// The on-chain `getMarketId()` return (e.g. `"Aave Ethereum Market"`).
@@ -443,70 +313,6 @@ fn required_gho_decimals(evidence: ReadEvidence<u64>, address: &Address) -> Resu
     }
 }
 
-/// The RPC half of [`activate_aave_market`] — the ONE future under
-/// `get_runtime().block_on`. The DB seed transaction runs synchronously at
-/// the end (no `.await` while the `db.lock()` guard is held — no
-/// `await_holding_lock` exposure).
-///
-/// # Errors
-///
-/// See [`activate_aave_market`].
-async fn activate_aave_market_rpc(
-    db: &DegenbotDb,
-    chain_id: i64,
-    pool_address_provider: &str,
-    gho_token_address: &str,
-    provider: &AlloyProvider,
-    ap_address: Address,
-    gho_address: Address,
-) -> Result<ActivatedMarket, RunError> {
-    // 1-2. RPC: the market name plus the GHO token metadata at ONE exact head
-    //      anchor (the same fetch the market-reset module's re-seed uses).
-    let chain = u64::try_from(chain_id).map_err(|_| {
-        RunError::Db(DbError::Decode(format!(
-            "chain id {chain_id} is not a chain identifier"
-        )))
-    })?;
-    let metadata = fetch_activation_metadata(provider, chain, &ap_address, &gho_address).await?;
-
-    // 3. ONE transaction: seed/activate the market + contract + GHO rows.
-    let (market_id, created) = {
-        use rusqlite::OptionalExtension;
-        let mut guard = db.lock();
-        let tx = guard.transaction().map_err(DbError::from)?;
-        // Detect re-activation BEFORE the substrate fn (it returns the same id
-        // either way; we report `created` for the caller).
-        let existed = tx
-            .query_row(
-                "SELECT 1 FROM aave_v3_markets WHERE chain_id = ?1 AND name = ?2",
-                rusqlite::params![chain_id, metadata.market_name.as_str()],
-                |_| Ok(()),
-            )
-            .optional()
-            .map_err(DbError::from)?
-            .is_some();
-        let id = activate_aave_market_on_conn(
-            &tx,
-            chain_id,
-            &metadata.market_name,
-            pool_address_provider,
-            gho_token_address,
-            metadata.gho_name.as_deref(),
-            metadata.gho_symbol.as_deref(),
-            Some(metadata.gho_decimals),
-            ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
-        )?;
-        tx.commit().map_err(DbError::from)?;
-        (id, !existed)
-    };
-
-    Ok(ActivatedMarket {
-        market_id,
-        market_name: metadata.market_name,
-        created,
-    })
-}
-
 /// RPC-fetch `getMarketId()` on the `PoolAddressProvider` (a dynamic `string`
 /// return), decoded through the shared string-answer decoder
 /// (`degenbot_rpc::erc20::decode_string_return` — the strict dynamic form
@@ -562,19 +368,16 @@ async fn fetch_market_id(reads: &BlockReads<'_>, ap_address: &Address) -> Result
 /// # Errors
 ///
 /// Returns [`RunError::MarketNotFound`] if `market_id` doesn't exist, or
-/// [`RunError::Db`] on a DB failure.
+/// [`RunError::Db`] on a DB failure — including [`DbError::MaintenanceHeld`]
+/// while a participant or another maintenance operation holds the database's
+/// fence.
 pub fn deactivate_aave_market(database_path: &Path, market_id: i64) -> Result<(), RunError> {
-    let (db, _state) = DegenbotDb::open_for_writes(database_path)?;
-    {
-        let mut guard = db.lock();
-        let tx = guard.transaction().map_err(DbError::from)?;
-        deactivate_aave_market_on_conn(&tx, market_id).map_err(|e| match e {
+    AaveLifecycleWriter::open(database_path)?
+        .deactivate(market_id)
+        .map_err(|error| match error {
             DbError::MissingRow(_) => RunError::MarketNotFound(market_id),
             other => RunError::Db(other),
-        })?;
-        tx.commit().map_err(DbError::from)?;
-    }
-    Ok(())
+        })
 }
 
 #[cfg(test)]
@@ -583,6 +386,8 @@ mod tests {
     use super::*;
 
     use alloy::primitives::{keccak256, Bytes};
+    use degenbot_db::DegenbotDb;
+    use rusqlite::Connection;
 
     use crate::updater::test_chain::{
         Answer, ScriptedChain, CHAIN_ID, HEAD_HASH, HEAD_NUMBER, HEAD_PARENT,
@@ -1106,295 +911,5 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM aave_gho_tokens", [], |row| row.get(0))
             .expect("the GHO table exists");
         assert_eq!(gho_rows, 0, "a refused activation writes no GHO row");
-    }
-
-    // ── Market activation substrate ──────────────────────────────
-
-    /// A fresh in-memory writeable DB with NO pre-seeded market (the
-    /// activation path seeds it from scratch).
-    fn fresh_db_empty() -> DegenbotDb {
-        DegenbotDb::open_in_memory_for_writes().unwrap().0
-    }
-
-    #[test]
-    fn activate_completes_a_bare_pre_registered_market() {
-        // The auto-registration seam (`register_aave_market`) adds supported
-        // markets as INACTIVE, BARE rows (no contract/GHO substrate, NULL
-        // stamp). Activation must COMPLETE such a row: flip it active, ensure
-        // the POOL_ADDRESS_PROVIDER + GHO rows, and — the critical part —
-        // stamp the bootstrap block only when the row has none (a row that an
-        // earlier bootstrap already stamped keeps its stamp; re-running
-        // activate must never rewind `last_update_block`).
-        let db = fresh_db_empty();
-        let pool_ap = "0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e";
-        let gho_addr = "0x40D16FC0246aD3160Ccc09B8D0D3A2cD28aE6C2f";
-
-        // The bare pre-registered row (the auto-registration shape).
-        let market_id = db
-            .register_aave_market(1, "Aave Ethereum Market")
-            .unwrap()
-            .0;
-
-        {
-            let mut guard = db.lock();
-            let tx = guard.transaction().unwrap();
-            let id = activate_aave_market_on_conn(
-                &tx,
-                1,
-                "Aave Ethereum Market",
-                pool_ap,
-                gho_addr,
-                Some("GHO Token"),
-                Some("GHO"),
-                Some(18),
-                16_291_070,
-            )
-            .unwrap();
-            assert_eq!(id, market_id, "activation reuses the registered row");
-            tx.commit().unwrap();
-        }
-
-        let conn = db.lock();
-        let (active, stamp): (bool, Option<i64>) = conn
-            .query_row(
-                "SELECT active, last_update_block FROM aave_v3_markets WHERE id = ?1",
-                params![market_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert!(active);
-        assert_eq!(
-            stamp,
-            Some(16_291_070),
-            "a bare row gains its bootstrap stamp on activation"
-        );
-
-        // The substrate the bare row lacked is now in place.
-        let n_contracts: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM aave_v3_contracts \
-                 WHERE market_id = ?1 AND name = 'POOL_ADDRESS_PROVIDER' AND address = ?2",
-                params![market_id, pool_ap],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(n_contracts, 1);
-        let n_gho: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM aave_gho_tokens \
-                 WHERE token_id IN (SELECT id FROM erc20_tokens WHERE address = ?1)",
-                params![gho_addr],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(n_gho, 1);
-    }
-
-    #[test]
-    fn activate_aave_market_on_conn_seeds_market_contract_gho_token() {
-        let db = fresh_db_empty();
-        let pool_ap = "0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e";
-        let gho_addr = "0x40D16FC0246aD3160Ccc09B8D0D3A2cD28aE6C2f";
-
-        let market_id = {
-            let mut guard = db.lock();
-            let tx = guard.transaction().unwrap();
-            let id = activate_aave_market_on_conn(
-                &tx,
-                1,
-                "Aave Ethereum Market",
-                pool_ap,
-                gho_addr,
-                Some("GHO Token"),
-                Some("GHO"),
-                Some(18),
-                16_291_070,
-            )
-            .unwrap();
-            tx.commit().unwrap();
-            id
-        };
-
-        let conn = db.lock();
-        // Market row: active + stamped.
-        let (name, active, stamp): (String, bool, Option<i64>) = conn
-            .query_row(
-                "SELECT name, active, last_update_block FROM aave_v3_markets WHERE id = ?1",
-                params![market_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(name, "Aave Ethereum Market");
-        assert!(active);
-        assert_eq!(stamp, Some(16_291_070));
-
-        // POOL_ADDRESS_PROVIDER contract row.
-        let n_contracts: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM aave_v3_contracts \
-                 WHERE market_id = ?1 AND name = 'POOL_ADDRESS_PROVIDER' AND address = ?2",
-                params![market_id, pool_ap],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(n_contracts, 1);
-
-        // GHO erc20 token row with metadata.
-        let (sym, dec): (String, i64) = conn
-            .query_row(
-                "SELECT symbol, decimals FROM erc20_tokens \
-                 WHERE chain = 1 AND address = ?1",
-                params![gho_addr],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap();
-        assert_eq!(sym, "GHO");
-        assert_eq!(dec, 18);
-
-        // aave_gho_tokens row referencing the GHO erc20 token.
-        let n_gho: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM aave_gho_tokens g \
-                 JOIN erc20_tokens e ON e.id = g.token_id \
-                 WHERE e.chain = 1 AND e.address = ?1",
-                params![gho_addr],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(n_gho, 1);
-    }
-
-    #[test]
-    fn activate_aave_market_on_conn_reactivates_existing_market_idempotently() {
-        let db = fresh_db_empty();
-        let pool_ap = "0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e";
-        let gho_addr = "0x40D16FC0246aD3160Ccc09B8D0D3A2cD28aE6C2f";
-
-        let first_id = {
-            let mut guard = db.lock();
-            let tx = guard.transaction().unwrap();
-            let id = activate_aave_market_on_conn(
-                &tx,
-                1,
-                "Aave Ethereum Market",
-                pool_ap,
-                gho_addr,
-                Some("GHO Token"),
-                Some("GHO"),
-                Some(18),
-                16_291_070,
-            )
-            .unwrap();
-            tx.commit().unwrap();
-            id
-        };
-
-        // Deactivate to prove re-activation flips active back to true.
-        {
-            let mut guard = db.lock();
-            let tx = guard.transaction().unwrap();
-            deactivate_aave_market_on_conn(&tx, first_id).unwrap();
-            tx.commit().unwrap();
-        }
-
-        // Second activation: market exists → set active=true, no dup rows.
-        let second_id = {
-            let mut guard = db.lock();
-            let tx = guard.transaction().unwrap();
-            let id = activate_aave_market_on_conn(
-                &tx,
-                1,
-                "Aave Ethereum Market",
-                pool_ap,
-                gho_addr,
-                Some("GHO Token"),
-                Some("GHO"),
-                Some(18),
-                16_291_070,
-            )
-            .unwrap();
-            tx.commit().unwrap();
-            id
-        };
-        assert_eq!(
-            first_id, second_id,
-            "re-activation returns the same market_id"
-        );
-
-        let conn = db.lock();
-        let active: bool = conn
-            .query_row(
-                "SELECT active FROM aave_v3_markets WHERE id = ?1",
-                params![first_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(active, "re-activation sets active=true");
-
-        // No duplicate contract rows.
-        let n_contracts: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM aave_v3_contracts \
-                 WHERE market_id = ?1 AND name = 'POOL_ADDRESS_PROVIDER'",
-                params![first_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(n_contracts, 1);
-
-        // No duplicate gho token rows.
-        let n_gho: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM aave_gho_tokens g \
-                 JOIN erc20_tokens e ON e.id = g.token_id \
-                 WHERE e.chain = 1 AND e.address = ?1",
-                params![gho_addr],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(n_gho, 1);
-    }
-
-    #[test]
-    fn deactivate_aave_market_on_conn_sets_active_false() {
-        let db = fresh_db_empty();
-        let pool_ap = "0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e";
-        let gho_addr = "0x40D16FC0246aD3160Ccc09B8D0D3A2cD28aE6C2f";
-
-        let market_id = {
-            let mut guard = db.lock();
-            let tx = guard.transaction().unwrap();
-            let id = activate_aave_market_on_conn(
-                &tx,
-                1,
-                "Aave Ethereum Market",
-                pool_ap,
-                gho_addr,
-                Some("GHO Token"),
-                Some("GHO"),
-                Some(18),
-                16_291_070,
-            )
-            .unwrap();
-            tx.commit().unwrap();
-            id
-        };
-
-        {
-            let mut guard = db.lock();
-            let tx = guard.transaction().unwrap();
-            deactivate_aave_market_on_conn(&tx, market_id).unwrap();
-            tx.commit().unwrap();
-        }
-
-        let conn = db.lock();
-        let active: bool = conn
-            .query_row(
-                "SELECT active FROM aave_v3_markets WHERE id = ?1",
-                params![market_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(!active, "deactivate sets active=false");
     }
 }

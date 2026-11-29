@@ -51,6 +51,13 @@
 //! connection, shared maintenance participation, and a single token-metadata
 //! update, with no general write door over it (see [`metadata`]).
 //!
+//! [`aave_lifecycle::AaveLifecycleWriter`] is the market-lifecycle capability
+//! inside it: one private write connection under the EXCLUSIVE maintenance hold,
+//! exposing typed target lookup, activation, deactivation, and the whole reset
+//! composition (purge, cold-boot rewind, re-seed, read-back) as single
+//! transactions rather than a connection or transaction a caller could write
+//! through (see [`aave_lifecycle`]).
+//!
 //! [`aave_seed::AaveSeedWriter`] is the FIXTURE capability, compiled only under
 //! `sql-ledger`: one participant-guarded write handle that seeds the synthetic
 //! Aave market a recorded capture replays against and is the replay-seed codec's
@@ -59,6 +66,10 @@
 //! transaction escaping (see [`aave_seed`]).
 
 pub mod aave;
+/// The Aave market-lifecycle capability; see [`aave_lifecycle`] and this
+/// crate's writer-fence section (ADR-070).
+#[cfg(any(test, feature = "writer"))]
+pub mod aave_lifecycle;
 /// The fixture-only synthetic Aave seed capability; see [`aave_seed`] for the
 /// `sql-ledger` gate and the one-transaction seed contract.
 #[cfg(feature = "sql-ledger")]
@@ -101,6 +112,11 @@ pub mod write;
 
 pub use aave::{
     AaveCollateralPositionRecord, AaveDebtPositionRecord, AaveGhoAsset, AaveUserRecord,
+};
+#[cfg(any(test, feature = "writer"))]
+pub use aave_lifecycle::{
+    AaveActivationSeed, AaveLifecycleWriter, AaveMarketActivated, AaveMarketReset,
+    AaveMarketResetFacts,
 };
 pub use backup::{BackupGuard, BackupProgress, BackupReport};
 pub use connection::DegenbotDb;

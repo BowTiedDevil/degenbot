@@ -1,7 +1,7 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.8d — M1.7a-M1.7k, M1.8a-M1.8d; the M1.8 remainder and M2 pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8d `XTDDL3`.) Builds on
+**Status: accepted (milestone-one scope implemented through M1.8e — M1.7a-M1.7k, M1.8a-M1.8e; the M1.8 remainder and M2 pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8e `F6MQ22`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
@@ -116,21 +116,36 @@ guard can cross a chain read, and an empty chunk still opens no window at all. T
 keeps its meaning: a seed that refuses rolls its own identities back, and a seed that commits
 leaves only inert identities that a chunk later refusing does not remove (ADR-105 D4).
 
+M1.8e retired the market-lifecycle transactions. `activate_aave_market`,
+`deactivate_aave_market`, and `reset_aave_market` now go through
+`degenbot_db::aave_lifecycle::AaveLifecycleWriter`, which owns a private write connection and the
+EXCLUSIVE maintenance hold and exposes deep operations only: a typed market-target read, `activate`
+over a typed seed, `deactivate`, and the whole reset — purge, cold-boot rewind, re-seed, and the
+read-back facts — as ONE transaction. The market-existence check, the substrate writes, and the
+reset's read-back moved into the database crate; Aave keeps the chain-metadata read (the market name
+and the GHO token's metadata) and maps it onto the typed seed. Activation and reset fetch their
+metadata before the transaction opens, so no chain read is held across the write, and an unknown
+reset id refuses before any RPC — the orders M1.7 and M1.8d already required. The activation seed's
+one-transaction body is the only raw entry left, gated to the fixture lane (`sql-ledger`,
+`fixture-seed`) because a recorded capture's synthetic market must write its substrate inside its
+own seed transaction.
+
 What remains of milestone one: the rest of **M1.8** deletes the raw production API — the `_on_conn`
 bodies, `lock()`, and the write-capable handles — and closes the milestone-one gates. Aave's
-remainder is explicit: market activation and reset still write through their own `_on_conn`
-substrate, the cold-boot contract bootstrap still opens its own driver-owned transaction (see
-below), the runners still own a write-capable handle and `lock()` it per chunk and per preparation
-window, the standalone post-commit verifier and the Python shell's zero-balance cleanup still read
-through raw connections, and the raw helper bodies the typed doors delegate to are inventoried
-rather than deleted.
+remainder is explicit: the cold-boot contract bootstrap still opens its own driver-owned
+transaction (see below), the runners still own a write-capable handle and `lock()` it per chunk and
+per preparation window, the standalone post-commit verifier and the Python shell's zero-balance
+cleanup still read through raw connections, and the raw helper bodies the typed doors delegate to
+are inventoried rather than deleted (the lifecycle writer delegates to the same `_on_conn` purge
+and contract/token/substrate writers).
 
 One preparation-time surface stays outside both capabilities and is named rather than folded into
 them: `run/fetch.rs::bootstrap_pool_contracts` resolves the cold-boot `ProxyCreated` rows over RPC
 and then writes them with `apply_contract_inserted_if_absent_on_conn` inside a transaction the
-driver opens itself, so that bootstrap write is a market-bootstrap/lifecycle concern — the
-activation arm's typed lifecycle work, not a chunk's preparation or commit. Converting it is that
-arm's card; nothing about M1.8d's preparation window implies its withdrawal.
+driver opens itself. That write is a bootstrap concern of its own, not a chunk's preparation or
+commit and not the lifecycle capability's: M1.8e typed the market lifecycle and deliberately left
+`bootstrap_pool_contracts` where it is, so the cold-boot resolution keeps the driver-owned
+transaction this record names.
 
 Continuous sync is the only part of this record outside milestone one: D5 (exact one-block
 progress with bounded evidence), D6 (recovery evidence bounded by the finalized watermark), the

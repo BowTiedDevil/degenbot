@@ -10,8 +10,9 @@
 //! none of the bootstrap's requests.
 #![expect(clippy::unwrap_used, clippy::panic)]
 
-use degenbot_aave::updater::{activate_aave_market_on_conn, AaveBackfillReport, RunError};
+use degenbot_aave::updater::{AaveBackfillReport, RunError};
 use degenbot_aave::ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK;
+use degenbot_db::aave_lifecycle::{seed_market_activation_on_conn, AaveActivationSeed};
 use degenbot_db::sql_ledger::dump_tables_golden_json;
 use degenbot_db::sync::StopReason;
 use degenbot_db::{DbError, DegenbotDb};
@@ -63,16 +64,18 @@ fn fresh_activated() -> (FixtureDb, i64) {
     let db = FixtureDb::create("fresh-activated.db");
     let market_id = {
         let conn = db.lock();
-        crate::activate_aave_market_on_conn(
+        seed_market_activation_on_conn(
             &conn,
-            CHAIN_ID,
-            MARKET_NAME,
-            POOL_ADDRESS_PROVIDER,
-            GHO,
-            Some("Gho Token"),
-            Some("GHO"),
-            Some(18),
-            ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
+            &AaveActivationSeed {
+                chain_id: CHAIN_ID,
+                market_name: MARKET_NAME,
+                pool_address_provider: POOL_ADDRESS_PROVIDER,
+                gho_token_address: GHO,
+                gho_name: Some("Gho Token"),
+                gho_symbol: Some("GHO"),
+                gho_decimals: Some(18),
+                bootstrap_block: ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
+            },
         )
         .unwrap()
     };
@@ -175,34 +178,30 @@ fn populated() -> (FixtureDb, i64) {
 }
 
 /// The reset contract the CLI arm drives: the purge (rewinding the cursor to
-/// the bootstrap block) followed by the activate seam's one-transaction
-/// completion — the exact two primitives `aave reset` composes.
+/// the bootstrap block) and the activation completion in ONE transaction — what
+/// [`AaveLifecycleWriter::reset`][degenbot_db::aave_lifecycle::AaveLifecycleWriter::reset]
+/// composes.
 fn reset_market(db: &DegenbotDb, market_id: i64) {
-    {
-        let mut guard = db.lock();
-        let tx = guard.transaction().unwrap();
-        DegenbotDb::reset_aave_market_on_conn(&tx, market_id, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK)
-            .unwrap();
-        tx.commit().unwrap();
-    }
-    {
-        let mut guard = db.lock();
-        let tx = guard.transaction().unwrap();
-        let id = activate_aave_market_on_conn(
-            &tx,
-            CHAIN_ID,
-            MARKET_NAME,
-            POOL_ADDRESS_PROVIDER,
-            GHO,
-            None,
-            None,
-            None,
-            ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
-        )
+    let mut guard = db.lock();
+    let tx = guard.transaction().unwrap();
+    DegenbotDb::reset_aave_market_on_conn(&tx, market_id, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK)
         .unwrap();
-        tx.commit().unwrap();
-        assert_eq!(id, market_id, "the completion reuses the purged market row");
-    }
+    let id = seed_market_activation_on_conn(
+        &tx,
+        &AaveActivationSeed {
+            chain_id: CHAIN_ID,
+            market_name: MARKET_NAME,
+            pool_address_provider: POOL_ADDRESS_PROVIDER,
+            gho_token_address: GHO,
+            gho_name: None,
+            gho_symbol: None,
+            gho_decimals: None,
+            bootstrap_block: ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
+        },
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(id, market_id, "the completion reuses the purged market row");
 }
 
 fn dump(db: &DegenbotDb) -> String {

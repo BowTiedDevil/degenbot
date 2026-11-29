@@ -15,8 +15,9 @@
 //! [`DegenbotDb`] plus one shared [`ParticipantGuard`] for its lifetime and hands
 //! out neither: [`AaveCassetteSeedWriter::seed`] is ONE transaction over typed
 //! seed values — the production activation substrate
-//! ([`activate_aave_market_on_conn`], the same fn `activate_aave_market` calls)
-//! plus the fixture warm boot — so no partial synthetic state is ever visible and
+//! ([`seed_market_activation_on_conn`], the same body
+//! [`AaveLifecycleWriter::activate`][degenbot_db::aave_lifecycle::AaveLifecycleWriter::activate]
+//! owns) plus the fixture warm boot — so no partial synthetic state is ever visible and
 //! a seed that fails part-way leaves the database exactly as it found it. No
 //! `&Connection`, `&mut Connection`, `lock()`, transaction, SQL text, or generic
 //! execute closure crosses this API.
@@ -55,14 +56,13 @@
 use std::path::{Path, PathBuf};
 
 use alloy::primitives::Address;
+use degenbot_db::aave_lifecycle::{seed_market_activation_on_conn, AaveActivationSeed};
 use degenbot_db::aave_seed::{
     AaveContractSeed, AaveForwardClaim, AaveForwardCursor, AaveReserveSeed,
 };
 use degenbot_db::maintenance::{MaintenanceGuard, ParticipantGuard};
 use degenbot_db::{DbError, DegenbotDb};
 use rusqlite::{params, Connection, OptionalExtension};
-
-use crate::updater::activate_aave_market_on_conn;
 
 /// State the market's `Forward` resume claim — the numeric range end, its
 /// terminal hash, and the origin — in one statement, the triple shape the
@@ -216,16 +216,18 @@ impl AaveCassetteSeedWriter {
         }
         let mut connection = self.handle.lock();
         let transaction = connection.transaction()?;
-        let market_id = activate_aave_market_on_conn(
+        let market_id = seed_market_activation_on_conn(
             &transaction,
-            seed.chain_id,
-            seed.market.name,
-            &seed.market.address_provider.to_checksum(None),
-            &seed.market.gho.to_checksum(None),
-            seed.market.gho_name,
-            seed.market.gho_symbol,
-            seed.market.gho_decimals,
-            seed.market.bootstrap_block,
+            &AaveActivationSeed {
+                chain_id: seed.chain_id,
+                market_name: seed.market.name,
+                pool_address_provider: &seed.market.address_provider.to_checksum(None),
+                gho_token_address: &seed.market.gho.to_checksum(None),
+                gho_name: seed.market.gho_name,
+                gho_symbol: seed.market.gho_symbol,
+                gho_decimals: seed.market.gho_decimals,
+                bootstrap_block: seed.market.bootstrap_block,
+            },
         )?;
         for contract in &seed.contracts {
             DegenbotDb::apply_contract_inserted_if_absent_on_conn(

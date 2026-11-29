@@ -18,7 +18,7 @@
 //!
 //! An auto-registered Aave row is BARE (no `POOL_ADDRESS_PROVIDER` / GHO
 //! substrate, NULL `last_update_block`); `aave activate` completes it (see
-//! `degenbot_aave::activate_aave_market_on_conn`). An auto-registered
+//! `degenbot_db::aave_lifecycle::AaveLifecycleWriter::activate`). An auto-registered
 //! exchange row is complete by construction (registry factory/deployer
 //! identity; the V4 singleton's `pool_managers` row comes with it).
 

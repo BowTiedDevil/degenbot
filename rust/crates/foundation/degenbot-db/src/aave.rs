@@ -684,7 +684,19 @@ impl DegenbotDb {
         &self,
         market_id: i64,
     ) -> Result<Option<crate::rows::AaveV3MarketRow>, DbError> {
-        let conn = self.lock();
+        Self::fetch_aave_market_row_on_conn(&self.lock(), market_id)
+    }
+
+    /// The `&Connection`-bound variant of [`Self::fetch_aave_market_row`],
+    /// shared with the market-lifecycle capability's typed target lookup.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError`] on a `SQLite` query failure.
+    pub fn fetch_aave_market_row_on_conn(
+        conn: &Connection,
+        market_id: i64,
+    ) -> Result<Option<crate::rows::AaveV3MarketRow>, DbError> {
         let mut stmt = conn.prepare(
             "SELECT id, chain_id, name, active, last_update_block \
              FROM aave_v3_markets WHERE id = ?1",

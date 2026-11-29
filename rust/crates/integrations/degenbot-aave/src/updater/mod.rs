@@ -54,12 +54,11 @@ pub use protocol_events::{
 };
 pub use revision::{gho_discount_retired, scaled_amount_flooring, RevisionChange, RevisionRange};
 pub use run::{
-    activate_aave_market, activate_aave_market_on_conn, apply_canonical_deltas,
-    deactivate_aave_market, fetch_activation_metadata_at, reset_aave_market,
-    run_aave_backfill_on_db, AaveBackfillReport, AaveChunkProgress, ActivatedMarket,
-    ActivationMetadata, ActivationMetadataError, BackfillSpec, CanonicalDeltaWriteReport,
-    EvidenceAcquisitionError, MarketReset, MarketResetFacts, NoProgress, ProgressSink, RunError,
-    VerifyPolicy, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
+    activate_aave_market, apply_canonical_deltas, deactivate_aave_market,
+    fetch_activation_metadata_at, reset_aave_market, run_aave_backfill_on_db, AaveBackfillReport,
+    AaveChunkProgress, ActivatedMarket, ActivationMetadata, ActivationMetadataError, BackfillSpec,
+    CanonicalDeltaWriteReport, EvidenceAcquisitionError, MarketReset, MarketResetFacts, NoProgress,
+    ProgressSink, RunError, VerifyPolicy, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
 };
 pub use transaction_processor::ProcessTxError;
 pub use verify::VerificationEvidenceError;

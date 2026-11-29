@@ -1017,10 +1017,10 @@ fn a_successful_run_whose_terminal_write_fails_is_not_a_success() {
         "no terminal record could be written"
     );
 }
-/// A freshly activated market: created through the production path
-/// (`create_new_database` then `activate_aave_market_on_conn`), stamped at the
-/// deployment block with a cold-boot origin and no hash, then advanced by the live
-/// driver from the deployment block itself.
+/// A freshly activated market: created through the production activation
+/// substrate (`create_new_database` then the lifecycle capability's seed body),
+/// stamped at the deployment block with a cold-boot origin and no hash, then
+/// advanced by the live driver from the deployment block itself.
 #[test]
 fn a_fresh_activation_is_a_cold_boot_the_live_run_advances() {
     let dir = TempDir::new().unwrap();
@@ -1030,16 +1030,18 @@ fn a_fresh_activation_is_a_cold_boot_the_live_run_advances() {
     let gho = Address::repeat_byte(0x77);
     {
         let conn = db.lock();
-        let market_id = crate::activate_aave_market_on_conn(
+        let market_id = degenbot_db::aave_lifecycle::seed_market_activation_on_conn(
             &conn,
-            CHAIN,
-            "market",
-            &address_to_checksum_string(&ADDRESS_PROVIDER),
-            &address_to_checksum_string(&gho),
-            None,
-            None,
-            None,
-            i64::try_from(DEPLOY_BLOCK - 1).unwrap(),
+            &degenbot_db::aave_lifecycle::AaveActivationSeed {
+                chain_id: CHAIN,
+                market_name: "market",
+                pool_address_provider: &address_to_checksum_string(&ADDRESS_PROVIDER),
+                gho_token_address: &address_to_checksum_string(&gho),
+                gho_name: None,
+                gho_symbol: None,
+                gho_decimals: None,
+                bootstrap_block: i64::try_from(DEPLOY_BLOCK - 1).unwrap(),
+            },
         )
         .unwrap();
         assert_eq!(market_id, MARKET_ID);

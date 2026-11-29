@@ -183,9 +183,14 @@ pub use degenbot_abi as abi;
 /// provider the shell builds; the driver takes the market's projection fence
 /// and reports an `aave::AaveBackfillReport`. No outer fence wraps it: that
 /// advisory path IS the run's exclusion, so a nested acquisition refuses
-/// itself. `aave::reset_aave_market` is the maintenance arm — it owns the
-/// database's exclusive global maintenance fence, which excludes every active
-/// run, preview, and reader, so it needs no second fence.
+/// itself. The market lifecycle is the maintenance arm:
+/// `aave::activate_aave_market`, `aave::deactivate_aave_market`, and
+/// `aave::reset_aave_market` write through
+/// `db::aave_lifecycle::AaveLifecycleWriter`, which owns the database's
+/// exclusive global maintenance fence. That hold excludes every active run,
+/// preview, and reader, so none of them needs a second fence, and each commits
+/// its whole seed (or purge and re-seed) in one transaction after the chain
+/// metadata read it states.
 pub use degenbot_aave as aave;
 
 /// Anvil fork lifecycle and development RPC support (isolated `anvil` binary

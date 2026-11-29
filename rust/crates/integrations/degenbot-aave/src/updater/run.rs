@@ -27,9 +27,8 @@ pub mod seed;
 pub mod substrate;
 
 pub use activate::{
-    activate_aave_market, activate_aave_market_on_conn, deactivate_aave_market,
-    fetch_activation_metadata_at, ActivatedMarket, ActivationMetadata, ActivationMetadataError,
-    ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
+    activate_aave_market, deactivate_aave_market, fetch_activation_metadata_at, ActivatedMarket,
+    ActivationMetadata, ActivationMetadataError, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
 };
 pub use apply::{apply_canonical_deltas, CanonicalDeltaWriteReport};
 pub use backfill::{run_aave_backfill_on_db, AaveBackfillReport, BackfillSpec};

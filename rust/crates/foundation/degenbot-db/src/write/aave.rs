@@ -824,7 +824,7 @@ impl DegenbotDb {
         /// reset` + the `pool update` / `aave update` arms): the operator then
         /// flips it active with `aave activate`, which COMPLETES the row (the
         /// contract/GHO substrate + the bootstrap stamp) in
-        /// `degenbot_aave::activate_aave_market_on_conn`.
+        /// [`crate::aave_lifecycle::AaveLifecycleWriter::activate`].
         ///
         /// Returns `(market_id, created)` — `created` is `false` when the row
         /// pre-existed (idempotent no-op).

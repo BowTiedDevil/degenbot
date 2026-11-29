@@ -8,9 +8,10 @@
 //! - [`ParticipantGuard`] is a SHARED hold — read sessions, held reads,
 //!   metadata writers, projection writers, and backups hold it for their
 //!   lifetime, and it excludes maintenance only.
-//! - [`MaintenanceGuard`] is the EXCLUSIVE hold — reset, heal, compact,
-//!   cutover, upgrade, and updater clearing hold it, and it excludes every
-//!   participant. The four file operations take one by type
+//! - [`MaintenanceGuard`] is the EXCLUSIVE hold — market activation,
+//!   deactivation, and reset ([`crate::aave_lifecycle::AaveLifecycleWriter`]),
+//!   heal, compact, cutover, upgrade, and updater clearing hold it, and it
+//!   excludes every participant. The four file operations take one by type
 //!   ([`crate::ops::compact_database`],
 //!   [`crate::ops::convert_alembic_to_rust_owned`],
 //!   [`crate::heal::heal_database`], [`crate::ops::upgrade_database`]), so the
