@@ -1,7 +1,7 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.8k — M1.7a-M1.7k, M1.8a-M1.8k; M1.8l/m/n and M2 pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8k `UVCV2X`.) Builds on
+**Status: accepted (milestone-one scope implemented through M1.8l — M1.7a-M1.7k, M1.8a-M1.8l; M1.8m/n and M2 pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8l `ZNRH72`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
@@ -134,10 +134,9 @@ What remains of milestone one: the rest of **M1.8** deletes the raw production A
 bodies, `lock()`, and the write-capable handles — and closes the milestone-one gates. That
 remainder is explicit, surface by surface:
 
-- The READ-ONLY production readers still served by raw connections: `degenbot_rs`'s
-  per-pool update-state doors and Aave's operational digest / market / position reads.
-- The maintenance path: `cli-core`'s clear-updater acknowledgement (the clear record written
-  under the held maintenance fence).
+- The READ-ONLY production readers still served by raw connections: `degenbot_rs`'s per-pool
+  update-state doors, the bot session's address-keyed `AavePositionObserver`, and the
+  supported-registration write seam `cli-core` runs beside its exchange and market upserts.
 - The raw helper bodies the typed doors delegate to (the pool handle's read doors among them),
   inventoried rather than deleted — the lifecycle writer delegates to the same `_on_conn` purge
   and contract/token/substrate writers.
@@ -147,10 +146,11 @@ the run's handle and the Aave chunk's pre-commit comparison reads through its pr
 and its apply, both already converted. Neither is the standalone work on either family: the Aave
 post-commit verifier reads through `AaveVerificationTx`, and its post-run zero-balance cleanup runs
 `AaveUpdaterDb::cleanup_zero_balance_positions` on the write handle (M1.8i); the CLI/Python pool
-verifier reads through `PoolDiagnosticTx` (M1.8j) and the strategy's connector roster reads through
-`PoolChainReadSession::connector_roster` (M1.8k). What remains is M1.8l (ergo `ZNRH72`, Aave's
-operational and maintenance reads), M1.8m (`G3X7HA`, raw production door retirement and the
-milestone-one close), and M1.8n (`KOYESD`, the acceptance rehearsal).
+verifier reads through `PoolDiagnosticTx` (M1.8j), the strategy's connector roster reads through
+`PoolChainReadSession::connector_roster` (M1.8k), and the console's Aave operational reads and its
+guarded clear read through `aave_diagnostics` and `RunRegistry::acknowledge_updater` (M1.8l). What
+remains is M1.8m (`G3X7HA`, raw production door retirement and the milestone-one close) and M1.8n
+(`KOYESD`, the acceptance rehearsal).
 
 M1.8f converted the cold-boot contract bootstrap. `run/fetch.rs::bootstrap_pool_contracts` still
 resolves the `ProxyCreated` roles over RPC — the current-row read, the address-provider log fetch,
@@ -251,6 +251,24 @@ behavior is otherwise unchanged: the empty-roster refusal, the chain filter, the
 and their fail-closed probe, the V4 hook exclusion with its loaded/excluded/skipped counters, and
 the unsupported-family keys all answer as they did, and no cassette, golden, or replay counter
 byte changes.
+
+M1.8l typed Aave's operational and maintenance reads, the last console path that reached the raw
+read substrate or a raw connection. `degenbot_db::aave_diagnostics` answers the market lookup, the
+active-market worklist, a purge plan (the market row the natural key named and the counts a purge
+of that row removes), a completed-market digest, and one account's positions, each inside ONE read
+transaction the door opens and rolls back itself, so the console's
+`aave deactivate`, `aave update`, `aave reset`, `aave digest`, and `aave position show` arms open
+one read-only `AaveUpdaterDb` and name no lock, connection, `_on_conn` read, or
+`digest_for(Connection)`. `RunRegistry::acknowledge_updater` owns the guarded clear: the
+exclusive maintenance hold first — so no participant can race it — then the write open, the record
+read under that hold, and the expected-version compare-and-swap acknowledgement, which keeps
+D10's three fence cases, the `clear_ack` pinning, and every exit disposition (`75`
+`RecordChanged`, `69` a missing record) exactly as they were while removing the last console
+step that opened a write database and took its connection. Its refusals stay staged: the fence
+and the open are the database's, the record's own read and acknowledgement are coordination's, so
+no refusal changes family by having been reached through one operation. No `Observation` is acquired, no
+provider is built, no chain read moves, and the digest bytes, purge counts, position rows, and
+RPC order and count are unchanged: only the frame around those statements moved.
 
 Continuous sync is the only part of this record outside milestone one: D5 (exact one-block
 progress with bounded evidence), D6 (recovery evidence bounded by the finalized watermark), the

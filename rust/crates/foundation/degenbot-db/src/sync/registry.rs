@@ -13,6 +13,8 @@ use crate::sync::lifecycle::{
     ContinuousEligibility, CursorOrigin, DeclaredClear, Health, Lifecycle, Machine, Mode,
     PendingAction, RecordOrigin, StopReason, TerminalDisposition,
 };
+#[cfg(any(test, feature = "writer"))]
+use crate::{connection::DegenbotDb, error::DbError};
 
 /// A heartbeat older than this reports `Stale` health. The interval is an
 /// operator-tunable default, not an ADR invariant (ADR-112 D7).
@@ -78,6 +80,58 @@ pub struct ClearAck {
     pub predecessor_run_id: Option<u64>,
     /// The origin of the record that was acknowledged.
     pub record_origin: RecordOrigin,
+}
+
+/// One acknowledged updater record: the clearance a guarded clear wrote, the
+/// projection it cleared, and the fence it validated, recreated, or re-recorded.
+#[cfg(any(test, feature = "writer"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdaterClear {
+    projection: ProjectionId,
+    acknowledgement: ClearAck,
+    fence: FenceIdentity,
+}
+
+#[cfg(any(test, feature = "writer"))]
+impl UpdaterClear {
+    /// The projection whose record was acknowledged.
+    #[must_use]
+    pub const fn projection(&self) -> &ProjectionId {
+        &self.projection
+    }
+
+    /// The stored acknowledgement: the `record_version` it pins, the reason, the
+    /// predecessor identity, and the origin of the record it cleared.
+    #[must_use]
+    pub const fn acknowledgement(&self) -> &ClearAck {
+        &self.acknowledgement
+    }
+
+    /// The fence identity the clear reconciled.
+    #[must_use]
+    pub const fn fence(&self) -> FenceIdentity {
+        self.fence
+    }
+}
+
+/// Why a guarded clear was refused, by the authority that refused it.
+///
+/// A clear reaches two: the database's — the exclusive maintenance fence and the
+/// write open — and the registry's own records — the read and the
+/// compare-and-swap acknowledgement. Keeping them apart is what lets a caller
+/// report a held fence as a database refusal and a moved record as a
+/// coordination refusal: they are different operator verdicts, and a clear's
+/// failure must not change family because it was reached through this operation
+/// rather than stage by stage.
+#[cfg(any(test, feature = "writer"))]
+#[derive(Debug, thiserror::Error)]
+pub enum UpdaterClearError {
+    /// Another holder has the maintenance fence, or the write open refused.
+    #[error(transparent)]
+    Database(#[from] DbError),
+    /// The record's own read or acknowledgement refused.
+    #[error(transparent)]
+    Coordination(#[from] SyncError),
 }
 
 /// The request a record was admitted under. A record whose disposition is
@@ -809,6 +863,69 @@ impl RunRegistry {
         Ok(record)
     }
 
+    /// Acknowledge one projection's updater record: open this registry's
+    /// database for writes under the EXCLUSIVE maintenance fence, read the
+    /// record under that hold, and acknowledge the version that read saw.
+    ///
+    /// The hold comes first, so no participant can race the clear. The write
+    /// open and the connection's lock are this operation's own, so a caller
+    /// never spells either, and the expected-version compare-and-swap is the
+    /// version the load under that hold returned — a clear can never
+    /// acknowledge blind. The registry then reconciles the fence exactly as
+    /// [`Self::acknowledge`] documents: a missing fence is recreated, a foreign
+    /// inode is re-recorded, an intact one is left untouched.
+    ///
+    /// # Errors
+    ///
+    /// [`UpdaterClearError::Database`] when another holder has the maintenance
+    /// fence ([`DbError::MaintenanceHeld`]) or the write open refuses, and
+    /// [`UpdaterClearError::Coordination`] when the projection has no record
+    /// ([`SyncError::RecordMissing`]) or [`Self::acknowledge`] refuses.
+    #[cfg(any(test, feature = "writer"))]
+    pub fn acknowledge_updater(
+        &self,
+        projection: &ProjectionId,
+        reason: &str,
+        now_ms: i64,
+    ) -> Result<UpdaterClear, UpdaterClearError> {
+        let maintenance = MaintenanceGuard::acquire(self.database())?;
+        let (db, _state) = DegenbotDb::open_for_writes(self.database())?;
+        let mut conn = db.lock();
+        let record = self
+            .load(&conn, projection)?
+            .ok_or_else(|| SyncError::RecordMissing {
+                projection: projection.key(),
+            })?;
+        let cleared = self.acknowledge(
+            &mut conn,
+            &maintenance,
+            projection,
+            Acknowledge {
+                expected_version: record.record_version,
+                reason: reason.to_string(),
+                declared: DeclaredClear::ClearUpdater,
+                now_ms,
+            },
+        )?;
+        let acknowledgement = cleared.clear_ack.ok_or_else(|| {
+            UpdaterClearError::Database(DbError::MissingRow(format!(
+                "clear acknowledgement on {}",
+                projection.key()
+            )))
+        })?;
+        let fence = cleared.fence.ok_or_else(|| {
+            UpdaterClearError::Database(DbError::MissingRow(format!(
+                "fence identity on {}",
+                projection.key()
+            )))
+        })?;
+        Ok(UpdaterClear {
+            projection: projection.clone(),
+            acknowledgement,
+            fence,
+        })
+    }
+
     /// Record one run-less diagnostic under the preview scope that authorizes
     /// it.
     ///
@@ -1534,5 +1651,119 @@ impl StoredRow {
             clear_ack,
             refused,
         })
+    }
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+    use crate::sync::fence::ProjectionWriterGuard;
+
+    fn database(dir: &Path) -> PathBuf {
+        let path = dir.join("degenbot.db");
+        crate::ops::create_new_database(&path).unwrap();
+        path
+    }
+
+    fn request(now_ms: i64) -> RunStart {
+        RunStart {
+            mode: Mode::Backfill,
+            target_spec: Some("finalized".to_string()),
+            family: Some("aave".to_string()),
+            pending_action_resolved: false,
+            now_ms,
+        }
+    }
+
+    /// A stopped, `InterventionRequired` run on `aave-market:1`, and its record.
+    fn stopped_run(database: &Path) -> (RunRecord, FenceIdentity) {
+        let mut conn = Connection::open(database).unwrap();
+        let registry = RunRegistry::new(database).unwrap();
+        let projection = ProjectionId::aave_market(database, 1).unwrap();
+        let guard =
+            ProjectionWriterGuard::acquire(database, std::slice::from_ref(&projection)).unwrap();
+        let started = registry.start(&mut conn, &guard, request(1_000)).unwrap();
+        registry
+            .stop(
+                &mut conn,
+                &started,
+                RunOutcome {
+                    reason: StopReason::FinalizedUnsupported,
+                    last_error: None,
+                },
+                2_000,
+            )
+            .unwrap();
+        drop(guard);
+        let record = registry.load(&conn, &projection).unwrap().unwrap();
+        let fence = record.fence.expect("the run recorded its fence");
+        (record, fence)
+    }
+
+    /// The guarded clear reports WHICH authority refused it. The maintenance fence
+    /// and the write open are the database's — a held fence is the operator's
+    /// contention verdict — while the record's own read and acknowledgement are
+    /// coordination's — a `SyncError::Db` a record read carries stays
+    /// coordination's. Collapsing the two would relabel a pre-existing
+    /// coordination refusal as a database one.
+    #[test]
+    fn the_guarded_clear_names_the_authority_that_refused_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = database(dir.path());
+        let registry = RunRegistry::new(&database).unwrap();
+        let projection = ProjectionId::aave_market(&database, 1).unwrap();
+
+        assert!(
+            matches!(
+                registry.acknowledge_updater(
+                    &projection,
+                    "operator cleared the updater record",
+                    1_000,
+                ),
+                Err(UpdaterClearError::Coordination(SyncError::RecordMissing {
+                    projection: refused,
+                })) if refused == projection.key()
+            ),
+            "a projection with no record is a coordination refusal"
+        );
+
+        let held = MaintenanceGuard::acquire(&database).unwrap();
+        assert!(
+            matches!(
+                registry.acknowledge_updater(
+                    &projection,
+                    "operator cleared the updater record",
+                    1_000,
+                ),
+                Err(UpdaterClearError::Database(DbError::MaintenanceHeld { .. }))
+            ),
+            "a held maintenance fence is a database refusal"
+        );
+        drop(held);
+
+        let (record, fence) = stopped_run(&database);
+        let cleared = registry
+            .acknowledge_updater(&projection, "operator cleared the updater record", 3_000)
+            .unwrap();
+        assert_eq!(cleared.projection(), &projection);
+        assert_eq!(
+            cleared.acknowledgement().record_version,
+            record.record_version + 1
+        );
+        assert_eq!(
+            cleared.acknowledgement().record_origin,
+            RecordOrigin::RunOwned
+        );
+        assert_eq!(cleared.fence(), fence);
+
+        let mut conn = Connection::open(&database).unwrap();
+        let guard =
+            ProjectionWriterGuard::acquire(&database, std::slice::from_ref(&projection)).unwrap();
+        registry
+            .start(&mut conn, &guard, request(4_000))
+            .expect("the clearance admits the next acquisition");
     }
 }

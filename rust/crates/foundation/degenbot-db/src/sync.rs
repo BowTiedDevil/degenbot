@@ -76,3 +76,5 @@ pub use registry::{
     RunOutcome, RunRecord, RunRegistry, RunStart, StartedRun, StatusUpdate, HEARTBEAT_STALE_MS,
     LAG_THRESHOLD_BLOCKS,
 };
+#[cfg(any(test, feature = "writer"))]
+pub use registry::{UpdaterClear, UpdaterClearError};

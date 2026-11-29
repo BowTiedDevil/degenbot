@@ -28,11 +28,11 @@ mod common;
 
 use common::forward;
 use degenbot_db::sync::{
-    Acknowledge, BackfillCommitError, CursorOrigin, DeclaredClear, Lifecycle, Mode,
-    PoolBackfillWriter, PoolChunkEvidence, PoolCursor, ProjectionId, ProjectionWriterGuard,
-    RunRecord, RunRegistry, RunStart, StopReason, SyncError, TerminalDisposition,
+    BackfillCommitError, CursorOrigin, Lifecycle, Mode, PoolBackfillWriter, PoolChunkEvidence,
+    PoolCursor, ProjectionId, ProjectionWriterGuard, RunRecord, RunRegistry, RunStart, StopReason,
+    SyncError, TerminalDisposition,
 };
-use degenbot_db::{DegenbotDb, MaintenanceGuard, PoolUpdaterDb};
+use degenbot_db::{DegenbotDb, PoolUpdaterDb};
 use degenbot_pool_updater::{PoolBackfillError, RunError, POOL_BACKFILL_FAMILY};
 use degenbot_rpc::cassette::{Cassette, CassetteResponse};
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
@@ -130,35 +130,26 @@ fn assert_nothing_advanced(
     record
 }
 
-/// Clear an `InterventionRequired` record through the production path: an
-/// acknowledgement under the maintenance fence. Without it, automatic restart
-/// is refused (`SyncError::ClearRequired`).
-fn clear_intervention(
-    db: &DegenbotDb,
-    path: &Path,
-    chain_id: i64,
-    exchange_id: i64,
-    failed: &RunRecord,
-) {
-    let maintenance = MaintenanceGuard::acquire(path).expect("the maintenance fence is free");
+/// Clear an `InterventionRequired` record through the production path: the
+/// registry's own guarded clear, which opens the write database under the
+/// maintenance fence. Without it, automatic restart is refused
+/// (`SyncError::ClearRequired`).
+fn clear_intervention(path: &Path, chain_id: i64, exchange_id: i64, failed: &RunRecord) {
     let projection =
         ProjectionId::pool_exchange(path, chain_id, exchange_id).expect("the scope's identity");
     let registry = RunRegistry::new(path).expect("the registry opens beside the database");
-    let mut conn = db.lock();
     let cleared = registry
-        .acknowledge(
-            &mut conn,
-            &maintenance,
+        .acknowledge_updater(
             &projection,
-            Acknowledge {
-                expected_version: failed.record_version,
-                reason: "replay the span over clean truth".to_string(),
-                declared: DeclaredClear::ClearUpdater,
-                now_ms: forward::RUN_NOW_MS,
-            },
+            "replay the span over clean truth",
+            forward::RUN_NOW_MS,
         )
         .expect("the operator's acknowledgement is admitted");
-    assert!(cleared.clear_satisfied(), "the record is cleared");
+    assert_eq!(
+        cleared.acknowledgement().record_version,
+        failed.record_version + 1,
+        "the clearance pins the version it produced"
+    );
 }
 
 #[test]
@@ -193,7 +184,7 @@ fn a_divergent_chunk_rolls_back_every_cursor_and_a_clean_retry_matches_the_golde
     let failed = assert_nothing_advanced(&path, chain_id, exchange_id, span.from_block);
 
     // ---- 2. The retry: cleared through the registry, then clean truth. ----
-    clear_intervention(&db, &path, chain_id, exchange_id, &failed);
+    clear_intervention(&path, chain_id, exchange_id, &failed);
 
     let clean = CassetteReplayTransport::new(committed).as_alloy_provider();
     let retried = forward::ForwardRun::to(chain_id, span.to_block, chunk_size)

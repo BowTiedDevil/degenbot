@@ -28,8 +28,8 @@ use degenbot_aave::{
 };
 use degenbot_db::sync::{StopReason, SyncError};
 use degenbot_db::{
-    aave_market_digest_for, ops, parse_completed_market_manifest, AaveUpdaterDb, BackupGuard,
-    CompletedMarketDrive, CompletedMarketManifest, DbError, DegenbotDb,
+    ops, parse_completed_market_manifest, AavePositionLookup, AaveUpdaterDb, BackupGuard,
+    CompletedMarketDrive, CompletedMarketManifest, DbError,
 };
 use degenbot_rpc::provider::AlloyProvider;
 
@@ -41,7 +41,6 @@ use crate::prompt::{PromptPlan, Prompter};
 use crate::report::{
     AavePositionLine, AaveReinit, AaveReport, AaveUpdateEntry, AaveUpdateOutcome, DeactivateOutcome,
 };
-use degenbot_db::AaveMarketPurgeCount;
 
 /// The RPC retry budget the update arm's per-run transport build uses
 /// (mirrors `crate::pool`'s budget).
@@ -267,8 +266,8 @@ fn deactivate(
     let chain = i64::try_from(chain_id)
         .map_err(|_| CliError::InvalidArgument(format!("chain id {chain_id} is out of range")))?;
     let market = {
-        let db = (DegenbotDb::open(&database_path)?).0;
-        db.fetch_aave_market_by_name(chain, market_name)?
+        let (handle, _state) = AaveUpdaterDb::open_read_only(&database_path)?;
+        handle.market(chain, market_name)?
     };
     let Some(market) = market else {
         return Ok(AaveReport::Deactivated {
@@ -309,11 +308,11 @@ fn digest(
         .map_err(|_| CliError::InvalidArgument(format!("chain id {chain_id} is out of range")))?;
     let drive = drive_manifest.map(carried_drive).transpose()?;
     let digest = {
-        // The read handle locks down at open (`query_only=on`): the digest
+        // The read handle locks down at open (`query_only=on`), and the
+        // digest's ten table reads run in the one snapshot the door opens: the
         // arm observes the DB, it never writes it.
-        let db = (DegenbotDb::open(&database_path)?).0;
-        let conn = db.lock();
-        aave_market_digest_for(&conn, Some(chain), market_name)?
+        let (handle, _state) = AaveUpdaterDb::open_read_only(&database_path)?;
+        handle.market_digest(chain, market_name)?
     };
     Ok(AaveReport::Digest {
         manifest: CompletedMarketManifest { digest, drive },
@@ -373,8 +372,8 @@ fn update(
     // update never depends on prior CREATEs.
     crate::registrations::ensure_supported_registrations(&database_path)?;
     let markets = {
-        let db = (DegenbotDb::open(&database_path)?).0;
-        db.fetch_active_aave_markets()?
+        let (handle, _state) = AaveUpdaterDb::open_read_only(&database_path)?;
+        handle.active_markets()?
     };
     if markets.is_empty() {
         return Err(CliError::NoActiveAaveMarkets);
@@ -563,13 +562,16 @@ fn reset(
     // one the deployment table names — the same precondition `aave
     // activate` has.
     let deployment = resolve_aave_deployment(chain_id)?;
-    let market = {
-        let db = (DegenbotDb::open(&database_path)?).0;
+    // The plan is read first and reported, so the operator sees the blast radius
+    // before the purge: one door answers the market row and the counts a purge of
+    // THAT market would remove, in one snapshot.
+    let plan = {
+        let (handle, _state) = AaveUpdaterDb::open_read_only(&database_path)?;
         // No name given: the chain's shipped deployment names the market.
         let name = market_name.unwrap_or(deployment.market_name);
-        db.fetch_aave_market_by_name(chain, name)?
+        handle.purge_plan(chain, name)?
     };
-    let Some(market) = market else {
+    let Some(plan) = plan else {
         let requested =
             market_name.map_or_else(|| deployment.market_name.to_string(), ToString::to_string);
         return Err(CliError::UnknownAaveMarket {
@@ -577,13 +579,8 @@ fn reset(
             market_name: requested,
         });
     };
-
-    // The plan is read first and reported, so the operator sees the blast radius
-    // before the purge. The counts come off a read-only handle.
-    let counts: Vec<AaveMarketPurgeCount> = {
-        let db = (DegenbotDb::open(&database_path)?).0;
-        db.count_aave_market_rows(market.id)?
-    };
+    let market = plan.market().clone();
+    let counts = plan.counts().to_vec();
     for count in &counts {
         tracing::info!(
             chain_id,
@@ -719,35 +716,38 @@ fn position_show(
     let chain = i64::try_from(chain_id)
         .map_err(|_| CliError::InvalidArgument(format!("chain id {chain_id} is out of range")))?;
     let database_path = ctx.database_path()?.value;
-    let db = (DegenbotDb::open(&database_path)?).0;
-    let Some(market_row) = db.fetch_aave_market_by_name(chain, market)? else {
-        return Ok(AaveReport::PositionNoMarket {
-            market: market.to_string(),
-            chain_id,
-        });
+    // One read-only handle answers the whole lookup: the market, the account, and
+    // the account's positions are one snapshot, so a report cannot pair a user row
+    // with another instant's balances.
+    let lookup = {
+        let (handle, _state) = AaveUpdaterDb::open_read_only(&database_path)?;
+        handle.account_positions(chain, market, &user_address)?
     };
-    let Some(user) = db.fetch_aave_user_by_address(market_row.id, &user_address)? else {
-        return Ok(AaveReport::PositionNoUser {
-            user_address,
-            market: market.to_string(),
-            chain_id,
-        });
+    let positions = match lookup {
+        AavePositionLookup::NoMarket => {
+            return Ok(AaveReport::PositionNoMarket {
+                market: market.to_string(),
+                chain_id,
+            })
+        }
+        AavePositionLookup::NoAccount => {
+            return Ok(AaveReport::PositionNoUser {
+                user_address,
+                market: market.to_string(),
+                chain_id,
+            })
+        }
+        AavePositionLookup::Account(positions) => positions,
     };
-    let collateral = db
-        .fetch_aave_collateral_positions(user.id)?
-        .into_iter()
-        .map(|p| AavePositionLine {
-            symbol: p.underlying_symbol.unwrap_or_else(|| "Unknown".to_string()),
-            balance: p.balance,
-        })
+    let collateral = positions
+        .collateral()
+        .iter()
+        .map(|position| position_line(position.underlying_symbol.as_deref(), position.balance))
         .collect();
-    let debt = db
-        .fetch_aave_debt_positions(user.id)?
-        .into_iter()
-        .map(|p| AavePositionLine {
-            symbol: p.underlying_symbol.unwrap_or_else(|| "Unknown".to_string()),
-            balance: p.balance,
-        })
+    let debt = positions
+        .debt()
+        .iter()
+        .map(|position| position_line(position.underlying_symbol.as_deref(), position.balance))
         .collect();
     Ok(AaveReport::Position {
         user_address,
@@ -756,6 +756,15 @@ fn position_show(
         collateral,
         debt,
     })
+}
+
+/// The console's line for one position row: the underlying token's symbol, or
+/// `Unknown` when the row carries none.
+fn position_line(symbol: Option<&str>, balance: alloy::primitives::U256) -> AavePositionLine {
+    AavePositionLine {
+        symbol: symbol.unwrap_or("Unknown").to_string(),
+        balance,
+    }
 }
 
 #[cfg(test)]

@@ -767,7 +767,18 @@ impl DegenbotDb {
     ///
     /// Returns [`DbError`] on a `SQLite` query failure.
     pub fn fetch_active_aave_markets(&self) -> Result<Vec<crate::rows::AaveV3MarketRow>, DbError> {
-        let conn = self.lock();
+        Self::fetch_active_aave_markets_on_conn(&self.lock())
+    }
+
+    /// The `&Connection`-bound variant of [`Self::fetch_active_aave_markets`],
+    /// shared with the operational read boundary's active-market catalog.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError`] on a `SQLite` query failure.
+    pub fn fetch_active_aave_markets_on_conn(
+        conn: &Connection,
+    ) -> Result<Vec<crate::rows::AaveV3MarketRow>, DbError> {
         let mut stmt = conn.prepare(
             "SELECT id, chain_id, name, active, last_update_block \
              FROM aave_v3_markets WHERE active = 1 AND name LIKE '%aave%' \
@@ -802,7 +813,20 @@ impl DegenbotDb {
         market_id: i64,
         address: &str,
     ) -> Result<Option<crate::rows::AaveV3UserRow>, DbError> {
-        let conn = self.lock();
+        Self::fetch_aave_user_by_address_on_conn(&self.lock(), market_id, address)
+    }
+
+    /// The `&Connection`-bound variant of [`Self::fetch_aave_user_by_address`],
+    /// shared with the operational read boundary's coherent account snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError`] on a `SQLite` query failure.
+    pub fn fetch_aave_user_by_address_on_conn(
+        conn: &Connection,
+        market_id: i64,
+        address: &str,
+    ) -> Result<Option<crate::rows::AaveV3UserRow>, DbError> {
         let mut stmt = conn.prepare(
             "SELECT id, market_id, address, e_mode, gho_discount, stk_aave_balance, \
                     isolation_mode_collateral_asset_id, isolation_mode_debt \

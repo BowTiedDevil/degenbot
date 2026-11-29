@@ -75,6 +75,18 @@
 //! [`sync::PoolBackfillWriter`] borrows it and takes the lock inside each of its
 //! synchronous windows (see [`pool_updater`]).
 //!
+//! [`aave_diagnostics`] is the operational read boundary over that handle: the
+//! market lookup, the active-market catalog, a purge plan and the market row it
+//! counts for, the completed-market digest, and one account's positions, each
+//! read inside ONE transaction the door owns and rolls back, so no caller holds a
+//! connection or a snapshot (see [`aave_diagnostics`]).
+//!
+//! [`sync::RunRegistry::acknowledge_updater`] is the guarded clear: one registry
+//! operation that takes the exclusive maintenance hold, opens the write database,
+//! reads the record under that hold, and acknowledges the version it read, so no
+//! caller composes a hold, an open, or a lock to clear a record (see
+//! [`sync::registry`]).
+//!
 //! [`aave_seed::AaveSeedWriter`] is the FIXTURE capability, compiled only under
 //! `sql-ledger`: one participant-guarded write handle that seeds the synthetic
 //! Aave market a recorded capture replays against and is the replay-seed codec's
@@ -83,6 +95,8 @@
 //! transaction escaping (see [`aave_seed`]).
 
 pub mod aave;
+/// The Aave operational read boundary; see [`aave_diagnostics`].
+pub mod aave_diagnostics;
 /// The Aave market-lifecycle capability; see [`aave_lifecycle`] and this
 /// crate's writer-fence section (ADR-070).
 #[cfg(any(test, feature = "writer"))]
@@ -134,6 +148,7 @@ pub mod write;
 pub use aave::{
     AaveCollateralPositionRecord, AaveDebtPositionRecord, AaveGhoAsset, AaveUserRecord,
 };
+pub use aave_diagnostics::{AavePositionLookup, AaveUserPositions};
 #[cfg(any(test, feature = "writer"))]
 pub use aave_lifecycle::{
     AaveActivationSeed, AaveLifecycleWriter, AaveMarketActivated, AaveMarketReset,
@@ -206,6 +221,8 @@ pub use sync::{
     ProjectionWriterGuard, RecordOrigin, RefusedRequest, RunId, RunOutcome, RunRecord, RunRegistry,
     RunStart, StartedRun, StatusUpdate, StopReason, SyncError, TerminalDisposition, WriterEpoch,
 };
+#[cfg(any(test, feature = "writer"))]
+pub use sync::{UpdaterClear, UpdaterClearError};
 #[cfg(any(test, feature = "writer"))]
 pub use write::{
     decode_reserve_configuration_bitmap, AaveGhoDiscountHolderRow, AaveReserveDataUpdate,

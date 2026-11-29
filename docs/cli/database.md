@@ -199,18 +199,20 @@ degenbot database clear-updater --projection pool-exchange:8453:1 --reason "stop
 
 #### Behavior
 
-1. **Acquire the maintenance fence**: takes the exclusive sibling
-   `[database_path].maintenance.lock` BEFORE reading the record, so no reader,
-   writer, backup, or other maintenance operation is active while the clear
-   runs. A live holder refuses the command with the typed contention error.
-2. **Resolve the projection** the `--projection` key names on the configured
+1. **Resolve the projection** the `--projection` key names on the configured
    canonical database: `aave-market:<id>` or
    `pool-exchange:<chain>:<exchange>`. Any other spelling is refused as an
-   invalid argument.
-3. **Read the current record** through the run registry, and hand the version it
-   carries to the registry's acknowledgement with the `clear-updater` declared
-   clear, the operator's `--reason` (default: `operator cleared the updater
-   record`), and the current timestamp.
+   invalid argument before any fence is taken.
+2. **Hand the clear to the run registry**, whose `acknowledge_updater` owns the
+   whole guarded operation: it acquires the exclusive sibling
+   `[database_path].maintenance.lock` BEFORE reading the record, so no reader,
+   writer, backup, or other maintenance operation is active while the clear
+   runs (a live holder refuses the command with the typed contention error),
+   opens the database for writes, and reads the current record under that hold.
+3. **Acknowledge the version it read**: the expected-version compare-and-swap
+   carries the `clear-updater` declared clear, the operator's `--reason`
+   (default: `operator cleared the updater record`), and the current timestamp,
+   so a clear can never acknowledge blind.
 4. **Reconcile the fence and write the acknowledgement**, both owned by the
    registry: a missing lock file is recreated, a foreign device+inode is
    re-recorded without replacing the file, and an intact fence is acknowledged
@@ -232,6 +234,12 @@ a different administrative clear (`ClearMismatch` — an `aave` reset record nee
 `degenbot aave reset`), a projection with no record, and a record that moved
 between the read and the write (`RecordChanged`, exit `75`) are all refused
 loudly, and the record is left exactly as the read found it.
+
+The refusals keep the family that answered them: a held maintenance fence or an
+unreadable database is a database failure, while every record-level refusal above
+is a coordination failure. The registry's staged clear carries that split in its
+own error type, so a refusal reads the same through this command as it would
+stage by stage.
 
 ## Database Initialization
 

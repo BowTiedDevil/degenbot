@@ -1,5 +1,5 @@
 //! Integration tests for the `aave` command arms.
-#![expect(clippy::unwrap_used, clippy::panic)]
+#![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -698,6 +698,29 @@ fn reset_refuses_an_unknown_market_without_touching_data() {
         outcome.error(),
         Some(CliError::UnknownAaveMarket { .. })
     ));
+    let message = outcome.error().unwrap().message();
+    assert!(message.contains(UNKNOWN_MARKET), "{message}");
+
+    // No name given: the refusal still names the shipped deployment's market,
+    // so the aggregate's `None` keeps the arm's answer text.
+    let other = TempDir::new().unwrap();
+    let empty = write_db(other.path());
+    let outcome = run_aave(
+        AaveCommand::Reset {
+            chain_id: 1,
+            market_name: None,
+            dry_run: true,
+        },
+        &empty,
+        &e,
+    );
+    assert_eq!(outcome.exit_code, ExitCode::Failure);
+    assert!(matches!(
+        outcome.error(),
+        Some(CliError::UnknownAaveMarket { .. })
+    ));
+    let message = outcome.error().unwrap().message();
+    assert!(message.contains("Aave Ethereum Market"), "{message}");
 }
 
 #[test]
@@ -735,6 +758,21 @@ fn reset_dry_run_prints_the_plan_without_deleting() {
     assert_eq!(by_table("aave_v3_collateral_positions"), 1);
     assert_eq!(by_table("aave_v3_debt_positions"), 1);
     assert_eq!(by_table("aave_v3_users"), 1);
+    // The preview's plan IS the coherent aggregate's: one door answers the market
+    // row and the counts a purge of THAT market removes, in one snapshot, so the
+    // arm cannot print one market's counts under another market's identity.
+    let (handle, _state) =
+        degenbot_db::AaveUpdaterDb::open_read_only(&db).expect("the plan's read handle");
+    let plan = handle
+        .purge_plan(1, "Aave Ethereum Market")
+        .expect("the plan resolves")
+        .expect("the seeded market has a plan");
+    assert_eq!(plan.market().id, *market_id);
+    assert_eq!(
+        plan.counts(),
+        counts.as_slice(),
+        "the preview prints the aggregate's counts"
+    );
     let conn = rusqlite::Connection::open(&db).unwrap();
     let users: i64 = conn
         .query_row("SELECT COUNT(*) FROM aave_v3_users", [], |r| r.get(0))

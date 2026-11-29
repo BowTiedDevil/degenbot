@@ -284,11 +284,33 @@ impl<'db> AaveUpdaterDb<'db> {
         &self,
         read: impl FnOnce(&AaveVerificationTx<'_>) -> Result<R, DbError>,
     ) -> Result<R, DbError> {
+        self.read_snapshot(|connection| {
+            read(&AaveVerificationTx {
+                transaction: connection,
+            })
+        })
+    }
+
+    /// Run `read` inside ONE deferred `SQLite` read transaction on this handle's
+    /// connection: the frame every multi-query read on this handle composes.
+    ///
+    /// The transaction is deferred, so the closure's first read establishes the
+    /// snapshot every later read of it sees, and it is rolled back before this
+    /// frame returns — a caller holds no transaction, connection, or snapshot
+    /// afterwards. The frame is crate-private: the public doors that compose it
+    /// ([`crate::aave_diagnostics`] and [`Self::verification`]) answer values.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] when the transaction cannot be taken, a read inside
+    /// the closure fails, or the rollback fails.
+    pub(crate) fn read_snapshot<R>(
+        &self,
+        read: impl FnOnce(&Connection) -> Result<R, DbError>,
+    ) -> Result<R, DbError> {
         let connection = self.lock();
         let transaction = connection.unchecked_transaction()?;
-        let value = read(&AaveVerificationTx {
-            transaction: &transaction,
-        })?;
+        let value = read(&transaction)?;
         transaction.rollback()?;
         Ok(value)
     }

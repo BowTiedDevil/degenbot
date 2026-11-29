@@ -15,10 +15,8 @@ use std::time::{Duration, Instant};
 
 use degenbot_db::maintenance::MaintenanceGuard;
 use degenbot_db::ops;
-use degenbot_db::sync::{
-    Acknowledge, DeclaredClear, ProjectionFamily, ProjectionId, RunRegistry, SyncError,
-};
-use degenbot_db::{BackupGuard, DbError, DegenbotDb, SchemaState};
+use degenbot_db::sync::{ProjectionFamily, ProjectionId, RunRegistry, UpdaterClearError};
+use degenbot_db::{BackupGuard, SchemaState};
 
 use crate::command::DatabaseCommand;
 use crate::context::CliContext;
@@ -238,11 +236,13 @@ fn inspect(path: &Path) -> Result<DatabaseReport, CliError> {
 /// `clear-updater`: acknowledge an `InterventionRequired` run record under the
 /// exclusive maintenance fence (ADR-112 D10).
 ///
-/// The hold comes first, so no participant can race the clear. The record is
-/// then read under it and the acknowledgement pins the version that read saw;
-/// the registry owns the rest — a missing fence is recreated, a foreign inode is
-/// re-recorded, an intact one is left untouched, and a record that moved is
-/// refused rather than acknowledged blind.
+/// The registry's [`RunRegistry::acknowledge_updater`] owns the whole guarded
+/// clear — the hold first, so no participant can race it, then the write open,
+/// the record read under that hold, and the acknowledgement pinned to the version
+/// that read saw — so this arm spells neither a lock nor a connection. The
+/// registry reconciles the rest: a missing fence is recreated, a foreign inode is
+/// re-recorded, an intact one is left untouched, and a record that moved under a
+/// live writer is refused rather than acknowledged blind.
 fn clear_updater(
     path: &Path,
     projection_key: &str,
@@ -250,33 +250,17 @@ fn clear_updater(
 ) -> Result<DatabaseReport, CliError> {
     let projection = projection_of(path, projection_key)?;
     let registry = RunRegistry::new(path)?;
-    let maintenance = MaintenanceGuard::acquire(path)?;
-    let (db, _state) = DegenbotDb::open_for_writes(path)?;
-    let mut conn = db.lock();
-    let record = registry
-        .load(&conn, &projection)?
-        .ok_or_else(|| SyncError::RecordMissing {
-            projection: projection.key(),
-        })?;
-    let acknowledged = registry.acknowledge(
-        &mut conn,
-        &maintenance,
-        &projection,
-        Acknowledge {
-            expected_version: record.record_version,
-            reason: reason.unwrap_or(DEFAULT_CLEAR_REASON).to_string(),
-            declared: DeclaredClear::ClearUpdater,
-            now_ms: now_ms()?,
-        },
-    )?;
-    let acknowledgement = acknowledged.clear_ack.ok_or_else(|| {
-        DbError::MissingRow(format!("clear acknowledgement on {}", projection.key()))
-    })?;
-    let fence = acknowledged
-        .fence
-        .ok_or_else(|| DbError::MissingRow(format!("fence identity on {}", projection.key())))?;
+    let cleared = registry
+        .acknowledge_updater(
+            &projection,
+            reason.unwrap_or(DEFAULT_CLEAR_REASON),
+            now_ms()?,
+        )
+        .map_err(clear_updater_error)?;
+    let acknowledgement = cleared.acknowledgement();
+    let fence = cleared.fence();
     tracing::info!(
-        projection = %projection.key(),
+        projection = %cleared.projection().key(),
         record_version = acknowledgement.record_version,
         origin = acknowledgement.record_origin.as_str(),
         device = fence.device,
@@ -286,11 +270,22 @@ fn clear_updater(
     Ok(DatabaseReport::ClearedUpdater {
         path: path.to_path_buf(),
         outcome: ClearUpdaterOutcome {
-            projection: projection.key(),
-            acknowledgement,
+            projection: cleared.projection().key(),
+            acknowledgement: acknowledgement.clone(),
             fence,
         },
     })
+}
+
+/// A guarded clear's refusals keep the stage that answered them: the maintenance
+/// fence and the write open are the database's, while the record's own read and
+/// acknowledgement are coordination's — the same families the staged spelling
+/// reported, whatever `SyncError` variant the record half carries.
+fn clear_updater_error(error: UpdaterClearError) -> CliError {
+    match error {
+        UpdaterClearError::Database(db) => CliError::Database(db),
+        UpdaterClearError::Coordination(sync) => CliError::Sync(sync),
+    }
 }
 
 /// The projection `key` names on `database`.
