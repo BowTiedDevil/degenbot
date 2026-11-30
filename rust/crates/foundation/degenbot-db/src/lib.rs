@@ -158,7 +158,7 @@ pub use aave_lifecycle::{
     AaveActivationSeed, AaveLifecycleWriter, AaveMarketActivated, AaveMarketReset,
     AaveMarketResetFacts,
 };
-pub use aave_updater::{AaveUpdaterDb, AaveVerificationTx};
+pub use aave_updater::{AaveFetchSpecRows, AaveUpdaterDb, AaveVerificationTx};
 pub use backup::{BackupGuard, BackupProgress, BackupReport};
 pub use connection::DegenbotDb;
 /// Re-export the concentrated-liquidity-math in-memory tick type
@@ -203,13 +203,13 @@ pub use pathfinding::{is_protocol_native_sentinel, PathEdge, PathGraphData};
 pub use pool_updater::PoolUpdaterDb;
 pub use read::{ExchangeClocks, ExchangeFamily, GraphEdition, UnsupportedPoolAddress};
 pub use read_session::{
-    AaveAccountSnapshot, AaveMarketSnapshot, ConnectorRoster, CursorError, CursorHashConflict,
-    CursorPeek, CursorSource, ExchangeStatuses, FinalityEvidence, FinalityFacts, FinalizedAt,
-    FinalizedProof, Observation, ObservationError, ObservationFacts, ObservationProvider, Observe,
-    PathGraph, Policy, PoolChainLiquiditySnapshot, PoolChainReadSession, PoolChainScope,
-    PoolChainSnapshot, PoolConstructionInput, PoolRef, PoolSnapshot, ReadError, ReadSession,
-    Refusal, RequireCurrent, RequireFinalized, ScopeError, ScopeStatus, StaleCause, TokenCatalog,
-    OBSERVATION_MAX_AGE_MS,
+    AaveAccountSnapshot, AaveMarketSnapshot, AavePositionRead, AavePositionReader, ConnectorRoster,
+    CursorError, CursorHashConflict, CursorPeek, CursorSource, ExchangeStatuses, FinalityEvidence,
+    FinalityFacts, FinalizedAt, FinalizedProof, Observation, ObservationError, ObservationFacts,
+    ObservationProvider, Observe, PathGraph, Policy, PoolChainLiquiditySnapshot,
+    PoolChainReadSession, PoolChainScope, PoolChainSnapshot, PoolConstructionInput, PoolRef,
+    PoolSnapshot, ReadError, ReadSession, Refusal, RequireCurrent, RequireFinalized, ScopeError,
+    ScopeStatus, StaleCause, TokenCatalog, OBSERVATION_MAX_AGE_MS,
 };
 pub use rows::{
     LfjPoolRow, LiquidityPoolRow, LiquidityPositionRow, ManagedLiquidityPoolRow,

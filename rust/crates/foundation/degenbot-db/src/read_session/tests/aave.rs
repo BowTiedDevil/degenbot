@@ -5,12 +5,13 @@
 #![expect(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tempfile::TempDir;
 
 use crate::aave::AaveUserRecord;
 use crate::connection::DegenbotDb;
-use crate::read_session::{Observation, ReadError, ScopeError};
+use crate::read_session::{AavePositionReader, Observation, ReadError, ScopeError};
 use crate::sync::identity::{ProjectionFamily, ProjectionId};
 
 const NOW_MS: i64 = 1_000_000;
@@ -22,6 +23,9 @@ const USER_ONE: &str = "0xA000000000000000000000000000000000000001";
 const USER_TWO: &str = "0xA000000000000000000000000000000000000002";
 const USER_NO_DEBT: &str = "0xA000000000000000000000000000000000000003";
 const USER_OTHER_MARKET: &str = "0xA000000000000000000000000000000000000004";
+const POOL_ONE: &str = "0x0000000000000000000000000000000000000B01";
+const POOL_TWO: &str = "0x0000000000000000000000000000000000000B02";
+const UNSERVED_POOL: &str = "0x0000000000000000000000000000000000000B03";
 
 fn write_database(dir: &Path) -> PathBuf {
     let path = dir.join("degenbot.db");
@@ -425,4 +429,155 @@ fn both_aave_doors_refuse_a_non_market_scope() {
         ),
         "the account door refuses the same scope, got {error:?}"
     );
+}
+
+#[test]
+fn the_position_reader_answers_the_market_and_the_account_from_one_cut() {
+    let dir = TempDir::new().unwrap();
+    let (database, db) = seeded(dir.path());
+    let db = Arc::new(db);
+    let reader = AavePositionReader::new(Arc::clone(&db));
+
+    let (frozen, repeated) = reader
+        .read(CHAIN, POOL_ONE, |position| {
+            let market = position
+                .market()
+                .expect("the seeded market serves its pool");
+            assert_eq!(market.id, MARKET);
+            assert_eq!(market.chain_id, CHAIN);
+            assert_eq!(market.last_update_block, Some(12_345_678));
+            let frozen = position.account(USER_ONE)?;
+            seed(
+                &database,
+                "UPDATE aave_v3_users SET e_mode = 2 WHERE id = 1;
+                 UPDATE aave_v3_user_collateral_configs SET enabled = 1
+                     WHERE user_id = 1 AND asset_id = 2;",
+            );
+            let repeated = position.account(USER_ONE)?;
+            Ok((frozen, repeated))
+        })
+        .unwrap();
+
+    assert_eq!(
+        frozen, repeated,
+        "every account read re-enters the session's one cut"
+    );
+    assert!(
+        db.try_lock().is_some(),
+        "the door leaves no connection, transaction, or snapshot behind"
+    );
+    let frozen = frozen.expect("the seeded market holds the account");
+    assert_eq!(
+        frozen.user().e_mode,
+        0,
+        "the frozen read keeps the user row it began with"
+    );
+    assert_eq!(
+        frozen.collateral_config().get(&2),
+        Some(&false),
+        "the frozen read keeps the configuration it began with"
+    );
+
+    let live = reader
+        .read(CHAIN, POOL_ONE, |position| position.account(USER_ONE))
+        .unwrap()
+        .expect("the seeded market holds the account");
+    assert_eq!(
+        live.user().e_mode,
+        2,
+        "a fresh read sees the writer's committed user row"
+    );
+    assert_eq!(
+        live.collateral_config().get(&2),
+        Some(&true),
+        "a fresh read sees the writer's committed configuration"
+    );
+    assert_eq!(
+        live.user(),
+        &db.fetch_aave_user_record_by_address(MARKET, USER_ONE)
+            .unwrap()
+            .unwrap(),
+        "the account row is the raw user read, ceiling join included"
+    );
+
+    let market = reader
+        .read(CHAIN, POOL_ONE, |position| Ok(position.market().cloned()))
+        .unwrap()
+        .expect("the seeded market serves its pool");
+    assert_eq!(
+        market,
+        db.fetch_aave_market_by_pool_address(CHAIN, POOL_ONE)
+            .unwrap()
+            .unwrap(),
+        "the market row is the raw by-pool-address read"
+    );
+}
+
+#[test]
+fn a_pool_no_active_market_serves_reads_as_no_market_and_no_account() {
+    let dir = TempDir::new().unwrap();
+    let (database, db) = seeded(dir.path());
+    let reader = AavePositionReader::new(Arc::new(db));
+
+    let unserved = reader
+        .read(CHAIN, UNSERVED_POOL, |position| {
+            assert!(
+                position.market().is_none(),
+                "no active market names that pool"
+            );
+            position.account(USER_ONE)
+        })
+        .unwrap();
+    assert_eq!(
+        unserved, None,
+        "a market that is not there holds no account"
+    );
+
+    seed(
+        &database,
+        "UPDATE aave_v3_markets SET active = 0 WHERE id = 1;",
+    );
+    let deactivated = reader
+        .read(CHAIN, POOL_ONE, |position| Ok(position.market().is_none()))
+        .unwrap();
+    assert!(deactivated, "a deactivated market is not served");
+
+    let other_chain = reader
+        .read(CHAIN + 1, POOL_ONE, |position| {
+            Ok(position.market().is_none())
+        })
+        .unwrap();
+    assert!(other_chain, "another chain's market is not this chain's");
+}
+
+#[test]
+fn the_account_door_is_this_market_s_account() {
+    let dir = TempDir::new().unwrap();
+    let (database, db) = seeded(dir.path());
+    seed(
+        &database,
+        "INSERT INTO aave_v3_contracts (id, market_id, name, address, revision) \
+         VALUES (4, 2, 'POOL', '0x0000000000000000000000000000000000000B02', 1);",
+    );
+    let reader = AavePositionReader::new(Arc::new(db));
+
+    let cross = reader
+        .read(CHAIN, POOL_ONE, |position| {
+            position.account(USER_OTHER_MARKET)
+        })
+        .unwrap();
+    assert_eq!(
+        cross, None,
+        "another market's account is not this market's account"
+    );
+
+    let own = reader
+        .read(CHAIN, POOL_TWO, |position| {
+            position.account(USER_OTHER_MARKET)
+        })
+        .unwrap()
+        .expect("the second market holds its own account");
+    assert_eq!(own.user().id, 4);
+    assert_eq!(own.user().market_id, OTHER_MARKET);
+    assert_eq!(own.user().address, USER_OTHER_MARKET);
 }

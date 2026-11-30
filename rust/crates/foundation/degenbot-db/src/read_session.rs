@@ -37,6 +37,13 @@
 //! is one value read in the session's one transaction, so no caller can
 //! assemble a related fact pair from two snapshots.
 //!
+//! One read is address-keyed rather than scope-keyed: a position identity names
+//! its market by the pool CONTRACT, so the market id a scope would name is what
+//! the read resolves. [`AavePositionReader`] is that read-session factory —
+//! one transaction over the resolved market and one account's whole read inside
+//! it — so a caller that resolves a market and then refuses a stale one pays
+//! for no account rows, and every row it does read comes from one cut.
+//!
 //! One read is deliberately outside this policy machinery: a chain-family pool
 //! read spans every pool-exchange projection on a chain, so it carries no single
 //! status to admit or refuse. [`PoolChainReadSession`] is that session — scoped by
@@ -122,7 +129,7 @@ mod tokens;
 #[cfg(test)]
 mod tests;
 
-pub use aave::{AaveAccountSnapshot, AaveMarketSnapshot};
+pub use aave::{AaveAccountSnapshot, AaveMarketSnapshot, AavePositionRead, AavePositionReader};
 pub use connector::ConnectorRoster;
 pub use construction::PoolConstructionInput;
 pub use error::{

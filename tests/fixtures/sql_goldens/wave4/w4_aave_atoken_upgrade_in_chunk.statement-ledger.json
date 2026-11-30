@@ -52,6 +52,11 @@
       "sql": "SELECT id, market_id, name, address, revision FROM aave_v3_contracts WHERE market_id = ?"
     },
     {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "BEGIN DEFERRED"
+    },
+    {
       "arg_count": 1,
       "rows_changed": 0,
       "sql": "SELECT id, market_id, name, address, revision FROM aave_v3_contracts WHERE market_id = ?"
@@ -65,6 +70,11 @@
       "arg_count": 0,
       "rows_changed": 0,
       "sql": "SELECT g.id, g.token_id, g.v_token_id, g.v_gho_discount_rate_strategy, g.v_gho_discount_token, et_gho.chain, et_gho.address, et_v.address FROM aave_gho_tokens g LEFT JOIN erc20_tokens et_gho ON et_gho.id = g.token_id LEFT JOIN erc20_tokens et_v ON et_v.id = g.v_token_id"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "ROLLBACK"
     },
     {
       "arg_count": 2,

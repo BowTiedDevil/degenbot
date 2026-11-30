@@ -20,15 +20,25 @@
 //! looked up by `(market_id, user_id)`, so a user id from another market on the
 //! same database misses instead of reading that market's positions under this
 //! market's scope.
+//!
+//! A position identity names its market by the pool CONTRACT rather than by a
+//! market id, so the market-scoped aggregates above cannot answer it: the market
+//! id is what the read resolves. [`AavePositionReader`] is that read — one
+//! transaction whose first statement resolves the market, and [`AavePositionRead`]
+//! as the only value it hands out — so a caller that refuses a stale market pays
+//! for no account rows, and a caller that reads an account cannot pair it with a
+//! market row from another instant.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, Transaction};
 
 use crate::aave::{AaveCollateralPositionRecord, AaveDebtPositionRecord, AaveUserRecord};
 use crate::connection::DegenbotDb;
 use crate::read_session::error::ScopeError;
 use crate::read_session::{Observe, ReadError, ReadSession};
+use crate::rows::AaveV3MarketRow;
 use crate::sync::identity::{ProjectionFamily, ProjectionId};
 
 /// One Aave market's read population: the users holding debt, the market's
@@ -183,19 +193,179 @@ fn account_on(
     market_id: i64,
     user_id: i64,
 ) -> Result<Option<AaveAccountSnapshot>, ReadError> {
-    let Some(user) =
-        DegenbotDb::fetch_aave_user_record_by_id_on_conn(connection, market_id, user_id)?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(AaveAccountSnapshot {
+    match DegenbotDb::fetch_aave_user_record_by_id_on_conn(connection, market_id, user_id)? {
+        Some(user) => Ok(Some(account_for(connection, user)?)),
+        None => Ok(None),
+    }
+}
+
+/// The address-keyed account body [`AavePositionRead::account`] runs: the
+/// account's user row resolves against the session's own market, so an address
+/// that belongs to another market on the same database misses rather than
+/// reading that market's positions here.
+///
+/// # Errors
+///
+/// [`ReadError::Db`] when a query fails or a stored column does not decode.
+fn account_by_address_on(
+    connection: &Connection,
+    market_id: i64,
+    address: &str,
+) -> Result<Option<AaveAccountSnapshot>, ReadError> {
+    match DegenbotDb::fetch_aave_user_record_by_address_on_conn(connection, market_id, address)? {
+        Some(user) => Ok(Some(account_for(connection, user)?)),
+        None => Ok(None),
+    }
+}
+
+/// Everything one resolved user row carries: its collateral positions, its debt
+/// positions, and its collateral configuration.
+///
+/// # Errors
+///
+/// [`ReadError::Db`] when a query fails or a stored column does not decode.
+fn account_for(
+    connection: &Connection,
+    user: AaveUserRecord,
+) -> Result<AaveAccountSnapshot, ReadError> {
+    Ok(AaveAccountSnapshot {
         collateral_positions: DegenbotDb::fetch_aave_collateral_positions_on_conn(
-            connection, user_id,
+            connection, user.id,
         )?,
-        debt_positions: DegenbotDb::fetch_aave_debt_positions_on_conn(connection, user_id)?,
+        debt_positions: DegenbotDb::fetch_aave_debt_positions_on_conn(connection, user.id)?,
         collateral_config: DegenbotDb::fetch_aave_collateral_config_map_on_conn(
-            connection, user_id,
+            connection, user.id,
         )?,
         user,
-    }))
+    })
+}
+
+/// The typed read-session factory a position observer holds: the database
+/// handle, privately, and the one address-keyed door that reads it.
+///
+/// A position identity names its market by the pool CONTRACT rather than by a
+/// market id, so the read cannot open a market-scoped session up front — the
+/// market id is what the first read resolves. [`AavePositionRead`] is that
+/// read: one transaction, the market resolution inside it, and the account's
+/// rows available only through the session the door mints.
+#[derive(Clone)]
+pub struct AavePositionReader {
+    db: Arc<DegenbotDb>,
+}
+
+impl AavePositionReader {
+    /// The reader over `db`'s Aave state.
+    #[must_use]
+    pub const fn new(db: Arc<DegenbotDb>) -> Self {
+        Self { db }
+    }
+
+    /// Run `read` inside ONE read transaction over the market `pool_address`
+    /// resolves to on `chain_id`.
+    ///
+    /// The market lookup establishes the transaction's snapshot, so every read
+    /// the closure takes re-enters one cut: a caller cannot pair a market row
+    /// from one instant with an account row from another, and a caller that
+    /// stops after the market row pays for no account read at all. No provider
+    /// is reachable from the session, so no RPC can run inside `SQLite`.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Db`] when the read transaction cannot be taken or the
+    /// market lookup fails, and whatever the closure itself returns.
+    pub fn read<R>(
+        &self,
+        chain_id: i64,
+        pool_address: &str,
+        read: impl FnOnce(&AavePositionRead<'_>) -> Result<R, ReadError>,
+    ) -> Result<R, ReadError> {
+        let guard = self.db.lock();
+        let transaction = guard.unchecked_transaction()?;
+        let market = DegenbotDb::fetch_aave_market_by_pool_address_on_conn(
+            &transaction,
+            chain_id,
+            pool_address,
+        )?;
+        let session = AavePositionRead {
+            transaction,
+            market,
+        };
+        let outcome = read(&session);
+        drop(session);
+        outcome
+    }
+}
+
+/// One address-keyed Aave position read: the market its pool contract resolves
+/// to, and — through this session — one account's whole read, from one
+/// transaction.
+///
+/// The market is optional because a pool address no active market serves is a
+/// fact about the request: the door answers it rather than refusing, so the
+/// caller states that refusal in its own vocabulary. An account door taken on a
+/// session that resolved no market answers `Ok(None)` — a market that is not
+/// there holds no account — and a caller that already answered its market
+/// refusal never asks.
+///
+/// # What the session deliberately has no door to
+///
+/// ```compile_fail
+/// use degenbot_db::read_session::AavePositionRead;
+///
+/// fn connection(read: &AavePositionRead<'_>) -> &rusqlite::Connection {
+///     read.connection()
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use degenbot_db::read_session::AavePositionRead;
+///
+/// fn commit(read: &AavePositionRead<'_>) {
+///     read.commit();
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use degenbot_db::read_session::AavePositionRead;
+///
+/// fn mint(read: &AavePositionRead<'_>) -> AavePositionRead<'_> {
+///     AavePositionRead {
+///         transaction: read.transaction,
+///         market: None,
+///     }
+/// }
+/// ```
+///
+/// The refusals above name absent methods and private fields rather than absent
+/// types: [`AavePositionReader::read`] is the only way in.
+pub struct AavePositionRead<'tx> {
+    transaction: Transaction<'tx>,
+    market: Option<AaveV3MarketRow>,
+}
+
+impl AavePositionRead<'_> {
+    /// The active market this session's pool address resolves to, or `None`
+    /// when no active market on the chain serves that pool.
+    #[must_use]
+    pub fn market(&self) -> Option<&AaveV3MarketRow> {
+        self.market.as_ref()
+    }
+
+    /// The whole read of the account at `account_address` within this
+    /// session's market — its user row, its collateral positions, its debt
+    /// positions, and its collateral configuration — from this session's one
+    /// transaction.
+    ///
+    /// `Ok(None)` when this session resolved no market (such a market holds no
+    /// account) or when the market holds no row for that address.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Db`] when a query fails or a stored column does not decode.
+    pub fn account(&self, account_address: &str) -> Result<Option<AaveAccountSnapshot>, ReadError> {
+        let Some(market) = self.market.as_ref() else {
+            return Ok(None);
+        };
+        account_by_address_on(&self.transaction, market.id, account_address)
+    }
 }

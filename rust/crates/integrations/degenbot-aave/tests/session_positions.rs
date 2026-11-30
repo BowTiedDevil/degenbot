@@ -367,6 +367,59 @@ fn a_contended_read_is_a_typed_retryable_refusal() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// The freshness decision runs inside the read's one transaction and BEFORE
+/// the account's rows: a market behind the caller's requirement refuses as
+/// stale even when the account's own rows would refuse to decode, so a caller
+/// that cannot use the observation pays for no account read at all.
+#[test]
+fn a_stale_read_refuses_before_the_account_rows_are_read() {
+    let (db, path) = open_write_db("short-circuit");
+    seed_market(&db, Some(APPLIED_AT));
+    seed_position(&db, "not-a-number");
+    let db = Arc::new(db.into_handle());
+    let observer = aave_observer(Arc::clone(&db));
+
+    assert_eq!(
+        observer
+            .read_position(
+                &identity(account()),
+                &Freshness::AtOrAfter {
+                    block: APPLIED_AT + 1
+                }
+            )
+            .expect_err("the market is behind the requirement"),
+        PositionRefusal::StaleObservation {
+            identity: identity(account()),
+            observed_block: Some(APPLIED_AT),
+            required: Freshness::AtOrAfter {
+                block: APPLIED_AT + 1
+            },
+        },
+        "the stale refusal comes from the market row, never from the corrupt account rows \
+         a later read of the same request refuses"
+    );
+    assert!(
+        db.try_lock().is_some(),
+        "the observer holds no connection, transaction, or snapshot after a read"
+    );
+
+    // The same rows under a requirement the observation satisfies reach the
+    // account read, and refuse there: the ordering, not the data, is what
+    // decided the refusal above.
+    assert!(
+        matches!(
+            observer
+                .read_position(&identity(account()), &Freshness::Any)
+                .expect_err("the debt balance does not decode"),
+            PositionRefusal::UnreadablePosition { .. }
+        ),
+        "the corrupt account row is unreadable when the freshness decision admits the read"
+    );
+
+    drop(observer);
+    let _ = std::fs::remove_file(&path);
+}
+
 /// A stored value that will not decode is refused as UNREADABLE, not as a
 /// transient one: retrying it unchanged reproduces it, and answering it with a
 /// value would mean inventing a position out of a corrupt row.

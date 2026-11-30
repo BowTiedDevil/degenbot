@@ -26,26 +26,29 @@ use degenbot_core::address_utils::address_to_checksum_string;
 use degenbot_core::session_positions::{
     Freshness, HealthFactor, PositionIdentity, PositionObserver, PositionReading, PositionRefusal,
 };
+use degenbot_db::read_session::{AavePositionRead, AavePositionReader, ReadError};
 use degenbot_db::{DbError, DegenbotDb};
 
 use crate::analysis;
 
 /// The Aave V3 position reader.
 ///
-/// Holds the read substrate and nothing else: no cache, no default, and no
-/// market table of its own — the market a position names is resolved from the
-/// database on every read, so a market the updater activates mid-session is
-/// served without this observer learning anything about it.
+/// Holds the typed read-session factory and nothing else: no cache, no default,
+/// and no market table of its own — the market a position names is resolved
+/// from the database on every read, so a market the updater activates
+/// mid-session is served without this observer learning anything about it.
 #[derive(Clone)]
 pub struct AavePositionObserver {
-    db: Arc<DegenbotDb>,
+    reads: AavePositionReader,
 }
 
 impl AavePositionObserver {
     /// The observer over `db`'s Aave V3 state.
     #[must_use]
     pub const fn new(db: Arc<DegenbotDb>) -> Self {
-        Self { db }
+        Self {
+            reads: AavePositionReader::new(db),
+        }
     }
 }
 
@@ -62,72 +65,88 @@ impl PositionObserver for AavePositionObserver {
                 identity: *identity,
             });
         };
-        let market = self
-            .db
-            .fetch_aave_market_by_pool_address(
+        // One transaction covers the market resolution, the freshness decision,
+        // and the account's rows: the reading is one cut of the updater's
+        // state, and a read that refuses on freshness never touches an account
+        // row.
+        let answer: Result<PositionReading, PositionRefusal> = self
+            .reads
+            .read(
                 chain_id,
                 &address_to_checksum_string(&identity.market()),
+                |position| read_in(position, identity, freshness),
             )
-            .map_err(|error| classify(&error, *identity))?
-            .ok_or(PositionRefusal::MarketNotServed {
-                identity: *identity,
-            })?;
+            .map_err(|error| classify_read(&error, *identity))?;
+        answer
+    }
+}
 
-        let observed_block = market
-            .last_update_block
-            .and_then(|block| u64::try_from(block).ok())
-            .ok_or(PositionRefusal::StaleObservation {
+/// The one position read, taken inside the observer's read transaction.
+///
+/// The market resolves first, and the freshness decision comes straight after
+/// it: a caller that cannot use this observation should not cost three more
+/// queries to find out. Only the account's own read — user, collateral, debt,
+/// and collateral configuration — follows.
+fn read_in(
+    position: &AavePositionRead<'_>,
+    identity: &PositionIdentity,
+    freshness: &Freshness,
+) -> Result<Result<PositionReading, PositionRefusal>, ReadError> {
+    let Some(market) = position.market() else {
+        return Ok(Err(PositionRefusal::MarketNotServed {
+            identity: *identity,
+        }));
+    };
+
+    let Some(observed_block) = market
+        .last_update_block
+        .and_then(|block| u64::try_from(block).ok())
+    else {
+        return Ok(Err(PositionRefusal::StaleObservation {
+            identity: *identity,
+            observed_block: None,
+            required: *freshness,
+        }));
+    };
+    if !freshness.accepts(Some(observed_block)) {
+        return Ok(Err(PositionRefusal::StaleObservation {
+            identity: *identity,
+            observed_block: Some(observed_block),
+            required: *freshness,
+        }));
+    }
+
+    let Some(user) = position.account(&address_to_checksum_string(&identity.account()))? else {
+        return Ok(Err(PositionRefusal::UnknownPosition {
+            identity: *identity,
+        }));
+    };
+
+    // The same pure analysis the batch path runs, so a per-position reading
+    // and the market-wide report cannot disagree about one account.
+    let summary = match analysis::analyze_user_position(
+        user.user(),
+        user.collateral_positions(),
+        user.debt_positions(),
+        user.collateral_config(),
+        None,
+    ) {
+        Ok(summary) => summary,
+        Err(error) => {
+            return Ok(Err(PositionRefusal::UnreadablePosition {
                 identity: *identity,
-                observed_block: None,
-                required: *freshness,
-            })?;
-        // Refuse BEFORE the per-user reads: a caller that cannot use this
-        // observation should not cost three more queries to find out.
-        if !freshness.accepts(Some(observed_block)) {
-            return Err(PositionRefusal::StaleObservation {
-                identity: *identity,
-                observed_block: Some(observed_block),
-                required: *freshness,
-            });
+                reason: error.to_string(),
+            }));
         }
+    };
 
-        let user = self
-            .db
-            .fetch_aave_user_record_by_address(
-                market.id,
-                &address_to_checksum_string(&identity.account()),
-            )
-            .map_err(|error| classify(&error, *identity))?
-            .ok_or(PositionRefusal::UnknownPosition {
-                identity: *identity,
-            })?;
-        let collateral = self
-            .db
-            .fetch_aave_collateral_positions(user.id)
-            .map_err(|error| classify(&error, *identity))?;
-        let debt = self
-            .db
-            .fetch_aave_debt_positions(user.id)
-            .map_err(|error| classify(&error, *identity))?;
-        let collateral_config = self
-            .db
-            .fetch_aave_collateral_config_map(user.id)
-            .map_err(|error| classify(&error, *identity))?;
-
-        // The same pure analysis the batch path runs, so a per-position reading
-        // and the market-wide report cannot disagree about one account.
-        let summary =
-            analysis::analyze_user_position(&user, &collateral, &debt, &collateral_config, None)
-                .map_err(|error| PositionRefusal::UnreadablePosition {
-                    identity: *identity,
-                    reason: error.to_string(),
-                })?;
-
-        Ok(PositionReading::new(
+    match health_factor(summary.health_factor, *identity) {
+        Ok(health_factor) => Ok(Ok(PositionReading::new(
             *identity,
             observed_block,
-            health_factor(summary.health_factor, *identity)?,
-        ))
+            health_factor,
+        ))),
+        Err(refusal) => Ok(Err(refusal)),
     }
 }
 
@@ -147,6 +166,19 @@ fn is_retryable_sqlite(error: &rusqlite::Error) -> bool {
         || code == rusqlite::ffi::SQLITE_IOERR
         || code == rusqlite::ffi::SQLITE_INTERRUPT
         || code == rusqlite::ffi::SQLITE_CANTOPEN)
+}
+
+/// The typed refusal a read-session failure turns into: the substrate's own
+/// classification when the read failed underneath it, and an unreadable
+/// position for the session faults that reproduce unchanged.
+fn classify_read(error: &ReadError, identity: PositionIdentity) -> PositionRefusal {
+    match error {
+        ReadError::Db(db) => classify(db, identity),
+        other => PositionRefusal::UnreadablePosition {
+            identity,
+            reason: other.to_string(),
+        },
+    }
 }
 
 /// The typed refusal a substrate failure turns into.

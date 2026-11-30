@@ -482,7 +482,21 @@ impl DegenbotDb {
         chain_id: i64,
         pool: &str,
     ) -> Result<Option<crate::rows::AaveV3MarketRow>, DbError> {
-        let conn = self.lock();
+        Self::fetch_aave_market_by_pool_address_on_conn(&self.lock(), chain_id, pool)
+    }
+
+    /// The `&Connection`-bound body of
+    /// [`Self::fetch_aave_market_by_pool_address`], shared verbatim with the
+    /// address-keyed position read session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError`] on a `SQLite` query failure.
+    pub fn fetch_aave_market_by_pool_address_on_conn(
+        conn: &Connection,
+        chain_id: i64,
+        pool: &str,
+    ) -> Result<Option<crate::rows::AaveV3MarketRow>, DbError> {
         let mut stmt = conn.prepare(
             "SELECT m.id, m.chain_id, m.name, m.active, m.last_update_block \
              FROM aave_v3_markets m \
@@ -522,7 +536,21 @@ impl DegenbotDb {
         market_id: i64,
         address: &str,
     ) -> Result<Option<AaveUserRecord>, DbError> {
-        let conn = self.lock();
+        Self::fetch_aave_user_record_by_address_on_conn(&self.lock(), market_id, address)
+    }
+
+    /// The `&Connection`-bound body of
+    /// [`Self::fetch_aave_user_record_by_address`], shared verbatim with the
+    /// address-keyed position read session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError`] on a `SQLite` query / `U256` decode failure.
+    pub fn fetch_aave_user_record_by_address_on_conn(
+        conn: &Connection,
+        market_id: i64,
+        address: &str,
+    ) -> Result<Option<AaveUserRecord>, DbError> {
         let mut stmt = conn.prepare(&format!(
             "{USER_RECORD_SELECT} WHERE u.market_id = ?1 AND u.address = ?2 COLLATE NOCASE"
         ))?;
@@ -853,7 +881,19 @@ impl DegenbotDb {
         &self,
         market_id: i64,
     ) -> Result<Vec<crate::rows::AaveV3ContractRow>, DbError> {
-        let conn = self.lock();
+        Self::fetch_aave_contracts_on_conn(&self.lock(), market_id)
+    }
+
+    /// The `&Connection`-bound body of [`Self::fetch_aave_contracts`],
+    /// shared verbatim with the updater handle's one-snapshot fetch-spec read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError`] on a `SQLite` query failure.
+    pub fn fetch_aave_contracts_on_conn(
+        conn: &Connection,
+        market_id: i64,
+    ) -> Result<Vec<crate::rows::AaveV3ContractRow>, DbError> {
         let mut stmt = conn.prepare(
             "SELECT id, market_id, name, address, revision \
              FROM aave_v3_contracts WHERE market_id = ?1",
@@ -1005,7 +1045,20 @@ impl DegenbotDb {
     ///
     /// Returns [`DbError`] on a `SQLite` query failure.
     pub fn fetch_aave_scaled_token_addresses(&self, chain_id: i64) -> Result<Vec<String>, DbError> {
-        let conn = self.lock();
+        Self::fetch_aave_scaled_token_addresses_on_conn(&self.lock(), chain_id)
+    }
+
+    /// The `&Connection`-bound body of
+    /// [`Self::fetch_aave_scaled_token_addresses`], shared verbatim with the
+    /// updater handle's one-snapshot fetch-plan reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError`] on a `SQLite` query failure.
+    pub fn fetch_aave_scaled_token_addresses_on_conn(
+        conn: &Connection,
+        chain_id: i64,
+    ) -> Result<Vec<String>, DbError> {
         let mut stmt = conn.prepare(
             "SELECT DISTINCT et.address \
              FROM aave_v3_assets a \

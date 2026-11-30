@@ -169,10 +169,10 @@ pub(super) fn build_fetch_spec(
     market_id: i64,
     chain_id: i64,
 ) -> Result<(AaveFetchSpec, Option<AaveGhoAsset>), RunError> {
-    let contracts = db.fetch_aave_contracts(market_id)?;
+    let fetch_rows = db.fetch_aave_fetch_spec_rows(market_id, chain_id)?;
     // Index by contract-row name.
     let mut by_name: HashMap<&str, &degenbot_db::rows::AaveV3ContractRow> = HashMap::new();
-    for c in &contracts {
+    for c in fetch_rows.contracts() {
         by_name.insert(c.name.as_str(), c);
     }
     let pool = by_name.get("POOL").ok_or_else(|| {
@@ -192,14 +192,14 @@ pub(super) fn build_fetch_spec(
     })?;
     let oracle_address = by_name.get("PRICE_ORACLE").map(|c| c.address);
 
-    let scaled_token_addresses: Vec<Address> = db
-        .fetch_aave_scaled_token_addresses(chain_id)?
-        .into_iter()
+    let scaled_token_addresses: Vec<Address> = fetch_rows
+        .scaled_token_addresses()
+        .iter()
         .filter_map(|s| s.parse::<Address>().ok())
         .collect();
 
     // The GHO asset (chain-unique) + the stkAAVE address.
-    let gho_asset = db.fetch_aave_gho_asset(chain_id)?;
+    let gho_asset = fetch_rows.gho_asset().cloned();
     let stk_aave_address = gho_asset
         .as_ref()
         .and_then(|g| g.v_gho_discount_token.as_deref())

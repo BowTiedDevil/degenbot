@@ -195,39 +195,74 @@ impl<'db> AaveUpdaterDb<'db> {
     ///
     /// # Errors
     ///
-    /// See [`DegenbotDb::fetch_aave_market_row`].
+    /// See [`DegenbotDb::fetch_aave_market_row_on_conn`].
     pub fn fetch_aave_market_row(
         &self,
         market_id: i64,
     ) -> Result<Option<AaveV3MarketRow>, DbError> {
-        self.db().fetch_aave_market_row(market_id)
+        DegenbotDb::fetch_aave_market_row_on_conn(&self.lock(), market_id)
     }
 
     /// The market's tracked contract rows, read through this handle.
     ///
     /// # Errors
     ///
-    /// See [`DegenbotDb::fetch_aave_contracts`].
+    /// See [`DegenbotDb::fetch_aave_contracts_on_conn`].
     pub fn fetch_aave_contracts(&self, market_id: i64) -> Result<Vec<AaveV3ContractRow>, DbError> {
-        self.db().fetch_aave_contracts(market_id)
+        DegenbotDb::fetch_aave_contracts_on_conn(&self.lock(), market_id)
     }
 
     /// The chain's scaled-token addresses, read through this handle.
     ///
+    /// A one-fact read is one statement, so it needs no window of its own; the
+    /// composition a run's first fetch plan spends is
+    /// [`Self::fetch_aave_fetch_spec_rows`], which owns that one snapshot.
+    ///
     /// # Errors
     ///
-    /// See [`DegenbotDb::fetch_aave_scaled_token_addresses`].
+    /// See [`DegenbotDb::fetch_aave_scaled_token_addresses_on_conn`].
     pub fn fetch_aave_scaled_token_addresses(&self, chain_id: i64) -> Result<Vec<String>, DbError> {
-        self.db().fetch_aave_scaled_token_addresses(chain_id)
+        DegenbotDb::fetch_aave_scaled_token_addresses_on_conn(&self.lock(), chain_id)
     }
 
     /// The chain's GHO row, read through this handle.
     ///
     /// # Errors
     ///
-    /// See [`DegenbotDb::fetch_aave_gho_asset`].
+    /// See [`DegenbotDb::fetch_aave_gho_asset_on_conn`].
     pub fn fetch_aave_gho_asset(&self, chain_id: i64) -> Result<Option<AaveGhoAsset>, DbError> {
-        self.db().fetch_aave_gho_asset(chain_id)
+        DegenbotDb::fetch_aave_gho_asset_on_conn(&self.lock(), chain_id)
+    }
+
+    /// The run-start fetch-spec rows — the market's tracked contract roles and
+    /// the chain facts above — from ONE transaction on this handle's connection.
+    ///
+    /// The spec a run fetches its first chunk against is one composition: the
+    /// `POOL`/`POOL_CONFIGURATOR`/`POOL_ADDRESS_PROVIDER`/`PRICE_ORACLE`
+    /// rows, the scaled-token set, and the GHO row name one market state. Read
+    /// through separate doors they are facts from separate instants, and a
+    /// bootstrap that interns a contract between two of them would build a spec
+    /// from before and after one write.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] when the window cannot be taken, a query fails, or
+    /// the rollback fails, and [`DbError::MissingRow`] when the chain's GHO
+    /// row has lost the token it resolves through.
+    pub fn fetch_aave_fetch_spec_rows(
+        &self,
+        market_id: i64,
+        chain_id: i64,
+    ) -> Result<AaveFetchSpecRows, DbError> {
+        self.read_snapshot(|connection| {
+            Ok(AaveFetchSpecRows {
+                contracts: DegenbotDb::fetch_aave_contracts_on_conn(connection, market_id)?,
+                scaled_token_addresses: DegenbotDb::fetch_aave_scaled_token_addresses_on_conn(
+                    connection, chain_id,
+                )?,
+                gho_asset: DegenbotDb::fetch_aave_gho_asset_on_conn(connection, chain_id)?,
+            })
+        })
     }
 
     /// The registry's current record of `projection`, read through this handle.
@@ -298,7 +333,9 @@ impl<'db> AaveUpdaterDb<'db> {
     /// snapshot every later read of it sees, and it is rolled back before this
     /// frame returns — a caller holds no transaction, connection, or snapshot
     /// afterwards. The frame is crate-private: the public doors that compose it
-    /// ([`crate::aave_diagnostics`] and [`Self::verification`]) answer values.
+    /// ([`crate::aave_diagnostics`], [`Self::verification`], and the
+    /// fetch-spec composition [`Self::fetch_aave_fetch_spec_rows`]) answer
+    /// values.
     ///
     /// # Errors
     ///
@@ -338,9 +375,35 @@ impl<'db> AaveUpdaterDb<'db> {
     pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
         self.connection.lock()
     }
+}
 
-    fn db(&self) -> &DegenbotDb {
-        self.connection.db()
+/// The run-start fetch-spec rows — a market's tracked contract roles and the
+/// chain facts those roles are fetched against — read in one snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AaveFetchSpecRows {
+    contracts: Vec<AaveV3ContractRow>,
+    scaled_token_addresses: Vec<String>,
+    gho_asset: Option<AaveGhoAsset>,
+}
+
+impl AaveFetchSpecRows {
+    /// The market's tracked contract rows, unfiltered.
+    #[must_use]
+    pub fn contracts(&self) -> &[AaveV3ContractRow] {
+        &self.contracts
+    }
+
+    /// The chain's aToken + vToken addresses, in the query's own order, as the
+    /// raw read stores them.
+    #[must_use]
+    pub fn scaled_token_addresses(&self) -> &[String] {
+        &self.scaled_token_addresses
+    }
+
+    /// The chain's GHO row, or `None` for a chain without GHO.
+    #[must_use]
+    pub const fn gho_asset(&self) -> Option<&AaveGhoAsset> {
+        self.gho_asset.as_ref()
     }
 }
 
@@ -490,6 +553,17 @@ impl AaveUpdaterConnection<'_> {
 mod tests {
     use super::*;
 
+    /// The statement ledger is one process-global slot, and cargo runs this
+    /// binary's tests as threads of one process: a ledger test holds this guard
+    /// for its whole session instead of racing a sibling into `LedgerArmed`.
+    #[cfg(feature = "sql-ledger")]
+    fn ledger_session() -> std::sync::MutexGuard<'static, ()> {
+        static LEDGER_SESSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LEDGER_SESSION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn an_owned_handle_names_the_file_it_writes_and_reads_that_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -534,6 +608,7 @@ mod tests {
     #[cfg(feature = "sql-ledger")]
     #[test]
     fn a_fixture_borrow_writes_through_the_armed_ledger_connection() {
+        let _session = ledger_session();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("capture.db");
         let (ledger, _state) = crate::sql_ledger::LedgerDb::open_for_writes(&path).unwrap();
@@ -557,6 +632,77 @@ mod tests {
             "the borrowed handle's statement is the ledger's: {recorded:?}"
         );
         assert_eq!(handle.fetch_aave_market_row(7).unwrap().unwrap().id, 7);
+    }
+
+    /// The fetch-spec door is ONE window: the market's contract rows, the
+    /// chain's scaled-token set, and its GHO row are read inside one deferred
+    /// transaction the door rolls back, so a run's first fetch plan cannot be
+    /// composed from two instants.
+    #[cfg(feature = "sql-ledger")]
+    #[test]
+    fn the_fetch_spec_door_reads_its_rows_in_one_window() {
+        let _session = ledger_session();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fetch-spec.db");
+        seed_two_markets(&path);
+        {
+            let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+            db.lock()
+                .execute(
+                    "INSERT INTO aave_v3_contracts (id, market_id, name, address, revision) \
+                     VALUES (1, 1, 'POOL', '0x0000000000000000000000000000000000000009', 1)",
+                    [],
+                )
+                .unwrap();
+        }
+        let (ledger, _state) = crate::sql_ledger::LedgerDb::open_for_writes(&path).unwrap();
+        let handle = AaveUpdaterDb::borrow_fixture(ledger.db());
+
+        let before = ledger.records().unwrap().len();
+        let rows = handle.fetch_aave_fetch_spec_rows(1, 1).unwrap();
+        let recorded = ledger.records().unwrap();
+        let window: Vec<&str> = recorded[before..]
+            .iter()
+            .map(|record| record.normalized_sql.as_str())
+            .collect();
+
+        assert_eq!(window.len(), 5, "one window around three reads: {window:?}");
+        assert_eq!(
+            window[0], "BEGIN DEFERRED",
+            "the window opens before the first read"
+        );
+        assert!(
+            window[1].contains("aave_v3_contracts"),
+            "the market's contract rows: {window:?}"
+        );
+        assert!(
+            window[2].contains("aave_v3_assets"),
+            "the chain's scaled-token set: {window:?}"
+        );
+        assert!(
+            window[3].contains("aave_gho_tokens"),
+            "the chain's GHO row: {window:?}"
+        );
+        assert_eq!(
+            window[4], "ROLLBACK",
+            "the door releases the window it opened"
+        );
+
+        assert_eq!(rows.contracts().len(), 1);
+        assert_eq!(rows.contracts()[0].name, "POOL");
+        assert_eq!(
+            rows.scaled_token_addresses(),
+            handle
+                .fetch_aave_scaled_token_addresses(1)
+                .unwrap()
+                .as_slice(),
+            "the snapshot's token set is the one-fact read's"
+        );
+        assert_eq!(
+            rows.gho_asset(),
+            handle.fetch_aave_gho_asset(1).unwrap().as_ref(),
+            "the snapshot's GHO row is the one-fact read's"
+        );
     }
 
     /// Two markets on one file: market 1 holds one funded collateral position,

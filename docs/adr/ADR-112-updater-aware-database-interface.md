@@ -1,7 +1,7 @@
 # ADR-112: The database interface is updater-aware — typed read policies, domain doors, and runtime fences
 
-**Status: accepted (milestone-one scope implemented through M1.8l — M1.7a-M1.7k, M1.8a-M1.8l; M1.8m/n and M2 pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8l `ZNRH72`.) Extends
+**Status: accepted (milestone-one scope implemented through M1.8m2 — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m2; M1.8m3, M1.8m4, M1.8m and M1.8n, and M2, pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8m2 `F6UFOS`.) Extends
 [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) (updater-owned writes, read-only opens) and
 [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup), records the read and runtime
 coordination half of [ADR-111](ADR-111-mode-scoped-updater-durability.md) (mode-scoped updater
@@ -176,17 +176,18 @@ capability's substrate included — and the `sql-ledger` seed codecs) and the ca
 read or write through them: `degenbot_rs`'s per-pool update-state reads and its per-pool
 update-state writes; `cli-core`'s supported-registration write seam — its exchange and market
 upserts beside the market-existence read that gates them, which is one composition and retires as
-one; and the bot session's `AavePositionObserver`, whose address-keyed reading still interleaves a
-freshness short-circuit between its market read and its per-account reads, so its coherent-snapshot
-door is a shape this record does not have yet. Writer-internal
+one. The bot session's `AavePositionObserver` is no longer on that list: its address-keyed reading
+runs inside one read transaction through `AavePositionReader` (M1.8m2). Writer-internal
 verification is not on that list: a pool chunk's pre-commit gate reads through the run's handle, an
 Aave chunk's pre-commit comparison reads through its preparation window and its apply, and the
 standalone Aave verifier reads through the diagnostic value below, as the standalone pool verifier
 and the console's cursor snapshot read through the pool handle's, as the strategy's connector roster
 reads through `PoolChainReadSession::connector_roster` (M1.8k), as the console's Aave operational
 and maintenance reads and its guarded clear read through `aave_diagnostics` and
-`RunRegistry::acknowledge_updater` (M1.8l). What remains is M1.8m (`G3X7HA`, raw production door
-retirement and the milestone-one close) and M1.8n (`KOYESD`, the acceptance rehearsal).
+`RunRegistry::acknowledge_updater` (M1.8l). What remains is M1.8m3 (`WX252B`, the strategy,
+Python, and example reads), M1.8m4 (`X2ABG7`, the CLI registration and exchange compositions),
+M1.8m (`G3X7HA`, raw production door retirement and the milestone-one close) and M1.8n (`KOYESD`,
+the acceptance rehearsal).
 Connection ownership is no longer on that list either: both runners write through their handle
 (see below). Continuous sync is **M2** work.
 
@@ -197,7 +198,8 @@ same `VerificationReads` seam, and the standalone post-commit verifier the Pytho
 outside a chunk loads through the diagnostic handle's `AaveVerificationTx` (see M1.8i), so a
 pre-commit comparison and a post-commit verification read one statement each by construction.
 
-The cold-boot contract bootstrap keeps reading the same way and stops writing on its own.
+The cold-boot contract bootstrap reads through the handle's typed doors and stops writing on its
+own.
 `run/fetch.rs::bootstrap_pool_contracts` resolves `ProxyCreated` rows over RPC, then interns them
 through `BackfillWriter::prepare` — the capability that holds the fence — with
 `AavePreparationTx::intern_contract_role` as its idempotent door, so the bootstrap holds no
@@ -348,6 +350,28 @@ answers, every purge-plan count, the acknowledgement and exit dispositions (`75`
 `RecordChanged`, `69` for a missing record, the maintenance refusal reported as a database
 failure), and every RPC order and count are unchanged, and no cassette, golden, or replay counter
 byte changes.
+
+M1.8m2 typed the last Aave production reads on the run path and the bot's position observer.
+`AaveUpdaterDb`'s read doors are the substrate's `_on_conn` bodies on the handle's own connection,
+and the composition a run builds from them — `fetch_aave_fetch_spec_rows`, a market's contract
+roles beside the chain's scaled-token set and its GHO row — owns ONE deferred read transaction.
+`build_fetch_spec` reads its spec through that door, so the spec a run's first chunk is fetched
+against cannot be composed from two instants; the bootstrap's current-row read and its post-window
+completeness re-read stay separate one-statement doors around the RPC between them, so no
+transaction spans a chain read. `degenbot_db::read_session::AavePositionReader` is the bot's typed read-session
+factory: one deferred transaction over the market a position's pool CONTRACT resolves to, minting
+`AavePositionRead` as the only value a caller reads through, with `account` as its one
+address-keyed door. The observer runs its freshness decision inside that transaction and answers
+before any account row on the short-circuit arm, so an unserved market, an unadvanced one, and a
+stale one cost the market read alone and the reading is one cut of the updater's state; three
+`compile_fail` doctests pin the absent connection accessor, commit, and mint. No provider is
+reachable from either door, and every refusal, freshness order, output, and RPC order is unchanged.
+The corpus ledgers gain exactly one window's `BEGIN DEFERRED` and `ROLLBACK` around the
+run-start spec composition — the replay-surface authority's statement counts move by two per Aave
+run and the committed ledger goldens regenerate byte-identically, while every delta stream, DB
+dump, RPC counter, and cassette byte is unchanged. The per-chunk refresh keeps its two one-statement
+doors: each is a single snapshot already, and the per-chunk statement budget the replay-surface
+authority tracks stays what it was.
 
 The Aave chunk seed is no longer a named boundary: `ChunkSeed::load` reads its families and
 interns the identities resolution may name inside the writer's own preparation transaction, which
@@ -807,7 +831,7 @@ and index row move at the implementing card.
 | ADR-052 **D4** | `database heal` and `database cutover` remain the explicit repair entry points, now under `MaintenanceGuard` | "`database upgrade` becomes a dead subcommand": reversed. The verb is the explicit upgrade path, and the pointed error text plus the Python retired-command error path are deleted. Effective at **M1.1**. |
 | ADR-052 **D1**, **D3**, **D5**, **D7** | Unaffected: explicit heal-at-open, the migration mechanism choice, the released-schema fixture matrix, and the completed SQLAlchemy retirement note stand | — |
 | [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) **D5** | Pool `ExchangeTable.last_update_block` advances only over a complete `PoolCreated` range | The Aave numeric mirror is not a D5 `ExchangeTable` claim: it is paired with `cursor_origin` and a terminal resume anchor (ADR-111 D3), and continuous progress uses the exact branch cursor. |
-| ADR-070 **D6** | Updaters remain the only writers of projection state through the migration | "Updaters are the sole writers" as a universal claim: a `MetadataWriter` is a legitimate non-updater writer class for token metadata. Effective at **M1.6**; the raw production API is deleted at **M1.8**, typed one protocol surface at a time (pool chunk apply at **M1.8b**, Aave chunk apply at **M1.8c**, Aave chunk preparation at **M1.8d**, Aave market lifecycle at **M1.8e**, cold-boot contract bootstrap at **M1.8f**, Aave updater write handle at **M1.8g**, pool updater write handle at **M1.8h**, Aave standalone verification and cleanup at **M1.8i**, pool standalone verification and cursor snapshots at **M1.8j**, strategy connector-roster reads at **M1.8k**, Aave operational and maintenance reads at **M1.8l**). |
+| ADR-070 **D6** | Updaters remain the only writers of projection state through the migration | "Updaters are the sole writers" as a universal claim: a `MetadataWriter` is a legitimate non-updater writer class for token metadata. Effective at **M1.6**; the raw production API is deleted at **M1.8**, typed one protocol surface at a time (pool chunk apply at **M1.8b**, Aave chunk apply at **M1.8c**, Aave chunk preparation at **M1.8d**, Aave market lifecycle at **M1.8e**, cold-boot contract bootstrap at **M1.8f**, Aave updater write handle at **M1.8g**, pool updater write handle at **M1.8h**, Aave standalone verification and cleanup at **M1.8i**, pool standalone verification and cursor snapshots at **M1.8j**, strategy connector-roster reads at **M1.8k**, Aave operational and maintenance reads at **M1.8l**, Aave production reads and the position observer at **M1.8m2**). |
 | ADR-070 **D7** | The engine still never opens the database for writing | "The shell opens the write-capable handle for `attach_construction_io`": construction receives a metadata-only capability instead, so no write-capable handle exists to open. Effective at **M1.6**. |
 | ADR-070 **D8** | The holder-never-unlinks invariant — every opener flocks the same inode, and a held `flock` is never unlinked — extended to every fence file; kernel-released locks leave no stale lock | The heal-specific lock file identity `<db>.heal.lock`: heal joins the global `.maintenance.lock` fence. D8's blocking-wait-then-no-op healer semantics are replaced by participant exclusion with a typed refusal naming the blocking registered participants; the second healer is refused, not queued. Fence recreation and missing files become `FenceCompromised` rather than assumed impossible. Effective at **M1.7**: the maintenance and backup guards landed at M1.7b, which also moved ADR-070's status line and index row; the PyO3 row reads landed at M1.7f; the typed fixture capabilities landed at M1.7i-M1.7j; and the `generate_evm_oracle_captures` and facade `updater_replay_bench` conversions landed at M1.7k. |
 | ADR-070 **D1**, **D2**, **D3**, **D4** | Unaffected as build-level and read-side fences: the `writer` feature gate, the owner set, `query_only=on` reads (strengthened: reader handles are physically query-only), and path-only schema init | — |

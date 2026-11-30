@@ -1,7 +1,7 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.8l — M1.7a-M1.7k, M1.8a-M1.8l; M1.8m/n and M2 pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8l `ZNRH72`.) Builds on
+**Status: accepted (milestone-one scope implemented through M1.8m2 — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m2; M1.8m3, M1.8m4, M1.8m and M1.8n, and M2, pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8m2 `F6UFOS`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
@@ -135,8 +135,11 @@ bodies, `lock()`, and the write-capable handles — and closes the milestone-one
 remainder is explicit, surface by surface:
 
 - The READ-ONLY production readers still served by raw connections: `degenbot_rs`'s per-pool
-  update-state doors, the bot session's address-keyed `AavePositionObserver`, and the
-  supported-registration write seam `cli-core` runs beside its exchange and market upserts.
+  update-state doors and the supported-registration write seam `cli-core` runs beside its exchange
+  and market upserts. The bot session's address-keyed `AavePositionObserver` left this list at
+  M1.8m2: it reads one market and one account inside one transaction through
+  `AavePositionReader`, and the Aave run path composes its fetch spec and its per-chunk fetch facts
+  through one-snapshot `AaveUpdaterDb` doors.
 - The raw helper bodies the typed doors delegate to (the pool handle's read doors among them),
   inventoried rather than deleted — the lifecycle writer delegates to the same `_on_conn` purge
   and contract/token/substrate writers.
@@ -149,8 +152,9 @@ post-commit verifier reads through `AaveVerificationTx`, and its post-run zero-b
 verifier reads through `PoolDiagnosticTx` (M1.8j), the strategy's connector roster reads through
 `PoolChainReadSession::connector_roster` (M1.8k), and the console's Aave operational reads and its
 guarded clear read through `aave_diagnostics` and `RunRegistry::acknowledge_updater` (M1.8l). What
-remains is M1.8m (`G3X7HA`, raw production door retirement and the milestone-one close) and M1.8n
-(`KOYESD`, the acceptance rehearsal).
+remains is M1.8m3 (`WX252B`, the strategy, Python, and example reads), M1.8m4 (`X2ABG7`, the CLI
+registration and exchange compositions), M1.8m (`G3X7HA`, raw production door retirement and the
+milestone-one close) and M1.8n (`KOYESD`, the acceptance rehearsal).
 
 M1.8f converted the cold-boot contract bootstrap. `run/fetch.rs::bootstrap_pool_contracts` still
 resolves the `ProxyCreated` roles over RPC — the current-row read, the address-provider log fetch,
