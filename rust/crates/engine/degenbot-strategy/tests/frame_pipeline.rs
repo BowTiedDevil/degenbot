@@ -22,7 +22,6 @@ mod connector_support;
 use alloy::eips::BlockId;
 use alloy::primitives::{address, aliases::U112, Address, B256, U256};
 use degenbot_db::fixture::FixtureDb;
-use degenbot_db::DegenbotDb;
 use degenbot_pools::state::slot_layout;
 use degenbot_pools::{
     encode_v4_liquidity_slot, encode_v4_slot0, v4_liquidity_slot, v4_pool_state_base_slot,
@@ -116,11 +115,16 @@ impl degenbot_substrate::pool_ingress::LiquidityLogSource for NoBackfill {
 
 fn market_context(
     registry: Option<std::sync::Arc<degenbot_substrate::RouteRegistry>>,
-    db: Option<std::sync::Arc<DegenbotDb>>,
+    db: Option<FixtureDb>,
 ) -> MarketContext {
-    let db_arm = db.clone().map(|db| {
+    let tokens = db
+        .as_ref()
+        .map(|db| std::sync::Arc::new(db.token_catalog(1).expect("the fixture's token catalog")));
+    let db_arm = db.map(|db| {
         degenbot_substrate::pool_ingress::DbArm::new(
-            std::sync::Arc::new(common::PerCallTickMaps::new(db)),
+            std::sync::Arc::new(common::PerCallTickMaps::new(std::sync::Arc::new(
+                db.into_handle(),
+            ))),
             std::sync::Arc::new(NoBackfill),
         )
     });
@@ -132,7 +136,7 @@ fn market_context(
         degenbot_substrate::pool_ingress::VerifyLevel::default(),
         None,
     );
-    MarketContext::new(1, db, kit, 8, 4)
+    MarketContext::new(1, tokens, kit, 8, 4)
 }
 
 use degenbot_strategy::pending_tx::{FrameContext, PendingTxReaction};
@@ -198,7 +202,7 @@ fn runtime_fixture() -> (MarketContext, u64, u64) {
             Some(std::sync::Arc::new(degenbot_substrate::RouteRegistry::new(
                 index,
             ))),
-            Some(std::sync::Arc::new(db.into_handle())),
+            Some(db),
         ),
         u64::try_from(tok_id).unwrap(),
         u64::try_from(weth_id).unwrap(),
@@ -750,7 +754,7 @@ fn usdc_quoted_pair_admits_with_quote_orientation() {
         Some(std::sync::Arc::new(degenbot_substrate::RouteRegistry::new(
             index,
         ))),
-        Some(std::sync::Arc::new(db.into_handle())),
+        Some(db),
     );
     let outcome = usdc_frame_replay_outcome();
 

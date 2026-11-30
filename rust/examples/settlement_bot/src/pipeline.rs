@@ -292,6 +292,25 @@ mod tests {
         }
     }
 
+    /// The fixture's candidate-pool rows through the production typed door:
+    /// one unobserved chain session, which is what the example's own boot
+    /// slice opens (it has no chain evidence to observe with).
+    #[expect(
+        clippy::redundant_closure_for_method_calls,
+        reason = "the method path cannot satisfy the door's late-bound session lifetime, so the \
+                  closure states the call instead"
+    )]
+    fn discovery_rows(
+        path: &Path,
+        chain_id: i64,
+    ) -> Vec<degenbot::db::discovery_read::DiscoveryPoolRow> {
+        let (db, _schema) = degenbot::db::DegenbotDb::open(path).expect("open fixture db");
+        let scope = degenbot::db::read_session::PoolChainScope::chain(path, chain_id)
+            .expect("chain discovery scope");
+        db.read_pool_chain(&scope, |session| session.discovery_rows())
+            .expect("fetch discovery rows")
+    }
+
     impl Drop for FixtureCopy {
         fn drop(&mut self) {
             for suffix in ["", "-shm", "-wal", ".bak", ".bak-shm", ".bak-wal"] {
@@ -303,9 +322,7 @@ mod tests {
     #[test]
     fn graph_build_reads_the_parity_fixture_with_v4_offset() {
         let fixture = FixtureCopy::new();
-        let (db, _schema) =
-            degenbot::db::DegenbotDb::open(fixture.path()).expect("open fixture db");
-        let rows = db.fetch_discovery_rows(8453).expect("fetch discovery rows");
+        let rows = discovery_rows(fixture.path(), 8453);
         assert_eq!(rows.len(), 2, "fixture has one V3 + one V4 pool");
 
         let built = build_graph(&rows, &[PoolKind::V2, PoolKind::V3, PoolKind::V4], None);
@@ -333,9 +350,7 @@ mod tests {
     #[tokio::test]
     async fn offline_pipeline_over_the_parity_fixture_is_empty_but_clean() {
         let fixture = FixtureCopy::new();
-        let (db, _schema) =
-            degenbot::db::DegenbotDb::open(fixture.path()).expect("open fixture db");
-        let rows = db.fetch_discovery_rows(8453).expect("fetch discovery rows");
+        let rows = discovery_rows(fixture.path(), 8453);
         let built = build_graph(&rows, &[PoolKind::V3, PoolKind::V4], None);
         let params = DiscoveryParams {
             start_tokens: vec![1],

@@ -18,7 +18,12 @@
 //!   the raw connection the fixture composes a transaction over;
 //! - the associated `_on_conn` bodies fixtures drive against such a
 //!   transaction. Each one delegates to the body the production capability
-//!   owns, so a fixture states no SQL of its own.
+//!   owns, so a fixture states no SQL of its own;
+//! - `token_catalog`, the one coherent READ beside them: an in-memory fixture
+//!   has no file a read session or a held read can be scoped to, so a probe
+//!   that hands a typed consumer the rows it just seeded reads them through
+//!   the catalog body the production doors run, over this handle's own
+//!   connection.
 //!
 //! The `Deref` to [`DegenbotDb`] is what keeps a fixture's TYPED reads on the
 //! production doors: `fixture.fetch_exchange(..)` is the same typed read a bot
@@ -125,13 +130,28 @@ impl FixtureDb {
     }
 
     /// Give up the fixture handle to a typed capability that OWNS its
-    /// connection (the engine's `MarketContext` takes an `Arc<DegenbotDb>`).
+    /// connection (a probe's `DbArm` takes an `Arc<DegenbotDb>`).
     ///
     /// The fixture is consumed by the handover, so an owned handle can never be
     /// reachable through two paths.
     #[must_use]
     pub fn into_handle(self) -> DegenbotDb {
         self.db
+    }
+
+    /// The fixture lane's coherent token catalog over its own locked
+    /// connection: the same body every typed door runs, so a probe whose rows
+    /// were just seeded reads one snapshot of them.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::read_session::ReadError::Db`] when a query fails or a stored
+    /// column does not decode.
+    pub fn token_catalog(
+        &self,
+        chain_id: i64,
+    ) -> Result<crate::read_session::TokenCatalog, crate::read_session::ReadError> {
+        crate::read_session::token_catalog_on(&self.db.lock(), chain_id)
     }
 
     /// The database file this handle has open as its `main` schema, or `None`

@@ -46,7 +46,8 @@ use std::path::Path;
 
 use alloy::primitives::Address;
 use degenbot_core::hex_utils::decode_hex;
-use degenbot_db::{is_protocol_native_sentinel, DbError, DegenbotDb, PathGraphData};
+use degenbot_db::read_session::{PoolChainReadSession, PoolChainScope, ReadError, TokenCatalog};
+use degenbot_db::{is_protocol_native_sentinel, DbError, DegenbotDb, PathGraphData, SyncError};
 use degenbot_pathfinding::{
     prepare_traversal_plan, OwnedPathFinder, PathGraph, PoolKind, SearchSpec, TraversalSpec,
 };
@@ -75,11 +76,11 @@ const CANDIDATE_TOKEN_DEGREE: u32 = 2;
 
 /// The database reads one discovery pass performs.
 ///
-/// A port rather than four free functions over a [`DegenbotDb`]: the sweep is
+/// A port rather than five free functions over a [`DegenbotDb`]: the sweep is
 /// then drivable from a scripted source (a pure-Rust consumer with its own
 /// row store, or a test pinning the sweep's own behavior without a database
-/// file), and the production source — [`DbDiscoverySource`] — is four thin
-/// delegations.
+/// file), and the production source — [`DbDiscoverySource`] — is five thin
+/// delegations, each one typed chain read session.
 pub trait DiscoverySource: Send + Sync {
     /// The structural fingerprint the sweep-completion latch keys on.
     ///
@@ -130,11 +131,17 @@ pub trait DiscoverySource: Send + Sync {
     fn graph_data(&self, kinds: &[PoolKind]) -> Result<PathGraphData, CrawlDiscoveryError>;
 }
 
-/// The production discovery source: the file-backed [`DegenbotDb`] reads the
-/// Python driver called through the FFI, called in-process.
+/// The production discovery source: the file-backed [`DegenbotDb`] the Python
+/// driver called through the FFI, called in-process.
+///
+/// Every operation is ONE typed chain read session over the database's
+/// chain-only [`PoolChainScope`] — the scope the strategy boot's discovery read
+/// and the Python chain reader open — so the crawl names no per-call data door
+/// here, holds no connection or transaction between operations, and a
+/// maintenance fence refuses a pass exactly as it refuses any other reader.
 pub struct DbDiscoverySource {
     db: DegenbotDb,
-    chain_id: i64,
+    scope: PoolChainScope,
 }
 
 impl DbDiscoverySource {
@@ -142,41 +149,100 @@ impl DbDiscoverySource {
     ///
     /// # Errors
     ///
-    /// [`CrawlDiscoveryError::Db`] when the database cannot be opened (the
-    /// caller's configure step fails loud rather than discovering into an empty
-    /// graph).
+    /// [`CrawlDiscoveryError::Db`] when the database cannot be opened or its
+    /// chain scope cannot be resolved (the caller's configure step fails loud
+    /// rather than discovering into an empty graph).
     pub fn open(path: &Path, chain_id: i64) -> Result<Self, CrawlDiscoveryError> {
         let (db, _schema) = DegenbotDb::open(path)?;
-        Ok(Self { db, chain_id })
+        let scope = PoolChainScope::chain(path, chain_id)
+            .map_err(|error| CrawlDiscoveryError::Db(scope_failure(error)))?;
+        Ok(Self { db, scope })
+    }
+
+    /// One chain read session: the door's body runs inside its one transaction
+    /// and nothing of it outlives this call.
+    ///
+    /// # Errors
+    ///
+    /// [`CrawlDiscoveryError::Db`] when the session's participation or
+    /// transaction cannot be taken, or the read it runs fails.
+    fn read<R>(
+        &self,
+        read: impl FnOnce(&PoolChainReadSession<'_>) -> Result<R, ReadError>,
+    ) -> Result<R, CrawlDiscoveryError> {
+        self.db
+            .read_pool_chain(&self.scope, read)
+            .map_err(session_failure)
     }
 }
 
+/// The database failure a chain-scope refusal carries.
+///
+/// A scope resolves through the database's own identity, so its refusal is the
+/// database's; anything else is stated as a decode so the crawl keeps ONE read
+/// arm and the same outer text.
+fn scope_failure(error: SyncError) -> DbError {
+    match error {
+        SyncError::Db(error) => error,
+        other => DbError::Decode(other.to_string()),
+    }
+}
+
+/// A session refusal as the crawl's read failure.
+///
+/// The doors here read rows on one connection and judge no policy, so the
+/// reachable refusal is the database one and it keeps its own payload; a
+/// session-only variant is carried as a decode of its message, so no caller has
+/// to know a second error type to read the crawl's failure.
+fn session_failure(error: ReadError) -> CrawlDiscoveryError {
+    match error {
+        ReadError::Db(error) => CrawlDiscoveryError::Db(error),
+        other => CrawlDiscoveryError::Db(DbError::Decode(other.to_string())),
+    }
+}
+
+/// The addresses this chain stores, resolved inside one catalog snapshot.
+///
+/// An absent address is simply missing from the map — the id join's own
+/// contract, so the sweep names the boundary token it could not resolve.
+fn resolve_addresses(catalog: &TokenCatalog, addresses: &[Address]) -> HashMap<Address, u64> {
+    addresses
+        .iter()
+        .filter_map(|address| catalog.token_id(address).map(|id| (*address, id)))
+        .collect()
+}
+
+#[expect(
+    clippy::redundant_closure_for_method_calls,
+    reason = "the method path cannot satisfy the session door's late-bound lifetime, so the \
+              closures state the calls instead"
+)]
 impl DiscoverySource for DbDiscoverySource {
     fn edition(&self) -> Result<Edition, CrawlDiscoveryError> {
-        Ok(self.db.fetch_graph_edition(self.chain_id)?)
+        self.read(|session| session.graph_edition())
     }
 
     fn resolve_token_ids(
         &self,
         addresses: &[Address],
     ) -> Result<HashMap<Address, u64>, CrawlDiscoveryError> {
-        Ok(self
-            .db
-            .fetch_token_ids_by_address(self.chain_id, addresses)?)
+        let catalog = self.read(|session| session.token_catalog())?;
+        Ok(resolve_addresses(&catalog, addresses))
     }
 
     fn native_sentinel_ids(&self) -> Result<Vec<u64>, CrawlDiscoveryError> {
-        Ok(self.db.fetch_native_sentinel_token_ids(self.chain_id)?)
+        let catalog = self.read(|session| session.token_catalog())?;
+        Ok(catalog.native_sentinel_ids().to_vec())
     }
 
     fn candidate_tokens(&self, kinds: &[PoolKind]) -> Result<HashSet<u64>, CrawlDiscoveryError> {
-        Ok(self
-            .db
-            .fetch_tokens_with_min_degree(self.chain_id, CANDIDATE_TOKEN_DEGREE, kinds)?)
+        let graph = self.read(|session| session.path_graph(kinds, CANDIDATE_TOKEN_DEGREE))?;
+        Ok(graph.candidate_tokens().iter().copied().collect())
     }
 
     fn graph_data(&self, kinds: &[PoolKind]) -> Result<PathGraphData, CrawlDiscoveryError> {
-        Ok(self.db.fetch_path_graph_edges(self.chain_id, kinds)?)
+        let graph = self.read(|session| session.path_graph(kinds, CANDIDATE_TOKEN_DEGREE))?;
+        Ok(graph.data().clone())
     }
 }
 
@@ -1107,5 +1173,204 @@ mod tests {
             Err(other) => panic!("expected the missing-sentinel refusal, got {other:?}"),
             Ok(_) => panic!("a native boundary with no sentinel row must refuse"),
         }
+    }
+
+    // ── the production source ───────────────────────────────────────────────
+
+    /// The chain every production-source test reads.
+    const CHAIN: i64 = 8_453;
+
+    /// One chain's discovery substrate: two V3 pools and one V2 pool over one
+    /// token pair, plus the two protocol native-asset sentinel rows.
+    const DISCOVERY_SEED: &str = "
+        INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES
+            (1, 8453, '0x1111111111111111111111111111111111111111', 'TokA', 'TKA', 18),
+            (2, 8453, '0x2222222222222222222222222222222222222222', 'TokB', 'TKB', 18),
+            (3, 8453, '0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE', 'CurveNative', 'NATIVE', 18),
+            (4, 8453, '0x0000000000000000000000000000000000000000', 'V4Native', 'NATIVE', 18);
+        INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) VALUES
+            (1, 8453, 'uniswap_v3', 1, 500, '0x3333333333333333333333333333333333333333'),
+            (2, 8453, 'uniswap_v2', 1, 400, '0x4444444444444444444444444444444444444444');
+        INSERT INTO pools (id, address, chain, kind, token0_id, token1_id, exchange_id) VALUES
+            (10, '0x5555555555555555555555555555555555555555', 8453, 'uniswap_v3', 1, 2, 1),
+            (11, '0x6666666666666666666666666666666666666666', 8453, 'uniswap_v3', 1, 2, 1),
+            (12, '0x7777777777777777777777777777777777777777', 8453, 'uniswap_v2', 1, 2, 2);
+        INSERT INTO uniswap_v3_pools
+            (pool_id, tick_spacing, liquidity_update_block, liquidity_update_log_index,
+             fee_token0, fee_token1, fee_denominator) VALUES
+            (10, 60, 500, 0, 500, 500, 1000000),
+            (11, 10, 500, 0, 3000, 3000, 1000000);
+        INSERT INTO uniswap_v2_pools (pool_id, fee_token0, fee_token1, fee_denominator)
+            VALUES (12, 3, 3, 1000);
+    ";
+
+    const TOKEN_A_ADDRESS: Address = Address::new([0x11; 20]);
+    const TOKEN_B_ADDRESS: Address = Address::new([0x22; 20]);
+
+    /// A throwaway seeded database, removed with its fence and WAL sidecars.
+    struct DiscoveryDb {
+        path: std::path::PathBuf,
+    }
+
+    impl DiscoveryDb {
+        /// Seed one chain's discovery rows through the fixture lane's own
+        /// connection, then drop that handle so the source opens the file.
+        fn seed() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "degenbot-crawl-discovery-{}-{}.db",
+                std::process::id(),
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            let (fixture, _state) = degenbot_db::fixture::FixtureDb::open_for_writes(&path)
+                .expect("a fresh discovery database");
+            fixture
+                .lock()
+                .execute_batch("PRAGMA foreign_keys=OFF;")
+                .expect("the fixture states its own foreign-key policy");
+            fixture
+                .lock()
+                .execute_batch(DISCOVERY_SEED)
+                .expect("one seeded chain is the discovery substrate");
+            drop(fixture);
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        /// A plain read handle: the raw per-call doors a typed answer is
+        /// compared against — a fixture's oracle, never a production read.
+        fn raw(&self) -> DegenbotDb {
+            DegenbotDb::open(&self.path)
+                .expect("the seeded discovery database opens")
+                .0
+        }
+    }
+
+    impl Drop for DiscoveryDb {
+        fn drop(&mut self) {
+            for suffix in ["", "-shm", "-wal", ".maintenance.lock"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
+            }
+        }
+    }
+
+    #[test]
+    fn the_production_source_answers_through_the_typed_chain_session() {
+        let database = DiscoveryDb::seed();
+        let raw = database.raw();
+        let source = DbDiscoverySource::open(database.path(), CHAIN).expect("the discovery source");
+
+        assert_eq!(
+            source.edition().expect("the edition fingerprint"),
+            raw.fetch_graph_edition(CHAIN).expect("the raw fingerprint"),
+            "the graph edition is the chain session's own answer"
+        );
+
+        let requested = [TOKEN_A_ADDRESS, TOKEN_B_ADDRESS, addr(0x99)];
+        assert_eq!(
+            source
+                .resolve_token_ids(&requested)
+                .expect("the token id join"),
+            raw.fetch_token_ids_by_address(CHAIN, &requested)
+                .expect("the raw id join"),
+            "one catalog snapshot answers the join and drops the absent address"
+        );
+
+        assert_eq!(
+            source.native_sentinel_ids().expect("the sentinel ids"),
+            raw.fetch_native_sentinel_token_ids(CHAIN)
+                .expect("the raw sentinel ids"),
+            "both protocol sentinel rows, in protocol order"
+        );
+
+        for kinds in [
+            [PoolKind::V2, PoolKind::V3, PoolKind::V4].as_slice(),
+            [PoolKind::V3].as_slice(),
+            [PoolKind::V2].as_slice(),
+        ] {
+            assert_eq!(
+                source
+                    .candidate_tokens(kinds)
+                    .expect("the candidate tokens"),
+                raw.fetch_tokens_with_min_degree(CHAIN, CANDIDATE_TOKEN_DEGREE, kinds)
+                    .expect("the raw degree read"),
+                "the degree filter is the caller's kinds at the graph door's own degree"
+            );
+            assert_eq!(
+                source.graph_data(kinds).expect("the graph data"),
+                raw.fetch_path_graph_edges(CHAIN, kinds)
+                    .expect("the raw edge read"),
+                "the edge list is that same read"
+            );
+        }
+        assert_eq!(
+            source
+                .graph_data(&[PoolKind::V2])
+                .expect("the V2-only edge list")
+                .edges
+                .len(),
+            1,
+            "the kinds filter selects that family's pools alone"
+        );
+        assert!(
+            source
+                .graph_data(&[PoolKind::V3])
+                .expect("the V3-only edge list")
+                .edges
+                .iter()
+                .all(|edge| edge.3 == PoolKind::V3),
+            "the kinds filter is the caller's, never the chain's whole graph"
+        );
+    }
+
+    #[test]
+    fn every_production_read_takes_the_session_s_fence() {
+        let database = DiscoveryDb::seed();
+        let source = DbDiscoverySource::open(database.path(), CHAIN).expect("the discovery source");
+        let hold = degenbot_db::MaintenanceGuard::acquire(database.path())
+            .expect("the exclusive maintenance hold");
+
+        for (operation, refusal) in [
+            ("edition", source.edition().unwrap_err()),
+            (
+                "resolve_token_ids",
+                source.resolve_token_ids(&[TOKEN_A_ADDRESS]).unwrap_err(),
+            ),
+            (
+                "native_sentinel_ids",
+                source.native_sentinel_ids().unwrap_err(),
+            ),
+            (
+                "candidate_tokens",
+                source.candidate_tokens(&[PoolKind::V3]).unwrap_err(),
+            ),
+            (
+                "graph_data",
+                source.graph_data(&[PoolKind::V3]).unwrap_err(),
+            ),
+        ] {
+            assert!(
+                matches!(refusal, CrawlDiscoveryError::Db(_)),
+                "{operation} reports the typed read refusal, got {refusal:?}"
+            );
+            assert!(
+                refusal
+                    .to_string()
+                    .contains("another maintenance operation holds"),
+                "{operation} reads through the session whose participation the hold refuses: {refusal}"
+            );
+        }
+
+        drop(hold);
+        assert_eq!(
+            source
+                .candidate_tokens(&[PoolKind::V3])
+                .expect("the released fence admits the pass"),
+            HashSet::from_iter([1_u64, 2]),
+            "the source holds no participation of its own between operations"
+        );
     }
 }

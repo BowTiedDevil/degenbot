@@ -14,7 +14,6 @@ use alloy::primitives::{address, aliases::U112, Address};
 
 use degenbot_core::fee::V2FeePair;
 use degenbot_db::fixture::FixtureDb;
-use degenbot_db::DegenbotDb;
 use degenbot_pools::V2ReservesParts;
 use degenbot_simulation::sim::journal_pools::{
     PoolFamily, PoolPostKind, PoolPostState, TypedPoolPost, V4PoolSet,
@@ -57,11 +56,16 @@ impl degenbot_substrate::pool_ingress::LiquidityLogSource for NoBackfill {
 
 fn market_context(
     registry: Option<std::sync::Arc<degenbot_substrate::RouteRegistry>>,
-    db: Option<std::sync::Arc<DegenbotDb>>,
+    db: Option<FixtureDb>,
 ) -> MarketContext {
-    let db_arm = db.clone().map(|db| {
+    let tokens = db
+        .as_ref()
+        .map(|db| std::sync::Arc::new(db.token_catalog(1).expect("the fixture's token catalog")));
+    let db_arm = db.map(|db| {
         degenbot_substrate::pool_ingress::DbArm::new(
-            std::sync::Arc::new(common::PerCallTickMaps::new(db)),
+            std::sync::Arc::new(common::PerCallTickMaps::new(std::sync::Arc::new(
+                db.into_handle(),
+            ))),
             std::sync::Arc::new(NoBackfill),
         )
     });
@@ -73,7 +77,7 @@ fn market_context(
         degenbot_substrate::pool_ingress::VerifyLevel::default(),
         None,
     );
-    MarketContext::new(1, db, kit, 8, 4)
+    MarketContext::new(1, tokens, kit, 8, 4)
 }
 
 const TOK: Address = address!("0000000000000000000000000000000000000aa1");
@@ -100,7 +104,7 @@ fn runtime_fixture() -> MarketContext {
         Some(std::sync::Arc::new(degenbot_substrate::RouteRegistry::new(
             index,
         ))),
-        Some(std::sync::Arc::new(db.into_handle())),
+        Some(db),
     )
 }
 

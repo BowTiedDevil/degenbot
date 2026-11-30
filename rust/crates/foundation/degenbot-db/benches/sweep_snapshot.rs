@@ -1,10 +1,13 @@
 //! Full-sweep path enumeration on the mainnet snapshot graph (chain 1).
 //!
-//! Production-shaped pure-Rust consumer path: open the snapshot SQLite DB,
-//! load the flat edge list with `fetch_path_graph_edges`, build a
-//! `PathGraph`, precompute dead-end pruning + valid-depth tables, then time
-//! full `find_paths_iter` sweeps with per-path `Vec<EdgeKey>` materialization
-//! — the shape the Rust strategies consume (`degenbot_substrate::route_registry`).
+//! Production-shaped pure-Rust consumer path: open the snapshot SQLite DB, read
+//! the chain's typed path graph and token catalog through ONE
+//! `read_pool_chain` session (`PoolChainReadSession::path_graph` +
+//! `PoolChainReadSession::token_catalog`), build a `PathGraph`, precompute
+//! dead-end pruning + valid-depth tables, then time full `find_paths_iter`
+//! sweeps with per-path `Vec<EdgeKey>` materialization — the shape the Rust
+//! strategies consume (`degenbot_substrate::route_registry`). No fixture handle
+//! and no per-call data door: the bench spends exactly the production reads.
 //!
 //! Requires the fixture generated from the populated database:
 //!   `uv run python tests/pathfinding/fixtures/generate_mainnet_snapshot.py`
@@ -19,8 +22,16 @@ use criterion::{criterion_group, criterion_main, Criterion};
 use std::hint::black_box;
 
 use alloy::primitives::{address, Address};
-use degenbot_db::DegenbotDb;
+use degenbot_db::read_session::PoolChainScope;
+use degenbot_db::{DegenbotDb, PathGraphData};
 use degenbot_pathfinding::{PathGraph, PoolKind, SearchSpec};
+
+/// The chain the snapshot fixture holds.
+const CHAIN: i64 = 1;
+/// The pool families the sweep's graph spans.
+const KINDS: [PoolKind; 3] = [PoolKind::V2, PoolKind::V3, PoolKind::V4];
+/// The candidate-token degree the production graph read applies.
+const MIN_DEGREE: u32 = 2;
 
 fn snapshot_db_path() -> PathBuf {
     // Read-only fixture: the plain opens never heal (opening never mutates).
@@ -33,26 +44,32 @@ fn snapshot_db_path() -> PathBuf {
     }
 }
 
-fn load_graph() -> (DegenbotDb, PathGraph, u64, u64) {
+fn load_graph() -> (DegenbotDb, PoolChainScope, PathGraph, u64, u64) {
     let path = snapshot_db_path();
     let (db, _state) =
         DegenbotDb::open(&path).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
-    let data = db
-        .fetch_path_graph_edges(1, &[PoolKind::V2, PoolKind::V3, PoolKind::V4])
-        .unwrap_or_else(|e| panic!("fetch edges: {e}"));
-    let mut graph = PathGraph::from_edges(data.edges);
-    graph.prune_dead_ends();
+    let scope = PoolChainScope::chain(&path, CHAIN).unwrap_or_else(|e| panic!("chain scope: {e}"));
     let weth = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
     let native = Address::ZERO;
-    let ids = db
-        .fetch_token_ids_by_address(1, &[weth, native])
-        .unwrap_or_else(|e| panic!("token ids: {e}"));
+    let (data, weth_id, native_id) = db
+        .read_pool_chain(&scope, |session| {
+            let graph = session.path_graph(&KINDS, MIN_DEGREE)?;
+            let catalog = session.token_catalog()?;
+            Ok((
+                graph.data().clone(),
+                catalog.token_id(&weth),
+                catalog.token_id(&native),
+            ))
+        })
+        .unwrap_or_else(|e| panic!("typed graph read: {e}"));
+    let mut graph = PathGraph::from_edges(data.edges);
+    graph.prune_dead_ends();
     (
         db,
+        scope,
         graph,
-        *ids.get(&weth).unwrap_or_else(|| panic!("WETH id missing")),
-        *ids.get(&native)
-            .unwrap_or_else(|| panic!("native id missing")),
+        weth_id.unwrap_or_else(|| panic!("WETH id missing")),
+        native_id.unwrap_or_else(|| panic!("native id missing")),
     )
 }
 
@@ -77,19 +94,21 @@ fn sweep_paths(
     hops
 }
 
-/// One production sweep-setup cycle: DB fetch → graph build → dead-end
+/// One production sweep-setup cycle: typed chain read → graph build → dead-end
 /// prune. The route registry amortizes this once per sweep.
-fn fetch_build_prune(db: &DegenbotDb) -> PathGraph {
-    let data = db
-        .fetch_path_graph_edges(1, &[PoolKind::V2, PoolKind::V3, PoolKind::V4])
-        .unwrap_or_else(|e| panic!("fetch edges: {e}"));
+fn fetch_build_prune(db: &DegenbotDb, scope: &PoolChainScope) -> PathGraph {
+    let data: PathGraphData = db
+        .read_pool_chain(scope, |session| {
+            Ok(session.path_graph(&KINDS, MIN_DEGREE)?.data().clone())
+        })
+        .unwrap_or_else(|e| panic!("typed graph read: {e}"));
     let mut graph = PathGraph::from_edges(data.edges);
     graph.prune_dead_ends();
     graph
 }
 
 fn bench_snapshot_sweeps(c: &mut Criterion) {
-    let (db, graph, weth, native) = load_graph();
+    let (db, scope, graph, weth, native) = load_graph();
 
     let depths_all: [Option<Vec<PoolKind>>; 2] = [None, None];
     let nvd_all = graph.compute_node_valid_depths(&depths_all);
@@ -106,7 +125,7 @@ fn bench_snapshot_sweeps(c: &mut Criterion) {
     g.sample_size(15);
 
     g.bench_function("setup_fetch_build_prune", |b| {
-        b.iter(|| black_box(fetch_build_prune(&db)));
+        b.iter(|| black_box(fetch_build_prune(&db, &scope)));
     });
 
     g.bench_function("d2_all_kinds", |b| {

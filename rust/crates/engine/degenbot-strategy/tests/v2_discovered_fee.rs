@@ -100,7 +100,11 @@ fn discovered_non_default_v2_fee_reaches_executor_bytes_with_settlement_parity()
         VerifyLevel::default(),
         None,
     );
-    let runtime = MarketContext::new(CHAIN_ID, Some(Arc::new(db.into_handle())), kit, 8, 4);
+    let tokens = Arc::new(
+        db.token_catalog(CHAIN_ID)
+            .expect("the fixture's token catalog"),
+    );
+    let runtime = MarketContext::new(CHAIN_ID, Some(tokens), kit, 8, 4);
     let mut solver = BackrunSolver::new();
     let affected = admit_extracted(
         &runtime,

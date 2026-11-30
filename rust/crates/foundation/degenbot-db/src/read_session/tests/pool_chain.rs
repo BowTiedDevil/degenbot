@@ -805,6 +805,7 @@ fn chain_scope(database: &Path, chain_id: i64) -> PoolChainScope {
 struct Lookups {
     discovery: Vec<crate::discovery_read::DiscoveryPoolRow>,
     tokens: crate::read_session::TokenCatalog,
+    graph: crate::read_session::PathGraph,
     edition: GraphEdition,
     exchange: Option<ExchangeRow>,
     by_name: Option<ExchangeRow>,
@@ -815,6 +816,14 @@ fn lookups(session: &PoolChainReadSession<'_>, pool: Address) -> Result<Lookups,
     Ok(Lookups {
         discovery: session.discovery_rows()?,
         tokens: session.token_catalog()?,
+        graph: session.path_graph(
+            &[
+                crate::PoolKind::V2,
+                crate::PoolKind::V3,
+                crate::PoolKind::V4,
+            ],
+            2,
+        )?,
         edition: session.graph_edition()?,
         exchange: session.exchange(1)?,
         by_name: session.exchange_by_name("uniswap_v3")?,
@@ -844,6 +853,11 @@ fn the_lookup_doors_answer_from_the_scope_chain_alone() {
     assert_eq!(read.discovery[0].token0().chain, CHAIN);
     assert_eq!(read.tokens.chain_id(), CHAIN);
     assert_eq!(read.tokens.len(), 2);
+    assert_eq!(read.graph.chain_id(), CHAIN);
+    assert!(
+        !read.graph.edges().iter().any(|edge| edge.2 == 20),
+        "the graph is scoped to this session's chain, never the namesake row another chain stores"
+    );
     assert_eq!(
         read.tokens.token_id(&Address::repeat_byte(0x11)),
         Some(1),

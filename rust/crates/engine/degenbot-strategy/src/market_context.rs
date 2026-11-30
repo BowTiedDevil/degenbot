@@ -4,25 +4,22 @@
 //! reads but none owns: the boot-resolved [`StrategyKit`] (the provisioning
 //! ingress, the frozen [`RouteRegistry`] handle whose connector index backs
 //! the token joins and the discovery graph, and the startup discovery graph),
-//! the DB handle behind the token id/address joins, the cross-block warm
-//! bytecode/account cache, and the token memos. The heavy handles are
-//! expensive to rebuild per transaction and safe to share process-wide; a
-//! per-frame refill would re-pay a DB query per pool and forfeit the index's
-//! memoized depth rankings.
+//! the boot's coherent token catalog behind the token id/address joins, and the
+//! cross-block warm bytecode/account cache. The heavy handles are expensive to
+//! rebuild per transaction and safe to share process-wide; a per-frame refill
+//! would re-pay a DB read per pool and forfeit the index's memoized depth
+//! rankings.
 //!
 //! This is NOT strategy identity. A strategy's identity (which pools it
 //! reacts to, how it selects candidates, how it prices them) lives in the
 //! strategy that reads this context, not here. The kit is the composition
 //! surface; the context is the per-frame view onto it.
 
-use std::sync::{Arc, Mutex, PoisonError};
-
-use hashbrown::HashMap;
+use std::sync::Arc;
 
 use alloy::primitives::Address;
-use degenbot_db::connection::DegenbotDb;
 use degenbot_db::held_read::HeldRead;
-use degenbot_db::read_session::Observe;
+use degenbot_db::read_session::{Observe, TokenCatalog};
 use degenbot_simulation::sim::evm2::warm_code_cache::DeltaDispatchConfig;
 use degenbot_simulation::WarmCodeCacheInner;
 use degenbot_substrate::connector_index::V2ConnectorIndex;
@@ -46,24 +43,23 @@ pub struct MarketContext {
     /// Cross-block warm bytecode/account cache owner, shared into every
     /// per-block replay handle.
     pub warm_cache: Arc<RwLock<WarmCodeCacheInner>>,
-    /// The DB handle the index was loaded from: the token id/address joins.
-    /// Shared behind an `Arc` so the ingress and the token joins read the same
-    /// held connection.
-    db: Option<Arc<DegenbotDb>>,
+    /// The token id/address joins: the boot's ONE coherent read of the chain's
+    /// token rows, so both directions answer from the same snapshot and no frame
+    /// pays a database read.
+    tokens: Option<Arc<TokenCatalog>>,
     /// The boot's frozen cut, kept alive for the lifetime of the ingress that
     /// seeds its tick maps through a tracked holder of it.
     connector_held: Option<Arc<HeldRead<Observe>>>,
     /// The boot-resolved composition the context views over.
     kit: StrategyKit,
-    token_ids: Mutex<HashMap<Address, u64>>,
-    token_addrs: Mutex<HashMap<u64, Address>>,
 }
 
 impl MarketContext {
     /// Build the per-frame view over the boot-resolved [`StrategyKit`].
     ///
-    /// `db` is the same held connection the kit's ingress was constructed
-    /// from; the context's token joins read it directly.
+    /// `tokens` is the boot's coherent token catalog — the same cut the
+    /// connector index was loaded from — or `None` for a boot that read no
+    /// database, in which case the token joins answer nothing.
     ///
     /// The context's warm cache is built here, once: it carries the BAL
     /// dispatch opt-in exactly when the typed `simulation.delta_dispatch` flag
@@ -73,7 +69,7 @@ impl MarketContext {
     #[must_use]
     pub fn new(
         chain_id: i64,
-        db: Option<Arc<DegenbotDb>>,
+        tokens: Option<Arc<TokenCatalog>>,
         kit: StrategyKit,
         connector_cap: usize,
         cycle_max_hops: usize,
@@ -83,11 +79,9 @@ impl MarketContext {
             connector_cap,
             cycle_max_hops,
             warm_cache: warm_cache_for(degenbot_config::holder::config().simulation.delta_dispatch),
-            db,
+            tokens,
             connector_held: None,
             kit,
-            token_ids: Mutex::new(HashMap::new()),
-            token_addrs: Mutex::new(HashMap::new()),
         }
     }
 
@@ -132,43 +126,18 @@ impl MarketContext {
         self.registry().map(|r| r.index())
     }
 
-    /// DB id for a token address (memoized across frames). `None` when the
-    /// token is absent from the workspace DB or no DB is open.
+    /// DB id for a token address, from the boot's token catalog. `None` when
+    /// the boot read no catalog or the chain stores no such token.
     #[must_use]
     pub fn token_id(&self, addr: Address) -> Option<u64> {
-        let mut ids = self
-            .token_ids
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(hit) = ids.get(&addr).copied() {
-            return Some(hit);
-        }
-        let db = self.db.as_ref()?;
-        let found = db
-            .fetch_token_ids_by_address(self.chain_id, &[addr])
-            .ok()?
-            .into_iter()
-            .next()
-            .map(|(_, id)| id)?;
-        ids.insert(addr, found);
-        Some(found)
+        self.tokens.as_ref()?.token_id(&addr)
     }
 
-    /// Address for a token DB id (memoized across frames).
+    /// Address for a token DB id, from the boot's token catalog. `None` when
+    /// the boot read no catalog or the chain stores no such row.
     #[must_use]
     pub fn token_addr(&self, id: u64) -> Option<Address> {
-        let mut addrs = self
-            .token_addrs
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(hit) = addrs.get(&id).copied() {
-            return Some(hit);
-        }
-        let id64 = i64::try_from(id).ok()?;
-        let row = self.db.as_ref()?.fetch_token_by_id(id64).ok()??;
-        let addr = row.address;
-        addrs.insert(id, addr);
-        Some(addr)
+        self.tokens.as_ref()?.token(id).map(|token| token.address)
     }
 }
 

@@ -17,7 +17,7 @@ use crate::execution_context::ExecutionContext;
 use crate::strategy_kit::StrategyKit;
 use degenbot_db::connection::DegenbotDb;
 use degenbot_db::held_read::HeldRead;
-use degenbot_db::read_session::{Observation, Observe, PoolChainScope};
+use degenbot_db::read_session::{Observation, Observe, PoolChainScope, TokenCatalog};
 use degenbot_eventhub::HeadSubscription;
 use degenbot_rpc::observation::AlloyObservationProvider;
 use degenbot_rpc::provider::AlloyProvider;
@@ -51,9 +51,13 @@ pub struct BackrunStrategyBoot {
     pub(crate) cfg: BackrunConfig,
     pub(crate) registry: Arc<RouteRegistry>,
     pub(crate) execution: ExecutionContext,
-    /// The boot DB handle behind the registry's token joins; `None` leaves
-    /// the discovery lane shut.
+    /// The boot DB handle the roster and the chain's token catalog were read
+    /// from; `None` leaves the discovery lane shut.
     pub(crate) connector_db: Option<Arc<DegenbotDb>>,
+    /// The chain's token catalog, read inside the connector roster's own
+    /// transaction: the token id/address joins the frame pipeline resolves
+    /// against, one snapshot for the process instead of a read per pool.
+    pub(crate) token_catalog: Option<Arc<TokenCatalog>>,
     /// The connector DB's frozen cut. The kit's ingress seeds its tick maps
     /// through a tracked holder of it ([`HeldTickMaps`]), so the owner rides
     /// with the product: dropping it would close the cut under that holder.
@@ -190,10 +194,16 @@ pub struct BackrunNodeJoin {
 }
 
 impl BackrunStrategyBoot {
-    /// The held connector DB used by token joins and the ingress DB arm.
+    /// The held connector DB the boot's roster and token catalog were read from.
     #[must_use]
     pub fn connector_db(&self) -> Option<&Arc<DegenbotDb>> {
         self.connector_db.as_ref()
+    }
+
+    /// The chain's coherent token catalog, the frame pipeline's token joins.
+    #[must_use]
+    pub fn token_catalog(&self) -> Option<&Arc<TokenCatalog>> {
+        self.token_catalog.as_ref()
     }
 
     /// The one frozen route registry used by discovery and membership.
@@ -236,6 +246,7 @@ pub struct BackrunBootResources {
     join: Option<BackrunNodeJoin>,
     connector_db: Option<Arc<DegenbotDb>>,
     connector_held: Option<Arc<HeldRead<Observe>>>,
+    token_catalog: Option<Arc<TokenCatalog>>,
     registry: Arc<RouteRegistry>,
     boot_error: Option<BackrunBootError>,
 }
@@ -251,6 +262,12 @@ impl BackrunBootResources {
     #[must_use]
     pub fn connector_db(&self) -> Option<&Arc<DegenbotDb>> {
         self.connector_db.as_ref()
+    }
+
+    /// The chain's token catalog, read once for the whole process.
+    #[must_use]
+    pub fn token_catalog(&self) -> Option<&Arc<TokenCatalog>> {
+        self.token_catalog.as_ref()
     }
 
     /// The resolved node join's provider, the one connection pool the boot
@@ -336,6 +353,7 @@ impl BackrunBootResources {
             execution: ExecutionContext::ethereum(executor),
             connector_db: self.connector_db.clone(),
             connector_held: self.connector_held.clone(),
+            token_catalog: self.token_catalog.clone(),
             kit,
             head_ws_url,
             provider,
@@ -501,6 +519,7 @@ pub async fn resolve_backrun_boot(
                 join: Some(join),
                 connector_db: None,
                 connector_held: None,
+                token_catalog: None,
                 registry: empty_registry(),
             };
         }
@@ -523,6 +542,7 @@ pub async fn resolve_backrun_boot(
             join: Some(join),
             connector_db: None,
             connector_held: None,
+            token_catalog: None,
             registry: empty_registry(),
             boot_error: Some(BackrunBootError::ConnectorIndex {
                 chain_id,
@@ -537,6 +557,7 @@ pub async fn resolve_backrun_boot(
         join: Some(join),
         connector_db: roster.connector_db,
         connector_held: roster.connector_held,
+        token_catalog: roster.token_catalog,
         registry: roster.registry,
         boot_error: roster.boot_error,
     }
@@ -566,6 +587,7 @@ struct ChainRoster {
     registry: Arc<RouteRegistry>,
     connector_db: Option<Arc<DegenbotDb>>,
     connector_held: Option<Arc<HeldRead<Observe>>>,
+    token_catalog: Option<Arc<TokenCatalog>>,
     boot_error: Option<BackrunBootError>,
 }
 
@@ -585,12 +607,13 @@ async fn load_chain_roster(
 ) -> ChainRoster {
     let mut connector_db = None;
     let mut connector_held = None;
+    let mut token_catalog = None;
     let mut registry = empty_registry();
     let mut boot_error = None;
     if db_path.is_file() {
         match DegenbotDb::open(db_path) {
             Ok((db, _)) => match read_connector_roster(&db, db_path, chain_column, join).await {
-                Ok(ix) if ix.is_empty() => {
+                Ok((ix, _catalog)) if ix.is_empty() => {
                     tracing::error!(
                         chain_id,
                         path = %db_path.display(),
@@ -602,7 +625,7 @@ async fn load_chain_roster(
                         reason: EMPTY_CHAIN_ROSTER_REASON.to_string(),
                     });
                 }
-                Ok(mut ix) => {
+                Ok((mut ix, catalog)) => {
                     if let Err(probe) = ix.verify_sampled_layouts(&join.provider).await {
                         tracing::error!(
                             probe = %probe,
@@ -625,7 +648,7 @@ async fn load_chain_roster(
                         {
                             match degenbot_substrate::connector_index::deep_pair_ranking_evidence(
                                 next_registry.index(),
-                                &db,
+                                &catalog,
                             )
                             .await
                             {
@@ -642,6 +665,7 @@ async fn load_chain_roster(
                                 registry = next_registry;
                                 connector_db = Some(Arc::new(db));
                                 connector_held = Some(held);
+                                token_catalog = Some(Arc::new(catalog));
                             }
                             Err(refusal) => boot_error = Some(refusal),
                         }
@@ -677,6 +701,7 @@ async fn load_chain_roster(
         registry,
         connector_db,
         connector_held,
+        token_catalog,
         boot_error,
     }
 }
@@ -697,9 +722,14 @@ fn connector_held_read(
         })
 }
 
-/// The whole connector roster for `chain_id`: the V2, V3, V4 and
-/// unsupported-family populations read as ONE frozen cut through a chain-only
-/// observation session, then projected onto the index.
+/// The whole connector roster for `chain_id` and the chain's token catalog:
+/// the V2, V3, V4 and unsupported-family populations and every token row read
+/// as ONE frozen cut through a chain-only observation session, then projected
+/// onto the index.
+///
+/// The catalog rides this transaction because the frame pipeline resolves token
+/// ids and addresses against it for the process's lifetime: read here, the
+/// joins and the index edges describe one snapshot, and no frame pays a read.
 ///
 /// The chain's head evidence is acquired from the production observation
 /// provider BEFORE the read transaction opens, so no RPC can run inside
@@ -712,17 +742,12 @@ fn connector_held_read(
 /// # Errors
 ///
 /// The scope or session refusal, carrying the database's own message.
-#[expect(
-    clippy::redundant_closure_for_method_calls,
-    reason = "the method path cannot satisfy the door's late-bound session lifetime, so the \
-              closures state the calls instead"
-)]
 async fn read_connector_roster(
     db: &DegenbotDb,
     db_path: &Path,
     chain_id: i64,
     join: &BackrunNodeJoin,
-) -> Result<V2ConnectorIndex, String> {
+) -> Result<(V2ConnectorIndex, TokenCatalog), String> {
     let scope = PoolChainScope::chain(db_path, chain_id).map_err(|error| error.to_string())?;
     let observation = match Observation::acquire(&AlloyObservationProvider::new(
         AlloyProvider::clone(&join.provider),
@@ -739,14 +764,16 @@ async fn read_connector_roster(
             None
         }
     };
-    let roster = match observation {
-        Some(observation) => {
-            db.observe_pool_chain(&scope, observation, |session| session.connector_roster())
-        }
-        None => db.read_pool_chain(&scope, |session| session.connector_roster()),
+    let (roster, catalog) = match observation {
+        Some(observation) => db.observe_pool_chain(&scope, observation, |session| {
+            Ok((session.connector_roster()?, session.token_catalog()?))
+        }),
+        None => db.read_pool_chain(&scope, |session| {
+            Ok((session.connector_roster()?, session.token_catalog()?))
+        }),
     }
     .map_err(|error| error.to_string())?;
-    Ok(V2ConnectorIndex::from_connector_roster(&roster))
+    Ok((V2ConnectorIndex::from_connector_roster(&roster), catalog))
 }
 
 impl BackrunBootResources {
@@ -760,6 +787,7 @@ impl BackrunBootResources {
             join: None,
             connector_db: None,
             connector_held: None,
+            token_catalog: None,
             registry: Arc::new(RouteRegistry::new(V2ConnectorIndex::default())),
             boot_error: Some(error),
         }

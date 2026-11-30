@@ -4648,13 +4648,14 @@ def build_path_graph(
     """
     Build the pathfinding edge list + address lookups via the Rust DB core
 
-    Choreographs `degenbot_db::fetch_tokens_with_min_degree` (the candidate-
-    token set, `degree` ≥ #requested pool kinds for a token to anchor a
-    cycle) → `fetch_path_graph_edges` (the bulk edge + address read) → the
-    candidate-token edge filter (mirrors Python `_prepare_graph`'s inline
-    `candidate_tokens` intersection). The filtered edge list is ready to pass
-    to `find_paths_rust`; the typed edge families and address maps reconstruct
-    `PathStep`s through `PathStepBuilder`.
+    Choreographs ONE typed graph read — `PoolChainReadSession::path_graph`
+    answers the candidate-token set (`degree` ≥ 2 for a token to anchor a
+    cycle) and the bulk edge + address list from the session's one transaction,
+    so a candidate filter cannot be applied to edges read at another instant —
+    then the candidate-token edge filter (mirrors Python `_prepare_graph`'s
+    inline `candidate_tokens` intersection). The filtered edge list is ready to
+    pass to `find_paths_rust`; the typed edge families and address maps
+    reconstruct `PathStep`s through `PathStepBuilder`.
 
     Args:
         database_path: The SQLite file path (resolved by the Python caller

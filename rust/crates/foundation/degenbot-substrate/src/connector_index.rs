@@ -21,8 +21,7 @@ use alloy::primitives::{address, Address, Bytes, B256, U256};
 use async_trait::async_trait;
 use degenbot_core::errors::ProviderResult;
 use degenbot_core::fee::V2FeePair;
-use degenbot_db::connection::DegenbotDb;
-use degenbot_db::read_session::ConnectorRoster;
+use degenbot_db::read_session::{ConnectorRoster, TokenCatalog};
 use degenbot_pathfinding::PoolKind;
 use degenbot_pools::ConcentratedLiquiditySlotLayout;
 use degenbot_rpc::multicall3::{multicall3_batch, MulticallOutcome};
@@ -1012,19 +1011,23 @@ const EVIDENCE_DEEP_PAIR: Address = address!("b4e16d0168e52d35cacd2c6185b44281ec
 /// mode, so a mis-ranked or row-ordered index announces itself instead of
 /// silently truncating by age.
 ///
+/// The id join reads the chain's typed token catalog the boot already holds —
+/// one coherent snapshot of the token rows, and no database handle or per-call
+/// data door here. The ranking itself is RPC, so it runs after the catalog read
+/// and never inside a read session.
+///
 /// # Errors
 ///
-/// `Err(String)` names the miss: the DB id join, an index lacking the deep
-/// pair, or the observed ranking top.
+/// `Err(String)` names the miss: a catalog without both token rows, an index
+/// lacking the deep pair, or the observed ranking top.
 pub async fn deep_pair_ranking_evidence(
     index: &V2ConnectorIndex,
-    db: &DegenbotDb,
+    catalog: &TokenCatalog,
 ) -> Result<(), String> {
-    let ids = db
-        .fetch_token_ids_by_address(1, &[EVIDENCE_QUOTE, EVIDENCE_TOKEN])
-        .map_err(|e| format!("rank evidence: USDC/WETH id join failed: {e}"))?;
-    let (Some(&quote_id), Some(&token_id)) = (ids.get(&EVIDENCE_QUOTE), ids.get(&EVIDENCE_TOKEN))
-    else {
+    let (Some(quote_id), Some(token_id)) = (
+        catalog.token_id(&EVIDENCE_QUOTE),
+        catalog.token_id(&EVIDENCE_TOKEN),
+    ) else {
         return Err("rank evidence: USDC/WETH token ids missing from the DB".into());
     };
     let deep = index.edge_by_address(EVIDENCE_DEEP_PAIR).ok_or_else(|| {
@@ -1049,6 +1052,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use degenbot_db::connection::DegenbotDb;
     use degenbot_db::read_session::{
         CursorPeek, FinalityFacts, Observation, ObservationError, ObservationFacts,
         ObservationProvider, PoolChainScope,

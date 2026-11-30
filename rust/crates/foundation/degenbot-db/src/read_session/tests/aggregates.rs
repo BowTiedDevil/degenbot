@@ -261,6 +261,35 @@ fn path_graph_matches_the_raw_graph_reads() {
 }
 
 #[test]
+fn the_chain_scoped_session_answers_the_same_path_graph() {
+    let dir = TempDir::new().unwrap();
+    let database = fixture_copy(dir.path(), "pathfinding.db");
+    let db = read_only(&database);
+    let kinds = [PoolKind::V2, PoolKind::V3, PoolKind::V4];
+    let exchange = pool_scope(&database, CHAIN, 1);
+    let chain_scope = crate::read_session::PoolChainScope::chain(&database, CHAIN).unwrap();
+
+    let market = db
+        .observe_at(&exchange, observation(CURSOR), NOW_MS, |session| {
+            session.path_graph(CHAIN, &kinds, 2)
+        })
+        .unwrap();
+    let chain_graph = db
+        .read_pool_chain_at(&chain_scope, NOW_MS, |session| {
+            session.path_graph(&kinds, 2)
+        })
+        .unwrap();
+
+    assert_eq!(
+        chain_graph, market,
+        "one body answers both read classes: an exchange scope names the chain, \
+         and the graph reads that chain whole"
+    );
+    assert_eq!(chain_graph.chain_id(), CHAIN);
+    assert!(!chain_graph.edges().is_empty());
+}
+
+#[test]
 fn pool_construction_input_matches_the_raw_discovery_read() {
     let dir = TempDir::new().unwrap();
     let database = fixture_copy(dir.path(), "parity.db");

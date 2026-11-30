@@ -47,9 +47,10 @@
 //!
 //! Beside those family aggregates the session answers the chain's simple
 //! one-fact lookups from the same transaction: the discovery rows, the token
-//! catalog, the graph edition, one exchange row by id or by name, and one pool
-//! row by address. They are chain-scoped and family-agnostic — an exchange row
-//! belongs to a chain, not to a pool family — so a
+//! catalog, the pathfinding graph with its candidate-token set, the graph
+//! edition, one exchange row by id or by name, and one pool row by address.
+//! They are chain-scoped and family-agnostic — an exchange row belongs to a
+//! chain, not to a pool family — so a
 //! [`PoolChainScope::chain`] scope names just the chain, and the pool-family
 //! doors refuse a chain-only scope instead of guessing the family it left out.
 //! An exchange id that names a row on ANOTHER chain reads as `None`: the id is
@@ -70,7 +71,8 @@ use crate::read_session::error::ScopeError;
 use crate::read_session::now_ms;
 use crate::read_session::pools::{pool_snapshot_for_chain_on_conn, PoolRef, PoolSnapshot};
 use crate::read_session::{
-    token_catalog_on, ConnectorRoster, Observation, ReadError, TokenCatalog,
+    path_graph_on, token_catalog_on, ConnectorRoster, Observation, PathGraph, ReadError,
+    TokenCatalog,
 };
 use crate::rows::{ExchangeRow, LiquidityPoolRow};
 use crate::snapshot::{fetch_all_liquidity_maps_on_conn, PoolKey, TickMap};
@@ -302,6 +304,33 @@ impl PoolChainReadSession<'_> {
     /// [`ReadError::Db`] when a query fails or a stored column does not decode.
     pub fn token_catalog(&self) -> Result<TokenCatalog, ReadError> {
         token_catalog_on(&self.transaction, self.scope.chain_id())
+    }
+
+    /// This session's chain's pathfinding graph over `pool_kinds`, with the
+    /// candidate-token set `min_degree` admits, from this session's one
+    /// transaction.
+    ///
+    /// The edge list and the candidate set are one value because a caller that
+    /// filtered edges against a candidate set read at another instant could walk
+    /// a token the other read did not admit. The kinds are the caller's, so this
+    /// door answers from a chain-only scope exactly as [`Self::discovery_rows`]
+    /// does.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Db`] when a query fails, a stored column does not decode,
+    /// or a `pools.kind` is outside the vocabulary the graph can represent.
+    pub fn path_graph(
+        &self,
+        pool_kinds: &[crate::PoolKind],
+        min_degree: u32,
+    ) -> Result<PathGraph, ReadError> {
+        path_graph_on(
+            &self.transaction,
+            self.scope.chain_id(),
+            pool_kinds,
+            min_degree,
+        )
     }
 
     /// This session's chain's structural discovery-graph fingerprint —

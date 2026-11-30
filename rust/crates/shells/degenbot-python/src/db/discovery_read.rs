@@ -1,9 +1,8 @@
 //! `PyO3` seam for the database discovery read (`degenbot_db::discovery_read`).
 //!
-//! Exposes [`degenbot_db::DegenbotDb::fetch_discovery_rows`] — the typed
-//! `DiscoveryPoolRow` enumeration (V2 / V3 / Uniswap V4) the pure-Rust
-//! `build_paths.py` analogue reads — to Python as [`PyDiscoveryPoolRow`]
-//! values. One DB read answers "every candidate pool on this chain", carrying
+//! Exposes the typed `DiscoveryPoolRow` enumeration (V2 / V3 / Uniswap V4)
+//! the pure-Rust `build_paths.py` analogue reads — to Python as
+//! [`PyDiscoveryPoolRow`] values. One DB read answers "every candidate pool on this chain", carrying
 //! the base pool row, the two token rows, the owning exchange row, and the
 //! per-family detail columns (fees, `tick_spacing`, Aerodrome `stable`, the
 //! liquidity-update marker). The Python `degenbot.discovery` module projects

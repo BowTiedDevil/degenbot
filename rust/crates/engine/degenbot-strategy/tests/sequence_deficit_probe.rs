@@ -38,7 +38,6 @@ use degenbot_core::fee::{V2FeePair, V2Fees};
 use degenbot_db::discovery::V3PoolRowInput;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::ApplyLiquidityAtTick;
-use degenbot_db::DegenbotDb;
 use degenbot_pools::ConcentratedLiquiditySlotLayout;
 use degenbot_pools::RegisterV3PoolParams;
 use degenbot_pools::TickInfo;
@@ -91,11 +90,16 @@ impl degenbot_substrate::pool_ingress::LiquidityLogSource for NoBackfill {
 
 fn market_context(
     registry: Option<std::sync::Arc<degenbot_substrate::RouteRegistry>>,
-    db: Option<std::sync::Arc<DegenbotDb>>,
+    db: Option<FixtureDb>,
 ) -> MarketContext {
-    let db_arm = db.clone().map(|db| {
+    let tokens = db
+        .as_ref()
+        .map(|db| std::sync::Arc::new(db.token_catalog(1).expect("the fixture's token catalog")));
+    let db_arm = db.map(|db| {
         degenbot_substrate::pool_ingress::DbArm::new(
-            std::sync::Arc::new(common::PerCallTickMaps::new(db)),
+            std::sync::Arc::new(common::PerCallTickMaps::new(std::sync::Arc::new(
+                db.into_handle(),
+            ))),
             std::sync::Arc::new(NoBackfill),
         )
     });
@@ -107,7 +111,7 @@ fn market_context(
         degenbot_substrate::pool_ingress::VerifyLevel::default(),
         None,
     );
-    MarketContext::new(1, db, kit, 8, 4)
+    MarketContext::new(1, tokens, kit, 8, 4)
 }
 
 /// Pool 1: the production-path target (token/WETH spacing 1) + its real
@@ -338,7 +342,7 @@ fn runtime_for(
     });
     market_context(
         Some(Arc::new(degenbot_substrate::RouteRegistry::new(index))),
-        Some(Arc::new(db.into_handle())),
+        Some(db),
     )
 }
 

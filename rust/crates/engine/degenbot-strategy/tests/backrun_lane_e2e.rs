@@ -33,7 +33,6 @@ use std::sync::{Arc, OnceLock};
 use alloy::primitives::{address, keccak256, Bytes, U256};
 use alloy::sol_types::SolCall as _;
 use degenbot_db::fixture::FixtureDb;
-use degenbot_db::DegenbotDb;
 use degenbot_eventhub::PendingTx;
 use degenbot_executor::composers::ICommandExecutor::executeCall;
 use degenbot_rpc::provider::AlloyProvider;
@@ -73,11 +72,16 @@ impl degenbot_substrate::pool_ingress::LiquidityLogSource for NoBackfill {
 
 fn market_context(
     registry: Option<std::sync::Arc<degenbot_substrate::RouteRegistry>>,
-    db: Option<std::sync::Arc<DegenbotDb>>,
+    db: Option<FixtureDb>,
 ) -> MarketContext {
-    let db_arm = db.clone().map(|db| {
+    let tokens = db
+        .as_ref()
+        .map(|db| std::sync::Arc::new(db.token_catalog(1).expect("the fixture's token catalog")));
+    let db_arm = db.map(|db| {
         degenbot_substrate::pool_ingress::DbArm::new(
-            std::sync::Arc::new(common::PerCallTickMaps::new(db)),
+            std::sync::Arc::new(common::PerCallTickMaps::new(std::sync::Arc::new(
+                db.into_handle(),
+            ))),
             std::sync::Arc::new(NoBackfill),
         )
     });
@@ -89,7 +93,7 @@ fn market_context(
         degenbot_substrate::pool_ingress::VerifyLevel::default(),
         None,
     );
-    MarketContext::new(1, db, kit, 8, 4)
+    MarketContext::new(1, tokens, kit, 8, 4)
 }
 
 const WETH: alloy::primitives::Address = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
@@ -265,10 +269,10 @@ async fn runtime(
     provider: &Arc<AlloyProvider>,
 ) -> (MarketContext, u64, HashMap<alloy::primitives::Address, u64>) {
     let db = live_db();
-    let ids: HashMap<alloy::primitives::Address, u64> = db
-        .fetch_token_ids_by_address(1, &[WETH, USDC])
-        .unwrap()
+    let catalog = db.token_catalog(1).expect("the live DB's token catalog");
+    let ids: HashMap<alloy::primitives::Address, u64> = [WETH, USDC]
         .into_iter()
+        .filter_map(|address| catalog.token_id(&address).map(|id| (address, id)))
         .collect();
     assert!(
         ids.contains_key(&WETH) && ids.contains_key(&USDC),
@@ -286,7 +290,7 @@ async fn runtime(
     let head = provider.get_block_number().await.unwrap();
     let rt = market_context(
         Some(Arc::new(degenbot_substrate::RouteRegistry::new(index))),
-        Some(Arc::new(live_db().into_handle())),
+        Some(live_db()),
     );
     (rt, head, ids)
 }

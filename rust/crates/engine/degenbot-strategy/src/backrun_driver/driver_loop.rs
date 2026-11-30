@@ -1087,8 +1087,8 @@ impl BackrunDriver {
         let BackrunStrategyBoot {
             cfg,
             execution,
-            connector_db,
             connector_held,
+            token_catalog,
             kit,
             provider,
             chain_id,
@@ -1136,7 +1136,7 @@ impl BackrunDriver {
         // warm-code cache) and views the boot-resolved kit for the ingress +
         // discovery handles; each frame gets a fresh planning Workspace scope
         // (see frame_pipeline's module doc for the split).
-        let runtime = MarketContext::new(1, connector_db, kit, cfg.connectors, cfg.cycle_max_hops)
+        let runtime = MarketContext::new(1, token_catalog, kit, cfg.connectors, cfg.cycle_max_hops)
             .with_connector_held(connector_held);
         let strategy = BackrunStrategy::new(execution);
         // The sim oracle's caller identity: the executor is OWNER-gated

@@ -4,11 +4,11 @@
 //! extract args (flat int tuples from Python) → build `OwnedPathFinder` →
 //! yield paths lazily via the Python iterator protocol.
 //!
-//! `build_path_graph` choreographs the DB read
-//! (`degenbot_db::fetch_path_graph_edges` and `fetch_tokens_with_min_degree`),
-//! the candidate-token edge filter, and the core
-//! `degenbot_pathfinding::graph::PathGraph` build + `prune_dead_ends`; the
-//! Python `_prepare_graph` delegates to it.
+//! `build_path_graph` choreographs the ONE typed graph read
+//! (`PoolChainReadSession::path_graph`: the edge list and the candidate-token
+//! set from one read transaction), the candidate-token edge filter, and the
+//! core `degenbot_pathfinding::graph::PathGraph` build + `prune_dead_ends`;
+//! the Python `_prepare_graph` delegates to it.
 
 #![expect(clippy::doc_markdown)]
 
@@ -19,6 +19,7 @@ use crate::prelude::*;
 // `alloy::primitives::Address` values; re-add the import only if a
 // downstream helper here regains an `Address`-typed surface.
 #[cfg(all(feature = "pathfinding", feature = "db"))]
+use degenbot_db::read_session::{PoolChainScope, ReadError};
 use degenbot_db::DegenbotDb;
 use degenbot_pathfinding::directions::resolve_directions as core_resolve_directions;
 use degenbot_pathfinding::directions::CurrencyBridge as CoreCurrencyBridge;
@@ -761,13 +762,14 @@ fn build_owned_finder(
 
 /// Build the pathfinding edge list + address lookups via the Rust DB core
 ///
-/// Choreographs `degenbot_db::fetch_tokens_with_min_degree` (the candidate-
-/// token set, `degree` ≥ #requested pool kinds for a token to anchor a
-/// cycle) → `fetch_path_graph_edges` (the bulk edge + address read) → the
-/// candidate-token edge filter (mirrors Python `_prepare_graph`'s inline
-/// `candidate_tokens` intersection). The filtered edge list is ready to pass
-/// to `find_paths_rust`; the typed edge families and address maps reconstruct
-/// `PathStep`s through `PathStepBuilder`.
+/// Choreographs ONE typed graph read — `PoolChainReadSession::path_graph`
+/// answers the candidate-token set (`degree` ≥ 2 for a token to anchor a
+/// cycle) and the bulk edge + address list from the session's one transaction,
+/// so a candidate filter cannot be applied to edges read at another instant —
+/// then the candidate-token edge filter (mirrors Python `_prepare_graph`'s
+/// inline `candidate_tokens` intersection). The filtered edge list is ready to
+/// pass to `find_paths_rust`; the typed edge families and address maps
+/// reconstruct `PathStep`s through `PathStepBuilder`.
 ///
 /// Args:
 ///     database_path: The SQLite file path (resolved by the Python caller
@@ -813,10 +815,9 @@ pub fn build_path_graph(
     let kinds: Vec<CorePoolKind> = pool_kinds.into_iter().map(PoolKind::to_core).collect();
 
     let (edges, v2v3_addresses, v4_lookups, pool_id_to_kind, candidate_tokens) = py
-        .detach(|| -> Result<_, degenbot_db::DbError> {
-            let db = DegenbotDb::open(Path::new(database_path))?.0;
+        .detach(|| -> Result<_, ReadError> {
             fetch_graph_data(
-                &db,
+                Path::new(database_path),
                 chain_id,
                 &kinds,
                 allowed_intermediate_token_ids.as_ref(),
@@ -867,30 +868,37 @@ type GraphBuildResult = (
     HashSet<u64>,
 );
 
-/// Run the candidate-token fetch + bulk edge read + candidate-token edge
-/// filter inside the GIL-released span (mirrors Python `_prepare_graph`'s
+/// Run the typed graph read + candidate-token edge filter inside the
+/// GIL-released span (mirrors Python `_prepare_graph`'s
 /// `_get_tokens_with_min_degree` + per-pool-type select + candidate filter).
+///
+/// The database is the Python caller's own file, read through the explicitly
+/// named unobserved chain session: `build_path_graph` receives a path and no
+/// node, so it holds no chain evidence to observe with, and the session reports
+/// none rather than fabricating a head. The session closes before the checksum
+/// projection below, so no session is alive while the GIL-released span does its
+/// keccak work.
 #[cfg(all(feature = "pathfinding", feature = "db"))]
 fn fetch_graph_data(
-    db: &DegenbotDb,
+    database_path: &Path,
     chain_id: i64,
     kinds: &[CorePoolKind],
     allowed_intermediate_token_ids: Option<&HashSet<u64>>,
-) -> Result<GraphBuildResult, degenbot_db::DbError> {
+) -> Result<GraphBuildResult, ReadError> {
+    let (db, _state) = DegenbotDb::open(database_path)?;
+    let scope = PoolChainScope::chain(database_path, chain_id)?;
     // Candidate tokens: those appearing in ≥ `degree` pools across the
     // requested kinds (mirrors Python `_get_tokens_with_min_degree`).
-    // `degree=2` matches the Python callers (a cycle needs ≥ 2 pools).
-    let mut candidate_tokens: HashSet<u64> = db
-        .fetch_tokens_with_min_degree(chain_id, 2, kinds)?
-        .into_iter()
-        .collect();
+    // `degree=2` matches the Python callers (a cycle needs ≥ 2 pools), and the
+    // door answers it from the SAME transaction as the edge list below.
+    let graph = db.read_pool_chain(&scope, |session| session.path_graph(kinds, 2))?;
+    let mut candidate_tokens: HashSet<u64> = graph.candidate_tokens().iter().copied().collect();
     if let Some(allowed) = allowed_intermediate_token_ids {
         candidate_tokens.retain(|t| allowed.contains(t));
     }
 
-    // Bulk edge + address read (ALL chain-filtered edges; the candidate-token
-    // filter is applied below).
-    let data = db.fetch_path_graph_edges(chain_id, kinds)?;
+    // ALL chain-filtered edges; the candidate-token filter is applied below.
+    let data = graph.data().clone();
 
     // Filter edges to those where BOTH tokens are candidate tokens (mirrors
     // Python `_prepare_graph`'s `candidate_tokens` intersection). An unknown
@@ -906,7 +914,8 @@ fn fetch_graph_data(
         let Some(kind) = PoolKind::from_core(kind) else {
             return Err(degenbot_db::DbError::Decode(format!(
                 "unknown core pool-kind discriminant {discriminant} crossing the FFI (pool id {pid})"
-            )));
+            ))
+            .into());
         };
         edges.push((t0, t1, pid, kind));
     }

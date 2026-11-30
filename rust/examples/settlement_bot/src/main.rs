@@ -390,7 +390,7 @@ fn print_parity_ledger(snapshot_seed_block: Option<u64>) {
         ("08-register-and-solve-path", "REACHED-via-EngineStages", "EngineStages::register_path / register_and_solve_path / set_path_cap (through the driver's stages() handle); the crawl reaches the same seam through Registration admission"),
         ("09-verify-lifecycles", "REACHABLE", "bot_core::{VerifyLifecycle, run_verify_lifecycle, run_registration_lifecycle} own the lifecycle with its at-most-once claim (bot_core::VerifyClaims, ZTEUTA); the outcome ledger is the core's (bot_core::registration_ledger, ZTEUTA); the bounded retry dance is the core's (bot_core::verification_retry); a driver reads its verify home with EngineDriver::verify()"),
         ("10-pool-construction", "REACHABLE", "probe_pool_type + build_v2/v3/v4/... (umbrella)"),
-        ("11-discovery-db-enumeration", "REACHABLE", "degenbot::db::DegenbotDb::fetch_discovery_rows (degenbot-db::discovery_read) + tests/discovery_read_parity.rs"),
+        ("11-discovery-db-enumeration", "REACHABLE", "degenbot::db::DegenbotDb::read_pool_chain + PoolChainReadSession::discovery_rows (degenbot-db::read_session; unobserved chain scope) + tests/discovery_read_parity.rs"),
         ("12-path-discovery-batching", "REACHABLE", "discovery.rs: graph build over G2 rows + batched lazy OwnedPathFinder (batch_size<=1 per-path; one cooperative async hop per batch)"),
         ("13-path-policy", "DRIVER-POLICY", "policy.rs (hop bounds 2/3, allow/deny, duplicate-pool, permutation); discovery admits every token as an intermediate hop"),
         ("14-in-process-sim", "REACHABLE", "simulate_in_process_with_db + SimulateContext"),
@@ -424,6 +424,28 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The boot's candidate-pool enumeration: the chain's typed discovery rows from
+/// ONE unobserved chain session.
+///
+/// The door's closure cannot be spelled as a method path (the session's lifetime
+/// is late-bound), so the closure states the call.
+#[expect(
+    clippy::redundant_closure_for_method_calls,
+    reason = "the method path cannot satisfy the door's late-bound session lifetime, so the \
+              closure states the call instead"
+)]
+fn discovered_pools(
+    db_path: &Path,
+    chain_id: i64,
+) -> Result<Vec<degenbot::db::discovery_read::DiscoveryPoolRow>, String> {
+    let (db, _schema) = degenbot::db::DegenbotDb::open(db_path)
+        .map_err(|e| format!("open discovery DB {}: {e}", db_path.display()))?;
+    let scope = degenbot::db::read_session::PoolChainScope::chain(db_path, chain_id)
+        .map_err(|e| format!("discovery scope on {}: {e}", db_path.display()))?;
+    db.read_pool_chain(&scope, |session| session.discovery_rows())
+        .map_err(|e| format!("discovery enumeration from {}: {e}", db_path.display()))
 }
 
 #[expect(
@@ -556,11 +578,12 @@ fn run() -> Result<(), String> {
     // `build_paths.py` performs over its SQLAlchemy ORM, now reachable through
     // the umbrella (Gap G2,).
     // The call is the compile-time proof that a `cargo add degenbot` consumer
-    // reaches `degenbot::db::DegenbotDb::fetch_discovery_rows`; the count is
-    // the runtime witness. The typed held-cut discovery door
-    // (`HeldRead::pool_construction_input`) needs a chain observation, and this
-    // boot must run with no node, so the enumeration takes the per-call read
-    // door the M1.8 retirement will replace.
+    // reaches the typed chain-discovery door; the count is the runtime witness.
+    // The observed session (`observe_pool_chain`) and the held cut
+    // (`HeldRead::pool_construction_input`) both take chain evidence this
+    // no-node boot does not have, so the enumeration states that with the
+    // explicitly named unobserved session door (`read_pool_chain`), which reads
+    // the same cut and reports that it observed nothing.
     // `DEGENBOT_DISCOVERY_CHAIN_ID` is a test seam (the `DEGENBOT_FIXTURE_DB`
     // precedent): the parity fixture is chain 8453 while the driver's settled
     // chain is 1. Defaults to CHAIN_ID (the Python driver reads the chain from
@@ -571,11 +594,7 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("DEGENBOT_DISCOVERY_CHAIN_ID: {e}"))?,
         _ => i64::try_from(CHAIN_ID).map_err(|e| format!("chain id: {e}"))?,
     };
-    let (read_db, _read_schema) = degenbot::db::DegenbotDb::open(&db_path)
-        .map_err(|e| format!("open discovery DB {}: {e}", db_path.display()))?;
-    let discovered = read_db
-        .fetch_discovery_rows(discovery_chain)
-        .map_err(|e| format!("discovery enumeration from {}: {e}", db_path.display()))?;
+    let discovered = discovered_pools(&db_path, discovery_chain)?;
     println!(
         "[boot] discovery enumerated {} candidate pools (chain {discovery_chain}, read-only)",
         discovered.len()
