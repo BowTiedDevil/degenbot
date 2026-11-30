@@ -1400,7 +1400,9 @@ impl BackfillChunkTx<'_, '_> {
     }
 }
 
-fn market_scope(guard: &ProjectionWriterGuard) -> Result<(ProjectionId, i64), SyncError> {
+pub(crate) fn market_scope(
+    guard: &ProjectionWriterGuard,
+) -> Result<(ProjectionId, i64), SyncError> {
     let scopes: Vec<String> = guard
         .scopes()
         .iter()
@@ -1415,7 +1417,7 @@ fn market_scope(guard: &ProjectionWriterGuard) -> Result<(ProjectionId, i64), Sy
     }
 }
 
-fn read_market_cursor(
+pub(crate) fn read_market_cursor(
     conn: &Connection,
     projection: &ProjectionId,
     market_id: i64,
@@ -1489,7 +1491,7 @@ fn decode_hash(value: &str) -> Result<B256, SyncError> {
     Ok(B256::from_slice(&bytes))
 }
 
-fn refresh_mirror_on(
+pub(crate) fn refresh_mirror_on(
     conn: &Connection,
     run: &StartedRun,
     cursor: &MarketCursor,

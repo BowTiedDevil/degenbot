@@ -60,7 +60,7 @@ pub use backfill::{
 };
 pub use continuous::{
     CanonicalRound, ContinuousDriver, DriverError, ObservationRound, RoundOutcome, RoundRefusal,
-    StopOutcome, FINALIZED_UNSUPPORTED_STRIKES, RETRY_DELAY_MS,
+    StartingWriter, StopOutcome, WriterError, FINALIZED_UNSUPPORTED_STRIKES, RETRY_DELAY_MS,
 };
 pub use error::{ChunkRefusal, CursorMove, SyncError};
 pub use fence::{

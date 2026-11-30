@@ -816,13 +816,43 @@ impl RunRegistry {
         outcome: RunOutcome,
         now_ms: i64,
     ) -> Result<Vec<RunRecord>, SyncError> {
-        Self::write_scoped(conn, run, |record| {
-            record.lifecycle = outcome.reason.terminal_lifecycle();
-            record.stop_reason = Some(outcome.reason);
-            record.disposition = outcome.reason.disposition();
-            record.stopped_at_ms = Some(now_ms);
-            record.heartbeat_at_ms = Some(now_ms);
-            record.last_error.clone_from(&outcome.last_error);
+        let transaction = conn.transaction()?;
+        let records = Self::stop_with_status_on(
+            &transaction,
+            run,
+            &StatusUpdate::default(),
+            &outcome,
+            now_ms,
+        )?;
+        transaction.commit()?;
+        Ok(records)
+    }
+
+    /// Write one status and the run's terminal outcome into every scoped record in
+    /// one compare-and-swapped write, on a connection the caller already holds a
+    /// transaction on: a round that ends the run lands the facts it observed and
+    /// the outcome that ended it together, so no record ever shows one without the
+    /// other.
+    ///
+    /// The status of a terminal write carries no lifecycle: the outcome's terminal
+    /// lifecycle is the record's, exactly as [`Self::stop_on`] writes it, because
+    /// the machine's last edge is the caller's to take.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::StaleWriter`] when a successor superseded the run,
+    /// [`SyncError::RecordMissing`], [`SyncError::Transition`] when the status's
+    /// own lifecycle is not an edge of the mode's machine, or [`SyncError::Db`].
+    pub(crate) fn stop_with_status_on(
+        conn: &Connection,
+        run: &StartedRun,
+        update: &StatusUpdate,
+        outcome: &RunOutcome,
+        now_ms: i64,
+    ) -> Result<Vec<RunRecord>, SyncError> {
+        Self::write_run_records_on(conn, run, |record, _| {
+            apply_status_update(record, update, now_ms)?;
+            apply_outcome(record, outcome, now_ms);
             Ok(())
         })
     }
@@ -1316,6 +1346,15 @@ fn mirrored_claim(record: &RunRecord) -> CursorClaim {
         hash: record.cursor_hash.clone(),
         origin: record.cursor_origin,
     }
+}
+
+fn apply_outcome(record: &mut RunRecord, outcome: &RunOutcome, now_ms: i64) {
+    record.lifecycle = outcome.reason.terminal_lifecycle();
+    record.stop_reason = Some(outcome.reason);
+    record.disposition = outcome.reason.disposition();
+    record.stopped_at_ms = Some(now_ms);
+    record.heartbeat_at_ms = Some(now_ms);
+    record.last_error.clone_from(&outcome.last_error);
 }
 
 fn apply_status_update(

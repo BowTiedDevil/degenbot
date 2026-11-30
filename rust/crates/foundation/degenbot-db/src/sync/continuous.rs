@@ -31,6 +31,9 @@ use crate::sync::registry::LAG_THRESHOLD_BLOCKS;
 
 #[cfg(test)]
 mod tests;
+mod writer;
+
+pub use writer::{StartingWriter, WriterError};
 
 /// How long a paused run waits before it retries its observation round: one
 /// fixed delay, so a retryable failure is never answered with a backoff.
@@ -48,6 +51,7 @@ pub const FINALIZED_UNSUPPORTED_STRIKES: u32 = 3;
 pub struct CanonicalRound {
     observation: Observation,
     cursor: i64,
+    finalized: u64,
 }
 
 impl CanonicalRound {
@@ -59,15 +63,16 @@ impl CanonicalRound {
     /// watermark, and [`RoundRefusal::CursorNotHeight`] when the cursor is not a
     /// chain height.
     pub fn new(observation: Observation, cursor: i64) -> Result<Self, RoundRefusal> {
-        if observation.finalized().is_none() {
+        let Some(finalized) = observation.finalized() else {
             return Err(RoundRefusal::NotFinalized);
-        }
+        };
         if cursor < 0 {
             return Err(RoundRefusal::CursorNotHeight { cursor });
         }
         Ok(Self {
             observation,
             cursor,
+            finalized,
         })
     }
 
@@ -81,6 +86,12 @@ impl CanonicalRound {
     #[must_use]
     pub const fn cursor(&self) -> i64 {
         self.cursor
+    }
+
+    /// The finalized watermark the observation reported.
+    #[must_use]
+    pub const fn observed_finalized(&self) -> u64 {
+        self.finalized
     }
 
     /// The lifecycle this round's lag places the run in.
