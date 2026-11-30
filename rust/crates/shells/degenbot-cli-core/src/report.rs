@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use alloy::primitives::U256;
+use degenbot_db::aave_lifecycle::AaveResetClearOutcome;
 use degenbot_db::ops::{HealReport, UpgradeOutcome};
 use degenbot_db::sync::{ClearAck, FenceIdentity, RunId};
 use degenbot_db::{
@@ -803,9 +804,10 @@ pub enum AaveUpdateOutcome {
 
 /// The facts `aave reset` renders: what the market-reset module read back
 /// from the reset transaction — the market row's `active` flag, the
-/// `POOL_ADDRESS_PROVIDER` contract row's presence, and the cursor the reset
-/// left. They are read, never assumed. The command does NOT run an update;
-/// the next `aave update` cold-boots from this cursor.
+/// `POOL_ADDRESS_PROVIDER` contract row's presence, the cursor the reset
+/// left, and the acknowledgement the same transaction wrote. They are read,
+/// never assumed. The command does NOT run an update; the next `aave update`
+/// cold-boots from this cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AaveReinit {
     /// The market row's `active` flag after the reset, read from the row.
@@ -816,6 +818,8 @@ pub struct AaveReinit {
     /// The `last_update_block` the reset left — the bootstrap block on the
     /// shipped mainnet deployment.
     pub last_update_block: Option<i64>,
+    /// What the same transaction did about the market's run record.
+    pub clear: AaveResetClearOutcome,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1037,17 +1041,20 @@ fn reset_lines(
         lines.push(format!("  {}: {} row(s)", count.table, count.rows));
     }
     match reinit {
-        Some(reinit) => lines.push(format!(
-            "  re-initialized via the activate seam: market row active = {}, \
-             POOL_ADDRESS_PROVIDER row = {}, last_update_block = {}",
-            reinit.market_activated,
-            reinit.contract_row_present,
-            render_opt_block(
-                reinit
-                    .last_update_block
-                    .map(|b| u64::try_from(b).unwrap_or(0))
-            )
-        )),
+        Some(reinit) => {
+            lines.push(format!(
+                "  re-initialized via the activate seam: market row active = {}, \
+                 POOL_ADDRESS_PROVIDER row = {}, last_update_block = {}",
+                reinit.market_activated,
+                reinit.contract_row_present,
+                render_opt_block(
+                    reinit
+                        .last_update_block
+                        .map(|b| u64::try_from(b).unwrap_or(0))
+                )
+            ));
+            lines.push(format!("  {}", reset_clear_line(&reinit.clear)));
+        }
         None if dry_run => lines.push(
             "  re-init skipped: the purge was previewed, so the market's state is unchanged."
                 .to_string(),
@@ -1055,6 +1062,26 @@ fn reset_lines(
         None => {}
     }
     lines
+}
+
+/// The `aave reset` line for the record the same transaction cleared: the
+/// acknowledgement's pinned version, or why no acknowledgement was owed.
+fn reset_clear_line(clear: &AaveResetClearOutcome) -> String {
+    match clear {
+        AaveResetClearOutcome::Acknowledged { record_version } => {
+            format!("cleared the updater run record: acknowledged record version {record_version}.")
+        }
+        AaveResetClearOutcome::NoRecord => {
+            "no updater run record to clear: the market carries no blocked outcome.".to_string()
+        }
+        AaveResetClearOutcome::NotBlocked { disposition } => {
+            format!("no clear owed: the updater run record's disposition is {disposition}.")
+        }
+        AaveResetClearOutcome::OtherClear { declared } => format!(
+            "no acknowledgement written: the updater run record declares the {} clear.",
+            declared.as_str()
+        ),
+    }
 }
 
 fn render_opt_block(block: Option<u64>) -> String {

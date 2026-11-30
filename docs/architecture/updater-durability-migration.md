@@ -254,7 +254,7 @@ first, then per-table counts and natural-key hashes, with `aave_v3_markets.last_
 | active participant | typed refusal naming the blocking `ProjectionId`s and runs | stop them; retry |
 | interrupted upgrade | transaction rolled back, last-good stamp intact | re-run the upgrade |
 | classification is `Unknown` | migration succeeds; the market needs reset | `aave reset`, then backfill; accept the re-backfill cost |
-| post-migration `ResetRequired` | run stops and releases its fence | `aave reset` (the administrative clear), then backfill |
+| post-migration `ResetRequired` | run stops and releases its fence; the record declares `aave reset` | `aave reset` (the administrative clear, which acknowledges the record in the same transaction as the purge), then backfill |
 | old binary against new schema | `SchemaAhead` refusal | use the current binary, or restore the backup |
 | new binary against old schema | `MigrationRequired` refusal | run `degenbot database upgrade` |
 

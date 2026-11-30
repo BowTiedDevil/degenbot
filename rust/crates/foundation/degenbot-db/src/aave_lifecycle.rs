@@ -10,6 +10,13 @@
 //! one), which is why the purge and the activation seed are composed inside ONE
 //! transaction here instead of in a caller.
 //!
+//! A reset is also the administrative clear `StopReason::ResetRequired`
+//! declares, so the SAME transaction acknowledges the market's run record
+//! through the registry's own machinery ([`AaveResetClear`]). The clear and the
+//! cold-boot state it authorizes therefore commit together, and a record that
+//! moved under the hold refuses the acknowledgement and rolls the purge back
+//! with it.
+//!
 //! # Why this is exclusive maintenance
 //!
 //! The purge deletes rows an active run is applying to, and the activation
@@ -73,6 +80,10 @@ use crate::error::DbError;
 use crate::maintenance::MaintenanceGuard;
 use crate::ops::canonical_database_path;
 use crate::rows::AaveV3MarketRow;
+use crate::sync::{
+    Acknowledge, DeclaredClear, ProjectionId, RunRecord, RunRegistry, StopReason, SyncError,
+    TerminalDisposition,
+};
 use crate::write::AaveMarketPurgeCount;
 
 /// The chain-derived facts one activation — or one reset's re-seed — states.
@@ -125,14 +136,71 @@ pub struct AaveMarketResetFacts {
     pub last_update_block: Option<u64>,
 }
 
-/// What one market reset removed, and the facts it read back from the same
-/// transaction.
+/// The record clear a reset states for the market it rewinds.
+///
+/// `StopReason::ResetRequired` names `degenbot aave reset` as its
+/// administrative clear, so a reset acknowledges the market's own run record in
+/// the transaction that purges the market. `expected_version` is the version the
+/// caller read under this capability's maintenance hold: the transaction refuses
+/// a record that moved since, and the purge rolls back with the refusal.
+#[derive(Clone, Copy, Debug)]
+pub struct AaveResetClear<'a> {
+    /// The scope whose record the reset clears.
+    pub projection: &'a ProjectionId,
+    /// The `record_version` the caller read under this capability's hold, or
+    /// `None` when it read no record.
+    pub expected_version: Option<i64>,
+    /// Why the reset clears the record.
+    pub reason: &'a str,
+    /// When the reset runs.
+    pub now_ms: i64,
+}
+
+/// What one reset did about the record its projection carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AaveResetClearOutcome {
+    /// The record declared this reset as its clear, and the transaction
+    /// acknowledged the version the clear produced.
+    Acknowledged {
+        /// The `record_version` the acknowledgement pins.
+        record_version: i64,
+    },
+    /// The projection carries no run record, so there is nothing to clear.
+    NoRecord,
+    /// The record is not blocked on an intervention, so no clear is owed.
+    NotBlocked {
+        /// The disposition the record carries.
+        disposition: TerminalDisposition,
+    },
+    /// The record is blocked on another administrative clear, which a reset
+    /// never writes.
+    OtherClear {
+        /// The clear the record declares.
+        declared: DeclaredClear,
+    },
+}
+
+/// Why a reset refused to commit.
+#[derive(Debug, thiserror::Error)]
+pub enum AaveResetError {
+    /// The database's own refusal.
+    #[error(transparent)]
+    Database(#[from] DbError),
+    /// The record the reset would clear moved under it.
+    #[error(transparent)]
+    Coordination(#[from] SyncError),
+}
+
+/// What one market reset removed, the facts it read back from the same
+/// transaction, and what it did about the market's run record.
 #[derive(Clone, Debug)]
 pub struct AaveMarketReset {
     /// The per-relation row counts the purge removed.
     pub removed: Vec<AaveMarketPurgeCount>,
     /// The cold-boot substrate the same transaction left behind.
     pub facts: AaveMarketResetFacts,
+    /// The acknowledgement the same transaction wrote, when one was owed.
+    pub clear: AaveResetClearOutcome,
 }
 
 /// The market-lifecycle capability: one write connection plus the database's
@@ -143,7 +211,7 @@ pub struct AaveMarketReset {
 pub struct AaveLifecycleWriter {
     connection: Mutex<Connection>,
     database: PathBuf,
-    _maintenance: MaintenanceGuard,
+    maintenance: MaintenanceGuard,
 }
 
 impl AaveLifecycleWriter {
@@ -172,7 +240,7 @@ impl AaveLifecycleWriter {
         Ok(Self {
             connection: Mutex::new(connection),
             database,
-            _maintenance: maintenance,
+            maintenance,
         })
     }
 
@@ -231,31 +299,63 @@ impl AaveLifecycleWriter {
         Ok(())
     }
 
-    /// Purge `market_id` and re-seed its cold-boot substrate from `seed` in ONE
-    /// transaction, returning the counts the purge removed and the facts that
-    /// transaction left behind.
-    ///
-    /// The re-seed keys the market by its on-chain name, so a name that resolves
-    /// to another row is refused rather than reported as a half-reset — and the
-    /// refusal rolls the purge back with it.
+    /// The run record `projection` carries, read under this capability's
+    /// maintenance hold: the version a reset states, so the acknowledgement it
+    /// writes is pinned to a version read under the same hold that authorizes
+    /// the write.
     ///
     /// # Errors
     ///
-    /// [`DbError::MissingRow`] when no market row matches `market_id`,
-    /// [`DbError::Decode`] when the seed's market name resolves to another row,
-    /// or [`DbError::Sqlite`] on a statement failure. Every arm leaves the
+    /// [`SyncError::DatabaseMismatch`] when `projection` belongs to another
+    /// database, or [`SyncError::Db`] on a query failure.
+    pub fn record(&self, projection: &ProjectionId) -> Result<Option<RunRecord>, SyncError> {
+        let connection = self.connection.lock();
+        RunRegistry::new(&self.database)?.load_record_on(&connection, projection)
+    }
+
+    /// Purge `market_id`, re-seed its cold-boot substrate from `seed`, and
+    /// acknowledge the run record `clear` names — all in ONE transaction —
+    /// returning the counts the purge removed, the facts that transaction left
+    /// behind, and the clear it wrote.
+    ///
+    /// The re-seed keys the market by its on-chain name, so a name that resolves
+    /// to another row is refused rather than reported as a half-reset — and the
+    /// refusal rolls the purge back with it. The acknowledgement is the same
+    /// guarantee for the record: a record that moved since `clear`'s caller read
+    /// it refuses the clear, and the purge rolls back with the refusal, so the
+    /// cold-boot state and the clearance it authorizes can never separate.
+    ///
+    /// A record that owes no clear — none exists, its disposition is not
+    /// `InterventionRequired`, or it declares another administrative clear —
+    /// writes nothing and is reported as such; only the outcome the record
+    /// declares is ever acknowledged.
+    ///
+    /// # Errors
+    ///
+    /// [`AaveResetError::Database`] with [`DbError::MissingRow`] when no market
+    /// row matches `market_id`, [`DbError::Decode`] when the seed's market name
+    /// resolves to another row, or [`DbError::Sqlite`] on a statement failure;
+    /// [`AaveResetError::Coordination`] when the projection belongs to another
+    /// database or the record moved under the reset. Every arm leaves the
     /// database byte-identical.
     pub fn reset(
         &self,
         market_id: i64,
         seed: &AaveActivationSeed<'_>,
-    ) -> Result<AaveMarketReset, DbError> {
+        clear: &AaveResetClear<'_>,
+    ) -> Result<AaveMarketReset, AaveResetError> {
+        let registry = RunRegistry::new(&self.database)?;
         let mut connection = self.connection.lock();
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction().map_err(DbError::from)?;
         let removed = DegenbotDb::count_aave_market_rows_on_conn(&transaction, market_id)?;
         let facts = purge_and_reseed(&transaction, market_id, seed)?;
-        transaction.commit()?;
-        Ok(AaveMarketReset { removed, facts })
+        let cleared = clear_record(&registry, &transaction, &self.maintenance, clear)?;
+        transaction.commit().map_err(DbError::from)?;
+        Ok(AaveMarketReset {
+            removed,
+            facts,
+            clear: cleared,
+        })
     }
 }
 
@@ -387,6 +487,58 @@ fn purge_and_reseed(
     read_reset_facts(conn, market_id)
 }
 
+/// Acknowledge the record `clear` names on the caller's transaction, or state
+/// why no acknowledgement is owed.
+fn clear_record(
+    registry: &RunRegistry,
+    conn: &Connection,
+    maintenance: &MaintenanceGuard,
+    clear: &AaveResetClear<'_>,
+) -> Result<AaveResetClearOutcome, SyncError> {
+    let Some(record) = registry.load_record_on(conn, clear.projection)? else {
+        return match clear.expected_version {
+            None => Ok(AaveResetClearOutcome::NoRecord),
+            Some(expected_version) => Err(SyncError::RecordChanged {
+                projection: clear.projection.key(),
+                expected_version: Some(expected_version),
+                current_version: None,
+            }),
+        };
+    };
+    if clear.expected_version != Some(record.record_version) {
+        return Err(SyncError::RecordChanged {
+            projection: clear.projection.key(),
+            expected_version: clear.expected_version,
+            current_version: Some(record.record_version),
+        });
+    }
+    if record.disposition != TerminalDisposition::InterventionRequired {
+        return Ok(AaveResetClearOutcome::NotBlocked {
+            disposition: record.disposition,
+        });
+    }
+    let declared = record
+        .stop_reason
+        .map_or(DeclaredClear::ClearUpdater, StopReason::declared_clear);
+    if declared != DeclaredClear::AaveReset {
+        return Ok(AaveResetClearOutcome::OtherClear { declared });
+    }
+    let cleared = registry.acknowledge_in(
+        conn,
+        maintenance,
+        clear.projection,
+        Acknowledge {
+            expected_version: record.record_version,
+            reason: clear.reason.to_string(),
+            declared: DeclaredClear::AaveReset,
+            now_ms: clear.now_ms,
+        },
+    )?;
+    Ok(AaveResetClearOutcome::Acknowledged {
+        record_version: cleared.record_version,
+    })
+}
+
 /// Read the reset facts from the transaction the reset wrote.
 fn read_reset_facts(conn: &Connection, market_id: i64) -> Result<AaveMarketResetFacts, DbError> {
     let row: Option<(bool, Option<i64>)> = conn
@@ -426,7 +578,7 @@ fn read_reset_facts(conn: &Connection, market_id: i64) -> Result<AaveMarketReset
     })
 }
 #[cfg(test)]
-#[expect(clippy::unwrap_used)]
+#[expect(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::path::{Path, PathBuf};
 
@@ -435,6 +587,7 @@ mod tests {
 
     use super::*;
     use crate::maintenance::ParticipantGuard;
+    use crate::sync::{Mode, ProjectionWriterGuard, RunId, RunOutcome, RunStart};
 
     const CHAIN: i64 = 1;
     const NAME: &str = "Aave Ethereum Market";
@@ -489,6 +642,69 @@ mod tests {
             .unwrap()
             .query_row("SELECT COUNT(*) FROM aave_v3_markets", [], |row| row.get(0))
             .unwrap()
+    }
+
+    fn market_projection(path: &Path, market_id: i64) -> ProjectionId {
+        ProjectionId::aave_market(path, market_id).unwrap()
+    }
+
+    /// Record one terminal run for `market_id` through the registry's own
+    /// admission and stop doors, as the market's writer does.
+    fn stopped_run(path: &Path, market_id: i64, reason: StopReason) -> RunRecord {
+        let projection = market_projection(path, market_id);
+        let registry = RunRegistry::new(path).unwrap();
+        let guard =
+            ProjectionWriterGuard::acquire(path, std::slice::from_ref(&projection)).unwrap();
+        let mut connection = Connection::open(path).unwrap();
+        let started = registry
+            .start(
+                &mut connection,
+                &guard,
+                RunStart {
+                    mode: Mode::Backfill,
+                    target_spec: Some("16291071".to_string()),
+                    family: Some("aave".to_string()),
+                    pending_action_resolved: false,
+                    now_ms: 1_000,
+                },
+            )
+            .unwrap();
+        registry
+            .stop(
+                &mut connection,
+                &started,
+                RunOutcome {
+                    reason,
+                    last_error: None,
+                },
+                2_000,
+            )
+            .unwrap()[0]
+            .clone()
+    }
+
+    /// The record `market_id`'s projection carries, as a fresh read sees it.
+    fn stored_record(path: &Path, market_id: i64) -> RunRecord {
+        RunRegistry::new(path)
+            .unwrap()
+            .load(
+                &Connection::open(path).unwrap(),
+                &market_projection(path, market_id),
+            )
+            .unwrap()
+            .expect("the market's record")
+    }
+
+    fn clear_request(
+        projection: &ProjectionId,
+        expected_version: Option<i64>,
+    ) -> AaveResetClear<'_> {
+        AaveResetClear {
+            projection,
+            expected_version,
+            reason: "aave reset",
+            now_ms: 4_000,
+        }
     }
 
     /// Insert one market-scoped contract row the purge removes, and advance the
@@ -713,10 +929,18 @@ mod tests {
             .market_id;
         populate(&path, market_id);
 
+        let projection = market_projection(&path, market_id);
         let writer = AaveLifecycleWriter::open(&path).unwrap();
-        let reset = writer.reset(market_id, &seed(NAME)).unwrap();
+        let reset = writer
+            .reset(market_id, &seed(NAME), &clear_request(&projection, None))
+            .unwrap();
         drop(writer);
 
+        assert_eq!(
+            reset.clear,
+            AaveResetClearOutcome::NoRecord,
+            "a market with no run record owes no acknowledgement"
+        );
         assert_eq!(
             reset.facts,
             AaveMarketResetFacts {
@@ -767,11 +991,22 @@ mod tests {
         let other_id = writer.activate(&seed(OTHER_NAME)).unwrap().market_id;
         populate(&path, market_id);
 
-        let refused = writer.reset(market_id, &seed(OTHER_NAME)).unwrap_err();
+        let projection = market_projection(&path, market_id);
+        let refused = writer
+            .reset(
+                market_id,
+                &seed(OTHER_NAME),
+                &clear_request(&projection, None),
+            )
+            .unwrap_err();
         drop(writer);
 
         assert!(
-            matches!(&refused, DbError::Decode(message) if message.contains("names another row")),
+            matches!(
+                &refused,
+                AaveResetError::Database(DbError::Decode(message))
+                    if message.contains("names another row")
+            ),
             "got {refused:?}"
         );
         assert_eq!(
@@ -793,6 +1028,272 @@ mod tests {
             market_rows(&path),
             2,
             "the refused seed inserts no third market row ({other_id} kept)"
+        );
+    }
+
+    #[test]
+    fn reset_acknowledges_the_record_that_declares_it_in_the_purge_transaction() {
+        let dir = TempDir::new().unwrap();
+        let path = database(dir.path());
+        let market_id = AaveLifecycleWriter::open(&path)
+            .unwrap()
+            .activate(&seed(NAME))
+            .unwrap()
+            .market_id;
+        populate(&path, market_id);
+        let stopped = stopped_run(&path, market_id, StopReason::ResetRequired);
+        assert_eq!(
+            stopped.disposition,
+            TerminalDisposition::InterventionRequired
+        );
+        assert!(stopped.clear_ack.is_none(), "the run wrote no clear");
+
+        let projection = market_projection(&path, market_id);
+        let writer = AaveLifecycleWriter::open(&path).unwrap();
+        let observed = writer.record(&projection).unwrap().expect("the record");
+        assert_eq!(
+            observed.record_version, stopped.record_version,
+            "the observation reads the record under the reset's own hold"
+        );
+        let reset = writer
+            .reset(
+                market_id,
+                &seed(NAME),
+                &clear_request(&projection, Some(observed.record_version)),
+            )
+            .unwrap();
+        drop(writer);
+
+        assert_eq!(
+            reset.clear,
+            AaveResetClearOutcome::Acknowledged {
+                record_version: stopped.record_version + 1,
+            },
+            "the reset acknowledges the version the clear produced"
+        );
+        assert_eq!(
+            reset.facts.last_update_block,
+            Some(u64::try_from(BOOTSTRAP).unwrap()),
+            "the acknowledgement commits with the cold-boot rewind"
+        );
+        assert_eq!(
+            count(
+                &path,
+                "SELECT COUNT(*) FROM aave_v3_contracts \
+                 WHERE market_id = ?1 AND name = 'POOL'",
+                params![market_id]
+            ),
+            0,
+            "the purge committed with the acknowledgement"
+        );
+
+        let cleared = stored_record(&path, market_id);
+        let acknowledgement = cleared.clear_ack.as_ref().expect("the pinned clear");
+        assert_eq!(acknowledgement.record_version, cleared.record_version);
+        assert_eq!(acknowledgement.reason, "aave reset");
+        assert_eq!(
+            acknowledgement.predecessor_run_id,
+            stopped.run_id.map(RunId::get)
+        );
+        assert!(cleared.clear_satisfied(), "the clear admits the next run");
+    }
+
+    #[test]
+    fn reset_writes_no_acknowledgement_for_a_record_declaring_another_clear() {
+        let dir = TempDir::new().unwrap();
+        let path = database(dir.path());
+        let market_id = AaveLifecycleWriter::open(&path)
+            .unwrap()
+            .activate(&seed(NAME))
+            .unwrap()
+            .market_id;
+        populate(&path, market_id);
+        let stopped = stopped_run(&path, market_id, StopReason::FinalizedUnsupported);
+
+        let projection = market_projection(&path, market_id);
+        let writer = AaveLifecycleWriter::open(&path).unwrap();
+        let reset = writer
+            .reset(
+                market_id,
+                &seed(NAME),
+                &clear_request(&projection, Some(stopped.record_version)),
+            )
+            .unwrap();
+        drop(writer);
+
+        assert_eq!(
+            reset.clear,
+            AaveResetClearOutcome::OtherClear {
+                declared: DeclaredClear::ClearUpdater,
+            },
+            "a reset never writes another command's acknowledgement"
+        );
+        assert_eq!(
+            count(
+                &path,
+                "SELECT COUNT(*) FROM aave_v3_contracts \
+                 WHERE market_id = ?1 AND name = 'POOL'",
+                params![market_id]
+            ),
+            0,
+            "the reset still purges the market"
+        );
+        let unchanged = stored_record(&path, market_id);
+        assert_eq!(unchanged.record_version, stopped.record_version);
+        assert!(unchanged.clear_ack.is_none());
+        assert!(!unchanged.clear_satisfied(), "another clear is still owed");
+    }
+
+    #[test]
+    fn reset_writes_no_acknowledgement_for_a_record_that_owes_no_clear() {
+        let dir = TempDir::new().unwrap();
+        let path = database(dir.path());
+        let market_id = AaveLifecycleWriter::open(&path)
+            .unwrap()
+            .activate(&seed(NAME))
+            .unwrap()
+            .market_id;
+        let stopped = stopped_run(&path, market_id, StopReason::TargetComplete);
+
+        let projection = market_projection(&path, market_id);
+        let writer = AaveLifecycleWriter::open(&path).unwrap();
+        let reset = writer
+            .reset(
+                market_id,
+                &seed(NAME),
+                &clear_request(&projection, Some(stopped.record_version)),
+            )
+            .unwrap();
+        drop(writer);
+
+        assert_eq!(
+            reset.clear,
+            AaveResetClearOutcome::NotBlocked {
+                disposition: TerminalDisposition::Clean,
+            }
+        );
+        let unchanged = stored_record(&path, market_id);
+        assert_eq!(unchanged.record_version, stopped.record_version);
+        assert!(unchanged.clear_ack.is_none());
+    }
+
+    #[test]
+    fn reset_reports_a_market_with_no_record_and_writes_no_acknowledgement() {
+        let dir = TempDir::new().unwrap();
+        let path = database(dir.path());
+        let market_id = AaveLifecycleWriter::open(&path)
+            .unwrap()
+            .activate(&seed(NAME))
+            .unwrap()
+            .market_id;
+
+        let projection = market_projection(&path, market_id);
+        let writer = AaveLifecycleWriter::open(&path).unwrap();
+        let reset = writer
+            .reset(market_id, &seed(NAME), &clear_request(&projection, None))
+            .unwrap();
+        drop(writer);
+
+        assert_eq!(reset.clear, AaveResetClearOutcome::NoRecord);
+        assert_eq!(
+            count(&path, "SELECT COUNT(*) FROM updater_run_registry", []),
+            0,
+            "a reset fabricates no record to acknowledge"
+        );
+    }
+
+    #[test]
+    fn a_record_that_moved_under_the_reset_rolls_the_purge_back() {
+        let dir = TempDir::new().unwrap();
+        let path = database(dir.path());
+        let market_id = AaveLifecycleWriter::open(&path)
+            .unwrap()
+            .activate(&seed(NAME))
+            .unwrap()
+            .market_id;
+        populate(&path, market_id);
+        let stopped = stopped_run(&path, market_id, StopReason::ResetRequired);
+        let observed_version = stopped.record_version - 1;
+
+        let projection = market_projection(&path, market_id);
+        let writer = AaveLifecycleWriter::open(&path).unwrap();
+        let refused = writer
+            .reset(
+                market_id,
+                &seed(NAME),
+                &clear_request(&projection, Some(observed_version)),
+            )
+            .unwrap_err();
+        drop(writer);
+
+        assert!(
+            matches!(
+                refused,
+                AaveResetError::Coordination(SyncError::RecordChanged {
+                    expected_version: Some(expected),
+                    current_version: Some(current),
+                    ..
+                }) if expected == observed_version && current == stopped.record_version
+            ),
+            "got {refused:?}"
+        );
+        assert_eq!(
+            stored_market(&path, market_id),
+            (true, Some(WARM), None, "cold_boot".to_string()),
+            "the stale clear rolls the purge and the rewind back with it"
+        );
+        assert_eq!(
+            count(
+                &path,
+                "SELECT COUNT(*) FROM aave_v3_contracts \
+                 WHERE market_id = ?1 AND name = 'POOL'",
+                params![market_id]
+            ),
+            1,
+            "the purged rows are back"
+        );
+        let unchanged = stored_record(&path, market_id);
+        assert_eq!(unchanged.record_version, stopped.record_version);
+        assert!(unchanged.clear_ack.is_none());
+        assert!(!unchanged.clear_satisfied());
+    }
+
+    #[test]
+    fn reset_refuses_a_record_from_another_database_and_rolls_the_purge_back() {
+        let dir = TempDir::new().unwrap();
+        let path = database(dir.path());
+        let market_id = AaveLifecycleWriter::open(&path)
+            .unwrap()
+            .activate(&seed(NAME))
+            .unwrap()
+            .market_id;
+        populate(&path, market_id);
+
+        let foreign_dir = TempDir::new().unwrap();
+        let foreign = database(foreign_dir.path());
+        let foreign_projection = market_projection(&foreign, market_id);
+
+        let writer = AaveLifecycleWriter::open(&path).unwrap();
+        let refused = writer
+            .reset(
+                market_id,
+                &seed(NAME),
+                &clear_request(&foreign_projection, None),
+            )
+            .unwrap_err();
+        drop(writer);
+
+        assert!(
+            matches!(
+                refused,
+                AaveResetError::Coordination(SyncError::DatabaseMismatch { .. })
+            ),
+            "got {refused:?}"
+        );
+        assert_eq!(
+            stored_market(&path, market_id),
+            (true, Some(WARM), None, "cold_boot".to_string()),
+            "a foreign projection rolls the purge back"
         );
     }
 }

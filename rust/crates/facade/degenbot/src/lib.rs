@@ -190,7 +190,10 @@ pub use degenbot_abi as abi;
 /// exclusive global maintenance fence. That hold excludes every active run,
 /// preview, and reader, so none of them needs a second fence, and each commits
 /// its whole seed (or purge and re-seed) in one transaction after the chain
-/// metadata read it states.
+/// metadata read it states. A reset is also the clear a `ResetRequired` run
+/// record declares, so its transaction acknowledges that record through the run
+/// registry: the cold-boot state and the clearance it authorizes commit
+/// together, and a record that moved under the hold rolls the purge back.
 pub use degenbot_aave as aave;
 
 /// Anvil fork lifecycle and development RPC support (isolated `anvil` binary

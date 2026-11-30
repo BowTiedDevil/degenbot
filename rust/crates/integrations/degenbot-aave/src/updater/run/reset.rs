@@ -25,8 +25,12 @@ use std::path::Path;
 
 use alloy::primitives::Address;
 use degenbot_core::runtime::get_runtime;
-use degenbot_db::aave_lifecycle::{AaveActivationSeed, AaveLifecycleWriter};
+use degenbot_db::aave_lifecycle::{
+    AaveActivationSeed, AaveLifecycleWriter, AaveResetClear, AaveResetError,
+};
+use degenbot_db::sync::ProjectionId;
 use degenbot_db::DbError;
+use degenbot_rpc::observation::observed_at_ms;
 use degenbot_rpc::provider::AlloyProvider;
 
 use super::activate::{fetch_activation_metadata, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK};
@@ -34,11 +38,16 @@ use super::RunError;
 
 pub use degenbot_db::aave_lifecycle::{
     AaveMarketReset as MarketReset, AaveMarketResetFacts as MarketResetFacts,
+    AaveResetClearOutcome as MarketResetClear,
 };
 
-/// Purge `market_id` and re-seed its cold-boot substrate in ONE transaction
-/// under the database's maintenance fence, returning the counts the purge
-/// removed and the facts that transaction left behind.
+/// The reason the reset's acknowledgement records.
+const RESET_CLEAR_REASON: &str = "aave reset";
+
+/// Purge `market_id`, re-seed its cold-boot substrate, and acknowledge the
+/// market's run record in ONE transaction under the database's maintenance
+/// fence, returning the counts the purge removed, the facts that transaction
+/// left behind, and the clear it wrote.
 ///
 /// The write handle and the maintenance hold belong to the call and to nothing
 /// else: it opens them, takes them, and releases them when it returns. The
@@ -46,6 +55,13 @@ pub use degenbot_db::aave_lifecycle::{
 /// runs before the transaction opens, so no chain read is held across the write
 /// lock. The market existence check runs before both, so an unknown id costs
 /// neither a chain read nor a write.
+///
+/// The reset is also `StopReason::ResetRequired`'s declared clear, so it reads
+/// the market's run record under the same hold and states it to the transaction
+/// that purges the market: the acknowledgement is written with the purge, and a
+/// record that moved under the hold rolls the purge back with it. A record that
+/// owes no clear (none exists, it is not an intervention, or it declares another
+/// command) is reported, never silently acknowledged.
 ///
 /// # Errors
 ///
@@ -60,6 +76,7 @@ pub use degenbot_db::aave_lifecycle::{
 /// - [`RunError::Db`] on a query failure, or when the on-chain market name
 ///   resolves to a row other than `market_id` (the re-seed would otherwise
 ///   strand the purged market, leaving it inactive with a rewound cursor).
+/// - [`RunError::Sync`] when the market's record moved under the reset.
 pub fn reset_aave_market(
     database_path: &Path,
     market_id: i64,
@@ -101,7 +118,25 @@ pub fn reset_aave_market(
         gho_decimals: Some(metadata.gho_decimals),
         bootstrap_block: ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
     };
-    Ok(writer.reset(market_id, &seed)?)
+
+    let projection = ProjectionId::aave_market(writer.database(), market_id)?;
+    let observed = writer.record(&projection)?;
+    let clear = AaveResetClear {
+        projection: &projection,
+        expected_version: observed.map(|record| record.record_version),
+        reason: RESET_CLEAR_REASON,
+        now_ms: observed_at_ms(),
+    };
+    Ok(writer.reset(market_id, &seed, &clear)?)
+}
+
+impl From<AaveResetError> for RunError {
+    fn from(error: AaveResetError) -> Self {
+        match error {
+            AaveResetError::Database(database) => Self::Db(database),
+            AaveResetError::Coordination(coordination) => Self::Sync(coordination),
+        }
+    }
 }
 
 fn parse_address(raw: &str, field: &str) -> Result<Address, RunError> {

@@ -166,7 +166,7 @@ pub use aave_diagnostics::{AavePositionLookup, AaveUserPositions};
 #[cfg(any(test, feature = "writer"))]
 pub use aave_lifecycle::{
     AaveActivationSeed, AaveLifecycleWriter, AaveMarketActivated, AaveMarketReset,
-    AaveMarketResetFacts,
+    AaveMarketResetFacts, AaveResetClear, AaveResetClearOutcome, AaveResetError,
 };
 pub use aave_updater::{AaveFetchSpecRows, AaveUpdaterDb, AaveVerificationTx};
 pub use backup::{BackupGuard, BackupProgress, BackupReport};

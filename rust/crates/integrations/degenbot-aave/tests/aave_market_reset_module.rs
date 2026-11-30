@@ -7,15 +7,19 @@
 //! answers the activation RPC (the head block, `getMarketId()`, and the GHO
 //! token metadata) the provider-injected transport makes replayable.
 
-#![expect(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::time::Instant;
 
-use degenbot_aave::updater::{MarketResetFacts, RunError};
+use degenbot_aave::updater::{MarketResetClear, MarketResetFacts, RunError};
 use degenbot_aave::{reset_aave_market, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK};
 use degenbot_db::fixture::FixtureDb;
+use degenbot_db::sync::{
+    DeclaredClear, Mode, ProjectionId, ProjectionWriterGuard, RecordOrigin, RunOutcome,
+    RunRegistry, RunStart, StopReason, SyncError, TerminalDisposition,
+};
 use degenbot_rpc::cassette::{
     entry_digest, entry_key, Cassette, CassetteEntry, CassetteProvenance, CassetteResponse,
     CassetteSpan,
@@ -177,6 +181,18 @@ fn reset(db: &FixtureDatabase, market_id: i64, provider: &AlloyProvider) -> Mark
         .facts
 }
 
+/// The acquisition request a market writer states: the backfill mode and the
+/// target the operator asked for.
+fn run_start(now_ms: i64) -> RunStart {
+    RunStart {
+        mode: Mode::Backfill,
+        target_spec: Some("16291071".to_string()),
+        family: Some("aave".to_string()),
+        pending_action_resolved: false,
+        now_ms,
+    }
+}
+
 /// ABI-encode a dynamic `string` return: the 0x20 offset word, the byte-length
 /// word, then the bytes right-padded to a 32-byte multiple.
 fn abi_string(value: &str) -> String {
@@ -299,7 +315,14 @@ fn reset_reports_read_back_facts_and_seeds_the_cold_boot_substrate() {
     let transport = activation_cassette(MARKET_NAME);
     let provider = transport.as_alloy_provider();
 
-    let facts = reset(&db, market_id, &provider);
+    let reset =
+        reset_aave_market(db.path(), market_id, POOL_ADDRESS_PROVIDER, GHO, &provider).unwrap();
+    assert_eq!(
+        reset.clear,
+        MarketResetClear::NoRecord,
+        "a market with no run record owes no acknowledgement, and none is fabricated"
+    );
+    let facts = reset.facts;
 
     let bootstrap = u64::try_from(ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK).unwrap();
     assert!(facts.market_activated);
@@ -344,6 +367,184 @@ fn reset_reports_read_back_facts_and_seeds_the_cold_boot_substrate() {
             )
             .unwrap();
         assert_eq!(rows, 0, "{name} is re-resolved by the cold boot");
+    }
+}
+
+/// The acknowledgement a `ResetRequired` record declares, written by the reset
+/// that clears it: the record refuses the next acquisition until the reset, the
+/// reset pins its acknowledgement to the record's own version, and the next
+/// acquisition is admitted.
+#[test]
+fn a_reset_acknowledges_the_run_record_it_clears_and_admits_the_next_acquisition() {
+    let (db, market_id) = populated();
+    let path = db.path().to_path_buf();
+    let projection = ProjectionId::aave_market(&path, market_id).unwrap();
+    let registry = RunRegistry::new(&path).unwrap();
+
+    let stopped = {
+        let guard =
+            ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection)).unwrap();
+        let mut conn = db.lock();
+        let started = registry.start(&mut conn, &guard, run_start(1_000)).unwrap();
+        registry
+            .stop(
+                &mut conn,
+                &started,
+                RunOutcome {
+                    reason: StopReason::ResetRequired,
+                    last_error: Some("the stored cursor requires a reset".to_string()),
+                },
+                2_000,
+            )
+            .unwrap()[0]
+            .clone()
+    };
+    assert_eq!(
+        stopped.disposition,
+        TerminalDisposition::InterventionRequired
+    );
+    assert_eq!(stopped.stop_reason, Some(StopReason::ResetRequired));
+    assert!(
+        stopped.clear_ack.is_none(),
+        "the run itself writes no acknowledgement"
+    );
+
+    // The wedge: this outcome's declared clear IS `aave reset`, so no other
+    // clear acknowledges it, and the next acquisition refuses until the reset
+    // lands.
+    {
+        let guard =
+            ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection)).unwrap();
+        let mut conn = db.lock();
+        match registry.start(&mut conn, &guard, run_start(3_000)) {
+            Err(SyncError::ClearRequired {
+                projection: refused,
+                declared,
+            }) => {
+                assert_eq!(declared, DeclaredClear::AaveReset);
+                assert_eq!(refused, projection.key());
+            }
+            other => panic!("an uncleared ResetRequired record must refuse, got {other:?}"),
+        }
+    }
+
+    let transport = activation_cassette(MARKET_NAME);
+    let provider = transport.as_alloy_provider();
+    let reset = reset_aave_market(&path, market_id, POOL_ADDRESS_PROVIDER, GHO, &provider).unwrap();
+    assert_eq!(
+        reset.clear,
+        MarketResetClear::Acknowledged {
+            record_version: stopped.record_version + 1,
+        }
+    );
+
+    let cleared = {
+        let conn = db.lock();
+        registry
+            .load(&conn, &projection)
+            .unwrap()
+            .expect("the reset never deletes the record it clears")
+    };
+    let ack = cleared
+        .clear_ack
+        .as_ref()
+        .expect("the reset writes the acknowledgement its record declares");
+    assert_eq!(
+        ack.record_version, cleared.record_version,
+        "the acknowledgement pins the version the clear produced"
+    );
+    assert_eq!(
+        ack.record_version,
+        stopped.record_version + 1,
+        "clearing a stopped record produces exactly one new version"
+    );
+    assert_eq!(ack.record_origin, RecordOrigin::RunOwned);
+    assert_eq!(
+        ack.predecessor_run_id,
+        stopped.run_id.map(degenbot_db::RunId::get)
+    );
+    assert!(cleared.clear_satisfied());
+
+    let admitted = {
+        let guard =
+            ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection)).unwrap();
+        let mut conn = db.lock();
+        registry
+            .start(&mut conn, &guard, run_start(4_000))
+            .expect("the acknowledged record admits the next acquisition")
+    };
+    assert_eq!(
+        admitted.records()[0].predecessor_run_id,
+        stopped.run_id,
+        "the admitted run inherits the cleared record's identity"
+    );
+}
+
+/// A record blocked on another administrative clear is never silently
+/// acknowledged: the reset purges the market, writes no `clear_ack`, and the
+/// next acquisition still names the clear the record declares.
+#[test]
+fn a_reset_never_acknowledges_a_record_that_declares_another_clear() {
+    let (db, market_id) = populated();
+    let path = db.path().to_path_buf();
+    let projection = ProjectionId::aave_market(&path, market_id).unwrap();
+    let registry = RunRegistry::new(&path).unwrap();
+
+    let stopped = {
+        let guard =
+            ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection)).unwrap();
+        let mut conn = db.lock();
+        let started = registry.start(&mut conn, &guard, run_start(1_000)).unwrap();
+        registry
+            .stop(
+                &mut conn,
+                &started,
+                RunOutcome {
+                    reason: StopReason::FinalizedUnsupported,
+                    last_error: None,
+                },
+                2_000,
+            )
+            .unwrap()[0]
+            .clone()
+    };
+    assert_eq!(
+        stopped.stop_reason.map(StopReason::declared_clear),
+        Some(DeclaredClear::ClearUpdater),
+        "this outcome's clear is another command"
+    );
+
+    let transport = activation_cassette(MARKET_NAME);
+    let provider = transport.as_alloy_provider();
+    let reset = reset_aave_market(&path, market_id, POOL_ADDRESS_PROVIDER, GHO, &provider).unwrap();
+    assert_eq!(
+        reset.clear,
+        MarketResetClear::OtherClear {
+            declared: DeclaredClear::ClearUpdater,
+        }
+    );
+
+    let unchanged = {
+        let conn = db.lock();
+        registry.load(&conn, &projection).unwrap().unwrap()
+    };
+    assert_eq!(unchanged.record_version, stopped.record_version);
+    assert!(
+        unchanged.clear_ack.is_none(),
+        "a reset writes no acknowledgement for another command's clear"
+    );
+
+    let refused = {
+        let guard =
+            ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection)).unwrap();
+        let mut conn = db.lock();
+        registry.start(&mut conn, &guard, run_start(3_000))
+    };
+    match refused {
+        Err(SyncError::ClearRequired { declared, .. }) => {
+            assert_eq!(declared, DeclaredClear::ClearUpdater);
+        }
+        other => panic!("the record's own clear is still owed, got {other:?}"),
     }
 }
 

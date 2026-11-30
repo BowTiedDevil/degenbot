@@ -193,7 +193,17 @@ are untouched, so a reset of one market never disturbs unrelated data.
 
 The purge and the cold-boot re-seed commit inside ONE transaction (the
 market-reset module composes both): a failure part-way through leaves the
-database unchanged, and no kill can land between the two halves. The re-seed
+database unchanged, and no kill can land between the two halves.
+
+A reset is also the administrative clear a `ResetRequired` run record declares,
+so the same transaction acknowledges that record: the `clear_ack` is pinned to
+the record version the clear produced, and the next `aave update` is admitted
+instead of refused. The clear is read and written under the reset's own
+maintenance hold, so the cold-boot cursor and the clearance it authorizes can
+never separate, and a record that moved under the hold rolls the whole reset
+back. A market with no run record writes no acknowledgement, and a record that
+declares another clear (`degenbot database clear-updater`) is reported as such
+and left for that command. The re-seed
 reads the on-chain market name and the GHO metadata through the configured RPC,
 so a reset needs a working endpoint. `--dry-run` prints the per-table row counts
 the purge would remove and writes nothing. An unknown market name is refused

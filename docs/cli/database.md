@@ -231,9 +231,10 @@ command acknowledges the new version.
 
 A record that needs no clear (`NothingToClear`), a record whose outcome declares
 a different administrative clear (`ClearMismatch` — an `aave` reset record needs
-`degenbot aave reset`), a projection with no record, and a record that moved
-between the read and the write (`RecordChanged`, exit `75`) are all refused
-loudly, and the record is left exactly as the read found it.
+`degenbot aave reset`, which writes that acknowledgement inside its own purge
+transaction), a projection with no record, and a record that moved between the
+read and the write (`RecordChanged`, exit `75`) are all refused loudly, and the
+record is left exactly as the read found it.
 
 The refusals keep the family that answered them: a held maintenance fence or an
 unreadable database is a database failure, while every record-level refusal above

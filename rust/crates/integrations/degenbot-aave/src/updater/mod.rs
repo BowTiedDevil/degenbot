@@ -57,8 +57,9 @@ pub use run::{
     activate_aave_market, apply_canonical_deltas, deactivate_aave_market,
     fetch_activation_metadata_at, reset_aave_market, run_aave_backfill, AaveBackfillReport,
     AaveChunkProgress, ActivatedMarket, ActivationMetadata, ActivationMetadataError, BackfillSpec,
-    CanonicalDeltaWriteReport, EvidenceAcquisitionError, MarketReset, MarketResetFacts, NoProgress,
-    ProgressSink, RunError, VerifyPolicy, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
+    CanonicalDeltaWriteReport, EvidenceAcquisitionError, MarketReset, MarketResetClear,
+    MarketResetFacts, NoProgress, ProgressSink, RunError, VerifyPolicy,
+    ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
 };
 pub use transaction_processor::ProcessTxError;
 pub use verify::VerificationEvidenceError;

@@ -849,6 +849,13 @@ it. A subsequent acquisition therefore stops returning `ClearRequired` only unti
 write. A `StaleWriter` never writes such a record itself: the successor is authoritative and logs the
 predecessor, so a guarded clear is needed only when the successor is also `InterventionRequired`.
 
+`aave reset` is the other acknowledgement writer, and it owns only the clear its own outcome
+declares: under the same exclusive maintenance hold it writes the `AaveReset` acknowledgement inside
+the transaction that purges and re-seeds the market, pinned to the version that clear produces, so the
+cold-boot state and the clearance it authorizes cannot separate. A record declaring `clear-updater`
+is left to that command, a market with no record gets no fabricated acknowledgement, and a record that
+moved under the hold rolls the whole reset back.
+
 Held-file deletion and unexpected recreation are both detectable: a chunk commit compare-and-swaps
 the fence device and inode reconciled against `stat(path)`, and a replacement while held returns
 `Failed`/`FenceCompromised`.

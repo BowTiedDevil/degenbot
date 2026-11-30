@@ -3,11 +3,13 @@
 **Status: audited, NOT accepted.** This document maps every requirement of the updater
 durability plan's acceptance section (plan source: `.scratch/updater-durability-plan.md`, section
 11.1) to the executable evidence that proves it, at
-the tree of commit `f420180b3` plus the M1.8n rehearsals listed below. Three section-11.1
-requirements have **no implementation at all** and are recorded, with their evidence of absence, in
-[Uncovered requirements](#uncovered-requirements). Until they land, ADR-111 and ADR-112 keep their
-"M1.8n acceptance rehearsal ... pending" status line and this document must not be read as a
-milestone-one signoff.
+the tree of commit `f420180b3` plus the M1.8n rehearsals and the M1.8o reset-clear work listed
+below. Two section-11.1 requirements have **no implementation at all** and are recorded, with their
+evidence of absence, in [Uncovered requirements](#uncovered-requirements). The third — U3, the Aave
+reset's declared clear — is closed in M1.8o
+([evidence](#u3--closed-in-m18o-the-aave-reset-writes-its-declared-clear)). Until U1 and U2 land,
+ADR-111 and ADR-112 keep their "M1.8n acceptance rehearsal ... pending" status line and this
+document must not be read as a milestone-one signoff.
 
 Reproduce every row with the recipe it names; the gate ledger at the end records this audit's own
 run.
@@ -52,10 +54,10 @@ Rust test paths below are relative to `rust/crates/`; Python paths are repositor
 | A Failed run blocks automatic restart until its declared clear, for every InterventionRequired outcome | `an_intervention_required_record_blocks_acquisition_until_its_pinned_clear`, `an_acknowledgement_is_invalidated_by_the_next_record_write`, `every_stop_reason_round_trips_with_its_disposition`, and the typed table `StopReason::disposition()` | `foundation/degenbot-db/tests/sync_registry.rs`; `foundation/degenbot-db/src/sync/lifecycle.rs` |
 | Clean 0 / retryable 75 / OperatorActionRequired 64 / InterventionRequired 69 exits, exposed by `database status` | **Uncovered.** The disposition table exists, but the console maps only `RecordChanged` (75), `MigrationRequired` (69), `TargetAboveAllowedCeiling` (64), and `BootRefused` (78); a stopped run reports success, and acquisition refusals exit 1. No `database status` command exists. See [Uncovered requirements](#uncovered-requirements). | `foundation/degenbot-db/src/sync/lifecycle.rs`; `shells/degenbot-cli-core/src/error.rs` |
 | StaleWriter makes no terminal write; the successor row carries predecessor evidence | `a_superseded_writer_is_refused_and_writes_nothing`, `status_and_stop_compare_the_run_identity_and_advance_the_version` | `foundation/degenbot-db/tests/sync_registry.rs` |
-| ResetRequired does not auto-restart; **Aave reset performs its clear**; ContinuousResetRequired stays retryable after finality advances | `an_unknown_origin_requires_a_reset` (refusal, no chunk), `a_reset_leaves_a_usable_cold_boot_triple`, `reset_reports_read_back_facts_and_seeds_the_cold_boot_substrate`, and `ContinuousResetRequired`'s disposition is Retryable. **The clear itself is missing:** `StopReason::ResetRequired` declares `DeclaredClear::AaveReset`, but no reset path writes the acknowledgement — see [U3](#u3--aave-reset-never-writes-the-acknowledgement-it-declares). | aave `run/backfill/tests.rs`, `tests/aave_market_reset_module.rs`; `foundation/degenbot-db/src/sync/{lifecycle,registry}.rs` |
+| ResetRequired does not auto-restart; **Aave reset performs its clear**; ContinuousResetRequired stays retryable after finality advances | `an_unknown_origin_requires_a_reset` (refusal, no chunk), `a_reset_leaves_a_usable_cold_boot_triple`, `a_reset_acknowledges_the_run_record_it_clears_and_admits_the_next_acquisition`, `a_reset_never_acknowledges_a_record_that_declares_another_clear`, `reset_reports_read_back_facts_and_seeds_the_cold_boot_substrate` (no record, no fabricated acknowledgement), and `ContinuousResetRequired`'s disposition is Retryable. [U3](#u3--closed-in-m18o-the-aave-reset-writes-its-declared-clear) records the fixed clear. | aave `run/backfill/tests.rs`, `tests/aave_market_reset_module.rs`; `foundation/degenbot-db/src/aave_lifecycle.rs`, `src/sync/{lifecycle,registry}.rs` |
 | Same-scope writers refuse overlap; disjoint projections commit concurrently | `a_scope_another_process_holds_is_refused_by_projection_and_path`, `disjoint_scopes_are_held_concurrently_across_processes`, `a_blocked_multi_scope_acquisition_holds_nothing`, `scopes_are_acquired_in_sorted_order_once_each`; `a_held_scope_fence_refuses_a_second_writer_and_admits_it_when_released` | `foundation/degenbot-db/tests/sync_fences.rs`; `foundation/degenbot-pool-updater/tests/no_duplicate_writer_contract.rs` |
 | RunOwned/Diagnostic ack through clear-updater: writes `clear_ack`, permits post-clear acquisition, invalidates on every later write, preserves old-epoch StaleWriter refusal | `clear_updater_acknowledges_an_intact_fence_record`, `an_acknowledgement_is_invalidated_by_the_next_record_write`, `an_acknowledgement_pinned_to_a_stale_version_is_refused`, `a_superseded_writer_is_refused_and_writes_nothing`, `clear_updater_acknowledges_a_diagnostic_record` | `shells/degenbot-cli-core/tests/database_arms.rs`; `foundation/degenbot-db/tests/sync_registry.rs` |
-| Ack then a new preview failure refuses ClearRequired again; aave reset writes a matching ColdBoot ack and permits the next acquisition | The re-block half is covered: `an_intervention_required_record_blocks_acquisition_until_its_pinned_clear` (the pinned ack is version-bound, so a later write re-blocks), `an_acknowledgement_is_invalidated_by_the_next_record_write`. The reset half is **uncovered** — `clear_updater` refuses such a record (`clear_updater_refuses_an_aave_reset_record`) and nothing writes the `AaveReset` acknowledgement — see [U3](#u3--aave-reset-never-writes-the-acknowledgement-it-declares). | `foundation/degenbot-db/tests/sync_registry.rs`; `shells/degenbot-cli-core/tests/database_arms.rs` |
+| Ack then a new preview failure refuses ClearRequired again; aave reset writes a matching ColdBoot ack and permits the next acquisition | The re-block half: `an_intervention_required_record_blocks_acquisition_until_its_pinned_clear` (the pinned ack is version-bound, so a later write re-blocks), `an_acknowledgement_is_invalidated_by_the_next_record_write`. The reset half: `reset_acknowledges_the_record_that_declares_it_in_the_purge_transaction` (the acknowledgement commits with the cold-boot rewind), `reset_writes_no_acknowledgement_for_a_record_declaring_another_clear`, `reset_writes_no_acknowledgement_for_a_record_that_owes_no_clear`, `reset_reports_a_market_with_no_record_and_writes_no_acknowledgement`, `a_record_that_moved_under_the_reset_rolls_the_purge_back`, `reset_refuses_a_record_from_another_database_and_rolls_the_purge_back`, and the CLI arm `reset_acknowledges_a_reset_required_record_and_prints_the_cleared_version`; `clear_updater` still refuses such a record (`clear_updater_refuses_an_aave_reset_record`). | `foundation/degenbot-db/src/aave_lifecycle.rs`, `tests/sync_registry.rs`; `shells/degenbot-cli-core/tests/{database_arms,aave_arms}.rs`; aave `tests/aave_market_reset_module.rs` |
 | RunOwned -> Diagnostic -> successor preserves RunId and Diagnostic origin | `a_diagnostic_record_carries_the_predecessor_and_no_epoch`, `a_preview_refusal_records_a_run_less_diagnostic`, `a_diagnostic_never_replaces_an_active_run` | `foundation/degenbot-db/tests/sync_registry.rs`; aave `run/backfill/tests.rs` |
 | All-eligible multi-scope preview takes zero PreviewGuards and cannot return MarketHeld/RecordChanged from the preview phase | `a_preview_guard_excludes_a_writer_and_takes_the_sorted_scopes`, `a_blocked_multi_scope_acquisition_holds_nothing`; the preview phase is a read session plus `PreviewGuard` only after the all-eligible check (`a_preview_guard_from_another_database_is_refused`) | `foundation/degenbot-db/tests/sync_fences.rs`, `tests/sync_registry.rs` |
 | Multi-scope preview busy/revalidation failure leaves no partial diagnostic writes; revalidation failure returns RecordChanged (75) | `a_diagnostic_batch_writes_all_scopes_or_none`, `a_diagnostic_batch_refuses_a_batch_holding_one_active_scope`, `a_stale_predecessor_version_writes_no_diagnostic`; `a_changed_record_is_the_one_retryable_refusal` (75) | `foundation/degenbot-db/tests/sync_registry.rs`; `shells/degenbot-cli-core/src/error.rs` |
@@ -134,6 +136,27 @@ commits), so the index was clean for these files and that stage could not have e
 gates that did compile, execute, and lint the new files are `just test` (every new test above is in
 its nextest run), `just fmt-check`, `just lint-markdown-check`, and the two focused nextest runs.
 
+### M1.8o reset-clear lane (scoped, foreground and terminal)
+
+Run in the M1.8o reset-clear lane on this tree. The whole-workspace ladder (`just test`,
+`just test-rust-ci`, `just pre-push`) belongs to the PM; re-running the affected suites after the
+final edit is the lane's whole scoped set.
+
+| Gate | Result |
+|---|---|
+| `just test-rust-nextest -p degenbot-db` | **pass** — 656 passed / 3 skipped |
+| `just test-rust-nextest -p degenbot-aave` | **pass** — 562 passed / 0 skipped |
+| `just test-rust-nextest -p degenbot-cli-core` | **pass** — 185 passed / 0 skipped |
+| `just lint-rust-check` | **pass** — default-feature clippy under `-D warnings` |
+| `just check-rust-default` | **pass** |
+| `just check-rust-binding-no-default` | **pass** |
+| `just fmt-check` | **pass** |
+| `just lint-markdown-check` | **pass** — 192 files, 0 issues |
+
+nextest skips doc-tests, so the compile-fail doctest leg this document counts 54 snippets from is the
+PM's `just test-rust` run, not this lane's. Rows U1 and U2 keep this document's status at
+"audited, NOT accepted".
+
 ## Negative probes
 
 Every rehearsal in this audit was shown to fail when its claim is false, then restored byte for byte
@@ -149,10 +172,51 @@ This diff adds no machine-emitted artifact (no golden, stub, or generated table)
 generated-artifact drift gate's input changed; `just gates-check` and the stub-drift gate stayed
 green in the pre-push stage.
 
+## U3 — closed in M1.8o: the Aave reset writes its declared clear
+
+`StopReason::ResetRequired` has disposition `InterventionRequired` and declares
+`DeclaredClear::AaveReset` ("the administrative clear for this outcome is `degenbot aave reset`"), so
+`clear_updater` refuses such a record by design (`clear_updater_refuses_an_aave_reset_record`
+asserts `ClearMismatch { declared: ClearUpdater, expected: AaveReset }`). At the `f420180b3` audit no
+reset path wrote that acknowledgement: `reset_aave_market` composed purge + activation seed only,
+the `AaveLifecycleWriter` capability never named the registry, and the only writer of a `clear_ack`
+was `RunRegistry::acknowledge_updater`, which refuses this declared clear. The operator ran the
+command the record named, the relational purge succeeded, and the next acquisition still returned
+`ClearRequired` — a functional dead end rather than a missing report.
+
+M1.8o closes it inside the capability that already owns the exclusive maintenance hold:
+
+- `AaveLifecycleWriter::record` reads the market's record under that hold, and
+  `AaveLifecycleWriter::reset` composes the purge, the cold-boot rewind, the re-seed, and the
+  `DeclaredClear::AaveReset` acknowledgement in ONE transaction through the registry's own
+  `acknowledge_in` body (`acknowledge_updater` composes the identical body). The acknowledgement
+  pins the `record_version` the clear produces.
+- A record that moved since the caller's read refuses the clear with `RecordChanged`, and the purge
+  rolls back with the refusal, so the cold-boot state and the clearance it authorizes can never
+  separate.
+- A record that owes no clear — none exists, its disposition is not `InterventionRequired`, or it
+  declares another command's clear — writes nothing: the reset reports `NoRecord`, `NotBlocked`,
+  or `OtherClear` instead, so no command silently clears another's record.
+- The console renders the outcome and the operator pages state which command writes which
+  acknowledgement.
+
+| Claim | Test | Where |
+|---|---|---|
+| `ResetRequired` refuses the next acquisition, the reset writes the pinned ack, and the next acquisition is admitted | `a_reset_acknowledges_the_run_record_it_clears_and_admits_the_next_acquisition` | aave `tests/aave_market_reset_module.rs` |
+| A record declaring another clear is never silently cleared and still blocks | `a_reset_never_acknowledges_a_record_that_declares_another_clear` | same |
+| No record means no fabricated acknowledgement | `reset_reports_read_back_facts_and_seeds_the_cold_boot_substrate` | same |
+| The acknowledgement commits with the purge, pins the produced version, and admits the next run | `reset_acknowledges_the_record_that_declares_it_in_the_purge_transaction` | `foundation/degenbot-db/src/aave_lifecycle.rs` |
+| Wrong declared clear, no clear owed, and no record each write nothing | `reset_writes_no_acknowledgement_for_a_record_declaring_another_clear`, `reset_writes_no_acknowledgement_for_a_record_that_owes_no_clear`, `reset_reports_a_market_with_no_record_and_writes_no_acknowledgement` | same |
+| A record that moved under the reset rolls the purge and the clear back; a foreign projection rolls the purge back | `a_record_that_moved_under_the_reset_rolls_the_purge_back`, `reset_refuses_a_record_from_another_database_and_rolls_the_purge_back` | same |
+| The console writes the clear and prints the version it pinned | `reset_acknowledges_a_reset_required_record_and_prints_the_cleared_version` | `shells/degenbot-cli-core/tests/aave_arms.rs` |
+
+M1 remains unaccepted: U1 and U2 are still unimplemented, so the ADR-111/ADR-112 status line stays a
+PM step gated on those two.
+
 ## Uncovered requirements
 
-Three section-11.1 requirements have no implementation. U1 and U2 are console/operator surfaces,
-U3 is a reset-path composition; none needs a schema or lifecycle change.
+Two section-11.1 requirements have no implementation. Both are console/operator surfaces, and
+neither needs a schema or lifecycle change.
 
 ### U1 — `degenbot database status` does not exist
 
@@ -202,38 +266,9 @@ StaleWriter 75, acquisition FenceCompromised 69, FinalizedUnsupported 69, Finali
 `a_held_projection_fence_is_the_named_mid_update_refusal` and
 `a_typed_target_refusal_keeps_its_console_variant` to the new verdicts.
 
-### U3 — `aave reset` never writes the acknowledgement it declares
-
-`StopReason::ResetRequired` has disposition `InterventionRequired` and declares `DeclaredClear::AaveReset`
-("the administrative clear for this outcome is `degenbot aave reset`"). `clear_updater` therefore
-refuses such a record by design (`clear_updater_refuses_an_aave_reset_record` asserts
-`ClearMismatch { declared: ClearUpdater, expected: AaveReset }`), and section 11.1 requires that
-`aave reset` "writes a matching ColdBoot ack and permits the next acquisition". No reset path writes
-it:
-
-- `grep -rn acknowledge` over `rust/crates/integrations/degenbot-aave/src` and the reset arm of
-  `shells/degenbot-cli-core/src/aave.rs` returns nothing; `reset_aave_market` composes purge +
-  activation seed only (`integrations/degenbot-aave/src/updater/run/reset.rs`).
-- `aave_lifecycle.rs` (the reset's typed DB capability) never names the registry.
-- The only writer of a `clear_ack` is `RunRegistry::acknowledge`/`acknowledge_updater`
-  (`foundation/degenbot-db/src/sync/registry.rs`), reached from `database clear-updater`, which refuses
-  this declared clear.
-
-Consequence: a market that stopped `ResetRequired` stays refused. The operator runs the command the
-record names, the relational purge succeeds, and the next acquisition still returns `ClearRequired`
-for the same projection — an operator wedge, not a retry loop. This is the one gap here that is a
-functional dead end rather than a missing report.
-
-Suggested split (one card): under the reset's existing `MaintenanceGuard`, read the projection's
-record and write the `DeclaredClear::AaveReset` acknowledgement pinned to its `record_version` in the
-same transaction as the purge/re-seed (so the clear and the cold-boot state cannot separate); add the
-missing pair — a `ResetRequired` record + `aave reset` + a successful next acquisition — to
-`tests/aave_market_reset_module.rs`, and a `clear_ack` assertion to
-`reset_reports_read_back_facts_and_seeds_the_cold_boot_substrate`.
-
 ## Foreign surfaces
 
 `.ergo/`, `GLOSSARY.md`, and `docs/architecture/adr-105-*` are untouched by this audit. ADR-111,
 ADR-112, the ADR index, `docs/capabilities.md`, and the operator pages still state "M1.8n acceptance
-rehearsal and M2, pending"; flipping them is a PM step that requires M1 green, which the three
+rehearsal and M2, pending"; flipping them is a PM step that requires M1 green, which the two
 uncovered requirements above currently prevent.

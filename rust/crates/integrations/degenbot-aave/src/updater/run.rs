@@ -33,7 +33,7 @@ pub use activate::{
 pub use apply::{apply_canonical_deltas, CanonicalDeltaWriteReport};
 pub use backfill::{run_aave_backfill, AaveBackfillReport, BackfillSpec};
 pub use evidence::EvidenceAcquisitionError;
-pub use reset::{reset_aave_market, MarketReset, MarketResetFacts};
+pub use reset::{reset_aave_market, MarketReset, MarketResetClear, MarketResetFacts};
 pub use seed::{IncompleteChunkSeed, SeedEntity};
 
 use std::time::Duration;

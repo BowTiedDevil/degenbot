@@ -875,6 +875,27 @@ impl RunRegistry {
         projection: &ProjectionId,
         acknowledgement: Acknowledge,
     ) -> Result<RunRecord, SyncError> {
+        let transaction = conn.transaction()?;
+        let record = self.acknowledge_in(&transaction, maintenance, projection, acknowledgement)?;
+        transaction.commit()?;
+        Ok(record)
+    }
+
+    /// The acknowledgement body the caller's transaction commits: the typed
+    /// capability that owns a transaction composes it, so the clear and the
+    /// state it authorizes cannot separate.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as the fixture lane's `acknowledge`.
+    #[cfg(any(test, feature = "writer", feature = "sql-ledger"))]
+    pub(crate) fn acknowledge_in(
+        &self,
+        conn: &Connection,
+        maintenance: &MaintenanceGuard,
+        projection: &ProjectionId,
+        acknowledgement: Acknowledge,
+    ) -> Result<RunRecord, SyncError> {
         if maintenance.database() != self.database {
             return Err(SyncError::DatabaseMismatch {
                 subject: format!("maintenance hold on {}", maintenance.database().display()),
@@ -883,9 +904,8 @@ impl RunRegistry {
             });
         }
         self.check_projection(projection)?;
-        let transaction = conn.transaction()?;
         let mut record =
-            load_on(&transaction, &projection.key())?.ok_or_else(|| SyncError::RecordMissing {
+            load_on(conn, &projection.key())?.ok_or_else(|| SyncError::RecordMissing {
                 projection: projection.key(),
             })?;
         if record.disposition != TerminalDisposition::InterventionRequired {
@@ -920,8 +940,7 @@ impl RunRegistry {
             predecessor_run_id: record.run_id.or(record.predecessor_run_id).map(RunId::get),
             record_origin: record.origin,
         });
-        store_on(&transaction, &record)?;
-        transaction.commit()?;
+        store_on(conn, &record)?;
         Ok(record)
     }
 

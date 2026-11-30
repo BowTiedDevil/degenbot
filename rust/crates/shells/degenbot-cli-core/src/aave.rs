@@ -624,7 +624,11 @@ fn reset(
     // the transaction and the database stays byte-identical. The counts are
     // read on this transaction ahead of the write, so they are the rows the
     // purge removes. Both fences are released when the capability returns.
-    let MarketReset { removed, facts } = reset_aave_market(
+    let MarketReset {
+        removed,
+        facts,
+        clear,
+    } = reset_aave_market(
         &database_path,
         market.id,
         &deployment.pool_address_provider.to_checksum(None),
@@ -636,6 +640,7 @@ fn reset(
         chain_id,
         market_id = market.id,
         cursor = facts.last_update_block.unwrap_or_default(),
+        clear = ?clear,
         "reset Aave V3 market and re-stamped the cold-boot substrate"
     );
     Ok(AaveReport::Reset {
@@ -650,6 +655,7 @@ fn reset(
             last_update_block: facts
                 .last_update_block
                 .map(|block| i64::try_from(block).unwrap_or(i64::MAX)),
+            clear,
         }),
     })
 }

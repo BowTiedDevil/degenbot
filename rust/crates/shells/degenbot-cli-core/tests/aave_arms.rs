@@ -116,6 +116,58 @@ fn seed_positions(path: &Path) {
     .unwrap();
 }
 
+/// The reset-required record a market that stopped on an untrustworthy cursor
+/// carries: the registry's own admission and stop doors, as the run writes it.
+fn reset_required_record(path: &Path, market_id: i64) -> degenbot_db::sync::RunRecord {
+    use degenbot_db::sync::{
+        Mode, ProjectionId, ProjectionWriterGuard, RunOutcome, RunRegistry, RunStart, StopReason,
+    };
+
+    let projection = ProjectionId::aave_market(path, market_id).unwrap();
+    let registry = RunRegistry::new(path).unwrap();
+    let guard = ProjectionWriterGuard::acquire(path, std::slice::from_ref(&projection)).unwrap();
+    let mut conn = rusqlite::Connection::open(path).unwrap();
+    let started = registry
+        .start(
+            &mut conn,
+            &guard,
+            RunStart {
+                mode: Mode::Backfill,
+                target_spec: Some("16291071".to_string()),
+                family: Some("aave".to_string()),
+                pending_action_resolved: false,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    registry
+        .stop(
+            &mut conn,
+            &started,
+            RunOutcome {
+                reason: StopReason::ResetRequired,
+                last_error: None,
+            },
+            2_000,
+        )
+        .unwrap()[0]
+        .clone()
+}
+
+/// The stored record `market_id`'s projection carries.
+fn stored_run_record(path: &Path, market_id: i64) -> degenbot_db::sync::RunRecord {
+    use degenbot_db::sync::{ProjectionId, RunRegistry};
+
+    RunRegistry::new(path)
+        .unwrap()
+        .load(
+            &rusqlite::Connection::open(path).unwrap(),
+            &ProjectionId::aave_market(path, market_id).unwrap(),
+        )
+        .unwrap()
+        .expect("the market's run record")
+}
+
 fn run_aave(command: AaveCommand, path: &Path, e: &MapEnv) -> degenbot_cli_core::CommandOutcome {
     let ctx = CliContext::new(e).with_database(path.display().to_string());
     let prompter = NoPrompt::new();
@@ -723,6 +775,60 @@ fn reset_refuses_an_unknown_market_without_touching_data() {
     assert!(message.contains("Aave Ethereum Market"), "{message}");
 }
 
+/// `aave reset` is the clear a `ResetRequired` record declares, so the console
+/// writes that acknowledgement in the reset's own transaction and prints the
+/// version it pinned; the market carries no other command's clear.
+#[test]
+fn reset_acknowledges_a_reset_required_record_and_prints_the_cleared_version() {
+    use degenbot_db::aave_lifecycle::AaveResetClearOutcome;
+
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    seed_market(&db, 1, "Aave Ethereum Market", true, Some(26_130_445));
+    seed_user(&db, 1, 1);
+    seed_positions(&db);
+    let stopped = reset_required_record(&db, 1);
+
+    let stub = ResetRpcStub::spawn("Aave Ethereum Market");
+    let e = env_with_rpc_url(&stub.url);
+    let outcome = run_aave(
+        AaveCommand::Reset {
+            chain_id: 1,
+            market_name: None,
+            dry_run: false,
+        },
+        &db,
+        &e,
+    );
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    let Some(degenbot_cli_core::CommandReport::Aave(AaveReport::Reset { reinit, .. })) =
+        outcome.report()
+    else {
+        panic!("expected Reset, got {:?}", outcome.report());
+    };
+    let cleared_version = stopped.record_version + 1;
+    assert_eq!(
+        reinit.as_ref().unwrap().clear,
+        AaveResetClearOutcome::Acknowledged {
+            record_version: cleared_version,
+        }
+    );
+    let lines = outcome.report().unwrap().render_lines();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains(&format!("acknowledged record version {cleared_version}"))),
+        "{lines:?}"
+    );
+
+    let cleared = stored_run_record(&db, 1);
+    assert_eq!(cleared.record_version, cleared_version);
+    assert!(
+        cleared.clear_satisfied(),
+        "the console's reset writes the clear its record declares"
+    );
+}
+
 #[test]
 fn reset_dry_run_prints_the_plan_without_deleting() {
     let dir = TempDir::new().unwrap();
@@ -829,6 +935,11 @@ fn reset_reinits_through_the_activate_seam_without_an_update() {
         Some(16_291_070),
         "the cursor sits at the bootstrap block, not the pre-reset cursor"
     );
+    assert_eq!(
+        reinit.clear,
+        degenbot_db::aave_lifecycle::AaveResetClearOutcome::NoRecord,
+        "a market that never ran owes no acknowledgement, and the reset fabricates none"
+    );
     let by_table = |t: &str| counts.iter().find(|c| c.table == t).unwrap().rows;
     assert_eq!(by_table("aave_v3_collateral_positions"), 1);
     assert_eq!(by_table("aave_v3_debt_positions"), 1);
@@ -866,6 +977,12 @@ fn reset_reinits_through_the_activate_seam_without_an_update() {
         lines
             .iter()
             .any(|l| l.contains("re-initialized via the activate seam")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("no updater run record to clear")),
         "{lines:?}"
     );
 }
