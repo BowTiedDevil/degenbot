@@ -17,12 +17,12 @@ use serde_json::{json, Value as JsonValue};
 use tempfile::TempDir;
 
 use super::{
-    capture_market_checkpoint, CheckpointError, CheckpointTable, MarketCheckpointSnapshot,
-    AAVE_MARKET_CHECKPOINT_VERSION,
+    capture_market_checkpoint, capture_market_checkpoint_over, CheckpointError, CheckpointTable,
+    MarketCheckpointSnapshot, AAVE_MARKET_CHECKPOINT_VERSION,
 };
 use crate::connection::DegenbotDb;
 use crate::digest::{encode_field, MARKET_DIGEST_TABLES};
-use crate::sync::continuous::{CheckpointMetadata, CheckpointRecord};
+use crate::sync::continuous::{BranchCursor, CheckpointMetadata, CheckpointRecord};
 
 const MARKET: i64 = 1;
 const OTHER_MARKET: i64 = 2;
@@ -567,6 +567,153 @@ fn capture_requires_the_markets_exact_anchor() {
         Err(CheckpointError::Anchor { .. })
     ));
     assert!(capture_market_checkpoint(&conn, &metadata(EMPTY_MARKET, 700, hash(700))).is_ok());
+}
+
+/// The market's stored branch position.
+fn branch(height: u64) -> BranchCursor {
+    BranchCursor::new(MARKET, height, hash(height)).unwrap()
+}
+
+/// Capture over `parent`, recording the checkpoint at the block above it.
+fn capture_over(conn: &Connection, parent: u64) -> Result<CheckpointRecord, CheckpointError> {
+    let terminal = parent + 1;
+    capture_market_checkpoint_over(
+        conn,
+        &metadata(MARKET, terminal, hash(terminal)),
+        branch(parent),
+    )
+}
+
+#[test]
+fn capture_over_reads_the_rows_behind_the_parent_anchor() {
+    let db = open();
+    let conn = db.lock();
+    seed(&conn);
+
+    let behind = capture(&conn, MARKET, HEIGHT);
+    let ahead = capture_over(&conn, HEIGHT).expect("the stored anchor is the parent");
+
+    assert_eq!(
+        tables(&document(&ahead)),
+        tables(&document(&behind)),
+        "a capture over the stored anchor reads exactly the rows a capture at it reads"
+    );
+    let document = document(&ahead);
+    assert_eq!(
+        document["anchor"]["block_number"].as_u64(),
+        Some(HEIGHT + 1),
+        "the record anchors the block it records, not the parent its cursors still state"
+    );
+    assert_eq!(
+        document["anchor"]["block_hash"].as_str(),
+        Some(rendered(hash(HEIGHT + 1)).as_str())
+    );
+    assert_eq!(
+        evidence_rows(&conn),
+        Vec::<i64>::new(),
+        "a capture writes no evidence of its own"
+    );
+}
+
+#[test]
+fn capture_over_proves_the_branch_half_of_the_parent_anchor() {
+    let db = open();
+    let conn = db.lock();
+    seed(&conn);
+
+    assert!(matches!(
+        capture_over(&conn, HEIGHT + 1),
+        Err(CheckpointError::Anchor { .. })
+    ));
+    let wrong_hash = BranchCursor::new(MARKET, HEIGHT, hash(HEIGHT + 1)).unwrap();
+    assert!(matches!(
+        capture_market_checkpoint_over(
+            &conn,
+            &metadata(MARKET, HEIGHT + 1, hash(HEIGHT + 1)),
+            wrong_hash
+        ),
+        Err(CheckpointError::Anchor { .. })
+    ));
+
+    conn.execute_batch(&format!(
+        "UPDATE aave_v3_continuous_cursor SET block_number = {}, block_hash = '{}'          WHERE market_id = {MARKET}",
+        HEIGHT + 5,
+        rendered(hash(HEIGHT + 5)),
+    ))
+    .unwrap();
+    assert!(
+        matches!(
+            capture_over(&conn, HEIGHT),
+            Err(CheckpointError::Anchor { .. })
+        ),
+        "a branch row the mirror still agrees with is proved on its own"
+    );
+
+    conn.execute_batch(&format!(
+        "DELETE FROM aave_v3_continuous_cursor WHERE market_id = {MARKET}"
+    ))
+    .unwrap();
+    assert!(matches!(
+        capture_over(&conn, HEIGHT),
+        Err(CheckpointError::Anchor { .. })
+    ));
+}
+
+#[test]
+fn capture_over_proves_the_numeric_half_of_the_parent_anchor() {
+    let db = open();
+    let conn = db.lock();
+    seed(&conn);
+
+    conn.execute_batch(&format!(
+        "UPDATE aave_v3_markets SET last_update_block = {}, last_update_block_hash = '{}'          WHERE id = {MARKET}",
+        HEIGHT + 5,
+        rendered(hash(HEIGHT + 5)),
+    ))
+    .unwrap();
+    assert!(
+        matches!(
+            capture_over(&conn, HEIGHT),
+            Err(CheckpointError::Anchor { .. })
+        ),
+        "a numeric mirror the branch no longer describes is proved on its own"
+    );
+
+    conn.execute_batch(&format!(
+        "UPDATE aave_v3_markets SET last_update_block = NULL, last_update_block_hash = NULL          WHERE id = {MARKET}"
+    ))
+    .unwrap();
+    assert!(matches!(
+        capture_over(&conn, HEIGHT),
+        Err(CheckpointError::Anchor { .. })
+    ));
+}
+
+#[test]
+fn capture_over_refuses_a_checkpoint_of_another_market() {
+    let db = open();
+    let conn = db.lock();
+    seed(&conn);
+
+    assert!(matches!(
+        capture_market_checkpoint_over(
+            &conn,
+            &metadata(OTHER_MARKET, HEIGHT + 1, hash(HEIGHT + 1)),
+            branch(HEIGHT)
+        ),
+        Err(CheckpointError::Anchor { .. })
+    ));
+    let foreign = CheckpointMetadata::new(
+        MARKET,
+        HEIGHT + 1,
+        hash(HEIGHT + 1),
+        "aave.market-checkpoint/v2",
+    )
+    .unwrap();
+    assert!(matches!(
+        capture_market_checkpoint_over(&conn, &foreign, branch(HEIGHT)),
+        Err(CheckpointError::Version { .. })
+    ));
 }
 
 #[test]

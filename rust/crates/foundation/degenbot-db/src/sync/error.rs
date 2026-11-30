@@ -157,6 +157,15 @@ pub enum ChunkRefusal {
         /// The lifecycle that refused the unit.
         lifecycle: Lifecycle,
     },
+
+    /// The chunk's evidence carries a static checkpoint, but a capturing commit
+    /// writes the checkpoint its apply returns. One chunk writes at most one
+    /// checkpoint at its terminal, so the capturing door refuses evidence that
+    /// already states one rather than insert both.
+    #[error(
+        "the chunk's evidence carries a checkpoint, which a capturing commit writes through its apply"
+    )]
+    CheckpointProvided,
 }
 
 impl ChunkRefusal {
@@ -179,6 +188,7 @@ impl ChunkRefusal {
             | Self::ParentMismatch { .. }
             | Self::TerminalBelowFirst { .. }
             | Self::MarketMismatch { .. }
+            | Self::CheckpointProvided
             | Self::Dormant { .. } => StopReason::InternalFailure,
         }
     }

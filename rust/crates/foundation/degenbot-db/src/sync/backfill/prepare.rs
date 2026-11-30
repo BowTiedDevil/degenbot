@@ -8,17 +8,19 @@
 //! inside a database transaction, so the window that carries this work cannot be
 //! the chunk's commit: it is a SHORT, SYNCHRONOUS transaction beside it.
 //!
-//! [`AavePreparationTx`] is that window. [`BackfillWriter::prepare`] mints it
-//! only after proving the held fence, the authoritative market cursor, and the
-//! registry mirror still name this writer, runs the caller's synchronous body
-//! over it, reconciles the fence a second time, and commits before it returns —
-//! so no transaction, connection guard, or statement is ever held across an
-//! `.await`. The value hands out neither: no connection or transaction accessor,
-//! no SQL text, no cursor write, no registry write. Its typed doors are the
-//! chunk seed's reads and interning writes — the same `_on_conn` bodies the
-//! write substrate owns, called on the preparation's own transaction — and, on
-//! the Aave side, the verification read set the pre-commit comparison already
-//! reads through the committed chunk.
+//! [`AavePreparationTx`] is that window. `BackfillWriter::prepare` and
+//! `ContinuousWriter::prepare` mint it through one [`PreparationWindow`]: the
+//! shared window proves the held fence and the registry mirror, the caller proves
+//! its own capability's cursor claim — backfill's resumable cursor, or the
+//! continuous run's exact branch position with the numeric mirror beside it — runs
+//! the caller's synchronous body over the transaction, reconciles the fence a
+//! second time, and commits before it returns, so no transaction, connection
+//! guard, or statement is ever held across an `.await`. The value hands out
+//! neither: no connection or transaction accessor, no SQL text, no cursor write,
+//! no registry write. Its typed doors are the chunk seed's reads and interning
+//! writes — the same `_on_conn` bodies the write substrate owns, called on the
+//! preparation's own transaction — and, on the Aave side, the verification read
+//! set the pre-commit comparison already reads through the committed chunk.
 //!
 //! A preparation never advances the run: it writes no cursor, no registry
 //! mirror, and no lifecycle. What it interns is inert until a delta references
@@ -81,17 +83,21 @@
 
 use rusqlite::Connection;
 
+use crate::aave_updater::AaveUpdaterDb;
 use crate::error::DbError;
-use crate::sync::error::SyncError;
+use crate::sync::error::{CursorClaim, SyncError};
+use crate::sync::fence::ProjectionWriterGuard;
+use crate::sync::registry::{RunRegistry, StartedRun};
 
 /// One short Aave preparation window: the transaction a chunk's seed reads and
 /// interns on, and the transaction its verification rows are loaded from, before
 /// the driver returns to its asynchronous acquisition.
 ///
 /// The type is minted only by
-/// [`BackfillWriter::prepare`](crate::sync::backfill::BackfillWriter::prepare),
-/// over the transaction that capability has already checked against the held
-/// fence, the authoritative cursor, and the registry mirror, and that it commits
+/// [`BackfillWriter::prepare`](crate::sync::backfill::BackfillWriter::prepare) and
+/// [`ContinuousWriter::prepare`](crate::sync::continuous::ContinuousWriter::prepare),
+/// over the transaction the minting capability has already checked against the
+/// held fence, its own cursor claim, and the registry mirror, and that it commits
 /// as soon as the caller's synchronous body returns.
 #[derive(Debug)]
 pub struct AavePreparationTx<'tx> {
@@ -153,23 +159,74 @@ impl<E: std::fmt::Display> std::fmt::Display for BackfillPreparationError<E> {
 
 impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for BackfillPreparationError<E> {}
 
-/// One preparation phase: prove the writer's fence, cursor, and registry mirror
-/// still hold, run `prepare` over the minted [`AavePreparationTx`], prove the
-/// fence again, and commit.
+/// One preparation window's coordination facts: the run's write handle, the held
+/// fence, the admitted run, and the cursor claim the registry must still mirror.
 ///
-/// The phase is synchronous end to end, so no transaction, connection guard, or
-/// statement of it can cross an `.await`: a synchronous `fn` cannot await, and
-/// the body it runs is a synchronous `FnOnce`.
-///
-/// # Errors
-///
-/// [`BackfillPreparationError::Sync`] for a replaced or missing fence, an
-/// authoritative cursor or registry mirror that moved, a superseded run, or a
-/// failed transaction (every one of them examined before or after the body, so
-/// nothing the body wrote survives a refusal), and
-/// [`BackfillPreparationError::Prepare`] for the body's own refusal, whose
-/// transaction is dropped and rolled back.
-pub(super) fn prepare_phase<T, E>(
+/// The window is shared by both capabilities that own a preparation phase. What
+/// differs between them is which claim the authoritative row must hold, so each
+/// caller hands its own `check` and this value runs it inside the transaction the
+/// fence, the mirror, and the body all share.
+pub(crate) struct PreparationWindow<'a, 'db> {
+    /// The run's write handle.
+    pub(crate) db: &'a AaveUpdaterDb<'db>,
+    /// The held projection fence.
+    pub(crate) guard: &'a ProjectionWriterGuard,
+    /// The admitted run this window's transaction belongs to.
+    pub(crate) run: &'a StartedRun,
+    /// The cursor claim the registry mirror must still state.
+    pub(crate) mirror: CursorClaim,
+}
+
+impl PreparationWindow<'_, '_> {
+    /// Run one preparation phase: reconcile the held fence, prove the caller's
+    /// cursor claim, preflight the registry mirror, run `prepare` over the minted
+    /// [`AavePreparationTx`], reconcile the fence again, and commit.
+    ///
+    /// The phase is synchronous end to end, so no transaction, connection guard,
+    /// or statement of it can cross an `.await`: a synchronous `fn` cannot await,
+    /// and the body it runs is a synchronous `FnOnce`.
+    ///
+    /// # Errors
+    ///
+    /// [`BackfillPreparationError::Sync`] for a replaced or missing fence, an
+    /// authoritative cursor or registry mirror that moved, a superseded run, or a
+    /// failed transaction (every one of them examined before or after the body,
+    /// so nothing the body wrote survives a refusal), and
+    /// [`BackfillPreparationError::Prepare`] for the body's own refusal, whose
+    /// transaction is dropped and rolled back.
+    pub(crate) fn run<T, E>(
+        self,
+        check: impl FnOnce(&Connection) -> Result<(), SyncError>,
+        prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
+    ) -> Result<T, BackfillPreparationError<E>> {
+        let mut conn = self.db.lock();
+        let transaction = conn
+            .transaction()
+            .map_err(|error| BackfillPreparationError::Sync(SyncError::from(error)))?;
+        self.guard
+            .reconcile()
+            .map_err(BackfillPreparationError::Sync)?;
+        check(&transaction).map_err(BackfillPreparationError::Sync)?;
+        RunRegistry::preflight_on(&transaction, self.run, &self.mirror)
+            .map_err(BackfillPreparationError::Sync)?;
+        let prepared = prepare(&AavePreparationTx {
+            transaction: &transaction,
+        })
+        .map_err(BackfillPreparationError::Prepare)?;
+        self.guard
+            .reconcile()
+            .map_err(BackfillPreparationError::Sync)?;
+        transaction
+            .commit()
+            .map_err(|error| BackfillPreparationError::Sync(SyncError::from(error)))?;
+        drop(conn);
+        Ok(prepared)
+    }
+}
+
+/// One backfill preparation phase: the window over the resumable cursor the
+/// writer's stored claim proved.
+pub(super) fn backfill_phase<T, E>(
     writer: &mut super::BackfillWriter<'_>,
     prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
 ) -> Result<T, BackfillPreparationError<E>> {
@@ -177,33 +234,22 @@ pub(super) fn prepare_phase<T, E>(
     let market_id = writer.market_id;
     let expected = super::resumable_cursor(&projection, &writer.cursor)
         .map_err(BackfillPreparationError::Sync)?;
-    let mirror = expected.mirror_claim();
-    let mut conn = writer.db.lock();
-    let transaction = conn
-        .transaction()
-        .map_err(|error| BackfillPreparationError::Sync(SyncError::from(error)))?;
-    super::check_fence(writer).map_err(BackfillPreparationError::Sync)?;
-    let current = super::read_market_cursor(&transaction, &projection, market_id)
-        .map_err(BackfillPreparationError::Sync)?;
-    if !current.continues(expected) {
-        return Err(BackfillPreparationError::Sync(super::cursor_moved(
-            &projection,
-            expected.claim(),
-            &current,
-        )));
+    PreparationWindow {
+        db: writer.db,
+        guard: &writer.guard,
+        run: &writer.run,
+        mirror: expected.mirror_claim(),
     }
-    crate::sync::registry::RunRegistry::preflight_on(&transaction, &writer.run, &mirror)
-        .map_err(BackfillPreparationError::Sync)?;
-    let prepared = prepare(&AavePreparationTx {
-        transaction: &transaction,
-    })
-    .map_err(BackfillPreparationError::Prepare)?;
-    super::check_fence(writer).map_err(BackfillPreparationError::Sync)?;
-    transaction
-        .commit()
-        .map_err(|error| BackfillPreparationError::Sync(SyncError::from(error)))?;
-    drop(conn);
-    Ok(prepared)
+    .run(
+        |transaction| {
+            let current = super::read_market_cursor(transaction, &projection, market_id)?;
+            if current.continues(expected) {
+                return Ok(());
+            }
+            Err(super::cursor_moved(&projection, expected.claim(), &current))
+        },
+        prepare,
+    )
 }
 
 use crate::aave::AaveGhoAsset;

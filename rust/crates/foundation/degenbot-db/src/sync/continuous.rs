@@ -22,7 +22,9 @@
 //!
 //! `checkpoint` is the versioned payload those baseline checkpoints carry: one
 //! market's relational children and their version stamp, selected by that
-//! market's own relationships and restored through one writer transaction.
+//! market's own relationships and restored through one writer transaction. The
+//! same codec captures a chunk's post-apply checkpoint, over the parent anchor
+//! the chunk's cursors still name.
 //!
 //! [`ContinuousWriter`] is the run's atomic chunk beside that driver: the value
 //! a completed baseline or resume hands over, holding the exact branch cursor
@@ -53,15 +55,16 @@ mod evidence;
 mod tests;
 mod writer;
 
+pub(crate) use checkpoint::capture_market_checkpoint_over;
 pub use checkpoint::{CheckpointError, CheckpointTable, AAVE_MARKET_CHECKPOINT_VERSION};
 pub use evidence::{
     BlockFrame, BranchCursor, CanonicalDeltaEncoding, CheckpointMetadata, CheckpointRecord,
     ContinuousChunkEvidence, DeltaSequence, EvidenceError,
 };
 pub use writer::{
-    BaselineError, BaselineRefusal, CatchUpWriter, ContinuousChunkTx, ContinuousCommittedChunk,
-    ContinuousWriter, ResumeVerdict, StartingWriter, StartupError, StartupObservation,
-    StartupOutcome, StartupRefusal, WriterError,
+    BaselineError, BaselineRefusal, CatchUpWriter, ContinuousChunkApply, ContinuousChunkTx,
+    ContinuousCommittedChunk, ContinuousWriter, ResumeVerdict, StartingWriter, StartupError,
+    StartupObservation, StartupOutcome, StartupRefusal, WriterError,
 };
 
 /// How long a paused run waits before it retries its observation round: one

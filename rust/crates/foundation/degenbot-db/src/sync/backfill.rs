@@ -95,6 +95,16 @@
 //! fn roll(apply: &AaveChunkApply<'_>) { apply.rollback(); }
 //! ```
 //!
+//! ```compile_fail
+//! # use degenbot_db::sync::AaveChunkApply;
+//! # use degenbot_db::sync::continuous::{BranchCursor, CheckpointMetadata};
+//! // Backfill writes no recovery evidence at all, so its chunk apply has no
+//! // capture: that door belongs to the continuous chunk's apply.
+//! fn capture(apply: &AaveChunkApply<'_>, metadata: &CheckpointMetadata, parent: BranchCursor) {
+//!     apply.capture_checkpoint(metadata, parent);
+//! }
+//! ```
+//!
 //! The surface that does exist compiles, so the refusals above name absent
 //! methods rather than absent types:
 //!
@@ -128,6 +138,7 @@ mod prepare;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use prepare::PreparationWindow;
 #[cfg(any(test, feature = "writer"))]
 pub use prepare::{
     AaveCollateralConfigRow, AaveContractRoleRow, AavePreparation, AaveSeedPositionRow,
@@ -589,7 +600,7 @@ impl<'db> BackfillWriter<'db> {
         &mut self,
         prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
     ) -> Result<T, BackfillPreparationError<E>> {
-        prepare::prepare_phase(self, prepare)
+        prepare::backfill_phase(self, prepare)
     }
 
     /// Record the run's terminal outcome through the registry. Consuming the

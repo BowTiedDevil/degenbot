@@ -8,6 +8,13 @@
 //! rows of the digest relations into an [`AAVE_MARKET_CHECKPOINT_VERSION`]
 //! document and cross-checks the market, chain, and anchor facts against the
 //! [`CheckpointMetadata`] the record is stored under.
+//!
+//! [`capture_market_checkpoint_over`] is that same stream captured one block
+//! ahead of the market's stored cursors: a chunk's apply has already written the
+//! block's relational rows while the frame, the branch cursor, the numeric
+//! mirror, and the status are still the commit's to write, so the exact anchor
+//! the database holds is the parent the capture names.
+//!
 //! [`MarketCheckpointSnapshot`] decodes those bytes into typed rows, and
 //! [`MarketCheckpointSnapshot::restore_on`] replaces only that market's children
 //! inside the caller's write transaction.
@@ -57,7 +64,7 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Transact
 use serde::Deserialize;
 
 use super::evidence::parse_hash;
-use super::{CheckpointMetadata, CheckpointRecord, EvidenceError};
+use super::{BranchCursor, CheckpointMetadata, CheckpointRecord, EvidenceError};
 use crate::digest::push_json_string;
 
 /// The payload's encoding version, stamped on both the checkpoint row's
@@ -561,7 +568,8 @@ impl MarketCheckpointSnapshot {
 ///
 /// Rows stream from the market's own relations into the versioned document; the
 /// market's stored anchor (its branch cursor, or its numeric mirror) must be the
-/// anchor `metadata` states, and the market row it names must exist.
+/// anchor `metadata` states, and the market row it names must exist. This is the
+/// baseline capture: the rows are the state the market's own cursor names.
 ///
 /// # Errors
 ///
@@ -575,14 +583,8 @@ pub(crate) fn capture_market_checkpoint(
     connection: &Connection,
     metadata: &CheckpointMetadata,
 ) -> Result<CheckpointRecord, CheckpointError> {
-    if metadata.encoding_version() != AAVE_MARKET_CHECKPOINT_VERSION {
-        return Err(CheckpointError::Version {
-            stated: metadata.encoding_version().to_string(),
-        });
-    }
-    let market_id = metadata.market_id();
-    let chain_id = stored_market_chain(connection, market_id)?;
-    let anchor = stored_market_anchor(connection, market_id)?;
+    require_encoding(metadata)?;
+    let anchor = stored_market_anchor(connection, metadata.market_id())?;
     if anchor.height != metadata.height() {
         return Err(CheckpointError::Anchor {
             detail: format!(
@@ -601,16 +603,75 @@ pub(crate) fn capture_market_checkpoint(
             ),
         });
     }
+    encode_market_checkpoint(connection, metadata)
+}
 
+/// Capture one market's rows as the checkpoint at `metadata`'s terminal block,
+/// from inside the chunk that already applied that block.
+///
+/// The rows this capture streams are the chunk's own post-apply state, while the
+/// market's cursors still name the parent the chunk extends: a frame's cursor,
+/// mirror, and branch are the commit's to write, after this capture. So the
+/// anchor the market stores is `parent`, and both halves of it — the continuous
+/// branch cursor and the numeric mirror beside it — must be exactly that.
+///
+/// # Errors
+///
+/// [`CheckpointError::Version`] when `metadata` states another encoding
+/// version, [`CheckpointError::Anchor`] when `metadata` names another market,
+/// when the market row, its branch cursor, or its numeric mirror is missing, or
+/// when either stored anchor is not `parent`, [`CheckpointError::Columns`] for
+/// a covered table whose declared columns drifted, and
+/// [`CheckpointError::Value`] for a cell that is not `NULL`, `INTEGER`, or
+/// `TEXT`.
+pub(crate) fn capture_market_checkpoint_over(
+    connection: &Connection,
+    metadata: &CheckpointMetadata,
+    parent: BranchCursor,
+) -> Result<CheckpointRecord, CheckpointError> {
+    require_encoding(metadata)?;
+    let market_id = parent.market_id();
+    if metadata.market_id() != market_id {
+        return Err(CheckpointError::Anchor {
+            detail: format!(
+                "the checkpoint names market {}, not the parent anchor's {market_id}",
+                metadata.market_id()
+            ),
+        });
+    }
+    let branch =
+        stored_branch_anchor(connection, market_id)?.ok_or_else(|| CheckpointError::Anchor {
+            detail: format!(
+                "market {market_id} stores no continuous branch cursor to capture over"
+            ),
+        })?;
+    require_stored_anchor(branch, parent, "the market's stored branch anchor")?;
+    let mirror =
+        stored_mirror_anchor(connection, market_id)?.ok_or_else(|| CheckpointError::Anchor {
+            detail: format!("market {market_id} stores no numeric anchor to capture over"),
+        })?;
+    require_stored_anchor(mirror, parent, "the market's stored numeric anchor")?;
+    encode_market_checkpoint(connection, metadata)
+}
+
+/// Render one market's rows into `metadata`'s document: the market, chain, and
+/// anchor the checkpoint states, and every covered relation's rows as the
+/// transaction holds them now.
+fn encode_market_checkpoint(
+    connection: &Connection,
+    metadata: &CheckpointMetadata,
+) -> Result<CheckpointRecord, CheckpointError> {
+    let market_id = metadata.market_id();
+    let chain_id = stored_market_chain(connection, market_id)?;
     let mut payload = String::with_capacity(1024);
     payload.push_str("{\"version\":");
     push_json_string(&mut payload, AAVE_MARKET_CHECKPOINT_VERSION);
     let _ = write!(
         payload,
         ",\"market\":{{\"id\":{market_id},\"chain_id\":{chain_id}}},\"anchor\":{{\"block_number\":{},\"block_hash\":",
-        anchor.height
+        metadata.height()
     );
-    push_json_string(&mut payload, &alloy::hex::encode_prefixed(anchor.hash));
+    push_json_string(&mut payload, &alloy::hex::encode_prefixed(metadata.hash()));
     payload.push_str("},\"tables\":[");
     for (position, table) in CheckpointTable::ALL.into_iter().enumerate() {
         if position > 0 {
@@ -621,6 +682,43 @@ pub(crate) fn capture_market_checkpoint(
     payload.push_str("]}");
 
     Ok(CheckpointRecord::new(metadata.clone(), payload)?)
+}
+
+/// Refuse a metadata that states another encoding version than this codec's.
+fn require_encoding(metadata: &CheckpointMetadata) -> Result<(), CheckpointError> {
+    if metadata.encoding_version() == AAVE_MARKET_CHECKPOINT_VERSION {
+        return Ok(());
+    }
+    Err(CheckpointError::Version {
+        stated: metadata.encoding_version().to_string(),
+    })
+}
+
+/// Refuse a stored anchor that is not `parent`.
+fn require_stored_anchor(
+    stored: MarketAnchor,
+    parent: BranchCursor,
+    described: &str,
+) -> Result<(), CheckpointError> {
+    if stored.height != parent.height() {
+        return Err(CheckpointError::Anchor {
+            detail: format!(
+                "{described} is block {}, not the parent block {}",
+                stored.height,
+                parent.height()
+            ),
+        });
+    }
+    if stored.hash != parent.hash() {
+        return Err(CheckpointError::Anchor {
+            detail: format!(
+                "{described} hash is {}, not the parent block's {}",
+                alloy::hex::encode_prefixed(stored.hash),
+                alloy::hex::encode_prefixed(parent.hash())
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// The market's exact anchor: its branch cursor when it has one, else its
@@ -781,26 +879,44 @@ fn stored_market_anchor(
     connection: &Connection,
     market_id: i64,
 ) -> Result<MarketAnchor, CheckpointError> {
+    if let Some(branch) = stored_branch_anchor(connection, market_id)? {
+        return Ok(branch);
+    }
+    stored_mirror_anchor(connection, market_id)?.ok_or_else(|| CheckpointError::Anchor {
+        detail: format!(
+            "market {market_id} stores no exact anchor: no branch cursor and no numeric mirror"
+        ),
+    })
+}
+
+/// The market's continuous branch cursor, when it stores one.
+fn stored_branch_anchor(
+    connection: &Connection,
+    market_id: i64,
+) -> Result<Option<MarketAnchor>, CheckpointError> {
     let branch: Option<(i64, String)> = connection
         .query_row(BRANCH_ANCHOR_READ, [market_id], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
         .optional()?;
-    if let Some((height, hash)) = branch {
-        return anchor_from_columns(height, &hash);
-    }
+    branch
+        .map(|(height, hash)| anchor_from_columns(height, &hash))
+        .transpose()
+}
+
+/// The market's numeric mirror, when the row carries both halves.
+fn stored_mirror_anchor(
+    connection: &Connection,
+    market_id: i64,
+) -> Result<Option<MarketAnchor>, CheckpointError> {
     let mirror: Option<(Option<i64>, Option<String>)> = connection
         .query_row(MIRROR_ANCHOR_READ, [market_id], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })
         .optional()?;
     match mirror {
-        Some((Some(height), Some(hash))) => anchor_from_columns(height, &hash),
-        _ => Err(CheckpointError::Anchor {
-            detail: format!(
-                "market {market_id} stores no exact anchor: no branch cursor and no numeric mirror"
-            ),
-        }),
+        Some((Some(height), Some(hash))) => Ok(Some(anchor_from_columns(height, &hash)?)),
+        _ => Ok(None),
     }
 }
 

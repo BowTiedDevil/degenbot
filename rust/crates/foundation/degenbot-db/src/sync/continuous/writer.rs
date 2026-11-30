@@ -42,7 +42,9 @@ mod startup;
 #[cfg(test)]
 mod tests;
 
-pub use chunk::{ContinuousChunkTx, ContinuousCommittedChunk, ContinuousWriter};
+pub use chunk::{
+    ContinuousChunkApply, ContinuousChunkTx, ContinuousCommittedChunk, ContinuousWriter,
+};
 pub use startup::{
     BaselineError, BaselineRefusal, CatchUpWriter, ResumeVerdict, StartupError, StartupObservation,
     StartupOutcome, StartupRefusal,

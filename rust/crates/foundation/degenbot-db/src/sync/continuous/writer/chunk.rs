@@ -12,11 +12,17 @@
 //!
 //! A chunk commits through one [`ContinuousChunkTx::commit`]: the fence, the exact
 //! market and branch cursors, the registry preflight, the protocol's relational
-//! apply, the frame, its ordered deltas, the optional checkpoint, both cursors,
-//! the numeric mirror, and the run status, all in one caller-visible transaction.
-//! The apply is a parameter of that commit and its [`AaveChunkApply`] is that
-//! commit's mint, so the protocol can write its relational deltas through this
-//! capability without reaching a cursor, a mirror, or a fence.
+//! apply, the frame, its ordered deltas, the checkpoint, both cursors, the numeric
+//! mirror, and the run status, all in one caller-visible transaction. The apply is
+//! a parameter of that commit and its [`AaveChunkApply`] is that commit's mint, so
+//! the protocol can write its relational deltas through this capability without
+//! reaching a cursor, a mirror, or a fence. A checkpoint reaches the commit one of
+//! two ways: the evidence states it for a static capture, or the apply returns it,
+//! captured over the rows it just wrote.
+//!
+//! [`ContinuousWriter::prepare`] is the synchronous window beside the chunk: the
+//! seed and verification work a chunk's read side needs, committed in its own
+//! short transaction over this writer's exact branch claim.
 //!
 //! Two rules hold the shape. One unit is one block: the frame states its terminal
 //! and parent identity inline, and it is appended even when the block carried no
@@ -33,11 +39,12 @@ use rusqlite::{named_params, params, Connection, OptionalExtension};
 use super::StartingWriter;
 use crate::error::DbError;
 use crate::sync::backfill::{
-    display_column, read_market_cursor, write_market_claim, AaveChunkApply, BackfillCommitError,
-    MarketCursor,
+    display_column, read_market_cursor, write_market_claim, AaveChunkApply, AavePreparationTx,
+    BackfillCommitError, BackfillPreparationError, MarketCursor, PreparationWindow,
 };
 use crate::sync::continuous::{
-    BlockFrame, BranchCursor, CanonicalDeltaEncoding, CheckpointRecord, ContinuousChunkEvidence,
+    capture_market_checkpoint_over, BlockFrame, BranchCursor, CanonicalDeltaEncoding,
+    CheckpointError, CheckpointMetadata, CheckpointRecord, ContinuousChunkEvidence,
     ContinuousDriver, DeltaSequence, EvidenceError, ObservationRound, RoundOutcome, StopOutcome,
     WriterError,
 };
@@ -232,6 +239,71 @@ impl<'db> ContinuousWriter<'db> {
         self.inner.finish(now_ms)
     }
 
+    /// Run one SYNCHRONOUS preparation phase in its own short transaction: prove
+    /// the held fence, the exact branch position, the numeric mirror beside it,
+    /// and the registry mirror still name this writer, run `prepare` over the
+    /// typed [`AavePreparationTx`], prove the fence again, and commit before
+    /// returning.
+    ///
+    /// The phase exists for the same reason the backfill's does: a chunk's read
+    /// side needs a relational starting point (the seed, which also interns the
+    /// identities resolution may name) and the verification rows its comparisons
+    /// judge, while ADR-112 D2 scopes that work to the writer's transaction and the
+    /// plan forbids RPC inside one. So the window is short and synchronous: nothing
+    /// it holds can cross an `.await`, and it advances neither cursor and writes no
+    /// frame, delta, or checkpoint — the run's progress stays the chunk commit's to
+    /// state.
+    ///
+    /// Every refusal rolls the phase back whole, including the identities the body
+    /// had already interned, so a refused preparation leaves the database as it
+    /// found it and the writer holding its fence for a corrected retry.
+    ///
+    /// # Errors
+    ///
+    /// [`BackfillPreparationError::Sync`] when the held fence was replaced or
+    /// removed, the branch cursor and its numeric mirror are not exactly the
+    /// position this writer holds, a successor superseded the run, or a transaction
+    /// fails; [`BackfillPreparationError::Prepare`] when the body refuses.
+    pub fn prepare<T, E>(
+        &mut self,
+        prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
+    ) -> Result<T, BackfillPreparationError<E>> {
+        let projection = self.projection().clone();
+        let market_id = self.market_id();
+        let expected = self.branch;
+        let market_claim = market_claim(self.cursor(), expected);
+        let inner = &self.inner;
+        PreparationWindow {
+            db: inner.db,
+            guard: &inner.guard,
+            run: &inner.run,
+            mirror: branch_claim(expected),
+        }
+        .run(
+            |transaction| {
+                let market = read_market_cursor(transaction, &projection, market_id)?;
+                if !states(&market, expected) {
+                    return Err(SyncError::cursor_moved(
+                        &projection.key(),
+                        market_claim,
+                        market.claim(),
+                    ));
+                }
+                let branch = read_branch_cursor(transaction, market_id)?
+                    .ok_or_else(|| refused(&projection, ChunkRefusal::BranchMissing))?;
+                if branch != expected {
+                    return Err(SyncError::cursor_moved(
+                        &projection.key(),
+                        branch_claim(expected),
+                        branch_claim(branch),
+                    ));
+                }
+                Ok(())
+            },
+            prepare,
+        )
+    }
+
     /// Name the next block's evidence, validating it against the exact branch
     /// position, the market, and the driver before anything opens a transaction.
     ///
@@ -315,6 +387,81 @@ impl ContinuousCommittedChunk {
     }
 }
 
+/// One uncommitted continuous chunk's apply: the relational surface the protocol
+/// writes through, beside the post-apply checkpoint capture no other chunk kind
+/// has.
+///
+/// The value derefs to [`AaveChunkApply`], so every relational door — and a
+/// fixture's raw view of the transaction — is reached exactly as it is from that
+/// surface. Only [`ContinuousChunkTx::commit_capturing_with`] mints one, and only
+/// here is there a capture: a backfill chunk carries no recovery evidence at all.
+///
+/// ```compile_fail
+/// # use degenbot_db::sync::ContinuousChunkApply;
+/// // The capturing commit mints the wrapper; no caller can construct or forge
+/// // one around a relational apply it holds.
+/// fn mint(apply: degenbot_db::sync::AaveChunkApply<'static>) -> ContinuousChunkApply<'static> {
+///     ContinuousChunkApply::over(apply)
+/// }
+/// ```
+///
+/// The surface that does exist is exported and derefs, so the refusal above names
+/// an absent constructor rather than an absent type:
+///
+/// ```no_run
+/// use degenbot_db::sync::{AaveChunkApply, ContinuousChunkApply};
+///
+/// fn relational<'a>(chunk: &'a ContinuousChunkApply<'a>) -> &'a AaveChunkApply<'a> {
+///     chunk
+/// }
+/// ```
+#[derive(Debug)]
+pub struct ContinuousChunkApply<'tx> {
+    apply: AaveChunkApply<'tx>,
+    transaction: &'tx Connection,
+}
+
+impl<'tx> ContinuousChunkApply<'tx> {
+    /// The wrapper over one chunk's own transaction.
+    pub(crate) const fn over(transaction: &'tx Connection) -> Self {
+        Self {
+            apply: AaveChunkApply::over(transaction),
+            transaction,
+        }
+    }
+
+    /// Stream this chunk's checkpoint from the rows the apply has written: the
+    /// market's relational state as it stands now, anchored at `metadata`'s
+    /// terminal block, and proved against the `parent` anchor the chunk extends.
+    ///
+    /// The chunk's own cursors still name `parent` when this runs — the frame,
+    /// the branch cursor, the numeric mirror, and the run status are the commit's
+    /// to write, after the apply — so the anchor the database holds is the parent
+    /// the capture states, never the terminal it records.
+    ///
+    /// # Errors
+    ///
+    /// [`CheckpointError::Anchor`] when `metadata` names another market, when the
+    /// market stores no branch cursor or numeric anchor, or when either stored
+    /// anchor is not `parent`; the codec's own version, column, and value
+    /// refusals for a payload it cannot write.
+    pub fn capture_checkpoint(
+        &self,
+        metadata: &CheckpointMetadata,
+        parent: BranchCursor,
+    ) -> Result<CheckpointRecord, CheckpointError> {
+        capture_market_checkpoint_over(self.transaction, metadata, parent)
+    }
+}
+
+impl<'tx> std::ops::Deref for ContinuousChunkApply<'tx> {
+    type Target = AaveChunkApply<'tx>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.apply
+    }
+}
+
 /// One uncommitted continuous chunk: its evidence, the branch position it
 /// extends, and the capability that can commit it.
 ///
@@ -388,6 +535,64 @@ impl ContinuousChunkTx<'_, '_> {
     where
         F: FnOnce(&AaveChunkApply<'_>) -> Result<(), E>,
     {
+        self.commit_inner(|chunk| apply(chunk).map(|()| ((), None)), now_ms)
+            .map(|(committed, ())| committed)
+    }
+
+    /// The capturing sibling of [`Self::commit_with`]: the same transaction, the
+    /// same order, and the same rollback, with the chunk's checkpoint left to the
+    /// apply.
+    ///
+    /// The closure receives the chunk's [`ContinuousChunkApply`] — the relational
+    /// surface a chunk commit mints, plus the capture door only a continuous
+    /// chunk's apply carries — and returns its own application output and the
+    /// checkpoint it captured over the rows it just wrote, or `None` for a block
+    /// that records no checkpoint, in which case the chunk writes no checkpoint
+    /// row. The returned checkpoint must
+    /// name this market and this frame's terminal block: a capture at any other
+    /// anchor is the capability's refusal and rolls the whole chunk back, so a
+    /// checkpoint row never states a position the frame does not.
+    ///
+    /// Only one checkpoint can be written at one terminal, so evidence that already
+    /// carries a static checkpoint is refused rather than inserted beside the
+    /// apply's: a caller that supplies the checkpoint through its apply leaves
+    /// [`ContinuousChunkEvidence`]'s checkpoint empty.
+    ///
+    /// # Errors
+    ///
+    /// [`BackfillCommitError::Sync`] for every condition [`Self::commit`] reports
+    /// about the capability itself, for evidence that states a static checkpoint
+    /// ([`SyncError::Refused`] with [`ChunkRefusal::CheckpointProvided`]), and for
+    /// a returned capture at another market or anchor
+    /// ([`EvidenceError::MarketDisagreement`],
+    /// [`EvidenceError::CheckpointDisagreement`]); [`BackfillCommitError::Apply`]
+    /// when the closure refuses.
+    pub fn commit_capturing_with<F, T, E>(
+        self,
+        apply: F,
+        now_ms: i64,
+    ) -> Result<(ContinuousCommittedChunk, T), BackfillCommitError<E>>
+    where
+        F: FnOnce(&ContinuousChunkApply<'_>) -> Result<(T, Option<CheckpointRecord>), E>,
+    {
+        if self.evidence.checkpoint().is_some() {
+            return Err(BackfillCommitError::Sync(refused(
+                self.writer.projection(),
+                ChunkRefusal::CheckpointProvided,
+            )));
+        }
+        self.commit_inner(apply, now_ms)
+    }
+
+    /// The one commit body both typed forms share.
+    fn commit_inner<F, T, E>(
+        self,
+        apply: F,
+        now_ms: i64,
+    ) -> Result<(ContinuousCommittedChunk, T), BackfillCommitError<E>>
+    where
+        F: FnOnce(&ContinuousChunkApply<'_>) -> Result<(T, Option<CheckpointRecord>), E>,
+    {
         let ContinuousChunkTx {
             writer,
             evidence,
@@ -403,10 +608,7 @@ impl ContinuousChunkTx<'_, '_> {
         let market_id = writer.market_id();
         let terminal = evidence.frame().terminal();
         let mirror = branch_claim(expected);
-        let market_claim = CursorClaim {
-            chain: Some(writer.cursor().chain_id()),
-            ..mirror.clone()
-        };
+        let market_claim = market_claim(writer.cursor(), expected);
         let db = writer.inner.db;
         let mut conn = db.lock();
         let transaction = conn
@@ -440,30 +642,34 @@ impl ContinuousChunkTx<'_, '_> {
         }
         RunRegistry::preflight_on(&transaction, writer.run(), &mirror)
             .map_err(BackfillCommitError::Sync)?;
-        apply(&AaveChunkApply::over(&transaction)).map_err(BackfillCommitError::Apply)?;
+        let (output, capture) =
+            apply(&ContinuousChunkApply::over(&transaction)).map_err(BackfillCommitError::Apply)?;
+        let checkpoint = captured(terminal, capture, market_id)
+            .map_err(BackfillCommitError::Sync)?
+            .or_else(|| evidence.checkpoint().cloned());
         writer
             .inner
             .guard
             .reconcile()
             .map_err(BackfillCommitError::Sync)?;
-        append_frame(&transaction, market_id, &columns).map_err(BackfillCommitError::Sync)?;
-        append_deltas(&transaction, market_id, terminal.hash(), evidence.deltas())
-            .map_err(BackfillCommitError::Sync)?;
-        if let Some(record) = evidence.checkpoint() {
-            append_checkpoint(&transaction, record).map_err(BackfillCommitError::Sync)?;
-        }
-        write_branch(&transaction, &projection, market_id, &columns, expected)
-            .map_err(BackfillCommitError::Sync)?;
-        write_market_claim(
+        write_evidence(
             &transaction,
-            &projection,
-            market_id,
-            &market_claim,
-            columns.number,
-            terminal.hash(),
-            CursorOrigin::Continuous,
+            &ChunkRows {
+                projection: &projection,
+                market_id,
+                columns: &columns,
+                terminal,
+                expected,
+                market_claim: &market_claim,
+                deltas: evidence.deltas(),
+                checkpoint: checkpoint.as_ref(),
+            },
         )
         .map_err(BackfillCommitError::Sync)?;
+        let status = StatusUpdate {
+            evidence: Some(evidence_usage(&evidence, checkpoint.as_ref())),
+            ..status
+        };
         let records =
             RunRegistry::chunk_status_on(&transaction, writer.run(), &mirror, &status, now_ms)
                 .map_err(BackfillCommitError::Sync)?;
@@ -478,11 +684,14 @@ impl ContinuousChunkTx<'_, '_> {
         drop(conn);
         writer.branch = next;
         writer.inner.cursor = next_cursor.clone();
-        Ok(ContinuousCommittedChunk {
-            cursor: next_cursor,
-            branch: next,
-            record,
-        })
+        Ok((
+            ContinuousCommittedChunk {
+                cursor: next_cursor,
+                branch: next,
+                record,
+            },
+            output,
+        ))
     }
 }
 
@@ -495,8 +704,9 @@ struct CommitState {
     branch: BranchCursor,
 }
 
-/// The registry update and the two cursors one chunk's evidence states, computed
-/// before the transaction opens so nothing after its commit can fail.
+/// The registry update — everything but the evidence usage, which needs the
+/// capture the apply returns — and the two cursors one chunk's evidence states,
+/// computed before the transaction opens so nothing after its commit can fail.
 fn commit_state(
     writer: &ContinuousWriter<'_>,
     evidence: &ContinuousChunkEvidence,
@@ -520,7 +730,6 @@ fn commit_state(
             cursor_origin: Some(CursorOrigin::Continuous),
             observed_head: Some(observation.chain_head()),
             observed_finalized: Some(observed_finalized),
-            evidence: Some(evidence_usage(evidence)),
             continuous: Some(continuous.clone()),
             ..StatusUpdate::default()
         },
@@ -596,6 +805,49 @@ pub(super) fn insert_branch_cursor(
         },
     )?;
     Ok(())
+}
+
+/// One chunk's evidence rows, as the commit writes them.
+struct ChunkRows<'a> {
+    projection: &'a ProjectionId,
+    market_id: i64,
+    columns: &'a FrameColumns,
+    terminal: ChainAnchor,
+    expected: BranchCursor,
+    market_claim: &'a CursorClaim,
+    deltas: &'a [CanonicalDeltaEncoding],
+    checkpoint: Option<&'a CheckpointRecord>,
+}
+
+/// Write one chunk's evidence in commit order: the frame, its ordered deltas,
+/// the checkpoint when one is written, the branch cursor's compare-and-swap, and
+/// the numeric mirror's.
+fn write_evidence(conn: &Connection, rows: &ChunkRows<'_>) -> Result<(), SyncError> {
+    let ChunkRows {
+        projection,
+        market_id,
+        columns,
+        terminal,
+        expected,
+        market_claim,
+        deltas,
+        checkpoint,
+    } = rows;
+    append_frame(conn, *market_id, columns)?;
+    append_deltas(conn, *market_id, terminal.hash(), deltas)?;
+    if let Some(record) = checkpoint {
+        append_checkpoint(conn, record)?;
+    }
+    write_branch(conn, projection, *market_id, columns, *expected)?;
+    write_market_claim(
+        conn,
+        projection,
+        *market_id,
+        market_claim,
+        columns.number,
+        terminal.hash(),
+        CursorOrigin::Continuous,
+    )
 }
 
 fn append_frame(
@@ -690,12 +942,47 @@ fn write_branch(
     }
 }
 
+/// The checkpoint a capturing apply returned, proved to anchor this frame's
+/// terminal block in this market.
+///
+/// A capture is the apply's value, so its anchor is the only thing that can
+/// disagree with the frame beside it: a metadata naming another market or another
+/// block is a refusal, and a `None` capture states that the block records no
+/// checkpoint at all.
+fn captured(
+    terminal: ChainAnchor,
+    capture: Option<CheckpointRecord>,
+    market_id: i64,
+) -> Result<Option<CheckpointRecord>, SyncError> {
+    let Some(record) = capture else {
+        return Ok(None);
+    };
+    let metadata = record.metadata();
+    if metadata.market_id() != market_id {
+        return Err(SyncError::from(EvidenceError::MarketDisagreement {
+            market: market_id,
+            stated: metadata.market_id(),
+        }));
+    }
+    if metadata.height() != terminal.number() || metadata.hash() != terminal.hash() {
+        return Err(SyncError::from(EvidenceError::CheckpointDisagreement {
+            checkpoint_height: metadata.height(),
+            checkpoint_hash: metadata.hash(),
+            terminal_height: terminal.number(),
+            terminal_hash: terminal.hash(),
+        }));
+    }
+    Ok(Some(record))
+}
+
 /// What one chunk's evidence rows cost, as the run's registry mirror states it:
-/// the frame, its deltas, and the optional checkpoint, and the versioned bytes
-/// those rows store.
-fn evidence_usage(evidence: &ContinuousChunkEvidence) -> EvidenceUsage {
+/// the frame, its deltas, and the checkpoint the commit writes, and the versioned
+/// bytes those rows store.
+fn evidence_usage(
+    evidence: &ContinuousChunkEvidence,
+    checkpoint: Option<&CheckpointRecord>,
+) -> EvidenceUsage {
     let deltas = evidence.deltas();
-    let checkpoint = evidence.checkpoint();
     let rows =
         1 + i64::try_from(deltas.len()).unwrap_or(i64::MAX) + i64::from(checkpoint.is_some());
     let bytes = deltas
@@ -733,6 +1020,15 @@ fn next_branch(market_id: i64, terminal: ChainAnchor) -> Result<BranchCursor, Sy
         terminal.number(),
         terminal.hash(),
     )?)
+}
+
+/// The market's authoritative claim at `branch`: the branch position beside the
+/// chain the market trades on.
+fn market_claim(cursor: &MarketCursor, branch: BranchCursor) -> CursorClaim {
+    CursorClaim {
+        chain: Some(cursor.chain_id()),
+        ..branch_claim(branch)
+    }
 }
 
 fn branch_claim(branch: BranchCursor) -> CursorClaim {

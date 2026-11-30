@@ -1,5 +1,8 @@
 #![expect(clippy::unwrap_used, clippy::expect_used)]
 
+mod capture;
+mod prepare;
+
 use std::cell::Cell;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};

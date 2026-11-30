@@ -31,9 +31,11 @@
 //! - [`continuous`] is the continuous run and its atomic chunk: the lifecycle
 //!   driver over one observation round at a time, the typed recovery-evidence
 //!   identities, and one transaction per block combining the protocol's
-//!   relational apply with the block frame, its ordered deltas, the optional
-//!   checkpoint, the exact branch cursor, the numeric mirror, and the run
-//!   status (ADR-111 D5/D6, ADR-112 D5/D7).
+//!   relational apply with the block frame, its ordered deltas, the checkpoint —
+//!   static from the evidence, or captured by the apply over the rows it just
+//!   wrote — the exact branch cursor, the numeric mirror, and the run status
+//!   (ADR-111 D5/D6, ADR-112 D5/D7). The same run mints the typed preparation
+//!   window the backfill does, over its own exact branch claim.
 //!
 //! [`lifecycle`] holds the vocabulary those layers share: modes, the two
 //! lifecycle machines, stop reasons and their dispositions, cursor origins,
@@ -67,10 +69,10 @@ pub use backfill::{
 pub use continuous::{
     BaselineError, BaselineRefusal, BlockFrame, BranchCursor, CanonicalDeltaEncoding,
     CanonicalRound, CatchUpWriter, CheckpointError, CheckpointMetadata, CheckpointRecord,
-    CheckpointTable, ContinuousChunkEvidence, ContinuousChunkTx, ContinuousCommittedChunk,
-    ContinuousDriver, ContinuousWriter, DeltaSequence, DriverError, EvidenceError,
-    ObservationRound, ResumeVerdict, RoundOutcome, RoundRefusal, StartingWriter, StartupError,
-    StartupObservation, StartupOutcome, StartupRefusal, StopOutcome, WriterError,
+    CheckpointTable, ContinuousChunkApply, ContinuousChunkEvidence, ContinuousChunkTx,
+    ContinuousCommittedChunk, ContinuousDriver, ContinuousWriter, DeltaSequence, DriverError,
+    EvidenceError, ObservationRound, ResumeVerdict, RoundOutcome, RoundRefusal, StartingWriter,
+    StartupError, StartupObservation, StartupOutcome, StartupRefusal, StopOutcome, WriterError,
     AAVE_MARKET_CHECKPOINT_VERSION, FINALIZED_UNSUPPORTED_STRIKES, RETRY_DELAY_MS,
 };
 pub use error::{ChunkRefusal, CursorMove, SyncError};
