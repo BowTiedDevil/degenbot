@@ -7,13 +7,13 @@ use std::collections::HashMap;
 
 use alloy::primitives::Address;
 use degenbot_db::aave::AaveGhoAsset;
-use degenbot_db::sync::BackfillWriter;
 use degenbot_db::{AaveUpdaterDb, DbError};
 use degenbot_rpc::chain_evidence::{resolve_anchor_at, BlockReads};
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 
 use crate::aave_fetch::LogIdentityRefusal;
 
+use super::process::ChunkPreparation;
 use super::RunError;
 use crate::aave_fetch::AaveFetchSpec;
 use crate::config_dispatch::{match_proxy_id, ProxyCreationResolution};
@@ -35,7 +35,7 @@ const BOOTSTRAP_WINDOW: u64 = 2_000;
 /// bootstrap window `[from_block, from_block + BOOTSTRAP_WINDOW]`, decodes each
 /// via [`match_proxy_id`] (which RPCs the `POOL_REVISION()`/`CONFIGURATOR_REVISION()`
 /// on the implementation address), and interns the resolved rows in ONE
-/// [`BackfillWriter::prepare`] window through
+/// preparation window through
 /// `AavePreparationTx::intern_contract_role` (idempotent — so the chunk loop's
 /// later re-encounter of the same `ProxyCreated` events finds the rows instead
 /// of duplicating them). The window opens after every resolution's RPC has
@@ -52,14 +52,14 @@ const BOOTSTRAP_WINDOW: u64 = 2_000;
 /// bootstrap window was too small for a non-mainnet market). The market is the
 /// writer's own, so the fence the window holds and the rows it interns cannot
 /// name two different markets.
-pub(super) async fn bootstrap_pool_contracts(
+pub(super) async fn bootstrap_pool_contracts<W: ChunkPreparation>(
     db: &AaveUpdaterDb<'_>,
-    writer: &mut BackfillWriter<'_>,
+    writer: &mut W,
+    market_id: i64,
     provider: &AlloyProvider,
     fetcher: &LogFetcher,
     from_block: u64,
 ) -> Result<(), RunError> {
-    let market_id = writer.market_id();
     // 1. Read the current contracts; skip if both bootstrap rows are present.
     let contracts = db.fetch_aave_contracts(market_id)?;
     let has_pool = contracts.iter().any(|c| c.name == "POOL");

@@ -30,8 +30,8 @@ use super::chunk::{append_checkpoint, insert_branch_cursor, read_branch_cursor};
 use super::{StartingWriter, WriterError};
 use crate::read_session::Observation;
 use crate::sync::backfill::{
-    read_market_cursor, write_market_claim, BackfillChunkTx, BackfillWriter, BackfillWriterParts,
-    ChunkEvidence, MarketCursor,
+    read_market_cursor, write_market_claim, AavePreparationTx, BackfillChunkTx,
+    BackfillPreparationError, BackfillWriter, BackfillWriterParts, ChunkEvidence, MarketCursor,
 };
 use crate::sync::continuous::checkpoint::{
     capture_market_checkpoint, AAVE_MARKET_CHECKPOINT_VERSION,
@@ -514,6 +514,24 @@ impl<'db> CatchUpWriter<'db> {
         evidence: ChunkEvidence,
     ) -> Result<BackfillChunkTx<'_, 'db>, SyncError> {
         self.inner.chunk(evidence)
+    }
+
+    /// Run one SYNCHRONOUS preparation phase in its own short transaction over
+    /// this writer's own forward claim: the window a catch-up chunk's relational
+    /// seed and verification rows are acquired in, before its chain reads begin.
+    ///
+    /// Catch-up is the backfill capability over a continuous run's fence, so the
+    /// window is that capability's own and a catch-up chunk writes no continuous
+    /// evidence from it.
+    ///
+    /// # Errors
+    ///
+    /// As [`BackfillWriter::prepare`].
+    pub fn prepare<T, E>(
+        &mut self,
+        prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
+    ) -> Result<T, BackfillPreparationError<E>> {
+        self.inner.prepare(prepare)
     }
 
     /// Record the run's terminal outcome through the registry and release the

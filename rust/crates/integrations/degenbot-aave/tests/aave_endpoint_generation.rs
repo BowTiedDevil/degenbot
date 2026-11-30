@@ -7,7 +7,7 @@
 //! filters the tracking policy issues — a chunk 2 Pool pass keyed at the
 //! stale (pre-rotation) address is a loud fixture miss, never a silent cursor
 //! advance over a stale endpoint generation.
-#![expect(clippy::unwrap_used, clippy::panic)]
+#![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::StopReason;
@@ -435,4 +435,286 @@ fn address_set_pool_rotation_fetches_new_pool_logs_next_chunk() {
         Some(i64::try_from(CHUNK_END).unwrap()),
         "the cursor advanced across both chunks — never silently over stale tracking"
     );
+}
+
+/// The lead-in a continuous run needs on top of the shared helpers: the
+/// verification answers are not part of this arm (no gate is on), so the ledger
+/// states only the head pair and the per-pass one-block answers.
+#[expect(clippy::too_many_lines)]
+fn per_block_rotation_cassette() -> Cassette {
+    let from = CHUNK1_START;
+    let to = CHUNK1_START + 1;
+    let mut entries = std::collections::BTreeMap::new();
+    let mut add = |address: Option<&str>,
+                   topics: serde_json::Value,
+                   block: u64,
+                   result: serde_json::Value| {
+        let params = serde_json::Value::Array(vec![chunk_filter(address, topics, block, block)]);
+        let response = CassetteResponse::Success { result };
+        entries.insert(
+            entry_key("eth_getLogs", &params),
+            CassetteEntry {
+                digest: entry_digest(&response),
+                response,
+            },
+        );
+    };
+    for block in from..=to {
+        add(
+            Some(&PROVIDER.to_lowercase()),
+            serde_json::json!([ADDRESS_PROVIDER_TOPICS.to_vec()]),
+            block,
+            if block == from {
+                serde_json::json!([address_set_rotation_log(from, 0)])
+            } else {
+                serde_json::json!([])
+            },
+        );
+        add(
+            Some(&CONFIGURATOR.to_lowercase()),
+            serde_json::json!([CONFIGURATOR_PASS_TOPICS.to_vec()]),
+            block,
+            serde_json::json!([]),
+        );
+        add(
+            Some(&POOL_OLD.to_lowercase()),
+            serde_json::json!([POOL_PASS_TOPICS.to_vec()]),
+            block,
+            serde_json::json!([]),
+        );
+        // The rotated endpoint's pass: the rotation's own block still gets one,
+        // and the following block is answered ONLY here — a stale plan would
+        // request the pre-rotation address and miss the ledger loudly.
+        add(
+            Some(&POOL_NEW.to_lowercase()),
+            serde_json::json!([POOL_PASS_TOPICS.to_vec()]),
+            block,
+            serde_json::json!([]),
+        );
+        add(
+            None,
+            serde_json::json!([ORACLE_PASS_TOPIC]),
+            block,
+            serde_json::json!([]),
+        );
+        add(
+            None,
+            serde_json::json!([DISCOUNT_PASS_TOPICS.to_vec()]),
+            block,
+            serde_json::json!([]),
+        );
+    }
+    for number in (from - 1)..=to {
+        let response = CassetteResponse::Success {
+            result: serde_json::json!({
+                "number": number.to_string(),
+                "hash": block_hash(number),
+                "parentHash": block_hash(number.saturating_sub(1)),
+            }),
+        };
+        entries.insert(
+            entry_key(
+                "eth_getBlockByNumber",
+                &serde_json::json!([format!("0x{number:x}"), false]),
+            ),
+            CassetteEntry {
+                digest: entry_digest(&response),
+                response,
+            },
+        );
+    }
+    let chain = CassetteResponse::Success {
+        result: serde_json::json!("0x1"),
+    };
+    entries.insert(
+        entry_key("eth_chainId", &serde_json::Value::Null),
+        CassetteEntry {
+            digest: entry_digest(&chain),
+            response: chain,
+        },
+    );
+    let evidence = common::candidate_evidence_entries(&entries, |block| {
+        serde_json::json!({
+            "number": block.to_string(),
+            "hash": block_hash(block),
+            "parentHash": block_hash(block.saturating_sub(1)),
+        })
+    });
+    entries.extend(evidence);
+    Cassette {
+        schema: degenbot_rpc::cassette::CASSETTE_SCHEMA_V1.to_string(),
+        chain_id: 1,
+        provenance: CassetteProvenance {
+            source: "test".to_string(),
+            recorded_at: "1970-01-01T00:00:00Z".to_string(),
+            span: CassetteSpan {
+                from_block: from,
+                to_block: to,
+            },
+        },
+        entries,
+    }
+}
+
+/// A continuous block that commits an `AddressSet` POOL rotation must repoint the
+/// VERY NEXT block's fetch plan: block `CHUNK1_START` commits the rotation, and
+/// block `CHUNK1_START + 1` is answered only under the rotated endpoint — a plan
+/// still keyed at the pre-rotation address misses the ledger and never commits.
+#[expect(clippy::too_many_lines)]
+#[test]
+fn a_continuous_block_repoints_the_pool_for_the_block_that_follows() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    use degenbot_aave::updater::{
+        run_aave_catch_up, CatchUpSpec, CheckpointCadence, ContinuousBlockEngine,
+        ContinuousEngineSpec, NoProgress, VerifyPolicy,
+    };
+    use degenbot_core::runtime::get_runtime;
+    use degenbot_db::read_session::Observation;
+    use degenbot_db::sync::{
+        Mode, ProjectionId, ProjectionWriterGuard, ResumeVerdict, RunRegistry, RunStart,
+        StartingWriter, StartupObservation, StartupOutcome,
+    };
+    use degenbot_rpc::chain_evidence::resolve_anchor_at;
+    use degenbot_rpc::observation::AlloyObservationProvider;
+
+    let db = warm_boot_db();
+    let cassette = per_block_rotation_cassette();
+    let cassette = forward::with_default_target_ceiling(&cassette, CHUNK1_START - 1, FIXTURE);
+    forward::point_market_forward(&db, 1, &cassette, CHUNK1_START - 1);
+    let transport = CassetteReplayTransport::new(cassette.clone());
+    let provider = transport.as_alloy_provider();
+    let handle = degenbot_db::AaveUpdaterDb::borrow_fixture(&db);
+    let registry = RunRegistry::new(db.path()).unwrap();
+    let projection = ProjectionId::aave_market(db.path(), 1).unwrap();
+    let guard = ProjectionWriterGuard::acquire(db.path(), &[projection]).unwrap();
+    let starting = StartingWriter::acquire(
+        &handle,
+        &registry,
+        guard,
+        &RunStart {
+            mode: Mode::Continuous,
+            target_spec: Some("finalized".to_string()),
+            family: Some("aave".to_string()),
+            pending_action_resolved: false,
+            now_ms: 1_000,
+        },
+    )
+    .expect("the arm admits its run");
+    let observation = get_runtime()
+        .block_on(Observation::acquire(&AlloyObservationProvider::new(
+            provider.clone(),
+        )))
+        .expect("the ledger states the head pair");
+    let finalized = get_runtime()
+        .block_on(resolve_anchor_at(&provider, CHUNK1_START - 1))
+        .expect("the ledger serves the baseline header");
+    let catch_up = match starting
+        .start(
+            StartupObservation::new(observation, finalized, ResumeVerdict::Canonical)
+                .expect("the baseline anchor is the watermark's own block"),
+            1_000,
+        )
+        .expect("the run classifies")
+    {
+        StartupOutcome::CatchUp(writer) => writer,
+        other => panic!("a forward cursor at its baseline catches up: {other:?}"),
+    };
+    let baselined = run_aave_catch_up(
+        &handle,
+        catch_up,
+        CatchUpSpec {
+            chunk_size: 1,
+            max_block_range: 10_000,
+            max_chunks: None,
+            verify: VerifyPolicy::default(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(NoProgress),
+            provider: transport.as_alloy_provider().provider_arc(),
+            now_ms: 1_000,
+        },
+    )
+    .unwrap_or_else(|refusal| panic!("the baseline commits: {}", refusal.error()));
+    let mut engine = get_runtime()
+        .block_on(ContinuousBlockEngine::new(
+            &handle,
+            baselined.writer,
+            ContinuousEngineSpec {
+                max_block_range: 10_000,
+                verify: VerifyPolicy::default(),
+                cadence: CheckpointCadence::every(32).expect("a nonzero cadence"),
+                progress: Arc::new(NoProgress),
+                provider: transport.as_alloy_provider().provider_arc(),
+                now_ms: 1_000,
+            },
+        ))
+        .expect("the engine opens over the baseline");
+
+    let rotating = get_runtime()
+        .block_on(
+            engine.process_block(
+                get_runtime()
+                    .block_on(resolve_anchor_at(&provider, CHUNK1_START))
+                    .expect("the ledger serves the rotation's header"),
+                observation,
+            ),
+        )
+        .expect("the rotation's own block commits");
+    assert_eq!(
+        rotating.events_applied(),
+        1,
+        "the AddressSet rotation is the block's one canonical delta"
+    );
+    {
+        let conn = db.lock();
+        let pool: String = conn
+            .query_row(
+                "SELECT address FROM aave_v3_contracts WHERE market_id = 1 AND name = 'POOL'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            pool, POOL_NEW,
+            "the rotation's apply repointed the committed POOL row"
+        );
+    }
+
+    let following = get_runtime()
+        .block_on(
+            engine.process_block(
+                get_runtime()
+                    .block_on(resolve_anchor_at(&provider, CHUNK1_START + 1))
+                    .expect("the ledger serves the following header"),
+                observation,
+            ),
+        )
+        .expect(
+            "the following block commits: its fetch plan targets the rotated POOL — a stale \
+             plan would request the pre-rotation address and miss the ledger",
+        );
+    assert_eq!(following.events_applied(), 0);
+
+    // The rotated endpoint's pass IS the following block's Pool request: the
+    // pre-rotation address is unanswered for that block, so serving it at all
+    // proves which generation the plan fetched from.
+    let snapshot = transport.served_snapshot();
+    assert_eq!(
+        snapshot.per_method.get("eth_getLogs").map(|m| m.served),
+        Some(11),
+        "six passes for the rotation's own block and five for the next, whose Pool pass is \
+         answered only under the rotated endpoint"
+    );
+    let conn = db.lock();
+    let (stamp, branch): (Option<i64>, i64) = conn
+        .query_row(
+            "SELECT (SELECT last_update_block FROM aave_v3_markets WHERE id = 1), \
+                    (SELECT block_number FROM aave_v3_continuous_cursor WHERE market_id = 1)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(stamp, Some(i64::try_from(CHUNK1_START + 1).unwrap()));
+    assert_eq!(branch, i64::try_from(CHUNK1_START + 1).unwrap());
 }

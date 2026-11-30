@@ -27,9 +27,9 @@
 //! instead of a test-only hook.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use alloy::network::Ethereum;
 use alloy::providers::Provider;
@@ -37,23 +37,19 @@ use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_core::errors::ProviderError;
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::sync::{
-    BackfillCommitError, BackfillWriter, ChunkEvidence, ChunkRefusal, CursorOrigin,
-    DiagnosticWrite, MarketCursor, Mode, PreviewGuard, ProjectionId, ProjectionWriterGuard,
-    RunOutcome, RunRecord, RunRegistry, RunStart, StopReason, SyncError, TerminalDisposition,
+    BackfillWriter, ChunkRefusal, DiagnosticWrite, Mode, PreviewGuard, ProjectionId,
+    ProjectionWriterGuard, RunOutcome, RunRecord, RunRegistry, RunStart, StopReason, SyncError,
+    TerminalDisposition,
 };
 use degenbot_db::{AaveUpdaterDb, DbError};
 use degenbot_rpc::block_target::{
     observe_target_ceiling, resolve_target, BlockTargetError, BlockTargetRequest, ResolvedTarget,
-    TargetObservations,
 };
-use degenbot_rpc::chain_evidence::{resolve_anchor_at, ChainEvidenceError, ExactReadError};
+use degenbot_rpc::chain_evidence::{ChainEvidenceError, ExactReadError};
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 
-use super::activate::ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK;
-use super::fetch::{bootstrap_pool_contracts, build_fetch_spec};
-use super::process::{self, ChunkScope, ChunkStage, PreparedChunk};
-use super::{AaveChunkProgress, ProgressSink, RunError, VerifyPolicy};
-use crate::aave_fetch::AaveFetchSpec;
+use super::forward::{ForwardLoop, ForwardProgress};
+use super::{ProgressSink, RunError, VerifyPolicy};
 
 #[cfg(test)]
 mod tests;
@@ -244,22 +240,24 @@ async fn run_aave_backfill_driver(
     let alloy_provider = Arc::new(AlloyProvider::from_provider(Arc::clone(&provider)));
     let fetcher = LogFetcher::new(Arc::clone(&alloy_provider), max_block_range);
     let flow = BackfillFlow {
-        db,
-        target_provider: &provider,
-        provider: &alloy_provider,
-        fetcher: &fetcher,
-        chain,
-        chain_id,
-        market_id,
+        forward: ForwardLoop {
+            db,
+            target_provider: &provider,
+            provider: &alloy_provider,
+            fetcher: &fetcher,
+            chain,
+            chain_id,
+            market_id,
+            chunk_size,
+            max_chunks,
+            verify,
+            cancel: &cancel,
+            progress: &progress,
+            now_ms,
+            started: Instant::now(),
+        },
         target,
         preview,
-        chunk_size,
-        max_chunks,
-        verify,
-        cancel: &cancel,
-        progress: &progress,
-        now_ms,
-        started: Instant::now(),
     };
 
     let outcome = flow.drive(&mut writer).await;
@@ -268,7 +266,7 @@ async fn run_aave_backfill_driver(
         Err(error) => error.stop_reason(),
     };
     let last_error = outcome.as_ref().err().map(ToString::to_string);
-    let stopped = writer.stop(RunOutcome { reason, last_error }, flow.now_ms());
+    let stopped = writer.stop(RunOutcome { reason, last_error }, flow.forward.now_ms());
     terminal_exit(outcome, stopped, market_id)
 }
 
@@ -339,48 +337,27 @@ fn terminal_exit(
     }
 }
 
-/// The run's own flow: the chunk loop, its startup classification, and the
-/// clock its registry writes are stated against.
+/// The run's own flow: the shared forward chunk loop, the request it serves,
+/// and the preview its concrete target is judged against.
 struct BackfillFlow<'a> {
-    db: &'a AaveUpdaterDb<'a>,
-    /// The provider the target API resolves over: the ERASED provider the console
-    /// and cassette replay build.
-    target_provider: &'a Arc<dyn Provider<Ethereum>>,
-    provider: &'a Arc<AlloyProvider>,
-    fetcher: &'a LogFetcher,
-    chain: u64,
-    chain_id: i64,
-    market_id: i64,
+    forward: ForwardLoop<'a>,
     target: BlockTargetRequest,
     preview: ResolvedTarget,
-    chunk_size: u64,
-    max_chunks: Option<usize>,
-    verify: VerifyPolicy,
-    cancel: &'a AtomicBool,
-    progress: &'a Arc<dyn ProgressSink>,
-    now_ms: i64,
-    started: Instant,
 }
 
 impl BackfillFlow<'_> {
-    /// The run's clock: the acquisition time advanced by the run's own elapsed
-    /// time, so every registry write states a monotonic wall time.
-    fn now_ms(&self) -> i64 {
-        let elapsed = i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX);
-        self.now_ms.saturating_add(elapsed)
-    }
-
     /// Drive one run to its target: classify the stored cursor, resolve the
     /// concrete target against the authoritative fresh observation, and then
-    /// commit chunk after chunk.
+    /// commit chunk after chunk through the shared loop.
     ///
     /// # Errors
     ///
     /// The startup and stage refusals; a clean no-op, a completed target, and an
     /// administrative stop are `Ok` reports carrying their disposition.
     async fn drive(&self, writer: &mut BackfillWriter<'_>) -> Result<AaveBackfillReport, RunError> {
-        let (start, stored) = self.startup(writer.cursor()).await?;
-        if self.cancel.load(Ordering::Acquire) {
+        let forward = &self.forward;
+        let (start, stored) = forward.startup(writer.cursor()).await?;
+        if forward.cancelled() {
             return Ok(self.report(start, self.preview.block, StopReason::AdministrativeStop));
         }
         // The endpoint's chain is a proved fact by now (the stored claim's anchor, or
@@ -389,305 +366,24 @@ impl BackfillFlow<'_> {
         // asking the node for its chain id per header (ADR-111 D2). Placement is
         // deliberate — after the startup check, before the first fetch — so a
         // cold-boot run cancelled above still issues no RPC.
-        self.provider.bind_to_chain(self.chain).await?;
-        let (target, observations) = self.concrete_target().await?;
+        forward.provider.bind_to_chain(forward.chain).await?;
+        let (target, observations) = forward.concrete_target(self.target, self.preview).await?;
         // The stored numeric cursor covers the target: a no-op that acquires no
         // chunk evidence and writes nothing.
         if stored.is_some_and(|height| target <= height) {
             return Ok(self.report(start, target, StopReason::AlreadyAdvanced));
         }
         observations.validate(target)?;
-        self.drive_chunks(writer, start, target).await
-    }
-
-    /// Origin-first startup (ADR-111 D2/D4/D7): the stored completeness claim
-    /// selects the mode, and a `Forward` claim proves its anchor is still
-    /// canonical — both BEFORE any target or ceiling comparison.
-    ///
-    /// The returned pair is the first block this run may process, and the stored
-    /// numeric cursor when the claim carries one.
-    async fn startup(&self, cursor: &MarketCursor) -> Result<(u64, Option<u64>), RunError> {
-        if cursor.chain_id() != self.chain {
-            return Err(RunError::Db(DbError::Decode(format!(
-                "market {} stores chain {} but the run is chain {}",
-                self.market_id,
-                cursor.chain_id(),
-                self.chain
-            ))));
-        }
-        match cursor.origin() {
-            CursorOrigin::Unknown => Err(RunError::ResetRequired),
-            CursorOrigin::Continuous => Err(RunError::ModeMismatch),
-            CursorOrigin::ColdBoot => Ok((deployment_start(), None)),
-            CursorOrigin::Forward => {
-                let height = cursor.height().ok_or(RunError::ResetRequired)?;
-                let hash = cursor.hash().ok_or(RunError::ResetRequired)?;
-                let anchor = resolve_anchor_at(self.provider, height).await?;
-                if anchor.hash() != hash {
-                    return Err(RunError::ResetRequired);
-                }
-                Ok((height.saturating_add(1), Some(height)))
-            }
-        }
-    }
-
-    /// The concrete block this run must reach, plus the observation it was
-    /// judged against.
-    ///
-    /// The fresh latest/finalized observation wins any disagreement with the
-    /// advisory preview taken before acquisition (ADR-111 D2). The default
-    /// request IS the ceiling, so it is recomputed from the fresh pair; every
-    /// other form keeps its previewed block and is validated against the fresh
-    /// ceiling by the caller.
-    async fn concrete_target(&self) -> Result<(u64, TargetObservations), RunError> {
-        let observations = observe_target_ceiling(self.target_provider).await?;
-        let target = match self.target {
-            BlockTargetRequest::Default => observations.ceiling(),
-            BlockTargetRequest::Explicit(_) => self.preview.block,
-        };
-        Ok((target, observations))
-    }
-
-    /// Commit every chunk from `start` through `target`.
-    async fn drive_chunks(
-        &self,
-        writer: &mut BackfillWriter<'_>,
-        start: u64,
-        target: u64,
-    ) -> Result<AaveBackfillReport, RunError> {
-        // Substrate completeness belongs to the market, not to the cursor mode:
-        // a freshly activated market carries only POOL_ADDRESS_PROVIDER, and the
-        // fetch spec cannot be built until the ProxyCreated bootstrap seeds POOL
-        // and POOL_CONFIGURATOR. Idempotent, and a no-op on a warm boot.
-        bootstrap_pool_contracts(self.db, writer, self.provider, self.fetcher, start).await?;
-        let mut spec = build_fetch_spec(self.db, self.market_id, self.chain_id)?.0;
-        let mut endpoints_dirty = false;
-        let mut report = self.report(start, target, StopReason::TargetComplete);
-        let mut working_start = start;
-        let mut last_progress_log = Instant::now();
-
-        while working_start <= target {
-            if self.cancel.load(Ordering::Acquire) {
-                report.outcome = StopReason::AdministrativeStop;
-                return Ok(report);
-            }
-            let outcome = self
-                .drive_chunk(
-                    writer,
-                    &mut spec,
-                    endpoints_dirty,
-                    working_start,
-                    target,
-                    report.chunks_committed,
-                )
-                .await?;
-            report.chunks_committed += 1;
-            report.total_events_applied += outcome.events_applied;
-            report.terminal = Some(outcome.terminal);
-            endpoints_dirty = outcome.endpoints_dirty;
-
-            if last_progress_log.elapsed() >= super::PROGRESS_LOG_INTERVAL || outcome.end >= target
-            {
-                degenbot_core::op_info!(
-                    domain = aave,
-                    chain_id = self.chain_id,
-                    market_id = self.market_id,
-                    chunk_start = working_start,
-                    chunk_end = outcome.end,
-                    chunks_committed = report.chunks_committed,
-                    events_applied = outcome.events_applied,
-                    progress_pct = super::progress_percent(report.from_block, outcome.end, target),
-                    "aave backfill: chunk committed"
-                );
-                last_progress_log = Instant::now();
-            }
-
-            working_start = outcome.end.saturating_add(1);
-            if let Some(limit) = self.max_chunks {
-                if report.chunks_committed >= limit {
-                    report.to_block = outcome.end;
-                    if outcome.end < target {
-                        // A cap that lands short of the request stops the run
-                        // administratively; only the exact landing completes.
-                        report.outcome = StopReason::AdministrativeStop;
-                    }
-                    break;
-                }
-            }
-        }
-        Ok(report)
-    }
-
-    /// Commit ONE chunk: its exact first-block and terminal anchors, its shared
-    /// read phase, and its single transaction through the backfill capability.
-    async fn drive_chunk(
-        &self,
-        writer: &mut BackfillWriter<'_>,
-        spec: &mut AaveFetchSpec,
-        endpoints_dirty: bool,
-        working_start: u64,
-        target: u64,
-        committed: usize,
-    ) -> Result<ChunkOutcome, RunError> {
-        let chunk_end = target.min(working_start.saturating_add(self.chunk_size - 1));
-        // The chunk's exact first block and terminal block: the terminal anchor
-        // is the range end the commit advances to, and the first block's parent is
-        // what proves the previous commit was not replaced.
-        let first = self.anchor_at(working_start).await?;
-        let terminal = if chunk_end == working_start {
-            first
-        } else {
-            self.anchor_at(chunk_end).await?
-        };
-        self.require_chain(first)?;
-        self.require_chain(terminal)?;
-
-        let max_chunks_hit = self.max_chunks.is_some_and(|limit| committed + 1 >= limit);
-        let is_final = crate::verify::is_final_chunk(chunk_end, target, max_chunks_hit);
-        let prepared = self
-            .stage(
-                spec,
-                endpoints_dirty,
-                working_start,
-                chunk_end,
-                terminal,
-                is_final,
-            )
-            .prepare(writer)
-            .await?;
-        let PreparedChunk {
-            fetch_time,
-            mut resolution,
-            truths,
-            endpoints_dirty: observed_replacements,
-        } = prepared;
-
-        let mut chunk_progress = AaveChunkProgress::from_chunk(
-            self.chain_id,
-            self.market_id,
-            working_start,
-            chunk_end,
-            fetch_time,
-        );
-        let mut committed_core = None;
-        let mut verify_time = Duration::ZERO;
-        let rpc_round_trips_at_open = degenbot_rpc::provider::rpc_round_trips();
-        // The window the capability owns: `commit_with` takes the handle's lock,
-        // opens the chunk's transaction, and releases both before it returns.
-        let lock_started = Instant::now();
-        let outcome = writer
-            .chunk(ChunkEvidence::new(first, terminal))?
-            .commit_with(
-                |transaction| {
-                    let core = process::apply_journal_free_chunk(
-                        transaction,
-                        &mut resolution,
-                        &truths,
-                        ChunkScope {
-                            market_id: self.market_id,
-                            chain_id: self.chain_id,
-                            start: working_start,
-                            end: chunk_end,
-                        },
-                        &mut verify_time,
-                    )?;
-                    committed_core = Some(core);
-                    Ok(())
-                },
-                self.now_ms(),
-            );
-        let lock_held = lock_started.elapsed();
-
-        let core = match outcome {
-            Ok(_committed) => committed_core.ok_or_else(|| {
-                RunError::Sync(SyncError::Unknown {
-                    field: "backfill chunk apply",
-                    value: "the committed chunk produced no report".to_string(),
-                })
-            })?,
-            Err(error) => {
-                // The refused comparison's wall time survives the rollback: the
-                // chunk reports the verification work it actually did.
-                chunk_progress.verify_time = verify_time;
-                process::report_rolled_back_chunk(
-                    &mut chunk_progress,
-                    lock_held,
-                    rpc_round_trips_at_open,
-                    self.progress.as_ref(),
-                );
-                return Err(commit_error(error));
-            }
-        };
-        process::report_committed_chunk(
-            &mut chunk_progress,
-            &core,
-            is_final,
-            lock_held,
-            rpc_round_trips_at_open,
-            self.progress.as_ref(),
-        );
-        Ok(ChunkOutcome {
-            end: chunk_end,
-            terminal,
-            events_applied: core.events_applied,
-            endpoints_dirty: observed_replacements,
-        })
-    }
-
-    /// The shared read phase's parameterization for one chunk of this run: the
-    /// run's own market, provider, and policies, plus the chunk's geometry.
-    fn stage<'a>(
-        &'a self,
-        spec: &'a mut AaveFetchSpec,
-        endpoints_dirty: bool,
-        start: u64,
-        end: u64,
-        terminal: ChainAnchor,
-        is_final: bool,
-    ) -> ChunkStage<'a> {
-        ChunkStage {
-            db: self.db,
-            provider: self.provider,
-            fetcher: self.fetcher,
-            spec,
-            endpoints_dirty,
-            chain_id: self.chain_id,
-            market_id: self.market_id,
-            start,
-            end,
-            terminal,
-            run_terminal: terminal,
-            fence_terminal: true,
-            is_final,
-            verify: self.verify,
-        }
-    }
-
-    /// Resolve one height to its exact anchor, under the run's own taxonomy.
-    async fn anchor_at(&self, number: u64) -> Result<ChainAnchor, RunError> {
-        Ok(resolve_anchor_at(self.provider, number).await?)
-    }
-
-    /// Refuse an anchor from another chain: an anchor is chain-local evidence.
-    fn require_chain(&self, anchor: ChainAnchor) -> Result<(), RunError> {
-        if anchor.chain_id() == self.chain {
-            return Ok(());
-        }
-        Err(RunError::TerminalAnchor(
-            ChainEvidenceError::CrossChainTerminal {
-                number: anchor.number(),
-                expected: self.chain,
-                served: anchor.chain_id(),
-            },
-        ))
+        let progress = forward.drive_chunks(writer, start, start, target).await?;
+        Ok(self.landed(start, &progress))
     }
 
     /// The report skeleton every exit states: the run's identity, its span, and
     /// its disposition.
     fn report(&self, from_block: u64, to_block: u64, outcome: StopReason) -> AaveBackfillReport {
         AaveBackfillReport {
-            chain_id: self.chain_id,
-            market_id: self.market_id,
+            chain_id: self.forward.chain_id,
+            market_id: self.forward.market_id,
             from_block,
             to_block,
             terminal: None,
@@ -696,16 +392,20 @@ impl BackfillFlow<'_> {
             outcome,
         }
     }
-}
 
-/// What one committed chunk reports back to the loop.
-struct ChunkOutcome {
-    end: u64,
-    /// The exact anchor of the committed range end, which the committed cursor
-    /// triple names.
-    terminal: ChainAnchor,
-    events_applied: usize,
-    endpoints_dirty: bool,
+    /// The report the loop's own progress states: the chunks it committed, the
+    /// deltas they applied, the anchor the last one names, where it landed, and
+    /// the disposition it reached.
+    fn landed(&self, from_block: u64, progress: &ForwardProgress) -> AaveBackfillReport {
+        AaveBackfillReport {
+            to_block: progress.to_block,
+            terminal: progress.terminal,
+            chunks_committed: progress.chunks_committed,
+            total_events_applied: progress.total_events_applied,
+            outcome: progress.outcome,
+            ..self.report(from_block, progress.to_block, StopReason::TargetComplete)
+        }
+    }
 }
 
 /// The canonical token a request without `--to-block` records: the default
@@ -811,26 +511,6 @@ impl PreviewRefusal<'_> {
             );
         }
         refusal
-    }
-}
-
-/// The first block a cold-boot run processes: the deployment block itself, one
-/// past the parent block the activation seed names. A cold-boot row claims no
-/// completeness, so its start is the deployment's own block and never a stored
-/// number.
-fn deployment_start() -> u64 {
-    u64::try_from(ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK)
-        .unwrap_or(u64::MAX)
-        .saturating_add(1)
-}
-
-/// The error a failed chunk commit becomes: the protocol's own refusal keeps its
-/// concrete type, and the capability's refusal stays the coordination error it
-/// is (ADR-112 D5).
-fn commit_error(error: BackfillCommitError<RunError>) -> RunError {
-    match error {
-        BackfillCommitError::Sync(error) => RunError::Sync(error),
-        BackfillCommitError::Apply(error) => error,
     }
 }
 

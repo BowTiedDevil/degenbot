@@ -17,8 +17,10 @@
 mod activate;
 mod apply;
 pub mod backfill;
+pub mod continuous;
 mod evidence;
 mod fetch;
+mod forward;
 mod process;
 mod reset;
 pub(crate) mod resolution;
@@ -32,6 +34,11 @@ pub use activate::{
 };
 pub use apply::{apply_canonical_deltas, CanonicalDeltaWriteReport};
 pub use backfill::{run_aave_backfill, AaveBackfillReport, BackfillSpec};
+pub use continuous::{
+    run_aave_catch_up, CatchUpBaseline, CatchUpRefusal, CatchUpReport, CatchUpSpec,
+    CheckpointCadence, CheckpointIdentity, ContinuousBlockEngine, ContinuousBlockReport,
+    ContinuousEngineSpec,
+};
 pub use evidence::EvidenceAcquisitionError;
 pub use reset::{reset_aave_market, MarketReset, MarketResetClear, MarketResetFacts};
 pub use seed::{IncompleteChunkSeed, SeedEntity};
@@ -309,6 +316,38 @@ pub enum RunError {
     /// (ADR-111 D2/D7).
     #[error("the stored cursor belongs to continuous sync, not a forward-only backfill")]
     ModeMismatch,
+    /// The continuous run's own writer refused: a fence, cursor, registry,
+    /// lifecycle, or database condition (ADR-112 D5). The block's transaction
+    /// rolled back whole, so no evidence row moved.
+    #[error("continuous writer: {0}")]
+    ContinuousWriter(#[from] degenbot_db::sync::WriterError),
+    /// The observation round a block states could not be classified: a read
+    /// carrying no finalized watermark, or a committed cursor that is not a chain
+    /// height.
+    #[error("continuous round: {0}")]
+    Round(#[from] degenbot_db::sync::RoundRefusal),
+    /// A block's recovery evidence stated facts its own rows disagree with: a
+    /// frame that does not extend the branch, a checkpoint at another anchor, or
+    /// an encoding with no version.
+    #[error("continuous evidence: {0}")]
+    ContinuousEvidence(#[from] degenbot_db::sync::EvidenceError),
+    /// A block's checkpoint capture refused the market's relational rows.
+    #[error("continuous checkpoint: {0}")]
+    ContinuousCheckpoint(#[from] degenbot_db::sync::CheckpointError),
+    /// A catch-up's baseline commit refused, so no branch, checkpoint, or
+    /// continuous origin was installed.
+    #[error("continuous baseline: {0}")]
+    Baseline(#[from] degenbot_db::sync::BaselineError),
+    /// The continuous run's lifecycle takes no block: it is stopping, terminal, or
+    /// paused, and only a completed observation round can move it.
+    #[error("the continuous run is in lifecycle {lifecycle:?}, which starts no block")]
+    Dormant {
+        lifecycle: degenbot_db::sync::Lifecycle,
+    },
+    /// A block's commit reported success but its apply produced no report: the
+    /// block wrote no frame's state, so there is nothing to report.
+    #[error("block {block} committed no apply report")]
+    MissingApplyReport { block: u64 },
 }
 
 /// The boxed activation refusal keeps `RunError` pointer-sized for the `Err` half

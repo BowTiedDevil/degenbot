@@ -2132,3 +2132,1120 @@ fn a_forward_arm_relational_mutation_moves_its_natural_digest() {
     assert_eq!(mutated.terminal, baseline.terminal);
     assert_ne!(mutated, baseline);
 }
+
+// ── the continuous block engine's parity with the forward chunk ───────────
+//
+// The continuous engine commits one block at a time through `ContinuousChunkTx`,
+// where the backfill commits a RANGE at a time through `BackfillChunkTx`. Both
+// resolve the same chain facts through the same chunk pipeline, so both must
+// produce the same canonical delta encodings and settle the same relational
+// rows. These arms prove exactly that, byte for byte: the forward arm commits
+// the span in ranges, the continuous arm commits it block by block, and the two
+// landings are compared directly — no golden stands between them.
+
+use std::ops::RangeInclusive;
+
+use alloy::network::Ethereum;
+use alloy::providers::Provider;
+
+use degenbot_aave::updater::{
+    run_aave_catch_up, CatchUpSpec, CheckpointCadence, ContinuousBlockEngine, ContinuousEngineSpec,
+    NoProgress,
+};
+use degenbot_core::runtime::get_runtime;
+use degenbot_db::read_session::Observation;
+use degenbot_db::sync::{
+    Mode, ProjectionWriterGuard, ResumeVerdict, RunStart, StartingWriter, StartupObservation,
+    StartupOutcome,
+};
+use degenbot_rpc::chain_evidence::resolve_anchor_at;
+use degenbot_rpc::observation::AlloyObservationProvider;
+
+const CONTINUOUS_CADENCE: u64 = 2;
+
+/// The chunk ranges a `chunk_size`-wide forward run requests over `from..=to`.
+fn chunk_ranges(from: u64, to: u64, chunk_size: u64) -> Vec<(u64, u64)> {
+    let mut ranges = Vec::new();
+    let mut start = from;
+    while start <= to {
+        let end = to.min(start + chunk_size - 1);
+        ranges.push((start, end));
+        start = end.saturating_add(1);
+    }
+    ranges
+}
+
+/// The committed capture re-sliced so a ONE-BLOCK request answers one block's
+/// logs, plus the header every height the span and its baseline name.
+fn per_block_capture(fixture: Fixture, from: u64, to: u64) -> Cassette {
+    let ranges: Vec<(u64, u64)> = (from..=to).map(|number| (number, number)).collect();
+    let (resliced, _synthesized) = resliced_cassette(fixture, &fixture.cassette(), &ranges);
+    resliced
+}
+
+/// The capture with the two tag reads a continuous run's observation needs: the
+/// finalized baseline the catch-up must reach, and a latest head above it.
+fn with_head_pair(fixture: Fixture, cassette: &Cassette, finalized: u64, latest: u64) -> Cassette {
+    let mut out = cassette.clone();
+    for (tag, number) in [("finalized", finalized), ("latest", latest)] {
+        let response = CassetteResponse::Success {
+            result: tagged_block(fixture, number),
+        };
+        out.entries.insert(
+            entry_key("eth_getBlockByNumber", &json!([tag, false])),
+            CassetteEntry {
+                digest: entry_digest(&response),
+                response,
+            },
+        );
+    }
+    out
+}
+
+/// One fixture span driven through the forward capability in ranges of
+/// `chunk_size` blocks.
+struct ForwardSpan {
+    report: AaveBackfillReport,
+    landing: Landing,
+}
+
+fn forward_several_chunks(dir: &Path, fixture: Fixture, chunk_size: u64) -> ForwardSpan {
+    let (from, to) = fixture.span();
+    let seed = {
+        let (db, path) = fixture.prepare(dir, "forward-several-seed");
+        drop(db);
+        path
+    };
+    let (headers, _synthesized) = resliced_cassette(
+        fixture,
+        &fixture.cassette(),
+        &chunk_ranges(from, to, chunk_size),
+    );
+    let cassette = with_tagged_ceiling(fixture, &headers, to);
+    let (db, path) = forward_seed(&seed, dir, "forward-several");
+    let _claimed = point_seed_forward(&db, &cassette, from - 1);
+    let (result, chunks, _transport) = run_forward_span(&db, &cassette, to, chunk_size, None);
+    let report = result
+        .unwrap_or_else(|error| panic!("{}: the forward span commits: {error}", fixture.id()));
+    let terminal = report
+        .terminal
+        .unwrap_or_else(|| panic!("{}: a committed span names its anchor", fixture.id()));
+    let landing = landing_of(&db, &chunks, fixture, terminal);
+    drop(db);
+    let _ = path;
+    ForwardSpan { report, landing }
+}
+
+/// One continuous arm's substrate: a copy of the fixture's seed whose stored
+/// forward cursor names the block before the span, and the ledger that states
+/// one block at a time.
+struct ContinuousArm {
+    db: FixtureDb,
+    path: PathBuf,
+    /// The arm's own ledger, kept whole so a test can state the answers one
+    /// attempt reads differently from the next.
+    cassette: Cassette,
+}
+
+impl ContinuousArm {
+    fn new(dir: &Path, fixture: Fixture, name: &str) -> Self {
+        Self::with_entries(dir, fixture, name, Vec::new())
+    }
+
+    /// The arm over the capture extended with the answers the corpus does not
+    /// carry (the verification reads a gate issues at its own anchor).
+    fn with_entries(
+        dir: &Path,
+        fixture: Fixture,
+        name: &str,
+        entries: Vec<(String, CassetteEntry)>,
+    ) -> Self {
+        let (from, to) = fixture.span();
+        let seed = {
+            let (db, path) = fixture.prepare(dir, &format!("{name}-seed"));
+            drop(db);
+            path
+        };
+        let cassette = with_head_pair(
+            fixture,
+            &per_block_capture(fixture, from, to),
+            from - 1,
+            to + DEFAULT_REORG_HORIZON + 10,
+        );
+        let (db, path) = forward_seed(&seed, dir, name);
+        let _claimed = point_seed_forward(&db, &cassette, from - 1);
+        let mut cassette = cassette;
+        cassette.entries.extend(entries);
+        Self { db, path, cassette }
+    }
+
+    /// The arm's ledger with `entries` stated over it: one attempt's answers.
+    fn ledger(&self, entries: Vec<(String, CassetteEntry)>) -> Cassette {
+        let mut cassette = self.cassette.clone();
+        cassette.entries.extend(entries);
+        cassette
+    }
+
+    fn observation(&self) -> Observation {
+        let provider = CassetteReplayTransport::new(self.cassette.clone()).as_alloy_provider();
+        get_runtime()
+            .block_on(Observation::acquire(&AlloyObservationProvider::new(
+                provider,
+            )))
+            .expect("the arm's ledger states the head pair")
+    }
+
+    fn anchor(&self, number: u64) -> ChainAnchor {
+        let provider = CassetteReplayTransport::new(self.cassette.clone()).as_alloy_provider();
+        get_runtime()
+            .block_on(resolve_anchor_at(&provider, number))
+            .unwrap_or_else(|error| panic!("the arm's ledger serves block {number}: {error}"))
+    }
+
+    fn erased(&self) -> Arc<dyn Provider<Ethereum>> {
+        self.provider_over(Vec::new())
+    }
+
+    /// The erased provider over the arm's ledger with `entries` stated over it.
+    fn provider_over(&self, entries: Vec<(String, CassetteEntry)>) -> Arc<dyn Provider<Ethereum>> {
+        CassetteReplayTransport::new(self.ledger(entries))
+            .as_alloy_provider()
+            .provider_arc()
+    }
+
+    /// Every stored position row's `(table, id, balance)`, ordered: the relational
+    /// state a block's apply moves.
+    fn position_snapshot(&self) -> Vec<(String, i64, String)> {
+        let conn = self.db.lock();
+        let mut rows = Vec::new();
+        for table in ["aave_v3_collateral_positions", "aave_v3_debt_positions"] {
+            let mut statement = conn
+                .prepare(&format!("SELECT id, balance FROM {table} ORDER BY id"))
+                .unwrap();
+            let held: Vec<(i64, String)> = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            for (id, balance) in held {
+                rows.push((table.to_string(), id, balance));
+            }
+        }
+        rows
+    }
+
+    /// The registry record's committed cursor for this market.
+    fn registry_cursor(&self) -> Option<i64> {
+        let key = ProjectionId::aave_market(&self.path, MARKET_ID)
+            .unwrap()
+            .key();
+        self.db
+            .lock()
+            .query_row(
+                "SELECT cursor FROM updater_run_registry WHERE projection_key = ?1",
+                rusqlite::params![key],
+                |row| row.get(0),
+            )
+            .ok()
+            .flatten()
+    }
+
+    /// The stored continuous branch cursor's `(block_number, block_hash)` pair.
+    fn branch_cursor(&self) -> Option<(i64, String)> {
+        self.db
+            .lock()
+            .query_row(
+                "SELECT block_number, block_hash FROM aave_v3_continuous_cursor \
+                 WHERE market_id = ?1",
+                rusqlite::params![MARKET_ID],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok()
+    }
+
+    /// The market's committed numeric stamp.
+    fn stamp(&self) -> Option<i64> {
+        self.db
+            .lock()
+            .query_row(
+                "SELECT last_update_block FROM aave_v3_markets WHERE id = ?1",
+                rusqlite::params![MARKET_ID],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn count(&self, table: &str, market_scoped: bool) -> i64 {
+        let conn = self.db.lock();
+        let sql = if market_scoped {
+            format!("SELECT COUNT(*) FROM {table} WHERE market_id = ?1")
+        } else {
+            format!("SELECT COUNT(*) FROM {table}")
+        };
+        conn.query_row(&sql, rusqlite::params![MARKET_ID], |row| row.get(0))
+            .unwrap()
+    }
+}
+
+/// What one continuous session applied.
+#[derive(Debug)]
+struct Session {
+    deltas: Vec<CanonicalDelta>,
+    progress: Vec<AaveChunkProgress>,
+    terminal: Option<ChainAnchor>,
+}
+
+/// One continuous session over an already-stated arm: the startup classification
+/// the market's stored state admits, the journal-free catch-up to its baseline
+/// when it needs one, and one block at a time through the engine. `between`
+/// states facts between blocks, before the next block's transaction.
+fn continuous_session(
+    arm: &ContinuousArm,
+    fixture: Fixture,
+    range: RangeInclusive<u64>,
+    cadence: u64,
+    verify: VerifyPolicy,
+    between: impl FnMut(&rusqlite::Connection, u64),
+) -> Result<Session, RunError> {
+    continuous_session_over(arm, fixture, range, cadence, verify, arm.erased(), between)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    clippy::panic_in_result_fn,
+    clippy::needless_pass_by_value
+)]
+fn continuous_session_over(
+    arm: &ContinuousArm,
+    fixture: Fixture,
+    range: RangeInclusive<u64>,
+    cadence: u64,
+    verify: VerifyPolicy,
+    provider: Arc<dyn Provider<Ethereum>>,
+    mut between: impl FnMut(&rusqlite::Connection, u64),
+) -> Result<Session, RunError> {
+    let handle = AaveUpdaterDb::borrow_fixture(&arm.db);
+    let sink = Arc::new(Collector::default());
+    let registry = RunRegistry::new(&arm.path).unwrap();
+    let projection = ProjectionId::aave_market(&arm.path, MARKET_ID).unwrap();
+    let guard = ProjectionWriterGuard::acquire(&arm.path, &[projection]).unwrap();
+    let starting = StartingWriter::acquire(
+        &handle,
+        &registry,
+        guard,
+        &RunStart {
+            mode: Mode::Continuous,
+            target_spec: Some("finalized".to_string()),
+            family: Some("aave".to_string()),
+            pending_action_resolved: false,
+            now_ms: RUN_NOW_MS,
+        },
+    )
+    .unwrap_or_else(|error| panic!("{}: the arm admits its run: {error}", fixture.id()));
+    let observation = arm.observation();
+    let baseline = fixture.span().0 - 1;
+    let finalized = arm.anchor(baseline);
+    let startup = StartupObservation::new(observation, finalized, ResumeVerdict::Canonical)
+        .expect("the finalized anchor is the watermark's own block");
+    let writer = match starting
+        .start(startup, RUN_NOW_MS)
+        .unwrap_or_else(|refusal| {
+            panic!(
+                "{}: the arm classifies its run: {}",
+                fixture.id(),
+                refusal.error()
+            )
+        }) {
+        StartupOutcome::CatchUp(writer) => {
+            run_aave_catch_up(
+                &handle,
+                writer,
+                CatchUpSpec {
+                    chunk_size: 1,
+                    max_block_range: 10_000,
+                    max_chunks: None,
+                    verify: VerifyPolicy::default(),
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    progress: Arc::new(NoProgress),
+                    provider: Arc::clone(&provider),
+                    now_ms: RUN_NOW_MS,
+                },
+            )
+            .unwrap_or_else(|refusal| {
+                panic!(
+                    "{}: the arm reaches its baseline: {}",
+                    fixture.id(),
+                    refusal.error()
+                )
+            })
+            .writer
+        }
+        StartupOutcome::Continuous(writer) => writer,
+        StartupOutcome::Stopped(stop) => {
+            panic!(
+                "{}: the arm's stored state classifies: {stop:?}",
+                fixture.id()
+            )
+        }
+    };
+    let mut engine = get_runtime()
+        .block_on(ContinuousBlockEngine::new(
+            &handle,
+            writer,
+            ContinuousEngineSpec {
+                max_block_range: 10_000,
+                verify,
+                cadence: CheckpointCadence::every(cadence).expect("a nonzero cadence"),
+                progress: sink.clone(),
+                provider: Arc::clone(&provider),
+                now_ms: RUN_NOW_MS,
+            },
+        ))
+        .unwrap_or_else(|error| panic!("{}: the arm opens its engine: {error}", fixture.id()));
+    let mut deltas: Vec<CanonicalDelta> = Vec::new();
+    let mut terminal = None;
+    for number in range {
+        between(&arm.db.lock(), number);
+        let anchor = arm.anchor(number);
+        let report = get_runtime()
+            .block_on(engine.process_block(anchor, observation))
+            .inspect_err(|_error| {
+                let _ = (fixture.id(), number);
+            })?;
+        deltas.extend(report.deltas);
+        terminal = Some(anchor);
+    }
+    engine
+        .finish(
+            degenbot_db::sync::StopReason::AdministrativeStop,
+            RUN_NOW_MS,
+        )
+        .unwrap_or_else(|error| {
+            panic!(
+                "{}: the arm records its terminal outcome: {error}",
+                fixture.id()
+            )
+        });
+    Ok(Session {
+        deltas,
+        progress: sink.take(),
+        terminal,
+    })
+}
+
+/// The clock every continuous arm states its registry writes against.
+const RUN_NOW_MS: i64 = 1_000;
+
+fn arm_span(fixture: Fixture) -> RangeInclusive<u64> {
+    let (from, to) = fixture.span();
+    from..=to
+}
+
+#[test]
+fn the_continuous_engine_settles_the_same_deltas_and_relations_as_the_backfill() {
+    for fixture in [Fixture::Update, Fixture::Config] {
+        let dir = TempDir::new().unwrap();
+        let forward = forward_several_chunks(dir.path(), fixture, 1);
+        let arm = ContinuousArm::new(dir.path(), fixture, "continuous-several");
+        let session = continuous_session(
+            &arm,
+            fixture,
+            arm_span(fixture),
+            CONTINUOUS_CADENCE,
+            VerifyPolicy::default(),
+            |_, _| {},
+        )
+        .unwrap_or_else(|error| panic!("{}: the continuous span commits: {error}", fixture.id()));
+
+        assert!(
+            forward.report.chunks_committed > 1,
+            "{}: the forward arm commits the span in several chunks",
+            fixture.id()
+        );
+        assert_eq!(
+            session.progress.len(),
+            usize::try_from(fixture.span().1 - fixture.span().0 + 1).unwrap(),
+            "{}: the continuous arm commits one frame per block",
+            fixture.id()
+        );
+        assert_eq!(
+            session.deltas.len(),
+            forward.landing.deltas.len(),
+            "{}: the same chain facts reduce to the same deltas",
+            fixture.id()
+        );
+        compare_streams(&forward.landing.deltas, &session.deltas)
+            .unwrap_or_else(|mismatch| panic!("{}: {mismatch}", fixture.id()));
+
+        let encoded: Vec<String> = session.deltas.iter().map(CanonicalDelta::encode).collect();
+        assert_eq!(
+            format!("{}.", encoded.join("\n")) + "\n",
+            forward.landing.stream,
+            "{}: the two capabilities encode one byte-identical delta stream",
+            fixture.id()
+        );
+
+        let terminal = session
+            .terminal
+            .unwrap_or_else(|| panic!("{}: the arm commits its span", fixture.id()));
+        let continuous_oracle = natural_key_oracle(&arm.db, fixture, terminal);
+        assert_eq!(
+            continuous_oracle,
+            forward.landing.oracle,
+            "{}: one natural-key relational landing, with the market stamp carried beside it",
+            fixture.id()
+        );
+        assert_eq!(
+            continuous_oracle.market.last_update_block,
+            Some(i64::try_from(fixture.span().1).unwrap()),
+            "{}: the continuous run advances the market stamp to the span end",
+            fixture.id()
+        );
+        assert_eq!(
+            arm.count("aave_v3_continuous_frames", true),
+            i64::try_from(fixture.span().1 - fixture.span().0 + 1).unwrap(),
+            "{}: one frame per block, empty blocks included",
+            fixture.id()
+        );
+        assert_eq!(
+            arm.count("aave_v3_continuous_checkpoints", true),
+            i64::try_from(
+                (fixture.span().0..=fixture.span().1)
+                    .filter(|number| number % CONTINUOUS_CADENCE == 0)
+                    .count()
+                    .saturating_add(1)
+            )
+            .unwrap(),
+            "{}: the baseline's checkpoint plus one per cadence boundary",
+            fixture.id()
+        );
+    }
+}
+
+#[test]
+fn the_continuous_engine_matches_the_one_chunk_backfill_on_a_single_block_span() {
+    let fixture = Fixture::FirstMint;
+    let dir = TempDir::new().unwrap();
+    let forward = forward_several_chunks(dir.path(), fixture, 1);
+    let arm = ContinuousArm::new(dir.path(), fixture, "continuous-one-block");
+    let session = continuous_session(
+        &arm,
+        fixture,
+        arm_span(fixture),
+        1,
+        VerifyPolicy::default(),
+        |_, _| {},
+    )
+    .unwrap_or_else(|error| panic!("the single-block span commits: {error}"));
+
+    assert_eq!(forward.report.chunks_committed, 1);
+    assert_eq!(session.progress.len(), 1);
+    compare_streams(&forward.landing.deltas, &session.deltas)
+        .unwrap_or_else(|mismatch| panic!("{mismatch}"));
+    let terminal = session.terminal.expect("the arm commits its block");
+    assert_eq!(
+        natural_key_oracle(&arm.db, fixture, terminal),
+        forward.landing.oracle,
+        "the single block lands the same relations through either capability"
+    );
+
+    // The block's checkpoint streams the rows the apply wrote, after the
+    // zero-balance cleanup, at the block's own anchor.
+    let (payload, height, hash) = {
+        let conn = arm.db.lock();
+        conn.query_row(
+            "SELECT checkpoint_payload, block_number, block_hash \
+             FROM aave_v3_continuous_checkpoints WHERE market_id = ?1 \
+             ORDER BY block_number DESC LIMIT 1",
+            rusqlite::params![MARKET_ID],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(height, i64::try_from(fixture.span().1).unwrap());
+    assert_eq!(hash, hex_of(*terminal.hash()));
+    let document: Value = serde_json::from_str(&payload).expect("a checkpoint payload is JSON");
+    let tables = document["tables"]
+        .as_array()
+        .expect("a checkpoint payload carries its tables");
+    for (name, count_sql) in [
+        (
+            "aave_v3_users",
+            "SELECT COUNT(*) FROM aave_v3_users WHERE market_id = ?1",
+        ),
+        (
+            "aave_v3_collateral_positions",
+            "SELECT COUNT(*) FROM aave_v3_collateral_positions WHERE user_id IN \
+             (SELECT id FROM aave_v3_users WHERE market_id = ?1)",
+        ),
+        (
+            "aave_v3_debt_positions",
+            "SELECT COUNT(*) FROM aave_v3_debt_positions WHERE user_id IN \
+             (SELECT id FROM aave_v3_users WHERE market_id = ?1)",
+        ),
+    ] {
+        let table = tables
+            .iter()
+            .find(|table| table["table"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("the checkpoint covers {name}"));
+        let captured = table["rows"]
+            .as_array()
+            .expect("a table states its rows")
+            .len();
+        let stored: i64 = arm
+            .db
+            .lock()
+            .query_row(count_sql, rusqlite::params![MARKET_ID], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            i64::try_from(captured).unwrap(),
+            stored,
+            "the checkpoint at the block's anchor carried the market's {name} rows \
+             after the apply and the zero-balance cleanup"
+        );
+    }
+}
+
+#[test]
+fn a_reopened_continuous_run_lands_the_same_span() {
+    let fixture = Fixture::Update;
+    let (from, to) = fixture.span();
+    let dir = TempDir::new().unwrap();
+
+    let whole = ContinuousArm::new(dir.path(), fixture, "continuous-whole");
+    let single = continuous_session(
+        &whole,
+        fixture,
+        from..=to,
+        CONTINUOUS_CADENCE,
+        VerifyPolicy::default(),
+        |_, _| {},
+    )
+    .unwrap_or_else(|error| panic!("the single-session span commits: {error}"));
+
+    let split = ContinuousArm::new(dir.path(), fixture, "continuous-split");
+    let mid = from + (to - from) / 2;
+    let first = continuous_session(
+        &split,
+        fixture,
+        from..=mid,
+        CONTINUOUS_CADENCE,
+        VerifyPolicy::default(),
+        |_, _| {},
+    )
+    .unwrap_or_else(|error| panic!("the first session commits its half: {error}"));
+    let second = continuous_session(
+        &split,
+        fixture,
+        mid + 1..=to,
+        CONTINUOUS_CADENCE,
+        VerifyPolicy::default(),
+        |_, _| {},
+    )
+    .unwrap_or_else(|error| panic!("the reopened session resumes the branch: {error}"));
+
+    let mut deltas = first.deltas;
+    deltas.extend(second.deltas);
+    assert_eq!(
+        deltas.len(),
+        single.deltas.len(),
+        "a reopened run applies the same deltas"
+    );
+    compare_streams(&single.deltas, &deltas)
+        .unwrap_or_else(|mismatch| panic!("reopened: {mismatch}"));
+    let terminal = second
+        .terminal
+        .expect("the reopened session commits its half");
+    assert_eq!(
+        natural_key_oracle(&split.db, fixture, terminal),
+        natural_key_oracle(
+            &whole.db,
+            fixture,
+            single
+                .terminal
+                .expect("the single session commits its span"),
+        ),
+        "a reopened run lands the same relations as one uninterrupted session"
+    );
+}
+
+#[test]
+fn a_coarser_forward_decomposition_lands_the_same_natural_relations() {
+    for fixture in [Fixture::Update, Fixture::Config] {
+        let dir = TempDir::new().unwrap();
+        let coarse = forward_several_chunks(dir.path(), fixture, 2);
+        assert!(
+            coarse.report.chunks_committed > 1,
+            "{}: the coarse arm commits several chunks",
+            fixture.id()
+        );
+        let arm = ContinuousArm::new(dir.path(), fixture, "continuous-coarse");
+        let session = continuous_session(
+            &arm,
+            fixture,
+            arm_span(fixture),
+            CONTINUOUS_CADENCE,
+            VerifyPolicy::default(),
+            |_, _| {},
+        )
+        .unwrap_or_else(|error| {
+            panic!("{}: the block-by-block span commits: {error}", fixture.id())
+        });
+        let terminal = session
+            .terminal
+            .unwrap_or_else(|| panic!("{}: the arm commits its span", fixture.id()));
+        assert_eq!(
+            natural_key_oracle(&arm.db, fixture, terminal),
+            coarse.landing.oracle,
+            "{}: the natural-key relational landing is independent of the commit geometry",
+            fixture.id()
+        );
+    }
+}
+
+#[test]
+fn a_capture_failure_rolls_the_whole_block_back() {
+    let fixture = Fixture::FirstMint;
+    let (from, to) = fixture.span();
+    let dir = TempDir::new().unwrap();
+
+    let clean = ContinuousArm::new(dir.path(), fixture, "capture-clean");
+    let clean_session = continuous_session(
+        &clean,
+        fixture,
+        from..=to,
+        1,
+        VerifyPolicy::default(),
+        |_, _| {},
+    )
+    .unwrap_or_else(|error| panic!("the clean block commits: {error}"));
+    assert_eq!(
+        clean_session
+            .terminal
+            .expect("the clean arm commits")
+            .number(),
+        to
+    );
+    let users_written = clean.count("aave_v3_users", true);
+    assert!(users_written > 0, "the block creates a user row");
+
+    let arm = ContinuousArm::new(dir.path(), fixture, "capture-failure");
+    assert_eq!(arm.count("aave_v3_users", true), 0);
+    let error = continuous_session(
+        &arm,
+        fixture,
+        from..=to,
+        1,
+        VerifyPolicy::default(),
+        |conn, number| {
+            if number != to {
+                return;
+            }
+            let changed = conn
+                .execute(
+                    "UPDATE aave_v3_markets SET active = 1.5 WHERE id = ?1",
+                    rusqlite::params![MARKET_ID],
+                )
+                .unwrap();
+            assert_eq!(changed, 1, "the arm states a cell the codec cannot encode");
+        },
+    )
+    .expect_err("a checkpoint the codec cannot encode refuses the block");
+    assert!(
+        matches!(error, RunError::ContinuousCheckpoint(_)),
+        "the refusal is the capture's own: {error}"
+    );
+
+    let balances = |arm: &ContinuousArm| -> Vec<String> {
+        let conn = arm.db.lock();
+        let mut stored = Vec::new();
+        for sql in [
+            "SELECT c.balance FROM aave_v3_collateral_positions c \
+             JOIN aave_v3_users u ON u.id = c.user_id WHERE u.market_id = ?1",
+            "SELECT d.balance FROM aave_v3_debt_positions d \
+             JOIN aave_v3_users u ON u.id = d.user_id WHERE u.market_id = ?1",
+        ] {
+            let mut statement = conn.prepare(sql).unwrap();
+            let rows: Vec<String> = statement
+                .query_map(rusqlite::params![MARKET_ID], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            stored.extend(rows);
+        }
+        stored
+    };
+    assert!(
+        balances(&clean).iter().any(|balance| balance != "0"),
+        "the block's own apply moves a balance"
+    );
+    assert!(
+        balances(&arm).iter().all(|balance| balance == "0"),
+        "the balances the refused block's apply wrote rolled back with its capture: {:?}",
+        balances(&arm)
+    );
+    assert_eq!(arm.count("aave_v3_continuous_frames", true), 0);
+    assert_eq!(arm.count("aave_v3_continuous_deltas", true), 0);
+    assert_eq!(
+        arm.count("aave_v3_continuous_checkpoints", true),
+        1,
+        "only the baseline's checkpoint is retained"
+    );
+    assert_eq!(arm.stamp(), Some(i64::try_from(from - 1).unwrap()));
+    assert_eq!(
+        arm.branch_cursor(),
+        Some((
+            i64::try_from(from - 1).unwrap(),
+            hex_of(*arm.anchor(from - 1).hash())
+        ))
+    );
+}
+
+/// One stored position the touched gate compares, with the chain answers the
+/// committed corpus does not carry for these spans.
+struct TouchedRow {
+    token: alloy::primitives::Address,
+    user: alloy::primitives::Address,
+    balance: String,
+    last_index: String,
+}
+
+/// The market's stored positions, as the ledger's truth answers state them.
+fn stored_positions(arm: &ContinuousArm) -> Vec<TouchedRow> {
+    let conn = arm.db.lock();
+    let mut rows = Vec::new();
+    for (table, token_column) in [
+        ("aave_v3_collateral_positions", "a_token_id"),
+        ("aave_v3_debt_positions", "v_token_id"),
+    ] {
+        let mut statement = conn
+            .prepare(&format!(
+                "SELECT t.address, u.address, p.balance, p.last_index \
+                 FROM {table} p \
+                 JOIN aave_v3_users u ON u.id = p.user_id \
+                 JOIN aave_v3_assets a ON a.id = p.asset_id \
+                 JOIN erc20_tokens t ON t.id = a.{token_column} \
+                 WHERE u.market_id = ?1"
+            ))
+            .unwrap();
+        let held: Vec<(String, String, String, String)> = statement
+            .query_map(rusqlite::params![MARKET_ID], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for (token, user, balance, last_index) in held {
+            rows.push(TouchedRow {
+                token: token.parse().expect("a stored token address parses"),
+                user: user.parse().expect("a stored user address parses"),
+                balance,
+                last_index,
+            });
+        }
+    }
+    rows
+}
+
+/// The market's users and every reserve leg's token, in the order the ledger
+/// states them: the address pairs a touched gate can ask about.
+fn market_legs(
+    arm: &ContinuousArm,
+) -> (
+    Vec<alloy::primitives::Address>,
+    Vec<(alloy::primitives::Address, String)>,
+) {
+    let conn = arm.db.lock();
+    let mut users = Vec::new();
+    let mut tokens = Vec::new();
+    let mut statement = conn
+        .prepare("SELECT address FROM aave_v3_users WHERE market_id = ?1 ORDER BY address")
+        .unwrap();
+    for address in statement
+        .query_map(rusqlite::params![MARKET_ID], |row| row.get::<_, String>(0))
+        .unwrap()
+    {
+        users.push(
+            address
+                .unwrap()
+                .parse()
+                .expect("a stored user address parses"),
+        );
+    }
+    let mut statement = conn
+        .prepare(
+            "SELECT t.address, a.liquidity_index FROM aave_v3_assets a \
+             JOIN erc20_tokens t ON t.id = a.a_token_id WHERE a.market_id = ?1 \
+             UNION SELECT t.address, a.borrow_index FROM aave_v3_assets a \
+             JOIN erc20_tokens t ON t.id = a.v_token_id WHERE a.market_id = ?1 \
+             ORDER BY 1",
+        )
+        .unwrap();
+    for address in statement
+        .query_map(rusqlite::params![MARKET_ID], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+    {
+        let (token, index) = address.unwrap();
+        tokens.push((token.parse().expect("a stored token address parses"), index));
+    }
+    (users, tokens)
+}
+
+/// The verification answers one block's touched gate issues at its own anchor:
+/// one word per `scaledBalanceOf`/`getPreviousIndex` call and one code answer per
+/// token, all hash-pinned at `anchor`. A leg the market holds answers with its
+/// stored word; a leg it no longer holds answers zero, which is the chain's own
+/// reading for a position no delta leaves behind.
+fn truth_entries(
+    rows: &[TouchedRow],
+    users: &[alloy::primitives::Address],
+    tokens: &[(alloy::primitives::Address, String)],
+    anchor: ChainAnchor,
+    lie: Option<&str>,
+) -> Vec<(String, CassetteEntry)> {
+    let block_id = json!({
+        "blockHash": hex_of(*anchor.hash()),
+        "requireCanonical": true,
+    });
+    let word = |decimal: &str| -> String {
+        format!(
+            "0x{:064x}",
+            alloy::primitives::U256::from_str_radix(decimal, 10)
+                .expect("a stored balance or index is a decimal word")
+        )
+    };
+    let mut entries = Vec::new();
+    let zero = "0".to_string();
+    for (token, reserve_index) in tokens {
+        for user in users {
+            let held = rows
+                .iter()
+                .find(|row| row.token == *token && row.user == *user);
+            for (signature, value) in [
+                (
+                    "scaledBalanceOf(address)",
+                    lie.unwrap_or_else(|| held.map_or(&zero, |row| &row.balance)),
+                ),
+                (
+                    "getPreviousIndex(address)",
+                    held.map_or(reserve_index, |row| &row.last_index),
+                ),
+            ] {
+                let hashed = alloy::primitives::keccak256(signature.as_bytes());
+                let data = format!(
+                    "0x{}{:024x}{:040x}",
+                    alloy::hex::encode(&hashed[..4]),
+                    0,
+                    alloy::primitives::U256::from_be_slice(user.as_slice())
+                );
+                let params = json!([
+                    {
+                        "data": data,
+                        "to": alloy::hex::encode_prefixed(*token),
+                    },
+                    block_id.clone(),
+                ]);
+                let response = CassetteResponse::Success {
+                    result: json!(word(value)),
+                };
+                entries.push((
+                    entry_key("eth_call", &params),
+                    CassetteEntry {
+                        digest: entry_digest(&response),
+                        response,
+                    },
+                ));
+            }
+        }
+        let params = json!([alloy::hex::encode_prefixed(*token), block_id.clone()]);
+        let response = CassetteResponse::Success {
+            result: json!("0x60806040"),
+        };
+        entries.push((
+            entry_key("eth_getCode", &params),
+            CassetteEntry {
+                digest: entry_digest(&response),
+                response,
+            },
+        ));
+    }
+    entries
+}
+
+#[test]
+#[expect(clippy::too_many_lines)]
+fn a_continuous_block_refuses_and_keeps_its_branch_when_its_touched_rows_diverge() {
+    let fixture = Fixture::Update;
+    let (from, to) = fixture.span();
+    let dir = TempDir::new().unwrap();
+
+    let learned = ContinuousArm::new(dir.path(), fixture, "verify-learned");
+    let learned_session = continuous_session(
+        &learned,
+        fixture,
+        from..=to,
+        CONTINUOUS_CADENCE,
+        VerifyPolicy::default(),
+        |_, _| {},
+    )
+    .unwrap_or_else(|error| panic!("the learned span commits: {error}"));
+    let mut first_touch: Vec<(u64, alloy::primitives::Address)> = Vec::new();
+    let mut repeated = None;
+    for progress in &learned_session.progress {
+        for user in &progress.touched_user_addresses {
+            if first_touch.iter().any(|(_, earlier)| earlier == user) {
+                repeated = Some(progress.chunk_end);
+                break;
+            }
+        }
+        if repeated.is_some() {
+            break;
+        }
+        for user in &progress.touched_user_addresses {
+            first_touch.push((progress.chunk_end, *user));
+        }
+    }
+    let block = repeated.expect("a user the span touches twice has a stored row");
+    let applied_before = learned_session
+        .progress
+        .iter()
+        .filter(|progress| progress.chunk_end < block)
+        .map(|progress| progress.events_applied)
+        .sum::<usize>();
+    let captured_before = learned_session
+        .progress
+        .iter()
+        .filter(|progress| {
+            progress.chunk_end < block && progress.chunk_end % CONTINUOUS_CADENCE == 0
+        })
+        .count();
+
+    // The state the gate compares against: the rows the block's own apply
+    // settles, read back from the market that ran through it.
+    let truth = ContinuousArm::new(dir.path(), fixture, "verify-truth");
+    continuous_session(
+        &truth,
+        fixture,
+        from..=block,
+        CONTINUOUS_CADENCE,
+        VerifyPolicy::default(),
+        |_, _| {},
+    )
+    .unwrap_or_else(|error| panic!("the truth arm commits its span: {error}"));
+    let rows = stored_positions(&truth);
+    assert!(!rows.is_empty(), "the market holds positions to compare");
+    // Every position leg a touched gate can compare at this anchor: the pairs the
+    // market holds (answers read back from the arm that ran through the block) and
+    // the reserve legs it no longer holds, whose chain word is zero.
+    let (users, tokens) = market_legs(&truth);
+    let honest = truth_entries(&rows, &users, &tokens, truth.anchor(block), None);
+    // The same legs, with one word the chain cannot state: the comparison the
+    // gate runs is a real one, and this is a value the block's own apply will not
+    // reproduce.
+    let lying = truth_entries(
+        &rows,
+        &users,
+        &tokens,
+        truth.anchor(block),
+        Some("1000000000000000000000000000"),
+    );
+    assert_ne!(honest, lying, "the lying ledger states different words");
+
+    let arm = ContinuousArm::new(dir.path(), fixture, "verify-diverging");
+    continuous_session(
+        &arm,
+        fixture,
+        from..=block - 1,
+        CONTINUOUS_CADENCE,
+        VerifyPolicy::default(),
+        |_, _| {},
+    )
+    .unwrap_or_else(|error| panic!("the divergent arm reaches the block: {error}"));
+    let rows_before = arm.position_snapshot();
+    let registry_before = arm.registry_cursor();
+    let error = continuous_session_over(
+        &arm,
+        fixture,
+        block..=block,
+        CONTINUOUS_CADENCE,
+        VerifyPolicy {
+            verify_chunk: true,
+            ..VerifyPolicy::default()
+        },
+        arm.provider_over(lying),
+        |_, _| {},
+    )
+    .expect_err("a touched row the chain contradicts refuses the block");
+    assert!(
+        matches!(error, RunError::Verification { .. }),
+        "the refusal is the touched gate's own divergence: {error}"
+    );
+
+    let refused_at = i64::try_from(block - 1).unwrap();
+    assert_eq!(
+        arm.branch_cursor(),
+        Some((refused_at, hex_of(*arm.anchor(block - 1).hash()))),
+        "the refused block leaves the branch where it was"
+    );
+    assert_eq!(arm.stamp(), Some(refused_at));
+    assert_eq!(
+        arm.count("aave_v3_continuous_frames", true),
+        i64::try_from(block - from).unwrap(),
+        "a refused block appends no frame"
+    );
+    assert_eq!(
+        arm.count("aave_v3_continuous_deltas", true),
+        i64::try_from(applied_before).unwrap(),
+        "a refused block appends no delta"
+    );
+    assert_eq!(
+        arm.count("aave_v3_continuous_checkpoints", true),
+        i64::try_from(1 + captured_before).unwrap(),
+        "a refused block captures no checkpoint"
+    );
+
+    let rows_after = arm.position_snapshot();
+    for held in &rows_before {
+        assert!(
+            rows_after.contains(held),
+            "the refused block rolled {held:?} back to its pre-block balance"
+        );
+    }
+    for added in rows_after.iter().filter(|row| !rows_before.contains(row)) {
+        assert_eq!(
+            added.2, "0",
+            "only an interned identity survives a refusal; no applied balance does: {added:?}"
+        );
+    }
+    assert_eq!(
+        arm.registry_cursor(),
+        registry_before,
+        "the run status the refused block would have mirrored did not move"
+    );
+    let retried = continuous_session_over(
+        &arm,
+        fixture,
+        block..=block,
+        CONTINUOUS_CADENCE,
+        VerifyPolicy {
+            verify_chunk: true,
+            ..VerifyPolicy::default()
+        },
+        arm.provider_over(honest),
+        |_, _| {},
+    )
+    .unwrap_or_else(|error| panic!("the corrected retry commits the same block: {error:?}"));
+    assert_eq!(
+        retried.terminal.expect("the retry commits").number(),
+        block,
+        "the retry extends the branch the refusal preserved"
+    );
+}

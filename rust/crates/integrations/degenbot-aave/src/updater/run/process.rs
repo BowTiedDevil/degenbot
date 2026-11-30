@@ -10,7 +10,10 @@ use alloy::primitives::{Address, B256};
 use alloy::rpc::types::Log;
 use degenbot_core::canonical_head::{ChainAnchor, TxRef};
 use degenbot_core::updater_telemetry::{UpdaterKind, UpdaterStage};
-use degenbot_db::sync::{AaveChunkApply, BackfillPreparationError, BackfillWriter};
+use degenbot_db::sync::{
+    AaveChunkApply, AavePreparationTx, BackfillPreparationError, BackfillWriter, CatchUpWriter,
+    ContinuousWriter,
+};
 use degenbot_db::{AaveUpdaterDb, DbError};
 use degenbot_rpc::chain_evidence::BlockReads;
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
@@ -272,6 +275,49 @@ pub(super) struct PreparedChunk {
     pub(super) endpoints_dirty: bool,
 }
 
+/// The preparation window every writer kind the chunk pipeline drives states:
+/// one short synchronous transaction over that writer's own exact claim, opened
+/// and committed around the chunk's relational read position.
+///
+/// A chunk's read side needs a relational starting point — the seed, which also
+/// interns the identities resolution may name — and the rows its pre-commit
+/// comparisons judge, while no transaction may span the chain reads beside them.
+/// Each writer kind states that window itself, so the stage below is written once
+/// and every driver reaches it through this seam.
+pub(super) trait ChunkPreparation {
+    fn prepare<T, E>(
+        &mut self,
+        prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
+    ) -> Result<T, BackfillPreparationError<E>>;
+}
+
+impl ChunkPreparation for BackfillWriter<'_> {
+    fn prepare<T, E>(
+        &mut self,
+        prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
+    ) -> Result<T, BackfillPreparationError<E>> {
+        BackfillWriter::prepare(self, prepare)
+    }
+}
+
+impl ChunkPreparation for CatchUpWriter<'_> {
+    fn prepare<T, E>(
+        &mut self,
+        prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
+    ) -> Result<T, BackfillPreparationError<E>> {
+        CatchUpWriter::prepare(self, prepare)
+    }
+}
+
+impl ChunkPreparation for ContinuousWriter<'_> {
+    fn prepare<T, E>(
+        &mut self,
+        prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
+    ) -> Result<T, BackfillPreparationError<E>> {
+        ContinuousWriter::prepare(self, prepare)
+    }
+}
+
 /// The per-chunk inputs one read phase borrows: the run's injected provider and
 /// fetcher, the loop-carried fetch plan, and the chunk's own geometry.
 pub(super) struct ChunkStage<'a> {
@@ -332,9 +378,9 @@ impl ChunkStage<'_> {
     /// The fetch, log-identity, evidence, seed, dispatch, parse, and exact-read
     /// refusals the stages below report. Every one of them is raised before the
     /// chunk's write transaction opens, so no refusal can move a cursor.
-    pub(super) async fn prepare(
+    pub(super) async fn prepare<W: ChunkPreparation>(
         mut self,
-        writer: &mut BackfillWriter<'_>,
+        writer: &mut W,
     ) -> Result<PreparedChunk, RunError> {
         let provider = self.provider;
         let market_id = self.market_id;
@@ -424,9 +470,9 @@ impl ChunkStage<'_> {
     /// The reserve-fact acquisition's exact-read refusals (raised before the
     /// window opens), the seed's own read/intern/decode refusals, and the
     /// capability's coordination refusals.
-    async fn load_seed(
+    async fn load_seed<W: ChunkPreparation>(
         &self,
-        writer: &mut BackfillWriter<'_>,
+        writer: &mut W,
         resolver: &mut ChunkResolver,
         candidates: &[CandidateTransaction<'_>],
     ) -> Result<super::seed::ChunkSeed, RunError> {
@@ -584,9 +630,9 @@ impl ChunkStage<'_> {
     /// window is its own short writer transaction — never one stretched across
     /// the acquisition — and each is skipped entirely when its gate is off, so
     /// an empty chunk still opens none.
-    async fn acquire_truths(
+    async fn acquire_truths<W: ChunkPreparation>(
         &self,
-        writer: &mut BackfillWriter<'_>,
+        writer: &mut W,
         provider: &AlloyProvider,
         terminal: ChainAnchor,
         resolution: &ChunkResolution,

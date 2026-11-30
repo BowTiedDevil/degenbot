@@ -32,7 +32,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::updater::test_chain::{Answer, ScriptedChain, TagAnswer};
-use crate::updater::NoProgress;
+use crate::updater::{AaveChunkProgress, NoProgress};
 
 const MARKET_ID: i64 = 1;
 const CHAIN: i64 = 1;

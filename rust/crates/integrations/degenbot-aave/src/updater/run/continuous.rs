@@ -1,0 +1,661 @@
+//! The Aave continuous block engine and its journal-free catch-up (ADR-111
+//! D5/D6, ADR-112 D5/D7).
+//!
+//! [`ContinuousBlockEngine`] turns one observed block at a time into continuous
+//! progress: the lifecycle driver's round over the current branch, the shared
+//! chunk read phase over exactly `start = end = terminal.number()`, one
+//! [`BlockFrame`] carrying that block's canonical deltas, the relational apply
+//! with its pre-commit comparisons and zero-balance cleanup, and — when the
+//! checkpoint cadence selects the block — a checkpoint captured over the rows the
+//! apply just wrote. All of it lands in ONE [`ContinuousChunkTx`] transaction, so
+//! no reader sees a block's frame without the branch cursor that proves it.
+//!
+//! The engine owns its writer, its fetch plan, the endpoint-dirty state a
+//! committed replacement leaves behind, the run's verification policy, the
+//! checkpoint cadence, and the progress sink. It does NOT own the chain: the
+//! caller acquires the exact terminal anchor and the validated observation, so no
+//! block enters the engine that the caller has not evidence-bound.
+//!
+//! [`run_aave_catch_up`] is the journal-free phase that precedes it: the same
+//! forward chunk loop the backfill drives, over a [`CatchUpWriter`], to that
+//! writer's own finalized baseline, and then the baseline commit that mints the
+//! [`ContinuousWriter`] the engine takes. Catch-up writes no frame, delta,
+//! checkpoint, or branch row, and the run identity is the same on both sides of
+//! the baseline.
+
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use alloy::network::Ethereum;
+use alloy::primitives::B256;
+use alloy::providers::Provider;
+use degenbot_core::canonical_head::ChainAnchor;
+use degenbot_core::errors::ProviderError;
+use degenbot_core::runtime::get_runtime;
+use degenbot_db::read_session::Observation;
+use degenbot_db::sync::{
+    BlockFrame, BranchCursor, CanonicalDeltaEncoding, CanonicalRound, CatchUpWriter,
+    CheckpointMetadata, CheckpointRecord, ContinuousChunkEvidence, ContinuousWriter,
+    ObservationRound, StartedRun, StopReason, AAVE_MARKET_CHECKPOINT_VERSION,
+};
+use degenbot_db::{AaveUpdaterDb, DbError};
+use degenbot_rpc::chain_evidence::ChainEvidenceError;
+use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
+
+use super::fetch::build_fetch_spec;
+use super::forward::{commit_error, deployment_start, ForwardLoop, ForwardProgress};
+use super::process::{self, ChunkScope, ChunkStage, PreparedChunk};
+use super::{AaveChunkProgress, ProgressSink, RunError, VerifyPolicy};
+use crate::projection::{CanonicalDelta, DELTA_ENCODING_VERSION};
+
+#[cfg(test)]
+mod tests;
+
+/// The block cadence a continuous run captures a checkpoint at: every `blocks`
+/// blocks, counted on the chain's own heights.
+///
+/// The cadence is a nonzero width, so a run either captures at a regular interval
+/// or states a width of one and captures every block. It selects a block by
+/// height alone — an empty block is a position like any other and carries a
+/// checkpoint when the cadence lands on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointCadence(u64);
+
+impl CheckpointCadence {
+    /// The cadence that captures a checkpoint every `blocks` blocks.
+    ///
+    /// # Errors
+    ///
+    /// [`RunError::Provider`] with [`ProviderError::InvalidBlockRange`] for a
+    /// zero width, which selects no block at all.
+    pub const fn every(blocks: u64) -> Result<Self, RunError> {
+        if blocks == 0 {
+            return Err(RunError::Provider(ProviderError::InvalidBlockRange {
+                from: 1,
+                to: 0,
+            }));
+        }
+        Ok(Self(blocks))
+    }
+
+    /// The width this cadence counts in blocks.
+    #[must_use]
+    pub const fn blocks(self) -> u64 {
+        self.0
+    }
+
+    /// Whether the cadence selects the block at `number`.
+    #[must_use]
+    pub const fn selects(self, number: u64) -> bool {
+        number.is_multiple_of(self.0)
+    }
+}
+
+/// One checkpoint's identity: the exact anchor the captured row names, which is
+/// the block the frame states.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckpointIdentity {
+    height: u64,
+    hash: B256,
+}
+
+impl CheckpointIdentity {
+    /// The identity of the checkpoint `record` carries.
+    #[must_use]
+    pub fn of(record: &CheckpointRecord) -> Self {
+        let metadata = record.metadata();
+        Self {
+            height: metadata.height(),
+            hash: metadata.hash(),
+        }
+    }
+
+    /// The block the checkpoint captured.
+    #[must_use]
+    pub const fn height(self) -> u64 {
+        self.height
+    }
+
+    /// The block hash the checkpoint captured.
+    #[must_use]
+    pub const fn hash(self) -> B256 {
+        self.hash
+    }
+}
+
+/// Every knob a continuous block engine is parameterized by: the widest block
+/// range one log request may span, the run's verification policy, the checkpoint
+/// cadence, the progress sink, the injected provider, and the clock its registry
+/// writes are stated against.
+pub struct ContinuousEngineSpec {
+    /// The widest block range a single `eth_getLogs` request may span. Must be
+    /// non-zero.
+    pub max_block_range: u64,
+    /// The run's pre-commit verification policy. Its completion half never fires
+    /// here: an ordinary block is not a run's completion.
+    pub verify: VerifyPolicy,
+    /// The block cadence checkpoints are captured at.
+    pub cadence: CheckpointCadence,
+    /// The per-block progress sink.
+    pub progress: Arc<dyn ProgressSink>,
+    /// The injected provider (ADR-068 D5), in the erased shape the console and
+    /// cassette replay build.
+    pub provider: Arc<dyn Provider<Ethereum>>,
+    /// When the engine's acquisition happened, in Unix milliseconds.
+    pub now_ms: i64,
+}
+
+/// What one committed block reports: its exact deltas, the branch cursor it
+/// installed, the checkpoint it captured, and the progress it observed.
+#[derive(Debug)]
+pub struct ContinuousBlockReport {
+    pub chain_id: i64,
+    pub market_id: i64,
+    /// The block the chunk applied: its start and its terminal alike.
+    pub block: u64,
+    /// The canonical deltas the block applied, in emission order.
+    pub deltas: Vec<CanonicalDelta>,
+    /// The branch position the block's commit installed.
+    pub cursor: BranchCursor,
+    /// The checkpoint the block captured, when the cadence selected it.
+    pub checkpoint: Option<CheckpointIdentity>,
+    /// The block's own per-chunk numbers, as reported to the sink: an empty block
+    /// states zero deltas and its exact range end.
+    pub progress: AaveChunkProgress,
+}
+
+impl ContinuousBlockReport {
+    /// The number of canonical deltas the block applied.
+    #[must_use]
+    pub fn events_applied(&self) -> usize {
+        self.deltas.len()
+    }
+}
+
+/// One market's continuous block engine: the run's continuous writer, its fetch
+/// plan, the endpoint-dirty state, the verification policy, the checkpoint
+/// cadence, and the progress sink.
+///
+/// The engine borrows the caller's handle for the writer's whole life and takes
+/// its lock only inside each synchronous window, so no caller holds a connection,
+/// a transaction, or a fence across the block's chain reads.
+pub struct ContinuousBlockEngine<'a, 'db: 'a> {
+    db: &'a AaveUpdaterDb<'db>,
+    provider: Arc<AlloyProvider>,
+    fetcher: LogFetcher,
+    writer: ContinuousWriter<'db>,
+    /// The loop-carried fetch plan: refreshed in place from the committed rows
+    /// this block must fetch from.
+    fetch: crate::aave_fetch::AaveFetchSpec,
+    /// Whether the PREVIOUS block committed an endpoint replacement, whose apply
+    /// repointed the rows this block fetches from.
+    endpoints_dirty: bool,
+    verify: VerifyPolicy,
+    cadence: CheckpointCadence,
+    progress: Arc<dyn ProgressSink>,
+    chain: u64,
+    chain_id: i64,
+    market_id: i64,
+    now_ms: i64,
+    started: Instant,
+}
+
+impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
+    /// The engine over an already-proven continuous writer.
+    ///
+    /// The writer's own market and chain are the engine's, and the fetch plan is
+    /// the rows that market stores, so no identity is restated by the caller.
+    ///
+    /// # Errors
+    ///
+    /// A zero `max_block_range` ([`ProviderError::InvalidBlockRange`]), a chain
+    /// identifier the market row cannot state, the endpoint's own chain binding,
+    /// and the fetch plan's substrate read.
+    pub async fn new(
+        db: &'a AaveUpdaterDb<'db>,
+        writer: ContinuousWriter<'db>,
+        spec: ContinuousEngineSpec,
+    ) -> Result<Self, RunError> {
+        if spec.max_block_range == 0 {
+            return Err(RunError::Provider(ProviderError::InvalidBlockRange {
+                from: 1,
+                to: 0,
+            }));
+        }
+        let market_id = writer.market_id();
+        let chain = writer.cursor().chain_id();
+        let chain_id = i64::try_from(chain).map_err(|_| {
+            RunError::Db(DbError::Decode(format!(
+                "market {market_id} trades on chain {chain}, which is not a chain identifier"
+            )))
+        })?;
+        let provider = Arc::new(AlloyProvider::from_provider(Arc::clone(&spec.provider)));
+        provider.bind_to_chain(chain).await?;
+        let fetcher = LogFetcher::new(Arc::clone(&provider), spec.max_block_range);
+        let fetch = build_fetch_spec(db, market_id, chain_id)?.0;
+        Ok(Self {
+            db,
+            provider,
+            fetcher,
+            writer,
+            fetch,
+            endpoints_dirty: false,
+            verify: spec.verify,
+            cadence: spec.cadence,
+            progress: spec.progress,
+            chain,
+            chain_id,
+            market_id,
+            now_ms: spec.now_ms,
+            started: Instant::now(),
+        })
+    }
+
+    /// The exact branch position the next block extends.
+    #[must_use]
+    pub const fn branch(&self) -> BranchCursor {
+        self.writer.branch()
+    }
+
+    /// The committed run this engine advances.
+    #[must_use]
+    pub const fn run(&self) -> &StartedRun {
+        self.writer.run()
+    }
+
+    /// The engine's clock: the acquisition time advanced by the engine's own
+    /// elapsed time, so every registry write states a monotonic wall time.
+    fn now(&self) -> i64 {
+        let elapsed = i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX);
+        self.now_ms.saturating_add(elapsed)
+    }
+
+    /// Apply ONE observed block: advance the lifecycle driver, resolve and apply
+    /// exactly `start = end = terminal.number()`, append the frame with that
+    /// block's deltas, capture a checkpoint when the cadence selects the block,
+    /// and install the branch cursor — in one transaction.
+    ///
+    /// The block extends the branch the writer holds, so a block on any other
+    /// parent is refused before a transaction opens. A refusal anywhere in the
+    /// block leaves the branch cursor and every evidence row where they were, so a
+    /// retry extends the same branch; the round the block already applied may have
+    /// moved the run's lifecycle and observed head, and it moves nothing else.
+    ///
+    /// # Errors
+    ///
+    /// The typed round refusal, the run's own writer refusals, the chunk read
+    /// phase's fetch/evidence/seed/resolve/verification refusals, the recovery
+    /// evidence's disagreements, the checkpoint capture's refusal, and the apply's
+    /// own [`RunError`]s.
+    #[expect(clippy::too_many_lines)]
+    pub async fn process_block(
+        &mut self,
+        terminal: ChainAnchor,
+        observation: Observation,
+    ) -> Result<ContinuousBlockReport, RunError> {
+        self.require_chain(terminal)?;
+        let branch = self.writer.branch();
+        let number = terminal.number();
+
+        let cursor = i64::try_from(branch.height()).map_err(|_| {
+            RunError::Db(DbError::Decode(format!(
+                "market {} branch height {} is not a chain height",
+                self.market_id,
+                branch.height()
+            )))
+        })?;
+        let round = CanonicalRound::new(observation, cursor)?;
+        let round_outcome = self
+            .writer
+            .advance(ObservationRound::Canonical(round), self.now())?;
+        let lifecycle = self.writer.driver().lifecycle();
+        if round_outcome.is_terminal() || !self.writer.driver().admits_unit() {
+            return Err(RunError::Dormant { lifecycle });
+        }
+
+        let prepared = ChunkStage {
+            db: self.db,
+            provider: &self.provider,
+            fetcher: &self.fetcher,
+            spec: &mut self.fetch,
+            endpoints_dirty: self.endpoints_dirty,
+            chain_id: self.chain_id,
+            market_id: self.market_id,
+            start: number,
+            end: number,
+            terminal,
+            run_terminal: terminal,
+            fence_terminal: true,
+            is_final: false,
+            verify: self.verify,
+        }
+        .prepare(&mut self.writer)
+        .await?;
+        let PreparedChunk {
+            fetch_time,
+            mut resolution,
+            truths,
+            endpoints_dirty,
+        } = prepared;
+
+        let deltas: Vec<CanonicalDeltaEncoding> = resolution
+            .deltas
+            .iter()
+            .map(|delta| CanonicalDeltaEncoding::new(DELTA_ENCODING_VERSION, delta.encode()))
+            .collect::<Result<_, _>>()?;
+        let evidence = ContinuousChunkEvidence::new(
+            branch,
+            BlockFrame::new(self.market_id, terminal)?,
+            deltas,
+            None,
+            observation,
+        )?;
+        let metadata = CheckpointMetadata::new(
+            self.market_id,
+            number,
+            terminal.hash(),
+            AAVE_MARKET_CHECKPOINT_VERSION,
+        )?;
+
+        let market_id = self.market_id;
+        let chain_id = self.chain_id;
+        let sink = Arc::clone(&self.progress);
+        let cadence = self.cadence;
+        let now_ms = self.now();
+        let mut chunk_progress =
+            AaveChunkProgress::from_chunk(chain_id, market_id, number, number, fetch_time);
+        let mut applied: Option<(process::ChunkCoreReport, Option<CheckpointIdentity>)> = None;
+        let mut verify_time = Duration::ZERO;
+        let rpc_round_trips_at_open = degenbot_rpc::provider::rpc_round_trips();
+        let lock_started = Instant::now();
+        let outcome = self.writer.chunk(evidence)?.commit_capturing_with(
+            |chunk| {
+                let core = process::apply_journal_free_chunk(
+                    chunk,
+                    &mut resolution,
+                    &truths,
+                    ChunkScope {
+                        market_id,
+                        chain_id,
+                        start: number,
+                        end: number,
+                    },
+                    &mut verify_time,
+                )?;
+                let captured = if cadence.selects(number) {
+                    Some(chunk.capture_checkpoint(&metadata, branch)?)
+                } else {
+                    None
+                };
+                applied = Some((core, captured.as_ref().map(CheckpointIdentity::of)));
+                Ok(((), captured))
+            },
+            now_ms,
+        );
+        let lock_held = lock_started.elapsed();
+
+        let committed = match outcome {
+            Ok((committed, ())) => committed,
+            Err(error) => {
+                chunk_progress.verify_time = verify_time;
+                process::report_rolled_back_chunk(
+                    &mut chunk_progress,
+                    lock_held,
+                    rpc_round_trips_at_open,
+                    sink.as_ref(),
+                );
+                return Err(commit_error(error));
+            }
+        };
+        let (core, checkpoint) =
+            applied.ok_or_else(|| RunError::MissingApplyReport { block: number })?;
+        process::report_committed_chunk(
+            &mut chunk_progress,
+            &core,
+            false,
+            lock_held,
+            rpc_round_trips_at_open,
+            sink.as_ref(),
+        );
+        self.endpoints_dirty = endpoints_dirty;
+        Ok(ContinuousBlockReport {
+            chain_id,
+            market_id,
+            block: number,
+            deltas: core.deltas,
+            cursor: committed.branch(),
+            checkpoint,
+            progress: chunk_progress,
+        })
+    }
+
+    /// End this run at its block boundary: request the stop, record the terminal
+    /// outcome, and release the fence by consuming the engine.
+    ///
+    /// # Errors
+    ///
+    /// The lifecycle machine's refusal of the stop edge, and the writer's fence,
+    /// supersession, registry, and database refusals.
+    pub fn finish(
+        mut self,
+        reason: StopReason,
+        now_ms: i64,
+    ) -> Result<degenbot_db::sync::StopOutcome, RunError> {
+        let outcome = self.writer.request_stop(reason, now_ms)?;
+        if let Some(stop) = outcome.stop() {
+            return Ok(stop);
+        }
+        Ok(self.writer.finish(now_ms)?)
+    }
+
+    /// Refuse an anchor from another chain: an anchor is chain-local evidence.
+    fn require_chain(&self, anchor: ChainAnchor) -> Result<(), RunError> {
+        if anchor.chain_id() == self.chain {
+            return Ok(());
+        }
+        Err(RunError::TerminalAnchor(
+            ChainEvidenceError::CrossChainTerminal {
+                number: anchor.number(),
+                expected: self.chain,
+                served: anchor.chain_id(),
+            },
+        ))
+    }
+}
+
+/// Every knob one journal-free catch-up run is parameterized by: how to chunk the
+/// approach to the baseline, the verification policy, the cooperative cancel
+/// flag, the progress sink, the injected provider, and the clock.
+pub struct CatchUpSpec {
+    /// The chunk width in blocks. Must be non-zero.
+    pub chunk_size: u64,
+    /// The widest block range a single `eth_getLogs` request may span. Must be
+    /// non-zero.
+    pub max_block_range: u64,
+    /// Stop after committing this many chunks; `None` runs through the baseline.
+    pub max_chunks: Option<usize>,
+    /// The run's pre-commit verification policy.
+    pub verify: VerifyPolicy,
+    /// The cooperative cancel flag, checked at each chunk boundary.
+    pub cancel: Arc<AtomicBool>,
+    /// The per-chunk progress sink.
+    pub progress: Arc<dyn ProgressSink>,
+    /// The injected provider (ADR-068 D5).
+    pub provider: Arc<dyn Provider<Ethereum>>,
+    /// When the run's acquisition happened, in Unix milliseconds.
+    pub now_ms: i64,
+}
+
+/// What one catch-up run committed on its way to the baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CatchUpReport {
+    pub chain_id: i64,
+    pub market_id: i64,
+    /// The first block the catch-up processed.
+    pub from_block: u64,
+    /// The finalized block the baseline sits at.
+    pub to_block: u64,
+    /// The chunks this catch-up committed.
+    pub chunks_committed: usize,
+    /// The canonical deltas those chunks applied.
+    pub total_events_applied: usize,
+}
+
+/// One completed catch-up: the continuous writer its baseline minted, and the
+/// progress the forward chunks made.
+#[derive(Debug)]
+pub struct CatchUpBaseline<'db> {
+    pub writer: ContinuousWriter<'db>,
+    pub report: CatchUpReport,
+}
+
+/// A catch-up that did not reach its baseline: the refusal, and the catch-up
+/// writer that still holds the run's fence for a corrected retry or a recorded
+/// terminal outcome.
+#[derive(Debug)]
+pub struct CatchUpRefusal<'db> {
+    writer: Box<CatchUpWriter<'db>>,
+    error: RunError,
+}
+
+impl<'db> CatchUpRefusal<'db> {
+    fn new(writer: CatchUpWriter<'db>, error: RunError) -> Self {
+        Self {
+            writer: Box::new(writer),
+            error,
+        }
+    }
+
+    /// Why the catch-up could not reach its baseline.
+    #[must_use]
+    pub const fn error(&self) -> &RunError {
+        &self.error
+    }
+
+    /// The writer that still holds the run's fence, and the refusal.
+    #[must_use]
+    pub fn into_parts(self) -> (CatchUpWriter<'db>, RunError) {
+        (*self.writer, self.error)
+    }
+}
+
+/// Drive an already classified catch-up writer to its finalized baseline over the
+/// shared forward chunk loop, then commit the baseline and hand back the
+/// continuous writer it mints. The sync entry point: ONE `block_on` of the
+/// process-wide shared runtime.
+///
+/// # Errors
+///
+/// See [`run_aave_catch_up_driver`].
+#[expect(clippy::result_large_err)]
+pub fn run_aave_catch_up<'db>(
+    db: &'db AaveUpdaterDb<'db>,
+    writer: CatchUpWriter<'db>,
+    spec: CatchUpSpec,
+) -> Result<CatchUpBaseline<'db>, CatchUpRefusal<'db>> {
+    if spec.chunk_size == 0 || spec.max_block_range == 0 {
+        return Err(CatchUpRefusal::new(
+            writer,
+            RunError::Provider(ProviderError::InvalidBlockRange { from: 1, to: 0 }),
+        ));
+    }
+    get_runtime().block_on(run_aave_catch_up_driver(db, writer, spec))
+}
+
+/// The async body of [`run_aave_catch_up`].
+///
+/// # Errors
+///
+/// Every forward chunk refusal the shared loop reports, a cancelled run, and the
+/// baseline commit's own refusal, each handed back with the writer that still
+/// holds the run's fence.
+#[expect(clippy::result_large_err)]
+async fn run_aave_catch_up_driver<'db>(
+    db: &'db AaveUpdaterDb<'db>,
+    mut writer: CatchUpWriter<'db>,
+    spec: CatchUpSpec,
+) -> Result<CatchUpBaseline<'db>, CatchUpRefusal<'db>> {
+    let CatchUpSpec {
+        chunk_size,
+        max_block_range,
+        max_chunks,
+        verify,
+        cancel,
+        progress,
+        provider,
+        now_ms,
+    } = spec;
+    let market_id = writer.market_id();
+    let chain = writer.cursor().chain_id();
+    let Ok(chain_id) = i64::try_from(chain) else {
+        return Err(CatchUpRefusal::new(
+            writer,
+            RunError::Db(DbError::Decode(format!(
+                "market {market_id} trades on chain {chain}, which is not a chain identifier"
+            ))),
+        ));
+    };
+    let target = writer.target();
+    let start = writer
+        .cursor()
+        .height()
+        .map_or_else(deployment_start, |height| height.saturating_add(1));
+    let alloy_provider = Arc::new(AlloyProvider::from_provider(Arc::clone(&provider)));
+    let fetcher = LogFetcher::new(Arc::clone(&alloy_provider), max_block_range);
+    let forward = ForwardLoop {
+        db,
+        target_provider: &provider,
+        provider: &alloy_provider,
+        fetcher: &fetcher,
+        chain,
+        chain_id,
+        market_id,
+        chunk_size,
+        max_chunks,
+        verify,
+        cancel: &cancel,
+        progress: &progress,
+        now_ms,
+        started: Instant::now(),
+    };
+    if let Err(error) = alloy_provider.bind_to_chain(chain).await {
+        return Err(CatchUpRefusal::new(writer, RunError::Provider(error)));
+    }
+    let progress = if start <= target.number() {
+        match forward
+            .drive_chunks(&mut writer, start, start, target.number())
+            .await
+        {
+            Ok(progress) => progress,
+            Err(error) => return Err(CatchUpRefusal::new(writer, error)),
+        }
+    } else {
+        ForwardProgress {
+            chunks_committed: 0,
+            total_events_applied: 0,
+            terminal: None,
+            to_block: target.number(),
+            outcome: StopReason::TargetComplete,
+        }
+    };
+    if progress.outcome != StopReason::TargetComplete {
+        return Err(CatchUpRefusal::new(writer, RunError::Cancelled));
+    }
+    let report = CatchUpReport {
+        chain_id,
+        market_id,
+        from_block: start,
+        to_block: target.number(),
+        chunks_committed: progress.chunks_committed,
+        total_events_applied: progress.total_events_applied,
+    };
+    let baseline_ms = forward.now_ms();
+    match writer.finish_baseline(baseline_ms) {
+        Ok(writer) => Ok(CatchUpBaseline { writer, report }),
+        Err(refusal) => {
+            let (writer, error) = refusal.into_parts();
+            Err(CatchUpRefusal::new(writer, RunError::Baseline(error)))
+        }
+    }
+}
