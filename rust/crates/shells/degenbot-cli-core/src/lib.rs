@@ -101,7 +101,9 @@ pub use strategy::{
 /// the command's [`PromptPlan`] requires it.
 ///
 /// Returns a [`CommandOutcome`] carrying the typed [`CommandReport`] (on
-/// success) and the [`ExitCode`] derived at the single `From<&CliError>` site.
+/// success) and the [`ExitCode`]: a failure's through the single
+/// `From<&CliError>` site, a completed run's through its report's own terminal
+/// disposition — so a stopped market never exits success.
 /// A fresh [`CancelHandle`] is created (no SIGINT wiring); use
 /// [`run_with_cancel`] to share the facade's handle.
 #[must_use]
@@ -119,7 +121,9 @@ pub fn run_with_cancel(
 ) -> CommandOutcome {
     let result = command.execute_with_cancel(ctx, prompter, cancel);
     let exit_code = match &result {
-        Ok(_) => ExitCode::Success,
+        Ok(report) => report
+            .disposition()
+            .map_or(ExitCode::Success, ExitCode::from),
         Err(err) => ExitCode::from(err),
     };
     CommandOutcome::new(result, exit_code)

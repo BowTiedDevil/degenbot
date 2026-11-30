@@ -770,10 +770,11 @@ impl ProgressSink for CollectSink {
 #[test]
 fn chunk_refusals_map_to_their_own_stop_reasons() {
     let refused = |refusal| {
-        stop_reason(&RunError::Sync(SyncError::Refused {
+        RunError::Sync(SyncError::Refused {
             projection: "aave-market:1".to_string(),
             refusal,
-        }))
+        })
+        .stop_reason()
     };
 
     assert_eq!(

@@ -265,7 +265,7 @@ async fn run_aave_backfill_driver(
     let outcome = flow.drive(&mut writer).await;
     let reason = match &outcome {
         Ok(summary) => summary.outcome,
-        Err(error) => stop_reason(error),
+        Err(error) => error.stop_reason(),
     };
     let last_error = outcome.as_ref().err().map(ToString::to_string);
     let stopped = writer.stop(RunOutcome { reason, last_error }, flow.now_ms());
@@ -791,7 +791,7 @@ impl PreviewRefusal<'_> {
         let write = DiagnosticWrite {
             projection: self.projection.clone(),
             expected_version: self.previous.map(|record| record.record_version),
-            reason: stop_reason(&refusal),
+            reason: refusal.stop_reason(),
             target_spec: self.request.target_spec.clone(),
             family: self.request.family.clone(),
             last_error: Some(error.to_string()),
@@ -834,50 +834,57 @@ fn commit_error(error: BackfillCommitError<RunError>) -> RunError {
     }
 }
 
-/// The terminal stop reason a refused run records (ADR-111 D8).
-fn stop_reason(error: &RunError) -> StopReason {
-    match error {
-        RunError::Target(error) => match error {
-            BlockTargetError::TargetAboveAllowedCeiling { .. } => {
-                StopReason::TargetAboveAllowedCeiling
+impl RunError {
+    /// The terminal stop reason a refused run records (ADR-111 D8): the
+    /// classification the registry's disposition derives from, published so a
+    /// console reports the run's own disposition instead of re-deriving it.
+    #[must_use]
+    pub fn stop_reason(&self) -> StopReason {
+        match self {
+            RunError::Target(error) => match error {
+                BlockTargetError::TargetAboveAllowedCeiling { .. } => {
+                    StopReason::TargetAboveAllowedCeiling
+                }
+                BlockTargetError::FinalizedUnsupported(_) => StopReason::FinalizedUnsupported,
+                BlockTargetError::FinalizedObservationFailed(_) => {
+                    StopReason::FinalizedObservationFailed
+                }
+                BlockTargetError::InvalidBlockTag(_) | BlockTargetError::BlockResolution(_) => {
+                    StopReason::ObservationUnavailable
+                }
+            },
+            RunError::ResetRequired => StopReason::ResetRequired,
+            RunError::ModeMismatch => StopReason::ModeMismatch,
+            RunError::Cancelled => StopReason::AdministrativeStop,
+            RunError::Provider(_)
+            | RunError::TerminalAnchor(ChainEvidenceError::Provider(_))
+            | RunError::ExactRead(ExactReadError::Failed { .. }) => {
+                StopReason::ObservationExhausted
             }
-            BlockTargetError::FinalizedUnsupported(_) => StopReason::FinalizedUnsupported,
-            BlockTargetError::FinalizedObservationFailed(_) => {
-                StopReason::FinalizedObservationFailed
-            }
-            BlockTargetError::InvalidBlockTag(_) | BlockTargetError::BlockResolution(_) => {
+            RunError::TerminalAnchor(error) => match error {
+                ChainEvidenceError::Provider(_) => StopReason::ObservationExhausted,
+                ChainEvidenceError::Header(_)
+                | ChainEvidenceError::Projection(_)
+                | ChainEvidenceError::UnboundedFilter
+                | ChainEvidenceError::CrossChainTerminal { .. } => StopReason::AnchorUnavailable,
+            },
+            RunError::ExactRead(ExactReadError::Unsupported { .. }) => {
                 StopReason::ObservationUnavailable
             }
-        },
-        RunError::ResetRequired => StopReason::ResetRequired,
-        RunError::ModeMismatch => StopReason::ModeMismatch,
-        RunError::Cancelled => StopReason::AdministrativeStop,
-        RunError::Provider(_)
-        | RunError::TerminalAnchor(ChainEvidenceError::Provider(_))
-        | RunError::ExactRead(ExactReadError::Failed { .. }) => StopReason::ObservationExhausted,
-        RunError::TerminalAnchor(error) => match error {
-            ChainEvidenceError::Provider(_) => StopReason::ObservationExhausted,
-            ChainEvidenceError::Header(_)
-            | ChainEvidenceError::Projection(_)
-            | ChainEvidenceError::UnboundedFilter
-            | ChainEvidenceError::CrossChainTerminal { .. } => StopReason::AnchorUnavailable,
-        },
-        RunError::ExactRead(ExactReadError::Unsupported { .. }) => {
-            StopReason::ObservationUnavailable
-        }
-        RunError::Sync(error) => match error {
-            SyncError::FenceCompromised { .. } => StopReason::FenceCompromised,
-            SyncError::CursorMoved(_) => StopReason::CursorMoved,
-            SyncError::Refused { refusal, .. } => match refusal {
-                ChunkRefusal::ResetRequired | ChunkRefusal::ParentMismatch { .. } => {
-                    StopReason::ResetRequired
-                }
-                ChunkRefusal::ModeMismatch => StopReason::ModeMismatch,
-                ChunkRefusal::AlreadyAdvanced { .. } => StopReason::AlreadyAdvanced,
+            RunError::Sync(error) => match error {
+                SyncError::FenceCompromised { .. } => StopReason::FenceCompromised,
+                SyncError::CursorMoved(_) => StopReason::CursorMoved,
+                SyncError::Refused { refusal, .. } => match refusal {
+                    ChunkRefusal::ResetRequired | ChunkRefusal::ParentMismatch { .. } => {
+                        StopReason::ResetRequired
+                    }
+                    ChunkRefusal::ModeMismatch => StopReason::ModeMismatch,
+                    ChunkRefusal::AlreadyAdvanced { .. } => StopReason::AlreadyAdvanced,
+                    _ => StopReason::InternalFailure,
+                },
                 _ => StopReason::InternalFailure,
             },
             _ => StopReason::InternalFailure,
-        },
-        _ => StopReason::InternalFailure,
+        }
     }
 }

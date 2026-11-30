@@ -365,7 +365,11 @@ impl fmt::Display for StopReason {
 }
 
 /// The supervisor consequence of a run's terminal outcome (ADR-112 D7).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// The declaration order is the severity ladder a mixed multi-scope outcome
+/// folds with: `Clean` < `Retryable` < `OperatorActionRequired` <
+/// `InterventionRequired`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TerminalDisposition {
     /// Restart or resume is harmless.
     Clean,

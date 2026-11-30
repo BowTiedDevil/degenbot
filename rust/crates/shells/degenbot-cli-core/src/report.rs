@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use alloy::primitives::U256;
 use degenbot_db::aave_lifecycle::AaveResetClearOutcome;
 use degenbot_db::ops::{HealReport, UpgradeOutcome};
-use degenbot_db::sync::{ClearAck, FenceIdentity, RunId};
+use degenbot_db::sync::{ClearAck, FenceIdentity, RunId, StopReason, TerminalDisposition};
 use degenbot_db::{
     render_completed_market_manifest, AaveMarketPurgeCount, BackupReport, CompletedMarketManifest,
     SchemaState,
@@ -29,6 +29,20 @@ pub enum CommandReport {
 }
 
 impl CommandReport {
+    /// The terminal disposition this report carries, when it carries one: a
+    /// multi-scope report reports its MOST SEVERE entry, so a supervisor never
+    /// mistakes one stopped market for a clean invocation (ADR-112 D7/D11).
+    #[must_use]
+    pub fn disposition(&self) -> Option<TerminalDisposition> {
+        match self {
+            Self::Aave(AaveReport::Updated { entries }) => entries
+                .iter()
+                .map(|entry| entry.outcome.disposition())
+                .max(),
+            _ => None,
+        }
+    }
+
     /// The operator-facing lines the argv facade renders.
     #[must_use]
     pub fn render_lines(&self) -> Vec<String> {
@@ -800,6 +814,33 @@ pub enum AaveUpdateOutcome {
         /// The resolved target block.
         to_block: u64,
     },
+    /// The run stopped short of its target on a disposition a supervisor acts
+    /// on. The committed chunks stay durable and the record carries the
+    /// disposition until the operator, a retry, or the declared clear resolves
+    /// it.
+    Stopped {
+        /// Why the run stopped; its disposition is this reason's own.
+        reason: StopReason,
+        from_block: u64,
+        /// The concrete target the run was reaching for.
+        to_block: u64,
+        chunks_committed: usize,
+        total_events_applied: usize,
+    },
+}
+
+impl AaveUpdateOutcome {
+    /// The supervisor consequence this market's outcome carries (ADR-112 D7).
+    #[must_use]
+    pub const fn disposition(&self) -> TerminalDisposition {
+        match self {
+            Self::Advanced { .. }
+            | Self::Cancelled
+            | Self::NeedsBootstrap
+            | Self::DryRun { .. } => TerminalDisposition::Clean,
+            Self::Stopped { reason, .. } => reason.disposition(),
+        }
+    }
 }
 
 /// The facts `aave reset` renders: what the market-reset module read back
@@ -1012,6 +1053,18 @@ fn entry_lines(entry: &AaveUpdateEntry) -> Vec<String> {
         } => vec![format!(
             "Dry run: would advance chain {chain_id} market {market_id} ({market_name}) from \
              block {last_update_block} to {to_block} (no changes committed)."
+        )],
+        AaveUpdateOutcome::Stopped {
+            reason,
+            from_block,
+            to_block,
+            chunks_committed,
+            total_events_applied,
+        } => vec![format!(
+            "Chain {chain_id} market {market_id} ({market_name}): stopped {from_block}->{to_block} \
+             in {chunks_committed} chunks ({total_events_applied} events applied): {reason} \
+             ({}); committed chunks stay durable.",
+            reason.disposition().as_str()
         )],
     }
 }

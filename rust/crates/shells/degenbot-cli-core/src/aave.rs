@@ -26,7 +26,7 @@ use degenbot_aave::{
     activate_aave_market, deactivate_aave_market, reset_aave_market, run_aave_backfill,
     AaveBackfillReport, BackfillSpec, MarketReset, NoProgress, RunError, VerifyPolicy,
 };
-use degenbot_db::sync::{StopReason, SyncError};
+use degenbot_db::sync::{StopReason, SyncError, TerminalDisposition};
 use degenbot_db::{
     ops, parse_completed_market_manifest, AavePositionLookup, AaveUpdaterDb, BackupGuard,
     CompletedMarketDrive, CompletedMarketManifest, DbError,
@@ -507,7 +507,7 @@ fn run_market_backfill(
             now_ms: acquisition_ms()?,
         },
     )
-    .map_err(|error| map_market_run_error(error, market_id))
+    .map_err(|error| map_market_run_error(error, market_id, args.to_block))
 }
 
 /// The entry one finished run reports.
@@ -519,11 +519,28 @@ fn run_outcome(report: &AaveBackfillReport, cancelled: bool) -> AaveUpdateOutcom
     if report.outcome == StopReason::AdministrativeStop && cancelled {
         return AaveUpdateOutcome::Cancelled;
     }
-    AaveUpdateOutcome::Advanced {
-        from_block: report.from_block,
-        to_block: report.to_block,
-        chunks_committed: report.chunks_committed,
-        total_events_applied: report.total_events_applied,
+    let AaveBackfillReport {
+        from_block,
+        to_block,
+        chunks_committed,
+        total_events_applied,
+        outcome,
+        ..
+    } = *report;
+    match outcome.disposition() {
+        TerminalDisposition::Clean => AaveUpdateOutcome::Advanced {
+            from_block,
+            to_block,
+            chunks_committed,
+            total_events_applied,
+        },
+        _ => AaveUpdateOutcome::Stopped {
+            reason: outcome,
+            from_block,
+            to_block,
+            chunks_committed,
+            total_events_applied,
+        },
     }
 }
 
@@ -635,7 +652,7 @@ fn reset(
         &deployment.gho_token_address.to_checksum(None),
         &provider,
     )
-    .map_err(|error| map_market_run_error(error, market.id))?;
+    .map_err(|error| map_market_run_error(error, market.id, None))?;
     tracing::info!(
         chain_id,
         market_id = market.id,
@@ -667,8 +684,10 @@ fn reset(
 /// code) rather than becoming an opaque core failure. A held fence — a run's
 /// projection fence for the update arm, or the exclusive global maintenance
 /// fence for the reset arm — is the operator-facing mid-update refusal, named
-/// with this market and the held lock path.
-fn map_market_run_error(err: RunError, market_id: i64) -> CliError {
+/// with this market and the held lock path. `request` is the update arm's
+/// current raw target text (the reset arm has none): an ineligible repeat names
+/// the request THIS invocation made, not the older one the record still holds.
+fn map_market_run_error(err: RunError, market_id: i64, request: Option<&str>) -> CliError {
     match err {
         RunError::Target(error) => CliError::from(error),
         RunError::Sync(SyncError::MarketHeld { lock_path, .. })
@@ -676,6 +695,20 @@ fn map_market_run_error(err: RunError, market_id: i64) -> CliError {
             market_id,
             lock_path,
         },
+        RunError::Sync(SyncError::OperatorActionPending {
+            projection,
+            pending,
+        }) => CliError::OperatorActionPending {
+            projection,
+            pending,
+            request: request.map(ToString::to_string),
+        },
+        RunError::Sync(
+            error @ (SyncError::ClearRequired { .. }
+            | SyncError::FenceCompromised { .. }
+            | SyncError::StaleWriter { .. }
+            | SyncError::RecordChanged { .. }),
+        ) => CliError::from(error),
         other => CliError::AaveUpdate(other),
     }
 }
@@ -833,6 +866,39 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_run_reports_its_disposition_instead_of_advancing() {
+        for reason in StopReason::ALL {
+            let stopped = run_outcome(&report(*reason, 1002), false);
+            match reason.disposition() {
+                degenbot_db::sync::TerminalDisposition::Clean => assert_eq!(
+                    stopped,
+                    AaveUpdateOutcome::Advanced {
+                        from_block: 1001,
+                        to_block: 1002,
+                        chunks_committed: 1,
+                        total_events_applied: 2,
+                    },
+                    "{reason} is a clean stop"
+                ),
+                disposition => {
+                    assert_eq!(
+                        stopped,
+                        AaveUpdateOutcome::Stopped {
+                            reason: *reason,
+                            from_block: 1001,
+                            to_block: 1002,
+                            chunks_committed: 1,
+                            total_events_applied: 2,
+                        },
+                        "{reason} must report its stop, not an advance"
+                    );
+                    assert_eq!(stopped.disposition(), disposition, "{reason}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_drivers_target_refusal_keeps_the_console_taxonomy() {
         let above = map_market_run_error(
             RunError::Target(BlockTargetError::TargetAboveAllowedCeiling {
@@ -840,6 +906,7 @@ mod tests {
                 ceiling: 400,
             }),
             7,
+            None,
         );
         assert!(matches!(
             above,
@@ -853,23 +920,34 @@ mod tests {
         let unsupported = map_market_run_error(
             RunError::Target(BlockTargetError::FinalizedUnsupported("no tag".to_string())),
             7,
+            None,
         );
         assert!(matches!(
             unsupported,
             CliError::FinalizedUnsupported(ref message) if message == "no tag"
         ));
+        assert_eq!(
+            ExitCode::from(&unsupported),
+            ExitCode::Unavailable,
+            "a node that cannot answer finalized needs the operator's intervention"
+        );
 
         let failed = map_market_run_error(
             RunError::Target(BlockTargetError::FinalizedObservationFailed(
                 "timeout".to_string(),
             )),
             7,
+            None,
         );
         assert!(matches!(
             failed,
             CliError::FinalizedObservationFailed(ref message) if message == "timeout"
         ));
-        assert_eq!(ExitCode::from(&failed), ExitCode::Failure);
+        assert_eq!(
+            ExitCode::from(&failed),
+            ExitCode::TempFail,
+            "a failed finalized observation is retryable"
+        );
     }
 
     #[test]
@@ -880,6 +958,7 @@ mod tests {
                 lock_path: "/tmp/degenbot.db.aave-market-7.lock".to_string(),
             }),
             7,
+            None,
         );
         assert!(
             matches!(
@@ -891,7 +970,11 @@ mod tests {
             ),
             "got {held:?}"
         );
-        assert_eq!(ExitCode::from(&held), ExitCode::Failure);
+        assert_eq!(
+            ExitCode::from(&held),
+            ExitCode::TempFail,
+            "a held fence is the retryable refusal"
+        );
     }
 
     #[test]
@@ -902,6 +985,7 @@ mod tests {
                 refusal: degenbot_db::sync::ChunkRefusal::ResetRequired,
             }),
             7,
+            None,
         );
         assert!(matches!(other, CliError::AaveUpdate(_)), "got {other:?}");
     }

@@ -123,7 +123,7 @@ to a tip-relative target.
 | `aave activate` | — | Activate the Aave V3 market for the session chain (Ethereum default 1 when no chain layer supplied a value). |
 | `aave deactivate` | `--name <MARKET>` (default `Aave Ethereum Market`) | Deactivate a market. |
 | `aave reset` | `--name <MARKET>` (default `Aave Ethereum Market`), `--dry-run` | Purge one market's populated state, then re-run the cold-boot update a fresh empty database takes for it. |
-| `aave update` | `--chunk`, `--max-block-range`, `--to-block`, the verify group, `--verify-all-interval`, `--one-chunk`, `--dry-run`, `--backup` / `--no-backup` | Advance Aave V3 position state for active markets. |
+| `aave update` | `--chunk`, `--max-block-range`, `--to-block`, the verify group, `--verify-all-interval`, `--one-chunk`, `--dry-run`, `--backup` / `--no-backup` | Advance Aave V3 position state for active markets, reporting each market's own terminal disposition. |
 | `aave position show` | `<ADDRESS>` (positional), `--market <MARKET>` (default `Aave Ethereum Market`) | Print a user's collateral and debt positions. |
 
 ### `degenbot fleet` / `degenbot path` (live operator channel)
@@ -179,13 +179,21 @@ façade returns the code (`exit = "deny"` — a library never aborts the host).
 
 | Code | Meaning |
 |---|---|
-| `0` | Success — the command completed, including a `--dry-run` (writes nothing) and a cooperatively cancelled updater run (committed chunks stay durable). `--help`/`--version` also exit 0. |
-| `1` | A typed command failure: a declined confirmation prompt, a schema state refusal (foreign/nothing-to-do), a maintenance-contention refusal, or a database op failure. |
+| `0` | Success — the command completed (including a `--dry-run`, which writes nothing, and a cooperatively cancelled updater run, whose committed chunks stay durable), or every entry of a multi-market report carried the `Clean` disposition. `--help`/`--version` also exit 0. |
+| `1` | A diagnosed failure: a declined confirmation prompt, a schema state refusal (foreign/nothing-to-do), an unclassified database/op failure, or the invocation verdicts `InvalidBlockTag`, `InvalidArgument`, and `OperatorRefused` (ADR-112 D11). |
 | `2` | argv/usage error: unknown or missing subcommand (clap's usage exit), or a refused typed config at boot. |
-| `64` | `EX_USAGE` (sysexits): the operator-action refusal — the request is coherent but not eligible, so nothing is retried automatically and a person must choose a different value. Today it is the above-ceiling `--to-block` target: choose a finalized target at or below `min(finalized, latest - 64)` (ADR-111 D2, ADR-112 D11). |
-| `69` | `EX_UNAVAILABLE` (sysexits): the database needs an explicit action — an ordinary open of a file stamped behind the binary refuses `MigrationRequired` and names `degenbot database upgrade` (ADR-112 D11). |
-| `75` | `EX_TEMPFAIL` (sysexits): a retryable refusal — the run record the caller conditioned on moved between its read and its write (`RecordChanged`), so a supervisor re-reads and retries instead of escalating (ADR-112 D11). |
+| `64` | `EX_USAGE` (sysexits): the `OperatorActionRequired` disposition — the request is coherent but not eligible, so nothing is retried automatically and a person must choose a different value: an above-ceiling `--to-block` target (choose one at or below `min(finalized, latest - 64)`), a `ModeMismatch` run stop, or an `OperatorActionPending` record whose pending action the current request does not resolve (the message names the CURRENT request — ADR-111 D2, ADR-112 D11). |
+| `69` | `EX_UNAVAILABLE` (sysexits): the `InterventionRequired` disposition — the database or the run's record needs an explicit operator action: `MigrationRequired` (run `degenbot database upgrade`), a `ClearRequired` record and the declared administrative clear, an acquisition `FenceCompromised`, a node that cannot answer `FinalizedUnsupported`, or a `ResetRequired` run stop (ADR-112 D11). |
+| `75` | `EX_TEMPFAIL` (sysexits): the `Retryable` disposition — a supervisor re-reads and retries instead of escalating: a moved record (`RecordChanged`), a fence another writer holds (`MarketHeld`, rendered as the Aave mid-update refusal), a superseded writer (`StaleWriter`), a failed `FinalizedObservationFailed`, or a run stop whose transport/observation class was exhausted (ADR-112 D11). |
 | `78` | `EX_CONFIG` (sysexits): the typed fleet boot refusal — the host cannot host the fleet configuration (FF-T1). |
+
+Every terminal disposition and acquisition refusal reaches its code through that one site:
+`Clean`=0, `Retryable`=75, `OperatorActionRequired`=64, `InterventionRequired`=69
+(`rust/crates/foundation/degenbot-db/src/sync/lifecycle.rs` holds the disposition table;
+`rust/crates/shells/degenbot-cli-core/src/error.rs` holds the one mapping). A completed run
+report routes through the same table, so `aave update` renders a stopped market as
+`stopped <from>-><to> …: <stop reason> (<disposition>)` and exits its most severe entry's
+disposition — a stopped market is never reported as an advance, and never exits 0.
 
 ## Interaction policy
 

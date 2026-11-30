@@ -742,7 +742,11 @@ fn pool_update_default_target_surfaces_an_unsupported_finalized_tag() {
     let node = StubNode::spawn(true);
     let outcome = run_pool_update_against(&node.url, None);
 
-    assert_eq!(outcome.exit_code, ExitCode::Failure);
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Unavailable,
+        "a node that cannot answer finalized needs the operator's intervention"
+    );
     match outcome.error() {
         Some(CliError::FinalizedUnsupported(detail)) => {
             assert!(

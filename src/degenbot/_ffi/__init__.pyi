@@ -4790,8 +4790,9 @@ def cli_main(args: SupportsGetItem[int, str]) -> int:
         The process exit code: clap owns `--help`/`--version`/usage codes, a
         refused typed config is `2` (the same refusal exit the Python module
         init uses), and every command outcome maps through degenbot-cli-core's
-        single `CliError -> ExitCode` site (including the fleet boot refusal,
-        `EX_CONFIG` 78).
+        single exit contract — a failure through `CliError -> ExitCode`, a
+        completed run through its terminal disposition (including the fleet boot
+        refusal, `EX_CONFIG` 78).
 
     # Errors
 

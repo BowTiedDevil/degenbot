@@ -11,7 +11,7 @@ use std::fmt;
 
 use degenbot_aave::RunError as AaveRunError;
 use degenbot_config::ConfigError;
-use degenbot_db::sync::SyncError;
+use degenbot_db::sync::{PendingAction, SyncError, TerminalDisposition};
 use degenbot_db::DbError;
 
 /// One exchange's committed resume state, snapshotted read-only from the
@@ -25,24 +25,31 @@ use degenbot_rpc::block_target::BlockTargetError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitCode {
     /// `0`: the command completed (including a `--dry-run`, which writes nothing,
-    /// and a cooperative `Cancelled` run, whose committed chunks stay durable).
+    /// and a cooperative `Cancelled` run, whose committed chunks stay durable),
+    /// or every entry of a multi-scope report carried the `Clean` disposition.
     Success,
-    /// `1`: a typed command failure, including a declined confirmation.
+    /// `1`: a typed command failure, including a declined confirmation and the
+    /// pre-existing invocation verdicts (`InvalidBlockTag`, `InvalidArgument`,
+    /// `OperatorRefused`) — a diagnosed failure, never an automatic retry.
     Failure,
-    /// `69` (sysexits `EX_UNAVAILABLE`): the database is unusable as it stands
-    /// and the operator must run the explicit remedy (the schema needs an
-    /// explicit, fenced upgrade — ADR-112 D11).
+    /// `69` (sysexits `EX_UNAVAILABLE`): the `InterventionRequired` disposition —
+    /// the database, the run's record, or its fence needs an explicit operator
+    /// remedy (the fenced schema upgrade, the declared administrative clear, a
+    /// reset, a compromised fence — ADR-112 D11).
     Unavailable,
     /// `78` (sysexits `EX_CONFIG`): the typed fleet boot refusal — the host cannot
     /// host the fleet configuration.
     Config,
-    /// `64` (sysexits `EX_USAGE`): the operator-action refusal — the run's
-    /// request is coherent but not eligible, so a supervisor retries nothing and
-    /// a person must choose a different value (ADR-111 D2, ADR-112 D11).
+    /// `64` (sysexits `EX_USAGE`): the `OperatorActionRequired` disposition — the
+    /// run's request is coherent but not eligible, so a supervisor retries
+    /// nothing and a person must choose a different value (an eligible finalized
+    /// target, a compatible mode, a resolved pending action — ADR-111 D2,
+    /// ADR-112 D11).
     Usage,
-    /// `75` (sysexits `EX_TEMPFAIL`): a retryable refusal — the record the
-    /// caller conditioned on moved between its read and its write, so a
-    /// supervisor re-reads and retries instead of escalating (ADR-112 D11).
+    /// `75` (sysexits `EX_TEMPFAIL`): the `Retryable` disposition — the record the
+    /// caller conditioned on moved, another writer holds the fence, or a
+    /// transport/observation class ran out, so a supervisor re-reads and retries
+    /// instead of escalating (ADR-112 D11).
     TempFail,
 }
 
@@ -290,6 +297,19 @@ pub enum CliError {
         /// The distributor lock path another process holds.
         lock_path: String,
     },
+    /// The record's `OperatorActionRequired` disposition still names the action
+    /// this acquisition repeats, and the fresh preview proves the current
+    /// request does not resolve it: a person chooses a different target or
+    /// mode, and no clear is owed (ADR-112 D11). Exits `EX_USAGE` 64.
+    OperatorActionPending {
+        /// The blocked projection's key.
+        projection: String,
+        /// The action the operator must take.
+        pending: PendingAction,
+        /// The current invocation's raw target text; `None` is the default
+        /// request. The message names THIS request, not the record's older one.
+        request: Option<String>,
+    },
     /// A `pool update` / `pool verify` core failure (DB/RPC/cancelled/
     /// verification), wrapped with the run context the arm held when the core
     /// returned it (endpoint, chain, requested range, per-exchange resume
@@ -378,6 +398,15 @@ impl CliError {
                 "Aave market {market_id} is mid-update (another process holds {lock_path}); \
                  refusing to proceed."
             ),
+            Self::OperatorActionPending {
+                projection,
+                pending,
+                request,
+            } => format!(
+                "{projection} holds a pending {pending} action; the current request ({}) does not \
+                 resolve it. Choose a different target or mode.",
+                request.as_deref().unwrap_or("the default target")
+            ),
             Self::PoolUpdate(failure) => failure.message(),
             Self::AaveUpdate(err) => err.to_string(),
             Self::Sync(err) => err.to_string(),
@@ -463,39 +492,81 @@ impl From<BlockTargetError> for CliError {
     }
 }
 
-/// THE one `CliError → ExitCode` mapping site (ADR-051 D1).
+/// The supervisor disposition an acquisition refusal carries (ADR-112
+/// D5-D11): a held, moved, or superseded record is retryable; a missing clear or
+/// a compromised fence is the operator's intervention; a pending action is the
+/// operator's choice. Every other substrate refusal is a diagnosed failure.
+fn sync_disposition(err: &SyncError) -> Option<TerminalDisposition> {
+    match err {
+        SyncError::MarketHeld { .. }
+        | SyncError::RecordChanged { .. }
+        | SyncError::StaleWriter { .. } => Some(TerminalDisposition::Retryable),
+        SyncError::ClearRequired { .. } | SyncError::FenceCompromised { .. } => {
+            Some(TerminalDisposition::InterventionRequired)
+        }
+        SyncError::OperatorActionPending { .. } => {
+            Some(TerminalDisposition::OperatorActionRequired)
+        }
+        _ => None,
+    }
+}
+
+/// The supervisor disposition a failed pool run carries, when the failure IS the
+/// coordination substrate's refusal rather than a pipeline error.
+fn pool_failure_disposition(err: &PoolRunError) -> Option<TerminalDisposition> {
+    match err {
+        PoolRunError::Sync(sync) | PoolRunError::Run(PoolDriverError::Sync(sync)) => {
+            sync_disposition(sync)
+        }
+        _ => None,
+    }
+}
+
+/// The ONE terminal-disposition → exit-code table (ADR-112 D7/D11). A failure
+/// and a completed report both route through it, so no surface can disagree with
+/// the disposition its own record carries.
+impl From<TerminalDisposition> for ExitCode {
+    fn from(disposition: TerminalDisposition) -> Self {
+        match disposition {
+            TerminalDisposition::Clean => Self::Success,
+            TerminalDisposition::Retryable => Self::TempFail,
+            TerminalDisposition::OperatorActionRequired => Self::Usage,
+            TerminalDisposition::InterventionRequired => Self::Unavailable,
+        }
+    }
+}
+
+impl CliError {
+    /// The terminal disposition this failure carries, when it names one
+    /// (ADR-112 D7/D11). `None` is an ordinary diagnosed failure that exits `1`
+    /// and requires a person's diagnosis rather than a supervisor's retry.
+    #[must_use]
+    pub fn disposition(&self) -> Option<TerminalDisposition> {
+        match self {
+            Self::MigrationRequired { .. } | Self::FinalizedUnsupported(_) => {
+                Some(TerminalDisposition::InterventionRequired)
+            }
+            Self::FinalizedObservationFailed(_) | Self::AaveMarketMidUpdate { .. } => {
+                Some(TerminalDisposition::Retryable)
+            }
+            Self::TargetAboveAllowedCeiling { .. } | Self::OperatorActionPending { .. } => {
+                Some(TerminalDisposition::OperatorActionRequired)
+            }
+            Self::Sync(err) => sync_disposition(err),
+            Self::PoolUpdate(failure) => pool_failure_disposition(&failure.error),
+            Self::AaveUpdate(err) => Some(err.stop_reason().disposition()),
+            _ => None,
+        }
+    }
+}
+
+/// THE one `CliError → ExitCode` mapping site (ADR-051 D1, ADR-112 D11).
 impl From<&CliError> for ExitCode {
     fn from(err: &CliError) -> Self {
         match err {
             // The typed fleet boot refusal is the lone `EX_CONFIG` arm.
             CliError::BootRefused(_) => Self::Config,
-            CliError::TargetAboveAllowedCeiling { .. } => Self::Usage,
-            CliError::MigrationRequired { .. } => Self::Unavailable,
-            CliError::Sync(SyncError::RecordChanged { .. }) => Self::TempFail,
-            CliError::Aborted
-            | CliError::DatabaseForeign
-            | CliError::DatabaseNothingToDo
-            | CliError::Database(_)
-            | CliError::Io(_)
-            | CliError::Config(_)
-            | CliError::UnknownChain { .. }
-            | CliError::UnknownDeployment { .. }
-            | CliError::InvalidBlockTag(_)
-            | CliError::BlockResolution(_)
-            | CliError::FinalizedUnsupported(_)
-            | CliError::FinalizedObservationFailed(_)
-            | CliError::InvalidAddress(_)
-            | CliError::InvalidArgument(_)
-            | CliError::NoActiveAaveMarkets
-            | CliError::UnknownAaveMarket { .. }
-            | CliError::AaveMarketMidUpdate { .. }
-            | CliError::PoolUpdate(_)
-            | CliError::AaveUpdate(_)
-            | CliError::Sync(_)
-            | CliError::RuntimeNested
-            | CliError::OperatorRefused(_)
-            | CliError::OperatorProtocol(_)
-            | CliError::OperatorHygiene(_) => Self::Failure,
+            other => other.disposition().map_or(Self::Failure, Self::from),
         }
     }
 }
@@ -589,6 +660,24 @@ mod tests {
             std::error::Error::source(&err).is_some(),
             "the substrate refusal is the failure's source"
         );
+    }
+
+    #[test]
+    fn a_pool_run_s_held_fence_keeps_the_retryable_class() {
+        let failure = PoolUpdateFailure {
+            error: PoolRunError::Sync(SyncError::MarketHeld {
+                projection: "pool-exchange:1".to_string(),
+                lock_path: "/tmp/pool-exchange-1.lock".to_string(),
+            }),
+            rpc_url: "http://reth.local:8545".to_string(),
+            chain_id: 8453,
+            from_block: 1,
+            to_block: 100,
+            resume: None,
+        };
+        let err = CliError::PoolUpdate(Box::new(failure));
+        assert_eq!(ExitCode::from(&err), ExitCode::TempFail);
+        assert_eq!(ExitCode::from(&err).code(), 75);
     }
 
     #[test]
