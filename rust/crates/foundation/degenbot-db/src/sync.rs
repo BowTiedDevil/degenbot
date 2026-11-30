@@ -34,6 +34,7 @@
 //! continuous eligibility, record origins, and the reader-time health judgment.
 
 pub mod backfill;
+pub mod continuous;
 /// Deterministic v9→v10 cursor migration evidence (ADR-111 D3/D4/D7); the
 /// M1.4b writer and M1.4c apply consume this one evaluator.
 #[cfg_attr(
@@ -56,6 +57,10 @@ pub use backfill::{
 pub use backfill::{
     AaveCollateralConfigRow, AaveContractRoleRow, AavePreparation, AaveSeedPositionRow,
     AaveSeedUserRow, ReserveIdentity,
+};
+pub use continuous::{
+    CanonicalRound, ContinuousDriver, DriverError, ObservationRound, RoundOutcome, RoundRefusal,
+    StopOutcome, FINALIZED_UNSUPPORTED_STRIKES, RETRY_DELAY_MS,
 };
 pub use error::{ChunkRefusal, CursorMove, SyncError};
 pub use fence::{

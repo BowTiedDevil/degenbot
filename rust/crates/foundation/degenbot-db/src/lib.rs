@@ -238,11 +238,14 @@ pub use schema::ScaledTokenPosition;
 pub use snapshot::{LiquidityAtTick, LiquidityMap, PoolKey};
 pub use species::{ChainIdentifiers, Family, Manifest, ManifestError, SlotLayout, Species};
 pub use sync::{
-    Acknowledge, ClearAck, ContinuousEligibility, ContinuousObservation, CursorOrigin,
-    DeclaredClear, DiagnosticWrite, EvidenceUsage, FenceIdentity, FenceProbe, Health, Lifecycle,
-    Machine, Mode, PendingAction, PreviewGuard, ProjectionFamily, ProjectionId, ProjectionScope,
-    ProjectionWriterGuard, RecordOrigin, RefusedRequest, RunId, RunOutcome, RunRecord, RunRegistry,
-    RunStart, StartedRun, StatusUpdate, StopReason, SyncError, TerminalDisposition, WriterEpoch,
+    Acknowledge, CanonicalRound, ClearAck, ContinuousDriver, ContinuousEligibility,
+    ContinuousObservation, CursorOrigin, DeclaredClear, DiagnosticWrite, DriverError,
+    EvidenceUsage, FenceIdentity, FenceProbe, Health, Lifecycle, Machine, Mode, ObservationRound,
+    PendingAction, PreviewGuard, ProjectionFamily, ProjectionId, ProjectionScope,
+    ProjectionWriterGuard, RecordOrigin, RefusedRequest, RoundOutcome, RoundRefusal, RunId,
+    RunOutcome, RunRecord, RunRegistry, RunStart, StartedRun, StatusUpdate, StopOutcome,
+    StopReason, SyncError, TerminalDisposition, WriterEpoch, FINALIZED_UNSUPPORTED_STRIKES,
+    RETRY_DELAY_MS,
 };
 #[cfg(any(test, feature = "writer"))]
 pub use sync::{UpdaterClear, UpdaterClearError};
