@@ -130,7 +130,7 @@ fn stored_column(field: &'static str, value: u64) -> Result<i64, EvidenceError> 
 }
 
 /// One stored `0x`-prefixed 32-byte hash.
-fn parse_hash(field: &'static str, value: &str) -> Result<B256, EvidenceError> {
+pub(super) fn parse_hash(field: &'static str, value: &str) -> Result<B256, EvidenceError> {
     if value.len() != 66 || !value.starts_with("0x") {
         return Err(EvidenceError::Hash {
             field,
@@ -500,8 +500,9 @@ impl CheckpointMetadata {
 /// One baseline checkpoint row: its [`CheckpointMetadata`] and its versioned
 /// payload (ADR-111 D5).
 ///
-/// Metadata and payload share one row for this slice; streaming capture arrives
-/// with the continuous chunk commit.
+/// Metadata and payload share one row. The payload's bytes are the checkpoint
+/// codec's (`sync::continuous::checkpoint`): the relational snapshot a recovery
+/// base restores from, not an identity this value parses.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CheckpointRecord {
     metadata: CheckpointMetadata,

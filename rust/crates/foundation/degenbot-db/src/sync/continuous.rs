@@ -20,6 +20,10 @@
 //! checkpoints. Those values validate structural facts only; relational
 //! coverage and commit atomicity belong to the commit itself.
 //!
+//! `checkpoint` is the versioned payload those baseline checkpoints carry: one
+//! market's relational children and their version stamp, selected by that
+//! market's own relationships and restored through one writer transaction.
+//!
 //! [`ContinuousWriter`] is the run's atomic chunk beside that driver: the value
 //! a completed baseline or resume hands over, holding the exact branch cursor
 //! every block extends. Its commit is one transaction over the frame, the
@@ -42,11 +46,13 @@ use crate::sync::identity::RunId;
 use crate::sync::lifecycle::{Lifecycle, Machine, StopReason, TerminalDisposition};
 use crate::sync::registry::LAG_THRESHOLD_BLOCKS;
 
+mod checkpoint;
 mod evidence;
 #[cfg(test)]
 mod tests;
 mod writer;
 
+pub use checkpoint::{CheckpointError, CheckpointTable, AAVE_MARKET_CHECKPOINT_VERSION};
 pub use evidence::{
     BlockFrame, BranchCursor, CanonicalDeltaEncoding, CheckpointMetadata, CheckpointRecord,
     ContinuousChunkEvidence, DeltaSequence, EvidenceError,

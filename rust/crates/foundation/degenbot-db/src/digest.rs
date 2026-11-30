@@ -923,7 +923,7 @@ fn encode_text(text: &[u8], table: &str, column: &str, out: &mut String) -> Resu
 /// Push `value` as a quoted JSON string — the minimal escape set (quote,
 /// backslash, C0 controls); the record's strings are operator-or-chain
 /// data, so the escaper is total.
-fn push_json_string(json: &mut String, value: &str) {
+pub(crate) fn push_json_string(json: &mut String, value: &str) {
     json.push('"');
     for character in value.chars() {
         match character {

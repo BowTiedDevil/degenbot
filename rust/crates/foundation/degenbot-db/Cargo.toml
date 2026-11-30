@@ -49,11 +49,12 @@ parking_lot = { version = "^0.13" }
 # See ADR-010/ADR-011 before reining this in — the on-disk SQLite version
 # this ships is the one creating/reading the Alembic-era .db files.
 rusqlite = { version = "^0.43", features = ["bundled", "backup"] }
-# Golden-artifact serialization for the `sql-ledger` feature (the canonical
-# statement-ledger + DB-dump JSON writers). Optional: production builds never
-# enable the feature, so serde_json stays out of the default dependency graph
-# here (it remains a dev-dependency for the schema tests).
-serde_json = { version = "^1.0", optional = true }
+# JSON is this crate's one machine encoding: the `sql-ledger` goldens'
+# statement ledger / DB dump and the Aave market checkpoint payload
+# (`sync/continuous/checkpoint.rs`) that a continuous recovery base is stored
+# as. Required rather than optional because the checkpoint codec is a
+# production path; 1.0 is already resolved in the workspace lock.
+serde_json = { version = "^1.0" }
 # The completed-market record's canonical per-table digests (`src/digest.rs`).
 # 0.10 is already resolved in the workspace lock — no new crate in the graph.
 sha2 = { version = "^0.11" }
@@ -84,11 +85,10 @@ writer = []
 # Default OFF — production paths compile none of `src/sql_ledger.rs` and
 # install no trace hooks (zero-overhead when the wrapper is absent). The
 # ledger writes through the writer substrate, so it implies `writer`.
-sql-ledger = ["dep:serde_json", "rusqlite/trace", "writer"]
+sql-ledger = ["rusqlite/trace", "writer"]
 
 [dev-dependencies]
 criterion = { version = "^0.8", default-features = false, features = ["cargo_bench_support"] }
-serde_json = { version = "^1.0" }
 tempfile = { version = "^3.27" }
 
 [[bench]]
