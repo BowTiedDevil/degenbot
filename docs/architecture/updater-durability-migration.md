@@ -1,12 +1,16 @@
 # Updater durability schema migration
 
-**Status: proposed design** for the milestone-one deployment of
-[ADR-111](../adr/ADR-111-mode-scoped-updater-durability.md) and
-[ADR-112](../adr/ADR-112-updater-aware-database-interface.md). It is the migration contract for
-the implementers of the forward-only cutover, for reviewers, and for operators running it. Exact
-schema-version numbers are assigned by the implementation; the continuous recovery-evidence schema
-(small enough to be its own forward step) is created later and is not part of this migration. This
-document is not a claim that any of it has run.
+**Status: implemented and accepted with milestone one** (ADR-111, ADR-112). It is the migration
+contract for the forward-only cutover, for reviewers, and for operators running it. The schema is
+Rust-owned through `_degenbot_db_schema_version`; the head is version 11 (registry at 9, cursor
+state at 10, projection-persistence retirement at 11), and the continuous recovery-evidence schema
+(its own forward step, M2) is not part of this migration. Every branch the operator can meet is
+rehearsed on database copies — v8 -> final and M1.1-only -> M1.4 sequences, the linked/rewind/Unknown
+classification branches, compact under a stopped-participant copy, and the measured reset costs —
+with the evidence map and gate ledger in
+[docs/updater-durability-acceptance.md](../updater-durability-acceptance.md). This document is
+still not a claim that an operator database has been migrated: the migration runs once, per
+operator, under the procedure below.
 
 ## Contract summary
 

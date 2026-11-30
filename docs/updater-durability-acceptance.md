@@ -1,19 +1,25 @@
 # Milestone-one acceptance evidence map
 
-**Status: audited, NOT accepted.** This document maps every requirement of the updater
-durability plan's acceptance section (plan source: `.scratch/updater-durability-plan.md`, section
-11.1) to the executable evidence that proves it, at
-the tree of commit `f420180b3` plus the M1.8n rehearsals and the M1.8o reset-clear, M1.8p
-console-exit, and M1.8q status work listed below. Every section-11.1 requirement now has an
-implementation: U3, the Aave reset's declared clear, closed in M1.8o
+**Status: accepted — milestone one complete, milestone two unimplemented.** This document maps
+every requirement of the updater durability plan's acceptance section (plan source:
+`.scratch/updater-durability-plan.md`, section 11.1) to the executable evidence that proves it, at
+the tree of commit `189458877`: the M1.8n rehearsals, the M1.8o reset-clear, the M1.8p console-exit
+dispositions, and the M1.8q read-only status surface. Every section-11.1 requirement has an
+implementation and named evidence — U3, the Aave reset's declared clear, closed in M1.8o
 ([evidence](#u3--closed-in-m18o-the-aave-reset-writes-its-declared-clear)); U2, the console exit
 dispositions, closed in M1.8p
 ([evidence](#u2--closed-in-m18p-console-exit-dispositions)); and U1, the read-only `database status`
 surface, closed in M1.8q
-([evidence](#u1--closed-in-m18q-database-status-reports-the-run-registry-and-cursor-state)). ADR-111
-and ADR-112 keep their "M1.8n acceptance rehearsal ... pending" status line and this document must
-not be read as a milestone-one signoff: final milestone-one acceptance is M1.8n's, which rehearses
-and re-runs the evidence below.
+([evidence](#u1--closed-in-m18q-database-status-reports-the-run-registry-and-cursor-state)).
+
+M1.8n re-audited this map against behavior rather than prose: every backticked test name below
+resolves to a real `fn` in the tree, the three closures were re-run end to end (the reset ->
+next-acquisition pair, every status/exit class, and the no-RPC/no-maintenance-hold proofs), the
+migration/compact/participant/reset rehearsals were re-measured, and the whole gate ladder ran green
+(ledger below). ADR-111, ADR-112, the ADR index, `docs/capabilities.md`, and the operator pages now
+state **M1 accepted, M2 unimplemented**. Milestone two — continuous Aave sync — is not built: there
+is no `aave sync` command, no `StartingWriter::catch_up`, and no continuous recovery-evidence
+schema.
 
 Reproduce every row with the recipe it names; the gate ledger at the end records this audit's own
 run.
@@ -93,13 +99,13 @@ afterwards, so a rehearsal can never certify itself by mutating its own input.
 
 ### Compact and the stop-participants procedure
 
-`foundation/degenbot-db/tests/acceptance_rehearsal.rs`, measured on this tree:
+`foundation/degenbot-db/tests/acceptance_rehearsal.rs`, re-measured by M1.8n on commit `189458877`:
 
 | Rehearsal | Measured |
 |---|---|
 | Two participants hold shared participation; exclusive maintenance is requested | Refused with the typed `MaintenanceHeld` naming `degenbot-copy.db.maintenance.lock`; census and `integrity_check` unchanged |
-| Maintenance after the participants stop, on a head-stamped copy | `upgrade_database` = `AlreadyCurrent` in 63.851 µs; `compact_database` 11.307 ms; live file 142 pages / 581,632 bytes |
-| Guarded compact of a churned copy (4,000 token rows written then deleted) | 147 -> 142 pages, 602,112 -> 581,632 bytes, 10.941 ms; relational census identical, `integrity_check` = ok, source file byte-identical |
+| Maintenance after the participants stop, on a head-stamped copy | `upgrade_database` = `AlreadyCurrent` in 43.961 µs; `compact_database` 10.676 ms; live file 142 pages / 581,632 bytes |
+| Guarded compact of a churned copy (4,000 token rows written then deleted) | 147 -> 142 pages, 602,112 -> 581,632 bytes, 9.410 ms; relational census identical, `integrity_check` = ok, source file byte-identical |
 
 `auto_vacuum=FULL` makes the page-count win small by construction; the rehearsal records the
 measurement rather than promising a large reclaim.
@@ -107,87 +113,52 @@ measurement rather than promising a large reclaim.
 ### Reset cost (Aave Unknown and above-F0)
 
 `integrations/degenbot-aave/tests/aave_market_reset_module.rs::the_unknown_and_above_f0_resets_report_their_measured_cost`,
-measured on this tree — both arms purge and re-seed the same populated market (1 market, 3 contract
+re-measured by M1.8n on commit `189458877` — both arms purge and re-seed the same populated market (1 market, 3 contract
 rows, 1 asset, 1 user, 1 collateral + 1 debt position, 1 GHO row) and land the usable cold-boot
 cursor at block 16,291,070:
 
 | Arm | Reset cost | After |
 |---|---|---|
-| Unknown origin (migrated ambiguous state, no trustworthy cursor) | 2.592 ms | contracts 3 -> 1, assets 1 -> 0, users 1 -> 0, positions 1+1 -> 0+0; re-backfill span 9,839,375 blocks from 16,291,070 |
-| Forward cursor above F0 (warm cursor 26,130,445, `continuous_reset_required`) | 1.454 ms | same cold-boot landing; the warm cursor is discarded, so the re-backfill span is again 9,839,375 blocks |
+| Unknown origin (migrated ambiguous state, no trustworthy cursor) | 3.180 ms | contracts 3 -> 1, assets 1 -> 0, users 1 -> 0, positions 1+1 -> 0+0; re-backfill span 9,839,375 blocks from 16,291,070 |
+| Forward cursor above F0 (warm cursor 26,130,445, `continuous_reset_required`) | 1.611 ms | same cold-boot landing; the warm cursor is discarded, so the re-backfill span is again 9,839,375 blocks |
 
 The measured cost of a reset is therefore the full re-backfill span, not the milliseconds of the
 transaction: preserving a numeric cursor for backfill is never claimed as continuous eligibility.
 
 ## Gate ledger
 
-Run by this audit on this tree, foreground and terminal (no detached signoff).
+Run by M1.8n on commit `189458877`, foreground and terminal (no detached or PENDING signoff). The
+lane-scoped tables the M1.8o and M1.8p cards recorded are superseded by this whole-ladder run.
 
 | Gate | Result |
 |---|---|
-| `just test` | **pass** — Rust lint + retirement-tripwire ratchet; nextest **8013 passed / 48 skipped**; pytest **4278 passed / 67 skipped**; executor offline lanes; consumer probes |
-| `just test-rust-ci` | **pass** — CI's build shape (`CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`): standalone smoke, cargo workspace suite including the compile-fail doc-tests, release-profile leg |
+| `just test` | **pass** — Rust lint (`-D warnings`) + retirement-tripwire ratchet; nextest **8067 passed / 48 skipped**; pytest **4278 passed / 67 skipped**; executor offline lanes; consumer probes |
+| `just test-rust-ci` | **pass** — CI's build shape (`CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`): standalone smoke, cargo workspace suite with the compile-fail doc-tests (434 passing targets, no failure), release-profile leg |
 | `just pre-push` | **pass** — Rust fmt, Python fmt, Rust clippy, Python lint, stubtest drift, retirement-tripwire ratchet, executor release ratchet, Rust tests of affected packages |
 | `just check-rust-binding-no-default` | **pass** |
-| `just test-rust-binding-no-default` | **pass** — the no-domain shape executed, not merely compiled |
+| `just test-rust-binding-no-default` | **pass** — 43 passed; the no-domain shape executed, not merely compiled |
 | `just fmt-check` | **pass** |
 | `just lint-markdown-check` | **pass** — 192 files, 0 issues |
+
+Focused evidence re-run on the same tree (all green):
+
+| Suite | Result |
+|---|---|
+| `just test-rust-nextest -p degenbot-db -E 'binary(updater_status)'` | **pass** — 15/15 |
 | `just test-rust-nextest -p degenbot-db -E 'test(/v8_file_replays|stop_participants_procedure|compact_on_a_copy/)'` | **pass** — 3/3 |
-| `just test-rust-nextest -p degenbot-aave -E 'test(the_unknown_and_above_f0_resets_report_their_measured_cost)'` | **pass** — 1/1 |
-
-Caveat on `just pre-push`: prek's hooks are staged-scoped, and this audit does not commit (PM owns
-commits), so the index was clean for these files and that stage could not have exercised them. The
-gates that did compile, execute, and lint the new files are `just test` (every new test above is in
-its nextest run), `just fmt-check`, `just lint-markdown-check`, and the two focused nextest runs.
-
-### M1.8o reset-clear lane (scoped, foreground and terminal)
-
-Run in the M1.8o reset-clear lane on this tree. The whole-workspace ladder (`just test`,
-`just test-rust-ci`, `just pre-push`) belongs to the PM; re-running the affected suites after the
-final edit is the lane's whole scoped set.
-
-| Gate | Result |
-|---|---|
-| `just test-rust-nextest -p degenbot-db` | **pass** — 656 passed / 3 skipped |
-| `just test-rust-nextest -p degenbot-aave` | **pass** — 562 passed / 0 skipped |
-| `just test-rust-nextest -p degenbot-cli-core` | **pass** — 185 passed / 0 skipped |
-| `just lint-rust-check` | **pass** — default-feature clippy under `-D warnings` |
-| `just check-rust-default` | **pass** |
-| `just check-rust-binding-no-default` | **pass** |
-| `just fmt-check` | **pass** |
-| `just lint-markdown-check` | **pass** — 192 files, 0 issues |
-
-### M1.8p console-exit lane (scoped, foreground and terminal)
-
-Run in the M1.8p lane on this tree. The whole-workspace ladder (`just test`, `just test-rust-ci`,
-`just pre-push`) belongs to the PM; the affected suites plus the default-feature checks are the
-lane's whole scoped set.
-
-| Gate | Result |
-|---|---|
-| `just test-rust-nextest -p degenbot-cli-core` | **pass** — 200 passed / 0 skipped |
-| `just test-rust-nextest -p degenbot-aave` | **pass** — 562 passed / 0 skipped |
-| `just test-rust-nextest -p degenbot-db` | **pass** — 656 passed / 3 skipped (the disposition ladder's `Ord` derive) |
-| `just test-rust-nextest -p degenbot-cli` | **pass** — 26 passed / 0 skipped |
-| `just check-rust-default` | **pass** — default-feature clippy under `-D warnings` |
-| `just check-rust-binding-default` | **pass** |
-| `just fmt-check` | **pass** |
-| `just lint-markdown-check` | **pass** — 192 files, 0 issues |
-
-nextest skips doc-tests, so the compile-fail doctest leg this document counts 54 snippets from is the
-PM's `just test-rust` run, not this lane's. Row U1 keeps this document's status at
-"audited, NOT accepted".
+| `just test-rust-nextest -p degenbot-cli-core -E 'binary(exit_dispositions) or binary(database_arms) or binary(aave_arms)'` | **pass** — 83/83 |
+| `just test-rust-nextest -p degenbot-aave -E 'test(/a_reset_acknowledges_the_run_record|a_reset_never_acknowledges|the_unknown_and_above_f0_resets|reset_reports_read_back_facts/)'` | **pass** — 4/4 |
 
 ## Negative probes
 
-Every rehearsal in this audit was shown to fail when its claim is false, then restored byte for byte
+The M1.8n rehearsals were each shown to fail when their claim is false, then restored byte for byte
 (`sha256sum -c` identical) and re-run green:
 
 | Probe | Red | Restored green |
 |---|---|---|
 | v8 rehearsal: `assert_eq!(record.lifecycle, Lifecycle::Starting)` -> `Stopped` | exit 100 | exit 0 |
 | Compact rehearsal: `pages_after <= pages_before` -> `pages_after < pages_before - 100` | exit 100 | exit 0 |
-| Markdown gate: an indented heading appended to this document | exit 1 (`MD023/heading-start-left`, line 191) | exit 0, 0 issues |
+| Markdown gate: an indented heading appended to this document | exit 1 (`MD023/heading-start-left` naming this file) | exit 0, 0 issues |
 
 This diff adds no machine-emitted artifact (no golden, stub, or generated table), so no
 generated-artifact drift gate's input changed; `just gates-check` and the stub-drift gate stayed
@@ -262,11 +233,11 @@ All of these live in `shells/degenbot-cli-core/tests/{exit_dispositions,aave_arm
 `shells/degenbot-cli-core/src/{error,aave,report}.rs`. The operator reference's exit-code table
 (`docs/rust-cli.md`) now states the same table.
 
-M1 remains unaccepted: U2 is closed, and U1's status surface now folds the same table (see
-[U1](#u1--closed-in-m18q-database-status-reports-the-run-registry-and-cursor-state)), but only
-M1.8n's rehearsal closes the milestone and moves the ADR-111/ADR-112 status line.
+M1.8n re-ran these classes on commit `189458877` (83/83 across `exit_dispositions`, `database_arms`,
+and `aave_arms`), so U2 is closed and the milestone's exit contract is the one table every surface
+routes through.
 
-## Uncovered requirements
+## Acceptance blockers closed before M1 signoff
 
 No section-11.1 requirement is unimplemented: U1, U2, and U3 all closed below or above, and no
 requirement is carried as prose-only evidence.
@@ -307,7 +278,7 @@ stops counting as blocking.
 | An empty database reports an empty snapshot; a registered projection with no record reports its cursor row and no health | `a_fresh_database_reads_an_empty_snapshot`, `every_registered_projection_reports_its_authoritative_cursor_state`, `status_reports_no_records_on_a_database_with_no_projections`, `status_renders_a_registered_projection_without_a_run` |
 | Every disposition class reads back and renders; the console exits it (0/75/64/69) | `every_disposition_class_reads_back`, `status_renders_every_disposition_class_and_exits_the_worst`, `status_exits_each_disposition_class` |
 | Eligibility classes carry their observation; `not_evaluated` and observation-less claims never render eligible | `continuous_evidence_never_claims_eligibility_without_its_observation`, `status_renders_continuous_eligibility_with_its_observation`, `status_never_renders_unavailable_evidence_as_eligible` |
-| A diagnostic successor keeps its origin, predecessor, and refused request; the pending action renders | `a_diagnostic_record_reports_its_origin_and_predecessor`, `status_renders_a_diagnostic_successor_and_its_predecessor`, `status_renders_a_refused_request_and_the_pending_action`, `status_renders_a_mode_pending_action` |
+| A diagnostic successor keeps its origin, predecessor, and refused request; the pending action renders | `a_diagnostic_record_reports_its_origin_and_predecessor`, `clear_updater_acknowledges_a_diagnostic_record` (asserts the rendered `diagnostic record` line), `status_renders_a_refused_request_and_the_pending_action`, `status_renders_a_mode_pending_action` |
 | A record with no projection row is still reported | `a_record_without_a_projection_row_is_still_reported` |
 | Declared clears and their pinned acknowledgements render; a cleared record stops blocking | `status_renders_declared_clears_and_their_acknowledgements`, `a_cleared_record_alone_no_longer_exits_intervention`, `a_cleared_intervention_stops_blocking_the_snapshot_disposition` |
 | Health: missing and replaced fences are compromised, a free fence is stale, a held fresh fence is live, and the lag axis is never judged | `a_missing_fence_under_an_active_record_is_compromised`, `a_replaced_fence_identity_under_an_active_record_is_compromised`, `a_held_fresh_fence_is_live_and_a_released_one_is_stale`, `status_renders_missing_and_replaced_fence_health`, `status_renders_stale_and_live_health`, `the_health_read_judges_no_lag_because_it_takes_no_chain_observation` |
@@ -323,6 +294,6 @@ exit-code tests live in `shells/degenbot-cli-core/tests/database_arms.rs` over
 ## Foreign surfaces
 
 `.ergo/`, `GLOSSARY.md`, and `docs/architecture/adr-105-*` are untouched by this audit. ADR-111,
-ADR-112, the ADR index, `docs/capabilities.md`, and the operator pages now state the implemented
-status surface; they still read "M1.8n acceptance rehearsal and M2, pending", and flipping that to
-"M1 accepted" is M1.8n's step, not this audit's.
+ADR-112, the ADR index, `docs/capabilities.md`, and the operator pages now state **M1 accepted, M2
+unimplemented** in the same change as this acceptance: the milestone-one scope is complete and this
+document is its evidence map, and milestone two (continuous Aave sync) is not built.

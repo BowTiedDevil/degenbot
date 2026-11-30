@@ -15,7 +15,12 @@ complexity: standard
 
 # Rust CLI (the degenbot console)
 
-The `degenbot` console is a **Rust binary** (ADR-051). One argv declaration
+The `degenbot` console is a **Rust binary** (ADR-051). Milestone-one updater durability is
+**accepted** (ADR-111/ADR-112) and the exit-code table below is its supervisor contract; continuous
+updater sync (`aave sync`) is **unimplemented** milestone-two work. Evidence map:
+[updater-durability-acceptance](updater-durability-acceptance.md).
+
+One argv declaration
 exists — the clap v4 tree in `degenbot-cli`
 (`rust/crates/shells/degenbot-cli/src/argv.rs`) over the clap-free command model in
 `degenbot-cli-core` (`rust/crates/shells/degenbot-cli-core/src/command.rs`). The

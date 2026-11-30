@@ -1,11 +1,20 @@
 # ADR-112: The database interface is updater-aware — typed read policies, domain doors, and runtime fences
 
-**Status: accepted (milestone-one scope implemented through M1.8q — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, and M1.8o-M1.8q's reset clear, console exits, and read-only status; M1.8n acceptance rehearsal and M2, pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8m4 `X2ABG7`.) Extends
+**Status: accepted (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is unimplemented).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8q.) Extends
 [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) (updater-owned writes, read-only opens) and
 [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup), records the read and runtime
 coordination half of [ADR-111](ADR-111-mode-scoped-updater-durability.md) (mode-scoped updater
 durability), and names its clause-level partial supersessions of ADR-052 and ADR-070 in D12.
+
+**M1.8n acceptance.** Milestone one is accepted: every plan-section-11.1 interface requirement maps
+to named executable evidence in
+[docs/updater-durability-acceptance.md](../updater-durability-acceptance.md), re-audited against
+behavior at M1.8n — including the read-only `database status` surface (M1.8q), the one
+`TerminalDisposition` -> exit-code table every console failure and completed report routes through
+(M1.8p), and the reset-written `AaveReset` acknowledgement (M1.8o) — with the whole gate ladder green
+(`just test`, `just test-rust-ci`, `just pre-push`, `just check-rust-binding-no-default`,
+`just test-rust-binding-no-default`). Continuous sync is **M2** and unimplemented.
 
 What is implemented is D1-D3 (the coherence owner, role-specific handle authority, and the three
 read policies with their domain doors), D6-D7 (the run registry and the lifecycle/health split),
@@ -189,8 +198,8 @@ and maintenance reads and its guarded clear read through `aave_diagnostics` and
 `RunRegistry::acknowledge_updater` (M1.8l), as the strategy's token joins and ranking evidence read
 through the boot's one `TokenCatalog`, and the Python graph build, the settlement example's
 discovery enumeration, and the crawl's five-operation discovery source through
-`PoolChainReadSession` (M1.8m3). What remains is M1.8n (`KOYESD`, the acceptance rehearsal); M1.8m
-(`G3X7HA`) closed the raw production doors.
+`PoolChainReadSession` (M1.8m3). M1.8m (`G3X7HA`) closed the raw production doors, and M1.8n
+(`KOYESD`) closed the milestone with the acceptance evidence map.
 Connection ownership is no longer on that list either: both runners write through their handle
 (see below). Continuous sync is **M2** work.
 

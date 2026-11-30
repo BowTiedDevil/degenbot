@@ -18,6 +18,12 @@ complexity: standard
 
 The Database CLI provides commands for managing the SQLite database used by degenbot to store pool metadata, liquidity positions, Aave market data, and other blockchain-derived information. Commands are available for creating, upgrading, backing up, compacting, inspecting, healing, and resetting the database. The argv vocabulary is Rust-owned (ADR-051) — see the [Rust CLI page](../rust-cli.md).
 
+Milestone-one updater durability is **accepted** (ADR-111/ADR-112): `database status` reports every
+registered updater run through one read-only snapshot (no RPC, no maintenance hold), `database
+upgrade` is the one fenced migration path, and `database clear-updater` acknowledges only the
+records that declare it. Continuous updater sync is **unimplemented** milestone-two work. Evidence
+map: [updater-durability-acceptance](../updater-durability-acceptance.md).
+
 ## Background: Database Architecture
 
 ### SQLite with Write-Ahead Logging (WAL)

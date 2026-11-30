@@ -69,6 +69,11 @@ implementor · **(v)** console operator (`degenbot`).
   explicit exception: it owns the lock, the `try_lock` probe, and the
   `_on_conn` wrappers the replay, parity, and cassette suites drive, and it
   compiles only under the `sql-ledger` feature (or `degenbot-db`'s own tests).
+- **Milestone one is accepted (M1.8n):** the updater-durability and updater-aware-database
+  scope of ADR-111/ADR-112 is complete, every acceptance clause maps to named executable evidence in
+  [updater-durability-acceptance](updater-durability-acceptance.md), and the gate ladder behind that
+  claim is recorded there. Milestone two (continuous Aave sync: `aave sync`,
+  `StartingWriter::catch_up`, recovery-evidence schema) is unimplemented.
 - **The read-only updater status (M1.8q):** `degenbot_db::read_updater_status`
   is the whole-database status capability behind `degenbot database status`: every
   registered projection's authoritative cursor row, its current run record, and the

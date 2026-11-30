@@ -1,11 +1,14 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.8q — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, and M1.8o-M1.8q's reset clear, console exits, and read-only status; M1.8n acceptance rehearsal and M2, pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8m4 `X2ABG7`.) Builds on
+**Status: accepted (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is unimplemented).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8q.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
 coherence), and [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup).
+
+**M1.8n acceptance.** Milestone one is accepted: every plan-section-11.1 requirement maps to named executable evidence in
+[docs/updater-durability-acceptance.md](../updater-durability-acceptance.md). M1.8n re-audited that map against behavior — every referenced test resolves to a real function in the tree, the reset-clear -> next-acquisition pair, every `database status` and console exit class, and the no-RPC/no-maintenance-hold proofs were re-run green, and the migration/compact/participant/reset rehearsals were re-measured — and ran the whole gate ladder green (`just test`, `just test-rust-ci`, `just pre-push`, `just check-rust-binding-no-default`, `just test-rust-binding-no-default`). Milestone two is unimplemented: there is no `aave sync` command, no `StartingWriter::catch_up`, and no continuous recovery-evidence schema.
 
 What is implemented is the backfill half of the decision: D1-D4 as the forward-only Aave driver
 and its atomic typed backfill writer (M1.4c-e, cut over at M1.4g-l), D7-D9's backfill clauses,
@@ -143,8 +146,8 @@ the registration capability and `ExchangeConfigWriter` (see below).
 
 What remains is therefore the raw helper bodies the typed doors delegate to (the pool handle's read
 doors among them), inventoried rather than deleted — the lifecycle writer delegates to the same
-`_on_conn` purge and contract/token/substrate writers — plus M1.8n (`KOYESD`, the acceptance
-rehearsal); M1.8m (`G3X7HA`) closed the raw production doors.
+`_on_conn` purge and contract/token/substrate writers; M1.8m (`G3X7HA`) closed the raw production
+doors, and M1.8n (`KOYESD`) closed the milestone with the acceptance evidence map.
 
 Writer-internal verification is NOT on that list: the pool chunk's pre-commit gate reads through
 the run's handle and the Aave chunk's pre-commit comparison reads through its preparation window
@@ -295,7 +298,8 @@ the explicitly named unobserved `DegenbotDb::read_pool_chain` rather than fabric
 observation. No run, cursor, registry row, fence, or committed artifact byte changes: these are
 reads, and each still answers from one cut rather than from a per-call scan.
 
-M1.8m closed the raw production doors and left durability untouched. No run record, cursor, fence, registry row, or durability guarantee moves: `lock()` and the `_on_conn` bodies are crate-private, the connection-bound registry operations live in the `sql-ledger` lane beside their `pub(crate)` bodies, and every statement is still run, in the same order, by the same SQL. The guarded clear still takes the exclusive maintenance hold first and acknowledges the version the load under that hold returned, and the console still composes only `RunRegistry::acknowledge_updater`. The only handle that still hands a caller a connection is `FixtureDb`, gated to `sql-ledger`, and `DegenbotDb::main_database_file` is the only identity the production handle states. What remains is M1.8n (`KOYESD`, the acceptance rehearsal) and M2.
+M1.8m closed the raw production doors and left durability untouched. No run record, cursor, fence, registry row, or durability guarantee moves: `lock()` and the `_on_conn` bodies are crate-private, the connection-bound registry operations live in the `sql-ledger` lane beside their `pub(crate)` bodies, and every statement is still run, in the same order, by the same SQL. The guarded clear still takes the exclusive maintenance hold first and acknowledges the version the load under that hold returned, and the console still composes only `RunRegistry::acknowledge_updater`. The only handle that still hands a caller a connection is `FixtureDb`, gated to `sql-ledger`, and `DegenbotDb::main_database_file` is the only identity the production handle states. M1.8n (`KOYESD`) then closed the milestone: the acceptance evidence map and its gate ledger are
+`docs/updater-durability-acceptance.md`. Milestone two (continuous Aave sync) remains unimplemented.
 
 M1.8m4 typed the console's registration and exchange compositions, the last production callers
 that opened a write database beside raw upserts. `degenbot_db::SupportedRegistrationWriter` is the
