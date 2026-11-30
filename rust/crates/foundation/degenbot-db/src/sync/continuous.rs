@@ -51,6 +51,7 @@ use crate::sync::registry::LAG_THRESHOLD_BLOCKS;
 mod checkpoint;
 mod coverage;
 mod evidence;
+mod prune;
 #[cfg(test)]
 mod tests;
 mod writer;

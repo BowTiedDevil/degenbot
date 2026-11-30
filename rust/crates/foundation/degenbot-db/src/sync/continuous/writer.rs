@@ -42,6 +42,7 @@ mod startup;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use chunk::read_branch_cursor;
 pub use chunk::{
     ContinuousChunkApply, ContinuousChunkTx, ContinuousCommittedChunk, ContinuousWriter,
 };

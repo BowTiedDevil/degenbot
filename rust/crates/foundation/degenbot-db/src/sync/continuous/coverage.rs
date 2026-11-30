@@ -9,6 +9,12 @@
 //! The check reads rows and nothing else: it prunes nothing, writes nothing, and
 //! opens no transaction of its own. Startup classification and the reaper ask it
 //! the same question about the same evidence.
+//!
+//! The proof is stated from an *exact* base, which the caller selects with
+//! [`select_base`]: the newest checkpoint at or below a ceiling. Startup passes
+//! the branch cursor as that ceiling, so resume validation is unchanged; the
+//! reaper passes the observed finalized watermark, so a newer unfinalized
+//! checkpoint retained beside the base neither supplies nor weakens the proof.
 
 use alloy::primitives::B256;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -22,8 +28,22 @@ const CHECKPOINT_BASE: &str = "SELECT block_number, block_hash \
      WHERE market_id = ?1 AND block_number <= ?2 \
      ORDER BY block_number DESC LIMIT 1";
 
+const CHECKPOINT_NEWEST: &str = "SELECT block_number, block_hash \
+     FROM aave_v3_continuous_checkpoints \
+     WHERE market_id = ?1 \
+     ORDER BY block_number DESC LIMIT 1";
+
 const FRAME_ABOVE_CURSOR: &str =
     "SELECT COUNT(*) FROM aave_v3_continuous_frames WHERE market_id = ?1 AND block_number > ?2";
+
+const DELTA_ORPHAN: &str = "\
+SELECT frame_hash FROM aave_v3_continuous_deltas \
+WHERE market_id = ?1 AND frame_hash NOT IN ( \
+    SELECT block_hash FROM aave_v3_continuous_frames WHERE market_id = ?1) \
+LIMIT 1";
+
+const FRAME_HASH: &str =
+    "SELECT block_hash FROM aave_v3_continuous_frames WHERE market_id = ?1 AND block_number = ?2";
 
 const FRAME_RANGE: &str = "SELECT block_number, block_hash, parent_block_hash \
      FROM aave_v3_continuous_frames \
@@ -98,12 +118,39 @@ pub(crate) enum CoverageError {
         /// The repeated sequence.
         sequence: u64,
     },
+    /// A delta row names a frame this market does not retain, so the journal
+    /// holds a change no retained block states.
+    #[error("the market stores a delta for the unretained frame {frame}")]
+    DeltaOrphan {
+        /// The frame hash the delta names.
+        frame: String,
+    },
     /// Frames are retained above the branch cursor, so the cursor is not the
     /// branch the evidence proves.
     #[error("the retained frames extend past the branch cursor at block {cursor}")]
     FrameBeyondCursor {
         /// The branch cursor height.
         cursor: u64,
+    },
+    /// A checkpoint is retained above the branch cursor, so the prune would keep
+    /// evidence for a block this branch never reached.
+    #[error("the retained checkpoint at block {height} is above the branch cursor {cursor}")]
+    CheckpointBeyondCursor {
+        /// The checkpoint's block height.
+        height: u64,
+        /// The branch cursor height.
+        cursor: u64,
+    },
+    /// A checkpoint states a block the proven branch does not state at its
+    /// height, so retaining it would keep a checkpoint from another branch.
+    #[error("the checkpoint at block {height} is {checkpoint}, not the branch's {branch}")]
+    CheckpointOffBranch {
+        /// The checkpoint's block height.
+        height: u64,
+        /// The checkpoint's stored hash.
+        checkpoint: String,
+        /// The hash the proven branch states at that height.
+        branch: String,
     },
     /// The linked frames do not reach the block the branch cursor names.
     #[error("the retained frames reach {frame}, not the branch cursor {cursor}")]
@@ -121,11 +168,26 @@ pub(crate) enum CoverageError {
     Db(#[from] rusqlite::Error),
 }
 
-/// One retained checkpoint: its block height and hash.
+/// One retained checkpoint's exact identity: the `(block_number, block_hash)`
+/// pair a recovery base or the newest overall checkpoint names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct BaseCheckpoint {
+pub(super) struct CheckpointAnchor {
     height: u64,
     hash: B256,
+}
+
+impl CheckpointAnchor {
+    /// The checkpoint's block height.
+    #[must_use]
+    pub(super) const fn height(self) -> u64 {
+        self.height
+    }
+
+    /// The checkpoint's block hash.
+    #[must_use]
+    pub(super) const fn hash(self) -> B256 {
+        self.hash
+    }
 }
 
 /// One retained frame: its block height, hash, and the parent hash it states.
@@ -136,28 +198,61 @@ struct FrameRow {
     parent_hash: B256,
 }
 
-/// Validate that `market_id`'s retained evidence reaches `branch`: a checkpoint
-/// at or below the cursor, one linked frame for every height above that
-/// checkpoint through the cursor, and each frame's delta sequences contiguous
-/// from zero.
+/// Validate that `market_id`'s retained evidence reaches `branch` from the
+/// newest checkpoint at or below the cursor: the question startup classification
+/// asks of a resumed branch.
 ///
 /// # Errors
 ///
-/// The first structural defect the evidence states:
-/// [`CoverageError::CheckpointMissing`] for a branch with no recovery base,
-/// [`CoverageError::FrameMissing`], [`CoverageError::FrameFork`], and
-/// [`CoverageError::BrokenLink`] for a chain that is not one linked branch,
-/// [`CoverageError::DeltaGap`] and [`CoverageError::DeltaDuplicate`] for a
-/// frame whose changes are not exactly numbered, and
-/// [`CoverageError::CheckpointMismatch`], [`CoverageError::FrameBeyondCursor`],
-/// or [`CoverageError::CursorMismatch`] for evidence that does not end at the
-/// cursor.
+/// [`CoverageError::CheckpointMissing`] when the branch has no recovery base,
+/// and the structural defects [`validate_chain_from`] reports.
 pub(crate) fn validate_recovery_chain(
     connection: &Connection,
     market_id: i64,
     branch: BranchCursor,
 ) -> Result<(), CoverageError> {
-    let base = base_checkpoint(connection, market_id, branch.height())?;
+    let base = select_base(connection, market_id, branch.height())?.ok_or(
+        CoverageError::CheckpointMissing {
+            market: market_id,
+            height: branch.height(),
+        },
+    )?;
+    validate_chain_from(connection, market_id, base, branch)
+}
+
+/// Validate that the evidence retained above `base` reaches `branch`: every delta
+/// row names a retained frame, one linked frame for every height strictly above
+/// the base through the cursor, no frame beyond the cursor, and each frame's
+/// delta sequences contiguous from zero.
+///
+/// The base is the caller's exact choice rather than the newest checkpoint the
+/// cursor admits, so a newer unfinalized checkpoint retained beside the base can
+/// neither supply the proof nor weaken it.
+///
+/// # Errors
+///
+/// The first structural defect the evidence states:
+/// [`CoverageError::DeltaOrphan`] for a journal row no retained frame owns,
+/// [`CoverageError::FrameMissing`], [`CoverageError::FrameFork`], and
+/// [`CoverageError::BrokenLink`] for a chain that is not one linked branch,
+/// [`CoverageError::DeltaGap`] and [`CoverageError::DeltaDuplicate`] for a
+/// frame whose changes are not exactly numbered, and
+/// [`CoverageError::CheckpointMismatch`],
+/// [`CoverageError::FrameBeyondCursor`], or
+/// [`CoverageError::CursorMismatch`] for evidence that does not end at the
+/// cursor.
+pub(super) fn validate_chain_from(
+    connection: &Connection,
+    market_id: i64,
+    base: CheckpointAnchor,
+    branch: BranchCursor,
+) -> Result<(), CoverageError> {
+    let orphan: Option<String> = connection
+        .query_row(DELTA_ORPHAN, params![market_id], |row| row.get(0))
+        .optional()?;
+    if let Some(frame) = orphan {
+        return Err(CoverageError::DeltaOrphan { frame });
+    }
     let beyond: i64 = connection.query_row(
         FRAME_ABOVE_CURSOR,
         params![market_id, column(branch.height())],
@@ -216,25 +311,142 @@ pub(crate) fn validate_recovery_chain(
     Ok(())
 }
 
-fn base_checkpoint(
+/// Validate that a checkpoint the caller is about to retain states the proven
+/// branch at its own height: not above the branch cursor, and — when it is not
+/// the base itself — the block the retained frames or the branch cursor state
+/// there.
+///
+/// The base is the one exception the caller already proved: it seeds the chain at
+/// its own height, so its hash is the branch's position there by construction.
+/// A newest checkpoint at or below the base is impossible for a caller that read
+/// the newest overall checkpoint, so only the spanned heights are compared.
+///
+/// # Errors
+///
+/// [`CoverageError::CheckpointBeyondCursor`] when the checkpoint sits above the
+/// branch cursor, [`CoverageError::CheckpointMismatch`] when a checkpoint at the
+/// cursor states another block, [`CoverageError::CheckpointOffBranch`] when a
+/// checkpoint inside the branch states a block the
+/// retained frame at its height does not, and [`CoverageError::FrameMissing`] or
+/// [`CoverageError::Evidence`] when a stored hash or the frame row cannot be read.
+pub(super) fn validate_checkpoint_on_branch(
     connection: &Connection,
     market_id: i64,
-    cursor: u64,
-) -> Result<BaseCheckpoint, CoverageError> {
-    let stored: Option<(i64, String)> = connection
-        .query_row(CHECKPOINT_BASE, params![market_id, column(cursor)], |row| {
-            Ok((row.get(0)?, row.get(1)?))
+    checkpoint: CheckpointAnchor,
+    base: CheckpointAnchor,
+    branch: BranchCursor,
+) -> Result<(), CoverageError> {
+    let height = checkpoint.height();
+    if height > branch.height() {
+        return Err(CoverageError::CheckpointBeyondCursor {
+            height,
+            cursor: branch.height(),
+        });
+    }
+    if height == branch.height() {
+        if checkpoint.hash() == branch.hash() {
+            return Ok(());
+        }
+        return Err(CoverageError::CheckpointMismatch {
+            height,
+            checkpoint: hex(checkpoint.hash()),
+            cursor: hex(branch.hash()),
+        });
+    }
+    if height == base.height() {
+        return if checkpoint.hash() == base.hash() {
+            Ok(())
+        } else {
+            Err(CoverageError::CheckpointOffBranch {
+                height,
+                checkpoint: hex(checkpoint.hash()),
+                branch: hex(base.hash()),
+            })
+        };
+    }
+    let proven = frame_hash_at(connection, market_id, height)?;
+    if checkpoint.hash() == proven {
+        return Ok(());
+    }
+    Err(CoverageError::CheckpointOffBranch {
+        height,
+        checkpoint: hex(checkpoint.hash()),
+        branch: hex(proven),
+    })
+}
+
+fn frame_hash_at(
+    connection: &Connection,
+    market_id: i64,
+    height: u64,
+) -> Result<B256, CoverageError> {
+    let stored: Option<String> = connection
+        .query_row(FRAME_HASH, params![market_id, column(height)], |row| {
+            row.get(0)
         })
         .optional()?;
-    let Some((height, hash)) = stored else {
-        return Err(CoverageError::CheckpointMissing {
-            market: market_id,
-            height: cursor,
-        });
+    let Some(hash) = stored else {
+        return Err(CoverageError::FrameMissing { height });
     };
-    Ok(BaseCheckpoint {
+    parse_hash("frame block hash", &hash).map_err(CoverageError::from)
+}
+
+/// The newest checkpoint `market_id` retains at or below `ceiling`: its
+/// recovery base for that ceiling, or `None` when no checkpoint is eligible.
+///
+/// # Errors
+///
+/// [`CoverageError::Db`] when the row cannot be read, and
+/// [`CoverageError::Evidence`] when a stored height or hash does not decode.
+pub(super) fn select_base(
+    connection: &Connection,
+    market_id: i64,
+    ceiling: u64,
+) -> Result<Option<CheckpointAnchor>, CoverageError> {
+    stored_checkpoint(
+        connection,
+        CHECKPOINT_BASE,
+        params![market_id, column(ceiling)],
+    )
+}
+
+/// The newest checkpoint `market_id` retains at any height, which a prune that
+/// keeps a newer unfinalized checkpoint beside the base preserves.
+///
+/// # Errors
+///
+/// [`CoverageError::Db`] when the row cannot be read, and
+/// [`CoverageError::Evidence`] when a stored height or hash does not decode.
+pub(super) fn select_newest(
+    connection: &Connection,
+    market_id: i64,
+) -> Result<Option<CheckpointAnchor>, CoverageError> {
+    stored_checkpoint(connection, CHECKPOINT_NEWEST, params![market_id])
+}
+
+fn stored_checkpoint(
+    connection: &Connection,
+    query: &str,
+    args: impl rusqlite::Params,
+) -> Result<Option<CheckpointAnchor>, CoverageError> {
+    let stored: Option<(i64, String)> = connection
+        .query_row(query, args, |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    stored
+        .map(|(height, hash)| decode_anchor(height, &hash))
+        .transpose()
+}
+
+/// The checkpoint one stored row states.
+///
+/// # Errors
+///
+/// [`CoverageError::Evidence`] for a negative height or a stored hash that is not
+/// one `0x`-prefixed 32-byte value.
+pub(super) fn decode_anchor(height: i64, hash: &str) -> Result<CheckpointAnchor, CoverageError> {
+    Ok(CheckpointAnchor {
         height: height_of(height)?,
-        hash: parse_hash("checkpoint block hash", &hash)?,
+        hash: parse_hash("checkpoint block hash", hash)?,
     })
 }
 
@@ -294,7 +506,7 @@ fn validate_deltas(
     Ok(())
 }
 
-fn height_of(value: i64) -> Result<u64, CoverageError> {
+pub(super) fn height_of(value: i64) -> Result<u64, CoverageError> {
     u64::try_from(value).map_err(|_| {
         CoverageError::Evidence(EvidenceError::NegativeColumn {
             field: "block height",
@@ -303,10 +515,10 @@ fn height_of(value: i64) -> Result<u64, CoverageError> {
     })
 }
 
-fn column(value: u64) -> i64 {
+pub(super) fn column(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
 
-fn hex(value: B256) -> String {
+pub(super) fn hex(value: B256) -> String {
     alloy::hex::encode_prefixed(value)
 }

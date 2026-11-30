@@ -774,7 +774,7 @@ fn states(market: &MarketCursor, branch: BranchCursor) -> bool {
         && market.hash() == Some(branch.hash())
 }
 
-pub(super) fn read_branch_cursor(
+pub(crate) fn read_branch_cursor(
     conn: &Connection,
     market_id: i64,
 ) -> Result<Option<BranchCursor>, SyncError> {
