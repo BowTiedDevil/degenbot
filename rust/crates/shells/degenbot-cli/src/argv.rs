@@ -39,8 +39,8 @@ use clap::{ArgAction, Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use degenbot_cli_core::{
     AaveCommand, CliContext, CliError, Command, ConfigCommand, DatabaseCommand, ExchangeCommand,
     FleetCommand, PathCommand, PathDirection, PoolCommand, PoolFamily, PosturePatchEntry,
-    StrategyCommand, StrategyFacet, DEFAULT_CHUNK_SIZE, DEFAULT_MAX_BLOCK_RANGE,
-    DEFAULT_VERIFY_ALL_INTERVAL,
+    StrategyCommand, StrategyFacet, DEFAULT_CHECKPOINT_CADENCE, DEFAULT_CHUNK_SIZE,
+    DEFAULT_MAX_BLOCK_RANGE, DEFAULT_VERIFY_ALL_INTERVAL,
 };
 use degenbot_config::{EnvVars, NodeTransport, ProcessEnv, DEFAULT_CHAIN_ID_ENV};
 
@@ -404,6 +404,43 @@ pub enum AaveSub {
         /// drive's own bookkeeping, not DB state).
         #[arg(long = "drive-manifest", value_name = "PATH")]
         drive_manifest: Option<std::path::PathBuf>,
+    },
+    /// Follow one market's continuous branch in the foreground: classify the
+    /// stored state, catch up to the finalized baseline when required, then
+    /// process every block up to the observed head until interrupted.
+    Sync {
+        /// Market name to follow (default: Aave Ethereum Market).
+        #[arg(
+            long = "name",
+            value_name = "MARKET",
+            default_value = "Aave Ethereum Market"
+        )]
+        market_name: String,
+        /// The catch-up chunk width, in blocks.
+        #[arg(long = "chunk", value_name = "BLOCKS", default_value_t = DEFAULT_CHUNK_SIZE)]
+        chunk_size: u64,
+        /// The maximum number of blocks a single `eth_getLogs` request may
+        /// span, independent of `--chunk`.
+        #[arg(long = "max-block-range", value_name = "BLOCKS", default_value_t = DEFAULT_MAX_BLOCK_RANGE)]
+        max_block_range: u64,
+        /// Capture a checkpoint every this many blocks.
+        #[arg(
+            long = "checkpoint-cadence",
+            value_name = "BLOCKS",
+            default_value_t = DEFAULT_CHECKPOINT_CADENCE
+        )]
+        checkpoint_cadence: u64,
+        /// The pre-commit verification gates.
+        #[command(flatten)]
+        verify: VerifyFlags,
+        /// Block interval for the `--verify-all` gate. Ignored unless
+        /// `--verify-all` is set.
+        #[arg(
+            long = "verify-all-interval",
+            value_name = "BLOCKS",
+            default_value_t = DEFAULT_VERIFY_ALL_INTERVAL
+        )]
+        verify_all_interval: u64,
     },
     /// Update positions for active Aave markets.
     Update {
@@ -900,6 +937,23 @@ fn aave(command: &AaveSub, cli: &Cli, ctx: &CliContext<'_>) -> Result<AaveComman
             chain_id: chain_or_default(cli, ctx, 1)?,
             market_name: market_name.clone(),
             drive_manifest: drive_manifest.clone(),
+        }),
+        AaveSub::Sync {
+            market_name,
+            chunk_size,
+            max_block_range,
+            checkpoint_cadence,
+            verify,
+            verify_all_interval,
+        } => Ok(AaveCommand::Sync {
+            chain_id: chain_or_default(cli, ctx, 1)?,
+            market_name: market_name.clone(),
+            chunk_size: *chunk_size,
+            max_block_range: *max_block_range,
+            checkpoint_cadence: *checkpoint_cadence,
+            verify_chunk: verify.chunk_gate(),
+            verify_all: verify.all_gate(),
+            verify_all_interval: *verify_all_interval,
         }),
         AaveSub::Update {
             chunk_size,

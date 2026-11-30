@@ -11,7 +11,7 @@ use std::fmt;
 
 use degenbot_aave::RunError as AaveRunError;
 use degenbot_config::ConfigError;
-use degenbot_db::sync::{PendingAction, SyncError, TerminalDisposition};
+use degenbot_db::sync::{PendingAction, StopReason, SyncError, TerminalDisposition};
 use degenbot_db::DbError;
 
 /// One exchange's committed resume state, snapshotted read-only from the
@@ -320,6 +320,18 @@ pub enum CliError {
     PoolUpdate(Box<PoolUpdateFailure>),
     /// An `aave` core failure (DB/RPC/verification/market-not-found).
     AaveUpdate(AaveRunError),
+    /// An `aave sync` run that recorded a terminal outcome: the stop reason it
+    /// wrote and the refusal that produced it. The reason's own disposition is
+    /// the supervisor consequence, so the run's record and this exit code cannot
+    /// disagree.
+    AaveSync {
+        /// The market the run projected.
+        market_id: i64,
+        /// Why the run stopped; its disposition is this reason's own.
+        reason: StopReason,
+        /// The refusal that ended the run.
+        message: String,
+    },
     /// A refusal from the updater coordination substrate: the run registry, its
     /// fences, or a guarded clear (ADR-112 D5-D10). A wrapped database failure
     /// keeps its own typed class through `From<SyncError>`.
@@ -409,6 +421,11 @@ impl CliError {
             ),
             Self::PoolUpdate(failure) => failure.message(),
             Self::AaveUpdate(err) => err.to_string(),
+            Self::AaveSync {
+                market_id,
+                reason,
+                message,
+            } => format!("Aave market {market_id} continuous sync failed: {message} ({reason})."),
             Self::Sync(err) => err.to_string(),
             Self::RuntimeNested => "the command arms own their tokio runtime; do not run them \
                  from inside an existing runtime"
@@ -555,6 +572,7 @@ impl CliError {
             Self::Sync(err) => sync_disposition(err),
             Self::PoolUpdate(failure) => pool_failure_disposition(&failure.error),
             Self::AaveUpdate(err) => Some(err.stop_reason().disposition()),
+            Self::AaveSync { reason, .. } => Some(reason.disposition()),
             _ => None,
         }
     }

@@ -11,8 +11,8 @@ use degenbot_cli::argv::{resolve_with_env, Cli};
 use degenbot_cli_core::{
     AaveCommand, CliError, Command, ConfigCommand, DatabaseCommand, ExchangeCommand, FleetCommand,
     PathCommand, PathDirection, PoolCommand, PoolFamily, PosturePatchEntry, PosturePatchValue,
-    StrategyCommand, StrategyFacet, DEFAULT_CHUNK_SIZE, DEFAULT_MAX_BLOCK_RANGE,
-    DEFAULT_VERIFY_ALL_INTERVAL,
+    StrategyCommand, StrategyFacet, DEFAULT_CHECKPOINT_CADENCE, DEFAULT_CHUNK_SIZE,
+    DEFAULT_MAX_BLOCK_RANGE, DEFAULT_VERIFY_ALL_INTERVAL,
 };
 use degenbot_config::{MapEnv, NodeTransport};
 
@@ -399,6 +399,54 @@ fn aave_arms_round_trip() {
 }
 
 #[test]
+fn aave_sync_round_trips() {
+    assert_eq!(
+        resolve(&["degenbot", "aave", "sync"]),
+        Command::Aave(AaveCommand::Sync {
+            chain_id: 1,
+            market_name: "Aave Ethereum Market".to_string(),
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            max_block_range: DEFAULT_MAX_BLOCK_RANGE,
+            checkpoint_cadence: DEFAULT_CHECKPOINT_CADENCE,
+            verify_chunk: true,
+            verify_all: false,
+            verify_all_interval: DEFAULT_VERIFY_ALL_INTERVAL,
+        })
+    );
+    assert_eq!(
+        resolve(&[
+            "degenbot",
+            "aave",
+            "sync",
+            "--chain-id",
+            "8453",
+            "--name",
+            "Other Market",
+            "--chunk",
+            "5",
+            "--max-block-range",
+            "100",
+            "--checkpoint-cadence",
+            "3",
+            "--no-verify-chunk",
+            "--verify-all",
+            "--verify-all-interval",
+            "7",
+        ]),
+        Command::Aave(AaveCommand::Sync {
+            chain_id: 8453,
+            market_name: "Other Market".to_string(),
+            chunk_size: 5,
+            max_block_range: 100,
+            checkpoint_cadence: 3,
+            verify_chunk: false,
+            verify_all: true,
+            verify_all_interval: 7,
+        })
+    );
+}
+
+#[test]
 fn aave_activate_honors_a_malformed_chain_layer() {
     let cli = parse(&["degenbot", "aave", "activate", "--chain-id", "not-a-number"]);
     assert!(matches!(
@@ -619,7 +667,10 @@ fn group_help_renders_the_leaf_commands() {
         ),
         ("exchange", vec!["activate", "deactivate"]),
         ("pool", vec!["update", "verify"]),
-        ("aave", vec!["activate", "deactivate", "update", "position"]),
+        (
+            "aave",
+            vec!["activate", "deactivate", "update", "sync", "position"],
+        ),
         ("config", vec!["show", "path"]),
         ("fleet", vec!["posture"]),
         ("path", vec!["add", "discover"]),

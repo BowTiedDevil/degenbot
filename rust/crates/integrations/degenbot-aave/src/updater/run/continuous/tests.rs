@@ -701,6 +701,55 @@ fn a_cancelled_catch_up_returns_its_writer_and_commits_no_baseline() {
 }
 
 #[test]
+fn a_refused_engine_construction_hands_back_its_writer() {
+    let fixture = Fixture::new(BASE);
+    let handle = AaveUpdaterDb::borrow_fixture(&fixture.db);
+    let (writer, run_id) = baselined(&handle, &fixture);
+    let mut spec = engine_spec(
+        &fixture,
+        32,
+        VerifyPolicy::default(),
+        Arc::new(Collector::default()),
+    );
+    spec.max_block_range = 0;
+
+    let Err((mut writer, error)) =
+        get_runtime().block_on(ContinuousBlockEngine::try_new(&handle, writer, spec))
+    else {
+        panic!("a zero log range refuses the engine");
+    };
+    assert!(matches!(error, RunError::Provider(_)), "{error}");
+    assert_eq!(
+        writer.run().run_id(),
+        run_id,
+        "the refused construction keeps the writer and its run identity"
+    );
+
+    let requested = writer
+        .request_stop(StopReason::ObservationUnavailable, 2_000)
+        .expect("the recovered writer requests a stop");
+    assert!(!requested.is_terminal());
+    let stop = writer
+        .finish(2_000)
+        .expect("the recovered writer releases its fence with the outcome");
+    assert_eq!(stop.reason(), StopReason::ObservationUnavailable);
+
+    let record = RunRegistry::new(&fixture.path)
+        .unwrap()
+        .load(
+            &fixture.reader(),
+            &ProjectionId::aave_market(&fixture.path, MARKET_ID).unwrap(),
+        )
+        .unwrap()
+        .expect("the market's run record");
+    assert_eq!(record.stop_reason, Some(StopReason::ObservationUnavailable));
+    assert!(
+        !record.is_active(),
+        "a refused engine construction leaves no active record behind"
+    );
+}
+
+#[test]
 fn the_catch_up_and_the_backfill_drive_the_same_forward_chunks() {
     let target = BASE + 4;
     let catch_up_fixture = Fixture::new(target);

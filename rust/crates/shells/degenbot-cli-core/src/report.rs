@@ -43,6 +43,7 @@ impl CommandReport {
                 .iter()
                 .map(|entry| entry.outcome.disposition())
                 .max(),
+            Self::Aave(AaveReport::Synced { outcome, .. }) => Some(outcome.disposition()),
             Self::Database(DatabaseReport::Status { snapshot, .. }) => snapshot.disposition(),
             _ => None,
         }
@@ -916,6 +917,28 @@ pub enum AaveReport {
     Updated {
         entries: Vec<AaveUpdateEntry>,
     },
+    /// One foreground continuous sync: the branch it followed and why it
+    /// stopped. The run records the same reason, so the report and the record
+    /// never disagree.
+    Synced {
+        chain_id: i64,
+        market_id: i64,
+        market_name: String,
+        /// The branch position the foreground phase started from; `None` when
+        /// the run never held one (an abandoned cold-boot catch-up).
+        from_block: Option<u64>,
+        /// The branch position it stopped at.
+        to_block: Option<u64>,
+        /// The commits the run made: one per followed block, or one per
+        /// committed catch-up chunk before a cancel.
+        chunks_committed: usize,
+        /// The canonical deltas those commits applied.
+        total_events_applied: usize,
+        /// The heights the checkpoint cadence selected, in order.
+        checkpoints: Vec<u64>,
+        /// Why the foreground loop stopped.
+        outcome: StopReason,
+    },
     Reset {
         chain_id: u64,
         market_id: i64,
@@ -985,6 +1008,25 @@ impl AaveReport {
             // pins it by redirecting stdout).
             Self::Digest { manifest } => vec![render_completed_market_manifest(manifest)],
             Self::Updated { entries } => entries.iter().flat_map(entry_lines).collect(),
+            Self::Synced {
+                chain_id,
+                market_id,
+                market_name,
+                from_block,
+                to_block,
+                chunks_committed,
+                total_events_applied,
+                checkpoints,
+                outcome,
+            } => vec![format!(
+                "Chain {chain_id} market {market_id} ({market_name}): continuous sync from {} to \
+                 {} in {chunks_committed} chunks ({total_events_applied} events applied, {} \
+                 checkpoints): {outcome} ({}); committed blocks stay durable.",
+                render_block(*from_block),
+                render_block(*to_block),
+                checkpoints.len(),
+                outcome.disposition().as_str()
+            )],
             Self::Reset {
                 chain_id,
                 market_id,
@@ -1146,6 +1188,10 @@ fn reset_clear_line(clear: &AaveResetClearOutcome) -> String {
             declared.as_str()
         ),
     }
+}
+
+fn render_block(block: Option<u64>) -> String {
+    block.map_or_else(|| "no block".to_string(), |block| block.to_string())
 }
 
 fn render_opt_block(block: Option<u64>) -> String {

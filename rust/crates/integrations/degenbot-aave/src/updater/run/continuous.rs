@@ -217,23 +217,56 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
         writer: ContinuousWriter<'db>,
         spec: ContinuousEngineSpec,
     ) -> Result<Self, RunError> {
+        Self::try_new(db, writer, spec)
+            .await
+            .map_err(|(_writer, error)| error)
+    }
+
+    /// The recoverable constructor: the same engine, with the still-fenced
+    /// writer handed back beside a refusal.
+    ///
+    /// A console composing a refusal owns the run's terminal outcome, and a
+    /// constructor that consumed the writer would leave an active `Starting`
+    /// record behind a released fence. Every refusal above therefore returns the
+    /// writer unchanged, so the caller can record the stop and release the fence.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`], paired with the writer it left usable.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the refusal carries the fenced writer the caller must record a stop through"
+    )]
+    pub async fn try_new(
+        db: &'a AaveUpdaterDb<'db>,
+        writer: ContinuousWriter<'db>,
+        spec: ContinuousEngineSpec,
+    ) -> Result<Self, (ContinuousWriter<'db>, RunError)> {
         if spec.max_block_range == 0 {
-            return Err(RunError::Provider(ProviderError::InvalidBlockRange {
-                from: 1,
-                to: 0,
-            }));
+            return Err((
+                writer,
+                RunError::Provider(ProviderError::InvalidBlockRange { from: 1, to: 0 }),
+            ));
         }
         let market_id = writer.market_id();
         let chain = writer.cursor().chain_id();
-        let chain_id = i64::try_from(chain).map_err(|_| {
-            RunError::Db(DbError::Decode(format!(
-                "market {market_id} trades on chain {chain}, which is not a chain identifier"
-            )))
-        })?;
+        let Ok(chain_id) = i64::try_from(chain) else {
+            return Err((
+                writer,
+                RunError::Db(DbError::Decode(format!(
+                    "market {market_id} trades on chain {chain}, which is not a chain identifier"
+                ))),
+            ));
+        };
         let provider = Arc::new(AlloyProvider::from_provider(Arc::clone(&spec.provider)));
-        provider.bind_to_chain(chain).await?;
+        if let Err(error) = provider.bind_to_chain(chain).await {
+            return Err((writer, RunError::Provider(error)));
+        }
         let fetcher = LogFetcher::new(Arc::clone(&provider), spec.max_block_range);
-        let fetch = build_fetch_spec(db, market_id, chain_id)?.0;
+        let fetch = match build_fetch_spec(db, market_id, chain_id) {
+            Ok(spec) => spec.0,
+            Err(error) => return Err((writer, error)),
+        };
         Ok(Self {
             db,
             provider,

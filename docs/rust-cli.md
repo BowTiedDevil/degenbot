@@ -130,6 +130,7 @@ to a tip-relative target.
 | `aave deactivate` | `--name <MARKET>` (default `Aave Ethereum Market`) | Deactivate a market. |
 | `aave reset` | `--name <MARKET>` (default `Aave Ethereum Market`), `--dry-run` | Purge one market's populated state, then re-run the cold-boot update a fresh empty database takes for it. |
 | `aave update` | `--chunk`, `--max-block-range`, `--to-block`, the verify group, `--verify-all-interval`, `--one-chunk`, `--dry-run`, `--backup` / `--no-backup` | Advance Aave V3 position state for active markets, reporting each market's own terminal disposition. |
+| `aave sync` | `--name <MARKET>` (default `Aave Ethereum Market`), `--chunk`, `--max-block-range`, `--checkpoint-cadence` (default `32`), the verify group, `--verify-all-interval` | Follow one market's continuous branch in the foreground: classify the stored state, run the journal-free catch-up to the finalized baseline when required, then process every block up to the observed head, capturing a checkpoint at the cadence. Runs until interrupted; `Ctrl+C` records an administrative stop and exits cleanly, and external supervision owns the restart. No `--to-block`: the observed head bounds the loop. |
 | `aave position show` | `<ADDRESS>` (positional), `--market <MARKET>` (default `Aave Ethereum Market`) | Print a user's collateral and debt positions. |
 
 ### `degenbot fleet` / `degenbot path` (live operator channel)

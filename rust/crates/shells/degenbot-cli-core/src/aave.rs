@@ -3,6 +3,10 @@
 //! - `aave activate` — [`activate_aave_market`] (the one-time market seed).
 //! - `aave deactivate` — the `(chain, name)` market read + the
 //!   [`deactivate_aave_market`] row flip.
+//! - `aave sync` — the foreground continuous driver
+//!   ([`crate::aave_sync`]): one market's classified startup, journal-free
+//!   catch-up, and per-block following loop over the committed continuous
+//!   engine.
 //! - `aave update` — the active-market walk over the forward-only
 //!   [`run_aave_backfill`] driver, with the post-run zero-balance
 //!   cleanup and the opt-in completion backup. The arm takes no fence of its
@@ -42,9 +46,9 @@ use crate::report::{
     AavePositionLine, AaveReinit, AaveReport, AaveUpdateEntry, AaveUpdateOutcome, DeactivateOutcome,
 };
 
-/// The RPC retry budget the update arm's per-run transport build uses
+/// The RPC retry budget the update and sync arms' per-run transport builds use
 /// (mirrors `crate::pool`'s budget).
-const RPC_MAX_RETRIES: u32 = 5;
+pub(crate) const RPC_MAX_RETRIES: u32 = 5;
 
 /// An Aave V3 deployment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +92,24 @@ pub enum AaveCommand {
         /// carried into the output verbatim (the drive facts are the
         /// drive's own bookkeeping, not DB state).
         drive_manifest: Option<std::path::PathBuf>,
+    },
+    Sync {
+        chain_id: u64,
+        /// The `aave_v3_markets.name` to follow; the shipped deployment's
+        /// market is the default.
+        market_name: String,
+        /// The catch-up chunk width, in blocks.
+        chunk_size: u64,
+        /// The widest block range a single `eth_getLogs` request may span.
+        max_block_range: u64,
+        /// The block cadence a checkpoint is captured at.
+        checkpoint_cadence: u64,
+        /// The per-block touched-position verify.
+        verify_chunk: bool,
+        /// The market-wide interval verify.
+        verify_all: bool,
+        /// The interval for the market-wide gate.
+        verify_all_interval: u64,
     },
     Update {
         /// Max blocks per chunk before committing.
@@ -179,6 +201,29 @@ pub(crate) fn execute(
             *chain_id,
             market_name.as_deref(),
             drive_manifest.as_deref(),
+        ),
+        AaveCommand::Sync {
+            chain_id,
+            market_name,
+            chunk_size,
+            max_block_range,
+            checkpoint_cadence,
+            verify_chunk,
+            verify_all,
+            verify_all_interval,
+        } => crate::aave_sync::sync(
+            ctx,
+            cancel,
+            *chain_id,
+            market_name,
+            &crate::aave_sync::SyncArgs {
+                chunk_size: *chunk_size,
+                max_block_range: *max_block_range,
+                checkpoint_cadence: *checkpoint_cadence,
+                verify_chunk: *verify_chunk,
+                verify_all: *verify_all,
+                verify_all_interval: *verify_all_interval,
+            },
         ),
         AaveCommand::Update {
             chunk_size,
@@ -546,7 +591,7 @@ fn run_outcome(report: &AaveBackfillReport, cancelled: bool) -> AaveUpdateOutcom
 
 /// When the run's acquisition happens, in Unix milliseconds — the wall clock
 /// every later registry write is stated against.
-fn acquisition_ms() -> Result<i64, CliError> {
+pub(crate) fn acquisition_ms() -> Result<i64, CliError> {
     let elapsed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|err| CliError::Io(std::io::Error::other(err)))?;
@@ -687,7 +732,11 @@ fn reset(
 /// with this market and the held lock path. `request` is the update arm's
 /// current raw target text (the reset arm has none): an ineligible repeat names
 /// the request THIS invocation made, not the older one the record still holds.
-fn map_market_run_error(err: RunError, market_id: i64, request: Option<&str>) -> CliError {
+pub(crate) fn map_market_run_error(
+    err: RunError,
+    market_id: i64,
+    request: Option<&str>,
+) -> CliError {
     match err {
         RunError::Target(error) => CliError::from(error),
         RunError::Sync(SyncError::MarketHeld { lock_path, .. })

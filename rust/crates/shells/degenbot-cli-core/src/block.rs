@@ -26,6 +26,10 @@ pub const DEFAULT_CHUNK_SIZE: u64 = 10_000;
 
 pub const DEFAULT_VERIFY_ALL_INTERVAL: u64 = 1_000_000;
 
+/// The block cadence an `aave sync` run captures a checkpoint at: every 32
+/// blocks, counted on the chain's own heights. The core rejects `0`.
+pub const DEFAULT_CHECKPOINT_CADENCE: u64 = 32;
+
 /// The widest block range a single `eth_getLogs` request may span: the
 /// per-request clamp the chunk loop builds `degenbot-rpc`'s `LogFetcher`
 /// with, capping the RPC request range independently of the `--chunk` commit
