@@ -47,6 +47,7 @@ use crate::sync::lifecycle::{Lifecycle, Machine, StopReason, TerminalDisposition
 use crate::sync::registry::LAG_THRESHOLD_BLOCKS;
 
 mod checkpoint;
+mod coverage;
 mod evidence;
 #[cfg(test)]
 mod tests;
@@ -58,7 +59,9 @@ pub use evidence::{
     ContinuousChunkEvidence, DeltaSequence, EvidenceError,
 };
 pub use writer::{
-    ContinuousChunkTx, ContinuousCommittedChunk, ContinuousWriter, StartingWriter, WriterError,
+    BaselineError, BaselineRefusal, CatchUpWriter, ContinuousChunkTx, ContinuousCommittedChunk,
+    ContinuousWriter, ResumeVerdict, StartingWriter, StartupError, StartupObservation,
+    StartupOutcome, StartupRefusal, WriterError,
 };
 
 /// How long a paused run waits before it retries its observation round: one

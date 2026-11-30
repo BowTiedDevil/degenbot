@@ -2,10 +2,13 @@
 //!
 //! [`ContinuousWriter`] is one Aave market's continuous run: the [`StartingWriter`]
 //! a completed baseline or resume hands it, plus the exact branch cursor every
-//! chunk extends. The conversion is the only door, and it proves the claim it
-//! resumes: the market's origin is `Continuous`, a branch cursor row exists, and
-//! its exact anchor is the numeric/hash mirror's. Startup classification, baseline
-//! creation, and catch-up are the baseline card's work, not this one's.
+//! chunk extends. [`ContinuousWriter::from_starting`] is the door a resume takes,
+//! and it proves the claim it resumes: the market's origin is `Continuous`, a
+//! branch cursor row exists, and its exact anchor is the numeric/hash mirror's.
+//! A baseline installs its branch inside the commit that writes the rows, so
+//! `from_converted` adopts the position that commit proved. Startup
+//! classification, journal-free catch-up, and baseline creation are `startup`'s
+//! work: this module owns the chunk that extends a branch once one exists.
 //!
 //! A chunk commits through one [`ContinuousChunkTx::commit`]: the fence, the exact
 //! market and branch cursors, the registry preflight, the protocol's relational
@@ -73,6 +76,10 @@ INSERT INTO aave_v3_continuous_checkpoints \
      (market_id, block_number, block_hash, encoding_version, checkpoint_payload) \
 VALUES (:market, :height, :hash, :version, :payload)";
 
+const BRANCH_CURSOR_INSERT: &str = "\
+INSERT INTO aave_v3_continuous_cursor (market_id, block_number, block_hash) \
+VALUES (:market, :height, :hash)";
+
 /// One market's continuous run: the admitted run and lifecycle driver the
 /// [`StartingWriter`] owns, and the exact branch cursor every chunk extends.
 ///
@@ -86,13 +93,14 @@ pub struct ContinuousWriter<'db> {
 }
 
 impl<'db> ContinuousWriter<'db> {
-    /// The continuous run a completed baseline or resume hands over.
+    /// The branch cursor a starting phase's stored claim proves, or the refusal
+    /// naming what the claim does not prove.
     ///
-    /// The claim this resumes is proved, not assumed: the market's origin must be
-    /// `Continuous`, a branch cursor row must exist, and its exact anchor must be
-    /// the numeric/hash mirror's. A market that is not there yet needs the
-    /// baseline card's classification, which is why no public door mints this
-    /// value in this slice.
+    /// The claim is proved, not assumed: the market's origin must be `Continuous`,
+    /// a branch cursor row must exist, and its exact anchor must be the
+    /// numeric/hash mirror's. A market that does not prove one needs
+    /// [`StartingWriter::start`], whose classification decides between this
+    /// resume, journal-free catch-up, and a refusal.
     ///
     /// # Errors
     ///
@@ -101,14 +109,7 @@ impl<'db> ContinuousWriter<'db> {
     /// continuous market stores no branch cursor, [`SyncError::CursorMoved`] when
     /// the branch cursor is not the numeric mirror's exact anchor, and
     /// [`SyncError::Db`] when the read fails.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the baseline/resume conversion card is the public caller"
-        )
-    )]
-    pub(crate) fn from_starting(starting: StartingWriter<'db>) -> Result<Self, SyncError> {
+    pub(super) fn proven_branch(starting: &StartingWriter<'_>) -> Result<BranchCursor, SyncError> {
         let projection = starting.projection();
         let origin = starting.cursor().origin();
         if origin != CursorOrigin::Continuous {
@@ -128,10 +129,14 @@ impl<'db> ContinuousWriter<'db> {
                 starting.cursor().claim(),
             ));
         }
-        Ok(Self {
-            inner: starting,
-            branch,
-        })
+        Ok(branch)
+    }
+
+    /// The continuous writer over a starting phase whose branch is proven: the
+    /// resume's proof and the baseline's committed rows are both this door's
+    /// evidence, and no fallible step follows either of them.
+    pub(super) fn from_converted(inner: StartingWriter<'db>, branch: BranchCursor) -> Self {
+        Self { inner, branch }
     }
 
     /// The scope this writer holds.
@@ -560,7 +565,7 @@ fn states(market: &MarketCursor, branch: BranchCursor) -> bool {
         && market.hash() == Some(branch.hash())
 }
 
-fn read_branch_cursor(
+pub(super) fn read_branch_cursor(
     conn: &Connection,
     market_id: i64,
 ) -> Result<Option<BranchCursor>, SyncError> {
@@ -573,6 +578,24 @@ fn read_branch_cursor(
         .map(|(market_id, height, hash)| BranchCursor::from_columns(market_id, height, &hash))
         .transpose()
         .map_err(SyncError::from)
+}
+
+/// Insert one market's first branch cursor: the baseline's position, written
+/// beside the checkpoint captured at it.
+pub(super) fn insert_branch_cursor(
+    conn: &Connection,
+    branch: BranchCursor,
+) -> Result<(), SyncError> {
+    let (market_id, height, hash) = branch.to_columns();
+    conn.execute(
+        BRANCH_CURSOR_INSERT,
+        named_params! {
+            ":market": market_id,
+            ":height": height,
+            ":hash": hash,
+        },
+    )?;
+    Ok(())
 }
 
 fn append_frame(
@@ -616,7 +639,10 @@ fn append_deltas(
     Ok(())
 }
 
-fn append_checkpoint(conn: &Connection, record: &CheckpointRecord) -> Result<(), SyncError> {
+pub(super) fn append_checkpoint(
+    conn: &Connection,
+    record: &CheckpointRecord,
+) -> Result<(), SyncError> {
     let (market_id, number, hash, version, payload) = record.to_columns();
     conn.execute(
         CHECKPOINT_APPEND,

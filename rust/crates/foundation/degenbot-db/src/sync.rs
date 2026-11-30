@@ -65,12 +65,13 @@ pub use backfill::{
     AaveSeedUserRow, ReserveIdentity,
 };
 pub use continuous::{
-    BlockFrame, BranchCursor, CanonicalDeltaEncoding, CanonicalRound, CheckpointError,
-    CheckpointMetadata, CheckpointRecord, CheckpointTable, ContinuousChunkEvidence,
-    ContinuousChunkTx, ContinuousCommittedChunk, ContinuousDriver, ContinuousWriter, DeltaSequence,
-    DriverError, EvidenceError, ObservationRound, RoundOutcome, RoundRefusal, StartingWriter,
-    StopOutcome, WriterError, AAVE_MARKET_CHECKPOINT_VERSION, FINALIZED_UNSUPPORTED_STRIKES,
-    RETRY_DELAY_MS,
+    BaselineError, BaselineRefusal, BlockFrame, BranchCursor, CanonicalDeltaEncoding,
+    CanonicalRound, CatchUpWriter, CheckpointError, CheckpointMetadata, CheckpointRecord,
+    CheckpointTable, ContinuousChunkEvidence, ContinuousChunkTx, ContinuousCommittedChunk,
+    ContinuousDriver, ContinuousWriter, DeltaSequence, DriverError, EvidenceError,
+    ObservationRound, ResumeVerdict, RoundOutcome, RoundRefusal, StartingWriter, StartupError,
+    StartupObservation, StartupOutcome, StartupRefusal, StopOutcome, WriterError,
+    AAVE_MARKET_CHECKPOINT_VERSION, FINALIZED_UNSUPPORTED_STRIKES, RETRY_DELAY_MS,
 };
 pub use error::{ChunkRefusal, CursorMove, SyncError};
 pub use fence::{

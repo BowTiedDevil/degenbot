@@ -15,6 +15,11 @@
 //! registry's machine refuses, and a failed write all leave the persisted record
 //! and the in-memory driver exactly as they were.
 //!
+//! [`StartingWriter::start`] is the one operation that does not stay in this
+//! phase: it consumes the startup classification into a [`ContinuousWriter`], a
+//! [`CatchUpWriter`], or the terminal outcome a refusal recorded. The admission
+//! below is the only way to obtain the phase it consumes.
+//!
 //! The observation round arrives already classified, so nothing here reaches the
 //! chain: no RPC can run inside a transaction this writer opens, and the round's
 //! supplied facts are the only chain evidence a write ever carries.
@@ -33,10 +38,15 @@ use crate::sync::lifecycle::{Lifecycle, Mode, StopReason};
 use crate::sync::registry::{RunOutcome, RunRegistry, RunStart, StartedRun, StatusUpdate};
 
 mod chunk;
+mod startup;
 #[cfg(test)]
 mod tests;
 
 pub use chunk::{ContinuousChunkTx, ContinuousCommittedChunk, ContinuousWriter};
+pub use startup::{
+    BaselineError, BaselineRefusal, CatchUpWriter, ResumeVerdict, StartupError, StartupObservation,
+    StartupOutcome, StartupRefusal,
+};
 
 /// Why the continuous writer refused an operation.
 #[derive(Debug, thiserror::Error)]
@@ -83,6 +93,7 @@ impl WriterError {
 #[derive(Debug)]
 pub struct StartingWriter<'db> {
     db: &'db AaveUpdaterDb<'db>,
+    registry: RunRegistry,
     guard: ProjectionWriterGuard,
     projection: ProjectionId,
     market_id: i64,
@@ -132,6 +143,7 @@ impl<'db> StartingWriter<'db> {
         let driver = ContinuousDriver::new(run.run_id());
         Ok(Self {
             db,
+            registry: registry.clone(),
             guard,
             projection,
             market_id,
@@ -309,6 +321,34 @@ impl<'db> StartingWriter<'db> {
     /// writes nothing, because the successor's record is authoritative — and the
     /// fence and database refusals [`Self::advance`] reports.
     pub fn finish(mut self, now_ms: i64) -> Result<StopOutcome, WriterError> {
+        self.finish_driver(now_ms)
+    }
+
+    /// The recoverable [`Self::finish`]: the same terminal write, with the writer
+    /// and its error handed back when it fails, so a caller composing a refusal
+    /// keeps a still-fenced run to correct or retry.
+    ///
+    /// The in-memory driver is restored to the state it held before the attempt,
+    /// so a failed terminal write moves neither the persisted record nor the
+    /// machine: the fence is released only after a committed outcome.
+    ///
+    /// # Errors
+    ///
+    /// The same refusals [`Self::finish`] reports, paired with the writer they
+    /// left usable: [`WriterError::Driver`] when no stop was requested, and the
+    /// fence, supersession, and database refusals of a terminal write.
+    pub fn try_finish(mut self, now_ms: i64) -> Result<StopOutcome, StartupRefusal<'db>> {
+        let before = self.driver.clone();
+        match self.finish_driver(now_ms) {
+            Ok(stop) => Ok(stop),
+            Err(error) => {
+                self.driver = before;
+                Err(StartupRefusal::new(Box::new(self), error))
+            }
+        }
+    }
+
+    fn finish_driver(&mut self, now_ms: i64) -> Result<StopOutcome, WriterError> {
         let stop = self.driver.finish()?;
         let mut conn = self.db.lock();
         let transaction = conn.transaction()?;

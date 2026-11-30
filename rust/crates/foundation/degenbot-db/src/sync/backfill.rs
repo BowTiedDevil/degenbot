@@ -117,7 +117,7 @@ use crate::aave_updater::AaveUpdaterDb;
 use crate::connection::DegenbotDb;
 use crate::error::DbError;
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
-use crate::sync::fence::ProjectionWriterGuard;
+use crate::sync::fence::{FenceIdentity, ProjectionWriterGuard};
 use crate::sync::identity::{ProjectionFamily, ProjectionId};
 use crate::sync::lifecycle::{ContinuousEligibility, CursorOrigin, Lifecycle, Mode};
 use crate::sync::registry::{
@@ -220,6 +220,15 @@ impl MarketCursor {
             height: self.height.and_then(display_column),
             hash: self.hash.map(alloy::hex::encode_prefixed),
             origin: Some(self.origin),
+        }
+    }
+
+    /// This cursor carrying a fresh continuous observation beside it, with its
+    /// position unchanged.
+    pub(crate) fn with_continuous(&self, continuous: ContinuousObservation) -> Self {
+        Self {
+            continuous,
+            ..self.clone()
         }
     }
 
@@ -437,15 +446,62 @@ impl<'db> BackfillWriter<'db> {
         refresh_mirror_on(&transaction, &run, &cursor, now_ms)?;
         transaction.commit()?;
         drop(conn);
-        Ok(Self {
+        Ok(Self::from_parts(
             db,
-            registry: registry.clone(),
+            registry.clone(),
             guard,
             projection,
             market_id,
             run,
             cursor,
-        })
+        ))
+    }
+
+    /// The capability over one market's already-admitted run, held fence, and
+    /// authoritative cursor.
+    ///
+    /// This is the internal mint a startup phase uses: a continuous run's
+    /// journal-free catch-up is the ordinary chunk over the continuous run's own
+    /// identity and fence, so the parts conversion is what keeps one capability
+    /// rather than two implementations of the same commit.
+    pub(crate) fn from_parts(
+        db: &'db AaveUpdaterDb<'db>,
+        registry: RunRegistry,
+        guard: ProjectionWriterGuard,
+        projection: ProjectionId,
+        market_id: i64,
+        run: StartedRun,
+        cursor: MarketCursor,
+    ) -> Self {
+        Self {
+            db,
+            registry,
+            guard,
+            projection,
+            market_id,
+            run,
+            cursor,
+        }
+    }
+
+    /// The parts this capability was minted from, so a caller that composes a
+    /// window outside the chunk can hand the run back after it.
+    pub(crate) fn into_parts(self) -> BackfillWriterParts<'db> {
+        BackfillWriterParts {
+            db: self.db,
+            registry: self.registry,
+            guard: self.guard,
+            projection: self.projection,
+            market_id: self.market_id,
+            run: self.run,
+            cursor: self.cursor,
+        }
+    }
+
+    /// The fence identity this writer holds for its scope.
+    #[must_use]
+    pub(crate) fn fence(&self) -> Option<FenceIdentity> {
+        self.guard.fence(&self.projection)
     }
 
     /// The scope this writer holds.
@@ -547,6 +603,25 @@ impl<'db> BackfillWriter<'db> {
         let mut conn = self.db.lock();
         self.registry.stop_on(&mut conn, &self.run, outcome, now_ms)
     }
+}
+
+/// The parts one market's backfill capability is minted from.
+#[derive(Debug)]
+pub(crate) struct BackfillWriterParts<'db> {
+    /// The run's write handle.
+    pub(crate) db: &'db AaveUpdaterDb<'db>,
+    /// The registry this run's records live in.
+    pub(crate) registry: RunRegistry,
+    /// The held projection fence.
+    pub(crate) guard: ProjectionWriterGuard,
+    /// The scope the fence guards.
+    pub(crate) projection: ProjectionId,
+    /// The `aave_v3_markets.id` the run projects.
+    pub(crate) market_id: i64,
+    /// The admitted run.
+    pub(crate) run: StartedRun,
+    /// The authoritative cursor the run last committed or refreshed.
+    pub(crate) cursor: MarketCursor,
 }
 
 /// Why one typed chunk commit failed: the capability's own coordination verdict,

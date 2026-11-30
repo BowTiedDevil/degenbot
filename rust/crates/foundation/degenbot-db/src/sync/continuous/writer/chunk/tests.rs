@@ -108,13 +108,19 @@ fn starting<'db>(
     StartingWriter::acquire(handle, registry, guard, &request(now_ms)).unwrap()
 }
 
+/// The continuous writer over an admitted run whose stored claim is proven.
+fn convert(starting: StartingWriter<'_>) -> Result<ContinuousWriter<'_>, SyncError> {
+    let branch = ContinuousWriter::proven_branch(&starting)?;
+    Ok(ContinuousWriter::from_converted(starting, branch))
+}
+
 fn continuous<'db>(
     handle: &'db AaveUpdaterDb<'db>,
     registry: &RunRegistry,
     db: &Path,
     now_ms: i64,
 ) -> ContinuousWriter<'db> {
-    ContinuousWriter::from_starting(starting(handle, registry, db, now_ms)).unwrap()
+    convert(starting(handle, registry, db, now_ms)).unwrap()
 }
 
 /// Move the run to `Following`, the lifecycle the first unit is admitted in.
@@ -1495,7 +1501,7 @@ fn a_non_continuous_market_cannot_be_converted() {
     .unwrap();
 
     let error =
-        ContinuousWriter::from_starting(starting(&handle, &registry, &db, NOW_MS)).unwrap_err();
+        ContinuousWriter::proven_branch(&starting(&handle, &registry, &db, NOW_MS)).unwrap_err();
 
     assert!(
         matches!(
@@ -1526,7 +1532,7 @@ fn a_continuous_market_without_a_branch_cursor_cannot_be_converted() {
         .unwrap();
 
     let error =
-        ContinuousWriter::from_starting(starting(&handle, &registry, &db, NOW_MS)).unwrap_err();
+        ContinuousWriter::proven_branch(&starting(&handle, &registry, &db, NOW_MS)).unwrap_err();
 
     assert!(
         matches!(
@@ -1554,7 +1560,7 @@ fn a_branch_cursor_that_disagrees_with_the_mirror_cannot_be_converted() {
     .unwrap();
 
     let error =
-        ContinuousWriter::from_starting(starting(&handle, &registry, &db, NOW_MS)).unwrap_err();
+        ContinuousWriter::proven_branch(&starting(&handle, &registry, &db, NOW_MS)).unwrap_err();
 
     assert!(
         matches!(
@@ -1635,7 +1641,7 @@ fn the_writer_delegates_the_run_lifecycle_and_releases_the_fence_when_finished()
     let run_id = admitted.run().run_id();
     let epoch = admitted.run().writer_epoch();
     let fence = admitted.fence();
-    let mut writer = ContinuousWriter::from_starting(admitted).unwrap();
+    let mut writer = convert(admitted).unwrap();
 
     assert_eq!(writer.projection(), &market(&db));
     assert_eq!(writer.market_id(), MARKET);
