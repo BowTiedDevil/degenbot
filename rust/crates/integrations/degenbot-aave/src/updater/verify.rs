@@ -291,11 +291,13 @@ impl VerificationReads for AaveVerificationTx<'_> {
 #[cfg(test)]
 impl VerificationReads for rusqlite::Connection {
     fn gho_asset(&self, chain_id: i64) -> Result<Option<AaveGhoAsset>, DbError> {
-        degenbot_db::DegenbotDb::fetch_aave_gho_asset_on_conn(self, chain_id)
+        degenbot_db::fixture::FixtureDb::fetch_aave_gho_asset_on_conn(self, chain_id)
     }
 
     fn v_token_revision(&self, market_id: i64, v_token_id: i64) -> Result<Option<i64>, DbError> {
-        degenbot_db::DegenbotDb::lookup_asset_v_token_revision_on_conn(self, market_id, v_token_id)
+        degenbot_db::fixture::FixtureDb::lookup_asset_v_token_revision_on_conn(
+            self, market_id, v_token_id,
+        )
     }
 
     fn position_rows(
@@ -304,7 +306,7 @@ impl VerificationReads for rusqlite::Connection {
         position: ScaledTokenPosition,
         user_addresses: Option<&[Address]>,
     ) -> Result<Vec<AaveVerificationPositionRow>, DbError> {
-        degenbot_db::DegenbotDb::verification_position_rows_on_conn(
+        degenbot_db::fixture::FixtureDb::verification_position_rows_on_conn(
             self,
             market_id,
             position,
@@ -317,7 +319,11 @@ impl VerificationReads for rusqlite::Connection {
         market_id: i64,
         user_addresses: Option<&[Address]>,
     ) -> Result<Vec<AaveStkAaveHolderRow>, DbError> {
-        degenbot_db::DegenbotDb::stk_aave_holder_rows_on_conn(self, market_id, user_addresses)
+        degenbot_db::fixture::FixtureDb::stk_aave_holder_rows_on_conn(
+            self,
+            market_id,
+            user_addresses,
+        )
     }
 
     fn gho_discount_rows(
@@ -326,7 +332,7 @@ impl VerificationReads for rusqlite::Connection {
         v_token_id: i64,
         user_addresses: Option<&[Address]>,
     ) -> Result<Vec<AaveGhoDiscountHolderRow>, DbError> {
-        degenbot_db::DegenbotDb::gho_discount_holder_rows_on_conn(
+        degenbot_db::fixture::FixtureDb::gho_discount_holder_rows_on_conn(
             self,
             market_id,
             v_token_id,
@@ -1354,7 +1360,7 @@ mod tests {
     /// vToken revision retired `getDiscountPercent` reads no discount at all.
     #[test]
     fn a_deprecated_discount_revision_skips_the_getter() {
-        let (db, _state) = degenbot_db::DegenbotDb::open_in_memory_for_writes().unwrap();
+        let (db, _state) = degenbot_db::fixture::FixtureDb::open_in_memory_for_writes().unwrap();
         let conn = db.lock();
         seed_gho_substrate(
             &conn,
@@ -1865,12 +1871,12 @@ mod tests {
     #[test]
     fn a_stalled_verification_acquisition_does_not_block_the_database() {
         use crate::updater::test_chain::{ScriptedChain, HEAD_NUMBER};
-        use degenbot_db::DegenbotDb;
+        use degenbot_db::fixture::FixtureDb;
         use std::future::Future;
         use std::path::Path;
         use std::task::{Context, Poll, Waker};
 
-        let (db, _state) = DegenbotDb::open_for_writes(Path::new(":memory:")).unwrap();
+        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
         {
             let conn = db.lock();
             conn.execute(

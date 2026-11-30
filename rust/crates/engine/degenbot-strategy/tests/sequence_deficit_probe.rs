@@ -97,9 +97,7 @@ fn market_context(
         .map(|db| std::sync::Arc::new(db.token_catalog(1).expect("the fixture's token catalog")));
     let db_arm = db.map(|db| {
         degenbot_substrate::pool_ingress::DbArm::new(
-            std::sync::Arc::new(common::PerCallTickMaps::new(std::sync::Arc::new(
-                db.into_handle(),
-            ))),
+            std::sync::Arc::new(common::PerCallTickMaps::new(db.into_handle())),
             std::sync::Arc::new(NoBackfill),
         )
     });

@@ -1,36 +1,14 @@
 //! Aave position get-or-create + scaled-token applies + position lookups.
 
+#[cfg(test)]
 use super::util::parse_decimal_u256;
-use super::{params, DbError, DegenbotDb, OptionalExtension, U256};
+use super::{params, DbError, DegenbotDb, OptionalExtension};
 use crate::schema::ScaledTokenPosition;
 
 /// A position row's stored `balance`/`last_index` columns, undecoded: the
 /// writer's chunk-apply probe answers the substrate, whose own refusal names the
 /// apply target it was asked for.
 pub type PositionStateColumns = (Option<String>, Option<String>);
-
-/// The post-apply context the discount refresh reads: the GHO debt position's
-/// `scaled_balance`/`last_index` (POST-apply — the `ScaledTokenMint`/`Burn` apply
-/// landed them) + the user's `address` + `stk_aave_balance`. Built by
-/// [`DegenbotDb::lookup_debt_position_refresh_context_on_conn`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DebtPositionRefreshContext {
-    /// `aave_v3_users.id` — the SET-stk-aave-balance + the
-    /// write-`gho_discount` target.
-    pub user_id: i64,
-    /// The user's checksummed address (`VARCHAR(42)`) — the `balanceOf`
-    /// `eth_call` argument.
-    pub user_address: String,
-    /// `aave_v3_debt_positions.balance` (POST-apply, scaled).
-    pub scaled_balance: U256,
-    /// `aave_v3_debt_positions.last_index` (POST-apply) — the `ray_mul`
-    /// multiplier. `None` falls back to the event's index (Python: the
-    /// position has no prior index).
-    pub last_index: Option<U256>,
-    /// `aave_v3_users.stk_aave_balance` — the `balanceOf` cache. `None`
-    /// triggers `get_or_init_stk_aave_balance`.
-    pub stk_aave_balance: Option<U256>,
-}
 
 /// The pure balance-state computation behind the scaled-token apply (shared
 /// by the read-then-write shell and the chunk substrate's with-current
@@ -196,7 +174,7 @@ impl DegenbotDb {
     ///
     /// Returns [`DbError::Sqlite`] on the UPDATE failure, or
     /// [`DbError::Decode`] if the computed new balance overflows `U256`.
-    pub fn apply_scaled_token_balance_delta_with_current_on_conn(
+    pub(crate) fn apply_scaled_token_balance_delta_with_current_on_conn(
         conn: &rusqlite::Connection,
         position: ScaledTokenPosition,
         position_id: i64,
@@ -269,7 +247,8 @@ impl DegenbotDb {
     ///
     /// Returns [`DbError::MissingRow`] if no position matches `position_id`,
     /// or [`DbError::Decode`] on a malformed persisted balance string.
-    pub fn lookup_position_balance_index_on_conn(
+    #[cfg(test)]
+    pub(crate) fn lookup_position_balance_index_on_conn(
         conn: &rusqlite::Connection,
         position: ScaledTokenPosition,
         position_id: i64,
@@ -299,42 +278,6 @@ impl DegenbotDb {
         Ok((balance, last_index))
     }
 
-    /// Fetch a debt position's discount-refresh context (`user_id`,
-    /// `user_address`, `scaled_balance`, `last_index`, `stk_aave_balance`) in one
-    /// joined read. The refresh reads the post-apply `balance`/`last_index` (the
-    /// `ScaledTokenMint`/`Burn` apply landed them just before this call). Mirrors
-    /// Python's `_refresh_discount_rate` reading `debt_position.balance` /
-    /// `.last_index` + `user.address` / `.stk_aave_balance`.
-    #[expect(clippy::missing_errors_doc)]
-    pub fn lookup_debt_position_refresh_context_on_conn(
-        conn: &rusqlite::Connection,
-        position_id: i64,
-    ) -> Result<DebtPositionRefreshContext, DbError> {
-        let row: (String, Option<String>, i64, String, Option<String>) = conn
-            .query_row(
-                "SELECT dp.balance, dp.last_index, dp.user_id, u.address, \
-                 u.stk_aave_balance \
-                 FROM aave_v3_debt_positions dp \
-                 JOIN aave_v3_users u ON u.id = dp.user_id \
-                 WHERE dp.id = ?1",
-                rusqlite::params![position_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .map_err(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => {
-                    DbError::MissingRow(format!("aave_v3_debt_positions id={position_id}"))
-                }
-                e => DbError::Sqlite(e),
-            })?;
-        Ok(DebtPositionRefreshContext {
-            user_id: row.2,
-            user_address: row.3,
-            scaled_balance: parse_decimal_u256(&row.0)?,
-            last_index: row.1.as_deref().and_then(|s| parse_decimal_u256(s).ok()),
-            stk_aave_balance: row.4.as_deref().and_then(|s| parse_decimal_u256(s).ok()),
-        })
-    }
-
     /// Delete every zero-balance collateral + debt position owned by the
     /// market's users (the ported Python `cleanup_zero_balance_positions`
     /// from `cli/aave/verification.py`). The aave updater runs this at the
@@ -348,7 +291,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// [`DbError::Sqlite`] on a DELETE failure.
-    pub fn delete_zero_balance_positions_on_conn(
+    pub(crate) fn delete_zero_balance_positions_on_conn(
         conn: &rusqlite::Connection,
         market_id: i64,
     ) -> Result<usize, DbError> {
@@ -377,7 +320,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// [`DbError::Sqlite`] on a DELETE failure.
-    pub fn cleanup_zero_balance_positions_on_conn(
+    pub(crate) fn cleanup_zero_balance_positions_on_conn(
         conn: &rusqlite::Connection,
         market_id: i64,
     ) -> Result<(), DbError> {
@@ -413,7 +356,8 @@ impl DegenbotDb {
     ///
     /// Returns [`DbError::MissingRow`] if `position_id` has no row, or
     /// [`DbError::Sqlite`] on an UPDATE failure.
-    pub fn reset_debt_position_to_zero_on_conn(
+    #[cfg(test)]
+    pub(crate) fn reset_debt_position_to_zero_on_conn(
         conn: &rusqlite::Connection,
         position_id: i64,
         new_index: alloy::primitives::U256,
@@ -450,7 +394,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on the UPDATE failure.
-    pub fn reset_debt_position_to_zero_with_current_on_conn(
+    pub(crate) fn reset_debt_position_to_zero_with_current_on_conn(
         conn: &rusqlite::Connection,
         position_id: i64,
         current_index: Option<alloy::primitives::U256>,
@@ -482,7 +426,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on a query failure.
-    pub fn lookup_position_state_raw_on_conn(
+    pub(crate) fn lookup_position_state_raw_on_conn(
         conn: &rusqlite::Connection,
         position: ScaledTokenPosition,
         position_id: i64,
@@ -512,7 +456,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on a query failure.
-    pub fn verification_position_rows_on_conn(
+    pub(crate) fn verification_position_rows_on_conn(
         conn: &rusqlite::Connection,
         market_id: i64,
         position: ScaledTokenPosition,

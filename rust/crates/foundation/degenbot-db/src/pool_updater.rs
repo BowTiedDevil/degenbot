@@ -413,7 +413,7 @@ impl<'db> PoolUpdaterDb<'db> {
         projection: &ProjectionId,
     ) -> Result<Option<RunRecord>, SyncError> {
         let conn = self.connection.lock();
-        registry.load(&conn, projection)
+        registry.load_record_on(&conn, projection)
     }
 
     /// Record the run-less diagnostics a refused preview owes, through this
@@ -429,7 +429,7 @@ impl<'db> PoolUpdaterDb<'db> {
         writes: &[DiagnosticWrite],
     ) -> Result<Vec<RunRecord>, SyncError> {
         let mut conn = self.connection.lock();
-        registry.record_diagnostics(&mut conn, guard, writes)
+        registry.record_diagnostics_on(&mut conn, guard, writes)
     }
 
     /// The handle's write connection, for this crate's own capabilities only:

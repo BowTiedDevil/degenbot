@@ -61,6 +61,14 @@ implementor · **(v)** console operator (`degenbot`).
 
 ## Notes
 
+- **The database's one raw-connection surface (M1.8m):** `degenbot_db`'s
+  production surface is typed doors only. No `SQLite` connection, connection
+  lock, or per-call SQL body is public in any default or release shape, and
+  `DegenbotDb::main_database_file` is the only identity a production handle
+  states. The fixture lane (`degenbot_db::fixture::FixtureDb`) is the one
+  explicit exception: it owns the lock, the `try_lock` probe, and the
+  `_on_conn` wrappers the replay, parity, and cassette suites drive, and it
+  compiles only under the `sql-ledger` feature (or `degenbot-db`'s own tests).
 - "Rust-only" rows have no Python binding; the binding surface is generated
   under `degenbot._ffi` (see `rust/crates/shells/degenbot-python`).
 - The C5 probes run under `just check-consumer-probes` (also part of

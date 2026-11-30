@@ -517,7 +517,7 @@ impl<'db> BackfillWriter<'db> {
     /// [`SyncError::Db`] when the outcome cannot be written.
     pub fn stop(self, outcome: RunOutcome, now_ms: i64) -> Result<Vec<RunRecord>, SyncError> {
         let mut conn = self.db.lock();
-        self.registry.stop(&mut conn, &self.run, outcome, now_ms)
+        self.registry.stop_on(&mut conn, &self.run, outcome, now_ms)
     }
 }
 

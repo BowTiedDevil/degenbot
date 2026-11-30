@@ -280,7 +280,7 @@ impl<'db> AaveUpdaterDb<'db> {
         projection: &ProjectionId,
     ) -> Result<Option<RunRecord>, SyncError> {
         let conn = self.connection.lock();
-        registry.load(&conn, projection)
+        registry.load_record_on(&conn, projection)
     }
 
     /// Record one run-less diagnostic through this handle, under the preview
@@ -297,7 +297,7 @@ impl<'db> AaveUpdaterDb<'db> {
     ) -> Result<(), SyncError> {
         let mut conn = self.connection.lock();
         registry
-            .record_diagnostic(&mut conn, guard, write)
+            .record_diagnostic_on(&mut conn, guard, write)
             .map(|_record| ())
     }
 

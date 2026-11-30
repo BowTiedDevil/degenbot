@@ -122,8 +122,9 @@ fn bit(bitmap: U256, b: u32) -> bool {
 }
 
 /// The asset-row view the parser uses (aToken-vToken-Underlying triplet +
-/// revisions). Returned by [`DegenbotDb::lookup_asset_by_token_address_on_conn`].
-/// Owned (no lifetime) — small enough to clone.
+/// revisions). Typed vocabulary for the crate's asset-row lookups and the
+/// backfill's chunk preparation. Owned (no lifetime) — small enough to
+/// clone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetRow {
     /// `aave_v3_assets.id`.
@@ -660,163 +661,6 @@ impl DegenbotDb {
         }
     }
 
-    /// Resolve the asset-row id for an emitter token address (the
-    /// `_get_asset_by_token_type` port). The `_get_token_type` +
-    /// `_get_asset_by_token` JOIN — the parser classifies each decoded
-    /// `Mint/Burn/BalanceTransfer` event by the contract that emitted it: aToken
-    /// → a collateral event, vToken → a debt event.
-    /// The `token_type` discriminates which column to JOIN against
-    /// (`a_token_id` / `v_token_id`); returns `None` if the address isn't a
-    /// known market asset (the caller decides — for plain ERC20 `Transfer`
-    /// events this is the GHO-discount-token branch).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DbError::Sqlite`] on a query failure.
-    pub fn lookup_asset_id_by_token_address_on_conn(
-        conn: &rusqlite::Connection,
-        market_id: i64,
-        token_address: &str,
-        token_type: &str,
-    ) -> Result<Option<i64>, DbError> {
-        // The two-column JOIN: aave_v3_assets.{a_token_id,v_token_id} JOIN
-        // erc20_tokens.address. The `token_type` selects the column.
-        let column = match token_type {
-            "a_token" => "a_token_id",
-            "v_token" => "v_token_id",
-            _ => {
-                return Err(DbError::Decode(format!(
-                    "unexpected TokenType '{token_type}' (expected 'a_token' or 'v_token')"
-                )));
-            }
-        };
-        let sql = format!(
-            "SELECT a.id FROM aave_v3_assets a
-             JOIN erc20_tokens t ON t.id = a.{column}
-             WHERE a.market_id = ?1 AND t.address = ?2"
-        );
-        Ok(conn
-            .query_row(&sql, rusqlite::params![market_id, token_address], |r| {
-                r.get::<_, i64>(0)
-            })
-            .optional()?)
-    }
-
-    /// Resolve the emitter token's full row (id + the partner token addresses
-    /// and revisions). The parser uses the partner addresses to validate the
-    /// contract-emitter match the Python does in each `_create_*_operation`
-    /// (e.g. `ev.event["address"] != expected_a_token`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DbError::Sqlite`] on a query failure.
-    pub fn lookup_asset_by_token_address_on_conn(
-        conn: &rusqlite::Connection,
-        market_id: i64,
-        token_address: &str,
-        token_type: &str,
-    ) -> Result<Option<AssetRow>, DbError> {
-        let column = match token_type {
-            "a_token" => "a_token_id",
-            "v_token" => "v_token_id",
-            _ => {
-                return Err(DbError::Decode(format!(
-                    "unexpected TokenType '{token_type}' (expected 'a_token' or 'v_token')"
-                )));
-            }
-        };
-        let sql = format!(
-            "SELECT
-                a.id,
-                a.a_token_revision,
-                a.v_token_revision,
-                t_underlying.address AS underlying,
-                t_a.address AS a_token,
-                t_v.address AS v_token
-             FROM aave_v3_assets a
-             JOIN erc20_tokens t_underlying ON t_underlying.id = a.underlying_asset_id
-             JOIN erc20_tokens t_a ON t_a.id = a.a_token_id
-             JOIN erc20_tokens t_v ON t_v.id = a.v_token_id
-             WHERE a.market_id = ?1 AND a.{column} IN (
-                 SELECT id FROM erc20_tokens WHERE address = ?2
-             )"
-        );
-        // NB: rusqlite's prepared-statement approach — the column is formatted
-        // into the SQL string (it's an internal constant, not user input) and
-        // the bind params cover only the WHERE-clause values.
-        let mut stmt = conn.prepare(&sql)?;
-        let row = stmt
-            .query_row(rusqlite::params![market_id, token_address], |r| {
-                Ok(AssetRow {
-                    id: r.get(0)?,
-                    a_token_revision: r
-                        .get::<_, Option<i64>>(1)?
-                        .map_or(0, |v| u32::try_from(v).unwrap_or(0)),
-                    v_token_revision: r
-                        .get::<_, Option<i64>>(2)?
-                        .map_or(0, |v| u32::try_from(v).unwrap_or(0)),
-                    underlying_token_address: r.get::<_, String>(3)?,
-                    a_token_address: r.get::<_, String>(4)?,
-                    v_token_address: r.get::<_, String>(5)?,
-                })
-            })
-            .optional()?;
-        Ok(row)
-    }
-
-    /// Resolve the asset row by the underlying-token address (mirror of the
-    /// Python `_get_a_token_for_asset` + `_get_v_token_for_asset` JOINs — both
-    /// Python helpers run the same SELECT against `aave_v3_assets JOIN
-    /// erc20_tokens ON underlying_asset_id` and project only the aToken or
-    /// vToken address. This Rust substrate returns the full `AssetRow` so the
-    /// caller can read `.a_token_address` or `.v_token_address` as needed).
-    ///
-    /// Used by `_create_liquidation_operation` (passing the `LiquidationCall`'s
-    /// `collateralAsset` topic index 1 as `underlying_address` for the aToken
-    /// sibling lookup, and `debtAsset` topic index 2 for the vToken sibling).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DbError::Sqlite`] on a query failure.
-    pub fn lookup_asset_by_underlying_address_on_conn(
-        conn: &rusqlite::Connection,
-        market_id: i64,
-        underlying_address: &str,
-    ) -> Result<Option<AssetRow>, DbError> {
-        let mut stmt = conn.prepare(
-            "SELECT
-                a.id,
-                a.a_token_revision,
-                a.v_token_revision,
-                t_underlying.address AS underlying,
-                t_a.address AS a_token,
-                t_v.address AS v_token
-             FROM aave_v3_assets a
-             JOIN erc20_tokens t_underlying ON t_underlying.id = a.underlying_asset_id
-             JOIN erc20_tokens t_a ON t_a.id = a.a_token_id
-             JOIN erc20_tokens t_v ON t_v.id = a.v_token_id
-             WHERE a.market_id = ?1 AND t_underlying.address = ?2",
-        )?;
-        let row = stmt
-            .query_row(rusqlite::params![market_id, underlying_address], |r| {
-                Ok(AssetRow {
-                    id: r.get(0)?,
-                    a_token_revision: r
-                        .get::<_, Option<i64>>(1)?
-                        .map_or(0, |v| u32::try_from(v).unwrap_or(0)),
-                    v_token_revision: r
-                        .get::<_, Option<i64>>(2)?
-                        .map_or(0, |v| u32::try_from(v).unwrap_or(0)),
-                    underlying_token_address: r.get::<_, String>(3)?,
-                    a_token_address: r.get::<_, String>(4)?,
-                    v_token_address: r.get::<_, String>(5)?,
-                })
-            })
-            .optional()?;
-        stmt.finalize()?;
-        Ok(row)
-    }
-
     conn_writer! {
         /// Register a supported Aave V3 market that is not found in the DB as an
         /// INACTIVE, BARE row (`active = 0`, `last_update_block = NULL`). The
@@ -864,7 +708,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on a write failure.
-    pub fn set_reserve_used_as_collateral_enabled_on_conn(
+    pub(crate) fn set_reserve_used_as_collateral_enabled_on_conn(
         conn: &rusqlite::Connection,
         user_id: i64,
         asset_id: i64,
@@ -885,7 +729,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on a query failure.
-    pub fn lookup_asset_row_on_conn(
+    pub(crate) fn lookup_asset_row_on_conn(
         conn: &rusqlite::Connection,
         asset_id: i64,
     ) -> Result<Option<AssetRow>, DbError> {
@@ -923,7 +767,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on a query failure.
-    pub fn asset_row_exists_on_conn(
+    pub(crate) fn asset_row_exists_on_conn(
         conn: &rusqlite::Connection,
         asset_id: i64,
     ) -> Result<bool, DbError> {
@@ -949,7 +793,7 @@ impl DegenbotDb {
     /// Returns [`DbError::Sqlite`] on the UPDATE failure, or
     /// [`DbError::MissingRow`] when the UPDATE matched fewer rows than it was
     /// given an asset id for.
-    pub fn apply_reserve_data_updates_on_conn(
+    pub(crate) fn apply_reserve_data_updates_on_conn(
         conn: &rusqlite::Connection,
         rows: &[AaveReserveDataUpdate],
     ) -> Result<(), DbError> {

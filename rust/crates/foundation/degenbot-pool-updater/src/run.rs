@@ -1186,9 +1186,9 @@ mod tests {
     use crate::spec::load_active_exchange_specs;
     use crate::verify::LiquidityDivergence;
     use alloy::primitives::{I256, U256 as U256P};
+    use degenbot_db::fixture::FixtureDb;
     use degenbot_db::sql_ledger::LedgerDb;
     use degenbot_db::sync::{run_pool_chunk, Mode, PoolChunkEvidence, ProjectionId, RunStart};
-    use degenbot_db::DegenbotDb;
     use degenbot_decoders::pool_created_decoder::AERODROME_V3_POOL_CREATED_TOPIC;
     use std::sync::atomic::Ordering;
     use tempfile::TempDir;
@@ -1710,7 +1710,7 @@ mod tests {
     /// A temp DB with one ACTIVE `uniswap_v3` exchange claiming the cold-boot
     /// cursor: no position yet, so the run starts at block 1.
     fn seed_active_v3(path: &Path) {
-        let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
+        let (db, _state) = FixtureDb::open_for_writes(path).unwrap();
         let exchange = db
             .upsert_exchange(TEST_CHAIN, "uniswap_v3", Address::repeat_byte(0xf1), None)
             .unwrap();
@@ -1841,7 +1841,7 @@ mod tests {
     fn aerodrome_v3_cl_pool_created_log_lands_an_aerodrome_v3_row() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("aerodrome_v3.db");
-        let (storage, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+        let (storage, _state) = FixtureDb::open_for_writes(&path).unwrap();
         let chain = 8453;
         let factory = Address::from([0x5e; 20]);
         let exchange = storage

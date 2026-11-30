@@ -272,7 +272,7 @@ impl AaveLifecycleWriter {
 ///
 /// See [`AaveLifecycleWriter::activate`].
 #[cfg(feature = "sql-ledger")]
-pub fn seed_market_activation_on_conn(
+pub(crate) fn seed_market_activation_on_conn(
     conn: &Connection,
     seed: &AaveActivationSeed<'_>,
 ) -> Result<i64, DbError> {

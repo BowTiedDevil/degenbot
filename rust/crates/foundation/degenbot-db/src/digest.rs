@@ -159,18 +159,6 @@ pub struct CompletedMarketManifest {
     pub drive: Option<CompletedMarketDrive>,
 }
 
-/// Digest the DB's single Aave V3 market.
-///
-/// # Errors
-///
-/// [`DbError::MissingRow`] when no `aave_v3_markets` row exists,
-/// [`DbError::Decode`] when several exist (disambiguate with
-/// [`aave_market_digest_for`]), and the digest/SQL errors of
-/// [`aave_market_digest_for`].
-pub fn aave_market_digest(conn: &Connection) -> Result<MarketDigest, DbError> {
-    aave_market_digest_for(conn, None, None)
-}
-
 /// Digest one Aave V3 market, selected by chain and optional market name.
 ///
 /// # Errors
@@ -180,7 +168,7 @@ pub fn aave_market_digest(conn: &Connection) -> Result<MarketDigest, DbError> {
 /// market explicitly), when a `BOOLEAN` column is not 0/1, or when a table
 /// declares a `REAL`/`BLOB` column the canonical serialization does not
 /// define; [`DbError::Sqlite`] on query failures.
-pub fn aave_market_digest_for(
+pub(crate) fn aave_market_digest_for(
     conn: &Connection,
     chain_id: Option<i64>,
     market_name: Option<&str>,
@@ -1002,11 +990,11 @@ mod tests {
         let (db, _state) = seeded_db("Aave Ethereum Market");
         let first = {
             let conn = db.lock();
-            aave_market_digest(&conn).unwrap()
+            aave_market_digest_for(&conn, None, None).unwrap()
         };
         let second = {
             let conn = db.lock();
-            aave_market_digest(&conn).unwrap()
+            aave_market_digest_for(&conn, None, None).unwrap()
         };
         assert_eq!(first, second);
         assert_eq!(first.serialization, MARKET_DIGEST_SERIALIZATION);
@@ -1029,11 +1017,11 @@ mod tests {
         let (escaped_db, _state) = seeded_db("x\\|y");
         let pipe = {
             let conn = pipe_db.lock();
-            aave_market_digest(&conn).unwrap()
+            aave_market_digest_for(&conn, None, None).unwrap()
         };
         let escaped = {
             let conn = escaped_db.lock();
-            aave_market_digest(&conn).unwrap()
+            aave_market_digest_for(&conn, None, None).unwrap()
         };
         assert_ne!(pipe, escaped);
         // NULL and empty TEXT must also digest differently (the `\N`
@@ -1059,11 +1047,11 @@ mod tests {
             .unwrap();
         let null_digest = {
             let conn = null_db.lock();
-            aave_market_digest(&conn).unwrap()
+            aave_market_digest_for(&conn, None, None).unwrap()
         };
         let empty_digest = {
             let conn = empty_db.lock();
-            aave_market_digest(&conn).unwrap()
+            aave_market_digest_for(&conn, None, None).unwrap()
         };
         assert_ne!(null_digest, empty_digest);
     }
@@ -1129,7 +1117,7 @@ mod tests {
         let (db, _state) = seeded_db("Aave Ethereum Market");
         let digest = {
             let conn = db.lock();
-            aave_market_digest(&conn).unwrap()
+            aave_market_digest_for(&conn, None, None).unwrap()
         };
         let drive = CompletedMarketDrive {
             chunks: 986,
@@ -1174,7 +1162,7 @@ mod tests {
         let (db, _state) = seeded_db("Aave Ethereum Market");
         let digest = {
             let conn = db.lock();
-            aave_market_digest(&conn).unwrap()
+            aave_market_digest_for(&conn, None, None).unwrap()
         };
         let drive = CompletedMarketDrive {
             chunks: 986,
@@ -1201,7 +1189,7 @@ mod tests {
         let (db, _state) = seeded_db("Aave Ethereum Market");
         let digest = {
             let conn = db.lock();
-            aave_market_digest(&conn).unwrap()
+            aave_market_digest_for(&conn, None, None).unwrap()
         };
         let manifest = CompletedMarketManifest {
             digest,
@@ -1223,7 +1211,7 @@ mod tests {
         let (db, _state) = seeded_db("Aave Ethereum Market");
         let digest = {
             let conn = db.lock();
-            aave_market_digest(&conn).unwrap()
+            aave_market_digest_for(&conn, None, None).unwrap()
         };
         let manifest = CompletedMarketManifest {
             digest,
@@ -1257,7 +1245,7 @@ mod tests {
             .unwrap();
         let ambiguous = {
             let conn = db.lock();
-            aave_market_digest(&conn)
+            aave_market_digest_for(&conn, None, None)
         };
         assert!(matches!(ambiguous, Err(DbError::Decode(_))));
         let named = {

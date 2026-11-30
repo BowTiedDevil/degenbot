@@ -1,6 +1,6 @@
 # ADR-112: The database interface is updater-aware — typed read policies, domain doors, and runtime fences
 
-**Status: accepted (milestone-one scope implemented through M1.8m4 — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4; M1.8m and M1.8n, and M2, pending).**
+**Status: accepted (milestone-one scope implemented through M1.8m — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, and M1.8m's raw production door closure; M1.8n acceptance rehearsal and M2, pending).**
 (2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8m4 `X2ABG7`.) Extends
 [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) (updater-owned writes, read-only opens) and
 [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup), records the read and runtime
@@ -435,6 +435,8 @@ pairs into the one transaction each action owns, and the two `_on_conn` helpers 
 test suites are unchanged; no cassette, statement-ledger, DB-dump, or delta-stream byte moves
 (registration and activation never appear in a recorded ledger path, and the standing wave-2/wave-3
 capture drift gates regenerate byte-identically).
+
+M1.8m closed the raw production doors. `DegenbotDb` hands no caller a connection any more: `lock` and `try_lock` are crate-private, `main_database_file` is the whole public identity surface, and every `_on_conn` SQL body in the always-compiled modules and in the write substrate is `pub(crate)`, reachable only through the typed doors that delegate to it. `RunRegistry`'s connection-bound operations (`load`, `start`, `record_status`, `heartbeat`, `stop`, `acknowledge`, `record_diagnostic`, `record_diagnostics`) move behind the `sql-ledger` lane, with `pub(crate)` bodies beside them, so the guarded clear's own composition, each updater handle's `run_record` and diagnostic door, and the read session's registry mirror still run the one body they always ran. The raw bodies with no caller at all are deleted (the asset-row and debt-refresh-context lookups, the whole-DB digest alias); `AssetRow` stays as typed in-memory vocabulary. The one raw surface left is the fixture lane: `FixtureDb` (`sql-ledger`, or this crate's own tests) owns the lock, the `try_lock` probe, and the `_on_conn` wrappers a fixture drives, and it shares its handle as an `Arc<DegenbotDb>` — safe exactly because that handle has no public connection door. The handle's typed boundary and the fixture exception are stated in the module documentation. Nothing else moves: no command output, refusal, exit code, RPC order, statement-ledger row, DB-dump byte, delta stream, or golden.
 
 The maintenance fence and the eligibility/status machinery are live decisions, not pending work:
 fencing exists today, and `ContinuousResetRequired` is a reachable status today. Only continuous

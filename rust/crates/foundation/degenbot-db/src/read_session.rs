@@ -400,7 +400,7 @@ fn read_status(
     observation: Observation,
     now_ms: i64,
 ) -> Result<ScopeStatus, ReadError> {
-    let record = registry.load(connection, scope)?;
+    let record = registry.load_record_on(connection, scope)?;
     let fence = probe(&scope.lock_path())?;
     let health = record.as_ref().map_or(Health::NotApplicable, |record| {
         record.health(fence, Some(observation.chain_head()), now_ms)

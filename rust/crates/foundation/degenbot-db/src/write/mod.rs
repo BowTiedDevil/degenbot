@@ -136,7 +136,7 @@ macro_rules! conn_writer {
         $body:block
     ) => {
         $(#[$conn_meta])*
-        pub fn $on_conn(
+        pub(crate) fn $on_conn(
             $conn_arg : $conn_ty,
             $($arg : $ty),*
         ) -> $ret

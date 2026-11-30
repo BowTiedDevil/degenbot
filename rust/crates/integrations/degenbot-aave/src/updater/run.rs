@@ -355,7 +355,7 @@ pub struct VerifyPolicy {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use degenbot_db::DegenbotDb;
+    use degenbot_db::fixture::FixtureDb;
     /// The rollback defaults are written in one place: `from_chunk` keeps the
     /// chunk's identity + fetch time and zeroes everything the committed path
     /// fills in.
@@ -385,7 +385,7 @@ mod tests {
     fn refresh_chunk_fetch_spec_rereads_rotated_endpoint_rows() {
         use crate::aave_fetch::AaveFetchSpec;
 
-        let (db, _state) = DegenbotDb::open_for_writes(std::path::Path::new(":memory:")).unwrap();
+        let (db, _state) = FixtureDb::open_for_writes(std::path::Path::new(":memory:")).unwrap();
         let old_pool = Address::repeat_byte(0x11);
         let new_pool = Address::repeat_byte(0x22);
         let checksummed = |a: Address| degenbot_core::address_utils::address_to_checksum_string(&a);
@@ -410,7 +410,7 @@ mod tests {
         assert_eq!(spec.pool_address, old_pool);
         {
             let conn = db.lock();
-            DegenbotDb::apply_contract_address_changed_on_conn(
+            FixtureDb::apply_contract_address_changed_on_conn(
                 &conn,
                 1,
                 "POOL",

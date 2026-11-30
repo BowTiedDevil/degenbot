@@ -386,7 +386,7 @@ fn decode_v2_v3_row(row: &Row<'_>) -> Result<DiscoveryPoolRow, DbError> {
 ///
 /// Returns [`DbError::Sqlite`] on query failure or [`DbError::Decode`] on a
 /// malformed V2 discovery column.
-pub fn fetch_v2_discovery_rows_on_conn(
+pub(crate) fn fetch_v2_discovery_rows_on_conn(
     conn: &Connection,
     chain_id: i64,
 ) -> Result<Vec<DiscoveryV2Row>, DbError> {
@@ -421,7 +421,7 @@ pub fn fetch_v2_discovery_rows_on_conn(
 ///
 /// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a
 /// malformed address / pool-hash / integer column.
-pub fn fetch_discovery_rows_on_conn(
+pub(crate) fn fetch_discovery_rows_on_conn(
     conn: &Connection,
     chain_id: i64,
 ) -> Result<Vec<DiscoveryPoolRow>, DbError> {
@@ -460,7 +460,7 @@ pub fn fetch_discovery_rows_on_conn(
 /// # Errors
 ///
 /// Returns [`DbError::Sqlite`] on a query failure.
-pub fn fetch_connector_v3_rows_on_conn(
+pub(crate) fn fetch_connector_v3_rows_on_conn(
     conn: &Connection,
     chain_id: i64,
 ) -> Result<Vec<ConnectorV3Row>, DbError> {
@@ -499,7 +499,7 @@ pub fn fetch_connector_v3_rows_on_conn(
 ///
 /// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a
 /// malformed address / pool-hash / integer column.
-pub fn fetch_v4_discovery_rows_on_conn(
+pub(crate) fn fetch_v4_discovery_rows_on_conn(
     conn: &Connection,
     chain_id: i64,
 ) -> Result<Vec<DiscoveryV4Row>, DbError> {

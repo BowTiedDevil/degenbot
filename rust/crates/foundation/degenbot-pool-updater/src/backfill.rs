@@ -1079,8 +1079,8 @@ mod tests {
     use alloy::providers::{Provider, ProviderBuilder};
     use alloy::rpc::client::ClientBuilder;
     use alloy::transports::mock::{Asserter, MockTransport};
+    use degenbot_db::fixture::FixtureDb;
     use degenbot_db::sync::{Lifecycle, RunOutcome, RunRegistry, TerminalDisposition};
-    use degenbot_db::DegenbotDb;
     use tempfile::TempDir;
 
     use crate::run::NoProgress;
@@ -1191,7 +1191,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("all-covered.db");
         let (db, _state) = PoolUpdaterDb::open(&path).unwrap();
-        let (storage, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+        let (storage, _state) = FixtureDb::open_for_writes(&path).unwrap();
         let exchange = storage
             .upsert_exchange(CHAIN, "uniswap_v2", Address::repeat_byte(0xf1), None)
             .unwrap();

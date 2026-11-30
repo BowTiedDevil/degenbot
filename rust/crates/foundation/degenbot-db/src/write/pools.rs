@@ -29,7 +29,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on a query failure.
-    pub fn set_market_last_update_block_on_conn(
+    pub(crate) fn set_market_last_update_block_on_conn(
         conn: &rusqlite::Connection,
         market_id: i64,
         block: i64,
@@ -58,7 +58,7 @@ impl DegenbotDb {
     ///
     /// Returns [`DbError::MissingRow`] when no market row matches, or
     /// [`DbError::Sqlite`] on a query failure.
-    pub fn set_market_cold_boot_cursor_on_conn(
+    pub(crate) fn set_market_cold_boot_cursor_on_conn(
         conn: &rusqlite::Connection,
         market_id: i64,
         deployment_block: i64,
@@ -213,7 +213,7 @@ impl DegenbotDb {
     /// Returns [`DbError::Sqlite`] on a query failure, or
     /// [`DbError::MissingRow`] if the `aave_v3_assets` row + the `aave_gho_tokens`
     /// row (on deprecation) don't match the given ids.
-    pub fn apply_upgraded_on_conn(
+    pub(crate) fn apply_upgraded_on_conn(
         conn: &rusqlite::Connection,
         asset_id: i64,
         is_a_token: bool,
@@ -273,7 +273,7 @@ impl DegenbotDb {
     /// Returns [`DbError::Sqlite`] on a query failure, or
     /// [`DbError::MissingRow`] if no `aave_v3_contracts` row matches
     /// `(market_id, contract_name)`.
-    pub fn apply_contract_revision_updated_on_conn(
+    pub(crate) fn apply_contract_revision_updated_on_conn(
         conn: &rusqlite::Connection,
         market_id: i64,
         contract_name: &str,
@@ -304,7 +304,7 @@ impl DegenbotDb {
     /// Returns [`DbError::Sqlite`] on a query failure, or
     /// [`DbError::MissingRow`] if the UPDATE path finds no row matching
     /// `old_address` (the Python `assert pool_data_provider is not None`).
-    pub fn apply_pool_data_provider_updated_on_conn(
+    pub(crate) fn apply_pool_data_provider_updated_on_conn(
         conn: &rusqlite::Connection,
         market_id: i64,
         old_address: Option<&str>,
@@ -354,7 +354,7 @@ impl DegenbotDb {
     /// [`DbError::MissingRow`] when no `aave_v3_contracts` row matches
     /// `(market_id, name, old_address)` — the loud abort the repo's shape rule
     /// demands for an unexpected target.
-    pub fn apply_contract_address_changed_on_conn(
+    pub(crate) fn apply_contract_address_changed_on_conn(
         conn: &rusqlite::Connection,
         market_id: i64,
         name: &str,
@@ -387,7 +387,7 @@ impl DegenbotDb {
     ///
     /// Returns [`DbError::Sqlite`] on a query failure (incl. a UNIQUE
     /// constraint violation).
-    pub fn apply_contract_inserted_on_conn(
+    pub(crate) fn apply_contract_inserted_on_conn(
         conn: &rusqlite::Connection,
         market_id: i64,
         name: &str,
@@ -428,7 +428,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on a query failure.
-    pub fn apply_contract_inserted_if_absent_on_conn(
+    pub(crate) fn apply_contract_inserted_if_absent_on_conn(
         conn: &rusqlite::Connection,
         market_id: i64,
         name: &str,
@@ -461,7 +461,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on a query failure.
-    pub fn lookup_pool_revision_on_conn(
+    pub(crate) fn lookup_pool_revision_on_conn(
         conn: &rusqlite::Connection,
         market_id: i64,
         contract_name: &str,

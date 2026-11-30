@@ -1140,8 +1140,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use alloy::primitives::{aliases::U128, B256};
-    use degenbot_db::connection::DegenbotDb;
     use degenbot_db::error::DbError;
+    use degenbot_db::fixture::FixtureDb;
     use degenbot_db::snapshot::LiquidityAtTick;
     use degenbot_db::{ApplyLiquidityAtTick, ExchangeFamily};
     use degenbot_pools::PoolTickCoverage;
@@ -2471,7 +2471,7 @@ mod tests {
             },
         ];
         let conn = fx.writer.lock();
-        let expected = DegenbotDb::compute_v4_liquidity_update_on_conn(
+        let expected = FixtureDb::compute_v4_liquidity_update_on_conn(
             &conn,
             &V4_POOL_ID.to_string(),
             1,

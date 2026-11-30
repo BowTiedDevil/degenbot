@@ -180,7 +180,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Same error conditions as the `&self` wrapper variant.
-    pub fn fetch_exchange_on_conn(
+    pub(crate) fn fetch_exchange_on_conn(
         conn: &rusqlite::Connection,
         exchange_id: i64,
     ) -> Result<Option<crate::rows::ExchangeRow>, DbError> {
@@ -221,7 +221,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Same error conditions as the `&self` wrapper variant.
-    pub fn fetch_exchange_by_name_on_conn(
+    pub(crate) fn fetch_exchange_by_name_on_conn(
         conn: &rusqlite::Connection,
         chain_id: i64,
         name: &str,
@@ -313,7 +313,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Same error conditions as the `&self` wrapper variant.
-    pub fn fetch_pool_by_address_on_conn(
+    pub(crate) fn fetch_pool_by_address_on_conn(
         conn: &rusqlite::Connection,
         address: Address,
         chain: i64,
@@ -535,7 +535,7 @@ impl DegenbotDb {
     ///
     /// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`]
     /// on a malformed column.
-    pub fn fetch_exchange_resume_states_on_conn(
+    pub(crate) fn fetch_exchange_resume_states_on_conn(
         conn: &rusqlite::Connection,
         chain_id: i64,
     ) -> Result<Vec<ExchangeResumeState>, DbError> {
@@ -573,7 +573,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Same error conditions as the `&self` wrapper variant.
-    pub fn fetch_graph_edition_on_conn(
+    pub(crate) fn fetch_graph_edition_on_conn(
         conn: &rusqlite::Connection,
         chain_id: i64,
     ) -> Result<GraphEdition, DbError> {
@@ -615,7 +615,7 @@ impl DegenbotDb {
 ///
 /// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a
 /// malformed address column.
-pub fn fetch_unsupported_pool_addresses_on_conn(
+pub(crate) fn fetch_unsupported_pool_addresses_on_conn(
     conn: &rusqlite::Connection,
     chain_id: i64,
 ) -> Result<Vec<UnsupportedPoolAddress>, DbError> {
@@ -665,7 +665,7 @@ pub fn fetch_unsupported_pool_addresses_on_conn(
 /// # Errors
 ///
 /// Returns [`DbError::Sqlite`] on a query failure.
-pub fn fetch_newest_update_block_on_conn(
+pub(crate) fn fetch_newest_update_block_on_conn(
     conn: &rusqlite::Connection,
     chain: i64,
     family: ExchangeFamily,
@@ -697,7 +697,7 @@ pub fn fetch_newest_update_block_on_conn(
 /// # Errors
 ///
 /// Returns [`DbError::Sqlite`] on a query failure.
-pub fn exchange_clocks_on_conn(
+pub(crate) fn exchange_clocks_on_conn(
     conn: &rusqlite::Connection,
     chain: i64,
 ) -> Result<ExchangeClocks, DbError> {
@@ -715,7 +715,7 @@ pub fn exchange_clocks_on_conn(
 ///
 /// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a
 /// malformed address column.
-pub fn fetch_tokens_for_chain_on_conn(
+pub(crate) fn fetch_tokens_for_chain_on_conn(
     conn: &rusqlite::Connection,
     chain_id: i64,
 ) -> Result<Vec<crate::rows::Erc20TokenRow>, DbError> {

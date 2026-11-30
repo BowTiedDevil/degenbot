@@ -235,7 +235,7 @@ impl DegenbotDb {
 /// Returns [`DbError::Sqlite`] on a query failure, [`DbError::Decode`] on a
 /// malformed address column, or [`DbError::UnknownPoolKind`] on a
 /// `pools.kind` the graph cannot represent.
-pub fn fetch_path_graph_edges_on_conn(
+pub(crate) fn fetch_path_graph_edges_on_conn(
     conn: &rusqlite::Connection,
     chain_id: i64,
     pool_kinds: &[PoolKind],
@@ -353,7 +353,7 @@ pub fn fetch_path_graph_edges_on_conn(
 /// # Errors
 ///
 /// Returns [`DbError::Sqlite`] on a query failure.
-pub fn fetch_tokens_with_min_degree_on_conn(
+pub(crate) fn fetch_tokens_with_min_degree_on_conn(
     conn: &rusqlite::Connection,
     chain_id: i64,
     degree: u32,
@@ -427,7 +427,7 @@ pub fn fetch_tokens_with_min_degree_on_conn(
 ///
 /// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a
 /// malformed address column.
-pub fn fetch_token_ids_by_address_on_conn(
+pub(crate) fn fetch_token_ids_by_address_on_conn(
     conn: &rusqlite::Connection,
     chain_id: i64,
     addresses: &[Address],
@@ -468,7 +468,7 @@ pub fn fetch_token_ids_by_address_on_conn(
 ///
 /// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a
 /// malformed address column.
-pub fn fetch_native_sentinel_token_ids_on_conn(
+pub(crate) fn fetch_native_sentinel_token_ids_on_conn(
     conn: &rusqlite::Connection,
     chain_id: i64,
 ) -> Result<Vec<u64>, DbError> {

@@ -108,9 +108,9 @@ fn captured() -> (serde_json::Value, CapturedMarket, Vec<Log>) {
 /// Seed the rows the parse reads: the market, the contract revisions the
 /// parser's tolerance gate needs (`POOL`), the GHO pair, and every reserve's
 /// underlying to aToken/vToken triple the sibling lookups resolve.
-fn seeded_market(market: &CapturedMarket) -> degenbot_db::DegenbotDb {
-    use degenbot_db::DegenbotDb;
-    let (db, _state) = DegenbotDb::open_in_memory_for_writes().expect("in-memory DB");
+fn seeded_market(market: &CapturedMarket) -> degenbot_db::fixture::FixtureDb {
+    use degenbot_db::fixture::FixtureDb;
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().expect("in-memory DB");
     {
         let conn = db.lock();
         conn.execute(
@@ -128,7 +128,7 @@ fn seeded_market(market: &CapturedMarket) -> degenbot_db::DegenbotDb {
             ),
             ("PRICE_ORACLE", market.price_oracle, None),
         ] {
-            DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+            FixtureDb::apply_contract_inserted_if_absent_on_conn(
                 &conn,
                 1,
                 name,
@@ -137,7 +137,7 @@ fn seeded_market(market: &CapturedMarket) -> degenbot_db::DegenbotDb {
             )
             .expect("contract row");
         }
-        let _gho_id = DegenbotDb::get_or_create_erc20_token_on_conn(
+        let _gho_id = FixtureDb::get_or_create_erc20_token_on_conn(
             &conn,
             market.chain_id,
             &market.gho_token.to_checksum(None),
@@ -146,7 +146,7 @@ fn seeded_market(market: &CapturedMarket) -> degenbot_db::DegenbotDb {
             None,
         )
         .expect("gho token row");
-        DegenbotDb::get_or_create_erc20_token_on_conn(
+        FixtureDb::get_or_create_erc20_token_on_conn(
             &conn,
             market.chain_id,
             &market.gho_vtoken.to_checksum(None),
@@ -155,14 +155,14 @@ fn seeded_market(market: &CapturedMarket) -> degenbot_db::DegenbotDb {
             None,
         )
         .expect("gho vToken row");
-        DegenbotDb::get_or_create_gho_token_on_conn(
+        FixtureDb::get_or_create_gho_token_on_conn(
             &conn,
             market.chain_id,
             &market.gho_token.to_checksum(None),
         )
         .expect("aave_gho_tokens row");
         for reserve in &market.reserves {
-            let underlying_id = DegenbotDb::get_or_create_erc20_token_on_conn(
+            let underlying_id = FixtureDb::get_or_create_erc20_token_on_conn(
                 &conn,
                 market.chain_id,
                 &reserve.underlying.to_checksum(None),
@@ -171,7 +171,7 @@ fn seeded_market(market: &CapturedMarket) -> degenbot_db::DegenbotDb {
                 None,
             )
             .expect("underlying row");
-            let a_token_id = DegenbotDb::get_or_create_erc20_token_on_conn(
+            let a_token_id = FixtureDb::get_or_create_erc20_token_on_conn(
                 &conn,
                 market.chain_id,
                 &reserve.a_token.to_checksum(None),
@@ -180,7 +180,7 @@ fn seeded_market(market: &CapturedMarket) -> degenbot_db::DegenbotDb {
                 None,
             )
             .expect("aToken row");
-            let v_token_id = DegenbotDb::get_or_create_erc20_token_on_conn(
+            let v_token_id = FixtureDb::get_or_create_erc20_token_on_conn(
                 &conn,
                 market.chain_id,
                 &reserve.v_token.to_checksum(None),
@@ -189,7 +189,7 @@ fn seeded_market(market: &CapturedMarket) -> degenbot_db::DegenbotDb {
                 None,
             )
             .expect("vToken row");
-            DegenbotDb::apply_reserve_initialized_on_conn(
+            FixtureDb::apply_reserve_initialized_on_conn(
                 &conn,
                 1,
                 underlying_id,

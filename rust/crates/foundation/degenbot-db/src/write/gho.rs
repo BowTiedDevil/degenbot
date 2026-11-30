@@ -278,6 +278,7 @@ impl DegenbotDb {
         /// # Errors
         ///
         /// Never errors — the no-op always returns `Ok(())`.
+        #[expect(clippy::unnecessary_wraps)]
         fn apply_rewards_claimed, apply_rewards_claimed_on_conn(
             _conn: &rusqlite::Connection,
             _user_id: i64,
@@ -349,7 +350,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on a query failure.
-    pub fn stk_aave_holder_rows_on_conn(
+    pub(crate) fn stk_aave_holder_rows_on_conn(
         conn: &rusqlite::Connection,
         market_id: i64,
         user_addresses: Option<&[alloy::primitives::Address]>,
@@ -386,7 +387,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on a query failure.
-    pub fn gho_discount_holder_rows_on_conn(
+    pub(crate) fn gho_discount_holder_rows_on_conn(
         conn: &rusqlite::Connection,
         market_id: i64,
         v_token_id: i64,
@@ -424,8 +425,7 @@ impl DegenbotDb {
     /// result. Used when `stk_aave_balance` is None (a user never touched by a
     /// stkAAVE `Staked`/`Transfer` event yet — `get_or_init_stk_aave_balance`).
     /// Mirrors Python's `user.stk_aave_balance = balance`.
-    #[expect(clippy::missing_errors_doc)]
-    pub fn set_user_stk_aave_balance_on_conn(
+    pub(crate) fn set_user_stk_aave_balance_on_conn(
         conn: &rusqlite::Connection,
         user_id: i64,
         balance: alloy::primitives::U256,
@@ -448,7 +448,8 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Never errors — the probe's own contract is to answer `None` instead.
-    pub fn lookup_asset_v_token_revision_on_conn(
+    #[expect(clippy::unnecessary_wraps)]
+    pub(crate) fn lookup_asset_v_token_revision_on_conn(
         conn: &rusqlite::Connection,
         market_id: i64,
         v_token_id: i64,

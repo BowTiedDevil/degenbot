@@ -738,9 +738,9 @@ mod tests {
     /// Seed one ACTIVE `uniswap_v3` exchange stamped at `from - 1`, so the
     /// run's fetch window is exactly the cassette's recorded span.
     fn seeded_db(path: &Path, chain_id: i64, from: u64) {
-        use degenbot_db::DegenbotDb;
+        use degenbot_db::fixture::FixtureDb;
 
-        let (db, _schema_state) = DegenbotDb::open_for_writes(path).unwrap();
+        let (db, _schema_state) = FixtureDb::open_for_writes(path).unwrap();
         let factory: alloy::primitives::Address = V3_FACTORY.parse().unwrap();
         let exchange = db
             .upsert_exchange(chain_id, "uniswap_v3", factory, None)
@@ -860,7 +860,7 @@ mod tests {
     /// refused run leaves the stamp where it started.
     #[test]
     fn run_pool_update_entry_refuses_a_cassette_ledger_gap() {
-        use degenbot_db::DegenbotDb;
+        use degenbot_db::fixture::FixtureDb;
         use degenbot_rpc::cassette_replay::CassetteReplayTransport;
         use std::sync::atomic::AtomicBool;
 
@@ -907,7 +907,7 @@ mod tests {
         assert_eq!(after, before, "the committed cassette must not be mutated");
 
         // Nothing was written and the restart cursor did not move.
-        let (db, _schema_state) = DegenbotDb::open(scratch.path()).unwrap();
+        let (db, _schema_state) = FixtureDb::open(scratch.path()).unwrap();
         let conn = db.lock();
         let pools: i64 = conn
             .query_row("SELECT COUNT(*) FROM pools", [], |row| row.get(0))

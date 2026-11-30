@@ -326,10 +326,7 @@ impl Drop for ScratchDir {
 fn adapter_over(path: &std::path::Path) -> (FixtureDb, std::sync::Arc<DegenbotDbConstruction>) {
     let (db, _state) = FixtureDb::open_for_writes(path).unwrap();
     let metadata = MetadataWriter::open(path).unwrap();
-    let adapter = std::sync::Arc::new(DegenbotDbConstruction::new(
-        std::sync::Arc::new(db.into_handle()),
-        metadata,
-    ));
+    let adapter = std::sync::Arc::new(DegenbotDbConstruction::new(db.into_handle(), metadata));
     (FixtureDb::open(path).unwrap().0, adapter)
 }
 

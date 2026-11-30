@@ -1052,7 +1052,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use degenbot_db::connection::DegenbotDb;
+    use degenbot_db::fixture::FixtureDb;
     use degenbot_db::read_session::{
         CursorPeek, FinalityFacts, Observation, ObservationError, ObservationFacts,
         ObservationProvider, PoolChainScope,
@@ -1130,9 +1130,9 @@ mod tests {
     }
 
     /// A fresh database file plus a write handle over it.
-    fn write_database() -> (TempDatabase, PathBuf, DegenbotDb) {
+    fn write_database() -> (TempDatabase, PathBuf, FixtureDb) {
         let (dir, path) = TempDatabase::new();
-        let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
         (dir, path, db)
     }
 
@@ -1143,7 +1143,7 @@ mod tests {
                   closure states the call instead"
     )]
     fn roster_at(path: &Path, chain_id: i64) -> ConnectorRoster {
-        let (db, _state) = DegenbotDb::open(path).unwrap();
+        let (db, _state) = FixtureDb::open(path).unwrap();
         let scope = PoolChainScope::chain(path, chain_id).unwrap();
         db.observe_pool_chain(&scope, observation(), |session| session.connector_roster())
             .unwrap()
@@ -1592,7 +1592,7 @@ mod tests {
     /// Seed a chain-scoped V4 roster: two tokens, managers on chains 1 and
     /// 8453, and four managed pools (clean, hooked, other-chain, overflowing
     /// fee).
-    fn seed_v4_roster(db: &degenbot_db::connection::DegenbotDb) {
+    fn seed_v4_roster(db: &degenbot_db::fixture::FixtureDb) {
         let t0 = Address::new([0x11; 20]).to_checksum(None);
         let t1 = Address::new([0x22; 20]).to_checksum(None);
         let manager = Address::new([0xaa; 20]).to_checksum(None);

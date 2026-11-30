@@ -260,6 +260,7 @@ impl LedgerDb {
 
     /// The traced handle a fixture-lane run borrows (`PoolUpdaterDb::borrow_fixture`
     /// / `AaveUpdaterDb::borrow_fixture`).
+    #[must_use]
     pub fn db(&self) -> &FixtureDb {
         &self.db
     }

@@ -177,7 +177,7 @@ impl DegenbotDb {
 ///
 /// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a
 /// malformed column.
-pub fn stream_liquidity_maps_on_conn(
+pub(crate) fn stream_liquidity_maps_on_conn(
     conn: &Connection,
     chain_id: i64,
     family: ExchangeFamily,
@@ -282,7 +282,7 @@ pub fn stream_liquidity_maps_on_conn(
 ///
 /// Returns [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a
 /// malformed column.
-pub fn fetch_all_liquidity_maps_on_conn(
+pub(crate) fn fetch_all_liquidity_maps_on_conn(
     conn: &Connection,
     chain_id: i64,
     family: ExchangeFamily,
@@ -328,7 +328,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on a query failure.
-    pub fn fetch_v3_pool_addresses_on_conn(
+    pub(crate) fn fetch_v3_pool_addresses_on_conn(
         conn: &rusqlite::Connection,
         chain_id: i64,
     ) -> Result<Vec<alloy::primitives::Address>, DbError> {
@@ -364,7 +364,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on a query failure.
-    pub fn fetch_v4_pool_hashes_on_conn(
+    pub(crate) fn fetch_v4_pool_hashes_on_conn(
         conn: &rusqlite::Connection,
         chain_id: i64,
     ) -> Result<Vec<(String, Address)>, DbError> {
@@ -557,7 +557,7 @@ fn tick_data_from_rows(
 ///
 /// # Errors
 /// [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a malformed column.
-pub fn fetch_liquidity_map_on_conn(
+pub(crate) fn fetch_liquidity_map_on_conn(
     conn: &Connection,
     pool_address: Address,
 ) -> Result<Option<LiquidityMap>, DbError> {
@@ -570,7 +570,7 @@ pub fn fetch_liquidity_map_on_conn(
 ///
 /// # Errors
 /// [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a malformed column.
-pub fn fetch_liquidity_map_for_chain_on_conn(
+pub(crate) fn fetch_liquidity_map_for_chain_on_conn(
     conn: &Connection,
     chain_id: i64,
     pool_address: Address,
@@ -602,7 +602,7 @@ fn liquidity_map_on_conn(
 ///
 /// # Errors
 /// [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a malformed column.
-pub fn fetch_liquidity_map_v4_on_conn(
+pub(crate) fn fetch_liquidity_map_v4_on_conn(
     conn: &Connection,
     pool_manager: Address,
     pool_id_hash: B256,
@@ -615,7 +615,7 @@ pub fn fetch_liquidity_map_v4_on_conn(
 ///
 /// # Errors
 /// [`DbError::Sqlite`] on a query failure or [`DbError::Decode`] on a malformed column.
-pub fn fetch_liquidity_map_v4_for_chain_on_conn(
+pub(crate) fn fetch_liquidity_map_v4_for_chain_on_conn(
     conn: &Connection,
     chain_id: i64,
     pool_manager: Address,
@@ -667,7 +667,7 @@ fn v3_kind_liquidity_table(kind: &str) -> Option<&'static str> {
 ///
 /// # Errors
 /// [`DbError::Sqlite`] on a query failure.
-pub fn fetch_liquidity_update_block_on_conn(
+pub(crate) fn fetch_liquidity_update_block_on_conn(
     conn: &Connection,
     pool_address: Address,
 ) -> Result<Option<i64>, DbError> {
@@ -679,7 +679,7 @@ pub fn fetch_liquidity_update_block_on_conn(
 ///
 /// # Errors
 /// [`DbError::Sqlite`] on a query failure.
-pub fn fetch_liquidity_update_block_for_chain_on_conn(
+pub(crate) fn fetch_liquidity_update_block_for_chain_on_conn(
     conn: &Connection,
     chain_id: i64,
     pool_address: Address,
@@ -719,7 +719,7 @@ fn liquidity_update_block_on_conn(
 ///
 /// # Errors
 /// [`DbError::Sqlite`] on a query failure.
-pub fn fetch_liquidity_update_block_v4_on_conn(
+pub(crate) fn fetch_liquidity_update_block_v4_on_conn(
     conn: &Connection,
     pool_manager: Address,
     pool_id_hash: B256,
@@ -731,7 +731,7 @@ pub fn fetch_liquidity_update_block_v4_on_conn(
 ///
 /// # Errors
 /// [`DbError::Sqlite`] on a query failure.
-pub fn fetch_liquidity_update_block_v4_for_chain_on_conn(
+pub(crate) fn fetch_liquidity_update_block_v4_for_chain_on_conn(
     conn: &Connection,
     chain_id: i64,
     pool_manager: Address,

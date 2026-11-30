@@ -118,7 +118,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Same error conditions as the `&self` wrapper variant.
-    pub fn fetch_pool_manager_id_by_address_on_conn(
+    pub(crate) fn fetch_pool_manager_id_by_address_on_conn(
         conn: &rusqlite::Connection,
         chain: i64,
         address: &str,
@@ -172,7 +172,7 @@ impl DegenbotDb {
     ///
     /// Same error conditions as the `&self` wrapper variant.
     #[cfg(any(test, feature = "writer"))]
-    pub fn upsert_v2_pools_on_conn(
+    pub(crate) fn upsert_v2_pools_on_conn(
         conn: &rusqlite::Connection,
         chain: i64,
         kind: &str,
@@ -274,7 +274,7 @@ impl DegenbotDb {
     ///
     /// Same error conditions as the `&self` wrapper variant.
     #[cfg(any(test, feature = "writer"))]
-    pub fn upsert_v3_pools_on_conn(
+    pub(crate) fn upsert_v3_pools_on_conn(
         conn: &rusqlite::Connection,
         chain: i64,
         kind: &str,
@@ -362,7 +362,7 @@ impl DegenbotDb {
     ///
     /// Same error conditions as the `&self` wrapper variant.
     #[cfg(any(test, feature = "writer"))]
-    pub fn upsert_v4_pools_on_conn(
+    pub(crate) fn upsert_v4_pools_on_conn(
         conn: &rusqlite::Connection,
         chain: i64,
         manager_address: &str,
@@ -445,7 +445,7 @@ impl DegenbotDb {
     ///
     /// Same error conditions as the `&self` wrapper variant.
     #[cfg(any(test, feature = "writer"))]
-    pub fn set_exchange_last_update_block_on_conn(
+    pub(crate) fn set_exchange_last_update_block_on_conn(
         conn: &rusqlite::Connection,
         chain_id: i64,
         exchange_id: i64,

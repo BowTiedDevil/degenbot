@@ -41,7 +41,7 @@ fn account() -> Address {
 fn a_consumer_installs_the_aave_position_reader_on_a_session_and_reads() {
     let (db, _state) = FixtureDb::open_in_memory_for_writes().expect("open an Aave DB");
     seed_position(&db);
-    let db = Arc::new(db.into_handle());
+    let db = db.into_handle();
 
     let session = SessionObjectRegistry::new(CHAIN_ID);
     let identity = session.position_identity(market(), account());

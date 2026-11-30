@@ -183,6 +183,11 @@ otel = ['bot', 'degenbot-bot/otel']
 # The console's clap-free semantics crate (also pyo3-free): the seam's tests
 # pin the typed `CliError -> ExitCode` mapping directly.
 degenbot-cli-core.workspace = true
+# The unit-test fixtures state database rows directly and read them back
+# through the `sql-ledger` lane's `FixtureDb` (M1.8m's one raw-connection
+# surface). Dev-only: the feature never reaches a production build of this
+# shell, which reaches `degenbot-db` through its own `writer` edge above.
+degenbot-db = { workspace = true, features = ["sql-ledger"] }
 # Enable test-only constructors (e.g. `AlloyProvider::from_provider`) for
 # the root crate's tests. Production builds pull degenbot-rpc without this
 # feature.

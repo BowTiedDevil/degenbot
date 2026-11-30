@@ -191,7 +191,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError`] on a `SQLite` query / `U256` decode failure.
-    pub fn fetch_aave_users_with_debt_on_conn(
+    pub(crate) fn fetch_aave_users_with_debt_on_conn(
         conn: &Connection,
         market_id: i64,
         limit: Option<i64>,
@@ -255,7 +255,7 @@ impl DegenbotDb {
     /// Returns [`DbError::Sqlite`] on a query failure, [`DbError::MissingRow`]
     /// when the position's underlying token (or its asset's market) has no row,
     /// or [`DbError::Decode`] on a `U256` decode failure.
-    pub fn fetch_aave_collateral_positions_on_conn(
+    pub(crate) fn fetch_aave_collateral_positions_on_conn(
         conn: &Connection,
         user_id: i64,
     ) -> Result<Vec<AaveCollateralPositionRecord>, DbError> {
@@ -362,7 +362,7 @@ impl DegenbotDb {
     /// Returns [`DbError::Sqlite`] on a query failure, [`DbError::MissingRow`]
     /// when the position's underlying token (or its asset's market) has no row,
     /// or [`DbError::Decode`] on a `U256` decode failure.
-    pub fn fetch_aave_debt_positions_on_conn(
+    pub(crate) fn fetch_aave_debt_positions_on_conn(
         conn: &Connection,
         user_id: i64,
     ) -> Result<Vec<AaveDebtPositionRecord>, DbError> {
@@ -443,7 +443,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError`] on a `SQLite` query failure.
-    pub fn fetch_aave_collateral_config_map_on_conn(
+    pub(crate) fn fetch_aave_collateral_config_map_on_conn(
         conn: &Connection,
         user_id: i64,
     ) -> Result<HashMap<i64, bool>, DbError> {
@@ -492,7 +492,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError`] on a `SQLite` query failure.
-    pub fn fetch_aave_market_by_pool_address_on_conn(
+    pub(crate) fn fetch_aave_market_by_pool_address_on_conn(
         conn: &Connection,
         chain_id: i64,
         pool: &str,
@@ -546,7 +546,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError`] on a `SQLite` query / `U256` decode failure.
-    pub fn fetch_aave_user_record_by_address_on_conn(
+    pub(crate) fn fetch_aave_user_record_by_address_on_conn(
         conn: &Connection,
         market_id: i64,
         address: &str,
@@ -573,7 +573,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError`] on a `SQLite` query / `U256` decode failure.
-    pub fn fetch_aave_user_record_by_id_on_conn(
+    pub(crate) fn fetch_aave_user_record_by_id_on_conn(
         conn: &Connection,
         market_id: i64,
         user_id: i64,
@@ -613,7 +613,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError`] on a `SQLite` query failure.
-    pub fn fetch_aave_oracle_address_on_conn(
+    pub(crate) fn fetch_aave_oracle_address_on_conn(
         conn: &Connection,
         market_id: i64,
     ) -> Result<Option<String>, DbError> {
@@ -654,7 +654,7 @@ impl DegenbotDb {
     ///
     /// Returns [`DbError::Sqlite`] on a query failure, or [`DbError::MissingRow`]
     /// when an asset in `market_id` has no underlying-token row.
-    pub fn fetch_aave_asset_addresses_on_conn(
+    pub(crate) fn fetch_aave_asset_addresses_on_conn(
         conn: &Connection,
         market_id: i64,
     ) -> Result<Vec<String>, DbError> {
@@ -721,7 +721,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError`] on a `SQLite` query failure.
-    pub fn fetch_aave_market_row_on_conn(
+    pub(crate) fn fetch_aave_market_row_on_conn(
         conn: &Connection,
         market_id: i64,
     ) -> Result<Option<crate::rows::AaveV3MarketRow>, DbError> {
@@ -763,7 +763,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError`] on a `SQLite` query failure.
-    pub fn fetch_aave_market_by_name_on_conn(
+    pub(crate) fn fetch_aave_market_by_name_on_conn(
         conn: &Connection,
         chain_id: i64,
         name: &str,
@@ -804,7 +804,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError`] on a `SQLite` query failure.
-    pub fn fetch_active_aave_markets_on_conn(
+    pub(crate) fn fetch_active_aave_markets_on_conn(
         conn: &Connection,
     ) -> Result<Vec<crate::rows::AaveV3MarketRow>, DbError> {
         let mut stmt = conn.prepare(
@@ -850,7 +850,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError`] on a `SQLite` query failure.
-    pub fn fetch_aave_user_by_address_on_conn(
+    pub(crate) fn fetch_aave_user_by_address_on_conn(
         conn: &Connection,
         market_id: i64,
         address: &str,
@@ -890,7 +890,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError`] on a `SQLite` query failure.
-    pub fn fetch_aave_contracts_on_conn(
+    pub(crate) fn fetch_aave_contracts_on_conn(
         conn: &Connection,
         market_id: i64,
     ) -> Result<Vec<crate::rows::AaveV3ContractRow>, DbError> {
@@ -960,7 +960,7 @@ impl DegenbotDb {
     /// Returns [`DbError::Sqlite`] on a query failure, or [`DbError::MissingRow`]
     /// when a GHO row's underlying token — or a vToken the row points at — has
     /// no `erc20_tokens` row.
-    pub fn fetch_aave_gho_asset_on_conn(
+    pub(crate) fn fetch_aave_gho_asset_on_conn(
         conn: &rusqlite::Connection,
         chain_id: i64,
     ) -> Result<Option<AaveGhoAsset>, DbError> {
@@ -1055,7 +1055,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError`] on a `SQLite` query failure.
-    pub fn fetch_aave_scaled_token_addresses_on_conn(
+    pub(crate) fn fetch_aave_scaled_token_addresses_on_conn(
         conn: &Connection,
         chain_id: i64,
     ) -> Result<Vec<String>, DbError> {

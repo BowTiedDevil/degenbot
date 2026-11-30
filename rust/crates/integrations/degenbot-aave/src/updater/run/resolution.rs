@@ -580,7 +580,7 @@ mod tests {
     };
     use alloy::primitives::{Bytes, B256};
     use degenbot_core::canonical_head::ChainAnchor;
-    use degenbot_db::DegenbotDb;
+    use degenbot_db::fixture::FixtureDb;
     use rusqlite::params;
     use std::future::Future;
     use std::path::Path;
@@ -648,7 +648,7 @@ mod tests {
     }
 
     fn refresh_fixture(users: &[Address]) -> RefreshFixture {
-        let (db, _state) = DegenbotDb::open_for_writes(Path::new(":memory:")).unwrap();
+        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
         let conn = db.lock();
         let discount_token = Address::repeat_byte(0xd1);
         conn.execute(

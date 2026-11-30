@@ -248,6 +248,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    use degenbot_db::fixture::FixtureDb;
     use degenbot_db::read_session::{
         CursorPeek, FinalityFacts, ObservationError, ObservationFacts, ObservationProvider,
     };
@@ -294,7 +295,7 @@ mod tests {
     }
 
     fn seed(path: &Path) {
-        let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
+        let (db, _state) = FixtureDb::open_for_writes(path).unwrap();
         let conn = db.lock();
         conn.execute_batch(
             "INSERT INTO erc20_tokens (id, chain, address) VALUES
@@ -464,7 +465,7 @@ mod tests {
         let path = temp_db("gil_release");
         seed(&path);
         let path_string = path.to_string_lossy().into_owned();
-        let (locking_db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+        let (locking_db, _state) = FixtureDb::open_for_writes(&path).unwrap();
         let lock_connection = locking_db.lock();
         lock_connection.execute_batch("BEGIN EXCLUSIVE").unwrap();
 

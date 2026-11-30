@@ -22,6 +22,7 @@ mod tests {
     use std::future::Future;
     use std::path::{Path, PathBuf};
 
+    use degenbot_db::fixture::FixtureDb;
     use degenbot_db::read_session::{
         CursorPeek, FinalityEvidence, Observation, ObservationError, Observe, ReadError,
         ReadSession,
@@ -30,7 +31,6 @@ mod tests {
     use degenbot_db::sync::identity::ProjectionId;
     use degenbot_db::sync::lifecycle::{CursorOrigin, Lifecycle, Mode};
     use degenbot_db::sync::registry::{RunRegistry, RunStart, StatusUpdate};
-    use degenbot_db::DegenbotDb;
     use rusqlite::Connection;
     use tempfile::TempDir;
 
@@ -103,7 +103,7 @@ mod tests {
     /// `Observe` session over exactly this state is the only public mint for a
     /// `CursorPeek`, so the finalized read is tested against the cursor a read
     /// door really peeks.
-    fn committed_market(height: u64) -> (TempDir, PathBuf, DegenbotDb) {
+    fn committed_market(height: u64) -> (TempDir, PathBuf, FixtureDb) {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("degenbot.db");
         degenbot_db::ops::create_new_database(&path).unwrap();
@@ -153,7 +153,7 @@ mod tests {
             )
             .unwrap();
         drop(fence);
-        let db = DegenbotDb::open(&path).unwrap().0;
+        let db = FixtureDb::open(&path).unwrap().0;
         (dir, path, db)
     }
 
@@ -165,7 +165,7 @@ mod tests {
 
     /// The coherent peek over the seeded market, minted through the provider's
     /// own observation.
-    fn peek_of(db: &DegenbotDb, path: &Path, provider: &AlloyObservationProvider) -> CursorPeek {
+    fn peek_of(db: &FixtureDb, path: &Path, provider: &AlloyObservationProvider) -> CursorPeek {
         let observation = block_on(Observation::acquire(provider)).unwrap();
         let scope = ProjectionId::aave_market(path, MARKET).unwrap();
         db.observe(&scope, observation, peek_in).unwrap()

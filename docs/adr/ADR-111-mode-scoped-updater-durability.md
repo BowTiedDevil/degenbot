@@ -1,6 +1,6 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.8m4 — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4; M1.8m and M1.8n, and M2, pending).**
+**Status: accepted (milestone-one scope implemented through M1.8m — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, and M1.8m's raw production door closure; M1.8n acceptance rehearsal and M2, pending).**
 (2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8m4 `X2ABG7`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
@@ -293,6 +293,8 @@ ONE session. The graph builders and the crawl receive a file path and no node, s
 the explicitly named unobserved `DegenbotDb::read_pool_chain` rather than fabricating an
 observation. No run, cursor, registry row, fence, or committed artifact byte changes: these are
 reads, and each still answers from one cut rather than from a per-call scan.
+
+M1.8m closed the raw production doors and left durability untouched. No run record, cursor, fence, registry row, or durability guarantee moves: `lock()` and the `_on_conn` bodies are crate-private, the connection-bound registry operations live in the `sql-ledger` lane beside their `pub(crate)` bodies, and every statement is still run, in the same order, by the same SQL. The guarded clear still takes the exclusive maintenance hold first and acknowledges the version the load under that hold returned, and the console still composes only `RunRegistry::acknowledge_updater`. The only handle that still hands a caller a connection is `FixtureDb`, gated to `sql-ledger`, and `DegenbotDb::main_database_file` is the only identity the production handle states. What remains is M1.8n (`KOYESD`, the acceptance rehearsal) and M2.
 
 M1.8m4 typed the console's registration and exchange compositions, the last production callers
 that opened a write database beside raw upserts. `degenbot_db::SupportedRegistrationWriter` is the

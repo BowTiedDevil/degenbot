@@ -13,9 +13,9 @@
 //! D7).
 
 use alloy::primitives::{I256, U256};
-use degenbot_db::sync::AaveChunkApply;
 #[cfg(test)]
-use degenbot_db::DegenbotDb;
+use degenbot_db::fixture::FixtureDb;
+use degenbot_db::sync::AaveChunkApply;
 use degenbot_db::ScaledTokenPosition;
 #[cfg(test)]
 use rusqlite::params;
@@ -612,11 +612,11 @@ mod tests {
     /// A fresh in-memory **write-capable** DB seeded with a single market
     /// (id 1, `last_update_block = NULL`) — the FK parent every Aave row
     /// references. Mirrors `write.rs::write_db_with_market`.
-    fn fresh_db() -> DegenbotDb {
+    fn fresh_db() -> FixtureDb {
         // `:memory:` DB — the `DegenbotDb` handle owns it; `db.lock()` for the
         // tx + `db.lock()` for assertions hit the same DB. Mirrors the
         // pool-updater precedent's `write_db()`.
-        let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+        let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
         {
             let conn = db.lock();
             conn.execute(
@@ -762,7 +762,7 @@ mod tests {
         {
             let mut guard = db.lock();
             let tx = guard.transaction().unwrap();
-            DegenbotDb::delete_zero_balance_positions_on_conn(&tx, 1).unwrap();
+            FixtureDb::delete_zero_balance_positions_on_conn(&tx, 1).unwrap();
             tx.commit().unwrap();
         }
 
@@ -917,7 +917,7 @@ mod tests {
 
     /// Seed the erc20 parents (underlying + aToken + vToken) + return the
     /// seeded asset's id.
-    fn seed_asset_row(db: &DegenbotDb, asset_pk: i64) {
+    fn seed_asset_row(db: &FixtureDb, asset_pk: i64) {
         let conn = db.lock();
         for id in 1..=3 {
             conn.execute(
@@ -939,7 +939,7 @@ mod tests {
 
     /// Read the asset row's index/rate columns back (independent read path).
     fn asset_indices_rates(
-        db: &DegenbotDb,
+        db: &FixtureDb,
         asset_id: i64,
     ) -> (String, String, String, String, Option<i64>) {
         let conn = db.lock();
@@ -1210,7 +1210,7 @@ mod tests {
     /// FK parents it needs (market, `erc20_tokens`, asset, user). Returns the
     /// position id (always 1 in the test fixture seeding).
     fn seed_collateral_position_with_balance(
-        db: &DegenbotDb,
+        db: &FixtureDb,
         position_id: i64,
         balance_str: &str,
         last_index: Option<&str>,
@@ -1253,7 +1253,7 @@ mod tests {
     }
 
     /// Read a position's (balance, `last_index`) back as strings.
-    fn position_state(db: &DegenbotDb, position_id: i64) -> (String, Option<String>) {
+    fn position_state(db: &FixtureDb, position_id: i64) -> (String, Option<String>) {
         let conn = db.lock();
         conn.query_row(
             "SELECT balance, last_index FROM aave_v3_collateral_positions WHERE id = ?1",
@@ -1595,7 +1595,7 @@ mod tests {
     /// The seeding defaults (`e_mode=0`, `gho_discount=0`, `stk_aave_balance=NULL`).
     /// Lighter than `seed_collateral_position_with_balance` (no erc20/asset
     /// parents) — the GHO/stkAAVE tests don't need them.
-    fn seed_aave_v3_user(db: &DegenbotDb, user_id: i64) {
+    fn seed_aave_v3_user(db: &FixtureDb, user_id: i64) {
         let conn = db.lock();
         // `fresh_db` already inserted the market FK parent (id=1).
         conn.execute(
@@ -1612,7 +1612,7 @@ mod tests {
     /// discount strategy + token attributes. The `token_id` + `v_token_id`
     /// FK parents are seeded as erc20 rows.
     fn seed_gho_token_row(
-        db: &DegenbotDb,
+        db: &FixtureDb,
         gho_token_id: i64,
         strategy: Option<&str>,
         discount_token: Option<&str>,
@@ -1635,7 +1635,7 @@ mod tests {
     }
 
     /// Read a GHO token row's (strategy, `discount_token`) back.
-    fn gho_token_state(db: &DegenbotDb, gho_token_id: i64) -> (Option<String>, Option<String>) {
+    fn gho_token_state(db: &FixtureDb, gho_token_id: i64) -> (Option<String>, Option<String>) {
         let conn = db.lock();
         conn.query_row(
             "SELECT v_gho_discount_rate_strategy, v_gho_discount_token \
@@ -1652,7 +1652,7 @@ mod tests {
     }
 
     /// Read a user's (`gho_discount`, `stk_aave_balance`) back.
-    fn user_gho_stk_state(db: &DegenbotDb, user_id: i64) -> (i64, Option<String>) {
+    fn user_gho_stk_state(db: &FixtureDb, user_id: i64) -> (i64, Option<String>) {
         let conn = db.lock();
         conn.query_row(
             "SELECT gho_discount, stk_aave_balance FROM aave_v3_users WHERE id = ?1",
@@ -1982,7 +1982,7 @@ mod tests {
     fn apply_upgraded_on_conn_updates_a_token_revision() {
         let db = fresh_db();
         seed_asset_row(&db, 1);
-        DegenbotDb::apply_upgraded_on_conn(&db.lock(), 1, true, 3, None).unwrap();
+        FixtureDb::apply_upgraded_on_conn(&db.lock(), 1, true, 3, None).unwrap();
         let rev: i64 = db
             .lock()
             .query_row(
@@ -2008,7 +2008,7 @@ mod tests {
     fn apply_upgraded_on_conn_updates_v_token_revision() {
         let db = fresh_db();
         seed_asset_row(&db, 1);
-        DegenbotDb::apply_upgraded_on_conn(&db.lock(), 1, false, 2, None).unwrap();
+        FixtureDb::apply_upgraded_on_conn(&db.lock(), 1, false, 2, None).unwrap();
         let rev: i64 = db
             .lock()
             .query_row(
@@ -2023,7 +2023,7 @@ mod tests {
     #[test]
     fn apply_upgraded_on_conn_missing_asset_errors() {
         let db = fresh_db();
-        let err = DegenbotDb::apply_upgraded_on_conn(&db.lock(), 9999, true, 3, None).unwrap_err();
+        let err = FixtureDb::apply_upgraded_on_conn(&db.lock(), 9999, true, 3, None).unwrap_err();
         assert!(matches!(err, degenbot_db::DbError::MissingRow(_)));
     }
 
@@ -2057,7 +2057,7 @@ mod tests {
         seed_aave_v3_user(&db, 102);
 
         // Fire the deprecation (asset 1 is the GHO vToken's asset).
-        DegenbotDb::apply_upgraded_on_conn(&db.lock(), 1, false, 4, Some(50)).unwrap();
+        FixtureDb::apply_upgraded_on_conn(&db.lock(), 1, false, 4, Some(50)).unwrap();
 
         // The GHO token's discount config is cleared.
         let (strat, tok) = gho_token_state(&db, 50);
@@ -2084,7 +2084,7 @@ mod tests {
             .unwrap();
         }
         // deprecated_gho_token_id = None → no bulk reset.
-        DegenbotDb::apply_upgraded_on_conn(&db.lock(), 1, false, 2, None).unwrap();
+        FixtureDb::apply_upgraded_on_conn(&db.lock(), 1, false, 2, None).unwrap();
         assert_eq!(
             user_gho_stk_state(&db, 100).0,
             15,
@@ -2097,7 +2097,7 @@ mod tests {
         let db = fresh_db();
         seed_asset_row(&db, 1);
         let err =
-            DegenbotDb::apply_upgraded_on_conn(&db.lock(), 1, false, 4, Some(9999)).unwrap_err();
+            FixtureDb::apply_upgraded_on_conn(&db.lock(), 1, false, 4, Some(9999)).unwrap_err();
         assert!(matches!(err, degenbot_db::DbError::MissingRow(_)));
     }
 
@@ -2114,7 +2114,7 @@ mod tests {
             )
             .unwrap();
         }
-        DegenbotDb::apply_contract_revision_updated_on_conn(&db.lock(), 1, "POOL", 2).unwrap();
+        FixtureDb::apply_contract_revision_updated_on_conn(&db.lock(), 1, "POOL", 2).unwrap();
         let (rev, addr): (i64, String) = db
             .lock()
             .query_row(
@@ -2134,7 +2134,7 @@ mod tests {
     #[test]
     fn apply_contract_revision_updated_on_conn_missing_contract_errors() {
         let db = fresh_db();
-        let err = DegenbotDb::apply_contract_revision_updated_on_conn(&db.lock(), 1, "POOL", 2)
+        let err = FixtureDb::apply_contract_revision_updated_on_conn(&db.lock(), 1, "POOL", 2)
             .unwrap_err();
         assert!(matches!(err, degenbot_db::DbError::MissingRow(_)));
     }
@@ -2142,7 +2142,7 @@ mod tests {
     #[test]
     fn apply_pool_data_provider_updated_on_conn_inserts_when_old_is_zero() {
         let db = fresh_db();
-        DegenbotDb::apply_pool_data_provider_updated_on_conn(&db.lock(), 1, None, "0xnew_pdp")
+        FixtureDb::apply_pool_data_provider_updated_on_conn(&db.lock(), 1, None, "0xnew_pdp")
             .unwrap();
         let (name, addr, rev): (String, String, Option<i64>) = db
             .lock()
@@ -2171,7 +2171,7 @@ mod tests {
             )
             .unwrap();
         }
-        DegenbotDb::apply_pool_data_provider_updated_on_conn(
+        FixtureDb::apply_pool_data_provider_updated_on_conn(
             &db.lock(),
             1,
             Some("0xold_pdp"),
@@ -2192,7 +2192,7 @@ mod tests {
     #[test]
     fn apply_pool_data_provider_updated_on_conn_update_path_missing_errors() {
         let db = fresh_db();
-        let err = DegenbotDb::apply_pool_data_provider_updated_on_conn(
+        let err = FixtureDb::apply_pool_data_provider_updated_on_conn(
             &db.lock(),
             1,
             Some("0xnonexistent"),
@@ -2206,7 +2206,7 @@ mod tests {
     fn apply_contract_inserted_on_conn_inserts_address_set_row() {
         let db = fresh_db();
         // An AddressSet event: name from the ASCII id, no revision.
-        DegenbotDb::apply_contract_inserted_on_conn(
+        FixtureDb::apply_contract_inserted_on_conn(
             &db.lock(),
             1,
             "SOME_CONTRACT",
@@ -2231,7 +2231,7 @@ mod tests {
     fn apply_contract_inserted_on_conn_inserts_proxy_created_row_with_revision() {
         let db = fresh_db();
         // A ProxyCreated event: name = POOL/POOL_CONFIGURATOR, with revision.
-        DegenbotDb::apply_contract_inserted_on_conn(&db.lock(), 1, "POOL", "0xproxy", Some(2))
+        FixtureDb::apply_contract_inserted_on_conn(&db.lock(), 1, "POOL", "0xproxy", Some(2))
             .unwrap();
         let (name, rev): (String, Option<i64>) = db
             .lock()
@@ -2252,7 +2252,7 @@ mod tests {
     #[test]
     fn apply_contract_inserted_if_absent_on_conn_cold_inserts_and_returns_true() {
         let db = fresh_db();
-        let inserted = DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+        let inserted = FixtureDb::apply_contract_inserted_if_absent_on_conn(
             &db.lock(),
             1,
             "POOL",
@@ -2288,7 +2288,7 @@ mod tests {
             )
             .unwrap();
         }
-        let inserted = DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+        let inserted = FixtureDb::apply_contract_inserted_if_absent_on_conn(
             &db.lock(),
             1,
             "POOL",
@@ -2317,7 +2317,7 @@ mod tests {
         // (market_id, name). A ProxyCreated with a DIFFERENT address
         // (e.g. a re-deploy) inserts a second row.
         let db = fresh_db();
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+        FixtureDb::apply_contract_inserted_if_absent_on_conn(
             &db.lock(),
             1,
             "POOL",
@@ -2325,7 +2325,7 @@ mod tests {
             Some(1),
         )
         .unwrap();
-        let inserted = DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+        let inserted = FixtureDb::apply_contract_inserted_if_absent_on_conn(
             &db.lock(),
             1,
             "POOL",
@@ -2351,7 +2351,7 @@ mod tests {
         // Same (market_id, name, address) but a different revision → no-op
         // (the canonical row's revision stays as Phase-1 wrote it).
         let db = fresh_db();
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+        FixtureDb::apply_contract_inserted_if_absent_on_conn(
             &db.lock(),
             1,
             "POOL_CONFIGURATOR",
@@ -2359,7 +2359,7 @@ mod tests {
             Some(1),
         )
         .unwrap();
-        let inserted = DegenbotDb::apply_contract_inserted_if_absent_on_conn(
+        let inserted = FixtureDb::apply_contract_inserted_if_absent_on_conn(
             &db.lock(),
             1,
             "POOL_CONFIGURATOR",

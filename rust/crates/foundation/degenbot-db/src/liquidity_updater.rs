@@ -223,7 +223,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Same error conditions as the `&self` wrapper variant.
-    pub fn fetch_v3_pool_update_state_on_conn(
+    pub(crate) fn fetch_v3_pool_update_state_on_conn(
         conn: &rusqlite::Connection,
         chain_id: i64,
         pool_address: &str,
@@ -315,7 +315,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Same error conditions as the `&self` wrapper variant.
-    pub fn fetch_v4_pool_update_state_on_conn(
+    pub(crate) fn fetch_v4_pool_update_state_on_conn(
         conn: &rusqlite::Connection,
         pool_hash: &str,
         pool_manager_chain: i64,
@@ -385,7 +385,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Same error conditions as the `&self` wrapper variant.
-    pub fn fetch_v3_liquidity_map_on_conn(
+    pub(crate) fn fetch_v3_liquidity_map_on_conn(
         conn: &rusqlite::Connection,
         pool_id: i64,
         block: u64,
@@ -443,7 +443,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Same error conditions as the `&self` wrapper variant.
-    pub fn fetch_v4_liquidity_map_on_conn(
+    pub(crate) fn fetch_v4_liquidity_map_on_conn(
         conn: &rusqlite::Connection,
         managed_pool_id: i64,
         block: u64,
@@ -491,7 +491,7 @@ impl DegenbotDb {
     ///
     /// Returns [`DbError::Sqlite`] on any query failure or [`DbError::Decode`]
     /// on a malformed column.
-    pub fn compute_v3_liquidity_update_on_conn(
+    pub(crate) fn compute_v3_liquidity_update_on_conn(
         conn: &rusqlite::Connection,
         chain_id: i64,
         pool_address: &str,
@@ -525,7 +525,8 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on any delete/upsert/stamp failure.
-    pub fn persist_v3_liquidity_update_on_conn(
+    #[cfg(any(test, feature = "sql-ledger"))]
+    pub(crate) fn persist_v3_liquidity_update_on_conn(
         conn: &rusqlite::Connection,
         pool_id: i64,
         tick_data: &HashMap<i32, LiquidityAtTick>,
@@ -549,7 +550,7 @@ impl DegenbotDb {
     ///
     /// Returns [`DbError::Sqlite`] on any query failure or [`DbError::Decode`]
     /// on a malformed column.
-    pub fn compute_v4_liquidity_update_on_conn(
+    pub(crate) fn compute_v4_liquidity_update_on_conn(
         conn: &rusqlite::Connection,
         pool_hash: &str,
         pool_manager_chain: i64,
@@ -583,7 +584,8 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on any delete/upsert/stamp failure.
-    pub fn persist_v4_liquidity_update_on_conn(
+    #[cfg(any(test, feature = "sql-ledger"))]
+    pub(crate) fn persist_v4_liquidity_update_on_conn(
         conn: &rusqlite::Connection,
         managed_pool_id: i64,
         tick_data: &HashMap<i32, LiquidityAtTick>,
@@ -611,7 +613,7 @@ impl DegenbotDb {
     ///
     /// Returns [`DbError::Sqlite`] on any query failure or [`DbError::Decode`]
     /// on a malformed column.
-    pub fn compute_v3_liquidity_delta_on_conn(
+    pub(crate) fn compute_v3_liquidity_delta_on_conn(
         conn: &rusqlite::Connection,
         chain_id: i64,
         pool_address: &str,
@@ -634,7 +636,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Same conditions as the V3 variant.
-    pub fn compute_v4_liquidity_delta_on_conn(
+    pub(crate) fn compute_v4_liquidity_delta_on_conn(
         conn: &rusqlite::Connection,
         pool_hash: &str,
         pool_manager_chain: i64,
@@ -660,7 +662,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on any delete/upsert/stamp failure.
-    pub fn persist_v3_liquidity_delta_on_conn(
+    pub(crate) fn persist_v3_liquidity_delta_on_conn(
         conn: &rusqlite::Connection,
         delta: &LiquidityDelta,
     ) -> Result<(), DbError> {
@@ -682,7 +684,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on any delete/upsert/stamp failure.
-    pub fn persist_v4_liquidity_delta_on_conn(
+    pub(crate) fn persist_v4_liquidity_delta_on_conn(
         conn: &rusqlite::Connection,
         delta: &LiquidityDelta,
     ) -> Result<(), DbError> {
@@ -775,7 +777,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Same error conditions as the `&self` wrapper variant.
-    pub fn set_v3_liquidity_update_marker_on_conn(
+    pub(crate) fn set_v3_liquidity_update_marker_on_conn(
         conn: &rusqlite::Connection,
         pool_id: i64,
         block: u64,
@@ -830,7 +832,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Same error conditions as the `&self` wrapper variant.
-    pub fn set_v4_liquidity_update_marker_on_conn(
+    pub(crate) fn set_v4_liquidity_update_marker_on_conn(
         conn: &rusqlite::Connection,
         managed_pool_id: i64,
         block: u64,
@@ -870,7 +872,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Same error conditions as the `&self` wrapper variant.
-    pub fn delete_stale_v3_positions_on_conn(
+    pub(crate) fn delete_stale_v3_positions_on_conn(
         conn: &rusqlite::Connection,
         pool_id: i64,
         live_ticks: &[i32],
@@ -904,7 +906,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Same error conditions as the `&self` wrapper variant.
-    pub fn delete_stale_v4_positions_on_conn(
+    pub(crate) fn delete_stale_v4_positions_on_conn(
         conn: &rusqlite::Connection,
         managed_pool_id: i64,
         live_ticks: &[i32],
@@ -947,7 +949,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Same error conditions as the `&self` wrapper variant.
-    pub fn upsert_v3_liquidity_positions_on_conn(
+    pub(crate) fn upsert_v3_liquidity_positions_on_conn(
         conn: &rusqlite::Connection,
         pool_id: i64,
         tick_data: &HashMap<i32, LiquidityAtTick>,
@@ -1033,7 +1035,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Same error conditions as the `&self` wrapper variant.
-    pub fn upsert_v4_liquidity_positions_on_conn(
+    pub(crate) fn upsert_v4_liquidity_positions_on_conn(
         conn: &rusqlite::Connection,
         managed_pool_id: i64,
         tick_data: &HashMap<i32, LiquidityAtTick>,
@@ -1159,6 +1161,7 @@ fn apply_event_loop(
 /// the pool row's `liquidity_update_block`/`log_index`. accepts a borrowed
 /// [`rusqlite::Connection`] so the whole persist step runs on the chunk's
 /// single transaction.
+#[cfg(any(test, feature = "sql-ledger"))]
 fn persist_v3(
     conn: &rusqlite::Connection,
     pool_id: i64,
@@ -1183,6 +1186,7 @@ fn persist_v3(
 /// The V4 persist step (mirror of [`persist_v3`] for the V4 tables +
 /// `uniswap_v4_pools` stamp). Accepts a borrowed
 /// [`rusqlite::Connection`].
+#[cfg(any(test, feature = "sql-ledger"))]
 fn persist_v4(
     conn: &rusqlite::Connection,
     managed_pool_id: i64,

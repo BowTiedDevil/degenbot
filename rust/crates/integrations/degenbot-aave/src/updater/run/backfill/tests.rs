@@ -1037,7 +1037,7 @@ fn a_fresh_activation_is_a_cold_boot_the_live_run_advances() {
     let gho = Address::repeat_byte(0x77);
     {
         let conn = db.lock();
-        let market_id = degenbot_db::aave_lifecycle::seed_market_activation_on_conn(
+        let market_id = FixtureDb::seed_market_activation_on_conn(
             &conn,
             &degenbot_db::aave_lifecycle::AaveActivationSeed {
                 chain_id: CHAIN,

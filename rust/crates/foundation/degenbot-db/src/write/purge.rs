@@ -179,7 +179,7 @@ impl DegenbotDb {
     ///
     /// [`DbError::MissingRow`] when no market row matches `market_id`, or
     /// [`DbError::Sqlite`] on a statement failure.
-    pub fn purge_aave_market_on_conn(
+    pub(crate) fn purge_aave_market_on_conn(
         conn: &Connection,
         market_id: i64,
     ) -> Result<Vec<AaveMarketPurgeCount>, DbError> {
@@ -221,7 +221,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Same conditions as [`Self::purge_aave_market_on_conn`].
-    pub fn reset_aave_market_on_conn(
+    pub(crate) fn reset_aave_market_on_conn(
         conn: &Connection,
         market_id: i64,
         cold_boot_block: i64,

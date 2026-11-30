@@ -2102,7 +2102,7 @@ mod tests {
     use super::*;
     use alloy::primitives::{Bytes, Log as AlloyLog, B256};
     use degenbot_core::canonical_head::ChainAnchor;
-    use degenbot_db::DegenbotDb;
+    use degenbot_db::fixture::FixtureDb;
     use degenbot_decoders::aave_event_decoder::{AAVE_MINT_TOPIC, AAVE_SUPPLY_TOPIC};
 
     use crate::projection::{
@@ -2138,8 +2138,8 @@ mod tests {
         crate::updater::run::seed::ChunkSeed::for_tests_users(conn, 1, 1, users).into_substrate()
     }
 
-    fn fresh_db_with_asset() -> DegenbotDb {
-        let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    fn fresh_db_with_asset() -> FixtureDb {
+        let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
         {
             let conn = db.lock();
             conn.execute(
@@ -2463,10 +2463,10 @@ mod tests {
 
     /// Seed an in-memory DB with a market + a GHO debt asset (V4, no
     /// discount) whose vToken erc20 is `0xvtoken`. Returns (db, `vtoken_addr`).
-    fn fresh_db_with_gho_debt_asset() -> (DegenbotDb, Address) {
+    fn fresh_db_with_gho_debt_asset() -> (FixtureDb, Address) {
         use degenbot_core::address_utils::address_to_checksum_string;
         use rusqlite::params;
-        let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+        let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
         // A real 20-byte vToken address (stored as its EIP-55 checksum so
         // `lookup_asset_by_token_address_on_conn` matches `addr_to_hex`).
         let vtoken = Address::from([0xAB; 20]);
@@ -3457,10 +3457,10 @@ mod tests {
         );
         // The reset's position_id must be the GHO vToken's debt position.
         let gho_user_id =
-            DegenbotDb::get_or_create_user_on_conn(&conn, 1, &address_to_checksum_string(&user), 0)
+            FixtureDb::get_or_create_user_on_conn(&conn, 1, &address_to_checksum_string(&user), 0)
                 .unwrap();
         let gho_debt_pid =
-            DegenbotDb::get_or_create_debt_position_on_conn(&conn, gho_user_id, 2).unwrap();
+            FixtureDb::get_or_create_debt_position_on_conn(&conn, gho_user_id, 2).unwrap();
         assert_eq!(
             reset_pid, gho_debt_pid,
             "the reset must target the GHO vToken's debt position"
@@ -3488,7 +3488,7 @@ mod tests {
     /// surface is active) + a user whose GHO debt position exists in the DB,
     /// mirroring `dispatch_liquidation_resets_gho_debt_burn_on_bad_debt`'s
     /// fixture. Returns (db, `gho_vtoken`, user, gho debt position id).
-    fn bad_debt_running_state_fixture() -> (DegenbotDb, Address, Address, i64) {
+    fn bad_debt_running_state_fixture() -> (FixtureDb, Address, Address, i64) {
         use degenbot_core::address_utils::address_to_checksum_string;
         use rusqlite::params;
 
@@ -3526,14 +3526,14 @@ mod tests {
                 [],
             )
             .unwrap();
-            let user_id = DegenbotDb::get_or_create_user_on_conn(
+            let user_id = FixtureDb::get_or_create_user_on_conn(
                 &conn,
                 1,
                 &address_to_checksum_string(&user),
                 0,
             )
             .unwrap();
-            DegenbotDb::get_or_create_debt_position_on_conn(&conn, user_id, 2).unwrap()
+            FixtureDb::get_or_create_debt_position_on_conn(&conn, user_id, 2).unwrap()
         };
         (db, gho_vtoken, user, gho_pid)
     }
@@ -4340,7 +4340,7 @@ mod tests {
     /// its emitter, so the legacy dispatch fixtures' text rows cannot serve a
     /// transaction-level test.
     struct ReduceTxFixture {
-        db: DegenbotDb,
+        db: FixtureDb,
         pool: Address,
         underlying: Address,
         a_token: Address,
@@ -4368,7 +4368,7 @@ mod tests {
         fn seeded(with_gho: bool) -> Self {
             use degenbot_core::address_utils::address_to_checksum_string;
             use rusqlite::params;
-            let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+            let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
             let pool = Address::repeat_byte(0x11);
             let underlying = Address::repeat_byte(0x21);
             let a_token = Address::repeat_byte(0x22);

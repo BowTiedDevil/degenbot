@@ -146,7 +146,7 @@ fn a_supplied_and_borrowed_account_reads_back_a_finite_risk_ratio() {
     let (db, path) = open_write_db("healthy");
     seed_market(&db, Some(APPLIED_AT));
     seed_position(&db, "1000000000000000000000");
-    let observer = aave_observer(Arc::new(db.into_handle()));
+    let observer = aave_observer(db.into_handle());
 
     let reading = observer
         .read_position(&identity(account()), &Freshness::Any)
@@ -191,7 +191,7 @@ fn an_account_with_no_debt_is_not_liquidatable() {
         )
         .expect("seed the user");
     }
-    let observer = aave_observer(Arc::new(db.into_handle()));
+    let observer = aave_observer(db.into_handle());
 
     let reading = observer
         .read_position(&identity(account()), &Freshness::Any)
@@ -211,7 +211,7 @@ fn an_account_with_no_debt_is_not_liquidatable() {
 fn an_unserved_market_an_absent_position_and_an_unadvanced_market_are_distinct_refusals() {
     let (db, _path) = open_write_db("refusals");
     seed_market(&db, None);
-    let observer = aave_observer(Arc::new(db.into_handle()));
+    let observer = aave_observer(db.into_handle());
 
     // The market exists but has never been advanced, so there is no block to
     // report — refused as stale even though the caller asked for no freshness
@@ -247,7 +247,7 @@ fn an_unserved_market_an_absent_position_and_an_unadvanced_market_are_distinct_r
     let (db, path) = open_write_db("refusals-2");
     seed_market(&db, Some(APPLIED_AT));
     seed_position(&db, "1000000000000000000000");
-    let observer = aave_observer(Arc::new(db.into_handle()));
+    let observer = aave_observer(db.into_handle());
     assert_eq!(
         observer
             .read_position(&identity(absent_account()), &Freshness::Any)
@@ -280,7 +280,7 @@ fn an_unserved_market_an_absent_position_and_an_unadvanced_market_are_distinct_r
 fn a_read_older_than_the_required_freshness_is_refused_before_the_position_rows() {
     let (db, path) = open_write_db("stale");
     seed_market(&db, Some(APPLIED_AT));
-    let observer = aave_observer(Arc::new(db.into_handle()));
+    let observer = aave_observer(db.into_handle());
 
     assert_eq!(
         observer
@@ -331,7 +331,7 @@ fn a_contended_read_is_a_typed_retryable_refusal() {
         .expect("run the file on the rollback journal with a short busy timeout");
     seed_market(&db, Some(APPLIED_AT));
     seed_position(&db, "1000000000000000000000");
-    let observer = aave_observer(Arc::new(db.into_handle()));
+    let observer = aave_observer(db.into_handle());
 
     let before = observer
         .read_position(&identity(account()), &Freshness::Any)
@@ -376,7 +376,8 @@ fn a_stale_read_refuses_before_the_account_rows_are_read() {
     let (db, path) = open_write_db("short-circuit");
     seed_market(&db, Some(APPLIED_AT));
     seed_position(&db, "not-a-number");
-    let db = Arc::new(db.into_handle());
+    let probe = db.clone();
+    let db = db.into_handle();
     let observer = aave_observer(Arc::clone(&db));
 
     assert_eq!(
@@ -399,7 +400,7 @@ fn a_stale_read_refuses_before_the_account_rows_are_read() {
          a later read of the same request refuses"
     );
     assert!(
-        db.try_lock().is_some(),
+        probe.try_lock().is_some(),
         "the observer holds no connection, transaction, or snapshot after a read"
     );
 
@@ -428,7 +429,7 @@ fn a_row_that_will_not_decode_is_refused_as_unreadable_and_never_retried() {
     let (db, path) = open_write_db("unreadable");
     seed_market(&db, Some(APPLIED_AT));
     seed_position(&db, "not-a-number");
-    let observer = aave_observer(Arc::new(db.into_handle()));
+    let observer = aave_observer(db.into_handle());
 
     let refusal = observer
         .read_position(&identity(account()), &Freshness::Any)

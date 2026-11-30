@@ -52,6 +52,14 @@
 //! The pinned (`auto_heal = false`) `LegacyAlembic` branch writes nothing,
 //! so its practical effect is identical to setting `query_only` first.
 
+//! # The typed boundary
+//!
+//! A production caller gets typed reads and typed identities out of
+//! [`DegenbotDb`] and nothing else: every statement runs behind a typed door,
+//! and [`DegenbotDb::main_database_file`] is the identity a handle states. The
+//! one handle in the crate that hands a caller a `Connection` is the fixture
+//! lane's [`crate::fixture::FixtureDb`], compiled only under `sql-ledger` (or
+//! this crate's own tests).
 use std::path::Path;
 
 use parking_lot::Mutex;
@@ -236,7 +244,7 @@ impl DegenbotDb {
     }
 
     /// Lock the underlying connection for the duration of a read.
-    pub fn lock(&self) -> parking_lot::MutexGuard<'_, Connection> {
+    pub(crate) fn lock(&self) -> parking_lot::MutexGuard<'_, Connection> {
         self.conn.lock()
     }
 
@@ -275,7 +283,8 @@ impl DegenbotDb {
     /// holds no guard at a given moment (a resolution stage parked on an RPC
     /// await) asks here instead of waiting.
     #[must_use]
-    pub fn try_lock(&self) -> Option<parking_lot::MutexGuard<'_, Connection>> {
+    #[cfg(any(test, feature = "sql-ledger"))]
+    pub(crate) fn try_lock(&self) -> Option<parking_lot::MutexGuard<'_, Connection>> {
         self.conn.try_lock()
     }
 }

@@ -578,7 +578,7 @@ mod tests {
     use crate::updater::run::substrate::ChunkSubstrate;
     use alloy::primitives::{Bytes, Log as AlloyLog, B256};
     use alloy::rpc::types::Log;
-    use degenbot_db::connection::DegenbotDb;
+    use degenbot_db::fixture::FixtureDb;
     use degenbot_decoders::aave_event_decoder::{
         AaveV3AddressSetEvent, AaveV3DiscountRateStrategyUpdatedEvent,
         AaveV3DiscountTokenUpdatedEvent, AaveV3Erc20TransferEvent, AaveV3ProxyCreatedEvent,
@@ -591,8 +591,8 @@ mod tests {
     /// An in-memory writeable DB seeded with: a market (id=1, chain=1) + 1
     /// asset (underlying `0xUND`, aToken `0xATK`, vToken `0xVTK`) + 1 user
     /// (`0xUSR`, gho_discount=15) + a PRICE_ORACLE contract.
-    fn db_seeded() -> (DegenbotDb, Vec<u8>) {
-        let (db, _state) = DegenbotDb::open_for_writes(Path::new(":memory:")).unwrap();
+    fn db_seeded() -> (FixtureDb, Vec<u8>) {
+        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
         let conn = db.lock();
         conn.execute(
             "INSERT INTO aave_v3_markets (id, chain_id, name, active, last_update_block) \
@@ -891,7 +891,7 @@ mod tests {
     #[test]
     #[expect(clippy::too_many_lines)]
     fn captured_rev1_stk_aave_burn_applies_its_parent_balance_observation_first() {
-        let (db, _state) = DegenbotDb::open_for_writes(Path::new(":memory:")).unwrap();
+        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
         let discount_token: Address = "0x4da27a545c0c5B758a6BA100e3a049001de870f5"
             .parse()
             .unwrap();
@@ -1006,7 +1006,7 @@ mod tests {
     /// never backfill a zero balance.
     #[test]
     fn stk_aave_transfer_short_balance_return_aborts_naming_read_and_target() {
-        let (db, _state) = DegenbotDb::open_for_writes(Path::new(":memory:")).unwrap();
+        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
         let gho_vtoken = Address::from([0xa0; 20]);
         let discount_token = Address::from([0xd1; 20]);
         let from_user = Address::repeat_byte(0x51);
@@ -1255,7 +1255,7 @@ mod tests {
         let (db, _) = db_seeded();
         let conn = db.lock();
         let replacement_oracle = Address::repeat_byte(0xaa);
-        DegenbotDb::apply_price_oracle_updated_on_conn(&conn, 1, &checksum(&replacement_oracle))
+        FixtureDb::apply_price_oracle_updated_on_conn(&conn, 1, &checksum(&replacement_oracle))
             .unwrap();
 
         let transport = CassetteReplayTransport::new(test_cassette(reserve_init_entries_oracle(
@@ -1760,7 +1760,7 @@ mod tests {
     /// — same tx, so a per-tx snapshot is necessarily stale.
     #[test]
     fn discount_token_updated_fresh_resolution_sees_intra_tx_v_token_link() {
-        let (db, _state) = DegenbotDb::open_for_writes(Path::new(":memory:")).unwrap();
+        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
         let gho_vtoken = Address::from([0xa0; 20]);
         let new_discount_token = Address::from([0xc; 20]);
         let addr_str = |a: Address| degenbot_core::address_utils::address_to_checksum_string(&a);
@@ -1816,7 +1816,7 @@ mod tests {
 
     #[test]
     fn dispatch_discount_token_updated_returns_none_when_emitter_mismatches() {
-        let (db, _state) = DegenbotDb::open_for_writes(Path::new(":memory:")).unwrap();
+        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
         let conn = db.lock();
         let gho_vtoken = Address::from([0xa0; 20]);
         seed_gho_row(&conn, Some(gho_vtoken));
@@ -1837,7 +1837,7 @@ mod tests {
 
     #[test]
     fn dispatch_discount_token_updated_returns_none_when_vtoken_fk_missing() {
-        let (db, _state) = DegenbotDb::open_for_writes(Path::new(":memory:")).unwrap();
+        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
         let conn = db.lock();
         // gho_asset.v_token is None — the Python's first guard.
         seed_gho_row(&conn, None);
@@ -1855,7 +1855,7 @@ mod tests {
 
     #[test]
     fn dispatch_discount_token_updated_emits_when_emitter_matches() {
-        let (db, _state) = DegenbotDb::open_for_writes(Path::new(":memory:")).unwrap();
+        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
         let conn = db.lock();
         let gho_vtoken = Address::from([0xa0; 20]);
         seed_gho_row(&conn, Some(gho_vtoken));
@@ -1884,7 +1884,7 @@ mod tests {
 
     #[test]
     fn dispatch_discount_rate_strategy_updated_returns_none_when_emitter_mismatches() {
-        let (db, _state) = DegenbotDb::open_for_writes(Path::new(":memory:")).unwrap();
+        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
         let conn = db.lock();
         let gho_vtoken = Address::from([0xa0; 20]);
         seed_gho_row(&conn, Some(gho_vtoken));
@@ -1903,7 +1903,7 @@ mod tests {
 
     #[test]
     fn dispatch_discount_rate_strategy_updated_emits_when_emitter_matches() {
-        let (db, _state) = DegenbotDb::open_for_writes(Path::new(":memory:")).unwrap();
+        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
         let conn = db.lock();
         let gho_vtoken = Address::from([0xa0; 20]);
         seed_gho_row(&conn, Some(gho_vtoken));
@@ -2755,8 +2755,8 @@ mod tests {
 
     /// A seeded market + a POOL contract row (the parser's pool-revision
     /// read) over [`seed_linkless_gho_row`].
-    fn same_tx_transition_db() -> DegenbotDb {
-        let (db, _state) = DegenbotDb::open_for_writes(Path::new(":memory:")).unwrap();
+    fn same_tx_transition_db() -> FixtureDb {
+        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
         {
             let conn = db.lock();
             conn.execute(
@@ -2872,7 +2872,7 @@ mod tests {
     /// no RPC, so the linkless tx keeps the linkless tx's wire shape.
     #[test]
     fn same_tx_linkless_tx_preserves_tx_start_addresses() {
-        let (db, _state) = DegenbotDb::open_for_writes(Path::new(":memory:")).unwrap();
+        let (db, _state) = FixtureDb::open_for_writes(Path::new(":memory:")).unwrap();
         let t = reserve_init_tokens();
         let addr_str = |a: Address| degenbot_core::address_utils::address_to_checksum_string(&a);
         {

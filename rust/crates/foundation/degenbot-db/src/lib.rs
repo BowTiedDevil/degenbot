@@ -182,15 +182,14 @@ pub use degenbot_math::concentrated_liquidity::liquidity_mapping::LiquidityAtTic
 /// same vocabulary without a direct dependency on the zero-dependency leaf.
 pub use degenbot_pathfinding::PoolKind;
 pub use digest::{
-    aave_market_digest, aave_market_digest_for, digest_encoded_rows, encode_field,
-    parse_completed_market_manifest, render_completed_market_manifest, CompletedMarketDrive,
-    CompletedMarketManifest, MarketDigest, MarketFacts, TableDigest, MARKET_DIGEST_SERIALIZATION,
-    MARKET_DIGEST_TABLES, NATURAL_KEY_SERIALIZATION,
+    digest_encoded_rows, encode_field, parse_completed_market_manifest,
+    render_completed_market_manifest, CompletedMarketDrive, CompletedMarketManifest, MarketDigest,
+    MarketFacts, TableDigest, MARKET_DIGEST_SERIALIZATION, MARKET_DIGEST_TABLES,
+    NATURAL_KEY_SERIALIZATION,
 };
 pub use discovery::{V2PoolRowInput, V3PoolRowInput, V4PoolRowInput};
 pub use discovery_read::{
-    fetch_discovery_rows_on_conn, fetch_v4_discovery_rows_on_conn, ConnectorV3Row,
-    DiscoveryPoolRow, DiscoveryV2Row, DiscoveryV3Row, DiscoveryV4Row,
+    ConnectorV3Row, DiscoveryPoolRow, DiscoveryV2Row, DiscoveryV3Row, DiscoveryV4Row,
 };
 pub use error::DbError;
 #[cfg(any(test, feature = "writer"))]
@@ -246,9 +245,9 @@ pub use sync::{
 #[cfg(any(test, feature = "writer"))]
 pub use sync::{UpdaterClear, UpdaterClearError};
 #[cfg(any(test, feature = "writer"))]
+pub use write::AaveMarketPurgeCount;
+#[cfg(any(test, feature = "writer"))]
 pub use write::{
     decode_reserve_configuration_bitmap, AaveGhoDiscountHolderRow, AaveReserveDataUpdate,
     AaveStkAaveHolderRow, AaveVerificationPositionRow, AssetRow, ReserveConfiguration,
 };
-#[cfg(any(test, feature = "writer"))]
-pub use write::{AaveMarketPurgeCount, DebtPositionRefreshContext};

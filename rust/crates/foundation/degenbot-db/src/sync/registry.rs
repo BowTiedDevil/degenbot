@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use rusqlite::{named_params, Connection, OptionalExtension};
 
+#[cfg(any(test, feature = "writer", feature = "sql-ledger"))]
 use crate::maintenance::MaintenanceGuard;
 use crate::schema::table;
 use crate::sync::error::{CursorClaim, SyncError};
@@ -431,6 +432,11 @@ pub struct DiagnosticWrite {
 }
 
 /// The run registry of one canonical database.
+///
+/// A registry operation takes a connection because the registry shares the one
+/// connection its updater handle owns. The connection-bound operations are the
+/// `sql-ledger` fixture lane's, beside the `pub(crate)` bodies the typed doors
+/// compose.
 #[derive(Debug, Clone)]
 pub struct RunRegistry {
     database: PathBuf,
@@ -461,7 +467,23 @@ impl RunRegistry {
     /// # Errors
     ///
     /// [`SyncError::Db`] on a query or decode failure.
+    #[cfg(any(test, feature = "sql-ledger"))]
     pub fn load(
+        &self,
+        conn: &Connection,
+        projection: &ProjectionId,
+    ) -> Result<Option<RunRecord>, SyncError> {
+        self.load_record_on(conn, projection)
+    }
+
+    /// The `&Connection`-bound body behind the fixture lane's `load`: the same
+    /// projection check and record read the read session's registry mirror and
+    /// each updater handle's `run_record` run on their own connection.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::Db`] on a query or decode failure.
+    pub(crate) fn load_record_on(
         &self,
         conn: &Connection,
         projection: &ProjectionId,
@@ -481,6 +503,7 @@ impl RunRegistry {
     /// [`SyncError::ClearRequired`], [`SyncError::OperatorActionPending`],
     /// [`SyncError::FenceCompromised`], [`SyncError::GuardMismatch`], or
     /// [`SyncError::Db`].
+    #[cfg(any(test, feature = "sql-ledger"))]
     #[expect(clippy::needless_pass_by_value)]
     pub fn start(
         &self,
@@ -547,6 +570,7 @@ impl RunRegistry {
     ///
     /// [`SyncError::StaleWriter`] when a successor superseded the run,
     /// [`SyncError::RecordMissing`], or [`SyncError::Db`].
+    #[cfg(any(test, feature = "sql-ledger"))]
     #[expect(clippy::needless_pass_by_value)]
     pub fn record_status(
         &self,
@@ -726,6 +750,7 @@ impl RunRegistry {
     /// # Errors
     ///
     /// Same conditions as [`Self::record_status`].
+    #[cfg(any(test, feature = "sql-ledger"))]
     pub fn heartbeat(
         &self,
         conn: &mut Connection,
@@ -743,8 +768,27 @@ impl RunRegistry {
     /// # Errors
     ///
     /// Same conditions as [`Self::record_status`].
-    #[expect(clippy::needless_pass_by_value)]
+    #[cfg(any(test, feature = "sql-ledger"))]
     pub fn stop(
+        &self,
+        conn: &mut Connection,
+        run: &StartedRun,
+        outcome: RunOutcome,
+        now_ms: i64,
+    ) -> Result<Vec<RunRecord>, SyncError> {
+        self.stop_on(conn, run, outcome, now_ms)
+    }
+
+    /// The `&Connection`-bound body behind the fixture lane's `stop`: the same
+    /// terminal transition each backfill writer records at the end of its own
+    /// window.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as the fixture lane's `stop`.
+    #[expect(clippy::unused_self)]
+    #[expect(clippy::needless_pass_by_value)]
+    pub(crate) fn stop_on(
         &self,
         conn: &mut Connection,
         run: &StartedRun,
@@ -806,7 +850,25 @@ impl RunRegistry {
     /// [`SyncError::NothingToClear`], [`SyncError::RecordChanged`],
     /// [`SyncError::ClearMismatch`], [`SyncError::FenceCompromised`], or
     /// [`SyncError::Db`].
+    #[cfg(any(test, feature = "sql-ledger"))]
     pub fn acknowledge(
+        &self,
+        conn: &mut Connection,
+        maintenance: &MaintenanceGuard,
+        projection: &ProjectionId,
+        acknowledgement: Acknowledge,
+    ) -> Result<RunRecord, SyncError> {
+        self.acknowledge_on(conn, maintenance, projection, acknowledgement)
+    }
+
+    /// The `&Connection`-bound body behind the fixture lane's `acknowledge`,
+    /// and the body the guarded clear composes inside its own open and hold.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as the fixture lane's `acknowledge`.
+    #[cfg(any(test, feature = "writer", feature = "sql-ledger"))]
+    pub(crate) fn acknowledge_on(
         &self,
         conn: &mut Connection,
         maintenance: &MaintenanceGuard,
@@ -891,12 +953,12 @@ impl RunRegistry {
         let maintenance = MaintenanceGuard::acquire(self.database())?;
         let (db, _state) = DegenbotDb::open_for_writes(self.database())?;
         let mut conn = db.lock();
-        let record = self
-            .load(&conn, projection)?
-            .ok_or_else(|| SyncError::RecordMissing {
-                projection: projection.key(),
-            })?;
-        let cleared = self.acknowledge(
+        let record =
+            self.load_record_on(&conn, projection)?
+                .ok_or_else(|| SyncError::RecordMissing {
+                    projection: projection.key(),
+                })?;
+        let cleared = self.acknowledge_on(
             &mut conn,
             &maintenance,
             projection,
@@ -932,13 +994,29 @@ impl RunRegistry {
     /// # Errors
     ///
     /// Same conditions as [`Self::record_diagnostics`].
+    #[cfg(any(test, feature = "sql-ledger"))]
     pub fn record_diagnostic(
         &self,
         conn: &mut Connection,
         guard: &PreviewGuard,
         write: DiagnosticWrite,
     ) -> Result<RunRecord, SyncError> {
-        let mut records = self.record_diagnostics(conn, guard, &[write])?;
+        self.record_diagnostic_on(conn, guard, write)
+    }
+
+    /// The `&Connection`-bound body behind the fixture lane's
+    /// `record_diagnostic`, and the Aave updater handle's diagnostic door.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as the fixture lane's `record_diagnostics`.
+    pub(crate) fn record_diagnostic_on(
+        &self,
+        conn: &mut Connection,
+        guard: &PreviewGuard,
+        write: DiagnosticWrite,
+    ) -> Result<RunRecord, SyncError> {
+        let mut records = self.record_diagnostics_on(conn, guard, &[write])?;
         records.pop().ok_or_else(|| SyncError::NoScopes)
     }
 
@@ -960,7 +1038,23 @@ impl RunRegistry {
     /// [`SyncError::GuardMismatch`], [`SyncError::DatabaseMismatch`],
     /// [`SyncError::ScopeNotHeld`], [`SyncError::RecordChanged`] when a
     /// predecessor moved or vanished, or [`SyncError::Db`].
+    #[cfg(any(test, feature = "sql-ledger"))]
     pub fn record_diagnostics(
+        &self,
+        conn: &mut Connection,
+        guard: &PreviewGuard,
+        writes: &[DiagnosticWrite],
+    ) -> Result<Vec<RunRecord>, SyncError> {
+        self.record_diagnostics_on(conn, guard, writes)
+    }
+
+    /// The `&Connection`-bound body behind the fixture lane's
+    /// `record_diagnostics`, and the pool updater handle's diagnostic door.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as the fixture lane's `record_diagnostics`.
+    pub(crate) fn record_diagnostics_on(
         &self,
         conn: &mut Connection,
         guard: &PreviewGuard,

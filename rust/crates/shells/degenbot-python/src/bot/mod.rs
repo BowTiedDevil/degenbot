@@ -4017,7 +4017,7 @@ mod tests {
 
         // 1. Open writable, seed exchange + V3 pool + init-map + liquidity-pos.
         {
-            let (db, _state) = degenbot_db::connection::DegenbotDb::open_for_writes(&temp_path)
+            let (db, _state) = degenbot_db::fixture::FixtureDb::open_for_writes(&temp_path)
                 .expect("open_for_writes on temp");
             let factory = address!("0x1F98431c8aD98523631AE4a59f267346ea31F984");
             db.upsert_exchange(1, "uniswap_v3", factory, None).unwrap();
@@ -4126,7 +4126,7 @@ mod tests {
                 .as_nanos(),
         ));
         {
-            let (db, _state) = degenbot_db::connection::DegenbotDb::open_for_writes(&temp_path)
+            let (db, _state) = degenbot_db::fixture::FixtureDb::open_for_writes(&temp_path)
                 .expect("open_for_writes on temp");
             let factory = address!("0x1F98431c8aD98523631AE4a59f267346ea31F984");
             db.upsert_exchange(1, "uniswap_v3", factory, None).unwrap();
@@ -4342,7 +4342,7 @@ mod tests {
     #[cfg(feature = "aave-updater")]
     fn seed_aave_position(path: &std::path::Path) {
         let (db, _state) =
-            degenbot_db::connection::DegenbotDb::open_for_writes(path).expect("open a temp DB");
+            degenbot_db::fixture::FixtureDb::open_for_writes(path).expect("open a temp DB");
         let user = position_account().to_checksum(None);
         db.lock()
             .execute_batch(&format!(
@@ -4483,7 +4483,7 @@ mod tests {
             // the session is already booted and reading.
             {
                 let (updater_db, _state) =
-                    degenbot_db::connection::DegenbotDb::open_for_writes(&db_path)
+                    degenbot_db::fixture::FixtureDb::open_for_writes(&db_path)
                         .expect("the updater opens its own write connection");
                 updater_db
                     .lock()
@@ -4622,7 +4622,7 @@ mod tests {
     /// the boot performs, so the test pins the contract (path + source) rather
     /// than a `SQLite` message vintage.
     fn expected_refusal(db_path: &std::path::Path) -> String {
-        let err = degenbot_db::connection::DegenbotDb::open_for_writes(db_path)
+        let err = degenbot_db::fixture::FixtureDb::open_for_writes(db_path)
             .err()
             .expect("the test's path must not open as a database");
         format!("cannot open database at {}: {err}", db_path.display())
@@ -4701,9 +4701,8 @@ mod tests {
             // The database is live: a write landing on the file after the boot
             // is what the session's attached handle reads back.
             {
-                let (writer, _state) =
-                    degenbot_db::connection::DegenbotDb::open_for_writes(&db_path)
-                        .expect("the writer opens its own connection");
+                let (writer, _state) = degenbot_db::fixture::FixtureDb::open_for_writes(&db_path)
+                    .expect("the writer opens its own connection");
                 writer
                     .lock()
                     .execute(

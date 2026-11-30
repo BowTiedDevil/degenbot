@@ -36,6 +36,7 @@
 
 use std::ops::Deref;
 use std::path::Path;
+use std::sync::Arc;
 
 use hashbrown::HashMap;
 use parking_lot::MutexGuard;
@@ -43,6 +44,7 @@ use rusqlite::Connection;
 
 use degenbot_math::concentrated_liquidity::liquidity_mapping::LiquidityAtTick;
 
+use crate::aave::AaveGhoAsset;
 #[cfg(feature = "sql-ledger")]
 use crate::aave_lifecycle::{seed_market_activation_on_conn, AaveActivationSeed};
 use crate::connection::DegenbotDb;
@@ -52,15 +54,19 @@ use crate::liquidity_updater::{
 };
 use crate::migrate::SchemaState;
 use crate::schema::ScaledTokenPosition;
-use crate::write::AaveMarketPurgeCount;
+use crate::write::{
+    AaveGhoDiscountHolderRow, AaveMarketPurgeCount, AaveStkAaveHolderRow,
+    AaveVerificationPositionRow,
+};
 
 /// A fixture/test lane's database handle: the production read handle plus the
 /// raw connection a fixture composes its own transactions over.
 ///
 /// See this module's documentation for why the capability exists and what it
 /// deliberately keeps out of a production build.
+#[derive(Clone)]
 pub struct FixtureDb {
-    db: DegenbotDb,
+    db: Arc<DegenbotDb>,
 }
 
 impl FixtureDb {
@@ -71,7 +77,7 @@ impl FixtureDb {
     /// See [`DegenbotDb::open`].
     pub fn open(path: &Path) -> Result<(Self, SchemaState), DbError> {
         let (db, state) = DegenbotDb::open(path)?;
-        Ok((Self { db }, state))
+        Ok((Self { db: Arc::new(db) }, state))
     }
 
     /// Open an in-memory read handle exactly as [`DegenbotDb::open_in_memory`]
@@ -82,7 +88,7 @@ impl FixtureDb {
     /// See [`DegenbotDb::open_in_memory`].
     pub fn open_in_memory() -> Result<(Self, SchemaState), DbError> {
         let (db, state) = DegenbotDb::open_in_memory()?;
-        Ok((Self { db }, state))
+        Ok((Self { db: Arc::new(db) }, state))
     }
 
     /// Open a file-backed write-capable handle exactly as
@@ -93,7 +99,7 @@ impl FixtureDb {
     /// See [`DegenbotDb::open_for_writes`].
     pub fn open_for_writes(path: &Path) -> Result<(Self, SchemaState), DbError> {
         let (db, state) = DegenbotDb::open_for_writes(path)?;
-        Ok((Self { db }, state))
+        Ok((Self { db: Arc::new(db) }, state))
     }
 
     /// Open an in-memory write-capable handle exactly as
@@ -104,7 +110,7 @@ impl FixtureDb {
     /// See [`DegenbotDb::open_in_memory_for_writes`].
     pub fn open_in_memory_for_writes() -> Result<(Self, SchemaState), DbError> {
         let (db, state) = DegenbotDb::open_in_memory_for_writes()?;
-        Ok((Self { db }, state))
+        Ok((Self { db: Arc::new(db) }, state))
     }
 
     /// Open a handle with the caller's own heal and `query_only` choices,
@@ -119,7 +125,7 @@ impl FixtureDb {
         set_query_only: bool,
     ) -> Result<(Self, SchemaState), DbError> {
         let (db, state) = DegenbotDb::open_with(path, auto_heal, set_query_only)?;
-        Ok((Self { db }, state))
+        Ok((Self { db: Arc::new(db) }, state))
     }
 
     /// The production handle underneath, for a fixture handing it to a typed
@@ -129,13 +135,16 @@ impl FixtureDb {
         &self.db
     }
 
-    /// Give up the fixture handle to a typed capability that OWNS its
-    /// connection (a probe's `DbArm` takes an `Arc<DegenbotDb>`).
+    /// Hand the fixture's production handle to a typed capability that shares
+    /// it (a probe's `DbArm` takes an `Arc<DegenbotDb>`).
     ///
-    /// The fixture is consumed by the handover, so an owned handle can never be
-    /// reachable through two paths.
+    /// The handle is shared rather than uniquely owned, which is safe exactly
+    /// because it carries no public connection door: a second path to it is a
+    /// second typed reader, never a second raw one. A suite that must probe the
+    /// handle's lock state clones the fixture first, keeping
+    /// [`FixtureDb::try_lock`] beside the handed-over handle.
     #[must_use]
-    pub fn into_handle(self) -> DegenbotDb {
+    pub fn into_handle(self) -> Arc<DegenbotDb> {
         self.db
     }
 
@@ -475,6 +484,233 @@ impl FixtureDb {
             gho_token_id,
             new_strategy,
         )
+    }
+
+    /// Rotate a contract row's address; see
+    /// `DegenbotDb::apply_contract_address_changed_on_conn`.
+    ///
+    /// # Errors
+    ///
+    /// See `DegenbotDb::apply_contract_address_changed_on_conn`.
+    pub fn apply_contract_address_changed_on_conn(
+        conn: &Connection,
+        market_id: i64,
+        name: &str,
+        old_address: &str,
+        new_address: &str,
+    ) -> Result<(), DbError> {
+        DegenbotDb::apply_contract_address_changed_on_conn(
+            conn,
+            market_id,
+            name,
+            old_address,
+            new_address,
+        )
+    }
+
+    /// Insert a contract row; see
+    /// `DegenbotDb::apply_contract_inserted_on_conn`.
+    ///
+    /// # Errors
+    ///
+    /// See `DegenbotDb::apply_contract_inserted_on_conn`.
+    pub fn apply_contract_inserted_on_conn(
+        conn: &Connection,
+        market_id: i64,
+        name: &str,
+        address: &str,
+        revision: Option<i64>,
+    ) -> Result<(), DbError> {
+        DegenbotDb::apply_contract_inserted_on_conn(conn, market_id, name, address, revision)
+    }
+
+    /// Stamp a contract row's revision; see
+    /// `DegenbotDb::apply_contract_revision_updated_on_conn`.
+    ///
+    /// # Errors
+    ///
+    /// See `DegenbotDb::apply_contract_revision_updated_on_conn`.
+    pub fn apply_contract_revision_updated_on_conn(
+        conn: &Connection,
+        market_id: i64,
+        contract_name: &str,
+        new_revision: i64,
+    ) -> Result<(), DbError> {
+        DegenbotDb::apply_contract_revision_updated_on_conn(
+            conn,
+            market_id,
+            contract_name,
+            new_revision,
+        )
+    }
+
+    /// Move a market's pool data provider; see
+    /// `DegenbotDb::apply_pool_data_provider_updated_on_conn`.
+    ///
+    /// # Errors
+    ///
+    /// See `DegenbotDb::apply_pool_data_provider_updated_on_conn`.
+    pub fn apply_pool_data_provider_updated_on_conn(
+        conn: &Connection,
+        market_id: i64,
+        old_address: Option<&str>,
+        new_address: &str,
+    ) -> Result<(), DbError> {
+        DegenbotDb::apply_pool_data_provider_updated_on_conn(
+            conn,
+            market_id,
+            old_address,
+            new_address,
+        )
+    }
+
+    /// Apply an `Upgraded` event's token revision; see
+    /// `DegenbotDb::apply_upgraded_on_conn`.
+    ///
+    /// # Errors
+    ///
+    /// See `DegenbotDb::apply_upgraded_on_conn`.
+    pub fn apply_upgraded_on_conn(
+        conn: &Connection,
+        asset_id: i64,
+        is_a_token: bool,
+        new_revision: i64,
+        deprecated_gho_token_id: Option<i64>,
+    ) -> Result<(), DbError> {
+        DegenbotDb::apply_upgraded_on_conn(
+            conn,
+            asset_id,
+            is_a_token,
+            new_revision,
+            deprecated_gho_token_id,
+        )
+    }
+
+    /// Apply a `PriceOracleUpdated` event; see
+    /// `DegenbotDb::apply_price_oracle_updated_on_conn`.
+    ///
+    /// # Errors
+    ///
+    /// See `DegenbotDb::apply_price_oracle_updated_on_conn`.
+    pub fn apply_price_oracle_updated_on_conn(
+        conn: &Connection,
+        market_id: i64,
+        new_oracle_address: &str,
+    ) -> Result<i64, DbError> {
+        DegenbotDb::apply_price_oracle_updated_on_conn(conn, market_id, new_oracle_address)
+    }
+
+    /// Clear a market's zero-balance positions; see
+    /// `DegenbotDb::delete_zero_balance_positions_on_conn`.
+    ///
+    /// # Errors
+    ///
+    /// See `DegenbotDb::delete_zero_balance_positions_on_conn`.
+    pub fn delete_zero_balance_positions_on_conn(
+        conn: &Connection,
+        market_id: i64,
+    ) -> Result<usize, DbError> {
+        DegenbotDb::delete_zero_balance_positions_on_conn(conn, market_id)
+    }
+
+    /// Get-or-create an `aave_v3_users` row; see
+    /// `DegenbotDb::get_or_create_user_on_conn`.
+    ///
+    /// # Errors
+    ///
+    /// See `DegenbotDb::get_or_create_user_on_conn`.
+    pub fn get_or_create_user_on_conn(
+        conn: &Connection,
+        market_id: i64,
+        address: &str,
+        gho_discount: i64,
+    ) -> Result<i64, DbError> {
+        DegenbotDb::get_or_create_user_on_conn(conn, market_id, address, gho_discount)
+    }
+
+    /// Get-or-create an `aave_v3_debt_positions` row; see
+    /// `DegenbotDb::get_or_create_debt_position_on_conn`.
+    ///
+    /// # Errors
+    ///
+    /// See `DegenbotDb::get_or_create_debt_position_on_conn`.
+    pub fn get_or_create_debt_position_on_conn(
+        conn: &Connection,
+        user_id: i64,
+        asset_id: i64,
+    ) -> Result<i64, DbError> {
+        DegenbotDb::get_or_create_debt_position_on_conn(conn, user_id, asset_id)
+    }
+
+    /// A chain's GHO asset identity; see
+    /// `DegenbotDb::fetch_aave_gho_asset_on_conn`.
+    ///
+    /// # Errors
+    ///
+    /// See `DegenbotDb::fetch_aave_gho_asset_on_conn`.
+    pub fn fetch_aave_gho_asset_on_conn(
+        conn: &Connection,
+        chain_id: i64,
+    ) -> Result<Option<AaveGhoAsset>, DbError> {
+        DegenbotDb::fetch_aave_gho_asset_on_conn(conn, chain_id)
+    }
+
+    /// A market asset's vToken revision; see
+    /// `DegenbotDb::lookup_asset_v_token_revision_on_conn`.
+    ///
+    /// # Errors
+    ///
+    /// See `DegenbotDb::lookup_asset_v_token_revision_on_conn`.
+    pub fn lookup_asset_v_token_revision_on_conn(
+        conn: &Connection,
+        market_id: i64,
+        v_token_id: i64,
+    ) -> Result<Option<i64>, DbError> {
+        DegenbotDb::lookup_asset_v_token_revision_on_conn(conn, market_id, v_token_id)
+    }
+
+    /// One position family's verification rows; see
+    /// `DegenbotDb::verification_position_rows_on_conn`.
+    ///
+    /// # Errors
+    ///
+    /// See `DegenbotDb::verification_position_rows_on_conn`.
+    pub fn verification_position_rows_on_conn(
+        conn: &Connection,
+        market_id: i64,
+        position: ScaledTokenPosition,
+        user_addresses: Option<&[alloy::primitives::Address]>,
+    ) -> Result<Vec<AaveVerificationPositionRow>, DbError> {
+        DegenbotDb::verification_position_rows_on_conn(conn, market_id, position, user_addresses)
+    }
+
+    /// A market's stkAave holders; see
+    /// `DegenbotDb::stk_aave_holder_rows_on_conn`.
+    ///
+    /// # Errors
+    ///
+    /// See `DegenbotDb::stk_aave_holder_rows_on_conn`.
+    pub fn stk_aave_holder_rows_on_conn(
+        conn: &Connection,
+        market_id: i64,
+        user_addresses: Option<&[alloy::primitives::Address]>,
+    ) -> Result<Vec<AaveStkAaveHolderRow>, DbError> {
+        DegenbotDb::stk_aave_holder_rows_on_conn(conn, market_id, user_addresses)
+    }
+
+    /// A market's GHO discount holders; see
+    /// `DegenbotDb::gho_discount_holder_rows_on_conn`.
+    ///
+    /// # Errors
+    ///
+    /// See `DegenbotDb::gho_discount_holder_rows_on_conn`.
+    pub fn gho_discount_holder_rows_on_conn(
+        conn: &Connection,
+        market_id: i64,
+        v_token_id: i64,
+        user_addresses: Option<&[alloy::primitives::Address]>,
+    ) -> Result<Vec<AaveGhoDiscountHolderRow>, DbError> {
+        DegenbotDb::gho_discount_holder_rows_on_conn(conn, market_id, v_token_id, user_addresses)
     }
 }
 

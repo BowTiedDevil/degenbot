@@ -97,7 +97,7 @@ pub struct RustOwnedInfo {
 /// # Errors
 ///
 /// Returns [`DbError::Sqlite`] on a query/DDL failure.
-pub fn ensure_schema(conn: &Connection) -> Result<SchemaState, DbError> {
+pub(crate) fn ensure_schema(conn: &Connection) -> Result<SchemaState, DbError> {
     let state = classify_schema(conn)?;
     if matches!(state, SchemaState::FreshStandalone { .. }) {
         apply_fresh_standalone(conn)?;
@@ -276,7 +276,7 @@ fn log_heal_report(report: &HealReport) {
 ///
 /// Returns [`DbError::Sqlite`] on a query failure (never refuses — returns the
 /// state for ALL cases including `LegacyAlembic` / `Unrecognized`).
-pub fn classify_schema(conn: &Connection) -> Result<SchemaState, DbError> {
+pub(crate) fn classify_schema(conn: &Connection) -> Result<SchemaState, DbError> {
     if table_exists(conn, "alembic_version")? {
         // ADR-052 D6: presence of the legacy marker table is the whole test.
         Ok(SchemaState::LegacyAlembic)
@@ -345,7 +345,7 @@ pub fn classify_schema(conn: &Connection) -> Result<SchemaState, DbError> {
 ///
 /// Returns [`DbError::UnrecognizedSchema`] for a foreign file, or
 /// [`DbError::Sqlite`] on a query/DDL failure.
-pub fn convert_alembic_to_rust_owned(conn: &Connection) -> Result<RustOwnedInfo, DbError> {
+pub(crate) fn convert_alembic_to_rust_owned(conn: &Connection) -> Result<RustOwnedInfo, DbError> {
     let state = ensure_schema(conn)?;
     match state {
         SchemaState::LegacyAlembic => {

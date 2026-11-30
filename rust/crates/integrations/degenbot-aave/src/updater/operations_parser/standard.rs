@@ -588,8 +588,8 @@ impl<'a> TransactionOperationsParser<'a, '_> {
 
     /// Resolves the aToken address
     /// for an underlying asset (None if not a market asset). Uses the
-    /// [`DegenbotDb::lookup_asset_by_underlying_address_on_conn`] substrate
-    /// (the substrate surface — no ad-hoc SQL JOINs in the parser).
+    /// asset-row substrate (the substrate surface, no ad-hoc SQL JOINs in the
+    /// parser).
     pub(super) fn get_a_token_for_asset(
         &mut self,
         underlying: Address,

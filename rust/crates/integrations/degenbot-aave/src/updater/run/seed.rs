@@ -643,10 +643,10 @@ pub(crate) fn fold_metadata_rows(
 mod tests {
     use super::*;
     use alloy::primitives::U256;
-    use degenbot_db::DegenbotDb;
+    use degenbot_db::fixture::FixtureDb;
 
-    fn market_db() -> degenbot_db::DegenbotDb {
-        let (db, _state) = DegenbotDb::open_in_memory_for_writes().expect("in-memory db");
+    fn market_db() -> degenbot_db::fixture::FixtureDb {
+        let (db, _state) = FixtureDb::open_in_memory_for_writes().expect("in-memory db");
         {
             let conn = db.lock();
             conn.execute(
