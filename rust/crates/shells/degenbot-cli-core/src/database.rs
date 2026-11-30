@@ -15,8 +15,9 @@ use std::time::{Duration, Instant};
 
 use degenbot_db::maintenance::MaintenanceGuard;
 use degenbot_db::ops;
+use degenbot_db::read_session::ReadError;
 use degenbot_db::sync::{ProjectionFamily, ProjectionId, RunRegistry, UpdaterClearError};
-use degenbot_db::{BackupGuard, SchemaState};
+use degenbot_db::{read_updater_status, BackupGuard, SchemaState};
 
 use crate::command::DatabaseCommand;
 use crate::context::CliContext;
@@ -48,6 +49,7 @@ pub(crate) fn execute(
         }
         DatabaseCommand::Heal { dry_run, force } => heal(&path, plan, *dry_run, *force, prompter),
         DatabaseCommand::Inspect => inspect(&path),
+        DatabaseCommand::Status => status(&path),
         DatabaseCommand::ClearUpdater { projection, reason } => {
             clear_updater(&path, projection, reason.as_deref())
         }
@@ -231,6 +233,39 @@ fn inspect(path: &Path) -> Result<DatabaseReport, CliError> {
         path: path.to_path_buf(),
         state,
     })
+}
+
+/// `status`: the read-only updater snapshot (ADR-112 D11).
+///
+/// The degenbot-db capability owns the whole read — shared maintenance
+/// participation, the schema gate, the one query-only transaction over the
+/// projection rows and registry records, and the fence probes beside it — so
+/// this arm takes no hold, opens no connection, and acquires no chain
+/// observation. Nothing here can issue RPC: `read_updater_status` has no
+/// provider to call.
+fn status(path: &Path) -> Result<DatabaseReport, CliError> {
+    let snapshot = read_updater_status(path, now_ms()?).map_err(status_failure)?;
+    tracing::info!(
+        path = %path.display(),
+        projections = snapshot.len(),
+        records = snapshot.recorded(),
+        "read the updater status snapshot"
+    );
+    Ok(DatabaseReport::Status {
+        path: path.to_path_buf(),
+        snapshot,
+    })
+}
+
+/// A status read's refusals keep the family that answered them: the database's
+/// own (schema gate, participation, transaction) and coordination's (a record,
+/// a row, or a fence probe).
+fn status_failure(error: ReadError) -> CliError {
+    match error {
+        ReadError::Db(error) => CliError::from(error),
+        ReadError::Sync(error) => CliError::Sync(error),
+        other => CliError::from(degenbot_db::DbError::Decode(other.to_string())),
+    }
 }
 
 /// `clear-updater`: acknowledge an `InterventionRequired` run record under the

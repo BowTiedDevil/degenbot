@@ -78,6 +78,10 @@ fn database_arms_round_trip() {
         Command::Database(DatabaseCommand::Inspect)
     );
     assert_eq!(
+        resolve(&["degenbot", "database", "status"]),
+        Command::Database(DatabaseCommand::Status)
+    );
+    assert_eq!(
         resolve(&[
             "degenbot",
             "database",

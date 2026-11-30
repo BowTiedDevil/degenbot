@@ -134,6 +134,10 @@ pub enum DatabaseCommand {
     },
     /// Read-only schema-state inspection; never triggers a write.
     Inspect,
+    /// The read-only updater status snapshot (ADR-112 D11): every registered
+    /// projection's cursor state and current run record, with the health the
+    /// fence probe derives. Takes no chain observation and no maintenance hold.
+    Status,
     /// Acknowledge an `InterventionRequired` updater run record under the
     /// exclusive maintenance fence, after the operator has stopped the old
     /// process (ADR-112 D10). Never an automatic takeover.
@@ -166,7 +170,9 @@ impl DatabaseCommand {
             | Self::Upgrade { .. }
             | Self::Cutover { .. }
             | Self::Heal { .. } => PromptPlan::UnlessForce,
-            Self::Compact | Self::Inspect | Self::ClearUpdater { .. } => PromptPlan::None,
+            Self::Compact | Self::Inspect | Self::Status | Self::ClearUpdater { .. } => {
+                PromptPlan::None
+            }
         }
     }
 }

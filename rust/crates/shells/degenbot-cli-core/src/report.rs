@@ -6,10 +6,14 @@ use std::path::PathBuf;
 use alloy::primitives::U256;
 use degenbot_db::aave_lifecycle::AaveResetClearOutcome;
 use degenbot_db::ops::{HealReport, UpgradeOutcome};
-use degenbot_db::sync::{ClearAck, FenceIdentity, RunId, StopReason, TerminalDisposition};
+use degenbot_db::sync::{
+    ClearAck, DeclaredClear, FenceIdentity, Health, PendingAction, RecordOrigin, RunId, StopReason,
+    TerminalDisposition, HEARTBEAT_STALE_MS,
+};
 use degenbot_db::{
     render_completed_market_manifest, AaveMarketPurgeCount, BackupReport, CompletedMarketManifest,
-    SchemaState,
+    ContinuousEvidence, CursorOrigin, FenceProbe, SchemaState, UpdaterStatus,
+    UpdaterStatusSnapshot,
 };
 
 use crate::error::{CliError, ExitCode};
@@ -39,6 +43,7 @@ impl CommandReport {
                 .iter()
                 .map(|entry| entry.outcome.disposition())
                 .max(),
+            Self::Database(DatabaseReport::Status { snapshot, .. }) => snapshot.disposition(),
             _ => None,
         }
     }
@@ -287,6 +292,11 @@ pub enum DatabaseReport {
         path: PathBuf,
         outcome: ClearUpdaterOutcome,
     },
+    /// The read-only updater status snapshot (ADR-112 D11).
+    Status {
+        path: PathBuf,
+        snapshot: UpdaterStatusSnapshot,
+    },
 }
 
 /// The acknowledgement `database clear-updater` wrote under the exclusive
@@ -373,6 +383,7 @@ impl DatabaseReport {
             },
             Self::Healed { path, report } => healed_lines(path, report),
             Self::ClearedUpdater { path, outcome } => cleared_updater_lines(path, outcome),
+            Self::Status { path, snapshot } => updater_status_lines(path, snapshot),
             Self::DryRun { state, kind, .. } => vec![match kind {
                 DryRunKind::Cutover => cutover_dry_run_line(state),
                 DryRunKind::Heal => heal_dry_run_line(state),
@@ -1202,6 +1213,227 @@ fn cleared_updater_lines(path: &std::path::Path, outcome: &ClearUpdaterOutcome) 
         ),
         format!("  reason: {reason}"),
     ]
+}
+
+/// The `database status` report (ADR-112 D11): every projection's cursor state,
+/// continuous eligibility, current run record, and fence-derived health, closed
+/// by the folded supervisor verdict and the read-only contract the snapshot
+/// honoured.
+///
+/// Two rules the wording keeps: a stored eligibility claim without its
+/// observation renders as unavailable, never as eligible, and health that
+/// cannot be judged renders as such — a live verdict never implies a chain
+/// observation this read did not take.
+fn updater_status_lines(path: &std::path::Path, snapshot: &UpdaterStatusSnapshot) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Updater status for {}: {} projection(s), {} with a run record; snapshot at {} ms.",
+        path.display(),
+        snapshot.len(),
+        snapshot.recorded(),
+        snapshot.taken_at_ms()
+    )];
+    for entry in snapshot.entries() {
+        lines.push(updater_status_entry_line(entry));
+        lines.push(updater_cursor_line(entry));
+        lines.push(updater_continuous_line(entry));
+        lines.extend(updater_record_lines(entry));
+        lines.push(updater_health_line(entry));
+    }
+    lines.push(snapshot.disposition().map_or_else(
+        || "No updater run records.".to_string(),
+        |disposition| {
+            format!(
+                "Most severe outstanding disposition: {} ({} record(s)).",
+                disposition.as_str(),
+                snapshot.recorded()
+            )
+        },
+    ));
+    lines.push(
+        "Read-only: projection rows, registry records, and fence probes only; no chain \
+         observation, no maintenance hold."
+            .to_string(),
+    );
+    lines
+}
+
+fn updater_status_entry_line(entry: &UpdaterStatus) -> String {
+    let key = entry.key();
+    entry.registration().map_or_else(
+        || format!("{key} (no projection row)"),
+        |registered| {
+            format!(
+                "{key} ({}, chain {}, {})",
+                registered.name(),
+                registered.chain_id(),
+                if registered.active() {
+                    "active"
+                } else {
+                    "inactive"
+                }
+            )
+        },
+    )
+}
+
+fn updater_cursor_line(entry: &UpdaterStatus) -> String {
+    entry.cursor().map_or_else(
+        || "  cursor: none (no projection row)".to_string(),
+        |cursor| {
+            format!(
+                "  cursor: origin {}, block {}, hash {}",
+                cursor.origin().map_or("unclassified", CursorOrigin::as_str),
+                cursor
+                    .block()
+                    .map_or_else(|| "none".to_string(), |block| block.to_string()),
+                cursor.hash().unwrap_or("none")
+            )
+        },
+    )
+}
+
+fn updater_continuous_line(entry: &UpdaterStatus) -> String {
+    const PREFIX: &str = "  continuous eligibility: ";
+    let Some(evidence) = entry.evidence() else {
+        return format!("{PREFIX}none (no projection row)");
+    };
+    let verdict = match evidence {
+        ContinuousEvidence::NotEvaluated => {
+            "not_evaluated (no continuous evaluation recorded)".to_string()
+        }
+        ContinuousEvidence::Eligible {
+            observed_finalized,
+            observed_at_ms,
+        } => format!("eligible (observed finalized {observed_finalized} at {observed_at_ms} ms)"),
+        ContinuousEvidence::ResetRequired {
+            observed_finalized,
+            observed_at_ms,
+        } => format!(
+            "continuous_reset_required (observed finalized {observed_finalized} at \
+             {observed_at_ms} ms)"
+        ),
+        ContinuousEvidence::Unavailable { .. } => {
+            "unavailable (the stored claim records no finalized observation, so it proves nothing)"
+                .to_string()
+        }
+    };
+    format!("{PREFIX}{verdict}")
+}
+
+fn updater_record_lines(entry: &UpdaterStatus) -> Vec<String> {
+    let Some(record) = entry.record() else {
+        return vec!["  record: none".to_string()];
+    };
+    let mut lines = vec![format!(
+        "  record: lifecycle {}, disposition {}, stop reason {}, version {}, origin {}",
+        record.lifecycle.as_str(),
+        record.disposition.as_str(),
+        record.stop_reason.map_or("none", StopReason::as_str),
+        record.record_version,
+        record.origin.as_str()
+    )];
+    if let Some(refused) = record.refused.as_ref() {
+        lines.push(format!(
+            "  refused request: target {:?}, family {:?}",
+            refused.target_spec, refused.family
+        ));
+    }
+    if record.disposition == TerminalDisposition::OperatorActionRequired {
+        let action = record
+            .stop_reason
+            .map_or(PendingAction::TargetSelection, StopReason::pending_action);
+        lines.push(format!("  pending action: {action}"));
+    }
+    if record.predecessor_run_id.is_some() || record.superseded_origin.is_some() {
+        lines.push(format!(
+            "  predecessor: {} (superseded {})",
+            record
+                .predecessor_run_id
+                .map_or_else(|| "none".to_string(), |id| id.to_string()),
+            record
+                .superseded_origin
+                .map_or("none", RecordOrigin::as_str)
+        ));
+    }
+    if record.disposition == TerminalDisposition::InterventionRequired {
+        let declared = record
+            .stop_reason
+            .map_or(DeclaredClear::ClearUpdater, StopReason::declared_clear);
+        lines.push(format!(
+            "  declared clear: {} ({})",
+            declared.as_str(),
+            declared_clear_command(declared, &entry.key())
+        ));
+    }
+    if let Some(ack) = record.clear_ack.as_ref() {
+        let state = if ack.record_version == record.record_version {
+            "satisfied".to_string()
+        } else {
+            format!("invalidated by record version {}", record.record_version)
+        };
+        lines.push(format!(
+            "  clear ack: version {} at {} ms, reason {} ({state})",
+            ack.record_version, ack.cleared_at_ms, ack.reason
+        ));
+    }
+    let evidence = &record.evidence;
+    if evidence.rows.is_some() || evidence.bytes.is_some() || evidence.checkpoint.is_some() {
+        lines.push(format!(
+            "  evidence: {} rows, {} bytes, checkpoint {}",
+            evidence
+                .rows
+                .map_or_else(|| "none".to_string(), |rows| rows.to_string()),
+            evidence
+                .bytes
+                .map_or_else(|| "none".to_string(), |bytes| bytes.to_string()),
+            evidence.checkpoint.as_deref().unwrap_or("none")
+        ));
+    }
+    if let Some(error) = record.last_error.as_deref() {
+        lines.push(format!("  last error: {error}"));
+    }
+    lines
+}
+
+fn declared_clear_command(declared: DeclaredClear, projection: &str) -> String {
+    match declared {
+        DeclaredClear::ClearUpdater => {
+            format!("degenbot database clear-updater --projection {projection}")
+        }
+        DeclaredClear::AaveReset => "degenbot aave reset".to_string(),
+    }
+}
+
+fn updater_health_line(entry: &UpdaterStatus) -> String {
+    const PREFIX: &str = "  health: ";
+    let Some(record) = entry.record() else {
+        return format!("{PREFIX}not applicable (no run record)");
+    };
+    if !record.is_active() {
+        return format!("{PREFIX}not applicable (no active run)");
+    }
+    let heartbeat_age_ms = entry.heartbeat_age_ms().unwrap_or_default();
+    let verdict = match (entry.health(), entry.fence()) {
+        (Health::Compromised, FenceProbe::Missing) => {
+            "compromised (no fence file exists while the record says the run is active)".to_string()
+        }
+        (Health::Compromised, _) => {
+            "compromised (the fence file is not the identity the record captured)".to_string()
+        }
+        (Health::Stale, FenceProbe::Free(_)) => {
+            "stale (the fence is free under an active record)".to_string()
+        }
+        (Health::Stale, _) => format!(
+            "stale (heartbeat {heartbeat_age_ms} ms old, past the {HEARTBEAT_STALE_MS} ms grace)"
+        ),
+        (Health::Live, _) => format!(
+            "live (fence held, heartbeat {heartbeat_age_ms} ms old; cursor lag not evaluated, \
+             this read takes no chain observation)"
+        ),
+        (Health::Lagging, _) => "lagging (the cursor trails the last observed head)".to_string(),
+        (Health::NotApplicable, _) => "not applicable".to_string(),
+    };
+    format!("{PREFIX}{verdict}")
 }
 
 /// The `heal` success / no-op text.

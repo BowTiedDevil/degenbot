@@ -1301,3 +1301,536 @@ fn a_record_write_after_the_clear_requires_the_clear_again() {
         "an old epoch cannot write after the clear and the successor run"
     );
 }
+
+/// The wall clock in Unix milliseconds: the clock a status snapshot judges
+/// heartbeat ages against.
+fn wall_clock_ms() -> i64 {
+    i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap()
+}
+
+/// A registered Aave market row: a projection `database status` reports even
+/// before any run has touched it.
+fn registered_market(db: &Path, market_id: i64, name: &str, active: bool) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute(
+            "INSERT INTO aave_v3_markets (id, chain_id, name, active) VALUES (?1, 1, ?2, ?3)",
+            rusqlite::params![market_id, name, active],
+        )
+        .unwrap();
+}
+
+fn market_projection(db: &Path, market_id: i64) -> ProjectionId {
+    ProjectionId::aave_market(db, market_id).unwrap()
+}
+
+fn market_record(db: &Path, market_id: i64) -> RunRecord {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    RunRegistry::new(db)
+        .unwrap()
+        .load(&conn, &market_projection(db, market_id))
+        .unwrap()
+        .expect("a stored run record")
+}
+
+/// A started-then-stopped run on `market_id`, with the fence released.
+fn market_run(db: &Path, market_id: i64, reason: StopReason) -> (StartedRun, RunRecord) {
+    let projection = market_projection(db, market_id);
+    let guard = ProjectionWriterGuard::acquire(db, std::slice::from_ref(&projection)).unwrap();
+    let mut conn = rusqlite::Connection::open(db).unwrap();
+    let registry = RunRegistry::new(db).unwrap();
+    let started = registry.start(&mut conn, &guard, run_start()).unwrap();
+    registry
+        .stop(
+            &mut conn,
+            &started,
+            RunOutcome {
+                reason,
+                last_error: None,
+            },
+            STOP_MS,
+        )
+        .unwrap();
+    drop(guard);
+    (started, market_record(db, market_id))
+}
+
+fn status(db: &Path) -> CommandOutcome {
+    run_db(
+        DatabaseCommand::Status,
+        db,
+        &RecordingPrompter::new(false),
+        &env(),
+    )
+}
+
+fn status_lines(outcome: &CommandOutcome) -> Vec<String> {
+    outcome.report().unwrap().render_lines()
+}
+
+fn line_starting_with<'a>(lines: &'a [String], prefix: &str) -> &'a str {
+    lines
+        .iter()
+        .find(|line| line.starts_with(prefix))
+        .map_or_else(
+            || panic!("{prefix:?} missing from {lines:?}"),
+            std::string::String::as_str,
+        )
+}
+
+const READ_ONLY_NOTICE: &str = "Read-only: projection rows, registry records, and fence \
+                                probes only; no chain observation, no maintenance hold.";
+
+#[test]
+fn status_reports_no_records_on_a_database_with_no_projections() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+
+    let outcome = status(&db);
+
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    let lines = status_lines(&outcome);
+    assert!(
+        lines[0].starts_with(&format!(
+            "Updater status for {}: 0 projection(s), 0 with a run record; snapshot at ",
+            db.display()
+        )),
+        "{lines:?}"
+    );
+    assert!(lines[0].ends_with(" ms."), "{lines:?}");
+    assert_eq!(lines[1], "No updater run records.");
+    assert_eq!(lines[2], READ_ONLY_NOTICE);
+    assert_eq!(lines.len(), 3, "nothing is invented for an empty database");
+}
+
+#[test]
+fn status_renders_a_registered_projection_without_a_run() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    registered_market(&db, 1, "MockAave", true);
+
+    let outcome = status(&db);
+
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    assert_eq!(
+        status_lines(&outcome)[1..6],
+        [
+            "aave-market:1 (MockAave, chain 1, active)".to_string(),
+            "  cursor: origin unknown, block none, hash none".to_string(),
+            "  continuous eligibility: not_evaluated (no continuous evaluation recorded)"
+                .to_string(),
+            "  record: none".to_string(),
+            "  health: not applicable (no run record)".to_string(),
+        ],
+        "a registered projection with no record reports its row and no health"
+    );
+    assert_eq!(status_lines(&outcome)[6], "No updater run records.");
+}
+
+#[test]
+fn status_renders_every_disposition_class_and_exits_the_worst() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    for market_id in 1..=4 {
+        registered_market(&db, market_id, "MockAave", true);
+    }
+    let cases = [
+        (1, StopReason::TargetComplete),
+        (2, StopReason::ObservationExhausted),
+        (3, StopReason::TargetAboveAllowedCeiling),
+        (4, StopReason::ResetRequired),
+    ];
+    for (market_id, reason) in cases {
+        market_run(&db, market_id, reason);
+    }
+
+    let outcome = status(&db);
+
+    assert_eq!(
+        outcome.exit_code.code(),
+        69,
+        "the most severe outstanding disposition is the console's exit code"
+    );
+    let lines = status_lines(&outcome);
+    for (market_id, reason) in cases {
+        let record = market_record(&db, market_id);
+        let expected = format!(
+            "  record: lifecycle {}, disposition {}, stop reason {}, version {}, origin {}",
+            record.lifecycle.as_str(),
+            record.disposition.as_str(),
+            reason.as_str(),
+            record.record_version,
+            record.origin.as_str()
+        );
+        assert!(
+            lines.iter().any(|line| line == &expected),
+            "missing {expected:?} in {lines:?}"
+        );
+    }
+    assert_eq!(
+        lines.last().unwrap(),
+        READ_ONLY_NOTICE,
+        "the read-only contract closes every report"
+    );
+}
+
+#[test]
+fn status_exits_each_disposition_class() {
+    for (reason, expected) in [
+        (StopReason::TargetComplete, 0),
+        (StopReason::ObservationExhausted, 75),
+        (StopReason::TargetAboveAllowedCeiling, 64),
+        (StopReason::ResetRequired, 69),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let db = rust_owned(dir.path());
+        registered_market(&db, 1, "MockAave", true);
+        market_run(&db, 1, reason);
+        assert_eq!(
+            status(&db).exit_code.code(),
+            expected,
+            "{reason} must exit {expected}"
+        );
+    }
+}
+
+#[test]
+fn status_renders_continuous_eligibility_with_its_observation() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    for market_id in 1..=3 {
+        registered_market(&db, market_id, "MockAave", true);
+    }
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE aave_v3_markets SET cursor_origin = 'continuous', continuous_eligibility = \
+         'eligible', continuous_observed_finalized = 1190, continuous_observed_at_ms = 900 \
+         WHERE id = 1",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE aave_v3_markets SET cursor_origin = 'forward', continuous_eligibility = \
+         'continuous_reset_required', continuous_observed_finalized = 1280, \
+         continuous_observed_at_ms = 950 WHERE id = 2",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let lines = status_lines(&status(&db));
+
+    assert_eq!(
+        line_starting_with(&lines[1..], "  continuous eligibility: "),
+        "  continuous eligibility: eligible (observed finalized 1190 at 900 ms)"
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("  continuous eligibility: "))
+            .map(std::string::String::as_str)
+            .collect::<Vec<_>>(),
+        vec![
+            "  continuous eligibility: eligible (observed finalized 1190 at 900 ms)",
+            "  continuous eligibility: continuous_reset_required (observed finalized 1280 at \
+             950 ms)",
+            "  continuous eligibility: not_evaluated (no continuous evaluation recorded)",
+        ],
+        "a market no evaluation has touched is never rendered eligible"
+    );
+}
+
+#[test]
+fn status_never_renders_unavailable_evidence_as_eligible() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    registered_market(&db, 1, "MockAave", true);
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE aave_v3_markets SET cursor_origin = 'forward', continuous_eligibility = \
+             'eligible', continuous_observed_finalized = NULL, continuous_observed_at_ms = NULL \
+             WHERE id = 1",
+            [],
+        )
+        .unwrap();
+
+    let lines = status_lines(&status(&db));
+
+    assert_eq!(
+        line_starting_with(&lines, "  continuous eligibility: "),
+        "  continuous eligibility: unavailable (the stored claim records no finalized \
+         observation, so it proves nothing)",
+        "a stored claim without its observation is never rendered eligible"
+    );
+}
+
+#[test]
+fn status_renders_a_refused_request_and_the_pending_action() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    registered_market(&db, 1, "MockAave", true);
+    market_run(&db, 1, StopReason::TargetAboveAllowedCeiling);
+
+    let lines = status_lines(&status(&db));
+
+    assert_eq!(
+        line_starting_with(&lines, "  refused request: "),
+        "  refused request: target \"finalized\", family \"aave\""
+    );
+    assert_eq!(
+        line_starting_with(&lines, "  pending action: "),
+        "  pending action: target"
+    );
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.starts_with("  declared clear: ")),
+        "an operator action owes no administrative clear: {lines:?}"
+    );
+}
+
+#[test]
+fn status_renders_a_mode_pending_action() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    registered_market(&db, 1, "MockAave", true);
+    market_run(&db, 1, StopReason::ModeMismatch);
+
+    let lines = status_lines(&status(&db));
+
+    assert_eq!(
+        line_starting_with(&lines, "  pending action: "),
+        "  pending action: mode"
+    );
+}
+
+#[test]
+fn status_renders_declared_clears_and_their_acknowledgements() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    registered_market(&db, 1, "MockAave", true);
+    registered_market(&db, 2, "MockAave", true);
+    market_run(&db, 1, StopReason::ResetRequired);
+    market_run(&db, 2, StopReason::FinalizedUnsupported);
+
+    let lines = status_lines(&status(&db));
+
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("  declared clear: "))
+            .map(std::string::String::as_str)
+            .collect::<Vec<_>>(),
+        vec![
+            "  declared clear: aave reset (degenbot aave reset)",
+            "  declared clear: clear-updater (degenbot database clear-updater --projection \
+             aave-market:2)",
+        ]
+    );
+    assert!(
+        !lines.iter().any(|line| line.starts_with("  clear ack: ")),
+        "a record nobody acknowledged carries no acknowledgement: {lines:?}"
+    );
+
+    let cleared_outcome = clear_updater(&db, "aave-market:2", None);
+    assert_eq!(cleared_outcome.exit_code, ExitCode::Success);
+    let cleared_version = cleared(&cleared_outcome).acknowledgement.record_version;
+    let after = status(&db);
+    let lines = status_lines(&after);
+    let ack = line_starting_with(&lines, "  clear ack: ");
+    assert!(
+        ack.starts_with(&format!("  clear ack: version {cleared_version} at ")),
+        "{ack}"
+    );
+    assert!(
+        ack.ends_with(" ms, reason operator cleared the updater record (satisfied)"),
+        "{ack}"
+    );
+    assert_eq!(
+        after.exit_code.code(),
+        69,
+        "market 1's uncleared reset still owes an intervention"
+    );
+}
+
+#[test]
+fn a_cleared_record_alone_no_longer_exits_intervention() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    registered_market(&db, 1, "MockAave", true);
+    market_run(&db, 1, StopReason::FinalizedUnsupported);
+    assert_eq!(status(&db).exit_code.code(), 69);
+
+    let cleared = clear_updater(&db, "aave-market:1", None);
+    assert_eq!(cleared.exit_code, ExitCode::Success);
+
+    let after = status(&db);
+    assert_eq!(
+        after.exit_code,
+        ExitCode::Success,
+        "a cleared record admits the next acquisition, so it blocks nothing"
+    );
+    let lines = status_lines(&after);
+    assert_eq!(
+        line_starting_with(&lines, "Most severe outstanding disposition: "),
+        "Most severe outstanding disposition: clean (1 record(s))."
+    );
+    assert!(
+        line_starting_with(&lines, "  record: ").contains("disposition intervention_required"),
+        "the record's own outcome is still reported"
+    );
+}
+
+#[test]
+fn status_renders_missing_and_replaced_fence_health() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    registered_market(&db, 1, "MockAave", true);
+    registered_market(&db, 2, "MockAave", true);
+
+    let first = market_projection(&db, 1);
+    let guard = ProjectionWriterGuard::acquire(&db, std::slice::from_ref(&first)).unwrap();
+    let mut conn = rusqlite::Connection::open(&db).unwrap();
+    RunRegistry::new(&db)
+        .unwrap()
+        .start(&mut conn, &guard, run_start())
+        .unwrap();
+    drop(guard);
+    std::fs::remove_file(first.lock_path()).unwrap();
+
+    let second = market_projection(&db, 2);
+    let guard = ProjectionWriterGuard::acquire(&db, std::slice::from_ref(&second)).unwrap();
+    let started = RunRegistry::new(&db)
+        .unwrap()
+        .start(&mut conn, &guard, run_start())
+        .unwrap();
+    std::fs::remove_file(second.lock_path()).unwrap();
+    FenceIdentity::capture(&second.lock_path()).unwrap();
+    drop(guard);
+
+    let lines = status_lines(&status(&db));
+
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("  health: "))
+            .map(std::string::String::as_str)
+            .collect::<Vec<_>>(),
+        vec![
+            "  health: compromised (no fence file exists while the record says the run is \
+             active)",
+            "  health: compromised (the fence file is not the identity the record captured)",
+        ],
+        "an active record whose fence is gone or replaced is compromised"
+    );
+    assert!(
+        started.run_id().get() > 0,
+        "the second scope really started a run"
+    );
+}
+
+#[test]
+fn status_renders_stale_and_live_health() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    registered_market(&db, 1, "MockAave", true);
+    registered_market(&db, 2, "MockAave", true);
+
+    let stale = market_projection(&db, 1);
+    let guard = ProjectionWriterGuard::acquire(&db, std::slice::from_ref(&stale)).unwrap();
+    let mut conn = rusqlite::Connection::open(&db).unwrap();
+    RunRegistry::new(&db)
+        .unwrap()
+        .start(&mut conn, &guard, run_start())
+        .unwrap();
+    drop(guard);
+
+    let live = market_projection(&db, 2);
+    let guard = ProjectionWriterGuard::acquire(&db, std::slice::from_ref(&live)).unwrap();
+    let started = RunRegistry::new(&db)
+        .unwrap()
+        .start(&mut conn, &guard, run_start())
+        .unwrap();
+    RunRegistry::new(&db)
+        .unwrap()
+        .heartbeat(&mut conn, &started, wall_clock_ms())
+        .unwrap();
+
+    let lines = status_lines(&status(&db));
+
+    let healths: Vec<&str> = lines
+        .iter()
+        .filter(|line| line.starts_with("  health: "))
+        .map(std::string::String::as_str)
+        .collect();
+    assert_eq!(
+        healths[0],
+        "  health: stale (the fence is free under an active record)"
+    );
+    assert!(
+        healths[1].starts_with("  health: live (fence held, heartbeat "),
+        "{healths:?}"
+    );
+    assert!(
+        healths[1]
+            .ends_with(" ms old; cursor lag not evaluated, this read takes no chain observation)"),
+        "{healths:?}"
+    );
+    drop(guard);
+}
+
+#[test]
+fn status_takes_no_maintenance_hold_and_needs_no_rpc() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    registered_market(&db, 1, "MockAave", true);
+    market_run(&db, 1, StopReason::TargetComplete);
+
+    let participant = ParticipantGuard::acquire(&db).unwrap();
+    let outcome = status(&db);
+    drop(participant);
+
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "an empty environment supplies no endpoint, and the read needs none"
+    );
+    let _maintenance =
+        MaintenanceGuard::acquire(&db).expect("the status read left no maintenance hold behind");
+}
+
+#[test]
+fn status_refuses_an_unmigrated_database_with_ex_unavailable() {
+    let dir = TempDir::new().unwrap();
+    let db = stale_rust_owned(dir.path());
+
+    let outcome = status(&db);
+
+    assert_eq!(outcome.exit_code.code(), 69);
+    assert!(
+        matches!(outcome.error(), Some(CliError::MigrationRequired { .. })),
+        "an ordinary read refuses a schema behind the binary: {:?}",
+        outcome.error()
+    );
+}
+
+#[test]
+fn status_refuses_a_foreign_file() {
+    let dir = TempDir::new().unwrap();
+    let db = foreign(dir.path());
+
+    let outcome = status(&db);
+
+    assert!(
+        matches!(outcome.error(), Some(CliError::DatabaseForeign)),
+        "a foreign SQLite file is refused, never adopted: {:?}",
+        outcome.error()
+    );
+}

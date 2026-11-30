@@ -1,6 +1,6 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.8m — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, and M1.8m's raw production door closure; M1.8n acceptance rehearsal and M2, pending).**
+**Status: accepted (milestone-one scope implemented through M1.8q — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, and M1.8o-M1.8q's reset clear, console exits, and read-only status; M1.8n acceptance rehearsal and M2, pending).**
 (2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8m4 `X2ABG7`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
@@ -143,8 +143,8 @@ the registration capability and `ExchangeConfigWriter` (see below).
 
 What remains is therefore the raw helper bodies the typed doors delegate to (the pool handle's read
 doors among them), inventoried rather than deleted — the lifecycle writer delegates to the same
-`_on_conn` purge and contract/token/substrate writers — plus M1.8m (`G3X7HA`, raw production door
-retirement and the milestone-one close) and M1.8n (`KOYESD`, the acceptance rehearsal).
+`_on_conn` purge and contract/token/substrate writers — plus M1.8n (`KOYESD`, the acceptance
+rehearsal); M1.8m (`G3X7HA`) closed the raw production doors.
 
 Writer-internal verification is NOT on that list: the pool chunk's pre-commit gate reads through
 the run's handle and the Aave chunk's pre-commit comparison reads through its preparation window
@@ -156,9 +156,10 @@ verifier reads through `PoolDiagnosticTx` (M1.8j), the strategy's connector rost
 guarded clear read through `aave_diagnostics` and `RunRegistry::acknowledge_updater` (M1.8l), the
 strategy's token joins, the Python graph build, the settlement example, and the crawl's discovery
 source through `PoolChainReadSession` (M1.8m3), and the console's registration and exchange
-compositions through the registration capability and `ExchangeConfigWriter` (M1.8m4). What remains
-is M1.8m (`G3X7HA`, raw production door retirement and the milestone-one close) and M1.8n
-(`KOYESD`, the acceptance rehearsal).
+compositions through the registration capability and `ExchangeConfigWriter` (M1.8m4), and the
+console's read-only status snapshot reads every registry record and projection cursor row through
+`read_updater_status` with no chain observation and no maintenance hold (M1.8q). What remains is
+M1.8n (`KOYESD`, the acceptance rehearsal).
 
 M1.8f converted the cold-boot contract bootstrap. `run/fetch.rs::bootstrap_pool_contracts` still
 resolves the `ProxyCreated` roles over RPC — the current-row read, the address-provider log fetch,

@@ -242,6 +242,84 @@ is a coordination failure. The registry's staged clear carries that split in its
 own error type, so a refusal reads the same through this command as it would
 stage by stage.
 
+### `degenbot database status`
+
+The read-only updater status snapshot (ADR-112 D11): what every registered
+projection's cursor says, what its current run record says, and what its fence
+says, in one report.
+
+```bash
+degenbot database status
+```
+
+#### Behavior
+
+1. **Take shared maintenance participation and the ordinary schema gate.** The
+   report is a read like any other: an exclusive maintenance operation refuses
+   it (`MaintenanceHeld`) instead of racing it, an unmigrated file refuses
+   `MigrationRequired` (exit `69`), and a foreign `SQLite` file is refused. It
+   never takes the exclusive maintenance hold, so it cannot interrupt a fleet.
+2. **Read one snapshot.** One query-only transaction covers the registry
+   (`updater_run_registry`) and the projection rows (`aave_v3_markets`,
+   `exchanges`), with each scope's fence probe taken beside it. A projection's
+   own row is authoritative for its cursor and continuous eligibility; the
+   registry row is the run's record. A registry record whose projection row is
+   gone is still reported, so an intervention cannot hide.
+3. **Acquire no chain observation.** The capability has no provider to call, so
+   the report issues no RPC. Health is derived from the fence probe and the
+   record's own heartbeat; the cursor-lag axis needs a chain head this read never
+   takes, and the report says so.
+4. **Render** one block per projection: the `ProjectionId` and registered
+   identity, the cursor (origin, block, hash), continuous eligibility with the
+   finalized observation and time that produced it, the run record (lifecycle,
+   disposition, stop reason, `record_version`, origin), the refused target
+   spec/family, the pending operator action, the predecessor `RunId` and
+   `superseded_origin`, the declared administrative clear, the pinned `clear_ack`,
+   the recovery evidence usage, the last error, and the fence-derived health.
+5. **Exit its most severe outstanding disposition** through the same table as
+   every other arm: `0` clean, `75` retryable, `64` operator action required, `69`
+   intervention required.
+
+#### What the report will not overstate
+
+- `not_evaluated` is reported as never evaluated, never as eligible.
+- A stored eligibility claim whose finalized height or time is missing renders as
+  `unavailable` with the reason, never as eligible.
+- A `live` verdict names the fence and heartbeat it rests on and states that the
+  cursor lag was not evaluated.
+- A record whose declared clear is acknowledged at its current `record_version`
+  still reports its own disposition, but it no longer blocks the next
+  acquisition, so it does not raise the report's exit code. Every later record
+  write invalidates that acknowledgement and the block returns.
+
+Example output:
+
+```text
+Updater status for /state/degenbot.db: 2 projection(s), 1 with a run record; snapshot at 1767225600000 ms.
+aave-market:1 (AaveV3 Ethereum, chain 1, active)
+  cursor: origin forward, block 23100000, hash 0x9f...
+  continuous eligibility: eligible (observed finalized 23099990 at 1767225500000 ms)
+  record: lifecycle stopped, disposition intervention_required, stop reason finalized_unsupported, version 4, origin run_owned
+  refused request: target "finalized", family "aave"
+  predecessor: runid-0000000017d1a0c3 (superseded run_owned)
+  declared clear: clear-updater (degenbot database clear-updater --projection aave-market:1)
+  health: not applicable (no active run)
+pool-exchange:1:3 (uniswap-v3, chain 1, inactive)
+  cursor: origin cold_boot, block none, hash none
+  continuous eligibility: not_evaluated (no continuous evaluation recorded)
+  record: none
+  health: not applicable (no run record)
+Most severe outstanding disposition: intervention_required (1 record(s)).
+Read-only: projection rows, registry records, and fence probes only; no chain observation, no maintenance hold.
+```
+
+#### When to Use
+
+As a supervisor's poll and an operator's first look after a stop: it answers what
+is registered, where each projection stands, why its last run stopped, what clear
+it declares, and whether its fence is intact — without a write, a lock hold, or
+an RPC call.
+
 ## Database Initialization
 
 When a new database is created (via `reset` or programmatically), the Rust
@@ -413,6 +491,15 @@ market's read population (`users_with_debt`, `oracle_address`,
 `asset_addresses`) and one account's whole read (`collateral`, `debt`,
 `collateral_config`). The chain evidence a policy judges against is acquired
 by the caller before the transaction opens, so no RPC runs inside SQLite.
+
+One read is database-wide rather than scope-keyed and takes no observation at
+all: `degenbot_db::read_updater_status` answers every registered projection's
+status — its authoritative cursor row, its current run record, and the health
+its fence probe derives — from ONE query-only transaction under shared
+maintenance participation. Because it takes no chain observation it issues no
+RPC and judges no cursor lag, and because it never takes the exclusive
+maintenance hold a running fleet can keep serving writes while a supervisor
+polls it. `degenbot database status` is its console surface.
 
 The Python Aave position reader is that seam's first consumer:
 

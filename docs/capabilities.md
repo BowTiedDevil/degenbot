@@ -69,6 +69,12 @@ implementor · **(v)** console operator (`degenbot`).
   explicit exception: it owns the lock, the `try_lock` probe, and the
   `_on_conn` wrappers the replay, parity, and cassette suites drive, and it
   compiles only under the `sql-ledger` feature (or `degenbot-db`'s own tests).
+- **The read-only updater status (M1.8q):** `degenbot_db::read_updater_status`
+  is the whole-database status capability behind `degenbot database status`: every
+  registered projection's authoritative cursor row, its current run record, and the
+  health its fence probe derives, from ONE query-only transaction under shared
+  maintenance participation. It takes no chain observation, so it issues no RPC and
+  judges no cursor lag, and it never takes the exclusive maintenance hold.
 - "Rust-only" rows have no Python binding; the binding surface is generated
   under `degenbot._ffi` (see `rust/crates/shells/degenbot-python`).
 - The C5 probes run under `just check-consumer-probes` (also part of

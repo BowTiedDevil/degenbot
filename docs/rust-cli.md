@@ -69,6 +69,7 @@ provenance, with the file the BASE layer. The pre-0.6 `[rpc]`/`[ws]`/
 | `database cutover` | `--dry-run`, `--force` | One-way flip of an Alembic-marker DB into Rust schema ownership (ADR-010), under the exclusive sibling `.maintenance.lock`. Refuses foreign/no-history DBs; prompts unless `--force`. |
 | `database heal` | `--dry-run`, `--force` | Out-of-place dump-and-restore rebuild into Rust ownership (ADR-011), under that same exclusive `.maintenance.lock` fence (it holds no lock of its own); accepts a legacy Alembic-marker DB, refuses a foreign file; prompts unless `--force`. |
 | `database inspect` | — | Read-only schema-state report (`legacy_alembic` / `fresh_standalone` / `rust_owned` / `unrecognized`); never writes. |
+| `database status` | — | Read-only updater status report (ADR-112 D11): every registered projection's `ProjectionId`, cursor (origin/block/hash), continuous eligibility with the finalized observation and time that produced it, current run record (lifecycle, disposition, stop reason, refused target spec/family, pending operator action, predecessor `RunId` and `superseded_origin`, declared administrative clear, `record_version`, pinned `clear_ack`, evidence usage, last error), and the fence-derived health. One query-only snapshot under shared maintenance participation: no RPC, no maintenance hold. Exits its most severe outstanding disposition. |
 | `database clear-updater` | `--projection <KEY>`, `--reason <TEXT>` | Acknowledge a blocked updater run record under the exclusive sibling `.maintenance.lock` (ADR-112 D10): a missing fence is recreated, a foreign inode is re-recorded without replacing the file, an intact fence is acknowledged untouched. `KEY` is `aave-market:<id>` or `pool-exchange:<chain>:<exchange>`; the acknowledgement reports the pinned record version, the record origin, the predecessor run, and the fence identity. Never an automatic takeover — stop the old process first. |
 
 ### `degenbot exchange`
@@ -188,7 +189,10 @@ façade returns the code (`exit = "deny"` — a library never aborts the host).
 | `78` | `EX_CONFIG` (sysexits): the typed fleet boot refusal — the host cannot host the fleet configuration (FF-T1). |
 
 Every terminal disposition and acquisition refusal reaches its code through that one site:
-`Clean`=0, `Retryable`=75, `OperatorActionRequired`=64, `InterventionRequired`=69
+`Clean`=0, `Retryable`=75, `OperatorActionRequired`=64, `InterventionRequired`=69.
+`degenbot database status` folds the same table over the snapshot's most severe outstanding
+record disposition, so a supervisor can poll it and act on the code alone; a record whose declared
+clear is acknowledged at its current version no longer blocks, and so no longer raises the code.
 (`rust/crates/foundation/degenbot-db/src/sync/lifecycle.rs` holds the disposition table;
 `rust/crates/shells/degenbot-cli-core/src/error.rs` holds the one mapping). A completed run
 report routes through the same table, so `aave update` renders a stopped market as

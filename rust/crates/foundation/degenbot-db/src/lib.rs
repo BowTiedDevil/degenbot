@@ -155,6 +155,8 @@ pub mod species;
 #[cfg(feature = "sql-ledger")]
 pub mod sql_ledger;
 pub mod sync;
+/// The whole-database updater status read; see [`updater_status`] (ADR-112 D11).
+pub mod updater_status;
 /// The write substrate; see this crate's writer-fence section (ADR-070).
 #[cfg(any(test, feature = "writer"))]
 pub mod write;
@@ -244,6 +246,10 @@ pub use sync::{
 };
 #[cfg(any(test, feature = "writer"))]
 pub use sync::{UpdaterClear, UpdaterClearError};
+pub use updater_status::{
+    read_updater_status, ContinuousEvidence, ProjectionCursor, Registration, UpdaterStatus,
+    UpdaterStatusSnapshot,
+};
 #[cfg(any(test, feature = "writer"))]
 pub use write::AaveMarketPurgeCount;
 #[cfg(any(test, feature = "writer"))]

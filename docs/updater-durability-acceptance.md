@@ -3,15 +3,17 @@
 **Status: audited, NOT accepted.** This document maps every requirement of the updater
 durability plan's acceptance section (plan source: `.scratch/updater-durability-plan.md`, section
 11.1) to the executable evidence that proves it, at
-the tree of commit `f420180b3` plus the M1.8n rehearsals and the M1.8o reset-clear and M1.8p
-console-exit work listed below. One section-11.1 requirement has **no implementation at all** and is
-recorded, with its evidence of absence, in [Uncovered requirements](#uncovered-requirements). The
-other two are closed: U3, the Aave reset's declared clear, in M1.8o
-([evidence](#u3--closed-in-m18o-the-aave-reset-writes-its-declared-clear)), and U2, the console exit
-dispositions, in M1.8p
-([evidence](#u2--closed-in-m18p-console-exit-dispositions)). Until U1 lands, ADR-111 and ADR-112 keep
-their "M1.8n acceptance rehearsal ... pending" status line and this document must not be read as a
-milestone-one signoff.
+the tree of commit `f420180b3` plus the M1.8n rehearsals and the M1.8o reset-clear, M1.8p
+console-exit, and M1.8q status work listed below. Every section-11.1 requirement now has an
+implementation: U3, the Aave reset's declared clear, closed in M1.8o
+([evidence](#u3--closed-in-m18o-the-aave-reset-writes-its-declared-clear)); U2, the console exit
+dispositions, closed in M1.8p
+([evidence](#u2--closed-in-m18p-console-exit-dispositions)); and U1, the read-only `database status`
+surface, closed in M1.8q
+([evidence](#u1--closed-in-m18q-database-status-reports-the-run-registry-and-cursor-state)). ADR-111
+and ADR-112 keep their "M1.8n acceptance rehearsal ... pending" status line and this document must
+not be read as a milestone-one signoff: final milestone-one acceptance is M1.8n's, which rehearses
+and re-runs the evidence below.
 
 Reproduce every row with the recipe it names; the gate ledger at the end records this audit's own
 run.
@@ -54,7 +56,7 @@ Rust test paths below are relative to `rust/crates/`; Python paths are repositor
 | Following-phase `catch_up` | **Vacuous in M1:** no `catch_up` API exists (continuous startup is M2.3). There is no method to forbid, and an absence-only doctest would be a retirement tripwire. | — |
 | Runtime read tests: typed evidence, CursorAdvanced between peek/prove, noncanonical evidence, ObservationStale for evidence older than 30 s | `finality_evidence_binds_the_peek_the_observation_and_the_canonical_hash`, `a_cursor_advanced_between_the_peek_and_the_proof_refuses`, `a_same_height_noncanonical_cursor_hash_refuses`, `evidence_older_than_the_thirty_second_bound_refuses_with_the_observed_status`, `provider_facts_mint_a_fresh_observation_and_refuse_unusable_ones`, `no_provider_call_runs_inside_a_read_transaction`, `the_stored_origin_refusal_wins_over_missing_or_malformed_terminal_evidence` | `foundation/degenbot-db/src/read_session/tests/finalized.rs` |
 | A Failed run blocks automatic restart until its declared clear, for every InterventionRequired outcome | `an_intervention_required_record_blocks_acquisition_until_its_pinned_clear`, `an_acknowledgement_is_invalidated_by_the_next_record_write`, `every_stop_reason_round_trips_with_its_disposition`, and the typed table `StopReason::disposition()` | `foundation/degenbot-db/tests/sync_registry.rs`; `foundation/degenbot-db/src/sync/lifecycle.rs` |
-| Clean 0 / retryable 75 / OperatorActionRequired 64 / InterventionRequired 69 exits, exposed by `database status` | **Exit codes covered in M1.8p** — every disposition, acquisition refusal, and run stop reaches its code through the one table ([U2](#u2--closed-in-m18p-console-exit-dispositions)). The `database status` half is [U1](#u1--degenbot-database-status-does-not-exist). | `foundation/degenbot-db/src/sync/lifecycle.rs`; `shells/degenbot-cli-core/src/error.rs` |
+| Clean 0 / retryable 75 / OperatorActionRequired 64 / InterventionRequired 69 exits, exposed by `database status` | **Exit codes covered in M1.8p** — every disposition, acquisition refusal, and run stop reaches its code through the one table ([U2](#u2--closed-in-m18p-console-exit-dispositions)). The `database status` half is [U1](#u1--closed-in-m18q-database-status-reports-the-run-registry-and-cursor-state): the snapshot folds its most severe outstanding disposition into that same table (M1.8q). | `foundation/degenbot-db/src/sync/lifecycle.rs`; `shells/degenbot-cli-core/src/error.rs` |
 | StaleWriter makes no terminal write; the successor row carries predecessor evidence | `a_superseded_writer_is_refused_and_writes_nothing`, `status_and_stop_compare_the_run_identity_and_advance_the_version` | `foundation/degenbot-db/tests/sync_registry.rs` |
 | ResetRequired does not auto-restart; **Aave reset performs its clear**; ContinuousResetRequired stays retryable after finality advances | `an_unknown_origin_requires_a_reset` (refusal, no chunk), `a_reset_leaves_a_usable_cold_boot_triple`, `a_reset_acknowledges_the_run_record_it_clears_and_admits_the_next_acquisition`, `a_reset_never_acknowledges_a_record_that_declares_another_clear`, `reset_reports_read_back_facts_and_seeds_the_cold_boot_substrate` (no record, no fabricated acknowledgement), and `ContinuousResetRequired`'s disposition is Retryable. [U3](#u3--closed-in-m18o-the-aave-reset-writes-its-declared-clear) records the fixed clear. | aave `run/backfill/tests.rs`, `tests/aave_market_reset_module.rs`; `foundation/degenbot-db/src/aave_lifecycle.rs`, `src/sync/{lifecycle,registry}.rs` |
 | Same-scope writers refuse overlap; disjoint projections commit concurrently | `a_scope_another_process_holds_is_refused_by_projection_and_path`, `disjoint_scopes_are_held_concurrently_across_processes`, `a_blocked_multi_scope_acquisition_holds_nothing`, `scopes_are_acquired_in_sorted_order_once_each`; `a_held_scope_fence_refuses_a_second_writer_and_admits_it_when_released` | `foundation/degenbot-db/tests/sync_fences.rs`; `foundation/degenbot-pool-updater/tests/no_duplicate_writer_contract.rs` |
@@ -76,7 +78,7 @@ Rust test paths below are relative to `rust/crates/`; Python paths are repositor
 | Schema migration preserves forward-only relational state; old binaries refuse newer schema | `upgrading_a_genuine_v9_file_classifies_it_and_converges_on_the_head`, `upgrading_a_v10_file_preserves_a_forward_drivers_exact_triple`, **`upgrading_a_genuine_v8_file_replays_every_step_and_admits_its_first_run`** (new: v8 -> final, resume anchor + origin preserved, first post-migration run admitted), `open_behind_the_binary_refuses_migration_required_for_both_roles`, `SchemaAhead` in `migrations.rs` tests | `foundation/degenbot-db/tests/schema_v10.rs`, `src/{migrations,connection}.rs` |
 | Compact behaviour and the participant-stop procedure rehearsed on a DB copy | **New:** `the_stop_participants_procedure_gates_maintenance_and_admits_it_after_the_stop`, `compact_on_a_copy_reclaims_pages_and_never_moves_relational_state` — see [Rehearsals](#rehearsals-and-measured-costs) | `foundation/degenbot-db/tests/acceptance_rehearsal.rs` |
 | Gates pass; production ObservationProvider issues EIP-1898 hash-pinned reads | Gate ledger below; `finalized_facts_report_the_canonical_hash_at_exactly_the_peeked_height`, `observation_reports_the_head_pair_and_the_wall_clock_it_was_taken_at`, and the EIP-1898 shape refusals in `chain_evidence.rs` | `integrations/degenbot-aave/src/observation.rs`; `foundation/degenbot-rpc/src/{chain_evidence,provider}.rs` |
-| Exit-code tests for every disposition and acquisition refusal, preview-failure classes, multi-scope mixed dispositions, ineligible-preview 64, MarketHeld 75, BootRefused 78, Failure 1, StaleWriter 75 | **Covered in M1.8p.** `every_terminal_disposition_maps_to_its_supervisor_code`, `every_stop_reason_exits_its_own_disposition`, `acquisition_refusals_map_to_their_supervisor_codes` (MarketHeld/StaleWriter/RecordChanged 75, ClearRequired/acquisition FenceCompromised 69, OperatorActionPending 64, other refusals 1), `a_run_stop_exits_its_recorded_disposition`, `target_and_database_refusals_keep_their_typed_codes` (FinalizedUnsupported 69, FinalizedObservationFailed 75, BootRefused 78, MigrationRequired 69), `invocation_failures_stay_diagnosed_failures` (1), `an_ineligible_preview_exits_operator_action_with_the_current_spec` (64, current spec named), `a_pending_action_carries_the_current_request_it_refused`, the mixed-report fold in `a_clean_report_is_success_and_a_mixed_report_is_its_most_severe_entry`, `a_stopped_entry_renders_its_disposition_and_never_advances`, the console's real stopped runs `a_stopped_run_exits_its_recorded_disposition` (64) and `a_run_that_requires_a_reset_exits_unavailable` (69), `a_record_awaiting_its_declared_clear_exits_unavailable` (69), and the corrected fence verdicts `a_held_projection_fence_is_the_named_mid_update_refusal` (75), `update_refuses_a_market_whose_projection_fence_another_writer_holds` (75), `the_cli_refuses_a_market_another_writer_holds` (75). | `shells/degenbot-cli-core/tests/{exit_dispositions,aave_arms,pool_arms}.rs`; `src/{error,aave,report}.rs` |
+| Exit-code tests for every disposition and acquisition refusal, preview-failure classes, multi-scope mixed dispositions, ineligible-preview 64, MarketHeld 75, BootRefused 78, Failure 1, StaleWriter 75 | **Covered in M1.8p**, with the `database status` fold covered in M1.8q ([U1](#u1--closed-in-m18q-database-status-reports-the-run-registry-and-cursor-state)). `every_terminal_disposition_maps_to_its_supervisor_code`, `every_stop_reason_exits_its_own_disposition`, `acquisition_refusals_map_to_their_supervisor_codes` (MarketHeld/StaleWriter/RecordChanged 75, ClearRequired/acquisition FenceCompromised 69, OperatorActionPending 64, other refusals 1), `a_run_stop_exits_its_recorded_disposition`, `target_and_database_refusals_keep_their_typed_codes` (FinalizedUnsupported 69, FinalizedObservationFailed 75, BootRefused 78, MigrationRequired 69), `invocation_failures_stay_diagnosed_failures` (1), `an_ineligible_preview_exits_operator_action_with_the_current_spec` (64, current spec named), `a_pending_action_carries_the_current_request_it_refused`, the mixed-report fold in `a_clean_report_is_success_and_a_mixed_report_is_its_most_severe_entry`, `a_stopped_entry_renders_its_disposition_and_never_advances`, the console's real stopped runs `a_stopped_run_exits_its_recorded_disposition` (64) and `a_run_that_requires_a_reset_exits_unavailable` (69), `a_record_awaiting_its_declared_clear_exits_unavailable` (69), and the corrected fence verdicts `a_held_projection_fence_is_the_named_mid_update_refusal` (75), `update_refuses_a_market_whose_projection_fence_another_writer_holds` (75), `the_cli_refuses_a_market_another_writer_holds` (75). | `shells/degenbot-cli-core/tests/{exit_dispositions,aave_arms,pool_arms}.rs`; `src/{error,aave,report}.rs` |
 
 ## Rehearsals and measured costs
 
@@ -260,40 +262,67 @@ All of these live in `shells/degenbot-cli-core/tests/{exit_dispositions,aave_arm
 `shells/degenbot-cli-core/src/{error,aave,report}.rs`. The operator reference's exit-code table
 (`docs/rust-cli.md`) now states the same table.
 
-M1 remains unaccepted: U1 is still unimplemented, so the ADR-111/ADR-112 status line stays a PM step
-gated on it.
+M1 remains unaccepted: U2 is closed, and U1's status surface now folds the same table (see
+[U1](#u1--closed-in-m18q-database-status-reports-the-run-registry-and-cursor-state)), but only
+M1.8n's rehearsal closes the milestone and moves the ADR-111/ADR-112 status line.
 
 ## Uncovered requirements
 
-One section-11.1 requirement has no implementation. It is a console/operator surface, and it needs
-no schema or lifecycle change.
+No section-11.1 requirement is unimplemented: U1, U2, and U3 all closed below or above, and no
+requirement is carried as prose-only evidence.
 
-### U1 — `degenbot database status` does not exist
+## U1 — closed in M1.8q: `database status` reports the run registry and cursor state
 
-Section 11.1 leans on it three times ("`database status` exposing the same dispositions for
-supervisors that read it", "refused specs/pending actions visible in `database status`", "the
-matching Diagnostic disposition visible in `database status`", and ADR-112 D11's full report
-contract). Evidence of absence:
+Section 11.1 leans on one read-only console surface three times ("`database status` exposing the
+same dispositions for supervisors that read it", "refused specs/pending actions visible in
+`database status`", "the matching Diagnostic disposition visible in `database status`") and ADR-112
+D11 states its full contract: every registered updater run's lifecycle and disposition, the refused
+target spec and family, the offending `ProjectionId`, the declared administrative clear, the
+predecessor `RunId` and `superseded_origin`, `record_version` and `clear_ack`, continuous
+eligibility with the finalized observation and time that produced it, and the health the fence
+derives — with no RPC and no maintenance hold. M1.8q added it.
 
-- The `DatabaseSub` vocabulary is `Backup`, `Reset`, `Upgrade`, `Compact`, `Cutover`, `Heal`,
-  `Inspect`, `ClearUpdater` — no `Status` (`rust/crates/shells/degenbot-cli/src/argv.rs`, `DatabaseSub`).
-- `DatabaseReport` has no status variant; `database inspect` reports schema state only
-  (`rust/crates/shells/degenbot-cli-core/src/report.rs`).
-- The deferred card that owned it (`M1.1d`, named in `G7MXMD`'s body: "production writer integration and
-  console status are M1.1d") was never created: the M1.1 family is M1.1a-M1.1c in the epic.
+`degenbot database status` (`DatabaseSub::Status` → `DatabaseCommand::Status` →
+`degenbot_cli_core::database::status`) reads one snapshot from
+`degenbot_db::read_updater_status` and renders it as `DatabaseReport::Status`. The read is one typed
+capability (ADR-112 D2/D3): shared maintenance participation and the ordinary schema gate before the
+file is opened, then ONE query-only transaction over `aave_v3_markets`, `exchanges`, and
+`updater_run_registry` (`RunRegistry::records_on` is the registry half), with each scope's fence
+probe taken beside it. A projection's own row is authoritative for its cursor and continuous
+eligibility; the registry row is the run's record; a record whose projection row is gone is still
+reported, because an intervention must stay visible.
 
-Suggested split (read-only, one card): `RunRegistry::status_records()` returning every current
-record plus the market cursor rows (`cursor_origin`, `continuous_eligibility`,
-`continuous_observed_finalized`, `continuous_observed_at_ms`), a `DatabaseCommand::Status` arm that
-opens query-only and takes no maintenance hold, a `DatabaseReport::Status` render (disposition,
-refused target spec/family, offending `ProjectionId`, declared clear, predecessor `RunId`,
-`superseded_origin`, `record_version`, `clear_ack`, eligibility + observation timestamp, health from
-the fence probe with **no** RPC), plus `database_arms.rs` tests for the rendered dispositions, the
-`not_evaluated` default, and "reads nothing from the network".
+The snapshot cannot issue RPC — the capability takes no provider and no observation, so there is no
+endpoint to reach — and it never takes the exclusive maintenance hold: it takes the shared
+participation every read takes, and it is refused by an active maintenance operation rather than
+racing it. Two rendering rules follow from that: a stored eligibility claim whose observation is
+missing renders as `unavailable`, never as eligible, and health is derived from the fence probe plus
+the record's own heartbeat alone, so a `live` verdict never implies a chain observation the read did
+not take. The console folds the most severe outstanding disposition into its exit code through
+M1.8p's one table, and a record whose declared clear is acknowledged at its current record version
+stops counting as blocking.
+
+| Evidence | Test |
+|---|---|
+| An empty database reports an empty snapshot; a registered projection with no record reports its cursor row and no health | `a_fresh_database_reads_an_empty_snapshot`, `every_registered_projection_reports_its_authoritative_cursor_state`, `status_reports_no_records_on_a_database_with_no_projections`, `status_renders_a_registered_projection_without_a_run` |
+| Every disposition class reads back and renders; the console exits it (0/75/64/69) | `every_disposition_class_reads_back`, `status_renders_every_disposition_class_and_exits_the_worst`, `status_exits_each_disposition_class` |
+| Eligibility classes carry their observation; `not_evaluated` and observation-less claims never render eligible | `continuous_evidence_never_claims_eligibility_without_its_observation`, `status_renders_continuous_eligibility_with_its_observation`, `status_never_renders_unavailable_evidence_as_eligible` |
+| A diagnostic successor keeps its origin, predecessor, and refused request; the pending action renders | `a_diagnostic_record_reports_its_origin_and_predecessor`, `status_renders_a_diagnostic_successor_and_its_predecessor`, `status_renders_a_refused_request_and_the_pending_action`, `status_renders_a_mode_pending_action` |
+| A record with no projection row is still reported | `a_record_without_a_projection_row_is_still_reported` |
+| Declared clears and their pinned acknowledgements render; a cleared record stops blocking | `status_renders_declared_clears_and_their_acknowledgements`, `a_cleared_record_alone_no_longer_exits_intervention`, `a_cleared_intervention_stops_blocking_the_snapshot_disposition` |
+| Health: missing and replaced fences are compromised, a free fence is stale, a held fresh fence is live, and the lag axis is never judged | `a_missing_fence_under_an_active_record_is_compromised`, `a_replaced_fence_identity_under_an_active_record_is_compromised`, `a_held_fresh_fence_is_live_and_a_released_one_is_stale`, `status_renders_missing_and_replaced_fence_health`, `status_renders_stale_and_live_health`, `the_health_read_judges_no_lag_because_it_takes_no_chain_observation` |
+| Evidence usage and the last error render | `evidence_usage_and_last_error_read_back` |
+| The read takes shared participation and never the exclusive maintenance hold; an active maintenance operation refuses it | `the_status_read_takes_shared_participation_and_no_exclusive_maintenance_hold`, `status_takes_no_maintenance_hold_and_needs_no_rpc`, `an_exclusive_maintenance_operation_refuses_the_status_read` |
+| No endpoint is needed and no schema is written: an empty environment reads it, an unmigrated file refuses 69, a foreign file refuses | `status_takes_no_maintenance_hold_and_needs_no_rpc`, `status_refuses_an_unmigrated_database_with_ex_unavailable`, `status_refuses_a_foreign_file` |
+
+The behavior tests live in `foundation/degenbot-db/tests/updater_status.rs`; the console render and
+exit-code tests live in `shells/degenbot-cli-core/tests/database_arms.rs` over
+`shells/degenbot-cli-core/src/{database,report}.rs`. The operator reference (`docs/rust-cli.md`,
+`docs/cli/database.md`) states the same contract.
 
 ## Foreign surfaces
 
 `.ergo/`, `GLOSSARY.md`, and `docs/architecture/adr-105-*` are untouched by this audit. ADR-111,
-ADR-112, the ADR index, `docs/capabilities.md`, and the operator pages still state "M1.8n acceptance
-rehearsal and M2, pending"; flipping them is a PM step that requires M1 green, which the one
-uncovered requirement above currently prevents.
+ADR-112, the ADR index, `docs/capabilities.md`, and the operator pages now state the implemented
+status surface; they still read "M1.8n acceptance rehearsal and M2, pending", and flipping that to
+"M1 accepted" is M1.8n's step, not this audit's.

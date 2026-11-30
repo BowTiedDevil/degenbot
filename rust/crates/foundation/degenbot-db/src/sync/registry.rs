@@ -476,6 +476,27 @@ impl RunRegistry {
         self.load_record_on(conn, projection)
     }
 
+    /// Every current record in the registry, in projection-key order: the
+    /// whole-database half of the console's read-only status snapshot
+    /// (ADR-112 D11).
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::Db`] on a query or decode failure.
+    pub(crate) fn records_on(conn: &Connection) -> Result<Vec<RunRecord>, SyncError> {
+        let sql = format!(
+            "SELECT {REGISTRY_COLUMNS} FROM {} ORDER BY projection_key",
+            table::UPDATER_RUN_REGISTRY
+        );
+        let mut statement = conn.prepare(&sql)?;
+        let stored = statement.query_map([], StoredRow::decode)?;
+        let mut records = Vec::new();
+        for row in stored {
+            records.push(row?.into_record()?);
+        }
+        Ok(records)
+    }
+
     /// The `&Connection`-bound body behind the fixture lane's `load`: the same
     /// projection check and record read the read session's registry mirror and
     /// each updater handle's `run_record` run on their own connection.

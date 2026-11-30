@@ -1,6 +1,6 @@
 # ADR-112: The database interface is updater-aware — typed read policies, domain doors, and runtime fences
 
-**Status: accepted (milestone-one scope implemented through M1.8m — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, and M1.8m's raw production door closure; M1.8n acceptance rehearsal and M2, pending).**
+**Status: accepted (milestone-one scope implemented through M1.8q — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, and M1.8o-M1.8q's reset clear, console exits, and read-only status; M1.8n acceptance rehearsal and M2, pending).**
 (2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8m4 `X2ABG7`.) Extends
 [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) (updater-owned writes, read-only opens) and
 [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup), records the read and runtime
@@ -189,8 +189,8 @@ and maintenance reads and its guarded clear read through `aave_diagnostics` and
 `RunRegistry::acknowledge_updater` (M1.8l), as the strategy's token joins and ranking evidence read
 through the boot's one `TokenCatalog`, and the Python graph build, the settlement example's
 discovery enumeration, and the crawl's five-operation discovery source through
-`PoolChainReadSession` (M1.8m3). What remains is M1.8m (`G3X7HA`, raw production door
-retirement and the milestone-one close) and M1.8n (`KOYESD`, the acceptance rehearsal).
+`PoolChainReadSession` (M1.8m3). What remains is M1.8n (`KOYESD`, the acceptance rehearsal); M1.8m
+(`G3X7HA`) closed the raw production doors.
 Connection ownership is no longer on that list either: both runners write through their handle
 (see below). Continuous sync is **M2** work.
 
@@ -438,9 +438,30 @@ capture drift gates regenerate byte-identically).
 
 M1.8m closed the raw production doors. `DegenbotDb` hands no caller a connection any more: `lock` and `try_lock` are crate-private, `main_database_file` is the whole public identity surface, and every `_on_conn` SQL body in the always-compiled modules and in the write substrate is `pub(crate)`, reachable only through the typed doors that delegate to it. `RunRegistry`'s connection-bound operations (`load`, `start`, `record_status`, `heartbeat`, `stop`, `acknowledge`, `record_diagnostic`, `record_diagnostics`) move behind the `sql-ledger` lane, with `pub(crate)` bodies beside them, so the guarded clear's own composition, each updater handle's `run_record` and diagnostic door, and the read session's registry mirror still run the one body they always ran. The raw bodies with no caller at all are deleted (the asset-row and debt-refresh-context lookups, the whole-DB digest alias); `AssetRow` stays as typed in-memory vocabulary. The one raw surface left is the fixture lane: `FixtureDb` (`sql-ledger`, or this crate's own tests) owns the lock, the `try_lock` probe, and the `_on_conn` wrappers a fixture drives, and it shares its handle as an `Arc<DegenbotDb>` — safe exactly because that handle has no public connection door. The handle's typed boundary and the fixture exception are stated in the module documentation. Nothing else moves: no command output, refusal, exit code, RPC order, statement-ledger row, DB-dump byte, delta stream, or golden.
 
+M1.8o closed the reset half of D10: `degenbot aave reset` acknowledges the record that declares
+`aave reset` inside the transaction that purges and re-seeds the market, pinned to the version that
+clear produces, and writes no acknowledgement for a record declaring another clear, for a record
+that owes none, or for a market with no record. M1.8p made the D11 disposition table the console's
+only route to an exit code, so every run stop and every acquisition refusal reaches `0`/`75`/`64`/
+`69` through one site and a stopped market is never rendered as an advance.
+
+M1.8q added D11's remaining read surface: `degenbot database status` renders one read-only snapshot
+of every registered projection and every current run record through
+`degenbot_db::read_updater_status`. The capability takes no chain observation — so it issues no RPC
+and cannot judge the lag axis — and no exclusive maintenance hold: shared participation and the
+ordinary schema gate are taken before the file opens, then ONE query-only transaction reads
+`aave_v3_markets`, `exchanges`, and `updater_run_registry` (`RunRegistry::records_on`) with each
+scope's fence probe beside it. The projection row is authoritative for the cursor and for continuous
+eligibility, so `ContinuousEvidence` separates a stored claim from the observation that proves it: a
+`not_evaluated` projection, and a stored claim whose finalized height or time is missing, are never
+rendered eligible. Health is derived from the fence probe and the record's heartbeat alone, a
+projection whose row is gone is still reported so an intervention cannot hide, and the console folds
+the most severe outstanding disposition into D11's exit table — where a record whose declared clear
+is acknowledged at its current version no longer blocks.
+
 The maintenance fence and the eligibility/status machinery are live decisions, not pending work:
-fencing exists today, and `ContinuousResetRequired` is a reachable status today. Only continuous
-sync is outstanding.
+fencing exists today, `ContinuousResetRequired` is a reachable status today, and the console reads
+that status today. Only continuous sync is outstanding.
 
 ## Context
 

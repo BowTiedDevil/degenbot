@@ -177,6 +177,10 @@ pub enum DatabaseSub {
     },
     /// Inspect the database schema state (read-only; never writes).
     Inspect,
+    /// Report every registered projection's updater run record, cursor,
+    /// continuous eligibility, and fence health (read-only, no RPC, no
+    /// maintenance hold; ADR-112 D11).
+    Status,
     /// Acknowledge a blocked updater run record so the next acquisition is
     /// admitted (ADR-112 D10). Never an automatic takeover: stop the old
     /// process first.
@@ -820,6 +824,7 @@ fn database(command: &DatabaseSub) -> DatabaseCommand {
             force: *force,
         },
         DatabaseSub::Inspect => DatabaseCommand::Inspect,
+        DatabaseSub::Status => DatabaseCommand::Status,
         DatabaseSub::ClearUpdater { projection, reason } => DatabaseCommand::ClearUpdater {
             projection: projection.clone(),
             reason: reason.clone(),

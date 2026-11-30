@@ -134,6 +134,11 @@ pub mod table {
     /// One current run record per projection scope (ADR-112 D6).
     pub const UPDATER_RUN_REGISTRY: &str = "updater_run_registry";
 
+    /// The Aave market projection rows: one per registered market, carrying the
+    /// cursor triple and the continuous-eligibility columns the status read
+    /// reports (ADR-111 D3, ADR-112 D8).
+    pub const AAVE_V3_MARKETS: &str = "aave_v3_markets";
+
     /// The subclass table names the schema admits: every V2/V3 species plus
     /// the declared-but-unsupported LFJ binned family (`lfj_pools`). The
     /// species manifest ([`crate::species`]) validates every non-V4 `table`
