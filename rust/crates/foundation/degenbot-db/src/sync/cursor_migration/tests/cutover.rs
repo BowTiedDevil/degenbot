@@ -269,12 +269,16 @@ fn legacy_projection_state(conn: &Connection) -> String {
 
 /// The complete live table set a cutover leaves behind, spelled out so the assertion is
 /// a schema statement rather than a subtraction of the retired names.
-const LIVE_TABLES: [&str; 31] = [
+const LIVE_TABLES: [&str; 35] = [
     "_degenbot_db_schema_version",
     "aave_gho_tokens",
     "aave_v3_asset_configs",
     "aave_v3_assets",
     "aave_v3_collateral_positions",
+    "aave_v3_continuous_checkpoints",
+    "aave_v3_continuous_cursor",
+    "aave_v3_continuous_deltas",
+    "aave_v3_continuous_frames",
     "aave_v3_contracts",
     "aave_v3_debt_positions",
     "aave_v3_emode_categories",

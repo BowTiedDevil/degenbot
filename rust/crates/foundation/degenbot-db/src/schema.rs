@@ -11,7 +11,14 @@
 /// (a `cargo add degenbot-db` consumer's own empty file). A legacy DB carrying
 /// the `alembic_version` marker table is never touched by this — see
 /// [`crate::migrate::ensure_schema`].
-pub const SCHEMA_HEAD: &str = include_str!("schema_head.sql");
+///
+/// The continuous-evidence relations live in their own DDL file so the head and
+/// the v12 migration step (`MigrationStep` 12) share one source: a fresh file
+/// and an upgraded v11 file cannot state different tables.
+pub const SCHEMA_HEAD: &str = concat!(
+    include_str!("schema_head.sql"),
+    include_str!("continuous_evidence.sql")
+);
 
 /// The private Rust-owned schema-version stamp, written to
 /// `_degenbot_db_schema_version` on the fresh-standalone, cutover, and heal
@@ -36,7 +43,7 @@ pub const SCHEMA_HEAD: &str = include_str!("schema_head.sql");
 /// this constant refuses [`crate::error::DbError::MigrationRequired`], and a
 /// binary older than the DB refuses
 /// [`crate::error::DbError::SchemaAhead`], each writing nothing.
-pub const RUST_SCHEMA_VERSION: u32 = 11;
+pub const RUST_SCHEMA_VERSION: u32 = 12;
 
 /// Name of the private Rust-owned schema stamp table.
 pub const SCHEMA_VERSION_TABLE: &str = "_degenbot_db_schema_version";
@@ -138,6 +145,22 @@ pub mod table {
     /// cursor triple and the continuous-eligibility columns the status read
     /// reports (ADR-111 D3, ADR-112 D8).
     pub const AAVE_V3_MARKETS: &str = "aave_v3_markets";
+
+    /// The continuous sync branch cursor: one exact terminal (height, hash)
+    /// pair per Aave market (ADR-111 D5/D7).
+    pub const AAVE_V3_CONTINUOUS_CURSOR: &str = "aave_v3_continuous_cursor";
+
+    /// The continuous sync block frames: one market-scoped terminal and parent
+    /// identity per committed unfinalized block (ADR-111 D5).
+    pub const AAVE_V3_CONTINUOUS_FRAMES: &str = "aave_v3_continuous_frames";
+
+    /// The canonical deltas a frame owns, keyed by their per-frame sequence
+    /// (ADR-111 D5).
+    pub const AAVE_V3_CONTINUOUS_DELTAS: &str = "aave_v3_continuous_deltas";
+
+    /// The baseline checkpoints the recovery base and the reaper select from
+    /// (ADR-111 D5/D6).
+    pub const AAVE_V3_CONTINUOUS_CHECKPOINTS: &str = "aave_v3_continuous_checkpoints";
 
     /// The subclass table names the schema admits: every V2/V3 species plus
     /// the declared-but-unsupported LFJ binned family (`lfj_pools`). The

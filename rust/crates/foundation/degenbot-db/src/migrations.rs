@@ -195,6 +195,11 @@ pub const RUST_MIGRATIONS: &[MigrationStep] = &[
         name: "retire_projection_persistence",
         body: MigrationBody::CursorCutover,
     },
+    MigrationStep {
+        version: 12,
+        name: "continuous_evidence",
+        body: MigrationBody::Sql(include_str!("continuous_evidence.sql")),
+    },
 ];
 
 /// The v4 → v5 step: the per-market relational Projection checkpoint — the exact
@@ -1164,6 +1169,14 @@ mod tests {
         .unwrap()
     }
 
+    /// The continuous-evidence relations a genuine v11 file does not carry: the
+    /// v12 step creates them, so the fixture drops the head's copies.
+    const CONTINUOUS_EVIDENCE_DROP: &str = "\
+DROP TABLE IF EXISTS aave_v3_continuous_deltas;
+DROP TABLE IF EXISTS aave_v3_continuous_frames;
+DROP TABLE IF EXISTS aave_v3_continuous_cursor;
+DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
+
     fn table_names(conn: &Connection) -> Vec<String> {
         let mut statement = conn
             .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
@@ -1183,7 +1196,7 @@ mod tests {
         let fresh = Connection::open(&fresh_path).unwrap();
         let head_tables = table_names(&fresh);
 
-        let fixtures: [(u32, &[&str]); 5] = [
+        let fixtures: [(u32, &[&str]); 6] = [
             (3, &[]),
             (4, &[PROJECTION_PERSISTENCE_DDL]),
             (5, &[PROJECTION_PERSISTENCE_DDL, PROJECTION_CHECKPOINTS_DDL]),
@@ -1197,14 +1210,18 @@ mod tests {
                 ],
             ),
             (10, &[]),
+            (11, &[]),
         ];
         for (stamp, legacy) in fixtures {
             let path = dir.path().join(format!("v{stamp}.db"));
             old_version_file(&path, stamp, legacy);
-            if legacy.is_empty() {
-                let conn = Connection::open(&path).unwrap();
+            let conn = Connection::open(&path).unwrap();
+            if stamp == 11 {
+                conn.execute_batch(CONTINUOUS_EVIDENCE_DROP).unwrap();
+            } else if legacy.is_empty() {
                 install_legacy_projection_schema(&conn).unwrap();
             }
+            drop(conn);
             assert_eq!(
                 upgrade_database(&MaintenanceGuard::acquire(&path).unwrap()).unwrap(),
                 UpgradeOutcome::Migrated {

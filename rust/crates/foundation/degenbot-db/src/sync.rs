@@ -59,8 +59,10 @@ pub use backfill::{
     AaveSeedUserRow, ReserveIdentity,
 };
 pub use continuous::{
-    CanonicalRound, ContinuousDriver, DriverError, ObservationRound, RoundOutcome, RoundRefusal,
-    StartingWriter, StopOutcome, WriterError, FINALIZED_UNSUPPORTED_STRIKES, RETRY_DELAY_MS,
+    BlockFrame, BranchCursor, CanonicalDeltaEncoding, CanonicalRound, CheckpointMetadata,
+    CheckpointRecord, ContinuousDriver, DeltaSequence, DriverError, EvidenceError,
+    ObservationRound, RoundOutcome, RoundRefusal, StartingWriter, StopOutcome, WriterError,
+    FINALIZED_UNSUPPORTED_STRIKES, RETRY_DELAY_MS,
 };
 pub use error::{ChunkRefusal, CursorMove, SyncError};
 pub use fence::{

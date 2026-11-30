@@ -14,6 +14,12 @@
 //! so a transport failure cannot be mistaken for a chain that cannot serve
 //! finality.
 //!
+//! [`evidence`] holds the typed recovery-evidence identities the continuous
+//! chunk commit and the reaper write and read: one market's branch cursor, its
+//! block frames, a frame's opaque versioned delta encodings, and its baseline
+//! checkpoints. Those values validate structural facts only; relational
+//! coverage and commit atomicity belong to the commit itself.
+//!
 //! Two rules pin the outcomes. A canonical round places the run by lag against
 //! [`LAG_THRESHOLD_BLOCKS`]; every round that is not finalized-unsupported
 //! clears the strike count, so only immediately consecutive finalized-unsupported
@@ -29,10 +35,15 @@ use crate::sync::identity::RunId;
 use crate::sync::lifecycle::{Lifecycle, Machine, StopReason, TerminalDisposition};
 use crate::sync::registry::LAG_THRESHOLD_BLOCKS;
 
+mod evidence;
 #[cfg(test)]
 mod tests;
 mod writer;
 
+pub use evidence::{
+    BlockFrame, BranchCursor, CanonicalDeltaEncoding, CheckpointMetadata, CheckpointRecord,
+    DeltaSequence, EvidenceError,
+};
 pub use writer::{StartingWriter, WriterError};
 
 /// How long a paused run waits before it retries its observation round: one
