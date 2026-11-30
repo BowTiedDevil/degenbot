@@ -27,7 +27,7 @@ Start with {doc}`getting-started` — or open {doc}`adr/README` if you want the 
 
 **Operations** — {doc}`logging` (log registry, Python-logging forwarding), {doc}`failure-policy` (reaction taxonomy for runtime failures), {doc}`execution-strategy` (strategy configuration), {doc}`execution-adapters` (plugging in your own execution contract), {doc}`telemetry-latency-playbook` (pump/solve latency from Jaeger & Prometheus), {doc}`llvm-release-ci` (the LLVM 23 toolchain the shipped extension and the umbrella crate link).
 
-**Reference** — the catalogs and rules the repo runs on: {doc}`capabilities` (every capability’s Rust home, Python name, door items, and consumer probe), {doc}`rust-config-keys` (the generated operator key table), {doc}`comments` (comment hygiene and the first-home test), {doc}`gates` (the gate registry, section by section), {doc}`rust-cli` (the one `degenbot` console), {doc}`config-migration` (schema cutover history).
+**Reference** — the catalogs and rules the repo runs on: {doc}`capabilities` (every capability’s Rust home, Python name, door items, and consumer probe), {doc}`rust-config-keys` (the generated operator key table), {doc}`comments` (comment hygiene and the first-home test), {doc}`gates` (the gate registry, section by section), {doc}`rust-cli` (the one `degenbot` console), {doc}`config-migration` (schema cutover history), {doc}`updater-durability-acceptance` (every milestone-one acceptance clause and its executable evidence).
 
 **Working notes & benchmarks** — lab reports and perf decisions: {doc}`cache-lab-report`, {doc}`rayon-parallelism-lab`, {doc}`mimalloc-purge-delay-decision`, {doc}`detached-solve-cycle-decision`, {doc}`gas-estimation` (the measured per-op gas decomposition behind the pre-sim admission floor).
 
@@ -88,6 +88,7 @@ comments
 gates
 rust-cli
 config-migration
+updater-durability-acceptance
 ```
 
 ```{toctree}

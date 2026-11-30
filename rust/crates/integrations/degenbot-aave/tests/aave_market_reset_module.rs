@@ -11,6 +11,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::time::Instant;
 
 use degenbot_aave::updater::{MarketResetFacts, RunError};
 use degenbot_aave::{reset_aave_market, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK};
@@ -483,6 +484,109 @@ fn a_reset_excludes_participants_under_the_global_fence_and_releases_it() {
     let run = ProjectionWriterGuard::acquire(path, std::slice::from_ref(&projection)).unwrap();
     drop(run);
     MaintenanceGuard::acquire(path).unwrap();
+}
+
+/// The per-relation census a reset moves, read back from the database itself so
+/// the measured cost is the purge's own row count rather than a fixture claim.
+fn node_counts(db: &FixtureDatabase) -> Vec<(String, i64)> {
+    let conn = db.lock();
+    [
+        "aave_v3_markets",
+        "aave_v3_contracts",
+        "aave_v3_assets",
+        "aave_v3_users",
+        "aave_v3_collateral_positions",
+        "aave_v3_debt_positions",
+        "aave_gho_tokens",
+    ]
+    .iter()
+    .map(|table| {
+        let count: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        ((*table).to_string(), count)
+    })
+    .collect()
+}
+
+/// The two reset paths section 11.1 asks to cost: a migrated Unknown-origin market
+/// (state that cannot be trusted, so no run may start) and a Forward cursor above
+/// the finalized watermark (immediate continuous startup needs a reset). Both run
+/// the same purge + cold-boot reseed, and both pay a full re-backfill from the
+/// deployment block, so the rehearsal measures one arm against the other.
+#[test]
+#[expect(clippy::print_stderr)]
+fn the_unknown_and_above_f0_resets_report_their_measured_cost() {
+    let bootstrap = ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK;
+    let re_backfill_span = u64::try_from(WARM_CURSOR - bootstrap).unwrap();
+
+    for (arm, origin) in [("unknown", "unknown"), ("above_f0", "forward")] {
+        let (db, market_id) = populated();
+        {
+            let conn = db.lock();
+            if origin == "unknown" {
+                conn.execute(
+                    "UPDATE aave_v3_markets SET last_update_block = NULL, \
+                     last_update_block_hash = NULL, cursor_origin = 'unknown' WHERE id = ?1",
+                    params![market_id],
+                )
+                .unwrap();
+            } else {
+                conn.execute(
+                    "UPDATE aave_v3_markets SET cursor_origin = 'forward', \
+                     continuous_eligibility = 'continuous_reset_required', \
+                     continuous_observed_finalized = ?2 WHERE id = ?1",
+                    params![market_id, WARM_CURSOR - 5],
+                )
+                .unwrap();
+            }
+        }
+        let before = node_counts(&db);
+
+        let transport = activation_cassette(MARKET_NAME);
+        let provider = transport.as_alloy_provider();
+        let started = Instant::now();
+        let facts = reset(&db, market_id, &provider);
+        let elapsed = started.elapsed();
+        let after = node_counts(&db);
+
+        assert!(facts.market_activated && facts.contract_row_present);
+        assert_eq!(
+            facts.last_update_block,
+            Some(u64::try_from(bootstrap).unwrap()),
+            "{arm}: the reset leaves the usable cold-boot cursor"
+        );
+        assert_eq!(
+            after
+                .iter()
+                .find(|(table, _)| table == "aave_v3_users")
+                .map(|(_, count)| *count),
+            Some(0),
+            "{arm}: the purge removed the populated user graph"
+        );
+        assert_eq!(
+            after
+                .iter()
+                .find(|(table, _)| table == "aave_v3_collateral_positions")
+                .map(|(_, count)| *count),
+            Some(0),
+            "{arm}: the purge removed the collateral positions"
+        );
+        assert_eq!(
+            before
+                .iter()
+                .find(|(table, _)| table == "aave_v3_users")
+                .map(|(_, count)| *count),
+            Some(1),
+            "{arm}: the fixture really carried a populated graph"
+        );
+
+        eprintln!(
+            "reset cost ({arm} origin): {elapsed:?} for purge + cold-boot reseed, re-backfill span {re_backfill_span} blocks from block {bootstrap}; rows before {before:?}, after {after:?}"
+        );
+    }
 }
 
 #[test]

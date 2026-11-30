@@ -1,0 +1,239 @@
+# Milestone-one acceptance evidence map
+
+**Status: audited, NOT accepted.** This document maps every requirement of the updater
+durability plan's acceptance section (plan source: `.scratch/updater-durability-plan.md`, section
+11.1) to the executable evidence that proves it, at
+the tree of commit `f420180b3` plus the M1.8n rehearsals listed below. Three section-11.1
+requirements have **no implementation at all** and are recorded, with their evidence of absence, in
+[Uncovered requirements](#uncovered-requirements). Until they land, ADR-111 and ADR-112 keep their
+"M1.8n acceptance rehearsal ... pending" status line and this document must not be read as a
+milestone-one signoff.
+
+Reproduce every row with the recipe it names; the gate ledger at the end records this audit's own
+run.
+
+## How to run the evidence
+
+```bash
+just test                                     # default gate: Rust lint, nextest workspace, pytest, consumer probes
+just test-rust                                # cargo workspace suite + compile-fail doc-tests + release leg
+just test-rust-nextest -p degenbot-db         # the registry, fence, cursor, chunk rehearsals
+just test-rust-nextest -p degenbot-aave       # the forward driver, reset, cassette replays
+just test-rust-nextest -p degenbot-pool-updater
+just test-rust-nextest -p degenbot-cli-core   # console arms, exit codes, guarded clear
+just check-rust-binding-no-default
+just test-rust-binding-no-default             # the no-domain shape EXECUTED, not merely compiled
+just pre-push                                 # whole-tree lint contract + affected-package tests
+```
+
+Rust test paths below are relative to `rust/crates/`; Python paths are repository-relative.
+
+## Clause map
+
+| Section 11.1 requirement | Evidence | Where |
+|---|---|---|
+| Backfill writes zero journal/checkpoint/global-anchor evidence | The recovery-evidence relations do not exist in the head: `the_fresh_head_carries_the_cursor_state_and_no_projection_persistence`, `upgrading_a_genuine_v8_file_replays_every_step_and_admits_its_first_run` (tables equal the fresh head), and the migration registry's v11 step drops them. A write is not merely untested: `BackfillWriter` has no `journal()`/`checkpoint()` door, which the compile-fail doctests below pin. | `foundation/degenbot-db/tests/schema_v10.rs`, `foundation/degenbot-db/src/migrations.rs`, `foundation/degenbot-db/src/sync/backfill.rs` |
+| One-hash detect-and-reset contract is explicit in operator docs | The terminal resume anchor as the detector, and "a market whose progress cannot be proved becomes Unknown, which requires an explicit reset", are stated in the migration contract; the stop-participants procedure and the ModeMismatch/reset choice are stated with it. | `docs/architecture/updater-durability-migration.md` ("Contract summary", "Preconditions", steps 1-3) |
+| Backfill target rules: ColdBoot bootstrap | `a_two_chunk_cold_boot_run_commits_only_the_range_end_triple_and_its_mirror`, `a_fresh_activation_is_a_cold_boot_the_live_run_advances`, `a_cold_boot_scope_begins_at_block_one` (pool) | `integrations/degenbot-aave/src/updater/run/backfill/tests.rs`, `foundation/degenbot-pool-updater/tests/forward_backfill_driver.rs` |
+| ... Forward per-market Aave and per-exchange pool AlreadyAdvanced coverage | `a_forward_cursor_resumes_at_the_stored_terminal`, `an_already_advanced_target_acquires_no_chunk_evidence`, `a_forward_scope_resumes_at_its_marker_plus_one`, `an_all_covered_run_is_a_clean_no_op_that_reads_nothing`, `a_partially_covered_run_selects_only_the_unprocessed_exchange` | aave `run/backfill/tests.rs`; pool `forward_backfill_driver.rs` |
+| ... no-op / forward / below-target handling / ceiling refusal | `an_already_advanced_target_acquires_no_chunk_evidence`, `a_target_above_the_fresh_ceiling_is_refused`, `a_numeric_target_is_exact_and_stays_exact_below_the_ceiling`, `a_target_above_the_fresh_ceiling_is_refused_and_moves_nothing`, `a_repeated_above_ceiling_request_proceeds_once_finality_admits_it` (both families) | aave `run/backfill/tests.rs`; pool `forward_backfill_driver.rs`; `foundation/degenbot-rpc/src/block_target.rs` |
+| ... Aave Unknown reset | `an_unknown_origin_requires_a_reset`, `a_noncanonical_stored_cursor_requires_a_reset`, `a_reset_leaves_a_usable_cold_boot_triple`, `a_malformed_marker_fails_closed_as_a_reset` (pool) | same suites |
+| ... Continuous ModeMismatch | `a_continuous_origin_is_a_mode_mismatch_that_never_resets`; `a_backfill_run_refuses_the_continuous_lifecycle` | aave `run/backfill/tests.rs`; `foundation/degenbot-db/tests/sync_registry.rs` |
+| ... finalized-tag unavailability | `a_finalized_tag_the_node_cannot_answer_is_typed_unsupported`, `a_null_finalized_observation_is_a_failed_observation`; pool `an_unsupported_finalized_tag_is_a_typed_refusal_with_a_diagnostic`, `a_null_finalized_answer_is_a_failed_observation_every_scope_records`; `finalized_support_failures_are_typed_unsupported`, `the_default_target_never_falls_back_when_finalized_is_unavailable` | aave/pool driver suites; `foundation/degenbot-rpc/src/block_target.rs` |
+| ... migrated anchors, startup anchor mismatch, mid-run parent-hash mismatch | `a_forward_cursor_resumes_at_the_stored_terminal` (startup resumes only from the stored terminal hash), `a_chunk_that_does_not_build_on_the_stored_hash_is_refused`, `a_height_gap_with_the_matching_parent_hash_is_refused`, `a_zero_stored_forward_hash_is_malformed`; linked-range-end classification in `a_linked_range_end_keeps_the_range_end_past_the_markets_last_event` | aave `run/backfill/tests.rs`; `foundation/degenbot-db/src/sync/backfill/tests.rs`; `foundation/degenbot-db/src/sync/cursor_migration/tests.rs` |
+| ... every migration branch: linked range-end, event-position rewind+reprocess, ambiguous/cross-branch Unknown | `a_linked_range_end_keeps_the_range_end_past_the_markets_last_event`, `a_range_end_at_the_event_position_is_forward`, `an_unprovable_range_end_rewinds_to_the_exact_event_position`, `an_ambiguous_range_end_anchor_rewinds_to_the_exact_event_position`, `a_range_end_anchored_on_another_chain_rewinds_to_the_exact_event_position`, `a_cross_branch_parent_link_is_unknown`, `a_missing_exact_anchor_is_unknown`, `a_contradicting_exact_anchor_is_unknown`, `a_numeric_claim_without_an_exact_cursor_is_unknown`, `malformed_identities_are_unknown` | `foundation/degenbot-db/src/sync/cursor_migration/tests.rs` |
+| Asset stamps never exceed the new cursor | `asset_stamps_at_or_below_the_new_cursor_are_forward`, `an_asset_stamp_above_the_new_cursor_is_unknown` (the over-stamp is refused as Unknown, never carried forward), `an_empty_market_cold_boots_without_normalizing_its_asset_stamps` | `foundation/degenbot-db/src/sync/cursor_migration/tests.rs` |
+| Aave Forward/Unknown cursor without an anchor refuses; ColdBoot and pool Forward proceed | `a_forward_claim_without_its_terminal_hash_is_refused`, `a_chunk_that_does_not_advance_is_refused`, `a_forward_cursor_resumes_at_the_stored_terminal`; pool `a_forward_scope_resumes_at_its_marker_plus_one`, `a_malformed_marker_fails_closed_as_a_reset` | `foundation/degenbot-db/src/sync/backfill/tests.rs`; aave/pool driver suites |
+| New BackfillChunkTx reproduces captured old-pipeline delta streams and natural-key digests; cross-chunking comparisons stay green | `the_update_cassette_matches_its_committed_oracle_through_the_forward_driver`, `the_config_cassette_...`, `the_first_mint_cassette_...`, `the_synthetic_two_refresh_fixture_...` (raw one-chunk stream vs the committed delta-stream golden, then natural-key digests), `every_named_fixture_has_a_committed_natural_key_oracle`, plus the several-granularity and reopened arms in the same file; committed oracles under `tests/fixtures/aave_projection/*.natural-key.json`; mutation probes `a_forward_arm_delta_mutation_is_detected_at_its_source_position`, `a_forward_arm_relational_mutation_moves_its_natural_digest` | `integrations/degenbot-aave/tests/aave_projection_equivalence.rs`; `tests/fixtures/aave_projection/` |
+| Every production read uses the typed DB interface; raw doors absent by API deletion | The doors are gone from the crate's public surface, and the escape shapes are compile-fail: `connection(writer)`, `connection(handle)`, `lock(handle)`, `execute(handle)`, `raw(held)`, `raw(writer)`, `transaction(handle)`, `mint()`/`roll()`/`escape()` on every transaction typestate. No absence-only test exists, by ADR-087. | `foundation/degenbot-db/src/{sync/backfill,sync/pool_backfill,aave_updater,pool_updater,aave_diagnostics,aave_lifecycle,held_read,metadata,read_session}.rs`, `src/read_session/aave.rs` |
+| Named compile-fail doctests: forged policy markers, Observe used as Current, FinalizedAt forgery, reader writes, backfill/catch-up recovery calls, following-phase catch_up, unfenced/stale-writer commits, maintenance/clear without its guard | 54 `compile_fail` snippets, executed by `just test-rust`'s doc-test leg. Named proofs: `forged()` (FinalizedAt forgery), `admitted_status(session: &ReadSession<'_, Observe>)` and `admitted_proof(...)` (Observe used as Current), `connection`/`commit`/`raw` on readers, `journal()`/`checkpoint()`/`apply_alone()` (backfill recovery calls), `compact_without_the_hold`/`cutover_without_the_hold`/`heal_without_the_hold`/`upgrade_without_the_hold`/`clear_without_the_maintenance_hold` (maintenance and clear without the guard), `connection(writer)`/`mint()` (unfenced or unminted commits). | `foundation/degenbot-db/src/**`; gate `just test-rust` |
+| Following-phase `catch_up` | **Vacuous in M1:** no `catch_up` API exists (continuous startup is M2.3). There is no method to forbid, and an absence-only doctest would be a retirement tripwire. | — |
+| Runtime read tests: typed evidence, CursorAdvanced between peek/prove, noncanonical evidence, ObservationStale for evidence older than 30 s | `finality_evidence_binds_the_peek_the_observation_and_the_canonical_hash`, `a_cursor_advanced_between_the_peek_and_the_proof_refuses`, `a_same_height_noncanonical_cursor_hash_refuses`, `evidence_older_than_the_thirty_second_bound_refuses_with_the_observed_status`, `provider_facts_mint_a_fresh_observation_and_refuse_unusable_ones`, `no_provider_call_runs_inside_a_read_transaction`, `the_stored_origin_refusal_wins_over_missing_or_malformed_terminal_evidence` | `foundation/degenbot-db/src/read_session/tests/finalized.rs` |
+| A Failed run blocks automatic restart until its declared clear, for every InterventionRequired outcome | `an_intervention_required_record_blocks_acquisition_until_its_pinned_clear`, `an_acknowledgement_is_invalidated_by_the_next_record_write`, `every_stop_reason_round_trips_with_its_disposition`, and the typed table `StopReason::disposition()` | `foundation/degenbot-db/tests/sync_registry.rs`; `foundation/degenbot-db/src/sync/lifecycle.rs` |
+| Clean 0 / retryable 75 / OperatorActionRequired 64 / InterventionRequired 69 exits, exposed by `database status` | **Uncovered.** The disposition table exists, but the console maps only `RecordChanged` (75), `MigrationRequired` (69), `TargetAboveAllowedCeiling` (64), and `BootRefused` (78); a stopped run reports success, and acquisition refusals exit 1. No `database status` command exists. See [Uncovered requirements](#uncovered-requirements). | `foundation/degenbot-db/src/sync/lifecycle.rs`; `shells/degenbot-cli-core/src/error.rs` |
+| StaleWriter makes no terminal write; the successor row carries predecessor evidence | `a_superseded_writer_is_refused_and_writes_nothing`, `status_and_stop_compare_the_run_identity_and_advance_the_version` | `foundation/degenbot-db/tests/sync_registry.rs` |
+| ResetRequired does not auto-restart; **Aave reset performs its clear**; ContinuousResetRequired stays retryable after finality advances | `an_unknown_origin_requires_a_reset` (refusal, no chunk), `a_reset_leaves_a_usable_cold_boot_triple`, `reset_reports_read_back_facts_and_seeds_the_cold_boot_substrate`, and `ContinuousResetRequired`'s disposition is Retryable. **The clear itself is missing:** `StopReason::ResetRequired` declares `DeclaredClear::AaveReset`, but no reset path writes the acknowledgement — see [U3](#u3--aave-reset-never-writes-the-acknowledgement-it-declares). | aave `run/backfill/tests.rs`, `tests/aave_market_reset_module.rs`; `foundation/degenbot-db/src/sync/{lifecycle,registry}.rs` |
+| Same-scope writers refuse overlap; disjoint projections commit concurrently | `a_scope_another_process_holds_is_refused_by_projection_and_path`, `disjoint_scopes_are_held_concurrently_across_processes`, `a_blocked_multi_scope_acquisition_holds_nothing`, `scopes_are_acquired_in_sorted_order_once_each`; `a_held_scope_fence_refuses_a_second_writer_and_admits_it_when_released` | `foundation/degenbot-db/tests/sync_fences.rs`; `foundation/degenbot-pool-updater/tests/no_duplicate_writer_contract.rs` |
+| RunOwned/Diagnostic ack through clear-updater: writes `clear_ack`, permits post-clear acquisition, invalidates on every later write, preserves old-epoch StaleWriter refusal | `clear_updater_acknowledges_an_intact_fence_record`, `an_acknowledgement_is_invalidated_by_the_next_record_write`, `an_acknowledgement_pinned_to_a_stale_version_is_refused`, `a_superseded_writer_is_refused_and_writes_nothing`, `clear_updater_acknowledges_a_diagnostic_record` | `shells/degenbot-cli-core/tests/database_arms.rs`; `foundation/degenbot-db/tests/sync_registry.rs` |
+| Ack then a new preview failure refuses ClearRequired again; aave reset writes a matching ColdBoot ack and permits the next acquisition | The re-block half is covered: `an_intervention_required_record_blocks_acquisition_until_its_pinned_clear` (the pinned ack is version-bound, so a later write re-blocks), `an_acknowledgement_is_invalidated_by_the_next_record_write`. The reset half is **uncovered** — `clear_updater` refuses such a record (`clear_updater_refuses_an_aave_reset_record`) and nothing writes the `AaveReset` acknowledgement — see [U3](#u3--aave-reset-never-writes-the-acknowledgement-it-declares). | `foundation/degenbot-db/tests/sync_registry.rs`; `shells/degenbot-cli-core/tests/database_arms.rs` |
+| RunOwned -> Diagnostic -> successor preserves RunId and Diagnostic origin | `a_diagnostic_record_carries_the_predecessor_and_no_epoch`, `a_preview_refusal_records_a_run_less_diagnostic`, `a_diagnostic_never_replaces_an_active_run` | `foundation/degenbot-db/tests/sync_registry.rs`; aave `run/backfill/tests.rs` |
+| All-eligible multi-scope preview takes zero PreviewGuards and cannot return MarketHeld/RecordChanged from the preview phase | `a_preview_guard_excludes_a_writer_and_takes_the_sorted_scopes`, `a_blocked_multi_scope_acquisition_holds_nothing`; the preview phase is a read session plus `PreviewGuard` only after the all-eligible check (`a_preview_guard_from_another_database_is_refused`) | `foundation/degenbot-db/tests/sync_fences.rs`, `tests/sync_registry.rs` |
+| Multi-scope preview busy/revalidation failure leaves no partial diagnostic writes; revalidation failure returns RecordChanged (75) | `a_diagnostic_batch_writes_all_scopes_or_none`, `a_diagnostic_batch_refuses_a_batch_holding_one_active_scope`, `a_stale_predecessor_version_writes_no_diagnostic`; `a_changed_record_is_the_one_retryable_refusal` (75) | `foundation/degenbot-db/tests/sync_registry.rs`; `shells/degenbot-cli-core/src/error.rs` |
+| Multi-process: metadata-only bot writes, tracked held reads, writer-fence death detection, probe/acquire, probe/probe, probe/preview, 250 ms bounded retry | `a_metadata_write_lands_beside_a_frozen_held_read`, `a_metadata_write_never_advances_another_process_s_frozen_cut`, `held_read_transaction_freezes_view_across_concurrent_writer_commits`, `a_sigkilled_holder_releases_its_flock_and_keeps_the_file`, `a_live_writer_in_another_process_admits_require_current`, `a_short_hold_is_waited_out_within_the_bounded_retry`, `a_hold_past_the_bound_is_refused_as_market_held`, `a_preview_guard_excludes_a_writer_and_takes_the_sorted_scopes` | `foundation/degenbot-db/tests/{metadata_writer,sync_fences,wal_snapshot_isolation}.rs`, `src/read_session/tests/multiprocess.rs`, `src/held_read/tests.rs` |
+| Held-file deletion FenceCompromised; missing-file Compromised health; guarded clear after process stop; old-epoch StaleWriter refusal after clear (with post-clear heartbeat) | `a_missing_active_fence_is_detected_not_silently_recreated`, `health_is_derived_from_the_fence_heartbeat_and_lag`, `clear_updater_recreates_a_missing_fence_after_the_failure_is_acknowledged`, `a_fence_replacement_during_the_apply_rolls_back_every_write`, `a_superseded_writer_is_refused_and_writes_nothing` | `foundation/degenbot-db/tests/{sync_fences,sync_registry}.rs`, `src/sync/backfill/tests.rs`, `shells/degenbot-cli-core/tests/database_arms.rs` |
+| Clear recreates missing locks, re-records foreign inode identity, acknowledges intact-fence failures as separate cases | `clear_updater_recreates_a_missing_fence_after_the_failure_is_acknowledged`, `clear_updater_records_a_foreign_inode_without_replacing_the_file`, `clear_updater_acknowledges_an_intact_fence_record` | `shells/degenbot-cli-core/tests/database_arms.rs` |
+| Multi-exchange CAS: only when every expected parent matches; one moved exchange rolls back the chunk; four consecutive moved retries end Stopped with CursorMoved | `the_chunk_commit_refuses_a_moved_marker_and_preserves_the_apply_refusal`, `an_apply_failure_rolls_back_every_exchange_and_registry_mirror`, `a_divergent_chunk_rolls_back_every_cursor_and_a_clean_retry_matches_the_golden`, `an_apply_that_moves_the_record_rolls_back_and_records_the_failure`; `SyncError::CursorMoved` → `StopReason::CursorMoved` in the driver | `foundation/degenbot-pool-updater/tests/{chunk_atomicity_contract,forward_backfill_driver}.rs`, `src/{run,backfill}.rs`, `foundation/degenbot-db/src/sync/pool_backfill/tests.rs` |
+| Aave backfill conflict is ResetRequired only for a noncanonical stored parent; continuous conflict recovers only for a noncanonical cursor and never rewinds a canonical foreign cursor | `a_noncanonical_stored_cursor_requires_a_reset`, `a_forward_cursor_resumes_at_the_stored_terminal`, `a_continuous_origin_is_a_mode_mismatch_that_never_resets` (M2 supplies the continuous recovery arm) | aave `run/backfill/tests.rs` |
+| Fence replacement while held returns Failed/FenceCompromised; heartbeat age alone never permits takeover or maintenance/backup participation | `a_replaced_fence_rolls_back_every_write`, `a_fence_replacement_during_the_apply_rolls_back_every_write`, `health_is_derived_from_the_fence_heartbeat_and_lag` (age is health, not authority), `maintenance_and_participants_exclude_each_other`, `a_sigkilled_holder_releases_its_flock_and_keeps_the_file` | `foundation/degenbot-db/src/sync/backfill/tests.rs`, `tests/{sync_fences,metadata_writer}.rs` |
+| Every permanent post-acquisition refusal has a Stopped+last-error outcome; transient observation failures follow their bounded retry policy | `chunk_refusals_map_to_their_own_stop_reasons`, `a_successful_run_whose_terminal_write_fails_is_not_a_success`, `a_typed_apply_refusal_keeps_its_own_error_and_rolls_the_chunk_back`; pool `a_refused_apply_rolls_every_row_back_and_records_the_failure`; bounded transport retry in `provider_lifecycle_contract.rs` | aave `run/backfill/tests.rs`; `foundation/degenbot-db/src/sync/backfill/tests.rs`; `foundation/degenbot-pool-updater/tests/` |
+| RequireCurrent fails closed with NoStatus in M1; no unsatisfiable Aave strategy gate activated; pool strategies keep Observe + live feed | `requiring_current_still_fails_closed_while_a_set_observes_the_scope`, `requiring_current_on_an_aave_market_scope_fails_closed`; the strategy admission path constructs Observe sessions and reads the live feed (no RequireCurrent admission exists in `degenbot-strategy`/`degenbot-bot`) | `foundation/degenbot-db/src/read_session/tests/aggregates.rs`; `engine/degenbot-bot`, `engine/degenbot-strategy` |
+| Python DB functions/classes and `degenbot.db` wrappers use the new capabilities; generated stubs; four named Python test families | `just lint-stub-drift` + `just lint-stubtest`; `tests/database/test_snapshot_seam_parity.py`, `tests/database/test_snapshot_explicit_deps.py`, `tests/uniswap/v3/test_uniswap_v3_snapshot.py`, `tests/ffi/test_pyclass_module_annotation.py` | `src/degenbot/db/`, `src/degenbot/_ffi/db.pyi`, `tests/` |
+| Pool contract/golden suites, DB parity/WAL tests, facade example/bench, standalone consumer, strategy tests converted | `foundation/degenbot-db/tests/{parity,wal_snapshot_isolation,discovery_parity,discovery_read_parity}.rs`, `foundation/degenbot-pool-updater/tests/{sql_golden_replay,wave2_capture_replay}.rs`, `facade/degenbot/examples/standalone_consumer.rs`, `just bench-updaters` | named files; gates `just test`, `check-consumer-probes` |
+| Schema migration preserves forward-only relational state; old binaries refuse newer schema | `upgrading_a_genuine_v9_file_classifies_it_and_converges_on_the_head`, `upgrading_a_v10_file_preserves_a_forward_drivers_exact_triple`, **`upgrading_a_genuine_v8_file_replays_every_step_and_admits_its_first_run`** (new: v8 -> final, resume anchor + origin preserved, first post-migration run admitted), `open_behind_the_binary_refuses_migration_required_for_both_roles`, `SchemaAhead` in `migrations.rs` tests | `foundation/degenbot-db/tests/schema_v10.rs`, `src/{migrations,connection}.rs` |
+| Compact behaviour and the participant-stop procedure rehearsed on a DB copy | **New:** `the_stop_participants_procedure_gates_maintenance_and_admits_it_after_the_stop`, `compact_on_a_copy_reclaims_pages_and_never_moves_relational_state` — see [Rehearsals](#rehearsals-and-measured-costs) | `foundation/degenbot-db/tests/acceptance_rehearsal.rs` |
+| Gates pass; production ObservationProvider issues EIP-1898 hash-pinned reads | Gate ledger below; `finalized_facts_report_the_canonical_hash_at_exactly_the_peeked_height`, `observation_reports_the_head_pair_and_the_wall_clock_it_was_taken_at`, and the EIP-1898 shape refusals in `chain_evidence.rs` | `integrations/degenbot-aave/src/observation.rs`; `foundation/degenbot-rpc/src/{chain_evidence,provider}.rs` |
+| Exit-code tests for every disposition and acquisition refusal, preview-failure classes, multi-scope mixed dispositions, ineligible-preview 64, MarketHeld 75, BootRefused 78, Failure 1, StaleWriter 75 | **Uncovered in part.** `boot_refused_maps_to_ex_config_78`, `open_of_an_unmigrated_db_exits_unavailable_69`, `a_changed_record_is_the_one_retryable_refusal` (75), `every_other_sync_refusal_is_a_diagnosed_failure` (1) pass, but a held fence is asserted as failure 1 (`a_held_projection_fence_is_the_named_mid_update_refusal`), `FinalizedUnsupported` as 1 (`a_typed_target_refusal_keeps_its_console_variant`), `ClearRequired`/`OperatorActionPending`/acquisition `FenceCompromised`/a stopped run's disposition have no console mapping at all. See [Uncovered requirements](#uncovered-requirements). | `shells/degenbot-cli-core/src/error.rs`, `src/aave.rs`, `tests/database_arms.rs` |
+
+## Rehearsals and measured costs
+
+All rehearsal tests run offline against temporary copies; the operator file is compared byte for byte
+afterwards, so a rehearsal can never certify itself by mutating its own input.
+
+### Migration sequences
+
+- `upgrading_a_genuine_v8_file_replays_every_step_and_admits_its_first_run` (`degenbot-db/tests/schema_v10.rs`) — a genuine v8 file (v9 cursor shape, no run registry, stamped 8) upgrades to the final head (11). It asserts: full table/column convergence with a fresh head; the linked market keeps its exact Forward triple `(1010, hash(0xabc,1010), forward)`; a numeric claim without an exact anchor stays `unknown` with its height intact for the reset; pool exchange markers classify by presence (`cold_boot`/`forward`); eligibility is `not_evaluated` with no fabricated observation; and the first post-migration startup check admits a backfill run through `RunRegistry::start` without rewriting the cursor.
+- `upgrading_a_genuine_v9_file_classifies_it_and_converges_on_the_head` — the M1.1-only -> M1.4 sequence: run history is preserved (`lifecycle=stopped`, cursor, `record_version=3`) and the cursor triple is classified. This is the M1.1-only -> M1.4 rehearsal section 11.1 names.
+- `upgrading_a_v10_file_preserves_a_forward_drivers_exact_triple` — the M1.4-only -> final step preserves an exact forward triple and the continuous observation.
+
+### Compact and the stop-participants procedure
+
+`foundation/degenbot-db/tests/acceptance_rehearsal.rs`, measured on this tree:
+
+| Rehearsal | Measured |
+|---|---|
+| Two participants hold shared participation; exclusive maintenance is requested | Refused with the typed `MaintenanceHeld` naming `degenbot-copy.db.maintenance.lock`; census and `integrity_check` unchanged |
+| Maintenance after the participants stop, on a head-stamped copy | `upgrade_database` = `AlreadyCurrent` in 63.851 µs; `compact_database` 11.307 ms; live file 142 pages / 581,632 bytes |
+| Guarded compact of a churned copy (4,000 token rows written then deleted) | 147 -> 142 pages, 602,112 -> 581,632 bytes, 10.941 ms; relational census identical, `integrity_check` = ok, source file byte-identical |
+
+`auto_vacuum=FULL` makes the page-count win small by construction; the rehearsal records the
+measurement rather than promising a large reclaim.
+
+### Reset cost (Aave Unknown and above-F0)
+
+`integrations/degenbot-aave/tests/aave_market_reset_module.rs::the_unknown_and_above_f0_resets_report_their_measured_cost`,
+measured on this tree — both arms purge and re-seed the same populated market (1 market, 3 contract
+rows, 1 asset, 1 user, 1 collateral + 1 debt position, 1 GHO row) and land the usable cold-boot
+cursor at block 16,291,070:
+
+| Arm | Reset cost | After |
+|---|---|---|
+| Unknown origin (migrated ambiguous state, no trustworthy cursor) | 2.592 ms | contracts 3 -> 1, assets 1 -> 0, users 1 -> 0, positions 1+1 -> 0+0; re-backfill span 9,839,375 blocks from 16,291,070 |
+| Forward cursor above F0 (warm cursor 26,130,445, `continuous_reset_required`) | 1.454 ms | same cold-boot landing; the warm cursor is discarded, so the re-backfill span is again 9,839,375 blocks |
+
+The measured cost of a reset is therefore the full re-backfill span, not the milliseconds of the
+transaction: preserving a numeric cursor for backfill is never claimed as continuous eligibility.
+
+## Gate ledger
+
+Run by this audit on this tree, foreground and terminal (no detached signoff).
+
+| Gate | Result |
+|---|---|
+| `just test` | **pass** — Rust lint + retirement-tripwire ratchet; nextest **8013 passed / 48 skipped**; pytest **4278 passed / 67 skipped**; executor offline lanes; consumer probes |
+| `just test-rust-ci` | **pass** — CI's build shape (`CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0`): standalone smoke, cargo workspace suite including the compile-fail doc-tests, release-profile leg |
+| `just pre-push` | **pass** — Rust fmt, Python fmt, Rust clippy, Python lint, stubtest drift, retirement-tripwire ratchet, executor release ratchet, Rust tests of affected packages |
+| `just check-rust-binding-no-default` | **pass** |
+| `just test-rust-binding-no-default` | **pass** — the no-domain shape executed, not merely compiled |
+| `just fmt-check` | **pass** |
+| `just lint-markdown-check` | **pass** — 192 files, 0 issues |
+| `just test-rust-nextest -p degenbot-db -E 'test(/v8_file_replays|stop_participants_procedure|compact_on_a_copy/)'` | **pass** — 3/3 |
+| `just test-rust-nextest -p degenbot-aave -E 'test(the_unknown_and_above_f0_resets_report_their_measured_cost)'` | **pass** — 1/1 |
+
+Caveat on `just pre-push`: prek's hooks are staged-scoped, and this audit does not commit (PM owns
+commits), so the index was clean for these files and that stage could not have exercised them. The
+gates that did compile, execute, and lint the new files are `just test` (every new test above is in
+its nextest run), `just fmt-check`, `just lint-markdown-check`, and the two focused nextest runs.
+
+## Negative probes
+
+Every rehearsal in this audit was shown to fail when its claim is false, then restored byte for byte
+(`sha256sum -c` identical) and re-run green:
+
+| Probe | Red | Restored green |
+|---|---|---|
+| v8 rehearsal: `assert_eq!(record.lifecycle, Lifecycle::Starting)` -> `Stopped` | exit 100 | exit 0 |
+| Compact rehearsal: `pages_after <= pages_before` -> `pages_after < pages_before - 100` | exit 100 | exit 0 |
+| Markdown gate: an indented heading appended to this document | exit 1 (`MD023/heading-start-left`, line 191) | exit 0, 0 issues |
+
+This diff adds no machine-emitted artifact (no golden, stub, or generated table), so no
+generated-artifact drift gate's input changed; `just gates-check` and the stub-drift gate stayed
+green in the pre-push stage.
+
+## Uncovered requirements
+
+Three section-11.1 requirements have no implementation. U1 and U2 are console/operator surfaces,
+U3 is a reset-path composition; none needs a schema or lifecycle change.
+
+### U1 — `degenbot database status` does not exist
+
+Section 11.1 leans on it three times ("`database status` exposing the same dispositions for
+supervisors that read it", "refused specs/pending actions visible in `database status`", "the
+matching Diagnostic disposition visible in `database status`", and ADR-112 D11's full report
+contract). Evidence of absence:
+
+- The `DatabaseSub` vocabulary is `Backup`, `Reset`, `Upgrade`, `Compact`, `Cutover`, `Heal`,
+  `Inspect`, `ClearUpdater` — no `Status` (`rust/crates/shells/degenbot-cli/src/argv.rs`, `DatabaseSub`).
+- `DatabaseReport` has no status variant; `database inspect` reports schema state only
+  (`rust/crates/shells/degenbot-cli-core/src/report.rs`).
+- The deferred card that owned it (`M1.1d`, named in `G7MXMD`'s body: "production writer integration and
+  console status are M1.1d") was never created: the M1.1 family is M1.1a-M1.1c in the epic.
+
+Suggested split (read-only, one card): `RunRegistry::status_records()` returning every current
+record plus the market cursor rows (`cursor_origin`, `continuous_eligibility`,
+`continuous_observed_finalized`, `continuous_observed_at_ms`), a `DatabaseCommand::Status` arm that
+opens query-only and takes no maintenance hold, a `DatabaseReport::Status` render (disposition,
+refused target spec/family, offending `ProjectionId`, declared clear, predecessor `RunId`,
+`superseded_origin`, `record_version`, `clear_ack`, eligibility + observation timestamp, health from
+the fence probe with **no** RPC), plus `database_arms.rs` tests for the rendered dispositions, the
+`not_evaluated` default, and "reads nothing from the network".
+
+### U2 — exit dispositions are not mapped
+
+Section 11.1 and ADR-112 D11 require `0` Clean, `75` Retryable, `64` OperatorActionRequired, `69`
+InterventionRequired, with `MarketHeld` and `StaleWriter` at 75, `ClearRequired` and acquisition
+`FenceCompromised` at 69, `OperatorActionPending` at 64, `FinalizedUnsupported` at 69 and
+`FinalizedObservationFailed` at 75. The mapping site (`impl From<&CliError> for ExitCode`) maps only
+`RecordChanged` -> 75, `MigrationRequired` -> 69, `TargetAboveAllowedCeiling` -> 64, `BootRefused`
+-> 78, everything else -> 1, and the Aave arm rewrites `MarketHeld` into `AaveMarketMidUpdate`
+(asserted as failure 1 in `a_held_projection_fence_is_the_named_mid_update_refusal`).
+`aave update` also reports a stopped run as success: `run_outcome` turns every non-cancel outcome
+into `Advanced`, so a `ResetRequired`/`ModeMismatch`/`FinalizedUnsupported` stop exits 0 even though
+the record's disposition says otherwise. The typed dispositions themselves exist and are tested
+(`StopReason::disposition()`, `every_stop_reason_round_trips_with_its_disposition`) — only the
+console mapping and the stopped-run rendering are missing.
+
+Suggested split (one card): map `SyncError` acquisition refusals and the run's `StopReason::disposition()`
+through the single mapping site; render a stopped run as its disposition (retryable/operator-action/
+intervention) instead of `Advanced`; add exit-code tests per class in
+`shells/degenbot-cli-core/tests/` (ClearRequired 69, OperatorActionPending 64, MarketHeld 75,
+StaleWriter 75, acquisition FenceCompromised 69, FinalizedUnsupported 69, FinalizedObservationFailed
+75, successful-but-ineligible preview 64 with the current spec in the message, generic failure 1,
+`InvalidBlockTag`/`InvalidArgument`/`OperatorRefused` 1) and update
+`a_held_projection_fence_is_the_named_mid_update_refusal` and
+`a_typed_target_refusal_keeps_its_console_variant` to the new verdicts.
+
+### U3 — `aave reset` never writes the acknowledgement it declares
+
+`StopReason::ResetRequired` has disposition `InterventionRequired` and declares `DeclaredClear::AaveReset`
+("the administrative clear for this outcome is `degenbot aave reset`"). `clear_updater` therefore
+refuses such a record by design (`clear_updater_refuses_an_aave_reset_record` asserts
+`ClearMismatch { declared: ClearUpdater, expected: AaveReset }`), and section 11.1 requires that
+`aave reset` "writes a matching ColdBoot ack and permits the next acquisition". No reset path writes
+it:
+
+- `grep -rn acknowledge` over `rust/crates/integrations/degenbot-aave/src` and the reset arm of
+  `shells/degenbot-cli-core/src/aave.rs` returns nothing; `reset_aave_market` composes purge +
+  activation seed only (`integrations/degenbot-aave/src/updater/run/reset.rs`).
+- `aave_lifecycle.rs` (the reset's typed DB capability) never names the registry.
+- The only writer of a `clear_ack` is `RunRegistry::acknowledge`/`acknowledge_updater`
+  (`foundation/degenbot-db/src/sync/registry.rs`), reached from `database clear-updater`, which refuses
+  this declared clear.
+
+Consequence: a market that stopped `ResetRequired` stays refused. The operator runs the command the
+record names, the relational purge succeeds, and the next acquisition still returns `ClearRequired`
+for the same projection — an operator wedge, not a retry loop. This is the one gap here that is a
+functional dead end rather than a missing report.
+
+Suggested split (one card): under the reset's existing `MaintenanceGuard`, read the projection's
+record and write the `DeclaredClear::AaveReset` acknowledgement pinned to its `record_version` in the
+same transaction as the purge/re-seed (so the clear and the cold-boot state cannot separate); add the
+missing pair — a `ResetRequired` record + `aave reset` + a successful next acquisition — to
+`tests/aave_market_reset_module.rs`, and a `clear_ack` assertion to
+`reset_reports_read_back_facts_and_seeds_the_cold_boot_substrate`.
+
+## Foreign surfaces
+
+`.ergo/`, `GLOSSARY.md`, and `docs/architecture/adr-105-*` are untouched by this audit. ADR-111,
+ADR-112, the ADR index, `docs/capabilities.md`, and the operator pages still state "M1.8n acceptance
+rehearsal and M2, pending"; flipping them is a PM step that requires M1 green, which the three
+uncovered requirements above currently prevent.

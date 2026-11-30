@@ -17,6 +17,9 @@ use std::path::{Path, PathBuf};
 use alloy::primitives::{B256, U256};
 use degenbot_db::maintenance::MaintenanceGuard;
 use degenbot_db::ops::{create_new_database, upgrade_database, UpgradeOutcome};
+use degenbot_db::sync::fence::ProjectionWriterGuard;
+use degenbot_db::sync::registry::{RunRegistry, RunStart};
+use degenbot_db::sync::{Lifecycle, Mode, ProjectionId};
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
@@ -137,6 +140,18 @@ fn as_v9(path: &Path) {
          DROP TABLE exchanges;
          ALTER TABLE exchanges_v9 RENAME TO exchanges;
          UPDATE _degenbot_db_schema_version SET schema_version = 9;",
+    )
+    .unwrap();
+}
+
+/// The v8 shape: the v9 file minus the run registry step, stamped at 8, so the
+/// upgrade replays the registry registration (v9) and both cursor steps (v10, v11).
+fn as_v8(path: &Path) {
+    as_v9(path);
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(
+        "DROP TABLE updater_run_registry;
+         UPDATE _degenbot_db_schema_version SET schema_version = 8;",
     )
     .unwrap();
 }
@@ -496,5 +511,164 @@ fn the_state_step_leaves_a_head_that_already_declares_the_columns_alone() {
         columns(&path, "aave_v3_markets"),
         columns(&fresh_path, "aave_v3_markets"),
         "the column additions are idempotent against a head that declares them"
+    );
+}
+
+#[test]
+#[expect(clippy::too_many_lines)]
+fn upgrading_a_genuine_v8_file_replays_every_step_and_admits_its_first_run() {
+    let dir = TempDir::new().unwrap();
+    let path = fresh(dir.path(), "v8.db");
+    as_v8(&path);
+    assert_eq!(stamp(&path), 8, "the fixture is a genuine v8 file");
+    assert!(
+        !tables(&path)
+            .iter()
+            .any(|table| table.as_str() == "updater_run_registry"),
+        "a v8 file carries no run registry"
+    );
+
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        linked_market(&conn, 1, 0xabc, 1_005, 1_010);
+        market(&conn, 2, Some(1_000));
+        for (id, name, marker) in [(1_i64, "cold", None::<i64>), (2, "warm", Some(1_000))] {
+            conn.execute(
+                "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, factory) \
+                 VALUES (?1, ?2, ?3, 1, ?4, '0x0000000000000000000000000000000000000001')",
+                params![id, CHAIN, name, marker],
+            )
+            .unwrap();
+        }
+    }
+
+    assert_eq!(
+        upgrade_database(&maintenance(&path)).unwrap(),
+        UpgradeOutcome::Migrated {
+            from: 8,
+            to: degenbot_db::schema::RUST_SCHEMA_VERSION
+        }
+    );
+
+    // Every step converged: a v8 file and a fresh head are the same shape, table
+    // for table and column for column.
+    let fresh_path = fresh(dir.path(), "head.db");
+    assert_eq!(tables(&path), tables(&fresh_path));
+    assert_eq!(
+        columns(&path, "aave_v3_markets"),
+        columns(&fresh_path, "aave_v3_markets")
+    );
+    assert_eq!(
+        columns(&path, "exchanges"),
+        columns(&fresh_path, "exchanges")
+    );
+
+    let conn = Connection::open(&path).unwrap();
+    let linked: (
+        Option<i64>,
+        Option<String>,
+        String,
+        String,
+        Option<i64>,
+        Option<i64>,
+    ) = conn
+        .query_row(
+            "SELECT last_update_block, last_update_block_hash, cursor_origin, \
+             continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms \
+             FROM aave_v3_markets WHERE id = 1",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        linked,
+        (
+            Some(1_010),
+            Some(rendered(hash_at(0xabc, 1_010))),
+            "forward".to_string(),
+            "not_evaluated".to_string(),
+            None,
+            None
+        ),
+        "the proved range end survives as an exact Forward anchor, with no fabricated eligibility"
+    );
+    let ambiguous: (Option<i64>, Option<String>, String) = conn
+        .query_row(
+            "SELECT last_update_block, last_update_block_hash, cursor_origin \
+             FROM aave_v3_markets WHERE id = 2",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        ambiguous,
+        (Some(1_000), None, "unknown".to_string()),
+        "a numeric claim with no exact anchor stays Unknown and keeps its height for the reset"
+    );
+    for (id, expected) in [(1_i64, "cold_boot"), (2, "forward")] {
+        let origin: Option<String> = conn
+            .query_row(
+                "SELECT cursor_origin FROM exchanges WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            origin.as_deref(),
+            Some(expected),
+            "exchange {id} classifies by marker presence"
+        );
+    }
+    drop(conn);
+
+    // The first post-migration startup check: the migrated market is admissible,
+    // and admission records the run beside the authoritative cursor.
+    let registry = RunRegistry::new(&path).unwrap();
+    let projection = ProjectionId::aave_market(&path, 1).unwrap();
+    let guard = ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection)).unwrap();
+    let mut conn = Connection::open(&path).unwrap();
+    let started = registry
+        .start(
+            &mut conn,
+            &guard,
+            RunStart {
+                mode: Mode::Backfill,
+                target_spec: Some("finalized".to_string()),
+                family: Some("aave".to_string()),
+                pending_action_resolved: false,
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+    assert_eq!(started.records().len(), 1);
+    let record = &started.records()[0];
+    assert_eq!(record.mode, Some(Mode::Backfill));
+    assert_eq!(record.lifecycle, Lifecycle::Starting);
+    let after: (Option<i64>, Option<String>, String) = conn
+        .query_row(
+            "SELECT last_update_block, last_update_block_hash, cursor_origin \
+             FROM aave_v3_markets WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        after,
+        (
+            Some(1_010),
+            Some(rendered(hash_at(0xabc, 1_010))),
+            "forward".to_string()
+        ),
+        "admission mirrors the run; it never rewrites the cursor it did not advance"
     );
 }
