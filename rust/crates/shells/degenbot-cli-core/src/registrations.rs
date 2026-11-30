@@ -21,8 +21,22 @@
 //! `degenbot_db::aave_lifecycle::AaveLifecycleWriter::activate`). An auto-registered
 //! exchange row is complete by construction (registry factory/deployer
 //! identity; the V4 singleton's `pool_managers` row comes with it).
+//!
+//! # One composition, one transaction
+//!
+//! The whole supported set is stated to
+//! [`SupportedRegistrationWriter::register`](degenbot_db::SupportedRegistrationWriter::register)
+//! as one plan, and that capability runs the existence read that gates each row,
+//! the exchange and pool-manager writes, and the bare market writes inside ONE
+//! transaction. This module resolves the registry identities and the chain ids
+//! (those are the console's facts, and a chain id this console cannot state is
+//! refused before any write) and turns the capability's report into the operator
+//! lines; it opens no database handle of its own.
 
-use degenbot_db::DegenbotDb;
+use degenbot_db::{
+    AaveMarketRegistration, ExchangeRegistration, PoolManagerRegistration,
+    SupportedRegistrationWriter, SupportedRegistrations,
+};
 
 use crate::aave::AAVE_DEPLOYMENTS;
 use crate::error::CliError;
@@ -46,61 +60,59 @@ pub struct RegistrationReport {
 pub fn ensure_supported_registrations(
     path: &std::path::Path,
 ) -> Result<RegistrationReport, CliError> {
-    let (db, _state) = DegenbotDb::open_for_writes(path)?;
-    let mut report = RegistrationReport {
-        exchanges: 0,
-        aave_markets: 0,
-    };
-
+    let writer = SupportedRegistrationWriter::open(path)?;
+    let mut exchanges = Vec::with_capacity(RETIRED_EXCHANGES.len());
     for entry in RETIRED_EXCHANGES {
         let chain = i64::try_from(entry.chain_id).map_err(|_| {
             CliError::InvalidArgument(format!("chain id {} is out of range", entry.chain_id))
         })?;
-        if db.fetch_exchange_by_name(chain, entry.dex_slug)?.is_some() {
-            continue;
-        }
         let deployment = resolve_deployment(entry.chain_id, entry.dex_slug)?;
-        let row = db.upsert_exchange(
-            chain,
-            deployment.dex_slug,
-            deployment.factory,
-            deployment.deployer,
-        )?;
-        if let Some(manager) = deployment.pool_manager {
-            db.upsert_pool_manager(
-                manager.address,
-                chain,
-                deployment.dex_slug,
-                Some(manager.state_view),
-                row.id,
-            )?;
-        }
-        report.exchanges += 1;
-        tracing::info!(
-            chain_id = entry.chain_id,
-            name = entry.dex_slug,
-            "registered supported exchange (inactive)"
-        );
+        exchanges.push(ExchangeRegistration {
+            chain_id: chain,
+            name: deployment.dex_slug,
+            factory: deployment.factory,
+            deployer: deployment.deployer,
+            pool_manager: deployment
+                .pool_manager
+                .map(|manager| PoolManagerRegistration {
+                    address: manager.address,
+                    state_view: manager.state_view,
+                }),
+        });
     }
 
+    let mut aave_markets = Vec::with_capacity(AAVE_DEPLOYMENTS.len());
     for deployment in AAVE_DEPLOYMENTS {
         let chain = i64::try_from(deployment.chain_id).map_err(|_| {
             CliError::InvalidArgument(format!("chain id {} is out of range", deployment.chain_id))
         })?;
-        if db
-            .fetch_aave_market_by_name(chain, deployment.market_name)?
-            .is_some()
-        {
-            continue;
-        }
-        db.register_aave_market(chain, deployment.market_name)?;
-        report.aave_markets += 1;
+        aave_markets.push(AaveMarketRegistration {
+            chain_id: chain,
+            name: deployment.market_name,
+        });
+    }
+
+    let registered = writer.register(&SupportedRegistrations {
+        exchanges: &exchanges,
+        aave_markets: &aave_markets,
+    })?;
+    for entry in registered.exchanges() {
         tracing::info!(
-            chain_id = deployment.chain_id,
-            name = deployment.market_name,
+            chain_id = entry.chain_id,
+            name = %entry.name,
+            "registered supported exchange (inactive)"
+        );
+    }
+    for market in registered.aave_markets() {
+        tracing::info!(
+            chain_id = market.chain_id,
+            name = %market.name,
             "registered supported aave market (inactive)"
         );
     }
 
-    Ok(report)
+    Ok(RegistrationReport {
+        exchanges: registered.exchanges().len(),
+        aave_markets: registered.aave_markets().len(),
+    })
 }

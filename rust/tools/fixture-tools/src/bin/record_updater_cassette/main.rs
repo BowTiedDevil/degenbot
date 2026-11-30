@@ -1363,6 +1363,7 @@ mod tests {
     use super::*;
 
     use alloy::primitives::{address, b256, keccak256, Address};
+    use degenbot_db::read_session::PoolChainScope;
     use degenbot_rpc::offline::OfflineProvider;
 
     const ADDRESS_PROVIDER: Address = address!("2f39d218133afab8f2b819b1066c7e434ad94e9e");
@@ -1489,8 +1490,9 @@ mod tests {
         seed_pool_update_db(&path, 1, POOL, FROM).unwrap();
 
         let (reader, _state) = DegenbotDb::open(&path).unwrap();
+        let scope = PoolChainScope::chain(&path, 1).unwrap();
         let exchange = reader
-            .fetch_exchange_by_name(1, "uniswap_v3")
+            .read_pool_chain(&scope, |session| session.exchange_by_name("uniswap_v3"))
             .unwrap()
             .expect("the seed creates the exchange the run resolves its pools under");
         assert_eq!(

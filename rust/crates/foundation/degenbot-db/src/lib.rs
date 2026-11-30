@@ -46,6 +46,12 @@
 //! participant-guarded write handle over the `exchanges` / `pool_managers` rows,
 //! each operation in one transaction, no raw connection or transaction escaping.
 //!
+//! [`SupportedRegistrationWriter`] is the registration capability beside it: one
+//! participant-guarded write handle that creates the supported `(chain, DEX)`
+//! and Aave-market rows a write seam needs, the existence read that gates each
+//! one and the rows themselves inside ONE transaction, so a half-registered
+//! database is not a state this crate can produce (see [`registration`]).
+//!
 //! [`MetadataWriter`] is the one write capability outside that feature, and it
 //! is outside the substrate by construction rather than by exemption: one
 //! connection, shared maintenance participation, and a single token-metadata
@@ -135,6 +141,10 @@ pub mod pool_updater;
 pub(crate) mod pragma;
 pub mod read;
 pub mod read_session;
+/// The supported-registration capability; see [`registration`] for the
+/// one-transaction composition and the writer-fence gate.
+#[cfg(any(test, feature = "writer"))]
+pub mod registration;
 pub mod rows;
 pub mod schema;
 pub mod snapshot;
@@ -184,7 +194,10 @@ pub use discovery_read::{
 };
 pub use error::DbError;
 #[cfg(any(test, feature = "writer"))]
-pub use exchange_config::ExchangeConfigWriter;
+pub use exchange_config::{
+    ExchangeActivation, ExchangeActivationSeed, ExchangeConfigWriter, ExchangeDeactivation,
+    PoolManagerRegistration,
+};
 pub use heal::{heal_database, HealReport};
 pub use held_read::{HeldRead, HeldReadCloseError, HeldReadHolder, HOLDER_DRAIN_BUDGET};
 pub use liquidity_updater::{
@@ -210,6 +223,11 @@ pub use read_session::{
     PoolChainReadSession, PoolChainScope, PoolChainSnapshot, PoolConstructionInput, PoolRef,
     PoolSnapshot, ReadError, ReadSession, Refusal, RequireCurrent, RequireFinalized, ScopeError,
     ScopeStatus, StaleCause, TokenCatalog, OBSERVATION_MAX_AGE_MS,
+};
+#[cfg(any(test, feature = "writer"))]
+pub use registration::{
+    AaveMarketRegistration, ExchangeRegistration, RegisteredSupported, SupportedRegistrationReport,
+    SupportedRegistrationWriter, SupportedRegistrations,
 };
 pub use rows::{
     LfjPoolRow, LiquidityPoolRow, LiquidityPositionRow, ManagedLiquidityPoolRow,

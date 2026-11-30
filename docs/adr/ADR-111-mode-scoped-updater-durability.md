@@ -1,7 +1,7 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone-one scope implemented through M1.8m2 — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m2; M1.8m3, M1.8m4, M1.8m and M1.8n, and M2, pending).**
-(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8m2 `F6UFOS`.) Builds on
+**Status: accepted (milestone-one scope implemented through M1.8m4 — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4; M1.8m and M1.8n, and M2, pending).**
+(2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8m4 `X2ABG7`.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
@@ -131,18 +131,20 @@ one-transaction body is the only raw entry left, gated to the fixture lane (`sql
 own seed transaction.
 
 What remains of milestone one: the rest of **M1.8** deletes the raw production API — the `_on_conn`
-bodies, `lock()`, and the write-capable handles — and closes the milestone-one gates. That
-remainder is explicit, surface by surface:
+bodies, `lock()`, and the write-capable handles — and closes the milestone-one gates. No production
+caller reads or writes through a raw connection any more. The read-only production readers left this
+list at M1.8m1-M1.8m3: the fixture-only raw path is gated to the `sql-ledger` lane (M1.8m1), the
+Aave run path composes its fetch spec and its per-chunk fetch facts through one-snapshot
+`AaveUpdaterDb` doors while the bot session's address-keyed `AavePositionObserver` reads one market
+and one account inside one transaction through `AavePositionReader` (M1.8m2), and the strategy,
+Python, bot, example, and benchmark reads answer through `PoolChainReadSession` (M1.8m3).
+`cli-core`'s supported-registration seam — the last production writer — left it at M1.8m4, through
+the registration capability and `ExchangeConfigWriter` (see below).
 
-- The READ-ONLY production readers still served by raw connections: `degenbot_rs`'s per-pool
-  update-state doors and the supported-registration write seam `cli-core` runs beside its exchange
-  and market upserts. The bot session's address-keyed `AavePositionObserver` left this list at
-  M1.8m2: it reads one market and one account inside one transaction through
-  `AavePositionReader`, and the Aave run path composes its fetch spec and its per-chunk fetch facts
-  through one-snapshot `AaveUpdaterDb` doors.
-- The raw helper bodies the typed doors delegate to (the pool handle's read doors among them),
-  inventoried rather than deleted — the lifecycle writer delegates to the same `_on_conn` purge
-  and contract/token/substrate writers.
+What remains is therefore the raw helper bodies the typed doors delegate to (the pool handle's read
+doors among them), inventoried rather than deleted — the lifecycle writer delegates to the same
+`_on_conn` purge and contract/token/substrate writers — plus M1.8m (`G3X7HA`, raw production door
+retirement and the milestone-one close) and M1.8n (`KOYESD`, the acceptance rehearsal).
 
 Writer-internal verification is NOT on that list: the pool chunk's pre-commit gate reads through
 the run's handle and the Aave chunk's pre-commit comparison reads through its preparation window
@@ -150,11 +152,13 @@ and its apply, both already converted. Neither is the standalone work on either 
 post-commit verifier reads through `AaveVerificationTx`, and its post-run zero-balance cleanup runs
 `AaveUpdaterDb::cleanup_zero_balance_positions` on the write handle (M1.8i); the CLI/Python pool
 verifier reads through `PoolDiagnosticTx` (M1.8j), the strategy's connector roster reads through
-`PoolChainReadSession::connector_roster` (M1.8k), and the console's Aave operational reads and its
-guarded clear read through `aave_diagnostics` and `RunRegistry::acknowledge_updater` (M1.8l). What
-remains is M1.8m3 (`WX252B`, the strategy, Python, and example reads), M1.8m4 (`X2ABG7`, the CLI
-registration and exchange compositions), M1.8m (`G3X7HA`, raw production door retirement and the
-milestone-one close) and M1.8n (`KOYESD`, the acceptance rehearsal).
+`PoolChainReadSession::connector_roster` (M1.8k), the console's Aave operational reads and its
+guarded clear read through `aave_diagnostics` and `RunRegistry::acknowledge_updater` (M1.8l), the
+strategy's token joins, the Python graph build, the settlement example, and the crawl's discovery
+source through `PoolChainReadSession` (M1.8m3), and the console's registration and exchange
+compositions through the registration capability and `ExchangeConfigWriter` (M1.8m4). What remains
+is M1.8m (`G3X7HA`, raw production door retirement and the milestone-one close) and M1.8n
+(`KOYESD`, the acceptance rehearsal).
 
 M1.8f converted the cold-boot contract bootstrap. `run/fetch.rs::bootstrap_pool_contracts` still
 resolves the `ProxyCreated` roles over RPC — the current-row read, the address-provider log fetch,
@@ -273,6 +277,46 @@ and the open are the database's, the record's own read and acknowledgement are c
 no refusal changes family by having been reached through one operation. No `Observation` is acquired, no
 provider is built, no chain read moves, and the digest bytes, purge counts, position rows, and
 RPC order and count are unchanged: only the frame around those statements moved.
+
+M1.8m3 typed the last strategy, Python, bot, example, and benchmark reads, and none of them touches
+durability. The boot reads the chain's `TokenCatalog` inside the connector roster's own transaction
+and hands it to `MarketContext`, so a frame's token joins resolve against the cut its connector
+index came from and no frame pays a read; `PoolChainReadSession::path_graph` answers the edge list
+with the candidate-token set from one transaction, so a candidate filter is never applied to edges
+read at another instant. Both consumers whose whole job is that graph name the door — the Python
+`build_path_graph` and the `sweep_snapshot` criterion bench, which also resolves its two token ids
+from the same session's `token_catalog` — and so do the settlement example's discovery enumeration
+and `degenbot-bot`'s `arb_engine::crawl` discovery source: `DbDiscoverySource` holds a read handle
+and a chain-only `PoolChainScope` and answers its five `DiscoverySource` operations (the edition
+fingerprint, the boundary id join, the sentinel ids, the candidate set, and the edge list) each in
+ONE session. The graph builders and the crawl receive a file path and no node, so they read through
+the explicitly named unobserved `DegenbotDb::read_pool_chain` rather than fabricating an
+observation. No run, cursor, registry row, fence, or committed artifact byte changes: these are
+reads, and each still answers from one cut rather than from a per-call scan.
+
+M1.8m4 typed the console's registration and exchange compositions, the last production callers
+that opened a write database beside raw upserts. `degenbot_db::SupportedRegistrationWriter` is the
+registration capability: one participant-guarded write handle, and `register` runs the existence
+read that gates each identity, the exchange get-or-create, the V4 `pool_managers` row beside it, and
+the bare market write inside ONE transaction. The grouping is a durability claim, not a tidiness
+one: a row registration creates is born `active = false` with `cursor_origin = cold_boot` and no
+marker, so the seam never invents a resume position, and a refusal anywhere rolls the whole set
+back — a half-registered database, which is exactly what a pool projection would resume against, is
+not a state this composition can leave behind. `ExchangeConfigWriter` grew the two compositions the
+arms need: `activate` composes the get-or-create, the activation cursor state machine (accept a
+resumable claim or stamp `cold_boot`, never reset progress it cannot prove) and the V4 manager row
+in ONE transaction, reporting an already-active row without writing; `deactivate_named` holds the
+read that decides and the flag it clears in one transaction, and it moves the flag alone, so an
+ambiguous cursor stays for the administrative reset. `exchange list` reads through
+`PoolChainReadSession::exchange_by_name` under one chain-only scope per chain, and the cassette
+recorder's seeded-exchange lookup takes the same session. Every statement the retired doors ran is
+still run, in the same order, by the same `_on_conn` bodies — only the per-operation
+`BEGIN DEFERRED`/`COMMIT` pairs collapse into the one transaction each action owns — so the
+functional surface is unchanged: command outputs, the missing/inactive answers, the
+`CursorResetRequired` activation refusal, the exit-code mapping, and every cassette,
+statement-ledger, DB-dump, delta-stream, registry, and fence byte. The registration and activation
+statements never appear in a recorded ledger path, and the standing wave-2/wave-3 capture drift
+gates regenerate byte-identically.
 
 Continuous sync is the only part of this record outside milestone one: D5 (exact one-block
 progress with bounded evidence), D6 (recovery evidence bounded by the finalized watermark), the

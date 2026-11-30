@@ -103,6 +103,60 @@ const EXCHANGE_CLAIM_FORWARD: &str =
 const EXCHANGE_STORED_CLAIM: &str =
     "SELECT active, last_update_block, cursor_origin FROM exchanges WHERE id = ?1";
 
+/// The V4 `pool_managers` row an exchange carries: the singleton's own
+/// addresses, not a CREATE2 factory pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolManagerRegistration {
+    /// The DB `pool_managers.address` (the V4 `PoolManager`).
+    pub address: Address,
+    /// The DB `pool_managers.state_view`.
+    pub state_view: Address,
+}
+
+/// The identity and V4 manager one activation states.
+///
+/// Every field is the deployment's own fact, stated by the caller's registry;
+/// this capability reads no registry and infers no address.
+#[derive(Clone, Copy, Debug)]
+pub struct ExchangeActivationSeed<'a> {
+    /// The chain the exchange belongs to.
+    pub chain_id: i64,
+    /// The DEX name slug stored in `exchanges.name`.
+    pub name: &'a str,
+    /// The DB `exchanges.factory` value.
+    pub factory: Address,
+    /// The DB `exchanges.deployer` value (`None` = factory).
+    pub deployer: Option<Address>,
+    /// The V4 `pool_managers` row to register alongside the activation.
+    pub pool_manager: Option<PoolManagerRegistration>,
+}
+
+/// What one activation found and did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExchangeActivation {
+    /// The `exchanges.id` the activation resolved.
+    pub exchange_id: i64,
+    /// `true` when the row was already active and nothing was written.
+    pub already_active: bool,
+}
+
+/// What one named deactivation found and did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExchangeDeactivation {
+    /// No `exchanges` row on this chain carries the name; nothing was written.
+    NoEntry,
+    /// The row was already inactive; the flag did not move.
+    AlreadyInactive {
+        /// The `exchanges.id` the name resolved to.
+        exchange_id: i64,
+    },
+    /// The row's `active` flag was cleared.
+    Deactivated {
+        /// The `exchanges.id` the name resolved to.
+        exchange_id: i64,
+    },
+}
+
 /// The configuration write capability: one write-capable handle plus the
 /// database's shared maintenance participation for its whole lifetime.
 ///
@@ -227,6 +281,104 @@ impl ExchangeConfigWriter {
             state_view,
             exchange_id,
         )
+    }
+
+    /// Get-or-create the exchange `seed` names, activate it, and register its
+    /// V4 `pool_managers` row — ONE transaction over all three.
+    ///
+    /// The get-or-create writes `active = false` with a `cold_boot` origin, the
+    /// activation then runs the cursor state machine (see this module's
+    /// documentation), and the manager row lands beside it. An already active
+    /// row writes nothing and reports `already_active`: the manager row belongs
+    /// to the activation, and a re-stated activation is not one.
+    ///
+    /// All three effects are one operator action, so they are one transaction: a
+    /// refused activation or an unregisterable manager row leaves no active
+    /// exchange behind, which is the state a pool projection would otherwise
+    /// resume from.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::MissingRow`] when the activation's row cannot be re-read,
+    /// [`DbError::CursorResetRequired`] when activation finds ambiguous or
+    /// inconsistent stored progress, [`DbError::ExchangeChainMismatch`] when the
+    /// manager row disagrees about its exchange's chain, [`DbError::Decode`] when
+    /// a stored row does not decode, and [`DbError::Sqlite`] on a query failure.
+    /// Nothing is written on any of them.
+    pub fn activate(
+        &self,
+        seed: &ExchangeActivationSeed<'_>,
+    ) -> Result<ExchangeActivation, DbError> {
+        let mut connection = self.handle.lock();
+        let transaction = connection.transaction()?;
+        let row = DegenbotDb::upsert_exchange_on_conn(
+            &transaction,
+            seed.chain_id,
+            seed.name,
+            seed.factory,
+            seed.deployer,
+        )?;
+        if row.active {
+            transaction.commit()?;
+            return Ok(ExchangeActivation {
+                exchange_id: row.id,
+                already_active: true,
+            });
+        }
+        DegenbotDb::set_exchange_active_on_conn(&transaction, row.id, true)?;
+        if let Some(manager) = seed.pool_manager {
+            DegenbotDb::upsert_pool_manager_on_conn(
+                &transaction,
+                manager.address,
+                seed.chain_id,
+                seed.name,
+                Some(manager.state_view),
+                row.id,
+            )?;
+        }
+        transaction.commit()?;
+        Ok(ExchangeActivation {
+            exchange_id: row.id,
+            already_active: false,
+        })
+    }
+
+    /// Clear the `active` flag of this chain's exchange stored under `name`, in
+    /// ONE transaction over the read that decides and the write that flips.
+    ///
+    /// A name this chain does not hold, and a row that is already inactive, both
+    /// write nothing; each is reported as itself, because an operator who
+    /// deactivates a never-registered pair must see the difference. Deactivation
+    /// moves the flag alone and preserves every stored cursor, including an
+    /// ambiguous one left for an administrative reset.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::MissingRow`] when the resolved row cannot be re-read,
+    /// [`DbError::Decode`] when a stored row does not decode, and
+    /// [`DbError::Sqlite`] on a query failure.
+    pub fn deactivate_named(
+        &self,
+        chain_id: i64,
+        name: &str,
+    ) -> Result<ExchangeDeactivation, DbError> {
+        let mut connection = self.handle.lock();
+        let transaction = connection.transaction()?;
+        let outcome =
+            match DegenbotDb::fetch_exchange_by_name_on_conn(&transaction, chain_id, name)? {
+                None => ExchangeDeactivation::NoEntry,
+                Some(row) if !row.active => ExchangeDeactivation::AlreadyInactive {
+                    exchange_id: row.id,
+                },
+                Some(row) => {
+                    DegenbotDb::set_exchange_active_on_conn(&transaction, row.id, false)?;
+                    ExchangeDeactivation::Deactivated {
+                        exchange_id: row.id,
+                    }
+                }
+            };
+        transaction.commit()?;
+        Ok(outcome)
     }
 }
 
@@ -423,7 +575,7 @@ impl DegenbotDb {
 
     /// The statements of [`Self::upsert_exchange`] on a borrowed connection, so
     /// a caller that already owns a transaction can run them inside it.
-    fn upsert_exchange_on_conn(
+    pub(crate) fn upsert_exchange_on_conn(
         connection: &Connection,
         chain_id: i64,
         name: &str,
@@ -556,7 +708,7 @@ impl DegenbotDb {
 
     /// The statements of [`Self::upsert_pool_manager`] on a borrowed connection,
     /// so a caller that already owns a transaction can run them inside it.
-    fn upsert_pool_manager_on_conn(
+    pub(crate) fn upsert_pool_manager_on_conn(
         connection: &Connection,
         address: Address,
         chain: i64,
@@ -1082,6 +1234,159 @@ mod tests {
                 .fetch_pool_manager_id_by_address(8453, &MANAGER.to_checksum(None))
                 .unwrap(),
             Some(manager.id),
+        );
+    }
+
+    fn open_writer() -> (tempfile::TempDir, ExchangeConfigWriter) {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("config.db");
+        crate::ops::create_new_database(&database).unwrap();
+        let writer = ExchangeConfigWriter::open(&database).unwrap();
+        (directory, writer)
+    }
+
+    fn v4_seed(name: &str) -> ExchangeActivationSeed<'_> {
+        ExchangeActivationSeed {
+            chain_id: 8453,
+            name,
+            factory: FACTORY,
+            deployer: Some(DEPLOYER),
+            pool_manager: Some(PoolManagerRegistration {
+                address: MANAGER,
+                state_view: STATE_VIEW,
+            }),
+        }
+    }
+
+    fn manager_rows_of(writer: &ExchangeConfigWriter) -> i64 {
+        writer
+            .handle
+            .lock()
+            .query_row("SELECT COUNT(*) FROM pool_managers", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    /// Activation is one action: the get-or-create, the cursor-state-machine
+    /// flag, and the V4 manager row are one transaction's effects.
+    #[test]
+    fn an_activation_registers_the_row_and_its_manager_together() {
+        let (_directory, writer) = open_writer();
+
+        let first = writer.activate(&v4_seed("uniswap_v4")).unwrap();
+
+        assert_eq!(
+            first,
+            ExchangeActivation {
+                exchange_id: first.exchange_id,
+                already_active: false,
+            }
+        );
+        assert!(active(&writer.handle, first.exchange_id));
+        assert_eq!(
+            stored_cursor(&writer.handle, first.exchange_id),
+            (None, Some("cold_boot".to_string())),
+        );
+        assert_eq!(
+            manager_rows_of(&writer),
+            1,
+            "the singleton row came with it"
+        );
+
+        let second = writer.activate(&v4_seed("uniswap_v4")).unwrap();
+        assert_eq!(
+            second.exchange_id, first.exchange_id,
+            "one row per identity"
+        );
+        assert!(second.already_active, "a re-stated activation is not one");
+        assert_eq!(manager_rows_of(&writer), 1);
+    }
+
+    /// A refused activation writes none of the action's effects, the manager row
+    /// included: nothing may leave an active exchange behind.
+    #[test]
+    fn a_refused_activation_writes_no_manager_row() {
+        let (_directory, writer) = open_writer();
+        let row = writer
+            .upsert_exchange(8453, "uniswap_v4", FACTORY, Some(DEPLOYER))
+            .unwrap();
+        store_cursor(&writer.handle, row.id, Some(100), None);
+
+        let error = writer.activate(&v4_seed("uniswap_v4")).unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                DbError::CursorResetRequired { exchange_id, .. } if exchange_id == row.id
+            ),
+            "expected CursorResetRequired, got {error:?}",
+        );
+        assert!(
+            !active(&writer.handle, row.id),
+            "a refused activation writes nothing"
+        );
+        assert_eq!(manager_rows_of(&writer), 0);
+    }
+
+    /// Deactivation names what it found — an absent pair and an already-dormant
+    /// row are distinct answers — and moves the flag alone.
+    #[test]
+    fn a_named_deactivation_reports_what_it_found() {
+        let (_directory, writer) = open_writer();
+
+        assert_eq!(
+            writer.deactivate_named(8453, "uniswap_v4").unwrap(),
+            ExchangeDeactivation::NoEntry,
+        );
+
+        let row = writer.activate(&v4_seed("uniswap_v4")).unwrap();
+        store_cursor(
+            &writer.handle,
+            row.exchange_id,
+            Some(19_000_000),
+            Some("forward"),
+        );
+
+        assert_eq!(
+            writer.deactivate_named(8453, "uniswap_v4").unwrap(),
+            ExchangeDeactivation::Deactivated {
+                exchange_id: row.exchange_id,
+            },
+        );
+        assert!(!active(&writer.handle, row.exchange_id));
+        assert_eq!(
+            stored_cursor(&writer.handle, row.exchange_id),
+            (Some(19_000_000), Some("forward".to_string())),
+            "deactivation preserves exact forward progress",
+        );
+        assert_eq!(
+            writer.deactivate_named(8453, "uniswap_v4").unwrap(),
+            ExchangeDeactivation::AlreadyInactive {
+                exchange_id: row.exchange_id,
+            },
+        );
+    }
+
+    /// A name is a chain's own: another chain's row under the same slug is not
+    /// this chain's exchange.
+    #[test]
+    fn a_named_deactivation_reads_its_own_chain() {
+        let (_directory, writer) = open_writer();
+        writer
+            .upsert_exchange(1, "uniswap_v4", FACTORY, None)
+            .unwrap();
+        writer
+            .activate(&ExchangeActivationSeed {
+                chain_id: 1,
+                name: "uniswap_v4",
+                factory: FACTORY,
+                deployer: None,
+                pool_manager: None,
+            })
+            .unwrap();
+
+        assert_eq!(
+            writer.deactivate_named(8453, "uniswap_v4").unwrap(),
+            ExchangeDeactivation::NoEntry,
         );
     }
 }

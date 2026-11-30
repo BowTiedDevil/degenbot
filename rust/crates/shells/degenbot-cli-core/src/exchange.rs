@@ -5,10 +5,15 @@
 //! [`RetiredExchange`] table and the CREATE2 identity (factory/deployer)
 //! through [`degenbot_uniswap::deployments`] — the byte-compared single source.
 //!
-//! The write path is `degenbot-db`'s discovery primitives:
-//! [`upsert_exchange`](degenbot_db::DegenbotDb::upsert_exchange) (get-or-create,
-//! `active = false`), [`set_exchange_active`](degenbot_db::DegenbotDb::set_exchange_active),
-//! and — for the Uniswap V4 singleton — [`upsert_pool_manager`](degenbot_db::DegenbotDb::upsert_pool_manager).
+//! The write path is `degenbot-db`'s configuration capability:
+//! [`ExchangeConfigWriter::activate`](degenbot_db::ExchangeConfigWriter::activate)
+//! — the get-or-create (`active = false`), the cursor-state-machine activation,
+//! and the Uniswap V4 singleton's `pool_managers` row in ONE transaction — and
+//! [`deactivate_named`](degenbot_db::ExchangeConfigWriter::deactivate_named),
+//! whose own transaction holds the read that decides and the flag it clears.
+//! `list` reads through a chain-scoped
+//! [`PoolChainReadSession`](degenbot_db::read_session::PoolChainReadSession), so
+//! every state it renders comes from one transaction per chain.
 //!
 //! The V4 `pool_manager`/`state_view` are singleton addresses, not CREATE2
 //! factories: neither has a `(chain, factory)` row in the registry, so both
@@ -16,7 +21,11 @@
 //! registry record.
 
 use alloy::primitives::{address, Address};
-use degenbot_db::DegenbotDb;
+use degenbot_db::read_session::{PoolChainScope, ReadError};
+use degenbot_db::{
+    DbError, DegenbotDb, ExchangeActivationSeed, ExchangeConfigWriter, ExchangeDeactivation,
+    PoolManagerRegistration,
+};
 use degenbot_uniswap::deployments;
 
 use crate::context::CliContext;
@@ -384,23 +393,25 @@ fn list(chain_filter: Option<&str>, path: &std::path::Path) -> Result<ExchangeRe
     let chain_id = chain_filter
         .map(crate::block::resolve_chain_selector)
         .transpose()?;
-    let (db, _state) = DegenbotDb::open(path)?;
-    let mut rows = Vec::new();
+    let mut entries = Vec::new();
     for entry in RETIRED_EXCHANGES {
         if chain_id.is_some_and(|filtered| filtered != entry.chain_id) {
             continue;
         }
-        let row = db.fetch_exchange_by_name(
-            i64::try_from(entry.chain_id).map_err(|_| {
-                CliError::InvalidArgument(format!("chain id {} is out of range", entry.chain_id))
-            })?,
-            entry.dex_slug,
-        )?;
-        let state = match row {
-            Some(row) if row.active => ExchangeActiveState::Active,
-            Some(_) => ExchangeActiveState::Inactive,
-            None => ExchangeActiveState::NoEntry,
-        };
+        let chain = i64::try_from(entry.chain_id).map_err(|_| {
+            CliError::InvalidArgument(format!("chain id {} is out of range", entry.chain_id))
+        })?;
+        entries.push((chain, entry));
+    }
+    let states = exchange_states(path, &entries)?;
+    let mut rows = Vec::with_capacity(entries.len());
+    for (chain, entry) in &entries {
+        let state = states
+            .iter()
+            .find(|(stored_chain, stored_name, _)| {
+                stored_chain == chain && *stored_name == entry.dex_slug
+            })
+            .map_or(ExchangeActiveState::NoEntry, |(_, _, state)| *state);
         rows.push(ExchangeListRow {
             chain_id: entry.chain_id,
             chain_label: entry.chain_label,
@@ -415,6 +426,62 @@ fn list(chain_filter: Option<&str>, path: &std::path::Path) -> Result<ExchangeRe
     Ok(ExchangeReport::Listed { rows })
 }
 
+/// Every listed pair's activation state, read from ONE chain-scoped session per
+/// chain: a chain's rows come from one transaction, so the states one `list`
+/// renders cannot be assembled from two cuts.
+fn exchange_states(
+    path: &std::path::Path,
+    entries: &[(i64, &RetiredExchange)],
+) -> Result<Vec<(i64, &'static str, ExchangeActiveState)>, CliError> {
+    let (db, _state) = DegenbotDb::open(path)?;
+    let mut chains: Vec<i64> = Vec::new();
+    for (chain, _) in entries {
+        if !chains.contains(chain) {
+            chains.push(*chain);
+        }
+    }
+    let mut states = Vec::with_capacity(entries.len());
+    for chain in chains {
+        let scope = PoolChainScope::chain(path, chain)?;
+        let names: Vec<&'static str> = entries
+            .iter()
+            .filter(|(stored_chain, _)| *stored_chain == chain)
+            .map(|(_, entry)| entry.dex_slug)
+            .collect();
+        let found = db
+            .read_pool_chain(&scope, |session| {
+                let mut found = Vec::with_capacity(names.len());
+                for name in &names {
+                    found.push(session.exchange_by_name(name)?.map(|row| row.active));
+                }
+                Ok(found)
+            })
+            .map_err(session_failure)?;
+        for (name, active) in names.into_iter().zip(found) {
+            let state = match active {
+                Some(true) => ExchangeActiveState::Active,
+                Some(false) => ExchangeActiveState::Inactive,
+                None => ExchangeActiveState::NoEntry,
+            };
+            states.push((chain, name, state));
+        }
+    }
+    Ok(states)
+}
+
+/// A read-session refusal as the console's database failure.
+///
+/// The doors here read rows on the session's one connection and judge no
+/// policy, so the reachable refusal is the database one and it keeps its own
+/// payload; a session-only variant is carried as a decode of its message, so the
+/// arm keeps ONE failure class and the same exit code.
+fn session_failure(error: ReadError) -> CliError {
+    match error {
+        ReadError::Db(error) => CliError::from(error),
+        other => CliError::from(DbError::Decode(other.to_string())),
+    }
+}
+
 /// Activate (get-or-create the row, flip active true, upsert the V4 manager).
 fn activate(
     deployment: &ExchangeDeployment,
@@ -423,14 +490,20 @@ fn activate(
     let chain = i64::try_from(deployment.chain_id).map_err(|_| {
         CliError::InvalidArgument(format!("chain id {} is out of range", deployment.chain_id))
     })?;
-    let (db, _state) = DegenbotDb::open_for_writes(path)?;
-    let row = db.upsert_exchange(
-        chain,
-        deployment.dex_slug,
-        deployment.factory,
-        deployment.deployer,
-    )?;
-    if row.active {
+    let writer = ExchangeConfigWriter::open(path)?;
+    let activation = writer.activate(&ExchangeActivationSeed {
+        chain_id: chain,
+        name: deployment.dex_slug,
+        factory: deployment.factory,
+        deployer: deployment.deployer,
+        pool_manager: deployment
+            .pool_manager
+            .map(|manager| PoolManagerRegistration {
+                address: manager.address,
+                state_view: manager.state_view,
+            }),
+    })?;
+    if activation.already_active {
         return Ok(ExchangeReport::Activated {
             chain_id: deployment.chain_id,
             chain_label: deployment.chain_label,
@@ -438,16 +511,6 @@ fn activate(
             dex_slug: deployment.dex_slug,
             outcome: ActivateOutcome::AlreadyActive,
         });
-    }
-    db.set_exchange_active(row.id, true)?;
-    if let Some(manager) = deployment.pool_manager {
-        db.upsert_pool_manager(
-            manager.address,
-            chain,
-            deployment.dex_slug,
-            Some(manager.state_view),
-            row.id,
-        )?;
     }
     tracing::info!(
         chain_id = deployment.chain_id,
@@ -470,36 +533,24 @@ fn deactivate(
     let chain = i64::try_from(deployment.chain_id).map_err(|_| {
         CliError::InvalidArgument(format!("chain id {} is out of range", deployment.chain_id))
     })?;
-    let (db, _state) = DegenbotDb::open_for_writes(path)?;
-    let Some(row) = db.fetch_exchange_by_name(chain, deployment.dex_slug)? else {
-        return Ok(ExchangeReport::Deactivated {
-            chain_id: deployment.chain_id,
-            chain_label: deployment.chain_label,
-            display_name: deployment.display_name,
-            dex_slug: deployment.dex_slug,
-            outcome: DeactivateOutcome::NoEntry,
-        });
+    let writer = ExchangeConfigWriter::open(path)?;
+    let outcome = match writer.deactivate_named(chain, deployment.dex_slug)? {
+        ExchangeDeactivation::NoEntry => DeactivateOutcome::NoEntry,
+        ExchangeDeactivation::AlreadyInactive { .. } => DeactivateOutcome::AlreadyDeactivated,
+        ExchangeDeactivation::Deactivated { .. } => DeactivateOutcome::Deactivated,
     };
-    if !row.active {
-        return Ok(ExchangeReport::Deactivated {
-            chain_id: deployment.chain_id,
-            chain_label: deployment.chain_label,
-            display_name: deployment.display_name,
-            dex_slug: deployment.dex_slug,
-            outcome: DeactivateOutcome::AlreadyDeactivated,
-        });
+    if outcome == DeactivateOutcome::Deactivated {
+        tracing::info!(
+            chain_id = deployment.chain_id,
+            name = deployment.dex_slug,
+            "deactivated exchange"
+        );
     }
-    db.set_exchange_active(row.id, false)?;
-    tracing::info!(
-        chain_id = deployment.chain_id,
-        name = deployment.dex_slug,
-        "deactivated exchange"
-    );
     Ok(ExchangeReport::Deactivated {
         chain_id: deployment.chain_id,
         chain_label: deployment.chain_label,
         display_name: deployment.display_name,
         dex_slug: deployment.dex_slug,
-        outcome: DeactivateOutcome::Deactivated,
+        outcome,
     })
 }
