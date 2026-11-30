@@ -2,11 +2,12 @@ use alloy::primitives::B256;
 use thiserror::Error;
 
 use crate::error::DbError;
+use crate::sync::continuous::EvidenceError;
 use crate::sync::lifecycle::{
     CursorOrigin, DeclaredClear, Lifecycle, PendingAction, StopReason, TerminalDisposition,
 };
 
-/// Why a backfill capability refused the claim it was handed, decided before the
+/// Why a chunk capability refused the claim it was handed, decided before the
 /// relational apply runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ChunkRefusal {
@@ -125,6 +126,37 @@ pub enum ChunkRefusal {
         /// The chunk's terminal height.
         terminal: u64,
     },
+
+    /// The stored origin is not continuous, so no continuous chunk can advance
+    /// it: a continuous run resumes only the claim its own origin states.
+    #[error("the stored cursor origin is {origin:?}: a continuous chunk cannot advance it")]
+    NotContinuous {
+        /// The stored origin the caller offered.
+        origin: CursorOrigin,
+    },
+
+    /// The market claims a continuous cursor but stores no branch cursor row.
+    /// The evidence that names the exact unfinalized position is the one a
+    /// continuous run cannot reconstruct, so the claim needs a reset.
+    #[error("the market stores no continuous branch cursor")]
+    BranchMissing,
+
+    /// The chunk's evidence belongs to another market, so committing it would
+    /// write one market's frame into another market's branch.
+    #[error("the evidence names market {evidence}, not the market {market} this writer drives")]
+    MarketMismatch {
+        /// The market the evidence names.
+        evidence: i64,
+        /// The market this writer projects.
+        market: i64,
+    },
+
+    /// The run's lifecycle admits no new unit.
+    #[error("the run is {lifecycle} and admits no chunk")]
+    Dormant {
+        /// The lifecycle that refused the unit.
+        lifecycle: Lifecycle,
+    },
 }
 
 impl ChunkRefusal {
@@ -133,8 +165,8 @@ impl ChunkRefusal {
     #[must_use]
     pub const fn stop_reason(self) -> StopReason {
         match self {
-            Self::ResetRequired => StopReason::ResetRequired,
-            Self::ModeMismatch => StopReason::ModeMismatch,
+            Self::ResetRequired | Self::BranchMissing => StopReason::ResetRequired,
+            Self::ModeMismatch | Self::NotContinuous { .. } => StopReason::ModeMismatch,
             Self::AlreadyAdvanced { .. } => StopReason::AlreadyAdvanced,
             Self::ColdBootClaim { .. }
             | Self::ForwardClaim { .. }
@@ -145,7 +177,9 @@ impl ChunkRefusal {
             | Self::FirstChain { .. }
             | Self::TerminalChain { .. }
             | Self::ParentMismatch { .. }
-            | Self::TerminalBelowFirst { .. } => StopReason::InternalFailure,
+            | Self::TerminalBelowFirst { .. }
+            | Self::MarketMismatch { .. }
+            | Self::Dormant { .. } => StopReason::InternalFailure,
         }
     }
 }
@@ -301,6 +335,11 @@ pub enum SyncError {
         registry: String,
     },
 
+    /// A typed continuous-evidence value could not state the row it came from
+    /// or the row it must become.
+    #[error(transparent)]
+    Evidence(#[from] EvidenceError),
+
     /// A stored vocabulary value is not one this binary knows.
     #[error("{field} has an unknown value {value:?}")]
     Unknown {
@@ -323,7 +362,7 @@ pub enum SyncError {
         scopes: Vec<String>,
     },
 
-    /// A backfill capability refused the claim it was handed, before any write.
+    /// A chunk capability refused the claim it was handed, before any write.
     #[error("{projection} refused the claim: {refusal}")]
     Refused {
         /// The refused projection's key.

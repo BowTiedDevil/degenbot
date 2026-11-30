@@ -20,6 +20,13 @@
 //! checkpoints. Those values validate structural facts only; relational
 //! coverage and commit atomicity belong to the commit itself.
 //!
+//! [`ContinuousWriter`] is the run's atomic chunk beside that driver: the value
+//! a completed baseline or resume hands over, holding the exact branch cursor
+//! every block extends. Its commit is one transaction over the frame, the
+//! frame's ordered deltas, the optional checkpoint, both cursors, the numeric
+//! mirror, and the run status, so no reader sees a block's evidence without the
+//! position that evidence proves.
+//!
 //! Two rules pin the outcomes. A canonical round places the run by lag against
 //! [`LAG_THRESHOLD_BLOCKS`]; every round that is not finalized-unsupported
 //! clears the strike count, so only immediately consecutive finalized-unsupported
@@ -42,9 +49,11 @@ mod writer;
 
 pub use evidence::{
     BlockFrame, BranchCursor, CanonicalDeltaEncoding, CheckpointMetadata, CheckpointRecord,
-    DeltaSequence, EvidenceError,
+    ContinuousChunkEvidence, DeltaSequence, EvidenceError,
 };
-pub use writer::{StartingWriter, WriterError};
+pub use writer::{
+    ContinuousChunkTx, ContinuousCommittedChunk, ContinuousWriter, StartingWriter, WriterError,
+};
 
 /// How long a paused run waits before it retries its observation round: one
 /// fixed delay, so a retryable failure is never answered with a backoff.

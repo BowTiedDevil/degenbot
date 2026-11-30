@@ -32,8 +32,11 @@ use crate::sync::identity::ProjectionId;
 use crate::sync::lifecycle::{Lifecycle, Mode, StopReason};
 use crate::sync::registry::{RunOutcome, RunRegistry, RunStart, StartedRun, StatusUpdate};
 
+mod chunk;
 #[cfg(test)]
 mod tests;
+
+pub use chunk::{ContinuousChunkTx, ContinuousCommittedChunk, ContinuousWriter};
 
 /// Why the continuous writer refused an operation.
 #[derive(Debug, thiserror::Error)]

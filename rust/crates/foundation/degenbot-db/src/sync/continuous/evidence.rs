@@ -18,6 +18,8 @@ use alloy::primitives::B256;
 use degenbot_core::canonical_head::{ChainAnchor, ChainAnchorError};
 use thiserror::Error;
 
+use crate::read_session::Observation;
+
 #[cfg(test)]
 mod tests;
 
@@ -71,6 +73,50 @@ pub enum EvidenceError {
     /// The block identity a row states is missing a required member.
     #[error(transparent)]
     Anchor(#[from] ChainAnchorError),
+    /// The frame a chunk appends does not extend the branch cursor the chunk was
+    /// prepared against, so the evidence names two positions rather than one.
+    #[error(
+        "the frame extends parent {parent_height} {parent_hash}, not the observed cursor {observed_height} {observed_hash}"
+    )]
+    ParentDisagreement {
+        /// The height the chunk observed.
+        observed_height: u64,
+        /// The hash the chunk observed.
+        observed_hash: B256,
+        /// The height the frame states as its parent.
+        parent_height: u64,
+        /// The hash the frame states as its parent.
+        parent_hash: B256,
+    },
+    /// A checkpoint captures one block, so its anchor is the frame's terminal
+    /// block and nothing else.
+    #[error(
+        "the checkpoint sits at {checkpoint_height} {checkpoint_hash}, not the frame terminal {terminal_height} {terminal_hash}"
+    )]
+    CheckpointDisagreement {
+        /// The checkpoint's baseline height.
+        checkpoint_height: u64,
+        /// The checkpoint's baseline hash.
+        checkpoint_hash: B256,
+        /// The frame's terminal height.
+        terminal_height: u64,
+        /// The frame's terminal hash.
+        terminal_hash: B256,
+    },
+    /// One chunk's evidence is one market's: a frame, its checkpoint, and the
+    /// cursor it extends never name two markets.
+    #[error("the evidence names market {stated}, not the frame's market {market}")]
+    MarketDisagreement {
+        /// The market the frame names.
+        market: i64,
+        /// The market another part of the evidence names.
+        stated: i64,
+    },
+    /// A chunk's commit records continuous eligibility with the finalized
+    /// watermark it observed, so an observation that carries none cannot be a
+    /// chunk's evidence.
+    #[error("the observation carries no finalized watermark")]
+    NotFinalized,
 }
 
 /// The chain height a stored `INTEGER` column states.
@@ -521,5 +567,122 @@ impl CheckpointRecord {
             self.metadata.encoding_version.clone(),
             self.payload.clone(),
         )
+    }
+}
+
+/// One continuous chunk's evidence: the frame it appends, its canonical deltas in
+/// caller order, the optional baseline checkpoint it captures, and the canonical
+/// observation its run status records (ADR-111 D5, ADR-112 D7).
+///
+/// The value refuses its own disagreements: the frame extends the branch cursor
+/// the chunk observed, a checkpoint sits at the frame's terminal block, and no
+/// part names another market. Whether that position still is the market's is the
+/// commit's question, not this value's: it reads the branch cursor and the
+/// numeric mirror inside the transaction that writes this evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContinuousChunkEvidence {
+    observed: BranchCursor,
+    frame: BlockFrame,
+    deltas: Vec<CanonicalDeltaEncoding>,
+    checkpoint: Option<CheckpointRecord>,
+    observation: Observation,
+}
+
+impl ContinuousChunkEvidence {
+    /// The evidence for one block, prepared against the branch cursor the chunk
+    /// observed.
+    ///
+    /// The deltas keep the caller's order: the commit is what numbers them, so a
+    /// gap is not a state a caller can ask for.
+    ///
+    /// # Errors
+    ///
+    /// [`EvidenceError::NotFinalized`] when the observation carries no finalized
+    /// watermark, [`EvidenceError::MarketDisagreement`] when the frame, the
+    /// cursor, or the checkpoint names another market,
+    /// [`EvidenceError::ParentDisagreement`] when the frame does not extend the
+    /// observed cursor, and [`EvidenceError::CheckpointDisagreement`] when the
+    /// checkpoint is not the frame's terminal block.
+    pub fn new(
+        observed: BranchCursor,
+        frame: BlockFrame,
+        deltas: Vec<CanonicalDeltaEncoding>,
+        checkpoint: Option<CheckpointRecord>,
+        observation: Observation,
+    ) -> Result<Self, EvidenceError> {
+        if observation.finalized().is_none() {
+            return Err(EvidenceError::NotFinalized);
+        }
+        let market = frame.market_id();
+        if observed.market_id() != market {
+            return Err(EvidenceError::MarketDisagreement {
+                market,
+                stated: observed.market_id(),
+            });
+        }
+        if frame.parent_height() != observed.height() || frame.parent_hash() != observed.hash() {
+            return Err(EvidenceError::ParentDisagreement {
+                observed_height: observed.height(),
+                observed_hash: observed.hash(),
+                parent_height: frame.parent_height(),
+                parent_hash: frame.parent_hash(),
+            });
+        }
+        if let Some(record) = checkpoint.as_ref() {
+            let metadata = record.metadata();
+            if metadata.market_id() != market {
+                return Err(EvidenceError::MarketDisagreement {
+                    market,
+                    stated: metadata.market_id(),
+                });
+            }
+            if metadata.height() != frame.terminal().number()
+                || metadata.hash() != frame.terminal().hash()
+            {
+                return Err(EvidenceError::CheckpointDisagreement {
+                    checkpoint_height: metadata.height(),
+                    checkpoint_hash: metadata.hash(),
+                    terminal_height: frame.terminal().number(),
+                    terminal_hash: frame.terminal().hash(),
+                });
+            }
+        }
+        Ok(Self {
+            observed,
+            frame,
+            deltas,
+            checkpoint,
+            observation,
+        })
+    }
+
+    /// The branch cursor the chunk was prepared against.
+    #[must_use]
+    pub const fn observed(&self) -> BranchCursor {
+        self.observed
+    }
+
+    /// The one frame this chunk appends.
+    #[must_use]
+    pub const fn frame(&self) -> BlockFrame {
+        self.frame
+    }
+
+    /// The chunk's canonical deltas, in caller order.
+    #[must_use]
+    pub fn deltas(&self) -> &[CanonicalDeltaEncoding] {
+        &self.deltas
+    }
+
+    /// The optional baseline checkpoint captured at this frame's terminal block.
+    #[must_use]
+    pub const fn checkpoint(&self) -> Option<&CheckpointRecord> {
+        self.checkpoint.as_ref()
+    }
+
+    /// The canonical observation the run status records.
+    #[must_use]
+    pub const fn observation(&self) -> Observation {
+        self.observation
     }
 }

@@ -152,13 +152,23 @@ type MarketRow = (
     Option<i64>,
 );
 
-const MARKET_CURSOR_WRITE: &str = "\
-UPDATE aave_v3_markets SET last_update_block = :height, last_update_block_hash = :hash, \
-     cursor_origin = 'forward' \
-WHERE id = :market AND chain_id = :expected_chain \
-  AND last_update_block IS :expected_height \
-  AND last_update_block_hash IS :expected_hash \
-  AND cursor_origin IS :expected_origin";
+/// The `aave_v3_markets` cursor compare-and-swap every chunk capability runs
+/// from its expected parent: the value the row held, and the origin that value
+/// was claimed under.
+///
+/// The origin is rendered from its own vocabulary rather than bound, so the
+/// statement keeps one shape across the capabilities that own it.
+fn market_cursor_write(origin: CursorOrigin) -> String {
+    format!(
+        "UPDATE aave_v3_markets SET last_update_block = :height, \
+         last_update_block_hash = :hash, cursor_origin = '{}' \
+         WHERE id = :market AND chain_id = :expected_chain \
+           AND last_update_block IS :expected_height \
+           AND last_update_block_hash IS :expected_hash \
+           AND cursor_origin IS :expected_origin",
+        origin.as_str()
+    )
+}
 
 /// The authoritative resume state one `aave_v3_markets` row holds: its chain, the
 /// numeric range end, the terminal hash at that height, the completeness claim
@@ -204,12 +214,30 @@ impl MarketCursor {
         &self.continuous
     }
 
-    fn claim(&self) -> CursorClaim {
+    pub(crate) fn claim(&self) -> CursorClaim {
         CursorClaim {
             chain: Some(self.chain_id),
             height: self.height.and_then(display_column),
             hash: self.hash.map(alloy::hex::encode_prefixed),
             origin: Some(self.origin),
+        }
+    }
+
+    /// This cursor advanced to `height`/`hash` under `origin`, carrying
+    /// `continuous` beside it: the position a committed chunk installs.
+    pub(crate) fn advanced(
+        &self,
+        height: u64,
+        hash: B256,
+        origin: CursorOrigin,
+        continuous: ContinuousObservation,
+    ) -> Self {
+        Self {
+            chain_id: self.chain_id,
+            height: Some(height),
+            hash: Some(hash),
+            origin,
+            continuous,
         }
     }
 
@@ -577,9 +605,10 @@ impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for BackfillCommi
 /// One uncommitted Aave chunk's relational surface: the typed half of the chunk
 /// its apply closure may write through.
 ///
-/// [`BackfillChunkTx::commit`] mints this value after the fence reconciliation,
-/// the authoritative-cursor validation, and the registry mirror preflight have
-/// passed, over the same transaction the capability is about to commit. It has
+/// [`BackfillChunkTx::commit`] and the continuous chunk commit mint this value
+/// after the fence reconciliation, the authoritative-cursor validation, and the
+/// registry mirror preflight have passed, over the same transaction the
+/// capability is about to commit. It has
 /// no constructor, no connection or transaction accessor, and no SQL door, so a
 /// protocol's apply can write the chunk's asset, configuration, GHO and position
 /// rows, read the state those rows key, and look up the identities they name —
@@ -1244,8 +1273,17 @@ impl AaveChunkApply<'_> {
 #[cfg(test)]
 impl AaveChunkApply<'_> {
     /// The fixture's raw view of the apply's transaction.
-    fn fixture_connection(&self) -> &Connection {
+    pub(crate) fn fixture_connection(&self) -> &Connection {
         self.transaction
+    }
+}
+
+/// The typed apply over one chunk's own transaction: the mint every capability
+/// that owns its transaction composes, so no caller outside a chunk commit can
+/// hand a protocol's apply this surface.
+impl<'tx> AaveChunkApply<'tx> {
+    pub(crate) const fn over(transaction: &'tx Connection) -> Self {
+        Self { transaction }
     }
 }
 
@@ -1295,9 +1333,9 @@ impl BackfillChunkTx<'_, '_> {
     /// eligibility (ADR-111 D7).
     ///
     /// The apply receives the chunk's [`AaveChunkApply`] — the typed relational
-    /// surface over this transaction. The commit path is its sole production
-    /// mint: no production build carries a constructor, and the only other door
-    /// is the `sql-ledger` test-fixture mint the per-effect chunk fixtures use.
+    /// surface over this transaction. A chunk commit is its sole production mint:
+    /// no production build carries a constructor, and the only other door is the
+    /// `sql-ledger` test-fixture mint the per-effect chunk fixtures use.
     /// The apply is the protocol's, so this form flattens a failed apply into
     /// [`SyncError::Db`]: a caller whose apply has its own typed failure uses
     /// [`Self::commit_with`] instead, which keeps that failure concrete beside
@@ -1362,7 +1400,7 @@ impl BackfillChunkTx<'_, '_> {
         if !current.continues(expected) {
             return Err(BackfillCommitError::Sync(cursor_moved(
                 &projection,
-                expected,
+                expected.claim(),
                 &current,
             )));
         }
@@ -1388,13 +1426,12 @@ impl BackfillChunkTx<'_, '_> {
             .commit()
             .map_err(|error| BackfillCommitError::Sync(SyncError::from(error)))?;
         drop(conn);
-        let cursor = MarketCursor {
-            chain_id: writer.cursor.chain_id,
-            height: Some(terminal.number()),
-            hash: Some(terminal.hash()),
-            origin: CursorOrigin::Forward,
-            continuous: writer.cursor.continuous.clone(),
-        };
+        let cursor = writer.cursor.advanced(
+            terminal.number(),
+            terminal.hash(),
+            CursorOrigin::Forward,
+            writer.cursor.continuous.clone(),
+        );
         writer.cursor = cursor.clone();
         Ok(CommittedChunk { cursor, record })
     }
@@ -1531,7 +1568,7 @@ fn stored_column(value: u64, field: &'static str) -> Result<i64, SyncError> {
     })
 }
 
-fn display_column(value: u64) -> Option<i64> {
+pub(crate) fn display_column(value: u64) -> Option<i64> {
     i64::try_from(value).ok()
 }
 
@@ -1650,31 +1687,62 @@ fn write_market_cursor(
     expected: ResumableCursor,
     terminal: ChainAnchor,
 ) -> Result<(), SyncError> {
+    write_market_claim(
+        conn,
+        projection,
+        market_id,
+        &expected.claim(),
+        stored_column(terminal.number(), "aave_v3_markets.last_update_block")?,
+        terminal.hash(),
+        CursorOrigin::Forward,
+    )
+}
+
+/// Advance the market's numeric mirror from `expected` to one exact anchor under
+/// `origin`: the compare-and-swap every chunk commit runs after its relational
+/// apply, so a moved claim refuses instead of being overwritten.
+///
+/// # Errors
+///
+/// [`SyncError::CursorMoved`] when the row no longer holds `expected`, and
+/// [`SyncError::Db`] when the write fails.
+pub(crate) fn write_market_claim(
+    conn: &Connection,
+    projection: &ProjectionId,
+    market_id: i64,
+    expected: &CursorClaim,
+    height: i64,
+    hash: B256,
+    origin: CursorOrigin,
+) -> Result<(), SyncError> {
     let written = conn.execute(
-        MARKET_CURSOR_WRITE,
+        &market_cursor_write(origin),
         named_params! {
             ":market": market_id,
-            ":height": stored_height(Some(terminal.number()))?,
-            ":hash": alloy::hex::encode_prefixed(terminal.hash()),
-            ":expected_chain": stored_column(expected.chain(), "aave_v3_markets.chain_id")?,
-            ":expected_height": expected.height().and_then(display_column),
-            ":expected_hash": expected.hash().map(alloy::hex::encode_prefixed),
-            ":expected_origin": expected.origin().as_str(),
+            ":height": height,
+            ":hash": alloy::hex::encode_prefixed(hash),
+            ":expected_chain": expected
+                .chain
+                .map(|chain| stored_column(chain, "aave_v3_markets.chain_id"))
+                .transpose()?,
+            ":expected_height": expected.height,
+            ":expected_hash": expected.hash.clone(),
+            ":expected_origin": expected.origin.map(CursorOrigin::as_str),
         },
     )?;
     if written == 1 {
         return Ok(());
     }
     let current = read_market_cursor(conn, projection, market_id)?;
-    Err(cursor_moved(projection, expected, &current))
+    Err(cursor_moved(projection, expected.clone(), &current))
 }
 
 fn cursor_moved(
     projection: &ProjectionId,
-    expected: ResumableCursor,
+    expected: CursorClaim,
     current: &MarketCursor,
 ) -> SyncError {
-    SyncError::cursor_moved(&projection.key(), expected.claim(), current.claim())
+    SyncError::cursor_moved(&projection.key(), expected, current.claim())
 }
 
 fn refused(projection: &ProjectionId, refusal: ChunkRefusal) -> SyncError {

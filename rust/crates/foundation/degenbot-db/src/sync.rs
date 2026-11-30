@@ -28,6 +28,12 @@
 //!   mirror, and every held fence reconciliation. A pool cursor is origin-first
 //!   and hash-free: `ColdBoot` claims no position, `Forward` resumes at the
 //!   stored marker plus one (ADR-111 D3/D4, ADR-112 D5/D6).
+//! - [`continuous`] is the continuous run and its atomic chunk: the lifecycle
+//!   driver over one observation round at a time, the typed recovery-evidence
+//!   identities, and one transaction per block combining the protocol's
+//!   relational apply with the block frame, its ordered deltas, the optional
+//!   checkpoint, the exact branch cursor, the numeric mirror, and the run
+//!   status (ADR-111 D5/D6, ADR-112 D5/D7).
 //!
 //! [`lifecycle`] holds the vocabulary those layers share: modes, the two
 //! lifecycle machines, stop reasons and their dispositions, cursor origins,
@@ -60,7 +66,8 @@ pub use backfill::{
 };
 pub use continuous::{
     BlockFrame, BranchCursor, CanonicalDeltaEncoding, CanonicalRound, CheckpointMetadata,
-    CheckpointRecord, ContinuousDriver, DeltaSequence, DriverError, EvidenceError,
+    CheckpointRecord, ContinuousChunkEvidence, ContinuousChunkTx, ContinuousCommittedChunk,
+    ContinuousDriver, ContinuousWriter, DeltaSequence, DriverError, EvidenceError,
     ObservationRound, RoundOutcome, RoundRefusal, StartingWriter, StopOutcome, WriterError,
     FINALIZED_UNSUPPORTED_STRIKES, RETRY_DELAY_MS,
 };

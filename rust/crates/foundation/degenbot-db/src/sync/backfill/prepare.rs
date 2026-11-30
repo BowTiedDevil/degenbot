@@ -188,7 +188,7 @@ pub(super) fn prepare_phase<T, E>(
     if !current.continues(expected) {
         return Err(BackfillPreparationError::Sync(super::cursor_moved(
             &projection,
-            expected,
+            expected.claim(),
             &current,
         )));
     }
