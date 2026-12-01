@@ -1,6 +1,6 @@
-# Milestone-one acceptance evidence map
+# Updater durability acceptance evidence map
 
-**Status: accepted — milestone one complete; milestone two implemented and its concurrent acceptance soak run (`6B3BAT`), with final epic acceptance and closure pending PM.** This document maps
+**Status: accepted — milestones one and two complete; epic `S5PQFM` closed after independent PM verification.** This document maps
 every requirement of the updater durability plan's acceptance section (plan source:
 `.scratch/updater-durability-plan.md`, section 11.1) to the executable evidence that proves it, at
 the tree of commit `189458877`: the M1.8n rehearsals, the M1.8o reset-clear, the M1.8p console-exit
@@ -437,14 +437,12 @@ the rest are named tests runnable through the lanes above.
   boundary; its full purge/re-seed/cold-boot behavior is
   `aave_market_reset_module.rs` + `just aave-soak`.
 - No Python/binding surface moved; no pool continuous sync (plan §12 unchanged).
-- Epic acceptance, pre-push, and epic closure are the PM's: this card does not
-  mark the epic done.
+- Final PM acceptance: `just test`, `just test-fork`, `just concurrent-soak`, and
+  `just pre-push` passed; every epic task and `S5PQFM` are done.
 
 ## Foreign surfaces
 
 `.ergo/` and `docs/architecture/adr-105-*` are untouched by this change; `GLOSSARY.md` and the
-ADR vocabulary carry its terms. ADR-111, ADR-112, and the ADR index state **M1 accepted, M2
-implemented through recovery, benchmark validation, strategy activation, and the concurrent
-acceptance soak** in the same change as this acceptance: the milestone-one scope is complete and
-this document is its evidence map, milestone two (continuous Aave sync) is implemented and its
-concurrent acceptance soak has run, and final epic acceptance and closure are the PM's.
+ADR vocabulary carry its terms. ADR-111, ADR-112, and the ADR index state **M1 and M2 accepted**
+in the same change as this acceptance: both milestone scopes are complete, this document is their
+evidence map, and epic `S5PQFM` is closed.
