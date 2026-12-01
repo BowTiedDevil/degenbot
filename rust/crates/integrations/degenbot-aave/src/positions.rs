@@ -27,7 +27,7 @@ use degenbot_core::session_positions::{
     Freshness, HealthFactor, PositionIdentity, PositionObserver, PositionReading, PositionRefusal,
 };
 use degenbot_db::read_session::{
-    AavePositionRead, AavePositionReader, Observation, ObservationProvider, ReadError,
+    AavePositionRead, AavePositionReader, Observation, ObservationProvider, Policy, ReadError,
 };
 use degenbot_db::{DbError, DegenbotDb};
 
@@ -187,9 +187,11 @@ impl AavePositionObserver {
 /// The market resolves first, and the freshness decision comes straight after
 /// it: a caller that cannot use this observation should not cost three more
 /// queries to find out. Only the account's own read — user, collateral, debt,
-/// and collateral configuration — follows.
-fn read_in(
-    position: &AavePositionRead<'_>,
+/// and collateral configuration — follows. The body is policy-generic because
+/// the exploratory and the current door share it exactly: a file-backed read of
+/// either kind joins shared maintenance participation for its whole closure.
+fn read_in<P: Policy>(
+    position: &AavePositionRead<'_, P>,
     identity: &PositionIdentity,
     freshness: &Freshness,
 ) -> Result<Result<PositionReading, PositionRefusal>, ReadError> {

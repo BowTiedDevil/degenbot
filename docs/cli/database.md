@@ -498,6 +498,15 @@ market's read population (`users_with_debt`, `oracle_address`,
 `collateral_config`). The chain evidence a policy judges against is acquired
 by the caller before the transaction opens, so no RPC runs inside SQLite.
 
+The address-keyed position read keeps the same participation contract. A
+file-backed position read holds shared maintenance participation for its whole
+closure, so an exclusive maintenance operation (`compact`, `cutover`, `heal`,
+`upgrade`, and reset) refuses it with the typed contention error instead of
+reshaping a file a reader is mid-cut on. An in-memory handle has no file
+identity to fence or join: its exploratory position read is unchanged, and its
+current read still fails closed (`UntrackedHandle`) because no run record or
+projection fence exists to admit it against.
+
 One read is database-wide rather than scope-keyed and takes no observation at
 all: `degenbot_db::read_updater_status` answers every registered projection's
 status — its authoritative cursor row, its current run record, and the health

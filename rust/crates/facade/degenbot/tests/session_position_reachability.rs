@@ -13,16 +13,27 @@
 //! at its own composition point — the same two lines the Python-driven bot's
 //! boot performs. See `docs/architecture/session-object-registry.md`, *Who
 //! installs it, and where*.
+//!
+//! The fixture is in-memory, which is also the maintenance-participation
+//! contract's in-memory arm: an exploratory position read joins no maintenance
+//! fence and keeps its current success and stale-refusal behavior, while the
+//! current read fails closed on the untracked handle — no run record or
+//! projection fence exists to admit it against.
 
 #![expect(clippy::expect_used, reason = "test assertions fail loudly")]
 
+use std::future::{ready, Ready};
 use std::sync::Arc;
 
 use alloy::primitives::Address;
 use degenbot::{
-    aave::AavePositionObserver, Freshness, HealthFactor, PositionRefusal, SessionObjectRegistry,
+    aave::{AaveCurrentPositionObserver, AavePositionObserver},
+    Freshness, HealthFactor, PositionObserver, PositionRefusal, SessionObjectRegistry,
 };
 use degenbot_db::fixture::FixtureDb;
+use degenbot_db::read_session::{
+    CursorPeek, FinalityFacts, ObservationError, ObservationFacts, ObservationProvider,
+};
 
 const CHAIN_ID: u64 = 1;
 const APPLIED_AT: u64 = 21_000_000;
@@ -100,6 +111,70 @@ fn a_consumer_installs_the_aave_position_reader_on_a_session_and_reads() {
             },
         }
     );
+}
+
+/// The consumer seam's in-memory arms of the maintenance-participation
+/// contract: the exploratory read is unchanged on a handle with no file
+/// identity to fence, and the `RequireCurrent` read fails closed instead of
+/// admitting against a run record that cannot exist in memory.
+#[test]
+fn an_in_memory_consumer_reads_exploratory_and_refuses_the_current_door() {
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().expect("open an Aave DB");
+    seed_position(&db);
+    let db = db.into_handle();
+    assert!(
+        db.main_database_file().is_none(),
+        "the consumer fixture is in-memory: no file identity to fence or join"
+    );
+
+    let session = SessionObjectRegistry::new(CHAIN_ID);
+    let identity = session.position_identity(market(), account());
+
+    let reading = AavePositionObserver::new(Arc::clone(&db))
+        .read_position(&identity, &Freshness::Any)
+        .expect("the in-memory exploratory read is unchanged");
+    assert_eq!(reading.observed_block(), APPLIED_AT);
+
+    let refused = AaveCurrentPositionObserver::new(Arc::clone(&db), StubProvider)
+        .read_position(&identity, &Freshness::Any)
+        .expect_err("an in-memory handle admits no current read");
+    assert!(
+        matches!(
+            &refused,
+            PositionRefusal::UnreadablePosition { reason, .. }
+                if reason.contains("in-memory handle")
+        ),
+        "the current read fails closed on the untracked handle, got {refused:?}"
+    );
+    assert!(
+        !refused.is_retryable(),
+        "no retry can give an in-memory handle a run record"
+    );
+}
+
+/// The one head observation the current door acquires. Evidence is minted from
+/// these facts by `degenbot_db`, so the test describes the chain but fabricates
+/// nothing: the finalized arm never runs, because the in-memory current read
+/// refuses at admission.
+struct StubProvider;
+
+impl ObservationProvider for StubProvider {
+    type Observe<'a> = Ready<Result<ObservationFacts, ObservationError>>;
+    type Finalize<'a> = Ready<Result<FinalityFacts, ObservationError>>;
+
+    fn observe(&self) -> Self::Observe<'_> {
+        ready(Ok(ObservationFacts {
+            observed_at_ms: i64::try_from(APPLIED_AT).expect("the fixture block fits an i64"),
+            chain_head: i64::try_from(APPLIED_AT).expect("the fixture block fits an i64"),
+            finalized: None,
+        }))
+    }
+
+    fn finalize(&self, _peek: CursorPeek) -> Self::Finalize<'_> {
+        ready(Err(ObservationError::Provider {
+            fault: "the in-memory current read refuses before any finalized proof".to_string(),
+        }))
+    }
 }
 
 /// One market, one supplied-and-borrowed account, applied at `APPLIED_AT`.

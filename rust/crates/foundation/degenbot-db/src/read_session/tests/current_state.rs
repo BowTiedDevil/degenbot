@@ -15,6 +15,7 @@ use super::{database, observation, reader, scope, Writer, CURSOR, MARKET, NOW_MS
 
 const CHAIN: i64 = 1;
 const POOL: &str = "0x0000000000000000000000000000000000000B01";
+const UNSERVED_POOL: &str = "0x0000000000000000000000000000000000000B03";
 
 fn seed_market(path: &std::path::Path) {
     let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
@@ -266,6 +267,48 @@ fn the_aave_aggregate_doors_read_under_a_current_session() {
         snapshot.market_id(),
         MARKET,
         "the market aggregate reads under the admitted current session"
+    );
+}
+
+#[test]
+fn the_admitted_status_is_the_require_current_status() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (path, db, position) = reader_with_market(&dir);
+    let _writer = Writer::following(&path, CURSOR);
+
+    let admitted = position
+        .read_current_at(CHAIN, POOL, observation(CURSOR), NOW_MS, |read| {
+            Ok(read.current_status().cloned())
+        })
+        .unwrap();
+    let session_status = db
+        .require_current_at(&scope(&path), observation(CURSOR), NOW_MS, |session| {
+            Ok(session.current_status().clone())
+        })
+        .unwrap();
+    assert_eq!(
+        admitted,
+        Some(session_status),
+        "the position read carries the status its own door admitted, which is the status a \
+         require_current session reports for the same scope"
+    );
+}
+
+#[test]
+fn a_current_read_of_an_unserved_pool_answers_no_market_and_no_status() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let (path, _db, position) = reader_with_market(&dir);
+    let _writer = Writer::following(&path, CURSOR);
+
+    let (served, status) = position
+        .read_current_at(CHAIN, UNSERVED_POOL, observation(CURSOR), NOW_MS, |read| {
+            Ok((read.market().is_some(), read.current_status().cloned()))
+        })
+        .unwrap();
+    assert!(!served, "no active market serves that pool");
+    assert_eq!(
+        status, None,
+        "no market resolved, so no scope exists whose status could admit"
     );
 }
 

@@ -28,8 +28,15 @@
 //! as the only value it hands out — so a caller that refuses a stale market pays
 //! for no account rows, and a caller that reads an account cannot pair it with a
 //! market row from another instant.
+//!
+//! A file-backed position cut joins shared maintenance participation for its
+//! whole closure, so an exclusive maintenance operation refuses the read
+//! instead of reshaping the file mid-cut; an in-memory handle has no file
+//! identity to fence, and its exploratory read is unchanged.
 
 use std::collections::HashMap;
+use std::marker::PhantomData;
+use std::path::Path;
 use std::sync::Arc;
 
 use rusqlite::{Connection, Transaction};
@@ -39,7 +46,7 @@ use crate::connection::DegenbotDb;
 use crate::maintenance::ParticipantGuard;
 use crate::read_session::error::ScopeError;
 use crate::read_session::{
-    Observation, Policy, ReadError, ReadSession, RequireCurrent, ScopeStatus,
+    Observation, Observe, Policy, ReadError, ReadSession, RequireCurrent, ScopeStatus,
 };
 use crate::rows::AaveV3MarketRow;
 use crate::sync::identity::{ProjectionFamily, ProjectionId};
@@ -267,8 +274,8 @@ impl AavePositionReader {
         Self { db }
     }
 
-    /// Run `read` inside ONE read transaction over the market `pool_address`
-    /// resolves to on `chain_id`.
+    /// Run `read` inside ONE deferred read transaction over the market
+    /// `pool_address` resolves to on `chain_id`.
     ///
     /// The market lookup establishes the transaction's snapshot, so every read
     /// the closure takes re-enters one cut: a caller cannot pair a market row
@@ -276,30 +283,23 @@ impl AavePositionReader {
     /// stops after the market row pays for no account read at all. No provider
     /// is reachable from the session, so no RPC can run inside `SQLite`.
     ///
+    /// A file-backed read joins shared maintenance participation for its whole
+    /// closure — an exclusive maintenance operation refuses the read instead of
+    /// reshaping the file mid-cut. An in-memory handle has no file identity to
+    /// fence or join, so its exploratory read is unchanged.
+    ///
     /// # Errors
     ///
-    /// [`ReadError::Db`] when the read transaction cannot be taken or the
-    /// market lookup fails, and whatever the closure itself returns.
+    /// [`ReadError::Db`] when the participation hold or the read transaction
+    /// cannot be taken or the market lookup fails — including a held exclusive
+    /// maintenance fence — and whatever the closure itself returns.
     pub fn read<R>(
         &self,
         chain_id: i64,
         pool_address: &str,
         read: impl FnOnce(&AavePositionRead<'_>) -> Result<R, ReadError>,
     ) -> Result<R, ReadError> {
-        let guard = self.db.lock();
-        let transaction = guard.unchecked_transaction()?;
-        let market = DegenbotDb::fetch_aave_market_by_pool_address_on_conn(
-            &transaction,
-            chain_id,
-            pool_address,
-        )?;
-        let session = AavePositionRead {
-            transaction,
-            market,
-        };
-        let outcome = read(&session);
-        drop(session);
-        outcome
+        self.position_cut::<Observe, R>(chain_id, pool_address, (), read)
     }
 
     /// The [`RequireCurrent`] twin of [`Self::read`]: the same one-transaction
@@ -313,7 +313,8 @@ impl AavePositionReader {
     /// evidence): a refusal runs no closure and downgrades to nothing. A pool
     /// address no active market serves still runs the closure with no market —
     /// that is a fact about the request, and the caller answers it in its own
-    /// vocabulary.
+    /// vocabulary. The admitted [`ScopeStatus`] is carried on the session and
+    /// exposed as [`AavePositionRead::current_status`].
     ///
     /// # Errors
     ///
@@ -327,7 +328,7 @@ impl AavePositionReader {
         chain_id: i64,
         pool_address: &str,
         observation: Observation,
-        read: impl FnOnce(&AavePositionRead<'_>) -> Result<R, ReadError>,
+        read: impl FnOnce(&AavePositionRead<'_, RequireCurrent>) -> Result<R, ReadError>,
     ) -> Result<R, ReadError> {
         self.read_current_at(
             chain_id,
@@ -350,13 +351,40 @@ impl AavePositionReader {
         pool_address: &str,
         observation: Observation,
         now_ms: i64,
-        read: impl FnOnce(&AavePositionRead<'_>) -> Result<R, ReadError>,
+        read: impl FnOnce(&AavePositionRead<'_, RequireCurrent>) -> Result<R, ReadError>,
     ) -> Result<R, ReadError> {
-        let database = self
-            .db
-            .main_database_file()
-            .ok_or(ReadError::UntrackedHandle)?;
-        let _participant = ParticipantGuard::acquire(&database)?;
+        self.position_cut::<RequireCurrent, R>(chain_id, pool_address, (observation, now_ms), read)
+    }
+
+    /// The one private position cut both doors open: shared maintenance
+    /// participation, one deferred transaction, the market resolution inside
+    /// it, and the optional policy admission — the two doors differ only in
+    /// what they admit and what they hand the closure.
+    ///
+    /// The market lookup establishes the transaction's snapshot, so the
+    /// admission and every read the closure takes re-enter one cut, and a
+    /// caller that stops after the market row pays for no account read at all.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Db`] when the participation hold or the read transaction
+    /// cannot be taken or the market lookup fails, and the policy's own typed
+    /// refusal when the resolved market does not admit the read.
+    fn position_cut<P, R>(
+        &self,
+        chain_id: i64,
+        pool_address: &str,
+        admission: P::Input,
+        read: impl FnOnce(&AavePositionRead<'_, P>) -> Result<R, ReadError>,
+    ) -> Result<R, ReadError>
+    where
+        P: PositionAdmission,
+    {
+        let database = self.db.main_database_file();
+        let _participant = database
+            .as_deref()
+            .map(ParticipantGuard::acquire)
+            .transpose()?;
         let guard = self.db.lock();
         let transaction = guard.unchecked_transaction()?;
         let market = DegenbotDb::fetch_aave_market_by_pool_address_on_conn(
@@ -364,20 +392,17 @@ impl AavePositionReader {
             chain_id,
             pool_address,
         )?;
-        if let Some(market) = market.as_ref() {
-            let scope = ProjectionId::aave_market(&database, market.id)?;
-            let registry = RunRegistry::new(&database)?;
-            let _admitted = <ScopeStatus as super::Admission<RequireCurrent>>::admit(
-                &registry,
-                &transaction,
-                &scope,
-                observation,
-                now_ms,
-            )?;
-        }
+        let admitted = P::admit_position(
+            database.as_deref(),
+            &transaction,
+            market.as_ref(),
+            admission,
+        )?;
         let session = AavePositionRead {
             transaction,
             market,
+            admitted,
+            _policy: PhantomData,
         };
         let outcome = read(&session);
         drop(session);
@@ -385,9 +410,74 @@ impl AavePositionReader {
     }
 }
 
+/// What one position cut's policy admits before the closure runs: the optional
+/// admission beside the cut's deferred transaction and market resolution.
+///
+/// [`Observe`] admits nothing — the exploratory cut runs against whatever its
+/// snapshot holds. [`RequireCurrent`] admits the market's [`ScopeStatus`], the
+/// same judgment [`DegenbotDb::require_current`] performs for that scope.
+trait PositionAdmission: Policy {
+    /// The judgment input the door supplies: nothing for the exploratory cut,
+    /// the caller's acquired evidence and the read's clock for the current one.
+    type Input;
+
+    /// The value the cut carries as its admission, or `None` when the pool
+    /// address resolved no market and no scope exists to admit.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::UntrackedHandle`] when the policy admits a scope and the
+    /// handle is in-memory, and the policy's own typed refusal when the
+    /// resolved market's status does not admit the read.
+    fn admit_position(
+        database: Option<&Path>,
+        connection: &Connection,
+        market: Option<&AaveV3MarketRow>,
+        input: Self::Input,
+    ) -> Result<Option<Self::Admitted>, ReadError>;
+}
+
+impl PositionAdmission for Observe {
+    type Input = ();
+
+    fn admit_position(
+        _database: Option<&Path>,
+        _connection: &Connection,
+        _market: Option<&AaveV3MarketRow>,
+        _input: Self::Input,
+    ) -> Result<Option<Self::Admitted>, ReadError> {
+        Ok(Some(()))
+    }
+}
+
+impl PositionAdmission for RequireCurrent {
+    type Input = (Observation, i64);
+
+    fn admit_position(
+        database: Option<&Path>,
+        connection: &Connection,
+        market: Option<&AaveV3MarketRow>,
+        (evidence, now_ms): Self::Input,
+    ) -> Result<Option<Self::Admitted>, ReadError> {
+        let Some(database) = database else {
+            return Err(ReadError::UntrackedHandle);
+        };
+        let Some(market) = market else {
+            return Ok(None);
+        };
+        let scope = ProjectionId::aave_market(database, market.id)?;
+        let registry = RunRegistry::new(database)?;
+        <ScopeStatus as super::Admission<RequireCurrent>>::admit(
+            &registry, connection, &scope, evidence, now_ms,
+        )
+        .map(Some)
+    }
+}
+
 /// One address-keyed Aave position read: the market its pool contract resolves
-/// to, and — through this session — one account's whole read, from one
-/// transaction.
+/// to, the [`ScopeStatus`] its policy admitted it under (exposed only for
+/// [`RequireCurrent`]), and — through this session — one account's whole read,
+/// from one transaction.
 ///
 /// The market is optional because a pool address no active market serves is a
 /// fact about the request: the door answers it rather than refusing, so the
@@ -426,13 +516,25 @@ impl AavePositionReader {
 /// ```
 ///
 /// The refusals above name absent methods and private fields rather than absent
-/// types: [`AavePositionReader::read`] is the only way in.
-pub struct AavePositionRead<'tx> {
+/// types: [`AavePositionReader::read`] is the only way in. The admitted status
+/// is exposed only on the [`RequireCurrent`] cut, so an exploratory session
+/// cannot pose as an admitted one:
+///
+/// ```compile_fail
+/// use degenbot_db::read_session::{AavePositionRead, Observe};
+///
+/// fn admitted_status(read: &AavePositionRead<'_, Observe>) {
+///     let _ = read.current_status();
+/// }
+/// ```
+pub struct AavePositionRead<'tx, P: Policy = Observe> {
     transaction: Transaction<'tx>,
     market: Option<AaveV3MarketRow>,
+    admitted: Option<P::Admitted>,
+    _policy: PhantomData<P>,
 }
 
-impl AavePositionRead<'_> {
+impl<P: Policy> AavePositionRead<'_, P> {
     /// The active market this session's pool address resolves to, or `None`
     /// when no active market on the chain serves that pool.
     #[must_use]
@@ -456,5 +558,19 @@ impl AavePositionRead<'_> {
             return Ok(None);
         };
         account_by_address_on(&self.transaction, market.id, account_address)
+    }
+}
+
+impl AavePositionRead<'_, RequireCurrent> {
+    /// The [`ScopeStatus`] this read was admitted under, read once inside its
+    /// own transaction — the same judgment
+    /// [`DegenbotDb::require_current`](crate::connection::DegenbotDb::require_current)
+    /// admits for the same scope.
+    ///
+    /// `None` when the pool address resolved no market: no scope exists whose
+    /// status could admit, and the no-market answer is the closure's to give.
+    #[must_use]
+    pub fn current_status(&self) -> Option<&ScopeStatus> {
+        self.admitted.as_ref()
     }
 }

@@ -11,6 +11,8 @@ use tempfile::TempDir;
 
 use crate::aave::AaveUserRecord;
 use crate::connection::DegenbotDb;
+use crate::error::DbError;
+use crate::maintenance::MaintenanceGuard;
 use crate::read_session::{AavePositionReader, Observation, ReadError, ScopeError};
 use crate::sync::identity::{ProjectionFamily, ProjectionId};
 
@@ -548,6 +550,70 @@ fn a_pool_no_active_market_serves_reads_as_no_market_and_no_account() {
         })
         .unwrap();
     assert!(other_chain, "another chain's market is not this chain's");
+}
+
+#[test]
+fn exclusive_maintenance_refuses_a_file_backed_exploratory_position_read() {
+    let dir = TempDir::new().unwrap();
+    let (database, db) = seeded(dir.path());
+    let reader = AavePositionReader::new(Arc::new(db));
+
+    let maintenance = MaintenanceGuard::acquire(&database).unwrap();
+    let mut ran = false;
+    let refused = reader.read(CHAIN, POOL_ONE, |position| {
+        ran = true;
+        Ok(position.market().is_some())
+    });
+    assert!(
+        matches!(
+            &refused,
+            Err(ReadError::Db(DbError::MaintenanceHeld { .. }))
+        ),
+        "a file-backed exploratory read is a maintenance participant, got {refused:?}"
+    );
+    assert!(!ran, "a refused read never runs its closure");
+    drop(maintenance);
+
+    reader
+        .read(CHAIN, POOL_ONE, |position| {
+            assert!(position.market().is_some());
+            assert!(
+                matches!(
+                    MaintenanceGuard::acquire(&database),
+                    Err(DbError::MaintenanceHeld { .. })
+                ),
+                "the read holds participation for its whole closure"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        MaintenanceGuard::acquire(&database).is_ok(),
+        "the participation hold is released with the read"
+    );
+}
+
+#[test]
+fn an_in_memory_exploratory_position_read_joins_no_maintenance_fence() {
+    let (db, _state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    {
+        let conn = db.lock();
+        conn.execute_batch("PRAGMA foreign_keys=OFF;").unwrap();
+        conn.execute_batch(SEEDED_MARKETS).unwrap();
+    }
+    let reader = AavePositionReader::new(Arc::new(db));
+
+    let account = reader
+        .read(CHAIN, POOL_ONE, |position| {
+            assert!(
+                position.market().is_some(),
+                "the in-memory market serves its pool"
+            );
+            position.account(USER_ONE)
+        })
+        .unwrap()
+        .expect("the in-memory market holds the account");
+    assert_eq!(account.user().id, 1);
 }
 
 #[test]
