@@ -136,6 +136,7 @@ fn frame_context<'a>(
         pl,
         knobs,
         head: 0,
+        aave_state: None,
         trace_tx,
         trace,
     }

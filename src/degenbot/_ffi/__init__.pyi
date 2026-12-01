@@ -2608,6 +2608,8 @@ class _ConfigStrategyFace:
 @type_check_only
 class _ConfigStrategyMevblockerBackrunFace:
     @property
+    def aave_markets(self) -> str | None: ...
+    @property
     def active(self) -> bool: ...
     @property
     def bid_mode(self) -> bool: ...
@@ -2659,6 +2661,8 @@ class _ConfigStrategySettlementFace:
 
 @type_check_only
 class _ConfigStrategyTxpoolBackrunFace:
+    @property
+    def aave_markets(self) -> str | None: ...
     @property
     def active(self) -> bool: ...
     @property

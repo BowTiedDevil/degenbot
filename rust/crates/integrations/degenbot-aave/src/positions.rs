@@ -26,10 +26,70 @@ use degenbot_core::address_utils::address_to_checksum_string;
 use degenbot_core::session_positions::{
     Freshness, HealthFactor, PositionIdentity, PositionObserver, PositionReading, PositionRefusal,
 };
-use degenbot_db::read_session::{AavePositionRead, AavePositionReader, ReadError};
+use degenbot_db::read_session::{
+    AavePositionRead, AavePositionReader, Observation, ObservationProvider, ReadError,
+};
 use degenbot_db::{DbError, DegenbotDb};
 
 use crate::analysis;
+
+/// The decision-facing position reader settlement and backrun work admits
+/// through: every read is a `RequireCurrent` read of the market's Aave state
+/// (ADR-112 D7 activation), judged against a FRESH chain observation this
+/// observer acquires at the read — outside the transaction, like every
+/// acquisition.
+///
+/// This is the composition the strategy session's boot installs. Exploratory
+/// position show and offline analysis keep the `Observe` reader beside it
+/// ([`AavePositionReader::read`] / [`AavePositionObserver`]): only work that
+/// acts on a position pays the updater requirement, and only work that acts on
+/// a position is refused when no healthy continuous updater exists.
+pub struct AaveCurrentPositionObserver<P> {
+    reads: AavePositionReader,
+    provider: P,
+}
+
+impl<P> AaveCurrentPositionObserver<P> {
+    /// The current-state observer over `db`'s Aave V3 state, acquiring its
+    /// chain evidence from `provider` at every read.
+    #[must_use]
+    pub fn new(db: Arc<DegenbotDb>, provider: P) -> Self {
+        Self {
+            reads: AavePositionReader::new(db),
+            provider,
+        }
+    }
+}
+
+impl<P: ObservationProvider + Send + Sync> PositionObserver for AaveCurrentPositionObserver<P> {
+    fn read_position(
+        &self,
+        identity: &PositionIdentity,
+        freshness: &Freshness,
+    ) -> Result<PositionReading, PositionRefusal> {
+        let Some(chain_id) = i64::try_from(identity.chain_id()).ok() else {
+            return Err(PositionRefusal::MarketNotServed {
+                identity: *identity,
+            });
+        };
+        let observation = degenbot_core::runtime::get_runtime()
+            .block_on(Observation::acquire(&self.provider))
+            .map_err(|error| PositionRefusal::TransientRead {
+                identity: *identity,
+                reason: format!(
+                    "the current-state chain observation could not be acquired: {error}"
+                ),
+            })?;
+        self.reads
+            .read_current(
+                chain_id,
+                &address_to_checksum_string(&identity.market()),
+                observation,
+                |position| read_in(position, identity, freshness),
+            )
+            .map_err(|error| classify_current(&error, *identity))?
+    }
+}
 
 /// The Aave V3 position reader.
 ///
@@ -77,6 +137,47 @@ impl PositionObserver for AavePositionObserver {
                 |position| read_in(position, identity, freshness),
             )
             .map_err(|error| classify_read(&error, *identity))?;
+        answer
+    }
+}
+
+impl AavePositionObserver {
+    /// The strategy-facing current-state read (ADR-112 D7 activation): the
+    /// same one-transaction position read, admitted as a `RequireCurrent` read
+    /// of the market's Aave state before any row is read.
+    ///
+    /// `observation` is the caller-acquired chain evidence — no RPC runs inside
+    /// the transaction. When no healthy continuous updater admits the market,
+    /// the read refuses before touching an account row instead of downgrading
+    /// to an observe read.
+    ///
+    /// # Errors
+    ///
+    /// The refusals [`PositionObserver::read_position`] answers with, plus a
+    /// retryable [`PositionRefusal::TransientRead`] carrying the current-state
+    /// refusal verbatim when the market's status does not admit a current read
+    /// or the evidence is stale: restoring the updater is what makes the retry
+    /// answer.
+    pub fn read_position_current(
+        &self,
+        identity: &PositionIdentity,
+        freshness: &Freshness,
+        observation: Observation,
+    ) -> Result<PositionReading, PositionRefusal> {
+        let Some(chain_id) = i64::try_from(identity.chain_id()).ok() else {
+            return Err(PositionRefusal::MarketNotServed {
+                identity: *identity,
+            });
+        };
+        let answer: Result<PositionReading, PositionRefusal> = self
+            .reads
+            .read_current(
+                chain_id,
+                &address_to_checksum_string(&identity.market()),
+                observation,
+                |position| read_in(position, identity, freshness),
+            )
+            .map_err(|error| classify_current(&error, *identity))?;
         answer
     }
 }
@@ -182,6 +283,22 @@ fn classify_read(error: &ReadError, identity: PositionIdentity) -> PositionRefus
 }
 
 /// The typed refusal a substrate failure turns into.
+/// The typed refusal a failed current-state admission turns into: the policy's
+/// own refusal verbatim, in the one arm a caller retries — restoring the
+/// continuous updater is what makes the retry answer, so reporting this as a
+/// permanent read fault would strand a recoverable state.
+fn classify_current(error: &ReadError, identity: PositionIdentity) -> PositionRefusal {
+    match error {
+        ReadError::Refused { .. } | ReadError::ObservationStale { .. } => {
+            PositionRefusal::TransientRead {
+                identity,
+                reason: error.to_string(),
+            }
+        }
+        other => classify_read(other, identity),
+    }
+}
+
 fn classify(error: &DbError, identity: PositionIdentity) -> PositionRefusal {
     let reason = error.to_string();
     match &error {

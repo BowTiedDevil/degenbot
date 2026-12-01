@@ -56,6 +56,12 @@ pub struct FrameContext<'a> {
     pub knobs: &'a BackrunConfig,
     /// The head the frame replays against (the admission seed block).
     pub head: u64,
+    /// The Aave current-state pin this frame was admitted under (ADR-112 D7):
+    /// the chain anchor and market snapshot facts of its own work admission,
+    /// carried so the frame works against that pin instead of re-reading
+    /// current state. `None` for a pool-only strategy, which declares no Aave
+    /// dependency and admits nothing.
+    pub aave_state: Option<&'a crate::aave_state::PinnedAaveState>,
     /// The frame's trace identity.
     pub trace_tx: &'a str,
     /// The stage-evidence buffer; the frame module renders it after each

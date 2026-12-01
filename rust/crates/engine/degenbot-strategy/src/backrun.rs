@@ -147,6 +147,10 @@ pub struct BackrunConfig {
     pub dry_run_jsonl: Option<PathBuf>,
     /// The submission slot this composition binds.
     pub submission: SubmissionSlot,
+    /// The Aave market ids whose database state this strategy declares it
+    /// consumes (`strategy.*_backrun.aave_markets`), raw as declared: the boot
+    /// parses and admits them. Empty declares nothing — the pool-only path.
+    pub aave_markets: Vec<String>,
 }
 
 /// The knob set shared by both per-ecosystem facets. The two facet types are
@@ -171,6 +175,7 @@ struct BackrunKnobs {
     fixture_head: Option<u64>,
     executor: String,
     operator: String,
+    aave_markets: Option<String>,
 }
 
 impl BackrunKnobs {
@@ -205,6 +210,15 @@ impl BackrunKnobs {
             operator: self.operator,
             dry_run_jsonl: cfg.logging.dry_run_jsonl.clone(),
             submission,
+            aave_markets: self
+                .aave_markets
+                .as_deref()
+                .into_iter()
+                .flat_map(|raw| raw.split(','))
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(str::to_string)
+                .collect(),
         }
     }
 }
@@ -245,6 +259,7 @@ macro_rules! impl_backrun_facet {
                     fixture_head: self.fixture_head,
                     executor: self.executor.clone(),
                     operator: self.operator.clone(),
+                    aave_markets: self.aave_markets.clone(),
                 }
             }
         }
@@ -505,6 +520,9 @@ pub enum ObserveReason {
     FamilyUnsupported,
     /// The frame touched the V4 manager with no tracked roster.
     V4Unsupported,
+    /// The frame's Aave-dependent work was refused at the work-admission seam:
+    /// no healthy continuous updater admitted a current read (ADR-112 D7).
+    AaveWorkRefused,
 }
 
 impl ObserveReason {
@@ -529,6 +547,7 @@ impl ObserveReason {
         Self::Reverted,
         Self::FamilyUnsupported,
         Self::V4Unsupported,
+        Self::AaveWorkRefused,
     ];
 
     /// The label the JSONL trace, the spans, and the metric carry.
@@ -556,6 +575,7 @@ impl ObserveReason {
             // snake_case death class.
             Self::FamilyUnsupported => "family-unsupported",
             Self::V4Unsupported => "v4_unsupported",
+            Self::AaveWorkRefused => "aave_work_refused",
         }
     }
 
@@ -712,6 +732,7 @@ mod tests {
                 "reverted",
                 "family-unsupported",
                 "v4_unsupported",
+                "aave_work_refused",
             ]
         );
         let unique: std::collections::BTreeSet<&str> = labels.iter().copied().collect();

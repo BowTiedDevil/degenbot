@@ -1741,6 +1741,7 @@ fn pricing_cfg() -> crate::backrun::BackrunConfig {
         operator: String::from("0x00000000000000000000000000000000000000e0"),
         dry_run_jsonl: None,
         submission: SubmissionSlot::PublicFanOut { relays: Vec::new() },
+        aave_markets: Vec::new(),
     }
 }
 
@@ -2025,4 +2026,502 @@ async fn a_closed_backrun_clock_paces_without_advancing() {
         started.elapsed() >= std::time::Duration::from_secs(2),
         "the closed clock paces one wait instead of spinning"
     );
+}
+
+// ─────────── Aave work admission at the real seams (M2.6b) ───────────
+
+/// The M2.6b activation where work actually crosses it: the driver boot's
+/// startup admission (`DriverHandle::start` over a facet that declares Aave
+/// market DB state through its `aave_markets` config key) and the frame's work
+/// admission (`run_frame`, which keeps the admitted pin and anchors the work
+/// unit on it). A pool-only facet declares nothing and its frames run
+/// unchanged.
+mod aave_admission {
+    use super::*;
+    use crate::backrun_strategy::BackrunStrategy;
+    use crate::execution_context::ExecutionContext;
+    use crate::frame_pipeline::{build_block_handle, PipelineConfig};
+    use crate::market_context::MarketContext;
+    use alloy::primitives::{address, U256};
+    use degenbot_db::{
+        create_new_database, DegenbotDb, Lifecycle, Mode, ProjectionId, ProjectionWriterGuard,
+        RunRegistry, RunStart, StatusUpdate,
+    };
+    use degenbot_eventhub::{Hub, PendingTx};
+    use degenbot_submission::submission_ledger::SubmissionLedger;
+    use degenbot_substrate::nonce::{LanePolicy, NonceAuthority, NonceLane, StrategyId};
+    use degenbot_substrate::SimAnchorState;
+
+    const MARKET: i64 = 5;
+    const CHAIN_HEAD: u64 = 21_000_000;
+
+    fn now_ms() -> i64 {
+        i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the clock is after the epoch")
+                .as_millis(),
+        )
+        .expect("the clock fits in i64")
+    }
+
+    /// The offline chain the arms judge against: one pinned head, no network,
+    /// every observation and replay read answered from this same view.
+    fn offline() -> Arc<AlloyProvider> {
+        use degenbot_rpc::offline::OfflineProvider;
+        Arc::new(
+            OfflineProvider::from_json_str(
+                &serde_json::json!({
+                    "chain_id": 1u64,
+                    "block_number": CHAIN_HEAD,
+                    "timestamp": 0u64,
+                    "calls": {},
+                    "code": {},
+                })
+                .to_string(),
+            )
+            .expect("valid offline JSON")
+            .as_alloy_provider(),
+        )
+    }
+
+    fn market_scope(path: &std::path::Path) -> ProjectionId {
+        ProjectionId::aave_market(path, MARKET).expect("a market scope")
+    }
+
+    /// The continuous updater the gate must observe.
+    struct Updater {
+        fixture: FixtureDb,
+        _guard: ProjectionWriterGuard,
+        registry: RunRegistry,
+        run: degenbot_db::StartedRun,
+    }
+
+    impl Updater {
+        fn following(path: &std::path::Path, cursor: i64) -> Self {
+            let scope = market_scope(path);
+            let guard =
+                ProjectionWriterGuard::acquire(path, std::slice::from_ref(&scope)).expect("fence");
+            let (fixture, _state) = FixtureDb::open_for_writes(path).expect("fixture handle");
+            let registry = RunRegistry::new(path).expect("run registry");
+            let run = {
+                let mut conn = fixture.lock();
+                registry
+                    .start(
+                        &mut conn,
+                        &guard,
+                        RunStart {
+                            mode: Mode::Continuous,
+                            target_spec: None,
+                            family: None,
+                            pending_action_resolved: false,
+                            now_ms: now_ms(),
+                        },
+                    )
+                    .expect("start the run")
+            };
+            let mut updater = Self {
+                fixture,
+                _guard: guard,
+                registry,
+                run,
+            };
+            updater.record(Lifecycle::Following, cursor);
+            updater
+        }
+
+        fn record(&mut self, lifecycle: Lifecycle, cursor: i64) {
+            let mut conn = self.fixture.lock();
+            self.registry
+                .record_status(
+                    &mut conn,
+                    &self.run,
+                    StatusUpdate {
+                        lifecycle: Some(lifecycle),
+                        cursor: Some(cursor),
+                        observed_head: Some(cursor),
+                        ..StatusUpdate::default()
+                    },
+                    now_ms(),
+                )
+                .expect("record the status");
+        }
+    }
+
+    /// The capture the arms assert over: one self-installed trace file per
+    /// test, with events keyed by the frame's hash.
+    fn traced(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("m26b-{name}-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut boot = degenbot_config::BotConfig::default();
+        boot.logging.trace_jsonl = Some(path.clone());
+        let _ = degenbot_config::holder::reinstall_for_tests(Arc::new(boot));
+        path
+    }
+
+    fn frame_events(path: &std::path::Path, ev: &PendingTx) -> Vec<serde_json::Value> {
+        let hash = alloy::hex::encode(ev.hash);
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| event.to_string().contains(&hash))
+            .collect()
+    }
+
+    fn frame(hash_byte: u8) -> PendingTx {
+        PendingTx {
+            chain_id: 1,
+            from: Address::repeat_byte(0x11),
+            to: Some(Address::repeat_byte(0x22)),
+            value: U256::ZERO,
+            data: alloy::primitives::Bytes::new(),
+            gas: 100_000,
+            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: 1,
+            nonce: 0,
+            hash: B256::repeat_byte(hash_byte),
+            access_list: serde_json::json!([]),
+            tx_type: 2,
+            received_unix_ms: 0,
+            raw_signed_tx: None,
+        }
+    }
+
+    fn lane() -> Arc<NonceLane<SubmissionLedger>> {
+        let authority = Arc::new(NonceAuthority::new(0));
+        Arc::new(authority.mint_lane(
+            StrategyId::new("aave-arm"),
+            Arc::new(SubmissionLedger::new()),
+            LanePolicy::default(),
+        ))
+    }
+
+    /// Drive ONE frame through the real `run_frame` seam. `replay: false`
+    /// hands the pass no replay handle at all, so a refused pass can prove it
+    /// ended before any pipeline stage touched state.
+    async fn drive_frame(
+        rt: &mut MarketContext,
+        provider: &Arc<AlloyProvider>,
+        head: u64,
+        ev: &PendingTx,
+        replay: bool,
+    ) -> FrameOutcome {
+        let execution =
+            ExecutionContext::ethereum(address!("0x30b28ed8aa581fbc0191c3b532b0697773070e97"));
+        let mut strategy = BackrunStrategy::new(execution);
+        let knobs =
+            MevblockerBackrun::from_config(&degenbot_config::BotConfig::default(), String::new())
+                .into_config();
+        let pl = PipelineConfig {
+            execution,
+            owner: address!("0x5c603b8a137a40426e0ddfa981ec10c245af080e"),
+            bribe_bips: 0,
+            wallet_gas_cost_wei: Arc::new(AtomicU64::new(0)),
+            gas_floor_wei: U256::ZERO,
+            fixture_mode: false,
+        };
+        let anchor_state = SimAnchorState::default();
+        let mut handle = if replay {
+            Some(
+                build_block_handle(
+                    provider,
+                    CHAIN_HEAD,
+                    &execution,
+                    &rt.warm_cache,
+                    &anchor_state,
+                )
+                .await
+                .expect("the replay handle builds over the offline chain"),
+            )
+        } else {
+            None
+        };
+        let mut spent = U256::ZERO;
+        let dispatcher = Arc::new(Mutex::new(Dispatcher::for_block(head)));
+        let nonce_lane = lane();
+        let gap_probe = crate::gap_probe::GapProbe::new(Arc::clone(provider));
+        let mut quarantine = Quarantine::new();
+        let mut memo: GapParkMemo = None;
+        run_frame(
+            ev,
+            FEED_PREFIX,
+            rt,
+            &mut strategy,
+            provider,
+            provider,
+            &knobs,
+            &pl,
+            &mut handle,
+            head,
+            &mut spent,
+            &dispatcher,
+            &nonce_lane,
+            None,
+            &gap_probe,
+            &mut quarantine,
+            None,
+            &mut memo,
+        )
+        .await
+    }
+
+    /// The startup composition at its real caller: `DriverHandle::start` over
+    /// a boot product whose facet declared its `aave_markets`, with no
+    /// continuous updater behind it. The boot refuses typed and actionable
+    /// before any driver starts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_declared_startup_without_a_healthy_updater_refuses_at_the_driver_boot() {
+        use degenbot_db::V2PoolRowInput;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("connectors.db");
+        {
+            let (db, _) = FixtureDb::open_for_writes(&db_path).expect("seed db");
+            db.lock()
+                .execute(
+                    "INSERT INTO exchanges (id, chain_id, name, active, last_update_block, \
+                     factory, deployer) VALUES (1, 1, 'uniswap_v2', 1, NULL, \
+                     '0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f', NULL)",
+                    (),
+                )
+                .expect("seed exchange");
+            db.upsert_v2_pools(
+                1,
+                "uniswap_v2",
+                1,
+                10_000,
+                &[V2PoolRowInput {
+                    address: Address::repeat_byte(0xb1),
+                    token0_address: Address::repeat_byte(0xa1),
+                    token1_address: Address::repeat_byte(0xa2),
+                    fee_token0: 300,
+                    fee_token1: 300,
+                    stable: None,
+                }],
+            )
+            .expect("seed v2 connector");
+        }
+        let mut config = degenbot_config::BotConfig::default();
+        config.strategy.mevblocker_backrun.aave_markets = Some(String::from("5"));
+        let provider = offline();
+        let resources = crate::backrun_driver::resolve_backrun_boot(
+            Arc::new(config),
+            db_path,
+            crate::backrun_driver::BackrunNodeJoin {
+                rpc_url: String::from("http://offline.invalid"),
+                provider: Arc::clone(&provider),
+                chain_id: 1,
+                capability: Arc::new(crate::backrun_driver::AnyRequestTransport),
+            },
+        )
+        .await;
+        let boot = resources.strategy_boot(crate::backrun_driver::BackrunEcosystem::Mevblocker);
+        let hub = Hub::new();
+        let head_source = hub.subscribe_head();
+
+        let refused =
+            crate::backrun_driver::BackrunDriver::start(boot, head_source, None, lane(), None)
+                .await;
+        let error = refused
+            .err()
+            .expect("no continuous updater admits the declared markets");
+        assert!(
+            matches!(
+                error,
+                crate::backrun_driver::BackrunBootError::AaveAdmission(_)
+            ),
+            "the startup refusal is its own typed boot class: {error:?}"
+        );
+        assert!(
+            error.to_string().contains("cannot start"),
+            "the refusal is actionable: {error}"
+        );
+    }
+
+    /// A gated frame whose market has no healthy updater ends its pass at the
+    /// work-admission seam — before any pipeline stage reads state.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_gated_unhealthy_frame_ends_aave_work_refused_before_pipeline_state_reads() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("aave.db");
+        create_new_database(&path).expect("fresh database");
+        let db = Arc::new(
+            DegenbotDb::open(&path)
+                .map(|(db, _)| db)
+                .expect("read handle"),
+        );
+        let provider = offline();
+        let trace = traced("unhealthy");
+        let ev = frame(0x11);
+
+        let declared = vec![String::from("5")];
+        let refused = crate::aave_state::compose_boot_gate(&declared, Some(&db), &provider)
+            .await
+            .err()
+            .expect("no run record refuses the startup admission");
+        assert!(refused.contains("cannot start"), "actionable: {refused}");
+
+        // The runtime a declared facet carries: the gate reached past startup,
+        // and the FRAME seam is what blocks the work.
+        let gate = crate::aave_state::AaveStateGate::new(
+            Arc::clone(&db),
+            crate::aave_state::AaveStateDependency::new([market_scope(&path)]).expect("one market"),
+        );
+        let mut rt = MarketContext::new(
+            1,
+            None,
+            crate::strategy_kit::StrategyKit::resolve(
+                None,
+                None,
+                None,
+                None,
+                degenbot_substrate::pool_ingress::VerifyLevel::default(),
+                None,
+            ),
+            8,
+            4,
+        )
+        .with_aave_gate(Some(Arc::new(gate)));
+        let outcome = Box::pin(drive_frame(&mut rt, &provider, 7, &ev, false)).await;
+
+        assert_eq!(
+            outcome,
+            FrameOutcome::Terminal(ObserveReason::AaveWorkRefused),
+            "the frame's pass ends at the work-admission seam"
+        );
+        let events = frame_events(&trace, &ev);
+        assert!(
+            events
+                .iter()
+                .any(|event| event["kind"] == "aave_work_refused"),
+            "the refusal is the strategy-visible event: {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| event["kind"] == "frame" || event["kind"] == "stages"),
+            "no pipeline stage ran or read state before the refusal: {events:?}"
+        );
+    }
+
+    /// A gated frame with a healthy continuous updater runs through on its
+    /// OWN admitted pin: the work unit's anchor is the pin's chain head and
+    /// its snapshot facts, never the loop's separate head.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_gated_healthy_frame_runs_through_on_its_admitted_pin() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("aave.db");
+        create_new_database(&path).expect("fresh database");
+        let db = Arc::new(
+            DegenbotDb::open(&path)
+                .map(|(db, _)| db)
+                .expect("read handle"),
+        );
+        let provider = offline();
+        let trace = traced("healthy");
+        let ev = frame(0x22);
+
+        let chain_head = i64::try_from(provider.get_block_number().await.expect("offline head"))
+            .expect("head fits i64");
+        let _updater = Updater::following(&path, chain_head);
+        let declared = vec![String::from("5")];
+        let gate = crate::aave_state::compose_boot_gate(&declared, Some(&db), &provider)
+            .await
+            .expect("following + live admits at startup");
+        let mut rt = MarketContext::new(
+            1,
+            None,
+            crate::strategy_kit::StrategyKit::resolve(
+                None,
+                None,
+                None,
+                None,
+                degenbot_substrate::pool_ingress::VerifyLevel::default(),
+                None,
+            ),
+            8,
+            4,
+        )
+        .with_aave_gate(gate);
+        let outcome = Box::pin(drive_frame(&mut rt, &provider, 7, &ev, true)).await;
+
+        assert!(
+            !matches!(
+                outcome,
+                FrameOutcome::Terminal(ObserveReason::AaveWorkRefused)
+            ),
+            "the admitted frame runs through: {outcome:?}"
+        );
+        let events = frame_events(&trace, &ev);
+        let stages = events
+            .iter()
+            .find(|event| event["kind"] == "stages")
+            .expect("the frame ran through the pipeline");
+        let pinned_head = stages["aave"]["chain_head"].as_i64().expect("pin anchor");
+        assert_eq!(
+            stages["head"].as_i64(),
+            Some(pinned_head),
+            "the work unit anchors on its admitted pin, not the loop head: {stages}"
+        );
+        assert!(
+            (pinned_head - chain_head).abs() <= 2,
+            "the pin's anchor is the admission's observation: {stages}"
+        );
+        assert_eq!(
+            stages["aave"]["snapshot_blocks"][0].as_i64(),
+            Some(chain_head),
+            "the frame carries the admitted market snapshot facts: {stages}"
+        );
+    }
+
+    /// A pool-only frame — a context that declared nothing — admits nothing
+    /// and runs exactly as it always has: the loop's own head, no pin.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_ungated_pool_only_frame_is_unchanged() {
+        let provider = offline();
+        let trace = traced("ungated");
+        let ev = frame(0x33);
+        let mut rt = MarketContext::new(
+            1,
+            None,
+            crate::strategy_kit::StrategyKit::resolve(
+                None,
+                None,
+                None,
+                None,
+                degenbot_substrate::pool_ingress::VerifyLevel::default(),
+                None,
+            ),
+            8,
+            4,
+        );
+        assert!(
+            rt.aave_gate().is_none(),
+            "nothing declared, nothing imposed"
+        );
+
+        let outcome = Box::pin(drive_frame(&mut rt, &provider, 7, &ev, true)).await;
+        assert!(
+            !matches!(
+                outcome,
+                FrameOutcome::Terminal(ObserveReason::AaveWorkRefused)
+            ),
+            "an ungated frame never meets the Aave seam: {outcome:?}"
+        );
+        let events = frame_events(&trace, &ev);
+        let stages = events
+            .iter()
+            .find(|event| event["kind"] == "stages")
+            .expect("the frame ran through the pipeline");
+        assert_eq!(
+            stages["head"].as_i64(),
+            Some(7),
+            "the loop's own head anchors pool-only work: {stages}"
+        );
+        assert!(
+            stages["aave"].is_null(),
+            "no pin is carried for work that declared nothing: {stages}"
+        );
+    }
 }

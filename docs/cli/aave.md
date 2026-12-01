@@ -356,6 +356,29 @@ Emitted when the discount rate strategy for GHO vToken changes. The strategy cal
 3. **Another writer mid-run**: refuses with `AaveMarketMidUpdate`, naming the market and the held projection fence
 4. **No new blocks**: Logs message and skips chain if `start_block >= end_block`
 
+### Strategy admission runbook (M2.6b)
+
+A strategy declares the Aave market DB state it consumes through its facet's `aave_markets`
+config key (unset declares nothing — the pool-only path). A declared strategy refuses to start,
+and refuses new work, whenever the market's continuous updater does not admit a current read
+(ADR-112 D7). The refusal is typed and names the remedy:
+
+| Refusal reason | What the operator does |
+|---|---|
+| `no_status`, `starting`, `catching_up`, `recovering` | Start `degenbot aave sync` and wait for the market to reach following + live. |
+| `paused` | Read the paused run's reason in `degenbot database status`; it resumes on its own or names the operator action. |
+| `stopping`, `stopped` | Restart the continuous updater (`degenbot aave sync`) — a new run starts. |
+| `failed` | Read the run's last error in `degenbot database status`, resolve it, restart the updater. |
+| `stale` | The writer died or stalled: restart it. For a dead run whose process is gone, `degenbot database clear-updater` after stopping the old process. |
+| `lagging` | Wait for the updater to catch up to the observed head. |
+| `compromised` | The projection fence cannot be reconciled: stop the old process, then `degenbot database clear-updater`. |
+| `observation_stale` | The chain observation aged out: the strategy retries under a fresh observation. |
+
+Work already admitted is never interrupted by a health loss: it finishes against the anchor and
+market snapshot it pinned at admission, and nothing it holds re-reads current state. Every health
+loss that blocks new work emits one bounded-label event on the `aave` telemetry domain and one on
+the offline-review capture.
+
 ### Event Processing Validation
 
 1. **Asset existence**: Asserts asset exists in DB before processing events

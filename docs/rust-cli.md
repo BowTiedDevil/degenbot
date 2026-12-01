@@ -184,6 +184,28 @@ noncanonical branch, and every relational row as it was, so the supervisor's res
 the same evidence.
 | `aave position show` | `<ADDRESS>` (positional), `--market <MARKET>` (default `Aave Ethereum Market`) | Print a user's collateral and debt positions. |
 
+#### Aave-dependent strategy admission (M2.6b)
+
+A strategy declares the Aave market DB state it consumes through its facet's
+`aave_markets` config key (`strategy.mevblocker_backrun.aave_markets` /
+`strategy.txpool_backrun.aave_markets`, comma-separated market ids; unset = pool-only). The
+backrun driver's boot runs the startup admission before any driver starts
+(`BackrunDriver::start` refuses with its typed `AaveAdmission` boot error), and every new frame
+crosses the same judgment at `run_frame` — the work-admission seam — before any pipeline stage
+reads state: a refusal ends the pass with the `aave_work_refused` decision reason and a bounded
+`HealthLossReason` label on the `aave` telemetry domain, while a frame already admitted runs
+against the `PinnedAaveState` its own admission took (the pin's chain anchor is the work unit's
+anchor and its market snapshot facts ride the frame's `stages` trace). The decision-facing
+position reads — the settlement and backrun arms' `read_position` through the session registry —
+read through the boot-bound `AaveCurrentPositionObserver`: every read is a `RequireCurrent` read
+against a fresh chain observation, so it is refused while no healthy continuous updater serves the
+market. Exploratory `aave position show` and the offline analysis keep their own `Observe` reads.
+A SIGKilled writer's free projection fence refuses immediately (no 30-second heartbeat wait), a
+missing fence under an active run refuses as compromised, and pool-only strategies — which declare
+nothing — impose no updater requirement at all: their `Observe` construction snapshots, live chain
+feed, and pinned anchors are unchanged. Expected updater advancement is not a warning anywhere:
+the updater advancing the database is its job.
+
 ### `degenbot fleet` / `degenbot path` (live operator channel)
 
 These are a JSON-lines Unix-domain-socket client (ADR-051 D6); the running

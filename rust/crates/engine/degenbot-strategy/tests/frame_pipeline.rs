@@ -656,6 +656,7 @@ fn touched_set_trace_reports_cap_pins_and_multi_touched() {
         pl: &pl,
         knobs: &knobs,
         head: 0,
+        aave_state: None,
         trace_tx: "0xtouched",
         trace: &mut stage_trace,
     };
@@ -1814,6 +1815,7 @@ fn queue_bid_gate(asserter: &Asserter) {
 /// is the sole broadcast destination and every queue slot is deterministic.
 fn submit_cfg(dry_run: bool) -> BackrunConfig {
     BackrunConfig {
+        aave_markets: Vec::new(),
         feed_url: String::new(),
         rpc_url: String::from("http://mock-node.local"),
         key_file: None,

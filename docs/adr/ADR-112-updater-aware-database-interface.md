@@ -1,6 +1,6 @@
 # ADR-112: The database interface is updater-aware — typed read policies, domain doors, and runtime fences
 
-**Status: accepted (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is in progress: recovery and market-scale benchmark validation complete at cards `LPRXIO` and `TZWSTD`, strategy activation and the concurrent soak remaining).**
+**Status: accepted (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is in progress: recovery, market-scale benchmark validation, and Aave current-state strategy activation complete at cards `LPRXIO`, `TZWSTD`, and `GERUB2`; the concurrent soak remaining).**
 (2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8q.) Extends
 [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) (updater-owned writes, read-only opens) and
 [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup), records the read and runtime
@@ -809,6 +809,31 @@ exposes `RequireCurrent` and its `NoStatus` behaviour but does not activate the 
 dependency; activation arrives with continuous `Following`. Pool strategies keep coherent
 `Observe` construction snapshots plus their live chain feed and pinned anchors. Idle heartbeat
 interval (5 seconds) and the lag threshold are operator-tunable defaults, not ADR invariants.
+
+**M2.6b activation (card `GERUB2`).** The Aave strategy dependency is now activated. A strategy that
+declares the Aave market DB state it consumes
+([`AaveStateDependency`](../architecture/adding-a-strategy.md)) gates its work through one
+`AaveStateGate`. Startup admits only `Following + Live` over every declared market scope against a
+fresh `Observation`, and fails closed with a typed, actionable refusal (`AaveStartupRefusal`, whose
+remedy names the operator command) for `NoStatus`, every non-following lifecycle, `Stale`,
+`Lagging`, `Compromised`, and stale evidence. After startup the same judgment runs at the work-admission
+seam before NEW work reads unpinned current state (`AaveWorkRefusal`), with bounded
+`HealthLossReason` labels on the `aave` telemetry domain and the offline-review capture;
+work already admitted finishes against the `PinnedAaveState` it took at its own admission — the pin
+carries the chain anchor and the admitted snapshot facts and offers no re-read or downgrade, so a
+late finish never re-fetches under a weaker policy. The position read seam carries the same activation
+(`AavePositionReader::read_current`, `AaveCurrentPositionObserver` — the composition the strategy
+session's boot binds, so settlement/backrun `read_position` is a `RequireCurrent` read against a
+fresh observation), and a strategy that declares no dependency — every pool-only strategy today —
+keeps `Observe` construction snapshots, the live chain feed, and pinned anchors with no updater
+requirement at all. The declaration is the facet's `aave_markets` config key
+(`strategy.*_backrun.aave_markets`); the backrun driver's boot composes and admits the gate before
+any driver starts (`BackrunDriver::start`'s typed `AaveAdmission` refusal), `run_frame` admits each
+new frame and anchors the work unit on its own pin's chain head, and exploratory position show and
+offline analysis keep their `Observe` doors. Updater advancement is expected: the retired held-read
+era's "advancement is an operator discipline violation" canary is gone with its surface (D4), and
+no startup warning frames expected updater advancement as an operator fault. The concurrent
+active-bot soak over this seam is M2.6c's, not this activation's.
 
 ### D8 — `ContinuousResetRequired`, `ResetRequired`, and `AlreadyAdvanced` are three different things
 

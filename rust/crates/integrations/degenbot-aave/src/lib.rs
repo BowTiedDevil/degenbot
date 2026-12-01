@@ -115,5 +115,5 @@ pub use wad_ray_math::{
 // without the `updater::` prefix. The analysis surface is likewise
 // re-exported.
 pub use observation::AlloyObservationProvider;
-pub use positions::AavePositionObserver;
+pub use positions::{AaveCurrentPositionObserver, AavePositionObserver};
 pub use updater::*;

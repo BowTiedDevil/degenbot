@@ -27,6 +27,7 @@ use degenbot_substrate::pool_ingress::{PoolIngress, VerifyLevel};
 use degenbot_substrate::RouteRegistry;
 use parking_lot::RwLock;
 
+use crate::aave_state::AaveStateGate;
 use crate::anchored_dfs::AnchoredGraph;
 use crate::strategy_kit::StrategyKit;
 
@@ -50,6 +51,10 @@ pub struct MarketContext {
     /// The boot's frozen cut, kept alive for the lifetime of the ingress that
     /// seeds its tick maps through a tracked holder of it.
     connector_held: Option<Arc<HeldRead<Observe>>>,
+    /// The Aave current-state work-admission gate, present exactly when the
+    /// strategy declares it consumes Aave market DB state. A pool-only
+    /// strategy carries `None` and imposes no updater requirement.
+    aave_gate: Option<Arc<AaveStateGate>>,
     /// The boot-resolved composition the context views over.
     kit: StrategyKit,
 }
@@ -81,8 +86,23 @@ impl MarketContext {
             warm_cache: warm_cache_for(degenbot_config::holder::config().simulation.delta_dispatch),
             tokens,
             connector_held: None,
+            aave_gate: None,
             kit,
         }
+    }
+
+    /// Declare this context's Aave market DB dependency: the gate every new
+    /// unit of Aave-dependent work admits through (ADR-112 D7 activation).
+    #[must_use]
+    pub fn with_aave_gate(mut self, gate: Option<Arc<AaveStateGate>>) -> Self {
+        self.aave_gate = gate;
+        self
+    }
+
+    /// The Aave work-admission gate, when the strategy declares the dependency.
+    #[must_use]
+    pub fn aave_gate(&self) -> Option<&Arc<AaveStateGate>> {
+        self.aave_gate.as_ref()
     }
 
     /// Carry the boot's frozen cut beside the ingress built over it: the

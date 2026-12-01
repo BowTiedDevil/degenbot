@@ -171,6 +171,13 @@ pub enum BackrunBootError {
     /// never priced as block zero.
     #[error("wallet gas-price read found no block at {0}")]
     WalletGasPriceMissingBlock(u64),
+
+    /// The facet declared Aave market DB state and the startup admission
+    /// refused it (ADR-112 D7): no healthy continuous updater admits the
+    /// declared markets, or the declaration itself is malformed. The message
+    /// is the refusal's own typed, actionable text.
+    #[error("Aave state admission refused at startup: {0}")]
+    AaveAdmission(String),
 }
 
 /// The driver's node join: the resolved chain-node HTTP endpoint and the provider

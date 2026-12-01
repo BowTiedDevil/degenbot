@@ -744,6 +744,8 @@ crate::config_schema! {
                 doc = "MEVBlocker searcher WebSocket for the private bundle broadcast (single URL).";
             mevblocker_url [opt string] = None, env = "DEGENBOT_STRATEGY_MEVBLOCKER_BACKRUN_MEVBLOCKER_URL", def = "(unset: bundle-only bid)",
                 doc = "Private-broadcast RPC for the raw relay fan-out. Set arms the private-broadcast arm: the signed backrun goes raw to this endpoint first, then to the chain node as the public fallback relay.";
+            aave_markets [opt string] = None, env = "DEGENBOT_STRATEGY_MEVBLOCKER_BACKRUN_AAVE_MARKETS", def = "(unset: pool-only, consumes no Aave market DB state)",
+                doc = "Comma-separated Aave market ids whose database state this strategy declares it consumes (ADR-112 D7). The driver's startup admits only while every declared market's continuous updater is following + live, and every new frame admits before it reads that state. Unset declares nothing: the pool-only Observe + live-feed path, with no updater requirement.";
         }
         txpool_backrun StrategyTxpoolBackrunConfig {
             active [bool] = false, env = "DEGENBOT_STRATEGY_TXPOOL_BACKRUN_ACTIVE", def = "false",
@@ -786,6 +788,8 @@ crate::config_schema! {
                 doc = "Kill-switch path: while the file exists the decision layer drops every candidate and the loop halts.";
             endpoints [opt string] = None, env = "DEGENBOT_STRATEGY_TXPOOL_BACKRUN_ENDPOINTS", def = "(unset; required when txpool_backrun is active)",
                 doc = "Comma-separated public relay fan-out endpoints for raw backrun broadcast, with the read provider as fallback.";
+            aave_markets [opt string] = None, env = "DEGENBOT_STRATEGY_TXPOOL_BACKRUN_AAVE_MARKETS", def = "(unset: pool-only, consumes no Aave market DB state)",
+                doc = "Comma-separated Aave market ids whose database state this strategy declares it consumes (ADR-112 D7). The driver's startup admits only while every declared market's continuous updater is following + live, and every new frame admits before it reads that state. Unset declares nothing: the pool-only Observe + live-feed path, with no updater requirement.";
         }
     }
     aave AaveConfig {
@@ -1804,6 +1808,7 @@ mod tests {
                 "stop_file",
                 "endpoints",
                 "mevblocker_url",
+                "aave_markets",
             ]
         );
         let peer: Vec<&str> = SCHEMA
@@ -1834,6 +1839,7 @@ mod tests {
                 "fixture_head",
                 "stop_file",
                 "endpoints",
+                "aave_markets",
             ]
         );
         // Each facet's dotted TOML path is its own section path + field.

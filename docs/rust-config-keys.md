@@ -246,6 +246,7 @@ Env names that are not `DEGENBOT_*`: `VERIFICATION_RETRY_MAX_ATTEMPTS`, `VERIFIC
 | `DEGENBOT_STRATEGY_MEVBLOCKER_BACKRUN_STOP_FILE` | `strategy.mevblocker_backrun.stop_file` | `path` | `/tmp/degenbot-sidecar-STOP` | `core` | Kill-switch path: while the file exists the decision layer drops every candidate and the loop halts. |
 | `DEGENBOT_STRATEGY_MEVBLOCKER_BACKRUN_ENDPOINTS` | `strategy.mevblocker_backrun.endpoints` | `Option<string>` | `(unset; required when mevblocker_backrun is active)` | `core` | MEVBlocker searcher WebSocket for the private bundle broadcast (single URL). |
 | `DEGENBOT_STRATEGY_MEVBLOCKER_BACKRUN_MEVBLOCKER_URL` | `strategy.mevblocker_backrun.mevblocker_url` | `Option<string>` | `(unset: bundle-only bid)` | `core` | Private-broadcast RPC for the raw relay fan-out. Set arms the private-broadcast arm: the signed backrun goes raw to this endpoint first, then to the chain node as the public fallback relay. |
+| `DEGENBOT_STRATEGY_MEVBLOCKER_BACKRUN_AAVE_MARKETS` | `strategy.mevblocker_backrun.aave_markets` | `Option<string>` | `(unset: pool-only, consumes no Aave market DB state)` | `core` | Comma-separated Aave market ids whose database state this strategy declares it consumes (ADR-112 D7). The driver's startup admits only while every declared market's continuous updater is following + live, and every new frame admits before it reads that state. Unset declares nothing: the pool-only Observe + live-feed path, with no updater requirement. |
 ## `strategy.txpool_backrun`
 
 | Env var | TOML key | Type | Default | Owner | Description |
@@ -270,6 +271,7 @@ Env names that are not `DEGENBOT_*`: `VERIFICATION_RETRY_MAX_ATTEMPTS`, `VERIFIC
 | `DEGENBOT_STRATEGY_TXPOOL_BACKRUN_FIXTURE_HEAD` | `strategy.txpool_backrun.fixture_head` | `Option<u64>` | `(unset)` | `core` | Offline dry-run's pinned head block: replays captured frames against the chain view they were pending in instead of the live tip. Unset falls back to the fetched head. |
 | `DEGENBOT_STRATEGY_TXPOOL_BACKRUN_STOP_FILE` | `strategy.txpool_backrun.stop_file` | `path` | `/tmp/degenbot-sidecar-STOP` | `core` | Kill-switch path: while the file exists the decision layer drops every candidate and the loop halts. |
 | `DEGENBOT_STRATEGY_TXPOOL_BACKRUN_ENDPOINTS` | `strategy.txpool_backrun.endpoints` | `Option<string>` | `(unset; required when txpool_backrun is active)` | `core` | Comma-separated public relay fan-out endpoints for raw backrun broadcast, with the read provider as fallback. |
+| `DEGENBOT_STRATEGY_TXPOOL_BACKRUN_AAVE_MARKETS` | `strategy.txpool_backrun.aave_markets` | `Option<string>` | `(unset: pool-only, consumes no Aave market DB state)` | `core` | Comma-separated Aave market ids whose database state this strategy declares it consumes (ADR-112 D7). The driver's startup admits only while every declared market's continuous updater is following + live, and every new frame admits before it reads that state. Unset declares nothing: the pool-only Observe + live-feed path, with no updater requirement. |
 ## `aave`
 
 | Env var | TOML key | Type | Default | Owner | Description |

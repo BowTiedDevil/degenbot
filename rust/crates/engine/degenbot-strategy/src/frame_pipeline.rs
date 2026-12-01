@@ -1653,6 +1653,7 @@ pub async fn process_frame<S: PendingTxReaction>(
         &[],
         head,
         spent,
+        None,
     )
     .await
 }
@@ -1679,6 +1680,7 @@ pub async fn process_frame_with_prefix<S: PendingTxReaction>(
     prefix: &[ReplayableTx],
     head: u64,
     spent: U256,
+    aave_state: Option<&crate::aave_state::PinnedAaveState>,
 ) -> FrameArtifacts {
     let tx_hex = format!("0x{}", alloy::hex::encode(ev.hash));
     let mut stages = StageTimings::default();
@@ -1840,6 +1842,7 @@ pub async fn process_frame_with_prefix<S: PendingTxReaction>(
         pl,
         knobs,
         head,
+        aave_state,
         trace_tx: &tx_hex,
         trace: &mut stage_trace,
     };

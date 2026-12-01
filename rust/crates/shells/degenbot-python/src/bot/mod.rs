@@ -769,15 +769,21 @@ impl PyBot {
         // reads are sourced from are both in hand. The reader is a lending
         // integration's, the session registry is the engine's, and neither may
         // take the other's edge, so the boot that already owns both composes
-        // them. Nothing about the reading is decided at this site — which rows
-        // answer, how fresh they are, and which faults refuse are the
-        // observer's own (`degenbot_aave::positions`).
+        // them. Which rows answer and which faults refuse stay the observer's
+        // own (`degenbot_aave::positions`); the POLICY is decided here by the
+        // composition chosen: the session's reader is the decision-facing one
+        // (ADR-112 D7) — every settlement/backrun position read is a
+        // `RequireCurrent` read against a fresh chain observation, so it is
+        // refused while no healthy continuous updater serves the market.
+        // Exploratory position show and offline analysis never cross this door:
+        // they read their own `Observe` handles.
         #[cfg(feature = "aave-updater")]
         if let Some(db) = &db {
             let observer: std::sync::Arc<
                 dyn degenbot_substrate::session_registry::PositionObserver,
-            > = std::sync::Arc::new(degenbot_aave::AavePositionObserver::new(
+            > = std::sync::Arc::new(degenbot_aave::AaveCurrentPositionObserver::new(
                 std::sync::Arc::clone(&db.reads),
+                degenbot_rpc::observation::AlloyObservationProvider::new((*alloy).clone()),
             ));
             // A refused second install is the registry's to report: it already
             // logs at ERROR and hands the observer back, precisely because it
@@ -4377,6 +4383,103 @@ mod tests {
             .expect("seed the market's pool contract");
     }
 
+    /// The healthy continuous updater the decision-facing reader admits: one
+    /// fenced following run over market 1, mirrored at the market's own block.
+    /// Held alive for the test's whole read, exactly as a live writer holds its
+    /// fence.
+    #[cfg(feature = "aave-updater")]
+    struct MarketUpdater {
+        _guard: degenbot_db::ProjectionWriterGuard,
+        fixture: degenbot_db::fixture::FixtureDb,
+        registry: degenbot_db::RunRegistry,
+        run: degenbot_db::StartedRun,
+    }
+
+    #[cfg(feature = "aave-updater")]
+    impl MarketUpdater {
+        fn following(path: &std::path::Path) -> Self {
+            use degenbot_db::{
+                Lifecycle, Mode, ProjectionId, ProjectionWriterGuard, RunStart, StatusUpdate,
+            };
+            let scope = ProjectionId::aave_market(path, 1).expect("a market scope");
+            let guard =
+                ProjectionWriterGuard::acquire(path, std::slice::from_ref(&scope)).expect("fence");
+            let (fixture, _state) =
+                degenbot_db::fixture::FixtureDb::open_for_writes(path).expect("fixture handle");
+            let registry = degenbot_db::RunRegistry::new(path).expect("run registry");
+            let now_ms = i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            )
+            .unwrap();
+            let run = {
+                let mut conn = fixture.lock();
+                registry
+                    .start(
+                        &mut conn,
+                        &guard,
+                        RunStart {
+                            mode: Mode::Continuous,
+                            target_spec: None,
+                            family: None,
+                            pending_action_resolved: false,
+                            now_ms,
+                        },
+                    )
+                    .expect("start the run")
+            };
+            let updater = Self {
+                _guard: guard,
+                fixture,
+                registry,
+                run,
+            };
+            {
+                let mut conn = updater.fixture.lock();
+                updater
+                    .registry
+                    .record_status(
+                        &mut conn,
+                        &updater.run,
+                        StatusUpdate {
+                            lifecycle: Some(Lifecycle::Following),
+                            cursor: Some(i64::try_from(POSITION_OBSERVED_AT).unwrap()),
+                            observed_head: Some(i64::try_from(POSITION_OBSERVED_AT).unwrap()),
+                            ..StatusUpdate::default()
+                        },
+                        now_ms,
+                    )
+                    .expect("record the status");
+            }
+            updater
+        }
+
+        /// Health loss after startup: the run pauses on purpose.
+        fn pause(&self) {
+            use degenbot_db::{Lifecycle, StatusUpdate};
+            let mut conn = self.fixture.lock();
+            self.registry
+                .record_status(
+                    &mut conn,
+                    &self.run,
+                    StatusUpdate {
+                        lifecycle: Some(Lifecycle::Paused),
+                        ..StatusUpdate::default()
+                    },
+                    i64::try_from(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_millis(),
+                    )
+                    .unwrap(),
+                )
+                .expect("record the pause");
+        }
+    }
+
     /// The production boot's provider argument: a `PyAlloyProvider` over an
     /// offline transport, which is the shape `extract_native_alloy` accepts
     /// and the shape a configured session resolves to.
@@ -4433,6 +4536,7 @@ mod tests {
 
         let db_path = position_db_path("position_boot_wiring");
         seed_aave_position(&db_path);
+        let _updater = MarketUpdater::following(&db_path);
 
         pyo3::Python::attach(|py| {
             let bot = booted_session(py, &db_path);
@@ -4474,6 +4578,7 @@ mod tests {
 
         let db_path = position_db_path("position_boot_live");
         seed_aave_position(&db_path);
+        let _updater = MarketUpdater::following(&db_path);
 
         pyo3::Python::attach(|py| {
             let bot = booted_session(py, &db_path);
@@ -4526,6 +4631,7 @@ mod tests {
 
         let db_path = position_db_path("position_cross_strategy");
         seed_aave_position(&db_path);
+        let updater = MarketUpdater::following(&db_path);
 
         let mut cfg = BotConfig::default();
         cfg.strategy.settlement.active = true;
@@ -4559,6 +4665,30 @@ mod tests {
             );
             let from_settlement = from_settlement.unwrap();
             let from_backrun = from_backrun.unwrap();
+
+            // Health loss after the reads above: NEW work at both arms is
+            // refused at the decision seam, typed and retryably, while the
+            // exploratory door beside it stays on Observe.
+            updater.pause();
+            let refused_settlement = registry.read_position(&identity, &floor);
+            let refused_backrun = registry.read_position(&identity, &floor);
+            for refused in [&refused_settlement, &refused_backrun] {
+                let refusal = refused
+                    .as_ref()
+                    .map(|_| ())
+                    .expect_err("a paused updater refuses the decision path");
+                assert!(
+                    matches!(
+                        refusal,
+                        degenbot_substrate::session_registry::PositionRefusal::TransientRead { .. }
+                    ),
+                    "the decision path refuses typed and retryably, got {refusal:?}"
+                );
+                assert!(
+                    refusal.to_string().contains("does not admit"),
+                    "the refusal carries the current-state verdict verbatim: {refusal}"
+                );
+            }
 
             // One canonical identity, reached from either arm.
             assert_eq!(from_settlement.identity(), from_backrun.identity());

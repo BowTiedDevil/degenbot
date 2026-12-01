@@ -105,6 +105,7 @@ impl Harness {
             pl: &self.pipeline,
             knobs: &self.knobs,
             head: 0,
+            aave_state: None,
             trace_tx: "0xdecide-gate",
             trace: &mut stage_trace,
         };

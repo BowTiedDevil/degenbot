@@ -119,6 +119,7 @@ pub(super) fn outcome_for(reason: ObserveReason) -> FrameOutcome {
         // Every remaining class is terminal: the frame's pass is over, whether
         // it observed or dropped.
         ObserveReason::KillSwitch
+        | ObserveReason::AaveWorkRefused
         | ObserveReason::BudgetExhausted
         | ObserveReason::ObserveOnly
         | ObserveReason::NetAfterGasUnprofitable
@@ -294,6 +295,50 @@ pub(super) async fn run_frame(
     mut journal: Option<&mut QuarantineJournal>,
     gap_park_memo: &mut GapParkMemo,
 ) -> FrameOutcome {
+    // Aave work admission (ADR-112 D7 activation): NEW work crosses the
+    // declared dependency's gate before it reads unpinned current state. The
+    // admitted pin is THIS work unit's anchor — the frame runs against the
+    // chain head and market snapshot facts it admitted at, never a later one —
+    // and a refusal ends the pass here before any pipeline stage reads state.
+    let aave_state = match rt.aave_gate() {
+        None => None,
+        Some(gate) => {
+            let admitted = degenbot_db::read_session::Observation::acquire(
+                &degenbot_rpc::observation::AlloyObservationProvider::new(
+                    degenbot_rpc::provider::AlloyProvider::clone(provider),
+                ),
+            )
+            .await
+            .map_err(|error| format!("the chain observation could not be acquired: {error}"))
+            .and_then(|observation| {
+                gate.admit_new_work(observation)
+                    .map_err(|refusal| refusal.to_string())
+            });
+            match admitted {
+                Ok(pin) => Some(pin),
+                Err(detail) => {
+                    tracing::info!(
+                        tx = %ev.hash,
+                        %detail,
+                        "backrun frame refused at the Aave work-admission seam"
+                    );
+                    trace_jsonl(
+                        ObserveReason::AaveWorkRefused.as_str(),
+                        serde_json::json!({
+                            "tx": format!("0x{:x}", ev.hash),
+                            "detail": detail,
+                        }),
+                    );
+                    return FrameOutcome::Terminal(ObserveReason::AaveWorkRefused);
+                }
+            }
+        }
+    };
+    // The work unit's anchor: the pin's own chain head for an Aave-dependent
+    // frame (its admission's anchor), the loop's head for pool-only work.
+    let head = aave_state.as_ref().map_or(head, |pin| {
+        u64::try_from(pin.anchor().chain_head()).unwrap_or(head)
+    });
     // Decode-stage reject: a frame whose gas field reads zero can never
     // pass the EVM's pre-checks (`CallGasCostMoreThanGasLimit` fires
     // structurally) — dropping here keeps the pipeline histogram
@@ -341,6 +386,7 @@ pub(super) async fn run_frame(
         prefix,
         head,
         *spent,
+        aave_state.as_ref(),
     )
     .await;
     trace_jsonl(
@@ -349,6 +395,12 @@ pub(super) async fn run_frame(
             "tx": ev.hash.to_string(),
             "stages": artifacts.stages.to_json(),
             "head": head,
+            "aave": aave_state.as_ref().map(|pin| serde_json::json!({
+                "chain_head": pin.anchor().chain_head(),
+                "snapshot_blocks": pin.scopes().iter()
+                    .map(crate::aave_state::PinnedScope::snapshot_block)
+                    .collect::<Vec<_>>(),
+            })),
         }),
     );
     // The decision + its inputs, offline-review readable: the tracing line
@@ -1077,6 +1129,10 @@ impl BackrunDriver {
     /// [`BackrunBootError::WalletGasPriceMissingBlock`] when the initial
     /// wallet gas-price read fails: the boot refuses rather than pricing the
     /// wallet cost from a default.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the boot composition reads top-to-bottom: sim, signer, fixture, Aave admission, runtime, pricing"
+    )]
     pub async fn start(
         strategy: BackrunStrategyBoot,
         head_source: HeadSubscription,
@@ -1087,6 +1143,7 @@ impl BackrunDriver {
         let BackrunStrategyBoot {
             cfg,
             execution,
+            connector_db,
             connector_held,
             token_catalog,
             kit,
@@ -1136,8 +1193,20 @@ impl BackrunDriver {
         // warm-code cache) and views the boot-resolved kit for the ingress +
         // discovery handles; each frame gets a fresh planning Workspace scope
         // (see frame_pipeline's module doc for the split).
+        // The declared Aave dependency (ADR-112 D7): the startup admission
+        // runs HERE, before the driver starts, and only for a facet that
+        // declared Aave market DB state — a pool-only facet composes no gate
+        // and imposes no updater requirement.
+        let aave_gate = crate::aave_state::compose_boot_gate(
+            &cfg.aave_markets,
+            connector_db.as_ref(),
+            provider.as_ref(),
+        )
+        .await
+        .map_err(BackrunBootError::AaveAdmission)?;
         let runtime = MarketContext::new(1, token_catalog, kit, cfg.connectors, cfg.cycle_max_hops)
-            .with_connector_held(connector_held);
+            .with_connector_held(connector_held)
+            .with_aave_gate(aave_gate);
         let strategy = BackrunStrategy::new(execution);
         // The sim oracle's caller identity: the executor is OWNER-gated
         // (`execute()` asserts msg.sender == OWNER_ADDR), so the simulated

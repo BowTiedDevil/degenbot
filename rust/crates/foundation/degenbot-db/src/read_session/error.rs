@@ -309,6 +309,12 @@ pub enum ReadError {
     #[error("the held read is closed")]
     HeldReadClosed,
 
+    /// The handle is in-memory, so no run record or projection fence exists to
+    /// judge a current read against. A [`crate::read_session::RequireCurrent`]
+    /// read fails closed here rather than deriving health it cannot observe.
+    #[error("the in-memory handle carries no run record or fence to admit a current read")]
+    UntrackedHandle,
+
     /// The evidence is older than the policy's bound. The policy reads the
     /// scope's status first, so this refusal carries the snapshot the stale
     /// evidence would have judged.

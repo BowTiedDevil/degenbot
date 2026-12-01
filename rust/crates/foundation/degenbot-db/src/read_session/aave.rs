@@ -36,10 +36,14 @@ use rusqlite::{Connection, Transaction};
 
 use crate::aave::{AaveCollateralPositionRecord, AaveDebtPositionRecord, AaveUserRecord};
 use crate::connection::DegenbotDb;
+use crate::maintenance::ParticipantGuard;
 use crate::read_session::error::ScopeError;
-use crate::read_session::{Observe, ReadError, ReadSession};
+use crate::read_session::{
+    Observation, Policy, ReadError, ReadSession, RequireCurrent, ScopeStatus,
+};
 use crate::rows::AaveV3MarketRow;
 use crate::sync::identity::{ProjectionFamily, ProjectionId};
+use crate::sync::registry::RunRegistry;
 
 /// One Aave market's read population: the users holding debt, the market's
 /// price oracle, and the asset addresses that oracle prices, all read in one
@@ -115,10 +119,13 @@ impl AaveAccountSnapshot {
     }
 }
 
-impl ReadSession<'_, Observe> {
+impl<P: Policy> ReadSession<'_, P> {
     /// The coherent read population of this session's market: the users holding
     /// debt (`limit` sliced after the debt filter), the price oracle, and the
     /// sorted asset addresses, all from one transaction.
+    ///
+    /// Every policy can read the market rows its own admission already judged:
+    /// the policy gates admission, not the relational reads behind it.
     ///
     /// A market with no rows reads as an empty population, no oracle, and no
     /// assets — that is what the raw reads answer for an unseeded market, not a
@@ -286,6 +293,88 @@ impl AavePositionReader {
             chain_id,
             pool_address,
         )?;
+        let session = AavePositionRead {
+            transaction,
+            market,
+        };
+        let outcome = read(&session);
+        drop(session);
+        outcome
+    }
+
+    /// The [`RequireCurrent`] twin of [`Self::read`]: the same one-transaction
+    /// market resolution, admitted as a current read of the market's Aave state
+    /// before any row is read (ADR-112 D7 activation).
+    ///
+    /// The caller acquires `observation` before this call — no provider is
+    /// reachable from the transaction. When the pool address resolves an
+    /// active market, the market's run record and projection fence must admit a
+    /// current read (lifecycle `Following`, derived health `Live`, fresh
+    /// evidence): a refusal runs no closure and downgrades to nothing. A pool
+    /// address no active market serves still runs the closure with no market —
+    /// that is a fact about the request, and the caller answers it in its own
+    /// vocabulary.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::UntrackedHandle`] on an in-memory handle,
+    /// [`ReadError::Refused`] when the market's status does not admit a current
+    /// read, [`ReadError::ObservationStale`] when the evidence is older than
+    /// [`crate::read_session::OBSERVATION_MAX_AGE_MS`], and every
+    /// [`Self::read`] failure.
+    pub fn read_current<R>(
+        &self,
+        chain_id: i64,
+        pool_address: &str,
+        observation: Observation,
+        read: impl FnOnce(&AavePositionRead<'_>) -> Result<R, ReadError>,
+    ) -> Result<R, ReadError> {
+        self.read_current_at(
+            chain_id,
+            pool_address,
+            observation,
+            crate::read_session::now_ms(),
+            read,
+        )
+    }
+
+    /// [`Self::read_current`] against an explicit clock, so a test can place
+    /// the evidence and the heartbeat judgment at the same instant.
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`Self::read_current`].
+    pub(crate) fn read_current_at<R>(
+        &self,
+        chain_id: i64,
+        pool_address: &str,
+        observation: Observation,
+        now_ms: i64,
+        read: impl FnOnce(&AavePositionRead<'_>) -> Result<R, ReadError>,
+    ) -> Result<R, ReadError> {
+        let database = self
+            .db
+            .main_database_file()
+            .ok_or(ReadError::UntrackedHandle)?;
+        let _participant = ParticipantGuard::acquire(&database)?;
+        let guard = self.db.lock();
+        let transaction = guard.unchecked_transaction()?;
+        let market = DegenbotDb::fetch_aave_market_by_pool_address_on_conn(
+            &transaction,
+            chain_id,
+            pool_address,
+        )?;
+        if let Some(market) = market.as_ref() {
+            let scope = ProjectionId::aave_market(&database, market.id)?;
+            let registry = RunRegistry::new(&database)?;
+            let _admitted = <ScopeStatus as super::Admission<RequireCurrent>>::admit(
+                &registry,
+                &transaction,
+                &scope,
+                observation,
+                now_ms,
+            )?;
+        }
         let session = AavePositionRead {
             transaction,
             market,
