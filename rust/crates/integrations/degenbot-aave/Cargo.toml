@@ -66,3 +66,20 @@ default = []
 # because the seed VALUES it speaks (`AaveContractSeed`, `AaveReserveSeed`,
 # `AaveForwardCursor`) are that fixture module's types.
 fixture-seed = ["degenbot-db/sql-ledger"]
+
+# The recovery-evidence measurement lane's own gate (ADR-111 D6): the
+# continuous_evidence_bench target measures checkpoint capture, restore, replay,
+# prune, recovery writeback, memory, and durable storage over a production-market
+# database captured from mainnet. The target is on-demand only (just
+# bench-continuous-evidence), so no default build, test, or lint target compiles
+# it, and the feature gates nothing but that target.
+measurement = []
+
+# The measurement lane: a harness-free bench binary that drives the REAL
+# continuous engine and the REAL recovery transaction over a captured production
+# market. Its numbers are the committed derivation in
+# docs/updater-durability-measurements.md.
+[[bench]]
+name = "continuous_evidence_bench"
+harness = false
+required-features = ["measurement"]

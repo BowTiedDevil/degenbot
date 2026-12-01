@@ -1079,6 +1079,59 @@ test-timing top='30':
 bench-updaters:
     cargo bench --locked --manifest-path rust/Cargo.toml -p degenbot --features degenbot/sql-ledger,degenbot/fixture-seed --bench updater_replay_bench
 
+# The recovery-evidence measurement lane (ADR-111 D6, plan sections 9.4 and 11.2): two on-demand
+# recipes over REAL production-market-scale Aave state, never a synthetic
+# fixture. The capture recipe backfills the mainnet Aave Ethereum Market to a
+# pinned block with the production forward driver and prints the market's
+# identity manifest (chain, market, block, per-relation row counts and digests);
+# the measurement recipe drives the REAL continuous engine one block per commit
+# over the real unfinalized window above that block, at every cadence candidate,
+# then rehearses restore, replay, prune, and end-to-end recovery writeback
+# through the production transaction. It reports durable bytes per block, the
+# production RetainedEvidence accounting, transient peak heap, replay-view
+# residency, and the recovery latencies. The markdown it prints is the committed
+# derivation in docs/updater-durability-measurements.md.
+#
+# The capture is LARGE and stays out of git: the default database is
+# $CARGO_TARGET_DIR/evidence-bench/production.db (gitignored). Both recipes need
+# a reachable archive node (default: TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI, the
+# devcontainer's reth). The measurement pins a HISTORICAL window relative to the
+# captured cursor (finalized-offset blocks above it, then --blocks more), so two
+# runs of one capture apply the same real blocks, and it reports the live chain's
+# finality depth beside the pinned one.
+#
+#   just bench-evidence-capture                    # ~25 min: 16,291,071 -> 18,351,070
+#   just bench-continuous-evidence                 # ~5 min: every arm
+#   just bench-continuous-evidence -- --blocks 16  # a shorter window
+#   just bench-continuous-evidence -- --keep-work  # keep each arm's database copy
+evidence_db := target_dir + "/evidence-bench/production.db"
+# The pinned capture target: the block the retired operator snapshot was taken
+# at, so the capture's row counts are independently cross-checked. A capture
+# only needs ONE target; anything at or below the live finalized watermark and
+# large enough to clear the measurement lane's production floors works.
+evidence_block := "18351070"
+
+bench-evidence-capture:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    node="${TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI:-http://host.containers.internal:8545/}"
+    database="{{ evidence_db }}"
+    mkdir -p "$(dirname "$database")"
+    cli() { cargo run --locked -q --manifest-path rust/Cargo.toml -p degenbot-cli -- --node "$node" --database "$database" "$@"; }
+    cli aave activate
+    cli aave update --to-block {{ evidence_block }}
+    cli aave digest > "$(dirname "$database")/identity.json"
+    echo "evidence capture: $(realpath "$database") at block {{ evidence_block }}"
+    echo "identity manifest: $(dirname "$database")/identity.json"
+
+# The measurement half of the lane. It needs the capture above; pass another
+# database with --database when measuring a different capture.
+bench-continuous-evidence *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    node="${TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI:-http://host.containers.internal:8545/}"
+    cargo bench --locked --manifest-path rust/Cargo.toml -p degenbot-aave --features measurement --bench continuous_evidence_bench -- --database {{ evidence_db }} --node "$node" "$@"
+
 # The wave-2 EVM-oracle capture generator's gate: regenerate the
 # wave-2 cassettes + SQL goldens into a temp home and exit 1 on any byte
 # drift against the committed artifacts. The generator is a
