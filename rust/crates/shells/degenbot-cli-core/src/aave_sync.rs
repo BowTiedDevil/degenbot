@@ -38,16 +38,16 @@ use std::time::Duration;
 
 use degenbot_aave::{
     run_aave_catch_up, AaveChunkProgress, CatchUpSpec, CheckpointCadence, CheckpointIdentity,
-    ContinuousBlockEngine, ContinuousBlockReport, ContinuousEngineSpec, NoProgress, ProgressSink,
-    RunError, VerifyPolicy,
+    ContinuousBlockEngine, ContinuousBlockOutcome, ContinuousBlockReport, ContinuousEngineSpec,
+    NoProgress, ProgressSink, RunError, VerifyPolicy,
 };
 use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::read_session::{Observation, ObservationError};
 use degenbot_db::sync::{
-    CatchUpWriter, ChunkRefusal, ContinuousWriter, Mode, ProjectionId, ProjectionWriterGuard,
-    ResumeVerdict, RunOutcome, RunRegistry, RunStart, StartingWriter, StartupObservation,
-    StartupOutcome, StopReason, SyncError, WriterError,
+    CatchUpWriter, ChunkRefusal, ContinuousWriter, EvidenceLimits, Mode, ProjectionId,
+    ProjectionWriterGuard, ResumeVerdict, RunOutcome, RunRegistry, RunStart, StartingWriter,
+    StartupObservation, StartupOutcome, StopReason, SyncError, WriterError,
 };
 use degenbot_db::AaveUpdaterDb;
 use degenbot_rpc::chain_evidence::resolve_anchor_at;
@@ -77,6 +77,11 @@ pub(crate) struct SyncArgs {
     pub(crate) max_block_range: u64,
     /// The block cadence a checkpoint is captured at.
     pub(crate) checkpoint_cadence: u64,
+    /// The most unfinalized blocks one candidate block may leave above the
+    /// observed finalized watermark.
+    pub(crate) max_unfinalized_blocks: u64,
+    /// The most recovery-evidence storage, in bytes, one market may retain.
+    pub(crate) max_evidence_bytes: u64,
     /// The per-block touched-position verify.
     pub(crate) verify_chunk: bool,
     /// The market-wide interval verify.
@@ -87,16 +92,19 @@ pub(crate) struct SyncArgs {
 
 impl SyncArgs {
     /// Refuse a zero width before anything is acquired: each width is a block
-    /// count, and zero selects no block at all.
+    /// count, and zero selects no block at all. The evidence policy this returns
+    /// is the typed form of the two cap flags, so a run's limits are stated once
+    /// and judged by the engine it builds.
     ///
     /// # Errors
     ///
     /// [`CliError::InvalidArgument`] naming the flag.
-    fn validate(&self) -> Result<(), CliError> {
+    fn validate(&self) -> Result<EvidenceLimits, CliError> {
         for (flag, width) in [
             ("--chunk", self.chunk_size),
             ("--max-block-range", self.max_block_range),
             ("--checkpoint-cadence", self.checkpoint_cadence),
+            ("--max-unfinalized-blocks", self.max_unfinalized_blocks),
         ] {
             if width == 0 {
                 return Err(CliError::InvalidArgument(format!(
@@ -104,7 +112,13 @@ impl SyncArgs {
                 )));
             }
         }
-        Ok(())
+        if self.max_evidence_bytes == 0 {
+            return Err(CliError::InvalidArgument(
+                "--max-evidence-bytes must be at least one byte".to_string(),
+            ));
+        }
+        EvidenceLimits::new(self.max_unfinalized_blocks, self.max_evidence_bytes)
+            .map_err(|refusal| CliError::InvalidArgument(refusal.to_string()))
     }
 
     /// The pre-commit gates these flags select. The completion half never fires
@@ -135,7 +149,7 @@ pub(crate) fn sync(
     args: &SyncArgs,
 ) -> Result<AaveReport, CliError> {
     require_no_runtime()?;
-    args.validate()?;
+    let limits = args.validate()?;
     let database_path = ctx.database_path()?.value;
     crate::registrations::ensure_supported_registrations(&database_path)?;
     let chain = i64::try_from(chain_id)
@@ -182,6 +196,7 @@ pub(crate) fn sync(
         chain_id: chain,
         market_name: &market.name,
         args,
+        limits,
         cancel,
         now_ms,
     };
@@ -205,6 +220,8 @@ struct Run<'a> {
     chain_id: i64,
     market_name: &'a str,
     args: &'a SyncArgs,
+    /// The evidence policy the flags state, validated before acquisition.
+    limits: EvidenceLimits,
     cancel: &'a CancelHandle,
     /// The acquisition wall clock the engine's registry writes are stated against.
     now_ms: i64,
@@ -445,6 +462,7 @@ fn build_engine<'a, 'db>(
         max_block_range: run.args.max_block_range,
         verify: run.args.verify(),
         cadence,
+        limits: run.limits,
         progress: Arc::new(NoProgress),
         provider: provider.provider_arc(),
         now_ms: run.now_ms,
@@ -635,6 +653,15 @@ fn follow(
 
 /// The per-block loop. It returns the stop reason it reached, or the failure that
 /// ended it; the caller owns the writer's one terminal record.
+///
+/// One observation round starts each pass: it bounds the evidence by the
+/// finalized watermark it reports — the idle reaper a paused or caught-up run
+/// needs, so a prune that now admits a candidate is taken before the next attempt
+/// — and then every block from the branch's next height through the observed head
+/// is offered to the engine. A block the run's evidence policy refuses is
+/// [`ContinuousBlockOutcome::Paused`]: it neither commits nor tallies, and the
+/// pass ends in the bounded interruptible wait so the next attempt is judged
+/// under a FRESH observation rather than the stale one that paused it.
 fn follow_loop(
     engine: &mut ContinuousBlockEngine<'_, '_>,
     provider: &AlloyProvider,
@@ -648,32 +675,57 @@ fn follow_loop(
         }
         let observation = observe(provider, run)?;
         let head = observed_head(observation, run)?;
+        reap_idle(engine, observation, &mut reaped, run)?;
         let branch = engine.branch().height();
         if branch < head {
+            let mut paused = false;
             for number in branch.saturating_add(1)..=head {
                 if run.cancel.is_cancelled() {
                     return Ok(StopReason::AdministrativeStop);
                 }
                 let terminal = terminal_anchor(provider, number, run)?;
-                let report = shared_runtime_block_on(engine.process_block(terminal, observation))
+                let outcome = shared_runtime_block_on(engine.process_block(terminal, observation))
                     .map_err(|cli| SyncFailure::new(StopReason::InternalFailure, cli))?
                     .map_err(|error| SyncFailure::run(error, run.market_id))?;
-                tally.record(&report);
-                degenbot_core::op_info!(
-                    domain = aave,
-                    chain_id = report.chain_id,
-                    market_id = report.market_id,
-                    block = report.block,
-                    events_applied = report.events_applied(),
-                    checkpoint = report
-                        .checkpoint
-                        .map_or(u64::MAX, CheckpointIdentity::height),
-                    "aave continuous: block committed"
-                );
+                match outcome {
+                    ContinuousBlockOutcome::Committed(report) => {
+                        tally.record(&report);
+                        degenbot_core::op_info!(
+                            domain = aave,
+                            chain_id = report.chain_id,
+                            market_id = report.market_id,
+                            block = report.block,
+                            events_applied = report.events_applied(),
+                            checkpoint = report
+                                .checkpoint
+                                .map_or(u64::MAX, CheckpointIdentity::height),
+                            "aave continuous: block committed"
+                        );
+                    }
+                    ContinuousBlockOutcome::Paused(pressure) => {
+                        degenbot_core::op_info!(
+                            domain = aave,
+                            chain_id = run.chain_id,
+                            market_id = run.market_id,
+                            block = number,
+                            unfinalized_blocks = pressure.cap().unfinalized().unwrap_or(u64::MAX),
+                            projected_bytes = pressure.cap().projected().unwrap_or(u64::MAX),
+                            max_unfinalized_blocks = pressure.limits().max_unfinalized_blocks(),
+                            max_evidence_bytes = pressure.limits().max_evidence_bytes(),
+                            retained_rows = pressure.retained().rows(),
+                            retained_bytes = pressure.retained().bytes(),
+                            "aave continuous: candidate paused at an evidence cap"
+                        );
+                        paused = true;
+                        break;
+                    }
+                }
+            }
+            if paused && !idle_wait(run.cancel) {
+                return Ok(StopReason::AdministrativeStop);
             }
             continue;
         }
-        reap_idle(engine, observation, &mut reaped, run)?;
         if !idle_wait(run.cancel) {
             return Ok(StopReason::AdministrativeStop);
         }
@@ -804,6 +856,7 @@ mod tests {
     //! bounded contract, and the verify-flag projection.
     #![expect(
         clippy::panic,
+        clippy::expect_used,
         reason = "a fixture that misses its expected refusal must fail the test loudly"
     )]
     use super::*;
@@ -814,6 +867,8 @@ mod tests {
             chunk_size: chunk,
             max_block_range,
             checkpoint_cadence: cadence,
+            max_unfinalized_blocks: 256,
+            max_evidence_bytes: 256 * 1024 * 1024,
             verify_chunk: true,
             verify_all: false,
             verify_all_interval: 1_000_000,
@@ -822,7 +877,14 @@ mod tests {
 
     #[test]
     fn every_zero_width_is_refused_by_the_flag_that_carries_it() {
-        assert!(args(2, 10_000, 32).validate().is_ok());
+        assert_eq!(
+            args(2, 10_000, 32)
+                .validate()
+                .expect("the width flags are all nonzero"),
+            EvidenceLimits::new(256, 256 * 1024 * 1024)
+                .expect("the prototype policy states two nonzero bounds"),
+            "the width flags state the run's typed evidence policy"
+        );
         for (args, flag) in [
             (args(0, 10_000, 32), "--chunk"),
             (args(2, 0, 32), "--max-block-range"),
@@ -835,6 +897,30 @@ mod tests {
                 ),
                 other => panic!("{flag} must refuse zero: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn a_zero_evidence_cap_is_refused_by_its_own_flag() {
+        let mut blocks = args(2, 10_000, 32);
+        blocks.max_unfinalized_blocks = 0;
+        match blocks.validate() {
+            Err(CliError::InvalidArgument(message)) => assert!(
+                message.contains("--max-unfinalized-blocks")
+                    && message.contains("at least one block"),
+                "{message}"
+            ),
+            other => panic!("a zero block cap must refuse: {other:?}"),
+        }
+
+        let mut bytes = args(2, 10_000, 32);
+        bytes.max_evidence_bytes = 0;
+        match bytes.validate() {
+            Err(CliError::InvalidArgument(message)) => assert!(
+                message.contains("--max-evidence-bytes") && message.contains("at least one byte"),
+                "{message}"
+            ),
+            other => panic!("a zero byte cap must refuse: {other:?}"),
         }
     }
 

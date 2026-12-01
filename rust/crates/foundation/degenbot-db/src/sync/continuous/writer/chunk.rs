@@ -43,13 +43,14 @@ use crate::sync::backfill::{
     display_column, read_market_cursor, write_market_claim, AaveChunkApply, AavePreparationTx,
     BackfillCommitError, BackfillPreparationError, MarketCursor, PreparationWindow,
 };
+use crate::sync::continuous::pressure::{CapPressure, EvidencePressure};
 use crate::sync::continuous::prune::prune_recovery_evidence;
 use crate::sync::continuous::retained::retained_evidence;
 use crate::sync::continuous::{
     capture_market_checkpoint_over, BlockFrame, BranchCursor, CanonicalDeltaEncoding,
     CheckpointError, CheckpointMetadata, CheckpointRecord, ContinuousChunkEvidence,
-    ContinuousDriver, DeltaSequence, EvidenceError, IdleReapReport, ObservationRound,
-    RetainedEvidence, RoundOutcome, StopOutcome, WriterError,
+    ContinuousDriver, DeltaSequence, EvidenceError, EvidenceLimits, IdleReapReport,
+    ObservationRound, RetainedEvidence, RoundOutcome, StopOutcome, WriterError,
 };
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
 use crate::sync::fence::FenceIdentity;
@@ -100,6 +101,7 @@ VALUES (:market, :height, :hash)";
 pub struct ContinuousWriter<'db> {
     inner: StartingWriter<'db>,
     branch: BranchCursor,
+    limits: EvidenceLimits,
 }
 
 impl<'db> ContinuousWriter<'db> {
@@ -146,7 +148,29 @@ impl<'db> ContinuousWriter<'db> {
     /// resume's proof and the baseline's committed rows are both this door's
     /// evidence, and no fallible step follows either of them.
     pub(super) fn from_converted(inner: StartingWriter<'db>, branch: BranchCursor) -> Self {
-        Self { inner, branch }
+        Self {
+            inner,
+            branch,
+            limits: EvidenceLimits::DEFAULT,
+        }
+    }
+
+    /// This run's evidence policy, as its commits judge it.
+    #[must_use]
+    pub const fn limits(&self) -> EvidenceLimits {
+        self.limits
+    }
+
+    /// The same writer under the evidence policy `limits`.
+    ///
+    /// The policy is a property of the run, so it is stated once — by the engine
+    /// spec that builds the continuous writer — and every commit the run makes is
+    /// judged against it. A candidate that would cross the byte bound rolls back
+    /// whole and reports its pressure instead of committing.
+    #[must_use]
+    pub const fn with_limits(mut self, limits: EvidenceLimits) -> Self {
+        self.limits = limits;
+        self
     }
 
     /// The scope this writer holds.
@@ -222,6 +246,20 @@ impl<'db> ContinuousWriter<'db> {
         now_ms: i64,
     ) -> Result<IdleReapReport, WriterError> {
         self.inner.reap_idle(observation, now_ms)
+    }
+
+    /// Record evidence-cap pressure and stay paused, with the market's evidence
+    /// and cursor untouched.
+    ///
+    /// # Errors
+    ///
+    /// See [`StartingWriter::pause`].
+    pub fn pause(
+        &mut self,
+        pressure: CapPressure,
+        now_ms: i64,
+    ) -> Result<EvidencePressure, WriterError> {
+        self.inner.pause(pressure, now_ms)
     }
 
     /// Heartbeat the run without moving its lifecycle, its cursor, or its
@@ -412,6 +450,62 @@ impl ContinuousCommittedChunk {
     }
 }
 
+/// What one continuous chunk's commit did with the candidate it was handed.
+///
+/// The two arms are the run's whole progress vocabulary: a candidate either
+/// commits its evidence and both cursors, or it crosses the run's evidence
+/// policy and leaves nothing behind. The capped arm is not a failure — the
+/// caller records the pressure as `Paused` and retries the same block under a
+/// fresh observation — so no refusal is expressed as a run error.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the committed arm is the run's steady path: boxing it would allocate on every \
+              block commit to shrink a value returned once per block"
+)]
+#[derive(Debug)]
+pub enum ContinuousChunkOutcome<T> {
+    /// The candidate committed: its frame, deltas, checkpoint, both cursors, the
+    /// numeric mirror, the prune, and the run status are one transaction, and
+    /// `output` is whatever the apply returned.
+    Committed {
+        /// The committed chunk: the cursors, the record, and the retained bytes.
+        committed: ContinuousCommittedChunk,
+        /// The apply's own value.
+        output: T,
+    },
+    /// The candidate's projected post-reaper retained storage crossed the run's
+    /// byte bound, so the whole candidate rolled back: no relational row, frame,
+    /// delta, checkpoint, cursor, mirror, or status moved.
+    Capped(CapPressure),
+}
+
+impl<T> ContinuousChunkOutcome<T> {
+    /// The committed chunk and its apply's value, or `None` for a candidate the
+    /// byte bound refused.
+    #[must_use]
+    pub fn committed(self) -> Option<(ContinuousCommittedChunk, T)> {
+        match self {
+            Self::Committed { committed, output } => Some((committed, output)),
+            Self::Capped(_) => None,
+        }
+    }
+
+    /// The pressure a capped candidate reported, or `None` for a commit.
+    #[must_use]
+    pub fn pressure(&self) -> Option<CapPressure> {
+        match self {
+            Self::Committed { .. } => None,
+            Self::Capped(pressure) => Some(*pressure),
+        }
+    }
+
+    /// Whether the byte bound refused this candidate.
+    #[must_use]
+    pub const fn is_capped(&self) -> bool {
+        matches!(self, Self::Capped(_))
+    }
+}
+
 /// One uncommitted continuous chunk's apply: the relational surface the protocol
 /// writes through, beside the post-apply checkpoint capture no other chunk kind
 /// has.
@@ -524,6 +618,12 @@ impl ContinuousChunkTx<'_, '_> {
     /// [`Self::commit_with`] instead, which keeps that failure concrete beside the
     /// capability's own refusals.
     ///
+    /// The outcome is the commit's own: [`ContinuousChunkOutcome::Committed`] for
+    /// the block that committed, or [`ContinuousChunkOutcome::Capped`] when the
+    /// candidate's projected post-reaper evidence crossed the run's byte bound, in
+    /// which case the whole candidate rolled back and the caller records the
+    /// pressure instead.
+    ///
     /// # Errors
     ///
     /// [`SyncError::FenceCompromised`] when the held fence was replaced or removed
@@ -534,7 +634,7 @@ impl ContinuousChunkTx<'_, '_> {
     /// [`ChunkRefusal::BranchMissing`] when the branch cursor row vanished — a
     /// chunk never recreates one — and [`SyncError::Db`] when the apply or a
     /// write fails.
-    pub fn commit<F>(self, apply: F, now_ms: i64) -> Result<ContinuousCommittedChunk, SyncError>
+    pub fn commit<F>(self, apply: F, now_ms: i64) -> Result<ContinuousChunkOutcome<()>, SyncError>
     where
         F: FnOnce(&AaveChunkApply<'_>) -> Result<(), DbError>,
     {
@@ -556,12 +656,11 @@ impl ContinuousChunkTx<'_, '_> {
         self,
         apply: F,
         now_ms: i64,
-    ) -> Result<ContinuousCommittedChunk, BackfillCommitError<E>>
+    ) -> Result<ContinuousChunkOutcome<()>, BackfillCommitError<E>>
     where
         F: FnOnce(&AaveChunkApply<'_>) -> Result<(), E>,
     {
         self.commit_inner(|chunk| apply(chunk).map(|()| ((), None)), now_ms)
-            .map(|(committed, ())| committed)
     }
 
     /// The capturing sibling of [`Self::commit_with`]: the same transaction, the
@@ -596,7 +695,7 @@ impl ContinuousChunkTx<'_, '_> {
         self,
         apply: F,
         now_ms: i64,
-    ) -> Result<(ContinuousCommittedChunk, T), BackfillCommitError<E>>
+    ) -> Result<ContinuousChunkOutcome<T>, BackfillCommitError<E>>
     where
         F: FnOnce(&ContinuousChunkApply<'_>) -> Result<(T, Option<CheckpointRecord>), E>,
     {
@@ -614,7 +713,7 @@ impl ContinuousChunkTx<'_, '_> {
         self,
         apply: F,
         now_ms: i64,
-    ) -> Result<(ContinuousCommittedChunk, T), BackfillCommitError<E>>
+    ) -> Result<ContinuousChunkOutcome<T>, BackfillCommitError<E>>
     where
         F: FnOnce(&ContinuousChunkApply<'_>) -> Result<(T, Option<CheckpointRecord>), E>,
     {
@@ -623,6 +722,8 @@ impl ContinuousChunkTx<'_, '_> {
             evidence,
             expected,
         } = self;
+        let limits = writer.limits();
+        let observation = evidence.observation();
         let CommitState {
             columns,
             status,
@@ -668,6 +769,19 @@ impl ContinuousChunkTx<'_, '_> {
         .map_err(BackfillCommitError::Sync)?;
         let retained = bound_evidence(&transaction, market_id, finalized)
             .map_err(BackfillCommitError::Sync)?;
+        if !limits.admits_evidence_bytes(retained.bytes()) {
+            // Dropping the transaction rolls the whole candidate back: the apply's
+            // relational rows, the frame, its deltas, the checkpoint, both
+            // cursors, the numeric mirror, and the prune above. The run records
+            // the pressure in a transaction of its own.
+            drop(transaction);
+            drop(conn);
+            return Ok(ContinuousChunkOutcome::Capped(CapPressure::evidence_bytes(
+                retained.bytes(),
+                limits,
+                observation,
+            )));
+        }
         let status = StatusUpdate {
             evidence: Some(retained.usage()),
             ..status
@@ -686,15 +800,15 @@ impl ContinuousChunkTx<'_, '_> {
         drop(conn);
         writer.branch = next;
         writer.inner.cursor = next_cursor.clone();
-        Ok((
-            ContinuousCommittedChunk {
+        Ok(ContinuousChunkOutcome::Committed {
+            committed: ContinuousCommittedChunk {
                 cursor: next_cursor,
                 branch: next,
                 record,
                 retained,
             },
             output,
-        ))
+        })
     }
 }
 

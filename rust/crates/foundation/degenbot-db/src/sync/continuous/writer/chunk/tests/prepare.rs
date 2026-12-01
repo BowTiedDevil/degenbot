@@ -376,7 +376,7 @@ fn a_refused_preparation_leaves_the_writer_ready_to_commit_its_chunk() {
         BackfillPreparationError::Prepare(DbError::Decode(_))
     ));
 
-    let committed = writer
+    let (committed, ()) = writer
         .chunk(evidence(
             at(CURSOR),
             frame(1_001),
@@ -384,7 +384,9 @@ fn a_refused_preparation_leaves_the_writer_ready_to_commit_its_chunk() {
         ))
         .unwrap()
         .commit(|_apply| Ok(()), 5_000)
-        .expect("the writer still holds its fence after a refused preparation");
+        .expect("the writer still holds its fence after a refused preparation")
+        .committed()
+        .unwrap();
 
     assert_eq!(committed.branch(), at(1_001));
     assert_eq!(writer.branch(), at(1_001));

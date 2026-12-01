@@ -262,6 +262,59 @@ fn retryable_failure_pauses_each_active_state_with_the_fixed_delay() {
 }
 
 #[test]
+fn cap_pressure_pauses_every_active_state_with_no_delay_and_no_stop_reason() {
+    let mut states = [
+        at_starting(),
+        at_catching_up(),
+        at_following(),
+        at_recovering(),
+        at_paused(),
+    ];
+    for driver in &mut states {
+        let run_id = driver.run_id();
+        assert_eq!(driver.pause_for_pressure().unwrap(), Lifecycle::Paused);
+        assert_eq!(driver.lifecycle(), Lifecycle::Paused);
+        assert_eq!(driver.run_id(), run_id);
+        assert!(!driver.admits_unit());
+        assert!(!driver.is_terminal(), "cap pressure never ends the run");
+        assert_eq!(driver.stopping_reason(), None);
+    }
+
+    let mut striking = at_following();
+    striking
+        .advance(ObservationRound::FinalizedUnsupported)
+        .unwrap();
+    assert_eq!(striking.finalized_unsupported_strikes(), 1);
+    striking.pause_for_pressure().unwrap();
+    assert_eq!(
+        striking.finalized_unsupported_strikes(),
+        0,
+        "a cap pause rests on a successful observation, so it clears the strike count"
+    );
+
+    let mut stopping = at_stopping();
+    assert!(matches!(
+        stopping.pause_for_pressure(),
+        Err(DriverError::NotAcceptingRounds {
+            lifecycle: Lifecycle::Stopping
+        })
+    ));
+    assert_eq!(stopping.lifecycle(), Lifecycle::Stopping);
+
+    let mut stopped = driver();
+    stopped
+        .request_stop(StopReason::AdministrativeStop)
+        .unwrap();
+    stopped.finish().unwrap();
+    assert!(matches!(
+        stopped.pause_for_pressure(),
+        Err(DriverError::NotAcceptingRounds {
+            lifecycle: Lifecycle::Stopped
+        })
+    ));
+}
+
+#[test]
 fn finalized_unsupported_rounds_promote_on_the_third_consecutive_strike() {
     let mut driver = at_following();
     let run_id = driver.run_id();

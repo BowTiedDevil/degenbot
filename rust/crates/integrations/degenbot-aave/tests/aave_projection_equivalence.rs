@@ -2512,6 +2512,7 @@ fn continuous_session_over(
                 max_block_range: 10_000,
                 verify,
                 cadence: CheckpointCadence::every(cadence).expect("a nonzero cadence"),
+                limits: degenbot_db::sync::EvidenceLimits::DEFAULT,
                 progress: sink.clone(),
                 provider: Arc::clone(&provider),
                 now_ms: RUN_NOW_MS,
@@ -2527,7 +2528,14 @@ fn continuous_session_over(
             .block_on(engine.process_block(anchor, observation))
             .inspect_err(|_error| {
                 let _ = (fixture.id(), number);
-            })?;
+            })?
+            .committed()
+            .unwrap_or_else(|| {
+                panic!(
+                    "{}: the candidate block {number} commits inside the run's evidence policy",
+                    fixture.id()
+                )
+            });
         deltas.extend(report.deltas);
         terminal = Some(anchor);
     }

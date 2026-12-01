@@ -145,6 +145,8 @@ fn a_capturing_chunk_records_the_rows_its_apply_created_modified_and_deleted() {
             },
             5_000,
         )
+        .unwrap()
+        .committed()
         .unwrap();
 
     assert_eq!(committed.branch(), at(1_001));
@@ -240,6 +242,8 @@ fn a_capture_door_proves_the_stored_anchor_is_the_parent_it_states() {
             },
             5_000,
         )
+        .unwrap()
+        .committed()
         .unwrap();
 
     let stored = stored_checkpoint(&db);
@@ -271,6 +275,8 @@ fn a_capturing_chunk_returns_the_apply_output_beside_the_committed_chunk() {
             },
             5_000,
         )
+        .unwrap()
+        .committed()
         .unwrap();
 
     assert_eq!(
@@ -311,6 +317,8 @@ fn a_capturing_chunk_without_a_capture_writes_no_checkpoint_row() {
         ))
         .unwrap()
         .commit_capturing_with(|_apply| Ok::<_, CheckpointError>((42, None)), 5_000)
+        .unwrap()
+        .committed()
         .unwrap();
 
     assert_eq!(output, 42);
@@ -417,7 +425,9 @@ fn a_returned_capture_at_another_anchor_rolls_the_whole_chunk_back() {
             },
             5_000,
         )
-        .expect("the same writer commits once the capture anchors its frame");
+        .expect("the same writer commits once the capture anchors its frame")
+        .committed()
+        .unwrap();
     assert_eq!(committed.branch(), at(1_001));
     assert_eq!(stored_checkpoint(&db).metadata().height(), 1_001);
 }
@@ -526,7 +536,9 @@ fn a_capture_refusal_rolls_back_the_apply_and_leaves_the_writer_usable() {
             },
             5_000,
         )
-        .expect("the corrected capture commits the same chunk");
+        .expect("the corrected capture commits the same chunk")
+        .committed()
+        .unwrap();
     assert_eq!(committed.branch(), at(1_001));
     assert_eq!(users(&row(&db)), vec![7]);
 }
@@ -619,7 +631,9 @@ fn a_capture_is_rolled_back_by_every_later_stage_and_the_writer_stays_usable() {
                 },
                 5_000,
             )
-            .expect("the same writer commits once the fault is removed");
+            .expect("the same writer commits once the fault is removed")
+            .committed()
+            .unwrap();
         assert_eq!(committed.branch(), at(1_001));
         assert_eq!(
             stored_checkpoint(&db).metadata().height(),

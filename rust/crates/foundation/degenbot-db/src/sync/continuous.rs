@@ -51,6 +51,8 @@ use crate::sync::registry::LAG_THRESHOLD_BLOCKS;
 mod checkpoint;
 mod coverage;
 mod evidence;
+mod limits;
+mod pressure;
 mod prune;
 mod retained;
 #[cfg(test)]
@@ -64,12 +66,17 @@ pub use evidence::{
     BlockFrame, BranchCursor, CanonicalDeltaEncoding, CheckpointMetadata, CheckpointRecord,
     ContinuousChunkEvidence, DeltaSequence, EvidenceError,
 };
+pub use limits::{
+    EvidenceLimitRefusal, EvidenceLimits, DEFAULT_MAX_EVIDENCE_BYTES,
+    DEFAULT_MAX_UNFINALIZED_BLOCKS,
+};
+pub use pressure::{CapPressure, EvidenceCap, EvidencePressure};
 pub use prune::PruneError;
 pub use retained::RetainedEvidence;
 pub use writer::{
-    BaselineError, BaselineRefusal, CatchUpWriter, ContinuousChunkApply, ContinuousChunkTx,
-    ContinuousCommittedChunk, ContinuousWriter, IdleReapReport, ResumeVerdict, StartingWriter,
-    StartupError, StartupObservation, StartupOutcome, StartupRefusal, WriterError,
+    BaselineError, BaselineRefusal, CatchUpWriter, ContinuousChunkApply, ContinuousChunkOutcome,
+    ContinuousChunkTx, ContinuousCommittedChunk, ContinuousWriter, IdleReapReport, ResumeVerdict,
+    StartingWriter, StartupError, StartupObservation, StartupOutcome, StartupRefusal, WriterError,
 };
 
 /// How long a paused run waits before it retries its observation round: one
@@ -399,6 +406,33 @@ impl ContinuousDriver {
         self.lifecycle = Machine::Continuous.transition(self.lifecycle, Lifecycle::Stopping)?;
         self.stopping = Some(reason);
         Ok(RoundOutcome::Stopping(reason))
+    }
+
+    /// Enter `Paused` for evidence-cap pressure: the run stays fenced, refuses
+    /// new units on purpose, and keeps its evidence until a fresh observation
+    /// admits one.
+    ///
+    /// Unlike a retryable round this is not a failure of observation, so it
+    /// carries no retry delay, accumulates no finalized-unsupported strike, and
+    /// names no [`StopReason`]: the caller owns the wait and the watermark that
+    /// ends it. A successful canonical observation is what the pressure rests on,
+    /// so the strike count it clears is cleared for the same reason a canonical
+    /// round clears it.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::NotAcceptingRounds`] for a run that is stopping or terminal,
+    /// and [`DriverError::Transition`] when the machine admits no edge to
+    /// [`Lifecycle::Paused`] from the lifecycle the run is in.
+    pub fn pause_for_pressure(&mut self) -> Result<Lifecycle, DriverError> {
+        if !accepts_rounds(self.lifecycle) {
+            return Err(DriverError::NotAcceptingRounds {
+                lifecycle: self.lifecycle,
+            });
+        }
+        let lifecycle = self.move_to(Lifecycle::Paused)?;
+        self.finalized_unsupported = 0;
+        Ok(lifecycle)
     }
 
     /// Finish a requested stop at the current unit's atomic boundary.

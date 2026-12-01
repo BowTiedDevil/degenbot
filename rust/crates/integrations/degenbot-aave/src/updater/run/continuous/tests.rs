@@ -38,6 +38,8 @@ use super::*;
 use crate::updater::test_chain::ScriptedChain;
 use crate::updater::BackfillSpec;
 
+mod cap;
+
 const CHAIN: i64 = 1;
 const MARKET_ID: i64 = 1;
 /// The block the fixture's stored cursor names: inside the scripted header
@@ -362,6 +364,7 @@ fn engine_spec(
         max_block_range: 10_000,
         verify,
         cadence: CheckpointCadence::every(cadence).unwrap(),
+        limits: EvidenceLimits::DEFAULT,
         progress: sink,
         provider: erased(&fixture.chain),
         now_ms: 1_000,
@@ -449,7 +452,9 @@ fn an_empty_block_commits_its_frame_with_zero_deltas_and_exact_range_end_progres
 
     let report = get_runtime()
         .block_on(engine.process_block(fixture.anchor(BASE + 1), fixture.observation()))
-        .expect("an empty block commits");
+        .expect("an empty block commits")
+        .committed()
+        .expect("the candidate commits inside the run's evidence policy");
 
     assert_eq!(report.block, BASE + 1);
     assert!(report.deltas.is_empty(), "an empty block applies no delta");
@@ -505,7 +510,9 @@ fn consecutive_blocks_extend_the_branch_in_order() {
         assert_eq!(engine.branch().height(), number - 1);
         let report = get_runtime()
             .block_on(engine.process_block(fixture.anchor(number), fixture.observation()))
-            .expect("each consecutive block extends the branch");
+            .expect("each consecutive block extends the branch")
+            .committed()
+            .expect("the candidate commits inside the run's evidence policy");
         assert_eq!(report.cursor.height(), number);
     }
 
@@ -542,12 +549,16 @@ fn the_cadence_captures_a_checkpoint_at_its_boundary_only() {
 
     let off_boundary = get_runtime()
         .block_on(engine.process_block(fixture.anchor(BASE + 1), fixture.observation()))
-        .expect("a block below the boundary commits");
+        .expect("a block below the boundary commits")
+        .committed()
+        .expect("the candidate commits inside the run's evidence policy");
     assert_eq!(off_boundary.checkpoint, None);
 
     let boundary = get_runtime()
         .block_on(engine.process_block(fixture.anchor(BASE + 2), fixture.observation()))
-        .expect("the boundary block commits");
+        .expect("the boundary block commits")
+        .committed()
+        .expect("the candidate commits inside the run's evidence policy");
     let checkpoint = boundary
         .checkpoint
         .expect("the cadence selects the boundary block");
@@ -560,7 +571,9 @@ fn the_cadence_captures_a_checkpoint_at_its_boundary_only() {
 
     let above = get_runtime()
         .block_on(engine.process_block(fixture.anchor(BASE + 3), fixture.observation()))
-        .expect("a block above the boundary commits");
+        .expect("a block above the boundary commits")
+        .committed()
+        .expect("the candidate commits inside the run's evidence policy");
     assert_eq!(above.checkpoint, None);
 
     assert_eq!(
@@ -617,7 +630,9 @@ fn a_refused_block_leaves_the_branch_and_its_evidence_unchanged() {
 
     let retry = get_runtime()
         .block_on(engine.process_block(fixture.anchor(BASE + 1), fixture.observation()))
-        .expect("the retry extends the same branch");
+        .expect("the retry extends the same branch")
+        .committed()
+        .expect("the candidate commits inside the run's evidence policy");
     assert_eq!(retry.cursor.height(), BASE + 1);
     assert_eq!(
         fixture.frame_heights(),
@@ -647,7 +662,9 @@ fn an_ordinary_block_is_not_a_completion_boundary() {
 
     let report = get_runtime()
         .block_on(engine.process_block(fixture.anchor(BASE + 1), fixture.observation()))
-        .expect("an ordinary block commits");
+        .expect("an ordinary block commits")
+        .committed()
+        .expect("the candidate commits inside the run's evidence policy");
     assert!(
         !report.progress.is_final,
         "an ordinary block implies no completion verification"
@@ -829,7 +846,9 @@ fn an_idle_reap_states_the_observation_and_commits_no_block() {
         .expect("the engine opens over the baseline");
     get_runtime()
         .block_on(engine.process_block(fixture.anchor(BASE + 1), fixture.observation()))
-        .expect("the first block establishes the run's lifecycle");
+        .expect("the first block establishes the run's lifecycle")
+        .committed()
+        .expect("the candidate commits inside the run's evidence policy");
     let branch = engine.branch();
     let frames = fixture.frame_heights();
 
@@ -899,7 +918,9 @@ fn an_idle_reap_prunes_by_advancing_finality_with_no_block_commit() {
     for number in [BASE + 1, BASE + 2] {
         get_runtime()
             .block_on(engine.process_block(fixture.anchor(number), fixture.observation()))
-            .expect("the block commits");
+            .expect("the block commits")
+            .committed()
+            .expect("the candidate commits inside the run's evidence policy");
     }
     assert_eq!(
         fixture.checkpoint_heights(),
@@ -945,7 +966,9 @@ fn an_idle_reap_prunes_by_advancing_finality_with_no_block_commit() {
 
     let after = get_runtime()
         .block_on(engine.process_block(fixture.anchor(BASE + 3), fixture.observation()))
-        .expect("the reaped branch still extends");
+        .expect("the reaped branch still extends")
+        .committed()
+        .expect("the candidate commits inside the run's evidence policy");
     assert_eq!(after.cursor.height(), BASE + 3);
     assert_eq!(
         fixture.frame_heights(),

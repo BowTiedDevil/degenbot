@@ -644,6 +644,7 @@ fn a_continuous_block_repoints_the_pool_for_the_block_that_follows() {
                 max_block_range: 10_000,
                 verify: VerifyPolicy::default(),
                 cadence: CheckpointCadence::every(32).expect("a nonzero cadence"),
+                limits: degenbot_db::sync::EvidenceLimits::DEFAULT,
                 progress: Arc::new(NoProgress),
                 provider: transport.as_alloy_provider().provider_arc(),
                 now_ms: 1_000,
@@ -660,7 +661,9 @@ fn a_continuous_block_repoints_the_pool_for_the_block_that_follows() {
                 observation,
             ),
         )
-        .expect("the rotation's own block commits");
+        .expect("the rotation's own block commits")
+        .committed()
+        .expect("the rotation's block commits inside the run's evidence policy");
     assert_eq!(
         rotating.events_applied(),
         1,
@@ -693,7 +696,9 @@ fn a_continuous_block_repoints_the_pool_for_the_block_that_follows() {
         .expect(
             "the following block commits: its fetch plan targets the rotated POOL — a stale \
              plan would request the pre-rotation address and miss the ledger",
-        );
+        )
+        .committed()
+        .expect("the following block commits inside the run's evidence policy");
     assert_eq!(following.events_applied(), 0);
 
     // The rotated endpoint's pass IS the following block's Pool request: the

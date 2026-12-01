@@ -63,7 +63,8 @@ pub use aave::{resolve_aave_deployment, AaveCommand, AaveDeployment, AAVE_DEPLOY
 pub use block::{
     parse_to_block, resolve_block_target, resolve_chain_selector, BlockTag, BlockTargetError,
     BlockTargetRequest, ResolvedTarget, TargetObservations, ToBlockSpec,
-    DEFAULT_CHECKPOINT_CADENCE, DEFAULT_CHUNK_SIZE, DEFAULT_MAX_BLOCK_RANGE, DEFAULT_REORG_HORIZON,
+    DEFAULT_CHECKPOINT_CADENCE, DEFAULT_CHUNK_SIZE, DEFAULT_MAX_BLOCK_RANGE,
+    DEFAULT_MAX_EVIDENCE_BYTES, DEFAULT_MAX_UNFINALIZED_BLOCKS, DEFAULT_REORG_HORIZON,
     DEFAULT_VERIFY_ALL_INTERVAL,
 };
 pub use cancel::CancelHandle;

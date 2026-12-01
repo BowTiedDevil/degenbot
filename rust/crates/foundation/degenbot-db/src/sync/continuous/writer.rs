@@ -29,6 +29,7 @@ use std::path::Path;
 use crate::aave_updater::AaveUpdaterDb;
 use crate::read_session::Observation;
 use crate::sync::backfill::{market_scope, read_market_cursor, refresh_mirror_on, MarketCursor};
+use crate::sync::continuous::pressure::{CapPressure, EvidencePressure};
 use crate::sync::continuous::prune::{prune_recovery_evidence, PruneOutcome};
 use crate::sync::continuous::retained::{retained_evidence, RetainedEvidence};
 use crate::sync::continuous::{
@@ -47,7 +48,8 @@ mod tests;
 
 pub(crate) use chunk::read_branch_cursor;
 pub use chunk::{
-    ContinuousChunkApply, ContinuousChunkTx, ContinuousCommittedChunk, ContinuousWriter,
+    ContinuousChunkApply, ContinuousChunkOutcome, ContinuousChunkTx, ContinuousCommittedChunk,
+    ContinuousWriter,
 };
 pub use startup::{
     BaselineError, BaselineRefusal, CatchUpWriter, ResumeVerdict, StartupError, StartupObservation,
@@ -403,6 +405,75 @@ impl<'db> StartingWriter<'db> {
         transaction.commit()?;
         drop(conn);
         Ok(IdleReapReport::of(observation, finalized, pruned, retained))
+    }
+
+    /// Record evidence-cap pressure on a run that stays alive: one fenced status
+    /// transaction that measures the evidence the market currently retains and
+    /// writes the run's observation, watermark, retained usage, and heartbeat
+    /// beside the `Paused` lifecycle.
+    ///
+    /// Nothing moves but the run record: the candidate the pressure names was
+    /// never applied, so no frame, delta, checkpoint, branch cursor, or numeric
+    /// mirror is written, and the call takes no RPC — the observation and the
+    /// pressure are the caller's validated facts. The run keeps its fence and
+    /// admits no unit until a fresh canonical round resumes it, so cap pressure is
+    /// never a terminal outcome and never a [`crate::sync::lifecycle::StopReason`].
+    ///
+    /// The retained usage this call records is measured here, after the candidate
+    /// is gone: the bytes an operator reads are the ones the market actually
+    /// holds, not the projection that crossed the bound.
+    ///
+    /// # Errors
+    ///
+    /// [`WriterError::Terminal`] for a run that has already stopped,
+    /// [`WriterError::Sync`] carrying [`SyncError::Refused`] with
+    /// [`ChunkRefusal::Dormant`] for a `Stopping` run — which records only its
+    /// requested terminal outcome — [`SyncError::Evidence`] when the pressure's
+    /// observation states no finalized watermark, and the fence, supersession, and
+    /// database refusals [`Self::advance`] reports.
+    pub fn pause(
+        &mut self,
+        pressure: CapPressure,
+        now_ms: i64,
+    ) -> Result<EvidencePressure, WriterError> {
+        if self.driver.is_terminal() {
+            return Err(WriterError::Terminal {
+                lifecycle: self.driver.lifecycle(),
+            });
+        }
+        let lifecycle = self.driver.lifecycle();
+        if lifecycle == Lifecycle::Stopping {
+            return Err(WriterError::Sync(SyncError::Refused {
+                projection: self.projection.key(),
+                refusal: ChunkRefusal::Dormant { lifecycle },
+            }));
+        }
+        let observation = pressure.observation();
+        let Some(finalized) = observation.finalized() else {
+            return Err(WriterError::Sync(SyncError::Evidence(
+                EvidenceError::NotFinalized,
+            )));
+        };
+        let observed_finalized = observed_column(finalized)?;
+        let mut driver = self.driver.clone();
+        driver.pause_for_pressure()?;
+        let market_id = self.market_id;
+        let mut conn = self.db.lock();
+        let transaction = conn.transaction()?;
+        self.guard.reconcile()?;
+        let retained = retained_evidence(&transaction, market_id).map_err(SyncError::from)?;
+        let status = StatusUpdate {
+            lifecycle: (lifecycle != Lifecycle::Paused).then_some(Lifecycle::Paused),
+            observed_head: Some(observation.chain_head()),
+            observed_finalized: Some(observed_finalized),
+            evidence: Some(retained.usage()),
+            ..StatusUpdate::default()
+        };
+        RunRegistry::status_on(&transaction, &self.run, &status, now_ms)?;
+        transaction.commit()?;
+        drop(conn);
+        self.driver = driver;
+        Ok(pressure.measured(retained))
     }
 
     /// Heartbeat the run without moving its lifecycle or its cursor: the idle

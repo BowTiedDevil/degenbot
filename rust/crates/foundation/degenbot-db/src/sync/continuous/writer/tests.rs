@@ -1,5 +1,6 @@
 #![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod cap;
 mod reap;
 
 use std::path::{Path, PathBuf};

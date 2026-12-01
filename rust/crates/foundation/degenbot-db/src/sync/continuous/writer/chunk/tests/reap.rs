@@ -68,11 +68,13 @@ fn commit(
     writer: &mut ContinuousWriter<'_>,
     evidence: ContinuousChunkEvidence,
 ) -> RetainedEvidence {
-    let committed = writer
+    let (committed, ()) = writer
         .chunk(evidence)
         .unwrap()
         .commit(|_apply| Ok(()), 5_000)
-        .unwrap();
+        .unwrap()
+        .committed()
+        .expect("a candidate inside the run's byte bound commits");
     committed.retained()
 }
 

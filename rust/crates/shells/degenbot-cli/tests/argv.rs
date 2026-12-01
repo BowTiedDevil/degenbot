@@ -12,7 +12,8 @@ use degenbot_cli_core::{
     AaveCommand, CliError, Command, ConfigCommand, DatabaseCommand, ExchangeCommand, FleetCommand,
     PathCommand, PathDirection, PoolCommand, PoolFamily, PosturePatchEntry, PosturePatchValue,
     StrategyCommand, StrategyFacet, DEFAULT_CHECKPOINT_CADENCE, DEFAULT_CHUNK_SIZE,
-    DEFAULT_MAX_BLOCK_RANGE, DEFAULT_VERIFY_ALL_INTERVAL,
+    DEFAULT_MAX_BLOCK_RANGE, DEFAULT_MAX_EVIDENCE_BYTES, DEFAULT_MAX_UNFINALIZED_BLOCKS,
+    DEFAULT_VERIFY_ALL_INTERVAL,
 };
 use degenbot_config::{MapEnv, NodeTransport};
 
@@ -408,6 +409,8 @@ fn aave_sync_round_trips() {
             chunk_size: DEFAULT_CHUNK_SIZE,
             max_block_range: DEFAULT_MAX_BLOCK_RANGE,
             checkpoint_cadence: DEFAULT_CHECKPOINT_CADENCE,
+            max_unfinalized_blocks: DEFAULT_MAX_UNFINALIZED_BLOCKS,
+            max_evidence_bytes: DEFAULT_MAX_EVIDENCE_BYTES,
             verify_chunk: true,
             verify_all: false,
             verify_all_interval: DEFAULT_VERIFY_ALL_INTERVAL,
@@ -428,6 +431,10 @@ fn aave_sync_round_trips() {
             "100",
             "--checkpoint-cadence",
             "3",
+            "--max-unfinalized-blocks",
+            "64",
+            "--max-evidence-bytes",
+            "1048576",
             "--no-verify-chunk",
             "--verify-all",
             "--verify-all-interval",
@@ -439,6 +446,8 @@ fn aave_sync_round_trips() {
             chunk_size: 5,
             max_block_range: 100,
             checkpoint_cadence: 3,
+            max_unfinalized_blocks: 64,
+            max_evidence_bytes: 1_048_576,
             verify_chunk: false,
             verify_all: true,
             verify_all_interval: 7,

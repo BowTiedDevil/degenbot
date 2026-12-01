@@ -59,9 +59,9 @@ pub use run::{
     AaveBackfillReport, AaveChunkProgress, ActivatedMarket, ActivationMetadata,
     ActivationMetadataError, BackfillSpec, CanonicalDeltaWriteReport, CatchUpBaseline,
     CatchUpRefusal, CatchUpReport, CatchUpSpec, CheckpointCadence, CheckpointIdentity,
-    ContinuousBlockEngine, ContinuousBlockReport, ContinuousEngineSpec, EvidenceAcquisitionError,
-    MarketReset, MarketResetClear, MarketResetFacts, NoProgress, ProgressSink, RunError,
-    VerifyPolicy, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
+    ContinuousBlockEngine, ContinuousBlockOutcome, ContinuousBlockReport, ContinuousEngineSpec,
+    EvidenceAcquisitionError, MarketReset, MarketResetClear, MarketResetFacts, NoProgress,
+    ProgressSink, RunError, VerifyPolicy, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
 };
 pub use transaction_processor::ProcessTxError;
 pub use verify::VerificationEvidenceError;

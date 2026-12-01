@@ -22,6 +22,11 @@ pub use degenbot_rpc::block_target::{
 
 use crate::error::CliError;
 
+/// The evidence policy an `aave sync` run is bounded by when the operator states
+/// none: the core's prototype hypotheses, stated once in the database crate so the
+/// console and a pure-Rust driver configure the same run.
+pub use degenbot_db::sync::{DEFAULT_MAX_EVIDENCE_BYTES, DEFAULT_MAX_UNFINALIZED_BLOCKS};
+
 pub const DEFAULT_CHUNK_SIZE: u64 = 10_000;
 
 pub const DEFAULT_VERIFY_ALL_INTERVAL: u64 = 1_000_000;

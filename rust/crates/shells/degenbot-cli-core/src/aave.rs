@@ -104,6 +104,11 @@ pub enum AaveCommand {
         max_block_range: u64,
         /// The block cadence a checkpoint is captured at.
         checkpoint_cadence: u64,
+        /// The most unfinalized blocks one candidate block may leave above the
+        /// observed finalized watermark.
+        max_unfinalized_blocks: u64,
+        /// The most recovery-evidence storage, in bytes, one market may retain.
+        max_evidence_bytes: u64,
         /// The per-block touched-position verify.
         verify_chunk: bool,
         /// The market-wide interval verify.
@@ -208,6 +213,8 @@ pub(crate) fn execute(
             chunk_size,
             max_block_range,
             checkpoint_cadence,
+            max_unfinalized_blocks,
+            max_evidence_bytes,
             verify_chunk,
             verify_all,
             verify_all_interval,
@@ -220,6 +227,8 @@ pub(crate) fn execute(
                 chunk_size: *chunk_size,
                 max_block_range: *max_block_range,
                 checkpoint_cadence: *checkpoint_cadence,
+                max_unfinalized_blocks: *max_unfinalized_blocks,
+                max_evidence_bytes: *max_evidence_bytes,
                 verify_chunk: *verify_chunk,
                 verify_all: *verify_all,
                 verify_all_interval: *verify_all_interval,

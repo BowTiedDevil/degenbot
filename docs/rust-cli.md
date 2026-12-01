@@ -17,7 +17,8 @@ complexity: standard
 
 The `degenbot` console is a **Rust binary** (ADR-051). Milestone-one updater durability is
 **accepted** (ADR-111/ADR-112) and the exit-code table below is its supervisor contract; continuous
-updater sync (`aave sync`) is **unimplemented** milestone-two work. Evidence map:
+updater sync (`aave sync`) is milestone-two work whose foreground loop, evidence caps, and reaper are
+implemented, while reorg recovery (M2.5) and production-scale tuning (M2.6) are still ahead. Evidence map:
 [updater-durability-acceptance](updater-durability-acceptance.md).
 
 One argv declaration
@@ -130,7 +131,7 @@ to a tip-relative target.
 | `aave deactivate` | `--name <MARKET>` (default `Aave Ethereum Market`) | Deactivate a market. |
 | `aave reset` | `--name <MARKET>` (default `Aave Ethereum Market`), `--dry-run` | Purge one market's populated state, then re-run the cold-boot update a fresh empty database takes for it. |
 | `aave update` | `--chunk`, `--max-block-range`, `--to-block`, the verify group, `--verify-all-interval`, `--one-chunk`, `--dry-run`, `--backup` / `--no-backup` | Advance Aave V3 position state for active markets, reporting each market's own terminal disposition. |
-| `aave sync` | `--name <MARKET>` (default `Aave Ethereum Market`), `--chunk`, `--max-block-range`, `--checkpoint-cadence` (default `32`), the verify group, `--verify-all-interval` | Follow one market's continuous branch in the foreground: classify the stored state, run the journal-free catch-up to the finalized baseline when required, then process every block up to the observed head, capturing a checkpoint at the cadence. Runs until interrupted; `Ctrl+C` records an administrative stop and exits cleanly, and external supervision owns the restart. No `--to-block`: the observed head bounds the loop. |
+| `aave sync` | `--name <MARKET>` (default `Aave Ethereum Market`), `--chunk`, `--max-block-range`, `--checkpoint-cadence` (default `32`), `--max-unfinalized-blocks` (default `256`), `--max-evidence-bytes` (default `268435456`), the verify group, `--verify-all-interval` | Follow one market's continuous branch in the foreground: classify the stored state, run the journal-free catch-up to the finalized baseline when required, then process every block up to the observed head, capturing a checkpoint at the cadence. A candidate that would leave more than `--max-unfinalized-blocks` blocks above the observed finalized watermark, or whose projected post-reaper evidence would exceed `--max-evidence-bytes`, records `Paused` instead: the run keeps its fence, branch, cursor, and evidence, waits a bounded interruptible interval, and retries the same block under a fresh observation once finality or a prune admits it. Runs until interrupted; `Ctrl+C` records an administrative stop and exits cleanly, including while paused, and external supervision owns the restart. No `--to-block`: the observed head bounds the loop. |
 | `aave position show` | `<ADDRESS>` (positional), `--market <MARKET>` (default `Aave Ethereum Market`) | Print a user's collateral and debt positions. |
 
 ### `degenbot fleet` / `degenbot path` (live operator channel)

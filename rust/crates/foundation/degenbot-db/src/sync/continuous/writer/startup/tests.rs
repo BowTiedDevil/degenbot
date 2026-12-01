@@ -1451,10 +1451,12 @@ fn a_continuous_chunk_extends_the_new_baseline() {
         Lifecycle::CatchingUp
     );
 
-    let committed = writer
+    let (committed, ()) = writer
         .chunk(chunk_evidence(1_000, 1_001))
         .unwrap()
         .commit(|_apply| Ok(()), 2_200)
+        .unwrap()
+        .committed()
         .unwrap();
 
     assert_eq!(committed.branch().height(), 1_001);

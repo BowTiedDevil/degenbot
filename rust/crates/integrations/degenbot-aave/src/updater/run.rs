@@ -36,8 +36,8 @@ pub use apply::{apply_canonical_deltas, CanonicalDeltaWriteReport};
 pub use backfill::{run_aave_backfill, AaveBackfillReport, BackfillSpec};
 pub use continuous::{
     run_aave_catch_up, CatchUpBaseline, CatchUpRefusal, CatchUpReport, CatchUpSpec,
-    CheckpointCadence, CheckpointIdentity, ContinuousBlockEngine, ContinuousBlockReport,
-    ContinuousEngineSpec,
+    CheckpointCadence, CheckpointIdentity, ContinuousBlockEngine, ContinuousBlockOutcome,
+    ContinuousBlockReport, ContinuousEngineSpec,
 };
 pub use evidence::EvidenceAcquisitionError;
 pub use reset::{reset_aave_market, MarketReset, MarketResetClear, MarketResetFacts};

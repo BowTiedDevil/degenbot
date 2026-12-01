@@ -404,6 +404,25 @@ fn sync_widths(chunk_size: u64, max_block_range: u64, checkpoint_cadence: u64) -
         chunk_size,
         max_block_range,
         checkpoint_cadence,
+        max_unfinalized_blocks: degenbot_db::sync::DEFAULT_MAX_UNFINALIZED_BLOCKS,
+        max_evidence_bytes: degenbot_db::sync::DEFAULT_MAX_EVIDENCE_BYTES,
+        verify_chunk: true,
+        verify_all: false,
+        verify_all_interval: 1_000_000,
+    }
+}
+
+/// The same command under an explicit evidence policy: the two caps a paused run
+/// is bounded by.
+fn sync_caps(max_unfinalized_blocks: u64, max_evidence_bytes: u64) -> AaveCommand {
+    AaveCommand::Sync {
+        chain_id: u64::try_from(CHAIN).unwrap(),
+        market_name: MARKET.to_string(),
+        chunk_size: 2,
+        max_block_range: 10_000,
+        checkpoint_cadence: 32,
+        max_unfinalized_blocks,
+        max_evidence_bytes,
         verify_chunk: true,
         verify_all: false,
         verify_all_interval: 1_000_000,
@@ -745,4 +764,155 @@ fn sync_never_installs_a_second_signal_listener() {
             .any(|entry| entry.resource == "cli_sigint_listener"),
         "the sync arm installs no signal listener; the facade owns the one listener"
     );
+}
+
+#[test]
+fn a_block_cap_pause_waits_for_a_fresh_observation_and_cancels_clean() {
+    let cancel = CancelHandle::new();
+    let fixture = Fixture::new(
+        Plan {
+            heads: vec![BASE + 3, BASE + 3, BASE + 3],
+            finalized: BASE,
+            cancel_after: Some(3),
+            discontinuity: None,
+        },
+        &cancel,
+    );
+    let outcome = run_sync(&fixture, &cancel, sync_caps(1, 256 * 1024 * 1024));
+
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "a cap pause is not a failure: {:?}",
+        outcome.error()
+    );
+    let AaveReport::Synced {
+        to_block,
+        chunks_committed,
+        outcome: reason,
+        ..
+    } = report(&outcome)
+    else {
+        panic!("expected Synced, got {:?}", report(&outcome));
+    };
+    assert_eq!(
+        *to_block,
+        Some(BASE + 1),
+        "only the block inside the cap commits"
+    );
+    assert_eq!(*chunks_committed, 1);
+    assert_eq!(*reason, StopReason::AdministrativeStop);
+    assert_eq!(
+        fixture.frames(),
+        vec![block_height(BASE + 1)],
+        "the candidate past the cap never starts"
+    );
+    assert_eq!(
+        fixture.node.head_reads(),
+        3,
+        "the paused run re-observes under the bounded wait instead of spinning on the stale observation"
+    );
+
+    let record = fixture.record();
+    assert_eq!(
+        record.stop_reason,
+        Some(StopReason::AdministrativeStop),
+        "cancellation while paused records the operator's stop"
+    );
+    assert_eq!(
+        record.disposition,
+        degenbot_db::sync::TerminalDisposition::Clean
+    );
+    assert!(!record.is_active());
+    let projection = ProjectionId::aave_market(&fixture.path, MARKET_ID).unwrap();
+    ProjectionWriterGuard::acquire(&fixture.path, std::slice::from_ref(&projection))
+        .expect("the released fence admits the next writer");
+}
+
+#[test]
+fn a_byte_cap_pause_records_the_observation_and_cancels_clean() {
+    let cancel = CancelHandle::new();
+    let fixture = Fixture::new(
+        Plan {
+            heads: vec![BASE + 3, BASE + 3, BASE + 3],
+            finalized: BASE,
+            cancel_after: Some(3),
+            discontinuity: None,
+        },
+        &cancel,
+    );
+    let outcome = run_sync(&fixture, &cancel, sync_caps(256, 1));
+
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "a byte-cap pause is not a failure: {:?}",
+        outcome.error()
+    );
+    let AaveReport::Synced {
+        chunks_committed,
+        outcome: reason,
+        ..
+    } = report(&outcome)
+    else {
+        panic!("expected Synced, got {:?}", report(&outcome));
+    };
+    assert_eq!(
+        *chunks_committed, 0,
+        "no candidate commits under a one-byte cap"
+    );
+    assert_eq!(*reason, StopReason::AdministrativeStop);
+    assert!(
+        fixture.frames().is_empty(),
+        "a candidate past the byte bound rolls back whole"
+    );
+    assert_eq!(
+        fixture.branch(),
+        Some((block_height(BASE), rendered(hash_at(BASE)))),
+        "the baseline position survives every refused candidate"
+    );
+
+    let record = fixture.record();
+    assert_eq!(record.stop_reason, Some(StopReason::AdministrativeStop));
+    assert_eq!(
+        record.disposition,
+        degenbot_db::sync::TerminalDisposition::Clean
+    );
+    assert_eq!(
+        record.evidence.rows,
+        Some(1),
+        "the pause mirrors the retained measurement: the baseline's one checkpoint"
+    );
+}
+
+#[test]
+fn zero_evidence_caps_are_refused_before_acquisition() {
+    let cancel = CancelHandle::new();
+    let fixture = Fixture::new(
+        Plan {
+            heads: vec![BASE],
+            finalized: BASE,
+            cancel_after: None,
+            discontinuity: None,
+        },
+        &cancel,
+    );
+    for (command, flag) in [
+        (sync_caps(0, 256 * 1024 * 1024), "--max-unfinalized-blocks"),
+        (sync_caps(256, 0), "--max-evidence-bytes"),
+    ] {
+        let outcome = run_sync(&fixture, &cancel, command);
+        assert_eq!(outcome.exit_code, ExitCode::Failure, "{flag}");
+        assert!(
+            matches!(outcome.error(), Some(CliError::InvalidArgument(message)) if message.contains(flag)),
+            "{flag} must name itself: {:?}",
+            outcome.error()
+        );
+    }
+    assert_eq!(
+        fixture.node.head_reads(),
+        0,
+        "an unusable evidence policy is refused before the chain is read"
+    );
+    assert!(fixture.frames().is_empty());
 }

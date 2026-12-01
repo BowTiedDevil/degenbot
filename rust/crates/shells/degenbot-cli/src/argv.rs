@@ -40,7 +40,8 @@ use degenbot_cli_core::{
     AaveCommand, CliContext, CliError, Command, ConfigCommand, DatabaseCommand, ExchangeCommand,
     FleetCommand, PathCommand, PathDirection, PoolCommand, PoolFamily, PosturePatchEntry,
     StrategyCommand, StrategyFacet, DEFAULT_CHECKPOINT_CADENCE, DEFAULT_CHUNK_SIZE,
-    DEFAULT_MAX_BLOCK_RANGE, DEFAULT_VERIFY_ALL_INTERVAL,
+    DEFAULT_MAX_BLOCK_RANGE, DEFAULT_MAX_EVIDENCE_BYTES, DEFAULT_MAX_UNFINALIZED_BLOCKS,
+    DEFAULT_VERIFY_ALL_INTERVAL,
 };
 use degenbot_config::{EnvVars, NodeTransport, ProcessEnv, DEFAULT_CHAIN_ID_ENV};
 
@@ -430,6 +431,24 @@ pub enum AaveSub {
             default_value_t = DEFAULT_CHECKPOINT_CADENCE
         )]
         checkpoint_cadence: u64,
+        /// The most unfinalized blocks one candidate block may leave above the
+        /// observed finalized watermark. A candidate that would cross it pauses
+        /// the run instead of starting.
+        #[arg(
+            long = "max-unfinalized-blocks",
+            value_name = "BLOCKS",
+            default_value_t = DEFAULT_MAX_UNFINALIZED_BLOCKS
+        )]
+        max_unfinalized_blocks: u64,
+        /// The most recovery-evidence storage, in bytes, one market may retain.
+        /// A candidate whose projected post-reaper evidence would cross it rolls
+        /// back whole and pauses the run.
+        #[arg(
+            long = "max-evidence-bytes",
+            value_name = "BYTES",
+            default_value_t = DEFAULT_MAX_EVIDENCE_BYTES
+        )]
+        max_evidence_bytes: u64,
         /// The pre-commit verification gates.
         #[command(flatten)]
         verify: VerifyFlags,
@@ -943,6 +962,8 @@ fn aave(command: &AaveSub, cli: &Cli, ctx: &CliContext<'_>) -> Result<AaveComman
             chunk_size,
             max_block_range,
             checkpoint_cadence,
+            max_unfinalized_blocks,
+            max_evidence_bytes,
             verify,
             verify_all_interval,
         } => Ok(AaveCommand::Sync {
@@ -951,6 +972,8 @@ fn aave(command: &AaveSub, cli: &Cli, ctx: &CliContext<'_>) -> Result<AaveComman
             chunk_size: *chunk_size,
             max_block_range: *max_block_range,
             checkpoint_cadence: *checkpoint_cadence,
+            max_unfinalized_blocks: *max_unfinalized_blocks,
+            max_evidence_bytes: *max_evidence_bytes,
             verify_chunk: verify.chunk_gate(),
             verify_all: verify.all_gate(),
             verify_all_interval: *verify_all_interval,

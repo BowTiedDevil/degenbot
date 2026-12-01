@@ -35,10 +35,10 @@ use degenbot_core::errors::ProviderError;
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::read_session::Observation;
 use degenbot_db::sync::{
-    BlockFrame, BranchCursor, CanonicalDeltaEncoding, CanonicalRound, CatchUpWriter,
-    CheckpointMetadata, CheckpointRecord, ContinuousChunkEvidence, ContinuousWriter,
-    IdleReapReport, ObservationRound, RetainedEvidence, StartedRun, StopReason,
-    AAVE_MARKET_CHECKPOINT_VERSION,
+    BlockFrame, BranchCursor, CanonicalDeltaEncoding, CanonicalRound, CapPressure, CatchUpWriter,
+    CheckpointMetadata, CheckpointRecord, ContinuousChunkEvidence, ContinuousChunkOutcome,
+    ContinuousWriter, EvidenceLimits, EvidencePressure, IdleReapReport, Lifecycle,
+    ObservationRound, RetainedEvidence, StartedRun, StopReason, AAVE_MARKET_CHECKPOINT_VERSION,
 };
 use degenbot_db::{AaveUpdaterDb, DbError};
 use degenbot_rpc::chain_evidence::ChainEvidenceError;
@@ -138,6 +138,9 @@ pub struct ContinuousEngineSpec {
     pub verify: VerifyPolicy,
     /// The block cadence checkpoints are captured at.
     pub cadence: CheckpointCadence,
+    /// The run's evidence policy: the hard block and byte bounds a candidate
+    /// block is judged against.
+    pub limits: EvidenceLimits,
     /// The per-block progress sink.
     pub progress: Arc<dyn ProgressSink>,
     /// The injected provider (ADR-068 D5), in the erased shape the console and
@@ -145,6 +148,54 @@ pub struct ContinuousEngineSpec {
     pub provider: Arc<dyn Provider<Ethereum>>,
     /// When the engine's acquisition happened, in Unix milliseconds.
     pub now_ms: i64,
+}
+
+/// What one candidate block did.
+///
+/// The two arms are the run's whole progress vocabulary. A block either commits
+/// its evidence and the branch cursor that proves it, or it crosses the run's
+/// evidence policy — too many unfinalized blocks, or too many retained bytes —
+/// and records `Paused`: no error, no stop reason, and no cursor move, because
+/// cap pressure is not a failure of the run but a wait on finality or a prune.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the committed arm is the run's steady path: boxing it would allocate on every \
+              block to shrink a value returned once per block"
+)]
+#[derive(Debug)]
+pub enum ContinuousBlockOutcome {
+    /// The block committed: one transaction over its frame, deltas, checkpoint,
+    /// both cursors, the numeric mirror, and the run status.
+    Committed(ContinuousBlockReport),
+    /// The candidate was refused before it started, or rolled back whole before
+    /// it committed, and the run stays fenced and paused.
+    Paused(EvidencePressure),
+}
+
+impl ContinuousBlockOutcome {
+    /// Whether the candidate paused on evidence-cap pressure.
+    #[must_use]
+    pub const fn is_paused(&self) -> bool {
+        matches!(self, Self::Paused(_))
+    }
+
+    /// The committed block's report, or `None` for a paused candidate.
+    #[must_use]
+    pub fn committed(self) -> Option<ContinuousBlockReport> {
+        match self {
+            Self::Committed(report) => Some(report),
+            Self::Paused(_) => None,
+        }
+    }
+
+    /// The pressure a paused candidate recorded, or `None` for a commit.
+    #[must_use]
+    pub fn pressure(&self) -> Option<EvidencePressure> {
+        match self {
+            Self::Committed(_) => None,
+            Self::Paused(pressure) => Some(*pressure),
+        }
+    }
 }
 
 /// What one committed block reports: its exact deltas, the branch cursor it
@@ -251,6 +302,8 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
                 RunError::Provider(ProviderError::InvalidBlockRange { from: 1, to: 0 }),
             ));
         }
+        let limits = spec.limits;
+        let writer = writer.with_limits(limits);
         let market_id = writer.market_id();
         let chain = writer.cursor().chain_id();
         let Ok(chain_id) = i64::try_from(chain) else {
@@ -318,30 +371,46 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
     /// retry extends the same branch; the round the block already applied may have
     /// moved the run's lifecycle and observed head, and it moves nothing else.
     ///
+    /// The run's evidence policy is judged twice, at the two points the facts
+    /// exist. Before anything is fetched, a candidate that would leave more
+    /// unfinalized blocks than [`EvidenceLimits::max_unfinalized_blocks`] admits
+    /// records `Paused` and returns without a chunk read. And the commit itself
+    /// rolls a candidate back whole when its projected post-reaper evidence
+    /// crosses [`EvidenceLimits::max_evidence_bytes`], then records the same
+    /// `Paused`. Neither is an error: the run stays fenced, its branch, cursor,
+    /// and evidence are unchanged, and the caller retries the same block under a
+    /// fresh observation once finality or a prune admits it.
+    ///
     /// # Errors
     ///
     /// The typed round refusal, the run's own writer refusals, the chunk read
     /// phase's fetch/evidence/seed/resolve/verification refusals, the recovery
     /// evidence's disagreements, the checkpoint capture's refusal, and the apply's
-    /// own [`RunError`]s.
+    /// own [`RunError`]s. A candidate the evidence policy refuses is
+    /// [`ContinuousBlockOutcome::Paused`], never an error.
     #[expect(clippy::too_many_lines)]
     pub async fn process_block(
         &mut self,
         terminal: ChainAnchor,
         observation: Observation,
-    ) -> Result<ContinuousBlockReport, RunError> {
+    ) -> Result<ContinuousBlockOutcome, RunError> {
         self.require_chain(terminal)?;
         let branch = self.writer.branch();
         let number = terminal.number();
 
-        let cursor = i64::try_from(branch.height()).map_err(|_| {
-            RunError::Db(DbError::Decode(format!(
-                "market {} branch height {} is not a chain height",
-                self.market_id,
-                branch.height()
-            )))
-        })?;
-        let round = CanonicalRound::new(observation, cursor)?;
+        let round = CanonicalRound::new(observation, self.cursor_height()?)?;
+        let limits = self.writer.limits();
+        if !limits.admits_block(number, round.observed_finalized()) {
+            let pressure = CapPressure::unfinalized_blocks(
+                number,
+                round.observed_finalized(),
+                limits,
+                observation,
+            );
+            let now_ms = self.now();
+            let paused = self.writer.pause(pressure, now_ms)?;
+            return Ok(ContinuousBlockOutcome::Paused(paused));
+        }
         let round_outcome = self
             .writer
             .advance(ObservationRound::Canonical(round), self.now())?;
@@ -432,7 +501,22 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
         let lock_held = lock_started.elapsed();
 
         let committed = match outcome {
-            Ok((committed, ())) => committed,
+            Ok(ContinuousChunkOutcome::Committed {
+                committed,
+                output: (),
+            }) => committed,
+            Ok(ContinuousChunkOutcome::Capped(pressure)) => {
+                chunk_progress.verify_time = verify_time;
+                process::report_rolled_back_chunk(
+                    &mut chunk_progress,
+                    lock_held,
+                    rpc_round_trips_at_open,
+                    sink.as_ref(),
+                );
+                let now_ms = self.now();
+                let paused = self.writer.pause(pressure, now_ms)?;
+                return Ok(ContinuousBlockOutcome::Paused(paused));
+            }
             Err(error) => {
                 chunk_progress.verify_time = verify_time;
                 process::report_rolled_back_chunk(
@@ -455,7 +539,7 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
             sink.as_ref(),
         );
         self.endpoints_dirty = endpoints_dirty;
-        Ok(ContinuousBlockReport {
+        Ok(ContinuousBlockOutcome::Committed(ContinuousBlockReport {
             chain_id,
             market_id,
             block: number,
@@ -464,7 +548,7 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
             checkpoint,
             progress: chunk_progress,
             retained: committed.retained(),
-        })
+        }))
     }
 
     /// Bound this run's recovery evidence by the finalized watermark a completed
@@ -472,18 +556,73 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
     /// prunes to the recovery base, measures what survives, and writes the run's
     /// observation, watermark, evidence usage, and heartbeat together.
     ///
-    /// The engine adds nothing to the writer's transaction beyond its own clock, and
-    /// it takes no RPC and moves neither the branch cursor nor the observed block
-    /// span, so a caught-up or paused run can reap while finality advances. A run
-    /// whose lifecycle is `Starting` or `Stopping` admits no reap: the block commit
-    /// is what establishes the lifecycle the reaper needs.
+    /// The reap is also where a `Paused` run re-evaluates the policy that paused
+    /// it. Once the prune has settled what survives, a next branch height and a
+    /// retained measurement both inside [`EvidenceLimits`] advance the same
+    /// canonical round the observation states — resuming `Following` or
+    /// `CatchingUp` by the run's lag — so the next candidate is attempted under a
+    /// run that already admits it. Any limit still refusing leaves the run
+    /// `Paused` and commits nothing, and the engine itself adds nothing to the
+    /// writer's prune beyond its own clock: it takes no RPC and moves neither the
+    /// branch cursor nor the observed block span. A run whose lifecycle is
+    /// `Starting` or `Stopping` admits no reap at all: the block commit is what
+    /// establishes the lifecycle the reaper needs.
     ///
     /// # Errors
     ///
-    /// See [`ContinuousWriter::reap_idle`].
+    /// See [`ContinuousWriter::reap_idle`], and the round and writer refusals of
+    /// the resume it decides.
     pub fn reap_idle(&mut self, observation: Observation) -> Result<IdleReapReport, RunError> {
         let now_ms = self.now();
-        Ok(self.writer.reap_idle(observation, now_ms)?)
+        let report = self.writer.reap_idle(observation, now_ms)?;
+        self.resume_admitted_candidate(observation, report.retained())?;
+        Ok(report)
+    }
+
+    /// Resume a paused run whose evidence policy now admits its next candidate:
+    /// the canonical round this observation states, over the branch the run
+    /// already holds, and nothing else.
+    ///
+    /// The candidate's facts are the two the policy judges: the next branch
+    /// height against the observed finalized watermark, and the evidence the reap
+    /// left retained against the byte bound. Both must admit; a run the reap did
+    /// not leave `Paused`, or one an observation cannot place, stays as it is.
+    fn resume_admitted_candidate(
+        &mut self,
+        observation: Observation,
+        retained: RetainedEvidence,
+    ) -> Result<(), RunError> {
+        if self.writer.driver().lifecycle() != Lifecycle::Paused {
+            return Ok(());
+        }
+        let Some(finalized) = observation.finalized() else {
+            return Ok(());
+        };
+        let limits = self.writer.limits();
+        let candidate = self.writer.branch().height().saturating_add(1);
+        if !limits.admits_block(candidate, finalized)
+            || !limits.admits_evidence_bytes(retained.bytes())
+        {
+            return Ok(());
+        }
+        let round = CanonicalRound::new(observation, self.cursor_height()?)?;
+        let now_ms = self.now();
+        self.writer
+            .advance(ObservationRound::Canonical(round), now_ms)?;
+        Ok(())
+    }
+
+    /// The branch cursor as a chain height, or the decode refusal a canonical
+    /// round over it would state.
+    fn cursor_height(&self) -> Result<i64, RunError> {
+        let branch = self.writer.branch();
+        i64::try_from(branch.height()).map_err(|_| {
+            RunError::Db(DbError::Decode(format!(
+                "market {} branch height {} is not a chain height",
+                self.market_id,
+                branch.height()
+            )))
+        })
     }
 
     /// End this run at its block boundary: request the stop, record the terminal

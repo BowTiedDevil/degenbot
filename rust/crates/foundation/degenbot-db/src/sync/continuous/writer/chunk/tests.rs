@@ -1,5 +1,6 @@
 #![expect(clippy::unwrap_used, clippy::expect_used)]
 
+mod cap;
 mod capture;
 mod prepare;
 mod reap;
@@ -420,7 +421,7 @@ fn a_mixed_delta_frame_commits_its_frame_deltas_and_both_mirrors() {
     let mut writer = continuous(&handle, &registry, &db, NOW_MS);
     follow(&mut writer);
 
-    let committed = writer
+    let (committed, ()) = writer
         .chunk(evidence(
             at(CURSOR),
             frame(1_001),
@@ -438,6 +439,8 @@ fn a_mixed_delta_frame_commits_its_frame_deltas_and_both_mirrors() {
             },
             5_000,
         )
+        .unwrap()
+        .committed()
         .unwrap();
 
     assert_eq!(committed.branch(), at(1_001));
