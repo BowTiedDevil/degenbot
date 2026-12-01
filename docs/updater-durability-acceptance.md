@@ -318,9 +318,32 @@ step. Each acceptance item is one named test, runnable through the lanes above:
 | the crash+reorg regression: exact digest and no stale rows | `a_crash_after_preparation_leaves_no_stale_creation_on_the_replacement_frame` |
 | the recovery and the reaper clear pending rows under the same binding | `a_recovery_cleanup_drops_the_pending_rows_only` |
 
-What this change does NOT claim: the M2.6a measurement numbers stand as recorded, and no
-restore + replay + writeback SLO is validated here — card `TZWSTD` owns the real-market
-re-measurement once this lands.
+What that change did NOT claim: the M2.6a measurement numbers stood as recorded, and no
+restore + replay + writeback SLO was validated there — card `TZWSTD` owned the real-market
+re-measurement, recorded next.
+
+## Real-market recovery revalidation (card `TZWSTD`, M2.6d)
+
+The M2.6a soundness blocker is closed on the real production market: the two retained spans the
+pre-`LPRXIO` evidence refused (the full-window replay and the mid-window replacement) complete
+through the production `ContinuousWriter::recover` transaction with canonical digest parity, and
+the provisional 12-second restore + replay + writeback SLO is validated on the measured
+full-window worst case. The lane is the on-demand `just bench-evidence-capture` /
+`just bench-continuous-evidence` pair over the M2.6a capture at schema v13; the generator requires
+every rehearsal to complete and to match an independent canonical forward pass relation by
+relation, and fails the run otherwise.
+
+| Acceptance item | Evidence |
+|---|---|
+| the two formerly blocked real-market spans complete through the production recovery transaction | the rehearsal table in [updater-durability-measurements](updater-durability-measurements.md): 256-frame full replay (78 deltas, 29 identity creations) and 129-frame mid-window replacement (25 creations, 149 abandoned rows) |
+| canonical digest parity at each recovery's ancestor height — all ten completed-market relations and the market cursor | the same run's `canonical digest parity` column, judged against an independent canonical forward pass over the same real blocks |
+| identity creation, deletion, and id-safe recreation replay on the real market | the replayed window contains block 18353074's creation, the zero-balance deletion, and the recreation the M2.6a finding names |
+| a measured worst-case recovery inside the 12-second SLO | 2615.620 ms for the whole 256-block window — 4.6x inside; verdict in the measurements report |
+| the derived production values re-derive on measured full-span costs | the report's `Derivations and dispositions`: cadence 32, 256-block cap, 256 MiB cap, two-checkpoint retention, and the ~6x write-amplification budget all stand |
+
+What this revalidation does NOT claim: no strategy activation and no concurrent soak — those are
+cards `M2.6b`/`M2.6c`, and the cadence tradeoff is explicitly re-openable by `M2.6c`'s contention
+measurements.
 
 ## Foreign surfaces
 

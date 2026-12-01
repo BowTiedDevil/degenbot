@@ -1,6 +1,6 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is in progress through recovery and benchmark validation; D12, the identity-evidence vocabulary, is implemented at card `LPRXIO`).**
+**Status: accepted (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is in progress (recovery and market-scale benchmark validation complete at cards `LPRXIO` and `TZWSTD`; strategy activation and the concurrent soak remain); D12, the identity-evidence vocabulary, is implemented at card `LPRXIO`).**
 (2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8q.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
@@ -506,11 +506,12 @@ stops, which the next section's taxonomy distinguishes from reset.
 - Recovery is finality-bounded: a branch change whose replacement reaches at or below the finalized
   watermark stops with `ResetRequired` without moving state; a deeper change is explicit
   recovery, never unbounded history.
-- Checkpoint cadence, unfinalized-block cap, per-market byte cap, and checkpoint count are
-  provisional hypotheses (32 blocks, 256 blocks, 256 MiB, two checkpoints). The implementation
-  card that measures market-scale capture, restore, replay, prune, and write amplification derives
-  the production values; a 12-second restore-plus-replay SLO is likewise provisional until
-  measured.
+- Checkpoint cadence, unfinalized-block cap, per-market byte cap, and checkpoint count were
+  provisional hypotheses (32 blocks, 256 blocks, 256 MiB, two checkpoints) until the market-scale
+  lane derived them: they are measured values now (cards `ZHVTXK` and `TZWSTD`), the 12-second
+  restore-plus-replay SLO is validated on the measured full-window worst case, and the derivation
+  re-derives every value standing (docs/updater-durability-measurements.md). The cadence tradeoff
+  is re-openable by the concurrent soak's contention measurements (card `M2.6c`).
 
 ### D7 — Cursor origins select startup mode before any comparison
 
@@ -601,8 +602,9 @@ and delta semantics are untouched by this record.
   checkpoints.
 - No automatic repair of a reorg that reaches a backfill prefix, and no claim that the 64-block
   reorg horizon equals the finalized watermark.
-- No production signoff from small synthetic fixtures: 32-block cadence, 256 MiB caps, and a
-  12-second recovery target are unmeasured hypotheses.
+- No production signoff from small synthetic fixtures: the cadence, the caps, and the 12-second
+  recovery target carry signoff only from the real-market measurement lane
+  (docs/updater-durability-measurements.md).
 
 
 ### D12 — Identity evidence: creations travel with their frames, and surrogate ids never recur
@@ -641,7 +643,9 @@ with the typed reset outcome — never replayed under assumptions its ids cannot
 schema step (ADR-112's migration chain) creates the two relations, seeds the sequence floor at
 every table's stored maximum, and marks every market holding pre-cut-over retained evidence
 `continuous_reset_required`. Ordinary backfill stays journal-free: it writes no creation-journal
-statement or row at all. Effective at card `LPRXIO`.
+statement or row at all. Effective at card `LPRXIO`; the real-market revalidation that closed the
+M2.6a refusal on the production capture is card `TZWSTD`'s
+(docs/updater-durability-measurements.md).
 
 ## Consequences
 
