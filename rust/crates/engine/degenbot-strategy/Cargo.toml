@@ -50,3 +50,13 @@ proptest = "^1.12"
 # shipped dependency set.
 evm2 = { workspace = true, features = ["asm-keccak", "blst", "secp256k1", "serde"] }
 tempfile = { version = "^3.27" }
+
+[features]
+default = []
+# The concurrent continuous-sync acceptance soak's FRAME SEAM (M2.6c): the one
+# harness door onto the real `run_frame` work-admission path, composed beside
+# the real continuous updater by the facade's `concurrent_soak` driver. Carries
+# no new dependency of any kind — the strategy plane never reaches a lending
+# integration (the architecture gates' rule), so the soak's engine half lives
+# with the composition roots. On-demand only.
+soak = []

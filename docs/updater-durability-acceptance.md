@@ -1,6 +1,6 @@
 # Milestone-one acceptance evidence map
 
-**Status: accepted — milestone one complete, milestone two unimplemented.** This document maps
+**Status: accepted — milestone one complete; milestone two implemented and its concurrent acceptance soak run (`6B3BAT`), with final epic acceptance and closure pending PM.** This document maps
 every requirement of the updater durability plan's acceptance section (plan source:
 `.scratch/updater-durability-plan.md`, section 11.1) to the executable evidence that proves it, at
 the tree of commit `189458877`: the M1.8n rehearsals, the M1.8o reset-clear, the M1.8p console-exit
@@ -373,10 +373,78 @@ did to each:
 What this activation does NOT claim: the concurrent active-bot + updater + backup/WAL/fault-injection
 soak — that is card `M2.6c`'s, over this exact seam.
 
+## Concurrent continuous-sync acceptance soak (card `6B3BAT`, M2.6c)
+
+The concurrent acceptance carded here runs the REAL continuous engine and the
+real `run_frame` work-admission path CONCURRENTLY over a production capture's
+market-scale state, under a seeded fault schedule. The committed report — exact
+configuration, duration, operations/fault counts, latency/resource results, and
+the full verdict table — is [updater-durability-concurrent-soak](updater-durability-concurrent-soak.md);
+reproduce with `just concurrent-soak` (on-demand only, never in `test`,
+pre-push, or CI). Every acceptance item of the card is one named soak verdict
+plus the seam tests it stands beside. Every run count below is the soak
+report's own — the driver's `--report` recorder is the single source, so the
+map names facts whose exact values live in one place:
+
+| Acceptance item | Evidence |
+|---|---|
+| an on-demand `just` soak over production-market-scale state through the REAL continuous engine and `run_frame` admission path | the `concurrent-soak` recipe + the `soak`-feature `concurrent_soak` driver (`facade/degenbot/src/soak.rs` over the strategy plane's dependency-free frame seam `engine/degenbot-strategy/src/backrun_driver/soak.rs`): one production copy (schema v13, 19,418 users / 21,639 positions), the production `ContinuousBlockEngine` (catch-up, per-block commits, reap, typed lifecycle contract, the one fenced recovery transaction) writing the very run-registry rows the gate admits against, and two real `run_frame` lanes (gated + pool-only) — the verdicts `following_plus_live_admits_and_pins`, `admitted_frames_anchor_on_their_own_pin`, `pool_only_frames_are_unchanged` |
+| active Aave-dependent work with continuous Following, health loss blocking new work, pinned in-flight completion, recovery back to Following, no silent Observe downgrade | `health_loss_blocks_new_work_and_keeps_the_pin` (the REAL evidence-cap pause; the in-flight pin keeps its own admission's anchor and snapshot facts byte-for-byte), `recovery_back_to_following_without_a_new_run`, `the_recovery_lifecycle_blocks_new_work_at_the_seam`, `reorg_recovery_restores_admission_on_the_replacement_branch` (refusals observed across the recovery window: catching_up + recovering; every refusal typed — admission never degrades to an Observe-flavored read); beside the named GERUB2 seam tests |
+| pool-only Observe + live-feed behavior unchanged | `pool_only_frames_are_unchanged` — 2,438 ungated frames, no gate, no pin, never refused, anchored on the loop's own head (with `a_pool_only_strategy_carries_no_gate`) |
+| backup/shared maintenance participation, WAL growth/checkpoint behavior | `backup_runs_and_maintenance_excludes_participants`, `maintenance_admits_after_the_participants_stop`, `sustained_concurrent_traffic_stays_coherent` (60 s of concurrent traffic with a second backup), `wal_and_database_growth_stay_inside_declared_bounds`, `checkpoints_and_evidence_stay_bounded` (≤ 2 retained checkpoints throughout) |
+| updater restart, SIGKILL/free-fence stale detection, administrative stop | `sigkill_free_fence_refuses_immediately_on_the_fence_probe` (a REAL child process SIGKILLed mid-run; the gate refused `stale` with the record's heartbeat 6 ms old — the fence probe, never the 30 s timeout — and a concurrent second-acquisition probe met the typed `MarketHeld`), `updater_restart_supersedes_and_admits_again` (the successor carries predecessor evidence), `administrative_stop_is_terminal_and_blocks_new_work` |
+| RPC/finality/reorg fault injection with atomicity and resource assertions | `finality_fault_strikes_and_resumes_by_contract` (two strikes → Paused → same-RunId resume; spent-attempt `Unavailable` → Paused → resume; three consecutive finalized-null cycles → Stopping → Stopped(`finalized_unsupported`)), `a_reorg_at_the_finalized_watermark_stops_typed_and_moves_nothing` (typed ResetRequired, state byte-identical across the refused recovery), `the_declared_clears_are_typed_and_gate_the_next_acquisition` (ClearUpdater lands through the maintenance-guarded path; the reset-required record refuses the wrong clear with the typed `ClearMismatch` and gates acquisition behind its declared `AaveReset` runbook), `refused_frames_end_before_pipeline_state_reads` (48 refused frames, zero pipeline leaks), plus the per-commit evidence-chain probe (deltas attach to committed frames, frames link parent-hash to parent-hash, the cursor is the last frame) run at every phase boundary |
+| lifecycle/health/evidence-cap instruments and strategy-visible health-loss telemetry | `health_loss_telemetry_is_bounded_and_strategy_visible` — the `aave_health_loss` events carry only `HealthLossReason`'s closed label set (`paused`, `stopped`, `stale`, `recovering`, `catching_up`, `lagging`, `starting` observed), the cap instrument's pause pressure fired 3 times, and the lifecycles observed on the live record are exactly the machine's set |
+| committed soak report with exact configuration, duration, counts, latency/resources, verdicts; no detached soak | [updater-durability-concurrent-soak](updater-durability-concurrent-soak.md); the run exits terminal in 63.239 s with a nonzero exit on any failed verdict and leaves no process behind |
+
+What this soak does NOT claim is stated in the report: empty blocks above the
+capture's cursor (production STATE scale, not production event volume — that is
+`TZWSTD`'s real-window rehearsal), the pre-detection reorg window (a pinned unit
+can still admit until the driver records its health loss), and the `AaveReset`
+runbook beyond its fail-loud boundary.
+
+## Milestone-two clause map (plan section 11.2)
+
+Every section-11.2 clause to its executable evidence, at this tree. The soak
+column names a verdict in [updater-durability-concurrent-soak](updater-durability-concurrent-soak.md);
+the rest are named tests runnable through the lanes above.
+
+| Section 11.2 clause | Evidence |
+|---|---|
+| Baseline below/at F0 through journal-free `catch_up` after a canonical Forward-anchor check; Forward>F0 → `ContinuousResetRequired` + Stopping→Stopped; valid continuous resume above the watermark; ColdBoot catch-up; empty-block progress; graceful stop/restart; reset produces usable ColdBoot state | `a_catch_up_reaches_its_baseline_and_preserves_the_run_identity`, `a_two_chunk_cold_boot_run_commits_only_the_range_end_triple_and_its_mirror`, `a_fresh_activation_is_a_cold_boot_the_live_run_advances`, `an_unknown_origin_requires_a_reset`, `a_reset_leaves_a_usable_cold_boot_triple`, `reset_reports_read_back_facts_and_seeds_the_cold_boot_substrate` (aave `run/{backfill,continuous}/tests`, `tests/aave_market_reset_module.rs`); the soak's startup classes (its first run baselines at F0 from the stored Forward anchor; its runs resume above the watermark) and its graceful stop/restart verdicts (`administrative_stop_is_terminal_and_blocks_new_work`, `updater_restart_supersedes_and_admits_again`) |
+| `BackfillChunkTx` and `ContinuousChunkTx` produce identical delta streams and natural-key digests over the same range | `the_update_cassette_matches_its_committed_oracle_through_the_forward_driver` and the projection-equivalence suite (named above), plus the continuous arm of the same fixtures |
+| Reorgs succeed at depths spanning checkpoint and finality boundaries, including an ancestor at an empty block | `a_reorg_while_idle_recovers_the_branch_and_continues_on_the_replacement` and the recovery suite (aave `run/continuous/tests/recovery.rs`); the soak's `reorg_recovery_restores_admission_on_the_replacement_branch` (a fork at the branch's own terminal block, base at the finalized watermark) |
+| Reorg at or below the finalized watermark exits Stopping→Stopped with ResetRequired without moving state | soak `a_reorg_at_the_finalized_watermark_stops_typed_and_moves_nothing` (byte-identical state across the refused recovery) + `sync_stops_at_the_finalized_boundary_when_the_watermark_block_is_replaced` |
+| Fault injection at relational apply, frame append, checkpoint capture, status update, and reaper rolls back coherently; fresh DB reads after pruning prove the retained linked-frame/contiguous-delta chain | `a_replay_fault_rolls_back_every_row_it_already_wrote`, `a_failed_recovery_transaction_is_retryable_and_moves_nothing`, `an_apply_that_moves_the_record_rolls_back_and_records_the_failure`, `a_fence_replacement_during_the_apply_rolls_back_every_write` (named above); the soak's per-phase evidence-chain probe (`refused_frames_end_before_pipeline_state_reads` family) |
+| Long-running sync retains at most two checkpoints and bounded inline frames/deltas; no global anchor rows exist | soak `checkpoints_and_evidence_stay_bounded` (peak 2 checkpoints, 34 evidence rows) across 325 commits + 60 s sustained traffic; `every_recovery_acquires_headers_over_the_retained_window_never_the_lag`; the schema carries no global anchor table |
+| Finality stall pauses before configured block/byte caps without unsafe pruning | `the_block_cap_admits_its_boundary_and_pauses_the_next_height`, `a_capped_run_resumes_the_same_block_under_a_fresh_finality`, `a_byte_capped_candidate_rolls_back_and_commits_once_finality_prunes_it`; the soak's cap-pause phase (15 real `EvidencePressure` pauses with the run's evidence untouched) |
+| Checkpoint capture/write/restore/replay/prune, transient memory, and per-commit write amplification have committed production-market measurements; cadence/caps derived; the 12 s SLO validated or rejected | the [measurements](updater-durability-measurements.md) report (M2.6a + `TZWSTD` re-measurement: worst-case full-window recovery 2,615.620 ms, 4.6× inside the SLO) |
+| A SIGKILLed writer fails RequireCurrent immediately through the fence probe even before the heartbeat timeout; probe/acquire interleaving produces no spurious permanent MarketHeld | soak `sigkill_free_fence_refuses_immediately_on_the_fence_probe` (6 ms-old heartbeat; the concurrent probe met the typed `MarketHeld` and never wedged) + `a_sigkilled_writer_fails_a_current_read_immediately_on_the_free_fence`, `a_sigkilled_writer_fails_startup_immediately_on_the_free_fence` |
+| ContinuousChunkTx and reorg recovery commit `last_update_block/hash`, the exact branch cursor, frame/delta/checkpoint changes, and run status atomically; fault injection cannot separate numeric and exact progress | `the_chunk_commit_refuses_a_moved_marker_and_preserves_the_apply_refusal`, `an_apply_failure_rolls_back_every_exchange_and_registry_mirror`, `a_divergent_chunk_rolls_back_every_cursor_and_a_clean_retry_matches_the_golden`, `a_record_that_moved_under_the_reset_rolls_the_purge_back`; the soak's evidence-chain probe across every fault window |
+| Three consecutive latest-valid/finalized-null cycles exit Following→Stopping→Stopped with FinalizedUnsupported; backfill does not promote a null within one invocation; provider exhaustion ends Stopped with `FinalizedObservationFailed`; transport failures retain Paused retry | soak `finality_fault_strikes_and_resumes_by_contract` (the strike ladder + terminal class + the spent-attempt Unavailable pause) + `every_stop_reason_round_trips_with_its_disposition`, `finalized_support_failures_are_typed_unsupported`, `a_null_finalized_observation_is_a_failed_observation` |
+| A mid-Following finalized/anchor observation failure enters Paused with capped retry and resumes Following/CatchingUp/Recovering by cursor state without a new RunId; backfill provider exhaustion exits Stopped after exactly five transport attempts | the soak's same-RunId resume arms (`recovery_back_to_following_without_a_new_run`, the lane notes in `finality_fault_strikes_and_resumes_by_contract`) + `RETRY_DELAY_MS`/strike-count pins in the lifecycle contract's tests |
+| Active strategy bot plus continuous updater passes a concurrent soak: health loss blocks new work, pinned in-flight work coherent, pool Observe+live-feed unchanged, backup/WAL within declared bounds | the whole [soak report](updater-durability-concurrent-soak.md): `health_loss_blocks_new_work_and_keeps_the_pin`, `admitted_frames_anchor_on_their_own_pin`, `pool_only_frames_are_unchanged`, `wal_and_database_growth_stay_inside_declared_bounds`, `sustained_concurrent_traffic_stays_coherent` |
+| Lifecycle/health/evidence-cap instruments and strategy-visible health-loss events exercised | soak `health_loss_telemetry_is_bounded_and_strategy_visible` + the observed-lifecycle set + the cap-instrument pauses |
+| Default gates, `just test-fork`, and the concurrent soak pass | the gate ledger below |
+
+## Explicitly out of scope (carried from the plan and this card)
+
+- No event-volume production soak: the soak's blocks are empty over
+  production-scale state; production event replay is the `TZWSTD`/bench lanes.
+- No live-RPC fault injection (the fork lane is `just test-fork`); the soak's
+  faults are deterministic on the scripted transport.
+- The operator's `AaveReset` runbook is exercised only at its fail-loud
+  boundary; its full purge/re-seed/cold-boot behavior is
+  `aave_market_reset_module.rs` + `just aave-soak`.
+- No Python/binding surface moved; no pool continuous sync (plan §12 unchanged).
+- Epic acceptance, pre-push, and epic closure are the PM's: this card does not
+  mark the epic done.
+
 ## Foreign surfaces
 
 `.ergo/` and `docs/architecture/adr-105-*` are untouched by this change; `GLOSSARY.md` and the
-ADR vocabulary carry its terms. ADR-111, ADR-112, and the ADR index state **M1 accepted, M2 in
-progress through recovery, benchmark validation, and strategy activation** in the same change as
-this acceptance: the milestone-one scope is complete and this document is its evidence map, and
-milestone two (continuous Aave sync) is in progress.
+ADR vocabulary carry its terms. ADR-111, ADR-112, and the ADR index state **M1 accepted, M2
+implemented through recovery, benchmark validation, strategy activation, and the concurrent
+acceptance soak** in the same change as this acceptance: the milestone-one scope is complete and
+this document is its evidence map, milestone two (continuous Aave sync) is implemented and its
+concurrent acceptance soak has run, and final epic acceptance and closure are the PM's.

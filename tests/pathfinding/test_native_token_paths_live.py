@@ -24,8 +24,10 @@ from tests.helpers.database import seed_v2_topology, seed_v4_topology
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Callable
 
     from degenbot import Bot
+    from degenbot.fork import AnvilFork
 
 
 CHAIN_ID = ChainId.ETH
@@ -47,8 +49,19 @@ SYNTH_PAIR_USDC2_WETH = get_checksum_address("0x" + "22" * 20)
 @pytest.mark.online_rpc
 def test_live_mixed_v4_paths_with_native_token_boundaries(
     bot_mainnet_full: Bot,
+    fork_mainnet_full: AnvilFork,
+    governed_holder: Callable[[dict[str, str]], None],
     tmp_path: pathlib.Path,
 ) -> None:
+    # `find_paths` resolves its own endpoint through the config holder
+    # (DatabaseChainReader → resolve_http_rpc_uri), an independent read the
+    # bot's explicit fork provider does not govern — so the fork's endpoints
+    # must be the governed ones before any pathfinding call.
+    governed_holder({
+        f"DEGENBOT_RPC_HTTP_CHAINID_{int(CHAIN_ID)}": fork_mainnet_full.http_url,
+        f"DEGENBOT_RPC_WS_CHAINID_{int(CHAIN_ID)}": fork_mainnet_full.ws_url,
+    })
+
     native = bot_mainnet_full.get_native_token()
     assert native == bot_mainnet_full.get_native_token(), "one conceptual token per chain"
     assert native.chain_id == 1

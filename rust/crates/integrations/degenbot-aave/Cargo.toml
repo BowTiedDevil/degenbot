@@ -33,7 +33,11 @@ futures-util = { version = "^0.3", default-features = false, features = ["async-
 # console's `--features hotpath`.
 hotpath = { version = "^0.33.0", default-features = false }
 rusqlite = { version = "^0.43" }
+# The `test-harness` scripted chain's wire codec and transport service: opt-in
+# beside the module they serve, never in a shipped build.
+serde_json = { version = "^1", optional = true }
 thiserror = { version = "^2.0" }
+tower = { version = "^0.5", default-features = false, optional = true }
 tracing = { version = "^0.1" }
 
 [dev-dependencies]
@@ -52,11 +56,18 @@ tempfile = { version = "^3.27" }
 serde_json = { version = "^1" }
 # The scripted chain the activation/verification unit tests read against is an
 # alloy `Transport`, which is a `tower::Service`; same declaration as
-# `degenbot-rpc`'s.
+# `degenbot-rpc`'s. Also an optional regular dependency of the `test-harness`
+# feature, so the harness module compiles outside the crate's own tests.
 tower = { version = "^0.5", default-features = false }
 
 [features]
 default = []
+# The scripted-chain harness (`updater::test_chain`): the alloy `Transport` the
+# activation, verification, and continuous acceptance seams read against, with
+# the caller-controlled fault, reorg, and anchor-splice knobs an on-demand soak
+# drives. Opt-in; the shipped crate compiles none of it (C57ERP idiom: the
+# sources stay put, the feature gates compilation only).
+test-harness = ["dep:serde_json", "dep:tower"]
 
 # The fixture-only cassette seed capability (`src/fixture_seed.rs`): the harness
 # market a recorded Aave capture replays against, seeded through ONE typed

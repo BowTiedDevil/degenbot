@@ -36,6 +36,9 @@ mod driver_loop;
 mod driver_policy;
 mod node_capability;
 
+#[cfg(feature = "soak")]
+pub mod soak;
+
 #[cfg(test)]
 mod tests;
 

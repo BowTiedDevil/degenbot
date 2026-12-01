@@ -56,6 +56,9 @@ degenbot-arbitrage = { workspace = true, features = ["order-index"] }
 # first-class consumers drive) — re-exported as `degenbot::batch_executor`.
 degenbot-batch-executor.workspace = true
 degenbot-strategy.workspace = true
+# The soak driver's trace/report codec: opt-in beside the `soak` driver, never
+# in a shipped build.
+serde_json = { version = "^1.0", optional = true }
 degenbot-submission.workspace = true
 degenbot-substrate.workspace = true
 degenbot-uniswap.workspace = true
@@ -111,6 +114,11 @@ sql-ledger = ["degenbot-db/sql-ledger"]
 # only consumer — no production build carries a synthetic-market door — and the
 # passthrough implies `degenbot-db/sql-ledger`, which the bench needs anyway.
 fixture-seed = ["degenbot-aave/fixture-seed"]
+# The concurrent continuous-sync acceptance soak (M2.6c): the composition-root
+# driver beside the REAL continuous engine and the strategy plane's own soak
+# frame seam, over a production capture's copy. On-demand only — no default
+# lane, gate, or shipped build enables it.
+soak = ["degenbot-strategy/soak", "degenbot-aave/test-harness", "degenbot-db/sql-ledger", "dep:serde_json"]
 
 # The replay bench (GLOSSARY "replay bench", ADR-068 D6) measures the
 # statement ledger over harness markets seeded through the fixture capabilities,
@@ -211,3 +219,8 @@ evm2 = { workspace = true, features = ["asm-keccak", "blst", "secp256k1", "serde
 tokio = { version = "^1.54", features = ["rt-multi-thread", "macros"] }
 serde = { version = "^1.0", features = ["derive"] }
 serde_json = { version = "^1.0" }
+
+[[bin]]
+name = "concurrent_soak"
+path = "src/bin/concurrent_soak.rs"
+required-features = ["soak"]

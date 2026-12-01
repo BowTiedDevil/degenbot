@@ -1,6 +1,6 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is in progress (recovery, market-scale benchmark validation, and Aave current-state strategy activation complete at cards `LPRXIO`, `TZWSTD`, and `GERUB2`; the concurrent soak remains); D12, the identity-evidence vocabulary, is implemented at card `LPRXIO`).**
+**Status: accepted (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is in progress (recovery, market-scale benchmark validation, and Aave current-state strategy activation complete at cards `LPRXIO`, `TZWSTD`, and `GERUB2`, and the concurrent acceptance soak run at card `6B3BAT` — epic acceptance and closure pending PM); D12, the identity-evidence vocabulary, is implemented at card `LPRXIO`).**
 (2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8q.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)

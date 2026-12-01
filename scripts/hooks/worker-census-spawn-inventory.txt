@@ -70,3 +70,17 @@ rust/crates/shells/degenbot-cli-core/src/block.rs:block_on
 rust/crates/shells/degenbot-python/src/bot/test_gil.rs:state_write_park_cycle
 rust/crates/shells/degenbot-python/src/bot/test_gil.rs:update_v3_park_cycle
 rust/crates/shells/degenbot-python/src/rpc/provider.rs:verify_gil_release
+
+# --- the on-demand concurrent acceptance soak's lane threads (M2.6c) ---
+#
+# The soak driver's lanes (the gated and pool-only strategy frame lanes, the
+# lifecycle watcher, the resource sampler, the chain pump), the updater driver
+# threads behind `spawn_engine`, and the SIGKILL phase's child role: harness
+# lanes of a feature-gated, on-demand driver process that exports no census
+# gauge and fires no boot dump, so its census table has no protected reader.
+# Registering them would add ids to the production closed set no production
+# process can publish -- the exact pollution the test-code scope reversal
+# names -- so the sites stay bare and reviewed here.
+rust/crates/facade/degenbot/src/soak.rs:run
+rust/crates/facade/degenbot/src/soak.rs:spawn_engine
+rust/crates/facade/degenbot/src/soak.rs:run_engine_child

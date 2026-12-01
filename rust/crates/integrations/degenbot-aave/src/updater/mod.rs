@@ -28,8 +28,8 @@ pub mod run;
 pub mod transaction_processor;
 pub mod verify;
 
-#[cfg(test)]
-pub(crate) mod test_chain;
+#[cfg(any(test, feature = "test-harness"))]
+pub mod test_chain;
 
 pub use evidence::{
     bind_transaction_evidence, EvidenceRefusal, EvidenceRequirement, TransactionEvidence,

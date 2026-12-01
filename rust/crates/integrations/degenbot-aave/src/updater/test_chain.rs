@@ -5,7 +5,17 @@
 //! of those two blocks' hashes, so a seam that reads at an ambient position (or
 //! at a third block) fails here instead of passing on a tolerant double.
 
-#![expect(clippy::unwrap_used, clippy::expect_used)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::must_use_candidate,
+    clippy::return_self_not_must_use,
+    clippy::missing_panics_doc,
+    clippy::new_without_default,
+    reason = "the scripted chain is a test/soak harness, not a shipped surface: its builder \
+              methods return Self by construction, its probes panic exactly where a test \
+              assertion would, and every accessor's answer is its caller's assertion input"
+)]
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,28 +36,28 @@ use serde_json::{json, value::to_raw_value, Value};
 const DEFAULT_CODE: [u8; 2] = [0x60, 0x00];
 
 /// The chain id every fixture serves.
-pub(crate) const CHAIN_ID: u64 = 1;
+pub const CHAIN_ID: u64 = 1;
 
 /// The offset a replacement branch's identities are stated from, so a reorged
 /// block never collides with the pre-reorg one at its height.
 const REPLACEMENT_BASE: u64 = 100_000;
 
 /// The identity the replacement branch states at `number`.
-pub(crate) fn replacement_hash(number: u64) -> B256 {
+pub fn replacement_hash(number: u64) -> B256 {
     B256::from(alloy::primitives::U256::from(REPLACEMENT_BASE + number))
 }
 
 /// The height (and identity) every fixture serves, and its parent — the one pre-
 /// block read position the refresh's parent anchors resolve to.
-pub(crate) const HEAD_NUMBER: u64 = 100;
-pub(crate) const HEAD_HASH: B256 = B256::new([0xaa; 32]);
-pub(crate) const HEAD_PARENT: B256 = B256::new([0xbb; 32]);
-pub(crate) const PARENT_NUMBER: u64 = HEAD_NUMBER - 1;
-pub(crate) const PARENT_HASH: B256 = B256::new([0xcc; 32]);
+pub const HEAD_NUMBER: u64 = 100;
+pub const HEAD_HASH: B256 = B256::new([0xaa; 32]);
+pub const HEAD_PARENT: B256 = B256::new([0xbb; 32]);
+pub const PARENT_NUMBER: u64 = HEAD_NUMBER - 1;
+pub const PARENT_HASH: B256 = B256::new([0xcc; 32]);
 
 /// What one scripted `eth_call` answers.
 #[derive(Debug, Clone)]
-pub(crate) enum Answer {
+pub enum Answer {
     /// The call returns these bytes.
     Return(Bytes),
     /// The call reverts at the anchor.
@@ -58,32 +68,32 @@ pub(crate) enum Answer {
 
 /// One request the seam issued, as the wire carried it.
 #[derive(Debug, Clone)]
-pub(crate) struct Issued {
-    pub(crate) method: String,
-    pub(crate) params: Value,
+pub struct Issued {
+    pub method: String,
+    pub params: Value,
 }
 
 impl Issued {
     /// The calldata's 4-byte selector, lowercase, when this is an `eth_call`.
-    pub(crate) fn selector(&self) -> Option<String> {
+    pub fn selector(&self) -> Option<String> {
         let data = self.params.get(0)?.get("data")?.as_str()?;
         Some(data.get(..10)?.to_lowercase())
     }
 
     /// The block identifier this request named.
-    pub(crate) fn block_id(&self) -> Option<&Value> {
+    pub fn block_id(&self) -> Option<&Value> {
         self.params.get(1)
     }
 
     /// The target address this request named.
-    pub(crate) fn to(&self) -> Option<Address> {
+    pub fn to(&self) -> Option<Address> {
         self.params.get(0)?.get("to")?.as_str()?.parse().ok()
     }
 }
 
 /// What one block TAG answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TagAnswer {
+pub enum TagAnswer {
     /// The tag names this height, answered as a complete block body.
     Block(u64),
     /// The tag answers no block at all (a null result).
@@ -113,6 +123,11 @@ struct ChainState {
     /// The height a replacement branch forks at: every height at or above it
     /// answers a replacement identity.
     reorg_from: Option<u64>,
+    /// The one height whose identity is stated by the caller rather than
+    /// synthesized: a stored production anchor the window splices onto.
+    anchor_identity: Option<(u64, B256)>,
+    /// Every method whose requests answer a transport-class refusal.
+    failed: std::collections::BTreeSet<String>,
     /// The logs `eth_getLogs` answers, filtered to the requested range.
     logs: Vec<Value>,
     /// The receipts `eth_getTransactionReceipt` answers, by lowercase hash.
@@ -122,14 +137,14 @@ struct ChainState {
 /// A chain that answers one exact head block and its parent, and refuses
 /// everything else.
 #[derive(Clone)]
-pub(crate) struct ScriptedChain {
+pub struct ScriptedChain {
     state: Arc<Mutex<ChainState>>,
     issued: Arc<Mutex<Vec<Issued>>>,
     in_flight: Arc<AtomicUsize>,
 }
 
 impl ScriptedChain {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(ChainState {
                 chain_id: CHAIN_ID,
@@ -141,6 +156,8 @@ impl ScriptedChain {
                 header_window: None,
                 served_hashes: [HEAD_HASH, HEAD_PARENT].into_iter().collect(),
                 reorg_from: None,
+                anchor_identity: None,
+                failed: std::collections::BTreeSet::new(),
                 logs: Vec::new(),
                 receipts: BTreeMap::new(),
             })),
@@ -150,7 +167,7 @@ impl ScriptedChain {
     }
 
     /// Script the answer for `selector` on `to`.
-    pub(crate) fn answer(self, to: Address, selector: [u8; 4], answer: Answer) -> Self {
+    pub fn answer(self, to: Address, selector: [u8; 4], answer: Answer) -> Self {
         self.state
             .lock()
             .unwrap()
@@ -160,7 +177,7 @@ impl ScriptedChain {
     }
 
     /// Serve the `latest` / `finalized` tags at `latest` / `finalized`.
-    pub(crate) fn head(self, latest: u64, finalized: u64) -> Self {
+    pub fn head(self, latest: u64, finalized: u64) -> Self {
         let mut state = self.state.lock().unwrap();
         state.latest = TagAnswer::Block(latest);
         state.finalized = TagAnswer::Block(finalized);
@@ -170,7 +187,7 @@ impl ScriptedChain {
 
     /// Answer the `finalized` tag with `answer`: a null result, or the node
     /// rejecting that request shape.
-    pub(crate) fn finalized(self, answer: TagAnswer) -> Self {
+    pub fn finalized(self, answer: TagAnswer) -> Self {
         self.state.lock().unwrap().finalized = answer;
         self
     }
@@ -179,7 +196,7 @@ impl ScriptedChain {
     /// (one hash per height, each naming the previous height as its parent), so
     /// a run's first-block and terminal anchors link up. Heights outside the
     /// span keep answering no block.
-    pub(crate) fn headers_over(self, from: u64, to: u64) -> Self {
+    pub fn headers_over(self, from: u64, to: u64) -> Self {
         self.state.lock().unwrap().header_window = Some((from, to));
         self
     }
@@ -188,20 +205,50 @@ impl ScriptedChain {
     /// replacement identity that names the previous replacement block as its
     /// parent and the pre-fork block below it as the branch's own anchor, so the
     /// replacement branch links onto the canonical prefix.
-    pub(crate) fn reorg(self, fork: u64) -> Self {
+    pub fn reorg(self, fork: u64) -> Self {
         self.state.lock().unwrap().reorg_from = Some(fork);
+        self
+    }
+
+    /// Serve `height`'s header with exactly `hash` as its identity: the splice
+    /// that anchors a scripted window onto a stored production cursor. Every
+    /// height above links onto it as its parent, so a run's first-block and
+    /// terminal anchors resolve to the stored hash and the window builds on it.
+    pub fn anchored_at(self, height: u64, hash: B256) -> Self {
+        self.state.lock().unwrap().anchor_identity = Some((height, hash));
+        self
+    }
+
+    /// Answer every request of `method` with a transport-class refusal: the
+    /// injected RPC fault, cleared again by [`Self::restore`].
+    pub fn fail(self, method: &str) -> Self {
+        self.state.lock().unwrap().failed.insert(method.to_string());
+        self
+    }
+
+    /// Return the window to one synthesized canonical identity per height: the
+    /// splice above [`Self::anchored_at`]'s anchor, after a scripted reorg has
+    /// served its replacement branch.
+    pub fn canonical_branch(self) -> Self {
+        self.state.lock().unwrap().reorg_from = None;
+        self
+    }
+
+    /// Clear the injected fault on `method`.
+    pub fn restore(self, method: &str) -> Self {
+        self.state.lock().unwrap().failed.remove(method);
         self
     }
 
     /// Serve `eth_getLogs` with these logs, answered only for the range the
     /// request names, so a chunk at another span sees none of them.
-    pub(crate) fn logs(self, logs: Vec<Value>) -> Self {
+    pub fn logs(self, logs: Vec<Value>) -> Self {
         self.state.lock().unwrap().logs = logs;
         self
     }
 
     /// Serve `tx_hash`'s receipt exactly as the node would.
-    pub(crate) fn receipt(self, tx_hash: B256, receipt: Value) -> Self {
+    pub fn receipt(self, tx_hash: B256, receipt: Value) -> Self {
         self.state
             .lock()
             .unwrap()
@@ -212,14 +259,14 @@ impl ScriptedChain {
 
     /// Serve this chain id from `eth_chainId` — an endpoint bound to another
     /// chain than the caller's market.
-    pub(crate) fn chain(self, chain_id: u64) -> Self {
+    pub fn chain(self, chain_id: u64) -> Self {
         self.state.lock().unwrap().chain_id = chain_id;
         self
     }
 
     /// Park every `eth_call` forever: the seam under test reaches its RPC and
     /// never returns, so a caller can observe what it holds while parked.
-    pub(crate) fn stall_calls(self) -> Self {
+    pub fn stall_calls(self) -> Self {
         self.state.lock().unwrap().stall_calls = true;
         self
     }
@@ -227,7 +274,7 @@ impl ScriptedChain {
     /// The `eth_call`s that reached the transport and are still parked. With
     /// [`Self::stall_calls`] this is the caller's concurrent width: every request
     /// the seam issued and has not been answered parks here.
-    pub(crate) fn in_flight(&self) -> usize {
+    pub fn in_flight(&self) -> usize {
         self.in_flight.load(Ordering::SeqCst)
     }
 
@@ -252,17 +299,17 @@ impl ScriptedChain {
     }
 
     /// Script `to` as an address that holds no code at the head block.
-    pub(crate) fn no_code(self, to: Address) -> Self {
+    pub fn no_code(self, to: Address) -> Self {
         self.state.lock().unwrap().code.insert(to, Bytes::new());
         self
     }
 
-    pub(crate) fn issued(&self) -> Vec<Issued> {
+    pub fn issued(&self) -> Vec<Issued> {
         self.issued.lock().unwrap().clone()
     }
 
     /// The requests that named `selector` on `to`.
-    pub(crate) fn calls_to(&self, to: Address, selector: [u8; 4]) -> Vec<Issued> {
+    pub fn calls_to(&self, to: Address, selector: [u8; 4]) -> Vec<Issued> {
         let wanted = format!("0x{}", alloy::hex::encode(selector));
         self.issued()
             .into_iter()
@@ -275,7 +322,7 @@ impl ScriptedChain {
     /// The numeric heights this chain served a block header for, in request
     /// order: the one read per height a canonical walk deliberately pays, as
     /// opposed to the `latest` / `finalized` tag reads a run's observation takes.
-    pub(crate) fn header_reads(&self) -> Vec<u64> {
+    pub fn header_reads(&self) -> Vec<u64> {
         self.issued()
             .into_iter()
             .filter(|issued| issued.method == "eth_getBlockByNumber")
@@ -291,7 +338,7 @@ impl ScriptedChain {
     }
 
     /// The read requests (`eth_call` / `eth_getCode`) the seam issued.
-    pub(crate) fn reads(&self) -> Vec<Issued> {
+    pub fn reads(&self) -> Vec<Issued> {
         self.issued()
             .into_iter()
             .filter(|issued| issued.method == "eth_call" || issued.method == "eth_getCode")
@@ -300,7 +347,7 @@ impl ScriptedChain {
 
     /// A provider bound to this chain with the binding's own traffic forgotten,
     /// so every request the test inspects belongs to the seam under test.
-    pub(crate) async fn provider(&self) -> AlloyProvider {
+    pub async fn provider(&self) -> AlloyProvider {
         let client = ClientBuilder::default().transport(self.clone(), true);
         let root: RootProvider = RootProvider::new(client);
         let provider = AlloyProvider::from_provider(Arc::new(root));
@@ -354,8 +401,9 @@ fn header_at(state: &ChainState, number: u64) -> Option<(B256, B256)> {
             if !(from..=to).contains(&other) {
                 return None;
             }
-            let identity = |number: u64| match state.reorg_from {
-                Some(fork) if number >= fork => replacement_hash(number),
+            let identity = |number: u64| match (state.anchor_identity, state.reorg_from) {
+                (Some((height, hash)), _) if number == height => hash,
+                (_, Some(fork)) if number >= fork => replacement_hash(number),
                 _ => B256::from(alloy::primitives::U256::from(number)),
             };
             Some((identity(other), identity(other.saturating_sub(1))))
@@ -363,13 +411,10 @@ fn header_at(state: &ChainState, number: u64) -> Option<(B256, B256)> {
     }
 }
 
-/// A complete block body for `number`: alloy's RPC header deserialization
-/// requires every header field, while a tag-based target only reads `number`.
-fn full_block(number: u64) -> Value {
-    let (hash, parent) = (
-        B256::from(alloy::primitives::U256::from(number)),
-        B256::from(alloy::primitives::U256::from(number.saturating_sub(1))),
-    );
+/// A complete block body for `number` under the `hash`/`parent` identity the
+/// chain states at that height: alloy's RPC header deserialization requires
+/// every header field, so a tag-based or numeric read answers one full body.
+fn full_block(number: u64, hash: B256, parent: B256) -> Value {
     json!({
         "number": format!("0x{number:x}"),
         "hash": format!("{hash}"),
@@ -389,13 +434,23 @@ fn full_block(number: u64) -> Value {
         "nonce": "0x0000000000000000",
         "totalDifficulty": "0x1",
         "size": "0x20a",
+        "transactions": [],
+        "uncles": [],
+        "withdrawals": [],
     })
 }
 
-/// A tag's answer, as the wire carries it.
-fn tag_reply(answer: TagAnswer) -> ResponsePayload {
+/// A tag's answer, as the wire carries it: the body the chain states at the
+/// tagged height, so the tag and a numeric read at that height agree.
+fn tag_reply(state: &ChainState, answer: TagAnswer) -> ResponsePayload {
     match answer {
-        TagAnswer::Block(number) => success(&full_block(number)),
+        TagAnswer::Block(number) => {
+            let (hash, parent) = header_at(state, number).unwrap_or((
+                B256::from(alloy::primitives::U256::from(number)),
+                B256::from(alloy::primitives::U256::from(number.saturating_sub(1))),
+            ));
+            success(&full_block(number, hash, parent))
+        }
         TagAnswer::Null => success(&Value::Null),
         TagAnswer::Unsupported => refusal(
             -32_602,
@@ -498,6 +553,12 @@ fn reply(chain: &ScriptedChain, req: &SerializedRequest) -> ResponsePayload {
         .params()
         .and_then(|raw| serde_json::from_str(raw.get()).ok())
         .unwrap_or(Value::Null);
+    if chain.state.lock().unwrap().failed.contains(req.method()) {
+        return refusal(
+            -32_000,
+            format!("scripted chain: injected fault on {}", req.method()),
+        );
+    }
     match req.method() {
         "eth_chainId" => {
             let chain_id = chain.state.lock().unwrap().chain_id;
@@ -508,8 +569,8 @@ fn reply(chain: &ScriptedChain, req: &SerializedRequest) -> ResponsePayload {
             let asked = params.get(0).and_then(Value::as_str).unwrap_or_default();
             let mut state = chain.state.lock().unwrap();
             match asked {
-                "latest" => tag_reply(state.latest),
-                "finalized" => tag_reply(state.finalized),
+                "latest" => tag_reply(&state, state.latest),
+                "finalized" => tag_reply(&state, state.finalized),
                 raw => {
                     let header = u64::from_str_radix(raw.trim_start_matches("0x"), 16)
                         .ok()
@@ -517,11 +578,7 @@ fn reply(chain: &ScriptedChain, req: &SerializedRequest) -> ResponsePayload {
                     match header {
                         Some((number, (hash, parent))) => {
                             state.served_hashes.insert(hash);
-                            success(&json!({
-                                "number": format!("0x{number:x}"),
-                                "hash": format!("{hash}"),
-                                "parentHash": format!("{parent}"),
-                            }))
+                            success(&full_block(number, hash, parent))
                         }
                         None => success(&Value::Null),
                     }

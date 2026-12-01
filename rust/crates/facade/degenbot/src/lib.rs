@@ -43,6 +43,9 @@ pub use degenbot_simulation::investigation;
 /// `arb_engine`); the stateless solver math lives in [`crate::solvers`].
 pub use degenbot_bot as bot;
 
+#[cfg(feature = "soak")]
+pub mod soak;
+
 pub mod session_end {
     //! The session's ONE end fact and the pure Session-end ranking: the total
     //! [`SessionEnd`] (`Running` carries no cause), its closed cause vocabulary

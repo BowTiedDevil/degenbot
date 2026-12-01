@@ -659,6 +659,25 @@ test-fork: dev
 aave-soak *args: dev
     bash scripts/aave_reset_sync.sh "$@"
 
+# The concurrent continuous-sync acceptance soak (M2.6c) — ON DEMAND only,
+# never in `test`, pre-push, or CI: it copies a production capture's state and
+# drives the REAL continuous engine and the real `run_frame` work-admission
+# path CONCURRENTLY under a seeded fault schedule for minutes.
+#
+#   just concurrent-soak                                  # the carded defaults
+#   just concurrent-soak -- --seed 7 --blocks 64 --max-seconds 180
+#   just concurrent-soak -- --report rust/target/concurrent-soak/report.md
+#   just concurrent-soak -- --help                        # the bin's own surface
+#
+# The source capture (/tmp/m26a/lprxio-probe.db, a v13 production capture) is
+# READ-ONLY here: the soak copies it into --work-dir and proves the source is
+# byte-identical afterwards. Duration (--max-seconds), seed, and block window
+# (--blocks) are explicit and printed; the seeded schedule fully determines the
+# fault offsets. The run exits nonzero on any failed verdict and leaves no
+# process behind.
+concurrent-soak *args:
+    cargo run --locked --manifest-path rust/Cargo.toml -p degenbot --features soak --bin concurrent_soak -- "$@"
+
 # The ADR-089 phase-6 offline engine benchmark: one executor
 # corpus (real cmd_executor bytecode + V2 stub pairs), four engine modes
 # (interp / jit-block / jit-pool / aot), first-run + steady-state latency and
