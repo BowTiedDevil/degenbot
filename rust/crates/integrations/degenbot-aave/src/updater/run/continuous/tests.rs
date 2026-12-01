@@ -800,3 +800,161 @@ fn the_catch_up_and_the_backfill_drive_the_same_forward_chunks() {
     );
     assert_eq!(catch_up_fixture.stamp(), backfill_fixture.stamp());
 }
+
+/// The run record the market's registry holds, read on a fresh connection.
+fn registered(fixture: &Fixture) -> degenbot_db::sync::RunRecord {
+    RunRegistry::new(&fixture.path)
+        .unwrap()
+        .load(
+            &fixture.reader(),
+            &ProjectionId::aave_market(&fixture.path, MARKET_ID).unwrap(),
+        )
+        .unwrap()
+        .expect("the market's run record")
+}
+
+#[test]
+fn an_idle_reap_states_the_observation_and_commits_no_block() {
+    let fixture = Fixture::new(BASE);
+    let handle = AaveUpdaterDb::borrow_fixture(&fixture.db);
+    let (writer, _run) = baselined(&handle, &fixture);
+    let spec = engine_spec(
+        &fixture,
+        32,
+        VerifyPolicy::default(),
+        Arc::new(Collector::default()),
+    );
+    let mut engine = get_runtime()
+        .block_on(ContinuousBlockEngine::new(&handle, writer, spec))
+        .expect("the engine opens over the baseline");
+    get_runtime()
+        .block_on(engine.process_block(fixture.anchor(BASE + 1), fixture.observation()))
+        .expect("the first block establishes the run's lifecycle");
+    let branch = engine.branch();
+    let frames = fixture.frame_heights();
+
+    let reaped = engine
+        .reap_idle(fixture.observation())
+        .expect("a caught-up run reaps its own finalized watermark");
+
+    assert_eq!(reaped.observed_finalized(), BASE);
+    assert_eq!(
+        reaped.recovery_base(),
+        Some(BASE),
+        "the baseline checkpoint is the only eligible base"
+    );
+    assert_eq!(reaped.removed_rows(), 0);
+    assert_eq!(
+        reaped.retained().frames(),
+        1,
+        "the frame above the base survives the reap"
+    );
+    assert_eq!(
+        reaped.retained().checkpoint().map(|(height, _)| height),
+        Some(BASE)
+    );
+    assert!(
+        reaped.retained().bytes() > 0,
+        "the retained evidence occupies measured storage"
+    );
+
+    assert_eq!(engine.branch(), branch, "a reap moves no branch cursor");
+    assert_eq!(
+        fixture.frame_heights(),
+        frames,
+        "a reap writes no frame of its own"
+    );
+    assert_eq!(fixture.stamp(), Some(i64::try_from(BASE + 1).unwrap()));
+    let record = registered(&fixture);
+    assert_eq!(
+        record.observed_finalized,
+        Some(i64::try_from(BASE).unwrap())
+    );
+    assert_eq!(record.observed_head, Some(i64::try_from(BASE).unwrap()));
+    assert_eq!(
+        record.evidence.rows,
+        Some(i64::try_from(reaped.retained().rows()).unwrap())
+    );
+    assert_eq!(
+        record.evidence.checkpoint,
+        Some(format!("{BASE}:{}", rendered(hash_at(BASE))))
+    );
+    assert!(record.heartbeat_at_ms.is_some(), "a reap heartbeats");
+}
+
+#[test]
+fn an_idle_reap_prunes_by_advancing_finality_with_no_block_commit() {
+    let fixture = Fixture::new(BASE);
+    let handle = AaveUpdaterDb::borrow_fixture(&fixture.db);
+    let (writer, _run) = baselined(&handle, &fixture);
+    let spec = engine_spec(
+        &fixture,
+        2,
+        VerifyPolicy::default(),
+        Arc::new(Collector::default()),
+    );
+    let mut engine = get_runtime()
+        .block_on(ContinuousBlockEngine::new(&handle, writer, spec))
+        .expect("the engine opens over the baseline");
+    for number in [BASE + 1, BASE + 2] {
+        get_runtime()
+            .block_on(engine.process_block(fixture.anchor(number), fixture.observation()))
+            .expect("the block commits");
+    }
+    assert_eq!(
+        fixture.checkpoint_heights(),
+        vec![
+            i64::try_from(BASE).unwrap(),
+            i64::try_from(BASE + 2).unwrap()
+        ],
+        "the cadence captured a checkpoint at the boundary block"
+    );
+    let frames_before = fixture.frame_heights();
+    let branch = engine.branch();
+
+    fixture.chain.clone().head(BASE + 20, BASE + 2);
+    let reaped = engine
+        .reap_idle(fixture.observation())
+        .expect("finality advancing bounds the evidence with no block");
+
+    assert_eq!(reaped.observed_finalized(), BASE + 2);
+    assert_eq!(reaped.recovery_base(), Some(BASE + 2));
+    assert_eq!(
+        reaped.removed_frames(),
+        u64::try_from(frames_before.len()).unwrap(),
+        "every frame at or below the new base is dropped"
+    );
+    assert_eq!(reaped.removed_checkpoints(), 1);
+    assert_eq!(reaped.retained().frames(), 0);
+    assert_eq!(reaped.retained().checkpoints(), 1);
+    assert!(
+        fixture.frame_heights().is_empty(),
+        "the pruned frames are gone with no block commit"
+    );
+    assert_eq!(
+        fixture.checkpoint_heights(),
+        vec![i64::try_from(BASE + 2).unwrap()],
+        "the recovery base is the only checkpoint left"
+    );
+    assert_eq!(engine.branch(), branch, "the branch stayed where it was");
+    assert_eq!(
+        fixture.stamp(),
+        Some(i64::try_from(BASE + 2).unwrap()),
+        "the numeric mirror is untouched"
+    );
+
+    let after = get_runtime()
+        .block_on(engine.process_block(fixture.anchor(BASE + 3), fixture.observation()))
+        .expect("the reaped branch still extends");
+    assert_eq!(after.cursor.height(), BASE + 3);
+    assert_eq!(
+        fixture.frame_heights(),
+        vec![i64::try_from(BASE + 3).unwrap()],
+        "the next block's frame is the only frame above the recovery base"
+    );
+    assert_eq!(
+        after.retained.frames(),
+        1,
+        "a block's own report states what survives beside it"
+    );
+}

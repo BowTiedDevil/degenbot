@@ -8,6 +8,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use tempfile::TempDir;
 
 use super::super::coverage::{select_base, validate_chain_from, CoverageError};
+use super::super::retained::retained_evidence;
 use super::{prune_recovery_evidence, PruneError, PruneOutcome, RetainedDefect};
 use crate::sync::continuous::BranchCursor;
 use crate::sync::error::SyncError;
@@ -142,6 +143,15 @@ fn read_branch(conn: &Connection, market: i64) -> Option<BranchCursor> {
     .optional()
     .unwrap()
     .map(|(height, hash)| BranchCursor::from_columns(market, height, &hash).unwrap())
+}
+
+/// The newest checkpoint the market retains after a prune, measured from the
+/// evidence the prune left behind.
+fn retained_checkpoint(path: &Path) -> Option<u64> {
+    retained_evidence(&fresh(path), MARKET)
+        .unwrap()
+        .checkpoint()
+        .map(|(height, _)| height)
 }
 
 fn checkpoint_heights(conn: &Connection, market: i64) -> Vec<i64> {
@@ -371,7 +381,7 @@ fn finality_between_two_checkpoints_selects_the_older_checkpoint_as_the_base() {
 
     let report = report(outcome);
     assert_eq!(report.base().height(), 200);
-    assert_eq!(report.newest().height(), 200);
+    assert_eq!(retained_checkpoint(&path), Some(200));
     assert_eq!(report.removed_checkpoints(), 1);
     assert_eq!(report.removed_frames(), 100);
     assert_eq!(report.removed_deltas(), 3);
@@ -400,7 +410,7 @@ fn a_watermark_at_the_newest_checkpoint_retains_one_checkpoint_row() {
 
     let report = report(outcome);
     assert_eq!(report.base().height(), 250);
-    assert_eq!(report.newest().height(), 250);
+    assert_eq!(retained_checkpoint(&path), Some(250));
     assert_eq!(report.removed_checkpoints(), 0);
     assert_eq!(report.removed_frames(), 50);
     assert_evidence(
@@ -430,8 +440,8 @@ fn a_newer_unfinalized_checkpoint_is_retained_beside_the_base() {
     let report = report(outcome);
     assert_eq!(report.base().height(), 100);
     assert_eq!(
-        report.newest().height(),
-        280,
+        retained_checkpoint(&path),
+        Some(280),
         "the newest overall checkpoint survives even though finality stands below it"
     );
     assert_eq!(report.removed_checkpoints(), 2);
@@ -533,19 +543,21 @@ fn multi_delta_frames_keep_their_contiguous_sequences() {
 
     let report = report(outcome);
     assert_eq!(report.base().height(), 100);
-    assert_eq!(report.newest().height(), 150);
+    assert_eq!(retained_checkpoint(&path), Some(150));
     assert_eq!(report.removed_checkpoints(), 1);
     assert_eq!(report.removed_deltas(), 2);
-    assert_eq!(report.retained_frames(), 200);
+    let retained = retained_evidence(&fresh(&path), MARKET).unwrap();
+    assert_eq!(retained.frames(), 200);
+    assert_eq!(retained.deltas(), 6, "six deltas survive above the base");
     assert_eq!(
-        report.retained_deltas(),
-        6,
-        "six deltas survive above the base"
+        retained.checkpoints(),
+        2,
+        "the recovery base and the newest checkpoint survive"
     );
-    assert_eq!(
-        report.retained_bytes(),
-        138,
-        "six retained deltas and two retained checkpoints' payload bytes"
+    assert!(
+        retained.bytes() > 138,
+        "retained storage is measured, never the payload bytes alone: {}",
+        retained.bytes()
     );
     assert_evidence(
         &path,
@@ -922,7 +934,7 @@ fn a_repeated_prune_removes_nothing_and_keeps_the_same_identities() {
     assert_eq!(report.removed_frames(), 0);
     assert_eq!(report.removed_deltas(), 0);
     assert_eq!(report.base().height(), 100);
-    assert_eq!(report.newest().height(), 280);
+    assert_eq!(retained_checkpoint(&path), Some(280));
     assert_eq!(
         snapshot(&fresh(&path), MARKET),
         after_first,

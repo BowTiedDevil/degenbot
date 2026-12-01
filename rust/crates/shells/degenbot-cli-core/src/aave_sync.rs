@@ -45,9 +45,9 @@ use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::read_session::{Observation, ObservationError};
 use degenbot_db::sync::{
-    CatchUpWriter, ContinuousWriter, Mode, ProjectionId, ProjectionWriterGuard, ResumeVerdict,
-    RunOutcome, RunRegistry, RunStart, StartingWriter, StartupObservation, StartupOutcome,
-    StopReason, SyncError, WriterError,
+    CatchUpWriter, ChunkRefusal, ContinuousWriter, Mode, ProjectionId, ProjectionWriterGuard,
+    ResumeVerdict, RunOutcome, RunRegistry, RunStart, StartingWriter, StartupObservation,
+    StartupOutcome, StopReason, SyncError, WriterError,
 };
 use degenbot_db::AaveUpdaterDb;
 use degenbot_rpc::chain_evidence::resolve_anchor_at;
@@ -641,6 +641,7 @@ fn follow_loop(
     run: &Run<'_>,
     tally: &mut FollowTally,
 ) -> Result<StopReason, SyncFailure> {
+    let mut reaped: Option<u64> = None;
     loop {
         if run.cancel.is_cancelled() {
             return Ok(StopReason::AdministrativeStop);
@@ -672,10 +673,59 @@ fn follow_loop(
             }
             continue;
         }
+        reap_idle(engine, observation, &mut reaped, run)?;
         if !idle_wait(run.cancel) {
             return Ok(StopReason::AdministrativeStop);
         }
     }
+}
+
+/// Bound the run's recovery evidence while it is caught up: the finalized
+/// watermark this idle observation reports selects the recovery base, and only a
+/// watermark the loop has not already reaped is worth a transaction.
+fn reap_idle(
+    engine: &mut ContinuousBlockEngine<'_, '_>,
+    observation: Observation,
+    reaped: &mut Option<u64>,
+    run: &Run<'_>,
+) -> Result<(), SyncFailure> {
+    let Some(finalized) = observation.finalized() else {
+        return Ok(());
+    };
+    if reaped.is_some_and(|previous| finalized <= previous) {
+        return Ok(());
+    }
+    let report = match engine.reap_idle(observation) {
+        Ok(report) => report,
+        Err(error) if admits_no_reap(&error) => return Ok(()),
+        Err(error) => return Err(SyncFailure::run(error, run.market_id)),
+    };
+    *reaped = Some(finalized);
+    degenbot_core::op_info!(
+        domain = aave,
+        chain_id = run.chain_id,
+        market_id = run.market_id,
+        finalized = report.observed_finalized(),
+        recovery_base = report.recovery_base().unwrap_or(u64::MAX),
+        removed_rows = report.removed_rows(),
+        retained_rows = report.retained().rows(),
+        retained_bytes = report.retained().bytes(),
+        "aave continuous: evidence reaped"
+    );
+    Ok(())
+}
+
+/// Whether the refusal is the run's own lifecycle admitting no reap: a run that
+/// has not committed its first block is still `Starting`, and that commit is what
+/// establishes the lifecycle the reaper needs.
+fn admits_no_reap(error: &RunError) -> bool {
+    matches!(
+        error,
+        RunError::ContinuousWriter(WriterError::Sync(SyncError::Refused {
+            refusal: ChunkRefusal::Dormant { .. },
+            ..
+        }))
+    )
 }
 
 /// The observed head as a chain height.
@@ -757,6 +807,7 @@ mod tests {
         reason = "a fixture that misses its expected refusal must fail the test loudly"
     )]
     use super::*;
+    use degenbot_db::sync::Lifecycle;
 
     fn args(chunk: u64, max_block_range: u64, cadence: u64) -> SyncArgs {
         SyncArgs {
@@ -800,6 +851,33 @@ mod tests {
         let policy = full.verify();
         assert_eq!(policy.verify_all_interval, Some(7));
         assert!(policy.verify_all_at_completion);
+    }
+
+    #[test]
+    fn a_dormant_reap_refusal_is_not_a_run_failure() {
+        let dormant = RunError::ContinuousWriter(WriterError::Sync(SyncError::Refused {
+            projection: "aave-market:1".to_string(),
+            refusal: ChunkRefusal::Dormant {
+                lifecycle: Lifecycle::Starting,
+            },
+        }));
+        assert!(
+            admits_no_reap(&dormant),
+            "a run with no established lifecycle skips the reap instead of failing"
+        );
+
+        let stopped = RunError::ContinuousWriter(WriterError::Terminal {
+            lifecycle: Lifecycle::Stopped,
+        });
+        assert!(!admits_no_reap(&stopped));
+
+        let evidence = RunError::ContinuousWriter(WriterError::Sync(SyncError::Evidence(
+            degenbot_db::sync::EvidenceError::NotFinalized,
+        )));
+        assert!(
+            !admits_no_reap(&evidence),
+            "an unusable observation is still a failure"
+        );
     }
 
     #[test]

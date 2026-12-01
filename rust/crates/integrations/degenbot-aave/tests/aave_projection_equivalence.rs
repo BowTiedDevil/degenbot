@@ -2375,6 +2375,22 @@ impl ContinuousArm {
             .unwrap()
     }
 
+    /// The market's retained checkpoint heights, ascending.
+    fn checkpoint_heights(&self) -> Vec<i64> {
+        let conn = self.db.lock();
+        let mut statement = conn
+            .prepare(
+                "SELECT block_number FROM aave_v3_continuous_checkpoints \
+                 WHERE market_id = ?1 ORDER BY block_number",
+            )
+            .unwrap();
+        statement
+            .query_map(rusqlite::params![MARKET_ID], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
     fn count(&self, table: &str, market_scoped: bool) -> i64 {
         let conn = self.db.lock();
         let sql = if market_scoped {
@@ -2607,16 +2623,20 @@ fn the_continuous_engine_settles_the_same_deltas_and_relations_as_the_backfill()
             "{}: one frame per block, empty blocks included",
             fixture.id()
         );
+        let retained_checkpoints = arm.checkpoint_heights();
+        assert!(
+            (1..=2).contains(&retained_checkpoints.len()),
+            "{}: the reaper retains the recovery base and at most one newer checkpoint, \
+             found {retained_checkpoints:?}",
+            fixture.id()
+        );
+        let newest_boundary = (fixture.span().0..=fixture.span().1)
+            .rev()
+            .find(|number| number % CONTINUOUS_CADENCE == 0);
         assert_eq!(
-            arm.count("aave_v3_continuous_checkpoints", true),
-            i64::try_from(
-                (fixture.span().0..=fixture.span().1)
-                    .filter(|number| number % CONTINUOUS_CADENCE == 0)
-                    .count()
-                    .saturating_add(1)
-            )
-            .unwrap(),
-            "{}: the baseline's checkpoint plus one per cadence boundary",
+            retained_checkpoints.last().copied(),
+            newest_boundary.and_then(|boundary| i64::try_from(boundary).ok()),
+            "{}: the newest retained checkpoint is the last cadence boundary the span reached",
             fixture.id()
         );
     }

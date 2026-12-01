@@ -27,9 +27,12 @@
 use std::path::Path;
 
 use crate::aave_updater::AaveUpdaterDb;
+use crate::read_session::Observation;
 use crate::sync::backfill::{market_scope, read_market_cursor, refresh_mirror_on, MarketCursor};
+use crate::sync::continuous::prune::{prune_recovery_evidence, PruneOutcome};
+use crate::sync::continuous::retained::{retained_evidence, RetainedEvidence};
 use crate::sync::continuous::{
-    ContinuousDriver, DriverError, ObservationRound, RoundOutcome, StopOutcome,
+    ContinuousDriver, DriverError, EvidenceError, ObservationRound, RoundOutcome, StopOutcome,
 };
 use crate::sync::error::{ChunkRefusal, SyncError};
 use crate::sync::fence::{FenceIdentity, ProjectionWriterGuard};
@@ -50,6 +53,102 @@ pub use startup::{
     BaselineError, BaselineRefusal, CatchUpWriter, ResumeVerdict, StartupError, StartupObservation,
     StartupOutcome, StartupRefusal,
 };
+
+/// What one idle reap observed and what bounding the evidence left behind.
+///
+/// The report states the prune's own account — the recovery base it selected, the
+/// rows it removed, the rows and storage that survive — so an operator can see
+/// that finality advancing bounded the run without reading the evidence tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IdleReapReport {
+    observed_head: i64,
+    observed_finalized: u64,
+    recovery_base: Option<u64>,
+    removed_checkpoints: u64,
+    removed_frames: u64,
+    removed_deltas: u64,
+    retained: RetainedEvidence,
+}
+
+impl IdleReapReport {
+    /// The head the reap's observation reported.
+    #[must_use]
+    pub const fn observed_head(self) -> i64 {
+        self.observed_head
+    }
+
+    /// The finalized watermark that bounded the evidence.
+    #[must_use]
+    pub const fn observed_finalized(self) -> u64 {
+        self.observed_finalized
+    }
+
+    /// The recovery base the reap retained: the newest checkpoint at or below the
+    /// observed watermark, or `None` when the market retained no eligible base and
+    /// nothing was pruned.
+    #[must_use]
+    pub const fn recovery_base(self) -> Option<u64> {
+        self.recovery_base
+    }
+
+    /// The checkpoint rows the reap removed.
+    #[must_use]
+    pub const fn removed_checkpoints(self) -> u64 {
+        self.removed_checkpoints
+    }
+
+    /// The frame rows the reap removed.
+    #[must_use]
+    pub const fn removed_frames(self) -> u64 {
+        self.removed_frames
+    }
+
+    /// The delta rows the reap removed.
+    #[must_use]
+    pub const fn removed_deltas(self) -> u64 {
+        self.removed_deltas
+    }
+
+    /// Every recovery-evidence row the reap removed.
+    #[must_use]
+    pub const fn removed_rows(self) -> u64 {
+        self.removed_checkpoints
+            .saturating_add(self.removed_frames)
+            .saturating_add(self.removed_deltas)
+    }
+
+    /// The evidence the market retains after the reap.
+    #[must_use]
+    pub const fn retained(self) -> RetainedEvidence {
+        self.retained
+    }
+
+    fn of(
+        observation: Observation,
+        finalized: u64,
+        pruned: PruneOutcome,
+        retained: RetainedEvidence,
+    ) -> Self {
+        let (recovery_base, removed_checkpoints, removed_frames, removed_deltas) = match pruned {
+            PruneOutcome::NoEligibleBase => (None, 0, 0, 0),
+            PruneOutcome::Pruned(report) => (
+                Some(report.base().height()),
+                report.removed_checkpoints(),
+                report.removed_frames(),
+                report.removed_deltas(),
+            ),
+        };
+        Self {
+            observed_head: observation.chain_head(),
+            observed_finalized: finalized,
+            recovery_base,
+            removed_checkpoints,
+            removed_frames,
+            removed_deltas,
+            retained,
+        }
+    }
+}
 
 /// Why the continuous writer refused an operation.
 #[derive(Debug, thiserror::Error)]
@@ -240,6 +339,70 @@ impl<'db> StartingWriter<'db> {
         drop(conn);
         self.driver = driver;
         Ok(outcome)
+    }
+
+    /// Bound this run's recovery evidence by the finalized watermark a completed
+    /// observation reports, without moving a block: one fenced transaction that
+    /// prunes to the recovery base, measures the evidence that survives, and
+    /// writes the run's observation, watermark, evidence usage, and heartbeat
+    /// together.
+    ///
+    /// The reap writes no frame, delta, checkpoint, branch cursor, or numeric
+    /// mirror, and takes no RPC: the observation is the caller's validated
+    /// evidence. It is admitted exactly where a unit is (`CatchingUp`,
+    /// `Following`, `Recovering`) plus `Paused`, so a caught-up or paused run
+    /// bounds its evidence as finality advances; `Starting` and `Stopping` admit no
+    /// reap, and it moves no lifecycle — a paused run stays paused.
+    ///
+    /// # Errors
+    ///
+    /// [`WriterError::Terminal`] for a run that has already stopped,
+    /// [`WriterError::Sync`] carrying [`SyncError::Refused`] with
+    /// [`ChunkRefusal::Dormant`] for a `Starting` or `Stopping` run (which takes no
+    /// reap and no write), [`SyncError::Evidence`] when the observation states no
+    /// finalized watermark, [`SyncError::RecoveryEvidence`] when the retained
+    /// evidence does not prove the branch — in which case nothing was pruned — and
+    /// the fence, supersession, and database refusals [`Self::advance`] reports.
+    pub fn reap_idle(
+        &mut self,
+        observation: Observation,
+        now_ms: i64,
+    ) -> Result<IdleReapReport, WriterError> {
+        if self.driver.is_terminal() {
+            return Err(WriterError::Terminal {
+                lifecycle: self.driver.lifecycle(),
+            });
+        }
+        let lifecycle = self.driver.lifecycle();
+        if !self.driver.admits_unit() && lifecycle != Lifecycle::Paused {
+            return Err(WriterError::Sync(SyncError::Refused {
+                projection: self.projection.key(),
+                refusal: ChunkRefusal::Dormant { lifecycle },
+            }));
+        }
+        let Some(finalized) = observation.finalized() else {
+            return Err(WriterError::Sync(SyncError::Evidence(
+                EvidenceError::NotFinalized,
+            )));
+        };
+        let observed_finalized = observed_column(finalized)?;
+        let market_id = self.market_id;
+        let mut conn = self.db.lock();
+        let transaction = conn.transaction()?;
+        self.guard.reconcile()?;
+        let pruned =
+            prune_recovery_evidence(&transaction, market_id, finalized).map_err(SyncError::from)?;
+        let retained = retained_evidence(&transaction, market_id).map_err(SyncError::from)?;
+        let status = StatusUpdate {
+            observed_head: Some(observation.chain_head()),
+            observed_finalized: Some(observed_finalized),
+            evidence: Some(retained.usage()),
+            ..StatusUpdate::default()
+        };
+        RunRegistry::status_on(&transaction, &self.run, &status, now_ms)?;
+        transaction.commit()?;
+        drop(conn);
+        Ok(IdleReapReport::of(observation, finalized, pruned, retained))
     }
 
     /// Heartbeat the run without moving its lifecycle or its cursor: the idle

@@ -38,22 +38,25 @@ use rusqlite::{named_params, params, Connection, OptionalExtension};
 
 use super::StartingWriter;
 use crate::error::DbError;
+use crate::read_session::Observation;
 use crate::sync::backfill::{
     display_column, read_market_cursor, write_market_claim, AaveChunkApply, AavePreparationTx,
     BackfillCommitError, BackfillPreparationError, MarketCursor, PreparationWindow,
 };
+use crate::sync::continuous::prune::prune_recovery_evidence;
+use crate::sync::continuous::retained::retained_evidence;
 use crate::sync::continuous::{
     capture_market_checkpoint_over, BlockFrame, BranchCursor, CanonicalDeltaEncoding,
     CheckpointError, CheckpointMetadata, CheckpointRecord, ContinuousChunkEvidence,
-    ContinuousDriver, DeltaSequence, EvidenceError, ObservationRound, RoundOutcome, StopOutcome,
-    WriterError,
+    ContinuousDriver, DeltaSequence, EvidenceError, IdleReapReport, ObservationRound,
+    RetainedEvidence, RoundOutcome, StopOutcome, WriterError,
 };
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
 use crate::sync::fence::FenceIdentity;
 use crate::sync::identity::ProjectionId;
 use crate::sync::lifecycle::{ContinuousEligibility, CursorOrigin, StopReason};
 use crate::sync::registry::{
-    ContinuousObservation, EvidenceUsage, RunRecord, RunRegistry, StartedRun, StatusUpdate,
+    ContinuousObservation, RunRecord, RunRegistry, StartedRun, StatusUpdate,
 };
 
 #[cfg(test)]
@@ -205,6 +208,20 @@ impl<'db> ContinuousWriter<'db> {
         now_ms: i64,
     ) -> Result<RoundOutcome, WriterError> {
         self.inner.advance(round, now_ms)
+    }
+
+    /// Bound this market's recovery evidence by the finalized watermark a
+    /// completed observation reports, without a block commit.
+    ///
+    /// # Errors
+    ///
+    /// See [`StartingWriter::reap_idle`].
+    pub fn reap_idle(
+        &mut self,
+        observation: Observation,
+        now_ms: i64,
+    ) -> Result<IdleReapReport, WriterError> {
+        self.inner.reap_idle(observation, now_ms)
     }
 
     /// Heartbeat the run without moving its lifecycle, its cursor, or its
@@ -365,6 +382,7 @@ pub struct ContinuousCommittedChunk {
     cursor: MarketCursor,
     branch: BranchCursor,
     record: RunRecord,
+    retained: RetainedEvidence,
 }
 
 impl ContinuousCommittedChunk {
@@ -384,6 +402,13 @@ impl ContinuousCommittedChunk {
     #[must_use]
     pub const fn record(&self) -> &RunRecord {
         &self.record
+    }
+
+    /// The recovery evidence this market retains after the commit pruned it: the
+    /// rows and storage that survive, not the rows this chunk wrote.
+    #[must_use]
+    pub const fn retained(&self) -> RetainedEvidence {
+        self.retained
     }
 }
 
@@ -603,6 +628,7 @@ impl ContinuousChunkTx<'_, '_> {
             status,
             cursor: next_cursor,
             branch: next,
+            finalized,
         } = commit_state(writer, &evidence).map_err(BackfillCommitError::Sync)?;
         let projection = writer.projection().clone();
         let market_id = writer.market_id();
@@ -614,33 +640,7 @@ impl ContinuousChunkTx<'_, '_> {
         let transaction = conn
             .transaction()
             .map_err(|error| BackfillCommitError::Sync(SyncError::from(error)))?;
-        writer
-            .inner
-            .guard
-            .reconcile()
-            .map_err(BackfillCommitError::Sync)?;
-        let market = read_market_cursor(&transaction, &projection, market_id)
-            .map_err(BackfillCommitError::Sync)?;
-        if !states(&market, expected) {
-            return Err(BackfillCommitError::Sync(SyncError::cursor_moved(
-                &projection.key(),
-                market_claim,
-                market.claim(),
-            )));
-        }
-        let branch = read_branch_cursor(&transaction, market_id)
-            .map_err(BackfillCommitError::Sync)?
-            .ok_or_else(|| {
-                BackfillCommitError::Sync(refused(&projection, ChunkRefusal::BranchMissing))
-            })?;
-        if branch != expected {
-            return Err(BackfillCommitError::Sync(SyncError::cursor_moved(
-                &projection.key(),
-                mirror,
-                branch_claim(branch),
-            )));
-        }
-        RunRegistry::preflight_on(&transaction, writer.run(), &mirror)
+        prove_extends(&transaction, writer, expected, &market_claim, &mirror)
             .map_err(BackfillCommitError::Sync)?;
         let (output, capture) =
             apply(&ContinuousChunkApply::over(&transaction)).map_err(BackfillCommitError::Apply)?;
@@ -666,8 +666,10 @@ impl ContinuousChunkTx<'_, '_> {
             },
         )
         .map_err(BackfillCommitError::Sync)?;
+        let retained = bound_evidence(&transaction, market_id, finalized)
+            .map_err(BackfillCommitError::Sync)?;
         let status = StatusUpdate {
-            evidence: Some(evidence_usage(&evidence, checkpoint.as_ref())),
+            evidence: Some(retained.usage()),
             ..status
         };
         let records =
@@ -689,6 +691,7 @@ impl ContinuousChunkTx<'_, '_> {
                 cursor: next_cursor,
                 branch: next,
                 record,
+                retained,
             },
             output,
         ))
@@ -702,11 +705,13 @@ struct CommitState {
     status: StatusUpdate,
     cursor: MarketCursor,
     branch: BranchCursor,
+    finalized: u64,
 }
 
-/// The registry update — everything but the evidence usage, which needs the
-/// capture the apply returns — and the two cursors one chunk's evidence states,
-/// computed before the transaction opens so nothing after its commit can fail.
+/// The registry update — everything but the evidence usage, which is measured
+/// after the reaper draws its bound — and the two cursors one chunk's evidence
+/// states, computed before the transaction opens so nothing after its commit can
+/// fail.
 fn commit_state(
     writer: &ContinuousWriter<'_>,
     evidence: &ContinuousChunkEvidence,
@@ -741,6 +746,7 @@ fn commit_state(
         ),
         branch: next_branch(writer.market_id(), terminal)?,
         columns,
+        finalized,
     })
 }
 
@@ -942,6 +948,52 @@ fn write_branch(
     }
 }
 
+/// Prove the chunk still extends the position it was built on: the held fence,
+/// the numeric mirror, the branch cursor, and the registry mirror, read and
+/// compared under the open transaction before anything is written.
+fn prove_extends(
+    transaction: &Connection,
+    writer: &ContinuousWriter<'_>,
+    expected: BranchCursor,
+    market_claim: &CursorClaim,
+    mirror: &CursorClaim,
+) -> Result<(), SyncError> {
+    writer.inner.guard.reconcile()?;
+    let projection = writer.projection();
+    let market_id = writer.market_id();
+    let market = read_market_cursor(transaction, projection, market_id)?;
+    if !states(&market, expected) {
+        return Err(SyncError::cursor_moved(
+            &projection.key(),
+            market_claim.clone(),
+            market.claim(),
+        ));
+    }
+    let branch = read_branch_cursor(transaction, market_id)?
+        .ok_or_else(|| refused(projection, ChunkRefusal::BranchMissing))?;
+    if branch != expected {
+        return Err(SyncError::cursor_moved(
+            &projection.key(),
+            mirror.clone(),
+            branch_claim(branch),
+        ));
+    }
+    RunRegistry::preflight_on(transaction, writer.run(), mirror)
+}
+
+/// Bound the evidence this transaction wrote, then measure what survives: the
+/// reaper prunes to the recovery base the observed watermark selects, and the
+/// measurement describes the rows that remain, all inside the caller's
+/// transaction so a refusal anywhere rolls the bound back with the block.
+fn bound_evidence(
+    transaction: &Connection,
+    market_id: i64,
+    finalized: u64,
+) -> Result<RetainedEvidence, SyncError> {
+    prune_recovery_evidence(transaction, market_id, finalized).map_err(SyncError::from)?;
+    retained_evidence(transaction, market_id).map_err(SyncError::from)
+}
+
 /// The checkpoint a capturing apply returned, proved to anchor this frame's
 /// terminal block in this market.
 ///
@@ -973,38 +1025,6 @@ fn captured(
         }));
     }
     Ok(Some(record))
-}
-
-/// What one chunk's evidence rows cost, as the run's registry mirror states it:
-/// the frame, its deltas, and the checkpoint the commit writes, and the versioned
-/// bytes those rows store.
-fn evidence_usage(
-    evidence: &ContinuousChunkEvidence,
-    checkpoint: Option<&CheckpointRecord>,
-) -> EvidenceUsage {
-    let deltas = evidence.deltas();
-    let rows =
-        1 + i64::try_from(deltas.len()).unwrap_or(i64::MAX) + i64::from(checkpoint.is_some());
-    let bytes = deltas
-        .iter()
-        .map(|delta| delta.encoding_version().len() + delta.delta_encoding().len())
-        .sum::<usize>()
-        + checkpoint.map_or(0, |record| {
-            record.metadata().encoding_version().len() + record.payload().len()
-        });
-    EvidenceUsage {
-        rows: Some(rows),
-        bytes: Some(i64::try_from(bytes).unwrap_or(i64::MAX)),
-        checkpoint: checkpoint.map(checkpoint_identity),
-    }
-}
-
-fn checkpoint_identity(record: &CheckpointRecord) -> String {
-    format!(
-        "{}:{}",
-        record.metadata().height(),
-        alloy::hex::encode_prefixed(record.metadata().hash())
-    )
 }
 
 fn finalized_column(finalized: u64) -> Result<i64, SyncError> {

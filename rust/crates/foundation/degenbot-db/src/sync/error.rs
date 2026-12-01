@@ -2,7 +2,7 @@ use alloy::primitives::B256;
 use thiserror::Error;
 
 use crate::error::DbError;
-use crate::sync::continuous::EvidenceError;
+use crate::sync::continuous::{EvidenceError, PruneError};
 use crate::sync::lifecycle::{
     CursorOrigin, DeclaredClear, Lifecycle, PendingAction, StopReason, TerminalDisposition,
 };
@@ -350,6 +350,12 @@ pub enum SyncError {
     #[error(transparent)]
     Evidence(#[from] EvidenceError),
 
+    /// The recovery evidence a commit or an idle reap must bound no longer proves
+    /// the market's branch, so nothing was pruned, appended, or mirrored: the
+    /// caller's transaction rolls the whole write back with this refusal.
+    #[error(transparent)]
+    RecoveryEvidence(Box<PruneError>),
+
     /// A stored vocabulary value is not one this binary knows.
     #[error("{field} has an unknown value {value:?}")]
     Unknown {
@@ -441,5 +447,14 @@ impl SyncError {
 impl From<rusqlite::Error> for SyncError {
     fn from(error: rusqlite::Error) -> Self {
         Self::Db(DbError::Sqlite(error))
+    }
+}
+
+impl From<PruneError> for SyncError {
+    fn from(error: PruneError) -> Self {
+        match error {
+            PruneError::Sync(error) => error,
+            error => Self::RecoveryEvidence(Box::new(error)),
+        }
     }
 }

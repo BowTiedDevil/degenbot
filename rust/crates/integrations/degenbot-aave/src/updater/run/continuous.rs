@@ -37,7 +37,8 @@ use degenbot_db::read_session::Observation;
 use degenbot_db::sync::{
     BlockFrame, BranchCursor, CanonicalDeltaEncoding, CanonicalRound, CatchUpWriter,
     CheckpointMetadata, CheckpointRecord, ContinuousChunkEvidence, ContinuousWriter,
-    ObservationRound, StartedRun, StopReason, AAVE_MARKET_CHECKPOINT_VERSION,
+    IdleReapReport, ObservationRound, RetainedEvidence, StartedRun, StopReason,
+    AAVE_MARKET_CHECKPOINT_VERSION,
 };
 use degenbot_db::{AaveUpdaterDb, DbError};
 use degenbot_rpc::chain_evidence::ChainEvidenceError;
@@ -163,6 +164,8 @@ pub struct ContinuousBlockReport {
     /// The block's own per-chunk numbers, as reported to the sink: an empty block
     /// states zero deltas and its exact range end.
     pub progress: AaveChunkProgress,
+    /// The recovery evidence the market retains after the commit pruned it.
+    pub retained: RetainedEvidence,
 }
 
 impl ContinuousBlockReport {
@@ -460,7 +463,27 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
             cursor: committed.branch(),
             checkpoint,
             progress: chunk_progress,
+            retained: committed.retained(),
         })
+    }
+
+    /// Bound this run's recovery evidence by the finalized watermark a completed
+    /// observation reports, with no block: the writer's one fenced transaction
+    /// prunes to the recovery base, measures what survives, and writes the run's
+    /// observation, watermark, evidence usage, and heartbeat together.
+    ///
+    /// The engine adds nothing to the writer's transaction beyond its own clock, and
+    /// it takes no RPC and moves neither the branch cursor nor the observed block
+    /// span, so a caught-up or paused run can reap while finality advances. A run
+    /// whose lifecycle is `Starting` or `Stopping` admits no reap: the block commit
+    /// is what establishes the lifecycle the reaper needs.
+    ///
+    /// # Errors
+    ///
+    /// See [`ContinuousWriter::reap_idle`].
+    pub fn reap_idle(&mut self, observation: Observation) -> Result<IdleReapReport, RunError> {
+        let now_ms = self.now();
+        Ok(self.writer.reap_idle(observation, now_ms)?)
     }
 
     /// End this run at its block boundary: request the stop, record the terminal

@@ -52,20 +52,24 @@ mod checkpoint;
 mod coverage;
 mod evidence;
 mod prune;
+mod retained;
 #[cfg(test)]
 mod tests;
 mod writer;
 
 pub(crate) use checkpoint::capture_market_checkpoint_over;
 pub use checkpoint::{CheckpointError, CheckpointTable, AAVE_MARKET_CHECKPOINT_VERSION};
+pub use coverage::CoverageError;
 pub use evidence::{
     BlockFrame, BranchCursor, CanonicalDeltaEncoding, CheckpointMetadata, CheckpointRecord,
     ContinuousChunkEvidence, DeltaSequence, EvidenceError,
 };
+pub use prune::PruneError;
+pub use retained::RetainedEvidence;
 pub use writer::{
     BaselineError, BaselineRefusal, CatchUpWriter, ContinuousChunkApply, ContinuousChunkTx,
-    ContinuousCommittedChunk, ContinuousWriter, ResumeVerdict, StartingWriter, StartupError,
-    StartupObservation, StartupOutcome, StartupRefusal, WriterError,
+    ContinuousCommittedChunk, ContinuousWriter, IdleReapReport, ResumeVerdict, StartingWriter,
+    StartupError, StartupObservation, StartupOutcome, StartupRefusal, WriterError,
 };
 
 /// How long a paused run waits before it retries its observation round: one

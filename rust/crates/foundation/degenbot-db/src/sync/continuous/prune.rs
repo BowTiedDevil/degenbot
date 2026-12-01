@@ -24,14 +24,6 @@
 //! No statement here is a transaction boundary, an RPC, or a global anchor
 //! rewrite: the identities are inline, and the surrounding transaction is the
 //! caller's to commit or roll back.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the per-commit reaper invocation is M2.4b's wiring"
-    )
-)]
-
 use rusqlite::{named_params, params, Connection, OptionalExtension};
 use thiserror::Error;
 
@@ -63,16 +55,6 @@ WHERE market_id = :market \
   AND NOT (block_number = :base_height AND block_hash = :base_hash) \
   AND NOT (block_number = :newest_height AND block_hash = :newest_hash)";
 
-const RETAINED_FRAMES: &str = "SELECT COUNT(*) FROM aave_v3_continuous_frames WHERE market_id = ?1";
-
-const RETAINED_DELTAS: &str = "\
-SELECT COUNT(*), COALESCE(SUM(length(encoding_version) + length(delta_encoding)), 0) \
-FROM aave_v3_continuous_deltas WHERE market_id = ?1";
-
-const RETAINED_CHECKPOINT_BYTES: &str = "\
-SELECT COALESCE(SUM(length(encoding_version) + length(checkpoint_payload)), 0) \
-FROM aave_v3_continuous_checkpoints WHERE market_id = ?1";
-
 const RETAINED_CHECKPOINTS: &str = "\
 SELECT block_number, block_hash FROM aave_v3_continuous_checkpoints \
 WHERE market_id = ?1 ORDER BY block_number DESC, block_hash ASC";
@@ -89,7 +71,7 @@ LIMIT 1";
 
 /// Why a prune did not bound a market's evidence.
 #[derive(Debug, Error)]
-pub(crate) enum PruneError {
+pub enum PruneError {
     /// The retained evidence did not cover the branch, so nothing was deleted.
     #[error(transparent)]
     Coverage(#[from] CoverageError),
@@ -104,7 +86,7 @@ pub(crate) enum PruneError {
 
 /// Why the evidence a prune left behind is not the evidence a recovery base needs.
 #[derive(Debug, Error)]
-pub(crate) enum RetainedDefect {
+pub enum RetainedDefect {
     /// The pruned chain no longer proves the branch from the retained base.
     #[error("the pruned evidence no longer proves the branch: {0}")]
     Coverage(CoverageError),
@@ -153,8 +135,9 @@ pub(crate) enum PruneOutcome {
     Pruned(PruneReport),
 }
 
-/// One committed prune's account: the identities it retained and the rows it
-/// removed, so a caller can report and account for the bound it just applied.
+/// One prune's account: the identities it retained and the rows it removed. What
+/// survives is measured, never restated here: the retained-evidence measurement
+/// owns that accounting, so a payload sum can never stand in for storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PruneReport {
     base: CheckpointAnchor,
@@ -162,9 +145,6 @@ pub(crate) struct PruneReport {
     removed_checkpoints: u64,
     removed_frames: u64,
     removed_deltas: u64,
-    retained_frames: u64,
-    retained_deltas: u64,
-    retained_bytes: u64,
 }
 
 impl PruneReport {
@@ -172,13 +152,6 @@ impl PruneReport {
     #[must_use]
     pub(crate) const fn base(self) -> CheckpointAnchor {
         self.base
-    }
-
-    /// The newest overall checkpoint the prune retained, which is the base itself
-    /// when no newer checkpoint exists.
-    #[must_use]
-    pub(crate) const fn newest(self) -> CheckpointAnchor {
-        self.newest
     }
 
     /// The checkpoint rows the prune removed.
@@ -197,24 +170,6 @@ impl PruneReport {
     #[must_use]
     pub(crate) const fn removed_deltas(self) -> u64 {
         self.removed_deltas
-    }
-
-    /// The frame rows the prune kept.
-    #[must_use]
-    pub(crate) const fn retained_frames(self) -> u64 {
-        self.retained_frames
-    }
-
-    /// The delta rows the prune kept.
-    #[must_use]
-    pub(crate) const fn retained_deltas(self) -> u64 {
-        self.retained_deltas
-    }
-
-    /// The stored payload bytes the retained deltas and checkpoints hold.
-    #[must_use]
-    pub(crate) const fn retained_bytes(self) -> u64 {
-        self.retained_bytes
     }
 }
 
@@ -282,18 +237,12 @@ pub(crate) fn prune_recovery_evidence(
         },
     )?;
     validate_retained(connection, market_id, branch, base, newest)?;
-    let retained_frames = count(connection, market_id, RETAINED_FRAMES)?;
-    let (retained_deltas, delta_bytes) = pair(connection, market_id, RETAINED_DELTAS)?;
-    let checkpoint_bytes = count(connection, market_id, RETAINED_CHECKPOINT_BYTES)?;
     Ok(PruneOutcome::Pruned(PruneReport {
         base,
         newest,
         removed_checkpoints,
         removed_frames,
         removed_deltas,
-        retained_frames: unsigned(retained_frames),
-        retained_deltas: unsigned(retained_deltas),
-        retained_bytes: unsigned(delta_bytes).saturating_add(unsigned(checkpoint_bytes)),
     }))
 }
 
@@ -405,24 +354,4 @@ fn remove(
 ) -> Result<u64, PruneError> {
     let removed = connection.execute(query, args).map_err(SyncError::from)?;
     Ok(u64::try_from(removed).unwrap_or(u64::MAX))
-}
-
-fn count(connection: &Connection, market_id: i64, query: &str) -> Result<i64, PruneError> {
-    connection
-        .query_row(query, params![market_id], |row| row.get(0))
-        .map_err(SyncError::from)
-        .map_err(PruneError::from)
-}
-
-fn pair(connection: &Connection, market_id: i64, query: &str) -> Result<(i64, i64), PruneError> {
-    connection
-        .query_row(query, params![market_id], |row| {
-            Ok((row.get(0)?, row.get(1)?))
-        })
-        .map_err(SyncError::from)
-        .map_err(PruneError::from)
-}
-
-fn unsigned(value: i64) -> u64 {
-    value.cast_unsigned()
 }

@@ -55,7 +55,7 @@ const DELTA_SEQUENCES: &str = "SELECT delta_sequence FROM aave_v3_continuous_del
 
 /// Why the retained evidence does not cover a market's branch cursor.
 #[derive(Debug, Error)]
-pub(crate) enum CoverageError {
+pub enum CoverageError {
     /// No checkpoint at or below the cursor is retained, so the branch has no
     /// recovery base.
     #[error("market {market} retains no checkpoint at or below block {height}")]

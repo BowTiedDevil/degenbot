@@ -1,5 +1,7 @@
 #![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod reap;
+
 use std::path::{Path, PathBuf};
 
 use alloy::primitives::{B256, U256};

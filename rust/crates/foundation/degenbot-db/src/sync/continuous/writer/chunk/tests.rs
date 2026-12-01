@@ -2,6 +2,7 @@
 
 mod capture;
 mod prepare;
+mod reap;
 
 use std::cell::Cell;
 use std::fmt::Write as _;
@@ -15,6 +16,7 @@ use tempfile::TempDir;
 use crate::aave_updater::AaveUpdaterDb;
 use crate::read_session::Observation;
 use crate::sync::backfill::{write_market_claim, BackfillCommitError};
+use crate::sync::continuous::retained::retained_evidence;
 use crate::sync::continuous::{
     BlockFrame, BranchCursor, CanonicalDeltaEncoding, CanonicalRound, CheckpointMetadata,
     CheckpointRecord, ContinuousChunkEvidence, ContinuousWriter, EvidenceError, ObservationRound,
@@ -464,7 +466,16 @@ fn a_mixed_delta_frame_commits_its_frame_deltas_and_both_mirrors() {
         Some(4),
         "one frame plus three deltas"
     );
-    assert_eq!(persisted.evidence.bytes, Some(22));
+    let retained = retained_evidence(&row(&db), MARKET).unwrap();
+    assert_eq!(
+        persisted.evidence.bytes,
+        Some(i64::try_from(retained.bytes()).unwrap()),
+        "the mirror states the retained storage measurement, not the payload the chunk wrote"
+    );
+    assert!(
+        retained.bytes() > 22,
+        "storage counts the tables' pages and their indexes, never a payload sum"
+    );
     assert_eq!(persisted.evidence.checkpoint, None);
     assert_eq!(persisted.heartbeat_at_ms, Some(5_000));
     assert_eq!(
