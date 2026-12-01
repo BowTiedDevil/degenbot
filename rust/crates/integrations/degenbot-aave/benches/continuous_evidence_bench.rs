@@ -782,6 +782,13 @@ fn run_continuous_arm(
                 paused_at = Some(number);
                 break;
             }
+            ContinuousBlockOutcome::RecoveryDue(discontinuity) => {
+                return Err(format!(
+                    "the measurement arm saw a branch discontinuity at block {number}: \
+                     {discontinuity:?}"
+                )
+                .into())
+            }
         }
     }
     let files_after = Files::of(path);
@@ -1073,6 +1080,13 @@ fn run_reference_pass(
                 return Err(format!(
                     "the canonical reference pass paused on evidence pressure at block {number}: \
                      {pressure:?}"
+                )
+                .into())
+            }
+            ContinuousBlockOutcome::RecoveryDue(discontinuity) => {
+                return Err(format!(
+                    "the canonical reference pass saw a branch discontinuity at block {number}: \
+                     {discontinuity:?}"
                 )
                 .into())
             }

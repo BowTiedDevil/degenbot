@@ -258,7 +258,7 @@ pub use sync::{
     RefusedRequest, ResetRequired, RetainedFrame, RoundOutcome, RoundRefusal, RunId, RunOutcome,
     RunRecord, RunRegistry, RunStart, SegmentError, StartedRun, StatusUpdate, StopOutcome,
     StopReason, SyncError, TerminalDisposition, WriterEpoch, AAVE_MARKET_CHECKPOINT_VERSION,
-    FINALIZED_UNSUPPORTED_STRIKES, RETRY_DELAY_MS,
+    FINALIZED_UNSUPPORTED_STRIKES, OBSERVATION_UNAVAILABLE_STRIKES, RETRY_DELAY_MS,
 };
 #[cfg(any(test, feature = "writer"))]
 pub use sync::{UpdaterClear, UpdaterClearError};

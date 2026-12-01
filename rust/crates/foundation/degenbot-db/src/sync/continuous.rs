@@ -33,11 +33,20 @@
 //! mirror, and the run status, so no reader sees a block's evidence without the
 //! position that evidence proves.
 //!
-//! Two rules pin the outcomes. A canonical round places the run by lag against
-//! [`LAG_THRESHOLD_BLOCKS`]; every round that is not finalized-unsupported
-//! clears the strike count, so only immediately consecutive finalized-unsupported
-//! rounds accumulate and the third exits through `Stopping` to `Stopped` with
-//! [`StopReason::FinalizedUnsupported`]. A retryable failure pauses the run for
+//! Two bounded failure budgets pin the outcomes (ADR-111 D8). A canonical
+//! round places the run by lag against [`LAG_THRESHOLD_BLOCKS`]. The finalized-null
+//! budget counts immediately consecutive finalized-unsupported rounds and the
+//! third exits through `Stopping` to `Stopped` with
+//! [`StopReason::FinalizedUnsupported`]; the observation-unavailable budget does
+//! the same for spent provider rounds and exits with
+//! [`StopReason::ObservationExhausted`]. The reset matrix is exact: a canonical
+//! round, a noncanonical round, and a pressure pause zero BOTH counters; an
+//! unavailable round increments the unavailable counter and zeroes the
+//! finalized-null counter; a finalized-unsupported round increments the
+//! finalized-null counter and leaves the unavailable counter unchanged. Only
+//! immediately consecutive strikes accumulate, and an alternating failure
+//! schedule cannot reset both budgets indefinitely: whichever class reaches its
+//! third strike first ends the run. A retryable failure pauses the run for
 //! exactly [`RETRY_DELAY_MS`], one fixed delay rather than a backoff.
 
 use thiserror::Error;
@@ -93,6 +102,12 @@ pub const RETRY_DELAY_MS: i64 = 30_000;
 /// How many consecutive finalized-unsupported rounds prove that the chain cannot
 /// serve the finalized observation continuous sync needs.
 pub const FINALIZED_UNSUPPORTED_STRIKES: u32 = 3;
+
+/// How many consecutive spent observation rounds prove that the provider cannot
+/// serve the observation continuous sync needs. Rounds one and two pause for
+/// [`RETRY_DELAY_MS`]; the third stops the run with
+/// [`StopReason::ObservationExhausted`].
+pub const OBSERVATION_UNAVAILABLE_STRIKES: u32 = 3;
 
 /// One canonical observation round: the latest observation succeeded, the
 /// observed branch is the run's own, and the provider reported a finalized
@@ -183,7 +198,10 @@ pub enum ObservationRound {
     /// The latest observation succeeded, but the finalized read came back null or
     /// in a shape the provider does not support.
     FinalizedUnsupported,
-    /// The caller's provider attempt budget is spent.
+    /// The caller's provider attempt budget is spent. One round is one strike
+    /// against [`OBSERVATION_UNAVAILABLE_STRIKES`], and it zeroes the
+    /// finalized-null counter: one class's retry never buys the other class a
+    /// fresh budget.
     Unavailable,
 }
 
@@ -312,6 +330,7 @@ pub struct ContinuousDriver {
     lifecycle: Lifecycle,
     stopping: Option<StopReason>,
     finalized_unsupported: u32,
+    observation_unavailable: u32,
 }
 
 impl ContinuousDriver {
@@ -323,6 +342,7 @@ impl ContinuousDriver {
             lifecycle: Lifecycle::Starting,
             stopping: None,
             finalized_unsupported: 0,
+            observation_unavailable: 0,
         }
     }
 
@@ -348,6 +368,12 @@ impl ContinuousDriver {
     #[must_use]
     pub const fn finalized_unsupported_strikes(&self) -> u32 {
         self.finalized_unsupported
+    }
+
+    /// The consecutive spent observation rounds the run has seen.
+    #[must_use]
+    pub const fn observation_unavailable_strikes(&self) -> u32 {
+        self.observation_unavailable
     }
 
     /// Whether the run may start a new unit: only the three working states do.
@@ -382,17 +408,11 @@ impl ContinuousDriver {
             ObservationRound::Canonical(round) => self.canonical_round(&round),
             ObservationRound::Noncanonical => {
                 self.move_to(Lifecycle::Recovering)?;
-                self.finalized_unsupported = 0;
+                self.clear_strikes();
                 Ok(RoundOutcome::Continuing(self.lifecycle))
             }
             ObservationRound::FinalizedUnsupported => self.finalized_unsupported_round(),
-            ObservationRound::Unavailable => {
-                self.move_to(Lifecycle::Paused)?;
-                self.finalized_unsupported = 0;
-                Ok(RoundOutcome::Paused {
-                    retry_delay_ms: RETRY_DELAY_MS,
-                })
-            }
+            ObservationRound::Unavailable => self.observation_unavailable_round(),
         }
     }
 
@@ -420,11 +440,11 @@ impl ContinuousDriver {
     /// admits one.
     ///
     /// Unlike a retryable round this is not a failure of observation, so it
-    /// carries no retry delay, accumulates no finalized-unsupported strike, and
-    /// names no [`StopReason`]: the caller owns the wait and the watermark that
-    /// ends it. A successful canonical observation is what the pressure rests on,
-    /// so the strike count it clears is cleared for the same reason a canonical
-    /// round clears it.
+    /// carries no retry delay, accumulates no strike, and names no
+    /// [`StopReason`]: the caller owns the wait and the watermark that ends it. A
+    /// successful canonical observation is what the pressure rests on, so both
+    /// strike counts are cleared here for the same reason a canonical round
+    /// clears them.
     ///
     /// # Errors
     ///
@@ -438,7 +458,7 @@ impl ContinuousDriver {
             });
         }
         let lifecycle = self.move_to(Lifecycle::Paused)?;
-        self.finalized_unsupported = 0;
+        self.clear_strikes();
         Ok(lifecycle)
     }
 
@@ -475,7 +495,7 @@ impl ContinuousDriver {
 
     fn canonical_round(&mut self, round: &CanonicalRound) -> Result<RoundOutcome, DriverError> {
         self.move_to(self.canonical_target(round))?;
-        self.finalized_unsupported = 0;
+        self.clear_strikes();
         Ok(RoundOutcome::Continuing(self.lifecycle))
     }
 
@@ -488,6 +508,9 @@ impl ContinuousDriver {
         }
     }
 
+    /// One finalized-unsupported round against the finalized-null budget: the
+    /// observation-unavailable counter is left exactly as it was, so a chain
+    /// that cannot serve finality cannot launder away spent observation rounds.
     fn finalized_unsupported_round(&mut self) -> Result<RoundOutcome, DriverError> {
         let strikes = self.finalized_unsupported.saturating_add(1);
         if strikes < FINALIZED_UNSUPPORTED_STRIKES {
@@ -501,6 +524,34 @@ impl ContinuousDriver {
         self.finalized_unsupported = strikes;
         self.stopping = Some(StopReason::FinalizedUnsupported);
         Ok(self.finish()?.into_round())
+    }
+
+    /// One spent observation round against the observation-unavailable budget:
+    /// the finalized-null counter is zeroed, so an alternating failure schedule
+    /// terminates at the third spent round rather than resetting both budgets
+    /// forever.
+    fn observation_unavailable_round(&mut self) -> Result<RoundOutcome, DriverError> {
+        let strikes = self.observation_unavailable.saturating_add(1);
+        if strikes < OBSERVATION_UNAVAILABLE_STRIKES {
+            self.move_to(Lifecycle::Paused)?;
+            self.observation_unavailable = strikes;
+            self.finalized_unsupported = 0;
+            return Ok(RoundOutcome::Paused {
+                retry_delay_ms: RETRY_DELAY_MS,
+            });
+        }
+        self.move_to(Lifecycle::Stopping)?;
+        self.observation_unavailable = strikes;
+        self.finalized_unsupported = 0;
+        self.stopping = Some(StopReason::ObservationExhausted);
+        Ok(self.finish()?.into_round())
+    }
+
+    /// Both budgets rest: the proof that the run is on its own chain and can
+    /// observe it is one fact, so it clears both strike counts together.
+    fn clear_strikes(&mut self) {
+        self.finalized_unsupported = 0;
+        self.observation_unavailable = 0;
     }
 
     /// Move to `target`, or stay put when the round names the state the run

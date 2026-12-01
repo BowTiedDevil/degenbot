@@ -20,8 +20,13 @@ The Aave CLI provides commands for managing Aave V3 markets and updating positio
 Milestone-one updater durability is **accepted** (ADR-111/ADR-112): `aave update` runs the
 forward-only backfill, a run that needs a reset exits `69` naming it, and `degenbot aave reset` is
 that run's declared clear — it writes the acknowledgement with the purge and the next `aave update`
-is admitted. Continuous Aave sync (`degenbot aave sync`, milestone two) is **unimplemented**; no
-command here starts one. Evidence map: [updater-durability-acceptance](../updater-durability-acceptance.md).
+is admitted. Continuous Aave sync (`degenbot aave sync`) is the foreground console over the reusable
+`ContinuousSyncRunner` (ADR-111 D5-D8): its observation rounds are bounded — a provider that stops
+answering, or a head whose finalized read came back null, pauses the run twice for the fixed retry
+delay and stops it on the third consecutive strike (`ObservationExhausted`, retryable /
+`FinalizedUnsupported`), while one canonical round resets both budgets. Its flags and recovery
+behavior are on the [Rust CLI page](../rust-cli.md). Evidence map:
+[updater-durability-acceptance](../updater-durability-acceptance.md).
 
 ## Background: Aave V3 Architecture
 

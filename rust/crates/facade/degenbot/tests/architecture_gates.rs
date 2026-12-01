@@ -857,12 +857,15 @@ fn the_position_seam_adds_no_lending_edge_to_the_engine_or_the_core() {
             offenders.push(format!("{crate_dir} -> {forbidden}"));
         }
     }
-    // And the other direction: the lending integration may not reach the engine.
+    // And the other direction: the lending integration may not reach the engine
+    // or the strategy plane.
     let aave_manifest = workspace_root().join("crates/integrations/degenbot-aave/Cargo.toml");
     let aave_read_error = format!("read {}", aave_manifest.display());
     let aave_text = std::fs::read_to_string(&aave_manifest).expect(&aave_read_error);
-    if aave_text.contains("degenbot-bot") {
-        offenders.push(String::from("degenbot-aave -> degenbot-bot"));
+    for forbidden in ["degenbot-bot", "degenbot-strategy"] {
+        if aave_text.contains(forbidden) {
+            offenders.push(format!("degenbot-aave -> {forbidden}"));
+        }
     }
     assert!(
         offenders.is_empty(),

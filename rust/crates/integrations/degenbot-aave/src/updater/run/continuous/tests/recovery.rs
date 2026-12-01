@@ -225,12 +225,12 @@ fn a_reorg_between_the_check_and_the_next_anchor_recovers_under_a_fresh_pass() {
 
     fixture.chain.clone().reorg(BASE + 3).head(BASE + 4, BASE);
     let observation = fixture.observation();
-    let error = get_runtime()
+    let outcome = get_runtime()
         .block_on(engine.process_block(fixture.anchor(BASE + 4), observation))
-        .expect_err("the candidate does not extend the branch the run holds");
+        .expect("a discontinuity is an outcome, not an error");
     assert!(
-        matches!(error, RunError::BranchDiscontinuity { .. }),
-        "a parent/branch discontinuity is its own typed refusal: {error}"
+        outcome.is_recovery_due(),
+        "a parent/branch discontinuity hands the run back for recovery: {outcome:?}"
     );
     assert_eq!(
         fixture.branch(),

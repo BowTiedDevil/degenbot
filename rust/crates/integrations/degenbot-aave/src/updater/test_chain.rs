@@ -126,6 +126,9 @@ struct ChainState {
     /// The one height whose identity is stated by the caller rather than
     /// synthesized: a stored production anchor the window splices onto.
     anchor_identity: Option<(u64, B256)>,
+    /// The one height whose header names a caller-stated parent instead of the
+    /// synthesized linkage: a candidate's branch discontinuity.
+    discontinuity: Option<(u64, B256)>,
     /// Every method whose requests answer a transport-class refusal.
     failed: std::collections::BTreeSet<String>,
     /// The logs `eth_getLogs` answers, filtered to the requested range.
@@ -157,6 +160,7 @@ impl ScriptedChain {
                 served_hashes: [HEAD_HASH, HEAD_PARENT].into_iter().collect(),
                 reorg_from: None,
                 anchor_identity: None,
+                discontinuity: None,
                 failed: std::collections::BTreeSet::new(),
                 logs: Vec::new(),
                 receipts: BTreeMap::new(),
@@ -216,6 +220,21 @@ impl ScriptedChain {
     /// terminal anchors resolve to the stored hash and the window builds on it.
     pub fn anchored_at(self, height: u64, hash: B256) -> Self {
         self.state.lock().unwrap().anchor_identity = Some((height, hash));
+        self
+    }
+
+    /// Serve `number`'s header naming exactly `parent` as its parent hash: the
+    /// one-height linkage break a candidate's branch discontinuity is made of,
+    /// cleared again by [`Self::linked_headers`].
+    pub fn discontinuity(self, number: u64, parent: B256) -> Self {
+        self.state.lock().unwrap().discontinuity = Some((number, parent));
+        self
+    }
+
+    /// Return the window to one linked synthesized identity per height, after a
+    /// scripted discontinuity has done its work.
+    pub fn linked_headers(self) -> Self {
+        self.state.lock().unwrap().discontinuity = None;
         self
     }
 
@@ -406,6 +425,11 @@ fn header_at(state: &ChainState, number: u64) -> Option<(B256, B256)> {
                 (_, Some(fork)) if number >= fork => replacement_hash(number),
                 _ => B256::from(alloy::primitives::U256::from(number)),
             };
+            if let Some((height, parent)) = state.discontinuity {
+                if other == height {
+                    return Some((identity(other), parent));
+                }
+            }
             Some((identity(other), identity(other.saturating_sub(1))))
         }
     }

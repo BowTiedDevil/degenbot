@@ -37,6 +37,10 @@ rusqlite = { version = "^0.43" }
 # beside the module they serve, never in a shipped build.
 serde_json = { version = "^1", optional = true }
 thiserror = { version = "^2.0" }
+# The runner's cancel-bounded wait slices: the same timer dependency the
+# degenbot-rpc retry sleeps ride, so a paused observation round yields the
+# shared runtime instead of parking one of its workers.
+tokio = { version = "^1.54", features = ["time"] }
 tower = { version = "^0.5", default-features = false, optional = true }
 tracing = { version = "^0.1" }
 

@@ -7,7 +7,7 @@
 use crate::read_session::Observation;
 use crate::sync::continuous::{
     CanonicalRound, ContinuousDriver, DriverError, ObservationRound, RoundOutcome, RoundRefusal,
-    StopOutcome, RETRY_DELAY_MS,
+    StopOutcome, FINALIZED_UNSUPPORTED_STRIKES, OBSERVATION_UNAVAILABLE_STRIKES, RETRY_DELAY_MS,
 };
 use crate::sync::{Lifecycle, RunId, StopReason, TerminalDisposition};
 
@@ -660,5 +660,195 @@ fn canonical_round_requires_finality_and_a_chain_height() {
     assert_eq!(
         CanonicalRound::new(Observation::finalized_at(NOW_MS, HEAD, FINALIZED), -1),
         Err(RoundRefusal::CursorNotHeight { cursor: -1 })
+    );
+}
+
+#[test]
+fn finalized_null_strikes_pause_resume_and_stop_in_both_states() {
+    for mut driver in [at_catching_up(), at_following()] {
+        for strike in 1..=2 {
+            assert_eq!(
+                driver
+                    .advance(ObservationRound::FinalizedUnsupported)
+                    .unwrap(),
+                RoundOutcome::Paused {
+                    retry_delay_ms: RETRY_DELAY_MS
+                },
+                "finalized-null strike {strike} pauses for the fixed delay"
+            );
+            assert_eq!(driver.finalized_unsupported_strikes(), strike);
+        }
+        assert_eq!(
+            driver.advance(canonical_at(HEAD, HEAD - 3)).unwrap(),
+            RoundOutcome::Continuing(Lifecycle::CatchingUp),
+            "a canonical round resumes the run by its lag"
+        );
+        assert_eq!(driver.finalized_unsupported_strikes(), 0);
+        assert_eq!(driver.observation_unavailable_strikes(), 0);
+
+        for _ in 0..FINALIZED_UNSUPPORTED_STRIKES - 1 {
+            driver
+                .advance(ObservationRound::FinalizedUnsupported)
+                .unwrap();
+        }
+        let stop = stopped(
+            driver
+                .advance(ObservationRound::FinalizedUnsupported)
+                .unwrap(),
+        );
+        assert_eq!(stop.reason(), StopReason::FinalizedUnsupported);
+        assert_eq!(stop.lifecycle(), Lifecycle::Stopped);
+        assert_eq!(driver.lifecycle(), Lifecycle::Stopped);
+    }
+}
+
+#[test]
+fn unavailable_rounds_pause_twice_and_stop_on_the_third_consecutive_strike() {
+    let mut driver = at_catching_up();
+    let run_id = driver.run_id();
+    for strike in 1..=2 {
+        assert_eq!(
+            driver.advance(ObservationRound::Unavailable).unwrap(),
+            RoundOutcome::Paused {
+                retry_delay_ms: RETRY_DELAY_MS
+            }
+        );
+        assert_eq!(driver.observation_unavailable_strikes(), strike);
+        assert_eq!(driver.lifecycle(), Lifecycle::Paused);
+        assert!(!driver.is_terminal());
+    }
+
+    let stop = stopped(driver.advance(ObservationRound::Unavailable).unwrap());
+    assert_eq!(stop.reason(), StopReason::ObservationExhausted);
+    assert_eq!(stop.disposition(), TerminalDisposition::Retryable);
+    assert_eq!(stop.lifecycle(), Lifecycle::Stopped);
+    assert_eq!(driver.lifecycle(), Lifecycle::Stopped);
+    assert!(driver.is_terminal());
+    assert_eq!(
+        driver.observation_unavailable_strikes(),
+        OBSERVATION_UNAVAILABLE_STRIKES
+    );
+    assert_eq!(driver.run_id(), run_id, "one run, one terminal record");
+}
+
+#[test]
+fn the_strike_matrix_resets_the_two_budgets_exactly() {
+    let mut driver = at_following();
+    driver.advance(ObservationRound::Unavailable).unwrap();
+    driver.advance(ObservationRound::Unavailable).unwrap();
+    driver
+        .advance(ObservationRound::FinalizedUnsupported)
+        .unwrap();
+    assert_eq!(driver.finalized_unsupported_strikes(), 1);
+    assert_eq!(
+        driver.observation_unavailable_strikes(),
+        2,
+        "a finalized-null round leaves the unavailable budget exactly where it was"
+    );
+
+    driver.pause_for_pressure().unwrap();
+    assert_eq!(driver.finalized_unsupported_strikes(), 0);
+    assert_eq!(driver.observation_unavailable_strikes(), 0);
+
+    driver.advance(ObservationRound::Unavailable).unwrap();
+    driver
+        .advance(ObservationRound::FinalizedUnsupported)
+        .unwrap();
+    driver
+        .advance(ObservationRound::FinalizedUnsupported)
+        .unwrap();
+    assert_eq!(driver.finalized_unsupported_strikes(), 2);
+    assert_eq!(driver.observation_unavailable_strikes(), 1);
+    driver.advance(canonical_at(HEAD, HEAD - 2)).unwrap();
+    assert_eq!(driver.finalized_unsupported_strikes(), 0);
+    assert_eq!(driver.observation_unavailable_strikes(), 0);
+
+    driver.advance(ObservationRound::Unavailable).unwrap();
+    driver.advance(ObservationRound::Noncanonical).unwrap();
+    assert_eq!(driver.finalized_unsupported_strikes(), 0);
+    assert_eq!(driver.observation_unavailable_strikes(), 0);
+
+    driver
+        .advance(ObservationRound::FinalizedUnsupported)
+        .unwrap();
+    driver.advance(ObservationRound::Unavailable).unwrap();
+    assert_eq!(driver.finalized_unsupported_strikes(), 0);
+    assert_eq!(
+        driver.observation_unavailable_strikes(),
+        1,
+        "a spent observation round zeroes the finalized-null budget"
+    );
+}
+
+#[test]
+fn unavailable_first_alternation_terminates_by_the_fifth_round() {
+    let mut driver = at_catching_up();
+    let schedule = [
+        ObservationRound::Unavailable,
+        ObservationRound::FinalizedUnsupported,
+        ObservationRound::Unavailable,
+        ObservationRound::FinalizedUnsupported,
+        ObservationRound::Unavailable,
+    ];
+    for (index, round) in schedule.iter().enumerate() {
+        let outcome = driver.advance(*round).unwrap();
+        if index + 1 < schedule.len() {
+            assert!(
+                !outcome.is_terminal(),
+                "round {} is not the third spent round",
+                index + 1
+            );
+        } else {
+            assert_eq!(stopped(outcome).reason(), StopReason::ObservationExhausted);
+        }
+    }
+    assert!(driver.is_terminal());
+}
+
+#[test]
+fn finalized_first_alternation_terminates_by_the_sixth_round() {
+    let mut driver = at_catching_up();
+    let mut schedule = vec![
+        ObservationRound::FinalizedUnsupported,
+        ObservationRound::Unavailable,
+        ObservationRound::FinalizedUnsupported,
+        ObservationRound::Unavailable,
+        ObservationRound::FinalizedUnsupported,
+        ObservationRound::Unavailable,
+    ];
+    let terminal = schedule.pop().unwrap();
+    for round in schedule {
+        assert!(!driver.advance(round).unwrap().is_terminal());
+    }
+    assert_eq!(
+        stopped(driver.advance(terminal).unwrap()).reason(),
+        StopReason::ObservationExhausted
+    );
+}
+
+#[test]
+fn the_worst_pure_failure_schedule_terminates_on_the_ninth_round() {
+    let mut driver = at_catching_up();
+    let mut schedule = Vec::new();
+    for _ in 0..3 {
+        schedule.push(ObservationRound::FinalizedUnsupported);
+        schedule.push(ObservationRound::FinalizedUnsupported);
+        schedule.push(ObservationRound::Unavailable);
+    }
+    let terminal = schedule.pop().unwrap();
+    for (index, round) in schedule.iter().enumerate() {
+        assert!(
+            !driver.advance(*round).unwrap().is_terminal(),
+            "round {} must not be terminal",
+            index + 1
+        );
+    }
+    assert_eq!(
+        stopped(driver.advance(terminal).unwrap()).reason(),
+        StopReason::ObservationExhausted
+    );
+    assert!(
+        driver.is_terminal(),
+        "no pure-failure schedule pauses forever"
     );
 }

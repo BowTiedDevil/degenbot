@@ -545,6 +545,32 @@ Continuous sync uses the full lifecycle and derived health recorded in
 `Starting -> CatchingUp | Following | Paused | Stopping | Failed`, with `Recovering` reachable
 from `CatchingUp`/`Following` and the same exits, and `Stopping -> Stopped | Failed`.
 
+Its failure supervision is two machine-owned bounded budgets beside that lifecycle: the
+finalized-null budget (`FINALIZED_UNSUPPORTED_STRIKES = 3`) and the observation-unavailable budget
+(`OBSERVATION_UNAVAILABLE_STRIKES = 3`). The reusable `ContinuousSyncRunner` classifies each
+acquisition at `Observation::acquire` and feeds the driver its round: a provider-class failure is an
+`Unavailable` strike, a successful head whose finalized read came back null is a
+`FinalizedUnsupported` strike, and any other unusable fact is an immediate structural
+`InternalFailure`. Rounds one and two of either budget pause the run for the fixed
+`RETRY_DELAY_MS`; the third stops it with `FinalizedUnsupported` or `ObservationExhausted`
+(`Retryable`). Startup is fail-fast and takes no strikes, and a provider failure while fetching a
+block or resolving a terminal anchor stays an immediate `ObservationExhausted`, never a round
+pause. The reset matrix is exact:
+
+| Round class | finalized-null budget | observation-unavailable budget |
+|---|---|---|
+| canonical | reset to 0 | reset to 0 |
+| noncanonical | reset to 0 | reset to 0 |
+| pressure pause | reset to 0 | reset to 0 |
+| finalized-null | strike + 1 | unchanged |
+| unavailable | reset to 0 | strike + 1 |
+
+Only immediately consecutive strikes accumulate, and one class's retry never buys the other a fresh
+budget: every mixed-failure schedule terminates by the third unavailable round, the worst
+pure-failure schedule (`finalized, finalized, unavailable` repeated) on round nine. A branch
+discontinuity is a typed `RecoveryDue` block outcome, not an error: the runner takes a fresh
+observation and recovers under it, with no caller-owned recovery flag or reap watermark.
+
 Every terminal outcome maps to one disposition that a supervisor acts on:
 
 | Outcome | Disposition | Supervisor consequence |

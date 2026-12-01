@@ -36,9 +36,11 @@ pub use activate::{
 pub use apply::{apply_canonical_deltas, CanonicalDeltaWriteReport};
 pub use backfill::{run_aave_backfill, AaveBackfillReport, BackfillSpec};
 pub use continuous::{
-    run_aave_catch_up, BranchVerdict, CatchUpBaseline, CatchUpRefusal, CatchUpReport, CatchUpSpec,
-    CheckpointCadence, CheckpointIdentity, ContinuousBlockEngine, ContinuousBlockOutcome,
-    ContinuousBlockReport, ContinuousEngineSpec, ContinuousRecovery,
+    run_aave_catch_up, run_aave_catch_up_async, BranchDiscontinuity, BranchVerdict,
+    CatchUpBaseline, CatchUpRefusal, CatchUpReport, CatchUpSpec, CheckpointCadence,
+    CheckpointIdentity, ContinuousBlockEngine, ContinuousBlockOutcome, ContinuousBlockReport,
+    ContinuousEngineSpec, ContinuousRecovery, ContinuousSyncError, ContinuousSyncReport,
+    ContinuousSyncRunner, ContinuousSyncSpec, ObservationSource, PollPolicy,
 };
 pub use evidence::EvidenceAcquisitionError;
 pub use recovery::{apply_continuous_recovery, RecoveryApplyError, RecoveryApplyReport};
@@ -47,7 +49,7 @@ pub use seed::{IncompleteChunkSeed, SeedEntity};
 
 use std::time::Duration;
 
-use alloy::primitives::{Address, B256};
+use alloy::primitives::Address;
 use degenbot_core::errors::ProviderError;
 use degenbot_db::sync::{RecoveryError, RecoveryInputError, RecoveryPlanError, SegmentError};
 use degenbot_db::DbError;
@@ -169,12 +171,36 @@ impl AaveChunkProgress {
     }
 }
 
-/// The sink the chunk loop reports per-chunk progress to. Implementations:
-/// [`NoProgress`] (silent) or a programmatic consumer's sink (a test harness
-/// collecting per-chunk state). `report_chunk` is synchronous (called between chunks, off
-/// the async path). Mirrors `degenbot-pool-updater::ProgressSink`.
+/// One committed continuous-sync lifecycle transition (ADR-111 D8), reported
+/// only after the writer's own transaction committed it: a sink never sees a
+/// transition the run record does not hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContinuousTransition {
+    /// The noncanonical round committed the run's `Recovering` lifecycle, before
+    /// any retained-anchor or canonical header read of the recovery pass.
+    Recovering {
+        /// The branch height the run held when recovery began.
+        branch_height: u64,
+    },
+    /// The recovery transaction committed and the run is catching up on the
+    /// replacement branch.
+    CatchingUp {
+        /// The replacement branch height the recovery installed.
+        branch_height: u64,
+    },
+}
+
+/// The sink the chunk loop reports per-chunk progress and committed lifecycle
+/// transitions to. Implementations: [`NoProgress`] (silent) or a programmatic
+/// consumer's sink (a test harness collecting per-chunk state). `report_chunk`
+/// is synchronous (called between chunks, off the async path). Mirrors
+/// `degenbot-pool-updater::ProgressSink`.
 pub trait ProgressSink: Send + Sync {
     fn report_chunk(&self, progress: &AaveChunkProgress);
+
+    /// Report one lifecycle transition the writer committed. The default is
+    /// silent, so a chunk-only sink stays chunk-only.
+    fn report_transition(&self, _transition: &ContinuousTransition) {}
 }
 
 /// A no-op [`ProgressSink`] — silent runs (the default when no sink is
@@ -324,9 +350,9 @@ pub enum RunError {
     /// rolled back whole, so no evidence row moved.
     #[error("continuous writer: {0}")]
     ContinuousWriter(#[from] degenbot_db::sync::WriterError),
-    /// The observation round a block states could not be classified: a read
-    /// carrying no finalized watermark, or a committed cursor that is not a chain
-    /// height.
+    /// A completed observation round could not be classified: a read carrying no
+    /// finalized watermark, or a committed cursor that is not a chain height.
+    /// The run's records moved nothing.
     #[error("continuous round: {0}")]
     Round(#[from] degenbot_db::sync::RoundRefusal),
     /// A block's recovery evidence stated facts its own rows disagree with: a
@@ -351,23 +377,6 @@ pub enum RunError {
     /// block wrote no frame's state, so there is nothing to report.
     #[error("block {block} committed no apply report")]
     MissingApplyReport { block: u64 },
-    /// The candidate's terminal anchor does not extend the branch the run holds:
-    /// the chain reorged between the round's branch proof and this height's exact
-    /// anchor read. The caller takes a fresh observation and a recovery pass; the
-    /// block's transaction never opened, so nothing moved.
-    #[error(
-        "block {terminal} names parent {parent}, not the branch's {branch_hash} at {branch_height}"
-    )]
-    BranchDiscontinuity {
-        /// The height the run's branch holds.
-        branch_height: u64,
-        /// The hash the run's branch holds.
-        branch_hash: B256,
-        /// The candidate block's height.
-        terminal: u64,
-        /// The parent hash the candidate states.
-        parent: B256,
-    },
     /// The canonical headers a recovery acquired are not one linked segment, so
     /// the chain's own answers contradict each other.
     #[error("canonical segment: {0}")]

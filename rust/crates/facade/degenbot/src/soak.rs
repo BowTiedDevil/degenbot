@@ -849,7 +849,7 @@ fn drive_engine_run(shared: &Arc<Shared>, limits: EvidenceLimits) -> Result<Stri
                     let _ = pressure;
                     break;
                 }
-                Err(degenbot_aave::RunError::BranchDiscontinuity { .. }) => {
+                Ok(ContinuousBlockOutcome::RecoveryDue(_)) => {
                     recover = true;
                     break;
                 }

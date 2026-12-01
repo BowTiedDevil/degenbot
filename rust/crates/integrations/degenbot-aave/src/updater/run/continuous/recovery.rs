@@ -40,7 +40,9 @@ use degenbot_db::DbError;
 use degenbot_rpc::chain_evidence::resolve_anchor_at;
 
 use super::ContinuousBlockEngine;
-use crate::updater::run::{apply_continuous_recovery, RecoveryApplyReport, RunError};
+use crate::updater::run::{
+    apply_continuous_recovery, ContinuousTransition, RecoveryApplyReport, RunError,
+};
 
 /// The canonical verdict one observation round states for the run's own branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +125,10 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
                 lifecycle: self.writer.driver().lifecycle(),
             });
         }
+        self.progress
+            .report_transition(&ContinuousTransition::Recovering {
+                branch_height: branch.height(),
+            });
         let ceiling = branch.height().min(head);
         let positions = self
             .db
@@ -168,6 +174,10 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
         self.fetch =
             super::super::fetch::build_fetch_spec(self.db, self.market_id, self.chain_id)?.0;
         self.endpoints_dirty = false;
+        self.progress
+            .report_transition(&ContinuousTransition::CatchingUp {
+                branch_height: recovered.branch().height(),
+            });
         Ok(ContinuousRecovery::Recovered(Box::new(recovered)))
     }
 

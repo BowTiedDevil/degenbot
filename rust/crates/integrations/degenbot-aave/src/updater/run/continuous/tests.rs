@@ -40,6 +40,7 @@ use crate::updater::BackfillSpec;
 
 mod cap;
 mod recovery;
+mod runner;
 
 const CHAIN: i64 = 1;
 const MARKET_ID: i64 = 1;

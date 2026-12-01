@@ -49,12 +49,18 @@ use super::forward::{commit_error, deployment_start, ForwardLoop, ForwardProgres
 use super::process::{self, ChunkScope, ChunkStage, PreparedChunk};
 use super::{AaveChunkProgress, ProgressSink, RunError, VerifyPolicy};
 use crate::projection::{CanonicalDelta, DELTA_ENCODING_VERSION};
+use degenbot_db::sync::RoundOutcome;
 
 mod recovery;
+mod runner;
 #[cfg(test)]
 mod tests;
 
 pub use recovery::{BranchVerdict, ContinuousRecovery};
+pub use runner::{
+    ContinuousSyncError, ContinuousSyncReport, ContinuousSyncRunner, ContinuousSyncSpec,
+    ObservationSource, PollPolicy,
+};
 
 /// The block cadence a continuous run captures a checkpoint at: every `blocks`
 /// blocks, counted on the chain's own heights.
@@ -155,11 +161,15 @@ pub struct ContinuousEngineSpec {
 
 /// What one candidate block did.
 ///
-/// The two arms are the run's whole progress vocabulary. A block either commits
-/// its evidence and the branch cursor that proves it, or it crosses the run's
+/// The three arms are the run's whole progress vocabulary. A block either commits
+/// its evidence and the branch cursor that proves it, crosses the run's
 /// evidence policy — too many unfinalized blocks, or too many retained bytes —
 /// and records `Paused`: no error, no stop reason, and no cursor move, because
-/// cap pressure is not a failure of the run but a wait on finality or a prune.
+/// cap pressure is not a failure of the run but a wait on finality or a prune; or
+/// it names a parent the branch does not hold and hands the run back for a fresh
+/// observation and a recovery pass. A discontinuity is an outcome, not an error:
+/// the block's transaction never opened, so nothing moved, and the caller proves
+/// the branch again before it recovers.
 #[expect(
     clippy::large_enum_variant,
     reason = "the committed arm is the run's steady path: boxing it would allocate on every \
@@ -173,6 +183,25 @@ pub enum ContinuousBlockOutcome {
     /// The candidate was refused before it started, or rolled back whole before
     /// it committed, and the run stays fenced and paused.
     Paused(EvidencePressure),
+    /// The candidate's exact anchor names another parent than the branch's own
+    /// block: the chain reorged between the round's branch proof and this
+    /// height's anchor read. The caller takes a fresh observation and recovers
+    /// under it.
+    RecoveryDue(BranchDiscontinuity),
+}
+
+/// The facts one branch discontinuity states: the branch the run held and the
+/// parent the candidate named instead of its block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BranchDiscontinuity {
+    /// The height the run's branch holds.
+    pub branch_height: u64,
+    /// The hash the run's branch holds.
+    pub branch_hash: B256,
+    /// The candidate block's height.
+    pub terminal: u64,
+    /// The parent hash the candidate states.
+    pub parent: B256,
 }
 
 impl ContinuousBlockOutcome {
@@ -182,12 +211,19 @@ impl ContinuousBlockOutcome {
         matches!(self, Self::Paused(_))
     }
 
-    /// The committed block's report, or `None` for a paused candidate.
+    /// Whether the candidate handed the run back for recovery.
+    #[must_use]
+    pub const fn is_recovery_due(&self) -> bool {
+        matches!(self, Self::RecoveryDue(_))
+    }
+
+    /// The committed block's report, or `None` for a paused or recovery-due
+    /// candidate.
     #[must_use]
     pub fn committed(self) -> Option<ContinuousBlockReport> {
         match self {
             Self::Committed(report) => Some(report),
-            Self::Paused(_) => None,
+            Self::Paused(_) | Self::RecoveryDue(_) => None,
         }
     }
 
@@ -195,7 +231,7 @@ impl ContinuousBlockOutcome {
     #[must_use]
     pub fn pressure(&self) -> Option<EvidencePressure> {
         match self {
-            Self::Committed(_) => None,
+            Self::Committed(_) | Self::RecoveryDue(_) => None,
             Self::Paused(pressure) => Some(*pressure),
         }
     }
@@ -350,6 +386,35 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
         self.writer.branch()
     }
 
+    /// The chain the engine's market trades on, as the report states it.
+    #[must_use]
+    pub const fn chain_id(&self) -> i64 {
+        self.chain_id
+    }
+
+    /// The `aave_v3_markets.id` the engine projects.
+    #[must_use]
+    pub const fn market_id(&self) -> i64 {
+        self.market_id
+    }
+
+    /// The branch cursor as a chain height, or the decode refusal a canonical
+    /// round over it would state.
+    ///
+    /// # Errors
+    ///
+    /// [`RunError::Db`] when the branch height is not a chain height.
+    pub fn cursor_height(&self) -> Result<i64, RunError> {
+        let branch = self.writer.branch();
+        i64::try_from(branch.height()).map_err(|_| {
+            RunError::Db(DbError::Decode(format!(
+                "market {} branch height {} is not a chain height",
+                self.market_id,
+                branch.height()
+            )))
+        })
+    }
+
     /// The committed run this engine advances.
     #[must_use]
     pub const fn run(&self) -> &StartedRun {
@@ -390,7 +455,8 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
     /// phase's fetch/evidence/seed/resolve/verification refusals, the recovery
     /// evidence's disagreements, the checkpoint capture's refusal, and the apply's
     /// own [`RunError`]s. A candidate the evidence policy refuses is
-    /// [`ContinuousBlockOutcome::Paused`], never an error.
+    /// [`ContinuousBlockOutcome::Paused`] and a candidate whose anchor names
+    /// another parent is [`ContinuousBlockOutcome::RecoveryDue`], never an error.
     #[expect(clippy::too_many_lines)]
     pub async fn process_block(
         &mut self,
@@ -401,12 +467,12 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
         let branch = self.writer.branch();
         let number = terminal.number();
         if number == branch.height().saturating_add(1) && terminal.parent_hash() != branch.hash() {
-            return Err(RunError::BranchDiscontinuity {
+            return Ok(ContinuousBlockOutcome::RecoveryDue(BranchDiscontinuity {
                 branch_height: branch.height(),
                 branch_hash: branch.hash(),
                 terminal: number,
                 parent: terminal.parent_hash(),
-            });
+            }));
         }
 
         let round = CanonicalRound::new(observation, self.cursor_height()?)?;
@@ -562,6 +628,20 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
         }))
     }
 
+    /// Feed ONE acquisition-classified observation round to the run's driver and
+    /// persist what it decided: the round the caller's seam classified as a spent
+    /// provider budget or a null finalized watermark, or the canonical round that
+    /// resumes a run one of those pauses struck. The block path feeds its own
+    /// canonical round per block, so this door serves the full-lifecycle runner.
+    ///
+    /// # Errors
+    ///
+    /// See [`degenbot_db::sync::ContinuousWriter::advance`].
+    pub fn advance_round(&mut self, round: ObservationRound) -> Result<RoundOutcome, RunError> {
+        let now_ms = self.now();
+        Ok(self.writer.advance(round, now_ms)?)
+    }
+
     /// Bound this run's recovery evidence by the finalized watermark a completed
     /// observation reports, with no block: the writer's one fenced transaction
     /// prunes to the recovery base, measures what survives, and writes the run's
@@ -621,19 +701,6 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
         self.writer
             .advance(ObservationRound::Canonical(round), now_ms)?;
         Ok(())
-    }
-
-    /// The branch cursor as a chain height, or the decode refusal a canonical
-    /// round over it would state.
-    fn cursor_height(&self) -> Result<i64, RunError> {
-        let branch = self.writer.branch();
-        i64::try_from(branch.height()).map_err(|_| {
-            RunError::Db(DbError::Decode(format!(
-                "market {} branch height {} is not a chain height",
-                self.market_id,
-                branch.height()
-            )))
-        })
     }
 
     /// End this run at its block boundary: request the stop, record the terminal
@@ -753,7 +820,7 @@ impl<'db> CatchUpRefusal<'db> {
 ///
 /// # Errors
 ///
-/// See [`run_aave_catch_up_driver`].
+/// See [`run_aave_catch_up_async`].
 #[expect(clippy::result_large_err)]
 pub fn run_aave_catch_up<'db>(
     db: &'db AaveUpdaterDb<'db>,
@@ -766,10 +833,34 @@ pub fn run_aave_catch_up<'db>(
             RunError::Provider(ProviderError::InvalidBlockRange { from: 1, to: 0 }),
         ));
     }
-    get_runtime().block_on(run_aave_catch_up_driver(db, writer, spec))
+    get_runtime().block_on(run_aave_catch_up_async(db, writer, spec))
 }
 
-/// The async body of [`run_aave_catch_up`].
+/// The async body of [`run_aave_catch_up`], for a caller that already drives a
+/// runtime: the continuous runner's journal-free catch-up handoff runs inside its
+/// own `block_on` and takes no nested one.
+///
+/// # Errors
+///
+/// Every forward chunk refusal the shared loop reports, a cancelled run, and the
+/// baseline commit's own refusal, each handed back with the writer that still
+/// holds the run's fence.
+#[expect(clippy::result_large_err)]
+pub async fn run_aave_catch_up_async<'db>(
+    db: &'db AaveUpdaterDb<'db>,
+    writer: CatchUpWriter<'db>,
+    spec: CatchUpSpec,
+) -> Result<CatchUpBaseline<'db>, CatchUpRefusal<'db>> {
+    if spec.chunk_size == 0 || spec.max_block_range == 0 {
+        return Err(CatchUpRefusal::new(
+            writer,
+            RunError::Provider(ProviderError::InvalidBlockRange { from: 1, to: 0 }),
+        ));
+    }
+    run_aave_catch_up_driver(db, writer, spec).await
+}
+
+/// The shared body of [`run_aave_catch_up`] and [`run_aave_catch_up_async`].
 ///
 /// # Errors
 ///

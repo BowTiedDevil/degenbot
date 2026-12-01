@@ -532,9 +532,7 @@ impl RunError {
                     StopReason::ObservationUnavailable
                 }
             },
-            RunError::ResetRequired | RunError::BranchDiscontinuity { .. } => {
-                StopReason::ResetRequired
-            }
+            RunError::ResetRequired => StopReason::ResetRequired,
             RunError::ModeMismatch => StopReason::ModeMismatch,
             RunError::Cancelled => StopReason::AdministrativeStop,
             RunError::Recovery(error) => error.stop_reason(),
