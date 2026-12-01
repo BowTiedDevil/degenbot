@@ -143,6 +143,7 @@ pub struct RecoveryOutcome<T> {
     cursor: MarketCursor,
     record: RunRecord,
     replayed_frames: usize,
+    replayed_creations: usize,
     replayed_deltas: usize,
     removed: AbandonedReport,
     retained: RetainedEvidence,
@@ -172,6 +173,12 @@ impl<T> RecoveryOutcome<T> {
     #[must_use]
     pub const fn replayed_frames(&self) -> usize {
         self.replayed_frames
+    }
+
+    /// The identity creations the replay recreated.
+    #[must_use]
+    pub const fn replayed_creations(&self) -> usize {
+        self.replayed_creations
     }
 
     /// The retained deltas the plan replayed.
@@ -264,6 +271,25 @@ impl<'tx, 'conn> ContinuousRecoveryApply<'tx, 'conn> {
     #[must_use]
     pub fn frames(&self) -> &[RetainedFrame] {
         self.plan.frames()
+    }
+
+    /// Recreate one identity row the plan's frames created, at its exact id,
+    /// before the deltas that name it apply.
+    ///
+    /// The row is inserted when the replayed state holds none under that id; a
+    /// row already present is the same logical identity and is left alone, and
+    /// a state that names another identity under the creation's key is the
+    /// typed refusal rather than a write of the wrong row.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::error::DbError::IdentityAmbiguity`] when the evidence and the
+    /// replayed state name two identities, and a `SQLite` refusal otherwise.
+    pub fn replay_identity_creation(
+        &self,
+        creation: &crate::identity::IdentityCreation,
+    ) -> Result<crate::identity::CreationReplay, crate::error::DbError> {
+        crate::identity::replay_identity_creation_on_conn(self.transaction, creation)
     }
 
     /// Restore the plan's recovery base into this transaction: decode the
@@ -431,6 +457,7 @@ impl ContinuousWriter<'_> {
             cursor: next_cursor,
             record,
             replayed_frames: plan.frames().len(),
+            replayed_creations: plan.creation_count(),
             replayed_deltas: plan.delta_count(),
             removed,
             retained,

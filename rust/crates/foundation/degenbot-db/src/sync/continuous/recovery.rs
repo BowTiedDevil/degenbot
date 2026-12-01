@@ -40,6 +40,7 @@ use thiserror::Error;
 use super::coverage::{ensure_no_orphan_deltas, CoverageError};
 use super::evidence::parse_hash;
 use super::{BlockFrame, BranchCursor, CanonicalDeltaEncoding, CheckpointRecord, EvidenceError};
+use crate::identity::{IdentityCreation, IdentityTable};
 use crate::read_session::Observation;
 use crate::sync::lifecycle::StopReason;
 
@@ -54,6 +55,10 @@ const CHECKPOINTS: &str = "SELECT block_number, block_hash, encoding_version, ch
 const DELTAS: &str = "SELECT delta_sequence, encoding_version, delta_encoding \
      FROM aave_v3_continuous_deltas WHERE market_id = ?1 AND frame_hash = ?2 \
      ORDER BY delta_sequence ASC";
+
+const CREATIONS: &str = "SELECT table_name, row_id, row_encoding \
+     FROM aave_v3_identity_creations WHERE market_id = ?1 AND frame_hash = ?2 \
+     ORDER BY creation_order ASC";
 
 const CHECKPOINT_ROW: &str = "SELECT encoding_version, checkpoint_payload \
      FROM aave_v3_continuous_checkpoints \
@@ -431,6 +436,15 @@ pub enum RecoveryPlanError {
         /// The delta's sequence.
         sequence: u64,
     },
+    /// A retained identity-creation row is not one the journal codec holds.
+    #[error(transparent)]
+    Creation(#[from] crate::identity::IdentityCreationError),
+    /// An identity-creation row a plan names changed after planning.
+    #[error("the identity creations of the frame at block {height} changed after planning")]
+    CreationChanged {
+        /// The frame's height.
+        height: u64,
+    },
     /// The retained journal is malformed: a delta names no retained frame.
     #[error(transparent)]
     Coverage(#[from] CoverageError),
@@ -460,10 +474,12 @@ impl From<EvidenceError> for PlanFailure {
 }
 
 /// One retained frame and its ordered versioned deltas, exactly as a recovery
-/// replays them.
+/// replays them, with the identity creations the frame's chunks made — decoded
+/// at plan time so a malformed creation refuses before the first write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetainedFrame {
     frame: BlockFrame,
+    creations: Vec<IdentityCreation>,
     deltas: Vec<CanonicalDeltaEncoding>,
 }
 
@@ -472,6 +488,13 @@ impl RetainedFrame {
     #[must_use]
     pub const fn frame(&self) -> BlockFrame {
         self.frame
+    }
+
+    /// The identity rows the frame's chunks created, in creation order: the
+    /// rows the replay recreates before the frame's deltas apply.
+    #[must_use]
+    pub fn creations(&self) -> &[IdentityCreation] {
+        &self.creations
     }
 
     /// The frame's ordered deltas.
@@ -550,6 +573,12 @@ impl RecoveryPlan {
     #[must_use]
     pub fn delta_count(&self) -> usize {
         self.frames.iter().map(|frame| frame.deltas.len()).sum()
+    }
+
+    /// The identity creations the plan replays.
+    #[must_use]
+    pub fn creation_count(&self) -> usize {
+        self.frames.iter().map(|frame| frame.creations.len()).sum()
     }
 }
 
@@ -793,6 +822,7 @@ fn replay_span(
         }
         span.push(RetainedFrame {
             frame: *frame,
+            creations: retained_creations(connection, market_id, frame)?,
             deltas: retained_deltas(connection, market_id, frame)?,
         });
         expected_hash = frame.terminal().hash();
@@ -807,6 +837,39 @@ fn replay_span(
         .into());
     }
     Ok(span)
+}
+
+/// One frame's identity creations, in creation order.
+fn retained_creations(
+    connection: &Connection,
+    market_id: i64,
+    frame: &BlockFrame,
+) -> Result<Vec<IdentityCreation>, RecoveryPlanError> {
+    let hash = alloy::hex::encode_prefixed(frame.terminal().hash());
+    let mut statement = connection.prepare(CREATIONS)?;
+    let rows = statement.query_map(params![market_id, hash], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut creations = Vec::new();
+    for row in rows {
+        let (table_name, row_id, encoding) = row?;
+        let table = IdentityTable::from_name(&table_name).ok_or_else(|| {
+            RecoveryPlanError::Creation(crate::identity::IdentityCreationError::Malformed {
+                table: table_name.clone(),
+                id: row_id,
+                detail: "the journal names no declared relation".to_string(),
+            })
+        })?;
+        creations.push(
+            IdentityCreation::decode(table, row_id, &encoding)
+                .map_err(RecoveryPlanError::Creation)?,
+        );
+    }
+    Ok(creations)
 }
 
 /// One frame's deltas, in sequence order, refusing a gap or repeat.
@@ -965,6 +1028,12 @@ pub(crate) fn confirm_plan(
                 sequence: 0,
             });
         }
+        let stored = retained_creations(connection, plan.market_id, &frame)?;
+        if stored != held.creations {
+            return Err(RecoveryPlanError::CreationChanged {
+                height: terminal.number(),
+            });
+        }
     }
     Ok(())
 }
@@ -972,6 +1041,9 @@ pub(crate) fn confirm_plan(
 /// Why an abandoned-evidence delete failed.
 #[derive(Debug, Error)]
 pub enum AbandonedError {
+    /// The identity-creation rows of abandoned frames could not be removed.
+    #[error("abandoned identity-creation rows could not be removed: {0}")]
+    Creations(rusqlite::Error),
     /// The delta rows of abandoned frames could not be removed.
     #[error("abandoned delta rows could not be removed: {0}")]
     Deltas(rusqlite::Error),
@@ -996,12 +1068,19 @@ impl AbandonedError {
 /// What one abandoned-evidence delete removed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AbandonedReport {
+    creations: u64,
     deltas: u64,
     frames: u64,
     checkpoints: u64,
 }
 
 impl AbandonedReport {
+    /// The identity-creation rows the recovery removed.
+    #[must_use]
+    pub const fn creations(self) -> u64 {
+        self.creations
+    }
+
     /// The delta rows the recovery removed.
     #[must_use]
     pub const fn deltas(self) -> u64 {
@@ -1023,7 +1102,8 @@ impl AbandonedReport {
     /// Every abandoned row the recovery removed.
     #[must_use]
     pub const fn rows(self) -> u64 {
-        self.deltas
+        self.creations
+            .saturating_add(self.deltas)
             .saturating_add(self.frames)
             .saturating_add(self.checkpoints)
     }
@@ -1037,6 +1117,18 @@ pub(crate) fn delete_abandoned(
 ) -> Result<AbandonedReport, AbandonedError> {
     let market = plan.market_id;
     let ancestor = plan.ancestor;
+    let creations = connection
+        .execute(
+            "DELETE FROM aave_v3_identity_creations WHERE market_id = :market \
+             AND (frame_hash IS NULL OR frame_hash NOT IN (\
+             SELECT block_hash FROM aave_v3_continuous_frames \
+             WHERE market_id = :market AND block_number <= :ancestor))",
+            rusqlite::named_params! {
+                ":market": market,
+                ":ancestor": column(ancestor.height()),
+            },
+        )
+        .map_err(AbandonedError::Creations)?;
     let deltas = connection
         .execute(
             "DELETE FROM aave_v3_continuous_deltas WHERE market_id = :market AND frame_hash NOT IN (\
@@ -1071,6 +1163,7 @@ pub(crate) fn delete_abandoned(
         )
         .map_err(AbandonedError::Checkpoints)?;
     Ok(AbandonedReport {
+        creations: count(creations),
         deltas: count(deltas),
         frames: count(frames),
         checkpoints: count(checkpoints),

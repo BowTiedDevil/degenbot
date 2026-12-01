@@ -39,6 +39,16 @@ use crate::sync::lifecycle::StopReason;
 #[cfg(test)]
 mod tests;
 
+const DELETE_IDENTITY_CREATIONS: &str = "\
+DELETE FROM aave_v3_identity_creations \
+WHERE market_id = :market \
+  AND (frame_hash IS NULL OR frame_hash NOT IN ( \
+      SELECT block_hash FROM aave_v3_continuous_frames \
+      WHERE market_id = :market AND block_number > :base_height)) \
+  AND (frame_hash IS NOT NULL OR branch_parent NOT IN ( \
+      SELECT block_hash FROM aave_v3_continuous_frames \
+      WHERE market_id = :market AND block_number > :base_height))";
+
 const DELETE_DELTAS: &str = "\
 DELETE FROM aave_v3_continuous_deltas \
 WHERE market_id = :market \
@@ -161,6 +171,7 @@ pub(crate) struct PruneReport {
     removed_checkpoints: u64,
     removed_frames: u64,
     removed_deltas: u64,
+    removed_creations: u64,
 }
 
 impl PruneReport {
@@ -186,6 +197,12 @@ impl PruneReport {
     #[must_use]
     pub(crate) const fn removed_deltas(self) -> u64 {
         self.removed_deltas
+    }
+
+    /// The identity-creation rows the prune removed.
+    #[must_use]
+    pub(crate) const fn removed_creations(self) -> u64 {
+        self.removed_creations
     }
 }
 
@@ -225,6 +242,14 @@ pub(crate) fn prune_recovery_evidence(
     validate_chain_from(connection, market_id, base, branch)?;
     let newest = select_newest(connection, market_id)?.unwrap_or(base);
     validate_checkpoint_on_branch(connection, market_id, newest, base, branch)?;
+    let removed_creations = remove(
+        connection,
+        DELETE_IDENTITY_CREATIONS,
+        named_params! {
+            ":market": market_id,
+            ":base_height": column(base.height()),
+        },
+    )?;
     let removed_deltas = remove(
         connection,
         DELETE_DELTAS,
@@ -259,6 +284,7 @@ pub(crate) fn prune_recovery_evidence(
         removed_checkpoints,
         removed_frames,
         removed_deltas,
+        removed_creations,
     }))
 }
 

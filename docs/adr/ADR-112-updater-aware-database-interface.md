@@ -1,6 +1,6 @@
 # ADR-112: The database interface is updater-aware — typed read policies, domain doors, and runtime fences
 
-**Status: accepted (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is unimplemented).**
+**Status: accepted (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is in progress through recovery and benchmark validation).**
 (2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8q.) Extends
 [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) (updater-owned writes, read-only opens) and
 [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup), records the read and runtime
@@ -14,7 +14,8 @@ behavior at M1.8n — including the read-only `database status` surface (M1.8q),
 `TerminalDisposition` -> exit-code table every console failure and completed report routes through
 (M1.8p), and the reset-written `AaveReset` acknowledgement (M1.8o) — with the whole gate ladder green
 (`just test`, `just test-rust-ci`, `just pre-push`, `just check-rust-binding-no-default`,
-`just test-rust-binding-no-default`). Continuous sync is **M2** and unimplemented.
+`just test-rust-binding-no-default`). Continuous sync is **M2**, in progress through recovery and
+benchmark validation.
 
 What is implemented is D1-D3 (the coherence owner, role-specific handle authority, and the three
 read policies with their domain doors), D6-D7 (the run registry and the lifecycle/health split),
@@ -943,6 +944,14 @@ state, the fifteen retired projection-persistence tables dropped, forward cursor
 downgrade, and compaction as a separate explicit step. The schema version assignment belongs to the
 implementation, and the continuous evidence schema is a later forward step rather than speculative
 milestone-one DDL.
+
+The identity-evidence step (schema v13, card `LPRXIO`) follows the same contract: it adds the
+durable identity sequence and the identity-creation journal from the head's own DDL, seeds every
+sequence at its table's stored maximum so no stored id is ever handed out again, and records the
+typed outcome for evidence it cannot vouch for — every market holding retained frames or deltas
+from before the identity cut-over is marked `continuous_reset_required`. The evidence rows
+themselves are kept for the reset; their own encoding version refuses them at replay (ADR-111
+D12).
 
 No dual read/write API and no compatibility layer survives the cutover: raw production
 `lock()`, the `_on_conn` doors, and the write-capable handles are deleted at **M1.8**, and

@@ -71,6 +71,7 @@ pub struct IdleReapReport {
     removed_checkpoints: u64,
     removed_frames: u64,
     removed_deltas: u64,
+    removed_creations: u64,
     retained: RetainedEvidence,
 }
 
@@ -113,12 +114,19 @@ impl IdleReapReport {
         self.removed_deltas
     }
 
+    /// The identity-creation rows the reap removed.
+    #[must_use]
+    pub const fn removed_creations(self) -> u64 {
+        self.removed_creations
+    }
+
     /// Every recovery-evidence row the reap removed.
     #[must_use]
     pub const fn removed_rows(self) -> u64 {
         self.removed_checkpoints
             .saturating_add(self.removed_frames)
             .saturating_add(self.removed_deltas)
+            .saturating_add(self.removed_creations)
     }
 
     /// The evidence the market retains after the reap.
@@ -133,15 +141,17 @@ impl IdleReapReport {
         pruned: PruneOutcome,
         retained: RetainedEvidence,
     ) -> Self {
-        let (recovery_base, removed_checkpoints, removed_frames, removed_deltas) = match pruned {
-            PruneOutcome::NoEligibleBase => (None, 0, 0, 0),
-            PruneOutcome::Pruned(report) => (
-                Some(report.base().height()),
-                report.removed_checkpoints(),
-                report.removed_frames(),
-                report.removed_deltas(),
-            ),
-        };
+        let (recovery_base, removed_checkpoints, removed_frames, removed_deltas, removed_creations) =
+            match pruned {
+                PruneOutcome::NoEligibleBase => (None, 0, 0, 0, 0),
+                PruneOutcome::Pruned(report) => (
+                    Some(report.base().height()),
+                    report.removed_checkpoints(),
+                    report.removed_frames(),
+                    report.removed_deltas(),
+                    report.removed_creations(),
+                ),
+            };
         Self {
             observed_head: observation.chain_head(),
             observed_finalized: finalized,
@@ -149,6 +159,7 @@ impl IdleReapReport {
             removed_checkpoints,
             removed_frames,
             removed_deltas,
+            removed_creations,
             retained,
         }
     }

@@ -3,6 +3,7 @@
 #[cfg(test)]
 use super::util::parse_decimal_u256;
 use super::{params, DbError, DegenbotDb, OptionalExtension};
+use crate::identity::{create_identity_row_on_conn, IdentityTable};
 use crate::schema::ScaledTokenPosition;
 
 /// A position row's stored `balance`/`last_index` columns, undecoded: the
@@ -146,20 +147,29 @@ fn get_or_create_position_on_conn(
     {
         return Ok(id);
     }
+    let relation = match table {
+        "aave_v3_collateral_positions" => IdentityTable::CollateralPositions,
+        "aave_v3_debt_positions" => IdentityTable::DebtPositions,
+        _ => unreachable!(),
+    };
     let insert_sql = match table {
         "aave_v3_collateral_positions" => {
-            "INSERT INTO aave_v3_collateral_positions (user_id, asset_id, balance, last_index) \
-             VALUES (?1, ?2, '0', NULL)"
+            "INSERT INTO aave_v3_collateral_positions \
+                 (id, user_id, asset_id, balance, last_index) \
+             VALUES (?1, ?2, ?3, '0', NULL)"
         }
         "aave_v3_debt_positions" => {
-            "INSERT INTO aave_v3_debt_positions (user_id, asset_id, balance, last_index) \
-             VALUES (?1, ?2, '0', NULL)"
+            "INSERT INTO aave_v3_debt_positions \
+                 (id, user_id, asset_id, balance, last_index) \
+             VALUES (?1, ?2, ?3, '0', NULL)"
         }
         _ => unreachable!(),
     };
-    conn.prepare_cached(insert_sql)?
-        .execute(params![user_id, asset_id])?;
-    Ok(conn.last_insert_rowid())
+    create_identity_row_on_conn(conn, relation, |id| {
+        conn.prepare_cached(insert_sql)?
+            .execute(params![id, user_id, asset_id])?;
+        Ok(())
+    })
 }
 impl DegenbotDb {
     /// The scaled-token apply's compute+write arm with the CURRENT balance

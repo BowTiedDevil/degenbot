@@ -184,6 +184,21 @@ pub enum DbError {
         version: u32,
     },
 
+    /// A journaled identity creation disagrees with the state it is being
+    /// replayed into: its natural key is occupied by another surrogate id, or
+    /// its id exists as another logical row. The evidence cannot name one
+    /// logical row, so the replay refuses rather than write the wrong one — an
+    /// administrative reset, never a guess (card LPRXIO).
+    #[error("identity creation {table} id={id} is ambiguous against the replayed state: {detail}")]
+    IdentityAmbiguity {
+        /// The relation whose row cannot be placed.
+        table: String,
+        /// The surrogate id the evidence names.
+        id: i64,
+        /// The two identities the state and the evidence name.
+        detail: String,
+    },
+
     /// A forward-migration step failed; its own transaction rolled back
     /// (ADR-052 D2) and the DB's stamp remains at the last-good `at`, with the
     /// step named so the failure "refuses loudly".
@@ -215,6 +230,7 @@ impl DbError {
             Self::Sqlite(_) | Self::Io(_) | Self::MaintenanceHeld { .. } => {
                 StopReason::AnchorUnavailable
             }
+            Self::IdentityAmbiguity { .. } => StopReason::ResetRequired,
             _ => StopReason::InternalFailure,
         }
     }

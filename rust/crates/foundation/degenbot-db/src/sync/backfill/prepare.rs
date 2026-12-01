@@ -467,15 +467,6 @@ const MARKET_ASSET_ROWS: &str = "SELECT a.id, a.a_token_revision, a.v_token_revi
 const MARKET_CONTRACT_ROLES: &str =
     "SELECT name, revision, address FROM aave_v3_contracts WHERE market_id = ?1";
 
-/// The interning insert's statement: the Python ORM row defaults, with no
-/// get-or-create read in front of it. The seed has already read the market's
-/// users, so an absent row is a proven fact rather than a fact to re-probe.
-#[cfg(any(test, feature = "writer"))]
-const USER_INSERT: &str = "INSERT INTO aave_v3_users \
-     (market_id, address, e_mode, gho_discount, stk_aave_balance, \
-      isolation_mode_collateral_asset_id, isolation_mode_debt) \
-     VALUES (?1, ?2, 0, 0, NULL, NULL, '0')";
-
 // The GHO row read is the read substrate's rather than the writer's, so a
 // read-only build keeps this door beside the phases that mint the transaction.
 impl AavePreparationTx<'_> {
@@ -911,8 +902,20 @@ fn seed_collateral_config_rows(
 /// Intern one user row with the row defaults, without a get-or-create read.
 #[cfg(any(test, feature = "writer"))]
 fn seed_user_insert(conn: &Connection, market_id: i64, address: &str) -> Result<i64, DbError> {
-    conn.execute(USER_INSERT, rusqlite::params![market_id, address])?;
-    Ok(conn.last_insert_rowid())
+    crate::identity::create_identity_row_on_conn(
+        conn,
+        crate::identity::IdentityTable::Users,
+        |id| {
+            conn.execute(
+                "INSERT INTO aave_v3_users \
+                     (id, market_id, address, e_mode, gho_discount, stk_aave_balance, \
+                      isolation_mode_collateral_asset_id, isolation_mode_debt) \
+                 VALUES (?1, ?2, ?3, 0, 0, NULL, NULL, '0')",
+                rusqlite::params![id, market_id, address],
+            )?;
+            Ok(())
+        },
+    )
 }
 
 /// Intern one position row for `(user_id, asset_id)`.

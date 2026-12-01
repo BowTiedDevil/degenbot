@@ -67,9 +67,19 @@
       "sql": "SELECT id FROM erc20_tokens WHERE chain = ? AND address = ?"
     },
     {
-      "arg_count": 5,
+      "arg_count": 1,
       "rows_changed": 1,
-      "sql": "INSERT INTO erc20_tokens (chain, address, name, symbol, decimals) VALUES (?, ?, ?, ?, ?)"
+      "sql": "INSERT INTO aave_v3_identity_sequences (table_name, next_id) VALUES (?, (SELECT COALESCE(MAX(id), ?) + ? FROM erc20_tokens)) ON CONFLICT(table_name) DO UPDATE SET next_id = max(aave_v3_identity_sequences.next_id + ?, (SELECT COALESCE(MAX(id), ?) + ? FROM erc20_tokens))"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT next_id FROM aave_v3_identity_sequences WHERE table_name = ?"
+    },
+    {
+      "arg_count": 6,
+      "rows_changed": 1,
+      "sql": "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES (?, ?, ?, ?, ?, ?)"
     },
     {
       "arg_count": 2,
@@ -77,9 +87,19 @@
       "sql": "SELECT id FROM erc20_tokens WHERE chain = ? AND address = ?"
     },
     {
-      "arg_count": 5,
+      "arg_count": 1,
       "rows_changed": 1,
-      "sql": "INSERT INTO erc20_tokens (chain, address, name, symbol, decimals) VALUES (?, ?, ?, ?, ?)"
+      "sql": "INSERT INTO aave_v3_identity_sequences (table_name, next_id) VALUES (?, (SELECT COALESCE(MAX(id), ?) + ? FROM erc20_tokens)) ON CONFLICT(table_name) DO UPDATE SET next_id = max(aave_v3_identity_sequences.next_id + ?, (SELECT COALESCE(MAX(id), ?) + ? FROM erc20_tokens))"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT next_id FROM aave_v3_identity_sequences WHERE table_name = ?"
+    },
+    {
+      "arg_count": 6,
+      "rows_changed": 1,
+      "sql": "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES (?, ?, ?, ?, ?, ?)"
     },
     {
       "arg_count": 6,

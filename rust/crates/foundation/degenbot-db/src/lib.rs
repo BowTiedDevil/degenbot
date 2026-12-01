@@ -129,6 +129,7 @@ pub mod exchange_config;
 pub mod fixture;
 pub mod heal;
 pub mod held_read;
+pub mod identity;
 pub mod liquidity_updater;
 pub mod maintenance;
 pub mod metadata;
@@ -201,6 +202,14 @@ pub use exchange_config::{
 };
 pub use heal::{heal_database, HealReport};
 pub use held_read::{HeldRead, HeldReadCloseError, HeldReadHolder, HOLDER_DRAIN_BUDGET};
+pub use identity::{
+    attach_identity_creations_on_conn, create_identity_row_on_conn,
+    delete_identity_creations_through_on_conn, discard_identity_creations_on_conn,
+    identity_creation_rows_on_conn, journal_identity_creation_on_conn, next_identity_id_on_conn,
+    replay_identity_creation_on_conn, reserve_identity_id_on_conn, seed_identity_sequences_on_conn,
+    CreationReplay, IdentityCell, IdentityCreation, IdentityCreationError, IdentityTable,
+    IDENTITY_CREATION_ENCODING,
+};
 pub use liquidity_updater::{
     derive_liquidity_delta_from_computed, BlockLog, ComputedLiquidityUpdate, LiquidityDelta,
     LiquidityUpdateEvent, PoolUpdateState,

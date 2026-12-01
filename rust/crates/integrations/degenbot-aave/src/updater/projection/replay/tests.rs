@@ -333,11 +333,15 @@ fn a_foreign_market_or_version_is_refused() {
     );
 
     let mut wrong_version = row(anchor(100), &encoding);
-    wrong_version.encoding_version = "aave.canonical-delta/v2";
+    wrong_version.encoding_version = "aave.canonical-delta/v1";
     let error = CanonicalDelta::decode_continuous(&wrong_version).unwrap_err();
     assert!(
         matches!(error, ProjectionError::DeltaEncodingVersion { .. }),
         "{error:?}"
+    );
+    assert!(
+        error.to_string().contains("aave.canonical-delta/v1"),
+        "the refusal names the retired vocabulary it will never replay: {error}"
     );
 }
 

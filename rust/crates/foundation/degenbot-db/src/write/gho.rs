@@ -2,6 +2,7 @@
 
 use super::util::{existing_row_id, parse_decimal_u256};
 use super::{params, DbError, DegenbotDb, OptionalExtension};
+use crate::identity::next_identity_id_on_conn;
 
 /// Look up an `aave_gho_tokens.id` by the underlying GHO token's `(chain, address)`
 /// joins through `erc20_tokens` (the `aave_gho_tokens` table is keyed by
@@ -333,11 +334,12 @@ impl DegenbotDb {
                 None,
                 None,
             )?;
+            let id = next_identity_id_on_conn(conn, "aave_gho_tokens")?;
             conn.execute(
-                "INSERT INTO aave_gho_tokens (token_id) VALUES (?1)",
-                params![token_id],
+                "INSERT INTO aave_gho_tokens (id, token_id) VALUES (?1, ?2)",
+                params![id, token_id],
             )?;
-            Ok(conn.last_insert_rowid())
+            Ok(id)
         }
     }
 

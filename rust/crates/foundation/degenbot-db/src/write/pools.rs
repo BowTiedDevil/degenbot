@@ -2,6 +2,7 @@
 
 use super::util::existing_row_id;
 use super::{params, DbError, DegenbotDb, OptionalExtension};
+use crate::identity::{create_identity_row_on_conn, IdentityTable};
 
 /// Lookup `aave_v3_assets.id` by the `(market_id, underlying_asset_id)`
 /// natural key. The `ReserveInitialized` get-or-create path's existing-row
@@ -153,23 +154,26 @@ impl DegenbotDb {
             }
             // CREATE — matches the Python `AaveV3Asset(...)` constructor's zero
             // defaults for the index/rate fields.
-            conn.execute(
-                "INSERT INTO aave_v3_assets \
-                    (market_id, underlying_asset_id, a_token_id, a_token_revision, \
-                     v_token_id, v_token_revision, price_source, \
-                     liquidity_index, liquidity_rate, borrow_index, borrow_rate) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '0', '0', '0', '0')",
-                params![
-                    market_id,
-                    underlying_asset_id,
-                    a_token_id,
-                    a_token_revision,
-                    v_token_id,
-                    v_token_revision,
-                    price_source,
-                ],
-            )?;
-            let asset_id = conn.last_insert_rowid();
+            let asset_id = create_identity_row_on_conn(conn, IdentityTable::Assets, |id| {
+                conn.execute(
+                    "INSERT INTO aave_v3_assets \
+                        (id, market_id, underlying_asset_id, a_token_id, a_token_revision, \
+                         v_token_id, v_token_revision, price_source, \
+                         liquidity_index, liquidity_rate, borrow_index, borrow_rate) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '0', '0', '0', '0')",
+                    params![
+                        id,
+                        market_id,
+                        underlying_asset_id,
+                        a_token_id,
+                        a_token_revision,
+                        v_token_id,
+                        v_token_revision,
+                        price_source,
+                    ],
+                )?;
+                Ok(())
+            })?;
             // The GHO-vToken-FK link: when the new asset's underlying IS
             // the GHO token, set `aave_gho_tokens.v_token_id` to the new vToken's
             // erc20 id. The FK is the precondition for the emitter guard
@@ -299,6 +303,9 @@ impl DegenbotDb {
     /// the old address). Port of `_process_pool_data_provider_updated_event`.
     /// Pure substrate — no RPC.
     ///
+    /// The registration arm is idempotent by its `(market_id, name, address)`
+    /// identity: a re-encountered registration is the same logical row.
+    ///
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on a query failure, or
@@ -312,12 +319,27 @@ impl DegenbotDb {
     ) -> Result<(), DbError> {
         match old_address {
             None => {
-                // The INSERT path (old == ZERO_ADDRESS).
-                conn.execute(
-                    "INSERT INTO aave_v3_contracts (market_id, name, address, revision) \
-                     VALUES (?1, 'POOL_DATA_PROVIDER', ?2, NULL)",
-                    params![market_id, new_address],
-                )?;
+                // The INSERT path (old == ZERO_ADDRESS): one row per
+                // `(market, name, address)` identity, so a re-encountered
+                // registration is the same logical row rather than a duplicate.
+                let existing: Option<i64> = conn
+                    .query_row(
+                        "SELECT id FROM aave_v3_contracts \
+                         WHERE market_id = ?1 AND name = 'POOL_DATA_PROVIDER' AND address = ?2",
+                        params![market_id, new_address],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if existing.is_none() {
+                    create_identity_row_on_conn(conn, IdentityTable::Contracts, |id| {
+                        conn.execute(
+                            "INSERT INTO aave_v3_contracts (id, market_id, name, address, revision) \
+                             VALUES (?1, ?2, 'POOL_DATA_PROVIDER', ?3, NULL)",
+                            params![id, market_id, new_address],
+                        )?;
+                        Ok(())
+                    })?;
+                }
             }
             Some(old) => {
                 // The UPDATE-by-old-address path.
@@ -378,15 +400,17 @@ impl DegenbotDb {
     /// Apply an `AddressSet`/`ProxyCreated` event: INSERT a contract row.
     /// Port of `_process_address_set_event` + `_process_proxy_creation_event`.
     /// For `AddressSet`, `revision` is `None`; for `ProxyCreated`, `revision` is
-    /// the RPC-fetched `POOL_REVISION()`/`CONFIGURATOR_REVISION()`. A plain
-    /// INSERT — the Python's `session.add(AaveV3Contract(...))` /
-    /// `market.contracts.append(...)` (no upsert; a duplicate would hit the
-    /// UNIQUE constraint + rollback the transaction).
+    /// the RPC-fetched `POOL_REVISION()`/`CONFIGURATOR_REVISION()`.
+    ///
+    /// One `(market_id, name, address)` identity is one logical row: a
+    /// re-encountered registration leaves the first row canonical (the row the
+    /// Python's UNIQUE constraint would have protected), so the identity the
+    /// evidence carries is the row the event created and never a duplicate of
+    /// it.
     ///
     /// # Errors
     ///
-    /// Returns [`DbError::Sqlite`] on a query failure (incl. a UNIQUE
-    /// constraint violation).
+    /// Returns [`DbError::Sqlite`] on a query failure.
     pub(crate) fn apply_contract_inserted_on_conn(
         conn: &rusqlite::Connection,
         market_id: i64,
@@ -394,11 +418,25 @@ impl DegenbotDb {
         address: &str,
         revision: Option<i64>,
     ) -> Result<(), DbError> {
-        conn.execute(
-            "INSERT INTO aave_v3_contracts (market_id, name, address, revision) \
-             VALUES (?1, ?2, ?3, ?4)",
-            params![market_id, name, address, revision],
-        )?;
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM aave_v3_contracts \
+                 WHERE market_id = ?1 AND name = ?2 AND address = ?3",
+                params![market_id, name, address],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if existing.is_some() {
+            return Ok(());
+        }
+        create_identity_row_on_conn(conn, IdentityTable::Contracts, |id| {
+            conn.execute(
+                "INSERT INTO aave_v3_contracts (id, market_id, name, address, revision) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, market_id, name, address, revision],
+            )?;
+            Ok(())
+        })?;
         Ok(())
     }
 
@@ -446,11 +484,14 @@ impl DegenbotDb {
         if existing.is_some() {
             return Ok(false);
         }
-        conn.execute(
-            "INSERT INTO aave_v3_contracts (market_id, name, address, revision) \
-             VALUES (?1, ?2, ?3, ?4)",
-            params![market_id, name, address, revision],
-        )?;
+        create_identity_row_on_conn(conn, IdentityTable::Contracts, |id| {
+            conn.execute(
+                "INSERT INTO aave_v3_contracts (id, market_id, name, address, revision) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, market_id, name, address, revision],
+            )?;
+            Ok(())
+        })?;
         Ok(true)
     }
 

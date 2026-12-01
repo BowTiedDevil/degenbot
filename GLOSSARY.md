@@ -1016,6 +1016,33 @@ serialization stamp, and the per-table digests — owned in both directions (ren
 validated parse) by the digest writer.
 _Avoid_: opaque pre-rendered strings; hand-parsed JSON inverses.
 
+
+**Surrogate identity**:
+One logical row's durable id: a value the durable identity sequence hands out exactly
+once, so one id names one logical row for all time and a deleted id is never a later
+row's. A retained delta's subject names such an identity, and a frame's identity
+creations are what let a replay stand one up again.
+_Avoid_: "rowid" for the identity (SQLite's default rowid allocation reuses a deleted
+maximum); treating an id as meaningful outside its table.
+
+**Durable identity sequence** (`aave_v3_identity_sequences`):
+The per-table allocation floor for surrogate identities: every identity-row insert takes
+its id from it, and every explicit-id insert — a checkpoint restore, a recovery replay —
+reserves its id there, so the floor only rises.
+_Avoid_: `last_insert_rowid` allocation; rewinding the floor at a restore.
+
+**Identity creation journal** (`aave_v3_identity_creations`):
+The per-market record of every identity-row creation, written with the row exactly as
+the creating insert wrote it, in the transaction that created it — and only when the
+owning market is in continuous mode. A backfill, forward, or fixture write emits no
+creation-journal statement or row. Each pending row is bound to the continuous branch's
+parent hash current at its preparation; a continuous chunk commit attaches only the rows
+bound to its frame's parent and discards the pending rows a replaced branch left behind;
+a replay recreates the attached rows at their exact ids before the frame's deltas apply.
+_Avoid_: deriving creations from the frame's deltas; a creation fact that states the
+row's later state instead of its creation state; journaling a creation outside the
+continuous mode that pays for replay evidence.
+
 ## Curve stableswap vocabulary
 
 **`yd_variant`** (`YDVariant`):

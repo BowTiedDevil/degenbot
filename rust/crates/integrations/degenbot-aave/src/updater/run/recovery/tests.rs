@@ -18,10 +18,10 @@ use degenbot_core::runtime::get_runtime;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::read_session::Observation;
 use degenbot_db::sync::{
-    BlockFrame, CanonicalDeltaEncoding, CanonicalRound, CanonicalSegment, ContinuousChunkEvidence,
-    ContinuousWriter, Mode, ObservationRound, ProjectionId, ProjectionWriterGuard, RecoveryError,
-    RecoveryInput, ResumeVerdict, RunRegistry, RunStart, StartingWriter, StartupObservation,
-    StartupOutcome,
+    AavePreparation, BlockFrame, CanonicalDeltaEncoding, CanonicalRound, CanonicalSegment,
+    ContinuousChunkEvidence, ContinuousWriter, Mode, ObservationRound, ProjectionId,
+    ProjectionWriterGuard, RecoveryError, RecoveryInput, RecoveryOutcome, ResumeVerdict,
+    RunRegistry, RunStart, StartingWriter, StartupObservation, StartupOutcome, StopReason,
 };
 use degenbot_db::{create_new_database, AaveUpdaterDb, DbError};
 use degenbot_rpc::observation::AlloyObservationProvider;
@@ -31,8 +31,8 @@ use tempfile::TempDir;
 use super::*;
 use crate::projection::{
     CanonicalDelta, ConfigurationEffect, ContinuousDeltaRow, ContractRole, DeltaEffect,
-    GenerationActivation, GenerationEntity, GenerationRef, PositionSubject, ProjectionView,
-    DELTA_ENCODING_VERSION,
+    GenerationActivation, GenerationEntity, GenerationRef, PositionSubject, ProjectionError,
+    ProjectionView, DELTA_ENCODING_VERSION,
 };
 use crate::updater::run::apply::apply_canonical_deltas;
 use crate::updater::run::substrate::ChunkSubstrate;
@@ -233,6 +233,17 @@ fn state(conn: &Connection) -> Vec<(String, Vec<String>)> {
         .iter()
         .map(|table| ((*table).to_string(), dump(conn, table)))
         .collect()
+}
+
+fn pending_creations(path: &std::path::Path) -> i64 {
+    row(path)
+        .query_row(
+            "SELECT COUNT(*) FROM aave_v3_identity_creations \
+             WHERE market_id = ?1 AND frame_hash IS NULL",
+            params![MARKET],
+            |r| r.get(0),
+        )
+        .unwrap()
 }
 
 fn branch(conn: &Connection) -> (i64, String) {
@@ -468,6 +479,1087 @@ fn a_multi_block_reorg_replays_to_exact_relational_parity_with_the_ancestor() {
         )
         .unwrap();
     assert_eq!(lifecycle, "catching_up");
+}
+
+/// One block's identity work: the preparation window's interning, which commits
+/// its creations before the chunk's own transaction opens exactly as the block
+/// engine's prepare phase does.
+fn prepare_identities(
+    writer: &mut ContinuousWriter<'_>,
+    users: &[&str],
+    positions: &[(degenbot_db::ScaledTokenPosition, i64, i64)],
+) -> Vec<i64> {
+    writer
+        .prepare(|preparation| {
+            let mut ids = Vec::new();
+            for address in users {
+                ids.push(preparation.intern_user(MARKET, address)?);
+            }
+            for (position, user_id, asset_id) in positions {
+                ids.push(preparation.intern_position(*position, *user_id, *asset_id)?);
+            }
+            Ok::<Vec<i64>, DbError>(ids)
+        })
+        .unwrap()
+}
+
+/// Commit one block whose chunk also runs the forward path's zero-balance
+/// cleanup at its end.
+fn commit_block_cleaning(
+    writer: &mut ContinuousWriter<'_>,
+    number: u64,
+    deltas: &[CanonicalDelta],
+    observation: Observation,
+) {
+    let frame = BlockFrame::new(MARKET, anchor(number)).unwrap();
+    let encodings = deltas
+        .iter()
+        .map(|delta| CanonicalDeltaEncoding::new(DELTA_ENCODING_VERSION, delta.encode()).unwrap())
+        .collect();
+    let evidence =
+        ContinuousChunkEvidence::new(writer.branch(), frame, encodings, None, observation).unwrap();
+    let chunk = writer.chunk(evidence).unwrap();
+    let outcome = chunk
+        .commit_with(
+            |apply| {
+                let mut substrate = ChunkSubstrate::lazy(i64::try_from(CHAIN).unwrap());
+                apply_canonical_deltas(apply, deltas, &mut substrate)?;
+                substrate.flush_reserve_data_updates(apply)?;
+                apply.delete_zero_balance_positions(MARKET)?;
+                Ok::<(), DbError>(())
+            },
+            NOW_MS,
+        )
+        .unwrap();
+    assert!(
+        outcome.committed().is_some(),
+        "block {number} commits inside the evidence policy"
+    );
+}
+
+/// Recover the branch back to `ancestor` over a replacement segment, through
+/// the run's one recovery transaction and the shipped apply.
+fn recover_to(
+    writer: &mut ContinuousWriter<'_>,
+    observation: Observation,
+    ancestor: u64,
+    span: u64,
+) -> RecoveryOutcome<RecoveryApplyReport> {
+    let mut anchors = Vec::new();
+    for number in ancestor + 1..=ancestor + span {
+        let parent = anchors
+            .last()
+            .map_or_else(|| hash_at(ancestor), |anchor: &ChainAnchor| anchor.hash());
+        anchors.push(replacement_anchor(number, parent));
+    }
+    let segment = CanonicalSegment::new(anchors).unwrap();
+    let input = RecoveryInput::new(observation, segment, writer.branch()).unwrap();
+    writer
+        .advance(ObservationRound::Noncanonical, NOW_MS)
+        .unwrap();
+    writer
+        .recover(&input, apply_continuous_recovery, NOW_MS)
+        .unwrap_or_else(|error| panic!("the recovery commits: {error}"))
+}
+
+/// Open the run's writer over a fresh baseline, as the multi-block test does.
+fn baseline_writer(
+    path: &std::path::Path,
+    observation: Observation,
+) -> (&'static AaveUpdaterDb<'static>, ContinuousWriter<'static>) {
+    let handle: &'static AaveUpdaterDb<'static> =
+        Box::leak(Box::new(AaveUpdaterDb::open(path).unwrap().0));
+    let registry: &'static RunRegistry = Box::leak(Box::new(RunRegistry::new(path).unwrap()));
+    let projection = ProjectionId::aave_market(path, MARKET).unwrap();
+    let guard = ProjectionWriterGuard::acquire(path, &[projection]).unwrap();
+    let starting = StartingWriter::acquire(handle, registry, guard, &request()).unwrap();
+    let startup =
+        StartupObservation::new(observation, anchor(FINALIZED), ResumeVerdict::Canonical).unwrap();
+    let StartupOutcome::CatchUp(catch_up) = starting.start(startup, NOW_MS).unwrap() else {
+        panic!("the forward cursor at its finalized block catches up");
+    };
+    let mut writer = catch_up.finish_baseline(NOW_MS).unwrap();
+    writer
+        .advance(
+            ObservationRound::Canonical(
+                CanonicalRound::new(observation, i64::try_from(BASE).unwrap()).unwrap(),
+            ),
+            NOW_MS,
+        )
+        .unwrap();
+    (handle, writer)
+}
+
+/// The LPRXIO production shape: a checkpoint that predates a chunk which creates
+/// identities, retained deltas that name them, a zero-balance deletion, and a
+/// recreation whose id must be a NEW identity — replayed from the base to exact
+/// relational parity.
+#[test]
+#[expect(clippy::too_many_lines)]
+fn identities_created_after_the_base_replay_to_exact_parity_across_deletion_and_recreation() {
+    let dir = TempDir::new().unwrap();
+    let path = seed(&dir.path().join("identities.db"));
+    let ancestor = BASE + 3;
+    let observation = observed(ancestor + 2);
+    let (handle, mut writer) = baseline_writer(&path, observation);
+
+    let user = "0x00000000000000000000000000000000000000c1";
+    let other = "0x00000000000000000000000000000000000000c2";
+    // BASE + 1 interns two users and both position families in one chunk, and
+    // the chunk's deltas name every id the interning assigned.
+    let users = prepare_identities(&mut writer, &[user, other], &[]);
+    let (new_user, transfer_user) = (users[0], users[1]);
+    let positions = prepare_identities(
+        &mut writer,
+        &[],
+        &[
+            (degenbot_db::ScaledTokenPosition::Collateral, new_user, 1),
+            (degenbot_db::ScaledTokenPosition::Debt, new_user, 1),
+        ],
+    );
+    let (collateral, debt) = (positions[0], positions[1]);
+    assert!(
+        collateral > 1 && debt > 0,
+        "fresh identities: collateral {collateral}, debt {debt}"
+    );
+    commit_block_cleaning(
+        &mut writer,
+        BASE + 1,
+        &[
+            delta(
+                BASE + 1,
+                1,
+                None,
+                DeltaEffect::ScaledBalance {
+                    subject: PositionSubject {
+                        position: degenbot_db::ScaledTokenPosition::Collateral,
+                        position_id: collateral,
+                    },
+                    balance_delta: I256::try_from(100_i64).unwrap(),
+                    index: U256::from(7_u64),
+                },
+            ),
+            delta(
+                BASE + 1,
+                2,
+                None,
+                DeltaEffect::ScaledBalance {
+                    subject: PositionSubject {
+                        position: degenbot_db::ScaledTokenPosition::Debt,
+                        position_id: debt,
+                    },
+                    balance_delta: I256::try_from(40_i64).unwrap(),
+                    index: U256::from(7_u64),
+                },
+            ),
+            delta(
+                BASE + 1,
+                3,
+                None,
+                DeltaEffect::StkAaveBalanceObserved {
+                    user_id: transfer_user,
+                    balance: U256::from(5_u64),
+                },
+            ),
+        ],
+        observation,
+    );
+
+    // BASE + 2 moves the collateral position back to zero and lets the chunk's
+    // cleanup delete it: the deletion half of the id-ambiguity the card fixes.
+    commit_block_cleaning(
+        &mut writer,
+        BASE + 2,
+        &[delta(
+            BASE + 2,
+            1,
+            None,
+            DeltaEffect::ScaledBalance {
+                subject: PositionSubject {
+                    position: degenbot_db::ScaledTokenPosition::Collateral,
+                    position_id: collateral,
+                },
+                balance_delta: I256::try_from(-100_i64).unwrap(),
+                index: U256::from(8_u64),
+            },
+        )],
+        observation,
+    );
+
+    // BASE + 3 recreates the same logical position for the same user and asset:
+    // the id must be a new identity, never the deleted one.
+    let recreated = prepare_identities(
+        &mut writer,
+        &[],
+        &[
+            (degenbot_db::ScaledTokenPosition::Collateral, new_user, 1),
+            (
+                degenbot_db::ScaledTokenPosition::Collateral,
+                transfer_user,
+                1,
+            ),
+        ],
+    );
+    let (recreated, recipient) = (recreated[0], recreated[1]);
+    assert_ne!(
+        recreated, collateral,
+        "a recreated position is a new logical identity, never the dead id"
+    );
+    commit_block_cleaning(
+        &mut writer,
+        BASE + 3,
+        &[
+            delta(
+                BASE + 3,
+                1,
+                None,
+                DeltaEffect::ScaledBalance {
+                    subject: PositionSubject {
+                        position: degenbot_db::ScaledTokenPosition::Collateral,
+                        position_id: recreated,
+                    },
+                    balance_delta: I256::try_from(25_i64).unwrap(),
+                    index: U256::from(9_u64),
+                },
+            ),
+            delta(
+                BASE + 3,
+                2,
+                None,
+                DeltaEffect::ScaledTransfer {
+                    from: PositionSubject {
+                        position: degenbot_db::ScaledTokenPosition::Collateral,
+                        position_id: recreated,
+                    },
+                    to: Some(PositionSubject {
+                        position: degenbot_db::ScaledTokenPosition::Collateral,
+                        position_id: recipient,
+                    }),
+                    scaled_amount: U256::from(5_u64),
+                    index: U256::from(9_u64),
+                },
+            ),
+        ],
+        observation,
+    );
+
+    let conn = row(&path);
+    let forward = state(&conn);
+    let forward_digest = handle
+        .market_digest(i64::try_from(CHAIN).unwrap(), Some("market"))
+        .unwrap();
+    drop(conn);
+
+    let outcome = recover_to(&mut writer, observation, ancestor, 1);
+    assert_eq!(outcome.branch().height(), ancestor);
+    assert!(outcome.replayed_creations() >= 4, "the creations replay");
+    let report = outcome.output();
+    assert!(report.creations() >= 4);
+
+    let conn = row(&path);
+    assert_eq!(
+        state(&conn),
+        forward,
+        "exact row and surrogate-id parity across deletion and recreation"
+    );
+    assert_eq!(
+        handle
+            .market_digest(i64::try_from(CHAIN).unwrap(), Some("market"))
+            .unwrap(),
+        forward_digest,
+        "the ten-relation relational digest is identical"
+    );
+}
+
+/// A chunk whose preparation is retried after a restart still carries the
+/// identities its deltas name: the journal rows survive the process, and the
+/// committing frame drains them.
+#[test]
+fn a_restart_between_preparation_and_commit_keeps_the_creation_evidence() {
+    let dir = TempDir::new().unwrap();
+    let path = seed(&dir.path().join("restart.db"));
+    let ancestor = BASE + 1;
+    let observation = observed(ancestor + 2);
+    let (_handle, mut writer) = baseline_writer(&path, observation);
+
+    let user = "0x00000000000000000000000000000000000000c3";
+    let new_user = prepare_identities(&mut writer, &[user], &[])[0];
+    let position = prepare_identities(
+        &mut writer,
+        &[],
+        &[(degenbot_db::ScaledTokenPosition::Collateral, new_user, 1)],
+    )[0];
+
+    let frame = BlockFrame::new(MARKET, anchor(BASE + 1)).unwrap();
+    let deltas = vec![delta(
+        BASE + 1,
+        1,
+        None,
+        DeltaEffect::ScaledBalance {
+            subject: PositionSubject {
+                position: degenbot_db::ScaledTokenPosition::Collateral,
+                position_id: position,
+            },
+            balance_delta: I256::try_from(30_i64).unwrap(),
+            index: U256::from(11_u64),
+        },
+    )];
+    let encodings = deltas
+        .iter()
+        .map(|delta| CanonicalDeltaEncoding::new(DELTA_ENCODING_VERSION, delta.encode()).unwrap())
+        .collect();
+    let evidence =
+        ContinuousChunkEvidence::new(writer.branch(), frame, encodings, None, observation).unwrap();
+    let chunk = writer.chunk(evidence).unwrap();
+    let outcome = chunk
+        .commit_with(
+            |apply| {
+                let mut substrate = ChunkSubstrate::lazy(i64::try_from(CHAIN).unwrap());
+                apply_canonical_deltas(apply, &deltas, &mut substrate)?;
+                substrate.flush_reserve_data_updates(apply)?;
+                apply.delete_zero_balance_positions(MARKET)?;
+                Ok::<(), DbError>(())
+            },
+            NOW_MS,
+        )
+        .unwrap();
+    assert!(outcome.committed().is_some());
+    drop(writer);
+
+    let conn = row(&path);
+    let journaled: Vec<(String, i64)> = {
+        let mut statement = conn
+            .prepare(
+                "SELECT table_name, row_id FROM aave_v3_identity_creations \
+                 WHERE market_id = ?1 AND frame_hash IS NOT NULL ORDER BY creation_order ASC",
+            )
+            .unwrap();
+        statement
+            .query_map(params![MARKET], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    assert!(
+        journaled.contains(&("aave_v3_users".to_string(), new_user)),
+        "the frame carries the user its deltas name: {journaled:?}"
+    );
+    assert!(
+        journaled.contains(&("aave_v3_collateral_positions".to_string(), position)),
+        "the frame carries the position its deltas name: {journaled:?}"
+    );
+}
+
+/// The crash+reorg regression (card LPRXIO): a preparation over one branch
+/// journals its identities and the process dies before the frame commits; a
+/// reorg then replaces the branch. The stale pending creations must never reach
+/// a replacement frame's evidence, and the recovered state must equal the
+/// canonical one exactly.
+#[test]
+fn a_crash_after_preparation_leaves_no_stale_creation_on_the_replacement_frame() {
+    let dir = TempDir::new().unwrap();
+    let path = seed(&dir.path().join("crash-reorg.db"));
+    let ancestor = BASE + 3;
+    let observation = observed(ancestor + 4);
+    let (_handle, mut writer) = baseline_writer(&path, observation);
+
+    let canonical_blocks: Vec<(u64, Vec<CanonicalDelta>)> = vec![
+        (
+            BASE + 1,
+            vec![delta(
+                BASE + 1,
+                1,
+                None,
+                DeltaEffect::ScaledBalance {
+                    subject: PositionSubject {
+                        position: degenbot_db::ScaledTokenPosition::Collateral,
+                        position_id: 1,
+                    },
+                    balance_delta: I256::try_from(5_i64).unwrap(),
+                    index: U256::from(9_u64),
+                },
+            )],
+        ),
+        (
+            BASE + 2,
+            vec![delta(
+                BASE + 2,
+                2,
+                None,
+                DeltaEffect::Configuration(ConfigurationEffect::GhoDiscountPercentUpdated {
+                    user_id: 1,
+                    new_discount_percent: 500,
+                }),
+            )],
+        ),
+        (
+            BASE + 3,
+            vec![delta(
+                BASE + 3,
+                3,
+                None,
+                DeltaEffect::StkAaveBalanceObserved {
+                    user_id: 1,
+                    balance: U256::from(42_u64),
+                },
+            )],
+        ),
+    ];
+    for (number, deltas) in &canonical_blocks {
+        commit_block(&mut writer, *number, deltas, observation);
+    }
+    let expected = state(&row(&path));
+
+    for number in ancestor + 1..=ancestor + 2 {
+        commit_block(
+            &mut writer,
+            number,
+            &[delta(
+                number,
+                1,
+                None,
+                DeltaEffect::Configuration(ConfigurationEffect::UserEModeSet {
+                    user_id: 1,
+                    e_mode: 1,
+                }),
+            )],
+            observation,
+        );
+    }
+    let residue_user = "0x00000000000000000000000000000000000000c5";
+    prepare_identities(&mut writer, &[residue_user], &[]);
+    assert_eq!(
+        pending_creations(&path),
+        1,
+        "the crashed preparation left its creation pending"
+    );
+
+    writer
+        .advance(
+            ObservationRound::Canonical(
+                CanonicalRound::new(observation, i64::try_from(ancestor + 2).unwrap()).unwrap(),
+            ),
+            NOW_MS,
+        )
+        .unwrap();
+    recover_to(&mut writer, observation, ancestor, 3);
+
+    assert_eq!(
+        pending_creations(&path),
+        0,
+        "no stale pending creation reaches a replacement frame"
+    );
+    assert_eq!(
+        state(&row(&path)),
+        expected,
+        "the reorg's recovered state is the canonical one exactly"
+    );
+}
+
+/// A retained span whose creation evidence cannot name one logical row refuses
+/// before it writes, and the whole recovery rolls back: rows, evidence, cursors,
+/// and the run record stay exactly as they were.
+#[test]
+fn an_ambiguous_creation_refuses_and_rolls_the_whole_recovery_back() {
+    let dir = TempDir::new().unwrap();
+    let path = seed(&dir.path().join("ambiguous.db"));
+    let ancestor = BASE + 1;
+    let observation = observed(ancestor + 2);
+    let (_handle, mut writer) = baseline_writer(&path, observation);
+    commit_block(
+        &mut writer,
+        BASE + 1,
+        &[delta(
+            BASE + 1,
+            1,
+            None,
+            DeltaEffect::GhoRefreshDiscount { position_id: 1 },
+        )],
+        observation,
+    );
+    let before = state(&row(&path));
+    let before_branch = branch(&row(&path));
+
+    let conn = row(&path);
+    conn.execute(
+        "INSERT INTO aave_v3_identity_creations \
+             (market_id, creation_order, table_name, row_id, row_encoding, branch_parent, frame_hash) \
+         VALUES (?1, 0, 'aave_v3_users', 999, ?2, ?3, ?4)",
+        params![
+            MARKET,
+            r#"{"encoding":"aave.identity-creation/v1","row":[999,1,"0x00000000000000000000000000000000000000a1",0,0,null,null,"0"]}"#,
+            rendered(hash_at(BASE)),
+            rendered(hash_at(BASE + 1)),
+        ],
+    )
+    .unwrap();
+    drop(conn);
+
+    let anchors = vec![replacement_anchor(BASE + 2, hash_at(BASE + 1))];
+    let segment = CanonicalSegment::new(anchors).unwrap();
+    let input = RecoveryInput::new(observation, segment, writer.branch()).unwrap();
+    writer
+        .advance(ObservationRound::Noncanonical, NOW_MS)
+        .unwrap();
+    let error = writer
+        .recover(&input, apply_continuous_recovery, NOW_MS)
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            RecoveryError::Apply(RecoveryApplyError::Apply(DbError::IdentityAmbiguity { .. }))
+        ),
+        "the ambiguous identity is a typed refusal, not a write of the wrong row: {error}"
+    );
+
+    let conn = row(&path);
+    assert_eq!(state(&conn), before, "the failed recovery wrote no row");
+    assert_eq!(branch(&conn), before_branch, "the branch cursor stands");
+    let lifecycle: String = conn
+        .query_row(
+            "SELECT lifecycle FROM updater_run_registry WHERE projection_key = ?1",
+            params!["aave-market:1"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(lifecycle, "recovering", "the run is left recovering");
+}
+
+/// A retained delta from the vocabulary before the identity cut-over is refused
+/// with the typed reset outcome: its ids cannot name one logical row, so it is
+/// never replayed under old assumptions.
+#[test]
+fn a_retained_pre_identity_delta_is_refused_with_the_typed_reset_outcome() {
+    let dir = TempDir::new().unwrap();
+    let path = seed(&dir.path().join("retired-version.db"));
+    let ancestor = BASE + 1;
+    let observation = observed(ancestor + 2);
+    let (_handle, mut writer) = baseline_writer(&path, observation);
+    commit_block(
+        &mut writer,
+        BASE + 1,
+        &[delta(
+            BASE + 1,
+            1,
+            None,
+            DeltaEffect::GhoRefreshDiscount { position_id: 1 },
+        )],
+        observation,
+    );
+
+    let conn = row(&path);
+    conn.execute(
+        "UPDATE aave_v3_continuous_deltas SET encoding_version = 'aave.canonical-delta/v1' \
+         WHERE market_id = ?1",
+        params![MARKET],
+    )
+    .unwrap();
+    drop(conn);
+
+    let anchors = vec![replacement_anchor(BASE + 2, hash_at(BASE + 1))];
+    let segment = CanonicalSegment::new(anchors).unwrap();
+    let input = RecoveryInput::new(observation, segment, writer.branch()).unwrap();
+    writer
+        .advance(ObservationRound::Noncanonical, NOW_MS)
+        .unwrap();
+    let error = writer
+        .recover(&input, apply_continuous_recovery, NOW_MS)
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            RecoveryError::Apply(RecoveryApplyError::Decode(
+                ProjectionError::DeltaEncodingVersion { .. }
+            ))
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        error.stop_reason(),
+        StopReason::ResetRequired,
+        "a retired vocabulary is the typed reset outcome"
+    );
+}
+
+/// A fault in the middle of a replay rolls the whole recovery back: the rows the
+/// replay had already recreated — and the base its restore deleted — are all
+/// back exactly as they were when the transaction drops.
+#[test]
+fn a_replay_fault_rolls_back_every_row_it_already_wrote() {
+    let dir = TempDir::new().unwrap();
+    let path = seed(&dir.path().join("fault.db"));
+    let ancestor = BASE + 1;
+    let observation = observed(ancestor + 2);
+    let (_handle, mut writer) = baseline_writer(&path, observation);
+
+    let user = "0x00000000000000000000000000000000000000c4";
+    let new_user = prepare_identities(&mut writer, &[user], &[])[0];
+    let position = prepare_identities(
+        &mut writer,
+        &[],
+        &[(degenbot_db::ScaledTokenPosition::Collateral, new_user, 1)],
+    )[0];
+    commit_block_cleaning(
+        &mut writer,
+        BASE + 1,
+        &[delta(
+            BASE + 1,
+            1,
+            None,
+            DeltaEffect::ScaledBalance {
+                subject: PositionSubject {
+                    position: degenbot_db::ScaledTokenPosition::Collateral,
+                    position_id: position,
+                },
+                balance_delta: I256::try_from(30_i64).unwrap(),
+                index: U256::from(11_u64),
+            },
+        )],
+        observation,
+    );
+    let before = state(&row(&path));
+
+    let conn = row(&path);
+    let faulted = delta(
+        BASE + 1,
+        1,
+        None,
+        DeltaEffect::DebtPositionReset {
+            position_id: 4242,
+            index: U256::from(11_u64),
+        },
+    );
+    conn.execute(
+        "UPDATE aave_v3_continuous_deltas SET delta_encoding = ?2 WHERE market_id = ?1",
+        params![MARKET, faulted.encode()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let anchors = vec![replacement_anchor(BASE + 2, hash_at(BASE + 1))];
+    let segment = CanonicalSegment::new(anchors).unwrap();
+    let input = RecoveryInput::new(observation, segment, writer.branch()).unwrap();
+    writer
+        .advance(ObservationRound::Noncanonical, NOW_MS)
+        .unwrap();
+    let error = writer
+        .recover(&input, apply_continuous_recovery, NOW_MS)
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            RecoveryError::Apply(RecoveryApplyError::Apply(DbError::MissingRow(_)))
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        state(&row(&path)),
+        before,
+        "the replayed creations and the restore are rolled back with the fault"
+    );
+}
+
+/// Every identity-bearing canonical delta applied over identities the window
+/// itself created, replayed from the base to exact parity: positions, users,
+/// configs, asset configs, e-mode categories, contracts, and the asset a
+/// `ReserveInitialized` creates mid-apply.
+#[test]
+#[expect(clippy::too_many_lines)]
+fn every_identity_bearing_delta_type_replays_over_rows_the_window_created() {
+    let dir = TempDir::new().unwrap();
+    let path = seed(&dir.path().join("vocabulary.db"));
+    let ancestor = BASE + 1;
+    let observation = observed(ancestor + 2);
+    let (_handle, mut writer) = baseline_writer(&path, observation);
+
+    let user = "0x00000000000000000000000000000000000000c5";
+    let other = "0x00000000000000000000000000000000000000c6";
+    let users = prepare_identities(&mut writer, &[user, other], &[]);
+    let (new_user, other_user) = (users[0], users[1]);
+    let positions = prepare_identities(
+        &mut writer,
+        &[],
+        &[
+            (degenbot_db::ScaledTokenPosition::Collateral, new_user, 1),
+            (degenbot_db::ScaledTokenPosition::Debt, new_user, 1),
+        ],
+    );
+    let (collateral, debt) = (positions[0], positions[1]);
+
+    // The reserve the window initializes owns three token rows the fixture
+    // states, so the apply's asset creation is a creation of THIS window.
+    {
+        let conn = row(&path);
+        conn.execute_batch(
+            "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES \
+               (5, 1, '0x0000000000000000000000000000000000000005', 'Other', 'OTH2', 18), \
+               (6, 1, '0x0000000000000000000000000000000000000006', 'Aave Other', 'aOTH2', 18), \
+               (7, 1, '0x0000000000000000000000000000000000000007', 'Debt Other', 'vOTH2', 18); \
+             INSERT INTO aave_gho_tokens (id, token_id) VALUES (1, 4);",
+        )
+        .unwrap();
+    }
+    let new_asset = 2;
+
+    let contract = ConfigurationEffect::ContractInserted {
+        market_id: MARKET,
+        name: "POOL".to_string(),
+        address: "0x00000000000000000000000000000000000000d1".to_string(),
+        revision: Some(3),
+    };
+    let deltas = vec![
+        delta(
+            BASE + 1,
+            1,
+            Some(contract_generation()),
+            DeltaEffect::Configuration(contract.clone()),
+        ),
+        delta(
+            BASE + 1,
+            2,
+            Some(contract_generation()),
+            DeltaEffect::Configuration(ConfigurationEffect::ReserveInitialized {
+                market_id: MARKET,
+                underlying_asset_id: 5,
+                a_token_id: 6,
+                a_token_revision: 1,
+                v_token_id: 7,
+                v_token_revision: 1,
+                price_source: Some("0x00000000000000000000000000000000000000d2".to_string()),
+                gho_link_token_id: None,
+            }),
+        ),
+        delta(
+            BASE + 1,
+            3,
+            None,
+            DeltaEffect::Configuration(ConfigurationEffect::EModeCategoryAdded {
+                market_id: MARKET,
+                category_id: 1,
+                ltv: 9000,
+                liquidation_threshold: 9500,
+                liquidation_bonus: 10100,
+                price_source: Some("0x00000000000000000000000000000000000000d3".to_string()),
+                label: "stable".to_string(),
+            }),
+        ),
+        delta(
+            BASE + 1,
+            4,
+            None,
+            DeltaEffect::Configuration(ConfigurationEffect::CollateralConfigurationChanged {
+                asset_id: new_asset,
+                config_bitmap: U256::from(1_u64),
+            }),
+        ),
+        delta(
+            BASE + 1,
+            5,
+            None,
+            DeltaEffect::Configuration(ConfigurationEffect::EModeAssetCategoryChanged {
+                asset_id: new_asset,
+                new_category_id: 1,
+            }),
+        ),
+        delta(
+            BASE + 1,
+            6,
+            None,
+            DeltaEffect::Configuration(ConfigurationEffect::AssetCollateralInEModeChanged {
+                asset_id: new_asset,
+                category_id: 1,
+                is_collateral: true,
+            }),
+        ),
+        delta(
+            BASE + 1,
+            7,
+            None,
+            DeltaEffect::Configuration(ConfigurationEffect::ReserveUsedAsCollateral {
+                user_id: new_user,
+                asset_id: new_asset,
+                enabled: true,
+            }),
+        ),
+        delta(
+            BASE + 1,
+            8,
+            None,
+            DeltaEffect::Configuration(ConfigurationEffect::UserEModeSet {
+                user_id: new_user,
+                e_mode: 1,
+            }),
+        ),
+        delta(
+            BASE + 1,
+            9,
+            None,
+            DeltaEffect::Configuration(ConfigurationEffect::PriceOracleUpdated {
+                market_id: MARKET,
+                new_oracle_address: "0x00000000000000000000000000000000000000d4".to_string(),
+            }),
+        ),
+        delta(
+            BASE + 1,
+            10,
+            None,
+            DeltaEffect::Configuration(ConfigurationEffect::AssetSourceUpdated {
+                asset_id: new_asset,
+                source_address: "0x00000000000000000000000000000000000000d5".to_string(),
+            }),
+        ),
+        delta(
+            BASE + 1,
+            11,
+            None,
+            DeltaEffect::Configuration(ConfigurationEffect::ReserveDataUpdated {
+                asset_id: new_asset,
+                liquidity_rate: U256::from(21_u64),
+                variable_borrow_rate: U256::from(22_u64),
+                liquidity_index: U256::from(23_u64),
+                variable_borrow_index: U256::from(24_u64),
+                block_number: BASE + 1,
+            }),
+        ),
+        delta(
+            BASE + 1,
+            12,
+            None,
+            DeltaEffect::Configuration(ConfigurationEffect::GhoDiscountPercentUpdated {
+                user_id: new_user,
+                new_discount_percent: 300,
+            }),
+        ),
+        delta(
+            BASE + 1,
+            13,
+            None,
+            DeltaEffect::Configuration(ConfigurationEffect::GhoDiscountRateStrategyUpdated {
+                gho_token_id: 1,
+                new_strategy: Some("0x00000000000000000000000000000000000000d6".to_string()),
+            }),
+        ),
+        delta(
+            BASE + 1,
+            14,
+            None,
+            DeltaEffect::Configuration(ConfigurationEffect::GhoDiscountTokenUpdated {
+                gho_token_id: 1,
+                new_discount_token: Some("0x00000000000000000000000000000000000000d7".to_string()),
+            }),
+        ),
+        delta(
+            BASE + 1,
+            15,
+            None,
+            DeltaEffect::Configuration(ConfigurationEffect::StkAaveTransfer {
+                from_user_id: None,
+                to_user_id: Some(new_user),
+                amount: U256::from(9_u64),
+            }),
+        ),
+        delta(
+            BASE + 1,
+            16,
+            None,
+            DeltaEffect::Configuration(ConfigurationEffect::RewardsClaimed {
+                user_id: new_user,
+                reward_token_id: 4,
+                claimer_id: other_user,
+                claimed_amount: U256::from(2_u64),
+            }),
+        ),
+        delta(
+            BASE + 1,
+            17,
+            Some(GenerationRef::activated_at(
+                GenerationEntity::ScaledToken {
+                    asset_id: new_asset,
+                    position: degenbot_db::ScaledTokenPosition::Collateral,
+                },
+                Some(2),
+                source_at(BASE + 1, 17),
+            )),
+            DeltaEffect::Configuration(ConfigurationEffect::Upgraded {
+                asset_id: new_asset,
+                market_id: MARKET,
+                is_a_token: true,
+                new_revision: 2,
+                deprecated_gho_token_id: None,
+            }),
+        ),
+        delta(
+            BASE + 1,
+            18,
+            Some(contract_generation()),
+            DeltaEffect::Configuration(ConfigurationEffect::ContractRevisionUpdated {
+                market_id: MARKET,
+                contract_name: "POOL".to_string(),
+                new_revision: 4,
+            }),
+        ),
+        delta(
+            BASE + 1,
+            19,
+            None,
+            DeltaEffect::Configuration(ConfigurationEffect::PoolDataProviderUpdated {
+                market_id: MARKET,
+                old_address: None,
+                new_address: "0x00000000000000000000000000000000000000d8".to_string(),
+            }),
+        ),
+        delta(
+            BASE + 1,
+            20,
+            None,
+            DeltaEffect::Configuration(ConfigurationEffect::PoolDataProviderUpdated {
+                market_id: MARKET,
+                old_address: Some("0x00000000000000000000000000000000000000d8".to_string()),
+                new_address: "0x00000000000000000000000000000000000000d9".to_string(),
+            }),
+        ),
+        delta(
+            BASE + 1,
+            21,
+            None,
+            DeltaEffect::Configuration(ConfigurationEffect::ContractAddressChanged {
+                market_id: MARKET,
+                name: "POOL".to_string(),
+                old_address: "0x00000000000000000000000000000000000000d1".to_string(),
+                new_address: "0x00000000000000000000000000000000000000da".to_string(),
+            }),
+        ),
+        delta(
+            BASE + 1,
+            22,
+            None,
+            DeltaEffect::ScaledBalance {
+                subject: PositionSubject {
+                    position: degenbot_db::ScaledTokenPosition::Collateral,
+                    position_id: collateral,
+                },
+                balance_delta: I256::try_from(50_i64).unwrap(),
+                index: U256::from(12_u64),
+            },
+        ),
+        delta(
+            BASE + 1,
+            23,
+            None,
+            DeltaEffect::ScaledBalance {
+                subject: PositionSubject {
+                    position: degenbot_db::ScaledTokenPosition::Debt,
+                    position_id: debt,
+                },
+                balance_delta: I256::try_from(20_i64).unwrap(),
+                index: U256::from(12_u64),
+            },
+        ),
+        delta(
+            BASE + 1,
+            24,
+            None,
+            DeltaEffect::ScaledTransfer {
+                from: PositionSubject {
+                    position: degenbot_db::ScaledTokenPosition::Collateral,
+                    position_id: collateral,
+                },
+                to: None,
+                scaled_amount: U256::from(5_u64),
+                index: U256::from(12_u64),
+            },
+        ),
+        delta(
+            BASE + 1,
+            25,
+            None,
+            DeltaEffect::DebtPositionReset {
+                position_id: debt,
+                index: U256::from(12_u64),
+            },
+        ),
+        delta(
+            BASE + 1,
+            26,
+            None,
+            DeltaEffect::GhoRefreshDiscount { position_id: debt },
+        ),
+        delta(
+            BASE + 1,
+            27,
+            None,
+            DeltaEffect::StkAaveBalanceObserved {
+                user_id: other_user,
+                balance: U256::from(7_u64),
+            },
+        ),
+        delta(
+            BASE + 1,
+            28,
+            None,
+            DeltaEffect::GhoDiscountRefreshed {
+                user_id: other_user,
+                gho_discount: 125,
+            },
+        ),
+    ];
+    commit_block_cleaning(&mut writer, BASE + 1, &deltas, observation);
+
+    let conn = row(&path);
+    let forward = state(&conn);
+    let forward_digest = handle_digest(&path);
+    drop(conn);
+
+    let outcome = recover_to(&mut writer, observation, ancestor, 1);
+    let report = outcome.output();
+    assert_eq!(report.deltas(), deltas.len());
+    assert_eq!(report.writes().scaled_balance, 2);
+    assert_eq!(report.writes().scaled_transfer, 1);
+    assert_eq!(report.writes().debt_position_reset, 1);
+    assert_eq!(report.writes().gho_refresh_discount, 1);
+    assert_eq!(report.writes().stk_aave_balance_observed, 1);
+    assert_eq!(report.writes().gho_discount_refreshed, 1);
+    assert_eq!(report.writes().collateral_configuration_changed, 1);
+    assert_eq!(report.writes().e_mode_category_added, 1);
+    assert_eq!(report.writes().e_mode_asset_category_changed, 1);
+    assert_eq!(report.writes().asset_collateral_in_emode_changed, 1);
+    assert_eq!(report.writes().reserve_used_as_collateral, 1);
+    assert_eq!(report.writes().user_e_mode_set, 1);
+    assert_eq!(report.writes().price_oracle_updated, 1);
+    assert_eq!(report.writes().asset_source_updated, 1);
+    assert_eq!(report.writes().reserve_data_updated, 1);
+    assert_eq!(report.writes().reserve_initialized, 1);
+    assert_eq!(report.writes().gho_discount_percent_updated, 1);
+    assert_eq!(report.writes().gho_discount_rate_strategy_updated, 1);
+    assert_eq!(report.writes().gho_discount_token_updated, 1);
+    assert_eq!(report.writes().stk_aave_transfer, 1);
+    assert_eq!(report.writes().rewards_claimed, 1);
+    assert_eq!(report.writes().upgraded, 1);
+    assert_eq!(report.writes().contract_revision_updated, 1);
+    assert_eq!(report.writes().pool_data_provider_updated, 2);
+    assert_eq!(report.writes().contract_inserted, 1);
+    assert_eq!(report.writes().contract_address_changed, 1);
+
+    let conn = row(&path);
+    assert_eq!(
+        state(&conn),
+        forward,
+        "every identity-bearing delta replays to exact parity"
+    );
+    assert_eq!(
+        handle_digest(&path),
+        forward_digest,
+        "the ten-relation relational digest is identical"
+    );
+}
+
+/// The market digest over the opened database, as the completed-market record
+/// computes it.
+fn handle_digest(path: &std::path::Path) -> degenbot_db::MarketDigest {
+    let handle = AaveUpdaterDb::open(path).unwrap().0;
+    handle
+        .market_digest(i64::try_from(CHAIN).unwrap(), Some("market"))
+        .unwrap()
 }
 
 #[test]

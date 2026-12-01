@@ -6,6 +6,7 @@
 
 use super::util::existing_row_id;
 use super::{params, DbError, DegenbotDb};
+use crate::identity::next_identity_id_on_conn;
 
 fn existing_erc20_token(
     conn: &rusqlite::Connection,
@@ -62,12 +63,13 @@ impl DegenbotDb {
                 }
                 return Ok(id);
             }
+            let id = next_identity_id_on_conn(conn, "erc20_tokens")?;
             conn.execute(
-                "INSERT INTO erc20_tokens (chain, address, name, symbol, decimals) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![chain, address, name, symbol, decimals],
+                "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, chain, address, name, symbol, decimals],
             )?;
-            Ok(conn.last_insert_rowid())
+            Ok(id)
         }
     }
 }

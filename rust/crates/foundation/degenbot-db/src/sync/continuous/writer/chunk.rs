@@ -767,6 +767,13 @@ impl ContinuousChunkTx<'_, '_> {
             },
         )
         .map_err(BackfillCommitError::Sync)?;
+        crate::identity::attach_identity_creations_on_conn(
+            &transaction,
+            market_id,
+            &columns.hash,
+            &columns.parent_hash,
+        )
+        .map_err(|error| BackfillCommitError::Sync(SyncError::from(error)))?;
         let retained = bound_evidence(&transaction, market_id, finalized)
             .map_err(BackfillCommitError::Sync)?;
         if !limits.admits_evidence_bytes(retained.bytes()) {

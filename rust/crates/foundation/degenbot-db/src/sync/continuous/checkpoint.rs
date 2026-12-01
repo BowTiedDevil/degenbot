@@ -536,6 +536,17 @@ impl MarketCheckpointSnapshot {
                 statement.execute(params_from_iter(row.iter().map(CheckpointValue::to_sql)))?;
             }
         }
+        for table in CheckpointTable::INSERT_ORDER {
+            let Some(restored_max) = rows_of(&self.tables, table)
+                .iter()
+                .filter_map(|row| row.first().and_then(CheckpointValue::as_integer))
+                .max()
+            else {
+                continue;
+            };
+            crate::identity::reserve_identity_id_on_conn(transaction, table.name(), restored_max)
+                .map_err(rusqlite::Error::from)?;
+        }
         Ok(())
     }
 

@@ -294,9 +294,38 @@ exit-code tests live in `shells/degenbot-cli-core/tests/database_arms.rs` over
 `shells/degenbot-cli-core/src/{database,report}.rs`. The operator reference (`docs/rust-cli.md`,
 `docs/cli/database.md`) states the same contract.
 
+
+
+## Identity-evidence acceptance (card `LPRXIO`)
+
+The M2.6a soundness finding — a REAL retained span the shipped recovery refused with
+`MissingRow("aave_v3_collateral_positions id=28080 (ScaledToken apply target)")` on the
+production market — is closed by ADR-111 D12 (identity evidence) and ADR-112 D13's v13 schema
+step. Each acceptance item is one named test, runnable through the lanes above:
+
+| Acceptance item | Evidence |
+|---|---|
+| identity creation after the checkpoint, deletion/recreation, and a recreated position that is a NEW identity | `identities_created_after_the_base_replay_to_exact_parity_across_deletion_and_recreation` |
+| every identity-bearing canonical delta over identities the window created (positions, users, configs, asset configs, e-mode categories, contracts, and the asset a `ReserveInitialized` creates mid-apply) | `every_identity_bearing_delta_type_replays_over_rows_the_window_created` |
+| exact forward/recovery parity — the row dumps AND the ten-relation completed-market digest | both tests above |
+| multiple creations in one chunk and a transfer to a new user's position | `identities_created_after_the_base_replay_to_exact_parity_across_deletion_and_recreation` |
+| a restart between preparation and commit keeps the creation evidence | `a_restart_between_preparation_and_commit_keeps_the_creation_evidence` |
+| atomic rollback: an ambiguous identity and a mid-replay fault each leave rows, evidence, and cursors untouched | `an_ambiguous_creation_refuses_and_rolls_the_whole_recovery_back`, `a_replay_fault_rolls_back_every_row_it_already_wrote` |
+| fail-loud cut-over: a retained pre-identity delta is the typed reset outcome, a pre-identity file refuses an ordinary open, and the step marks the affected markets | `a_retained_pre_identity_delta_is_refused_with_the_typed_reset_outcome`, `an_ordinary_open_of_a_pre_identity_file_refuses_the_migration`, `the_step_marks_the_market_whose_retained_evidence_predates_the_identity_fix`, `the_identity_step_creates_the_relations_and_seeds_the_sequence_floor` |
+| ids never recur across deletion, recreation, an explicit-id restore, or a restart | `a_deletion_never_returns_the_dead_id_to_a_new_logical_row`, `an_allocated_id_is_never_handed_out_again_after_a_deletion`, `a_reserve_keeps_the_sequence_above_an_explicit_restore_id`, `the_seed_brings_an_existing_database_onto_the_sequence` |
+| journal-free backfill stays evidence-free: a backfill, forward, or fixture write emits NO creation-journal statement or row | `a_backfill_write_emits_no_creation_journal_row` |
+| a same-parent crash/retry keeps its pending creations, and a replacement-parent commit discards the stale ones instead of attaching them to an unrelated frame | `a_same_parent_retry_keeps_the_pending_rows_it_needs`, `a_replacement_parent_commit_discards_the_stale_pending_rows` |
+| the crash+reorg regression: exact digest and no stale rows | `a_crash_after_preparation_leaves_no_stale_creation_on_the_replacement_frame` |
+| the recovery and the reaper clear pending rows under the same binding | `a_recovery_cleanup_drops_the_pending_rows_only` |
+
+What this change does NOT claim: the M2.6a measurement numbers stand as recorded, and no
+restore + replay + writeback SLO is validated here — card `TZWSTD` owns the real-market
+re-measurement once this lands.
+
 ## Foreign surfaces
 
-`.ergo/`, `GLOSSARY.md`, and `docs/architecture/adr-105-*` are untouched by this audit. ADR-111,
-ADR-112, the ADR index, `docs/capabilities.md`, and the operator pages now state **M1 accepted, M2
-unimplemented** in the same change as this acceptance: the milestone-one scope is complete and this
-document is its evidence map, and milestone two (continuous Aave sync) is not built.
+`.ergo/` and `docs/architecture/adr-105-*` are untouched by this change; `GLOSSARY.md` and the
+ADR vocabulary carry its terms. ADR-111, ADR-112, and the ADR index state **M1 accepted, M2 in
+progress through recovery and benchmark validation** in the same change as this acceptance: the
+milestone-one scope is complete and this document is its evidence map, and milestone two
+(continuous Aave sync) is in progress.

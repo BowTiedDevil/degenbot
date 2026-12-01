@@ -90,6 +90,12 @@ pub enum MigrationBody {
     /// writes as [`Self::CursorState`], followed by the drop of every retired
     /// projection table inside the same transaction.
     CursorCutover,
+    /// The identity-evidence cut-over (card LPRXIO, ADR-111 D12): the durable
+    /// identity sequence and the identity-creation journal, the sequence floor
+    /// every stored id already occupies, and the typed
+    /// `continuous_reset_required` outcome for the markets whose retained
+    /// evidence predates the identity fix.
+    IdentityEvidence,
 }
 
 impl MigrationBody {
@@ -109,6 +115,7 @@ impl MigrationBody {
             Self::CursorCutover => crate::sync::cursor_migration::apply_cursor_cutover(conn)
                 .map(|_plan| ())
                 .map_err(rusqlite::Error::from),
+            Self::IdentityEvidence => crate::identity::apply_identity_evidence_step(conn),
         }
     }
 }
@@ -199,6 +206,11 @@ pub const RUST_MIGRATIONS: &[MigrationStep] = &[
         version: 12,
         name: "continuous_evidence",
         body: MigrationBody::Sql(include_str!("continuous_evidence.sql")),
+    },
+    MigrationStep {
+        version: 13,
+        name: "identity_evidence",
+        body: MigrationBody::IdentityEvidence,
     },
 ];
 

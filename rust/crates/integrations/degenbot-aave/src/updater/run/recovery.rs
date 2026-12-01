@@ -44,9 +44,15 @@ impl RecoveryRefusal for RecoveryApplyError {
     /// database refused is whatever class that refusal owns, while a retained
     /// encoding or a checkpoint payload the codec cannot decode re-reads the same
     /// wrong rows on a retry, so it is a structural `InternalFailure`.
+    ///
+    /// A delta that states another encoding version is the one exception: its
+    /// ids predate the identity-evidence vocabulary and cannot name one logical
+    /// row, so no retry replays it and the run takes the typed reset outcome
+    /// (card LPRXIO).
     fn stop_reason(&self) -> StopReason {
         match self {
             Self::Apply(error) => error.stop_reason(),
+            Self::Decode(ProjectionError::DeltaEncodingVersion { .. }) => StopReason::ResetRequired,
             Self::Decode(_) | Self::Restore(_) => StopReason::InternalFailure,
         }
     }
@@ -56,6 +62,7 @@ impl RecoveryRefusal for RecoveryApplyError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct RecoveryApplyReport {
     frames: usize,
+    creations: usize,
     deltas: usize,
     writes: CanonicalDeltaWriteReport,
 }
@@ -65,6 +72,12 @@ impl RecoveryApplyReport {
     #[must_use]
     pub const fn frames(&self) -> usize {
         self.frames
+    }
+
+    /// The identity creations the replay recreated.
+    #[must_use]
+    pub const fn creations(&self) -> usize {
+        self.creations
     }
 
     /// The retained deltas the replay applied.
@@ -112,14 +125,25 @@ pub fn apply_continuous_recovery(
     recovery.restore()?;
 
     let frames = decoded.len();
+    let mut creations = 0_usize;
+    let mut replayed_deltas = 0_usize;
+    let mut writes = CanonicalDeltaWriteReport::default();
     let mut substrate =
         ChunkSubstrate::lazy(i64::try_from(recovery.chain_id()).unwrap_or(i64::MAX));
-    let deltas: Vec<CanonicalDelta> = decoded.into_iter().flatten().collect();
-    let writes = apply_canonical_deltas(recovery, &deltas, &mut substrate)?;
-    substrate.flush_reserve_data_updates(recovery)?;
+    for (frame, deltas) in recovery.frames().iter().zip(decoded) {
+        for creation in frame.creations() {
+            recovery.replay_identity_creation(creation)?;
+            creations = creations.saturating_add(1);
+        }
+        replayed_deltas = replayed_deltas.saturating_add(deltas.len());
+        writes.add(apply_canonical_deltas(recovery, &deltas, &mut substrate)?);
+        substrate.flush_reserve_data_updates(recovery)?;
+        recovery.delete_zero_balance_positions(market_id)?;
+    }
     Ok(RecoveryApplyReport {
         frames,
-        deltas: deltas.len(),
+        creations,
+        deltas: replayed_deltas,
         writes,
     })
 }

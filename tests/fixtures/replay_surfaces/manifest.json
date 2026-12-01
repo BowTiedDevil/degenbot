@@ -14,7 +14,7 @@
         "response_bytes": 39887
       },
       "sql": {
-        "statements": 32
+        "statements": 36
       },
       "applied": {
         "pools_written": 1,
@@ -34,7 +34,7 @@
         "response_bytes": 70004
       },
       "sql": {
-        "statements": 48
+        "statements": 57
       },
       "applied": {
         "events_applied": 5
@@ -53,7 +53,7 @@
         "response_bytes": 287920
       },
       "sql": {
-        "statements": 74
+        "statements": 138
       },
       "applied": {
         "events_applied": 20
@@ -72,7 +72,7 @@
         "response_bytes": 317230
       },
       "sql": {
-        "statements": 76
+        "statements": 113
       },
       "applied": {
         "events_applied": 32

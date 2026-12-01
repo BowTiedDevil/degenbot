@@ -76,6 +76,37 @@ pub struct CanonicalDeltaWriteReport {
 }
 
 impl CanonicalDeltaWriteReport {
+    /// Fold one frame's apply counts into this report (a recovery replays one
+    /// frame at a time, so its account is the sum of the frames' own).
+    pub fn add(&mut self, other: Self) {
+        self.scaled_balance += other.scaled_balance;
+        self.scaled_transfer += other.scaled_transfer;
+        self.debt_position_reset += other.debt_position_reset;
+        self.gho_refresh_discount += other.gho_refresh_discount;
+        self.stk_aave_balance_observed += other.stk_aave_balance_observed;
+        self.gho_discount_refreshed += other.gho_discount_refreshed;
+        self.collateral_configuration_changed += other.collateral_configuration_changed;
+        self.e_mode_category_added += other.e_mode_category_added;
+        self.e_mode_asset_category_changed += other.e_mode_asset_category_changed;
+        self.asset_collateral_in_emode_changed += other.asset_collateral_in_emode_changed;
+        self.reserve_used_as_collateral += other.reserve_used_as_collateral;
+        self.user_e_mode_set += other.user_e_mode_set;
+        self.price_oracle_updated += other.price_oracle_updated;
+        self.asset_source_updated += other.asset_source_updated;
+        self.reserve_data_updated += other.reserve_data_updated;
+        self.reserve_initialized += other.reserve_initialized;
+        self.gho_discount_percent_updated += other.gho_discount_percent_updated;
+        self.gho_discount_rate_strategy_updated += other.gho_discount_rate_strategy_updated;
+        self.gho_discount_token_updated += other.gho_discount_token_updated;
+        self.stk_aave_transfer += other.stk_aave_transfer;
+        self.rewards_claimed += other.rewards_claimed;
+        self.upgraded += other.upgraded;
+        self.contract_revision_updated += other.contract_revision_updated;
+        self.pool_data_provider_updated += other.pool_data_provider_updated;
+        self.contract_inserted += other.contract_inserted;
+        self.contract_address_changed += other.contract_address_changed;
+    }
+
     /// Every delta this report counted.
     #[must_use]
     pub const fn deltas(&self) -> usize {

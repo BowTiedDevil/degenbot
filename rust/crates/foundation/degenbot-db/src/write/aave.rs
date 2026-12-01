@@ -2,6 +2,7 @@
 
 use super::util::existing_row_id;
 use super::{params, DbError, DegenbotDb, OptionalExtension, U256};
+use crate::identity::{create_identity_row_on_conn, next_identity_id_on_conn, IdentityTable};
 
 // ── the pure bit-decode (no I/O) ───────────────────────────────────────────
 
@@ -213,13 +214,16 @@ impl DegenbotDb {
             if let Some(id) = existing_emode_category(conn, market_id, category_id)? {
                 return Ok(id);
             }
-            conn.execute(
-                "INSERT INTO aave_v3_emode_categories \
-                    (market_id, category_id, label, ltv, liquidation_threshold, liquidation_bonus) \
-                 VALUES (?1, ?2, '', 0, 0, 0)",
-                params![market_id, category_id],
-            )?;
-            Ok(conn.last_insert_rowid())
+            create_identity_row_on_conn(conn, IdentityTable::EmodeCategories, |id| {
+                conn.execute(
+                    "INSERT INTO aave_v3_emode_categories \
+                        (id, market_id, category_id, label, ltv, liquidation_threshold, \
+                         liquidation_bonus) \
+                     VALUES (?1, ?2, ?3, '', 0, 0, 0)",
+                    params![id, market_id, category_id],
+                )?;
+                Ok(())
+            })
         }
     }
 
@@ -244,15 +248,18 @@ impl DegenbotDb {
             if let Some(id) = existing_asset_config(conn, asset_id)? {
                 return Ok(id);
             }
-            conn.execute(
-                "INSERT INTO aave_v3_asset_configs \
-                    (asset_id, ltv, liquidation_threshold, liquidation_bonus, \
-                     e_mode_category_id, borrowing_enabled, stable_borrowing_enabled, \
-                     flash_loan_enabled, isolation_mode, borrowable_in_isolation, debt_ceiling) \
-                 VALUES (?1, 0, 0, 0, NULL, 0, 0, 0, 0, 0, NULL)",
-                params![asset_id],
-            )?;
-            Ok(conn.last_insert_rowid())
+            create_identity_row_on_conn(conn, IdentityTable::AssetConfigs, |id| {
+                conn.execute(
+                    "INSERT INTO aave_v3_asset_configs \
+                        (id, asset_id, ltv, liquidation_threshold, liquidation_bonus, \
+                         e_mode_category_id, borrowing_enabled, stable_borrowing_enabled, \
+                         flash_loan_enabled, isolation_mode, borrowable_in_isolation, \
+                         debt_ceiling) \
+                     VALUES (?1, ?2, 0, 0, 0, NULL, 0, 0, 0, 0, 0, NULL)",
+                    params![id, asset_id],
+                )?;
+                Ok(())
+            })
         }
     }
 
@@ -273,12 +280,14 @@ impl DegenbotDb {
             if let Some(id) = existing_user_collateral_config(conn, user_id, asset_id)? {
                 return Ok(id);
             }
-            conn.execute(
-                "INSERT INTO aave_v3_user_collateral_configs (user_id, asset_id, enabled) \
-                 VALUES (?1, ?2, 0)",
-                params![user_id, asset_id],
-            )?;
-            Ok(conn.last_insert_rowid())
+            create_identity_row_on_conn(conn, IdentityTable::UserCollateralConfigs, |id| {
+                conn.execute(
+                    "INSERT INTO aave_v3_user_collateral_configs (id, user_id, asset_id, enabled) \
+                     VALUES (?1, ?2, ?3, 0)",
+                    params![id, user_id, asset_id],
+                )?;
+                Ok(())
+            })
         }
     }
 
@@ -307,14 +316,16 @@ impl DegenbotDb {
             if let Some(id) = existing_user(conn, market_id, address)? {
                 return Ok(id);
             }
-            conn.execute(
-                "INSERT INTO aave_v3_users \
-                    (market_id, address, e_mode, gho_discount, stk_aave_balance, \
-                     isolation_mode_collateral_asset_id, isolation_mode_debt) \
-                 VALUES (?1, ?2, 0, ?3, NULL, NULL, '0')",
-                params![market_id, address, gho_discount],
-            )?;
-            Ok(conn.last_insert_rowid())
+            create_identity_row_on_conn(conn, IdentityTable::Users, |id| {
+                conn.execute(
+                    "INSERT INTO aave_v3_users \
+                        (id, market_id, address, e_mode, gho_discount, stk_aave_balance, \
+                         isolation_mode_collateral_asset_id, isolation_mode_debt) \
+                     VALUES (?1, ?2, ?3, 0, ?4, NULL, NULL, '0')",
+                    params![id, market_id, address, gho_discount],
+                )?;
+                Ok(())
+            })
         }
     }
 
@@ -368,26 +379,30 @@ impl DegenbotDb {
             // CREATE — matches the Python `AaveV3AssetConfig(...)` constructor:
             // every decoded field + stable_borrowing_enabled=False (NOT in the
             // bitmap; the Python create path hard-codes it False).
-            conn.execute(
-                "INSERT INTO aave_v3_asset_configs \
-                    (asset_id, ltv, liquidation_threshold, liquidation_bonus, \
-                     e_mode_category_id, borrowing_enabled, stable_borrowing_enabled, \
-                     flash_loan_enabled, isolation_mode, borrowable_in_isolation, debt_ceiling) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10)",
-                params![
-                    asset_id,
-                    i64::try_from(decoded.ltv).unwrap_or(i64::MAX),
-                    i64::try_from(decoded.liquidation_threshold).unwrap_or(i64::MAX),
-                    i64::try_from(decoded.liquidation_bonus).unwrap_or(i64::MAX),
-                    decoded.e_mode_category_id,
-                    decoded.borrowing_enabled,
-                    decoded.flash_loan_enabled,
-                    decoded.isolation_mode,
-                    decoded.borrowable_in_isolation,
-                    decoded.debt_ceiling.to_string(),
-                ],
-            )?;
-            Ok(conn.last_insert_rowid())
+            create_identity_row_on_conn(conn, IdentityTable::AssetConfigs, |id| {
+                conn.execute(
+                    "INSERT INTO aave_v3_asset_configs \
+                        (id, asset_id, ltv, liquidation_threshold, liquidation_bonus, \
+                         e_mode_category_id, borrowing_enabled, stable_borrowing_enabled, \
+                         flash_loan_enabled, isolation_mode, borrowable_in_isolation, \
+                         debt_ceiling) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11)",
+                    params![
+                        id,
+                        asset_id,
+                        i64::try_from(decoded.ltv).unwrap_or(i64::MAX),
+                        i64::try_from(decoded.liquidation_threshold).unwrap_or(i64::MAX),
+                        i64::try_from(decoded.liquidation_bonus).unwrap_or(i64::MAX),
+                        decoded.e_mode_category_id,
+                        decoded.borrowing_enabled,
+                        decoded.flash_loan_enabled,
+                        decoded.isolation_mode,
+                        decoded.borrowable_in_isolation,
+                        decoded.debt_ceiling.to_string(),
+                    ],
+                )?;
+                Ok(())
+            })
         }
     }
 
@@ -439,21 +454,25 @@ impl DegenbotDb {
                 )?;
                 return Ok(id);
             }
-            conn.execute(
-                "INSERT INTO aave_v3_emode_categories \
-                    (market_id, category_id, label, ltv, liquidation_threshold, liquidation_bonus, price_source) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    market_id,
-                    category_id,
-                    label,
-                    i64::try_from(ltv).unwrap_or(i64::MAX),
-                    i64::try_from(liquidation_threshold).unwrap_or(i64::MAX),
-                    i64::try_from(liquidation_bonus).unwrap_or(i64::MAX),
-                    price_source,
-                ],
-            )?;
-            Ok(conn.last_insert_rowid())
+            create_identity_row_on_conn(conn, IdentityTable::EmodeCategories, |id| {
+                conn.execute(
+                    "INSERT INTO aave_v3_emode_categories \
+                        (id, market_id, category_id, label, ltv, liquidation_threshold, \
+                         liquidation_bonus, price_source) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        id,
+                        market_id,
+                        category_id,
+                        label,
+                        i64::try_from(ltv).unwrap_or(i64::MAX),
+                        i64::try_from(liquidation_threshold).unwrap_or(i64::MAX),
+                        i64::try_from(liquidation_bonus).unwrap_or(i64::MAX),
+                        price_source,
+                    ],
+                )?;
+                Ok(())
+            })
         }
     }
 
@@ -533,15 +552,18 @@ impl DegenbotDb {
             )?;
             return Ok(id);
         }
-        conn.execute(
-            "INSERT INTO aave_v3_asset_configs \
-                (asset_id, ltv, liquidation_threshold, liquidation_bonus, \
-                 e_mode_category_id, borrowing_enabled, stable_borrowing_enabled, \
-                 flash_loan_enabled, isolation_mode, borrowable_in_isolation, debt_ceiling) \
-             VALUES (?1, 0, 0, 0, ?2, 0, 0, 0, 0, 0, NULL)",
-            params![asset_id, new_value],
-        )?;
-        Ok(conn.last_insert_rowid())
+        create_identity_row_on_conn(conn, IdentityTable::AssetConfigs, |id| {
+            conn.execute(
+                "INSERT INTO aave_v3_asset_configs \
+                    (id, asset_id, ltv, liquidation_threshold, liquidation_bonus, \
+                     e_mode_category_id, borrowing_enabled, stable_borrowing_enabled, \
+                     flash_loan_enabled, isolation_mode, borrowable_in_isolation, \
+                     debt_ceiling) \
+                 VALUES (?1, ?2, 0, 0, 0, ?3, 0, 0, 0, 0, 0, NULL)",
+                params![id, asset_id, new_value],
+            )?;
+            Ok(())
+        })
     }
 
     conn_writer! {
@@ -569,12 +591,14 @@ impl DegenbotDb {
                 )?;
                 return Ok(id);
             }
-            conn.execute(
-                "INSERT INTO aave_v3_user_collateral_configs (user_id, asset_id, enabled) \
-                 VALUES (?1, ?2, ?3)",
-                params![user_id, asset_id, enabled],
-            )?;
-            Ok(conn.last_insert_rowid())
+            create_identity_row_on_conn(conn, IdentityTable::UserCollateralConfigs, |id| {
+                conn.execute(
+                    "INSERT INTO aave_v3_user_collateral_configs (id, user_id, asset_id, enabled) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![id, user_id, asset_id, enabled],
+                )?;
+                Ok(())
+            })
         }
     }
 
@@ -630,12 +654,14 @@ impl DegenbotDb {
                 )?;
                 return Ok(id);
             }
-            conn.execute(
-                "INSERT INTO aave_v3_contracts (market_id, name, address, revision) \
-                 VALUES (?1, 'PRICE_ORACLE', ?2, NULL)",
-                params![market_id, new_oracle_address],
-            )?;
-            Ok(conn.last_insert_rowid())
+            create_identity_row_on_conn(conn, IdentityTable::Contracts, |id| {
+                conn.execute(
+                    "INSERT INTO aave_v3_contracts (id, market_id, name, address, revision) \
+                     VALUES (?1, ?2, 'PRICE_ORACLE', ?3, NULL)",
+                    params![id, market_id, new_oracle_address],
+                )?;
+                Ok(())
+            })
         }
     }
 
@@ -692,12 +718,13 @@ impl DegenbotDb {
             if let Some(id) = existing {
                 return Ok((id, false));
             }
+            let id = next_identity_id_on_conn(conn, "aave_v3_markets")?;
             conn.execute(
-                "INSERT INTO aave_v3_markets (chain_id, name, active, last_update_block) \
-                 VALUES (?1, ?2, 0, NULL)",
-                rusqlite::params![chain_id, market_name],
+                "INSERT INTO aave_v3_markets (id, chain_id, name, active, last_update_block) \
+                 VALUES (?1, ?2, ?3, 0, NULL)",
+                rusqlite::params![id, chain_id, market_name],
             )?;
-            Ok((conn.last_insert_rowid(), true))
+            Ok((id, true))
         }
     }
 

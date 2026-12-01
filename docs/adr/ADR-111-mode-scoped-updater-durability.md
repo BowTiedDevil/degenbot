@@ -1,6 +1,6 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is unimplemented).**
+**Status: accepted (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is in progress through recovery and benchmark validation; D12, the identity-evidence vocabulary, is implemented at card `LPRXIO`).**
 (2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8q.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
@@ -299,7 +299,8 @@ observation. No run, cursor, registry row, fence, or committed artifact byte cha
 reads, and each still answers from one cut rather than from a per-call scan.
 
 M1.8m closed the raw production doors and left durability untouched. No run record, cursor, fence, registry row, or durability guarantee moves: `lock()` and the `_on_conn` bodies are crate-private, the connection-bound registry operations live in the `sql-ledger` lane beside their `pub(crate)` bodies, and every statement is still run, in the same order, by the same SQL. The guarded clear still takes the exclusive maintenance hold first and acknowledges the version the load under that hold returned, and the console still composes only `RunRegistry::acknowledge_updater`. The only handle that still hands a caller a connection is `FixtureDb`, gated to `sql-ledger`, and `DegenbotDb::main_database_file` is the only identity the production handle states. M1.8n (`KOYESD`) then closed the milestone: the acceptance evidence map and its gate ledger are
-`docs/updater-durability-acceptance.md`. Milestone two (continuous Aave sync) remains unimplemented.
+`docs/updater-durability-acceptance.md`. Milestone two (continuous Aave sync) is in progress
+through recovery and benchmark validation.
 
 M1.8m4 typed the console's registration and exchange compositions, the last production callers
 that opened a write database beside raw upserts. `degenbot_db::SupportedRegistrationWriter` is the
@@ -602,6 +603,45 @@ and delta semantics are untouched by this record.
   reorg horizon equals the finalized watermark.
 - No production signoff from small synthetic fixtures: 32-block cadence, 256 MiB caps, and a
   12-second recovery target are unmeasured hypotheses.
+
+
+### D12 — Identity evidence: creations travel with their frames, and surrogate ids never recur
+
+A surrogate row id is a LOGICAL identity: one id names exactly one logical row for all time. The
+M2.6a measurement lane found the opposite on a production market (block 18353074 created a
+position the recovery base predates; a later zero-balance cleanup deleted it and SQLite's default
+rowid allocation handed the same id to a different logical row), and the shipped recovery refused
+the real retained span with `MissingRow`. Two explicit mechanisms replace the default behavior:
+
+- **the durable identity sequence** (`aave_v3_identity_sequences`) allocates every identity-row
+  id, and every explicit-id insert — a checkpoint restore, a recovery replay — reserves its id
+  there. A deletion, a purge, or a restore can never hand a dead id to a different logical row.
+- **the identity-creation journal** (`aave_v3_identity_creations`) records every identity-row
+  creation with the row exactly as the creating `INSERT` wrote it, in the transaction that created
+  it — and only when the owning market is in continuous mode, judged by the `cursor_origin` and
+  branch cursor the market row already holds. A backfill, forward, or fixture write emits NO
+  creation-journal statement or row: the journal is a continuous-mode cost, and the sequence
+  allocation (ids never recur) applies in every mode. Each pending row is bound to the continuous
+  branch's parent hash current at its preparation, a continuous chunk commit attaches only the
+  rows bound to its frame's parent — so a chunk that refuses and is retried over the same parent,
+  and a process that restarts between preparation and commit, still carry every identity their
+  deltas name — and a commit whose parent replaced that branch discards the stale pending rows
+  instead of attaching them to an unrelated frame. The recovery's abandon-delete and the reaper
+  clear pending rows under the same binding.
+
+Replay recreates a frame's creations at their exact ids before the frame's deltas apply, and runs
+the chunk's own zero-balance cleanup after them: the forward order exactly, so the recovered state
+equals the forward state row for row and by the ten-relation completed-market digest. A creation
+whose natural key the replayed state holds under another id is the typed
+`IdentityAmbiguity` refusal (`ResetRequired`), never a write of the wrong row.
+
+The evidence vocabulary is cut over deliberately: `aave.canonical-delta/v2` is the first
+encoding whose subjects name non-reusable identities, and a retained v1 row is refused at decode
+with the typed reset outcome — never replayed under assumptions its ids cannot prove. The v13
+schema step (ADR-112's migration chain) creates the two relations, seeds the sequence floor at
+every table's stored maximum, and marks every market holding pre-cut-over retained evidence
+`continuous_reset_required`. Ordinary backfill stays journal-free: it writes no creation-journal
+statement or row at all. Effective at card `LPRXIO`.
 
 ## Consequences
 

@@ -286,6 +286,15 @@ fn evidence(conn: &Connection) -> EvidenceCounts {
     )
 }
 
+fn identity_creations(conn: &Connection) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM aave_v3_identity_creations",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
 fn branch(conn: &Connection) -> Option<(i64, String)> {
     conn.query_row(
         "SELECT block_number, block_hash FROM aave_v3_continuous_cursor WHERE market_id = ?1",
@@ -1019,6 +1028,11 @@ fn a_cold_boot_market_catches_up_and_baselines_without_a_resume_anchor() {
         "cold-boot catch-up writes no recovery evidence"
     );
     assert_eq!(
+        identity_creations(&conn),
+        0,
+        "cold-boot catch-up creates no identity-creation journal row"
+    );
+    assert_eq!(
         market_row(&conn),
         (
             Some(1_000),
@@ -1034,6 +1048,7 @@ fn a_cold_boot_market_catches_up_and_baselines_without_a_resume_anchor() {
     assert_eq!(writer.run().run_id(), run_id);
     assert_eq!(writer.cursor().origin(), CursorOrigin::Continuous);
     assert_eq!(evidence(&conn), (1, 0, 0, 1));
+    assert_eq!(identity_creations(&conn), 0);
     assert_eq!(market_row(&conn).2, "continuous".to_string());
     assert_eq!(market_row(&conn).3, "eligible".to_string());
 }
@@ -1056,9 +1071,29 @@ fn catch_up_chunks_commit_no_recovery_evidence_and_convert_after_the_last_one() 
     writer
         .chunk(ChunkEvidence::new(anchor(1_001), anchor(1_005)))
         .unwrap()
-        .commit(|_apply| Ok(()), 1_100)
+        .commit(
+            |apply| {
+                apply.get_or_create_debt_position(1, 1)?;
+                Ok(())
+            },
+            1_100,
+        )
         .unwrap();
     assert_eq!(evidence(&conn), (0, 0, 0, 0));
+    assert_eq!(
+        identity_creations(&conn),
+        0,
+        "a catch-up chunk creates no identity-creation journal row"
+    );
+    let debt_positions: i64 = conn
+        .query_row("SELECT COUNT(*) FROM aave_v3_debt_positions", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        debt_positions, 1,
+        "the catch-up chunk's identity row is written, just never journaled"
+    );
     assert_eq!(market_row(&conn).0, Some(1_005));
     assert_eq!(market_row(&conn).2, "forward".to_string());
     assert_eq!(record(&db).cursor, Some(1_005));
@@ -1074,6 +1109,11 @@ fn catch_up_chunks_commit_no_recovery_evidence_and_convert_after_the_last_one() 
         (0, 0, 0, 0),
         "catch-up is journal-free: no frame, delta, checkpoint, or branch row"
     );
+    assert_eq!(
+        identity_creations(&conn),
+        0,
+        "catch-up creates no identity-creation journal row"
+    );
 
     let writer = writer.finish_baseline(2_000).unwrap();
     assert_eq!(
@@ -1083,6 +1123,7 @@ fn catch_up_chunks_commit_no_recovery_evidence_and_convert_after_the_last_one() 
     );
     assert_eq!(writer.branch().height(), 1_010);
     assert_eq!(evidence(&conn), (1, 0, 0, 1));
+    assert_eq!(identity_creations(&conn), 0);
     let payload: String = conn
         .query_row(
             "SELECT checkpoint_payload FROM aave_v3_continuous_checkpoints WHERE market_id = ?1",
