@@ -2148,15 +2148,24 @@ mod aave_admission {
         }
     }
 
+    /// The process-global trace slot. `frame_pipeline` resolves the config
+    /// holder's `logging.trace_jsonl` PER EVENT, so a second traced window
+    /// running concurrently reinstalls the path mid-window and redirects the
+    /// first window's events into its own capture. One owner at a time: the
+    /// guard is acquired before the reinstall and held through drive and read.
+    static TRACE_SLOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     /// The capture the arms assert over: one self-installed trace file per
-    /// test, with events keyed by the frame's hash.
-    fn traced(name: &str) -> std::path::PathBuf {
+    /// test, with events keyed by the frame's hash. Owns [`TRACE_SLOT`] for
+    /// the caller's full traced window.
+    async fn traced(name: &str) -> (tokio::sync::MutexGuard<'static, ()>, std::path::PathBuf) {
+        let slot = TRACE_SLOT.lock().await;
         let path = std::env::temp_dir().join(format!("m26b-{name}-{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let mut boot = degenbot_config::BotConfig::default();
         boot.logging.trace_jsonl = Some(path.clone());
         let _ = degenbot_config::holder::reinstall_for_tests(Arc::new(boot));
-        path
+        (slot, path)
     }
 
     fn frame_events(path: &std::path::Path, ev: &PendingTx) -> Vec<serde_json::Value> {
@@ -2352,7 +2361,7 @@ mod aave_admission {
                 .expect("read handle"),
         );
         let provider = offline();
-        let trace = traced("unhealthy");
+        let (_trace_slot, trace) = traced("unhealthy").await;
         let ev = frame(0x11);
 
         let declared = vec![String::from("5")];
@@ -2419,7 +2428,7 @@ mod aave_admission {
                 .expect("read handle"),
         );
         let provider = offline();
-        let trace = traced("healthy");
+        let (_trace_slot, trace) = traced("healthy").await;
         let ev = frame(0x22);
 
         let chain_head = i64::try_from(provider.get_block_number().await.expect("offline head"))
@@ -2480,7 +2489,7 @@ mod aave_admission {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_ungated_pool_only_frame_is_unchanged() {
         let provider = offline();
-        let trace = traced("ungated");
+        let (_trace_slot, trace) = traced("ungated").await;
         let ev = frame(0x33);
         let mut rt = MarketContext::new(
             1,
@@ -2523,5 +2532,56 @@ mod aave_admission {
             stages["aave"].is_null(),
             "no pin is carried for work that declared nothing: {stages}"
         );
+    }
+
+    /// The trace-slot ownership mechanism the traced windows stand on:
+    /// concurrent windows must serialize on one process-global slot. A window
+    /// spans install, scattered emissions, and read — exactly like a traced
+    /// frame drive — so an unsynchronized sibling can reinstall the holder's
+    /// `logging.trace_jsonl` mid-window and redirect the tail of the
+    /// window's events into its own capture.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn traced_windows_serialize_on_the_process_global_trace_slot() {
+        for round in 0..8 {
+            let windows: Vec<_> = ["a", "b"]
+                .into_iter()
+                .map(|arm| {
+                    tokio::spawn(async move {
+                        let (_slot, path) = traced(&format!("slot-{arm}-{round}")).await;
+                        for step in 0..4 {
+                            crate::frame_pipeline::trace_jsonl(
+                                "slot_probe",
+                                serde_json::json!({ "tx": format!("{arm}-marker-{round}-{step}") }),
+                            );
+                            tokio::task::yield_now().await;
+                        }
+                        path
+                    })
+                })
+                .collect();
+            let mut paths = Vec::new();
+            for window in windows {
+                paths.push(window.await.expect("traced window completes"));
+            }
+            for (arm, path) in ["a", "b"].into_iter().zip(&paths) {
+                assert_eq!(
+                    probe_markers(path),
+                    (0..4)
+                        .map(|step| format!("{arm}-marker-{round}-{step}"))
+                        .collect::<Vec<_>>(),
+                    "round {round}: window {arm} owns exactly its own capture"
+                );
+            }
+        }
+    }
+
+    fn probe_markers(path: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|event| event["kind"] == "slot_probe")
+            .filter_map(|event| event["tx"].as_str().map(str::to_owned))
+            .collect()
     }
 }
