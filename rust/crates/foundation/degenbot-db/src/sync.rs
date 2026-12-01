@@ -67,16 +67,18 @@ pub use backfill::{
     AaveSeedUserRow, ReserveIdentity,
 };
 pub use continuous::{
-    BaselineError, BaselineRefusal, BlockFrame, BranchCursor, CanonicalDeltaEncoding,
-    CanonicalRound, CapPressure, CatchUpWriter, CheckpointError, CheckpointMetadata,
-    CheckpointRecord, CheckpointTable, ContinuousChunkApply, ContinuousChunkEvidence,
-    ContinuousChunkOutcome, ContinuousChunkTx, ContinuousCommittedChunk, ContinuousDriver,
-    ContinuousWriter, CoverageError, DeltaSequence, DriverError, EvidenceCap, EvidenceError,
-    EvidenceLimitRefusal, EvidenceLimits, EvidencePressure, IdleReapReport, ObservationRound,
-    PruneError, ResumeVerdict, RetainedEvidence, RoundOutcome, RoundRefusal, StartingWriter,
-    StartupError, StartupObservation, StartupOutcome, StartupRefusal, StopOutcome, WriterError,
-    AAVE_MARKET_CHECKPOINT_VERSION, DEFAULT_MAX_EVIDENCE_BYTES, DEFAULT_MAX_UNFINALIZED_BLOCKS,
-    FINALIZED_UNSUPPORTED_STRIKES, RETRY_DELAY_MS,
+    AbandonedError, AbandonedReport, BaselineError, BaselineRefusal, BlockFrame, BranchCursor,
+    CanonicalDeltaEncoding, CanonicalRound, CanonicalSegment, CapPressure, CatchUpWriter,
+    CheckpointError, CheckpointMetadata, CheckpointRecord, CheckpointTable, ContinuousChunkApply,
+    ContinuousChunkEvidence, ContinuousChunkOutcome, ContinuousChunkTx, ContinuousCommittedChunk,
+    ContinuousDriver, ContinuousRecoveryApply, ContinuousWriter, CoverageError, DeltaSequence,
+    DriverError, EvidenceCap, EvidenceError, EvidenceLimitRefusal, EvidenceLimits,
+    EvidencePressure, IdleReapReport, ObservationRound, PlanFailure, PruneError, RecoveryError,
+    RecoveryInput, RecoveryInputError, RecoveryOutcome, RecoveryPlan, RecoveryPlanError,
+    ResetRequired, ResumeVerdict, RetainedEvidence, RetainedFrame, RoundOutcome, RoundRefusal,
+    SegmentError, StartingWriter, StartupError, StartupObservation, StartupOutcome, StartupRefusal,
+    StopOutcome, WriterError, AAVE_MARKET_CHECKPOINT_VERSION, DEFAULT_MAX_EVIDENCE_BYTES,
+    DEFAULT_MAX_UNFINALIZED_BLOCKS, FINALIZED_UNSUPPORTED_STRIKES, RETRY_DELAY_MS,
 };
 pub use error::{ChunkRefusal, CursorMove, SyncError};
 pub use fence::{

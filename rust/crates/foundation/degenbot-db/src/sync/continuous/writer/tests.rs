@@ -2,6 +2,7 @@
 
 mod cap;
 mod reap;
+mod recovery;
 
 use std::path::{Path, PathBuf};
 

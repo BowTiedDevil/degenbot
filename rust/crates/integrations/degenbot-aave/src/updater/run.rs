@@ -22,6 +22,7 @@ mod evidence;
 mod fetch;
 mod forward;
 mod process;
+mod recovery;
 mod reset;
 pub(crate) mod resolution;
 mod resolver;
@@ -40,6 +41,7 @@ pub use continuous::{
     ContinuousBlockReport, ContinuousEngineSpec,
 };
 pub use evidence::EvidenceAcquisitionError;
+pub use recovery::{apply_continuous_recovery, RecoveryApplyError, RecoveryApplyReport};
 pub use reset::{reset_aave_market, MarketReset, MarketResetClear, MarketResetFacts};
 pub use seed::{IncompleteChunkSeed, SeedEntity};
 

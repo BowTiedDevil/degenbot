@@ -26,6 +26,7 @@ mod decode;
 mod discount;
 mod journal;
 mod reduce;
+mod replay;
 
 pub use configuration::ConfigurationEffect;
 pub use decode::JournaledDelta;
@@ -35,6 +36,7 @@ pub use journal::{
     journal_entries, journal_entry, DeltaJournalEntry, GenerationRecord, LogCoordinate,
     DELTA_ENCODING_VERSION,
 };
+pub use replay::ContinuousDeltaRow;
 
 #[cfg(test)]
 mod tests;
@@ -642,6 +644,19 @@ pub enum ProjectionError {
     /// states: the text and the row disagree, or an effect body is malformed.
     #[error("journaled delta {encoding:?} is not the delta its row states")]
     DeltaEncoding { encoding: String },
+    /// A retained continuous encoding names a block that is not the frame it was
+    /// stored under.
+    #[error("retained delta {encoding:?} names another block than its frame {frame}")]
+    DeltaSource { encoding: String, frame: String },
+    /// A retained generation activation sits outside the frame, where its block's
+    /// parent identity cannot be reconstructed from the evidence.
+    #[error(
+        "retained delta generation {generation:?} is not reconstructible from its frame {frame}"
+    )]
+    DeltaGeneration { generation: String, frame: String },
+    /// A retained delta effect names another market than the journal holding it.
+    #[error("retained delta names market {stated}, not its journal's market {market}")]
+    DeltaMarket { market: i64, stated: i64 },
 }
 
 /// The forward-only projection read position: the exact transaction/log event

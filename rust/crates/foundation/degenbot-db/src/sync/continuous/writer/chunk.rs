@@ -99,8 +99,8 @@ VALUES (:market, :height, :hash)";
 /// or a transaction beside this capability.
 #[derive(Debug)]
 pub struct ContinuousWriter<'db> {
-    inner: StartingWriter<'db>,
-    branch: BranchCursor,
+    pub(super) inner: StartingWriter<'db>,
+    pub(super) branch: BranchCursor,
     limits: EvidenceLimits,
 }
 
@@ -958,7 +958,14 @@ fn write_evidence(conn: &Connection, rows: &ChunkRows<'_>) -> Result<(), SyncErr
     if let Some(record) = checkpoint {
         append_checkpoint(conn, record)?;
     }
-    write_branch(conn, projection, *market_id, columns, *expected)?;
+    write_branch(
+        conn,
+        projection,
+        *market_id,
+        columns.number,
+        &columns.hash,
+        *expected,
+    )?;
     write_market_claim(
         conn,
         projection,
@@ -1036,15 +1043,16 @@ fn write_branch(
     conn: &Connection,
     projection: &ProjectionId,
     market_id: i64,
-    columns: &FrameColumns,
+    number: i64,
+    hash: &str,
     expected: BranchCursor,
 ) -> Result<(), SyncError> {
     let written = conn.execute(
         BRANCH_CURSOR_WRITE,
         named_params! {
             ":market": market_id,
-            ":height": columns.number,
-            ":hash": columns.hash,
+            ":height": number,
+            ":hash": hash,
             ":expected_height": expected.to_columns().1,
             ":expected_hash": alloy::hex::encode_prefixed(expected.hash()),
         },
@@ -1060,6 +1068,29 @@ fn write_branch(
         )),
         None => Err(refused(projection, ChunkRefusal::BranchMissing)),
     }
+}
+
+/// Advance the market's branch cursor to a recovered position, refusing a
+/// branch a caller moved rather than writing over it.
+pub(super) fn install_recovered_branch(
+    conn: &Connection,
+    projection: &ProjectionId,
+    market_id: i64,
+    terminal: BranchCursor,
+    expected: BranchCursor,
+) -> Result<(), SyncError> {
+    let number = i64::try_from(terminal.height()).map_err(|_| SyncError::Unknown {
+        field: "block height",
+        value: terminal.height().to_string(),
+    })?;
+    write_branch(
+        conn,
+        projection,
+        market_id,
+        number,
+        &alloy::hex::encode_prefixed(terminal.hash()),
+        expected,
+    )
 }
 
 /// Prove the chunk still extends the position it was built on: the held fence,

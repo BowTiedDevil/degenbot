@@ -227,7 +227,7 @@ fn generation_ref(record: &super::GenerationRecord) -> Result<GenerationRef, Pro
 /// The effect a canonical encoding states, with the two facts the encoding elides
 /// supplied by the row that carries it.
 #[expect(clippy::too_many_lines)]
-fn decode_effect(
+pub(super) fn decode_effect(
     encoding: &str,
     source: LogRef,
     market_id: i64,

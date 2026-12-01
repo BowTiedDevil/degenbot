@@ -54,6 +54,7 @@ mod evidence;
 mod limits;
 mod pressure;
 mod prune;
+mod recovery;
 mod retained;
 #[cfg(test)]
 mod tests;
@@ -72,11 +73,17 @@ pub use limits::{
 };
 pub use pressure::{CapPressure, EvidenceCap, EvidencePressure};
 pub use prune::PruneError;
+pub use recovery::{
+    AbandonedError, AbandonedReport, CanonicalSegment, PlanFailure, RecoveryInput,
+    RecoveryInputError, RecoveryPlan, RecoveryPlanError, ResetRequired, RetainedFrame,
+    SegmentError,
+};
 pub use retained::RetainedEvidence;
 pub use writer::{
     BaselineError, BaselineRefusal, CatchUpWriter, ContinuousChunkApply, ContinuousChunkOutcome,
-    ContinuousChunkTx, ContinuousCommittedChunk, ContinuousWriter, IdleReapReport, ResumeVerdict,
-    StartingWriter, StartupError, StartupObservation, StartupOutcome, StartupRefusal, WriterError,
+    ContinuousChunkTx, ContinuousCommittedChunk, ContinuousRecoveryApply, ContinuousWriter,
+    IdleReapReport, RecoveryError, RecoveryOutcome, ResumeVerdict, StartingWriter, StartupError,
+    StartupObservation, StartupOutcome, StartupRefusal, WriterError,
 };
 
 /// How long a paused run waits before it retries its observation round: one
@@ -452,6 +459,18 @@ impl ContinuousDriver {
             Machine::Continuous.transition(self.lifecycle, reason.terminal_lifecycle())?;
         self.stopping = None;
         Ok(StopOutcome::new(reason))
+    }
+
+    /// Finish a committed canonical recovery: `Recovering` moves to
+    /// `CatchingUp`, the lifecycle that processes the replacement branch
+    /// through the ordinary block path.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverError::Transition`] when the machine admits no edge from the
+    /// lifecycle the run is in.
+    pub fn finish_recovery(&mut self) -> Result<Lifecycle, DriverError> {
+        self.move_to(Lifecycle::CatchingUp)
     }
 
     fn canonical_round(&mut self, round: &CanonicalRound) -> Result<RoundOutcome, DriverError> {

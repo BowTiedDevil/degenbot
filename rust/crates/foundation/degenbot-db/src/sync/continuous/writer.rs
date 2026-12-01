@@ -42,6 +42,7 @@ use crate::sync::lifecycle::{Lifecycle, Mode, StopReason};
 use crate::sync::registry::{RunOutcome, RunRegistry, RunStart, StartedRun, StatusUpdate};
 
 mod chunk;
+mod recovery;
 mod startup;
 #[cfg(test)]
 mod tests;
@@ -51,6 +52,7 @@ pub use chunk::{
     ContinuousChunkApply, ContinuousChunkOutcome, ContinuousChunkTx, ContinuousCommittedChunk,
     ContinuousWriter,
 };
+pub use recovery::{ContinuousRecoveryApply, RecoveryError, RecoveryOutcome};
 pub use startup::{
     BaselineError, BaselineRefusal, CatchUpWriter, ResumeVerdict, StartupError, StartupObservation,
     StartupOutcome, StartupRefusal,

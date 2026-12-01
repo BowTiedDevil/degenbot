@@ -247,12 +247,7 @@ pub(super) fn validate_chain_from(
     base: CheckpointAnchor,
     branch: BranchCursor,
 ) -> Result<(), CoverageError> {
-    let orphan: Option<String> = connection
-        .query_row(DELTA_ORPHAN, params![market_id], |row| row.get(0))
-        .optional()?;
-    if let Some(frame) = orphan {
-        return Err(CoverageError::DeltaOrphan { frame });
-    }
+    ensure_no_orphan_deltas(connection, market_id)?;
     let beyond: i64 = connection.query_row(
         FRAME_ABOVE_CURSOR,
         params![market_id, column(branch.height())],
@@ -309,6 +304,31 @@ pub(super) fn validate_chain_from(
         });
     }
     Ok(())
+}
+
+/// Refuse any delta row whose frame this market does not retain.
+///
+/// A delta that names no retained frame is malformed evidence: it states a
+/// change no retained block owns, so replaying it would invent an ancestor. The
+/// check is statement-only — it deletes nothing — and every caller that bounds or
+/// recovers evidence asks it before touching a row, so a prune or recovery never
+/// silently repairs the journal.
+///
+/// # Errors
+///
+/// [`CoverageError::DeltaOrphan`] naming the frame hash the delta states, and
+/// [`CoverageError::Db`] when the row cannot be read.
+pub(super) fn ensure_no_orphan_deltas(
+    connection: &Connection,
+    market_id: i64,
+) -> Result<(), CoverageError> {
+    let orphan: Option<String> = connection
+        .query_row(DELTA_ORPHAN, params![market_id], |row| row.get(0))
+        .optional()?;
+    match orphan {
+        Some(frame) => Err(CoverageError::DeltaOrphan { frame }),
+        None => Ok(()),
+    }
 }
 
 /// Validate that a checkpoint the caller is about to retain states the proven

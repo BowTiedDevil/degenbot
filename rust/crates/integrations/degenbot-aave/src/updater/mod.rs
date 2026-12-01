@@ -44,9 +44,9 @@ pub use processors::{
 };
 pub use projection::{
     classify_discount_prepass, journal_entries, journal_entry, CanonicalDelta, ConfigurationEffect,
-    ContractRole, DeltaEffect, DeltaJournalEntry, DiscountPath, DiscountPrepassInputs,
-    GenerationActivation, GenerationEntity, GenerationRecord, GenerationRef, LogCoordinate,
-    PositionSubject, ProjectionError, ProjectionView, DELTA_ENCODING_VERSION,
+    ContinuousDeltaRow, ContractRole, DeltaEffect, DeltaJournalEntry, DiscountPath,
+    DiscountPrepassInputs, GenerationActivation, GenerationEntity, GenerationRecord, GenerationRef,
+    LogCoordinate, PositionSubject, ProjectionError, ProjectionView, DELTA_ENCODING_VERSION,
 };
 pub use protocol_events::{
     catalog_entry, EmitterRole, ProtocolContext, ProtocolReport, ReportAnswer, ReportCatalogEntry,
@@ -54,14 +54,15 @@ pub use protocol_events::{
 };
 pub use revision::{gho_discount_retired, scaled_amount_flooring, RevisionChange, RevisionRange};
 pub use run::{
-    activate_aave_market, apply_canonical_deltas, deactivate_aave_market,
-    fetch_activation_metadata_at, reset_aave_market, run_aave_backfill, run_aave_catch_up,
-    AaveBackfillReport, AaveChunkProgress, ActivatedMarket, ActivationMetadata,
+    activate_aave_market, apply_canonical_deltas, apply_continuous_recovery,
+    deactivate_aave_market, fetch_activation_metadata_at, reset_aave_market, run_aave_backfill,
+    run_aave_catch_up, AaveBackfillReport, AaveChunkProgress, ActivatedMarket, ActivationMetadata,
     ActivationMetadataError, BackfillSpec, CanonicalDeltaWriteReport, CatchUpBaseline,
     CatchUpRefusal, CatchUpReport, CatchUpSpec, CheckpointCadence, CheckpointIdentity,
     ContinuousBlockEngine, ContinuousBlockOutcome, ContinuousBlockReport, ContinuousEngineSpec,
     EvidenceAcquisitionError, MarketReset, MarketResetClear, MarketResetFacts, NoProgress,
-    ProgressSink, RunError, VerifyPolicy, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
+    ProgressSink, RecoveryApplyError, RecoveryApplyReport, RunError, VerifyPolicy,
+    ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
 };
 pub use transaction_processor::ProcessTxError;
 pub use verify::VerificationEvidenceError;
