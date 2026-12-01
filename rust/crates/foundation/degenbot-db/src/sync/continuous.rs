@@ -74,9 +74,9 @@ pub use limits::{
 pub use pressure::{CapPressure, EvidenceCap, EvidencePressure};
 pub use prune::PruneError;
 pub use recovery::{
-    AbandonedError, AbandonedReport, CanonicalSegment, PlanFailure, RecoveryInput,
-    RecoveryInputError, RecoveryPlan, RecoveryPlanError, ResetRequired, RetainedFrame,
-    SegmentError,
+    retained_anchors_between, AbandonedError, AbandonedReport, CanonicalSegment, PlanFailure,
+    RecoveryInput, RecoveryInputError, RecoveryPlan, RecoveryPlanError, ResetRequired,
+    RetainedAnchor, RetainedFrame, SegmentError,
 };
 pub use retained::RetainedEvidence;
 pub use writer::{

@@ -73,6 +73,7 @@ use crate::sync::error::SyncError;
 use crate::sync::fence::PreviewGuard;
 use crate::sync::identity::ProjectionId;
 use crate::sync::registry::{DiagnosticWrite, RunRecord, RunRegistry};
+use crate::sync::{retained_anchors_between, RecoveryPlanError, RetainedAnchor};
 #[cfg(any(test, feature = "writer"))]
 use crate::write::{AaveGhoDiscountHolderRow, AaveStkAaveHolderRow, AaveVerificationPositionRow};
 
@@ -263,6 +264,30 @@ impl<'db> AaveUpdaterDb<'db> {
                 gho_asset: DegenbotDb::fetch_aave_gho_asset_on_conn(connection, chain_id)?,
             })
         })
+    }
+
+    /// The retained continuous recovery positions this market states inside
+    /// `[floor, ceiling]`, deepest first: the staircase a runtime reorg recovery
+    /// walks, comparing each position against a canonical header acquired outside
+    /// the database.
+    ///
+    /// The read is one statement grouping the market's frames and checkpoints; it
+    /// opens no transaction and holds this handle's lock only for that statement,
+    /// so the recovery re-proves every row it uses inside its own fenced
+    /// transaction before it writes anything.
+    ///
+    /// # Errors
+    ///
+    /// See [`retained_anchors_between`]: a stored height or hash that does not
+    /// decode, and a read that fails.
+    pub fn retained_recovery_anchors(
+        &self,
+        market_id: i64,
+        ceiling: u64,
+        floor: u64,
+    ) -> Result<Vec<RetainedAnchor>, RecoveryPlanError> {
+        let connection = self.lock();
+        retained_anchors_between(&connection, market_id, ceiling, floor)
     }
 
     /// The registry's current record of `projection`, read through this handle.

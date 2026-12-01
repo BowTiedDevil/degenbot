@@ -433,6 +433,22 @@ impl std::fmt::Display for CursorMove {
 }
 
 impl SyncError {
+    /// The terminal stop reason this coordination refusal records: a lost fence
+    /// and a moved cursor keep their own classes, a held market and a superseded
+    /// writer are settled by the supervisor's next acquisition, and a lifecycle,
+    /// evidence, or database-decode defect needs a person.
+    #[must_use]
+    pub fn stop_reason(&self) -> StopReason {
+        match self {
+            Self::FenceCompromised { .. } => StopReason::FenceCompromised,
+            Self::CursorMoved(_) => StopReason::CursorMoved,
+            Self::Refused { refusal, .. } => refusal.stop_reason(),
+            Self::MarketHeld { .. } | Self::StaleWriter { .. } => StopReason::AnchorUnavailable,
+            Self::Db(error) => error.stop_reason(),
+            _ => StopReason::InternalFailure,
+        }
+    }
+
     /// The [`Self::CursorMoved`] outcome for one expected/found pair.
     #[must_use]
     pub fn cursor_moved(projection: &str, expected: CursorClaim, current: CursorClaim) -> Self {

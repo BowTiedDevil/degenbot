@@ -36,9 +36,9 @@ pub use activate::{
 pub use apply::{apply_canonical_deltas, CanonicalDeltaWriteReport};
 pub use backfill::{run_aave_backfill, AaveBackfillReport, BackfillSpec};
 pub use continuous::{
-    run_aave_catch_up, CatchUpBaseline, CatchUpRefusal, CatchUpReport, CatchUpSpec,
+    run_aave_catch_up, BranchVerdict, CatchUpBaseline, CatchUpRefusal, CatchUpReport, CatchUpSpec,
     CheckpointCadence, CheckpointIdentity, ContinuousBlockEngine, ContinuousBlockOutcome,
-    ContinuousBlockReport, ContinuousEngineSpec,
+    ContinuousBlockReport, ContinuousEngineSpec, ContinuousRecovery,
 };
 pub use evidence::EvidenceAcquisitionError;
 pub use recovery::{apply_continuous_recovery, RecoveryApplyError, RecoveryApplyReport};
@@ -47,8 +47,9 @@ pub use seed::{IncompleteChunkSeed, SeedEntity};
 
 use std::time::Duration;
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, B256};
 use degenbot_core::errors::ProviderError;
+use degenbot_db::sync::{RecoveryError, RecoveryInputError, RecoveryPlanError, SegmentError};
 use degenbot_db::DbError;
 use degenbot_rpc::chain_evidence::{ChainEvidenceError, ProjectionRefusal};
 
@@ -350,6 +351,38 @@ pub enum RunError {
     /// block wrote no frame's state, so there is nothing to report.
     #[error("block {block} committed no apply report")]
     MissingApplyReport { block: u64 },
+    /// The candidate's terminal anchor does not extend the branch the run holds:
+    /// the chain reorged between the round's branch proof and this height's exact
+    /// anchor read. The caller takes a fresh observation and a recovery pass; the
+    /// block's transaction never opened, so nothing moved.
+    #[error(
+        "block {terminal} names parent {parent}, not the branch's {branch_hash} at {branch_height}"
+    )]
+    BranchDiscontinuity {
+        /// The height the run's branch holds.
+        branch_height: u64,
+        /// The hash the run's branch holds.
+        branch_hash: B256,
+        /// The candidate block's height.
+        terminal: u64,
+        /// The parent hash the candidate states.
+        parent: B256,
+    },
+    /// The canonical headers a recovery acquired are not one linked segment, so
+    /// the chain's own answers contradict each other.
+    #[error("canonical segment: {0}")]
+    Segment(#[from] SegmentError),
+    /// The recovery input the caller stated is not one recovery's facts.
+    #[error("recovery input: {0}")]
+    RecoveryInput(#[from] RecoveryInputError),
+    /// The market's retained recovery evidence could not be read.
+    #[error("retained recovery evidence: {0}")]
+    Retained(#[from] RecoveryPlanError),
+    /// The run's one recovery transaction refused. Its transaction rolled back
+    /// whole, so the fenced run keeps its branch and its Recovering lifecycle
+    /// for a corrected retry.
+    #[error("continuous recovery: {0}")]
+    Recovery(Box<RecoveryError<RecoveryApplyError>>),
 }
 
 /// The boxed activation refusal keeps `RunError` pointer-sized for the `Err` half

@@ -162,6 +162,7 @@ impl Machine {
                     to,
                     Lifecycle::CatchingUp
                         | Lifecycle::Following
+                        | Lifecycle::Recovering
                         | Lifecycle::Paused
                         | Lifecycle::Stopping
                         | Lifecycle::Failed

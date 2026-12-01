@@ -22,8 +22,9 @@ use degenbot_core::address_utils::address_to_checksum_string;
 use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{
-    CursorOrigin, Lifecycle, ProjectionId, RecordOrigin, RefusedRequest, RunRecord, RunRegistry,
-    StopReason, SyncError, TerminalDisposition,
+    AbandonedError, CoverageError, CursorOrigin, EvidenceError, Lifecycle, ProjectionId,
+    PruneError, RecordOrigin, RecoveryError, RecoveryPlanError, RefusedRequest, RunRecord,
+    RunRegistry, StopReason, SyncError, TerminalDisposition,
 };
 use degenbot_db::AaveUpdaterDb;
 use degenbot_rpc::block_target::{BlockTargetError, BlockTargetRequest, DEFAULT_REORG_HORIZON};
@@ -764,6 +765,128 @@ struct CollectSink(std::sync::Mutex<Vec<AaveChunkProgress>>);
 impl ProgressSink for CollectSink {
     fn report_chunk(&self, progress: &AaveChunkProgress) {
         self.0.lock().unwrap().push(progress.clone());
+    }
+}
+
+/// The stop reason a refused recovery records.
+fn recovery_reason(error: RecoveryError<RecoveryApplyError>) -> StopReason {
+    RunError::Recovery(Box::new(error)).stop_reason()
+}
+
+/// A typed reset, a lost fence, and a moved cursor keep their own classes, and a
+/// malformed retained plan is a structural defect no retry repairs.
+#[test]
+fn recovery_refusals_keep_their_typed_classes() {
+    assert_eq!(
+        recovery_reason(RecoveryError::ResetRequired(
+            degenbot_db::sync::ResetRequired::FinalizedBoundary {
+                finalized: 10,
+                replaced: 10
+            }
+        )),
+        StopReason::ResetRequired
+    );
+    assert_eq!(
+        recovery_reason(RecoveryError::Sync(SyncError::FenceCompromised {
+            projection: "aave-market:1".to_string(),
+            fault: "the fence moved".to_string(),
+        })),
+        StopReason::FenceCompromised
+    );
+    assert_eq!(
+        recovery_reason(RecoveryError::Sync(SyncError::cursor_moved(
+            "aave-market:1",
+            degenbot_db::sync::error::CursorClaim {
+                chain: None,
+                height: Some(10),
+                hash: None,
+                origin: None,
+            },
+            degenbot_db::sync::error::CursorClaim {
+                chain: None,
+                height: Some(11),
+                hash: None,
+                origin: None,
+            },
+        ))),
+        StopReason::CursorMoved
+    );
+    assert_eq!(
+        recovery_reason(RecoveryError::Plan(RecoveryPlanError::Evidence(
+            EvidenceError::NotFinalized
+        ))),
+        StopReason::InternalFailure,
+        "a malformed retained plan is not a retryable fault"
+    );
+}
+
+/// The operational faults — including a held fence and a superseded writer — are
+/// retryable because the recovery rolled back whole and the fenced run kept its
+/// old branch, so the supervisor's restart is the same action.
+#[test]
+fn recovery_operational_faults_are_retryable() {
+    let mut fault = vec![
+        RecoveryError::Db(DbError::Sqlite(rusqlite::Error::InvalidQuery)),
+        RecoveryError::Db(DbError::Io(std::io::Error::other("the file is gone"))),
+        RecoveryError::Db(DbError::MaintenanceHeld {
+            lock_path: "market.lock".to_string(),
+        }),
+        RecoveryError::Apply(RecoveryApplyError::Apply(DbError::Sqlite(
+            rusqlite::Error::InvalidQuery,
+        ))),
+        RecoveryError::Prune(PruneError::Sync(SyncError::from(
+            rusqlite::Error::InvalidQuery,
+        ))),
+        RecoveryError::Abandoned(AbandonedError::Frames(rusqlite::Error::InvalidQuery)),
+        RecoveryError::Sync(SyncError::from(rusqlite::Error::InvalidQuery)),
+    ];
+    fault.push(RecoveryError::Sync(SyncError::MarketHeld {
+        projection: "aave-market:1".to_string(),
+        lock_path: "market.lock".to_string(),
+    }));
+    fault.push(RecoveryError::Sync(SyncError::StaleWriter {
+        projection: "aave-market:1".to_string(),
+        expected_run: 1,
+        expected_epoch: 1,
+    }));
+
+    for operational in fault {
+        assert_eq!(
+            recovery_reason(operational),
+            StopReason::AnchorUnavailable,
+            "an operational recovery fault keeps its fenced run and is retryable"
+        );
+        assert_eq!(
+            StopReason::AnchorUnavailable.disposition(),
+            TerminalDisposition::Retryable
+        );
+    }
+}
+
+/// A structural defect — a retained-evidence defect, a decode, or a row that must
+/// exist and does not — re-reads the same wrong rows on a retry.
+#[test]
+fn recovery_structural_defects_are_not_retryable() {
+    for structural in [
+        RecoveryError::Prune(PruneError::Coverage(CoverageError::FrameMissing {
+            height: 11,
+        })),
+        RecoveryError::Db(DbError::Decode("malformed balance".to_string())),
+        RecoveryError::Db(DbError::MissingRow("aave_v3_users".to_string())),
+        RecoveryError::Apply(RecoveryApplyError::Apply(DbError::Decode(
+            "malformed balance".to_string(),
+        ))),
+        RecoveryError::Sync(SyncError::Evidence(EvidenceError::NotFinalized)),
+    ] {
+        assert_eq!(
+            recovery_reason(structural),
+            StopReason::InternalFailure,
+            "a structural recovery defect re-reads the same rows on a retry"
+        );
+        assert_eq!(
+            StopReason::InternalFailure.disposition(),
+            TerminalDisposition::InterventionRequired
+        );
     }
 }
 

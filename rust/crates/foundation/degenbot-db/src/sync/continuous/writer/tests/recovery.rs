@@ -23,8 +23,9 @@ use crate::sync::continuous::coverage::validate_recovery_chain;
 use crate::sync::continuous::{
     BranchCursor, CanonicalRound, CanonicalSegment, CheckpointError, CheckpointMetadata,
     ContinuousRecoveryApply, ContinuousWriter, CoverageError, ObservationRound, RecoveryError,
-    RecoveryInput, RecoveryPlanError, ResetRequired, ResumeVerdict, SegmentError, StartingWriter,
-    StartupObservation, StartupOutcome, AAVE_MARKET_CHECKPOINT_VERSION,
+    RecoveryInput, RecoveryInputError, RecoveryPlanError, ResetRequired, ResumeVerdict,
+    RetainedAnchor, SegmentError, StartingWriter, StartupObservation, StartupOutcome,
+    AAVE_MARKET_CHECKPOINT_VERSION,
 };
 use crate::sync::registry::{RunRecord, RunRegistry, RunStart};
 use crate::sync::{CursorOrigin, Lifecycle, Mode, ProjectionId, ProjectionWriterGuard};
@@ -935,4 +936,198 @@ fn an_orphan_delta_is_a_typed_refusal_and_is_never_repaired() {
     assert_eq!(state(&fixture.conn), before, "the orphan was not repaired");
     assert_eq!(writer.branch(), branch);
     assert_eq!(writer.driver().lifecycle(), Lifecycle::Recovering);
+}
+
+/// The recovery input a caller states when the acquired segment's first anchor IS
+/// the first replaced block.
+fn mined(fixture: &Fixture, segment: CanonicalSegment, finalized: u64) -> RecoveryInput {
+    fixture.input(segment, finalized)
+}
+
+/// The recovery input a canonical-header walk states: a linked segment from the
+/// common ancestor through the observed head, and the first height the run
+/// re-processes on the replacement branch.
+fn walked(
+    fixture: &Fixture,
+    segment: CanonicalSegment,
+    first_replaced: u64,
+    finalized: u64,
+) -> RecoveryInput {
+    RecoveryInput::replacing(
+        fixture.observation(finalized),
+        segment,
+        first_replaced,
+        fixture.branch(),
+    )
+    .unwrap()
+}
+
+/// A one-anchor segment states the common ancestor alone: the observed head is
+/// the ancestor itself, so the replay span ends there and every retained frame
+/// above it is abandoned.
+#[test]
+fn a_one_anchor_segment_recovers_at_the_observed_head_below_the_old_branch() {
+    let fixture = Fixture::new(10, 20, 10, 1);
+    let handle = updater(&fixture.path);
+    let mut writer = recovering(&handle, &fixture, 10);
+
+    let segment = CanonicalSegment::new(vec![anchor(15)]).unwrap();
+    let outcome = writer
+        .recover(&walked(&fixture, segment, 16, 10), restore_only, NOW_MS)
+        .unwrap();
+
+    assert_eq!(outcome.branch().height(), 15);
+    assert_eq!(outcome.replayed_frames(), 5, "frames 11 through 15 replay");
+    assert_eq!(outcome.replayed_deltas(), 5);
+    assert_eq!(
+        outcome.removed().frames(),
+        5,
+        "the frames above the observed head are abandoned"
+    );
+    assert_eq!(writer.branch().height(), 15);
+    assert!(coverage(&fixture));
+}
+
+/// The observed finalized watermark is a valid recovery base: a segment that
+/// starts at the ancestor states its first anchor at the watermark, and the
+/// first replaced height is the one above it.
+#[test]
+fn a_common_ancestor_at_the_finalized_watermark_is_a_valid_recovery_base() {
+    let fixture = Fixture::new(15, 20, 15, 1);
+    let handle = updater(&fixture.path);
+    let mut writer = recovering(&handle, &fixture, 15);
+    let before = state(&fixture.conn);
+
+    let error = writer
+        .recover(
+            &mined(&fixture, segment_from(15, 18), 15),
+            restore_only,
+            NOW_MS,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            RecoveryError::ResetRequired(ResetRequired::FinalizedBoundary {
+                finalized: 15,
+                replaced: 15
+            })
+        ),
+        "a segment whose first replaced height IS the watermark still refuses: {error:?}"
+    );
+    assert_eq!(state(&fixture.conn), before);
+
+    let segment = CanonicalSegment::new(vec![anchor(15)]).unwrap();
+    let outcome = writer
+        .recover(&walked(&fixture, segment, 16, 15), restore_only, NOW_MS)
+        .unwrap();
+
+    assert_eq!(
+        outcome.branch().height(),
+        15,
+        "the watermark's own checkpoint is the recovered position"
+    );
+    assert_eq!(outcome.replayed_frames(), 0, "the base is the ancestor");
+    assert_eq!(outcome.removed().frames(), 5);
+    assert!(coverage(&fixture));
+}
+
+/// A segment that starts above the first replaced height proves nothing about the
+/// position immediately below it, so the input refuses before any planning read.
+#[test]
+fn a_segment_starting_above_the_first_replaced_height_is_refused() {
+    let fixture = Fixture::new(10, 20, 10, 1);
+    let error = RecoveryInput::replacing(
+        fixture.observation(10),
+        segment_from(18, 20),
+        16,
+        fixture.branch(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        RecoveryInputError::SegmentStart {
+            first_replaced: 16,
+            segment_first: 18
+        }
+    );
+    assert!(RecoveryInput::replacing(
+        fixture.observation(10),
+        segment_from(16, 20),
+        16,
+        fixture.branch()
+    )
+    .is_ok());
+}
+
+/// A first replaced height above the block after the segment's head is refused:
+/// no acquired anchor supports re-processing it, so the walk never selects an
+/// ancestor the caller did not prove.
+#[test]
+fn a_first_replaced_height_above_the_segment_head_is_refused() {
+    let fixture = Fixture::new(10, 20, 10, 1);
+    let segment = CanonicalSegment::new(vec![anchor(15)]).unwrap();
+    let error = RecoveryInput::replacing(
+        fixture.observation(10),
+        segment.clone(),
+        17,
+        fixture.branch(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error,
+        RecoveryInputError::SegmentEnd {
+            first_replaced: 17,
+            segment_head: 15
+        },
+        "the walk may name only the block after the head it proved"
+    );
+    assert!(
+        RecoveryInput::replacing(fixture.observation(10), segment, 16, fixture.branch()).is_ok(),
+        "the block after the segment's head is the widest supported replacement"
+    );
+}
+
+/// The read-only retained-anchor lookup states the market's own frames and
+/// checkpoints inside the caller's window, deepest first, and never surfaces a
+/// position below the floor the finality bound states.
+#[test]
+fn the_retained_anchor_lookup_states_one_descending_window() {
+    let fixture = Fixture::new(10, 20, 10, 1);
+
+    let window: Vec<u64> = crate::sync::retained_anchors_between(&fixture.conn, MARKET, 18, 12)
+        .unwrap()
+        .into_iter()
+        .map(RetainedAnchor::height)
+        .collect();
+    assert_eq!(window, vec![18, 17, 16, 15, 14, 13, 12]);
+
+    let floored = crate::sync::retained_anchors_between(&fixture.conn, MARKET, 12, 10).unwrap();
+    assert_eq!(
+        floored
+            .iter()
+            .copied()
+            .map(RetainedAnchor::height)
+            .collect::<Vec<_>>(),
+        vec![12, 11, 10],
+        "the checkpoint at the floor is a candidate, not a bound"
+    );
+    assert_eq!(
+        floored[2].hash(),
+        hash_at(10),
+        "the deepest candidate is the checkpoint's identity"
+    );
+
+    assert!(
+        crate::sync::retained_anchors_between(&fixture.conn, MARKET, 9, 9)
+            .unwrap()
+            .is_empty(),
+        "a window below the retained evidence states nothing"
+    );
+    assert!(
+        crate::sync::retained_anchors_between(&fixture.conn, MARKET, 9, 12)
+            .unwrap()
+            .is_empty(),
+        "an inverted window states nothing"
+    );
 }

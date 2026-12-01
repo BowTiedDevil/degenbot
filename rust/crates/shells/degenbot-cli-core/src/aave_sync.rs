@@ -1,11 +1,13 @@
-//! `aave sync`: the foreground continuous block driver (M2.3e).
+//! `aave sync`: the foreground continuous block driver (M2.3e, reorg recovery
+//! from M2.5b).
 //!
 //! The arm is a thin console over the committed continuous engine. It owns the
 //! invocation's order and nothing else: acquire the run's fence and identity
 //! through [`StartingWriter`], acquire ONE validated observation and the
 //! finalized anchor it names, classify once, drive the journal-free catch-up
 //! when the classification requires it, and then follow the chain one block at a
-//! time through [`ContinuousBlockEngine`].
+//! time through [`ContinuousBlockEngine`], proving the branch before every pass
+//! and recovering it when the chain no longer serves it.
 //!
 //! # The foreground state machine
 //!
@@ -21,25 +23,38 @@
 //!   the baseline commit consumes the writer into a [`ContinuousWriter`]. A
 //!   refusal records the run's terminal outcome and releases the fence.
 //! - **`Following`** ([`follow`]): only a [`ContinuousBlockEngine`] reaches it.
-//!   loop processes every block from the branch cursor's next height through the
+//!   The loop processes every block from the branch cursor's next height through the
 //!   currently validated observed head, then idles on a bounded, interruptible
 //!   wait and re-observes. It is the only phase that exits clean, and it exits
 //!   only through a cooperative cancel or a loud failure.
 //!
 //! Cancellation is observed at block boundaries and during the idle wait; it
 //! records `AdministrativeStop` and releases the fence, so external supervision
-//! owns the restart. A runtime branch discontinuity is the engine's own typed
-//! evidence refusal: M2.5 owns reorg recovery, so nothing here resets or rebases
-//! a branch.
+//! owns the restart.
+//!
+//! Reorg recovery is the fourth phase, and it is the only one that rewinds the
+//! branch. Every following pass first proves the run's own cursor against the
+//! chain's canonical block at that height, bounded by the observed head; a
+//! mismatch — or a branch the head sits below — recovers the branch through the
+//! engine: `Recovering` is persisted, the retained evidence is walked deepest-first
+//! against canonical headers read outside every transaction, the deepest position
+//! still canonical at or above the finalized watermark becomes the recovered
+//! branch, its checkpoint is restored and its span replayed in one fenced
+//! transaction, and the run continues catching up on the replacement branch in the
+//! same process. A branch the evidence cannot base stops with the typed
+//! `ResetRequired` reason, every row unchanged. A candidate whose own exact
+//! anchor names another parent between the pass's proof and its header read is a
+//! typed branch discontinuity, not a run failure: the next pass observes afresh
+//! and recovers under that observation.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use degenbot_aave::{
-    run_aave_catch_up, AaveChunkProgress, CatchUpSpec, CheckpointCadence, CheckpointIdentity,
-    ContinuousBlockEngine, ContinuousBlockOutcome, ContinuousBlockReport, ContinuousEngineSpec,
-    NoProgress, ProgressSink, RunError, VerifyPolicy,
+    run_aave_catch_up, AaveChunkProgress, BranchVerdict, CatchUpSpec, CheckpointCadence,
+    CheckpointIdentity, ContinuousBlockEngine, ContinuousBlockOutcome, ContinuousBlockReport,
+    ContinuousEngineSpec, ContinuousRecovery, NoProgress, ProgressSink, RunError, VerifyPolicy,
 };
 use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_core::runtime::get_runtime;
@@ -654,14 +669,27 @@ fn follow(
 /// The per-block loop. It returns the stop reason it reached, or the failure that
 /// ended it; the caller owns the writer's one terminal record.
 ///
-/// One observation round starts each pass: it bounds the evidence by the
-/// finalized watermark it reports — the idle reaper a paused or caught-up run
-/// needs, so a prune that now admits a candidate is taken before the next attempt
-/// — and then every block from the branch's next height through the observed head
-/// is offered to the engine. A block the run's evidence policy refuses is
+/// One observation round starts each pass, and the round proves the run's own
+/// branch before it reaps or works: the cursor's block against the chain's
+/// canonical block at that height, bounded by the observed head. A mismatch — or
+/// a branch the observed head sits below, which no anchor can prove — takes the
+/// recovery pass, which persists [`degenbot_db::sync::Lifecycle::Recovering`],
+/// rewinds the branch to the deepest canonical retained position at or above the
+/// finalized watermark, and leaves the run catching up on the replacement branch.
+/// A recovery the chain's own evidence cannot base is recorded as the typed
+/// [`StopReason::ResetRequired`] stop with every row unchanged.
+///
+/// A canonical round bounds the evidence by the finalized watermark it reports —
+/// the idle reaper a paused or caught-up run needs, so a prune that now admits a
+/// candidate is taken before the next attempt — and then every block from the
+/// branch's next height through the observed head is offered to the engine. A
+/// block the run's evidence policy refuses is
 /// [`ContinuousBlockOutcome::Paused`]: it neither commits nor tallies, and the
 /// pass ends in the bounded interruptible wait so the next attempt is judged
-/// under a FRESH observation rather than the stale one that paused it.
+/// under a FRESH observation rather than the stale one that paused it. A typed
+/// branch discontinuity is the one failure that is not a run failure: the
+/// candidate's anchor left the branch between the round's proof and its own
+/// header read, so the next pass observes afresh and recovers.
 fn follow_loop(
     engine: &mut ContinuousBlockEngine<'_, '_>,
     provider: &AlloyProvider,
@@ -669,12 +697,14 @@ fn follow_loop(
     tally: &mut FollowTally,
 ) -> Result<StopReason, SyncFailure> {
     let mut reaped: Option<u64> = None;
+    let mut recover = false;
     loop {
         if run.cancel.is_cancelled() {
             return Ok(StopReason::AdministrativeStop);
         }
         let observation = observe(provider, run)?;
         let head = observed_head(observation, run)?;
+        prove_branch(engine, observation, run, &mut recover, &mut reaped)?;
         reap_idle(engine, observation, &mut reaped, run)?;
         let branch = engine.branch().height();
         if branch < head {
@@ -684,9 +714,17 @@ fn follow_loop(
                     return Ok(StopReason::AdministrativeStop);
                 }
                 let terminal = terminal_anchor(provider, number, run)?;
-                let outcome = shared_runtime_block_on(engine.process_block(terminal, observation))
-                    .map_err(|cli| SyncFailure::new(StopReason::InternalFailure, cli))?
-                    .map_err(|error| SyncFailure::run(error, run.market_id))?;
+                let candidate =
+                    shared_runtime_block_on(engine.process_block(terminal, observation))
+                        .map_err(|cli| SyncFailure::new(StopReason::InternalFailure, cli))?;
+                let outcome = match candidate {
+                    Ok(outcome) => outcome,
+                    Err(RunError::BranchDiscontinuity { .. }) => {
+                        recover = true;
+                        break;
+                    }
+                    Err(error) => return Err(SyncFailure::run(error, run.market_id)),
+                };
                 match outcome {
                     ContinuousBlockOutcome::Committed(report) => {
                         tally.record(&report);
@@ -721,6 +759,9 @@ fn follow_loop(
                     }
                 }
             }
+            if recover {
+                continue;
+            }
             if paused && !idle_wait(run.cancel) {
                 return Ok(StopReason::AdministrativeStop);
             }
@@ -729,6 +770,68 @@ fn follow_loop(
         if !idle_wait(run.cancel) {
             return Ok(StopReason::AdministrativeStop);
         }
+    }
+}
+
+/// The pass's branch proof and, when the chain no longer serves the run's
+/// branch, the recovery that rewinds it to the deepest canonical retained
+/// position at or above the finalized watermark.
+///
+/// A discontinuity a candidate reports is the same recovery one pass later: the
+/// caller sets `recover`, and the next pass proves nothing before it recovers, so
+/// the recovery rests on a FRESH observation rather than the stale one the
+/// candidate was offered under.
+fn prove_branch(
+    engine: &mut ContinuousBlockEngine<'_, '_>,
+    observation: Observation,
+    run: &Run<'_>,
+    recover: &mut bool,
+    reaped: &mut Option<u64>,
+) -> Result<(), SyncFailure> {
+    let verdict = if *recover {
+        *recover = false;
+        BranchVerdict::Noncanonical
+    } else {
+        shared_runtime_block_on(engine.check_branch(observation))
+            .map_err(|cli| SyncFailure::new(StopReason::InternalFailure, cli))?
+            .map_err(|error| SyncFailure::run(error, run.market_id))?
+    };
+    if verdict == BranchVerdict::Canonical {
+        return Ok(());
+    }
+    let recovered = shared_runtime_block_on(engine.recover(observation))
+        .map_err(|cli| SyncFailure::new(StopReason::InternalFailure, cli))?;
+    match recovered {
+        Ok(ContinuousRecovery::Recovered(outcome)) => {
+            *reaped = observation.finalized();
+            degenbot_core::op_info!(
+                domain = aave,
+                chain_id = run.chain_id,
+                market_id = run.market_id,
+                branch = outcome.branch().height(),
+                replayed_frames = outcome.replayed_frames(),
+                replayed_deltas = outcome.replayed_deltas(),
+                removed_rows = outcome.removed().rows(),
+                retained_rows = outcome.retained().rows(),
+                "aave continuous: branch recovered"
+            );
+            Ok(())
+        }
+        Ok(ContinuousRecovery::ResetRequired(reset)) => {
+            degenbot_core::op_error!(
+                domain = aave,
+                chain_id = run.chain_id,
+                market_id = run.market_id,
+                err = %reset,
+                "aave continuous: automatic recovery is unavailable"
+            );
+            Err(SyncFailure::message(
+                StopReason::ResetRequired,
+                reset,
+                run.market_id,
+            ))
+        }
+        Err(error) => Err(SyncFailure::run(error, run.market_id)),
     }
 }
 

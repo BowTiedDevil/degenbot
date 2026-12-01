@@ -67,18 +67,19 @@ pub use backfill::{
     AaveSeedUserRow, ReserveIdentity,
 };
 pub use continuous::{
-    AbandonedError, AbandonedReport, BaselineError, BaselineRefusal, BlockFrame, BranchCursor,
-    CanonicalDeltaEncoding, CanonicalRound, CanonicalSegment, CapPressure, CatchUpWriter,
-    CheckpointError, CheckpointMetadata, CheckpointRecord, CheckpointTable, ContinuousChunkApply,
-    ContinuousChunkEvidence, ContinuousChunkOutcome, ContinuousChunkTx, ContinuousCommittedChunk,
-    ContinuousDriver, ContinuousRecoveryApply, ContinuousWriter, CoverageError, DeltaSequence,
-    DriverError, EvidenceCap, EvidenceError, EvidenceLimitRefusal, EvidenceLimits,
-    EvidencePressure, IdleReapReport, ObservationRound, PlanFailure, PruneError, RecoveryError,
-    RecoveryInput, RecoveryInputError, RecoveryOutcome, RecoveryPlan, RecoveryPlanError,
-    ResetRequired, ResumeVerdict, RetainedEvidence, RetainedFrame, RoundOutcome, RoundRefusal,
-    SegmentError, StartingWriter, StartupError, StartupObservation, StartupOutcome, StartupRefusal,
-    StopOutcome, WriterError, AAVE_MARKET_CHECKPOINT_VERSION, DEFAULT_MAX_EVIDENCE_BYTES,
-    DEFAULT_MAX_UNFINALIZED_BLOCKS, FINALIZED_UNSUPPORTED_STRIKES, RETRY_DELAY_MS,
+    retained_anchors_between, AbandonedError, AbandonedReport, BaselineError, BaselineRefusal,
+    BlockFrame, BranchCursor, CanonicalDeltaEncoding, CanonicalRound, CanonicalSegment,
+    CapPressure, CatchUpWriter, CheckpointError, CheckpointMetadata, CheckpointRecord,
+    CheckpointTable, ContinuousChunkApply, ContinuousChunkEvidence, ContinuousChunkOutcome,
+    ContinuousChunkTx, ContinuousCommittedChunk, ContinuousDriver, ContinuousRecoveryApply,
+    ContinuousWriter, CoverageError, DeltaSequence, DriverError, EvidenceCap, EvidenceError,
+    EvidenceLimitRefusal, EvidenceLimits, EvidencePressure, IdleReapReport, ObservationRound,
+    PlanFailure, PruneError, RecoveryError, RecoveryInput, RecoveryInputError, RecoveryOutcome,
+    RecoveryPlan, RecoveryPlanError, ResetRequired, ResumeVerdict, RetainedAnchor,
+    RetainedEvidence, RetainedFrame, RoundOutcome, RoundRefusal, SegmentError, StartingWriter,
+    StartupError, StartupObservation, StartupOutcome, StartupRefusal, StopOutcome, WriterError,
+    AAVE_MARKET_CHECKPOINT_VERSION, DEFAULT_MAX_EVIDENCE_BYTES, DEFAULT_MAX_UNFINALIZED_BLOCKS,
+    FINALIZED_UNSUPPORTED_STRIKES, RETRY_DELAY_MS,
 };
 pub use error::{ChunkRefusal, CursorMove, SyncError};
 pub use fence::{

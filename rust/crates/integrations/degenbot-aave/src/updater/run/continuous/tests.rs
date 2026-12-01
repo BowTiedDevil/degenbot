@@ -39,6 +39,7 @@ use crate::updater::test_chain::ScriptedChain;
 use crate::updater::BackfillSpec;
 
 mod cap;
+mod recovery;
 
 const CHAIN: i64 = 1;
 const MARKET_ID: i64 = 1;

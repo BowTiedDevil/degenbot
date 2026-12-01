@@ -194,17 +194,18 @@ fn noncanonical_round_enters_recovering_from_active_and_paused_states() {
 }
 
 #[test]
-fn noncanonical_round_is_refused_while_starting() {
+fn noncanonical_round_enters_recovering_from_starting() {
     let mut driver = at_starting();
     let run_id = driver.run_id();
-    assert!(matches!(
-        driver.advance(ObservationRound::Noncanonical),
-        Err(DriverError::Transition(_))
-    ));
-    assert_eq!(driver.lifecycle(), Lifecycle::Starting);
+    assert_eq!(
+        driver.advance(ObservationRound::Noncanonical).unwrap(),
+        RoundOutcome::Continuing(Lifecycle::Recovering),
+        "a resumed branch the chain no longer serves reaches the runtime recovery path"
+    );
+    assert_eq!(driver.lifecycle(), Lifecycle::Recovering);
     assert_eq!(driver.finalized_unsupported_strikes(), 0);
     assert_eq!(driver.run_id(), run_id);
-    assert!(!driver.admits_unit());
+    assert!(driver.admits_unit());
 }
 
 #[test]

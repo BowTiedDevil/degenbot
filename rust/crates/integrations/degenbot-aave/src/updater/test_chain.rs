@@ -28,6 +28,15 @@ const DEFAULT_CODE: [u8; 2] = [0x60, 0x00];
 /// The chain id every fixture serves.
 pub(crate) const CHAIN_ID: u64 = 1;
 
+/// The offset a replacement branch's identities are stated from, so a reorged
+/// block never collides with the pre-reorg one at its height.
+const REPLACEMENT_BASE: u64 = 100_000;
+
+/// The identity the replacement branch states at `number`.
+pub(crate) fn replacement_hash(number: u64) -> B256 {
+    B256::from(alloy::primitives::U256::from(REPLACEMENT_BASE + number))
+}
+
 /// The height (and identity) every fixture serves, and its parent — the one pre-
 /// block read position the refresh's parent anchors resolve to.
 pub(crate) const HEAD_NUMBER: u64 = 100;
@@ -101,6 +110,13 @@ struct ChainState {
     /// Every block hash this chain has served, plus the fixture's own two: the
     /// hash-pinned read seam accepts a pin only for a block it has named.
     served_hashes: std::collections::HashSet<B256>,
+    /// The height a replacement branch forks at: every height at or above it
+    /// answers a replacement identity.
+    reorg_from: Option<u64>,
+    /// The logs `eth_getLogs` answers, filtered to the requested range.
+    logs: Vec<Value>,
+    /// The receipts `eth_getTransactionReceipt` answers, by lowercase hash.
+    receipts: BTreeMap<String, Value>,
 }
 
 /// A chain that answers one exact head block and its parent, and refuses
@@ -124,6 +140,9 @@ impl ScriptedChain {
                 finalized: TagAnswer::Block(HEAD_NUMBER),
                 header_window: None,
                 served_hashes: [HEAD_HASH, HEAD_PARENT].into_iter().collect(),
+                reorg_from: None,
+                logs: Vec::new(),
+                receipts: BTreeMap::new(),
             })),
             issued: Arc::new(Mutex::new(Vec::new())),
             in_flight: Arc::new(AtomicUsize::new(0)),
@@ -162,6 +181,32 @@ impl ScriptedChain {
     /// span keep answering no block.
     pub(crate) fn headers_over(self, from: u64, to: u64) -> Self {
         self.state.lock().unwrap().header_window = Some((from, to));
+        self
+    }
+
+    /// Replace every block at or above `fork`: each height answers a
+    /// replacement identity that names the previous replacement block as its
+    /// parent and the pre-fork block below it as the branch's own anchor, so the
+    /// replacement branch links onto the canonical prefix.
+    pub(crate) fn reorg(self, fork: u64) -> Self {
+        self.state.lock().unwrap().reorg_from = Some(fork);
+        self
+    }
+
+    /// Serve `eth_getLogs` with these logs, answered only for the range the
+    /// request names, so a chunk at another span sees none of them.
+    pub(crate) fn logs(self, logs: Vec<Value>) -> Self {
+        self.state.lock().unwrap().logs = logs;
+        self
+    }
+
+    /// Serve `tx_hash`'s receipt exactly as the node would.
+    pub(crate) fn receipt(self, tx_hash: B256, receipt: Value) -> Self {
+        self.state
+            .lock()
+            .unwrap()
+            .receipts
+            .insert(format!("{tx_hash}"), receipt);
         self
     }
 
@@ -288,12 +333,14 @@ fn header_at(state: &ChainState, number: u64) -> Option<(B256, B256)> {
         PARENT_NUMBER => Some((HEAD_PARENT, PARENT_HASH)),
         other => {
             let (from, to) = state.header_window?;
-            (from..=to).contains(&other).then(|| {
-                (
-                    B256::from(alloy::primitives::U256::from(other)),
-                    B256::from(alloy::primitives::U256::from(other.saturating_sub(1))),
-                )
-            })
+            if !(from..=to).contains(&other) {
+                return None;
+            }
+            let identity = |number: u64| match state.reorg_from {
+                Some(fork) if number >= fork => replacement_hash(number),
+                _ => B256::from(alloy::primitives::U256::from(number)),
+            };
+            Some((identity(other), identity(other.saturating_sub(1))))
         }
     }
 }
@@ -340,6 +387,11 @@ fn tag_reply(answer: TagAnswer) -> ResponsePayload {
     }
 }
 
+/// The number a raw JSON-RPC quantity states.
+fn quantity(raw: &str) -> Option<u64> {
+    u64::from_str_radix(raw.trim_start_matches("0x"), 16).ok()
+}
+
 /// Whether `id` names a block this chain has served, as EIP-1898 states it.
 fn names_pinned(state: &ChainState, id: Option<&Value>) -> bool {
     let Some(id) = id else { return false };
@@ -361,6 +413,66 @@ fn refusal(code: i64, message: String) -> ResponsePayload {
         message: message.into(),
         data: None,
     })
+}
+
+/// One `eth_getLogs` request's selectors. A fixture chunk issues several passes
+/// over the same span that differ only in their address and topic filters, so a
+/// scripted log is served only to the passes that would match it on a node.
+struct LogQuery {
+    span: Option<(u64, u64)>,
+    addresses: Vec<String>,
+    topics: Vec<String>,
+}
+
+impl LogQuery {
+    fn of(filter: &Value) -> Self {
+        let bound = |field: &str| filter.get(field).and_then(Value::as_str).and_then(quantity);
+        let lowered = |raw: &Value| {
+            raw.as_array()
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_lowercase)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Self {
+            span: bound("fromBlock").zip(bound("toBlock")),
+            addresses: match filter.get("address") {
+                Some(Value::String(raw)) => vec![raw.to_lowercase()],
+                Some(raw @ Value::Array(_)) => lowered(raw),
+                _ => Vec::new(),
+            },
+            topics: filter
+                .get("topics")
+                .and_then(Value::as_array)
+                .and_then(|positions| positions.first())
+                .map_or_else(Vec::new, &lowered),
+        }
+    }
+
+    fn selects(&self, log: &Value) -> bool {
+        let field = |name: &str| log.get(name).and_then(Value::as_str);
+        let in_span = match self.span {
+            Some((from, to)) => field("blockNumber")
+                .and_then(quantity)
+                .is_some_and(|number| number >= from && number <= to),
+            None => true,
+        };
+        let address = self.addresses.is_empty()
+            || field("address")
+                .is_some_and(|address| self.addresses.contains(&address.to_lowercase()));
+        let topic = self.topics.is_empty()
+            || log
+                .get("topics")
+                .and_then(Value::as_array)
+                .and_then(|held| held.first())
+                .and_then(Value::as_str)
+                .is_some_and(|topic| self.topics.contains(&topic.to_lowercase()));
+        in_span && address && topic
+    }
 }
 
 fn reply(chain: &ScriptedChain, req: &SerializedRequest) -> ResponsePayload {
@@ -398,7 +510,26 @@ fn reply(chain: &ScriptedChain, req: &SerializedRequest) -> ResponsePayload {
                 }
             }
         }
-        "eth_getLogs" => success(&json!([])),
+        "eth_getLogs" => {
+            let query = LogQuery::of(params.get(0).unwrap_or(&Value::Null));
+            let state = chain.state.lock().unwrap();
+            let logs: Vec<Value> = state
+                .logs
+                .iter()
+                .filter(|log| query.selects(log))
+                .cloned()
+                .collect();
+            success(&Value::Array(logs))
+        }
+        "eth_getTransactionReceipt" => {
+            let hash = params
+                .get(0)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_lowercase();
+            let receipt = chain.state.lock().unwrap().receipts.get(&hash).cloned();
+            success(&receipt.unwrap_or(Value::Null))
+        }
         "eth_getCode" | "eth_call" => {
             if !names_pinned(&chain.state.lock().unwrap(), params.get(1)) {
                 return refusal(

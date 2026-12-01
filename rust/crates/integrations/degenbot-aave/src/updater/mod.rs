@@ -57,12 +57,12 @@ pub use run::{
     activate_aave_market, apply_canonical_deltas, apply_continuous_recovery,
     deactivate_aave_market, fetch_activation_metadata_at, reset_aave_market, run_aave_backfill,
     run_aave_catch_up, AaveBackfillReport, AaveChunkProgress, ActivatedMarket, ActivationMetadata,
-    ActivationMetadataError, BackfillSpec, CanonicalDeltaWriteReport, CatchUpBaseline,
-    CatchUpRefusal, CatchUpReport, CatchUpSpec, CheckpointCadence, CheckpointIdentity,
-    ContinuousBlockEngine, ContinuousBlockOutcome, ContinuousBlockReport, ContinuousEngineSpec,
-    EvidenceAcquisitionError, MarketReset, MarketResetClear, MarketResetFacts, NoProgress,
-    ProgressSink, RecoveryApplyError, RecoveryApplyReport, RunError, VerifyPolicy,
-    ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
+    ActivationMetadataError, BackfillSpec, BranchVerdict, CanonicalDeltaWriteReport,
+    CatchUpBaseline, CatchUpRefusal, CatchUpReport, CatchUpSpec, CheckpointCadence,
+    CheckpointIdentity, ContinuousBlockEngine, ContinuousBlockOutcome, ContinuousBlockReport,
+    ContinuousEngineSpec, ContinuousRecovery, EvidenceAcquisitionError, MarketReset,
+    MarketResetClear, MarketResetFacts, NoProgress, ProgressSink, RecoveryApplyError,
+    RecoveryApplyReport, RunError, VerifyPolicy, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
 };
 pub use transaction_processor::ProcessTxError;
 pub use verify::VerificationEvidenceError;

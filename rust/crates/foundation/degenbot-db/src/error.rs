@@ -2,6 +2,8 @@
 
 use thiserror::Error;
 
+use crate::sync::StopReason;
+
 /// Errors returned by the degenbot-db read substrate.
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -200,6 +202,22 @@ pub enum DbError {
         #[source]
         cause: rusqlite::Error,
     },
+}
+
+impl DbError {
+    /// The terminal stop reason this database refusal records: a fault that
+    /// reached no row — the connection, the file, a held maintenance fence — is
+    /// retryable, while a decode or a missing required row is the rows
+    /// themselves, so a retry re-reads the same answer.
+    #[must_use]
+    pub const fn stop_reason(&self) -> StopReason {
+        match self {
+            Self::Sqlite(_) | Self::Io(_) | Self::MaintenanceHeld { .. } => {
+                StopReason::AnchorUnavailable
+            }
+            _ => StopReason::InternalFailure,
+        }
+    }
 }
 
 /// Convert a [`DbError`] into a [`rusqlite::Error`] so row-decode closures

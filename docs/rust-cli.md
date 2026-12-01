@@ -17,8 +17,8 @@ complexity: standard
 
 The `degenbot` console is a **Rust binary** (ADR-051). Milestone-one updater durability is
 **accepted** (ADR-111/ADR-112) and the exit-code table below is its supervisor contract; continuous
-updater sync (`aave sync`) is milestone-two work whose foreground loop, evidence caps, and reaper are
-implemented, while reorg recovery (M2.5) and production-scale tuning (M2.6) are still ahead. Evidence map:
+updater sync (`aave sync`) is milestone-two work whose foreground loop, evidence caps, reaper, and
+reorg recovery (M2.5b) are implemented, while production-scale tuning (M2.6) is still ahead. Evidence map:
 [updater-durability-acceptance](updater-durability-acceptance.md).
 
 One argv declaration
@@ -131,7 +131,44 @@ to a tip-relative target.
 | `aave deactivate` | `--name <MARKET>` (default `Aave Ethereum Market`) | Deactivate a market. |
 | `aave reset` | `--name <MARKET>` (default `Aave Ethereum Market`), `--dry-run` | Purge one market's populated state, then re-run the cold-boot update a fresh empty database takes for it. |
 | `aave update` | `--chunk`, `--max-block-range`, `--to-block`, the verify group, `--verify-all-interval`, `--one-chunk`, `--dry-run`, `--backup` / `--no-backup` | Advance Aave V3 position state for active markets, reporting each market's own terminal disposition. |
-| `aave sync` | `--name <MARKET>` (default `Aave Ethereum Market`), `--chunk`, `--max-block-range`, `--checkpoint-cadence` (default `32`), `--max-unfinalized-blocks` (default `256`), `--max-evidence-bytes` (default `268435456`), the verify group, `--verify-all-interval` | Follow one market's continuous branch in the foreground: classify the stored state, run the journal-free catch-up to the finalized baseline when required, then process every block up to the observed head, capturing a checkpoint at the cadence. A candidate that would leave more than `--max-unfinalized-blocks` blocks above the observed finalized watermark, or whose projected post-reaper evidence would exceed `--max-evidence-bytes`, records `Paused` instead: the run keeps its fence, branch, cursor, and evidence, waits a bounded interruptible interval, and retries the same block under a fresh observation once finality or a prune admits it. Runs until interrupted; `Ctrl+C` records an administrative stop and exits cleanly, including while paused, and external supervision owns the restart. No `--to-block`: the observed head bounds the loop. |
+| `aave sync` | `--name <MARKET>` (default `Aave Ethereum Market`), `--chunk`, `--max-block-range`, `--checkpoint-cadence` (default `32`), `--max-unfinalized-blocks` (default `256`), `--max-evidence-bytes` (default `268435456`), the verify group, `--verify-all-interval` | Follow one market's continuous branch in the foreground: classify the stored state, run the journal-free catch-up to the finalized baseline when required, then prove the branch and process every block up to the observed head, capturing a checkpoint at the cadence. Every pass first proves the run's own block against the chain's canonical block at that height, bounded by the observed head; a mismatch — including a branch the head sits below — takes the recovery pass described under [Continuous reorg recovery](#continuous-reorg-recovery). A candidate that would leave more than `--max-unfinalized-blocks` blocks above the observed finalized watermark, or whose projected post-reaper evidence would exceed `--max-evidence-bytes`, records `Paused` instead: the run keeps its fence, branch, cursor, and evidence, waits a bounded interruptible interval, and retries the same block under a fresh observation once finality or a prune admits it. Runs until interrupted; `Ctrl+C` records an administrative stop and exits cleanly, including while paused, and external supervision owns the restart. No `--to-block`: the observed head bounds the loop. |
+
+#### Continuous reorg recovery
+
+A continuous branch is exact block identity, so a replaced block invalidates it. Each following pass
+takes ONE canonical header read at the branch cursor's height and compares it to the cursor's hash;
+a match is a no-op. A mismatch (or a cursor above the observed head, which no anchor can prove)
+persists `Recovering` and then, outside every database transaction:
+
+1. reads the market's retained frames and checkpoints with the read-only retained-anchor lookup,
+   bounded below by the observed finalized watermark and above by `min` of the old branch and the
+   observed head;
+2. walks that staircase deepest-first, one header read per height, until a retained position matches
+   the chain — the common ancestor;
+3. acquires the linked canonical segment from the common ancestor through the observed head (one
+   anchor when the head IS the ancestor) and hands the writer the separated heights: the segment
+   starts at the ancestor, and the first replaced height is the block above it.
+
+The writer then restores the newest retained checkpoint at or below the ancestor and replays the
+retained span through the ordinary relational apply, deletes the abandoned evidence, installs the
+recovered branch and numeric cursor, and records `CatchingUp` — all in one fenced transaction. The
+console rebuilds the fetch plan from the rows that transaction restored, clears the endpoint-dirty
+state, and continues one block at a time on the replacement branch in the same process, re-judging the
+evidence caps and the per-block verification for every replacement candidate.
+
+A canonical match AT the finalized watermark is a valid recovery base. When nothing retained at or
+above the watermark is canonical, no automatic recovery may move relational state: the run records the
+typed `ResetRequired` stop (exit code 69, intervention required) and releases its fence with the
+relational rows, the recovery evidence, and the numeric cursor byte-identical — the noncanonical
+branch is preserved for the operator's reset. A candidate whose header names another parent between
+the pass's branch proof and its own exact anchor read is a typed branch discontinuity, not a failure:
+the next pass takes a fresh observation and the recovery pass under it, so no stale observation can
+silently retry. A structural refusal — a header, evidence-decode, plan, or coverage defect — stays a
+nonretryable run failure, because a retry re-reads the same rows. An operational fault inside the
+recovery transaction (the connection, the file, a held maintenance fence, the abandoned-row deletes)
+records `AnchorUnavailable` instead: exit code 75, a retryable disposition, the fenced run's
+noncanonical branch, and every relational row as it was, so the supervisor's restart re-plans against
+the same evidence.
 | `aave position show` | `<ADDRESS>` (positional), `--market <MARKET>` (default `Aave Ethereum Market`) | Print a user's collateral and debt positions. |
 
 ### `degenbot fleet` / `degenbot path` (live operator channel)

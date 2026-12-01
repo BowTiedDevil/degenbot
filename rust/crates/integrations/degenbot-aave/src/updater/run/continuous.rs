@@ -50,8 +50,11 @@ use super::process::{self, ChunkScope, ChunkStage, PreparedChunk};
 use super::{AaveChunkProgress, ProgressSink, RunError, VerifyPolicy};
 use crate::projection::{CanonicalDelta, DELTA_ENCODING_VERSION};
 
+mod recovery;
 #[cfg(test)]
 mod tests;
+
+pub use recovery::{BranchVerdict, ContinuousRecovery};
 
 /// The block cadence a continuous run captures a checkpoint at: every `blocks`
 /// blocks, counted on the chain's own heights.
@@ -397,6 +400,14 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
         self.require_chain(terminal)?;
         let branch = self.writer.branch();
         let number = terminal.number();
+        if number == branch.height().saturating_add(1) && terminal.parent_hash() != branch.hash() {
+            return Err(RunError::BranchDiscontinuity {
+                branch_height: branch.height(),
+                branch_hash: branch.hash(),
+                terminal: number,
+                parent: terminal.parent_hash(),
+            });
+        }
 
         let round = CanonicalRound::new(observation, self.cursor_height()?)?;
         let limits = self.writer.limits();

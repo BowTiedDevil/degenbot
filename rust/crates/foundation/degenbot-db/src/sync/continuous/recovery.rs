@@ -12,12 +12,24 @@
 //! relational evidence, and the recovery writer re-proves it inside the one
 //! fenced transaction that restores and replays.
 //!
-//! The segment's contract: it holds the linked canonical anchors of the
-//! replacement branch, ascending and contiguous, starting at the first replaced
-//! height. Every retained position strictly below that height is therefore
-//! canonical by the caller's own proof, and every retained position at or above
-//! it must match the segment to be retained. An empty frame is a position like
-//! any other, so an ancestor that carried no delta still proves its height.
+//! The segment's contract: it holds the linked canonical anchors the caller
+//! acquired, ascending and contiguous, from the common ancestor through the
+//! observed head. `first_replaced` is the first height the run re-processes on
+//! the replacement branch, so a segment whose first anchor IS the ancestor —
+//! including a one-anchor segment, when the observed head is the ancestor itself
+//! — states its first replaced height one block above it. Every retained
+//! position strictly below `first_replaced` is therefore canonical by the
+//! caller's own proof, and every retained position at or above it must match the
+//! segment to be retained. An empty frame is a position like any other, so an
+//! ancestor that carried no delta still proves its height.
+//!
+//! The two heights are separate because they answer different questions:
+//! `first_replaced` judges the finalized watermark (a replacement that reaches
+//! it can never move relational state automatically) and `segment.first()`
+//! states which blocks the caller's header reads actually proved. A common
+//! ancestor exactly at the watermark is a valid recovery base — its first
+//! replaced height is above the watermark — while a first replaced height at the
+//! watermark is the finalized-boundary refusal.
 
 use alloy::primitives::B256;
 use degenbot_core::canonical_head::ChainAnchor;
@@ -181,33 +193,74 @@ impl CanonicalSegment {
 }
 
 /// The caller's canonical recovery input: the validated observation, the
-/// replacement segment, and the run's current noncanonical branch.
+/// replacement segment, the first height the run re-processes, and the run's
+/// current noncanonical branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecoveryInput {
     observation: Observation,
     segment: CanonicalSegment,
+    first_replaced: u64,
     branch: BranchCursor,
 }
 
 impl RecoveryInput {
-    /// The recovery input these facts state.
+    /// The recovery input a segment starting at the first replaced height states.
+    ///
+    /// This is the shape a caller that acquired the replacement branch alone
+    /// holds: the segment's first anchor is the first block the run re-processes,
+    /// and every retained position below it is canonical by the caller's own
+    /// proof.
     ///
     /// # Errors
     ///
-    /// [`RecoveryInputError::NotFinalized`] when the observation carries no
-    /// finalized watermark: recovery is judged against finality and cannot run
-    /// without it.
+    /// See [`Self::replacing`].
     pub fn new(
         observation: Observation,
         segment: CanonicalSegment,
         branch: BranchCursor,
     ) -> Result<Self, RecoveryInputError> {
+        let first_replaced = segment.first().number();
+        Self::replacing(observation, segment, first_replaced, branch)
+    }
+
+    /// The recovery input a canonical-header walk states: a linked segment from
+    /// the common ancestor through the observed head, and the first height the
+    /// run re-processes on the replacement branch.
+    ///
+    /// # Errors
+    ///
+    /// [`RecoveryInputError::NotFinalized`] when the observation carries no
+    /// finalized watermark — recovery is judged against finality and cannot run
+    /// without it — [`RecoveryInputError::SegmentStart`] when the segment starts
+    /// above `first_replaced`, which would claim a proof for the block below it
+    /// that the caller never took, and [`RecoveryInputError::SegmentEnd`] when
+    /// `first_replaced` sits above the block after the segment's head, which no
+    /// acquired anchor supports.
+    pub fn replacing(
+        observation: Observation,
+        segment: CanonicalSegment,
+        first_replaced: u64,
+        branch: BranchCursor,
+    ) -> Result<Self, RecoveryInputError> {
         if observation.finalized().is_none() {
             return Err(RecoveryInputError::NotFinalized);
+        }
+        if segment.first().number() > first_replaced {
+            return Err(RecoveryInputError::SegmentStart {
+                first_replaced,
+                segment_first: segment.first().number(),
+            });
+        }
+        if first_replaced > segment.head().number().saturating_add(1) {
+            return Err(RecoveryInputError::SegmentEnd {
+                first_replaced,
+                segment_head: segment.head().number(),
+            });
         }
         Ok(Self {
             observation,
             segment,
+            first_replaced,
             branch,
         })
     }
@@ -230,6 +283,12 @@ impl RecoveryInput {
         &self.segment
     }
 
+    /// The first height the run re-processes on the replacement branch.
+    #[must_use]
+    pub const fn first_replaced(&self) -> u64 {
+        self.first_replaced
+    }
+
     /// The run's current noncanonical branch.
     #[must_use]
     pub const fn branch(&self) -> BranchCursor {
@@ -243,6 +302,26 @@ pub enum RecoveryInputError {
     /// The observation carries no finalized watermark.
     #[error("the recovery observation carries no finalized watermark")]
     NotFinalized,
+    /// The segment starts above the first replaced height, so it proves nothing
+    /// about the block immediately below the run's first replacement.
+    #[error(
+        "the segment starts at block {segment_first}, above the first replaced block {first_replaced}"
+    )]
+    SegmentStart {
+        /// The first height the run re-processes.
+        first_replaced: u64,
+        /// The segment's first anchor height.
+        segment_first: u64,
+    },
+    /// The first replaced height sits above the block after the segment's head,
+    /// so no anchor the caller acquired supports re-processing it.
+    #[error("the first replaced block {first_replaced} is above the segment head {segment_head}")]
+    SegmentEnd {
+        /// The first height the run re-processes.
+        first_replaced: u64,
+        /// The segment's last anchor height.
+        segment_head: u64,
+    },
 }
 
 /// The two distinct typed reasons a canonical recovery is not available.
@@ -506,7 +585,7 @@ pub(crate) fn plan_recovery(
         .into());
     }
     let finalized = input.finalized();
-    let replaced = segment.first().number();
+    let replaced = input.first_replaced();
     if replaced <= finalized {
         return Err(ResetRequired::FinalizedBoundary {
             finalized,
@@ -518,7 +597,8 @@ pub(crate) fn plan_recovery(
     reject_fork(&frames)?;
     let checkpoints = retained_checkpoints(connection, market_id)?;
     reject_checkpoint_forks(&frames, &checkpoints)?;
-    let Some((ancestor_height, ancestor_hash)) = deepest_canonical(&frames, &checkpoints, segment)
+    let Some((ancestor_height, ancestor_hash)) =
+        deepest_canonical(&frames, &checkpoints, segment, replaced)
     else {
         return Err(ResetRequired::NoCommonAncestor {
             market: market_id,
@@ -544,6 +624,7 @@ pub(crate) fn plan_recovery(
         base,
         (ancestor_height, ancestor_hash),
         segment,
+        replaced,
         &frames,
     )?;
     Ok(RecoveryPlan {
@@ -560,19 +641,20 @@ pub(crate) fn plan_recovery(
 
 /// The deepest retained frame or checkpoint the segment proves canonical.
 ///
-/// Retained positions below the segment's first replaced height are canonical by
-/// the caller's own proof; positions at or above it are canonical only when the
+/// Retained positions below the first replaced height are canonical by the
+/// caller's own proof; positions at or above it are canonical only when the
 /// segment states the same block. The retained frames are ascending, so the
 /// first frame the segment does not state ends the search.
 fn deepest_canonical(
     frames: &[BlockFrame],
     checkpoints: &[CheckpointRecord],
     segment: &CanonicalSegment,
+    first_replaced: u64,
 ) -> Option<(u64, B256)> {
     let mut deepest: Option<(u64, B256)> = None;
     for frame in frames {
         let terminal = frame.terminal();
-        let canonical = if terminal.number() < segment.first().number() {
+        let canonical = if terminal.number() < first_replaced {
             true
         } else {
             segment
@@ -592,7 +674,7 @@ fn deepest_canonical(
         {
             continue;
         }
-        let canonical = if metadata.height() < segment.first().number() {
+        let canonical = if metadata.height() < first_replaced {
             true
         } else {
             segment
@@ -672,6 +754,7 @@ fn replay_span(
     base: &CheckpointRecord,
     ancestor: (u64, B256),
     segment: &CanonicalSegment,
+    first_replaced: u64,
     frames: &[BlockFrame],
 ) -> Result<Vec<RetainedFrame>, PlanFailure> {
     let (ancestor_height, ancestor_hash) = ancestor;
@@ -696,7 +779,7 @@ fn replay_span(
             }
             .into());
         }
-        if segment.covers(expected_height)
+        if expected_height >= first_replaced
             && segment
                 .anchor_at(expected_height)
                 .is_none_or(|anchor| anchor.hash() != frame.terminal().hash())
@@ -984,6 +1067,86 @@ pub(crate) fn delete_abandoned(
 
 fn count(rows: usize) -> u64 {
     u64::try_from(rows).unwrap_or(u64::MAX)
+}
+
+/// One retained position the market's own evidence states: a frame's or a
+/// checkpoint's exact block.
+///
+/// The lookup below walks this staircase; it never reads relational state and
+/// never opens a transaction, so a caller acquires its canonical headers outside
+/// every write window and compares them here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetainedAnchor {
+    height: u64,
+    hash: B256,
+}
+
+impl RetainedAnchor {
+    /// The retained block's height.
+    #[must_use]
+    pub const fn height(self) -> u64 {
+        self.height
+    }
+
+    /// The retained block's exact hash.
+    #[must_use]
+    pub const fn hash(self) -> B256 {
+        self.hash
+    }
+}
+
+const RETAINED_ANCHORS: &str = "SELECT block_number, block_hash \
+     FROM aave_v3_continuous_frames \
+     WHERE market_id = :market AND block_number BETWEEN :floor AND :ceiling \
+     UNION \
+     SELECT block_number, block_hash \
+     FROM aave_v3_continuous_checkpoints \
+     WHERE market_id = :market AND block_number BETWEEN :floor AND :ceiling \
+     ORDER BY block_number DESC, block_hash ASC";
+
+/// The retained positions one market's evidence states inside its window,
+/// deepest first.
+///
+/// A frame and a checkpoint at the same height are two statements of one block,
+/// so both are reported and a caller compares its one canonical header against
+/// each. The floor is part of the lookup rather than the caller's loop bound:
+/// the finality bound is what keeps a walk from ever asking the chain about a
+/// height whose answer cannot move relational state.
+///
+/// # Errors
+///
+/// [`RecoveryPlanError::Db`] when the rows cannot be read, and
+/// [`RecoveryPlanError::Evidence`] when a stored height or hash does not decode.
+pub fn retained_anchors_between(
+    connection: &Connection,
+    market_id: i64,
+    ceiling: u64,
+    floor: u64,
+) -> Result<Vec<RetainedAnchor>, RecoveryPlanError> {
+    if floor > ceiling {
+        return Ok(Vec::new());
+    }
+    let mut statement = connection.prepare(RETAINED_ANCHORS)?;
+    let rows = statement.query_map(
+        rusqlite::named_params! {
+            ":market": market_id,
+            ":floor": column(floor),
+            ":ceiling": column(ceiling),
+        },
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+    )?;
+    let mut anchors = Vec::new();
+    for row in rows {
+        let (height, hash) = row?;
+        anchors.push(RetainedAnchor {
+            height: u64::try_from(height).map_err(|_| EvidenceError::NegativeColumn {
+                field: "retained block height",
+                value: height,
+            })?,
+            hash: parse_hash("retained block hash", &hash)?,
+        });
+    }
+    Ok(anchors)
 }
 
 /// The market's stored branch cursor, when it stores one.

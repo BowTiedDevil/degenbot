@@ -42,6 +42,11 @@ fn rendered(hash: B256) -> String {
 /// The one parent hash a height the chain never linked reports.
 const FOREIGN_PARENT: B256 = B256::new([0xdd; 32]);
 
+/// The identity a replacement branch states at `number`.
+fn replacement_hash(number: u64) -> B256 {
+    B256::from(U256::from(100_000 + number))
+}
+
 struct NoPrompt;
 
 impl Prompter for NoPrompt {
@@ -66,6 +71,11 @@ struct Plan {
 struct Chain {
     plan: Plan,
     head_reads: usize,
+    /// The handle the node cancels when the plan's head-read budget is spent; a
+    /// second run over the same database retargets it.
+    cancel: CancelHandle,
+    /// The height a replacement branch forks at, when the chain has reorged.
+    reorg_from: Option<u64>,
 }
 
 struct Node {
@@ -81,17 +91,18 @@ impl Node {
         let chain = Arc::new(Mutex::new(Chain {
             plan,
             head_reads: 0,
+            cancel: cancel.clone(),
+            reorg_from: None,
         }));
         let shutdown = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&shutdown);
         let state = Arc::clone(&chain);
-        let handle = cancel.clone();
         listener.set_nonblocking(true).unwrap();
         std::thread::spawn(move || {
             while !flag.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((mut stream, _addr)) => {
-                        let _ = answer(&mut stream, &state, &handle);
+                        let _ = answer(&mut stream, &state);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -118,11 +129,7 @@ impl Drop for Node {
     }
 }
 
-fn answer(
-    stream: &mut TcpStream,
-    chain: &Arc<Mutex<Chain>>,
-    cancel: &CancelHandle,
-) -> std::io::Result<()> {
+fn answer(stream: &mut TcpStream, chain: &Arc<Mutex<Chain>>) -> std::io::Result<()> {
     use std::io::{Read, Write};
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut buf = Vec::new();
@@ -160,7 +167,7 @@ fn answer(
     let response = match request["method"].as_str().unwrap_or_default() {
         "eth_chainId" => serde_json::json!({"jsonrpc": "2.0", "id": id, "result": "0x1"}),
         "eth_getLogs" => serde_json::json!({"jsonrpc": "2.0", "id": id, "result": []}),
-        "eth_getBlockByNumber" => block_answer(&request["params"][0], chain, cancel, &id),
+        "eth_getBlockByNumber" => block_answer(&request["params"][0], chain, &id),
         _ => serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -180,7 +187,6 @@ fn answer(
 fn block_answer(
     id: &serde_json::Value,
     chain: &Arc<Mutex<Chain>>,
-    cancel: &CancelHandle,
     request_id: &serde_json::Value,
 ) -> serde_json::Value {
     let Ok(mut state) = chain.lock() else {
@@ -205,14 +211,15 @@ fn block_answer(
                 .cancel_after
                 .is_some_and(|limit| state.head_reads >= limit);
             let discontinuity = state.plan.discontinuity;
-            drop(state);
+            let reorg_from = state.reorg_from;
             if reached {
-                cancel.cancel();
+                state.cancel.cancel();
             }
+            drop(state);
             return serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": request_id,
-                "result": header(number, discontinuity),
+                "result": header(number, discontinuity, reorg_from),
             });
         }
         "finalized" => state.plan.finalized,
@@ -228,24 +235,32 @@ fn block_answer(
         },
     };
     let discontinuity = state.plan.discontinuity;
+    let reorg_from = state.reorg_from;
     drop(state);
     serde_json::json!({
         "jsonrpc": "2.0",
         "id": request_id,
-        "result": header(number, discontinuity),
+        "result": header(number, discontinuity, reorg_from),
     })
 }
 
-fn header(number: u64, discontinuity: Option<u64>) -> serde_json::Value {
+/// One block header: the pre-reorg identity below the fork and a replacement
+/// identity at or above it, each naming the previous height as its parent, plus
+/// the one height a plan states as an unlinked discontinuity.
+fn header(number: u64, discontinuity: Option<u64>, reorg_from: Option<u64>) -> serde_json::Value {
     let word = |fill: u8| format!("0x{}", alloy::hex::encode([fill; 32]));
+    let identity = |number: u64| match reorg_from {
+        Some(fork) if number >= fork => replacement_hash(number),
+        _ => hash_at(number),
+    };
     let parent = if discontinuity == Some(number) {
         rendered(FOREIGN_PARENT)
     } else {
-        rendered(hash_at(number.saturating_sub(1)))
+        rendered(identity(number.saturating_sub(1)))
     };
     serde_json::json!({
         "number": format!("0x{number:x}"),
-        "hash": rendered(hash_at(number)),
+        "hash": rendered(identity(number)),
         "parentHash": parent,
         "sha3Uncles": word(0x11),
         "miner": format!("0x{}", alloy::hex::encode([0xee; 20])),
@@ -309,6 +324,22 @@ impl Fixture {
             path,
             _dir: dir,
         }
+    }
+
+    /// Re-script the node between two runs of the same database: the heads it
+    /// answers, the finalized watermark, the head-read budget it cancels at, and
+    /// the handle that cancellation targets.
+    fn rescript(&self, plan: Plan, cancel: &CancelHandle) {
+        let mut state = self.node.chain.lock().unwrap();
+        state.plan = plan;
+        state.head_reads = 0;
+        state.cancel = cancel.clone();
+    }
+
+    /// Replace every block at or above `fork`: a restart over this database sees
+    /// a stored continuous branch the chain no longer serves.
+    fn reorg(&self, fork: u64) {
+        self.node.chain.lock().unwrap().reorg_from = Some(fork);
     }
 
     fn reader(&self) -> rusqlite::Connection {
@@ -453,6 +484,51 @@ fn report(outcome: &CommandOutcome) -> &AaveReport {
 
 fn block_height(number: u64) -> i64 {
     i64::try_from(number).unwrap()
+}
+
+/// The market's relational stamp, continuous cursor, and every evidence row, in
+/// a stable order: the byte-identity a reset with no recovery must preserve.
+fn evidence_rows(fixture: &Fixture) -> Vec<(String, Vec<String>)> {
+    let conn = fixture.reader();
+    let mut state = vec![(
+        "aave_v3_markets.cursor".to_string(),
+        dump_query(
+            &conn,
+            "SELECT last_update_block, last_update_block_hash, cursor_origin              FROM aave_v3_markets",
+        ),
+    )];
+    state.extend(
+        [
+            "aave_v3_contracts",
+            "aave_v3_continuous_cursor",
+            "aave_v3_continuous_frames",
+            "aave_v3_continuous_deltas",
+            "aave_v3_continuous_checkpoints",
+        ]
+        .into_iter()
+        .map(|table| (table.to_string(), dump(&conn, table))),
+    );
+    state
+}
+
+fn dump(conn: &rusqlite::Connection, table: &str) -> Vec<String> {
+    dump_query(conn, &format!("SELECT * FROM {table}"))
+}
+
+fn dump_query(conn: &rusqlite::Connection, query: &str) -> Vec<String> {
+    let mut statement = conn.prepare(query).unwrap();
+    let columns = statement.column_count();
+    let mut rows = statement.query([]).unwrap();
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().unwrap() {
+        let mut cells = Vec::with_capacity(columns);
+        for index in 0..columns {
+            cells.push(format!("{:?}", row.get_ref(index).unwrap()));
+        }
+        out.push(cells.join("|"));
+    }
+    out.sort();
+    out
 }
 
 #[test]
@@ -638,11 +714,11 @@ fn sync_refreshes_the_observation_at_the_caught_up_head() {
 }
 
 #[test]
-fn a_branch_discontinuity_fails_loudly_and_moves_no_cursor() {
+fn a_branch_discontinuity_takes_a_fresh_recovery_pass_and_refuses_unlinked_headers() {
     let cancel = CancelHandle::new();
     let fixture = Fixture::new(
         Plan {
-            heads: vec![BASE, BASE + 1],
+            heads: vec![BASE, BASE + 1, BASE + 1],
             finalized: BASE,
             cancel_after: None,
             discontinuity: Some(BASE + 1),
@@ -651,28 +727,529 @@ fn a_branch_discontinuity_fails_loudly_and_moves_no_cursor() {
     );
     let outcome = run_sync(&fixture, &cancel, sync_command(2, 32));
 
-    assert_eq!(outcome.exit_code, ExitCode::Unavailable, "69");
+    assert_eq!(outcome.exit_code, ExitCode::TempFail, "75");
     let message = outcome.error().unwrap().message();
     assert!(
-        message.contains("continuous evidence"),
-        "the discontinuity is a loud typed evidence failure: {message}"
+        message.contains("canonical segment"),
+        "the recovery pass reports the chain's own unlinked headers: {message}"
+    );
+    assert_eq!(
+        fixture.node.head_reads(),
+        3,
+        "the discontinuity earns a fresh observation for the recovery pass, not a stale retry"
     );
     assert!(
         fixture.frames().is_empty(),
-        "a refused block appends no frame"
+        "neither the candidate nor the recovery committed a frame"
     );
     assert_eq!(fixture.stamp(), Some(block_height(BASE)));
     assert_eq!(
         fixture.branch(),
         Some((block_height(BASE), rendered(hash_at(BASE)))),
-        "a branch discontinuity never resets or rebases the cursor"
+        "a failed recovery pass never resets or rebases the cursor"
     );
     let record = fixture.record();
-    assert_eq!(record.stop_reason, Some(StopReason::InternalFailure));
+    assert_eq!(record.stop_reason, Some(StopReason::AnchorUnavailable));
+    assert_eq!(
+        record.disposition,
+        degenbot_db::sync::TerminalDisposition::Retryable
+    );
+}
+
+/// One run that baselines the fixture's forward cursor and follows to
+/// `BASE + 3`, then stops cleanly: the continuous state every restart case
+/// begins from.
+fn followed(fixture: &Fixture) {
+    let cancel = CancelHandle::new();
+    fixture.rescript(
+        Plan {
+            heads: vec![BASE, BASE + 3, BASE + 3],
+            finalized: BASE,
+            cancel_after: Some(3),
+            discontinuity: None,
+        },
+        &cancel,
+    );
+    let outcome = run_sync(fixture, &cancel, sync_command(2, 32));
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "{:?}",
+        outcome.error()
+    );
+    assert_eq!(
+        fixture.branch(),
+        Some((block_height(BASE + 3), rendered(hash_at(BASE + 3))))
+    );
+    assert_eq!(
+        fixture.frames(),
+        vec![
+            block_height(BASE + 1),
+            block_height(BASE + 2),
+            block_height(BASE + 3)
+        ]
+    );
+}
+
+#[test]
+fn sync_recovers_a_restarted_run_from_a_noncanonical_continuous_cursor() {
+    let cancel = CancelHandle::new();
+    let fixture = Fixture::new(
+        Plan {
+            heads: vec![BASE],
+            finalized: BASE,
+            cancel_after: None,
+            discontinuity: None,
+        },
+        &cancel,
+    );
+    followed(&fixture);
+
+    fixture.reorg(BASE + 2);
+    let cancel = CancelHandle::new();
+    fixture.rescript(
+        Plan {
+            heads: vec![BASE + 3, BASE + 3, BASE + 3],
+            finalized: BASE,
+            cancel_after: Some(3),
+            discontinuity: None,
+        },
+        &cancel,
+    );
+    let outcome = run_sync(&fixture, &cancel, sync_command(2, 32));
+
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "{:?}",
+        outcome.error()
+    );
+    let AaveReport::Synced {
+        from_block,
+        to_block,
+        chunks_committed,
+        outcome: reason,
+        ..
+    } = report(&outcome)
+    else {
+        panic!("expected Synced, got {:?}", report(&outcome));
+    };
+    assert_eq!(*from_block, Some(BASE + 3), "the resumed branch it found");
+    assert_eq!(*to_block, Some(BASE + 3));
+    assert_eq!(
+        *chunks_committed, 2,
+        "the two blocks above the recovery base are reprocessed"
+    );
+    assert_eq!(*reason, StopReason::AdministrativeStop);
+    assert_eq!(
+        fixture.branch(),
+        Some((block_height(BASE + 3), rendered(replacement_hash(BASE + 3)))),
+        "the run recovered the branch and continued on the replacement"
+    );
+    assert_eq!(
+        fixture.frames(),
+        vec![
+            block_height(BASE + 1),
+            block_height(BASE + 2),
+            block_height(BASE + 3)
+        ],
+        "the canonical prefix frame survives its replay and every replacement block commits"
+    );
+    assert_eq!(
+        fixture.checkpoints(),
+        vec![block_height(BASE)],
+        "the recovery base is the only retained checkpoint"
+    );
+    assert_eq!(fixture.deltas(), 0, "the scripted blocks are empty");
+    let record = fixture.record();
+    assert_eq!(record.stop_reason, Some(StopReason::AdministrativeStop));
+    assert_eq!(
+        record.disposition,
+        degenbot_db::sync::TerminalDisposition::Clean
+    );
+    assert!(!record.is_active());
+}
+
+#[test]
+fn sync_recovers_at_the_finalized_watermark_as_a_valid_base() {
+    let cancel = CancelHandle::new();
+    let fixture = Fixture::new(
+        Plan {
+            heads: vec![BASE],
+            finalized: BASE,
+            cancel_after: None,
+            discontinuity: None,
+        },
+        &cancel,
+    );
+    followed(&fixture);
+
+    fixture.reorg(BASE + 2);
+    let cancel = CancelHandle::new();
+    fixture.rescript(
+        Plan {
+            heads: vec![BASE + 3, BASE + 3, BASE + 3],
+            finalized: BASE + 1,
+            cancel_after: Some(3),
+            discontinuity: None,
+        },
+        &cancel,
+    );
+    let outcome = run_sync(&fixture, &cancel, sync_command(2, 32));
+
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "{:?}",
+        outcome.error()
+    );
+    assert_eq!(
+        fixture.branch(),
+        Some((block_height(BASE + 3), rendered(replacement_hash(BASE + 3)))),
+        "a canonical match at the watermark is a recovery base, not a reset"
+    );
+    assert_eq!(
+        fixture.frames(),
+        vec![
+            block_height(BASE + 1),
+            block_height(BASE + 2),
+            block_height(BASE + 3)
+        ],
+        "the frame at the watermark survived the replay and the replacements followed"
+    );
+    assert_eq!(
+        fixture.record().stop_reason,
+        Some(StopReason::AdministrativeStop)
+    );
+}
+
+#[test]
+fn sync_stops_reset_required_when_nothing_above_finality_is_canonical() {
+    let cancel = CancelHandle::new();
+    let fixture = Fixture::new(
+        Plan {
+            heads: vec![BASE],
+            finalized: BASE,
+            cancel_after: None,
+            discontinuity: None,
+        },
+        &cancel,
+    );
+    followed(&fixture);
+    let before = evidence_rows(&fixture);
+
+    fixture.reorg(BASE + 1);
+    let cancel = CancelHandle::new();
+    fixture.rescript(
+        Plan {
+            heads: vec![BASE + 3],
+            finalized: BASE + 1,
+            cancel_after: None,
+            discontinuity: None,
+        },
+        &cancel,
+    );
+    let outcome = run_sync(&fixture, &cancel, sync_command(2, 32));
+
+    assert_eq!(outcome.exit_code, ExitCode::Unavailable, "69");
+    assert!(
+        matches!(
+            outcome.error(),
+            Some(CliError::AaveSync {
+                reason: StopReason::ResetRequired,
+                ..
+            })
+        ),
+        "got {:?}",
+        outcome.error()
+    );
+    let record = fixture.record();
+    assert_eq!(record.stop_reason, Some(StopReason::ResetRequired));
     assert_eq!(
         record.disposition,
         degenbot_db::sync::TerminalDisposition::InterventionRequired
     );
+    assert!(!record.is_active(), "the reset released the fence");
+    assert_eq!(
+        fixture.branch(),
+        Some((block_height(BASE + 3), rendered(hash_at(BASE + 3)))),
+        "the noncanonical cursor is preserved"
+    );
+    assert_eq!(
+        evidence_rows(&fixture),
+        before,
+        "no relational or evidence row moved"
+    );
+}
+
+#[test]
+fn sync_stops_at_the_finalized_boundary_when_the_watermark_block_is_replaced() {
+    let cancel = CancelHandle::new();
+    let fixture = Fixture::new(
+        Plan {
+            heads: vec![BASE],
+            finalized: BASE,
+            cancel_after: None,
+            discontinuity: None,
+        },
+        &cancel,
+    );
+    followed(&fixture);
+    let before = evidence_rows(&fixture);
+
+    fixture.reorg(BASE + 1);
+    let cancel = CancelHandle::new();
+    fixture.rescript(
+        Plan {
+            heads: vec![BASE + 1],
+            finalized: BASE + 1,
+            cancel_after: None,
+            discontinuity: None,
+        },
+        &cancel,
+    );
+    let outcome = run_sync(&fixture, &cancel, sync_command(2, 32));
+
+    assert_eq!(outcome.exit_code, ExitCode::Unavailable, "69");
+    let message = outcome.error().unwrap().message();
+    assert!(
+        message.contains("finalized"),
+        "the refusal names the finalized boundary: {message}"
+    );
+    assert_eq!(
+        fixture.record().stop_reason,
+        Some(StopReason::ResetRequired)
+    );
+    assert_eq!(
+        evidence_rows(&fixture),
+        before,
+        "the finalized-boundary reset leaves every row byte-identical"
+    );
+}
+
+#[test]
+fn sync_recovers_a_branch_the_observed_head_sits_below() {
+    let cancel = CancelHandle::new();
+    let fixture = Fixture::new(
+        Plan {
+            heads: vec![BASE],
+            finalized: BASE,
+            cancel_after: None,
+            discontinuity: None,
+        },
+        &cancel,
+    );
+    followed(&fixture);
+
+    fixture.reorg(BASE + 2);
+    let cancel = CancelHandle::new();
+    fixture.rescript(
+        Plan {
+            heads: vec![BASE + 1, BASE + 1],
+            finalized: BASE,
+            cancel_after: Some(2),
+            discontinuity: None,
+        },
+        &cancel,
+    );
+    let outcome = run_sync(&fixture, &cancel, sync_command(2, 32));
+
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "{:?}",
+        outcome.error()
+    );
+    assert_eq!(
+        fixture.branch(),
+        Some((block_height(BASE + 1), rendered(hash_at(BASE + 1)))),
+        "the branch rewound to the deepest canonical position at or below the head"
+    );
+    assert_eq!(
+        fixture.frames(),
+        vec![block_height(BASE + 1)],
+        "the frames above the observed head are abandoned"
+    );
+    assert_eq!(fixture.stamp(), Some(block_height(BASE + 1)));
+    assert_eq!(
+        fixture.record().stop_reason,
+        Some(StopReason::AdministrativeStop)
+    );
+}
+
+#[test]
+fn sync_bounds_a_replacement_candidate_by_the_evidence_cap() {
+    let cancel = CancelHandle::new();
+    let fixture = Fixture::new(
+        Plan {
+            heads: vec![BASE],
+            finalized: BASE,
+            cancel_after: None,
+            discontinuity: None,
+        },
+        &cancel,
+    );
+    followed(&fixture);
+
+    fixture.reorg(BASE + 2);
+    let cancel = CancelHandle::new();
+    fixture.rescript(
+        Plan {
+            heads: vec![BASE + 3, BASE + 3, BASE + 3],
+            finalized: BASE,
+            cancel_after: Some(3),
+            discontinuity: None,
+        },
+        &cancel,
+    );
+    let outcome = run_sync(&fixture, &cancel, sync_caps(1, 256 * 1024 * 1024));
+
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "{:?}",
+        outcome.error()
+    );
+    assert_eq!(
+        fixture.branch(),
+        Some((block_height(BASE + 1), rendered(hash_at(BASE + 1)))),
+        "the recovered branch is where the capped candidate was refused"
+    );
+    assert_eq!(
+        fixture.frames(),
+        vec![block_height(BASE + 1)],
+        "no replacement candidate crosses the cap"
+    );
+    assert_eq!(
+        fixture.record().stop_reason,
+        Some(StopReason::AdministrativeStop),
+        "cap pressure is not a failure: the operator's cancel ends the run"
+    );
+}
+
+#[test]
+fn a_failed_recovery_transaction_is_retryable_and_moves_nothing() {
+    let cancel = CancelHandle::new();
+    let fixture = Fixture::new(
+        Plan {
+            heads: vec![BASE],
+            finalized: BASE,
+            cancel_after: None,
+            discontinuity: None,
+        },
+        &cancel,
+    );
+    followed(&fixture);
+    fixture.reorg(BASE + 2);
+    fixture
+        .reader()
+        .execute_batch(
+            "CREATE TRIGGER boom BEFORE DELETE ON aave_v3_continuous_frames              BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+    let before = evidence_rows(&fixture);
+
+    let cancel = CancelHandle::new();
+    fixture.rescript(
+        Plan {
+            heads: vec![BASE + 3],
+            finalized: BASE,
+            cancel_after: None,
+            discontinuity: None,
+        },
+        &cancel,
+    );
+    let outcome = run_sync(&fixture, &cancel, sync_command(2, 32));
+
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::TempFail,
+        "an operational recovery fault is retryable: {:?}",
+        outcome.error()
+    );
+    assert_eq!(outcome.exit_code.code(), 75);
+    let record = fixture.record();
+    assert_ne!(
+        record.stop_reason,
+        Some(StopReason::InternalFailure),
+        "a rolled-back recovery is not an internal failure"
+    );
+    assert_eq!(record.stop_reason, Some(StopReason::AnchorUnavailable));
+    assert_eq!(
+        record.disposition,
+        degenbot_db::sync::TerminalDisposition::Retryable
+    );
+    assert!(
+        !record.is_active(),
+        "the terminal record released the fence"
+    );
+    assert_eq!(
+        evidence_rows(&fixture),
+        before,
+        "the rolled-back recovery kept every row it began with"
+    );
+    assert_eq!(
+        fixture.branch(),
+        Some((block_height(BASE + 3), rendered(hash_at(BASE + 3)))),
+        "the fenced run kept its noncanonical branch for the retry"
+    );
+    let projection = ProjectionId::aave_market(&fixture.path, MARKET_ID).unwrap();
+    ProjectionWriterGuard::acquire(&fixture.path, std::slice::from_ref(&projection))
+        .expect("a retryable outcome admits the next writer");
+}
+
+#[test]
+fn sync_cancels_cleanly_between_a_recovery_and_its_replacement_blocks() {
+    let cancel = CancelHandle::new();
+    let fixture = Fixture::new(
+        Plan {
+            heads: vec![BASE],
+            finalized: BASE,
+            cancel_after: None,
+            discontinuity: None,
+        },
+        &cancel,
+    );
+    followed(&fixture);
+
+    fixture.reorg(BASE + 2);
+    let cancel = CancelHandle::new();
+    fixture.rescript(
+        Plan {
+            heads: vec![BASE + 3, BASE + 3, BASE + 3],
+            finalized: BASE,
+            cancel_after: Some(2),
+            discontinuity: None,
+        },
+        &cancel,
+    );
+    let outcome = run_sync(&fixture, &cancel, sync_command(2, 32));
+
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "{:?}",
+        outcome.error()
+    );
+    assert_eq!(
+        fixture.branch(),
+        Some((block_height(BASE + 1), rendered(hash_at(BASE + 1)))),
+        "the recovery committed before the cancel was observed"
+    );
+    assert_eq!(
+        fixture.frames(),
+        vec![block_height(BASE + 1)],
+        "the cancel is observed before the next replacement candidate"
+    );
+    let record = fixture.record();
+    assert_eq!(record.stop_reason, Some(StopReason::AdministrativeStop));
+    assert_eq!(
+        record.disposition,
+        degenbot_db::sync::TerminalDisposition::Clean
+    );
+    let projection = ProjectionId::aave_market(&fixture.path, MARKET_ID).unwrap();
+    ProjectionWriterGuard::acquire(&fixture.path, std::slice::from_ref(&projection))
+        .expect("the clean stop released the fence");
 }
 
 #[test]
