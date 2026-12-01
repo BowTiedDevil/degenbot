@@ -34,6 +34,7 @@ use super::coverage::{
 use super::writer::read_branch_cursor;
 use super::BranchCursor;
 use crate::sync::error::SyncError;
+use crate::sync::lifecycle::StopReason;
 
 #[cfg(test)]
 mod tests;
@@ -122,6 +123,21 @@ pub enum RetainedDefect {
         /// The removed frame's block hash.
         frame: String,
     },
+}
+
+impl PruneError {
+    /// The terminal stop reason a prune refusal records: an operational read,
+    /// cursor, or delete fault is retryable because the caller's transaction
+    /// rolled the whole prune back, while the evidence defects — a chain that
+    /// cannot be proved and rows a completed prune left behind — re-read the same
+    /// wrong rows on a retry.
+    #[must_use]
+    pub fn stop_reason(&self) -> StopReason {
+        match self {
+            Self::Sync(error) => error.stop_reason(),
+            Self::Coverage(_) | Self::Retained(_) => StopReason::InternalFailure,
+        }
+    }
 }
 
 /// What one prune did, or why it did nothing.

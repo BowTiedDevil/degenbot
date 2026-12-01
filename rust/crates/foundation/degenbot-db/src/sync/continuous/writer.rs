@@ -52,7 +52,7 @@ pub use chunk::{
     ContinuousChunkApply, ContinuousChunkOutcome, ContinuousChunkTx, ContinuousCommittedChunk,
     ContinuousWriter,
 };
-pub use recovery::{ContinuousRecoveryApply, RecoveryError, RecoveryOutcome};
+pub use recovery::{ContinuousRecoveryApply, RecoveryError, RecoveryOutcome, RecoveryRefusal};
 pub use startup::{
     BaselineError, BaselineRefusal, CatchUpWriter, ResumeVerdict, StartupError, StartupObservation,
     StartupOutcome, StartupRefusal,

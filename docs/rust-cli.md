@@ -18,7 +18,7 @@ complexity: standard
 The `degenbot` console is a **Rust binary** (ADR-051). Milestone-one updater durability is
 **accepted** (ADR-111/ADR-112) and the exit-code table below is its supervisor contract; continuous
 updater sync (`aave sync`) is milestone-two work whose foreground loop, evidence caps, reaper, and
-reorg recovery (M2.5b) are implemented, while production-scale tuning (M2.6) is still ahead. Evidence map:
+reorg recovery (M2.5b–c) are implemented, while production-scale tuning (M2.6) is still ahead. Evidence map:
 [updater-durability-acceptance](updater-durability-acceptance.md).
 
 One argv declaration
@@ -145,9 +145,15 @@ persists `Recovering` and then, outside every database transaction:
    observed head;
 2. walks that staircase deepest-first, one header read per height, until a retained position matches
    the chain — the common ancestor;
-3. acquires the linked canonical segment from the common ancestor through the observed head (one
-   anchor when the head IS the ancestor) and hands the writer the separated heights: the segment
-   starts at the ancestor, and the first replaced height is the block above it.
+3. acquires the linked canonical segment from the common ancestor through the lower of the observed
+   head and the branch's next height (one anchor when that height IS the ancestor), and hands the
+   writer the separated heights: the segment starts at the ancestor, and the first replaced height is
+   the block above it. No header is acquired for a height no retained position occupies and none for a
+   block above the branch's next one, so a branch that has fallen a long way behind the head pays the
+   unfinalized window rather than the lag on every recovery, and the ordinary one-block path
+   re-processes the rest. Proving that one extra height is what tells a no-progress recovery apart: a
+   candidate whose own header does not link is the chain answering inconsistently, and it stays the
+   typed unlinked-segment refusal rather than a silent retry.
 
 The writer then restores the newest retained checkpoint at or below the ancestor and replays the
 retained span through the ordinary relational apply, deletes the abandoned evidence, installs the
@@ -156,11 +162,18 @@ console rebuilds the fetch plan from the rows that transaction restored, clears 
 state, and continues one block at a time on the replacement branch in the same process, re-judging the
 evidence caps and the per-block verification for every replacement candidate.
 
+A restart is classified by the caller's own verdict about the stored branch. A branch the chain no
+longer serves is a resume that has proved nothing yet, so the classification states no continuous
+eligibility and no observation: the first pass takes the recovery path below, and that transaction's
+commit is what claims the restored branch `Eligible` with its own observation. A recovery the evidence
+cannot base therefore leaves the market's stored claim untouched, exactly as it leaves every relational
+and evidence row.
+
 A canonical match AT the finalized watermark is a valid recovery base. When nothing retained at or
 above the watermark is canonical, no automatic recovery may move relational state: the run records the
 typed `ResetRequired` stop (exit code 69, intervention required) and releases its fence with the
-relational rows, the recovery evidence, and the numeric cursor byte-identical — the noncanonical
-branch is preserved for the operator's reset. A candidate whose header names another parent between
+relational rows, the recovery evidence, the continuous claim, and the numeric cursor byte-identical —
+the noncanonical branch is preserved for the operator's reset. A candidate whose header names another parent between
 the pass's branch proof and its own exact anchor read is a typed branch discontinuity, not a failure:
 the next pass takes a fresh observation and the recovery pass under it, so no stale observation can
 silently retry. A structural refusal — a header, evidence-decode, plan, or coverage defect — stays a

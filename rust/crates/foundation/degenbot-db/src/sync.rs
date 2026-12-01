@@ -75,7 +75,7 @@ pub use continuous::{
     ContinuousWriter, CoverageError, DeltaSequence, DriverError, EvidenceCap, EvidenceError,
     EvidenceLimitRefusal, EvidenceLimits, EvidencePressure, IdleReapReport, ObservationRound,
     PlanFailure, PruneError, RecoveryError, RecoveryInput, RecoveryInputError, RecoveryOutcome,
-    RecoveryPlan, RecoveryPlanError, ResetRequired, ResumeVerdict, RetainedAnchor,
+    RecoveryPlan, RecoveryPlanError, RecoveryRefusal, ResetRequired, ResumeVerdict, RetainedAnchor,
     RetainedEvidence, RetainedFrame, RoundOutcome, RoundRefusal, SegmentError, StartingWriter,
     StartupError, StartupObservation, StartupOutcome, StartupRefusal, StopOutcome, WriterError,
     AAVE_MARKET_CHECKPOINT_VERSION, DEFAULT_MAX_EVIDENCE_BYTES, DEFAULT_MAX_UNFINALIZED_BLOCKS,

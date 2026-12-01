@@ -14,14 +14,15 @@
 //!
 //! The segment's contract: it holds the linked canonical anchors the caller
 //! acquired, ascending and contiguous, from the common ancestor through the
-//! observed head. `first_replaced` is the first height the run re-processes on
-//! the replacement branch, so a segment whose first anchor IS the ancestor —
-//! including a one-anchor segment, when the observed head is the ancestor itself
-//! — states its first replaced height one block above it. Every retained
-//! position strictly below `first_replaced` is therefore canonical by the
-//! caller's own proof, and every retained position at or above it must match the
-//! segment to be retained. An empty frame is a position like any other, so an
-//! ancestor that carried no delta still proves its height.
+//! highest block the caller's own proof needs. `first_replaced` is the first
+//! height the run re-processes on the replacement branch, so a segment whose
+//! first anchor IS the ancestor — including a one-anchor segment, when the
+//! proven height is the ancestor itself — states its first replaced height one
+//! block above it. Every retained position strictly below `first_replaced` is
+//! therefore canonical by the caller's own proof, and every retained position at
+//! or above it must match the segment to be retained. An empty frame is a
+//! position like any other, so an ancestor that carried no delta still proves its
+//! height.
 //!
 //! The two heights are separate because they answer different questions:
 //! `first_replaced` judges the finalized watermark (a replacement that reaches
@@ -40,6 +41,7 @@ use super::coverage::{ensure_no_orphan_deltas, CoverageError};
 use super::evidence::parse_hash;
 use super::{BlockFrame, BranchCursor, CanonicalDeltaEncoding, CheckpointRecord, EvidenceError};
 use crate::read_session::Observation;
+use crate::sync::lifecycle::StopReason;
 
 const FRAMES: &str = "SELECT block_number, block_hash, parent_block_number, parent_block_hash \
      FROM aave_v3_continuous_frames WHERE market_id = ?1 \
@@ -979,6 +981,16 @@ pub enum AbandonedError {
     /// The abandoned checkpoints could not be removed.
     #[error("abandoned checkpoints could not be removed: {0}")]
     Checkpoints(rusqlite::Error),
+}
+
+impl AbandonedError {
+    /// The terminal stop reason a failed abandoned-row delete records: the
+    /// caller's transaction rolled the whole recovery back, so the fenced run
+    /// keeps its branch and the deletes a retry issues are the same ones.
+    #[must_use]
+    pub const fn stop_reason(&self) -> StopReason {
+        StopReason::AnchorUnavailable
+    }
 }
 
 /// What one abandoned-evidence delete removed.

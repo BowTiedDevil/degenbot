@@ -231,7 +231,12 @@ impl<'db> StartingWriter<'db> {
     /// A `Continuous` origin requires exact branch/numeric agreement and a
     /// complete recovery chain behind the branch cursor, and records continuous
     /// eligibility with the startup observation beside the market cursor and in
-    /// the registry before it converts. A `Forward` origin validates the caller's
+    /// the registry before it converts — but only when the caller's verdict
+    /// states the stored branch canonical. A noncanonical branch is a resume that
+    /// has not proved anything yet: the classification states no eligibility and
+    /// no observation, so the runtime's recovery pass records the first claim at
+    /// the branch it restores, and a recovery the evidence cannot base leaves
+    /// every row as it was. A `Forward` origin validates the caller's
     /// canonical verdict before any target comparison, then catches up below the
     /// still-finalized `F0`, captures a direct baseline at it, or records
     /// `ContinuousResetRequired` above it. A `ColdBoot` origin catches up with no
@@ -282,16 +287,21 @@ impl<'db> StartingWriter<'db> {
             }
             Err(_) => return self.refuse(StopReason::ResetRequired, now_ms),
         }
-        let continuous = match eligible(startup) {
-            Ok(continuous) => continuous,
-            Err(error) => return Err(self.refusal(WriterError::Sync(error))),
-        };
-        if let Err(error) = self.record_continuous(&continuous, now_ms) {
-            return Err(self.refusal(error));
-        }
-        let starting = StartingWriter {
-            cursor: self.cursor.with_continuous(continuous),
-            ..self
+        let starting = match startup.resume() {
+            ResumeVerdict::Canonical => {
+                let continuous = match eligible(startup) {
+                    Ok(continuous) => continuous,
+                    Err(error) => return Err(self.refusal(WriterError::Sync(error))),
+                };
+                if let Err(error) = self.record_continuous(&continuous, now_ms) {
+                    return Err(self.refusal(error));
+                }
+                StartingWriter {
+                    cursor: self.cursor.with_continuous(continuous),
+                    ..self
+                }
+            }
+            ResumeVerdict::Noncanonical => self,
         };
         Ok(StartupOutcome::Continuous(
             ContinuousWriter::from_converted(starting, branch),

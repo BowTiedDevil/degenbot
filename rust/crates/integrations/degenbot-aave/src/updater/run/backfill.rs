@@ -37,9 +37,8 @@ use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_core::errors::ProviderError;
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::sync::{
-    BackfillWriter, ChunkRefusal, DiagnosticWrite, Mode, PreviewGuard, ProjectionId,
-    ProjectionWriterGuard, PruneError, RecoveryError, RunOutcome, RunRecord, RunRegistry, RunStart,
-    StopReason, SyncError, TerminalDisposition,
+    BackfillWriter, DiagnosticWrite, Mode, PreviewGuard, ProjectionId, ProjectionWriterGuard,
+    RunOutcome, RunRecord, RunRegistry, RunStart, StopReason, SyncError, TerminalDisposition,
 };
 use degenbot_db::{AaveUpdaterDb, DbError};
 use degenbot_rpc::block_target::{
@@ -49,7 +48,7 @@ use degenbot_rpc::chain_evidence::{ChainEvidenceError, ExactReadError};
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 
 use super::forward::{ForwardLoop, ForwardProgress};
-use super::{ProgressSink, RecoveryApplyError, RunError, VerifyPolicy};
+use super::{ProgressSink, RunError, VerifyPolicy};
 
 #[cfg(test)]
 mod tests;
@@ -514,48 +513,6 @@ impl PreviewRefusal<'_> {
     }
 }
 
-/// The terminal class a refused recovery records (ADR-111 D8).
-///
-/// The recovery transaction rolls back whole, so the distinction is what the
-/// refusal says about the run's *state*, not how it failed. A typed reset, a lost
-/// fence, and a moved cursor keep their own reasons because no retry repairs them.
-/// A plan or decode defect — malformed retained evidence, a frame outside the
-/// segment, a payload that is not this codec's document — is the same: the rows
-/// are wrong, so a retry re-reads the same wrong rows.
-///
-/// A structural defect — a plan, a retained-evidence defect, a decode, a row that
-/// must exist and does not — re-reads the same wrong rows on a retry, so it is
-/// `InternalFailure`. Only an operational fault is retryable: the connection, the
-/// file, a held maintenance fence, the abandoned-row deletes, the apply's own
-/// relational write, and a held market or superseded writer. A typed reset, a lost
-/// fence, and a moved cursor keep their own reasons because no retry repairs them.
-fn recovery_stop_reason(error: &RecoveryError<RecoveryApplyError>) -> StopReason {
-    match error {
-        RecoveryError::ResetRequired(_) => StopReason::ResetRequired,
-        RecoveryError::Sync(error) => error.stop_reason(),
-        RecoveryError::Prune(error) => prune_stop_reason(error),
-        RecoveryError::Db(error) | RecoveryError::Apply(RecoveryApplyError::Apply(error)) => {
-            error.stop_reason()
-        }
-        RecoveryError::Abandoned(_) => StopReason::AnchorUnavailable,
-        RecoveryError::Plan(_)
-        | RecoveryError::Apply(RecoveryApplyError::Decode(_) | RecoveryApplyError::Restore(_))
-        | RecoveryError::NotRecovering { .. }
-        | RecoveryError::NotRestored
-        | RecoveryError::Driver(_) => StopReason::InternalFailure,
-    }
-}
-
-/// A prune refusal splits the same way: its own evidence defects are structural,
-/// while a cursor read or a delete that failed underneath it carries the
-/// coordination substrate's own class.
-fn prune_stop_reason(error: &PruneError) -> StopReason {
-    match error {
-        PruneError::Sync(error) => error.stop_reason(),
-        PruneError::Coverage(_) | PruneError::Retained(_) => StopReason::InternalFailure,
-    }
-}
-
 impl RunError {
     /// The terminal stop reason a refused run records (ADR-111 D8): the
     /// classification the registry's disposition derives from, published so a
@@ -580,7 +537,7 @@ impl RunError {
             }
             RunError::ModeMismatch => StopReason::ModeMismatch,
             RunError::Cancelled => StopReason::AdministrativeStop,
-            RunError::Recovery(error) => recovery_stop_reason(error),
+            RunError::Recovery(error) => error.stop_reason(),
             RunError::Segment(_) => StopReason::AnchorUnavailable,
             RunError::Provider(_)
             | RunError::TerminalAnchor(ChainEvidenceError::Provider(_))
@@ -597,19 +554,7 @@ impl RunError {
             RunError::ExactRead(ExactReadError::Unsupported { .. }) => {
                 StopReason::ObservationUnavailable
             }
-            RunError::Sync(error) => match error {
-                SyncError::FenceCompromised { .. } => StopReason::FenceCompromised,
-                SyncError::CursorMoved(_) => StopReason::CursorMoved,
-                SyncError::Refused { refusal, .. } => match refusal {
-                    ChunkRefusal::ResetRequired | ChunkRefusal::ParentMismatch { .. } => {
-                        StopReason::ResetRequired
-                    }
-                    ChunkRefusal::ModeMismatch => StopReason::ModeMismatch,
-                    ChunkRefusal::AlreadyAdvanced { .. } => StopReason::AlreadyAdvanced,
-                    _ => StopReason::InternalFailure,
-                },
-                _ => StopReason::InternalFailure,
-            },
+            RunError::Sync(error) => error.stop_reason(),
             _ => StopReason::InternalFailure,
         }
     }

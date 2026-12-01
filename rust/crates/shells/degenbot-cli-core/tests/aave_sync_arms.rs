@@ -494,7 +494,9 @@ fn evidence_rows(fixture: &Fixture) -> Vec<(String, Vec<String>)> {
         "aave_v3_markets.cursor".to_string(),
         dump_query(
             &conn,
-            "SELECT last_update_block, last_update_block_hash, cursor_origin              FROM aave_v3_markets",
+            "SELECT last_update_block, last_update_block_hash, cursor_origin, \
+             continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms \
+             FROM aave_v3_markets",
         ),
     )];
     state.extend(
@@ -917,9 +919,17 @@ fn sync_recovers_at_the_finalized_watermark_as_a_valid_base() {
         ],
         "the frame at the watermark survived the replay and the replacements followed"
     );
+    let record = fixture.record();
+    assert_eq!(record.stop_reason, Some(StopReason::AdministrativeStop));
     assert_eq!(
-        fixture.record().stop_reason,
-        Some(StopReason::AdministrativeStop)
+        record.continuous.eligibility,
+        degenbot_db::sync::ContinuousEligibility::Eligible,
+        "the recovery commit is what claims the branch eligible"
+    );
+    assert_eq!(
+        record.continuous.observed_finalized,
+        Some(block_height(BASE + 1)),
+        "the claim carries the recovery's observation, not the restart classification's"
     );
 }
 

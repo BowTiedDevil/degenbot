@@ -1033,18 +1033,12 @@ fn stop_reason(error: &PoolBackfillError) -> StopReason {
                 StopReason::ObservationUnavailable
             }
         },
-        PoolBackfillError::Sync(error) => match error {
-            SyncError::FenceCompromised { .. } => StopReason::FenceCompromised,
-            SyncError::CursorMoved(_) => StopReason::CursorMoved,
-            SyncError::Refused { refusal, .. } => match refusal {
-                ChunkRefusal::ResetRequired => StopReason::ResetRequired,
-                ChunkRefusal::ModeMismatch => StopReason::ModeMismatch,
-                ChunkRefusal::AlreadyAdvanced { .. } => StopReason::AlreadyAdvanced,
-                _ => StopReason::InternalFailure,
-            },
-            SyncError::Unknown { .. } => StopReason::ResetRequired,
-            _ => StopReason::InternalFailure,
-        },
+        // A pool exchange's stored origin is decoded from its own row, so a
+        // vocabulary this binary does not know states an untrustworthy claim
+        // rather than a record the run cannot interpret: that one class is the
+        // pool's own, and every other coordination refusal is the substrate's.
+        PoolBackfillError::Sync(SyncError::Unknown { .. }) => StopReason::ResetRequired,
+        PoolBackfillError::Sync(error) => error.stop_reason(),
         PoolBackfillError::Chain(error) => match error {
             ChainEvidenceError::Provider(ProviderError::ChainMismatch { .. }) => {
                 StopReason::ObservationUnavailable

@@ -272,6 +272,24 @@ impl ScriptedChain {
             .collect()
     }
 
+    /// The numeric heights this chain served a block header for, in request
+    /// order: the one read per height a canonical walk deliberately pays, as
+    /// opposed to the `latest` / `finalized` tag reads a run's observation takes.
+    pub(crate) fn header_reads(&self) -> Vec<u64> {
+        self.issued()
+            .into_iter()
+            .filter(|issued| issued.method == "eth_getBlockByNumber")
+            .filter_map(|issued| {
+                issued
+                    .params
+                    .get(0)?
+                    .as_str()?
+                    .strip_prefix("0x")
+                    .and_then(|raw| u64::from_str_radix(raw, 16).ok())
+            })
+            .collect()
+    }
+
     /// The read requests (`eth_call` / `eth_getCode`) the seam issued.
     pub(crate) fn reads(&self) -> Vec<Issued> {
         self.issued()

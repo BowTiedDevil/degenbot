@@ -40,7 +40,7 @@ use crate::sync::continuous::retained::retained_evidence;
 use crate::sync::continuous::writer::read_branch_cursor;
 use crate::sync::continuous::{BranchCursor, CheckpointError, CheckpointRecord, RetainedEvidence};
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
-use crate::sync::lifecycle::{ContinuousEligibility, CursorOrigin, Lifecycle};
+use crate::sync::lifecycle::{ContinuousEligibility, CursorOrigin, Lifecycle, StopReason};
 use crate::sync::registry::{ContinuousObservation, RunRecord, RunRegistry, StatusUpdate};
 use crate::sync::AaveChunkApply;
 
@@ -85,6 +85,46 @@ pub enum RecoveryError<E> {
     /// rolled back.
     #[error(transparent)]
     Abandoned(#[from] AbandonedError),
+}
+
+/// The terminal class a recovery closure's own refusal states.
+///
+/// The recovery transaction owns the fence, the cursors, the evidence, and the
+/// recovered branch; the protocol closure owns decode, restore, and the
+/// relational apply. Each side classifies what it refuses, so a recovery's
+/// recorded stop reason is one type-owned answer instead of a match over both
+/// vocabularies in every caller.
+pub trait RecoveryRefusal {
+    /// The terminal stop reason this apply refusal records.
+    fn stop_reason(&self) -> StopReason;
+}
+
+impl<E: RecoveryRefusal> RecoveryError<E> {
+    /// The terminal stop reason this recovery refusal records (ADR-111 D8).
+    ///
+    /// The transaction rolled back whole, so the distinction is what the refusal
+    /// says about the run's state. A typed reset, a lost fence, and a moved
+    /// cursor keep their own classes because no retry repairs them, and a plan,
+    /// decode, restore, or lifecycle defect re-reads the same wrong rows on a
+    /// retry, so it is a structural `InternalFailure`. Every operational fault —
+    /// the connection, the file, a held maintenance fence, the abandoned-row
+    /// deletes, a held market or superseded writer — is retryable: the fenced run
+    /// kept its old branch, so the supervisor's restart re-plans the same
+    /// evidence.
+    #[must_use]
+    pub fn stop_reason(&self) -> StopReason {
+        match self {
+            Self::ResetRequired(_) => StopReason::ResetRequired,
+            Self::Sync(error) => error.stop_reason(),
+            Self::Prune(error) => error.stop_reason(),
+            Self::Db(error) => error.stop_reason(),
+            Self::Abandoned(error) => error.stop_reason(),
+            Self::Apply(error) => error.stop_reason(),
+            Self::Plan(_) | Self::NotRecovering { .. } | Self::NotRestored | Self::Driver(_) => {
+                StopReason::InternalFailure
+            }
+        }
+    }
 }
 
 impl<E> RecoveryError<E> {

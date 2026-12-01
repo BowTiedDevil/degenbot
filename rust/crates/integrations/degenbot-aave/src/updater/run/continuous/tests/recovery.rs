@@ -16,8 +16,10 @@ use degenbot_core::address_utils::address_to_checksum_string;
 use degenbot_core::canonical_head::{LogRef, TxRef};
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::sync::{
-    BlockFrame, CanonicalDeltaEncoding, CanonicalRound, ContinuousChunkEvidence, Lifecycle,
-    ObservationRound, ResetRequired, StopReason,
+    BlockFrame, CanonicalDeltaEncoding, CanonicalRound, ContinuousChunkEvidence, ContinuousWriter,
+    EvidenceCap, EvidenceLimits, Lifecycle, ObservationRound, ProjectionId, ProjectionWriterGuard,
+    RecoveryOutcome, ResetRequired, ResumeVerdict, RunRegistry, StartingWriter, StartupObservation,
+    StartupOutcome, StopReason,
 };
 use degenbot_db::AaveUpdaterDb;
 use rusqlite::{params, Connection};
@@ -27,14 +29,15 @@ use super::super::{ContinuousBlockEngine, RunError, VerifyPolicy};
 use serde_json::json;
 
 use super::{
-    baselined, engine_spec, hash_at, registered, rendered, Collector, Fixture, BASE, MARKET_ID,
-    POOL,
+    baselined, engine_spec, hash_at, registered, rendered, run_request, Collector, Fixture, BASE,
+    MARKET_ID, POOL,
 };
 use crate::projection::{CanonicalDelta, ConfigurationEffect, DeltaEffect, DELTA_ENCODING_VERSION};
 use crate::updater::run::apply::apply_canonical_deltas;
 use crate::updater::run::substrate::ChunkSubstrate;
 use crate::updater::test_chain::replacement_hash;
 use crate::updater::test_chain::Answer;
+use crate::updater::RecoveryApplyReport;
 
 const NOW_MS: i64 = 1_000;
 
@@ -817,4 +820,508 @@ fn a_recovery_refreshes_the_fetch_plan_from_the_restored_rows() {
         )),
         "the replacement candidate commits through the refreshed plan"
     );
+}
+/// The restarted run the fixture's stored continuous branch admits, classified by
+/// the caller's own verdict about that branch: the acquisition and observation a
+/// console's startup phase composes, without going through the catch-up helper.
+fn restarted<'a>(
+    handle: &'a AaveUpdaterDb<'a>,
+    fixture: &Fixture,
+    resume: ResumeVerdict,
+) -> ContinuousWriter<'a> {
+    let registry = RunRegistry::new(&fixture.path).unwrap();
+    let projection = ProjectionId::aave_market(&fixture.path, MARKET_ID).unwrap();
+    let guard = ProjectionWriterGuard::acquire(&fixture.path, &[projection]).unwrap();
+    let starting = StartingWriter::acquire(handle, &registry, guard, &run_request()).unwrap();
+    let startup = StartupObservation::new(fixture.observation(), fixture.finalized(), resume)
+        .expect("the finalized anchor is the watermark's own block");
+    match starting.start(startup, NOW_MS).unwrap() {
+        StartupOutcome::Continuous(writer) => writer,
+        other => panic!("a stored continuous branch resumes: {other:?}"),
+    }
+}
+
+/// A restart whose stored continuous branch the chain no longer serves states no
+/// eligibility and no observation until its recovery commits: the recovered
+/// branch is what the first claim is made about, and the run continues catching
+/// up on the replacement from it.
+#[test]
+fn a_restart_into_a_noncanonical_branch_claims_nothing_until_the_recovery_commits() {
+    let fixture = Fixture::with_head(BASE + 3, BASE);
+    let handle = AaveUpdaterDb::borrow_fixture(&fixture.db);
+    let mut engine = engine_over(&handle, &fixture, 32);
+    for number in BASE + 1..=BASE + 3 {
+        commit(&mut engine, &fixture, number);
+    }
+    engine
+        .finish(StopReason::AdministrativeStop, NOW_MS)
+        .expect("the first run stops at its block boundary");
+    let before = registered(&fixture).continuous;
+    assert_eq!(
+        before.eligibility,
+        degenbot_db::sync::ContinuousEligibility::Eligible,
+        "the first run's committed branch was claimed eligible"
+    );
+    assert_eq!(
+        before.observed_finalized,
+        Some(i64::try_from(BASE).unwrap())
+    );
+    let market_row = fixture.continuous_observation();
+
+    fixture
+        .chain
+        .clone()
+        .reorg(BASE + 2)
+        .head(BASE + 3, BASE + 1);
+    let writer = restarted(&handle, &fixture, ResumeVerdict::Noncanonical);
+    assert_eq!(
+        writer.branch().height(),
+        BASE + 3,
+        "the unproven branch is the one the restart resumes"
+    );
+    assert_eq!(
+        writer.driver().lifecycle(),
+        Lifecycle::Starting,
+        "a restart claims no block before its recovery commits"
+    );
+    let resumed = registered(&fixture).continuous;
+    assert_eq!(
+        (resumed.eligibility, resumed.observed_finalized),
+        (before.eligibility, before.observed_finalized),
+        "an unproven branch claims no new eligibility and no new observation: the \
+         acquisition mirrors the market row's own claim and classifies nothing"
+    );
+    assert_eq!(
+        fixture.continuous_observation(),
+        market_row,
+        "the market row's own claim is the predecessor's"
+    );
+
+    let spec = engine_spec(
+        &fixture,
+        32,
+        VerifyPolicy::default(),
+        Arc::new(Collector::default()),
+    );
+    let mut engine = get_runtime()
+        .block_on(ContinuousBlockEngine::new(&handle, writer, spec))
+        .expect("the engine opens over the resumed branch");
+    let observation = fixture.observation();
+    let recovered = get_runtime()
+        .block_on(engine.recover(observation))
+        .expect("a canonical retained position above the watermark recovers");
+    let ContinuousRecovery::Recovered(outcome) = recovered else {
+        panic!("the canonical prefix above the watermark is a recovery base");
+    };
+    assert_eq!(outcome.branch().height(), BASE + 1);
+    assert_eq!(
+        registered(&fixture).lifecycle,
+        Lifecycle::CatchingUp,
+        "the replacement branch is processed as catch-up"
+    );
+    let claimed = registered(&fixture).continuous;
+    assert_eq!(
+        claimed.eligibility,
+        degenbot_db::sync::ContinuousEligibility::Eligible,
+        "the recovery commit makes the claim, about the branch it restored"
+    );
+    assert_eq!(
+        claimed.observed_finalized,
+        Some(i64::try_from(BASE + 1).unwrap()),
+        "the claim carries the recovery's own observation, not the restart's"
+    );
+    assert_eq!(
+        fixture.stamp(),
+        Some(i64::try_from(BASE + 1).unwrap()),
+        "the numeric mirror follows the recovered branch"
+    );
+
+    commit(&mut engine, &fixture, BASE + 2);
+    assert_eq!(
+        fixture.branch(),
+        Some((
+            i64::try_from(BASE + 2).unwrap(),
+            rendered(replacement_hash(BASE + 2))
+        )),
+        "the restarted run continues on the replacement in the same process"
+    );
+}
+
+/// One recovery over the fixture's chain: the outcome it committed, and the
+/// header heights the pass read (the request ledger since the pass began), so a
+/// case can assert both what it installed and what proving it cost.
+fn recovery_pass(
+    engine: &mut ContinuousBlockEngine<'_, '_>,
+    fixture: &Fixture,
+) -> (Box<RecoveryOutcome<RecoveryApplyReport>>, Vec<u64>) {
+    let committed = fixture.chain.header_reads().len();
+    let recovered = get_runtime()
+        .block_on(engine.recover(fixture.observation()))
+        .expect("the retained positions the chain still serves recover");
+    let ContinuousRecovery::Recovered(outcome) = recovered else {
+        panic!("a canonical retained position above the watermark recovers");
+    };
+    (outcome, fixture.chain.header_reads()[committed..].to_vec())
+}
+
+/// One height as the evidence columns store it.
+fn height_column(number: u64) -> i64 {
+    i64::try_from(number).unwrap()
+}
+
+/// The retained continuous evidence, each family in a stable order, so one
+/// recovery's effect on the retained bound is comparable row for row.
+#[derive(Debug, PartialEq, Eq)]
+struct RetainedRows {
+    checkpoints: Vec<(i64, String)>,
+    frames: Vec<(i64, String, i64, String)>,
+    deltas: Vec<(String, i64)>,
+}
+
+fn retained_rows(fixture: &Fixture) -> RetainedRows {
+    let conn = fixture.reader();
+    let checkpoints = conn
+        .prepare(
+            "SELECT block_number, block_hash FROM aave_v3_continuous_checkpoints \
+             WHERE market_id = ?1 ORDER BY block_number ASC, block_hash ASC",
+        )
+        .unwrap()
+        .query_map(params![MARKET_ID], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let frames = conn
+        .prepare(
+            "SELECT block_number, block_hash, parent_block_number, parent_block_hash \
+             FROM aave_v3_continuous_frames WHERE market_id = ?1 \
+             ORDER BY block_number ASC, block_hash ASC",
+        )
+        .unwrap()
+        .query_map(params![MARKET_ID], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    RetainedRows {
+        checkpoints,
+        frames,
+        deltas: fixture.delta_rows(),
+    }
+}
+
+/// The retained evidence proves the branch the market stores: at most two
+/// checkpoints, every frame linked to its predecessor, and the branch cursor's own
+/// anchor reachable from the retained base through those frames.
+fn assert_evidence_covers_the_branch(fixture: &Fixture) {
+    let RetainedRows {
+        checkpoints,
+        frames,
+        deltas,
+    } = retained_rows(fixture);
+    let (branch_height, branch_hash) = fixture.branch().expect("the market stores a branch");
+    assert!(
+        checkpoints.len() <= 2,
+        "a prune retains at most two checkpoints, got {checkpoints:?}"
+    );
+    let Some((base_height, base_hash)) = checkpoints.first() else {
+        panic!("the recovered branch needs a retained recovery base");
+    };
+    let base_height = *base_height;
+    assert!(
+        base_height <= branch_height,
+        "the base {base_height} sits above the branch {branch_height}"
+    );
+    let mut linked = (base_height, base_hash.clone());
+    for (height, hash, parent_height, parent_hash) in &frames {
+        assert!(
+            *height > base_height,
+            "frame {height} sits at or below the recovery base {base_height}"
+        );
+        assert_eq!(
+            (*parent_height, parent_hash.clone()),
+            linked,
+            "frame {height} does not link its predecessor"
+        );
+        linked = (*height, hash.clone());
+    }
+    assert_eq!(
+        linked,
+        (branch_height, branch_hash),
+        "the retained chain does not reach the branch cursor"
+    );
+    assert!(
+        !frames.is_empty() || deltas.is_empty(),
+        "a retained delta without its frame is unreachable evidence: {deltas:?}"
+    );
+}
+
+/// Repeated recoveries in one process each cost the unfinalized window, never the
+/// lag: the canonical segment a recovery acquires stops at the branch's next
+/// height, because no retained frame or checkpoint sits above the branch and the
+/// only block the next attempt reads is that one. Each recovery also bounds the
+/// evidence it recovered — at most two checkpoints, no abandoned frame or delta,
+/// and a retained chain that links the recovered branch.
+#[test]
+fn every_recovery_acquires_headers_over_the_retained_window_never_the_lag() {
+    let lag = 10_000;
+    let fixture = Fixture::with_head(BASE + 3, BASE);
+    let handle = AaveUpdaterDb::borrow_fixture(&fixture.db);
+    let mut engine = engine_over(&handle, &fixture, 32);
+    for number in BASE + 1..=BASE + 3 {
+        commit(&mut engine, &fixture, number);
+    }
+    // The scripted blocks are empty, so the delta the first recovery must abandon
+    // is seeded onto the frame it abandons: the reaper's delta delete is what the
+    // assertion below reads.
+    fixture
+        .reader()
+        .execute(
+            "INSERT INTO aave_v3_continuous_deltas \
+             (market_id, frame_hash, delta_sequence, encoding_version, delta_encoding) \
+             VALUES (?1, ?2, 0, 'v1', 'abandoned delta payload')",
+            params![MARKET_ID, rendered(hash_at(BASE + 3))],
+        )
+        .unwrap();
+    assert_eq!(
+        fixture.delta_rows().len(),
+        1,
+        "the abandoned frame carries a delta for the recovery to delete"
+    );
+
+    fixture
+        .chain
+        .clone()
+        .headers_over(BASE - 1, BASE + lag)
+        .head(BASE + lag, BASE)
+        .reorg(BASE + 2);
+    let (outcome, reads) = recovery_pass(&mut engine, &fixture);
+    assert_eq!(outcome.branch().height(), BASE + 1);
+    assert_eq!(
+        reads,
+        [BASE + 3, BASE + 2, BASE + 1, BASE + 2, BASE + 3, BASE + 4],
+        "the walk's two misses and its match, then the replacement anchors through the \
+         branch's next height: no header is acquired for the {lag} blocks the branch \
+         has not reached"
+    );
+    let retained = retained_rows(&fixture);
+    assert_eq!(
+        retained.checkpoints,
+        vec![(height_column(BASE), rendered(hash_at(BASE)))],
+        "the recovery base is the only retained checkpoint"
+    );
+    assert_eq!(
+        retained.frames,
+        vec![(
+            height_column(BASE + 1),
+            rendered(hash_at(BASE + 1)),
+            height_column(BASE),
+            rendered(hash_at(BASE))
+        )],
+        "the frame the ancestor walk proved survives; the two above it are abandoned"
+    );
+    assert!(
+        retained.deltas.is_empty(),
+        "the abandoned frame's delta was deleted with its frame"
+    );
+    assert_evidence_covers_the_branch(&fixture);
+
+    fixture.chain.clone().reorg(BASE + 1);
+    let (outcome, reads) = recovery_pass(&mut engine, &fixture);
+    assert_eq!(
+        outcome.branch().height(),
+        BASE,
+        "the checkpoint at the watermark is the second recovery's base"
+    );
+    assert_eq!(
+        reads,
+        [BASE + 1, BASE, BASE + 1, BASE + 2],
+        "the second recovery pays only the two retained positions it walked and the \
+         two anchors it re-proved"
+    );
+    assert_eq!(
+        outcome.removed().frames(),
+        1,
+        "the one frame above the second base is abandoned"
+    );
+    let retained = retained_rows(&fixture);
+    assert_eq!(
+        retained.checkpoints,
+        vec![(height_column(BASE), rendered(hash_at(BASE)))],
+        "at most two checkpoints survive, and this branch needs exactly its base"
+    );
+    assert!(
+        retained.frames.is_empty(),
+        "every abandoned frame is gone: {:?}",
+        retained.frames
+    );
+    assert!(retained.deltas.is_empty(), "no delta outlives its frame");
+    assert_eq!(
+        fixture.branch(),
+        Some((height_column(BASE), rendered(hash_at(BASE)))),
+        "the branch is the recovered base itself"
+    );
+    assert_evidence_covers_the_branch(&fixture);
+}
+/// A recovered branch's replacement candidate is judged by the same evidence
+/// policy as any other block: a candidate past the block cap pauses with the
+/// recovered branch, its numeric mirror, and its retained evidence untouched, and
+/// the same candidate commits once finality admits it.
+#[test]
+fn a_recovered_run_pauses_its_replacement_candidate_at_the_block_cap() {
+    let fixture = Fixture::with_head(BASE + 3, BASE);
+    let handle = AaveUpdaterDb::borrow_fixture(&fixture.db);
+    let mut engine = engine_over(&handle, &fixture, 32);
+    for number in BASE + 1..=BASE + 3 {
+        commit(&mut engine, &fixture, number);
+    }
+    fixture.chain.clone().reorg(BASE + 2);
+    let (outcome, _reads) = recovery_pass(&mut engine, &fixture);
+    assert_eq!(outcome.branch().height(), BASE + 1);
+    engine
+        .finish(StopReason::AdministrativeStop, NOW_MS)
+        .expect("the first run stops at its block boundary");
+
+    let writer = restarted(&handle, &fixture, ResumeVerdict::Canonical);
+    let mut spec = engine_spec(
+        &fixture,
+        32,
+        VerifyPolicy::default(),
+        Arc::new(Collector::default()),
+    );
+    spec.limits = EvidenceLimits::new(1, EvidenceLimits::DEFAULT.max_evidence_bytes())
+        .expect("a one-block unfinalized cap");
+    let mut engine = get_runtime()
+        .block_on(ContinuousBlockEngine::new(&handle, writer, spec))
+        .expect("the engine opens over the recovered branch");
+    let branch_before = fixture.branch();
+    let stamp_before = fixture.stamp();
+    let retained_before = retained_rows(&fixture);
+
+    let outcome = get_runtime()
+        .block_on(engine.process_block(fixture.anchor(BASE + 2), fixture.observation()))
+        .expect("cap pressure is an outcome, never a run error");
+    let pressure = outcome
+        .pressure()
+        .expect("the replacement candidate pauses at the block cap");
+    assert_eq!(
+        pressure.cap(),
+        EvidenceCap::UnfinalizedBlocks {
+            candidate: BASE + 2,
+            finalized: BASE
+        }
+    );
+    assert_eq!(engine.branch().height(), BASE + 1);
+    assert_eq!(
+        fixture.branch(),
+        branch_before,
+        "the paused candidate moves no branch"
+    );
+    assert_eq!(
+        fixture.stamp(),
+        stamp_before,
+        "the paused candidate moves no numeric mirror"
+    );
+    assert_eq!(
+        retained_rows(&fixture),
+        retained_before,
+        "the paused candidate writes and prunes nothing"
+    );
+    let paused = registered(&fixture);
+    assert_eq!(paused.lifecycle, Lifecycle::Paused);
+    assert_eq!(
+        paused.stop_reason, None,
+        "cap pressure records no stop reason"
+    );
+    assert!(paused.is_active(), "the paused run keeps its fence");
+
+    fixture.chain.clone().head(BASE + 3, BASE + 1);
+    let report = get_runtime()
+        .block_on(engine.process_block(fixture.anchor(BASE + 2), fixture.observation()))
+        .expect("the fresh finalized watermark admits the same candidate")
+        .committed()
+        .expect("the replacement candidate commits inside the block cap");
+    assert_eq!(report.cursor.height(), BASE + 2);
+    assert_eq!(report.cursor.hash(), replacement_hash(BASE + 2));
+    assert_eq!(fixture.stamp(), Some(height_column(BASE + 2)));
+    assert_evidence_covers_the_branch(&fixture);
+    engine
+        .finish(StopReason::AdministrativeStop, NOW_MS)
+        .expect("the run ends cleanly");
+}
+
+/// The byte bound is judged inside the candidate's own transaction, so a
+/// post-recovery candidate that crosses it rolls back whole: the recovered branch,
+/// its numeric mirror, and the recovered evidence — including every prune the
+/// candidate would have committed — are the run's own state after the pause.
+#[test]
+fn a_recovered_run_rolls_back_its_replacement_candidate_over_the_byte_cap() {
+    let fixture = Fixture::with_head(BASE + 3, BASE);
+    let handle = AaveUpdaterDb::borrow_fixture(&fixture.db);
+    let mut engine = engine_over(&handle, &fixture, 32);
+    for number in BASE + 1..=BASE + 3 {
+        commit(&mut engine, &fixture, number);
+    }
+    fixture.chain.clone().reorg(BASE + 2);
+    let (outcome, _reads) = recovery_pass(&mut engine, &fixture);
+    let recovered_bytes = outcome.retained().bytes();
+    engine
+        .finish(StopReason::AdministrativeStop, NOW_MS)
+        .expect("the first run stops at its block boundary");
+
+    let writer = restarted(&handle, &fixture, ResumeVerdict::Canonical);
+    let bound = EvidenceLimits::new(256, recovered_bytes.saturating_sub(1).max(1))
+        .expect("a byte bound the recovered evidence already fills");
+    let mut spec = engine_spec(
+        &fixture,
+        32,
+        VerifyPolicy::default(),
+        Arc::new(Collector::default()),
+    );
+    spec.limits = bound;
+    let mut engine = get_runtime()
+        .block_on(ContinuousBlockEngine::new(&handle, writer, spec))
+        .expect("the engine opens over the recovered branch");
+    let branch_before = fixture.branch();
+    let stamp_before = fixture.stamp();
+    let retained_before = retained_rows(&fixture);
+
+    let outcome = get_runtime()
+        .block_on(engine.process_block(fixture.anchor(BASE + 2), fixture.observation()))
+        .expect("the byte bound is an outcome, never a run error");
+    let pressure = outcome
+        .pressure()
+        .expect("the candidate's projected evidence crosses the byte bound");
+    assert!(
+        pressure.cap().is_evidence_bytes(),
+        "the byte bound fired: {:?}",
+        pressure.cap()
+    );
+    assert!(
+        pressure.cap().projected().expect("a projection") > bound.max_evidence_bytes(),
+        "the pressure names the projection that crossed the bound"
+    );
+    assert_eq!(engine.branch().height(), BASE + 1);
+    assert_eq!(
+        fixture.branch(),
+        branch_before,
+        "the rolled-back candidate moves no branch"
+    );
+    assert_eq!(
+        fixture.stamp(),
+        stamp_before,
+        "the rolled-back candidate moves no numeric mirror"
+    );
+    assert_eq!(
+        retained_rows(&fixture),
+        retained_before,
+        "the rolled-back candidate's prune is gone with its frame"
+    );
+    let paused = registered(&fixture);
+    assert_eq!(paused.lifecycle, Lifecycle::Paused);
+    assert_eq!(paused.stop_reason, None);
+    assert!(paused.is_active(), "the paused run keeps its fence");
+    engine
+        .finish(StopReason::AdministrativeStop, NOW_MS)
+        .expect("the run ends cleanly");
 }

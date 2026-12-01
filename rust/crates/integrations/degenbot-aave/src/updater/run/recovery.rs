@@ -13,7 +13,7 @@
 //! market, or version refuses before the first relational write — the whole
 //! recovery then rolls back with the row set it began with.
 
-use degenbot_db::sync::{CheckpointError, ContinuousRecoveryApply};
+use degenbot_db::sync::{CheckpointError, ContinuousRecoveryApply, RecoveryRefusal, StopReason};
 use degenbot_db::DbError;
 
 use super::apply::{apply_canonical_deltas, CanonicalDeltaWriteReport};
@@ -37,6 +37,19 @@ pub enum RecoveryApplyError {
     /// A replayed delta could not be applied to its relational rows.
     #[error(transparent)]
     Apply(#[from] DbError),
+}
+
+impl RecoveryRefusal for RecoveryApplyError {
+    /// The terminal class this apply refusal states: a relational write the
+    /// database refused is whatever class that refusal owns, while a retained
+    /// encoding or a checkpoint payload the codec cannot decode re-reads the same
+    /// wrong rows on a retry, so it is a structural `InternalFailure`.
+    fn stop_reason(&self) -> StopReason {
+        match self {
+            Self::Apply(error) => error.stop_reason(),
+            Self::Decode(_) | Self::Restore(_) => StopReason::InternalFailure,
+        }
+    }
 }
 
 /// What one recovery replay applied.

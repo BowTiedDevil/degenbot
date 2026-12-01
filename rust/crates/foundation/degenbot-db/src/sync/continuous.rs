@@ -82,8 +82,8 @@ pub use retained::RetainedEvidence;
 pub use writer::{
     BaselineError, BaselineRefusal, CatchUpWriter, ContinuousChunkApply, ContinuousChunkOutcome,
     ContinuousChunkTx, ContinuousCommittedChunk, ContinuousRecoveryApply, ContinuousWriter,
-    IdleReapReport, RecoveryError, RecoveryOutcome, ResumeVerdict, StartingWriter, StartupError,
-    StartupObservation, StartupOutcome, StartupRefusal, WriterError,
+    IdleReapReport, RecoveryError, RecoveryOutcome, RecoveryRefusal, ResumeVerdict, StartingWriter,
+    StartupError, StartupObservation, StartupOutcome, StartupRefusal, WriterError,
 };
 
 /// How long a paused run waits before it retries its observation round: one

@@ -109,6 +109,14 @@ pub enum ChunkRefusal {
 
     /// The first block must build on the stored terminal hash, so a mid-run chain
     /// replacement is caught before the apply.
+    ///
+    /// A forward claim is one numeric position plus one terminal hash, so a
+    /// stored terminal the chain no longer states is the noncanonical stored
+    /// parent its detect-and-reset contract names (ADR-111 D4): nothing about
+    /// the chunk is a continuation, and no retry reads a different answer. Only
+    /// continuous progress recovers in place, and it never reaches this refusal
+    /// because its own branch proof is a canonical header read taken before any
+    /// transaction opens.
     #[error("the first block builds on {parent:?}, not the stored terminal hash {expected:?}")]
     ParentMismatch {
         /// The first block's parent hash.
@@ -169,12 +177,17 @@ pub enum ChunkRefusal {
 }
 
 impl ChunkRefusal {
-    /// The terminal stop reason this refusal maps to: an unresumable origin stops
-    /// the run, and evidence that is not a continuation is a violated invariant.
+    /// The terminal stop reason this refusal maps to: an unresumable origin and a
+    /// stored parent the chain no longer states both need an administrative
+    /// reset, a mode disagreement is the operator's own choice, an already
+    /// covered range stops clean, and evidence that is not a continuation is a
+    /// violated invariant.
     #[must_use]
     pub const fn stop_reason(self) -> StopReason {
         match self {
-            Self::ResetRequired | Self::BranchMissing => StopReason::ResetRequired,
+            Self::ResetRequired | Self::BranchMissing | Self::ParentMismatch { .. } => {
+                StopReason::ResetRequired
+            }
             Self::ModeMismatch | Self::NotContinuous { .. } => StopReason::ModeMismatch,
             Self::AlreadyAdvanced { .. } => StopReason::AlreadyAdvanced,
             Self::ColdBootClaim { .. }
@@ -185,7 +198,6 @@ impl ChunkRefusal {
             | Self::Gap { .. }
             | Self::FirstChain { .. }
             | Self::TerminalChain { .. }
-            | Self::ParentMismatch { .. }
             | Self::TerminalBelowFirst { .. }
             | Self::MarketMismatch { .. }
             | Self::CheckpointProvided

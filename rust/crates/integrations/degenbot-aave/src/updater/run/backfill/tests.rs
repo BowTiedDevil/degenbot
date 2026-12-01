@@ -11,7 +11,7 @@
 #![expect(clippy::unwrap_used, clippy::panic)]
 
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use alloy::network::Ethereum;
@@ -22,9 +22,9 @@ use degenbot_core::address_utils::address_to_checksum_string;
 use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{
-    AbandonedError, CoverageError, CursorOrigin, EvidenceError, Lifecycle, ProjectionId,
-    PruneError, RecordOrigin, RecoveryError, RecoveryPlanError, RefusedRequest, RunRecord,
-    RunRegistry, StopReason, SyncError, TerminalDisposition,
+    AbandonedError, ChunkRefusal, CoverageError, CursorOrigin, EvidenceError, Lifecycle,
+    ProjectionId, PruneError, RecordOrigin, RecoveryError, RecoveryPlanError, RefusedRequest,
+    RunRecord, RunRegistry, StopReason, SyncError, TerminalDisposition,
 };
 use degenbot_db::AaveUpdaterDb;
 use degenbot_rpc::block_target::{BlockTargetError, BlockTargetRequest, DEFAULT_REORG_HORIZON};
@@ -32,6 +32,7 @@ use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
 use super::*;
+use crate::updater::run::RecoveryApplyError;
 use crate::updater::test_chain::{Answer, ScriptedChain, TagAnswer};
 use crate::updater::{AaveChunkProgress, NoProgress};
 
@@ -925,6 +926,83 @@ fn chunk_refusals_map_to_their_own_stop_reasons() {
     );
 }
 
+/// A stored parent the chain no longer states is the noncanonical claim
+/// backfill's detect-and-reset contract names, and the coordination substrate —
+/// not this driver — is what states the class.
+#[test]
+fn a_noncanonical_stored_parent_is_the_substrates_reset_class() {
+    let refusal = ChunkRefusal::ParentMismatch {
+        parent: hash_at(11),
+        expected: hash_at(10),
+    };
+    assert_eq!(
+        RunError::Sync(SyncError::Refused {
+            projection: "aave-market:1".to_string(),
+            refusal,
+        })
+        .stop_reason(),
+        refusal.stop_reason(),
+        "the run adopts the refusal's own class rather than re-deriving it"
+    );
+    assert_eq!(refusal.stop_reason(), StopReason::ResetRequired);
+    assert_eq!(
+        StopReason::ResetRequired.disposition(),
+        TerminalDisposition::InterventionRequired
+    );
+}
+
+/// Every coordination refusal a run can record is classified by the substrate
+/// that owns it, so the driver's own classifier holds no second copy: a held
+/// market and a superseded writer are the supervisor's next acquisition (the
+/// disposition the console's acquisition arms already state), and a lost fence
+/// and a moved cursor keep their own reasons.
+#[test]
+fn coordination_refusals_keep_the_substrates_classes() {
+    for (error, reason) in [
+        (
+            SyncError::MarketHeld {
+                projection: "aave-market:1".to_string(),
+                lock_path: "market.lock".to_string(),
+            },
+            StopReason::AnchorUnavailable,
+        ),
+        (
+            SyncError::StaleWriter {
+                projection: "aave-market:1".to_string(),
+                expected_run: 1,
+                expected_epoch: 1,
+            },
+            StopReason::AnchorUnavailable,
+        ),
+        (
+            SyncError::FenceCompromised {
+                projection: "aave-market:1".to_string(),
+                fault: "the fence moved".to_string(),
+            },
+            StopReason::FenceCompromised,
+        ),
+        (
+            SyncError::RecordChanged {
+                projection: "aave-market:1".to_string(),
+                expected_version: None,
+                current_version: Some(2),
+            },
+            StopReason::InternalFailure,
+        ),
+    ] {
+        assert_eq!(
+            RunError::Sync(error).stop_reason(),
+            reason,
+            "the driver publishes the substrate's own class"
+        );
+    }
+    assert_eq!(
+        StopReason::AnchorUnavailable.disposition(),
+        TerminalDisposition::Retryable,
+        "a held market is retryable, as the console's mid-update arm already states"
+    );
+}
+
 /// A progress sink that damages the run's own registry record after the first
 /// committed chunk, so the run's terminal write can no longer land.
 struct BreaksRecordAfterChunk {
@@ -1310,4 +1388,93 @@ fn a_reset_leaves_a_usable_cold_boot_triple() {
     let report = run(&fixture, &chain, end, VerifyPolicy::default()).unwrap();
     assert_eq!(report.from_block, DEPLOY_BLOCK, "the reset run cold-boots");
     assert_eq!(fixture.cursor_row(), triple(end));
+}
+/// A sink that replaces the committed chunk's own block once that chunk lands: the
+/// chain reorgs between two chunks of ONE run, which is the only way a stored
+/// parent stops being canonical mid-run.
+struct ReorgsAfterFirstChunk {
+    chain: ScriptedChain,
+    fork: u64,
+    reorged: AtomicBool,
+}
+
+impl ProgressSink for ReorgsAfterFirstChunk {
+    fn report_chunk(&self, progress: &AaveChunkProgress) {
+        if progress.committed && !self.reorged.swap(true, Ordering::SeqCst) {
+            self.chain.clone().reorg(self.fork);
+        }
+    }
+}
+
+/// A stored parent the chain no longer states is the one conflict a forward-only
+/// run answers by refusing: backfill's detect-and-reset contract (ADR-111 D4)
+/// records the typed reset and writes nothing, so no continuous recovery and no
+/// in-place rebase ever moves a numeric claim.
+#[test]
+fn a_mid_run_replacement_is_a_typed_reset_that_never_recovers_in_place() {
+    let height = DEPLOY_BLOCK + 5;
+    let fixture = Fixture::create(
+        "mid-run-replacement.db",
+        Cursor::Forward {
+            height,
+            hash: hash_at(height),
+        },
+    );
+    let end = height + 10;
+    let chain = chain(end);
+    let mut spec = spec(provider(&chain), end, VerifyPolicy::default(), false);
+    spec.progress = Arc::new(ReorgsAfterFirstChunk {
+        chain: chain.clone(),
+        fork: height + 5,
+        reorged: AtomicBool::new(false),
+    });
+
+    let error = run_aave_backfill(&AaveUpdaterDb::borrow_fixture(&fixture.db), spec).unwrap_err();
+
+    assert!(
+        matches!(
+            &error,
+            RunError::Sync(SyncError::Refused {
+                refusal: ChunkRefusal::ParentMismatch { .. },
+                ..
+            })
+        ),
+        "the second chunk's first block builds on a block the chain replaced: {error:?}"
+    );
+    assert_eq!(error.stop_reason(), StopReason::ResetRequired);
+    let record = fixture.record().unwrap();
+    assert_eq!(record.stop_reason, Some(StopReason::ResetRequired));
+    assert_eq!(
+        record.disposition,
+        TerminalDisposition::InterventionRequired
+    );
+    assert_eq!(record.lifecycle, Lifecycle::Stopped);
+    assert!(!record.is_active(), "the refusal released the fence");
+    assert!(
+        record
+            .last_error
+            .as_deref()
+            .is_some_and(|message| message.contains("not the stored terminal hash")),
+        "the record states the conflict the refusal names: {:?}",
+        record.last_error
+    );
+    assert_eq!(
+        fixture.cursor_row(),
+        triple(height + 5),
+        "the committed chunk stands and the refused chunk wrote nothing"
+    );
+    let conn = fixture.db.lock();
+    for table in [
+        "aave_v3_continuous_frames",
+        "aave_v3_continuous_deltas",
+        "aave_v3_continuous_checkpoints",
+        "aave_v3_continuous_cursor",
+    ] {
+        let rows: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0, "a backfill run writes no {table} row");
+    }
 }

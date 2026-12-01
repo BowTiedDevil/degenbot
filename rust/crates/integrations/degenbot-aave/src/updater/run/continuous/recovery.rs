@@ -12,17 +12,23 @@
 //! first, reads the market's retained positions with a read-only typed lookup,
 //! walks them deepest-first against canonical headers acquired OUTSIDE every
 //! transaction, builds the linked canonical segment from the common ancestor
-//! through the observed head, and hands the run's one recovery transaction the
-//! separated heights it needs: the segment starts at the ancestor and
-//! `first_replaced` is the block above it. On commit it rebuilds the run's fetch
-//! plan from the rows the restore rewrote, clears the endpoint-dirty state, and
-//! leaves the run in `CatchingUp` for the ordinary one-block path.
+//! through the lower of the observed head and the run's own next height, and
+//! hands the run's one recovery transaction the separated heights it needs: the
+//! segment starts at the ancestor and `first_replaced` is the block above it. On
+//! commit it rebuilds the run's fetch plan from the rows the restore rewrote,
+//! clears the endpoint-dirty state, and leaves the run in `CatchingUp` for the
+//! ordinary one-block path.
 //!
-//! The walk is bounded by the observed finalized watermark in the lookup itself,
-//! so no recovery ever asks the chain about a height whose answer could not move
-//! relational state. A canonical match at the watermark is a valid base; nothing
-//! canonical at or above it is the typed [`ResetRequired`] stop that writes
-//! nothing.
+//! Both reads are bounded by the evidence that can move relational state, so a
+//! recovery never asks the chain about a height whose answer could not. The walk
+//! is bounded below by the observed finalized watermark in the lookup itself, and
+//! the segment stops at the branch's next height because no retained frame or
+//! checkpoint sits above the branch and the only block the next attempt reads is
+//! that one: a branch that has fallen a long way behind the head pays the
+//! unfinalized window, not the lag, and the ordinary one-block path re-processes
+//! the rest afterwards. A canonical match at the watermark is a valid base;
+//! nothing canonical at or above it is the typed [`ResetRequired`] stop that
+//! writes nothing.
 
 use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_db::read_session::Observation;
@@ -130,7 +136,17 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
                 ceiling,
             )));
         };
-        let segment = self.canonical_segment(ancestor, head).await?;
+        // The segment proves the retained evidence and the one block the next
+        // attempt reads, and nothing further: the recovery rewinds to the
+        // ancestor, and the ordinary one-block path re-processes the rest of the
+        // lag from there. A header per block of that lag would make one recovery
+        // cost as much as the whole catch-up it precedes, so the segment stops at
+        // the lower of the observed head and the branch's next height — the
+        // candidate a discontinuity left unproven, whose own link is what decides
+        // whether a no-progress recovery is the chain's defect or the endpoint's
+        // stale answer.
+        let proven = head.min(branch.height().saturating_add(1));
+        let segment = self.canonical_segment(ancestor, proven).await?;
         let input = RecoveryInput::replacing(
             observation,
             segment,
@@ -182,8 +198,8 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
         Ok(None)
     }
 
-    /// The linked canonical anchors from the common ancestor through the
-    /// observed head: one anchor when the head is the ancestor itself.
+    /// The linked canonical anchors from the common ancestor through `proven`:
+    /// one anchor when the proven height is the ancestor itself.
     async fn canonical_segment(
         &self,
         ancestor: ChainAnchor,

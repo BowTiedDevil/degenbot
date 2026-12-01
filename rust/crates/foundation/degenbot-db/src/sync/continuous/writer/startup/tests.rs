@@ -462,6 +462,67 @@ fn a_baseline_only_continuous_chain_resumes_and_records_its_eligible_observation
     assert_eq!(persisted.lifecycle, Lifecycle::Starting);
 }
 
+/// A resume whose caller could not prove the stored branch canonical claims
+/// nothing: the runtime's recovery pass states the first eligibility and the
+/// first observation at the branch it restores, so a recovery the evidence
+/// cannot base leaves every projection row byte-identical.
+#[test]
+fn a_noncanonical_continuous_resume_states_no_claim_until_a_recovery_commits() {
+    let dir = TempDir::new().unwrap();
+    let (db, conn) = continuous(dir.path(), 1_000);
+    seed_checkpoint(&conn, 1_000);
+    let registry = RunRegistry::new(&db).unwrap();
+    let handle = updater(&db);
+    let writer = acquire(&handle, &registry, &db, NOW_MS);
+    let continuous = record(&db).continuous;
+    let before = state(&conn);
+    let eligibility = |conn: &Connection| -> Option<String> {
+        conn.query_row(
+            "SELECT continuous_eligibility FROM aave_v3_markets WHERE id = ?1",
+            params![MARKET],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        eligibility(&conn).as_deref(),
+        Some("not_evaluated"),
+        "the stored row's default is the only eligibility a classification may inherit"
+    );
+
+    let writer = resumed(
+        writer
+            .start(startup(1_010, ResumeVerdict::Noncanonical), NOW_MS)
+            .unwrap(),
+    );
+
+    assert_eq!(
+        writer.branch(),
+        BranchCursor::new(MARKET, 1_000, hash_at(1_000)).unwrap(),
+        "the unproven branch is the one the run resumes and the recovery rewrites"
+    );
+    assert_eq!(
+        writer.driver().lifecycle(),
+        Lifecycle::Starting,
+        "a resume claims no block before its recovery commits"
+    );
+    assert_eq!(
+        eligibility(&conn).as_deref(),
+        Some("not_evaluated"),
+        "an unproven branch claims no eligibility"
+    );
+    assert_eq!(
+        state(&conn),
+        before,
+        "no eligibility and no observation were written"
+    );
+    assert_eq!(
+        record(&db).continuous,
+        continuous,
+        "the registry's observation is the predecessor's, not a new claim"
+    );
+}
+
 #[test]
 fn a_multi_frame_continuous_chain_below_the_watermark_resumes() {
     let dir = TempDir::new().unwrap();

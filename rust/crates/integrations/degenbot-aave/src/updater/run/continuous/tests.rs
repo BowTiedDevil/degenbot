@@ -160,6 +160,19 @@ impl Fixture {
         Connection::open(&self.path).unwrap()
     }
 
+    /// The market's stored continuous observation: the eligibility a run claimed
+    /// and the finalized block it claimed beside.
+    fn continuous_observation(&self) -> (Option<String>, Option<i64>, Option<i64>) {
+        self.reader()
+            .query_row(
+                "SELECT continuous_eligibility, continuous_observed_finalized, \
+                 continuous_observed_at_ms FROM aave_v3_markets WHERE id = ?1",
+                params![MARKET_ID],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    }
+
     /// The market's committed numeric stamp.
     fn stamp(&self) -> Option<i64> {
         self.reader()

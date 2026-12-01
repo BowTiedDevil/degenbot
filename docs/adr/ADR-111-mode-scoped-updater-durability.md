@@ -486,7 +486,10 @@ initial finalized watermark `F0` outside the DB transaction, checks the resume a
 to `F0` journal-free when below it, and writes the baseline there; `Unknown` and malformed or
 incomplete continuous evidence stop with `ResetRequired`; `ColdBoot` follows the same catch-up
 path and claims no completeness through its numeric marker. The baseline or resume commit records
-continuous eligibility `Eligible` with its finalized observation in the same transaction. A
+continuous eligibility `Eligible` with its finalized observation in the same transaction; a resume
+whose caller could not prove the stored branch canonical states no eligibility and no observation,
+so the recovery commit that restores a branch is what claims it and an unavailable recovery leaves
+the stored claim untouched. A
 `Forward` cursor above `F0` records `ContinuousResetRequired` with the observed watermark and
 stops, which the next section's taxonomy distinguishes from reset.
 
