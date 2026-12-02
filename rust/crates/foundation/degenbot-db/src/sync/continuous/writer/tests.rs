@@ -4,12 +4,14 @@ mod cap;
 mod reap;
 mod recovery;
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use alloy::primitives::{B256, U256};
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
+use super::test_support::{
+    fixture, hash_at, market, record, rendered, request, row, updater, CHAIN, MARKET, NOW_MS,
+};
 use crate::aave_updater::AaveUpdaterDb;
 use crate::read_session::Observation;
 use crate::sync::continuous::{
@@ -17,44 +19,11 @@ use crate::sync::continuous::{
     RETRY_DELAY_MS,
 };
 use crate::sync::error::{ChunkRefusal, SyncError};
-use crate::sync::registry::{RunRecord, RunRegistry, RunStart};
+use crate::sync::registry::{RunRegistry, RunStart};
 use crate::sync::{
     ContinuousEligibility, CursorOrigin, Lifecycle, Mode, ProjectionId, ProjectionWriterGuard,
     StopOutcome, StopReason, TerminalDisposition,
 };
-
-const CHAIN: u64 = 1;
-const MARKET: i64 = 1;
-const NOW_MS: i64 = 1_000;
-
-fn hash_at(number: u64) -> B256 {
-    B256::from(U256::from(number).to_be_bytes::<32>())
-}
-
-fn rendered(value: B256) -> String {
-    alloy::hex::encode_prefixed(value)
-}
-
-fn market(db: &Path) -> ProjectionId {
-    ProjectionId::aave_market(db, MARKET).unwrap()
-}
-
-/// The run's write handle over the fixture's own file: production's own
-/// constructor, so every window below is opened by the capability and never by
-/// this test.
-fn updater(db: &Path) -> AaveUpdaterDb<'static> {
-    AaveUpdaterDb::open(db).unwrap().0
-}
-
-fn continuous_request(now_ms: i64) -> RunStart {
-    RunStart {
-        mode: Mode::Continuous,
-        target_spec: Some("finalized".to_string()),
-        family: Some("aave".to_string()),
-        pending_action_resolved: false,
-        now_ms,
-    }
-}
 
 fn acquire<'db>(
     handle: &'db AaveUpdaterDb<'db>,
@@ -63,44 +32,7 @@ fn acquire<'db>(
     now_ms: i64,
 ) -> StartingWriter<'db> {
     let guard = ProjectionWriterGuard::acquire(db, &[market(db)]).unwrap();
-    StartingWriter::acquire(handle, registry, guard, &continuous_request(now_ms)).unwrap()
-}
-
-fn row(db: &Path) -> Connection {
-    let conn = Connection::open(db).unwrap();
-    conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-    conn
-}
-
-/// A fresh file whose market row states one forward cursor and one continuous
-/// observation, the state every acquisition below classifies.
-fn fixture(dir: &Path) -> (PathBuf, Connection) {
-    let path = dir.join("degenbot.db");
-    crate::create_new_database(&path).unwrap();
-    let conn = row(&path);
-    conn.execute(
-        "INSERT INTO aave_v3_markets \
-         (id, chain_id, name, active, last_update_block, last_update_block_hash, cursor_origin, \
-          continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms) \
-         VALUES (?1, ?2, 'market', 1, 1000, ?3, 'forward', 'eligible', 990, 900)",
-        params![
-            MARKET,
-            i64::try_from(CHAIN).unwrap(),
-            rendered(hash_at(1000))
-        ],
-    )
-    .unwrap();
-    (path, conn)
-}
-
-/// The persisted record, read through a connection the writer never opened.
-fn record(db: &Path) -> RunRecord {
-    let conn = row(db);
-    RunRegistry::new(db)
-        .unwrap()
-        .load(&conn, &market(db))
-        .unwrap()
-        .expect("a registry record")
+    StartingWriter::acquire(handle, registry, guard, &request(now_ms)).unwrap()
 }
 
 fn no_record(db: &Path) -> bool {
@@ -213,7 +145,7 @@ fn acquisition_refuses_a_backfill_request_and_a_pool_scope_without_a_record() {
         guard,
         &RunStart {
             mode: Mode::Backfill,
-            ..continuous_request(NOW_MS)
+            ..request(NOW_MS)
         },
     )
     .unwrap_err();
@@ -231,8 +163,7 @@ fn acquisition_refuses_a_backfill_request_and_a_pool_scope_without_a_record() {
 
     let pool = ProjectionId::pool_exchange(&db, 1, 1).unwrap();
     let guard = ProjectionWriterGuard::acquire(&db, &[pool]).unwrap();
-    let error = StartingWriter::acquire(&handle, &registry, guard, &continuous_request(NOW_MS))
-        .unwrap_err();
+    let error = StartingWriter::acquire(&handle, &registry, guard, &request(NOW_MS)).unwrap_err();
     assert!(
         matches!(error, SyncError::ScopeShape { .. }),
         "a pool scope is not one Aave market, got {error:?}"
@@ -249,8 +180,7 @@ fn a_rolled_back_acquisition_leaves_no_active_record() {
 
     conn.execute("DELETE FROM aave_v3_markets", []).unwrap();
     let guard = ProjectionWriterGuard::acquire(&db, &[market(&db)]).unwrap();
-    let error = StartingWriter::acquire(&handle, &registry, guard, &continuous_request(NOW_MS))
-        .unwrap_err();
+    let error = StartingWriter::acquire(&handle, &registry, guard, &request(NOW_MS)).unwrap_err();
     assert!(
         matches!(error, SyncError::Db(crate::DbError::MissingRow(_))),
         "a market with no row cannot be acquired, got {error:?}"
@@ -264,8 +194,7 @@ fn a_rolled_back_acquisition_leaves_no_active_record() {
     )
     .unwrap();
     let guard = ProjectionWriterGuard::acquire(&db, &[market(&db)]).unwrap();
-    let error = StartingWriter::acquire(&handle, &registry, guard, &continuous_request(NOW_MS))
-        .unwrap_err();
+    let error = StartingWriter::acquire(&handle, &registry, guard, &request(NOW_MS)).unwrap_err();
     assert!(
         matches!(
             error,

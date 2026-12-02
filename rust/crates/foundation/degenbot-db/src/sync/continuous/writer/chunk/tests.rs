@@ -9,8 +9,6 @@ use std::cell::Cell;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use alloy::primitives::{B256, U256};
-use degenbot_core::canonical_head::ChainAnchor;
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
@@ -18,59 +16,22 @@ use crate::aave_updater::AaveUpdaterDb;
 use crate::read_session::Observation;
 use crate::sync::backfill::{write_market_claim, ChunkCommitError};
 use crate::sync::continuous::retained::retained_evidence;
+use crate::sync::continuous::writer::test_support::{
+    anchor, chain_column, hash_at, market, record, rendered, request, row, updater, MARKET, NOW_MS,
+};
 use crate::sync::continuous::{
     BlockFrame, BranchCursor, CanonicalDeltaEncoding, CanonicalRound, CheckpointMetadata,
     CheckpointRecord, ContinuousChunkEvidence, ContinuousWriter, EvidenceError, ObservationRound,
     StartingWriter,
 };
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
-use crate::sync::registry::{RunRecord, RunRegistry, RunStart};
+use crate::sync::registry::RunRegistry;
 use crate::sync::{
-    ContinuousEligibility, CursorOrigin, Lifecycle, Mode, ProjectionId, ProjectionWriterGuard,
-    StopReason,
+    ContinuousEligibility, CursorOrigin, Lifecycle, ProjectionWriterGuard, StopReason,
 };
 use crate::DbError;
 
-const CHAIN: u64 = 1;
-const MARKET: i64 = 1;
-const NOW_MS: i64 = 1_000;
 const CURSOR: u64 = 1_000;
-
-fn hash_at(number: u64) -> B256 {
-    B256::from(U256::from(number).to_be_bytes::<32>())
-}
-
-fn rendered(value: B256) -> String {
-    alloy::hex::encode_prefixed(value)
-}
-
-fn chain_column() -> i64 {
-    i64::try_from(CHAIN).unwrap()
-}
-
-fn market(db: &Path) -> ProjectionId {
-    ProjectionId::aave_market(db, MARKET).unwrap()
-}
-
-fn updater(db: &Path) -> AaveUpdaterDb<'static> {
-    AaveUpdaterDb::open(db).unwrap().0
-}
-
-fn request(now_ms: i64) -> RunStart {
-    RunStart {
-        mode: Mode::Continuous,
-        target_spec: Some("finalized".to_string()),
-        family: Some("aave".to_string()),
-        pending_action_resolved: false,
-        now_ms,
-    }
-}
-
-fn row(db: &Path) -> Connection {
-    let conn = Connection::open(db).unwrap();
-    conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-    conn
-}
 
 /// A fresh file whose market states one continuous claim: the numeric/hash mirror
 /// and the branch cursor agree exactly, which is the state the conversion proves.
@@ -142,10 +103,6 @@ fn follow(writer: &mut ContinuousWriter<'_>) {
     assert_eq!(writer.driver().lifecycle(), Lifecycle::Following);
 }
 
-fn anchor(number: u64) -> ChainAnchor {
-    ChainAnchor::new(CHAIN, number, hash_at(number), hash_at(number - 1)).unwrap()
-}
-
 fn frame(number: u64) -> BlockFrame {
     BlockFrame::new(MARKET, anchor(number)).unwrap()
 }
@@ -176,15 +133,6 @@ fn evidence(
     deltas: Vec<CanonicalDeltaEncoding>,
 ) -> ContinuousChunkEvidence {
     ContinuousChunkEvidence::new(cursor, frame, deltas, None, observed()).unwrap()
-}
-
-fn record(db: &Path) -> RunRecord {
-    let conn = row(db);
-    RunRegistry::new(db)
-        .unwrap()
-        .load(&conn, &market(db))
-        .unwrap()
-        .expect("a registry record")
 }
 
 fn digest(conn: &Connection, query: &str) -> String {

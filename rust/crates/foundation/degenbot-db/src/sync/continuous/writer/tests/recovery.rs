@@ -1,4 +1,4 @@
-#![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![expect(clippy::unwrap_used, clippy::panic)]
 
 //! Acceptance for the fenced atomic recovery writer.
 //!
@@ -9,13 +9,17 @@
 //! each one is judged by the rows that must not move and the writer that must
 //! still hold its old branch.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use alloy::primitives::{B256, U256};
 use degenbot_core::canonical_head::ChainAnchor;
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
+use super::super::test_support::{
+    anchor, hash_at, height, market, record, rendered, request, row, seed_children, updater, CHAIN,
+    MARKET,
+};
 use crate::aave_updater::AaveUpdaterDb;
 use crate::read_session::Observation;
 use crate::sync::continuous::checkpoint::{capture_market_checkpoint, MarketCheckpointSnapshot};
@@ -27,33 +31,15 @@ use crate::sync::continuous::{
     RetainedAnchor, SegmentError, StartingWriter, StartupObservation, StartupOutcome,
     AAVE_MARKET_CHECKPOINT_VERSION,
 };
-use crate::sync::registry::{RunRecord, RunRegistry, RunStart};
-use crate::sync::{CursorOrigin, Lifecycle, Mode, ProjectionId, ProjectionWriterGuard};
+use crate::sync::registry::RunRegistry;
+use crate::sync::{CursorOrigin, Lifecycle, ProjectionWriterGuard};
 
-const CHAIN: u64 = 1;
-const MARKET: i64 = 1;
 const OTHER: i64 = 2;
 const NOW_MS: i64 = 1_000;
 const OBSERVED_MS: i64 = 900;
 
-fn hash_at(number: u64) -> B256 {
-    B256::from(U256::from(number).to_be_bytes::<32>())
-}
-
 fn segment_hash(number: u64) -> B256 {
     B256::from(U256::from(10_000 + number).to_be_bytes::<32>())
-}
-
-fn rendered(value: B256) -> String {
-    alloy::hex::encode_prefixed(value)
-}
-
-fn height(number: u64) -> i64 {
-    i64::try_from(number).unwrap()
-}
-
-fn anchor(number: u64) -> ChainAnchor {
-    ChainAnchor::new(CHAIN, number, hash_at(number), hash_at(number - 1)).unwrap()
 }
 
 fn segment_from(start: u64, end: u64) -> CanonicalSegment {
@@ -67,49 +53,6 @@ fn segment_from(start: u64, end: u64) -> CanonicalSegment {
         anchors.push(ChainAnchor::new(CHAIN, number, segment_hash(number), parent).unwrap());
     }
     CanonicalSegment::new(anchors).unwrap()
-}
-
-fn market(db: &Path) -> ProjectionId {
-    ProjectionId::aave_market(db, MARKET).unwrap()
-}
-
-fn updater(db: &Path) -> AaveUpdaterDb<'static> {
-    AaveUpdaterDb::open(db).unwrap().0
-}
-
-fn request() -> RunStart {
-    RunStart {
-        mode: Mode::Continuous,
-        target_spec: Some("finalized".to_string()),
-        family: Some("aave".to_string()),
-        pending_action_resolved: false,
-        now_ms: NOW_MS,
-    }
-}
-
-fn row(db: &Path) -> Connection {
-    let conn = Connection::open(db).unwrap();
-    conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
-    conn
-}
-
-fn seed_children(conn: &Connection) {
-    conn.execute_batch(
-        "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES \
-           (1, 1, '0x0000000000000000000000000000000000000001', 'Wrapped Ether', 'WETH', 18), \
-           (2, 1, '0x0000000000000000000000000000000000000002', 'Aave WETH', 'aWETH', 18), \
-           (3, 1, '0x0000000000000000000000000000000000000003', 'Debt WETH', 'variableDebtWETH', 18); \
-         INSERT INTO aave_v3_assets (id, market_id, underlying_asset_id, a_token_id, a_token_revision, \
-           v_token_id, v_token_revision, e_mode_category_id, price_source, last_update_block, \
-           liquidity_index, liquidity_rate, borrow_index, borrow_rate) VALUES \
-           (1, 1, 1, 2, 1, 3, 1, NULL, NULL, NULL, '1000', '1', '1000', '2'); \
-         INSERT INTO aave_v3_users (id, market_id, address, e_mode, gho_discount, stk_aave_balance, \
-           isolation_mode_collateral_asset_id, isolation_mode_debt) VALUES \
-           (1, 1, '0x00000000000000000000000000000000000000a1', 0, 0, NULL, NULL, '0'); \
-         INSERT INTO aave_v3_collateral_positions (id, user_id, asset_id, balance, last_index) \
-           VALUES (1, 1, 1, '5', '7');",
-    )
-    .unwrap();
 }
 
 fn seed_other_market(conn: &Connection) {
@@ -298,7 +241,7 @@ fn started<'db>(
 ) -> ContinuousWriter<'db> {
     let registry = RunRegistry::new(&fixture.path).unwrap();
     let guard = ProjectionWriterGuard::acquire(&fixture.path, &[market(&fixture.path)]).unwrap();
-    let starting = StartingWriter::acquire(handle, &registry, guard, &request()).unwrap();
+    let starting = StartingWriter::acquire(handle, &registry, guard, &request(NOW_MS)).unwrap();
     let startup = StartupObservation::new(
         fixture.observation(finalized),
         anchor(finalized),
@@ -375,15 +318,6 @@ fn state(conn: &Connection) -> Vec<(String, Vec<String>)> {
         .iter()
         .map(|table| ((*table).to_string(), dump(conn, table)))
         .collect()
-}
-
-fn record(db: &Path) -> RunRecord {
-    let conn = row(db);
-    RunRegistry::new(db)
-        .unwrap()
-        .load(&conn, &market(db))
-        .unwrap()
-        .expect("a registry record")
 }
 
 fn coverage(fixture: &Fixture) -> bool {

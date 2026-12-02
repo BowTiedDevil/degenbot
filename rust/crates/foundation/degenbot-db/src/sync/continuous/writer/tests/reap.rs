@@ -4,12 +4,16 @@
 
 #![expect(clippy::unwrap_used)]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
-use super::{acquire, fixture, hash_at, record, rendered, row, updater, NOW_MS};
+use super::super::test_support::{
+    branch_fixture, hash_at, record, rendered, row, updater, BASELINE, BRANCH, CHECKPOINT, MARKET,
+    NOW_MS,
+};
+use super::acquire;
 use crate::read_session::Observation;
 use crate::sync::continuous::retained::retained_evidence;
 use crate::sync::continuous::{
@@ -19,79 +23,6 @@ use crate::sync::error::{ChunkRefusal, SyncError};
 use crate::sync::registry::RunRegistry;
 use crate::sync::{Lifecycle, StopReason};
 use crate::DbError;
-
-const MARKET: i64 = 1;
-const BRANCH: u64 = 1_003;
-const BASELINE: u64 = 1_000;
-const CHECKPOINT: u64 = 1_002;
-
-/// The fixture's market moved to one continuous branch at [`BRANCH`]: a baseline
-/// checkpoint at [`BASELINE`], a checkpoint at [`CHECKPOINT`], a linked frame for
-/// every height through the branch, and one delta per frame.
-fn branch_fixture(dir: &Path) -> (PathBuf, Connection) {
-    let (path, conn) = fixture(dir);
-    conn.execute(
-        "UPDATE aave_v3_markets SET last_update_block = ?2, last_update_block_hash = ?3, \
-         cursor_origin = 'continuous' WHERE id = ?1",
-        params![
-            MARKET,
-            i64::try_from(BRANCH).unwrap(),
-            rendered(hash_at(BRANCH))
-        ],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO aave_v3_continuous_cursor (market_id, block_number, block_hash) \
-         VALUES (?1, ?2, ?3)",
-        params![
-            MARKET,
-            i64::try_from(BRANCH).unwrap(),
-            rendered(hash_at(BRANCH))
-        ],
-    )
-    .unwrap();
-    for height in BASELINE + 1..=BRANCH {
-        conn.execute(
-            "INSERT INTO aave_v3_continuous_frames \
-             (market_id, block_number, block_hash, parent_block_number, parent_block_hash) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![
-                MARKET,
-                i64::try_from(height).unwrap(),
-                rendered(hash_at(height)),
-                i64::try_from(height - 1).unwrap(),
-                rendered(hash_at(height - 1))
-            ],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO aave_v3_continuous_deltas \
-             (market_id, frame_hash, delta_sequence, encoding_version, delta_encoding) \
-             VALUES (?1, ?2, 0, 'v1', ?3)",
-            params![
-                MARKET,
-                rendered(hash_at(height)),
-                format!("delta payload {height}")
-            ],
-        )
-        .unwrap();
-    }
-    for height in [BASELINE, CHECKPOINT] {
-        conn.execute(
-            "INSERT INTO aave_v3_continuous_checkpoints \
-             (market_id, block_number, block_hash, encoding_version, checkpoint_payload) \
-             VALUES (?1, ?2, ?3, 'v1', ?4)",
-            params![
-                MARKET,
-                i64::try_from(height).unwrap(),
-                rendered(hash_at(height)),
-                format!("checkpoint payload {height}")
-            ],
-        )
-        .unwrap();
-    }
-    (path, conn)
-}
 
 fn continuous_writer<'db>(
     handle: &'db crate::aave_updater::AaveUpdaterDb<'db>,
