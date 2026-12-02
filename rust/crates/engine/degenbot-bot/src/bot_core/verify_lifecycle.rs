@@ -3,10 +3,15 @@
 //!
 //! `quarantine → seed verify → drain + pin → post-drain verify → live` is one
 //! machine ([`crate::bot_core::run_verify_lifecycle`]) over one [`PoolLookup`],
-//! and the *policy* around entering it — the at-most-once claim, the durable
-//! verified-pool fact, and the bounded retry of transient failures — is the
-//! capability's, not the session driver's. It is not a pump property: a
-//! process that never subscribes still verifies pools.
+//! and the *policy* around entering it — the at-most-once claim, the
+//! verify-duty decision, the durable verified-pool fact, and the bounded retry
+//! of transient failures — is the capability's, not the session driver's. It is
+//! not a pump property: a process that never subscribes still verifies pools.
+//!
+//! The duty decision is the ONE answer to "does this call owe work": only a
+//! durable `Verified` fact over an entry that is already `Live` may skip, so a
+//! registered entry that is not `Live` is verified again — ADR-022's tripwire
+//! that a `Tracked` pool is always verified.
 //!
 //! So the provider, the `StateView` address, and the retry policy are
 //! CONSTRUCTION values (one [`VerifyLifecycleConfig`], installed once), and the
@@ -26,7 +31,7 @@ use degenbot_core::{diag, op_warn};
 use degenbot_rpc::provider::AlloyProvider;
 use degenbot_substrate::state_lock::LockSite;
 use degenbot_substrate::state_lock::StateLock;
-use degenbot_substrate::{BotState, PoolLookup};
+use degenbot_substrate::{BotState, PoolLookup, RegistrationLifecycle, V3PoolState, V4PoolState};
 
 use super::registration_ledger::{PreBuildIdentity, RefusalKind, RegistrationLedgerHandle};
 use super::registration_lifecycle::LifecycleOutcome;
@@ -57,6 +62,42 @@ impl Default for VerifyLifecycleConfig {
             retry: RetryPolicy::verification_default(),
         }
     }
+}
+
+/// What one call owes the pool it names.
+///
+/// The ONE verify-duty decision. The registered entry's own lifecycle and the
+/// durable pool standing answer together; neither is an authority alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VerifyDuty {
+    /// The key names no registered pool: nothing to verify and nothing to
+    /// promote, so no fact is recorded and a later registration still owes it.
+    NotOwed,
+    /// A `Live` entry whose lifecycle already completed: the durable fact
+    /// excuses the work that entry already paid for.
+    AlreadyVerified,
+    /// A registered entry that is not `Live`, or a `Live` one with no durable
+    /// fact yet: the verification is owed, whatever an earlier registration
+    /// settled.
+    Owed,
+}
+
+/// The registered entry's own registration lifecycle, or `None` when the key
+/// names no registered concentrated-liquidity pool.
+///
+/// The lifecycle field lives on the family state, so the registry's typed slice
+/// lens is the read: this is the ONE family mention, and it exists only because
+/// the decision needs the entry's phase rather than its coverage.
+fn registered_lifecycle(state: &BotState, key: PoolLookup) -> Option<RegistrationLifecycle> {
+    let pool_id = key.resolve(state)?;
+    state
+        .pool_slice::<V3PoolState>(pool_id)
+        .map(|pool| pool.registration_lifecycle)
+        .or_else(|| {
+            state
+                .pool_slice::<V4PoolState>(pool_id)
+                .map(|pool| pool.registration_lifecycle)
+        })
 }
 
 /// The one owner of the verify lifecycle's policy: the claim window, the
@@ -113,6 +154,9 @@ impl VerifyLifecycle {
     }
 
     /// Whether this pool's verify lifecycle already COMPLETED.
+    ///
+    /// A witness, never a skip authority: whether work is owed is
+    /// [`Self::run`]'s duty decision, taken from the registered entry.
     #[must_use]
     pub fn is_verified(&self, key: &PreBuildIdentity) -> bool {
         self.verifications.is_verified(key)
@@ -130,14 +174,15 @@ impl VerifyLifecycle {
         self.verifications.verified_pool_count()
     }
 
-    /// Run one pool's verify lifecycle: at most once per live claim window,
-    /// never again once completed, under the configured bounded retry.
+    /// Run one pool's verify lifecycle: at most once per live claim window, and
+    /// only while the pool owes it, under the configured bounded retry.
     ///
     /// The claim is keyed by the same identity the registration ledger memos on
     /// ([`PreBuildIdentity`]), so an admission ledger and this claim table share
-    /// one fact instead of three private string formats. An unregistered pool is
-    /// a no-op that verified nothing and records nothing — a later registration
-    /// of that pool still needs the verify it is owed.
+    /// one fact instead of three private string formats. Whether this call owes
+    /// any work is [`Self::verify_duty`]'s answer, and THAT (never the durable
+    /// standing alone) is what decides a skip — see [`VerifyDuty`] for the
+    /// precedence.
     ///
     /// The retry runs INSIDE the claim window: concurrent callers share one
     /// attempt sequence and its final outcome, and a failed sequence releases
@@ -146,8 +191,9 @@ impl VerifyLifecycle {
     /// # Returns
     ///
     /// [`LifecycleOutcome::Completed`] when the lifecycle finished (a verified
-    /// `Tracked` pool, or a `Sparse` pool that owed no verification — the only
-    /// outcome that records the durable verified-pool fact),
+    /// `Tracked` pool, a `Sparse` pool that owed no verification, or a
+    /// `Verified` fact over an entry that is already `Live` — the only outcomes
+    /// that settle the durable verified-pool fact),
     /// [`LifecycleOutcome::Deferred`] when the post-drain pin was incomplete (the
     /// pool is parked with its verification still owed), or
     /// [`LifecycleOutcome::NotOwed`] when the key names no registered pool.
@@ -164,18 +210,10 @@ impl VerifyLifecycle {
         snapshot_block: Option<u64>,
     ) -> Result<LifecycleOutcome, RefusalKind> {
         let claim_key = claim_key(key);
-        if self.verifications.is_verified(&claim_key) {
-            return Ok(LifecycleOutcome::Completed);
-        }
-        // An unregistered pool is a no-op that verified nothing: `NotOwed`, so
-        // no fact is recorded — otherwise the verify the pool owes once it IS
-        // registered would be skipped.
-        let registered = {
-            let state = self.core.read_at(LockSite::Registration);
-            key.coverage(&state).is_some()
-        };
-        if !registered {
-            return Ok(LifecycleOutcome::NotOwed);
+        match self.verify_duty(key, &claim_key) {
+            VerifyDuty::NotOwed => return Ok(LifecycleOutcome::NotOwed),
+            VerifyDuty::AlreadyVerified => return Ok(LifecycleOutcome::Completed),
+            VerifyDuty::Owed => {}
         }
         let config = self.config.lock().clone();
         self.verifications
@@ -223,6 +261,29 @@ impl VerifyLifecycle {
                 result
             })
             .await
+    }
+
+    /// The ONE verify-duty decision.
+    ///
+    /// Registration generations, not the durable standing alone, decide the
+    /// work: a `Verified` fact excuses a pool only while its registered entry is
+    /// already `Live`, so a quarantined (or verification-deferred) replacement
+    /// entry is verified again (ADR-022's state tripwire: a Tracked pool is
+    /// always verified). An absent entry answers `NotOwed` even when the
+    /// standing outlives it — unregistering a pool retracts no fact, and a fact
+    /// alone is never a registration.
+    fn verify_duty(&self, key: PoolLookup, claim_key: &PreBuildIdentity) -> VerifyDuty {
+        let registered = {
+            let state = self.core.read_at(LockSite::Registration);
+            registered_lifecycle(&state, key)
+        };
+        match registered {
+            None => VerifyDuty::NotOwed,
+            Some(RegistrationLifecycle::Live) if self.verifications.is_verified(claim_key) => {
+                VerifyDuty::AlreadyVerified
+            }
+            Some(_) => VerifyDuty::Owed,
+        }
     }
 
     /// Script the next attempt outcomes: each attempt pops one entry, and an
@@ -286,7 +347,8 @@ mod tests {
     };
     use alloy::primitives::{U128, U256};
     use degenbot_pools::{
-        PoolTickCoverage, RegisterV3PoolParams, RegisterV4PoolParams, TickInfo, V4PoolKey,
+        PoolTickCoverage, RegisterV3PoolParams, RegisterV4PoolParams, RegistrationLifecycle,
+        TickInfo, V4PoolKey,
     };
     use hashbrown::HashMap;
 
@@ -302,6 +364,47 @@ mod tests {
             },
             RegistrationLedgerHandle::new(),
         )
+    }
+
+    /// A lifecycle whose provider answers nothing: an empty tick map verifies
+    /// with no on-chain read, so a Tracked registration can run the whole
+    /// ladder offline.
+    fn lifecycle_with_mock_provider() -> VerifyLifecycle {
+        lifecycle_with_attempts(3)
+    }
+
+    /// [`Self::lifecycle_with_mock_provider`] bounded to `max_attempts`
+    /// attempts, so a scripted attempt is the only one a call can spend.
+    fn lifecycle_with_attempts(max_attempts: u32) -> VerifyLifecycle {
+        VerifyLifecycle::new(
+            Arc::new(StateLock::new(BotState::new())),
+            VerifyLifecycleConfig {
+                provider: Some(mock_provider()),
+                state_view: None,
+                retry: policy(max_attempts),
+            },
+            RegistrationLedgerHandle::new(),
+        )
+    }
+
+    fn mock_provider() -> AlloyProvider {
+        use alloy::network::Ethereum as NetEth;
+        use alloy::providers::{Provider, ProviderBuilder};
+        use alloy::rpc::client::ClientBuilder;
+        use alloy::transports::mock::{Asserter, MockTransport};
+
+        let client = ClientBuilder::default().transport(MockTransport::new(Asserter::new()), true);
+        let dyn_provider = ProviderBuilder::new().connect_client(client).erased();
+        AlloyProvider::from_provider(Arc::new(dyn_provider) as Arc<dyn Provider<NetEth>>)
+    }
+
+    /// The registered entry's own registration lifecycle (what the verify-duty
+    /// decision reads).
+    fn entry_lifecycle(
+        core: &StateLock<BotState>,
+        key: PoolLookup,
+    ) -> Option<RegistrationLifecycle> {
+        registered_lifecycle(&core.read_at(LockSite::Registration), key)
     }
 
     fn policy(max_attempts: u32) -> RetryPolicy {
@@ -333,7 +436,8 @@ mod tests {
         )
     }
 
-    /// Register a V3 pool at `address` with `coverage`.
+    /// Register a V3 pool at `address` with `coverage`; a Tracked pool starts
+    /// with one initialized tick.
     fn register_v3(
         core: &StateLock<BotState>,
         address: Address,
@@ -350,6 +454,16 @@ mod tests {
                 },
             );
         }
+        register_v3_with(core, address, coverage, tick_data)
+    }
+
+    /// Register a V3 pool at `address` with `coverage` and `tick_data`.
+    fn register_v3_with(
+        core: &StateLock<BotState>,
+        address: Address,
+        coverage: PoolTickCoverage,
+        tick_data: HashMap<i32, TickInfo>,
+    ) -> u64 {
         core.write_at(LockSite::Registration)
             .register_v3_pool(&RegisterV3PoolParams {
                 address,
@@ -421,31 +535,169 @@ mod tests {
         );
     }
 
-    /// A completed lifecycle is a pool fact: a second run of the same identity
-    /// spends no work, even if the pool's coverage changed to one that would
-    /// verify (and fail) on its own.
+    /// Preservation: a durable `Verified` fact over an entry that is already
+    /// `Live` is the one skip. The second run answers `Completed` without
+    /// consuming a scripted attempt, so no work was spent.
     #[tokio::test]
-    async fn a_completed_lifecycle_is_a_pool_fact_so_a_second_run_spends_nothing() {
+    async fn a_verified_live_pool_answers_completed_without_work() {
         let lifecycle = lifecycle();
         let address = Address::from([0x12u8; 20]);
+        let key = PoolLookup::from_address(address);
         register_v3(&lifecycle.core, address, PoolTickCoverage::Sparse);
         lifecycle
-            .run(PoolLookup::from_address(address), Some(SNAPSHOT))
+            .run(key, Some(SNAPSHOT))
+            .await
+            .expect("first lifecycle");
+        assert_eq!(
+            entry_lifecycle(&lifecycle.core, key),
+            Some(RegistrationLifecycle::Live)
+        );
+
+        lifecycle.script_attempts_for_test(vec![Err(transient())]);
+        let outcome = lifecycle
+            .run(key, Some(SNAPSHOT))
+            .await
+            .expect("a verified Live pool is not re-verified");
+        assert_eq!(outcome, LifecycleOutcome::Completed);
+        assert_eq!(
+            lifecycle.remaining_script_for_test(),
+            1,
+            "the skip spent no attempt"
+        );
+        assert_eq!(lifecycle.verified_pool_count(), 1);
+    }
+
+    /// The duty precedence: a durable `Verified` standing never short-circuits a
+    /// registered entry that is not `Live`. The replacement entry owes its
+    /// verification, so the attempt runs (the scripted failure is returned) and
+    /// no new fact is recorded by it.
+    #[tokio::test]
+    async fn a_verified_standing_never_short_circuits_a_non_live_entry() {
+        let lifecycle = lifecycle_with_attempts(1);
+        let address = Address::from([0x1cu8; 20]);
+        let key = PoolLookup::from_address(address);
+        let identity = PreBuildIdentity::Address(address);
+        register_v3(&lifecycle.core, address, PoolTickCoverage::Sparse);
+        lifecycle
+            .run(key, Some(SNAPSHOT))
             .await
             .expect("first lifecycle");
 
-        // Swap the verified Sparse pool for a Tracked one at the same address:
-        // a re-run would reach the verify step and fail for lack of a provider.
         lifecycle
             .core
             .write_at(LockSite::Registration)
-            .unregister_pool(PoolLookup::from_address(address));
+            .unregister_pool(key);
         register_v3(&lifecycle.core, address, PoolTickCoverage::Tracked);
+        assert_eq!(
+            lifecycle.verify_duty(key, &identity),
+            VerifyDuty::Owed,
+            "a quarantined replacement entry always owes its verification"
+        );
+
+        lifecycle.script_attempts_for_test(vec![Err(transient())]);
+        let err = lifecycle
+            .run(key, Some(SNAPSHOT))
+            .await
+            .expect_err("the owed verification ran and failed");
+        assert_eq!(err, transient());
+        assert_eq!(
+            lifecycle.remaining_script_for_test(),
+            0,
+            "the attempt proves the lifecycle body ran"
+        );
+    }
+
+    /// Precedence, stated: an absent entry answers `NotOwed` even while a
+    /// durable `Verified` standing outlives it. Nothing is registered, so
+    /// nothing is verified and nothing is recorded.
+    #[tokio::test]
+    async fn verified_with_absent_entry_answers_not_owed() {
+        let lifecycle = lifecycle();
+        let address = Address::from([0x1du8; 20]);
+        let key = PoolLookup::from_address(address);
+        let identity = PreBuildIdentity::Address(address);
+        register_v3(&lifecycle.core, address, PoolTickCoverage::Sparse);
+        lifecycle
+            .run(key, Some(SNAPSHOT))
+            .await
+            .expect("first lifecycle");
+        assert!(lifecycle.is_verified(&identity));
 
         lifecycle
-            .run(PoolLookup::from_address(address), Some(SNAPSHOT))
+            .core
+            .write_at(LockSite::Registration)
+            .unregister_pool(key);
+        assert_eq!(lifecycle.verify_duty(key, &identity), VerifyDuty::NotOwed);
+
+        lifecycle.script_attempts_for_test(vec![Err(transient())]);
+        let outcome = lifecycle
+            .run(key, Some(SNAPSHOT))
             .await
-            .expect("a verified pool is not re-verified");
+            .expect("an absent entry is a no-op, not a refusal");
+        assert_eq!(outcome, LifecycleOutcome::NotOwed);
+        assert_eq!(
+            lifecycle.remaining_script_for_test(),
+            1,
+            "an absent entry spends no attempt"
+        );
+        assert_eq!(
+            lifecycle.verified_pool_count(),
+            1,
+            "the standing survives the unregistration; it is not a new fact"
+        );
+    }
+
+    /// ADR-022's state tripwire: a Tracked pool is always verified. A durable
+    /// `Verified` standing excuses work only for the entry that earned it, so a
+    /// re-registration of the same key — a fresh quarantined entry — owes its
+    /// verification and must be promoted by it.
+    #[tokio::test]
+    async fn re_registered_tracked_pool_after_unregister_is_verified_again() {
+        let lifecycle = lifecycle_with_mock_provider();
+        let address = Address::from([0x1bu8; 20]);
+        let key = PoolLookup::from_address(address);
+        register_v3(&lifecycle.core, address, PoolTickCoverage::Sparse);
+        lifecycle
+            .run(key, Some(SNAPSHOT))
+            .await
+            .expect("a sparse pool owes no verification work");
+        assert_eq!(
+            entry_lifecycle(&lifecycle.core, key),
+            Some(RegistrationLifecycle::Live)
+        );
+        assert!(lifecycle.is_verified(&PreBuildIdentity::Address(address)));
+
+        lifecycle
+            .core
+            .write_at(LockSite::Registration)
+            .unregister_pool(key);
+        assert!(
+            lifecycle.is_verified(&PreBuildIdentity::Address(address)),
+            "unregistering a pool does not retract its durable standing"
+        );
+
+        register_v3_with(
+            &lifecycle.core,
+            address,
+            PoolTickCoverage::Tracked,
+            HashMap::new(),
+        );
+        assert_eq!(
+            entry_lifecycle(&lifecycle.core, key),
+            Some(RegistrationLifecycle::Quarantined),
+            "a fresh Tracked entry is quarantined and owes its verification"
+        );
+
+        let outcome = lifecycle
+            .run(key, Some(SNAPSHOT))
+            .await
+            .expect("the re-registered tracked pool owes a verification");
+        assert_eq!(outcome, LifecycleOutcome::Completed);
+        assert_eq!(
+            entry_lifecycle(&lifecycle.core, key),
+            Some(RegistrationLifecycle::Live),
+            "the verification ran and promoted the replacement entry"
+        );
         assert_eq!(lifecycle.verified_pool_count(), 1);
     }
 

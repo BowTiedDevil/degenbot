@@ -258,12 +258,17 @@ impl<T: Clone + Send + Sync + 'static, E: Clone + Send + Sync + 'static> VerifyC
 ///
 /// The claim alone dedups callers that overlap in time, then releases its
 /// window on settlement — by design, so a failure stays retriable and a
-/// cancelled leader cannot strand a peer. A registration path can therefore
-/// reach the same pool's lifecycle again in a later window. This owner is what
-/// makes that a no-op once a lifecycle has COMPLETED, without teaching the
-/// claim table to hold a settled success: a success settles the pool's
+/// cancelled leader cannot strand a peer. This owner records the completed
+/// lifecycle as a durable fact without teaching the claim table to hold a
+/// settled success: a success settles the pool's
 /// [`PoolStanding::Verified`](crate::bot_core::PoolStanding) in the shared
 /// store, a failure or an abandoned window settles nothing.
+///
+/// The fact is EVIDENCE, not a skip authority: whether a call owes work is the
+/// verify lifecycle's decision, because a fact outlives the registration entry
+/// that earned it. `unregister_pool` retracts no standing, so a later
+/// registration of the same identity creates a fresh entry whose verification
+/// is still owed.
 ///
 /// The key is the caller's typed pool identity, whose wire form names the claim
 /// window. A fact is key-scoped, never address-scoped, so two families at one
@@ -317,15 +322,19 @@ impl<E: Clone + Send + Sync + 'static> PoolVerifications<E> {
         )
     }
 
-    /// Run `run` for `key` at most once per live claim window, and never once
-    /// the pool's lifecycle has completed.
+    /// Run `run` for `key` at most once per live claim window, recording the
+    /// durable fact a completed lifecycle earns.
     ///
-    /// A verified pool returns `Ok` without invoking `run`. Otherwise the run
-    /// enters [`VerifyClaims`]: concurrent callers share the leader's run and
-    /// its outcome, and a failed or abandoned window is released so a later
-    /// caller retries. Only an outcome that
+    /// The run enters [`VerifyClaims`]: concurrent callers share the leader's
+    /// run and its outcome, and a failed or abandoned window is released so a
+    /// later caller retries. Only an outcome that
     /// [`records_verified_fact`](LifecycleOutcome::records_verified_fact) — a
-    /// `Completed` lifecycle — records the durable fact.
+    /// `Completed` lifecycle — records the durable fact, and recording it again
+    /// is idempotent.
+    ///
+    /// This owner never decides that verification is unnecessary: whether a
+    /// call owes any work is the lifecycle's verify-duty decision, since the
+    /// standing outlives the registration entry it was earned on.
     ///
     /// # Errors
     ///
@@ -340,9 +349,6 @@ impl<E: Clone + Send + Sync + 'static> PoolVerifications<E> {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<LifecycleOutcome, E>>,
     {
-        if self.is_verified(key) {
-            return Ok(LifecycleOutcome::Completed);
-        }
         let outcome = self.claims.run_exclusive(&key.to_string(), run).await;
         // The lifecycle outcome decides alone (`records_verified_fact`): a
         // deferred drain and an unverified no-op both still owe their
@@ -618,10 +624,12 @@ mod tests {
     // ── PoolVerifications: the durable verified-pool fact ────────
 
     /// The registration entry the driver holds: a completed lifecycle records
-    /// a pool fact and a later caller for the same identity does NOT re-run
-    /// the work, while the live window is still released.
+    /// the shared pool fact, and recording it again is idempotent — one standing,
+    /// no retraction, no duplicate. The claims owner runs whatever work it is
+    /// given: whether a call owes verification is the lifecycle's duty decision,
+    /// because the fact outlives the registration entry that earned it.
     #[tokio::test]
-    async fn pool_verifications_skip_a_completed_lifecycle() {
+    async fn pool_verifications_records_a_completed_lifecycle_idempotently() {
         let verifications =
             PoolVerifications::<FakeVerifyError>::new(RegistrationLedgerHandle::new());
         let runs = Arc::new(AtomicUsize::new(0));
@@ -648,12 +656,18 @@ mod tests {
                 }
             })
             .await;
+        assert_eq!(second, Ok(LifecycleOutcome::Completed));
         assert_eq!(
-            second,
-            Ok(LifecycleOutcome::Completed),
-            "a verified pool answers Completed without re-running"
+            runs.load(Ordering::SeqCst),
+            2,
+            "the claims owner never decides that a pool owes nothing"
         );
-        assert_eq!(runs.load(Ordering::SeqCst), 1, "no re-run after success");
+        assert_eq!(
+            verifications.verified_pool_count(),
+            1,
+            "re-recording the same fact settles one standing"
+        );
+        assert!(verifications.is_verified(&v3_key(0xab)));
         assert_eq!(verifications.live_claim_count(), 0);
     }
 
@@ -940,8 +954,8 @@ mod tests {
         );
         assert_eq!(ledgers.with(|ledger| ledger.verified_pool_count()), 1);
 
-        // The retraction is what makes the fact durable: a later call spends no
-        // work instead of repeating the lifecycle forever.
+        // A later completion re-records the same fact: the standing survives
+        // and the retraction it already made stands.
         verifications
             .run_exclusive(&key, || {
                 let runs = Arc::clone(&runs);
@@ -954,8 +968,14 @@ mod tests {
             .unwrap();
         assert_eq!(
             runs.load(Ordering::SeqCst),
-            1,
-            "the verified fact stops the re-run"
+            2,
+            "the claims owner runs the work it is handed"
         );
+        assert!(ledgers.with(|ledger| ledger.pool_verified(&key)));
+        assert!(
+            ledgers.with(|ledger| ledger.unregistrable_record(Some(&key)).is_none()),
+            "the once-retracted refusal does not come back"
+        );
+        assert_eq!(ledgers.with(|ledger| ledger.verified_pool_count()), 1);
     }
 }
