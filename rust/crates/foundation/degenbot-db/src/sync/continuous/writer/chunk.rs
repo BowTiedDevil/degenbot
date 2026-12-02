@@ -455,8 +455,9 @@ impl ContinuousCommittedChunk {
 /// The two arms are the run's whole progress vocabulary: a candidate either
 /// commits its evidence and both cursors, or it crosses the run's evidence
 /// policy and leaves nothing behind. The capped arm is not a failure — the
-/// caller records the pressure as `Paused` and retries the same block under a
-/// fresh observation — so no refusal is expressed as a run error.
+/// writer has already recorded the run's `Paused` status, with the measurement
+/// it took once the candidate was gone, and the caller retries the same block
+/// under a fresh observation — so no refusal is expressed as a run error.
 #[expect(
     clippy::large_enum_variant,
     reason = "the committed arm is the run's steady path: boxing it would allocate on every \
@@ -474,9 +475,11 @@ pub enum ContinuousChunkOutcome<T> {
         output: T,
     },
     /// The candidate's projected post-reaper retained storage crossed the run's
-    /// byte bound, so the whole candidate rolled back: no relational row, frame,
-    /// delta, checkpoint, cursor, mirror, or status moved.
-    Capped(CapPressure),
+    /// byte bound, so the whole candidate rolled back and the writer recorded the
+    /// `Paused` that rollback obligates before this outcome returned: no
+    /// relational row, frame, delta, checkpoint, cursor, or numeric mirror moved,
+    /// and the pressure carries the retained evidence the run measured itself.
+    Capped(EvidencePressure),
 }
 
 impl<T> ContinuousChunkOutcome<T> {
@@ -490,9 +493,9 @@ impl<T> ContinuousChunkOutcome<T> {
         }
     }
 
-    /// The pressure a capped candidate reported, or `None` for a commit.
+    /// The measured pressure a capped candidate recorded, or `None` for a commit.
     #[must_use]
-    pub fn pressure(&self) -> Option<CapPressure> {
+    pub fn pressure(&self) -> Option<EvidencePressure> {
         match self {
             Self::Committed { .. } => None,
             Self::Capped(pressure) => Some(*pressure),
@@ -621,8 +624,10 @@ impl ContinuousChunkTx<'_, '_> {
     /// The outcome is the commit's own: [`ContinuousChunkOutcome::Committed`] for
     /// the block that committed, or [`ContinuousChunkOutcome::Capped`] when the
     /// candidate's projected post-reaper evidence crossed the run's byte bound, in
-    /// which case the whole candidate rolled back and the caller records the
-    /// pressure instead.
+    /// which case the whole candidate rolled back and the writer recorded the run's
+    /// `Paused` status in a transaction of its own before answering. A pause the
+    /// database, the fence, or the registry refuses is this commit's failure, never
+    /// a capped outcome.
     ///
     /// # Errors
     ///
@@ -777,17 +782,20 @@ impl ContinuousChunkTx<'_, '_> {
         let retained = bound_evidence(&transaction, market_id, finalized)
             .map_err(BackfillCommitError::Sync)?;
         if !limits.admits_evidence_bytes(retained.bytes()) {
+            let pressure = CapPressure::evidence_bytes(retained.bytes(), limits, observation);
             // Dropping the transaction rolls the whole candidate back: the apply's
             // relational rows, the frame, its deltas, the checkpoint, both
-            // cursors, the numeric mirror, and the prune above. The run records
-            // the pressure in a transaction of its own.
+            // cursors, the numeric mirror, and the prune above. The writer then
+            // records the pause in its own transaction and owns that write's
+            // error, so a capped commit returns only once the run is paused.
             drop(transaction);
             drop(conn);
-            return Ok(ContinuousChunkOutcome::Capped(CapPressure::evidence_bytes(
-                retained.bytes(),
-                limits,
-                observation,
-            )));
+            let (paused, measured) = writer
+                .inner
+                .pause_record(pressure, now_ms)
+                .map_err(BackfillCommitError::Sync)?;
+            writer.inner.driver = paused;
+            return Ok(ContinuousChunkOutcome::Capped(measured));
         }
         let status = StatusUpdate {
             evidence: Some(retained.usage()),

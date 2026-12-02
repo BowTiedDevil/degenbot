@@ -5,10 +5,12 @@
 //! by the recovery evidence it retains, and a candidate that would cross either
 //! bound is refused before it writes: the run records `Paused`, keeps its fence,
 //! branch cursor, and evidence, and retries the same block under a fresh
-//! observation once finality or a prune admits it. Nothing here is a
-//! [`StopReason`] — a paused run is alive, and only cancellation, a lost fence,
-//! or a violated invariant ends it — so cap pressure is deliberately a value the
-//! caller reports, never a run error.
+//! observation once finality or a prune admits it. The writer records that pause
+//! itself — the pre-candidate block bound through its own door, the byte bound
+//! from inside the capped commit's rollback — so the caller owns no second write
+//! to forget. Nothing here is a [`StopReason`] — a paused run is alive, and only
+//! cancellation, a lost fence, or a violated invariant ends it — so cap pressure
+//! is deliberately a value the caller reports, never a run error.
 //!
 //! [`StopReason`]: crate::sync::lifecycle::StopReason
 
@@ -134,7 +136,8 @@ impl CapPressure {
     }
 
     /// This pressure beside the retained evidence the market actually holds once
-    /// the candidate is gone.
+    /// the candidate is gone: the value a paused run records and the value a
+    /// capped commit answers with.
     pub(crate) const fn measured(self, retained: RetainedEvidence) -> EvidencePressure {
         EvidencePressure {
             pressure: self,
@@ -148,7 +151,9 @@ impl CapPressure {
 ///
 /// The measurement is a fresh reading of the surviving rows, never the candidate's
 /// projection: the candidate that crossed the byte bound is gone, so the retained
-/// usage this pressure states is the one an operator can verify.
+/// usage this pressure states is the one an operator can verify. It is the exact
+/// value the writer's own pause produced, so an outcome carrying it can only exist
+/// beside a persisted `Paused` status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EvidencePressure {
     pressure: CapPressure,

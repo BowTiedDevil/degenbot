@@ -450,10 +450,12 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
     /// unfinalized blocks than [`EvidenceLimits::max_unfinalized_blocks`] admits
     /// records `Paused` and returns without a chunk read. And the commit itself
     /// rolls a candidate back whole when its projected post-reaper evidence
-    /// crosses [`EvidenceLimits::max_evidence_bytes`], then records the same
-    /// `Paused`. Neither is an error: the run stays fenced, its branch, cursor,
-    /// and evidence are unchanged, and the caller retries the same block under a
-    /// fresh observation once finality or a prune admits it.
+    /// crosses [`EvidenceLimits::max_evidence_bytes`], records the run's `Paused`
+    /// status with the measurement it takes once the candidate is gone, and
+    /// answers the pressure it measured. Neither is an error: the run stays
+    /// fenced, its branch, cursor, and evidence are unchanged, and the caller
+    /// retries the same block under a fresh observation once finality or a prune
+    /// admits it.
     ///
     /// # Errors
     ///
@@ -596,9 +598,7 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
                     rpc_round_trips_at_open,
                     sink.as_ref(),
                 );
-                let now_ms = self.now();
-                let paused = self.writer.pause(pressure, now_ms)?;
-                return Ok(ContinuousBlockOutcome::Paused(paused));
+                return Ok(ContinuousBlockOutcome::Paused(pressure));
             }
             Err(error) => {
                 chunk_progress.verify_time = verify_time;

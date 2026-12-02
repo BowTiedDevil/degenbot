@@ -483,9 +483,7 @@ impl ContinuousDriver {
                 lifecycle: self.lifecycle,
             });
         }
-        let lifecycle = self.move_to(Lifecycle::Paused)?;
-        self.clear_strikes();
-        Ok(lifecycle)
+        Ok(self.pause_unit()?)
     }
 
     /// Finish a requested stop at the current unit's atomic boundary.
@@ -517,6 +515,20 @@ impl ContinuousDriver {
     /// lifecycle the run is in.
     pub fn finish_recovery(&mut self) -> Result<Lifecycle, DriverError> {
         self.move_to(Lifecycle::CatchingUp)
+    }
+
+    /// Enter `Paused` from a lifecycle that admits a unit: the edge a capped
+    /// chunk's own rollback takes, reported in the coordination taxonomy the
+    /// chunk commit already carries rather than as a driver refusal.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::Transition`] when the machine admits no edge to
+    /// [`Lifecycle::Paused`] from the lifecycle the run is in.
+    pub(crate) fn pause_unit(&mut self) -> Result<Lifecycle, SyncError> {
+        let lifecycle = self.transition(Lifecycle::Paused)?;
+        self.clear_strikes();
+        Ok(lifecycle)
     }
 
     fn canonical_round(&mut self, round: &CanonicalRound) -> Result<RoundOutcome, DriverError> {
@@ -583,10 +595,15 @@ impl ContinuousDriver {
     /// Move to `target`, or stay put when the round names the state the run
     /// already holds: that round confirmed the state rather than changing it.
     fn move_to(&mut self, target: Lifecycle) -> Result<Lifecycle, DriverError> {
-        if target == self.lifecycle {
-            return Ok(target);
+        Ok(self.transition(target)?)
+    }
+
+    /// The machine's one edge move: the target the run already holds is no edge
+    /// at all, and every other target is the machine's verdict.
+    fn transition(&mut self, target: Lifecycle) -> Result<Lifecycle, SyncError> {
+        if target != self.lifecycle {
+            self.lifecycle = Machine::Continuous.transition(self.lifecycle, target)?;
         }
-        self.lifecycle = Machine::Continuous.transition(self.lifecycle, target)?;
         Ok(self.lifecycle)
     }
 }

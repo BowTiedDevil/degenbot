@@ -464,6 +464,10 @@ impl<'db> StartingWriter<'db> {
     /// is gone: the bytes an operator reads are the ones the market actually
     /// holds, not the projection that crossed the bound.
     ///
+    /// A capped chunk takes the same write from inside its own rollback, so the
+    /// pre-candidate block cap is the only caller that needs this door: a
+    /// candidate the commit refused is already `Paused` when its commit returns.
+    ///
     /// # Errors
     ///
     /// [`WriterError::Terminal`] for a run that has already stopped,
@@ -489,15 +493,41 @@ impl<'db> StartingWriter<'db> {
                 refusal: ChunkRefusal::Dormant { lifecycle },
             }));
         }
+        let (paused, measured) = self.pause_record(pressure, now_ms)?;
+        self.driver = paused;
+        Ok(measured)
+    }
+
+    /// The pause write itself: move a clone of the driver to `Paused`, measure the
+    /// evidence the market still retains in one fenced status transaction, and
+    /// hand the moved driver back beside the measured pressure.
+    ///
+    /// This is the one implementation of the pause, and it is a write a caller
+    /// composes into its own window: [`Self::pause`] opens that window with its
+    /// own transaction, and a capped chunk commit takes it from inside its own
+    /// rollback so the run is `Paused` before the commit reports the pressure.
+    /// Nothing is adopted until the caller's window commits, and the caller owns
+    /// that window's error.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::Evidence`] when the pressure's observation states no finalized
+    /// watermark, [`SyncError::Transition`] when the machine admits no edge to
+    /// [`Lifecycle::Paused`] from the lifecycle the run is in, and the fence,
+    /// supersession, transition, and database refusals [`Self::advance`] reports.
+    pub(super) fn pause_record(
+        &self,
+        pressure: CapPressure,
+        now_ms: i64,
+    ) -> Result<(ContinuousDriver, EvidencePressure), SyncError> {
         let observation = pressure.observation();
         let Some(finalized) = observation.finalized() else {
-            return Err(WriterError::Sync(SyncError::Evidence(
-                EvidenceError::NotFinalized,
-            )));
+            return Err(SyncError::Evidence(EvidenceError::NotFinalized));
         };
         let observed_finalized = observed_column(finalized)?;
+        let lifecycle = self.driver.lifecycle();
         let mut driver = self.driver.clone();
-        driver.pause_for_pressure()?;
+        driver.pause_unit()?;
         let market_id = self.market_id;
         let mut conn = self.db.lock();
         let transaction = conn.transaction()?;
@@ -512,9 +542,7 @@ impl<'db> StartingWriter<'db> {
         };
         RunRegistry::status_on(&transaction, &self.run, &status, now_ms)?;
         transaction.commit()?;
-        drop(conn);
-        self.driver = driver;
-        Ok(pressure.measured(retained))
+        Ok((driver, pressure.measured(retained)))
     }
 
     /// Heartbeat the run without moving its lifecycle or its cursor: the idle
