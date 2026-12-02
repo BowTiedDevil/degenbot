@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from degenbot.db import (
+    ExchangeActivationSeed,
     ExchangeConfigWriter,
     ExchangeRow,
     db_apply_v2_pool_chunk,
@@ -45,9 +46,12 @@ def seed_active_exchange(
 
     Creation states the bootstrap origin and no position, and activation accepts
     that pair: the exchange is resumable from block 1 by construction, so the
-    first chunk a fixture lands needs no direct cursor write. The capability's
-    hold is released before returning, because a later maintenance operation in
-    the same process is refused while it lives. Returns the activated row.
+    first chunk a fixture lands needs no direct cursor write. The row comes from
+    ``upsert_exchange`` — the independent pre-registration door, and the one that
+    answers with the ``ExchangeRow`` callers here hydrate request objects with —
+    while the flag moves through the atomic ``activate``. The capability's hold
+    is released before returning, because a later maintenance operation in the
+    same process is refused while it lives. Returns the activated row.
     """
     writer = ExchangeConfigWriter(str(database_path))
     exchange = writer.upsert_exchange(
@@ -56,7 +60,9 @@ def seed_active_exchange(
         factory=factory,
         deployer=None,
     )
-    writer.set_exchange_active(exchange_id=exchange.id, active=True)
+    writer.activate(
+        ExchangeActivationSeed(chain_id=chain_id, name=name, factory=factory, deployer=None)
+    )
     del writer
     return exchange
 

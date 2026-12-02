@@ -670,25 +670,47 @@ flag, and a V4 `pool_managers` row — are written through one capability,
 | Method | What one transaction covers |
 | --- | --- |
 | `upsert_exchange(chain_id, name, factory, deployer)` | the `(chain_id, name)` lookup and the insert: a new row is `active=False`, `last_update_block=NULL`, `cursor_origin='cold_boot'`; an existing row comes back unchanged |
-| `set_exchange_active(exchange_id, active)` | the stored-cursor read and the flag write |
+| `activate(seed)` | the get-or-create, the stored-cursor read and the flag write, and the V4 `pool_managers` row: ONE operator action |
+| `deactivate_named(chain_id, name)` | the name lookup on this chain and the flag write |
+| `set_exchange_active(exchange_id, active)` | the stored-cursor read and the flag write (id-keyed; registers no manager) |
 | `upsert_pool_manager(address, chain, kind, state_view, exchange_id)` | the exchange-on-this-chain check and the `ON CONFLICT(address, chain)` upsert; a missing or cross-chain exchange writes no manager row |
 
+`upsert_exchange` and `upsert_pool_manager` stay independently meaningful
+beside the atomic `activate`: the first pre-registers an inactive exchange
+(handing back its row), and the second is the idempotent V4 topology write and
+the explicit repair path for a manager row.
+
 ```python
-from degenbot.db import ExchangeConfigWriter
+from degenbot.db import ExchangeActivationSeed, ExchangeConfigWriter, PoolManagerRegistration
 
 writer = ExchangeConfigWriter(str(path))
-exchange = writer.upsert_exchange(
-    chain_id=chain_id,
-    name="uniswap_v3",
-    factory=factory,
-    deployer=None,
+activation = writer.activate(
+    ExchangeActivationSeed(
+        chain_id=chain_id,
+        name="uniswap_v4",
+        factory=pool_manager,
+        deployer=None,
+        pool_manager=PoolManagerRegistration(address=pool_manager, state_view=state_view),
+    )
 )
-writer.set_exchange_active(exchange_id=exchange.id, active=True)
+print(activation.exchange_id, activation.already_active)
 del writer  # the shared maintenance hold ends here
 ```
 
 Creation states the bootstrap origin, so the exchange a driver or a fixture
 creates can be chunked from block 1 without any direct cursor write.
+
+An activation of a row that is already active writes **nothing** and reports
+`already_active=True`, the supplied manager row included: a re-stated activation
+is not a manager repair. Register or repair the topology of an already-active
+exchange with `upsert_pool_manager`. Every effect of a refused activation rolls
+back together — no exchange row, no activation, and no manager row survive it.
+
+`deactivate_named(chain_id, name)` answers in a typed outcome: `kind` is
+`"no_entry"` (this chain holds no such name), `"already_inactive"`, or
+`"deactivated"`, and `exchange_id` is the resolved `exchanges.id` (`None` only
+for `"no_entry"`). The first two write nothing. Deactivation moves the flag
+alone and preserves every stored cursor.
 
 The capability owns its database handle and the shared maintenance hold
 (ADR-112 D9) for its lifetime, and hands out neither: `degenbot database
@@ -700,7 +722,7 @@ about a chain height.
 Activation is a cursor state machine, because the pair it reads is the resume
 claim the next chunk is validated against:
 
-| Stored `(last_update_block, cursor_origin)` | `set_exchange_active(..., True)` |
+| Stored `(last_update_block, cursor_origin)` | `activate(...)` / `set_exchange_active(..., True)` |
 | --- | --- |
 | `(NULL, NULL)` — a row that never claimed anything | stamps `cold_boot` beside the flag |
 | `(NULL, cold_boot)` — a bootstrap start | accepted unchanged |
@@ -712,8 +734,8 @@ An absent `cursor_origin` is the schema's spelling of `unknown` — the chunk
 validation reads it that way — so a marker without an origin is ambiguous
 progress, not a bootstrap start. Nothing is guessed or erased: a refused
 activation writes neither the flag nor the cursor, and deactivation
-(`active=False`) changes the flag alone, keeping an ambiguous cursor for the
-operator's reset.
+(`deactivate_named`, or `active=False`) changes the flag alone, keeping an
+ambiguous cursor for the operator's reset.
 
 ## Dependencies
 

@@ -27,7 +27,11 @@ Exchange and pool-manager configuration goes through ``ExchangeConfigWriter``,
 the one participant-guarded write capability over those rows: it owns its database
 handle and the shared maintenance hold for its lifetime, writes each operation in
 one transaction, and leaves every exchange it creates or activates resumable
-(ADR-111 D3, ADR-112 D9).
+(ADR-111 D3, ADR-112 D9). ``activate`` / ``deactivate_named`` are the atomic
+doors over an ``ExchangeActivationSeed`` and answer in the typed
+``ExchangeActivation`` / ``ExchangeDeactivation`` outcomes; ``upsert_exchange``
+pre-registers an inactive exchange, and ``upsert_pool_manager`` is the independent
+V4 topology write and the explicit repair path.
 
 The classes are ADR-005 ``Py*`` aliases / ``*Row``/``*RowInput`` types.
 
@@ -44,9 +48,13 @@ from degenbot._ffi.db import (
     DatabaseSnapshot,
     DebtPositionData,
     DiscoveryPoolRow,
+    ExchangeActivation,
+    ExchangeActivationSeed,
     ExchangeConfigWriter,
+    ExchangeDeactivation,
     ExchangeRow,
     LiquidityPoolRow,
+    PoolManagerRegistration,
     PoolManagerRow,
     UserPositionSummary,
     analyze_aave_user_position,
@@ -70,9 +78,13 @@ __all__ = [
     "DebtPositionData",
     "DiscoveryPoolRow",
     "Erc20TokenRow",
+    "ExchangeActivation",
+    "ExchangeActivationSeed",
     "ExchangeConfigWriter",
+    "ExchangeDeactivation",
     "ExchangeRow",
     "LiquidityPoolRow",
+    "PoolManagerRegistration",
     "PoolManagerRow",
     "UserPositionSummary",
     "analyze_aave_user_position",

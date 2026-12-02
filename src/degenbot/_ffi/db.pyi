@@ -27,9 +27,13 @@ __all__ = [
     "DatabaseSnapshot",
     "DebtPositionData",
     "DiscoveryPoolRow",
+    "ExchangeActivation",
+    "ExchangeActivationSeed",
     "ExchangeConfigWriter",
+    "ExchangeDeactivation",
     "ExchangeRow",
     "LiquidityPoolRow",
+    "PoolManagerRegistration",
     "PoolManagerRow",
     "UserPositionSummary",
     "V2PoolRowInput",
@@ -378,6 +382,50 @@ class DiscoveryPoolRow:
         """
 
 @final
+class ExchangeActivation:
+    """
+    `degenbot._ffi.db.ExchangeActivation`
+
+    What one activation found and did: the `exchanges.id` it resolved, and
+    whether the row was already active — in which case nothing was written at
+    all, the supplied manager row included. A re-stated activation is not a
+    manager repair; `upsert_pool_manager` is.
+    """
+    @property
+    def already_active(self, /) -> bool:
+        """
+        `True` when the row was already active and nothing was written.
+        """
+    @property
+    def exchange_id(self, /) -> int:
+        """
+        The `exchanges.id` the activation resolved.
+        """
+
+@final
+class ExchangeActivationSeed:
+    """
+    `degenbot._ffi.db.ExchangeActivationSeed(chain_id, name, factory,
+    deployer=None, pool_manager=None)`
+
+    The identity and V4 manager one activation states — the Python constructor
+    surface over [`degenbot_db::ExchangeActivationSeed`]. Every field is the
+    deployment's own fact, stated by the caller; `deployer=None` means the
+    factory deployed itself, and `pool_manager=None` states a non-V4 exchange
+    with no manager row to register. Raises `ValueError` for a malformed
+    address.
+    """
+    def __new__(
+        cls,
+        /,
+        chain_id: SupportsIndex,
+        name: str,
+        factory: str,
+        deployer: str | None = None,
+        pool_manager: PoolManagerRegistration | None = None,
+    ) -> ExchangeActivationSeed: ...
+
+@final
 class ExchangeConfigWriter:
     """
     `degenbot._ffi.db.ExchangeConfigWriter(database_path)`
@@ -389,16 +437,45 @@ class ExchangeConfigWriter:
     Raises `ValueError` for a file this binary will not write.
     """
     def __new__(cls, /, database_path: str) -> ExchangeConfigWriter: ...
+    def activate(self, /, seed: ExchangeActivationSeed) -> ExchangeActivation:
+        """
+        `activate(seed) -> ExchangeActivation`
+
+        Get-or-create the exchange `seed` names, activate it, and register its V4
+        `pool_managers` row — ONE transaction over all three. Activation leaves the
+        stored cursor resumable — accepting a `cold_boot` start or exact `forward`
+        progress, stamping `cold_boot` on a row that never claimed anything — and
+        raises `ValueError` for ambiguous or inconsistent progress instead of
+        resetting it. A refused activation or an unregisterable manager row writes
+        NOTHING: no exchange row, no activation, no manager row.
+
+        An already-active row writes nothing at all and reports
+        `already_active=True`, the supplied manager row included: a re-stated
+        activation is not a manager repair. Use `upsert_pool_manager` to register
+        or repair the topology of an exchange that is already active.
+        """
+    def deactivate_named(self, /, chain_id: SupportsIndex, name: str) -> ExchangeDeactivation:
+        """
+        `deactivate_named(chain_id, name) -> ExchangeDeactivation`
+
+        Clear the `active` flag of this chain's exchange stored under `name`, in
+        ONE transaction over the read that decides and the write that flips. A
+        name this chain does not hold reports `kind="no_entry"`, and a row that is
+        already inactive reports `kind="already_inactive"`; both write nothing.
+        Deactivation moves the flag alone and preserves every stored cursor.
+        Raises `ValueError` on a database failure.
+        """
     def set_exchange_active(self, /, exchange_id: SupportsIndex, active: bool) -> None:
         """
         `set_exchange_active(exchange_id, active) -> None`
 
-        Activate or deactivate an `exchanges` row by id. Activation leaves the
-        stored cursor resumable — accepting a `cold_boot` start or exact
-        `forward` progress, stamping `cold_boot` on a row that never claimed
-        anything — and raises `ValueError` for ambiguous or inconsistent progress
-        instead of resetting it. Deactivation clears the flag alone and preserves
-        every cursor. Raises `ValueError` for a missing id.
+        Activate or deactivate an `exchanges` row by id — the id-keyed door beside
+        the atomic `activate` / `deactivate_named`, which register and report in one
+        transaction. Activation leaves the stored cursor resumable — accepting a
+        `cold_boot` start or exact `forward` progress, stamping `cold_boot` on a row
+        that never claimed anything — and raises `ValueError` for ambiguous or
+        inconsistent progress instead of resetting it. Deactivation clears the flag
+        alone and preserves every cursor. Raises `ValueError` for a missing id.
         """
     def upsert_exchange(
         self, /, chain_id: SupportsIndex, name: str, factory: str, deployer: str | None
@@ -406,7 +483,8 @@ class ExchangeConfigWriter:
         """
         `upsert_exchange(chain_id, name, factory, deployer) -> ExchangeRow`
 
-        Get-or-create an `exchanges` row by `(chain_id, name)`. A new row is
+        Get-or-create an `exchanges` row by `(chain_id, name)` — the independently
+        meaningful operation that pre-registers an INACTIVE exchange. A new row is
         `active=False`, `last_update_block=None`, and `cursor_origin='cold_boot'`:
         an exchange that processed nothing is resumable from block 1 by
         construction. An existing row comes back unchanged. Raises `ValueError` on
@@ -426,9 +504,34 @@ class ExchangeConfigWriter:
         PoolManagerRow`
 
         Upsert a `pool_managers` row by `(address, chain)` — idempotent, updating
-        `kind` / `state_view` / `exchange_id` in place. `exchange_id` must name an
-        exchange on `chain`: a missing exchange or one on another chain raises
+        `kind` / `state_view` / `exchange_id` in place. This is the independent V4
+        topology write AND the explicit repair path for a manager row an
+        already-active `activate` deliberately left alone. `exchange_id` must name
+        an exchange on `chain`: a missing exchange or one on another chain raises
         `ValueError` and writes no manager row.
+        """
+
+@final
+class ExchangeDeactivation:
+    """
+    `degenbot._ffi.db.ExchangeDeactivation`
+
+    What one named deactivation found and did. `kind` is the arm tag —
+    `"no_entry"` (this chain holds no such name; nothing was written),
+    `"already_inactive"` (the flag did not move), or `"deactivated"` (the flag was
+    cleared) — and `exchange_id` is the `exchanges.id` it resolved, `None` only
+    for `"no_entry"`. Deactivation moves the flag alone: every stored cursor,
+    including an ambiguous one left for an administrative reset, is preserved.
+    """
+    @property
+    def exchange_id(self, /) -> int | None:
+        """
+        The resolved `exchanges.id`; `None` only for `"no_entry"`.
+        """
+    @property
+    def kind(self, /) -> str:
+        """
+        `"no_entry"` | `"already_inactive"` | `"deactivated"` — the arm tag.
         """
 
 @final
@@ -474,6 +577,19 @@ class LiquidityPoolRow:
     def token0_id(self, /) -> int: ...
     @property
     def token1_id(self, /) -> int: ...
+
+@final
+class PoolManagerRegistration:
+    """
+    `degenbot._ffi.db.PoolManagerRegistration(address, state_view)`
+
+    The Python constructor surface over
+    [`degenbot_db::PoolManagerRegistration`]: the V4 `PoolManager` / `StateView`
+    singleton pair one activation registers beside its exchange row. Both are
+    deployment facts the caller's registry states; this seam reads no registry
+    and infers no address. Raises `ValueError` for a malformed address.
+    """
+    def __new__(cls, /, address: str, state_view: str) -> PoolManagerRegistration: ...
 
 @final
 class PoolManagerRow:
@@ -859,9 +975,13 @@ __all__ = [
     "DatabaseSnapshot",
     "DebtPositionData",
     "DiscoveryPoolRow",
+    "ExchangeActivation",
+    "ExchangeActivationSeed",
     "ExchangeConfigWriter",
+    "ExchangeDeactivation",
     "ExchangeRow",
     "LiquidityPoolRow",
+    "PoolManagerRegistration",
     "PoolManagerRow",
     "UserPositionSummary",
     "V2PoolRowInput",

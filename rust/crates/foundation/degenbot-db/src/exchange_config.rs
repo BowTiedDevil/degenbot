@@ -1266,6 +1266,15 @@ mod tests {
             .unwrap()
     }
 
+    /// The singleton row's stored `state_view`, as checksummed.
+    fn manager_state_view(writer: &ExchangeConfigWriter) -> String {
+        writer
+            .handle
+            .lock()
+            .query_row("SELECT state_view FROM pool_managers", [], |row| row.get(0))
+            .unwrap()
+    }
+
     /// Activation is one action: the get-or-create, the cursor-state-machine
     /// flag, and the V4 manager row are one transaction's effects.
     #[test]
@@ -1325,6 +1334,51 @@ mod tests {
             "a refused activation writes nothing"
         );
         assert_eq!(manager_rows_of(&writer), 0);
+    }
+
+    /// A re-stated activation is not a manager repair: it writes nothing at all,
+    /// and the explicit upsert is what registers or repairs the singleton row.
+    #[test]
+    fn an_already_active_activation_repairs_no_manager() {
+        let (_directory, writer) = open_writer();
+        let first = writer.activate(&v4_seed("uniswap_v4")).unwrap();
+        let other_state_view = address!("0x0000000000000000000000000000000000000003");
+
+        let second = writer
+            .activate(&ExchangeActivationSeed {
+                chain_id: 8453,
+                name: "uniswap_v4",
+                factory: FACTORY,
+                deployer: Some(DEPLOYER),
+                pool_manager: Some(PoolManagerRegistration {
+                    address: MANAGER,
+                    state_view: other_state_view,
+                }),
+            })
+            .unwrap();
+
+        assert!(second.already_active, "a re-stated activation is not one");
+        assert_eq!(second.exchange_id, first.exchange_id);
+        assert_eq!(
+            manager_state_view(&writer),
+            STATE_VIEW.to_checksum(None),
+            "the re-stated activation left the manager row exactly as it was"
+        );
+
+        writer
+            .upsert_pool_manager(
+                MANAGER,
+                8453,
+                "uniswap_v4",
+                Some(other_state_view),
+                first.exchange_id,
+            )
+            .unwrap();
+        assert_eq!(
+            manager_state_view(&writer),
+            other_state_view.to_checksum(None),
+            "the explicit upsert is the repair path"
+        );
     }
 
     /// Deactivation names what it found — an absent pair and an already-dormant

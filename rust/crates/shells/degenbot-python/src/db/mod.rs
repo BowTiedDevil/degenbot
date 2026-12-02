@@ -282,9 +282,13 @@ pub mod db {
     use super::discovery::{PyV2PoolRowInput, PyV3PoolRowInput, PyV4PoolRowInput};
 
     // Exchange/pool-manager configuration: the one participant-guarded write
-    // capability (ADR-111 D3, ADR-112 D9).
+    // capability (ADR-111 D3, ADR-112 D9), its activation seed, and the typed
+    // outcomes its atomic doors answer with.
     #[pymodule_export]
-    use super::exchange_config::PyExchangeConfigWriter;
+    use super::exchange_config::{
+        PyExchangeActivation, PyExchangeActivationSeed, PyExchangeConfigWriter,
+        PyExchangeDeactivation, PyPoolManagerRegistration,
+    };
 
     // Pool chunk seam: ONE forward chunk per door, rows and cursor committed
     // together (ADR-111 D3/D4, ADR-112 D5/D6).

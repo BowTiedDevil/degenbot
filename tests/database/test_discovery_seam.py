@@ -26,8 +26,10 @@ from degenbot.abi import encode as abi_encode
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.db import (
     DatabaseChainReader,
+    ExchangeActivationSeed,
     ExchangeConfigWriter,
     ExchangeRow,
+    PoolManagerRegistration,
     db_advance_pool_cursor,
     db_apply_v2_pool_chunk,
     db_upgrade_database,
@@ -941,6 +943,205 @@ def test_get_exchange_by_name_returns_the_row_and_none_when_missing(
     assert _reader(db_path, 8453, node).get_exchange_by_name("uniswap_v2") is None, (
         "another chain stores no such name"
     )
+
+
+# ---------------------------------------------------------------------
+# The atomic activation/deactivation doors.
+# `activate` lands the get-or-create, the cursor-state-machine activation, and
+# the V4 `pool_managers` row in ONE transaction and answers in
+# `ExchangeActivation`; `deactivate_named` answers in `ExchangeDeactivation`.
+# An already-active activation is a no-op that repairs NO manager — the
+# explicit `upsert_pool_manager` is the repair path.
+
+
+def _activation_seed(
+    name: str = "uniswap_v4",
+    *,
+    state_view: ChecksummedAddress = STATE_VIEW,
+) -> ExchangeActivationSeed:
+    return ExchangeActivationSeed(
+        chain_id=CHAIN,
+        name=name,
+        factory=POOL_MANAGER,
+        deployer=DEPLOYER,
+        pool_manager=PoolManagerRegistration(address=POOL_MANAGER, state_view=state_view),
+    )
+
+
+def _exchange_rows(db_path: pathlib.Path) -> list[tuple[int, str, bool]]:
+    """Every stored exchange as `(chain_id, name, active)`, read back raw."""
+    with sqlite_connection(db_path) as connection:
+        return connection.execute("SELECT chain_id, name, active FROM exchanges").fetchall()
+
+
+def _manager_row(db_path: pathlib.Path) -> tuple[str | None, str, int]:
+    """The stored `pool_managers` row: `state_view`, `kind`, `exchange_id`."""
+    with sqlite_connection(db_path) as connection:
+        row = connection.execute(
+            "SELECT state_view, kind, exchange_id FROM pool_managers"
+        ).fetchone()
+    assert row is not None
+    return row
+
+
+def test_an_activation_registers_the_exchange_and_its_manager_together(
+    tmp_path: pathlib.Path,
+    node: FakeHeadNode,
+) -> None:
+    """One operator action, one transaction: the get-or-create, the flag, and the
+    V4 manager row land together, and the exchange is resumable from block 1 by
+    construction."""
+    db_path = tmp_path / "activate.db"
+    writer = _config_writer(db_path)
+
+    activation = writer.activate(_activation_seed())
+    del writer
+
+    assert activation.already_active is False
+    assert _active(db_path, activation.exchange_id) is True
+    assert _cursor(db_path, activation.exchange_id) == (None, "cold_boot")
+    assert _manager_row(db_path) == (
+        STATE_VIEW,
+        "uniswap_v4",
+        activation.exchange_id,
+    )
+    fetched = _reader(db_path, CHAIN, node).get_exchange(activation.exchange_id)
+    assert fetched is not None
+    assert fetched.active is True
+
+
+def test_a_re_stated_activation_is_a_no_op_that_repairs_no_manager(tmp_path: pathlib.Path) -> None:
+    """An already-active activation reports `already_active` and writes NOTHING,
+    the supplied manager row included: a re-stated activation is not a manager
+    repair. The explicit `upsert_pool_manager` is."""
+    db_path = tmp_path / "activate_already_active.db"
+    writer = _config_writer(db_path)
+    first = writer.activate(_activation_seed())
+
+    other_state_view: ChecksummedAddress = get_checksum_address("0x" + "a" * 40)
+    second = writer.activate(_activation_seed(state_view=other_state_view))
+
+    assert second.exchange_id == first.exchange_id
+    assert second.already_active is True
+    del writer
+
+    assert _manager_row(db_path)[0] == STATE_VIEW, "a re-stated activation repairs no manager"
+
+    writer = _config_writer(db_path)
+    repaired = writer.upsert_pool_manager(
+        address=POOL_MANAGER,
+        chain=CHAIN,
+        kind="uniswap_v4",
+        state_view=other_state_view,
+        exchange_id=first.exchange_id,
+    )
+    del writer
+    assert repaired.state_view == other_state_view
+    assert _manager_row(db_path)[0] == other_state_view
+
+
+def test_a_refused_activation_rolls_back_the_manager_registration(tmp_path: pathlib.Path) -> None:
+    """A refused activation writes NONE of the action's effects, the manager row
+    included: nothing may leave an active exchange behind.
+
+    The row this activation addressed was pre-registered at an ambiguous cursor,
+    so this is the cursor-state-machine refusal: the manager write shares the
+    activation's transaction and rolls back with the refused flag. The companion
+    case — a refused MANAGER registration rolling back a fresh exchange creation
+    — is `test_a_refused_manager_registration_rolls_back_the_exchange_creation`."""
+    db_path = tmp_path / "activate_rollback.db"
+    writer = _config_writer(db_path)
+    row = writer.upsert_exchange(
+        chain_id=CHAIN,
+        name="uniswap_v4",
+        factory=POOL_MANAGER,
+        deployer=DEPLOYER,
+    )
+    del writer
+    _store_cursor(db_path, row.id, 123, None)
+
+    writer = _config_writer(db_path)
+    with pytest.raises(ValueError, match="administrative cursor reset"):
+        writer.activate(_activation_seed())
+    del writer
+
+    assert _active(db_path, row.id) is False
+    assert _cursor(db_path, row.id) == (123, None)
+    assert _manager_count(db_path) == 0
+
+
+def test_a_refused_manager_registration_rolls_back_the_exchange_creation(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A manager registration that fails AFTER the exchange row was created and
+    activated rolls the whole action back: no exchange row, no activation, and no
+    manager row survive it.
+
+    The refusal is forced by a `BEFORE INSERT ON pool_managers` trigger that
+    raises, which is how a manager write can be refused inside `activate`'s own
+    transaction — the seed's chain is its exchange's chain by construction, so
+    the manager row's own validation cannot refuse there. The trigger is
+    test-only fault injection on the schema, not a production door.
+    """
+    db_path = tmp_path / "activate_manager_rollback.db"
+    db_upgrade_database(str(db_path))
+    with sqlite_connection(db_path) as connection:
+        connection.execute(
+            "CREATE TRIGGER refuse_pool_manager BEFORE INSERT ON pool_managers "
+            "BEGIN SELECT RAISE(ABORT, 'refused manager registration'); END"
+        )
+
+    writer = ExchangeConfigWriter(str(db_path))
+    with pytest.raises(ValueError, match="refused manager registration"):
+        writer.activate(_activation_seed())
+    del writer
+
+    assert _exchange_rows(db_path) == [], (
+        "the exchange creation and its activation rolled back with the action"
+    )
+    assert _manager_count(db_path) == 0
+
+
+def test_deactivate_named_reports_what_it_found(tmp_path: pathlib.Path) -> None:
+    """A name this chain does not hold, and a row that is already inactive, are
+    distinct answers — and deactivation moves the flag alone, preserving every
+    stored cursor."""
+    db_path = tmp_path / "deactivate_named.db"
+    writer = _config_writer(db_path)
+
+    missing = writer.deactivate_named(CHAIN, "uniswap_v4")
+    assert missing.kind == "no_entry"
+    assert missing.exchange_id is None
+
+    activation = writer.activate(_activation_seed())
+    del writer
+    _store_cursor(db_path, activation.exchange_id, 19_000_000, "forward")
+
+    writer = _config_writer(db_path)
+    deactivated = writer.deactivate_named(CHAIN, "uniswap_v4")
+    assert deactivated.kind == "deactivated"
+    assert deactivated.exchange_id == activation.exchange_id
+
+    again = writer.deactivate_named(CHAIN, "uniswap_v4")
+    assert again.kind == "already_inactive"
+    assert again.exchange_id == activation.exchange_id
+    del writer
+
+    assert _active(db_path, activation.exchange_id) is False
+    assert _cursor(db_path, activation.exchange_id) == (19_000_000, "forward")
+
+
+def test_deactivate_named_reads_its_own_chain(tmp_path: pathlib.Path) -> None:
+    """A name is a chain's own: another chain's row under the same slug is not
+    this chain's exchange."""
+    db_path = tmp_path / "deactivate_named_chain.db"
+    writer = _config_writer(db_path)
+    writer.activate(_activation_seed())
+
+    other_chain = writer.deactivate_named(8453, "uniswap_v4")
+    del writer
+    assert other_chain.kind == "no_entry"
+    assert other_chain.exchange_id is None
 
 
 # ---------------------------------------------------------------------
