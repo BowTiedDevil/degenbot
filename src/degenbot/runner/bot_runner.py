@@ -6,11 +6,11 @@ resolved actors, the dispatcher, the block clock, the pipelines, and the
 lifecycle/state machines, while this class exposes the verbs an operator (or
 the CLI) drives.
 
-    start():              build the actors, subscribe -> backfill -> verify
-                          config (``EngineRegistry.start``, stops at subscribed,
-                          pre-resume)
+    start():              build the actors and run ``EngineRegistry.start``
+                          (subscribe + verify config; the pump stops at
+                          subscribed, pre-resume)
     run():                the run ritual (:mod:`~degenbot.runner._run_ritual`)
-                          drives consumer-attach -> watch-attach -> ``resume()``
+                          drives consumer-attach -> ``resume()`` -> watch-attach
                           -> registration -> main loop
     enqueue_path():       add ONE specific path to a running session
     trigger_discovery():  bounded one-shot discovery over a running session
@@ -19,14 +19,15 @@ the CLI) drives.
 The driver is ``stays-python`` (asyncio loop, SIGINT, deployment policy): it
 controls the Rust engine but owns no pool state (ADR-003: ``Bot`` is the
 single state owner; ADR-006: ``Bot`` is the per-chain orchestrator). The
-start/run sequencing above is Rust-owned in ``EngineDriver``; this facade
+startup ordering above is the run ritual's, and the Rust host's
+``SessionPhase`` table owns the lifecycle legality behind it; this facade
 delegates path registration to :mod:`~degenbot.runner.build_paths` and the
 main loop to :mod:`~degenbot.runner._consume`. The Python/Rust split is
 documented in ``docs/architecture/rust-settlement-bot-parity.md``.
 
-Every earlier per-seam accessor (the actor trio, the pipelines, the readiness
-view, the scheduler, the watchdog) is gone: those are the session's fields, and
-a caller that needs one reads it there.
+The session's fields are the read surface: the actor trio, the pipelines, the
+readiness view, the scheduler, and the watchdog are read there, never through an
+accessor on this facade.
 """
 
 from __future__ import annotations

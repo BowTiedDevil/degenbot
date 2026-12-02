@@ -21,12 +21,13 @@ module re-exports):
 - :class:`ArbitrageConfig` — the unified frozen config (``build``).
 - The build family (``build_paths`` / ``ConstructionContext`` /
   ``BuildPathsOptions``) and the CLI arg parser (:mod:`degenbot.runner.cli`).
-  The crawl itself is the ENGINE's (``degenbot_bot::arb_engine::crawl``): this
-  package resolves the configuration and renders the engine's fold.
+  The crawl itself is the ENGINE's, behind its crate-root door
+  (``degenbot_bot::crawl``): this package resolves the configuration and renders
+  the engine's fold.
 
-Everything else is private by name (``_consume`` / ``_dispatch`` / ``_render``
-/ ``identity``) and is imported directly by name from its private
-module — nothing is smuggled in via the package root.
+Everything else — ``_consume`` / ``_dispatch`` / ``_render`` / ``identity`` and
+the rest — is imported by its own module path; the root re-exports only the
+surface above.
 """
 
 from degenbot.runner._actors import ActivationGateRefused

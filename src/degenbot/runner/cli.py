@@ -15,9 +15,6 @@ import argparse
 def build_arbitrage_arg_parser() -> argparse.ArgumentParser:
     """Build the settlement-arbitrage example's argument parser.
 
-    Extracted so the CLI surface (especially the ``--node``
-    cascade overrides) is testable without running the full async session.
-
     Returns:
         The configured ``ArgumentParser`` (caller invokes ``parse_args``).
 
