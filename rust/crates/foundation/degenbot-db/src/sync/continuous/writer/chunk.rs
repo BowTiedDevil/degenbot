@@ -128,7 +128,7 @@ impl<'db> ContinuousWriter<'db> {
             return Err(refused(projection, ChunkRefusal::NotContinuous { origin }));
         }
         let branch = {
-            let conn = starting.db.lock();
+            let conn = starting.holder.db.lock();
             read_branch_cursor(&conn, starting.market_id())?
         }
         .ok_or_else(|| refused(projection, ChunkRefusal::BranchMissing))?;
@@ -329,9 +329,9 @@ impl<'db> ContinuousWriter<'db> {
         let market_claim = market_claim(self.cursor(), expected);
         let inner = &self.inner;
         PreparationWindow {
-            db: inner.db,
-            guard: &inner.guard,
-            run: &inner.run,
+            db: inner.holder.db,
+            guard: &inner.holder.guard,
+            run: &inner.holder.run,
             mirror: branch_claim(expected),
         }
         .run(
@@ -746,7 +746,7 @@ impl ContinuousChunkTx<'_, '_> {
         let terminal = evidence.frame().terminal();
         let mirror = branch_claim(expected);
         let market_claim = market_claim(writer.cursor(), expected);
-        let db = writer.inner.db;
+        let db = writer.inner.holder.db;
         let mut conn = db.lock();
         let transaction = conn
             .transaction()
@@ -760,6 +760,7 @@ impl ContinuousChunkTx<'_, '_> {
             .or_else(|| evidence.checkpoint().cloned());
         writer
             .inner
+            .holder
             .guard
             .reconcile()
             .map_err(ChunkCommitError::Sync)?;
@@ -819,7 +820,7 @@ impl ContinuousChunkTx<'_, '_> {
             .map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
         drop(conn);
         writer.branch = next;
-        writer.inner.cursor = next_cursor.clone();
+        writer.inner.holder.adopt_cursor(next_cursor.clone());
         Ok(ContinuousChunkOutcome::Committed {
             committed: ContinuousCommittedChunk {
                 cursor: next_cursor,
@@ -1123,7 +1124,7 @@ fn prove_extends(
     market_claim: &CursorClaim,
     mirror: &CursorClaim,
 ) -> Result<(), SyncError> {
-    writer.inner.guard.reconcile()?;
+    writer.inner.holder.guard.reconcile()?;
     let projection = writer.projection();
     let market_id = writer.market_id();
     let market = read_market_cursor(transaction, projection, market_id)?;

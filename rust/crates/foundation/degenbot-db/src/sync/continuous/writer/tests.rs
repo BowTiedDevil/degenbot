@@ -728,6 +728,34 @@ fn a_compromised_fence_refuses_the_write_and_ends_the_run_failed() {
 }
 
 #[test]
+fn a_finish_under_a_compromised_fence_refuses_and_keeps_the_record() {
+    let dir = TempDir::new().unwrap();
+    let (db, _conn) = fixture(dir.path());
+    let registry = RunRegistry::new(&db).unwrap();
+    let handle = updater(&db);
+    let mut writer = acquire(&handle, &registry, &db, NOW_MS);
+    writer.advance(following(), 2_000).unwrap();
+    writer
+        .request_stop(StopReason::AdministrativeStop, 2_500)
+        .unwrap();
+    let stopping = record(&db);
+    std::fs::remove_file(market(&db).lock_path()).unwrap();
+
+    let error = writer
+        .finish(3_000)
+        .expect_err("a terminal write proves the fence it holds");
+    assert!(
+        matches!(error, WriterError::Sync(SyncError::FenceCompromised { .. })),
+        "only a stop that reports a fence already gone skips the reconciliation, got {error:?}"
+    );
+    assert_eq!(
+        record(&db),
+        stopping,
+        "the refused finish leaves the stopping record as it was"
+    );
+}
+
+#[test]
 fn an_internal_failure_lands_failed_immediately() {
     let dir = TempDir::new().unwrap();
     let (db, _conn) = fixture(dir.path());

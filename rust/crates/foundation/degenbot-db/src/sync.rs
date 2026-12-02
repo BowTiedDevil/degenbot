@@ -78,8 +78,9 @@ pub use continuous::{
     RecoveryPlan, RecoveryPlanError, RecoveryRefusal, ResetRequired, ResumeVerdict, RetainedAnchor,
     RetainedEvidence, RetainedFrame, RoundOutcome, RoundRefusal, SegmentError, StartingWriter,
     StartupError, StartupObservation, StartupOutcome, StartupRefusal, StopOutcome, WriterError,
-    AAVE_MARKET_CHECKPOINT_VERSION, DEFAULT_MAX_EVIDENCE_BYTES, DEFAULT_MAX_UNFINALIZED_BLOCKS,
-    FINALIZED_UNSUPPORTED_STRIKES, OBSERVATION_UNAVAILABLE_STRIKES, RETRY_DELAY_MS,
+    WriterRefusal, AAVE_MARKET_CHECKPOINT_VERSION, DEFAULT_MAX_EVIDENCE_BYTES,
+    DEFAULT_MAX_UNFINALIZED_BLOCKS, FINALIZED_UNSUPPORTED_STRIKES, OBSERVATION_UNAVAILABLE_STRIKES,
+    RETRY_DELAY_MS,
 };
 pub use error::{ChunkRefusal, CursorMove, SyncError};
 pub use fence::{

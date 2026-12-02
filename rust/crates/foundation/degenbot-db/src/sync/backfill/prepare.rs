@@ -230,14 +230,15 @@ pub(super) fn backfill_phase<T, E>(
     writer: &mut super::BackfillWriter<'_>,
     prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
 ) -> Result<T, BackfillPreparationError<E>> {
-    let projection = writer.projection.clone();
-    let market_id = writer.market_id;
-    let expected = super::resumable_cursor(&projection, &writer.cursor)
+    let projection = writer.holder.projection.clone();
+    let market_id = writer.holder.market_id;
+    let expected = super::resumable_cursor(&projection, &writer.holder.cursor)
         .map_err(BackfillPreparationError::Sync)?;
+    let holder = &writer.holder;
     PreparationWindow {
-        db: writer.db,
-        guard: &writer.guard,
-        run: &writer.run,
+        db: holder.db,
+        guard: &holder.guard,
+        run: &holder.run,
         mirror: expected.mirror_claim(),
     }
     .run(

@@ -384,7 +384,7 @@ impl ContinuousWriter<'_> {
         }
         let chain_id = self.cursor().chain_id();
         let plan = {
-            let conn = self.inner.db.lock();
+            let conn = self.inner.holder.db.lock();
             plan_recovery(&conn, market_id, chain_id, input).map_err(RecoveryError::of_plan)?
         };
         let ancestor = plan.ancestor();
@@ -402,9 +402,9 @@ impl ContinuousWriter<'_> {
         );
         let market_claim = self.cursor().claim();
         let mirror = claim_of(plan.branch())?;
-        let mut conn = self.inner.db.lock();
+        let mut conn = self.inner.holder.db.lock();
         let transaction = conn.transaction().map_err(SyncError::from)?;
-        self.inner.guard.reconcile()?;
+        self.inner.holder.guard.reconcile()?;
         prove_recovery(&transaction, self, &plan, &market_claim, &mirror)?;
         confirm_plan(&transaction, &plan).map_err(RecoveryError::Plan)?;
         let capability = ContinuousRecoveryApply::over(&plan, &transaction);
@@ -412,7 +412,7 @@ impl ContinuousWriter<'_> {
         if !capability.restored() {
             return Err(RecoveryError::NotRestored);
         }
-        self.inner.guard.reconcile()?;
+        self.inner.holder.guard.reconcile()?;
         let removed = delete_abandoned(&transaction, &plan)?;
         install_recovered_branch(
             &transaction,
@@ -451,7 +451,7 @@ impl ContinuousWriter<'_> {
         driver.finish_recovery()?;
         self.inner.driver = driver;
         self.branch = ancestor;
-        self.inner.cursor = next_cursor.clone();
+        self.inner.holder.adopt_cursor(next_cursor.clone());
         Ok(RecoveryOutcome {
             branch: ancestor,
             cursor: next_cursor,

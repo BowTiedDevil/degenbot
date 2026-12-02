@@ -28,7 +28,7 @@ use std::path::Path;
 
 use crate::aave_updater::AaveUpdaterDb;
 use crate::read_session::Observation;
-use crate::sync::backfill::{market_scope, read_market_cursor, refresh_mirror_on, MarketCursor};
+use crate::sync::backfill::{MarketCursor, RunHolder};
 use crate::sync::continuous::pressure::{CapPressure, EvidencePressure};
 use crate::sync::continuous::prune::{prune_recovery_evidence, PruneOutcome};
 use crate::sync::continuous::retained::{retained_evidence, RetainedEvidence};
@@ -229,109 +229,110 @@ impl WriterError {
     }
 }
 
-/// One Aave market's continuous run: the write handle, the held fence, the
-/// admitted run, the authoritative cursor, and the lifecycle driver.
+/// A writer operation that could not complete: the error, and the writer it left
+/// holding the run's fence.
+///
+/// An operational failure — a read, a fence reconciliation, an eligibility or
+/// registry write, or a terminal record write — leaves the persisted record where
+/// it was, so returning the writer is what keeps a live run from being dropped
+/// behind a free fence. A caller corrects the fault and retries the operation.
+#[derive(Debug)]
+pub struct WriterRefusal<W, E> {
+    writer: Box<W>,
+    error: E,
+}
+
+impl<W, E> WriterRefusal<W, E> {
+    pub(crate) const fn new(writer: Box<W>, error: E) -> Self {
+        Self { writer, error }
+    }
+
+    /// Why the operation could not complete.
+    #[must_use]
+    pub const fn error(&self) -> &E {
+        &self.error
+    }
+
+    /// The writer that still holds the run's fence, usable for a corrected retry.
+    #[must_use]
+    pub fn writer(&self) -> &W {
+        self.writer.as_ref()
+    }
+
+    /// The writer and the error, so a caller can retry or record a terminal
+    /// outcome.
+    #[must_use]
+    pub fn into_parts(self) -> (W, E) {
+        (*self.writer, self.error)
+    }
+}
+
+/// One Aave market's continuous run: one run's holder, and the lifecycle driver
+/// that moves it.
 ///
 /// The handle is borrowed for the writer's whole lifetime and its lock is taken
 /// only inside each synchronous window, so no caller spells a connection, a
 /// lock, or a transaction beside this capability.
 #[derive(Debug)]
 pub struct StartingWriter<'db> {
-    db: &'db AaveUpdaterDb<'db>,
-    registry: RunRegistry,
-    guard: ProjectionWriterGuard,
-    projection: ProjectionId,
-    market_id: i64,
-    run: StartedRun,
-    cursor: MarketCursor,
-    driver: ContinuousDriver,
+    pub(super) holder: RunHolder<'db>,
+    pub(super) driver: ContinuousDriver,
 }
 
 impl<'db> StartingWriter<'db> {
-    /// Acquire one market's continuous run in one transaction: admit a run over
-    /// the guard's single Aave market scope, read the authoritative market row,
-    /// and refresh the run's mirrored cursor and continuous observation from it.
-    ///
-    /// A failed market read or mirror write rolls the new run record back, so
-    /// acquisition never leaves an active `Starting` record behind. The guard is
-    /// held for the writer's lifetime, so the fence it captured is still the fence
-    /// every write reconciles against.
+    /// Acquire one market's continuous run: a run admitted by one transaction
+    /// over the guard's single Aave market scope, under the continuous mode, with
+    /// a driver whose run identity is that record's.
     ///
     /// # Errors
     ///
-    /// [`SyncError::ScopeShape`] when the guard does not hold exactly one Aave
-    /// market scope, [`SyncError::Refused`] with [`ChunkRefusal::ModeMismatch`]
-    /// for a request that is not continuous, any admission refusal the registry
-    /// raises, or [`SyncError::Db`]/[`SyncError::Unknown`] when the market row
-    /// cannot be read or its claim does not decode.
+    /// [`RunHolder::admit`]'s refusals, with [`ChunkRefusal::ModeMismatch`] for a
+    /// request that is not continuous.
     pub fn acquire(
         db: &'db AaveUpdaterDb<'db>,
         registry: &RunRegistry,
         guard: ProjectionWriterGuard,
         request: &RunStart,
     ) -> Result<Self, SyncError> {
-        let (projection, market_id) = market_scope(&guard)?;
-        if request.mode != Mode::Continuous {
-            return Err(SyncError::Refused {
-                projection: projection.key(),
-                refusal: ChunkRefusal::ModeMismatch,
-            });
-        }
-        let now_ms = request.now_ms;
-        let mut conn = db.lock();
-        let transaction = conn.transaction()?;
-        let run = registry.start_on(&transaction, &guard, request)?;
-        let cursor = read_market_cursor(&transaction, &projection, market_id)?;
-        refresh_mirror_on(&transaction, &run, &cursor, now_ms)?;
-        transaction.commit()?;
-        drop(conn);
-        let driver = ContinuousDriver::new(run.run_id());
-        Ok(Self {
-            db,
-            registry: registry.clone(),
-            guard,
-            projection,
-            market_id,
-            run,
-            cursor,
-            driver,
-        })
+        let holder = RunHolder::admit(db, registry, guard, request, Mode::Continuous)?;
+        let driver = ContinuousDriver::new(holder.run.run_id());
+        Ok(Self { holder, driver })
     }
 
     /// The scope this writer holds.
     #[must_use]
     pub const fn projection(&self) -> &ProjectionId {
-        &self.projection
+        &self.holder.projection
     }
 
     /// The `aave_v3_markets.id` this writer projects.
     #[must_use]
     pub const fn market_id(&self) -> i64 {
-        self.market_id
+        self.holder.market_id
     }
 
     /// The canonical database this writer holds a fence on.
     #[must_use]
     pub fn database(&self) -> &Path {
-        self.guard.database()
+        self.holder.guard.database()
     }
 
     /// The fence identity this writer holds for its scope.
     #[must_use]
     pub fn fence(&self) -> Option<FenceIdentity> {
-        self.guard.fence(&self.projection)
+        self.holder.guard.fence(&self.holder.projection)
     }
 
     /// The admitted run this writer's records belong to.
     #[must_use]
     pub const fn run(&self) -> &StartedRun {
-        &self.run
+        &self.holder.run
     }
 
     /// The authoritative cursor acquisition refreshed.
     #[must_use]
     pub const fn cursor(&self) -> &MarketCursor {
-        &self.cursor
+        &self.holder.cursor
     }
 
     /// The lifecycle driver this writer moves.
@@ -364,22 +365,17 @@ impl<'db> StartingWriter<'db> {
         let mut driver = self.driver.clone();
         let outcome = driver.advance(round)?;
         let status = round_status(outcome, round, held)?;
-        let mut conn = self.db.lock();
-        let transaction = conn.transaction()?;
-        self.guard.reconcile()?;
-        if let Some(stop) = outcome.stop() {
-            RunRegistry::stop_with_status_on(
-                &transaction,
-                &self.run,
+        let stop = outcome.stop();
+        self.holder.fenced_status(|transaction| match stop {
+            Some(stop) => RunRegistry::stop_with_status_on(
+                transaction,
+                &self.holder.run,
                 &status,
                 &outcome_of(stop),
                 now_ms,
-            )?;
-        } else {
-            RunRegistry::status_on(&transaction, &self.run, &status, now_ms)?;
-        }
-        transaction.commit()?;
-        drop(conn);
+            ),
+            None => RunRegistry::status_on(transaction, &self.holder.run, &status, now_ms),
+        })?;
         self.driver = driver;
         Ok(outcome)
     }
@@ -419,7 +415,7 @@ impl<'db> StartingWriter<'db> {
         let lifecycle = self.driver.lifecycle();
         if !self.driver.admits_unit() && lifecycle != Lifecycle::Paused {
             return Err(WriterError::Sync(SyncError::Refused {
-                projection: self.projection.key(),
+                projection: self.projection().key(),
                 refusal: ChunkRefusal::Dormant { lifecycle },
             }));
         }
@@ -429,23 +425,20 @@ impl<'db> StartingWriter<'db> {
             )));
         };
         let observed_finalized = observed_column(finalized)?;
-        let market_id = self.market_id;
-        let mut conn = self.db.lock();
-        let transaction = conn.transaction()?;
-        self.guard.reconcile()?;
-        let pruned =
-            prune_recovery_evidence(&transaction, market_id, finalized).map_err(SyncError::from)?;
-        let retained = retained_evidence(&transaction, market_id).map_err(SyncError::from)?;
-        let status = StatusUpdate {
-            observed_head: Some(observation.chain_head()),
-            observed_finalized: Some(observed_finalized),
-            evidence: Some(retained.usage()),
-            ..StatusUpdate::default()
-        };
-        RunRegistry::status_on(&transaction, &self.run, &status, now_ms)?;
-        transaction.commit()?;
-        drop(conn);
-        Ok(IdleReapReport::of(observation, finalized, pruned, retained))
+        let market_id = self.holder.market_id;
+        Ok(self.holder.fenced_status(|transaction| {
+            let pruned = prune_recovery_evidence(transaction, market_id, finalized)
+                .map_err(SyncError::from)?;
+            let retained = retained_evidence(transaction, market_id).map_err(SyncError::from)?;
+            let status = StatusUpdate {
+                observed_head: Some(observation.chain_head()),
+                observed_finalized: Some(observed_finalized),
+                evidence: Some(retained.usage()),
+                ..StatusUpdate::default()
+            };
+            RunRegistry::status_on(transaction, &self.holder.run, &status, now_ms)?;
+            Ok(IdleReapReport::of(observation, finalized, pruned, retained))
+        })?)
     }
 
     /// Record evidence-cap pressure on a run that stays alive: one fenced status
@@ -489,7 +482,7 @@ impl<'db> StartingWriter<'db> {
         let lifecycle = self.driver.lifecycle();
         if lifecycle == Lifecycle::Stopping {
             return Err(WriterError::Sync(SyncError::Refused {
-                projection: self.projection.key(),
+                projection: self.projection().key(),
                 refusal: ChunkRefusal::Dormant { lifecycle },
             }));
         }
@@ -528,21 +521,20 @@ impl<'db> StartingWriter<'db> {
         let lifecycle = self.driver.lifecycle();
         let mut driver = self.driver.clone();
         driver.pause_unit()?;
-        let market_id = self.market_id;
-        let mut conn = self.db.lock();
-        let transaction = conn.transaction()?;
-        self.guard.reconcile()?;
-        let retained = retained_evidence(&transaction, market_id).map_err(SyncError::from)?;
-        let status = StatusUpdate {
-            lifecycle: (lifecycle != Lifecycle::Paused).then_some(Lifecycle::Paused),
-            observed_head: Some(observation.chain_head()),
-            observed_finalized: Some(observed_finalized),
-            evidence: Some(retained.usage()),
-            ..StatusUpdate::default()
-        };
-        RunRegistry::status_on(&transaction, &self.run, &status, now_ms)?;
-        transaction.commit()?;
-        Ok((driver, pressure.measured(retained)))
+        let market_id = self.holder.market_id;
+        let measured = self.holder.fenced_status(|transaction| {
+            let retained = retained_evidence(transaction, market_id).map_err(SyncError::from)?;
+            let status = StatusUpdate {
+                lifecycle: (lifecycle != Lifecycle::Paused).then_some(Lifecycle::Paused),
+                observed_head: Some(observation.chain_head()),
+                observed_finalized: Some(observed_finalized),
+                evidence: Some(retained.usage()),
+                ..StatusUpdate::default()
+            };
+            RunRegistry::status_on(transaction, &self.holder.run, &status, now_ms)?;
+            Ok(pressure.measured(retained))
+        })?;
+        Ok((driver, measured))
     }
 
     /// Heartbeat the run without moving its lifecycle or its cursor: the idle
@@ -559,11 +551,14 @@ impl<'db> StartingWriter<'db> {
                 lifecycle: self.driver.lifecycle(),
             });
         }
-        let mut conn = self.db.lock();
-        let transaction = conn.transaction()?;
-        self.guard.reconcile()?;
-        RunRegistry::status_on(&transaction, &self.run, &StatusUpdate::default(), now_ms)?;
-        transaction.commit()?;
+        self.holder.fenced_status(|transaction| {
+            RunRegistry::status_on(
+                transaction,
+                &self.holder.run,
+                &StatusUpdate::default(),
+                now_ms,
+            )
+        })?;
         Ok(())
     }
 
@@ -589,29 +584,28 @@ impl<'db> StartingWriter<'db> {
     ) -> Result<RoundOutcome, WriterError> {
         let mut driver = self.driver.clone();
         let outcome = driver.request_stop(reason)?;
-        let mut conn = self.db.lock();
-        let transaction = conn.transaction()?;
         if outcome.is_terminal() {
-            RunRegistry::stop_with_status_on(
-                &transaction,
-                &self.run,
-                &StatusUpdate::default(),
-                &RunOutcome {
-                    reason,
-                    last_error: None,
-                },
-                now_ms,
-            )?;
+            self.holder.transaction(|transaction| {
+                RunRegistry::stop_with_status_on(
+                    transaction,
+                    &self.holder.run,
+                    &StatusUpdate::default(),
+                    &RunOutcome {
+                        reason,
+                        last_error: None,
+                    },
+                    now_ms,
+                )
+            })?;
         } else {
-            self.guard.reconcile()?;
-            let status = StatusUpdate {
-                lifecycle: Some(Lifecycle::Stopping),
-                ..StatusUpdate::default()
-            };
-            RunRegistry::status_on(&transaction, &self.run, &status, now_ms)?;
+            self.holder.fenced_status(|transaction| {
+                let status = StatusUpdate {
+                    lifecycle: Some(Lifecycle::Stopping),
+                    ..StatusUpdate::default()
+                };
+                RunRegistry::status_on(transaction, &self.holder.run, &status, now_ms)
+            })?;
         }
-        transaction.commit()?;
-        drop(conn);
         self.driver = driver;
         Ok(outcome)
     }
@@ -656,18 +650,15 @@ impl<'db> StartingWriter<'db> {
 
     fn finish_driver(&mut self, now_ms: i64) -> Result<StopOutcome, WriterError> {
         let stop = self.driver.finish()?;
-        let mut conn = self.db.lock();
-        let transaction = conn.transaction()?;
-        self.guard.reconcile()?;
-        RunRegistry::stop_with_status_on(
-            &transaction,
-            &self.run,
-            &StatusUpdate::default(),
-            &outcome_of(stop),
-            now_ms,
-        )?;
-        transaction.commit()?;
-        drop(conn);
+        self.holder.fenced_status(|transaction| {
+            RunRegistry::stop_with_status_on(
+                transaction,
+                &self.holder.run,
+                &StatusUpdate::default(),
+                &outcome_of(stop),
+                now_ms,
+            )
+        })?;
         Ok(stop)
     }
 }

@@ -27,11 +27,11 @@ use rusqlite::{named_params, Connection};
 use thiserror::Error;
 
 use super::chunk::{append_checkpoint, insert_branch_cursor, read_branch_cursor};
-use super::{StartingWriter, WriterError};
+use super::{StartingWriter, WriterError, WriterRefusal};
 use crate::read_session::Observation;
 use crate::sync::backfill::{
     read_market_cursor, write_market_claim, AavePreparationTx, BackfillChunkTx,
-    BackfillPreparationError, BackfillWriter, BackfillWriterParts, ChunkEvidence, MarketCursor,
+    BackfillPreparationError, BackfillWriter, ChunkEvidence, MarketCursor, RunHolder,
 };
 use crate::sync::continuous::checkpoint::{
     capture_market_checkpoint, AAVE_MARKET_CHECKPOINT_VERSION,
@@ -187,42 +187,7 @@ impl StartupOutcome<'_> {
 
 /// A starting-phase operation that could not complete: the error, and the writer
 /// it left holding the run's fence.
-///
-/// An operational failure — a read, a fence reconciliation, an eligibility or
-/// registry write, or a terminal record write — leaves the persisted record where
-/// it was, so returning the writer is what keeps a live `Starting` run from being
-/// dropped behind a free fence. A caller corrects the fault and retries the
-/// operation.
-#[derive(Debug)]
-pub struct StartupRefusal<'db> {
-    writer: Box<StartingWriter<'db>>,
-    error: WriterError,
-}
-
-impl<'db> StartupRefusal<'db> {
-    pub(super) const fn new(writer: Box<StartingWriter<'db>>, error: WriterError) -> Self {
-        Self { writer, error }
-    }
-
-    /// Why startup could not complete.
-    #[must_use]
-    pub const fn error(&self) -> &WriterError {
-        &self.error
-    }
-
-    /// The writer that still holds the run's fence, usable for a corrected retry.
-    #[must_use]
-    pub fn writer(&self) -> &StartingWriter<'db> {
-        self.writer.as_ref()
-    }
-
-    /// The writer and the error, so a caller can retry or record a terminal
-    /// outcome.
-    #[must_use]
-    pub fn into_parts(self) -> (StartingWriter<'db>, WriterError) {
-        (*self.writer, self.error)
-    }
-}
+pub type StartupRefusal<'db> = WriterRefusal<StartingWriter<'db>, WriterError>;
 
 impl<'db> StartingWriter<'db> {
     /// Classify the market's stored state and consume the startup phase into the
@@ -259,10 +224,10 @@ impl<'db> StartingWriter<'db> {
         startup: StartupObservation,
         now_ms: i64,
     ) -> Result<StartupOutcome<'db>, StartupRefusal<'db>> {
-        if startup.finalized().chain_id() != self.cursor.chain_id() {
+        if startup.finalized().chain_id() != self.cursor().chain_id() {
             return self.refuse(StopReason::InternalFailure, now_ms);
         }
-        match self.cursor.origin() {
+        match self.cursor().origin() {
             CursorOrigin::Continuous => self.start_continuous(&startup, now_ms),
             CursorOrigin::Forward => self.start_forward(startup, now_ms),
             CursorOrigin::ColdBoot => Ok(StartupOutcome::CatchUp(self.catch_up(startup))),
@@ -296,10 +261,10 @@ impl<'db> StartingWriter<'db> {
                 if let Err(error) = self.record_continuous(&continuous, now_ms) {
                     return Err(self.refusal(error));
                 }
-                StartingWriter {
-                    cursor: self.cursor.with_continuous(continuous),
-                    ..self
-                }
+                let refreshed = self.cursor().with_continuous(continuous);
+                let mut starting = self;
+                starting.holder.adopt_cursor(refreshed);
+                starting
             }
             ResumeVerdict::Noncanonical => self,
         };
@@ -313,7 +278,7 @@ impl<'db> StartingWriter<'db> {
         startup: StartupObservation,
         now_ms: i64,
     ) -> Result<StartupOutcome<'db>, StartupRefusal<'db>> {
-        let (Some(height), Some(hash)) = (self.cursor.height(), self.cursor.hash()) else {
+        let (Some(height), Some(hash)) = (self.cursor().height(), self.cursor().hash()) else {
             return self.refuse(StopReason::ResetRequired, now_ms);
         };
         if startup.resume() == ResumeVerdict::Noncanonical {
@@ -359,8 +324,8 @@ impl<'db> StartingWriter<'db> {
     ///
     /// The first structural defect [`validate_recovery_chain`] reports.
     fn coverage(&self, branch: BranchCursor) -> Result<(), CoverageError> {
-        let conn = self.db.lock();
-        let verdict = validate_recovery_chain(&conn, self.market_id, branch);
+        let conn = self.holder.db.lock();
+        let verdict = validate_recovery_chain(&conn, self.holder.market_id, branch);
         drop(conn);
         verdict
     }
@@ -377,20 +342,19 @@ impl<'db> StartingWriter<'db> {
         continuous: &ContinuousObservation,
         now_ms: i64,
     ) -> Result<(), WriterError> {
-        let mut conn = self.db.lock();
-        let transaction = conn.transaction()?;
-        self.guard.reconcile()?;
-        write_market_eligibility(&transaction, self.market_id, continuous)?;
-        RunRegistry::status_on(
-            &transaction,
-            &self.run,
-            &StatusUpdate {
-                continuous: Some(continuous.clone()),
-                ..StatusUpdate::default()
-            },
-            now_ms,
-        )?;
-        transaction.commit()?;
+        let market_id = self.holder.market_id;
+        self.holder.fenced_status(|transaction| {
+            write_market_eligibility(transaction, market_id, continuous)?;
+            RunRegistry::status_on(
+                transaction,
+                &self.holder.run,
+                &StatusUpdate {
+                    continuous: Some(continuous.clone()),
+                    ..StatusUpdate::default()
+                },
+                now_ms,
+            )
+        })?;
         Ok(())
     }
 
@@ -423,20 +387,9 @@ impl<'db> StartingWriter<'db> {
     }
 
     fn catch_up(self, startup: StartupObservation) -> CatchUpWriter<'db> {
-        let StartingWriter {
-            db,
-            registry,
-            guard,
-            projection,
-            market_id,
-            run,
-            cursor,
-            driver,
-        } = self;
+        let StartingWriter { holder, driver } = self;
         CatchUpWriter {
-            inner: BackfillWriter::from_parts(
-                db, registry, guard, projection, market_id, run, cursor,
-            ),
+            inner: BackfillWriter::over(holder),
             driver,
             startup,
         }
@@ -574,83 +527,31 @@ impl<'db> CatchUpWriter<'db> {
             driver,
             startup,
         } = self;
-        let parts = inner.into_parts();
-        let baseline = match commit_baseline(&parts, &startup, now_ms) {
+        let mut holder = inner.into_holder();
+        let baseline = match commit_baseline(&holder, &startup, now_ms) {
             Ok(baseline) => baseline,
             Err(error) => {
-                let BackfillWriterParts {
-                    db,
-                    registry,
-                    guard,
-                    projection,
-                    market_id,
-                    run,
-                    cursor,
-                } = parts;
-                let inner = BackfillWriter::from_parts(
-                    db, registry, guard, projection, market_id, run, cursor,
-                );
-                return Err(BaselineRefusal {
-                    writer: Box::new(CatchUpWriter {
-                        inner,
+                return Err(BaselineRefusal::new(
+                    Box::new(CatchUpWriter {
+                        inner: BackfillWriter::over(holder),
                         driver,
                         startup,
                     }),
                     error,
-                });
+                ));
             }
         };
-        let BackfillWriterParts {
-            db,
-            registry,
-            guard,
-            projection,
-            market_id,
-            run,
-            cursor: _,
-        } = parts;
-        let starting = StartingWriter {
-            db,
-            registry,
-            guard,
-            projection,
-            market_id,
-            run,
-            cursor: baseline.cursor,
-            driver,
-        };
-        Ok(ContinuousWriter::from_converted(starting, baseline.branch))
+        holder.adopt_cursor(baseline.cursor);
+        Ok(ContinuousWriter::from_converted(
+            StartingWriter { holder, driver },
+            baseline.branch,
+        ))
     }
 }
 
 /// A refused baseline conversion: the refusal, and the catch-up writer that still
 /// holds the run's fence.
-#[derive(Debug)]
-pub struct BaselineRefusal<'db> {
-    writer: Box<CatchUpWriter<'db>>,
-    error: BaselineError,
-}
-
-impl<'db> BaselineRefusal<'db> {
-    /// Why the baseline refused.
-    #[must_use]
-    pub const fn error(&self) -> &BaselineError {
-        &self.error
-    }
-
-    /// The writer that still holds the run's fence, usable for a corrected retry.
-    #[must_use]
-    pub fn writer(&self) -> &CatchUpWriter<'db> {
-        self.writer.as_ref()
-    }
-
-    /// The writer and the refusal, so a caller can retry or record a terminal
-    /// outcome.
-    #[must_use]
-    pub fn into_parts(self) -> (CatchUpWriter<'db>, BaselineError) {
-        (*self.writer, self.error)
-    }
-}
+pub type BaselineRefusal<'db> = WriterRefusal<CatchUpWriter<'db>, BaselineError>;
 
 /// Why a catch-up cannot become the continuous baseline.
 #[derive(Debug, Error)]
@@ -701,14 +602,14 @@ struct Baseline {
 /// checkpoint and the branch cursor, install the continuous origin with its
 /// eligibility observation, mirror the registry, and commit.
 fn commit_baseline(
-    parts: &BackfillWriterParts<'_>,
+    holder: &RunHolder<'_>,
     startup: &StartupObservation,
     now_ms: i64,
 ) -> Result<Baseline, BaselineError> {
     let target = startup.finalized();
-    let projection = &parts.projection;
-    let market_id = parts.market_id;
-    let cursor = &parts.cursor;
+    let projection = &holder.projection;
+    let market_id = holder.market_id;
+    let cursor = &holder.cursor;
     require_target(cursor, target)?;
     let expected = cursor.claim();
     let continuous = eligible(startup)?;
@@ -718,9 +619,9 @@ fn commit_baseline(
         target.hash(),
         AAVE_MARKET_CHECKPOINT_VERSION,
     )?;
-    let mut conn = parts.db.lock();
+    let mut conn = holder.db.lock();
     let transaction = conn.transaction().map_err(SyncError::from)?;
-    parts.guard.reconcile()?;
+    holder.guard.reconcile()?;
     let market = read_market_cursor(&transaction, projection, market_id)?;
     let held = market.origin() == cursor.origin()
         && market.chain_id() == cursor.chain_id()
@@ -752,7 +653,7 @@ fn commit_baseline(
     write_market_eligibility(&transaction, market_id, &continuous)?;
     RunRegistry::status_on(
         &transaction,
-        &parts.run,
+        &holder.run,
         &StatusUpdate {
             cursor: Some(column(
                 "aave_v3_markets.last_update_block",

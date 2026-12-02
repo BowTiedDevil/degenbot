@@ -92,7 +92,7 @@ pub use writer::{
     BaselineError, BaselineRefusal, CatchUpWriter, ContinuousChunkApply, ContinuousChunkOutcome,
     ContinuousChunkTx, ContinuousCommittedChunk, ContinuousRecoveryApply, ContinuousWriter,
     IdleReapReport, RecoveryError, RecoveryOutcome, RecoveryRefusal, ResumeVerdict, StartingWriter,
-    StartupError, StartupObservation, StartupOutcome, StartupRefusal, WriterError,
+    StartupError, StartupObservation, StartupOutcome, StartupRefusal, WriterError, WriterRefusal,
 };
 
 /// How long a paused run waits before it retries its observation round: one

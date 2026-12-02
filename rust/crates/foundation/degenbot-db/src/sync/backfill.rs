@@ -415,51 +415,93 @@ impl<T> CommittedChunk<T> {
     }
 }
 
-/// One Aave market's backfill capability: the run's write handle, the held
-/// fence, the admitted run, and the refreshed authoritative cursor every chunk
-/// is validated against.
+/// The run one writer holds: the write handle, the registry its records live in,
+/// the held projection fence, the scope that fence guards, and the admitted run,
+/// market, and authoritative cursor every write is validated against.
 ///
-/// The handle is borrowed for the writer's whole lifetime, so the connection a
-/// chunk commit or a preparation phase writes through is this capability's and
-/// never a caller's; the lock is taken inside each of those synchronous
-/// windows and dropped before the writer returns.
+/// One definition for the phases that hand one run between capabilities — the
+/// backfill writer, and the continuous starting writer beside its lifecycle
+/// driver — so a conversion moves one value instead of restating the same fields
+/// in a second shape, and every write window follows the same order.
 #[derive(Debug)]
-pub struct BackfillWriter<'db> {
-    db: &'db AaveUpdaterDb<'db>,
-    registry: RunRegistry,
-    guard: ProjectionWriterGuard,
-    projection: ProjectionId,
-    market_id: i64,
-    run: StartedRun,
-    cursor: MarketCursor,
+pub(crate) struct RunHolder<'db> {
+    /// The run's write handle.
+    pub(crate) db: &'db AaveUpdaterDb<'db>,
+    /// The registry this run's records live in.
+    pub(crate) registry: RunRegistry,
+    /// The held projection fence.
+    pub(crate) guard: ProjectionWriterGuard,
+    /// The scope the fence guards.
+    pub(crate) projection: ProjectionId,
+    /// The `aave_v3_markets.id` the run projects.
+    pub(crate) market_id: i64,
+    /// The admitted run.
+    pub(crate) run: StartedRun,
+    /// The authoritative cursor the run last committed or refreshed.
+    pub(crate) cursor: MarketCursor,
 }
 
-impl<'db> BackfillWriter<'db> {
-    /// Acquire one market's backfill capability in one transaction: admit a run
-    /// over the guard's single Aave market scope, read the authoritative market
-    /// row, and refresh the run's mirrored cursor and continuous observation from
-    /// it.
+impl<'db> RunHolder<'db> {
+    /// One write window over the held handle: the lock, one transaction, the
+    /// caller's write, and the commit. Nothing a window wrote survives a refusal.
+    pub(crate) fn transaction<T>(
+        &self,
+        write: impl FnOnce(&Connection) -> Result<T, SyncError>,
+    ) -> Result<T, SyncError> {
+        let mut conn = self.db.lock();
+        let transaction = conn.transaction()?;
+        let output = write(&transaction)?;
+        transaction.commit()?;
+        Ok(output)
+    }
+
+    /// A status write's window: the held fence reconciled inside the transaction
+    /// first, then the caller's write, then the commit.
+    ///
+    /// A terminal record for a fence that is already gone is the one write that
+    /// takes [`Self::transaction`] instead: the missing fence is exactly what the
+    /// record reports, so reconciling it first would refuse the record of it.
+    pub(crate) fn fenced_status<T>(
+        &self,
+        write: impl FnOnce(&Connection) -> Result<T, SyncError>,
+    ) -> Result<T, SyncError> {
+        self.transaction(|transaction| {
+            self.guard.reconcile()?;
+            write(transaction)
+        })
+    }
+
+    /// Adopt the cursor a committed write installed. A caller holds the new value
+    /// back until its window commits, so a refusal leaves the holder where it was.
+    pub(crate) fn adopt_cursor(&mut self, cursor: MarketCursor) {
+        self.cursor = cursor;
+    }
+
+    /// Admit one run over the guard's single Aave market scope in one
+    /// transaction: the registry's admission, the authoritative market row, and
+    /// the run's mirrored cursor and continuous observation from it.
     ///
     /// A failed market read or mirror write rolls the new run record back, so
-    /// acquisition never leaves an active `Starting` record behind. The guard is
-    /// held for the writer's lifetime, so the fence it captured is still the fence
-    /// every chunk reconciles against.
+    /// admission never leaves an active `Starting` record behind, and the guard is
+    /// held for the holder's lifetime, so the fence it captured is the fence every
+    /// write reconciles against.
     ///
     /// # Errors
     ///
     /// [`SyncError::ScopeShape`] when the guard does not hold exactly one Aave
     /// market scope, [`SyncError::Refused`] with [`ChunkRefusal::ModeMismatch`]
-    /// for a continuous request, any admission refusal the registry raises, or
-    /// [`SyncError::Db`]/[`SyncError::Unknown`] when the market row cannot be read
-    /// or its claim does not decode.
-    pub fn acquire(
+    /// for a request whose mode is not `mode`, any admission refusal the registry
+    /// raises, or [`SyncError::Db`]/[`SyncError::Unknown`] when the market row
+    /// cannot be read or its claim does not decode.
+    pub(crate) fn admit(
         db: &'db AaveUpdaterDb<'db>,
         registry: &RunRegistry,
         guard: ProjectionWriterGuard,
         request: &RunStart,
+        mode: Mode,
     ) -> Result<Self, SyncError> {
         let (projection, market_id) = market_scope(&guard)?;
-        if request.mode != Mode::Backfill {
+        if request.mode != mode {
             return Err(refused(&projection, ChunkRefusal::ModeMismatch));
         }
         let now_ms = request.now_ms;
@@ -470,92 +512,104 @@ impl<'db> BackfillWriter<'db> {
         refresh_mirror_on(&transaction, &run, &cursor, now_ms)?;
         transaction.commit()?;
         drop(conn);
-        Ok(Self::from_parts(
+        Ok(Self {
             db,
-            registry.clone(),
+            registry: registry.clone(),
             guard,
             projection,
             market_id,
             run,
             cursor,
-        ))
+        })
     }
+}
 
-    /// The capability over one market's already-admitted run, held fence, and
-    /// authoritative cursor.
+/// One Aave market's backfill capability: one run's holder, and the refreshed
+/// authoritative cursor every chunk is validated against.
+///
+/// The handle is borrowed for the writer's whole lifetime, so the connection a
+/// chunk commit or a preparation phase writes through is this capability's and
+/// never a caller's; the lock is taken inside each of those synchronous
+/// windows and dropped before the writer returns.
+#[derive(Debug)]
+pub struct BackfillWriter<'db> {
+    holder: RunHolder<'db>,
+}
+
+impl<'db> BackfillWriter<'db> {
+    /// Acquire one market's backfill capability: a run admitted by one
+    /// transaction over the guard's single Aave market scope, under the backfill
+    /// mode.
     ///
-    /// This is the internal mint a startup phase uses: a continuous run's
-    /// journal-free catch-up is the ordinary chunk over the continuous run's own
-    /// identity and fence, so the parts conversion is what keeps one capability
-    /// rather than two implementations of the same commit.
-    pub(crate) fn from_parts(
+    /// # Errors
+    ///
+    /// [`RunHolder::admit`]'s refusals, with [`ChunkRefusal::ModeMismatch`] for a
+    /// continuous request.
+    pub fn acquire(
         db: &'db AaveUpdaterDb<'db>,
-        registry: RunRegistry,
+        registry: &RunRegistry,
         guard: ProjectionWriterGuard,
-        projection: ProjectionId,
-        market_id: i64,
-        run: StartedRun,
-        cursor: MarketCursor,
-    ) -> Self {
-        Self {
+        request: &RunStart,
+    ) -> Result<Self, SyncError> {
+        Ok(Self::over(RunHolder::admit(
             db,
             registry,
             guard,
-            projection,
-            market_id,
-            run,
-            cursor,
-        }
+            request,
+            Mode::Backfill,
+        )?))
     }
 
-    /// The parts this capability was minted from, so a caller that composes a
-    /// window outside the chunk can hand the run back after it.
-    pub(crate) fn into_parts(self) -> BackfillWriterParts<'db> {
-        BackfillWriterParts {
-            db: self.db,
-            registry: self.registry,
-            guard: self.guard,
-            projection: self.projection,
-            market_id: self.market_id,
-            run: self.run,
-            cursor: self.cursor,
-        }
+    /// The capability over one run's already-admitted holder.
+    ///
+    /// This is the internal mint a startup phase uses: a continuous run's
+    /// journal-free catch-up is the ordinary chunk over the continuous run's own
+    /// identity and fence, so the holder conversion is what keeps one capability
+    /// rather than two implementations of the same commit.
+    pub(crate) const fn over(holder: RunHolder<'db>) -> Self {
+        Self { holder }
+    }
+
+    /// The run this capability holds, so a caller that composes a window outside
+    /// the chunk can hand the run back after it.
+    pub(crate) fn into_holder(self) -> RunHolder<'db> {
+        self.holder
     }
 
     /// The fence identity this writer holds for its scope.
     #[must_use]
     pub(crate) fn fence(&self) -> Option<FenceIdentity> {
-        self.guard.fence(&self.projection)
+        self.holder.guard.fence(&self.holder.projection)
     }
 
     /// The scope this writer holds.
     #[must_use]
     pub const fn projection(&self) -> &ProjectionId {
-        &self.projection
+        &self.holder.projection
     }
 
     /// The `aave_v3_markets.id` this writer projects.
     #[must_use]
     pub const fn market_id(&self) -> i64 {
-        self.market_id
+        self.holder.market_id
     }
 
     /// The canonical database this writer holds a fence on.
     #[must_use]
     pub fn database(&self) -> &std::path::Path {
-        self.guard.database()
+        self.holder.guard.database()
     }
 
     /// The admitted run this writer's records belong to.
     #[must_use]
     pub const fn run(&self) -> &StartedRun {
-        &self.run
+        &self.holder.run
     }
 
     /// The authoritative cursor the writer last committed or refreshed.
     #[must_use]
     pub const fn cursor(&self) -> &MarketCursor {
-        &self.cursor
+        &self.holder.cursor
     }
 
     /// Name the next chunk's chain evidence, validating it against the
@@ -574,8 +628,13 @@ impl<'db> BackfillWriter<'db> {
         &mut self,
         evidence: ChunkEvidence,
     ) -> Result<BackfillChunkTx<'_, 'db>, SyncError> {
-        let expected = resumable_cursor(&self.projection, &self.cursor)?;
-        validate_evidence(&self.projection, &self.cursor, expected, &evidence)?;
+        let expected = resumable_cursor(&self.holder.projection, &self.holder.cursor)?;
+        validate_evidence(
+            &self.holder.projection,
+            &self.holder.cursor,
+            expected,
+            &evidence,
+        )?;
         Ok(BackfillChunkTx {
             writer: self,
             evidence,
@@ -624,28 +683,11 @@ impl<'db> BackfillWriter<'db> {
     /// [`SyncError::StaleWriter`] when a successor superseded the run, or
     /// [`SyncError::Db`] when the outcome cannot be written.
     pub fn stop(self, outcome: RunOutcome, now_ms: i64) -> Result<Vec<RunRecord>, SyncError> {
-        let mut conn = self.db.lock();
-        self.registry.stop_on(&mut conn, &self.run, outcome, now_ms)
+        let mut conn = self.holder.db.lock();
+        self.holder
+            .registry
+            .stop_on(&mut conn, &self.holder.run, outcome, now_ms)
     }
-}
-
-/// The parts one market's backfill capability is minted from.
-#[derive(Debug)]
-pub(crate) struct BackfillWriterParts<'db> {
-    /// The run's write handle.
-    pub(crate) db: &'db AaveUpdaterDb<'db>,
-    /// The registry this run's records live in.
-    pub(crate) registry: RunRegistry,
-    /// The held projection fence.
-    pub(crate) guard: ProjectionWriterGuard,
-    /// The scope the fence guards.
-    pub(crate) projection: ProjectionId,
-    /// The `aave_v3_markets.id` the run projects.
-    pub(crate) market_id: i64,
-    /// The admitted run.
-    pub(crate) run: StartedRun,
-    /// The authoritative cursor the run last committed or refreshed.
-    pub(crate) cursor: MarketCursor,
 }
 
 /// Why one typed chunk commit failed: the capability's own coordination verdict,
@@ -1489,11 +1531,11 @@ impl BackfillChunkTx<'_, '_> {
         let evidence = self.evidence;
         let expected = self.expected;
         let writer = self.writer;
-        let projection = writer.projection.clone();
-        let market_id = writer.market_id;
+        let projection = writer.holder.projection.clone();
+        let market_id = writer.holder.market_id;
         let terminal = evidence.terminal;
         let mirror = expected.mirror_claim();
-        let mut conn = writer.db.lock();
+        let mut conn = writer.holder.db.lock();
         let transaction = conn
             .transaction()
             .map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
@@ -1507,7 +1549,7 @@ impl BackfillChunkTx<'_, '_> {
                 &current,
             )));
         }
-        RunRegistry::preflight_on(&transaction, &writer.run, &mirror)
+        RunRegistry::preflight_on(&transaction, &writer.holder.run, &mirror)
             .map_err(ChunkCommitError::Sync)?;
         let output = apply(&AaveChunkApply {
             transaction: &transaction,
@@ -1517,9 +1559,14 @@ impl BackfillChunkTx<'_, '_> {
         write_market_cursor(&transaction, &projection, market_id, expected, terminal)
             .map_err(ChunkCommitError::Sync)?;
         let status = status_update(terminal).map_err(ChunkCommitError::Sync)?;
-        let records =
-            RunRegistry::chunk_status_on(&transaction, &writer.run, &mirror, &status, now_ms)
-                .map_err(ChunkCommitError::Sync)?;
+        let records = RunRegistry::chunk_status_on(
+            &transaction,
+            &writer.holder.run,
+            &mirror,
+            &status,
+            now_ms,
+        )
+        .map_err(ChunkCommitError::Sync)?;
         let record = records
             .into_iter()
             .next()
@@ -1529,13 +1576,13 @@ impl BackfillChunkTx<'_, '_> {
             .commit()
             .map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
         drop(conn);
-        let cursor = writer.cursor.advanced(
+        let cursor = writer.holder.cursor.advanced(
             terminal.number(),
             terminal.hash(),
             CursorOrigin::Forward,
-            writer.cursor.continuous.clone(),
+            writer.holder.cursor.continuous.clone(),
         );
-        writer.cursor = cursor.clone();
+        writer.holder.adopt_cursor(cursor.clone());
         Ok(CommittedChunk {
             cursor,
             record,
@@ -1784,7 +1831,7 @@ fn validate_evidence(
 }
 
 fn check_fence(writer: &BackfillWriter<'_>) -> Result<(), SyncError> {
-    writer.guard.reconcile()
+    writer.holder.guard.reconcile()
 }
 
 fn write_market_cursor(
