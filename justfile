@@ -400,7 +400,7 @@ test-rust-nextest *args: check-toolchain
 test-rust-feature-lanes *args: check-toolchain
     #!/usr/bin/env bash
     set -euo pipefail
-    lane_features="degenbot-pools/capture-fixtures,degenbot-pools/cache-lab,degenbot-bot/executor-ab-probe,degenbot-simulation/test-harness,degenbot-bot/otel,degenbot_rs/otel,degenbot-arbitrage/otel-replay"
+    lane_features="degenbot-pools/capture-fixtures,degenbot-pools/cache-lab,degenbot-bot/executor-ab-probe,degenbot-simulation/test-harness,degenbot-bot/otel,degenbot_rs/otel,degenbot-arbitrage/otel-replay,degenbot/soak"
     python3 scripts/feature_lane_inventory.py --features "$lane_features" check
     lane_filter="$(python3 scripts/feature_lane_inventory.py --features "$lane_features" filter)"
     python_libdir="$({{ py_run }} python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))')"
@@ -661,22 +661,29 @@ aave-soak *args: dev
 
 # The concurrent continuous-sync acceptance soak (M2.6c) — ON DEMAND only,
 # never in `test`, pre-push, or CI: it copies a production capture's state and
-# drives the REAL continuous engine and the real `run_frame` work-admission
-# path CONCURRENTLY under a seeded fault schedule for minutes.
+# drives the REAL continuous runner (`ContinuousSyncRunner`, the same one
+# `aave sync` drives) and the real `run_frame` work-admission path CONCURRENTLY
+# under a seeded fault schedule for minutes. Faults enter where production reads
+# them — a scripted chain answer or the runner's observation adapter — never
+# through a production writer's own round door.
 #
-#   just concurrent-soak                                  # the carded defaults
+#   just concurrent-soak                                  # the recipe's defaults
 #   just concurrent-soak -- --seed 7 --blocks 64 --max-seconds 180
 #   just concurrent-soak -- --report rust/target/concurrent-soak/report.md
 #   just concurrent-soak -- --help                        # the bin's own surface
 #
-# The source capture (/tmp/m26a/lprxio-probe.db, a v13 production capture) is
+# `scripts/concurrent-soak.sh` owns the one resolution: it injects this recipe's
+# capture (`evidence_db`, the measurement lane's own capture) as `--database`
+# only when the forwarded arguments name none, and `DEGENBOT_SOAK_DATABASE`
+# overrides it. The binary itself reads NO environment, so an explicit
+# `--database` (or `--database=PATH`) is forwarded alone. The source capture is
 # READ-ONLY here: the soak copies it into --work-dir and proves the source is
-# byte-identical afterwards. Duration (--max-seconds), seed, and block window
-# (--blocks) are explicit and printed; the seeded schedule fully determines the
-# fault offsets. The run exits nonzero on any failed verdict and leaves no
-# process behind.
+# byte-identical afterwards. Duration (--max-seconds), seed, and
+# block window (--blocks) are explicit and printed; the seeded schedule fully
+# determines the fault offsets. The run exits nonzero on any failed verdict and
+# leaves no process behind.
 concurrent-soak *args:
-    cargo run --locked --manifest-path rust/Cargo.toml -p degenbot --features soak --bin concurrent_soak -- "$@"
+    scripts/concurrent-soak.sh --default-database {{ evidence_db }} "$@"
 
 # The ADR-089 phase-6 offline engine benchmark: one executor
 # corpus (real cmd_executor bytecode + V2 stub pairs), four engine modes
@@ -2474,10 +2481,10 @@ lint-markdown-check:
 # `ty` covers the gate surface; the one-off recorders and math oracles join when
 # their pre-existing diagnostics are triaged.
 lint-python:
-    {{ py_run }} ruff check --fix src/ examples/ scripts/*.py scripts/hooks/*.py tests/test_publish_verify_oracle.py tests/test_publication_plan.py tests/test_crates_io_pending.py tests/test_tool_catalog_check.py tests/test_script_tooling.py tests/test_gate_registry.py tests/test_ci_parity.py tests/test_just_recipe_index.py tests/test_worker_census_spawn_gate.py tests/test_hook_ci_equivalence.py tests/test_feature_lane_inventory.py tests/test_env_surface.py
+    {{ py_run }} ruff check --fix src/ examples/ scripts/*.py scripts/hooks/*.py tests/test_publish_verify_oracle.py tests/test_publication_plan.py tests/test_crates_io_pending.py tests/test_tool_catalog_check.py tests/test_script_tooling.py tests/test_gate_registry.py tests/test_ci_parity.py tests/test_just_recipe_index.py tests/test_worker_census_spawn_gate.py tests/test_hook_ci_equivalence.py tests/test_feature_lane_inventory.py tests/test_env_surface.py tests/test_concurrent_soak_script.py
     # ty runs in the project environment (it resolves third-party imports and the
     # degenbot stubs from the venv), which is where its dev dependency installs it.
-    {{ py_run }} ty check --fix --no-progress src/ scripts/publish_verify.py scripts/publication_plan.py scripts/tool_catalog_check.py scripts/feature_lane_inventory.py scripts/rust_affected_packages.py scripts/vendor_members.py scripts/gate_registry.py scripts/just_recipe_index.py scripts/env_surface.py scripts/hooks/*.py
+    {{ py_run }} ty check --fix --no-progress src/ scripts/publish_verify.py scripts/publication_plan.py scripts/tool_catalog_check.py scripts/feature_lane_inventory.py scripts/rust_affected_packages.py scripts/vendor_members.py scripts/gate_registry.py scripts/just_recipe_index.py scripts/env_surface.py scripts/hooks/*.py tests/test_concurrent_soak_script.py
 
 # The AGENTS.md "Comment Hygiene" gate (docs/comments.md): tracker citations and
 # RED/GREEN gate narration never live in code comments.
@@ -2511,8 +2518,8 @@ lint-tripwire-ratchet:
 # pre-push hook both run this form, so neither can green over a tree it silently
 # repaired. `lint-python` is the same detectors with the repairs applied.
 lint-python-check:
-    {{ py_run }} ruff check src/ examples/ scripts/*.py scripts/hooks/*.py tests/test_publish_verify_oracle.py tests/test_publication_plan.py tests/test_crates_io_pending.py tests/test_tool_catalog_check.py tests/test_script_tooling.py tests/test_gate_registry.py tests/test_ci_parity.py tests/test_just_recipe_index.py tests/test_worker_census_spawn_gate.py tests/test_hook_ci_equivalence.py tests/test_feature_lane_inventory.py tests/test_env_surface.py
-    {{ py_run }} ty check --no-progress src/ scripts/publish_verify.py scripts/publication_plan.py scripts/tool_catalog_check.py scripts/feature_lane_inventory.py scripts/rust_affected_packages.py scripts/vendor_members.py scripts/gate_registry.py scripts/just_recipe_index.py scripts/env_surface.py scripts/hooks/*.py
+    {{ py_run }} ruff check src/ examples/ scripts/*.py scripts/hooks/*.py tests/test_publish_verify_oracle.py tests/test_publication_plan.py tests/test_crates_io_pending.py tests/test_tool_catalog_check.py tests/test_script_tooling.py tests/test_gate_registry.py tests/test_ci_parity.py tests/test_just_recipe_index.py tests/test_worker_census_spawn_gate.py tests/test_hook_ci_equivalence.py tests/test_feature_lane_inventory.py tests/test_env_surface.py tests/test_concurrent_soak_script.py
+    {{ py_run }} ty check --no-progress src/ scripts/publish_verify.py scripts/publication_plan.py scripts/tool_catalog_check.py scripts/feature_lane_inventory.py scripts/rust_affected_packages.py scripts/vendor_members.py scripts/gate_registry.py scripts/just_recipe_index.py scripts/env_surface.py scripts/hooks/*.py tests/test_concurrent_soak_script.py
 
 # Dead-code detector (off the gate — output is a triage list). Each hit
 # needs an `rg` call before deletion: vulture is static and can't see

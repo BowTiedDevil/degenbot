@@ -44,7 +44,7 @@ implementor · **(v)** console operator (`degenbot`).
 | **Native token identity & chain facts** | `degenbot_core::chain_facts` + `degenbot_substrate::session_registry` | `degenbot._ffi.NativeToken` (`degenbot.NativeToken`) | `NativeTokenFacts`, `native_facts`, `UnknownChainFacts`, `TokenIdentity` | (i) a pure-Rust consumer names the native asset without a protocol address; session identity treats it as one chain-scoped token | no operator config and no species manifest (ADR-065/ADR-097 D2); no sentinel address in any generic input; no pyo3 in the cores |
 | **Persistence** | `degenbot_db` | `degenbot._ffi.db` | crate root | production: updaters; Aave update in pure Rust | no pyo3 |
 | **Run artifacts** | `degenbot_runs` | Rust-only | crate root | production: session logging | std-only |
-| **Aave updater** | `degenbot_aave` | `degenbot.aave` | `run_aave_backfill` over a `degenbot_db::AaveUpdaterDb` handle + a `BackfillSpec`; `ContinuousSyncRunner` over a `ContinuousSyncSpec` (the reusable full-lifecycle continuous run: startup classification, catch-up handoff, branch proof and recovery, bounded observation rounds, reap watermark, one terminal epilogue) | (i) a `cargo add degenbot` consumer opens `degenbot::db::AaveUpdaterDb` and runs `run_aave_backfill` over a `BackfillSpec`, updating with no Python; the console's `aave sync` drives one foreground continuous run through `ContinuousSyncRunner` | no pyo3; the handle owns the write connection, the writer locks it internally |
+| **Aave updater** | `degenbot_aave` | `degenbot.aave` | `run_aave_backfill` over a `degenbot_db::AaveUpdaterDb` handle + a `BackfillSpec`; `ContinuousSyncRunner` over a `ContinuousSyncSpec` (the reusable full-lifecycle continuous run: startup classification, catch-up handoff, branch proof and recovery, bounded observation rounds, reap watermark, one terminal epilogue), with `ObservationSource` and `PollPolicy` as its observation/fault seam and wall-clock policy | (i) a `cargo add degenbot` consumer opens `degenbot::db::AaveUpdaterDb` and runs `run_aave_backfill` over a `BackfillSpec`, updating with no Python; the console's `aave sync` drives one foreground continuous run through `ContinuousSyncRunner`, and the on-demand concurrent soak plus the continuous-evidence lane's canonical reference pass drive the SAME runner over their own adapters | no pyo3; the handle owns the write connection, the writer locks it internally |
 | **Standalone pool updater** | `degenbot_pool_updater` | Rust-only | `run_pool_backfill` over a `degenbot_db::PoolUpdaterDb` handle + a `PoolBackfillSpec` | (i) a `cargo add degenbot` consumer opens `degenbot::db::PoolUpdaterDb` and runs `run_pool_backfill` over a `PoolBackfillSpec`, advancing every active exchange with no Python | foundation-resident (W4); the handle owns the write connection, the writer locks it internally |
 | **Fork management** | `degenbot_fork` | `degenbot._ffi.fork` | crate root | production: fork lanes | no pyo3 |
 | **External command executor** | `degenbot_executor` | `degenbot._ffi.executor` | crate root | production: strategy `CmdExecutorAdapter` | no pyo3 |
@@ -93,6 +93,14 @@ implementor · **(v)** console operator (`degenbot`).
 - The C5 probes run under `just check-consumer-probes` (also part of
   `just test`): the pools-path solve example, the Python FFI solve probe, and
   the console's offline `config show --resolved` task.
+- **The soak harness (M2.6c / ADR-051 D11):** `just concurrent-soak` is the
+  one on-demand acceptance run over the real runner; `scripts/concurrent-soak.sh`
+  owns the capture default (`DEGENBOT_SOAK_DATABASE` overrides it) and injects
+  `--database` only when the forwarded arguments name none. The binary's argv
+  lives in the soak-gated library module (`degenbot::soak::args`, clap behind
+  `dep:clap`), it reads no environment, and its faults enter through the
+  runner's observation and provider adapters — a scripted chain answer or a
+  refused acquisition — never through a production writer's round door.
 - **W5 (ADR-084/W5a+W5b):** the `degenbot-pools` root surface is now the four
   capability modules - `state` / `families` / `sim` / `solve` - with the
   umbrella-grade re-exports (`TickInfo`, the storage-slot encoders, the seam

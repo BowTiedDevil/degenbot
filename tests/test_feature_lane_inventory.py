@@ -45,7 +45,8 @@ LANE_FEATURES = (
     "degenbot-simulation/test-harness,"
     "degenbot-bot/otel,"
     "degenbot_rs/otel,"
-    "degenbot-arbitrage/otel-replay"
+    "degenbot-arbitrage/otel-replay,"
+    "degenbot/soak"
 )
 _FIXTURE_FEATURES = "demo/obs"
 

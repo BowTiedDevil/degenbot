@@ -2268,6 +2268,7 @@ version = "0.6.0-alpha.21"
 dependencies = [
  "alloy",
  "async-trait",
+ "clap",
  "degenbot-aave",
  "degenbot-abi",
  "degenbot-arbitrage",

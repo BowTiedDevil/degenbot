@@ -113,6 +113,12 @@ const TEST_HARNESS_KEYS: &[&str] = &[
     "DEGENBOT_REPLAY_EXPECT_REGISTERED_PATHS",
     "DEGENBOT_REPLAY_EXPECT_SOLVE_EVALUATIONS",
     "DEGENBOT_REPLAY_EXPECT_UNSUPPORTED_ADMISSIONS",
+    // The concurrent acceptance soak's capture override
+    // (`scripts/concurrent-soak.sh`, M2.6c / ADR-051 D11): the script resolves
+    // the recipe's capture and the operator's override, then states it as
+    // `--database`. The soak binary reads no environment, so this names a
+    // harness input, never runtime configuration.
+    "DEGENBOT_SOAK_DATABASE",
 ];
 
 /// Retired env names: the env layer refuses each of them at the config boundary

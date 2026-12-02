@@ -1,6 +1,6 @@
 # ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
 
-**Status: accepted (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is complete and accepted (recovery, market-scale benchmark validation, Aave current-state strategy activation, and the concurrent acceptance soak complete at cards `LPRXIO`, `TZWSTD`, `GERUB2`, and `6B3BAT`; epic `S5PQFM` closed); D12, the identity-evidence vocabulary, is implemented at card `LPRXIO`).**
+**Status: accepted (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is complete and accepted (recovery, market-scale benchmark validation, Aave current-state strategy activation, and the concurrent acceptance soak complete at cards `LPRXIO`, `TZWSTD`, `GERUB2`, and `6B3BAT`; epic `S5PQFM` closed); D12, the identity-evidence vocabulary, is implemented at card `LPRXIO`; WP5b consolidated the console, the concurrent soak, and the evidence lane's canonical reference pass onto the one reusable runner at `FTUL7Z`).**
 (2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8q.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
@@ -588,6 +588,16 @@ budget: every mixed-failure schedule terminates by the third unavailable round, 
 pure-failure schedule (`finalized, finalized, unavailable` repeated) on round nine. A branch
 discontinuity is a typed `RecoveryDue` block outcome, not an error: the runner takes a fresh
 observation and recovers under it, with no caller-owned recovery flag or reap watermark.
+
+One supervision implementation serves every consumer: the console's `aave sync`, the concurrent
+acceptance soak, and the continuous-evidence lane's canonical reference pass all construct the
+SAME `ContinuousSyncRunner` over their own adapters. The observation and provider adapters are the
+fault seam — a harness refuses an acquisition there or scripts the chain's answers there — so no
+consumer needs a production writer's round door, and a soak phase asserts a COMMITTED lifecycle
+(the engine reports `Recovering` after the round's transaction commits and before its retained or
+canonical header reads) instead of minting one. The harness's compressed `PollPolicy` substitutes
+wall-clock waits only: the machine's `RETRY_DELAY_MS` contract is unchanged and the production
+console keeps `PollPolicy::production`.
 
 Every terminal outcome maps to one disposition that a supervisor acts on:
 

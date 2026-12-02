@@ -1,23 +1,33 @@
 //! The concurrent continuous-sync acceptance soak driver (M2.6c).
 //!
-//! One on-demand run drives the REAL continuous Aave engine
-//! ([`ContinuousBlockEngine`], its journal-free catch-up, its recovery
-//! transaction, and its typed lifecycle contract) over a production capture's
-//! market-scale state, CONCURRENTLY with the real `run_frame` work-admission
-//! path (through the strategy plane's soak frame seam), and exercises — under a
-//! seeded, explicit fault schedule — continuous Following, health loss blocking
-//! NEW work while pinned in-flight work completes, pool-only Observe+live-feed
-//! behavior, backup/shared-maintenance participation, WAL and checkpoint
-//! bounds, updater restart, SIGKILL/free-fence stale detection, administrative
-//! stop, and RPC/finality/reorg faults with atomicity and bounded resource
-//! assertions.
+//! One on-demand run drives the REAL continuous Aave runner
+//! ([`ContinuousSyncRunner`]: its startup classification, its journal-free
+//! catch-up handoff, its branch proof and recovery, its bounded observation
+//! rounds, its reap watermark, and its ONE terminal epilogue) over a production
+//! capture's market-scale state, CONCURRENTLY with the real `run_frame`
+//! work-admission path (through the strategy plane's soak frame seam), and
+//! exercises — under a seeded, explicit fault schedule — continuous Following,
+//! health loss blocking NEW work while pinned in-flight work completes,
+//! pool-only Observe+live-feed behavior, backup/shared-maintenance
+//! participation, WAL and checkpoint bounds, updater restart,
+//! SIGKILL/free-fence stale detection, administrative stop, and
+//! RPC/finality/reorg faults with atomicity and bounded resource assertions.
 //!
-//! Nothing here is a status-only simulation: the run registry rows the gate
-//! admits against are the rows the real engine's own fenced transactions write,
-//! on one database file the strategy lanes read while the updater thread writes
-//! it. The chain is the aave crate's scripted transport so faults and reorgs are
-//! deterministic; its window splices onto the capture's own stored cursor hash,
-//! so the stored production anchor is what the real startup check proves.
+//! Nothing here is a status-only simulation, and nothing re-implements the
+//! run's supervision: the console's `aave sync` and this soak drive the SAME
+//! runner, so the phases configure adapters and observe committed state. Faults
+//! are injected where production reads them — a scripted chain answer, the
+//! runner's observation adapter — never by calling a production writer's
+//! `advance` with a hand-minted round.
+//!
+//! The harness's own barriers are the exceptions, and they are explicit: the
+//! permits the observation adapter takes let a phase admit exactly one pass, the
+//! scripted chain's per-method hold parks one RPC class so a committed lifecycle
+//! can be asserted while the run is really inside it, and the compressed poll
+//! policy makes every paused round cost milliseconds instead of the production
+//! `RETRY_DELAY_MS`. The wall-clock ceiling (`--max-seconds`) still bounds the
+//! whole run, and the sustained window (`--soak-seconds`) is unchanged; the
+//! compressed policy is what makes the fault rounds fit beside them.
 //!
 //! This driver lives with the composition roots on purpose: the strategy plane
 //! must never reach a lending integration (the architecture gates' rule), so
@@ -39,30 +49,34 @@
               stalled phase is diagnosable from the run log; none of it is durable state"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub mod args;
 
 use crate::soak_measurement::{stage_heads, FrameLedger, PassHead};
 use alloy::primitives::B256;
 use degenbot_aave::updater::test_chain::{replacement_hash, ScriptedChain, TagAnswer};
 use degenbot_aave::{
-    run_aave_catch_up, AaveChunkProgress, CatchUpSpec, CheckpointCadence, ContinuousBlockEngine,
-    ContinuousBlockOutcome, ContinuousEngineSpec, ContinuousRecovery, ProgressSink, VerifyPolicy,
+    AaveChunkProgress, CheckpointCadence, ContinuousSyncReport, ContinuousSyncRunner,
+    ContinuousSyncSpec, ContinuousTransition, ObservationSource, PollPolicy, ProgressSink,
+    VerifyPolicy,
 };
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::fixture::FixtureDb;
-use degenbot_db::read_session::Observation;
+use degenbot_db::read_session::{Observation, ObservationError};
 use degenbot_db::sync::{
-    CanonicalRound, EvidenceLimits, Mode, ObservationRound, ProjectionId, ProjectionWriterGuard,
-    ResumeVerdict, RunRegistry, RunStart, StartingWriter, StopReason,
+    EvidenceLimits, Mode, ProjectionId, ProjectionWriterGuard, RunRegistry, RunStart,
+    StartingWriter, StopReason,
 };
 use degenbot_db::{AaveUpdaterDb, DegenbotDb};
-use degenbot_rpc::chain_evidence::resolve_anchor_at;
 use degenbot_rpc::observation::AlloyObservationProvider;
 use degenbot_rpc::provider::AlloyProvider;
 use degenbot_strategy::aave_state::{
@@ -82,16 +96,34 @@ const CADENCE: u64 = 32;
 /// unfinalized blocks of production traffic.
 const CAP_PHASE_UNFINALIZED: u64 = 4;
 
-/// The attempt budget one observation failure spends before the run records the
-/// typed `Unavailable` round — the same bounded retry the console driver keeps.
-const OBSERVE_ATTEMPTS: u32 = 3;
-
-/// The polling granularity of every wait: deterministic outcomes, bounded waits.
-const POLL: Duration = Duration::from_millis(20);
-
 /// The chain pump's block cadence: the scripted head advances like a live
 /// chain, one block per tick, never more than two ahead of the market's cursor.
 const PUMP_INTERVAL: Duration = Duration::from_millis(400);
+
+/// The RPC class the `Recovering` barrier parks: every numeric header read the
+/// recovery pass issues (retained-anchor and canonical-segment resolution) is an
+/// `eth_getBlockByNumber` for a concrete height, and the tags the harness's own
+/// probes read are the same method, so the barrier is asserted with an
+/// observation acquired before it was armed.
+const HELD_METHOD: &str = "eth_getBlockByNumber";
+
+/// The harness's compressed poll policy: the runner's own waits, at harness
+/// scale. Production pays `RETRY_DELAY_MS` (30 s) per paused round; the six
+/// fault rounds this schedule takes would spend three minutes of the
+/// `--max-seconds` ceiling on sleep alone. Twenty-five milliseconds keeps the
+/// same order (pause, wait, re-observe) inside the card's 300 s ceiling and the
+/// 60 s sustained window.
+const HARNESS_POLL: PollPolicy = PollPolicy {
+    idle_poll: Duration::from_millis(20),
+    idle_slice: Duration::from_millis(2),
+    retry_delay: Duration::from_millis(25),
+};
+
+/// How often the permit pump admits one pass while the scenario is running.
+const PERMIT_INTERVAL: Duration = Duration::from_millis(15);
+
+/// How often a parked acquisition re-checks its permits.
+const PERMIT_SLICE: Duration = Duration::from_millis(2);
 
 /// Every knob the soak runs under. Explicit and printed: the run is
 /// reproducible from this configuration and the capture it names.
@@ -150,11 +182,11 @@ pub struct Verdict {
 /// The counts the report states.
 #[derive(Debug, Default, Clone)]
 pub struct Ops {
-    /// Blocks the engine committed across every run.
+    /// Blocks the runner committed across every run.
     pub blocks_committed: u64,
-    /// Events the engine applied.
+    /// Events the runner applied.
     pub events_applied: u64,
-    /// Checkpoints captured.
+    /// Checkpoints captured by the runs that ended cleanly.
     pub checkpoints_captured: u64,
     /// Gated frames admitted by the work-admission seam.
     pub frames_admitted: u64,
@@ -164,13 +196,13 @@ pub struct Ops {
     pub frames_pool: u64,
     /// Backups completed.
     pub backups: u64,
-    /// Branch recoveries committed.
+    /// Branch recoveries committed (the runner's own `CatchingUp` transitions).
     pub recoveries: u64,
     /// Updater runs started (restarts included).
     pub runs_started: u64,
     /// Updater children the parent killed with `SIGKILL`.
     pub sigkills: u64,
-    /// Administrative stops.
+    /// Administrative stops (the runner's clean cancel outcome).
     pub admin_stops: u64,
     /// Injected faults, by class.
     pub faults_rpc: u64,
@@ -180,7 +212,8 @@ pub struct Ops {
     pub faults_reorg: u64,
     /// ... reorg-at-watermark faults (typed reset).
     pub faults_reorg_watermark: u64,
-    /// ... evidence-cap pauses the instrument produced.
+    /// ... evidence-cap pauses the instrument produced (observed `paused`
+    /// lifecycle transitions).
     pub cap_pauses: u64,
 }
 
@@ -190,7 +223,11 @@ pub struct Measured {
     /// Frame passes: one latency sample per valid driven pass, plus every pass
     /// a failed observation skipped and classified.
     frame: FrameLedger,
-    /// Block commit wall time, milliseconds.
+    /// Block commit work span, milliseconds: each committed block's own
+    /// fetch + decode + apply + write-lock times, as the engine reports them to
+    /// its progress sink. The runner reports no per-block wall clock, so this is
+    /// the production-observable commit cost; the continuous-evidence lane owns
+    /// the per-block wall-clock measurement.
     pub commit_ms: Vec<f64>,
     /// Peak sampled WAL bytes.
     pub wal_max_bytes: u64,
@@ -302,7 +339,7 @@ impl SoakReport {
         );
         let _ = writeln!(
             out,
-            "- latency: frame pass {} · block commit {}",
+            "- latency: frame pass {} · block commit span {}",
             summarize(self.measured.frame_samples()),
             summarize(&self.measured.commit_ms)
         );
@@ -417,8 +454,239 @@ impl Seed {
     }
 }
 
+/// The pass permits the harness hands the runner's observation adapter: one
+/// permit admits exactly one acquisition, so a scripted phase can order the
+/// runner's passes against the state it wants each pass to see.
+struct Permits {
+    /// Whether every acquisition must take a permit. An open barrier admits
+    /// every pass (the SIGKILL child's own run), a gated one admits only what
+    /// the harness permits.
+    gated: AtomicBool,
+    /// The permits the harness has admitted and the adapter has not taken.
+    available: AtomicUsize,
+    /// The acquisitions currently parked on the barrier.
+    parked: AtomicUsize,
+}
+
+impl Permits {
+    /// The gated barrier a scripted phase drives.
+    fn gated() -> Self {
+        Self {
+            gated: AtomicBool::new(true),
+            available: AtomicUsize::new(0),
+            parked: AtomicUsize::new(0),
+        }
+    }
+
+    /// The open barrier: every acquisition is admitted at once.
+    fn open() -> Self {
+        Self {
+            gated: AtomicBool::new(false),
+            available: AtomicUsize::new(0),
+            parked: AtomicUsize::new(0),
+        }
+    }
+
+    /// Admit `count` passes.
+    fn permit(&self, count: usize) {
+        self.available.fetch_add(count, Ordering::SeqCst);
+    }
+
+    /// Admit exactly one more pass when none is outstanding: the pump's
+    /// self-limiting shape, so an idle runner never banks passes into a later
+    /// phase.
+    fn permit_one_outstanding(&self) {
+        let _ = self
+            .available
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    /// Discard every outstanding permit: the phase that holds the runner stops
+    /// admitting its next pass now, not after a banked one.
+    fn drain(&self) {
+        self.available.store(0, Ordering::SeqCst);
+    }
+
+    /// The acquisitions parked on the barrier right now: a nonzero count is the
+    /// settled state a scripted phase waits for before it scripts the chain.
+    fn parked(&self) -> usize {
+        self.parked.load(Ordering::SeqCst)
+    }
+
+    /// Take one permit, waiting in cancel-aware slices; `false` when the soak
+    /// stopped the run before it was admitted.
+    async fn take(&self, cancel: &AtomicBool) -> bool {
+        let mut counted = false;
+        loop {
+            // An admitted permit is honored even while the run stops: the pass it
+            // wakes reaches the runner's own cancel check, so a stop never
+            // manufactures an observation round the runner would strike.
+            let admitted = !self.gated.load(Ordering::SeqCst) || {
+                let available = self.available.load(Ordering::SeqCst);
+                available > 0
+                    && self
+                        .available
+                        .compare_exchange(
+                            available,
+                            available - 1,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        )
+                        .is_ok()
+            };
+            if admitted {
+                if counted {
+                    self.parked.fetch_sub(1, Ordering::SeqCst);
+                }
+                return true;
+            }
+            if cancel.load(Ordering::SeqCst) {
+                if counted {
+                    self.parked.fetch_sub(1, Ordering::SeqCst);
+                }
+                return false;
+            }
+            if !counted {
+                counted = true;
+                self.parked.fetch_add(1, Ordering::SeqCst);
+            }
+            tokio::time::sleep(PERMIT_SLICE).await;
+        }
+    }
+}
+
+/// The soak's observation adapter: the production acquisition every pass takes,
+/// behind the harness's permit barrier, with the seeded transport faults armed
+/// in front of it.
+///
+/// Only the *node's* answers are scripted — the adapter never mints evidence: a
+/// transport fault is the typed provider-class refusal the runner classifies as
+/// one spent round, and every successful acquisition goes through
+/// [`Observation::acquire`] over the production adapter.
+struct SoakObservation {
+    provider: AlloyProvider,
+    permits: Arc<Permits>,
+    cancel: Arc<AtomicBool>,
+    /// The transport faults still armed, one per acquisition.
+    faults: AtomicUsize,
+    /// The acquisitions this adapter served: the harness's pass counter.
+    served: AtomicUsize,
+}
+
+impl SoakObservation {
+    fn served(&self) -> usize {
+        self.served.load(Ordering::SeqCst)
+    }
+
+    fn arm_fault(&self) {
+        self.faults.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+impl ObservationSource for SoakObservation {
+    fn acquire(&self) -> Pin<Box<dyn Future<Output = Result<Observation, ObservationError>> + '_>> {
+        Box::pin(async move {
+            if !self.permits.take(&self.cancel).await {
+                return Err(ObservationError::Provider {
+                    fault: String::from("the soak stopped the run before admitting the pass"),
+                });
+            }
+            self.served.fetch_add(1, Ordering::SeqCst);
+            let armed = self
+                .faults
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |armed| {
+                    armed.checked_sub(1)
+                })
+                .is_ok();
+            if armed {
+                return Err(ObservationError::Provider {
+                    fault: String::from("the soak's scripted transport fault"),
+                });
+            }
+            Observation::acquire(&AlloyObservationProvider::new(self.provider.clone())).await
+        })
+    }
+}
+
+/// The soak's progress sink: the runner's committed transitions, and the one
+/// barrier a scripted phase arms.
+///
+/// The `Recovering` transition is reported by the engine BEFORE its retained
+/// anchor and canonical segment reads, so the sink arms the chain's per-method
+/// hold from inside that callback: the run's next canonical-header RPC parks,
+/// and the phase asserts the persisted lifecycle while the run is really inside
+/// the recovery pass.
+struct SoakSink {
+    chain: ScriptedChain,
+    measured: Arc<Mutex<Measured>>,
+    transitions: Mutex<Vec<ContinuousTransition>>,
+    arm_recovering_hold: AtomicBool,
+    held: AtomicBool,
+}
+
+impl SoakSink {
+    fn new(chain: ScriptedChain, measured: Arc<Mutex<Measured>>) -> Self {
+        Self {
+            chain,
+            measured,
+            transitions: Mutex::new(Vec::new()),
+            arm_recovering_hold: AtomicBool::new(false),
+            held: AtomicBool::new(false),
+        }
+    }
+
+    fn transitions(&self) -> Vec<ContinuousTransition> {
+        self.transitions.lock().expect("transition lock").clone()
+    }
+
+    fn recoveries(&self) -> u64 {
+        self.transitions()
+            .iter()
+            .filter(|transition| matches!(transition, ContinuousTransition::CatchingUp { .. }))
+            .count() as u64
+    }
+
+    fn arm_recovering_hold(&self) {
+        self.arm_recovering_hold.store(true, Ordering::SeqCst);
+    }
+
+    fn held(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
+    }
+}
+
+impl ProgressSink for SoakSink {
+    fn report_chunk(&self, progress: &AaveChunkProgress) {
+        if !progress.committed {
+            return;
+        }
+        let span = progress.fetch_time
+            + progress.decode_compute_time
+            + progress.apply_time
+            + progress.write_lock_hold_time;
+        self.measured
+            .lock()
+            .expect("measured lock")
+            .commit_ms
+            .push(span.as_secs_f64() * 1000.0);
+    }
+
+    fn report_transition(&self, transition: &ContinuousTransition) {
+        self.transitions
+            .lock()
+            .expect("transition lock")
+            .push(*transition);
+        if matches!(transition, ContinuousTransition::Recovering { .. })
+            && self.arm_recovering_hold.swap(false, Ordering::SeqCst)
+        {
+            self.held.store(true, Ordering::SeqCst);
+            self.chain.clone().hold(HELD_METHOD);
+        }
+    }
+}
+
 /// The state every lane shares: the copy, its one probe connection, the chain,
-/// the gate, and the controls.
+/// the gate, the runner's adapters, and the controls.
 struct Shared {
     copy: PathBuf,
     /// The one long-lived read handle every probe loop reads through: opening a
@@ -428,13 +696,17 @@ struct Shared {
     provider: AlloyProvider,
     chain: ScriptedChain,
     gate: Arc<AaveStateGate>,
-    /// 0 = run, 1 = stop at the next boundary, 2 = hold (idle, no reads).
+    observer: Arc<SoakObservation>,
+    sink: Arc<SoakSink>,
+    cancel: Arc<AtomicBool>,
+    permits: Arc<Permits>,
+    /// 0 = run, 1 = stop at the next boundary, 2 = hold (no pass admitted).
     control: AtomicU8,
     stop_frames: AtomicBool,
     /// Whether the chain pump advances the head tags with the cursor.
     pump_on: AtomicBool,
     ops: Mutex<Ops>,
-    measured: Mutex<Measured>,
+    measured: Arc<Mutex<Measured>>,
 }
 
 impl Shared {
@@ -458,8 +730,32 @@ impl Shared {
         self.control.load(Ordering::SeqCst)
     }
 
-    fn set_control(&self, value: u8) {
-        self.control.store(value, Ordering::SeqCst);
+    /// Let the run proceed: the permit pump admits the runner's next passes.
+    fn run(&self) {
+        self.cancel.store(false, Ordering::SeqCst);
+        self.control.store(0, Ordering::SeqCst);
+    }
+
+    /// Hold the runner: no pass is admitted, so the phase that needs a settled
+    /// state observes one. A banked permit is discarded with the switch.
+    fn hold(&self) {
+        self.permits.drain();
+        self.cancel.store(false, Ordering::SeqCst);
+        self.control.store(2, Ordering::SeqCst);
+    }
+
+    /// Stop the runner at its next boundary, releasing the pass it may be
+    /// parked on.
+    fn stop(&self) {
+        self.control.store(1, Ordering::SeqCst);
+        self.cancel.store(true, Ordering::SeqCst);
+        self.permits.permit(1);
+        self.chain.clone().release(HELD_METHOD);
+    }
+
+    /// Admit exactly one pass, for the phases that order the runner's rounds.
+    fn admit_one_pass(&self) {
+        self.permits.permit(1);
     }
 }
 
@@ -665,7 +961,7 @@ fn wait_until(
         if Instant::now() >= deadline {
             return Err(format!("timed out waiting for {what}"));
         }
-        std::thread::sleep(POLL);
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -687,478 +983,72 @@ fn run_start(now_ms: i64) -> RunStart {
     }
 }
 
-/// The chunk-progress sink the catch-up reports into.
-#[derive(Default)]
-struct Sink {
-    chunks: Mutex<Vec<AaveChunkProgress>>,
-}
-
-impl ProgressSink for Sink {
-    fn report_chunk(&self, progress: &AaveChunkProgress) {
-        self.chunks
-            .lock()
-            .expect("chunk lock")
-            .push(progress.clone());
-    }
-}
-
-/// The startup classification, mirroring the console driver's evidence: one
-/// validated observation, the finalized anchor it names, and the stored
-/// terminal's own canonical verdict.
-fn startup_classify(
-    provider: &AlloyProvider,
-    cursor: (i64, &str),
-) -> Result<
-    (
-        Observation,
-        degenbot_core::canonical_head::ChainAnchor,
-        ResumeVerdict,
-    ),
-    String,
-> {
-    let observation = observe(provider)?;
-    let watermark = observation
-        .finalized()
-        .ok_or_else(|| String::from("the observation states no finalized watermark"))?;
-    let finalized = get_runtime()
-        .block_on(resolve_anchor_at(provider, watermark))
-        .map_err(|error| format!("the finalized anchor did not resolve: {error}"))?;
-    let stored = get_runtime()
-        .block_on(provider.get_block_hash_at(u64::try_from(cursor.0).expect("height")))
-        .map_err(|error| format!("the stored height did not resolve: {error}"))?;
-    let resume = if stored.map(|hash| format!("{hash}")).as_deref() == Some(cursor.1) {
-        ResumeVerdict::Canonical
-    } else {
-        ResumeVerdict::Noncanonical
-    };
-    Ok((observation, finalized, resume))
-}
-
-/// The engine driver: one real run over the copy — classified startup,
-/// journal-free catch-up when the classification asks for it, then the
-/// following loop (branch proof, recovery, reap, per-block commits) under the
-/// shared control. This is the production engine and its typed lifecycle
-/// contract; only the chain's answers and the control flags are the harness's.
-fn drive_engine_run(shared: &Arc<Shared>, limits: EvidenceLimits) -> Result<String, String> {
-    let (db, _state) = AaveUpdaterDb::open(&shared.copy).map_err(|error| error.to_string())?;
-    let registry = RunRegistry::new(&shared.copy).map_err(|error| error.to_string())?;
-    let projection =
-        ProjectionId::aave_market(&shared.copy, shared.market_id).map_err(|e| e.to_string())?;
-    let guard = ProjectionWriterGuard::acquire(&shared.copy, &[projection])
-        .map_err(|error| format!("the writer fence did not acquire: {error}"))?;
-    let starting = StartingWriter::acquire(&db, &registry, guard, &run_start(now_ms()))
-        .map_err(|error| format!("the run did not acquire: {error}"))?;
-    shared.note_op(|ops| ops.runs_started += 1);
-
-    let cursor = current_cursor(&shared.probe);
-    let (observation, finalized, resume) =
-        match startup_classify(&shared.provider, (cursor.0, &cursor.1)) {
-            Ok(parts) => parts,
-            Err(error) => {
-                record_start_stop(starting, StopReason::InternalFailure);
-                return Err(error);
-            }
+/// One run through the shared runner.
+///
+/// The phases own configuration and adapters only: the runner owns the startup
+/// classification, the catch-up handoff, the branch proof and recovery, the
+/// bounded observation rounds, the reap watermark, and the one terminal
+/// epilogue that records the disposition and releases the fence. This function
+/// therefore acquires the run (the database handle, the registry, the fence, and
+/// the `StartingWriter`) and hands the rest to `ContinuousSyncRunner::run`.
+fn drive_engine_run(
+    shared: &Arc<Shared>,
+    limits: EvidenceLimits,
+) -> Result<ContinuousSyncReport, String> {
+    let before = evidence_counts(&shared.probe);
+    let result = (|| -> Result<ContinuousSyncReport, String> {
+        let (db, _state) = AaveUpdaterDb::open(&shared.copy).map_err(|error| error.to_string())?;
+        let registry = RunRegistry::new(&shared.copy).map_err(|error| error.to_string())?;
+        let projection = ProjectionId::aave_market(&shared.copy, shared.market_id)
+            .map_err(|error| error.to_string())?;
+        let guard = ProjectionWriterGuard::acquire(&shared.copy, std::slice::from_ref(&projection))
+            .map_err(|error| format!("the writer fence did not acquire: {error}"))?;
+        let now = now_ms();
+        let starting = StartingWriter::acquire(&db, &registry, guard, &run_start(now))
+            .map_err(|error| format!("the run did not acquire: {error}"))?;
+        shared.note_op(|ops| ops.runs_started += 1);
+        let cadence = CheckpointCadence::every(CADENCE).map_err(|error| error.to_string())?;
+        let observe: Arc<dyn ObservationSource> = shared.observer.clone();
+        let progress: Arc<dyn ProgressSink> = shared.sink.clone();
+        let spec = ContinuousSyncSpec {
+            observe,
+            provider: shared.provider.clone(),
+            cancel: Arc::clone(&shared.cancel),
+            poll: HARNESS_POLL,
+            chunk_size: 4,
+            max_block_range: 10_000,
+            max_chunks: None,
+            cadence,
+            limits,
+            verify: VerifyPolicy::default(),
+            progress,
+            now_ms: now,
         };
-    let startup = match degenbot_db::sync::StartupObservation::new(observation, finalized, resume) {
-        Ok(startup) => startup,
-        Err(error) => {
-            record_start_stop(starting, StopReason::AnchorUnavailable);
-            return Err(format!("the startup evidence would not compose: {error}"));
-        }
-    };
-    let writer = match starting.start(startup, now_ms()) {
-        Ok(degenbot_db::sync::StartupOutcome::Continuous(writer)) => writer,
-        Ok(degenbot_db::sync::StartupOutcome::CatchUp(writer)) => {
-            let spec = CatchUpSpec {
-                chunk_size: 4,
-                max_block_range: 10_000,
-                max_chunks: None,
-                verify: VerifyPolicy::default(),
-                cancel: Arc::new(AtomicBool::new(false)),
-                progress: Arc::new(Sink::default()),
-                provider: shared.provider.provider_arc(),
-                now_ms: now_ms(),
-            };
-            match run_aave_catch_up(&db, writer, spec) {
-                Ok(baseline) => baseline.writer,
-                Err(refusal) => {
-                    let (writer, error) = refusal.into_parts();
-                    let _ = writer.stop(
-                        degenbot_db::sync::RunOutcome {
-                            reason: error.stop_reason(),
-                            last_error: Some(error.to_string()),
-                        },
-                        now_ms(),
-                    );
-                    return Err(format!("the catch-up refused: {error}"));
-                }
+        get_runtime()
+            .block_on(ContinuousSyncRunner::new(&db, starting, spec).run())
+            .map_err(|error| format!("the run ended: {error} [{:?}]", error.reason()))
+    })();
+    match &result {
+        Ok(report) => shared.note_op(|ops| {
+            ops.blocks_committed += u64::try_from(report.chunks_committed).unwrap_or(u64::MAX);
+            ops.events_applied += u64::try_from(report.total_events_applied).unwrap_or(u64::MAX);
+            ops.checkpoints_captured += u64::try_from(report.checkpoints.len()).unwrap_or(u64::MAX);
+            if matches!(report.outcome, StopReason::AdministrativeStop) {
+                ops.admin_stops += 1;
             }
-        }
-        Ok(degenbot_db::sync::StartupOutcome::Stopped(outcome)) => {
-            return Err(format!(
-                "startup stopped the run with {:?}",
-                outcome.reason()
-            ))
-        }
-        Err(refusal) => {
-            let (writer, error) = refusal.into_parts();
-            record_start_stop(writer, error.stop_reason());
-            return Err(format!("the startup refused: {error}"));
-        }
-    };
-
-    let spec = ContinuousEngineSpec {
-        max_block_range: 10_000,
-        verify: VerifyPolicy::default(),
-        cadence: CheckpointCadence::every(CADENCE).expect("a nonzero cadence"),
-        limits,
-        progress: Arc::new(Sink::default()),
-        provider: shared.provider.provider_arc(),
-        now_ms: now_ms(),
-    };
-    let mut engine = get_runtime()
-        .block_on(ContinuousBlockEngine::new(&db, writer, spec))
-        .map_err(|error| error.to_string())?;
-    let mut recover = false;
-    let mut reaped: Option<u64> = None;
-    loop {
-        match shared.control() {
-            1 => {
-                shared.note_op(|ops| ops.admin_stops += 1);
-                let stop = engine
-                    .finish(StopReason::AdministrativeStop, now_ms())
-                    .map_err(|error| format!("the administrative stop refused: {error}"))?;
-                return Ok(format!("stopped: {:?}", stop.reason()));
-            }
-            2 => {
-                std::thread::sleep(POLL);
-                continue;
-            }
-            _ => {}
-        }
-        let observation = match observe(&shared.provider) {
-            Ok(observation) => observation,
-            Err(error) => {
-                shared.note_op(|ops| ops.faults_rpc += 1);
-                eprintln!("updater observation refused: {error}");
-                std::thread::sleep(POLL);
-                continue;
-            }
-        };
-        let head = u64::try_from(observation.chain_head()).expect("the head is a height");
-        let verdict = if recover {
-            recover = false;
-            degenbot_aave::BranchVerdict::Noncanonical
-        } else {
-            get_runtime()
-                .block_on(engine.check_branch(observation))
-                .map_err(|error| format!("the branch proof refused: {error}"))?
-        };
-        if verdict == degenbot_aave::BranchVerdict::Noncanonical {
-            match get_runtime()
-                .block_on(engine.recover(observation))
-                .map_err(|error| format!("the recovery refused: {error}"))?
-            {
-                ContinuousRecovery::Recovered(outcome) => {
-                    shared.note_op(|ops| ops.recoveries += 1);
-                    eprintln!(
-                        "updater branch recovered: {} replayed frames, {} replayed deltas",
-                        outcome.replayed_frames(),
-                        outcome.replayed_deltas()
-                    );
-                }
-                ContinuousRecovery::ResetRequired(reset) => {
-                    eprintln!("updater recovery unavailable: {reset}");
-                    let stop = engine
-                        .finish(StopReason::ResetRequired, now_ms())
-                        .map_err(|error| format!("the reset stop refused: {error}"))?;
-                    return Ok(format!("reset-required: {reset} ({:?})", stop.reason()));
-                }
-            }
-            continue;
-        }
-        if let Some(finalized) = observation.finalized() {
-            if reaped.is_none_or(|previous| finalized > previous)
-                && engine.reap_idle(observation).is_ok()
-            {
-                reaped = Some(finalized);
-            }
-        }
-        let branch = engine.branch().height();
-        if branch >= head {
-            std::thread::sleep(POLL);
-            continue;
-        }
-        for number in branch.saturating_add(1)..=head {
-            if shared.control() != 0 {
-                break;
-            }
-            let started = Instant::now();
-            let terminal = get_runtime()
-                .block_on(resolve_anchor_at(&shared.provider, number))
-                .map_err(|error| format!("block {number} did not resolve: {error}"))?;
-            match get_runtime().block_on(engine.process_block(terminal, observation)) {
-                Ok(ContinuousBlockOutcome::Committed(report)) => {
-                    shared.note_op(|ops| {
-                        ops.blocks_committed += 1;
-                        ops.events_applied += report.events_applied() as u64;
-                        ops.checkpoints_captured += u64::from(report.checkpoint.is_some());
-                    });
-                    shared.note_measured(|measured| {
-                        measured
-                            .commit_ms
-                            .push(started.elapsed().as_secs_f64() * 1000.0);
-                    });
-                }
-                Ok(ContinuousBlockOutcome::Paused(pressure)) => {
-                    shared.note_op(|ops| ops.cap_pauses += 1);
-                    let _ = pressure;
-                    break;
-                }
-                Ok(ContinuousBlockOutcome::RecoveryDue(_)) => {
-                    recover = true;
-                    break;
-                }
-                Err(error) => {
-                    shared.note_op(|ops| ops.faults_rpc += 1);
-                    eprintln!("updater block {number} refused: {error}");
-                    break;
-                }
+        }),
+        Err(_) => {
+            if let (Some(before), Some(after)) = (before, evidence_counts(&shared.probe)) {
+                shared.note_op(|ops| {
+                    ops.blocks_committed +=
+                        u64::try_from(after.0.saturating_sub(before.0)).unwrap_or(u64::MAX);
+                    ops.events_applied +=
+                        u64::try_from(after.1.saturating_sub(before.1)).unwrap_or(u64::MAX);
+                });
             }
         }
     }
-}
-
-/// The failure recorder the console driver owns: a run whose startup refused
-/// still records its terminal outcome and releases its fence, so no record is
-/// ever wedged in `starting`.
-fn record_start_stop(mut writer: StartingWriter<'_>, reason: StopReason) {
-    let now = now_ms();
-    if let Ok(outcome) = writer.request_stop(reason, now) {
-        if outcome.stop().is_some() {
-            return;
-        }
-    }
-    let _ = writer.finish(now);
-}
-
-/// The lifecycle-contract lane: one REAL continuous writer held by this thread,
-/// driven through the typed observation rounds the console driver feeds — the
-/// finalized-null strike escalation, the spent-attempt `Unavailable` pause, and
-/// the canonical resume that never mints a new `RunId`.
-fn drive_writer_lane(shared: &Arc<Shared>, notes: &Mutex<Vec<String>>) -> Result<(), String> {
-    let (db, _state) = AaveUpdaterDb::open(&shared.copy).map_err(|error| error.to_string())?;
-    let registry = RunRegistry::new(&shared.copy).map_err(|error| error.to_string())?;
-    let projection =
-        ProjectionId::aave_market(&shared.copy, shared.market_id).map_err(|e| e.to_string())?;
-    let guard = ProjectionWriterGuard::acquire(&shared.copy, &[projection])
-        .map_err(|error| format!("the writer fence did not acquire: {error}"))?;
-    let starting = StartingWriter::acquire(&db, &registry, guard, &run_start(now_ms()))
-        .map_err(|error| format!("the run did not acquire: {error}"))?;
-    shared.note_op(|ops| ops.runs_started += 1);
-    let cursor = current_cursor(&shared.probe);
-    let (observation, finalized, resume) =
-        match startup_classify(&shared.provider, (cursor.0, &cursor.1)) {
-            Ok(parts) => parts,
-            Err(error) => {
-                record_start_stop(starting, StopReason::InternalFailure);
-                return Err(error);
-            }
-        };
-    let startup = match degenbot_db::sync::StartupObservation::new(observation, finalized, resume) {
-        Ok(startup) => startup,
-        Err(error) => {
-            record_start_stop(starting, StopReason::AnchorUnavailable);
-            return Err(format!("the startup evidence would not compose: {error}"));
-        }
-    };
-    let mut writer = match starting.start(startup, now_ms()) {
-        Ok(degenbot_db::sync::StartupOutcome::Continuous(writer)) => writer,
-        Ok(degenbot_db::sync::StartupOutcome::CatchUp(writer)) => {
-            let spec = CatchUpSpec {
-                chunk_size: 4,
-                max_block_range: 10_000,
-                max_chunks: None,
-                verify: VerifyPolicy::default(),
-                cancel: Arc::new(AtomicBool::new(false)),
-                progress: Arc::new(Sink::default()),
-                provider: shared.provider.provider_arc(),
-                now_ms: now_ms(),
-            };
-            match run_aave_catch_up(&db, writer, spec) {
-                Ok(baseline) => baseline.writer,
-                Err(refusal) => {
-                    let (writer, error) = refusal.into_parts();
-                    let _ = writer.stop(
-                        degenbot_db::sync::RunOutcome {
-                            reason: error.stop_reason(),
-                            last_error: Some(error.to_string()),
-                        },
-                        now_ms(),
-                    );
-                    return Err(format!("the catch-up refused: {error}"));
-                }
-            }
-        }
-        Ok(degenbot_db::sync::StartupOutcome::Stopped(outcome)) => {
-            return Err(format!("startup stopped with {:?}", outcome.reason()))
-        }
-        Err(refusal) => {
-            let (writer, error) = refusal.into_parts();
-            record_start_stop(writer, error.stop_reason());
-            return Err(format!("the startup refused: {error}"));
-        }
-    };
-    let run_id = run_row(&shared.probe)
-        .expect("the writer lane's own run record")
-        .run_id;
-
-    let canonical = |shared: &Arc<Shared>, writer: &mut degenbot_db::sync::ContinuousWriter<'_>| {
-        let observation = observe(&shared.provider)?;
-        let cursor = i64::try_from(writer.cursor().height().expect("a cursor height"))
-            .expect("the cursor is a height");
-        let round = CanonicalRound::new(observation, cursor)
-            .map_err(|error| format!("the canonical round refused: {error}"))?;
-        writer
-            .advance(ObservationRound::Canonical(round), now_ms())
-            .map_err(|error| format!("the round refused: {error}"))?;
-        Ok::<(), String>(())
-    };
-    canonical(shared, &mut writer)?;
-    notes
-        .lock()
-        .expect("notes")
-        .push(format!("writer-lane following under run {run_id}"));
-
-    // Two finalized-null strikes pause the run and the gate refuses; one
-    // canonical round resumes it under the SAME RunId.
-    shared.chain.clone().finalized(TagAnswer::Null);
-    shared.note_op(|ops| ops.faults_finality += 1);
-    for strike in 1..=2 {
-        let failed = observe(&shared.provider);
-        notes.lock().expect("notes").push(format!(
-            "finalized-null strike {strike}: observation refused {}",
-            failed.is_err()
-        ));
-        writer
-            .advance(ObservationRound::FinalizedUnsupported, now_ms())
-            .map_err(|error| format!("the strike refused: {error}"))?;
-        shared.note_op(|ops| ops.faults_finality += 1);
-    }
-    {
-        let refusal = probe_admit(shared).expect_err("a paused run blocks new work");
-        if refusal.reason != HealthLossReason::Paused {
-            return Err(format!(
-                "the strike pause refused with {:?}",
-                refusal.reason
-            ));
-        }
-        notes.lock().expect("notes").push(format!(
-            "strike pause blocked new work with {:?}",
-            refusal.reason
-        ));
-    }
-    let resumed_head = u64::try_from(current_cursor(&shared.probe).0).expect("height");
-    shared.chain.clone().head(resumed_head + 2, resumed_head);
-    canonical(shared, &mut writer)?;
-    {
-        let row = run_row(&shared.probe).expect("a run row");
-        if row.run_id != run_id {
-            return Err(format!(
-                "the resume minted a new run: {run_id} -> {}",
-                row.run_id
-            ));
-        }
-        if row.lifecycle != "following" {
-            return Err(format!(
-                "the canonical round did not resume Following: {}",
-                row.lifecycle
-            ));
-        }
-        notes
-            .lock()
-            .expect("notes")
-            .push(format!("resumed following under the same run {run_id}"));
-    }
-    if probe_admit(shared).is_err() {
-        return Err(String::from("the resumed run does not admit new work"));
-    }
-
-    // The spent-attempt class: an observation failure records the typed
-    // Unavailable round (Paused, fixed retry), and the canonical round resumes.
-    shared.chain.clone().fail("eth_getBlockByNumber");
-    shared.note_op(|ops| ops.faults_rpc += 1);
-    let mut attempts = 0;
-    while attempts < OBSERVE_ATTEMPTS {
-        if observe(&shared.provider).is_err() {
-            attempts += 1;
-        } else {
-            break;
-        }
-    }
-    writer
-        .advance(ObservationRound::Unavailable, now_ms())
-        .map_err(|error| format!("the unavailable round refused: {error}"))?;
-    shared.chain.clone().restore("eth_getBlockByNumber");
-    canonical(shared, &mut writer)?;
-    notes
-        .lock()
-        .expect("notes")
-        .push(String::from("unavailable pause resumed following"));
-
-    // The recovery arm of the contract: the noncanonical round persists
-    // `Recovering`, and the gate refuses NEW work for exactly as long as the
-    // run records it — the deterministic seam proof beside the engine's own
-    // detection-and-recovery pass.
-    writer
-        .advance(ObservationRound::Noncanonical, now_ms())
-        .map_err(|error| format!("the noncanonical round refused: {error}"))?;
-    let refusal = probe_admit(shared).expect_err("a recovering run blocks new work");
-    if refusal.reason != HealthLossReason::Recovering {
-        return Err(format!(
-            "the recovery arm refused with {:?}, not the recovering class",
-            refusal.reason
-        ));
-    }
-    notes.lock().expect("notes").push(format!(
-        "recovering blocked new work with {:?}",
-        refusal.reason
-    ));
-    canonical(shared, &mut writer)?;
-
-    // Three CONSECUTIVE finalized-null cycles exit the run terminal.
-    shared.chain.clone().finalized(TagAnswer::Null);
-    let mut terminal = false;
-    for strike in 1..=3 {
-        let _ = observe(&shared.provider);
-        let outcome = writer
-            .advance(ObservationRound::FinalizedUnsupported, now_ms())
-            .map_err(|error| format!("the strike refused: {error}"))?;
-        shared.note_op(|ops| ops.faults_finality += 1);
-        if let Some(stop) = outcome.stop() {
-            terminal = true;
-            notes.lock().expect("notes").push(format!(
-                "strike {strike} landed the terminal stop: {:?}",
-                stop.reason()
-            ));
-            if stop.reason() != StopReason::FinalizedUnsupported {
-                return Err(format!("the terminal reason is {:?}", stop.reason()));
-            }
-        }
-    }
-    let restored_head = u64::try_from(current_cursor(&shared.probe).0).expect("height");
-    shared.chain.clone().head(restored_head + 2, restored_head);
-    if !terminal {
-        return Err(String::from(
-            "three consecutive finalized-null cycles did not stop the run",
-        ));
-    }
-    let refusal = probe_admit(shared).expect_err("a terminal run blocks new work");
-    notes.lock().expect("notes").push(format!(
-        "terminal run blocks new work with {:?}",
-        refusal.reason
-    ));
-    Ok(())
+    result
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -1217,18 +1107,20 @@ fn frame_lane(shared: &Arc<Shared>, gated: bool) {
 }
 
 /// The lifecycle watcher: samples the run record's lifecycle for the report's
-/// observed-set, at the same bounded granularity the probes use.
-fn lifecycle_watch(shared: &Arc<Shared>, seen: &Mutex<Vec<String>>) {
+/// observed-set, and counts each transition the cap instrument produced (an
+/// observed entry into `paused`), at the same bounded granularity the probes
+/// use.
+fn lifecycle_watch(shared: &Arc<Shared>) {
+    let mut previous: Option<String> = None;
     while !shared.stop_frames.load(Ordering::SeqCst) {
         if let Some(row) = run_row(&shared.probe) {
-            let mut seen = seen.lock().expect("seen lock");
-            if !seen.contains(&row.lifecycle) {
-                seen.push(row.lifecycle.clone());
+            if previous.as_deref() != Some(row.lifecycle.as_str()) && row.lifecycle == "paused" {
+                shared.note_op(|ops| ops.cap_pauses += 1);
             }
-            drop(seen);
+            previous = Some(row.lifecycle.clone());
             shared.note_measured(|measured| {
                 if !measured.lifecycles.contains(&row.lifecycle) {
-                    measured.lifecycles.push(row.lifecycle);
+                    measured.lifecycles.push(row.lifecycle.clone());
                 }
             });
         }
@@ -1267,17 +1159,10 @@ fn chain_pump(shared: &Arc<Shared>, top: u64, floor: u64) {
     while !shared.stop_frames.load(Ordering::SeqCst) {
         if shared.pump_on.load(Ordering::SeqCst) {
             let cursor = u64::try_from(current_cursor(&shared.probe).0).unwrap_or(0);
-            // One block per tick, never more than two ahead of the market's own
-            // cursor: the run always has real work inside the lag threshold, so
-            // the lifecycle machine keeps taking the rounds that settle it in
-            // Following — and the window does not drain in one burst.
             latest = latest
                 .saturating_add(1)
                 .max(cursor.saturating_add(2))
                 .min(top);
-            // Finality lags three blocks but never drops below the capture's
-            // own cursor: the stored Forward anchor must start at or below F0,
-            // exactly the plan's baseline rule.
             let finalized = latest
                 .saturating_sub(3)
                 .max(floor)
@@ -1285,6 +1170,18 @@ fn chain_pump(shared: &Arc<Shared>, top: u64, floor: u64) {
             shared.chain.clone().head(latest, finalized);
         }
         std::thread::sleep(PUMP_INTERVAL);
+    }
+}
+
+/// The permit pump: while the scenario runs it admits one outstanding pass per
+/// interval; while a phase holds the runner it admits none, so a scripted phase
+/// owns the runner's rounds.
+fn permit_pump(shared: &Arc<Shared>) {
+    while !shared.stop_frames.load(Ordering::SeqCst) {
+        if shared.control() == 0 {
+            shared.permits.permit_one_outstanding();
+        }
+        std::thread::sleep(PERMIT_INTERVAL);
     }
 }
 
@@ -1316,28 +1213,41 @@ pub fn run_engine_child(
     }
     let chain = chain.head(cursor_height + 3, cursor_height + 1);
     let provider = get_runtime().block_on(chain.provider());
+    let cancel = Arc::new(AtomicBool::new(false));
+    let permits = Arc::new(Permits::open());
+    let measured = Arc::new(Mutex::new(Measured::default()));
     let shared = Arc::new(Shared {
         copy: database.to_path_buf(),
         probe: probe.clone(),
         market_id: 1,
-        provider,
-        chain,
+        provider: provider.clone(),
+        chain: chain.clone(),
         gate: Arc::new(AaveStateGate::new(
             Arc::new(DegenbotDb::open(database).map(|(db, _)| db).expect("db")),
             AaveStateDependency::new([ProjectionId::aave_market(database, 1).expect("scope")])
                 .expect("one scope"),
         )),
+        observer: Arc::new(SoakObservation {
+            provider,
+            permits: Arc::clone(&permits),
+            cancel: Arc::clone(&cancel),
+            faults: AtomicUsize::new(0),
+            served: AtomicUsize::new(0),
+        }),
+        sink: Arc::new(SoakSink::new(chain, Arc::clone(&measured))),
+        cancel,
+        permits,
         control: AtomicU8::new(0),
         stop_frames: AtomicBool::new(true),
         pump_on: AtomicBool::new(false),
         ops: Mutex::new(Ops::default()),
-        measured: Mutex::new(Measured::default()),
+        measured,
     });
     let marker = ready.to_path_buf();
     let driver = std::thread::spawn(move || {
         let result = drive_engine_run(&shared, EvidenceLimits::DEFAULT);
         match result {
-            Ok(outcome) => eprintln!("child run ended: {outcome}"),
+            Ok(report) => eprintln!("child run ended: {:?}", report.outcome),
             Err(error) => eprintln!("child run failed: {error}"),
         }
     });
@@ -1353,7 +1263,7 @@ pub fn run_engine_child(
             std::fs::write(&marker, b"armed").expect("the ready marker writes");
             break;
         }
-        std::thread::sleep(POLL);
+        std::thread::sleep(Duration::from_millis(20));
     }
     // Park forever: the parent's SIGKILL is this process's only exit.
     loop {
@@ -1363,10 +1273,6 @@ pub fn run_engine_child(
         }
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────
-// The scenario: concurrent phases over one production copy.
-// ─────────────────────────────────────────────────────────────────────────
 
 fn verdict(name: &'static str, passed: bool, detail: String) -> Verdict {
     Verdict {
@@ -1382,6 +1288,16 @@ fn probe_admit(
     shared: &Arc<Shared>,
 ) -> Result<PinnedAaveState, degenbot_strategy::aave_state::AaveWorkRefusal> {
     let observation = observe(&shared.provider).expect("the scripted chain states a head");
+    shared.gate.admit_new_work(observation)
+}
+
+/// The seam's answer over a fact the caller already holds: the barrier phase
+/// asserts a refusal while the RPC class it parks is exactly the one a fresh
+/// observation would read.
+fn admit_with(
+    shared: &Arc<Shared>,
+    observation: Observation,
+) -> Result<PinnedAaveState, degenbot_strategy::aave_state::AaveWorkRefusal> {
     shared.gate.admit_new_work(observation)
 }
 
@@ -1426,6 +1342,11 @@ fn refused_frames_clean(trace: &Path) -> (usize, usize) {
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .collect();
+    let pipelined: BTreeSet<&str> = events
+        .iter()
+        .filter(|event| event["kind"] == "frame" || event["kind"] == "stages")
+        .filter_map(|event| event["tx"].as_str())
+        .collect();
     let mut refused = 0;
     let mut dirty = 0;
     for event in &events {
@@ -1433,12 +1354,10 @@ fn refused_frames_clean(trace: &Path) -> (usize, usize) {
             continue;
         }
         refused += 1;
-        let hash = event["tx"].as_str().unwrap_or_default().to_string();
-        let leaked = events.iter().any(|other| {
-            other.to_string().contains(&hash)
-                && (other["kind"] == "frame" || other["kind"] == "stages")
-        });
-        if leaked {
+        if event["tx"]
+            .as_str()
+            .is_some_and(|tx| pipelined.contains(tx))
+        {
             dirty += 1;
         }
     }
@@ -1530,38 +1449,856 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 fn spawn_engine(
     shared: &Arc<Shared>,
     limits: EvidenceLimits,
-) -> std::thread::JoinHandle<Result<String, String>> {
+) -> std::thread::JoinHandle<Result<ContinuousSyncReport, String>> {
     let shared = Arc::clone(shared);
     std::thread::spawn(move || {
         let result = drive_engine_run(&shared, limits);
         match &result {
-            Ok(outcome) => eprintln!("updater run ended: {outcome}"),
+            Ok(report) => eprintln!("updater run stopped: {:?}", report.outcome),
             Err(error) => eprintln!("updater run failed: {error}"),
         }
         result
     })
 }
 
-fn join_engine(handle: std::thread::JoinHandle<Result<String, String>>) -> Result<String, String> {
+fn join_engine(
+    handle: std::thread::JoinHandle<Result<ContinuousSyncReport, String>>,
+) -> Result<ContinuousSyncReport, String> {
     handle
         .join()
         .map_err(|_| String::from("the updater thread panicked"))?
 }
 
 /// Join an updater thread that must end on its own (a typed terminal outcome),
-/// bounded by the soak's deadline: a run that never ends is a failed soak, not
-/// a hung one.
+/// bounded by the soak's deadline: a run that never ends is a failed soak, not a
+/// hung one.
 fn join_engine_before(
-    handle: std::thread::JoinHandle<Result<String, String>>,
+    handle: std::thread::JoinHandle<Result<ContinuousSyncReport, String>>,
     deadline: Instant,
     what: &str,
-) -> Result<String, String> {
+) -> Result<ContinuousSyncReport, String> {
     wait_until(what, deadline, || handle.is_finished())?;
     join_engine(handle)
 }
 
 fn lifecycle_of(probe: &FixtureDb) -> Option<String> {
     run_row(probe).map(|row| row.lifecycle)
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// The scenario: named phases over one production copy.
+// ─────────────────────────────────────────────────────────────────────────
+
+/// The scenario's context: the setup facts every phase reads, the one deadline,
+/// the run under way, and the verdicts reached so far.
+struct Scenario<'a> {
+    config: SoakConfig,
+    shared: Arc<Shared>,
+    probe: &'a FixtureDb,
+    deadline: Instant,
+    source_fp: (u64, u64),
+    initial_bytes: u64,
+    trace: PathBuf,
+    seed: Seed,
+    engine: Option<std::thread::JoinHandle<Result<ContinuousSyncReport, String>>>,
+    lanes: Vec<std::thread::JoinHandle<()>>,
+    run_id: Option<String>,
+    strike_clear: Option<Result<(), String>>,
+    /// The verdicts reached so far: shared with the run's failure path, so a
+    /// phase that fails still reports every clause that held before it.
+    verdicts: Arc<Mutex<Vec<Verdict>>>,
+}
+
+impl Scenario<'_> {
+    fn push(&mut self, name: &'static str, passed: bool, detail: String) {
+        self.verdicts
+            .lock()
+            .expect("verdict lock")
+            .push(verdict(name, passed, detail));
+    }
+
+    /// Stop the lanes and any run still going, and join everything the scenario
+    /// started. Idempotent: a phase that already joined its run leaves nothing
+    /// here.
+    fn stop(&mut self) {
+        self.shared.stop_frames.store(true, Ordering::SeqCst);
+        self.shared.stop();
+        for lane in self.lanes.drain(..) {
+            let _ = lane.join();
+        }
+        if let Some(engine) = self.engine.take() {
+            let _ = join_engine_before(engine, self.deadline, "the final run to stop");
+        }
+    }
+
+    fn finish(&mut self) -> (Ops, Measured) {
+        self.stop();
+        let mut ops = self.shared.ops.lock().expect("ops").clone();
+        ops.recoveries = self.shared.sink.recoveries();
+        let mut measured = self.shared.measured.lock().expect("measured").clone();
+        measured.health_loss = health_loss_labels(&self.trace);
+        (ops, measured)
+    }
+}
+
+/// Phase 1: continuous Following beside concurrent maintenance — a real
+/// admission, a live backup, shared-maintenance exclusion, and the
+/// administrative stop that is terminal and blocks new work.
+fn phase_following_and_maintenance(s: &mut Scenario<'_>) -> Result<(), String> {
+    let shared = Arc::clone(&s.shared);
+    let probe = s.probe;
+    let deadline = s.deadline;
+    let engine = spawn_engine(&shared, EvidenceLimits::DEFAULT);
+    wait_until("the first run to reach Following", deadline, || {
+        lifecycle_of(probe).as_deref() == Some("following")
+    })?;
+    evidence_atomic(probe)?;
+    let pin = probe_admit(&shared)
+        .map_err(|refusal| format!("Following + live refused the startup admission: {refusal}"))?;
+    let pinned_head = pin.anchor().chain_head();
+    let pinned_snapshot = pin.scopes()[0].snapshot_block();
+    s.push(
+        "following_plus_live_admits_and_pins",
+        true,
+        format!("admitted pin at head {pinned_head}, snapshot {pinned_snapshot:?}"),
+    );
+
+    shared.note_op(|ops| ops.backups += 1);
+    let backup_dst = s.config.work_dir.join("backup.db");
+    let guard = degenbot_db::BackupGuard::acquire(&shared.copy).map_err(|e| e.to_string())?;
+    let _report = degenbot_db::backup_database(&guard, &backup_dst, &mut |_| true)
+        .map_err(|error| format!("the concurrent backup refused: {error}"))?;
+    drop(guard);
+    let participant =
+        degenbot_db::ParticipantGuard::acquire(&shared.copy).map_err(|e| e.to_string())?;
+    let maintenance_during = degenbot_db::MaintenanceGuard::acquire(&shared.copy);
+    s.push(
+        "backup_runs_and_maintenance_excludes_participants",
+        maintenance_during.is_err() && backup_dst.exists(),
+        format!(
+            "backup landed at {} bytes; maintenance while writers and participants hold: {:?}",
+            std::fs::metadata(&backup_dst).map_or(0, |m| m.len()),
+            maintenance_during.err().map(|e| e.to_string())
+        ),
+    );
+    drop(participant);
+
+    shared.stop();
+    let stop_outcome = join_engine_before(engine, deadline, "the administrative stop")?;
+    let stopped_row = run_row(probe).expect("the stopped run's record");
+    let stopped_refusal = probe_admit(&shared).expect_err("a stopped run blocks new work");
+    s.push(
+        "administrative_stop_is_terminal_and_blocks_new_work",
+        matches!(stop_outcome.outcome, StopReason::AdministrativeStop)
+            && stopped_row.lifecycle == "stopped"
+            && stopped_row.stop_reason.as_deref() == Some("administrative_stop")
+            && stopped_refusal.reason == HealthLossReason::Stopped,
+        format!(
+            "the runner reported {:?}; record {} / {:?}; gate refuses with {:?}",
+            stop_outcome.outcome,
+            stopped_row.lifecycle,
+            stopped_row.stop_reason,
+            stopped_refusal.reason
+        ),
+    );
+    let maintenance_after = degenbot_db::MaintenanceGuard::acquire(&shared.copy);
+    s.push(
+        "maintenance_admits_after_the_participants_stop",
+        maintenance_after.is_ok(),
+        String::from("the exclusive hold acquired once the run released participation"),
+    );
+    drop(maintenance_after);
+    Ok(())
+}
+
+/// Phase 2: the REAL evidence-cap instrument, pinned in-flight completion, and
+/// recovery back to Following without a new RunId — all through the runner's
+/// own evidence policy and the engine's own resume path.
+fn phase_evidence_cap(s: &mut Scenario<'_>) -> Result<(), String> {
+    let shared = Arc::clone(&s.shared);
+    let probe = s.probe;
+    let deadline = s.deadline;
+    shared.pump_on.store(true, Ordering::SeqCst);
+    shared.run();
+    s.engine = Some(spawn_engine(
+        &shared,
+        EvidenceLimits::new(CAP_PHASE_UNFINALIZED, 256 * 1024 * 1024)
+            .expect("a nonzero evidence policy"),
+    ));
+    wait_until("the restarted run to reach Following", deadline, || {
+        lifecycle_of(probe).as_deref() == Some("following")
+    })?;
+    let run_before = run_row(probe).expect("a run row").run_id;
+    s.run_id = Some(run_before.clone());
+    let pin_before = probe_admit(&shared).expect("a following run admits");
+    let before_anchor = pin_before.anchor().chain_head();
+    let before_snapshot = pin_before.scopes()[0].snapshot_block();
+    // Freeze the chain's finality and run the head past the cap: the REAL
+    // evidence-cap instrument fires and records Paused.
+    shared.pump_on.store(false, Ordering::SeqCst);
+    let base = u64::try_from(current_cursor(probe).0).expect("height");
+    let frozen_finality = base.saturating_sub(2);
+    let jitter = s.seed.below(2);
+    let pump_head = base + 8 + jitter;
+    shared.chain.clone().head(pump_head, frozen_finality);
+    wait_until("the evidence cap to pause the run", deadline, || {
+        lifecycle_of(probe).as_deref() == Some("paused")
+    })?;
+    let refusal = probe_admit(&shared).expect_err("a paused run blocks new work");
+    let pin_unchanged = pin_before.anchor().chain_head() == before_anchor
+        && pin_before.scopes()[0].snapshot_block() == before_snapshot;
+    s.push(
+        "health_loss_blocks_new_work_and_keeps_the_pin",
+        refusal.reason == HealthLossReason::Paused && pin_unchanged,
+        format!(
+            "refused with {:?} ({}); the in-flight pin still anchors {} at snapshot {:?}",
+            refusal.reason, refusal.detail, before_anchor, before_snapshot
+        ),
+    );
+    shared.chain.clone().head(pump_head, pump_head - 2);
+    wait_until("the run to resume after the cap", deadline, || {
+        matches!(
+            run_row(probe),
+            Some(row) if row.run_id == run_before && row.lifecycle == "following"
+        )
+    })?;
+    shared.pump_on.store(true, Ordering::SeqCst);
+    let resumed = probe_admit(&shared);
+    s.push(
+        "recovery_back_to_following_without_a_new_run",
+        resumed.is_ok(),
+        format!(
+            "run {run_before} resumed under the same identity; admission {:?}",
+            resumed
+                .map(|pin| pin.anchor().chain_head())
+                .map_err(|r| r.reason)
+        ),
+    );
+    Ok(())
+}
+
+/// Phase 3: the reorg fault through the provider adapter, held deterministically
+/// at the runner's committed `Recovering` transition — the run's next canonical
+/// header read parks on the scripted chain, the persisted lifecycle and the
+/// gate's refusal are asserted while it is parked, then the recovery is
+/// released and must land on the replacement branch.
+fn phase_branch_recovery(s: &mut Scenario<'_>) -> Result<(), String> {
+    let shared = Arc::clone(&s.shared);
+    let probe = s.probe;
+    let deadline = s.deadline;
+    let pre_observation = observe(&shared.provider)?;
+    shared.hold();
+    wait_until("the updater to settle at its next pass", deadline, || {
+        shared.permits.parked() > 0
+    })?;
+    let (branch_height, _branch_hash) = cursor_row(probe).expect("a branch cursor");
+    let branch =
+        u64::try_from(branch_height).map_err(|_| String::from("the branch is not a height"))?;
+    // One quiet chain around the branch: the head two above it and finality one
+    // below, so the retained window holds a canonical position after the fork. A
+    // pumped finality at or above the fork makes recovery unavailable by
+    // construction — the typed ResetRequired arm, which the watermark phase
+    // exercises on purpose.
+    shared.pump_on.store(false, Ordering::SeqCst);
+    shared
+        .chain
+        .clone()
+        .head(branch + 2, branch.saturating_sub(1));
+    let served = shared.observer.served();
+    shared.admit_one_pass();
+    wait_until("the settling pass to land", deadline, || {
+        shared.observer.served() > served
+    })?;
+    let (settled, _settled_hash) = cursor_row(probe).expect("a branch cursor");
+    // The fork replaces the branch's OWN terminal block.
+    let fork = u64::try_from(settled).expect("height");
+    shared.sink.arm_recovering_hold();
+    shared.chain.clone().reorg(fork);
+    shared.note_op(|ops| ops.faults_reorg += 1);
+    let during = probe_admit(&shared);
+    shared.admit_one_pass();
+    let barrier = wait_until(
+        "the recovery pass to park its canonical header read",
+        deadline,
+        || {
+            shared.chain.held_in_flight() > 0
+                || s.engine
+                    .as_ref()
+                    .is_some_and(std::thread::JoinHandle::is_finished)
+        },
+    );
+    let recovering_row = run_row(probe);
+    let barrier_refusal = admit_with(&shared, pre_observation);
+    shared.chain.clone().release(HELD_METHOD);
+    barrier?;
+    let recovering_row = recovering_row.expect("a run row");
+    let barrier_refusal = barrier_refusal.expect_err("a recovering run blocks new work");
+    let held = shared.sink.held();
+    s.push(
+        "the_runner_persists_recovering_before_its_canonical_header_reads",
+        held && recovering_row.lifecycle == "recovering"
+            && barrier_refusal.reason == HealthLossReason::Recovering,
+        format!(
+            "the recovery pass committed Recovering and its next canonical header read was parked on {HELD_METHOD}: the run record read {} and the gate refused with {:?} while the run held it",
+            recovering_row.lifecycle, barrier_refusal.reason
+        ),
+    );
+    shared.chain.clone().release(HELD_METHOD);
+    let recovered = wait_until("the branch recovery to land", deadline, || {
+        matches!(
+            cursor_row(probe),
+            Some((cursor, hash))
+                if hash == format!(
+                    "{}",
+                    replacement_hash(u64::try_from(cursor).unwrap_or(0))
+                )
+        ) && matches!(
+            run_row(probe),
+            Some(row) if row.lifecycle == "following"
+        )
+    });
+    if recovered.is_err() {
+        if let Some(engine) = s.engine.take() {
+            if engine.is_finished() {
+                let outcome = join_engine(engine)?;
+                return Err(format!(
+                    "the updater ended during the recovery: {:?}",
+                    outcome.outcome
+                ));
+            }
+            s.engine = Some(engine);
+        }
+    }
+    recovered?;
+    let atomic = evidence_atomic(probe);
+    let after_reorg = probe_admit(&shared);
+    s.push(
+        "reorg_recovery_restores_admission_on_the_replacement_branch",
+        after_reorg.is_ok() && atomic.is_ok(),
+        format!(
+            "pre-detection admission {:?}; the recovery's committed Recovering refused new work while its canonical header read was parked; recovered on the replacement branch; admission {:?}",
+            during.map(|pin| pin.anchor().chain_head()).map_err(|r| r.reason),
+            after_reorg
+                .map(|pin| pin.anchor().chain_head())
+                .map_err(|r| r.reason)
+        ),
+    );
+    Ok(())
+}
+
+/// Phase 4: the runner's bounded fault rounds, each injected where production
+/// reads it — a null finalized tag on the chain, a transport fault on the
+/// observation adapter — and each ending in a persisted paused lifecycle the gate
+/// refuses, then a canonical pass that resumes the SAME run.
+fn phase_fault_rounds(s: &mut Scenario<'_>) -> Result<(), String> {
+    let shared = Arc::clone(&s.shared);
+    let probe = s.probe;
+    let deadline = s.deadline;
+    let run_before = s
+        .run_id
+        .clone()
+        .ok_or_else(|| String::from("the fault rounds need the run they continue"))?;
+    shared.hold();
+    let head = u64::try_from(current_cursor(probe).0).expect("height");
+
+    shared.chain.clone().finalized(TagAnswer::Null);
+    shared.note_op(|ops| ops.faults_finality += 1);
+    let served = shared.observer.served();
+    shared.admit_one_pass();
+    wait_until("the finalized-null round to land", deadline, || {
+        shared.observer.served() > served
+    })?;
+    wait_until(
+        "the finalized-null round to pause the run",
+        deadline,
+        || lifecycle_of(probe).as_deref() == Some("paused"),
+    )?;
+    let paused_refusal = probe_admit(&shared).expect_err("a paused run blocks new work");
+
+    let served = shared.observer.served();
+    shared.admit_one_pass();
+    wait_until("the second finalized-null round to land", deadline, || {
+        shared.observer.served() > served
+    })?;
+    shared.chain.clone().head(head + 2, head.saturating_sub(1));
+    let served = shared.observer.served();
+    shared.admit_one_pass();
+    wait_until("the canonical pass to resume Following", deadline, || {
+        matches!(
+            run_row(probe),
+            Some(row) if row.run_id == run_before && row.lifecycle == "following"
+        )
+    })?;
+    let resumed = run_row(probe).expect("a run row");
+    s.push(
+        "finalized_null_pauses_and_a_canonical_pass_resumes_the_run",
+        paused_refusal.reason == HealthLossReason::Paused && resumed.run_id == run_before,
+        format!(
+            "the null-finalized round persisted Paused and the gate refused with {:?}; the canonical pass resumed {} under the same run {run_before} (passes served: {})",
+            paused_refusal.reason, resumed.lifecycle, served
+        ),
+    );
+
+    shared.observer.arm_fault();
+    shared.note_op(|ops| ops.faults_rpc += 1);
+    let served = shared.observer.served();
+    shared.admit_one_pass();
+    wait_until("the spent observation round to land", deadline, || {
+        shared.observer.served() > served
+    })?;
+    wait_until(
+        "the spent observation round to pause the run",
+        deadline,
+        || lifecycle_of(probe).as_deref() == Some("paused"),
+    )?;
+    let fault_refusal = probe_admit(&shared).expect_err("a spent-observation run blocks new work");
+    let served = shared.observer.served();
+    shared.admit_one_pass();
+    wait_until(
+        "the canonical pass to resume after the spent round",
+        deadline,
+        || {
+            matches!(
+                run_row(probe),
+                Some(row) if row.run_id == run_before && row.lifecycle == "following"
+            )
+        },
+    )?;
+    s.push(
+        "a_spent_observation_budget_pauses_and_a_canonical_pass_resumes_the_run",
+        fault_refusal.reason == HealthLossReason::Paused,
+        format!(
+            "the adapter's transport fault spent one observation round: the run persisted Paused, the gate refused with {:?}, and the canonical pass resumed under the same run {run_before} (passes served: {served})",
+            fault_refusal.reason
+        ),
+    );
+
+    shared.stop();
+    let end = join_engine_before(
+        s.engine
+            .take()
+            .ok_or_else(|| String::from("the fault rounds lost their run"))?,
+        deadline,
+        "the fault-round run's administrative stop",
+    )?;
+    if !matches!(end.outcome, StopReason::AdministrativeStop) {
+        return Err(format!(
+            "the fault-round run ended {:?}, not its administrative stop",
+            end.outcome
+        ));
+    }
+    Ok(())
+}
+
+/// Phase 5: the bounded observation budget's terminal arm — three consecutive
+/// finalized-null rounds stop the run with the typed reason, the gate refuses
+/// it, and the record's declared clear admits the next acquisition.
+fn phase_terminal_bound(s: &mut Scenario<'_>) -> Result<(), String> {
+    let shared = Arc::clone(&s.shared);
+    let probe = s.probe;
+    let deadline = s.deadline;
+    // Splice the window onto the copy's CURRENT cursor and clear the phase-3
+    // fork, so this run's startup proves the stored branch canonical and records
+    // its lifecycle: a resume the caller could not prove canonical stays in
+    // `starting` until a recovery claims it, which is not this phase's fault.
+    reanchor(&shared, s.config.blocks);
+    shared.run();
+    let engine = spawn_engine(&shared, EvidenceLimits::DEFAULT);
+    wait_until(
+        "the bounded-budget run to reach Following",
+        deadline,
+        || lifecycle_of(probe).as_deref() == Some("following"),
+    )?;
+    shared.hold();
+    shared.chain.clone().finalized(TagAnswer::Null);
+    shared.note_op(|ops| ops.faults_finality += 1);
+    for strike in 1..=3 {
+        let served = shared.observer.served();
+        shared.admit_one_pass();
+        wait_until("a bounded finalized-null round to land", deadline, || {
+            shared.observer.served() > served
+        })?;
+        if strike < 3 {
+            wait_until("the paused round to persist", deadline, || {
+                lifecycle_of(probe).as_deref() == Some("paused")
+            })?;
+        }
+    }
+    wait_until("the bounded budget to stop the run", deadline, || {
+        engine.is_finished()
+    })?;
+    let end = join_engine(engine);
+    if end.is_ok() {
+        return Err(String::from(
+            "three consecutive finalized-null rounds ended the run cleanly instead of stopping it",
+        ));
+    }
+    // Restore a finalized watermark before anything else starts a run: the
+    // scripted null is this phase's fault, not the chain's state.
+    let head = u64::try_from(current_cursor(probe).0).expect("height");
+    shared.chain.clone().head(head + 2, head.saturating_sub(1));
+    let terminal_row = run_row(probe).expect("the terminal run's record");
+    let terminal_refusal = probe_admit(&shared).expect_err("a terminal run blocks new work");
+    s.push(
+        "three_consecutive_finalized_null_rounds_stop_the_run_typed",
+        terminal_row.stop_reason.as_deref() == Some("finalized_unsupported")
+            && terminal_row.lifecycle == "stopped"
+            && terminal_refusal.reason == HealthLossReason::Stopped,
+        format!(
+            "the runner's bounded round ended the run ({:?}); terminal {} / {:?}; gate refuses with {:?}",
+            end.err(),
+            terminal_row.lifecycle,
+            terminal_row.stop_reason,
+            terminal_refusal.reason
+        ),
+    );
+    // The strike record's declared clear first: the guarded administrative clear
+    // is what admits the next acquisition.
+    let strike_clear = {
+        let registry = RunRegistry::new(&shared.copy).map_err(|error| error.to_string())?;
+        let projection = ProjectionId::aave_market(&shared.copy, shared.market_id)
+            .map_err(|error| error.to_string())?;
+        registry.acknowledge_updater(&projection, "soak cleared the strike record", now_ms())
+    };
+    s.strike_clear = Some(strike_clear.map(|_| ()).map_err(|error| error.to_string()));
+    Ok(())
+}
+
+/// Phase 6: SIGKILL / free-fence stale detection, then restart — the child is a
+/// real second process running the SAME runner, and the successor's predecessor
+/// evidence is the production proof of the takeover.
+fn phase_sigkill_restart(s: &mut Scenario<'_>) -> Result<(), String> {
+    let shared = Arc::clone(&s.shared);
+    let probe = s.probe;
+    let deadline = s.deadline;
+    let copy = shared.copy.clone();
+    let ready = s.config.work_dir.join("child.ready");
+    let _ = std::fs::remove_file(&ready);
+    let args = vec![
+        String::from("--role"),
+        String::from("engine-child"),
+        String::from("--database"),
+        copy.to_str()
+            .ok_or("the copy path is not utf8")?
+            .to_string(),
+        String::from("--blocks"),
+        s.config.blocks.to_string(),
+        String::from("--ready"),
+        ready
+            .to_str()
+            .ok_or("the ready path is not utf8")?
+            .to_string(),
+    ];
+    let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
+        .args(&args)
+        .spawn()
+        .map_err(|error| format!("the engine child did not spawn: {error}"))?;
+    wait_until("the child to arm its fence and commit", deadline, || {
+        ready.exists()
+    })?;
+    let held = ProjectionWriterGuard::acquire_with_retry(
+        &copy,
+        &[ProjectionId::aave_market(&copy, shared.market_id).expect("scope")],
+        Duration::ZERO,
+    );
+    let heartbeat: i64 = probe
+        .lock()
+        .query_row(
+            "SELECT heartbeat_at_ms FROM updater_run_registry ORDER BY rowid DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    child.kill().map_err(|e| e.to_string())?;
+    let _ = child.wait();
+    shared.note_op(|ops| ops.sigkills += 1);
+    let killed_at = now_ms();
+    let dead_row = run_row(probe).expect("the dead run's record");
+    let stale_refusal =
+        probe_admit(&shared).expect_err("a SIGKILLed writer fails the fence probe at once");
+    let fresh_heartbeat = killed_at.saturating_sub(heartbeat) < 30_000;
+    s.push(
+        "sigkill_free_fence_refuses_immediately_on_the_fence_probe",
+        stale_refusal.reason == HealthLossReason::Stale && fresh_heartbeat,
+        format!(
+            "refused with {:?} while the record's heartbeat was {}ms old (the 30s timeout never fired); a mid-run probe was refused as {:?}",
+            stale_refusal.reason,
+            killed_at.saturating_sub(heartbeat),
+            held.err().map(|e| e.to_string())
+        ),
+    );
+    reanchor(&shared, s.config.blocks);
+    shared.run();
+    let mut engine = spawn_engine(&shared, EvidenceLimits::DEFAULT);
+    let restarted = wait_until("the successor run to reach Following", deadline, || {
+        lifecycle_of(probe).as_deref() == Some("following")
+    });
+    if restarted.is_err() {
+        // The dead run's record demands its declared clear: the guarded
+        // administrative clear, then the successor again.
+        let registry = RunRegistry::new(&copy).map_err(|e| e.to_string())?;
+        let projection =
+            ProjectionId::aave_market(&copy, shared.market_id).map_err(|e| e.to_string())?;
+        registry
+            .acknowledge_updater(&projection, "soak cleared the dead run", now_ms())
+            .map_err(|error| format!("the guarded clear refused: {error}"))?;
+        shared.stop();
+        let _ = join_engine_before(engine, deadline, "the refused successor");
+        shared.run();
+        engine = spawn_engine(&shared, EvidenceLimits::DEFAULT);
+        wait_until("the successor run after the clear", deadline, || {
+            lifecycle_of(probe).as_deref() == Some("following")
+        })?;
+    }
+    let mut successor = probe_admit(&shared);
+    let settle = Instant::now() + Duration::from_secs(8);
+    while successor.is_err() && Instant::now() < settle {
+        std::thread::sleep(Duration::from_millis(5));
+        successor = probe_admit(&shared);
+    }
+    let successor_row = run_row(probe).expect("the successor record");
+    s.push(
+        "updater_restart_supersedes_and_admits_again",
+        successor.is_ok()
+            && successor_row.predecessor.is_some()
+            && successor_row.record_version > dead_row.record_version,
+        format!(
+            "the successor run {} carries predecessor evidence {:?} and admits again: {:?}",
+            successor_row.run_id,
+            successor_row.predecessor,
+            successor
+                .map(|pin| pin.anchor().chain_head())
+                .map_err(|r| r.reason)
+        ),
+    );
+    s.engine = Some(engine);
+    Ok(())
+}
+
+/// Phase 7: the sustained concurrent window — Following + frames + a second
+/// backup over the declared soak duration, so the resource bounds are measured
+/// across real concurrent traffic rather than a quiet instant.
+fn phase_sustained_window(s: &mut Scenario<'_>) -> Result<(), String> {
+    let shared = Arc::clone(&s.shared);
+    let probe = s.probe;
+    let soak_seconds = s.config.soak_seconds;
+    let mid_backup = s.config.work_dir.join("backup-sustained.db");
+    let sustained = Instant::now() + Duration::from_secs(soak_seconds);
+    let mut backed_up = false;
+    while Instant::now() < sustained {
+        if !backed_up && Instant::now() + Duration::from_secs(soak_seconds / 2) >= sustained {
+            backed_up = true;
+            shared.note_op(|ops| ops.backups += 1);
+            let guard =
+                degenbot_db::BackupGuard::acquire(&shared.copy).map_err(|e| e.to_string())?;
+            let _ = degenbot_db::backup_database(&guard, &mid_backup, &mut |_| true)
+                .map_err(|error| format!("the sustained backup refused: {error}"))?;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    evidence_atomic(probe)?;
+    let sustained_row = run_row(probe).expect("the sustained run's record");
+    s.push(
+        "sustained_concurrent_traffic_stays_coherent",
+        sustained_row.lifecycle == "following" && mid_backup.exists(),
+        format!(
+            "{soak_seconds}s of concurrent Following + frames + backup; run {} in {}; backup at {} bytes",
+            sustained_row.run_id,
+            sustained_row.lifecycle,
+            std::fs::metadata(&mid_backup).map_or(0, |m| m.len())
+        ),
+    );
+    Ok(())
+}
+
+/// Phase 8: a reorg at the finalized watermark is the typed reset that moves no
+/// state, and the record's declared clears gate the next acquisition.
+fn phase_watermark_reset(s: &mut Scenario<'_>) -> Result<(), String> {
+    let shared = Arc::clone(&s.shared);
+    let probe = s.probe;
+    let deadline = s.deadline;
+    let copy = shared.copy.clone();
+    shared.pump_on.store(false, Ordering::SeqCst);
+    let height = reanchor(&shared, s.config.blocks);
+    let jitter = s.seed.below(2);
+    let extension = height + 4 + jitter;
+    shared.chain.clone().head(extension + 1, height + 2);
+    wait_until("the branch to extend past the watermark", deadline, || {
+        cursor_row(probe).is_some_and(|(cursor, _)| u64::try_from(cursor).unwrap_or(0) >= extension)
+    })?;
+    shared.hold();
+    wait_until(
+        "the updater to settle before the watermark fault",
+        deadline,
+        || shared.permits.parked() > 0,
+    )?;
+    let before = state_dump(probe)
+        .into_iter()
+        .filter(|(table, _)| table != "aave_v3_markets")
+        .collect::<Vec<_>>();
+    shared.chain.clone().head(extension + 2, extension);
+    shared.chain.clone().reorg(extension);
+    shared.note_op(|ops| ops.faults_reorg_watermark += 1);
+    shared.run();
+    let reset = join_engine_before(
+        s.engine
+            .take()
+            .ok_or_else(|| String::from("the watermark phase lost its run"))?,
+        deadline,
+        "the reset stop to land",
+    );
+    let after = state_dump(probe)
+        .into_iter()
+        .filter(|(table, _)| table != "aave_v3_markets")
+        .collect::<Vec<_>>();
+    let reset_text = reset
+        .as_ref()
+        .err()
+        .cloned()
+        .unwrap_or_else(|| String::from("the run ended cleanly"));
+    s.push(
+        "a_reorg_at_the_finalized_watermark_stops_typed_and_moves_nothing",
+        reset.is_err() && reset_text.contains("ResetRequired") && before == after,
+        format!(
+            "{reset_text}; the market's relational and evidence state (minus the run's own observed-head mirror) is byte-identical across the refused recovery"
+        ),
+    );
+    // The declared clear: the guarded administrative path that admits the next
+    // acquisition after the typed reset.
+    let clear = {
+        let registry = RunRegistry::new(&copy).map_err(|e| e.to_string())?;
+        let projection =
+            ProjectionId::aave_market(&copy, shared.market_id).map_err(|e| e.to_string())?;
+        registry.acknowledge_updater(&projection, "soak cleared the reset", now_ms())
+    };
+    shared.run();
+    let engine = spawn_engine(&shared, EvidenceLimits::DEFAULT);
+    let final_run = join_engine_before(engine, deadline, "the post-clear run");
+    let clear_mismatch = matches!(
+        &clear,
+        Err(degenbot_db::sync::UpdaterClearError::Coordination(
+            degenbot_db::sync::SyncError::ClearMismatch { .. }
+        ))
+    );
+    let strike_clear = s
+        .strike_clear
+        .clone()
+        .unwrap_or_else(|| Err(String::from("no strike record was cleared")));
+    s.push(
+        "the_declared_clears_are_typed_and_gate_the_next_acquisition",
+        strike_clear.is_ok() && clear_mismatch && final_run.is_err(),
+        format!(
+            "the strike record's ClearUpdater clear landed ({strike_clear:?}) and its next acquisition ran; the reset-required record refused the wrong clear with the typed mismatch and gated the next acquisition behind its own declared AaveReset runbook: {:?}; next run: {:?}",
+            clear.err().map(|error| error.to_string()),
+            final_run.err()
+        ),
+    );
+    Ok(())
+}
+/// The concurrent-lane and telemetry verdicts, measured over the whole run once
+/// every lane has stopped.
+fn concurrent_verdicts(s: &mut Scenario<'_>) -> Result<(), String> {
+    s.stop();
+    let shared = Arc::clone(&s.shared);
+    let trace = s.trace.clone();
+    let config = s.config.clone();
+    let initial_bytes = s.initial_bytes;
+    let source_fp = s.source_fp;
+    let (refused, dirty) = refused_frames_clean(&trace);
+    s.push(
+        "refused_frames_end_before_pipeline_state_reads",
+        refused > 0 && dirty == 0,
+        format!("{refused} refused frames, {dirty} leaked a pipeline stage"),
+    );
+    let (pinned, mismatched, ungated) = frame_pin_anchors(&trace);
+    s.push(
+        "admitted_frames_anchor_on_their_own_pin",
+        pinned > 0 && mismatched == 0,
+        format!("{pinned} pinned frames, {mismatched} mismatched anchors"),
+    );
+    let (stage_records, zero_heads) =
+        stage_heads(&std::fs::read_to_string(&trace).unwrap_or_default());
+    s.push(
+        "no_frame_or_stage_record_carries_a_zero_head",
+        stage_records > 0 && zero_heads == 0,
+        format!("{stage_records} stage records, {zero_heads} carried a zero (substituted) head"),
+    );
+    let ops = shared.ops.lock().expect("ops").clone();
+    let driven_passes = ops.frames_admitted + ops.frames_refused + ops.frames_pool;
+    let measured = shared.measured.lock().expect("measured").clone();
+    let skipped = measured.frames_skipped();
+    s.push(
+        "frame_latency_samples_equal_valid_driven_passes",
+        u64::try_from(measured.frames_driven()).unwrap_or(u64::MAX) == driven_passes
+            && measured.frames_driven() > 0,
+        format!(
+            "{} latency samples for {driven_passes} valid driven passes ({} admitted + {} refused + {} pool); {skipped} passes skipped by failed observations",
+            measured.frames_driven(),
+            ops.frames_admitted,
+            ops.frames_refused,
+            ops.frames_pool
+        ),
+    );
+    s.push(
+        "pool_only_frames_are_unchanged",
+        ops.frames_pool > 0 && ungated > 0,
+        format!(
+            "{} pool frames driven with no gate and no pin",
+            ops.frames_pool
+        ),
+    );
+    let labels = health_loss_labels(&trace);
+    let closed = HealthLossReason::ALL
+        .iter()
+        .map(|reason| reason.as_str())
+        .collect::<Vec<_>>();
+    let in_closed_set = labels.keys().all(|label| closed.contains(&label.as_str()));
+    let required = ["paused", "stopped", "stale"];
+    let all_required = required.iter().all(|name| labels.contains_key(*name));
+    s.push(
+        "health_loss_telemetry_is_bounded_and_strategy_visible",
+        in_closed_set && all_required,
+        format!(
+            "labels {} (closed set: {in_closed_set})",
+            labels
+                .iter()
+                .map(|(label, count)| format!("{label}={count}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    );
+    s.push(
+        "checkpoints_and_evidence_stay_bounded",
+        measured.checkpoints_max <= 2,
+        format!(
+            "checkpoints retained peak {}, evidence rows peak {}",
+            measured.checkpoints_max, measured.evidence_rows_max
+        ),
+    );
+    let wal_ok = measured.wal_max_bytes <= config.wal_cap_bytes;
+    let growth_ok = measured.db_max_bytes <= initial_bytes.saturating_add(config.growth_cap_bytes);
+    s.push(
+        "wal_and_database_growth_stay_inside_declared_bounds",
+        wal_ok && growth_ok,
+        format!(
+            "wal peak {} (cap {}) · total peak {} over a {}-byte copy (growth cap {})",
+            measured.wal_max_bytes,
+            config.wal_cap_bytes,
+            measured.db_max_bytes,
+            initial_bytes,
+            config.growth_cap_bytes
+        ),
+    );
+    let source_after = file_fingerprint(&config.database);
+    s.push(
+        "the_production_capture_is_byte_identical",
+        source_after == source_fp,
+        format!(
+            "source fingerprint ({}, {}) before and after",
+            source_fp.0, source_fp.1
+        ),
+    );
+    Ok(())
 }
 
 /// The concurrent continuous-sync acceptance soak. Runs every phase to its
@@ -1584,10 +2321,9 @@ fn lifecycle_of(probe: &FixtureDb) -> Option<String> {
 pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
     let started = Instant::now();
     let deadline = started + Duration::from_secs(config.max_seconds);
-    let mut verdicts = Vec::new();
+    let verdicts: Arc<Mutex<Vec<Verdict>>> = Arc::new(Mutex::new(Vec::new()));
     let mut shared_handle: Option<Arc<Shared>> = None;
     let outcome = (|| -> Result<(Ops, Measured), String> {
-        let mut seed = Seed(config.seed);
         std::fs::create_dir_all(&config.work_dir).map_err(|error| error.to_string())?;
         let source_fp = file_fingerprint(&config.database);
         let copy = config.work_dir.join("soak.db");
@@ -1649,564 +2385,101 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
         let dependency =
             AaveStateDependency::new([scope.clone()]).map_err(|error| error.to_string())?;
         let gate = Arc::new(AaveStateGate::new(db, dependency));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let permits = Arc::new(Permits::gated());
+        let measured = Arc::new(Mutex::new(Measured::default()));
         let shared = Arc::new(Shared {
             copy: copy.clone(),
             probe: probe.clone(),
             market_id,
-            provider,
-            chain,
+            provider: provider.clone(),
+            chain: chain.clone(),
             gate,
+            observer: Arc::new(SoakObservation {
+                provider,
+                permits: Arc::clone(&permits),
+                cancel: Arc::clone(&cancel),
+                faults: AtomicUsize::new(0),
+                served: AtomicUsize::new(0),
+            }),
+            sink: Arc::new(SoakSink::new(chain, Arc::clone(&measured))),
+            cancel,
+            permits,
             control: AtomicU8::new(0),
             stop_frames: AtomicBool::new(false),
             pump_on: AtomicBool::new(true),
             ops: Mutex::new(Ops::default()),
-            measured: Mutex::new(Measured::default()),
+            measured,
         });
 
         shared_handle = Some(Arc::clone(&shared));
-        let gated_lane = {
+        let mut lanes = Vec::new();
+        lanes.push({
             let shared = Arc::clone(&shared);
             std::thread::spawn(move || frame_lane(&shared, true))
-        };
-        let pool_lane = {
+        });
+        lanes.push({
             let shared = Arc::clone(&shared);
             std::thread::spawn(move || frame_lane(&shared, false))
-        };
-        let lifecycle_log = Arc::new(Mutex::new(Vec::new()));
-        let watcher = {
+        });
+        lanes.push({
             let shared = Arc::clone(&shared);
-            let log_handle = Arc::clone(&lifecycle_log);
-            std::thread::spawn(move || lifecycle_watch(&shared, &log_handle))
-        };
-        let sampler = {
+            std::thread::spawn(move || lifecycle_watch(&shared))
+        });
+        lanes.push({
             let shared = Arc::clone(&shared);
             let wal = sidecar(&copy, "-wal");
             let shm = sidecar(&copy, "-shm");
             std::thread::spawn(move || resource_watch(&shared, &wal, &shm))
-        };
-        let pump = {
+        });
+        lanes.push({
             let shared = Arc::clone(&shared);
             let top = cursor_height + config.blocks;
             std::thread::spawn(move || chain_pump(&shared, top, cursor_height))
-        };
-
-        // ── Phase 1: continuous Following beside concurrent maintenance ──
-        let engine = spawn_engine(&shared, EvidenceLimits::DEFAULT);
-        wait_until("the first run to reach Following", deadline, || {
-            lifecycle_of(&probe).as_deref() == Some("following")
-        })?;
-        evidence_atomic(&probe)?;
-        let pin = probe_admit(&shared).map_err(|refusal| {
-            format!("Following + live refused the startup admission: {refusal}")
-        })?;
-        let pinned_head = pin.anchor().chain_head();
-        let pinned_snapshot = pin.scopes()[0].snapshot_block();
-        verdicts.push(verdict(
-            "following_plus_live_admits_and_pins",
-            true,
-            format!("admitted pin at head {pinned_head}, snapshot {pinned_snapshot:?}"),
-        ));
-
-        shared.note_op(|ops| ops.backups += 1);
-        let backup_dst = config.work_dir.join("backup.db");
-        let guard = degenbot_db::BackupGuard::acquire(&copy).map_err(|e| e.to_string())?;
-        let _report = degenbot_db::backup_database(&guard, &backup_dst, &mut |_| true)
-            .map_err(|error| format!("the concurrent backup refused: {error}"))?;
-        drop(guard);
-        let participant =
-            degenbot_db::ParticipantGuard::acquire(&copy).map_err(|e| e.to_string())?;
-        let maintenance_during = degenbot_db::MaintenanceGuard::acquire(&copy);
-        verdicts.push(verdict(
-            "backup_runs_and_maintenance_excludes_participants",
-            maintenance_during.is_err() && backup_dst.exists(),
-            format!(
-                "backup landed at {} bytes; maintenance while writers and participants hold: {:?}",
-                std::fs::metadata(&backup_dst).map_or(0, |m| m.len()),
-                maintenance_during.err().map(|e| e.to_string())
-            ),
-        ));
-        drop(participant);
-
-        shared.set_control(1);
-        let stop_outcome = join_engine_before(engine, deadline, "the administrative stop")?;
-        let stopped_row = run_row(&probe).expect("the stopped run's record");
-        let stopped_refusal = probe_admit(&shared).expect_err("a stopped run blocks new work");
-        verdicts.push(verdict(
-            "administrative_stop_is_terminal_and_blocks_new_work",
-            stop_outcome.contains("AdministrativeStop")
-                && stopped_row.lifecycle == "stopped"
-                && stopped_row.stop_reason.as_deref() == Some("administrative_stop")
-                && stopped_refusal.reason == HealthLossReason::Stopped,
-            format!(
-                "{stop_outcome}; record {} / {:?}; gate refuses with {:?}",
-                stopped_row.lifecycle, stopped_row.stop_reason, stopped_refusal.reason
-            ),
-        ));
-        let maintenance_after = degenbot_db::MaintenanceGuard::acquire(&copy);
-        verdicts.push(verdict(
-            "maintenance_admits_after_the_participants_stop",
-            maintenance_after.is_ok(),
-            String::from("the exclusive hold acquired once the run released participation"),
-        ));
-        drop(maintenance_after);
-
-        // ── Phase 2: the real evidence-cap instrument, pinned in-flight
-        // completion, and recovery back to Following without a new RunId ──
-        shared.pump_on.store(true, Ordering::SeqCst);
-        shared.set_control(0);
-        let engine = spawn_engine(
-            &shared,
-            EvidenceLimits::new(CAP_PHASE_UNFINALIZED, 256 * 1024 * 1024)
-                .expect("a nonzero evidence policy"),
-        );
-        wait_until("the restarted run to reach Following", deadline, || {
-            lifecycle_of(&probe).as_deref() == Some("following")
-        })?;
-        let run_before = run_row(&probe).expect("a run row").run_id;
-        let pin_before = probe_admit(&shared).expect("a following run admits");
-        let before_anchor = pin_before.anchor().chain_head();
-        let before_snapshot = pin_before.scopes()[0].snapshot_block();
-        // Freeze the chain's finality and run the head past the cap: the REAL
-        // evidence-cap instrument fires and records Paused.
-        shared.pump_on.store(false, Ordering::SeqCst);
-        let base = u64::try_from(current_cursor(&shared.probe).0).expect("height");
-        let frozen_finality = base.saturating_sub(2);
-        let pump_head = base + 8 + seed.below(2);
-        shared.chain.clone().head(pump_head, frozen_finality);
-        wait_until("the evidence cap to pause the run", deadline, || {
-            lifecycle_of(&probe).as_deref() == Some("paused")
-        })?;
-        let refusal = probe_admit(&shared).expect_err("a paused run blocks new work");
-        let pin_unchanged = pin_before.anchor().chain_head() == before_anchor
-            && pin_before.scopes()[0].snapshot_block() == before_snapshot;
-        verdicts.push(verdict(
-            "health_loss_blocks_new_work_and_keeps_the_pin",
-            refusal.reason == HealthLossReason::Paused && pin_unchanged,
-            format!(
-                "refused with {:?} ({}); the in-flight pin still anchors {} at snapshot {:?}",
-                refusal.reason, refusal.detail, before_anchor, before_snapshot
-            ),
-        ));
-        shared.chain.clone().head(pump_head, pump_head - 2);
-        wait_until("the run to resume after the cap", deadline, || {
-            matches!(
-                run_row(&probe),
-                Some(row) if row.run_id == run_before && row.lifecycle == "following"
-            )
-        })?;
-        shared.pump_on.store(true, Ordering::SeqCst);
-        let resumed = probe_admit(&shared);
-        verdicts.push(verdict(
-            "recovery_back_to_following_without_a_new_run",
-            resumed.is_ok(),
-            format!(
-                "run {run_before} resumed under the same identity; admission {:?}",
-                resumed
-                    .map(|pin| pin.anchor().chain_head())
-                    .map_err(|r| r.reason)
-            ),
-        ));
-
-        // ── Phase 3: a recoverable reorg, held deterministically at the seam ──
-        shared.set_control(2);
-        std::thread::sleep(POLL);
-        let (branch_height, _branch_hash) = cursor_row(&probe).expect("a branch cursor");
-        // The fork replaces the branch's OWN terminal block: above the pumped
-        // finalized watermark (so recovery is available).
-        let fork = u64::try_from(branch_height).expect("height");
-        shared.chain.clone().reorg(fork);
-        shared.note_op(|ops| ops.faults_reorg += 1);
-        let during = probe_admit(&shared);
-        shared.set_control(0);
-        let mut window_refusals = Vec::new();
-        let recovered = wait_until("the branch recovery to land", deadline, || {
-            if let Err(refusal) = probe_admit(&shared) {
-                window_refusals.push(refusal.reason);
-            }
-            let conn = &probe;
-            matches!(
-                cursor_row(conn),
-                Some((cursor, hash))
-                    if hash == format!(
-                        "{}",
-                        replacement_hash(u64::try_from(cursor).unwrap_or(0))
-                    )
-            ) && matches!(
-                run_row(conn),
-                Some(row) if row.lifecycle == "following"
-            )
         });
-        if recovered.is_err() && engine.is_finished() {
-            let outcome = join_engine(engine)?;
-            return Err(format!("the updater ended during the recovery: {outcome}"));
-        }
-        recovered?;
-        let atomic = evidence_atomic(&probe);
-        let after_reorg = probe_admit(&shared);
-        let reasons = window_refusals
-            .iter()
-            .map(|reason| format!("{reason:?}"))
-            .collect::<std::collections::BTreeSet<_>>();
-        verdicts.push(verdict(
-            "reorg_recovery_restores_admission_on_the_replacement_branch",
-            after_reorg.is_ok() && atomic.is_ok(),
-            format!(
-                "pre-detection admission {:?}; refusals seen across the recovery window: {:?}; recovered on the replacement branch; admission {:?}",
-                during.map(|pin| pin.anchor().chain_head()).map_err(|r| r.reason),
-                reasons,
-                after_reorg
-                    .map(|pin| pin.anchor().chain_head())
-                    .map_err(|r| r.reason)
-            ),
-        ));
-
-        // ── Phase 4: the typed lifecycle contract under finality/RPC faults ──
-        shared.set_control(1);
-        let _ = join_engine_before(engine, deadline, "the pre-lane stop")?;
-        shared.pump_on.store(false, Ordering::SeqCst);
-        let lane_base = u64::try_from(current_cursor(&shared.probe).0).expect("height");
-        shared.chain.clone().head(lane_base + 2, lane_base);
-        let notes = Mutex::new(Vec::new());
-        drive_writer_lane(&shared, &notes)?;
-        shared.pump_on.store(true, Ordering::SeqCst);
-        let lane_row = run_row(&probe).expect("the writer lane's record");
-        let terminal_refusal = probe_admit(&shared).expect_err("a terminal run blocks new work");
-        let recovering_proved = notes
-            .lock()
-            .expect("notes")
-            .iter()
-            .any(|note| note.starts_with("recovering blocked new work"));
-        verdicts.push(verdict(
-            "the_recovery_lifecycle_blocks_new_work_at_the_seam",
-            recovering_proved,
-            String::from(
-                "the persisted Recovering lifecycle refused new work at the gate while the run held it",
-            ),
-        ));
-        verdicts.push(verdict(
-            "finality_fault_strikes_and_resumes_by_contract",
-            lane_row.stop_reason.as_deref() == Some("finalized_unsupported")
-                && lane_row.lifecycle == "stopped"
-                && terminal_refusal.reason == HealthLossReason::Stopped,
-            format!(
-                "lane notes: {}; terminal {} / {:?}; gate refuses with {:?}",
-                notes.lock().expect("notes").join("; "),
-                lane_row.lifecycle,
-                lane_row.stop_reason,
-                terminal_refusal.reason
-            ),
-        ));
-
-        // ── Phase 5: SIGKILL / free-fence stale detection, then restart ──
-        // The strike record's declared clear first, when it demands one: the
-        // guarded administrative clear is what admits the next acquisition.
-        let strike_clear = {
-            let registry = RunRegistry::new(&copy).map_err(|e| e.to_string())?;
-            let projection =
-                ProjectionId::aave_market(&copy, market_id).map_err(|e| e.to_string())?;
-            registry.acknowledge_updater(&projection, "soak cleared the strike record", now_ms())
-        };
-        let ready = config.work_dir.join("child.ready");
-        let _ = std::fs::remove_file(&ready);
-        let args = vec![
-            String::from("--role"),
-            String::from("engine-child"),
-            String::from("--database"),
-            copy.to_str()
-                .ok_or("the copy path is not utf8")?
-                .to_string(),
-            String::from("--blocks"),
-            config.blocks.to_string(),
-            String::from("--ready"),
-            ready
-                .to_str()
-                .ok_or("the ready path is not utf8")?
-                .to_string(),
-        ];
-        let mut child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
-            .args(&args)
-            .spawn()
-            .map_err(|error| format!("the engine child did not spawn: {error}"))?;
-        wait_until("the child to arm its fence and commit", deadline, || {
-            ready.exists()
-        })?;
-        let held = ProjectionWriterGuard::acquire_with_retry(
-            &copy,
-            &[ProjectionId::aave_market(&copy, market_id).expect("scope")],
-            Duration::ZERO,
-        );
-        let heartbeat: i64 = probe
-            .lock()
-            .query_row(
-                "SELECT heartbeat_at_ms FROM updater_run_registry ORDER BY rowid DESC LIMIT 1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        child.kill().map_err(|e| e.to_string())?;
-        let _ = child.wait();
-        shared.note_op(|ops| ops.sigkills += 1);
-        let killed_at = now_ms();
-        let dead_row = run_row(&probe).expect("the dead run's record");
-        let stale_refusal =
-            probe_admit(&shared).expect_err("a SIGKILLed writer fails the fence probe at once");
-        let fresh_heartbeat = killed_at.saturating_sub(heartbeat) < 30_000;
-        verdicts.push(verdict(
-            "sigkill_free_fence_refuses_immediately_on_the_fence_probe",
-            stale_refusal.reason == HealthLossReason::Stale && fresh_heartbeat,
-            format!(
-                "refused with {:?} while the record's heartbeat was {}ms old (the 30s timeout never fired); a mid-run probe was refused as {:?}",
-                stale_refusal.reason,
-                killed_at.saturating_sub(heartbeat),
-                held.err().map(|e| e.to_string())
-            ),
-        ));
-        reanchor(&shared, config.blocks);
-        shared.set_control(0);
-        let mut engine = spawn_engine(&shared, EvidenceLimits::DEFAULT);
-        let restarted = wait_until("the successor run to reach Following", deadline, || {
-            lifecycle_of(&probe).as_deref() == Some("following")
+        lanes.push({
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || permit_pump(&shared))
         });
-        if restarted.is_err() {
-            // The dead run's record demands its declared clear: the guarded
-            // administrative clear, then the successor again.
-            let registry = RunRegistry::new(&copy).map_err(|e| e.to_string())?;
-            let projection =
-                ProjectionId::aave_market(&copy, market_id).map_err(|e| e.to_string())?;
-            registry
-                .acknowledge_updater(&projection, "soak cleared the dead run", now_ms())
-                .map_err(|error| format!("the guarded clear refused: {error}"))?;
-            shared.set_control(1);
-            let _ = join_engine_before(engine, deadline, "the refused successor");
-            shared.set_control(0);
-            engine = spawn_engine(&shared, EvidenceLimits::DEFAULT);
-            wait_until("the successor run after the clear", deadline, || {
-                lifecycle_of(&probe).as_deref() == Some("following")
-            })?;
-        }
-        let mut successor = probe_admit(&shared);
-        let settle = Instant::now() + Duration::from_secs(8);
-        while successor.is_err() && Instant::now() < settle {
-            std::thread::sleep(POLL);
-            successor = probe_admit(&shared);
-        }
-        let successor_row = run_row(&probe).expect("the successor record");
-        verdicts.push(verdict(
-            "updater_restart_supersedes_and_admits_again",
-            successor.is_ok()
-                && successor_row.predecessor.is_some()
-                && successor_row.record_version > dead_row.record_version,
-            format!(
-                "the successor run {} carries predecessor evidence {:?} and admits again: {:?}",
-                successor_row.run_id,
-                successor_row.predecessor,
-                successor
-                    .map(|pin| pin.anchor().chain_head())
-                    .map_err(|r| r.reason)
-            ),
-        ));
 
-        // ── Phase 5b: the sustained concurrent window ──
-        // Following + frames + a second backup + WAL growth over the declared
-        // soak duration: the resource bounds below are measured across real
-        // concurrent traffic, not a quiet instant.
-        let sustained = Instant::now() + Duration::from_secs(config.soak_seconds);
-        let mid_backup = config.work_dir.join("backup-sustained.db");
-        let mut backed_up = false;
-        while Instant::now() < sustained {
-            if !backed_up
-                && Instant::now() + Duration::from_secs(config.soak_seconds / 2) >= sustained
-            {
-                backed_up = true;
-                shared.note_op(|ops| ops.backups += 1);
-                let guard = degenbot_db::BackupGuard::acquire(&copy).map_err(|e| e.to_string())?;
-                let _ = degenbot_db::backup_database(&guard, &mid_backup, &mut |_| true)
-                    .map_err(|error| format!("the sustained backup refused: {error}"))?;
-            }
-            std::thread::sleep(POLL);
-        }
-        evidence_atomic(&probe)?;
-        let sustained_row = run_row(&probe).expect("the sustained run's record");
-        verdicts.push(verdict(
-            "sustained_concurrent_traffic_stays_coherent",
-            sustained_row.lifecycle == "following" && mid_backup.exists(),
-            format!(
-                "{}s of concurrent Following + frames + backup; run {} in {}; backup at {} bytes",
-                config.soak_seconds,
-                sustained_row.run_id,
-                sustained_row.lifecycle,
-                std::fs::metadata(&mid_backup).map_or(0, |m| m.len())
-            ),
-        ));
-
-        // ── Phase 6: a reorg at the finalized watermark is the typed reset ──
-        shared.pump_on.store(false, Ordering::SeqCst);
-        let height = reanchor(&shared, config.blocks);
-        let extension = height + 4 + seed.below(2);
-        shared.chain.clone().head(extension + 1, height + 2);
-        wait_until("the branch to extend past the watermark", deadline, || {
-            cursor_row(&probe)
-                .is_some_and(|(cursor, _)| u64::try_from(cursor).unwrap_or(0) >= extension)
-        })?;
-        shared.set_control(2);
-        std::thread::sleep(POLL);
-        let before = state_dump(&probe)
-            .into_iter()
-            .filter(|(table, _)| table != "aave_v3_markets")
-            .collect::<Vec<_>>();
-        shared.chain.clone().head(extension + 2, extension);
-        shared.chain.clone().reorg(extension);
-        shared.note_op(|ops| ops.faults_reorg_watermark += 1);
-        shared.set_control(0);
-        let reset = join_engine_before(engine, deadline, "the reset stop to land")?;
-        let after = state_dump(&probe)
-            .into_iter()
-            .filter(|(table, _)| table != "aave_v3_markets")
-            .collect::<Vec<_>>();
-        verdicts.push(verdict(
-            "a_reorg_at_the_finalized_watermark_stops_typed_and_moves_nothing",
-            reset.contains("reset-required") && before == after,
-            format!(
-                "{reset}; the market's relational and evidence state (minus the run's own observed-head mirror) is byte-identical across the refused recovery"
-            ),
-        ));
-        // The declared clear: the guarded administrative path that admits the
-        // next acquisition after the typed reset.
-        let clear = {
-            let registry = RunRegistry::new(&copy).map_err(|e| e.to_string())?;
-            let projection =
-                ProjectionId::aave_market(&copy, market_id).map_err(|e| e.to_string())?;
-            registry.acknowledge_updater(&projection, "soak cleared the reset", now_ms())
+        let mut scenario = Scenario {
+            config: config.clone(),
+            shared: Arc::clone(&shared),
+            probe: &probe,
+            deadline,
+            source_fp,
+            initial_bytes,
+            trace,
+            seed: Seed(config.seed),
+            engine: None,
+            lanes,
+            run_id: None,
+            strike_clear: None,
+            verdicts: Arc::clone(&verdicts),
         };
-        shared.set_control(1);
-        let engine = spawn_engine(&shared, EvidenceLimits::DEFAULT);
-        let final_run = join_engine_before(engine, deadline, "the post-clear run");
-        let clear_mismatch = matches!(
-            &clear,
-            Err(degenbot_db::sync::UpdaterClearError::Coordination(
-                degenbot_db::sync::SyncError::ClearMismatch { .. }
-            ))
-        );
-        verdicts.push(verdict(
-            "the_declared_clears_are_typed_and_gate_the_next_acquisition",
-            strike_clear.is_ok() && clear_mismatch && final_run.is_err(),
-            format!(
-                "the strike record's ClearUpdater clear landed ({:?}) and its next acquisition ran; the reset-required record refused the wrong clear with the typed mismatch and gated the next acquisition behind its own declared AaveReset runbook: {:?}; next run: {:?}",
-                strike_clear
-                    .as_ref()
-                    .map(|cleared| cleared.acknowledgement().record_version),
-                clear.err().map(|error| error.to_string()),
-                final_run
-            ),
-        ));
-
-        shared.stop_frames.store(true, Ordering::SeqCst);
-        let _ = gated_lane.join();
-        let _ = pool_lane.join();
-        let _ = watcher.join();
-        let _ = sampler.join();
-        let _ = pump.join();
-
-        // ── The concurrent-lane and telemetry verdicts ──
-        let (refused, dirty) = refused_frames_clean(&trace);
-        verdicts.push(verdict(
-            "refused_frames_end_before_pipeline_state_reads",
-            refused > 0 && dirty == 0,
-            format!("{refused} refused frames, {dirty} leaked a pipeline stage"),
-        ));
-        let (pinned, mismatched, ungated) = frame_pin_anchors(&trace);
-        verdicts.push(verdict(
-            "admitted_frames_anchor_on_their_own_pin",
-            pinned > 0 && mismatched == 0,
-            format!("{pinned} pinned frames, {mismatched} mismatched anchors"),
-        ));
-        let (stage_records, zero_heads) =
-            stage_heads(&std::fs::read_to_string(&trace).unwrap_or_default());
-        verdicts.push(verdict(
-            "no_frame_or_stage_record_carries_a_zero_head",
-            stage_records > 0 && zero_heads == 0,
-            format!(
-                "{stage_records} stage records, {zero_heads} carried a zero (substituted) head"
-            ),
-        ));
-        let ops = shared.ops.lock().expect("ops").clone();
-        let driven_passes = ops.frames_admitted + ops.frames_refused + ops.frames_pool;
-        let mut measured = shared.measured.lock().expect("measured").clone();
-        let skipped = measured.frames_skipped();
-        verdicts.push(verdict(
-            "frame_latency_samples_equal_valid_driven_passes",
-            u64::try_from(measured.frames_driven()).unwrap_or(u64::MAX) == driven_passes
-                && measured.frames_driven() > 0,
-            format!(
-                "{} latency samples for {driven_passes} valid driven passes ({} admitted + {} refused + {} pool); {skipped} passes skipped by failed observations",
-                measured.frames_driven(),
-                ops.frames_admitted,
-                ops.frames_refused,
-                ops.frames_pool
-            ),
-        ));
-        verdicts.push(verdict(
-            "pool_only_frames_are_unchanged",
-            ops.frames_pool > 0 && ungated > 0,
-            format!(
-                "{} pool frames driven with no gate and no pin",
-                ops.frames_pool
-            ),
-        ));
-        let labels = health_loss_labels(&trace);
-        let closed = HealthLossReason::ALL
-            .iter()
-            .map(|reason| reason.as_str())
-            .collect::<Vec<_>>();
-        let in_closed_set = labels.keys().all(|label| closed.contains(&label.as_str()));
-        let required = ["paused", "stopped", "stale"];
-        let all_required = required.iter().all(|name| labels.contains_key(*name));
-        verdicts.push(verdict(
-            "health_loss_telemetry_is_bounded_and_strategy_visible",
-            in_closed_set && all_required,
-            format!(
-                "labels {} (closed set: {in_closed_set})",
-                labels
-                    .iter()
-                    .map(|(label, count)| format!("{label}={count}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        ));
-        measured.health_loss = health_loss_labels(&trace);
-        verdicts.push(verdict(
-            "checkpoints_and_evidence_stay_bounded",
-            measured.checkpoints_max <= 2,
-            format!(
-                "checkpoints retained peak {}, evidence rows peak {}",
-                measured.checkpoints_max, measured.evidence_rows_max
-            ),
-        ));
-        let wal_ok = measured.wal_max_bytes <= config.wal_cap_bytes;
-        let growth_ok =
-            measured.db_max_bytes <= initial_bytes.saturating_add(config.growth_cap_bytes);
-        verdicts.push(verdict(
-            "wal_and_database_growth_stay_inside_declared_bounds",
-            wal_ok && growth_ok,
-            format!(
-                "wal peak {} (cap {}) · total peak {} over a {}-byte copy (growth cap {})",
-                measured.wal_max_bytes,
-                config.wal_cap_bytes,
-                measured.db_max_bytes,
-                initial_bytes,
-                config.growth_cap_bytes
-            ),
-        ));
-        let source_after = file_fingerprint(&config.database);
-        verdicts.push(verdict(
-            "the_production_capture_is_byte_identical",
-            source_after == source_fp,
-            format!(
-                "source fingerprint ({}, {}) before and after",
-                source_fp.0, source_fp.1
-            ),
-        ));
-        Ok((ops, measured))
+        let phases = (|| -> Result<(), String> {
+            eprintln!("soak phase: following and maintenance");
+            phase_following_and_maintenance(&mut scenario)?;
+            eprintln!("soak phase: evidence cap");
+            phase_evidence_cap(&mut scenario)?;
+            eprintln!("soak phase: branch recovery");
+            phase_branch_recovery(&mut scenario)?;
+            eprintln!("soak phase: fault rounds");
+            phase_fault_rounds(&mut scenario)?;
+            eprintln!("soak phase: terminal bound");
+            phase_terminal_bound(&mut scenario)?;
+            eprintln!("soak phase: SIGKILL and restart");
+            phase_sigkill_restart(&mut scenario)?;
+            eprintln!("soak phase: sustained window");
+            phase_sustained_window(&mut scenario)?;
+            eprintln!("soak phase: watermark reset");
+            phase_watermark_reset(&mut scenario)?;
+            eprintln!("soak phase: concurrent verdicts");
+            concurrent_verdicts(&mut scenario)?;
+            Ok(())
+        })();
+        let finished = scenario.finish();
+        phases.map(|()| finished)
     })();
     let duration = started.elapsed();
     let copy = config.work_dir.join("soak.db");
@@ -2218,8 +2491,9 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
     } else {
         read_production(&open_probe(&config.database))
     };
+    let reached = verdicts.lock().expect("verdict lock").clone();
     let (ops, measured, failure) = match outcome {
-        Ok((ops, measured)) => match verdicts.iter().find(|verdict| !verdict.passed) {
+        Ok((ops, measured)) => match reached.iter().find(|verdict| !verdict.passed) {
             None => (ops, measured, None),
             Some(verdict) => (
                 ops,
@@ -2250,7 +2524,7 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
         production: facts.render(),
         ops,
         measured,
-        verdicts,
+        verdicts: reached,
     };
     match failure {
         None => Ok(report),

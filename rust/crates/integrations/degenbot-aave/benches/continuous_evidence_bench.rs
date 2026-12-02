@@ -98,8 +98,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
-use std::future::{ready, Ready};
+use std::future::{ready, Future, Ready};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -107,7 +108,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use degenbot_aave::{
     apply_continuous_recovery, run_aave_catch_up, AaveChunkProgress, CatchUpSpec,
     CheckpointCadence, ContinuousBlockEngine, ContinuousBlockOutcome, ContinuousEngineSpec,
-    NoProgress, ProgressSink, RecoveryApplyReport, VerifyPolicy,
+    ContinuousSyncRunner, ContinuousSyncSpec, NoProgress, ObservationSource, PollPolicy,
+    ProgressSink, RecoveryApplyReport, VerifyPolicy,
 };
 use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_core::runtime::get_runtime;
@@ -1037,6 +1039,60 @@ fn require_digest_parity(
     Ok(prefix)
 }
 
+/// The pinned observation every reference-pass acquisition states: the same real
+/// facts the measurement arms drive, re-minted through the typed seam per pass.
+struct PinnedSource(Observation);
+
+impl ObservationSource for PinnedSource {
+    fn acquire(&self) -> Pin<Box<dyn Future<Output = Result<Observation, ObservationError>> + '_>> {
+        let observation = self.0;
+        Box::pin(std::future::ready(Ok(observation)))
+    }
+}
+
+/// The digest sampler the canonical reference pass shares with the shared
+/// runner: the sink reports every committed block, so the market's canonical
+/// digest is read at each sampled height right after that height committed, and
+/// the run is cancelled once the pinned window's tip is in.
+struct DigestSink {
+    path: PathBuf,
+    chain_id: i64,
+    market: String,
+    sampled: BTreeSet<u64>,
+    window: (u64, u64),
+    cancel: Arc<AtomicBool>,
+    digests: Mutex<BTreeMap<u64, MarketDigest>>,
+    failure: Mutex<Option<String>>,
+}
+
+impl ProgressSink for DigestSink {
+    fn report_chunk(&self, progress: &AaveChunkProgress) {
+        if progress.chunk_end >= self.window.1 {
+            self.cancel.store(true, Ordering::SeqCst);
+        }
+        if !self.sampled.contains(&progress.chunk_end) {
+            return;
+        }
+        let sampled = AaveUpdaterDb::open_read_only(&self.path)
+            .map_err(|error| error.to_string())
+            .and_then(|(db, _state)| {
+                db.market_digest(self.chain_id, Some(&self.market))
+                    .map_err(|error| error.to_string())
+            });
+        match sampled {
+            Ok(digest) => {
+                self.digests
+                    .lock()
+                    .expect("digest lock")
+                    .insert(progress.chunk_end, digest);
+            }
+            Err(error) => {
+                *self.failure.lock().expect("failure lock") = Some(error);
+            }
+        }
+    }
+}
+
 /// The canonical forward digests every rehearsal is judged against: one
 /// completed-market digest per sampled height, from an INDEPENDENT forward pass
 /// over the same real blocks the arms applied, at no checkpoint cadence.
@@ -1044,59 +1100,71 @@ fn require_digest_parity(
 /// The pass is the forward half of the recovery-parity claim: the arms' own
 /// databases end at the window tip, so a rehearsal that lands mid-window has no
 /// arm digest to match, and a second real forward application is what makes
-/// "recovered == canonical forward" a checkable statement at any height.
+/// "recovered == canonical forward" a checkable statement at any height. It
+/// drives the SAME [`ContinuousSyncRunner`] the console and the soak drive —
+/// startup classification, catch-up handoff, follow loop, and the one terminal
+/// epilogue — so the parity oracle cannot drift from the production supervision
+/// it certifies. The measured arms keep the one-block engine: the runner reports
+/// no per-block stage spans, and those spans are what the lane measures.
 fn run_reference_pass(
     path: &Path,
     sampled: &BTreeSet<u64>,
     args: &Args,
     provider: &AlloyProvider,
     observation: Observation,
-    finalized: ChainAnchor,
     window: (u64, u64),
     now: i64,
 ) -> Result<BTreeMap<u64, MarketDigest>, Box<dyn Error>> {
     let (db, _state) = AaveUpdaterDb::open(path)?;
-    let writer = acquire_writer(&db, path, args, provider, observation, finalized, now)?;
-    let spec = ContinuousEngineSpec {
+    let registry = RunRegistry::new(path)?;
+    let market_id = market_id_of(&db, args)?;
+    let projection = ProjectionId::aave_market(path, market_id)?;
+    let guard = ProjectionWriterGuard::acquire(path, &[projection])?;
+    let starting = StartingWriter::acquire(&db, &registry, guard, &request(now))?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let sink = Arc::new(DigestSink {
+        path: path.to_path_buf(),
+        chain_id: args.chain_id,
+        market: args.market.clone(),
+        sampled: sampled.clone(),
+        window,
+        cancel: Arc::clone(&cancel),
+        digests: Mutex::new(BTreeMap::new()),
+        failure: Mutex::new(None),
+    });
+    let spec = ContinuousSyncSpec {
+        observe: Arc::new(PinnedSource(observation)),
+        provider: provider.clone(),
+        cancel,
+        poll: PollPolicy {
+            idle_poll: Duration::from_millis(10),
+            idle_slice: Duration::from_millis(2),
+            retry_delay: Duration::from_millis(10),
+        },
+        chunk_size: 2,
         max_block_range: 10_000,
-        verify: VerifyPolicy::default(),
+        max_chunks: None,
         cadence: CheckpointCadence::every(u64::MAX)?,
         limits: EvidenceLimits::DEFAULT,
-        progress: Arc::new(NoProgress),
-        provider: provider.provider_arc(),
+        verify: VerifyPolicy::default(),
+        progress: sink.clone(),
         now_ms: now,
     };
-    let mut engine = block_on(ContinuousBlockEngine::new(&db, writer, spec))?;
-    let mut digests = BTreeMap::new();
-    for number in window.0..=window.1 {
-        let terminal = anchor_at(provider, number)?;
-        match block_on(engine.process_block(terminal, observation))? {
-            ContinuousBlockOutcome::Committed(_) => {
-                if sampled.contains(&number) {
-                    digests.insert(number, db.market_digest(args.chain_id, Some(&args.market))?);
-                }
-            }
-            ContinuousBlockOutcome::Paused(pressure) => {
-                return Err(format!(
-                    "the canonical reference pass paused on evidence pressure at block {number}: \
-                     {pressure:?}"
-                )
-                .into())
-            }
-            ContinuousBlockOutcome::RecoveryDue(discontinuity) => {
-                return Err(format!(
-                    "the canonical reference pass saw a branch discontinuity at block {number}: \
-                     {discontinuity:?}"
-                )
-                .into())
-            }
-        }
+    let report = block_on(ContinuousSyncRunner::new(&db, starting, spec).run())
+        .map_err(|error| format!("the canonical reference run refused: {error}"))?;
+    if let Some(failure) = sink.failure.lock().expect("failure lock").take() {
+        return Err(format!(
+            "the canonical reference pass could not sample a committed digest: {failure}"
+        )
+        .into());
     }
-    engine.finish(StopReason::AdministrativeStop, now)?;
+    let digests = sink.digests.lock().expect("digest lock").clone();
     for height in sampled {
         if !digests.contains_key(height) {
             return Err(format!(
-                "the canonical reference pass committed no block at sampled height {height}"
+                "the canonical reference run committed no block at sampled height {height} \
+                 (it ended {:?})",
+                report.outcome
             )
             .into());
         }
@@ -1597,7 +1665,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         &args,
         &provider,
         observation,
-        finalized_anchor,
         (finalized + 1, window_end),
         now,
     );

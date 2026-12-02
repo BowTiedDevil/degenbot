@@ -36,6 +36,18 @@ The declared value set is the supervisor vocabulary [ADR-112](ADR-112-updater-aw
 
 **D10 — Gates.** A no-Python CI job builds the binary and runs the smoke set (database inspect/backup/compact/heal, exchange activate idempotence, updater progress) against the frozen `parity.db` fixture with a seeded-divergence oracle, `boot_gate.rs`-style. `rust-settlement-bot-parity.md` rows 1/3/4 reclassify DRIVER-POLICY → REACHABLE with evidence links.
 
+**D11 — One soak-gated harness binary takes its own argv library, outside the console.** The
+on-demand acceptance soak (`concurrent_soak`) is a harness, not a second console: it declares no
+`Command` tree, owns no exit-code taxonomy, and no shipped or publishable consumer reaches it. Its
+argv surface therefore lives in the soak-gated library module (`facade/degenbot/src/soak/args.rs`)
+with clap behind `dep:clap`, so the default consumer tree gains no argv library and D2's façade
+stays the only argv declaration a consumer meets. The binary requires `--database` and reads no
+environment; `scripts/concurrent-soak.sh` owns the one default and the `DEGENBOT_SOAK_DATABASE`
+override, so no env allowlist widens and no command-wide self-override exists. The exception is
+narrow by construction: the same `soak` feature that compiles the driver compiles the parser, and
+the inventory sees its `required-features` test target.
+
+
 ## Consequences
 
 One argv declaration exists (clap). Python and Rust operators run the same program; on a machine holding both installs, both spell `degenbot` and behave identically. The parity example sheds its hand-rolled parser/cascades in favor of the shared resolvers. The ADR registry's numbering note: ADR-051 deliberately follows 050 despite the ADR-037 duplicate in the index.

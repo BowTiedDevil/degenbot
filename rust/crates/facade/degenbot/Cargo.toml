@@ -59,6 +59,15 @@ degenbot-strategy.workspace = true
 # The soak driver's trace/report codec: opt-in beside the `soak` driver, never
 # in a shipped build.
 serde_json = { version = "^1.0", optional = true }
+# The soak harness binary's argv surface (ADR-051's one soak-gated exception):
+# clap reaches the soak feature only, so the default/publishable consumer tree
+# gains no argv library.
+clap = { version = "^4.5", features = ["derive"], optional = true }
+# The soak's adapter barriers park an acquisition until the harness admits the
+# pass, in cancel-aware slices: the same timer edge every other crate takes, so
+# a parked pass yields the shared runtime instead of occupying one of its
+# workers.
+tokio = { version = "^1.54", features = ["time"], optional = true }
 degenbot-submission.workspace = true
 degenbot-substrate.workspace = true
 degenbot-uniswap.workspace = true
@@ -118,7 +127,14 @@ fixture-seed = ["degenbot-aave/fixture-seed"]
 # driver beside the REAL continuous engine and the strategy plane's own soak
 # frame seam, over a production capture's copy. On-demand only — no default
 # lane, gate, or shipped build enables it.
-soak = ["degenbot-strategy/soak", "degenbot-aave/test-harness", "degenbot-db/sql-ledger", "dep:serde_json"]
+soak = [
+    "degenbot-strategy/soak",
+    "degenbot-aave/test-harness",
+    "degenbot-db/sql-ledger",
+    "dep:serde_json",
+    "dep:clap",
+    "dep:tokio",
+]
 
 # The replay bench (GLOSSARY "replay bench", ADR-068 D6) measures the
 # statement ledger over harness markets seeded through the fixture capabilities,
@@ -223,4 +239,12 @@ serde_json = { version = "^1.0" }
 [[bin]]
 name = "concurrent_soak"
 path = "src/bin/concurrent_soak.rs"
+required-features = ["soak"]
+
+# The soak binary's argv surface lives in the soak-gated library (`soak::args`),
+# so its tests are an inventoried integration target rather than bin-inline
+# tests the feature-lane inventory cannot see.
+[[test]]
+name = "concurrent_soak_args"
+path = "tests/concurrent_soak_args.rs"
 required-features = ["soak"]

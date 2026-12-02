@@ -31,3 +31,17 @@ degenbot-bot::otel_jaeger_e2e|rfc3339_utc_formats_known_instants|offline|ADR-043
 # non-ignored child test leaks the guard in-process, so the whole binary is
 # excluded; the #[ignore] carries the owner's invocation contract.
 degenbot-bot::otel_tls_repro|*|ignored|ADR-043|Abort-by-design repro of the OTel guard-stack destructor hazard: the child is expected to abort and the non-ignored child leaks guards in-process. Excluded from every batch lane; invoke it directly when bisecting.
+
+# The soak binary's argv surface (ADR-051): a soak-gated harness integration
+# target, inventoried because the feature-lane inventory cannot see bin-inline
+# tests. Every item is offline — the parser is pure argv and touches no capture,
+# no node, and no environment — so the rows document the target's ownership in
+# the soak feature lane rather than excluding it.
+degenbot::concurrent_soak_args|help_is_produced_with_no_capture|offline|ADR-051|Soak-gated argv surface: clap's display-help outcome needs no capture and no environment.
+degenbot::concurrent_soak_args|an_unknown_flag_is_refused|offline|ADR-051|Soak-gated argv surface: an unknown flag is refused before any work starts.
+degenbot::concurrent_soak_args|a_duplicated_single_value_flag_is_refused|offline|ADR-051|Soak-gated argv surface: every duplicated single-value flag is a clap conflict.
+degenbot::concurrent_soak_args|a_normal_run_without_the_database_is_a_typed_usage_error|offline|ADR-051|Soak-gated argv surface: a normal run requires --database; the binary reads no environment.
+degenbot::concurrent_soak_args|the_standard_configuration_is_reachable_from_bare_flags|offline|ADR-051|Soak-gated argv surface: the standard soak configuration is the parsed default.
+degenbot::concurrent_soak_args|every_explicit_knob_reaches_the_configuration|offline|ADR-051|Soak-gated argv surface: each flag projects onto its config field.
+degenbot::concurrent_soak_args|the_engine_child_projects_its_own_configuration|offline|ADR-051|Soak-gated argv surface: the SIGKILL child's role, window, marker, and fork parse.
+degenbot::concurrent_soak_args|an_engine_child_without_a_marker_is_a_typed_usage_error|offline|ADR-051|Soak-gated argv surface: the child's missing readiness marker is a typed usage error.

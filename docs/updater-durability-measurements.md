@@ -93,6 +93,15 @@ the shipped cadence scales to 2710.091 ms, 4.4x inside). The across-cadence cont
 still open: a single-cadence soak cannot close it, and the WP5a soak ran one cadence with its own
 new baseline recorded in `docs/updater-durability-concurrent-soak.md`.
 
+The harness-consolidation slice (card `FTUL7Z`) moved this lane's canonical reference pass — the
+forward pass every recovery rehearsal is judged against — onto the shared
+`ContinuousSyncRunner` that `aave sync` and the concurrent soak drive, so the parity oracle cannot
+drift from the production supervision it certifies. That pass is a correctness oracle, not a
+measured arm: the arms below still drive one block at a time through `ContinuousBlockEngine`
+because the lane measures per-block stage spans (fetch / decode / apply / write-lock) the runner
+does not report. No measured number in this document is affected, and the tables stand as the
+committed baseline.
+
 The headline findings, developed in the tables and verdicts below:
 
 1. **The two retained spans the pre-`LPRXIO` evidence refused now COMPLETE with exact canonical
@@ -287,9 +296,9 @@ Every provisional value in ADR-111 D6 and plan section 9.4, judged against the m
   every lengthening trades a measured replay margin for write volume whose cost to a co-resident
   strategy bot no measurement here states — and the identity-safe per-frame replay rate (8.863 ms,
   ~3.3x the pre-identity rate) makes that exposure more expensive per block than M2.6a measured.
-  The contention question belongs to card `M2.6c`'s concurrent soak; until it reports, the
-  conservative default stands and the write-amplification budget records the headroom instead of
-  spending it.
+  The contention question belongs to card `M2.6c`'s concurrent soak; its committed report records
+  one cadence, so a cross-cadence contention claim is still unmeasured and the conservative default
+  stands with the write-amplification budget recording the headroom instead of spending it.
 - **Unfinalized-block cap: 256 blocks STANDS.** The live finality depth measured 79 blocks (median
   of three samples; 64-90 across runs), so the cap admits ~3.2x the observed depth. The cap is now
   also a measured recovery bound: the full-window rehearsal over the whole 256-block window is the

@@ -453,7 +453,9 @@ jobs:
 
       # The feature-gated lane: the canonical fixed features plus the
       # observability family (degenbot-bot/otel, degenbot_rs/otel,
-      # degenbot-arbitrage/otel-replay). Its selection is GENERATED from
+      # degenbot-arbitrage/otel-replay) and the soak-gated harness binary's argv
+      # surface (degenbot/soak, whose argv test target is inventoried). Its
+      # selection is GENERATED from
       # scripts/feature_lane_inventory.py, and the recipe then lists with and
       # without that filter and reconciles both captures against the inventory
       # (the unfiltered list is the negative probe), so the live Jaeger E2E legs

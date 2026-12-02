@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use alloy::primitives::{Address, Bytes, B256};
 use alloy::providers::RootProvider;
@@ -41,6 +42,9 @@ pub const CHAIN_ID: u64 = 1;
 /// The offset a replacement branch's identities are stated from, so a reorged
 /// block never collides with the pre-reorg one at its height.
 const REPLACEMENT_BASE: u64 = 100_000;
+
+/// How often a request parked at a hold barrier re-checks its release.
+const HOLD_SLICE: Duration = Duration::from_millis(2);
 
 /// The identity the replacement branch states at `number`.
 pub fn replacement_hash(number: u64) -> B256 {
@@ -131,6 +135,8 @@ struct ChainState {
     discontinuity: Option<(u64, B256)>,
     /// Every method whose requests answer a transport-class refusal.
     failed: std::collections::BTreeSet<String>,
+    /// Every method whose requests park at the hold barrier until released.
+    held: std::collections::BTreeSet<String>,
     /// The logs `eth_getLogs` answers, filtered to the requested range.
     logs: Vec<Value>,
     /// The receipts `eth_getTransactionReceipt` answers, by lowercase hash.
@@ -144,6 +150,27 @@ pub struct ScriptedChain {
     state: Arc<Mutex<ChainState>>,
     issued: Arc<Mutex<Vec<Issued>>>,
     in_flight: Arc<AtomicUsize>,
+    /// The requests currently parked at a method's hold barrier.
+    held_in_flight: Arc<AtomicUsize>,
+}
+
+/// One request's claim on the hold barrier: the count returns to zero whether
+/// the barrier is released or the parked future is dropped first.
+struct HeldRequest {
+    held: Arc<AtomicUsize>,
+}
+
+impl HeldRequest {
+    fn park(held: Arc<AtomicUsize>) -> Self {
+        held.fetch_add(1, Ordering::SeqCst);
+        Self { held }
+    }
+}
+
+impl Drop for HeldRequest {
+    fn drop(&mut self) {
+        self.held.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl ScriptedChain {
@@ -162,11 +189,13 @@ impl ScriptedChain {
                 anchor_identity: None,
                 discontinuity: None,
                 failed: std::collections::BTreeSet::new(),
+                held: std::collections::BTreeSet::new(),
                 logs: Vec::new(),
                 receipts: BTreeMap::new(),
             })),
             issued: Arc::new(Mutex::new(Vec::new())),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            held_in_flight: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -257,6 +286,61 @@ impl ScriptedChain {
     pub fn restore(self, method: &str) -> Self {
         self.state.lock().unwrap().failed.remove(method);
         self
+    }
+
+    /// Park every request of `method` at the hold barrier until
+    /// [`Self::release`] clears it: the seam under test reaches its RPC, the
+    /// barrier reports it through [`Self::held_in_flight`], and the caller can
+    /// assert what the seam holds while it is parked.
+    pub fn hold(self, method: &str) -> Self {
+        self.state.lock().unwrap().held.insert(method.to_string());
+        self
+    }
+
+    /// Release the hold on `method`: every parked request is served.
+    pub fn release(self, method: &str) -> Self {
+        self.state.lock().unwrap().held.remove(method);
+        self
+    }
+
+    /// The requests parked at a hold barrier right now: a caller waits for a
+    /// nonzero count to know the seam actually reached the parked method.
+    pub fn held_in_flight(&self) -> usize {
+        self.held_in_flight.load(Ordering::SeqCst)
+    }
+
+    fn is_held(&self, req: &RequestPacket) -> bool {
+        let state = self.state.lock().unwrap();
+        match req {
+            RequestPacket::Single(single) => state.held.contains(single.method()),
+            RequestPacket::Batch(batch) => batch
+                .iter()
+                .any(|single| state.held.contains(single.method())),
+        }
+    }
+
+    /// Serve one packet: record every request on the issued ledger and answer it.
+    fn serve(&self, req: &RequestPacket) -> ResponsePacket {
+        let respond = |req: &SerializedRequest| -> Response {
+            let params = req
+                .params()
+                .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+                .unwrap_or(Value::Null);
+            self.issued.lock().unwrap().push(Issued {
+                method: req.method().to_string(),
+                params,
+            });
+            Response {
+                id: req.id().clone(),
+                payload: reply(self, req),
+            }
+        };
+        match req {
+            RequestPacket::Single(single) => ResponsePacket::Single(respond(single)),
+            RequestPacket::Batch(batch) => {
+                ResponsePacket::Batch(batch.iter().map(respond).collect())
+            }
+        }
     }
 
     /// Serve `eth_getLogs` with these logs, answered only for the range the
@@ -692,28 +776,56 @@ impl tower::Service<RequestPacket> for ScriptedChain {
                 return Box::pin(std::future::pending());
             }
         }
-        Box::pin(async move {
-            let respond = |req: &SerializedRequest| -> Response {
-                let params = req
-                    .params()
-                    .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
-                    .unwrap_or(Value::Null);
-                chain.issued.lock().unwrap().push(Issued {
-                    method: req.method().to_string(),
-                    params,
-                });
-                Response {
-                    id: req.id().clone(),
-                    payload: reply(&chain, req),
+        if chain.is_held(&req) {
+            let held = HeldRequest::park(Arc::clone(&chain.held_in_flight));
+            return Box::pin(async move {
+                let _held = held;
+                while chain.is_held(&req) {
+                    tokio::time::sleep(HOLD_SLICE).await;
                 }
-            };
-            match req {
-                RequestPacket::Single(single) => Ok(ResponsePacket::Single(respond(&single))),
-                RequestPacket::Batch(batch) => {
-                    let answers: Vec<Response> = batch.iter().map(respond).collect();
-                    Ok(ResponsePacket::Batch(answers))
-                }
-            }
-        })
+                Ok(chain.serve(&req))
+            });
+        }
+        Box::pin(async move { Ok(chain.serve(&req)) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ScriptedChain, HEAD_NUMBER};
+    use degenbot_core::runtime::get_runtime;
+    use futures_util::poll;
+
+    const HELD_METHOD: &str = "eth_getBlockByNumber";
+
+    #[test]
+    fn a_dropped_parked_request_returns_the_barrier_to_zero() {
+        let chain = ScriptedChain::new().hold(HELD_METHOD);
+        get_runtime().block_on(async {
+            let provider = chain.provider().await;
+            let mut parked = Box::pin(provider.get_block(HEAD_NUMBER));
+            assert!(
+                poll!(parked.as_mut()).is_pending(),
+                "the hold parks the request"
+            );
+            assert_eq!(chain.held_in_flight(), 1, "the parked request is counted");
+            drop(parked);
+            assert_eq!(
+                chain.held_in_flight(),
+                0,
+                "dropping the parked future releases its claim"
+            );
+            chain.clone().release(HELD_METHOD);
+            let served = provider
+                .get_block(HEAD_NUMBER)
+                .await
+                .expect("the released request reaches the scripted head");
+            assert!(served.is_some(), "the scripted head answers its own height");
+            assert_eq!(
+                chain.held_in_flight(),
+                0,
+                "a served request leaves no claim"
+            );
+        });
     }
 }
