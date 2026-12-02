@@ -643,7 +643,10 @@ verification, drain, post-drain verification, live — plus its block-resolution
 config-gating policy, and bounded retry for transient failures, owned by the Rust
 core. A per-call RPC or provider-construction failure is retried under the core's
 backoff with the driver-injected policy; an on-chain snapshot mismatch is fatal and
-never retried.
+never retried. Concurrent registrations of one identity share a claim window, and
+the core's verify duty decides what each call owes: `Verified ∧ Live` may skip,
+a registered non-`Live` entry owes verification again, and an absent entry answers
+`NotOwed`.
 
 _Avoid_: a driver-side retry loop or per-family driver verb matrix over the lifecycle;
 the dance and its failure classification belong to the core.

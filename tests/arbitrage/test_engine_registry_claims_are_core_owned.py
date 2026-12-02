@@ -6,8 +6,11 @@
 `pool_id` is derived from the shared `BotState`, and the lifecycle call itself
 enters the driver's session owner (`PoolVerifications` in
 `degenbot-bot::bot_core::verify_claims`), so concurrent registration workers
-share one lifecycle run and a completed lifecycle is a durable core fact that
-makes a later registration a no-op.
+share one claim window and one lifecycle run. A completed lifecycle is a
+durable core fact, never a skip authority: the core's verify duty excuses the
+work only over a currently `Live` entry, a registered non-`Live` entry owes
+verification again, and an absent entry answers `NotOwed`. Only the core
+decides which of the three applies.
 
 The policy matrix (leader once / peers share the outcome / release-on-failure /
 identity-checked release) is pinned mechanically in Rust at

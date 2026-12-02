@@ -66,10 +66,12 @@ class EngineRegistry:
       the pool's own core handle or, for a caller holding only an identity,
       via :meth:`ArbitrageEngine.pool_id_for_pool` /
       :meth:`ArbitrageEngine.pool_id_for_v4_pool`.
-    * **has this pool been verified?** — the core's own registration verify
-      lifecycle, run at most once per live claim window and skipped entirely
-      once it has completed (ADR-022 D1). The durable fact lives on the shared
-      driver, never here.
+    * **does this pool owe its verification?** — the core's own registration
+      verify lifecycle, run at most once per live claim window (ADR-022 D1).
+      The core's verify duty decides each call: a durable verified fact excuses
+      the work only over a currently ``Live`` entry, a registered non-``Live``
+      entry owes it again, and an absent entry owes nothing. The fact and the
+      duty both live on the shared driver, never here.
     * **what is this path's id?** — the engine's signature dedup, via
       :meth:`register_and_solve_path`.
 
@@ -236,14 +238,17 @@ class EngineRegistry:
         Rust core on the duplicate address — taking the process down — so this
         reads the shared-core pool_id off the handle and runs the lifecycle.
 
-        The at-most-once policy and the durable verify-once fact both live in
-        the CORE: the lifecycle call enters the driver's session claim table
-        (ADR-022 D1), so N concurrent workers registering one pool run the
-        choreography once and each receive its outcome, and a completed
-        lifecycle is recorded on the driver so a later registration of the
-        same identity is a no-op. There is deliberately no Python claim table
-        or verified-pool set here — a caller that raced on its own map would
-        have re-run the verify.
+        The at-most-once claim window and the durable verified fact both live
+        in the CORE: the lifecycle call enters the driver's session claim
+        (ADR-022 D1), so N concurrent workers registering one pool share one
+        claim window and one choreography run, each receiving its outcome. The
+        fact is not a skip authority — the core's verify duty decides: it
+        excuses the work only while the current registered entry is
+        ``Live``, a registered non-``Live`` entry owes verification again, and
+        an absent entry owes nothing. Only the core can make that call, so a
+        completed lifecycle never makes every later registration a no-op.
+        There is deliberately no Python claim table or verified-pool set here —
+        a caller that raced on its own map would have re-run the verify.
 
         Returns:
             The registered pool's engine ``pool_id``.
