@@ -42,12 +42,12 @@ use crate::sync::lifecycle::{Lifecycle, Mode, StopReason};
 use crate::sync::registry::{RunOutcome, RunRegistry, RunStart, StartedRun, StatusUpdate};
 
 mod chunk;
+mod proof;
 mod recovery;
 mod startup;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use chunk::read_branch_cursor;
 pub use chunk::{
     ContinuousChunkApply, ContinuousChunkOutcome, ContinuousChunkTx, ContinuousCommittedChunk,
     ContinuousWriter,

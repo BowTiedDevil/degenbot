@@ -14,6 +14,7 @@ use crate::sync::lifecycle::{
     ContinuousEligibility, CursorOrigin, DeclaredClear, Health, Lifecycle, Machine, Mode,
     PendingAction, RecordOrigin, StopReason, TerminalDisposition,
 };
+use crate::sync::tx;
 #[cfg(any(test, feature = "writer"))]
 use crate::{connection::DegenbotDb, error::DbError};
 
@@ -532,7 +533,7 @@ impl RunRegistry {
         guard: &ProjectionWriterGuard,
         request: RunStart,
     ) -> Result<StartedRun, SyncError> {
-        let transaction = conn.transaction()?;
+        let transaction = tx::write(conn)?;
         let started = self.start_on(&transaction, guard, &request)?;
         transaction.commit()?;
         Ok(started)
@@ -816,7 +817,7 @@ impl RunRegistry {
         outcome: RunOutcome,
         now_ms: i64,
     ) -> Result<Vec<RunRecord>, SyncError> {
-        let transaction = conn.transaction()?;
+        let transaction = tx::write(conn)?;
         let records = Self::stop_with_status_on(
             &transaction,
             run,
@@ -926,7 +927,7 @@ impl RunRegistry {
         projection: &ProjectionId,
         acknowledgement: Acknowledge,
     ) -> Result<RunRecord, SyncError> {
-        let transaction = conn.transaction()?;
+        let transaction = tx::write(conn)?;
         let record = self.acknowledge_in(&transaction, maintenance, projection, acknowledgement)?;
         transaction.commit()?;
         Ok(record)
@@ -1139,7 +1140,7 @@ impl RunRegistry {
         if writes.is_empty() {
             return Err(SyncError::NoScopes);
         }
-        let transaction = conn.transaction()?;
+        let transaction = tx::write(conn)?;
         let mut records = Vec::with_capacity(writes.len());
         for write in writes {
             self.check_projection(&write.projection)?;
@@ -1206,7 +1207,7 @@ impl RunRegistry {
     where
         F: Fn(&mut RunRecord) -> Result<(), SyncError>,
     {
-        let transaction = conn.transaction()?;
+        let transaction = tx::write(conn)?;
         let records = Self::write_scoped_on(&transaction, run, mutate)?;
         transaction.commit()?;
         Ok(records)
@@ -1340,12 +1341,12 @@ fn check_chunk_contract(
 }
 
 fn mirrored_claim(record: &RunRecord) -> CursorClaim {
-    CursorClaim {
-        chain: None,
-        height: record.cursor,
-        hash: record.cursor_hash.clone(),
-        origin: record.cursor_origin,
-    }
+    CursorClaim::new(
+        None,
+        record.cursor,
+        record.cursor_hash.clone(),
+        record.cursor_origin,
+    )
 }
 
 fn apply_outcome(record: &mut RunRecord, outcome: &RunOutcome, now_ms: i64) {

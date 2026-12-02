@@ -56,6 +56,7 @@ pub mod identity;
 pub mod lifecycle;
 pub mod pool_backfill;
 pub mod registry;
+pub(crate) mod tx;
 
 pub use backfill::{
     AaveChunkApply, AavePreparationTx, BackfillChunkTx, BackfillPreparationError, BackfillWriter,

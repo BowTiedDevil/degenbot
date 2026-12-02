@@ -24,47 +24,20 @@
 //! No statement here is a transaction boundary, an RPC, or a global anchor
 //! rewrite: the identities are inline, and the surrounding transaction is the
 //! caller's to commit or roll back.
-use rusqlite::{named_params, params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use thiserror::Error;
 
 use super::coverage::{
     column, decode_anchor, height_of, hex, select_base, select_newest, validate_chain_from,
     validate_checkpoint_on_branch, CheckpointAnchor, CoverageError,
 };
-use super::writer::read_branch_cursor;
+use super::span::{delete_below, read_branch_cursor};
 use super::BranchCursor;
 use crate::sync::error::SyncError;
 use crate::sync::lifecycle::StopReason;
 
 #[cfg(test)]
 mod tests;
-
-const DELETE_IDENTITY_CREATIONS: &str = "\
-DELETE FROM aave_v3_identity_creations \
-WHERE market_id = :market \
-  AND (frame_hash IS NULL OR frame_hash NOT IN ( \
-      SELECT block_hash FROM aave_v3_continuous_frames \
-      WHERE market_id = :market AND block_number > :base_height)) \
-  AND (frame_hash IS NOT NULL OR branch_parent NOT IN ( \
-      SELECT block_hash FROM aave_v3_continuous_frames \
-      WHERE market_id = :market AND block_number > :base_height))";
-
-const DELETE_DELTAS: &str = "\
-DELETE FROM aave_v3_continuous_deltas \
-WHERE market_id = :market \
-  AND frame_hash NOT IN ( \
-      SELECT block_hash FROM aave_v3_continuous_frames \
-      WHERE market_id = :market AND block_number > :base_height)";
-
-const DELETE_FRAMES: &str = "\
-DELETE FROM aave_v3_continuous_frames \
-WHERE market_id = :market AND block_number <= :base_height";
-
-const DELETE_CHECKPOINTS: &str = "\
-DELETE FROM aave_v3_continuous_checkpoints \
-WHERE market_id = :market \
-  AND NOT (block_number = :base_height AND block_hash = :base_hash) \
-  AND NOT (block_number = :newest_height AND block_hash = :newest_hash)";
 
 const RETAINED_CHECKPOINTS: &str = "\
 SELECT block_number, block_hash FROM aave_v3_continuous_checkpoints \
@@ -242,49 +215,16 @@ pub(crate) fn prune_recovery_evidence(
     validate_chain_from(connection, market_id, base, branch)?;
     let newest = select_newest(connection, market_id)?.unwrap_or(base);
     validate_checkpoint_on_branch(connection, market_id, newest, base, branch)?;
-    let removed_creations = remove(
-        connection,
-        DELETE_IDENTITY_CREATIONS,
-        named_params! {
-            ":market": market_id,
-            ":base_height": column(base.height()),
-        },
-    )?;
-    let removed_deltas = remove(
-        connection,
-        DELETE_DELTAS,
-        named_params! {
-            ":market": market_id,
-            ":base_height": column(base.height()),
-        },
-    )?;
-    let removed_frames = remove(
-        connection,
-        DELETE_FRAMES,
-        named_params! {
-            ":market": market_id,
-            ":base_height": column(base.height()),
-        },
-    )?;
-    let removed_checkpoints = remove(
-        connection,
-        DELETE_CHECKPOINTS,
-        named_params! {
-            ":market": market_id,
-            ":base_height": column(base.height()),
-            ":base_hash": hex(base.hash()),
-            ":newest_height": column(newest.height()),
-            ":newest_hash": hex(newest.hash()),
-        },
-    )?;
+    let removed = delete_below(connection, market_id, base, newest)
+        .map_err(|error| PruneError::Sync(SyncError::from(error)))?;
     validate_retained(connection, market_id, branch, base, newest)?;
     Ok(PruneOutcome::Pruned(PruneReport {
         base,
         newest,
-        removed_checkpoints,
-        removed_frames,
-        removed_deltas,
-        removed_creations,
+        removed_checkpoints: removed.checkpoints(),
+        removed_frames: removed.frames(),
+        removed_deltas: removed.deltas(),
+        removed_creations: removed.creations(),
     }))
 }
 
@@ -387,13 +327,4 @@ fn deltas_retained(connection: &Connection, market_id: i64) -> Result<(), PruneE
         Some(frame) => Err(RetainedDefect::OrphanDelta { frame }.into()),
         None => Ok(()),
     }
-}
-
-fn remove(
-    connection: &Connection,
-    query: &str,
-    args: impl rusqlite::Params,
-) -> Result<u64, PruneError> {
-    let removed = connection.execute(query, args).map_err(SyncError::from)?;
-    Ok(u64::try_from(removed).unwrap_or(u64::MAX))
 }

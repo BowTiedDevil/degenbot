@@ -421,6 +421,62 @@ pub struct CursorClaim {
     pub origin: Option<CursorOrigin>,
 }
 
+impl CursorClaim {
+    /// A claim stating what a source's own columns hold: the chain that source is
+    /// authoritative for, the stored numeric height, the terminal hash as that
+    /// source spells it, and its completeness claim. A dimension the source does
+    /// not carry is `None`.
+    pub(crate) const fn new(
+        chain: Option<u64>,
+        height: Option<i64>,
+        hash: Option<String>,
+        origin: Option<CursorOrigin>,
+    ) -> Self {
+        Self {
+            chain,
+            height,
+            hash,
+            origin,
+        }
+    }
+
+    /// A typed cursor as its claim: the terminal hash as the evidence modules
+    /// spell it, and the completeness claim stated.
+    pub(crate) fn positioned(
+        chain: Option<u64>,
+        height: Option<i64>,
+        hash: Option<B256>,
+        origin: CursorOrigin,
+    ) -> Self {
+        Self::new(
+            chain,
+            height,
+            hash.map(alloy::hex::encode_prefixed),
+            Some(origin),
+        )
+    }
+
+    /// This claim as the source `chain` states it: the authoritative market row
+    /// beside a branch position that carries no chain of its own.
+    pub(crate) fn on_chain(self, chain: u64) -> Self {
+        Self {
+            chain: Some(chain),
+            ..self
+        }
+    }
+
+    /// This claim as a source that stores no chain states it: the run registry's
+    /// mirror.
+    pub(crate) fn mirrored(&self) -> Self {
+        Self::new(None, self.height, self.hash.clone(), self.origin)
+    }
+
+    /// A scope family's claim about its own chain before any marker is read.
+    pub(crate) const fn of_chain(chain: u64) -> Self {
+        Self::new(Some(chain), None, None, None)
+    }
+}
+
 /// The two cursors a moved-cursor refusal names: the one the chunk expected, and
 /// the one it found. Boxed inside [`SyncError::CursorMoved`] so every error the
 /// coordination substrate returns stays small.
@@ -729,18 +785,8 @@ mod tests {
             (
                 SyncError::cursor_moved(
                     &projection,
-                    CursorClaim {
-                        chain: None,
-                        height: None,
-                        hash: None,
-                        origin: None,
-                    },
-                    CursorClaim {
-                        chain: Some(1),
-                        height: Some(100),
-                        hash: None,
-                        origin: None,
-                    },
+                    CursorClaim::new(None, None, None, None),
+                    CursorClaim::new(Some(1), Some(100), None, None),
                 ),
                 StopReason::CursorMoved,
             ),

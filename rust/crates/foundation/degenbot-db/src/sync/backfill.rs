@@ -133,6 +133,7 @@ use crate::sync::lifecycle::{ContinuousEligibility, CursorOrigin, Lifecycle, Mod
 use crate::sync::registry::{
     ContinuousObservation, RunOutcome, RunRecord, RunRegistry, RunStart, StartedRun, StatusUpdate,
 };
+use crate::sync::tx;
 
 mod prepare;
 #[cfg(test)]
@@ -226,12 +227,12 @@ impl MarketCursor {
     }
 
     pub(crate) fn claim(&self) -> CursorClaim {
-        CursorClaim {
-            chain: Some(self.chain_id),
-            height: self.height.and_then(display_column),
-            hash: self.hash.map(alloy::hex::encode_prefixed),
-            origin: Some(self.origin),
-        }
+        CursorClaim::positioned(
+            Some(self.chain_id),
+            self.height.and_then(display_column),
+            self.hash,
+            self.origin,
+        )
     }
 
     /// This cursor carrying a fresh continuous observation beside it, with its
@@ -327,19 +328,16 @@ impl ResumableCursor {
     }
 
     fn claim(self) -> CursorClaim {
-        CursorClaim {
-            chain: Some(self.chain()),
-            height: self.height().and_then(display_column),
-            hash: self.hash().map(alloy::hex::encode_prefixed),
-            origin: Some(self.origin()),
-        }
+        CursorClaim::positioned(
+            Some(self.chain()),
+            self.height().and_then(display_column),
+            self.hash(),
+            self.origin(),
+        )
     }
 
     fn mirror_claim(self) -> CursorClaim {
-        CursorClaim {
-            chain: None,
-            ..self.claim()
-        }
+        self.claim().mirrored()
     }
 }
 
@@ -449,7 +447,7 @@ impl<'db> RunHolder<'db> {
         write: impl FnOnce(&Connection) -> Result<T, SyncError>,
     ) -> Result<T, SyncError> {
         let mut conn = self.db.lock();
-        let transaction = conn.transaction()?;
+        let transaction = tx::write(&mut conn)?;
         let output = write(&transaction)?;
         transaction.commit()?;
         Ok(output)
@@ -506,7 +504,7 @@ impl<'db> RunHolder<'db> {
         }
         let now_ms = request.now_ms;
         let mut conn = db.lock();
-        let transaction = conn.transaction()?;
+        let transaction = tx::write(&mut conn)?;
         let run = registry.start_on(&transaction, &guard, request)?;
         let cursor = read_market_cursor(&transaction, &projection, market_id)?;
         refresh_mirror_on(&transaction, &run, &cursor, now_ms)?;
@@ -1536,9 +1534,8 @@ impl BackfillChunkTx<'_, '_> {
         let terminal = evidence.terminal;
         let mirror = expected.mirror_claim();
         let mut conn = writer.holder.db.lock();
-        let transaction = conn
-            .transaction()
-            .map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
+        let transaction =
+            tx::write(&mut conn).map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
         check_fence(writer).map_err(ChunkCommitError::Sync)?;
         let current = read_market_cursor(&transaction, &projection, market_id)
             .map_err(ChunkCommitError::Sync)?;

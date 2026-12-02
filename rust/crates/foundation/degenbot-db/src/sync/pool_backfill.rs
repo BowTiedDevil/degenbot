@@ -117,6 +117,7 @@ use crate::sync::lifecycle::{CursorOrigin, Lifecycle, Mode, StopReason};
 use crate::sync::registry::{
     RunOutcome, RunRecord, RunRegistry, RunStart, StartedRun, StatusUpdate,
 };
+use crate::sync::tx;
 use crate::{LiquidityDelta, LiquidityUpdateEvent, PoolUpdateState};
 #[cfg(any(test, feature = "writer"))]
 use crate::{V2PoolRowInput, V3PoolRowInput, V4PoolRowInput};
@@ -174,12 +175,12 @@ impl PoolCursor {
     }
 
     fn claim(&self) -> CursorClaim {
-        CursorClaim {
-            chain: Some(self.chain_id),
-            height: self.height.and_then(display_column),
-            hash: None,
-            origin: Some(self.origin),
-        }
+        CursorClaim::positioned(
+            Some(self.chain_id),
+            self.height.and_then(display_column),
+            None,
+            self.origin,
+        )
     }
 
     fn continues(&self, expected: PoolResume) -> bool {
@@ -372,7 +373,7 @@ impl<'db> PoolBackfillWriter<'db> {
         }
         let now_ms = request.now_ms;
         let mut conn = db.lock();
-        let transaction = conn.transaction()?;
+        let transaction = tx::write(&mut conn)?;
         let run = registry.start_on(&transaction, &guard, request)?;
         let mut scopes = Vec::with_capacity(projections.len());
         let mut mirrors = Vec::with_capacity(projections.len());
@@ -923,9 +924,8 @@ impl PoolBackfillChunkTx<'_, '_> {
         } = self;
         let terminal = evidence.terminal();
         let mut conn = writer.db.lock();
-        let transaction = conn
-            .transaction()
-            .map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
+        let transaction =
+            tx::write(&mut conn).map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
         writer.guard.reconcile().map_err(ChunkCommitError::Sync)?;
         let status = chunk_status(terminal).map_err(ChunkCommitError::Sync)?;
         let mut mirrors = Vec::with_capacity(writer.scopes.len());
@@ -1010,31 +1010,23 @@ impl PoolResume {
     /// The claim a scope is expected to still hold: the chain, the marker, and
     /// the origin the chunk continues.
     fn claim(self) -> CursorClaim {
-        CursorClaim {
-            chain: Some(self.chain()),
-            height: self.height().and_then(display_column),
-            hash: None,
-            origin: Some(self.origin()),
-        }
+        CursorClaim::positioned(
+            Some(self.chain()),
+            self.height().and_then(display_column),
+            None,
+            self.origin(),
+        )
     }
 
     fn mirror_claim(self) -> CursorClaim {
-        CursorClaim {
-            chain: None,
-            ..self.claim()
-        }
+        self.claim().mirrored()
     }
 }
 
 /// The claim a scope's own family makes about its exchange row before any marker
 /// is read: this chain, and nothing about a position.
 fn scope_claim(chain: u64) -> CursorClaim {
-    CursorClaim {
-        chain: Some(chain),
-        height: None,
-        hash: None,
-        origin: None,
-    }
+    CursorClaim::of_chain(chain)
 }
 
 fn pool_scopes(guard: &ProjectionWriterGuard) -> Result<(u64, Vec<ProjectionId>), SyncError> {

@@ -1075,6 +1075,17 @@ pub struct AbandonedReport {
 }
 
 impl AbandonedReport {
+    /// The rows one abandon removed, by table.
+    #[must_use]
+    pub(crate) const fn new(creations: u64, deltas: u64, frames: u64, checkpoints: u64) -> Self {
+        Self {
+            creations,
+            deltas,
+            frames,
+            checkpoints,
+        }
+    }
+
     /// The identity-creation rows the recovery removed.
     #[must_use]
     pub const fn creations(self) -> u64 {
@@ -1107,71 +1118,6 @@ impl AbandonedReport {
             .saturating_add(self.frames)
             .saturating_add(self.checkpoints)
     }
-}
-
-/// Delete every retained frame, delta, and checkpoint above the recovered
-/// ancestor, plus any checkpoint at the ancestor that states another block.
-pub(crate) fn delete_abandoned(
-    connection: &Connection,
-    plan: &RecoveryPlan,
-) -> Result<AbandonedReport, AbandonedError> {
-    let market = plan.market_id;
-    let ancestor = plan.ancestor;
-    let creations = connection
-        .execute(
-            "DELETE FROM aave_v3_identity_creations WHERE market_id = :market \
-             AND (frame_hash IS NULL OR frame_hash NOT IN (\
-             SELECT block_hash FROM aave_v3_continuous_frames \
-             WHERE market_id = :market AND block_number <= :ancestor))",
-            rusqlite::named_params! {
-                ":market": market,
-                ":ancestor": column(ancestor.height()),
-            },
-        )
-        .map_err(AbandonedError::Creations)?;
-    let deltas = connection
-        .execute(
-            "DELETE FROM aave_v3_continuous_deltas WHERE market_id = :market AND frame_hash NOT IN (\
-             SELECT block_hash FROM aave_v3_continuous_frames \
-             WHERE market_id = :market AND block_number <= :ancestor)",
-            rusqlite::named_params! {
-                ":market": market,
-                ":ancestor": column(ancestor.height()),
-            },
-        )
-        .map_err(AbandonedError::Deltas)?;
-    let frames = connection
-        .execute(
-            "DELETE FROM aave_v3_continuous_frames \
-             WHERE market_id = :market AND block_number > :ancestor",
-            rusqlite::named_params! {
-                ":market": market,
-                ":ancestor": column(ancestor.height()),
-            },
-        )
-        .map_err(AbandonedError::Frames)?;
-    let checkpoints = connection
-        .execute(
-            "DELETE FROM aave_v3_continuous_checkpoints WHERE market_id = :market AND (\
-             block_number > :ancestor \
-             OR (block_number = :ancestor AND block_hash != :ancestor_hash))",
-            rusqlite::named_params! {
-                ":market": market,
-                ":ancestor": column(ancestor.height()),
-                ":ancestor_hash": alloy::hex::encode_prefixed(ancestor.hash()),
-            },
-        )
-        .map_err(AbandonedError::Checkpoints)?;
-    Ok(AbandonedReport {
-        creations: count(creations),
-        deltas: count(deltas),
-        frames: count(frames),
-        checkpoints: count(checkpoints),
-    })
-}
-
-fn count(rows: usize) -> u64 {
-    u64::try_from(rows).unwrap_or(u64::MAX)
 }
 
 /// One retained position the market's own evidence states: a frame's or a

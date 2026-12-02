@@ -14,7 +14,7 @@
     {
       "arg_count": 0,
       "rows_changed": 0,
-      "sql": "BEGIN DEFERRED"
+      "sql": "BEGIN IMMEDIATE"
     },
     {
       "arg_count": 1,
@@ -89,7 +89,7 @@
     {
       "arg_count": 0,
       "rows_changed": 0,
-      "sql": "BEGIN DEFERRED"
+      "sql": "BEGIN IMMEDIATE"
     },
     {
       "arg_count": 1,
@@ -539,7 +539,7 @@
     {
       "arg_count": 0,
       "rows_changed": 0,
-      "sql": "BEGIN DEFERRED"
+      "sql": "BEGIN IMMEDIATE"
     },
     {
       "arg_count": 1,
@@ -674,7 +674,7 @@
     {
       "arg_count": 0,
       "rows_changed": 0,
-      "sql": "BEGIN DEFERRED"
+      "sql": "BEGIN IMMEDIATE"
     },
     {
       "arg_count": 1,

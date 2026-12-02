@@ -65,6 +65,7 @@ mod pressure;
 mod prune;
 mod recovery;
 mod retained;
+pub(crate) mod span;
 #[cfg(test)]
 mod tests;
 mod writer;

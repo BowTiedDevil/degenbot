@@ -28,20 +28,22 @@ use std::cell::Cell;
 use rusqlite::Transaction;
 
 use super::chunk::install_recovered_branch;
+use super::proof::{prove_branch, CursorProof};
 use super::ContinuousWriter;
-use crate::sync::backfill::{read_market_cursor, write_market_claim, MarketCursor};
+use crate::sync::backfill::{write_market_claim, MarketCursor};
 use crate::sync::continuous::checkpoint::MarketCheckpointSnapshot;
 use crate::sync::continuous::prune::prune_recovery_evidence;
 use crate::sync::continuous::recovery::{
-    confirm_plan, delete_abandoned, plan_recovery, AbandonedError, AbandonedReport, PlanFailure,
-    RecoveryInput, RecoveryPlan, RecoveryPlanError, ResetRequired, RetainedFrame,
+    confirm_plan, plan_recovery, AbandonedError, AbandonedReport, PlanFailure, RecoveryInput,
+    RecoveryPlan, RecoveryPlanError, ResetRequired, RetainedFrame,
 };
 use crate::sync::continuous::retained::retained_evidence;
-use crate::sync::continuous::writer::read_branch_cursor;
+use crate::sync::continuous::span::delete_above;
 use crate::sync::continuous::{BranchCursor, CheckpointError, CheckpointRecord, RetainedEvidence};
-use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
+use crate::sync::error::{CursorClaim, SyncError};
 use crate::sync::lifecycle::{ContinuousEligibility, CursorOrigin, Lifecycle, StopReason};
 use crate::sync::registry::{ContinuousObservation, RunRecord, RunRegistry, StatusUpdate};
+use crate::sync::tx;
 use crate::sync::AaveChunkApply;
 
 /// Why a recovery could not commit.
@@ -378,8 +380,8 @@ impl ContinuousWriter<'_> {
         if input.branch() != self.branch {
             return Err(RecoveryError::Sync(SyncError::cursor_moved(
                 &projection.key(),
-                claim_of(self.branch)?,
-                claim_of(input.branch())?,
+                self.branch.claim(),
+                input.branch().claim(),
             )));
         }
         let chain_id = self.cursor().chain_id();
@@ -401,11 +403,11 @@ impl ContinuousWriter<'_> {
             continuous.clone(),
         );
         let market_claim = self.cursor().claim();
-        let mirror = claim_of(plan.branch())?;
+        let mirror = plan.branch().claim();
         let mut conn = self.inner.holder.db.lock();
-        let transaction = conn.transaction().map_err(SyncError::from)?;
+        let transaction = tx::write(&mut conn).map_err(SyncError::from)?;
         self.inner.holder.guard.reconcile()?;
-        prove_recovery(&transaction, self, &plan, &market_claim, &mirror)?;
+        prove_recovery(&transaction, self, plan.branch(), &market_claim, &mirror)?;
         confirm_plan(&transaction, &plan).map_err(RecoveryError::Plan)?;
         let capability = ContinuousRecoveryApply::over(&plan, &transaction);
         let output = apply(&capability).map_err(RecoveryError::Apply)?;
@@ -413,7 +415,8 @@ impl ContinuousWriter<'_> {
             return Err(RecoveryError::NotRestored);
         }
         self.inner.holder.guard.reconcile()?;
-        let removed = delete_abandoned(&transaction, &plan)?;
+        let removed = delete_above(&transaction, market_id, plan.ancestor())
+            .map_err(RecoveryError::Abandoned)?;
         install_recovered_branch(
             &transaction,
             &projection,
@@ -467,51 +470,27 @@ impl ContinuousWriter<'_> {
 }
 
 /// Prove the run still holds the exact branch and mirror the recovery was
-/// planned against.
+/// planned against, through the shared cursor proof.
 fn prove_recovery<E>(
     transaction: &rusqlite::Connection,
     writer: &ContinuousWriter<'_>,
-    plan: &RecoveryPlan,
+    branch: BranchCursor,
     market_claim: &CursorClaim,
     mirror: &CursorClaim,
 ) -> Result<(), RecoveryError<E>> {
-    let projection = writer.projection();
-    let market_id = writer.market_id();
-    let market = read_market_cursor(transaction, projection, market_id)?;
-    if market.origin() != CursorOrigin::Continuous
-        || market.height() != Some(plan.branch().height())
-        || market.hash() != Some(plan.branch().hash())
-    {
-        return Err(RecoveryError::Sync(SyncError::cursor_moved(
-            &projection.key(),
-            market_claim.clone(),
-            market.claim(),
-        )));
-    }
-    let branch = read_branch_cursor(transaction, market_id)?.ok_or_else(|| {
-        RecoveryError::Sync(SyncError::Refused {
-            projection: projection.key(),
-            refusal: ChunkRefusal::BranchMissing,
-        })
-    })?;
-    if branch != plan.branch() {
-        return Err(RecoveryError::Sync(SyncError::cursor_moved(
-            &projection.key(),
-            mirror.clone(),
-            claim_of(branch)?,
-        )));
-    }
-    RunRegistry::preflight_on(transaction, writer.run(), mirror)?;
-    Ok(())
-}
-
-fn claim_of(branch: BranchCursor) -> Result<CursorClaim, SyncError> {
-    Ok(CursorClaim {
-        chain: None,
-        height: Some(column("block height", branch.height())?),
-        hash: Some(alloy::hex::encode_prefixed(branch.hash())),
-        origin: Some(CursorOrigin::Continuous),
-    })
+    let claims = CursorProof {
+        market: market_claim,
+        mirror,
+    };
+    prove_branch(
+        transaction,
+        writer.projection(),
+        writer.market_id(),
+        branch,
+        &claims,
+    )
+    .map_err(RecoveryError::Sync)?;
+    RunRegistry::preflight_on(transaction, writer.run(), mirror).map_err(RecoveryError::Sync)
 }
 
 fn column(field: &'static str, value: u64) -> Result<i64, SyncError> {

@@ -88,6 +88,7 @@ use crate::error::DbError;
 use crate::sync::error::{CursorClaim, SyncError};
 use crate::sync::fence::ProjectionWriterGuard;
 use crate::sync::registry::{RunRegistry, StartedRun};
+use crate::sync::tx;
 
 /// One short Aave preparation window: the transaction a chunk's seed reads and
 /// interns on, and the transaction its verification rows are loaded from, before
@@ -200,8 +201,7 @@ impl PreparationWindow<'_, '_> {
         prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
     ) -> Result<T, BackfillPreparationError<E>> {
         let mut conn = self.db.lock();
-        let transaction = conn
-            .transaction()
+        let transaction = tx::write(&mut conn)
             .map_err(|error| BackfillPreparationError::Sync(SyncError::from(error)))?;
         self.guard
             .reconcile()

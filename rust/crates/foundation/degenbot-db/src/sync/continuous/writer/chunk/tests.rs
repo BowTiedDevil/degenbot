@@ -1470,12 +1470,12 @@ fn evidence_refuses_an_observation_without_a_finalized_watermark() {
 fn a_market_claim_with_an_unstorable_chain_is_refused() {
     let dir = TempDir::new().unwrap();
     let (db, conn) = fixture(dir.path());
-    let claim = CursorClaim {
-        chain: Some(u64::MAX),
-        height: Some(i64::try_from(CURSOR).unwrap()),
-        hash: Some(rendered(hash_at(CURSOR))),
-        origin: Some(CursorOrigin::Continuous),
-    };
+    let claim = CursorClaim::new(
+        Some(u64::MAX),
+        Some(i64::try_from(CURSOR).unwrap()),
+        Some(rendered(hash_at(CURSOR))),
+        Some(CursorOrigin::Continuous),
+    );
 
     let error = write_market_claim(
         &conn,

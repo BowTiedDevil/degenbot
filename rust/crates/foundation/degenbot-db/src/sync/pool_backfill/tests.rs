@@ -825,12 +825,7 @@ fn missing_and_duplicate_scope_updates_are_scope_shape_refusals() {
     let empty = RunRegistry::scope_status_on(&conn, &run, &[], 1_500).unwrap_err();
     assert!(matches!(empty, SyncError::ScopeShape { .. }));
 
-    let claim = CursorClaim {
-        chain: None,
-        height: None,
-        hash: None,
-        origin: Some(CursorOrigin::ColdBoot),
-    };
+    let claim = CursorClaim::new(None, None, None, Some(CursorOrigin::ColdBoot));
     let partial_claims = RunRegistry::scope_chunk_status_on(
         &conn,
         &run,

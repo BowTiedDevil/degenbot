@@ -26,7 +26,7 @@ use degenbot_core::canonical_head::ChainAnchor;
 use rusqlite::{named_params, Connection};
 use thiserror::Error;
 
-use super::chunk::{append_checkpoint, insert_branch_cursor, read_branch_cursor};
+use super::chunk::{append_checkpoint, insert_branch_cursor};
 use super::{StartingWriter, WriterError, WriterRefusal};
 use crate::read_session::Observation;
 use crate::sync::backfill::{
@@ -37,6 +37,7 @@ use crate::sync::continuous::checkpoint::{
     capture_market_checkpoint, AAVE_MARKET_CHECKPOINT_VERSION,
 };
 use crate::sync::continuous::coverage::{validate_recovery_chain, CoverageError};
+use crate::sync::continuous::span::read_branch_cursor;
 use crate::sync::continuous::{
     BranchCursor, CheckpointMetadata, CheckpointRecord, ContinuousDriver, ContinuousWriter,
     StopOutcome,
@@ -49,6 +50,7 @@ use crate::sync::registry::{
     ContinuousObservation, EvidenceUsage, RunOutcome, RunRecord, RunRegistry, StartedRun,
     StatusUpdate,
 };
+use crate::sync::tx;
 
 #[cfg(test)]
 mod tests;
@@ -620,7 +622,7 @@ fn commit_baseline(
         AAVE_MARKET_CHECKPOINT_VERSION,
     )?;
     let mut conn = holder.db.lock();
-    let transaction = conn.transaction().map_err(SyncError::from)?;
+    let transaction = tx::write(&mut conn).map_err(SyncError::from)?;
     holder.guard.reconcile()?;
     let market = read_market_cursor(&transaction, projection, market_id)?;
     let held = market.origin() == cursor.origin()

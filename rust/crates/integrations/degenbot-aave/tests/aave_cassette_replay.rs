@@ -1144,7 +1144,7 @@ fn aave_chunk_ledger_and_db_dump_match_the_committed_goldens() {
 /// A chunk's seed is one SHORT, CLOSED preparation window (ADR-112 D2, M1.8d).
 ///
 /// The corpus ledger is the evidence: the seed's reads and interning sit between
-/// the window's own `BEGIN DEFERRED` and its `COMMIT`, the capability's fence and
+/// the window's own `BEGIN IMMEDIATE` and its `COMMIT`, the capability's fence and
 /// cursor preflight opens that window, and the chunk's write transaction opens
 /// only afterwards — contiguously, with no seed statement inside it. Because the
 /// window is a synchronous statement of the driver's future, no chain read can
@@ -1193,8 +1193,8 @@ fn the_seed_preparation_is_a_closed_window_before_the_chunk_apply() {
     );
     assert_eq!(
         statements[seed - 3],
-        "BEGIN DEFERRED",
-        "the seed's reads open inside their own transaction"
+        "BEGIN IMMEDIATE",
+        "the seed's reads open inside their own write window"
     );
 
     // The window closes at the seed's first COMMIT, and every identity the seed
@@ -1222,7 +1222,7 @@ fn the_seed_preparation_is_a_closed_window_before_the_chunk_apply() {
     // of the seed's reads or interning.
     let apply = window_end + 1;
     assert_eq!(
-        statements[apply], "BEGIN DEFERRED",
+        statements[apply], "BEGIN IMMEDIATE",
         "the chunk's apply transaction follows the closed seed window"
     );
     let apply_end = statements[apply..]

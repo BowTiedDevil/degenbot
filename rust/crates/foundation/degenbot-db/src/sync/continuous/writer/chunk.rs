@@ -34,18 +34,20 @@ use std::path::Path;
 
 use alloy::primitives::B256;
 use degenbot_core::canonical_head::ChainAnchor;
-use rusqlite::{named_params, params, Connection, OptionalExtension};
+use rusqlite::{named_params, Connection};
 
+use super::proof::{prove_branch, CursorProof};
 use super::StartingWriter;
 use crate::error::DbError;
 use crate::read_session::Observation;
 use crate::sync::backfill::{
-    display_column, read_market_cursor, write_market_claim, AaveChunkApply, AavePreparationTx,
+    display_column, write_market_claim, AaveChunkApply, AavePreparationTx,
     BackfillPreparationError, ChunkCommitError, MarketCursor, PreparationWindow,
 };
 use crate::sync::continuous::pressure::{CapPressure, EvidencePressure};
 use crate::sync::continuous::prune::prune_recovery_evidence;
 use crate::sync::continuous::retained::retained_evidence;
+use crate::sync::continuous::span::read_branch_cursor;
 use crate::sync::continuous::{
     capture_market_checkpoint_over, BlockFrame, BranchCursor, CanonicalDeltaEncoding,
     CheckpointError, CheckpointMetadata, CheckpointRecord, ContinuousChunkEvidence,
@@ -59,12 +61,10 @@ use crate::sync::lifecycle::{ContinuousEligibility, CursorOrigin, StopReason};
 use crate::sync::registry::{
     ContinuousObservation, RunRecord, RunRegistry, StartedRun, StatusUpdate,
 };
+use crate::sync::tx;
 
 #[cfg(test)]
 mod tests;
-
-const BRANCH_CURSOR_READ: &str =
-    "SELECT market_id, block_number, block_hash FROM aave_v3_continuous_cursor WHERE market_id = ?1";
 
 const BRANCH_CURSOR_WRITE: &str = "\
 UPDATE aave_v3_continuous_cursor SET block_number = :height, block_hash = :hash \
@@ -137,7 +137,7 @@ impl<'db> ContinuousWriter<'db> {
         {
             return Err(SyncError::cursor_moved(
                 &projection.key(),
-                branch_claim(branch),
+                branch.claim(),
                 starting.cursor().claim(),
             ));
         }
@@ -326,35 +326,21 @@ impl<'db> ContinuousWriter<'db> {
         let projection = self.projection().clone();
         let market_id = self.market_id();
         let expected = self.branch;
-        let market_claim = market_claim(self.cursor(), expected);
+        let market_claim = self.cursor().claim().on_chain(self.cursor().chain_id());
+        let mirror = expected.claim();
+        let claims = CursorProof {
+            market: &market_claim,
+            mirror: &mirror,
+        };
         let inner = &self.inner;
         PreparationWindow {
             db: inner.holder.db,
             guard: &inner.holder.guard,
             run: &inner.holder.run,
-            mirror: branch_claim(expected),
+            mirror: mirror.clone(),
         }
         .run(
-            |transaction| {
-                let market = read_market_cursor(transaction, &projection, market_id)?;
-                if !states(&market, expected) {
-                    return Err(SyncError::cursor_moved(
-                        &projection.key(),
-                        market_claim,
-                        market.claim(),
-                    ));
-                }
-                let branch = read_branch_cursor(transaction, market_id)?
-                    .ok_or_else(|| refused(&projection, ChunkRefusal::BranchMissing))?;
-                if branch != expected {
-                    return Err(SyncError::cursor_moved(
-                        &projection.key(),
-                        branch_claim(expected),
-                        branch_claim(branch),
-                    ));
-                }
-                Ok(())
-            },
+            |transaction| prove_branch(transaction, &projection, market_id, expected, &claims),
             prepare,
         )
     }
@@ -391,8 +377,8 @@ impl<'db> ContinuousWriter<'db> {
         if evidence.observed() != self.branch {
             return Err(SyncError::cursor_moved(
                 &projection.key(),
-                branch_claim(self.branch),
-                branch_claim(evidence.observed()),
+                self.branch.claim(),
+                evidence.observed().claim(),
             ));
         }
         if evidence.frame().parent_height() != self.branch.height()
@@ -400,7 +386,7 @@ impl<'db> ContinuousWriter<'db> {
         {
             return Err(SyncError::cursor_moved(
                 &projection.key(),
-                branch_claim(self.branch),
+                self.branch.claim(),
                 frame_parent_claim(&evidence.frame()),
             ));
         }
@@ -744,14 +730,13 @@ impl ContinuousChunkTx<'_, '_> {
         let projection = writer.projection().clone();
         let market_id = writer.market_id();
         let terminal = evidence.frame().terminal();
-        let mirror = branch_claim(expected);
-        let market_claim = market_claim(writer.cursor(), expected);
+        let mirror = expected.claim();
+        let market_claim = writer.cursor().claim().on_chain(writer.cursor().chain_id());
         let db = writer.inner.holder.db;
         let mut conn = db.lock();
-        let transaction = conn
-            .transaction()
-            .map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
-        prove_extends(&transaction, writer, expected, &market_claim, &mirror)
+        let transaction =
+            tx::write(&mut conn).map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
+        prove_commit(&transaction, writer, expected, &market_claim, &mirror)
             .map_err(ChunkCommitError::Sync)?;
         let (output, capture) =
             apply(&ContinuousChunkApply::over(&transaction)).map_err(ChunkCommitError::Apply)?;
@@ -905,29 +890,6 @@ impl FrameColumns {
             parent_hash,
         })
     }
-}
-
-/// Whether `market` is exactly `branch`, claimed under the continuous origin:
-/// the state a committed chunk advances from.
-fn states(market: &MarketCursor, branch: BranchCursor) -> bool {
-    market.origin() == CursorOrigin::Continuous
-        && market.height() == Some(branch.height())
-        && market.hash() == Some(branch.hash())
-}
-
-pub(crate) fn read_branch_cursor(
-    conn: &Connection,
-    market_id: i64,
-) -> Result<Option<BranchCursor>, SyncError> {
-    let stored: Option<(i64, i64, String)> = conn
-        .query_row(BRANCH_CURSOR_READ, params![market_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
-        .optional()?;
-    stored
-        .map(|(market_id, height, hash)| BranchCursor::from_columns(market_id, height, &hash))
-        .transpose()
-        .map_err(SyncError::from)
 }
 
 /// Insert one market's first branch cursor: the baseline's position, written
@@ -1084,8 +1046,8 @@ fn write_branch(
     match read_branch_cursor(conn, market_id)? {
         Some(current) => Err(SyncError::cursor_moved(
             &projection.key(),
-            branch_claim(expected),
-            branch_claim(current),
+            expected.claim(),
+            current.claim(),
         )),
         None => Err(refused(projection, ChunkRefusal::BranchMissing)),
     }
@@ -1112,39 +1074,6 @@ pub(super) fn install_recovered_branch(
         &alloy::hex::encode_prefixed(terminal.hash()),
         expected,
     )
-}
-
-/// Prove the chunk still extends the position it was built on: the held fence,
-/// the numeric mirror, the branch cursor, and the registry mirror, read and
-/// compared under the open transaction before anything is written.
-fn prove_extends(
-    transaction: &Connection,
-    writer: &ContinuousWriter<'_>,
-    expected: BranchCursor,
-    market_claim: &CursorClaim,
-    mirror: &CursorClaim,
-) -> Result<(), SyncError> {
-    writer.inner.holder.guard.reconcile()?;
-    let projection = writer.projection();
-    let market_id = writer.market_id();
-    let market = read_market_cursor(transaction, projection, market_id)?;
-    if !states(&market, expected) {
-        return Err(SyncError::cursor_moved(
-            &projection.key(),
-            market_claim.clone(),
-            market.claim(),
-        ));
-    }
-    let branch = read_branch_cursor(transaction, market_id)?
-        .ok_or_else(|| refused(projection, ChunkRefusal::BranchMissing))?;
-    if branch != expected {
-        return Err(SyncError::cursor_moved(
-            &projection.key(),
-            mirror.clone(),
-            branch_claim(branch),
-        ));
-    }
-    RunRegistry::preflight_on(transaction, writer.run(), mirror)
 }
 
 /// Bound the evidence this transaction wrote, then measure what survives: the
@@ -1208,31 +1137,38 @@ fn next_branch(market_id: i64, terminal: ChainAnchor) -> Result<BranchCursor, Sy
     )?)
 }
 
-/// The market's authoritative claim at `branch`: the branch position beside the
-/// chain the market trades on.
-fn market_claim(cursor: &MarketCursor, branch: BranchCursor) -> CursorClaim {
-    CursorClaim {
-        chain: Some(cursor.chain_id()),
-        ..branch_claim(branch)
-    }
-}
-
-fn branch_claim(branch: BranchCursor) -> CursorClaim {
-    CursorClaim {
-        chain: None,
-        height: Some(branch.to_columns().1),
-        hash: Some(alloy::hex::encode_prefixed(branch.hash())),
-        origin: Some(CursorOrigin::Continuous),
-    }
+/// Prove the chunk still extends the position it was built on: the held fence
+/// reconciled, the shared cursor proof over the market row and the branch, and
+/// the registry mirror's own claim, all under the open transaction.
+fn prove_commit(
+    transaction: &Connection,
+    writer: &ContinuousWriter<'_>,
+    expected: BranchCursor,
+    market_claim: &CursorClaim,
+    mirror: &CursorClaim,
+) -> Result<(), SyncError> {
+    writer.inner.holder.guard.reconcile()?;
+    let claims = CursorProof {
+        market: market_claim,
+        mirror,
+    };
+    prove_branch(
+        transaction,
+        writer.projection(),
+        writer.market_id(),
+        expected,
+        &claims,
+    )?;
+    RunRegistry::preflight_on(transaction, writer.run(), mirror)
 }
 
 fn frame_parent_claim(frame: &BlockFrame) -> CursorClaim {
-    CursorClaim {
-        chain: None,
-        height: display_column(frame.parent_height()),
-        hash: Some(alloy::hex::encode_prefixed(frame.parent_hash())),
-        origin: Some(CursorOrigin::Continuous),
-    }
+    CursorClaim::positioned(
+        None,
+        display_column(frame.parent_height()),
+        Some(frame.parent_hash()),
+        CursorOrigin::Continuous,
+    )
 }
 
 fn refused(projection: &ProjectionId, refusal: ChunkRefusal) -> SyncError {
