@@ -42,9 +42,10 @@ pub(crate) mod pump_telemetry;
 /// payload shaping, skip-label collapsing, and the tick-map assembly entry
 /// points the shell's `assemble_*` methods drive.
 pub(crate) mod registration;
-/// The registration outcome vocabulary + its four negative memos: the one
-/// owner of the bounded tags the Rust driver and the Python registration
-/// pipeline both read.
+/// The registration outcome vocabulary + the standings its named facts settle:
+/// the one owner of the bounded tags the Rust driver and the Python registration
+/// pipeline both read, and the one mutable store of what is settled about a
+/// pool or a path.
 pub(crate) mod registration_ledger;
 pub(crate) mod registration_lifecycle;
 pub(crate) mod reorg_coordinator;
@@ -96,11 +97,11 @@ pub use degenbot_ingestion::RELEVANT_TOPICS;
 pub use pump_control::PumpControl;
 pub use registration_ledger::{
     BuildFailure, BuildRefusal, HopSignature, IdentityMismatchShape, LifecyclePrecondition,
-    OutcomeLabel, PathAdmission, PathStanding, PipelineReport, PolicyVerdict, PoolStanding,
-    PreBuildIdentity, RefusalKind, RegisterRefusal, RegistrationLedger, RegistrationLedgerHandle,
-    RegistrationOutcome, RegistrationPhase, RegistrationUnitOutcome, SnapshotLoadReason,
-    UnregistrableRecord, UnsupportedSubject, VerifyOrigin, REFUSAL_KIND_TAGS,
-    REGISTRATION_OUTCOMES,
+    OutcomeLabel, PathAdmission, PathStanding, PathStandingConflict, PipelineReport, PolicyVerdict,
+    PoolStanding, PoolStandingConflict, PreBuildIdentity, RefusalKind, RegisterRefusal,
+    RegistrationLedgerHandle, RegistrationOutcome, RegistrationPhase, RegistrationUnitOutcome,
+    Settlement, SnapshotLoadReason, UnregistrableRecord, UnsupportedSubject, VerifyOrigin,
+    REFUSAL_KIND_TAGS, REGISTRATION_OUTCOMES,
 };
 pub use registration_lifecycle::{
     run_registration_lifecycle, run_verify_lifecycle, LifecycleOutcome,

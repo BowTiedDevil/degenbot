@@ -39,7 +39,7 @@ use crate::arb_engine::EngineStages;
 use crate::bot_core::construction_io::{ConstructionIo, DbConstruction, NoDb, RpcConstruction};
 use crate::bot_core::registration_ledger::{
     PipelineReport, PoolStanding, PreBuildIdentity, RegistrationLedgerHandle, RegistrationOutcome,
-    RegistrationUnitOutcome, StandingDisposition, UnregistrableRecord,
+    RegistrationUnitOutcome, Settlement, UnregistrableRecord,
 };
 use crate::bot_core::verification_retry::RetryPolicy;
 use crate::bot_core::{Bot, ConstructionRefusal, ConstructionRoute, VerifyLifecycle};
@@ -691,18 +691,18 @@ async fn registered_cycle_then_duplicate_cycle() {
 async fn a_memoized_build_refusal_answers_before_any_build() {
     let harness = Harness::new(cycle_rpc());
     // A pool fact: the V2 hop's stable refusal is already recorded.
-    harness.ledger.with(|ledger| {
-        assert_eq!(
-            ledger.memoize_unregistrable(
-                v2_hop()
-                    .pre_build_identity()
-                    .expect("a V2 hop carries its address"),
-                RegistrationOutcome::BuildV3Refused,
-                true,
-            ),
-            Ok(StandingDisposition::Settled)
-        );
-    });
+    assert_eq!(
+        harness.ledger.record_stable_build_refusal(
+            v2_hop()
+                .pre_build_identity()
+                .expect("a V2 hop carries its address"),
+            UnregistrableRecord {
+                outcome: RegistrationOutcome::BuildV3Refused,
+                counts_as_skip: true,
+            },
+        ),
+        Ok(Settlement::Settled)
+    );
     let receipt = harness.run(&cycle_unit(0)).await.unwrap();
     assert_parity("memoized_build_refusal", &receipt);
     assert_eq!(receipt.split.len(), 1, "the memo stage answered");
@@ -837,7 +837,7 @@ async fn a_policy_denial_is_a_counted_reject_and_memoizes_the_path() {
     }
     let sig = receipt.hop_sig.clone().expect("the candidate sig existed");
     assert!(
-        harness.ledger.with(|ledger| ledger.path_rejected(&sig)),
+        harness.ledger.path_rejected(&sig),
         "a policy deny is deterministic per hop signature and must be memoized"
     );
 
@@ -897,14 +897,12 @@ async fn a_sub_two_hop_candidate_is_a_transient_register_failure() {
     assert!(
         !harness
             .ledger
-            .with(|ledger| ledger.path_rejected(&receipt.hop_sig.clone().unwrap_or_default())),
+            .path_rejected(&receipt.hop_sig.clone().unwrap_or_default()),
         "a transient register failure is never negatively memoized"
     );
     let key = PreBuildIdentity::Address(pool);
     assert!(
-        harness
-            .ledger
-            .with(|ledger| ledger.unregistrable_record(Some(&key)).is_none()),
+        harness.ledger.unregistrable_record(Some(&key)).is_none(),
         "a malformed candidate never classifies its pool as unregistrable"
     );
     assert_eq!(harness.stages.path_count(), 0);
@@ -1474,9 +1472,7 @@ async fn a_stable_refusal_is_a_pool_fact_and_a_transient_one_stays_retryable() {
     }
     let key = v4_hop().pre_build_identity();
     assert!(
-        stable
-            .ledger
-            .with(|ledger| ledger.unregistrable_record(key.as_ref()).is_some()),
+        stable.ledger.unregistrable_record(key.as_ref()).is_some(),
         "a stable refusal is memoized"
     );
 
@@ -1499,7 +1495,8 @@ async fn a_stable_refusal_is_a_pool_fact_and_a_transient_one_stays_retryable() {
     assert!(
         transient
             .ledger
-            .with(|ledger| ledger.unregistrable_record(key.as_ref()).is_none()),
+            .unregistrable_record(key.as_ref())
+            .is_none(),
         "a transient failure is never memoized"
     );
 }
@@ -1554,23 +1551,16 @@ async fn verification_and_admission_settle_one_ledger() {
 
     let key = PreBuildIdentity::Address(V3_POOL);
     assert_eq!(
-        harness
-            .ledger
-            .with(|ledger| ledger.pool_standing(&key).cloned()),
+        harness.ledger.pool_standing(&key),
         Some(PoolStanding::Verified),
         "the admission reads the verify home's standing from its own ledger"
     );
     assert!(
-        harness
-            .verify()
-            .ledger()
-            .with(|ledger| ledger.pool_verified(&key)),
+        harness.verify().ledger().pool_verified(&key),
         "the verify home hands back the same store"
     );
     assert!(
-        harness
-            .ledger
-            .with(|ledger| ledger.unregistrable_record(Some(&key)).is_none()),
+        harness.ledger.unregistrable_record(Some(&key)).is_none(),
         "a verified pool holds no refusal standing"
     );
 }
@@ -1587,9 +1577,7 @@ async fn a_registered_verified_pool_is_never_memoized_unregistrable() {
     harness.run(&cycle_unit(0)).await.unwrap();
     let verified = PreBuildIdentity::Address(V3_POOL);
     assert_eq!(
-        harness
-            .ledger
-            .with(|ledger| ledger.pool_standing(&verified).cloned()),
+        harness.ledger.pool_standing(&verified),
         Some(PoolStanding::Verified)
     );
 
@@ -1607,9 +1595,7 @@ async fn a_registered_verified_pool_is_never_memoized_unregistrable() {
             .pre_build_identity()
             .expect("a V2/V3 hop carries its address");
         assert!(
-            harness
-                .ledger
-                .with(|ledger| ledger.unregistrable_record(Some(&key)).is_none()),
+            harness.ledger.unregistrable_record(Some(&key)).is_none(),
             "a registered pool acquires no refusal standing"
         );
     }
@@ -1711,7 +1697,7 @@ async fn a_policy_denial_rejects_and_memoizes_through_the_direct_adapter() {
     }
     let sig = receipt.hop_sig.clone().expect("the candidate sig existed");
     assert!(
-        harness.ledger.with(|ledger| ledger.path_rejected(&sig)),
+        harness.ledger.path_rejected(&sig),
         "a policy deny memoizes the hop signature"
     );
     let again = harness.run_direct(&cycle_unit(1)).await.unwrap();
@@ -1792,10 +1778,8 @@ async fn an_unsupported_built_family_refuses_before_verify_and_memoizes_the_pool
         _ => unreachable!(),
     });
     assert_eq!(
-        harness
-            .ledger
-            .with(|ledger| ledger.unregistrable_record(Some(&key)).cloned()),
-        Some(crate::bot_core::registration_ledger::UnregistrableRecord {
+        harness.ledger.unregistrable_record(Some(&key)),
+        Some(UnregistrableRecord {
             outcome: RegistrationOutcome::UnsupportedCapability,
             counts_as_skip: true,
         }),
@@ -1858,15 +1842,10 @@ async fn a_capability_refusal_supersedes_a_verified_standing_and_then_memoizes()
     });
     // An operator-driven verify lifecycle already ran over the pool.
     assert_eq!(
-        harness
-            .ledger
-            .with(|ledger| ledger.memoize_verified_pool(key)),
-        Ok(StandingDisposition::Settled)
+        harness.ledger.record_completed_verification(key),
+        Settlement::Settled
     );
-    assert_eq!(
-        harness.ledger.with(|ledger| ledger.verified_pool_count()),
-        1
-    );
+    assert_eq!(harness.ledger.verified_pool_count(), 1);
 
     let receipt = harness
         .run(&CrawlUnit {
@@ -1878,9 +1857,7 @@ async fn a_capability_refusal_supersedes_a_verified_standing_and_then_memoizes()
         .unwrap();
     assert_parity("unsupported_family_post_build", &receipt);
     assert_eq!(
-        harness
-            .ledger
-            .with(|ledger| ledger.pool_standing(&key).cloned()),
+        harness.ledger.pool_standing(&key),
         Some(PoolStanding::Unregistrable(UnregistrableRecord {
             outcome: RegistrationOutcome::UnsupportedCapability,
             counts_as_skip: true,
@@ -1888,7 +1865,7 @@ async fn a_capability_refusal_supersedes_a_verified_standing_and_then_memoizes()
         "the permanent refusal is evidence that outranks the verified standing"
     );
     assert_eq!(
-        harness.ledger.with(|ledger| ledger.verified_pool_count()),
+        harness.ledger.verified_pool_count(),
         0,
         "the displaced verified standing is gone"
     );
@@ -1943,10 +1920,10 @@ async fn the_pre_build_family_gate_refuses_a_future_graph_family_before_any_buil
     assert_eq!(receipt.hop_sig, None, "no direction-resolved signature yet");
     assert_eq!(harness.stages.path_count(), 0);
     assert_eq!(
-        harness.ledger.with(|ledger| ledger
-            .unregistrable_record(Some(&PreBuildIdentity::Address(USDC)))
-            .cloned()),
-        Some(crate::bot_core::registration_ledger::UnregistrableRecord {
+        harness
+            .ledger
+            .unregistrable_record(Some(&PreBuildIdentity::Address(USDC))),
+        Some(UnregistrableRecord {
             outcome: RegistrationOutcome::UnsupportedCapability,
             counts_as_skip: true,
         }),
@@ -2019,7 +1996,7 @@ async fn a_route_without_a_producer_refuses_and_memoizes_its_signature() {
         .clone()
         .expect("the candidate held a direction-resolved signature");
     assert!(
-        harness.ledger.with(|ledger| ledger.path_rejected(&sig)),
+        harness.ledger.path_rejected(&sig),
         "the exact hop signature is rejected"
     );
 

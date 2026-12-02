@@ -50,12 +50,8 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use tokio::sync::watch;
 
-use degenbot_core::op_warn;
-
 use super::registration_lifecycle::LifecycleOutcome;
-use crate::bot_core::registration_ledger::{
-    PoolStanding, PreBuildIdentity, RegistrationLedgerHandle,
-};
+use crate::bot_core::registration_ledger::{PreBuildIdentity, RegistrationLedgerHandle};
 
 /// The shared claim table, held behind an `Arc` so a leader guard can evict
 /// its own entry without borrowing the table's owner.
@@ -299,27 +295,7 @@ impl<E: Clone + Send + Sync + 'static> PoolVerifications<E> {
     /// Whether this pool's verify lifecycle already COMPLETED.
     #[must_use]
     pub fn is_verified(&self, key: &PreBuildIdentity) -> bool {
-        self.ledgers.with(|ledger| ledger.pool_verified(key))
-    }
-
-    /// Record a completed verify lifecycle (a pool fact), answering the standing
-    /// it retracted.
-    ///
-    /// A completed lifecycle runs only over a REGISTERED pool, so a settled
-    /// stable refusal for the same identity is stale: the store refuses the
-    /// `Verified` settle with a [`PoolStandingConflict`], and the lifecycle's
-    /// evidence retracts the refusal. The displaced standing rides back to the
-    /// caller, which reports the reversal.
-    ///
-    /// [`PoolStandingConflict`]: crate::bot_core::PoolStandingConflict
-    #[must_use]
-    pub fn mark_verified(&self, key: PreBuildIdentity) -> Option<PoolStanding> {
-        self.ledgers.with(
-            |ledger| match ledger.settle_pool(key, PoolStanding::Verified) {
-                Ok(_) => None,
-                Err(_conflict) => ledger.supersede_pool(key, PoolStanding::Verified),
-            },
-        )
+        self.ledgers.pool_verified(key)
     }
 
     /// Run `run` for `key` at most once per live claim window, recording the
@@ -354,14 +330,10 @@ impl<E: Clone + Send + Sync + 'static> PoolVerifications<E> {
         // deferred drain and an unverified no-op both still owe their
         // verification, so they record nothing and stay retriable.
         if matches!(outcome, Ok(settled) if settled.records_verified_fact()) {
-            if let Some(displaced) = self.mark_verified(*key) {
-                op_warn!(
-                    domain = state,
-                    pool = %key,
-                    displaced = ?displaced,
-                    "a completed verify lifecycle retracts a settled pool refusal: the pool is registered, so the negative memo was stale"
-                );
-            }
+            // A completed lifecycle runs only over a REGISTERED pool, so a
+            // settled stable refusal for this identity is stale. The fact owns
+            // that arbitration and reports the displacement it makes.
+            self.ledgers.record_completed_verification(*key);
         }
         outcome
     }
@@ -376,7 +348,7 @@ impl<E: Clone + Send + Sync + 'static> PoolVerifications<E> {
     /// (test/diagnostic witness).
     #[must_use]
     pub fn verified_pool_count(&self) -> usize {
-        self.ledgers.with(|ledger| ledger.verified_pool_count())
+        self.ledgers.verified_pool_count()
     }
 }
 
@@ -384,9 +356,7 @@ impl<E: Clone + Send + Sync + 'static> PoolVerifications<E> {
 #[expect(clippy::unwrap_used, reason = "tests assert on known-valid inputs")]
 mod tests {
     use super::*;
-    use crate::bot_core::registration_ledger::{
-        PoolStandingConflict, RegistrationOutcome, StandingDisposition, UnregistrableRecord,
-    };
+    use crate::bot_core::registration_ledger::{RegistrationOutcome, UnregistrableRecord};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -885,27 +855,25 @@ mod tests {
             .unwrap();
 
         assert!(
-            ledgers.with(|ledger| ledger.pool_verified(&v3_key(0xba))),
+            ledgers.pool_verified(&v3_key(0xba)),
             "the injected store holds the completed-lifecycle standing"
         );
-        assert_eq!(ledgers.with(|ledger| ledger.verified_pool_count()), 1);
+        assert_eq!(ledgers.verified_pool_count(), 1);
         assert!(
-            ledgers.with(|ledger| ledger.unregistrable_record(Some(&v3_key(0xba))).is_none()),
+            ledgers.unregistrable_record(Some(&v3_key(0xba))).is_none(),
             "a verified pool holds no refusal standing"
         );
         assert_eq!(
-            verifications
-                .ledger()
-                .with(|ledger| ledger.verified_pool_count()),
+            verifications.ledger().verified_pool_count(),
             1,
             "the owner hands back the same store"
         );
     }
 
     /// A settled stable refusal is a stale fact once the pool's lifecycle
-    /// completes: the store refuses the cross-kind settle, and the lifecycle's
-    /// evidence retracts the refusal. Without the retraction the pool would read
-    /// as unverified forever and re-run its lifecycle on every call.
+    /// completes: the completed fact's evidence displaces the refusal. Without
+    /// the displacement the pool would read as unverified forever and re-run its
+    /// lifecycle on every call.
     #[tokio::test]
     async fn a_completed_lifecycle_retracts_a_stale_refusal() {
         let ledgers = RegistrationLedgerHandle::new();
@@ -915,21 +883,12 @@ mod tests {
             counts_as_skip: true,
         };
         assert_eq!(
-            ledgers.with(|ledger| ledger.memoize_unregistrable(
-                key,
-                RegistrationOutcome::BuildV3Refused,
-                true
-            )),
-            Ok(StandingDisposition::Settled)
+            ledgers.record_stable_build_refusal(key, refusal.clone()),
+            Ok(crate::bot_core::Settlement::Settled)
         );
-        assert_eq!(
-            ledgers.with(|ledger| ledger.memoize_verified_pool(key)),
-            Err(Box::new(PoolStandingConflict {
-                key,
-                settled: PoolStanding::Unregistrable(refusal.clone()),
-                attempted: PoolStanding::Verified,
-            })),
-            "the store refuses the cross-kind settle"
+        assert!(
+            !ledgers.pool_verified(&key),
+            "the refusal governs the pool until the lifecycle completes"
         );
 
         let verifications = PoolVerifications::<FakeVerifyError>::new(ledgers.clone());
@@ -945,14 +904,14 @@ mod tests {
             .await;
         assert_eq!(outcome, Ok(LifecycleOutcome::Completed));
         assert!(
-            ledgers.with(|ledger| ledger.pool_verified(&key)),
+            ledgers.pool_verified(&key),
             "the completed lifecycle's evidence settles Verified"
         );
         assert!(
-            ledgers.with(|ledger| ledger.unregistrable_record(Some(&key)).is_none()),
+            ledgers.unregistrable_record(Some(&key)).is_none(),
             "the stale refusal is retracted"
         );
-        assert_eq!(ledgers.with(|ledger| ledger.verified_pool_count()), 1);
+        assert_eq!(ledgers.verified_pool_count(), 1);
 
         // A later completion re-records the same fact: the standing survives
         // and the retraction it already made stands.
@@ -971,11 +930,11 @@ mod tests {
             2,
             "the claims owner runs the work it is handed"
         );
-        assert!(ledgers.with(|ledger| ledger.pool_verified(&key)));
+        assert!(ledgers.pool_verified(&key));
         assert!(
-            ledgers.with(|ledger| ledger.unregistrable_record(Some(&key)).is_none()),
+            ledgers.unregistrable_record(Some(&key)).is_none(),
             "the once-retracted refusal does not come back"
         );
-        assert_eq!(ledgers.with(|ledger| ledger.verified_pool_count()), 1);
+        assert_eq!(ledgers.verified_pool_count(), 1);
     }
 }

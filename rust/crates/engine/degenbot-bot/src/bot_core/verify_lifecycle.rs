@@ -343,7 +343,8 @@ fn claim_key(key: PoolLookup) -> PreBuildIdentity {
 mod tests {
     use super::*;
     use crate::bot_core::registration_ledger::{
-        PoolStanding, RegistrationOutcome, RegistrationPhase, StandingDisposition, VerifyOrigin,
+        PoolStanding, RegistrationOutcome, RegistrationPhase, Settlement, UnregistrableRecord,
+        VerifyOrigin,
     };
     use alloy::primitives::{U128, U256};
     use degenbot_pools::{
@@ -883,23 +884,16 @@ mod tests {
             .expect("a sparse pool verifies without a provider");
 
         assert_eq!(
-            ledgers.with(|ledger| ledger
-                .pool_standing(&PreBuildIdentity::Address(address))
-                .cloned()),
+            ledgers.pool_standing(&PreBuildIdentity::Address(address)),
             Some(PoolStanding::Verified),
             "the injected store holds the standing"
         );
-        assert_eq!(
-            lifecycle
-                .ledger()
-                .with(|ledger| ledger.verified_pool_count()),
-            1,
-        );
+        assert_eq!(lifecycle.ledger().verified_pool_count(), 1);
     }
 
     /// A settled stable refusal for a pool the registry does hold is stale: the
-    /// lifecycle completes over the registered pool, the store refuses the
-    /// cross-kind settle, and the lifecycle's evidence retracts the refusal.
+    /// lifecycle completes over the registered pool, and the completed fact's
+    /// evidence displaces the refusal.
     #[tokio::test]
     async fn a_completed_lifecycle_retracts_a_stale_refusal() {
         let ledgers = RegistrationLedgerHandle::new();
@@ -916,12 +910,14 @@ mod tests {
         register_v3(&lifecycle.core, address, PoolTickCoverage::Sparse);
         let key = PreBuildIdentity::Address(address);
         assert_eq!(
-            ledgers.with(|ledger| ledger.memoize_unregistrable(
+            ledgers.record_stable_build_refusal(
                 key,
-                RegistrationOutcome::V4HookRejected,
-                false
-            )),
-            Ok(StandingDisposition::Settled)
+                UnregistrableRecord {
+                    outcome: RegistrationOutcome::V4HookRejected,
+                    counts_as_skip: false,
+                }
+            ),
+            Ok(Settlement::Settled)
         );
 
         let outcome = lifecycle
@@ -930,11 +926,11 @@ mod tests {
             .expect("a registered sparse pool verifies without a provider");
         assert_eq!(outcome, LifecycleOutcome::Completed);
         assert!(
-            ledgers.with(|ledger| ledger.pool_verified(&key)),
+            ledgers.pool_verified(&key),
             "the completed lifecycle settles Verified over the stale refusal"
         );
         assert!(
-            ledgers.with(|ledger| ledger.unregistrable_record(Some(&key)).is_none()),
+            ledgers.unregistrable_record(Some(&key)).is_none(),
             "the stale refusal is retracted"
         );
     }

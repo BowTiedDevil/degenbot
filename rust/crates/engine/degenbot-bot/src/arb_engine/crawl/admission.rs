@@ -12,7 +12,7 @@
 //! 3. **eligibility** — direction resolution, the rejected-path memo read, the
 //!    policy verdict ([`CrawlPathPolicy::evaluate`] over a
 //!    [`PathCompositionView`] built from registered state), then the one
-//!    mechanical gate ([`RegistrationLedger::admit_path_with_policy`]);
+//!    mechanical gate ([`RegistrationLedgerHandle::admit_path`]);
 //! 4. **verify** — the pose-independent [`VerifyLifecycle`] per pool, at most
 //!    once per session (the claim table plus the durable verified-pool fact);
 //! 5. **register** — the engine registry's path registration + eager solve,
@@ -93,9 +93,9 @@ use crate::arb_engine::lifecycle::PathRegistrationError;
 use crate::arb_engine::EngineStages;
 use crate::bot_core::construction_io::ConstructionIo;
 use crate::bot_core::registration_ledger::{
-    BuildRefusal, HopSignature, OutcomeLabel, PathAdmission, PathStanding, PolicyVerdict,
-    PoolStanding, PreBuildIdentity, RefusalKind, RegistrationLedger, RegistrationLedgerHandle,
-    RegistrationOutcome, RegistrationUnitOutcome, UnregistrableRecord,
+    BuildRefusal, HopSignature, OutcomeLabel, PathAdmission, PolicyVerdict, PreBuildIdentity,
+    RefusalKind, RegistrationLedger, RegistrationLedgerHandle, RegistrationOutcome,
+    RegistrationUnitOutcome, UnregistrableRecord,
 };
 use crate::bot_core::VerifyLifecycle;
 use crate::bot_core::{
@@ -187,7 +187,7 @@ impl DiscoveredHop {
 
     /// The identity a build flight and the negative memos key on — known before
     /// any build (the typed spelling of the Python adapter's
-    /// `RegistrationLedger::pool_memo_key`).
+    /// `PreBuildIdentity::pool_memo_key`).
     #[must_use]
     pub const fn pre_build_identity(self) -> Option<PreBuildIdentity> {
         match self {
@@ -473,9 +473,7 @@ impl RegistrationAdmission {
         clock: &mut StageClock,
     ) -> Option<CrawlReceipt> {
         for hop in hops {
-            let memoized = self
-                .ledger
-                .with(|ledger| ledger.unregistrable_record(hop.identity.as_ref()).cloned());
+            let memoized = self.ledger.unregistrable_record(hop.identity.as_ref());
             if let Some(record) = memoized {
                 return Some(clock.answer(
                     seq,
@@ -491,7 +489,7 @@ impl RegistrationAdmission {
                 .hop()
                 .and_then(|index| hops.get(index))
                 .and_then(|hop| hop.identity);
-            self.memoize_capability_refusal(&refusal, identity);
+            self.memoize_capability_refusal(identity);
             return Some(clock.answer(seq, capability_skip(&refusal), None, None));
         }
         clock.lap();
@@ -506,49 +504,23 @@ impl RegistrationAdmission {
         self.pre_build_answer(seq, hops, &mut StageClock::new())
     }
 
-    /// Settle the hop a capability refusal names as unregistrable — the pool
-    /// fact ADR-107 D4 memoizes for a family refusal, keyed by the identity the
-    /// proving stage holds.
+    /// Record the pool fact ADR-107 D4 memoizes for a family refusal, keyed by
+    /// the identity the proving stage holds.
     ///
-    /// A pool already settled `Verified` is SUPERSEDED, not skipped:
-    /// verification and composition answer different questions, and a static
-    /// composition fact is evidence that no candidate path through this pool can
-    /// ever register, while a verify lifecycle says nothing about composition.
-    /// Leaving `Verified` in place would re-evaluate the same refusal on every
-    /// later candidate; the displaced standing is reported where it happens.
-    fn memoize_capability_refusal(
-        &self,
-        refusal: &ComposeCapabilityRefusal,
-        identity: Option<PreBuildIdentity>,
-    ) {
+    /// The capability-refusal fact owns the arbitration: a pool already settled
+    /// `Verified` is displaced (verification and composition answer different
+    /// questions), and the fact reports the displacement where it settles.
+    fn memoize_capability_refusal(&self, identity: Option<PreBuildIdentity>) {
         let Some(identity) = identity else {
             return;
         };
-        let record = UnregistrableRecord {
-            outcome: RegistrationOutcome::UnsupportedCapability,
-            counts_as_skip: true,
-        };
-        let displaced = self.ledger.with(|ledger| {
-            match ledger.memoize_unregistrable(
-                identity,
-                record.outcome.clone(),
-                record.counts_as_skip,
-            ) {
-                Ok(_) => None,
-                Err(_conflict) => {
-                    ledger.supersede_pool(identity, PoolStanding::Unregistrable(record))
-                }
-            }
-        });
-        if let Some(displaced) = displaced {
-            op_warn!(
-                domain = state,
-                pool = %identity,
-                displaced = ?displaced,
-                refusal = %refusal,
-                "a permanent capability refusal supersedes the pool's settled standing"
-            );
-        }
+        self.ledger.record_capability_refusal(
+            identity,
+            UnregistrableRecord {
+                outcome: RegistrationOutcome::UnsupportedCapability,
+                counts_as_skip: true,
+            },
+        );
     }
 
     /// The BUILD stage: each hop through the one construction door,
@@ -617,13 +589,13 @@ impl RegistrationAdmission {
                             // identity so a later candidate through it spends
                             // nothing. A transient failure is never memoized.
                             if let Some(key) = hop.pre_build_identity() {
-                                let settled = self.ledger.with(|ledger| {
-                                    ledger.memoize_unregistrable(
-                                        key,
-                                        refusal.outcome.clone(),
-                                        refusal.counts_as_skip,
-                                    )
-                                });
+                                let settled = self.ledger.record_stable_build_refusal(
+                                    key,
+                                    UnregistrableRecord {
+                                        outcome: refusal.outcome.clone(),
+                                        counts_as_skip: refusal.counts_as_skip,
+                                    },
+                                );
                                 if let Err(conflict) = settled {
                                     // A verified pool is a REGISTERED pool, so
                                     // its construction is get-or-register and
@@ -700,7 +672,7 @@ impl RegistrationAdmission {
         if let Some(sig) = &candidate_sig {
             // A deterministic deny already recorded for this signature:
             // answering from the memo keeps the static facts from re-running.
-            if self.ledger.with(|ledger| ledger.path_rejected(sig)) {
+            if self.ledger.path_rejected(sig) {
                 return Ok(StageAnswer::Answered(clock.answer(
                     seq,
                     reject(None),
@@ -736,9 +708,9 @@ impl RegistrationAdmission {
             None => (PolicyVerdict::Admitted, None),
         };
 
-        let admission = self.ledger.with(|ledger| {
-            ledger.admit_path_with_policy(&pool_ids, directions, resolved.as_deref(), verdict)
-        });
+        let admission = self
+            .ledger
+            .admit_path(&pool_ids, directions, resolved.as_deref(), verdict);
         match admission {
             PathAdmission::DirectionMismatch => Ok(StageAnswer::Answered(clock.answer(
                 seq,
@@ -864,24 +836,10 @@ impl RegistrationAdmission {
                 // Only a completed registration enters the memo: stable
                 // negatives entered theirs at their own sites, and a failed
                 // verify stays retriable.
-                let displaced = self.ledger.with(|ledger| {
-                    match ledger.memoize_registered_path(hop_sig.clone()) {
-                        Ok(_) => None,
-                        // The engine's registry holds the path whatever a deny
-                        // settled first, so the deny is the stale fact.
-                        Err(_deny) => {
-                            ledger.supersede_path(hop_sig.clone(), PathStanding::Registered)
-                        }
-                    }
-                });
-                if let Some(displaced) = displaced {
-                    op_warn!(
-                        domain = state,
-                        path = ?hop_sig,
-                        displaced = ?displaced,
-                        "a completed registration retracts a settled path deny: the engine holds the path, so the deny was stale"
-                    );
-                }
+                // The engine's registry holds the path whatever a deny settled
+                // first, so the completed-registration fact displaces a stale
+                // deny and reports the displacement where it settles.
+                self.ledger.record_completed_registration(&hop_sig);
                 clock.answer(
                     seq,
                     RegistrationUnitOutcome::Registered { created, v4_hops },
@@ -1092,23 +1050,19 @@ impl RegistrationAdmission {
             Some(Err(refusal)) => {
                 if let Some(index) = refusal.hop() {
                     self.memoize_capability_refusal(
-                        &refusal,
                         facts
                             .get(index)
                             .and_then(RegisteredHopFacts::pre_build_identity),
                     );
-                } else {
-                    let settled = self
-                        .ledger
-                        .with(|ledger| ledger.memoize_rejected_path(sig.clone()));
-                    if let Err(conflict) = settled {
-                        op_warn!(
-                            domain = state,
-                            path = ?sig,
-                            conflict = %conflict,
-                            "a route capability refusal contradicts a completed registration"
-                        );
-                    }
+                } else if let Err(conflict) =
+                    self.ledger.record_route_capability_rejection(sig.clone())
+                {
+                    op_warn!(
+                        domain = state,
+                        path = ?sig,
+                        conflict = %conflict,
+                        "a route capability refusal contradicts a completed registration"
+                    );
                 }
                 op_warn!(
                     domain = state,

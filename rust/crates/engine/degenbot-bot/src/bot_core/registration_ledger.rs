@@ -17,33 +17,41 @@
 //! is [`PoolStanding::Verified`] or [`PoolStanding::Unregistrable`], a path is
 //! [`PathStanding::Registered`] or [`PathStanding::Rejected`], never both.
 //!
-//! A settle answers [`StandingDisposition::Settled`], an idempotent
-//! [`StandingDisposition::AlreadySettled`] when the SAME kind of standing
-//! already governs (a repeated stable refusal keeps the first refusal's
-//! record), or a typed [`PoolStandingConflict`] / [`PathStandingConflict`] when
-//! the other kind does. A conflict changes nothing: two contradictory facts are
-//! not the store's to arbitrate.
+//! # Facts settle themselves
 //!
-//! The caller owns the resolution, and only EVIDENCE outranks a settled
-//! standing: a completed verify lifecycle runs over a registered pool, so it
-//! retracts a settled stable refusal
-//! ([`RegistrationLedger::supersede_pool`]); a static compose-capability
-//! refusal proves no candidate path through the pool can ever register, so it
-//! retracts a completed verify lifecycle (verification answers a different
-//! question); the engine's path registry holds the signature, so a completed
-//! registration retracts a settled policy deny
-//! ([`RegistrationLedger::supersede_path`]). Each retraction is reported where
-//! it happens, so a reversal is never silent.
+//! A registration fact reaches the ledger already NAMED: a stable build
+//! refusal, a capability refusal, a completed verify lifecycle, a completed
+//! registration, a route-capability rejection. Each fact owns its arbitration —
+//! what it displaces, what it refuses, what contradicts it — and applies it in
+//! ONE store acquisition, so no caller chooses between "settle" and
+//! "supersede" and no two-acquisition window can lose a standing. The answer is
+//! a [`Settlement`]: `Settled`, `AlreadySettled` when the same fact is
+//! repeated (the first record stands), or `Displaced(S)` naming the standing
+//! the fact's evidence outranked. A contradiction the evidence does NOT resolve
+//! is a typed [`PoolStandingConflict`] / [`PathStandingConflict`] that changes
+//! nothing: two contradictory facts are not the ledger's to arbitrate.
+//!
+//! Only EVIDENCE outranks a settled standing: a completed verify lifecycle runs
+//! over a registered pool, so it displaces a settled stable refusal; a static
+//! capability refusal proves no candidate path through the pool can ever
+//! register, so it displaces a completed verify lifecycle (verification answers
+//! a different question); the engine's path registry holds the signature, so a
+//! completed registration displaces a settled policy deny. Each displaced
+//! standing is reported once, by the fact that displaced it, AFTER the store's
+//! lock is released — a reversal is never silent.
 //!
 //! TRANSIENT build/register failures are deliberately never settled — a
 //! raced build or an RPC blip must stay retryable.
 //!
-//! # One store, shared
+//! # One store, shared, privately mutable
 //!
 //! The standings live behind one [`RegistrationLedgerHandle`], so the verify
 //! lifecycle's completed-pool fact and crawl admission's refusals and dedup are
 //! one truth: a pool verified by one capability is observed as verified by the
-//! other, and no second table can contradict it.
+//! other, and no second table can contradict it. The mutable store behind the
+//! handle is the ledger's own business: no caller holds a writable borrow of it,
+//! so the standing vocabulary and the transition policies cannot be forked by a
+//! writer that edits the map itself.
 //!
 //! # Why the taxonomy is a type, not a string
 //!
@@ -60,6 +68,7 @@ use parking_lot::Mutex;
 use std::collections::BTreeSet;
 
 use alloy::primitives::Address;
+use degenbot_core::op_warn;
 use degenbot_pathfinding::PoolKind;
 use degenbot_pools::RegisterAerodromePoolError;
 use degenbot_pools::RegisterV2PoolError;
@@ -994,7 +1003,7 @@ pub enum PolicyVerdict {
 /// The gate owns the MECHANICAL eligibility decisions in front of verify and
 /// registration — direction agreement, the rejected-path memo, the submitted
 /// policy verdict, and the registered-path dup fast-path — in ONE ordered
-/// pass ([`RegistrationLedger::admit_path_with_policy`]). The strategy's
+/// pass ([`RegistrationLedgerHandle::admit_path`]). The strategy's
 /// path-composition pre-filter is policy and stays with the strategy (a
 /// Python-side pre-filter): the driver runs it BEFORE the ask and submits the
 /// verdict as data, so the policy deny never needs a second ask.
@@ -1061,6 +1070,33 @@ pub enum PreBuildIdentity {
 }
 
 impl PreBuildIdentity {
+    /// The identity a discovered hop's negative memos key on — known BEFORE any
+    /// build.
+    ///
+    /// V2/V3 key off the pool address; V4 off the on-chain pool id, which the
+    /// discovery edge carries pre-build, so a refused pool is recognizable
+    /// without an RPC. `None` means the hop carries no identity and is
+    /// therefore not memoizable.
+    #[must_use]
+    pub fn pool_memo_key(
+        kind: PoolKind,
+        address: Option<&str>,
+        pool_hash: Option<&str>,
+    ) -> Option<Self> {
+        match kind {
+            PoolKind::V4 => pool_hash.and_then(|hash| {
+                let bytes = Self::parse_hex(hash, 32)?;
+                Some(Self::V4(<[u8; 32]>::try_from(bytes.as_slice()).ok()?))
+            }),
+            _ => address.and_then(|address| {
+                let bytes = Self::parse_hex(address, 20)?;
+                Some(Self::Address(alloy::primitives::Address::from(
+                    <[u8; 20]>::try_from(bytes.as_slice()).ok()?,
+                )))
+            }),
+        }
+    }
+
     fn hex(bytes: &[u8]) -> String {
         use std::fmt::Write as _;
         let mut out = String::with_capacity(bytes.len() * 2);
@@ -1165,15 +1201,6 @@ impl PoolStanding {
             Self::Unregistrable(_) => "unregistrable",
         }
     }
-
-    /// Whether both standings answer the same question with the same kind of
-    /// fact — a repeat, never a contradiction.
-    const fn same_kind_as(&self, other: &Self) -> bool {
-        matches!(
-            (self, other),
-            (Self::Verified, Self::Verified) | (Self::Unregistrable(_), Self::Unregistrable(_))
-        )
-    }
 }
 
 /// The ONE standing a hop signature holds.
@@ -1199,33 +1226,36 @@ impl PathStanding {
             Self::Rejected => "rejected",
         }
     }
-
-    /// Whether both standings answer the same question with the same kind of
-    /// fact — a repeat, never a contradiction.
-    const fn same_kind_as(self, other: Self) -> bool {
-        matches!(
-            (self, other),
-            (Self::Registered, Self::Registered) | (Self::Rejected, Self::Rejected)
-        )
-    }
 }
 
-/// What a settle did to the store.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StandingDisposition {
-    /// The key held no standing: the attempted standing now governs it.
-    Settled,
-    /// The key already held a standing of the SAME kind: the first record
-    /// stands and nothing changed.
-    AlreadySettled,
-}
-
-/// A DIFFERENT pool standing already governs the key.
+/// What a fact did to the key it settled.
 ///
-/// The verified fact and a stable refusal are contradictory answers about one
-/// pool, and only the caller can know which one is the truth: the store refuses
-/// the settle, keeps the settled standing, and answers both. Same-kind repeats
-/// are [`StandingDisposition::AlreadySettled`], never conflicts.
+/// The three answers are the whole vocabulary a fact can give: it found the key
+/// empty, it found its own fact already recorded, or it found a contradicting
+/// standing its evidence outranks and replaced it. A contradiction the fact does
+/// NOT outrank is a typed [`PoolStandingConflict`] /
+/// [`PathStandingConflict`] error instead of a settlement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Settlement<S> {
+    /// The key held no standing: this fact now governs it.
+    Settled,
+    /// The key already held this same fact: the first record stands and
+    /// nothing changed.
+    AlreadySettled,
+    /// A contradicting standing was in force and this fact's evidence outranks
+    /// it; the displaced standing rides back so the caller can read what it
+    /// reversed.
+    Displaced(S),
+}
+
+/// A fact contradicts the standing already governing the key and does not
+/// outrank it.
+///
+/// A stable build refusal and a completed verification are contradictory
+/// answers about one pool, and the refusing fact has no evidence that the
+/// verified one is stale: the ledger keeps the settled standing and answers
+/// both. A repeat of the SAME fact is [`Settlement::AlreadySettled`], never a
+/// conflict.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PoolStandingConflict {
     /// The pool identity both answers concern.
@@ -1274,53 +1304,21 @@ impl std::fmt::Display for PathStandingConflict {
 
 /// The registration standings plus the typed build-refusal classification.
 ///
-/// Ordered (not hashed) storage is deliberate: a diagnostic that walks the
-/// standings renders in key order, so the same history reads the same way on
-/// every run.
+/// The store is crate-private on purpose: a standing is a fact the ledger OWNS,
+/// so the only doors onto it are the named facts on
+/// [`RegistrationLedgerHandle`]. Ordered (not hashed) storage is deliberate: a
+/// diagnostic that walks the standings renders in key order, so the same history
+/// reads the same way on every run.
 #[derive(Debug, Default)]
-pub struct RegistrationLedger {
+pub(crate) struct RegistrationLedger {
     pools: BTreeMap<PreBuildIdentity, PoolStanding>,
     paths: BTreeMap<HopSignature, PathStanding>,
 }
 
 impl RegistrationLedger {
-    /// An empty ledger.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The hop identity the negative memos key on — known BEFORE any build.
-    ///
-    /// V2/V3 key off the pool address; V4 off the on-chain pool id, which the
-    /// discovery edge carries pre-build, so a refused pool is recognizable
-    /// without an RPC. `None` means the hop carries no identity and is
-    /// therefore not memoizable.
-    #[must_use]
-    pub fn pool_memo_key(
-        kind: PoolKind,
-        address: Option<&str>,
-        pool_hash: Option<&str>,
-    ) -> Option<PreBuildIdentity> {
-        match kind {
-            PoolKind::V4 => pool_hash.and_then(|hash| {
-                let bytes = PreBuildIdentity::parse_hex(hash, 32)?;
-                Some(PreBuildIdentity::V4(
-                    <[u8; 32]>::try_from(bytes.as_slice()).ok()?,
-                ))
-            }),
-            _ => address.and_then(|address| {
-                let bytes = PreBuildIdentity::parse_hex(address, 20)?;
-                Some(PreBuildIdentity::Address(alloy::primitives::Address::from(
-                    <[u8; 20]>::try_from(bytes.as_slice()).ok()?,
-                )))
-            }),
-        }
-    }
-
     /// Classify a hop-build failure by TYPE, never by message or class name.
     #[must_use]
-    pub fn classify_build_refusal(
+    pub(crate) fn classify_build_refusal(
         failure: &BuildFailure,
         pool_kind: PoolKind,
         detail: Option<String>,
@@ -1371,80 +1369,20 @@ impl RegistrationLedger {
     /// The settled standing of one pool identity, or `None` while nothing is
     /// settled.
     #[must_use]
-    pub fn pool_standing(&self, key: &PreBuildIdentity) -> Option<&PoolStanding> {
+    fn pool_standing(&self, key: &PreBuildIdentity) -> Option<&PoolStanding> {
         self.pools.get(key)
-    }
-
-    /// Settle one pool's standing.
-    ///
-    /// An empty key takes the standing, the same KIND already in force is an
-    /// idempotent no-op (the first record stands, so a second stable refusal
-    /// never rewrites the first), and the other kind is a
-    /// [`PoolStandingConflict`] that changes nothing. The caller resolves a
-    /// conflict with evidence ([`Self::supersede_pool`]) or reports it.
-    ///
-    /// # Errors
-    /// The [`PoolStandingConflict`] naming both standings when the key is
-    /// already settled by the other kind of fact.
-    pub fn settle_pool(
-        &mut self,
-        key: PreBuildIdentity,
-        standing: PoolStanding,
-    ) -> Result<StandingDisposition, Box<PoolStandingConflict>> {
-        match self.pools.get(&key) {
-            None => {
-                self.pools.insert(key, standing);
-                Ok(StandingDisposition::Settled)
-            }
-            Some(settled) if settled.same_kind_as(&standing) => {
-                Ok(StandingDisposition::AlreadySettled)
-            }
-            Some(settled) => Err(Box::new(PoolStandingConflict {
-                key,
-                settled: settled.clone(),
-                attempted: standing,
-            })),
-        }
-    }
-
-    /// Record a later, externally-established fact over a settled standing,
-    /// answering the standing it displaced (`None` when the key was empty).
-    ///
-    /// This is the caller's half of a [`PoolStandingConflict`]: the store cannot
-    /// choose between two contradictory facts, but a completed verify lifecycle
-    /// over a registered pool IS the evidence that a stable refusal was wrong.
-    /// The caller names that evidence where it retracts it, so the reversal is
-    /// operator-visible rather than silent.
-    pub fn supersede_pool(
-        &mut self,
-        key: PreBuildIdentity,
-        standing: PoolStanding,
-    ) -> Option<PoolStanding> {
-        self.pools.insert(key, standing)
     }
 
     /// Whether this pool's verify lifecycle already completed.
     #[must_use]
-    pub fn pool_verified(&self, key: &PreBuildIdentity) -> bool {
+    fn pool_verified(&self, key: &PreBuildIdentity) -> bool {
         self.pool_standing(key) == Some(&PoolStanding::Verified)
-    }
-
-    /// Record a COMPLETED verify lifecycle (a pool fact).
-    ///
-    /// # Errors
-    /// The [`PoolStandingConflict`] when a stable refusal is settled for this
-    /// pool instead.
-    pub fn memoize_verified_pool(
-        &mut self,
-        key: PreBuildIdentity,
-    ) -> Result<StandingDisposition, Box<PoolStandingConflict>> {
-        self.settle_pool(key, PoolStanding::Verified)
     }
 
     /// How many pools hold a completed verify-lifecycle standing
     /// (test/diagnostic witness).
     #[must_use]
-    pub fn verified_pool_count(&self) -> usize {
+    fn verified_pool_count(&self) -> usize {
         self.pools
             .values()
             .filter(|standing| **standing == PoolStanding::Verified)
@@ -1453,38 +1391,93 @@ impl RegistrationLedger {
 
     /// The memoized stable refusal for a pool key, or `None`.
     #[must_use]
-    pub fn unregistrable_record(
-        &self,
-        key: Option<&PreBuildIdentity>,
-    ) -> Option<&UnregistrableRecord> {
+    fn unregistrable_record(&self, key: Option<&PreBuildIdentity>) -> Option<&UnregistrableRecord> {
         key.and_then(|key| match self.pools.get(key) {
             Some(PoolStanding::Unregistrable(record)) => Some(record),
             _ => None,
         })
     }
 
-    /// Record a STABLE build refusal.
+    // ── the pool facts ──
+
+    /// A STABLE build refusal: no candidate path through this pool can build.
     ///
     /// A repeated refusal is idempotent — the first refusal's record stays, so a
-    /// later, differently-tagged refusal cannot rewrite the pool fact.
+    /// later, differently-tagged refusal cannot rewrite the pool fact. A
+    /// [`PoolStanding::Verified`] standing contradicts it and is NOT displaced:
+    /// a verified pool is a registered pool, so its construction is
+    /// get-or-register and cannot refuse stably. The contradiction is the
+    /// caller's to answer.
     ///
     /// # Errors
     /// The [`PoolStandingConflict`] when the pool is settled [`Verified`].
     ///
     /// [`Verified`]: PoolStanding::Verified
-    pub fn memoize_unregistrable(
+    fn record_stable_build_refusal(
         &mut self,
         key: PreBuildIdentity,
-        outcome: RegistrationOutcome,
-        counts_as_skip: bool,
-    ) -> Result<StandingDisposition, Box<PoolStandingConflict>> {
-        self.settle_pool(
-            key,
-            PoolStanding::Unregistrable(UnregistrableRecord {
-                outcome,
-                counts_as_skip,
-            }),
-        )
+        record: UnregistrableRecord,
+    ) -> Result<Settlement<PoolStanding>, Box<PoolStandingConflict>> {
+        let attempted = PoolStanding::Unregistrable(record);
+        match self.pools.get(&key) {
+            None => {
+                self.pools.insert(key, attempted);
+                Ok(Settlement::Settled)
+            }
+            Some(PoolStanding::Unregistrable(_)) => Ok(Settlement::AlreadySettled),
+            Some(PoolStanding::Verified) => Err(Box::new(PoolStandingConflict {
+                key,
+                settled: PoolStanding::Verified,
+                attempted,
+            })),
+        }
+    }
+
+    /// A CAPABILITY refusal: the hop's family is permanently outside settlement
+    /// command composition.
+    ///
+    /// Verification and composition answer different questions, and a static
+    /// composition fact is evidence that no candidate path through this pool can
+    /// ever register, so it DISPLACES a completed verify lifecycle. A repeated
+    /// refusal keeps the first record; leaving `Verified` in place would
+    /// re-evaluate the same refusal on every later candidate.
+    fn record_capability_refusal(
+        &mut self,
+        key: PreBuildIdentity,
+        record: UnregistrableRecord,
+    ) -> Settlement<PoolStanding> {
+        let attempted = PoolStanding::Unregistrable(record);
+        match self.pools.get(&key) {
+            None => {
+                self.pools.insert(key, attempted);
+                Settlement::Settled
+            }
+            Some(PoolStanding::Unregistrable(_)) => Settlement::AlreadySettled,
+            Some(PoolStanding::Verified) => {
+                self.pools.insert(key, attempted);
+                Settlement::Displaced(PoolStanding::Verified)
+            }
+        }
+    }
+
+    /// A COMPLETED verify lifecycle — a pool fact.
+    ///
+    /// The lifecycle runs only over a REGISTERED pool, so a settled stable
+    /// refusal for the same identity is stale and the completion displaces it. A
+    /// repeated completion is silent.
+    fn record_completed_verification(&mut self, key: PreBuildIdentity) -> Settlement<PoolStanding> {
+        match self.pools.get(&key) {
+            None => {
+                self.pools.insert(key, PoolStanding::Verified);
+                Settlement::Settled
+            }
+            Some(PoolStanding::Verified) => Settlement::AlreadySettled,
+            Some(PoolStanding::Unregistrable(record)) => {
+                let displaced = PoolStanding::Unregistrable(record.clone());
+                self.pools.insert(key, PoolStanding::Verified);
+                Settlement::Displaced(displaced)
+            }
+        }
     }
 
     // ── path standings ──
@@ -1492,83 +1485,69 @@ impl RegistrationLedger {
     /// The settled standing of one hop signature, or `None` while nothing is
     /// settled.
     #[must_use]
-    pub fn path_standing(&self, hop_sig: &[(u64, bool)]) -> Option<PathStanding> {
+    fn path_standing(&self, hop_sig: &[(u64, bool)]) -> Option<PathStanding> {
         self.paths.get(hop_sig).copied()
-    }
-
-    /// Settle one path's standing (see [`Self::settle_pool`] for the rule).
-    ///
-    /// # Errors
-    /// The [`PathStandingConflict`] naming both standings when the key is
-    /// already settled by the other kind of fact.
-    pub fn settle_path(
-        &mut self,
-        hop_sig: HopSignature,
-        standing: PathStanding,
-    ) -> Result<StandingDisposition, Box<PathStandingConflict>> {
-        match self.paths.get(&hop_sig) {
-            None => {
-                self.paths.insert(hop_sig, standing);
-                Ok(StandingDisposition::Settled)
-            }
-            Some(settled) if settled.same_kind_as(standing) => {
-                Ok(StandingDisposition::AlreadySettled)
-            }
-            Some(settled) => Err(Box::new(PathStandingConflict {
-                hop_sig,
-                settled: *settled,
-                attempted: standing,
-            })),
-        }
-    }
-
-    /// Record a later, externally-established fact over a settled path standing,
-    /// answering the standing it displaced (`None` when the key was empty).
-    ///
-    /// The engine's path registry is the stronger fact: a signature it holds is
-    /// registered whatever a policy deny settled first, and the caller reports
-    /// the retraction where it happens.
-    pub fn supersede_path(
-        &mut self,
-        hop_sig: HopSignature,
-        standing: PathStanding,
-    ) -> Option<PathStanding> {
-        self.paths.insert(hop_sig, standing)
     }
 
     /// Whether this exact hop signature already completed registration.
     #[must_use]
-    pub fn path_registered(&self, hop_sig: &[(u64, bool)]) -> bool {
+    fn path_registered(&self, hop_sig: &[(u64, bool)]) -> bool {
         self.path_standing(hop_sig) == Some(PathStanding::Registered)
-    }
-
-    /// Record a completed registration (engine-created or engine-dedup'd).
-    ///
-    /// # Errors
-    /// The [`PathStandingConflict`] when a deterministic deny is settled for this
-    /// signature instead.
-    pub fn memoize_registered_path(
-        &mut self,
-        hop_sig: HopSignature,
-    ) -> Result<StandingDisposition, Box<PathStandingConflict>> {
-        self.settle_path(hop_sig, PathStanding::Registered)
     }
 
     /// Whether this hop signature already hit a deterministic deny.
     #[must_use]
-    pub fn path_rejected(&self, hop_sig: &[(u64, bool)]) -> bool {
+    fn path_rejected(&self, hop_sig: &[(u64, bool)]) -> bool {
         self.path_standing(hop_sig) == Some(PathStanding::Rejected)
     }
 
-    /// Record a deterministic policy/predicate deny for a hop signature.
+    // ── the path facts ──
+
+    /// A COMPLETED registration (engine-created or engine-dedup'd).
+    ///
+    /// The engine's path registry holds the signature, so the registration is
+    /// evidence that a settled deterministic deny was stale and it DISPLACES
+    /// it. A repeated registration is silent.
+    fn record_completed_registration(&mut self, hop_sig: HopSignature) -> Settlement<PathStanding> {
+        match self.paths.get(&hop_sig) {
+            None => {
+                self.paths.insert(hop_sig, PathStanding::Registered);
+                Settlement::Settled
+            }
+            Some(PathStanding::Registered) => Settlement::AlreadySettled,
+            Some(PathStanding::Rejected) => {
+                self.paths.insert(hop_sig, PathStanding::Registered);
+                Settlement::Displaced(PathStanding::Rejected)
+            }
+        }
+    }
+
+    /// A ROUTE-capability rejection: the constructed candidate's whole-route
+    /// shape is permanently outside settlement command composition.
+    ///
+    /// A [`PathStanding::Registered`] path is not contradicted by a route fact —
+    /// the engine's registry holds the signature — so the rejection is refused
+    /// and the registration stands. A repeated rejection keeps the first record.
     ///
     /// # Errors
-    /// The [`PathStandingConflict`] when the signature is settled `Registered`.
-    pub fn memoize_rejected_path(
+    /// The [`PathStandingConflict`] when the signature is settled
+    /// `Registered`.
+    fn record_route_capability_rejection(
         &mut self,
         hop_sig: HopSignature,
-    ) -> Result<StandingDisposition, Box<PathStandingConflict>> {
-        self.settle_path(hop_sig, PathStanding::Rejected)
+    ) -> Result<Settlement<PathStanding>, Box<PathStandingConflict>> {
+        match self.paths.get(&hop_sig) {
+            None => {
+                self.paths.insert(hop_sig, PathStanding::Rejected);
+                Ok(Settlement::Settled)
+            }
+            Some(PathStanding::Rejected) => Ok(Settlement::AlreadySettled),
+            Some(PathStanding::Registered) => Err(Box::new(PathStandingConflict {
+                hop_sig,
+                settled: PathStanding::Registered,
+                attempted: PathStanding::Rejected,
+            })),
+        }
     }
 
     // ── the eligibility gate ──
@@ -1598,7 +1577,7 @@ impl RegistrationLedger {
     /// before running its pre-filter — a memoized deny must never re-run the
     /// predicate — so a standing hit at THIS ask answers the seat race where
     /// another unit settled the signature between that read and here.
-    pub fn admit_path_with_policy(
+    fn admit_path(
         &mut self,
         hop_pool_ids: &[u64],
         pinned_directions: Option<&[bool]>,
@@ -1627,17 +1606,11 @@ impl RegistrationLedger {
             };
         }
         if policy == PolicyVerdict::Denied {
-            // An unsettled signature is the only one that reaches here (the
-            // standing check above answers every settled one), so the deny
-            // settles. A standing that appeared anyway still answers itself
-            // rather than being overwritten.
-            return match self.settle_path(hop_sig, PathStanding::Rejected) {
-                Ok(_) => PathAdmission::PolicyDenied,
-                Err(conflict) => match conflict.settled {
-                    PathStanding::Registered => PathAdmission::AlreadyRegistered,
-                    PathStanding::Rejected => PathAdmission::RejectedPathMemo,
-                },
-            };
+            // The standing check above answers every settled signature within
+            // this same acquisition, so an unsettled one is the only one that
+            // reaches here and the deny settles.
+            self.paths.insert(hop_sig, PathStanding::Rejected);
+            return PathAdmission::PolicyDenied;
         }
         PathAdmission::Admitted { hop_sig }
     }
@@ -1646,16 +1619,17 @@ impl RegistrationLedger {
 /// The process-wide owner of the registration standings.
 ///
 /// The standings are one store behind one lock, and every capability that
-/// settles a fact holds a clone of this handle: the verify lifecycle records
+/// records a fact holds a clone of this handle: the verify lifecycle records
 /// completed pools in it, and crawl admission reads its refusals, its path
 /// dedup, and its path denies from it. One store is what makes "verified" and
 /// "unregistrable" (or "registered" and "rejected") answers about the same key
 /// instead of two tables that can disagree.
 ///
-/// Every [`Self::with`] scope is synchronous. The guard never crosses an
-/// `await`, so the async verify lifecycle records its fact after its work
-/// rather than holding the store across it, and no caller takes the store
-/// while holding the state lock the lifecycle needs.
+/// Every acquisition is one fact and synchronous. The guard never crosses an
+/// `await` — the async verify lifecycle records its fact after its work rather
+/// than holding the store across it — and a displaced standing is reported
+/// AFTER the guard is released, so reporting can never hold another capability
+/// out of the standings.
 #[derive(Clone, Debug, Default)]
 pub struct RegistrationLedgerHandle {
     ledger: Arc<Mutex<RegistrationLedger>>,
@@ -1668,14 +1642,163 @@ impl RegistrationLedgerHandle {
         Self::default()
     }
 
-    /// Run `f` against the standings under the store's lock.
+    // ── the read projections ──
+
+    /// The settled standing of one pool identity, or `None` while nothing is
+    /// settled.
+    #[must_use]
+    pub fn pool_standing(&self, key: &PreBuildIdentity) -> Option<PoolStanding> {
+        self.ledger.lock().pool_standing(key).cloned()
+    }
+
+    /// Whether this pool's verify lifecycle already completed.
+    #[must_use]
+    pub fn pool_verified(&self, key: &PreBuildIdentity) -> bool {
+        self.ledger.lock().pool_verified(key)
+    }
+
+    /// How many pools hold a completed verify-lifecycle standing
+    /// (test/diagnostic witness).
+    #[must_use]
+    pub fn verified_pool_count(&self) -> usize {
+        self.ledger.lock().verified_pool_count()
+    }
+
+    /// The memoized stable refusal for a pool key, or `None`.
+    #[must_use]
+    pub fn unregistrable_record(
+        &self,
+        key: Option<&PreBuildIdentity>,
+    ) -> Option<UnregistrableRecord> {
+        self.ledger.lock().unregistrable_record(key).cloned()
+    }
+
+    /// The settled standing of one hop signature, or `None` while nothing is
+    /// settled.
+    #[must_use]
+    pub fn path_standing(&self, hop_sig: &[(u64, bool)]) -> Option<PathStanding> {
+        self.ledger.lock().path_standing(hop_sig)
+    }
+
+    /// Whether this exact hop signature already completed registration.
+    #[must_use]
+    pub fn path_registered(&self, hop_sig: &[(u64, bool)]) -> bool {
+        self.ledger.lock().path_registered(hop_sig)
+    }
+
+    /// Whether this hop signature already hit a deterministic deny.
+    #[must_use]
+    pub fn path_rejected(&self, hop_sig: &[(u64, bool)]) -> bool {
+        self.ledger.lock().path_rejected(hop_sig)
+    }
+
+    // ── the eligibility gate ──
+
+    /// The eligibility gate: ONE ordered pass over a candidate path.
     ///
-    /// `f` must not await: the guard is the store's only lock, and a caller
-    /// that parked inside this scope would hold every other capability out of
-    /// the standings.
-    pub fn with<R>(&self, f: impl FnOnce(&mut RegistrationLedger) -> R) -> R {
-        let mut ledger = self.ledger.lock();
-        f(&mut ledger)
+    /// The pass is one acquisition, so the direction agreement, the settled
+    /// standing, the policy verdict, and the deny's memo cannot interleave with
+    /// another seat's ask.
+    #[must_use]
+    pub fn admit_path(
+        &self,
+        hop_pool_ids: &[u64],
+        pinned_directions: Option<&[bool]>,
+        resolved_directions: Option<&[bool]>,
+        policy: PolicyVerdict,
+    ) -> PathAdmission {
+        self.ledger
+            .lock()
+            .admit_path(hop_pool_ids, pinned_directions, resolved_directions, policy)
+    }
+
+    // ── the pool facts ──
+
+    /// A STABLE build refusal: no candidate path through this pool can build.
+    ///
+    /// # Errors
+    /// The [`PoolStandingConflict`] when the pool is settled
+    /// [`PoolStanding::Verified`]: a verified pool is a registered pool, so a
+    /// stable build refusal over it is state corruption the caller must answer.
+    pub fn record_stable_build_refusal(
+        &self,
+        key: PreBuildIdentity,
+        record: UnregistrableRecord,
+    ) -> Result<Settlement<PoolStanding>, Box<PoolStandingConflict>> {
+        self.ledger.lock().record_stable_build_refusal(key, record)
+    }
+
+    /// A CAPABILITY refusal — reported once, when it displaces a completed
+    /// verification.
+    pub fn record_capability_refusal(
+        &self,
+        key: PreBuildIdentity,
+        record: UnregistrableRecord,
+    ) -> Settlement<PoolStanding> {
+        let settlement = self.ledger.lock().record_capability_refusal(key, record);
+        if let Settlement::Displaced(displaced) = &settlement {
+            op_warn!(
+                domain = state,
+                pool = %key,
+                displaced = ?displaced,
+                "a permanent capability refusal supersedes the pool's settled standing"
+            );
+        }
+        settlement
+    }
+
+    /// A COMPLETED verify lifecycle — reported once, when it displaces a
+    /// settled stable refusal.
+    pub fn record_completed_verification(&self, key: PreBuildIdentity) -> Settlement<PoolStanding> {
+        let settlement = self.ledger.lock().record_completed_verification(key);
+        if let Settlement::Displaced(displaced) = &settlement {
+            op_warn!(
+                domain = state,
+                pool = %key,
+                displaced = ?displaced,
+                "a completed verify lifecycle retracts a settled pool refusal: the pool is registered, so the negative memo was stale"
+            );
+        }
+        settlement
+    }
+
+    // ── the path facts ──
+
+    /// A COMPLETED registration — reported once, when it displaces a settled
+    /// path deny.
+    pub fn record_completed_registration(
+        &self,
+        hop_sig: &[(u64, bool)],
+    ) -> Settlement<PathStanding> {
+        let settlement = self
+            .ledger
+            .lock()
+            .record_completed_registration(hop_sig.to_vec());
+        if let Settlement::Displaced(displaced) = &settlement {
+            op_warn!(
+                domain = state,
+                path = ?hop_sig,
+                displaced = ?displaced,
+                "a completed registration retracts a settled path deny: the engine holds the path, so the deny was stale"
+            );
+        }
+        settlement
+    }
+
+    /// A ROUTE-capability rejection: the constructed candidate's whole-route
+    /// shape is permanently outside settlement command composition.
+    ///
+    /// # Errors
+    /// The [`PathStandingConflict`] when the signature is settled
+    /// [`PathStanding::Registered`]: the engine's registry holds the path, so
+    /// the registration stands and the rejection changes nothing.
+    pub fn record_route_capability_rejection(
+        &self,
+        hop_sig: HopSignature,
+    ) -> Result<Settlement<PathStanding>, Box<PathStandingConflict>> {
+        self.ledger
+            .lock()
+            .record_route_capability_rejection(hop_sig)
     }
 }
 
@@ -1939,6 +2062,7 @@ mod tests {
     use super::*;
     use degenbot_pools::RegisterV4PoolError;
     use degenbot_uniswap::deployments::AddressMismatch;
+    use std::sync::{Arc, Barrier, Mutex};
 
     /// The vocabulary is a cross-language contract, so its exact tag set is
     /// pinned: a rename must be a deliberate edit here and in the Python
@@ -1979,7 +2103,7 @@ mod tests {
         let address = "0xAbCdEf0000000000000000000000000000000001";
         let hash = format!("0x{}", "aB".repeat(32));
         let from_address =
-            RegistrationLedger::pool_memo_key(PoolKind::V3, Some(address), None).unwrap();
+            PreBuildIdentity::pool_memo_key(PoolKind::V3, Some(address), None).unwrap();
         assert_eq!(
             from_address.to_string(),
             "p:0xabcdef0000000000000000000000000000000001"
@@ -1988,24 +2112,24 @@ mod tests {
             PreBuildIdentity::parse(&from_address.to_string()),
             Some(from_address)
         );
-        let from_hash = RegistrationLedger::pool_memo_key(PoolKind::V4, None, Some(&hash)).unwrap();
+        let from_hash = PreBuildIdentity::pool_memo_key(PoolKind::V4, None, Some(&hash)).unwrap();
         assert_eq!(from_hash.to_string(), format!("v4id:0x{}", "ab".repeat(32)));
         assert_eq!(
             PreBuildIdentity::parse(&from_hash.to_string()),
             Some(from_hash)
         );
         assert_eq!(
-            RegistrationLedger::pool_memo_key(PoolKind::V4, None, None),
+            PreBuildIdentity::pool_memo_key(PoolKind::V4, None, None),
             None
         );
         assert_eq!(
-            RegistrationLedger::pool_memo_key(PoolKind::V2, None, None),
+            PreBuildIdentity::pool_memo_key(PoolKind::V2, None, None),
             None
         );
         // A malformed identity is not memoizable rather than silently keyed by
         // its text.
         assert_eq!(
-            RegistrationLedger::pool_memo_key(PoolKind::V3, Some("0xabc"), None),
+            PreBuildIdentity::pool_memo_key(PoolKind::V3, Some("0xabc"), None),
             None
         );
         assert_eq!(PreBuildIdentity::parse("v3:0x1"), None);
@@ -2091,47 +2215,47 @@ mod tests {
 
     #[test]
     fn standings_roundtrip_and_first_refusal_wins() {
-        let mut ledger = RegistrationLedger::new();
-        assert!(!ledger.path_registered(&[(1, true)]));
+        let ledgers = RegistrationLedgerHandle::new();
+        assert!(!ledgers.path_registered(&[(1, true)]));
         assert_eq!(
-            ledger.memoize_registered_path(vec![(1, true)]),
-            Ok(StandingDisposition::Settled)
+            ledgers.record_completed_registration(&[(1, true)]),
+            Settlement::Settled
         );
-        assert!(ledger.path_registered(&[(1, true)]));
+        assert!(ledgers.path_registered(&[(1, true)]));
         assert!(
-            !ledger.path_registered(&[(1, false)]),
+            !ledgers.path_registered(&[(1, false)]),
             "orientation is part of the signature"
         );
 
         let verified = PreBuildIdentity::Address(alloy::primitives::Address::from([0x01u8; 20]));
-        assert!(!ledger.pool_verified(&verified));
+        assert!(!ledgers.pool_verified(&verified));
         assert_eq!(
-            ledger.memoize_verified_pool(verified),
-            Ok(StandingDisposition::Settled)
+            ledgers.record_completed_verification(verified),
+            Settlement::Settled
         );
-        assert!(ledger.pool_verified(&verified));
+        assert!(ledgers.pool_verified(&verified));
 
         let refused = PreBuildIdentity::Address(alloy::primitives::Address::from([0x05u8; 20]));
         assert_eq!(
-            ledger.memoize_unregistrable(refused, RegistrationOutcome::BuildV3Refused, true),
-            Ok(StandingDisposition::Settled)
+            ledgers.record_stable_build_refusal(refused, refusal_record()),
+            Ok(Settlement::Settled)
         );
         assert_eq!(
-            ledger.memoize_unregistrable(refused, RegistrationOutcome::V4HookRejected, false),
-            Ok(StandingDisposition::AlreadySettled),
+            ledgers.record_stable_build_refusal(refused, hooked_refusal_record()),
+            Ok(Settlement::AlreadySettled),
             "a repeated refusal keeps the first record"
         );
-        let record = ledger.unregistrable_record(Some(&refused)).unwrap();
+        let record = ledgers.unregistrable_record(Some(&refused)).unwrap();
         assert_eq!(record.outcome, RegistrationOutcome::BuildV3Refused);
         assert!(record.counts_as_skip);
-        assert!(ledger.unregistrable_record(None).is_none());
+        assert!(ledgers.unregistrable_record(None).is_none());
 
-        assert!(!ledger.path_rejected(&[(2, false)]));
+        assert!(!ledgers.path_rejected(&[(2, false)]));
         assert_eq!(
-            ledger.memoize_rejected_path(vec![(2, false)]),
-            Ok(StandingDisposition::Settled)
+            ledgers.record_route_capability_rejection(vec![(2, false)]),
+            Ok(Settlement::Settled)
         );
-        assert!(ledger.path_rejected(&[(2, false)]));
+        assert!(ledgers.path_rejected(&[(2, false)]));
     }
 
     /// The eligibility gate owns the mechanical decisions in ONE ordered
@@ -2141,13 +2265,13 @@ mod tests {
     /// a deny is memoized here and answered as `PolicyDenied`.
     #[test]
     fn eligibility_gate_owns_the_mechanical_decisions() {
-        let mut ledger = RegistrationLedger::new();
+        let ledger = RegistrationLedgerHandle::new();
         let sig = vec![(1, true), (2, false)];
 
         // Direction agreement: a pin that disagrees with the hop count is not
         // admissible, and it is judged against the hop ids alone.
         assert_eq!(
-            ledger.admit_path_with_policy(
+            ledger.admit_path(
                 &[1, 2],
                 Some(&[true]),
                 Some(&[true]),
@@ -2158,30 +2282,25 @@ mod tests {
         );
         // A resolved answer that does not cover the path is not admissible.
         assert_eq!(
-            ledger.admit_path_with_policy(&[1, 2], None, Some(&[true]), PolicyVerdict::Admitted),
+            ledger.admit_path(&[1, 2], None, Some(&[true]), PolicyVerdict::Admitted),
             PathAdmission::DirectionMismatch
         );
         // No direction answer at all is not admissible — the policy verdict
         // is never consulted for a candidate that fails direction agreement.
         assert_eq!(
-            ledger.admit_path_with_policy(&[1, 2], None, None, PolicyVerdict::Denied),
+            ledger.admit_path(&[1, 2], None, None, PolicyVerdict::Denied),
             PathAdmission::DirectionMismatch
         );
 
         // Agreement builds the signature the memos key on, in hop order.
         assert_eq!(
-            ledger.admit_path_with_policy(
-                &[1, 2],
-                None,
-                Some(&[true, false]),
-                PolicyVerdict::Admitted
-            ),
+            ledger.admit_path(&[1, 2], None, Some(&[true, false]), PolicyVerdict::Admitted),
             PathAdmission::Admitted {
                 hop_sig: sig.clone()
             }
         );
         assert_eq!(
-            ledger.admit_path_with_policy(
+            ledger.admit_path(
                 &[1, 2],
                 Some(&[true, false]),
                 Some(&[true, false]),
@@ -2196,7 +2315,7 @@ mod tests {
         // A denied candidate is answered PolicyDenied and its deny enters the
         // rejected-path memo.
         assert_eq!(
-            ledger.admit_path_with_policy(&[3], None, Some(&[true]), PolicyVerdict::Denied),
+            ledger.admit_path(&[3], None, Some(&[true]), PolicyVerdict::Denied),
             PathAdmission::PolicyDenied
         );
         assert!(ledger.path_rejected(&[(3, true)]));
@@ -2204,7 +2323,7 @@ mod tests {
         // The memo answers before the policy verdict on every later ask: a
         // memoized deny is never re-decided.
         assert_eq!(
-            ledger.admit_path_with_policy(&[3], None, Some(&[true]), PolicyVerdict::Admitted),
+            ledger.admit_path(&[3], None, Some(&[true]), PolicyVerdict::Admitted),
             PathAdmission::RejectedPathMemo,
             "the deny is memoized by the ledger, never re-asked"
         );
@@ -2213,17 +2332,17 @@ mod tests {
         // on a fresh signature is Admitted; on a registered one it answers
         // AlreadyRegistered.
         assert_eq!(
-            ledger.admit_path_with_policy(&[4], None, Some(&[true]), PolicyVerdict::Admitted),
+            ledger.admit_path(&[4], None, Some(&[true]), PolicyVerdict::Admitted),
             PathAdmission::Admitted {
                 hop_sig: vec![(4, true)]
             }
         );
         assert_eq!(
-            ledger.memoize_registered_path(vec![(4, true)]),
-            Ok(StandingDisposition::Settled)
+            ledger.record_completed_registration(&[(4, true)]),
+            Settlement::Settled
         );
         assert_eq!(
-            ledger.admit_path_with_policy(&[4], None, Some(&[true]), PolicyVerdict::Admitted),
+            ledger.admit_path(&[4], None, Some(&[true]), PolicyVerdict::Admitted),
             PathAdmission::AlreadyRegistered
         );
 
@@ -3562,154 +3681,392 @@ mod tests {
             assert_tags(&kind, Some(family), RegistrationPhase::Register);
         }
     }
+
+    // ── fact-named settlement ───────────────────────────────────────────────
+
+    fn pool_key(byte: u8) -> PreBuildIdentity {
+        PreBuildIdentity::Address(alloy::primitives::Address::from([byte; 20]))
+    }
+
+    fn refusal_record() -> UnregistrableRecord {
+        UnregistrableRecord {
+            outcome: RegistrationOutcome::BuildV3Refused,
+            counts_as_skip: true,
+        }
+    }
+
+    fn hooked_refusal_record() -> UnregistrableRecord {
+        UnregistrableRecord {
+            outcome: RegistrationOutcome::V4HookRejected,
+            counts_as_skip: false,
+        }
+    }
+
+    fn capability_record() -> UnregistrableRecord {
+        UnregistrableRecord {
+            outcome: RegistrationOutcome::UnsupportedCapability,
+            counts_as_skip: true,
+        }
+    }
+
+    /// The ledger's own displaced-standing reports, captured so "reported once"
+    /// is counted rather than described.
+    #[derive(Clone, Default)]
+    struct ReportCapture {
+        messages: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl ReportCapture {
+        fn messages(&self) -> Vec<String> {
+            self.messages.lock().unwrap().clone()
+        }
+
+        fn count(&self, needle: &str) -> usize {
+            self.messages()
+                .iter()
+                .filter(|message| message.contains(needle))
+                .count()
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ReportCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() != tracing::Level::WARN {
+                return;
+            }
+            if let Some(message) = degenbot_core::log_capture::MessageVisitor::capture(event) {
+                self.messages.lock().unwrap().push(message);
+            }
+        }
+    }
+
+    /// Run `f` with the ledger's WARN reports captured.
+    ///
+    /// The capture is thread-local so parallel tests keep their own; a callsite's
+    /// interest is process-global, so a bare registry is installed first to paint
+    /// every callsite enabled (the same once-per-process slot every span-capture
+    /// test paints).
+    fn with_report_capture<R>(f: impl FnOnce() -> R) -> (R, ReportCapture) {
+        use tracing_subscriber::layer::SubscriberExt;
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+        let capture = ReportCapture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let settled = tracing::subscriber::with_default(subscriber, f);
+        (settled, capture)
+    }
+
+    /// The completed verify lifecycle is EVIDENCE that a settled stable refusal
+    /// was stale, so the fact displaces it — reported once, and a repeated
+    /// completion is a silent no-op.
+    #[test]
+    fn verify_completed_displaces_stable_refusal_and_reports_once() {
+        let ledgers = RegistrationLedgerHandle::new();
+        let pool = pool_key(0x31);
+        let (settlements, capture) = with_report_capture(|| {
+            (
+                ledgers.record_stable_build_refusal(pool, refusal_record()),
+                ledgers.record_completed_verification(pool),
+                ledgers.record_completed_verification(pool),
+            )
+        });
+        assert_eq!(settlements.0, Ok(Settlement::Settled));
+        assert_eq!(
+            settlements.1,
+            Settlement::Displaced(PoolStanding::Unregistrable(refusal_record()))
+        );
+        assert_eq!(settlements.2, Settlement::AlreadySettled);
+        assert_eq!(
+            capture.count("a completed verify lifecycle retracts"),
+            1,
+            "one displacement, one report: {:?}",
+            capture.messages()
+        );
+        assert!(ledgers.pool_verified(&pool));
+        assert!(ledgers.unregistrable_record(Some(&pool)).is_none());
+        assert_eq!(ledgers.verified_pool_count(), 1);
+    }
+
+    /// A verified pool is a REGISTERED pool, so it cannot also refuse stably:
+    /// the contradiction is typed, nothing settles, and no report claims a
+    /// displacement that did not happen.
+    #[test]
+    fn stable_build_refusal_against_verified_pool_is_contradiction() {
+        let ledgers = RegistrationLedgerHandle::new();
+        let pool = pool_key(0x32);
+        assert_eq!(
+            ledgers.record_completed_verification(pool),
+            Settlement::Settled
+        );
+        let (outcome, capture) =
+            with_report_capture(|| ledgers.record_stable_build_refusal(pool, refusal_record()));
+        assert_eq!(
+            outcome,
+            Err(Box::new(PoolStandingConflict {
+                key: pool,
+                settled: PoolStanding::Verified,
+                attempted: PoolStanding::Unregistrable(refusal_record()),
+            }))
+        );
+        assert_eq!(
+            ledgers.pool_standing(&pool),
+            Some(PoolStanding::Verified),
+            "a contradiction leaves the settled standing in force"
+        );
+        assert!(capture.messages().is_empty(), "{:?}", capture.messages());
+    }
+
+    /// A static composition fact and a verify lifecycle answer different
+    /// questions, so the refusal is the stronger evidence: it displaces the
+    /// verification and says so.
+    #[test]
+    fn capability_refusal_against_verified_pool_displaces_and_reports() {
+        let ledgers = RegistrationLedgerHandle::new();
+        let pool = pool_key(0x33);
+        assert_eq!(
+            ledgers.record_completed_verification(pool),
+            Settlement::Settled
+        );
+        let (settled, capture) =
+            with_report_capture(|| ledgers.record_capability_refusal(pool, capability_record()));
+        assert_eq!(settled, Settlement::Displaced(PoolStanding::Verified));
+        assert_eq!(
+            capture.count("a permanent capability refusal supersedes"),
+            1,
+            "{:?}",
+            capture.messages()
+        );
+        assert_eq!(
+            ledgers.pool_standing(&pool),
+            Some(PoolStanding::Unregistrable(capability_record())),
+            "the permanent refusal is evidence that outranks the verified standing"
+        );
+        assert_eq!(ledgers.verified_pool_count(), 0);
+    }
+
+    /// The engine's path registry holds the signature, so a completed
+    /// registration displaces a settled deny and reports the reversal.
+    #[test]
+    fn completed_registration_displaces_rejected_path_and_reports() {
+        let ledgers = RegistrationLedgerHandle::new();
+        let sig: HopSignature = vec![(9, true), (10, false)];
+        assert_eq!(
+            ledgers.record_route_capability_rejection(sig.clone()),
+            Ok(Settlement::Settled)
+        );
+        let (settled, capture) =
+            with_report_capture(|| ledgers.record_completed_registration(&sig));
+        assert_eq!(settled, Settlement::Displaced(PathStanding::Rejected));
+        assert_eq!(
+            capture.count("a completed registration retracts"),
+            1,
+            "{:?}",
+            capture.messages()
+        );
+        assert!(ledgers.path_registered(&sig));
+        assert!(!ledgers.path_rejected(&sig));
+    }
+
+    /// A whole-route capability refusal is not evidence against a registration
+    /// the engine already holds: the typed contradiction retains the
+    /// registration and the caller reports it where it asked.
+    #[test]
+    fn route_capability_refusal_on_registered_path_retains_registration() {
+        let ledgers = RegistrationLedgerHandle::new();
+        let sig: HopSignature = vec![(11, true), (12, true)];
+        assert_eq!(
+            ledgers.record_completed_registration(&sig),
+            Settlement::Settled
+        );
+        assert_eq!(
+            ledgers.record_route_capability_rejection(sig.clone()),
+            Err(Box::new(PathStandingConflict {
+                hop_sig: sig.clone(),
+                settled: PathStanding::Registered,
+                attempted: PathStanding::Rejected,
+            }))
+        );
+        assert_eq!(
+            ledgers.path_standing(&sig),
+            Some(PathStanding::Registered),
+            "the registration stands"
+        );
+        assert!(ledgers.path_registered(&sig));
+    }
+
+    /// Every fact's repeat is idempotent and silent: the first record stands,
+    /// and no displaced-standing report claims a displacement.
+    #[test]
+    fn each_repeated_fact_is_already_settled_and_reports_nothing() {
+        let ledgers = RegistrationLedgerHandle::new();
+        let refused = pool_key(0x34);
+        let verified = pool_key(0x35);
+        let refused_by_capability = pool_key(0x36);
+        let registered: HopSignature = vec![(13, true)];
+        let rejected: HopSignature = vec![(14, false)];
+        let ((), capture) = with_report_capture(|| {
+            for _ in 0..2 {
+                if ledgers.pool_verified(&verified) {
+                    assert_eq!(
+                        ledgers.record_stable_build_refusal(refused, refusal_record()),
+                        Ok(Settlement::AlreadySettled),
+                        "a repeated refusal keeps the first record"
+                    );
+                    assert_eq!(
+                        ledgers.record_completed_verification(verified),
+                        Settlement::AlreadySettled
+                    );
+                    assert_eq!(
+                        ledgers
+                            .record_capability_refusal(refused_by_capability, capability_record()),
+                        Settlement::AlreadySettled
+                    );
+                    assert_eq!(
+                        ledgers.record_completed_registration(&registered),
+                        Settlement::AlreadySettled
+                    );
+                    assert_eq!(
+                        ledgers.record_route_capability_rejection(rejected.clone()),
+                        Ok(Settlement::AlreadySettled),
+                        "a repeated rejection keeps the first record"
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    ledgers.record_stable_build_refusal(refused, refusal_record()),
+                    Ok(Settlement::Settled)
+                );
+                assert_eq!(
+                    ledgers.record_completed_verification(verified),
+                    Settlement::Settled
+                );
+                assert_eq!(
+                    ledgers.record_capability_refusal(refused_by_capability, capability_record()),
+                    Settlement::Settled
+                );
+                assert_eq!(
+                    ledgers.record_completed_registration(&registered),
+                    Settlement::Settled
+                );
+                assert_eq!(
+                    ledgers.record_route_capability_rejection(rejected.clone()),
+                    Ok(Settlement::Settled)
+                );
+            }
+        });
+        assert!(
+            capture.messages().is_empty(),
+            "a repeat displaces nothing: {:?}",
+            capture.messages()
+        );
+        assert_eq!(
+            ledgers.unregistrable_record(Some(&refused)),
+            Some(refusal_record())
+        );
+    }
+
+    /// Two facts about one pool arrive from many seats at once. Each fact
+    /// settles in ONE store acquisition, so every answer is a real transition of
+    /// one standing: the first fact settles, later ones repeat or displace, and
+    /// the key never holds two answers.
+    #[test]
+    fn concurrent_fact_transitions_leave_one_coherent_standing() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Fact {
+            Verification,
+            Capability,
+        }
+
+        let ledgers = RegistrationLedgerHandle::new();
+        let pool = pool_key(0x41);
+        let seats = 8;
+        let barrier = Arc::new(Barrier::new(seats));
+        let mut threads = Vec::new();
+        for seat in 0..seats {
+            let ledgers = ledgers.clone();
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                let verification = || ledgers.record_completed_verification(pool);
+                let capability = || ledgers.record_capability_refusal(pool, capability_record());
+                barrier.wait();
+                if seat % 2 == 0 {
+                    [
+                        (Fact::Verification, verification()),
+                        (Fact::Capability, capability()),
+                    ]
+                } else {
+                    [
+                        (Fact::Capability, capability()),
+                        (Fact::Verification, verification()),
+                    ]
+                }
+            }));
+        }
+        let applied: Vec<(Fact, Settlement<PoolStanding>)> = threads
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap())
+            .collect();
+
+        assert_eq!(applied.len(), seats * 2);
+        assert_eq!(
+            applied
+                .iter()
+                .filter(|(_, settlement)| matches!(settlement, Settlement::Settled))
+                .count(),
+            1,
+            "exactly one fact found the key empty: {applied:?}"
+        );
+        for (fact, settlement) in &applied {
+            let Settlement::Displaced(displaced) = settlement else {
+                continue;
+            };
+            match fact {
+                Fact::Verification => assert!(
+                    matches!(displaced, PoolStanding::Unregistrable(_)),
+                    "a completion displaces a refusal, never a completion: {displaced:?}"
+                ),
+                Fact::Capability => assert_eq!(
+                    *displaced,
+                    PoolStanding::Verified,
+                    "a capability refusal displaces a verification, never a refusal"
+                ),
+            }
+        }
+        let standing = ledgers.pool_standing(&pool).unwrap();
+        let verified = ledgers.pool_verified(&pool);
+        assert_eq!(
+            verified,
+            matches!(standing, PoolStanding::Verified),
+            "the key holds one standing: {standing:?}"
+        );
+        assert_eq!(
+            ledgers.unregistrable_record(Some(&pool)).is_some(),
+            !verified
+        );
+    }
 }
 
-/// A pool identity holds ONE settled answer: the completed verify fact and a
-/// stable refusal are contradictory answers, so the second is refused as a
-/// typed conflict instead of overwriting the first.
+/// A deny arriving on a registered signature answers the dup fast-path and is
+/// never settled by the gate.
 #[test]
-fn a_pool_identity_holds_one_standing() {
-    let mut ledger = RegistrationLedger::new();
-    let key = PreBuildIdentity::Address(alloy::primitives::Address::from([0x02u8; 20]));
-    let refusal = UnregistrableRecord {
-        outcome: RegistrationOutcome::BuildV3Refused,
-        counts_as_skip: true,
-    };
-
-    assert!(ledger.pool_standing(&key).is_none());
+fn the_gate_answers_a_registered_signature_before_its_policy_verdict() {
+    let ledger = RegistrationLedgerHandle::new();
+    let registered = vec![(7u64, true)];
     assert_eq!(
-        ledger.memoize_verified_pool(key),
-        Ok(StandingDisposition::Settled)
+        ledger.record_completed_registration(&registered),
+        Settlement::Settled
     );
     assert_eq!(
-        ledger.memoize_verified_pool(key),
-        Ok(StandingDisposition::AlreadySettled),
-        "a repeated verified settle is idempotent"
-    );
-
-    // The settled verify fact refuses the refusal, and nothing changes.
-    assert_eq!(
-        ledger.memoize_unregistrable(key, RegistrationOutcome::BuildV3Refused, true),
-        Err(Box::new(PoolStandingConflict {
-            key,
-            settled: PoolStanding::Verified,
-            attempted: PoolStanding::Unregistrable(refusal.clone()),
-        })),
-        "a verified pool refuses an unregistrable standing"
-    );
-    assert_eq!(
-        ledger.pool_standing(&key),
-        Some(&PoolStanding::Verified),
-        "a conflict leaves the settled standing in force"
-    );
-    assert!(ledger.pool_verified(&key));
-    assert_eq!(ledger.unregistrable_record(Some(&key)), None);
-    assert_eq!(ledger.verified_pool_count(), 1);
-
-    // A refusal settles first under the same rule, and a repeated refusal keeps
-    // the FIRST record.
-    let refused = PreBuildIdentity::Address(alloy::primitives::Address::from([0x03u8; 20]));
-    assert_eq!(
-        ledger.memoize_unregistrable(refused, RegistrationOutcome::BuildV3Refused, true),
-        Ok(StandingDisposition::Settled)
-    );
-    assert_eq!(
-        ledger.memoize_unregistrable(refused, RegistrationOutcome::V4HookRejected, false),
-        Ok(StandingDisposition::AlreadySettled),
-        "a second refusal is idempotent"
-    );
-    assert_eq!(ledger.unregistrable_record(Some(&refused)), Some(&refusal));
-    assert_eq!(
-        ledger.memoize_verified_pool(refused),
-        Err(Box::new(PoolStandingConflict {
-            key: refused,
-            settled: PoolStanding::Unregistrable(refusal.clone()),
-            attempted: PoolStanding::Verified,
-        })),
-        "a settled refusal refuses the verify fact"
-    );
-    assert!(!ledger.pool_verified(&refused));
-    assert_eq!(ledger.verified_pool_count(), 1);
-
-    // Only evidence retracts it: the completed lifecycle's proof that the pool
-    // registered answers the standing it displaced.
-    assert_eq!(
-        ledger.supersede_pool(refused, PoolStanding::Verified),
-        Some(PoolStanding::Unregistrable(refusal))
-    );
-    assert!(ledger.pool_verified(&refused));
-    assert_eq!(ledger.unregistrable_record(Some(&refused)), None);
-    assert_eq!(ledger.verified_pool_count(), 2);
-}
-
-/// A hop signature holds ONE settled answer: the gate answers the standing
-/// already in force, and a direct cross-kind settle is a typed conflict.
-#[test]
-fn a_hop_signature_holds_one_standing() {
-    let mut ledger = RegistrationLedger::new();
-    let registered_first = vec![(7u64, true)];
-
-    assert!(ledger.path_standing(&registered_first).is_none());
-    assert_eq!(
-        ledger.memoize_registered_path(registered_first.clone()),
-        Ok(StandingDisposition::Settled)
-    );
-    assert_eq!(
-        ledger.memoize_registered_path(registered_first.clone()),
-        Ok(StandingDisposition::AlreadySettled),
-        "a repeated registration settle is idempotent"
-    );
-
-    // A deny arriving on a registered signature answers the dup fast-path and
-    // is never settled by the gate.
-    assert_eq!(
-        ledger.admit_path_with_policy(&[7], None, Some(&[true]), PolicyVerdict::Denied),
+        ledger.admit_path(&[7], None, Some(&[true]), PolicyVerdict::Denied),
         PathAdmission::AlreadyRegistered,
         "a registered signature is never also rejected"
     );
-    assert!(!ledger.path_rejected(&registered_first));
     assert_eq!(
-        ledger.path_standing(&registered_first),
+        ledger.path_standing(&registered),
         Some(PathStanding::Registered)
-    );
-    assert_eq!(
-        ledger.memoize_rejected_path(registered_first.clone()),
-        Err(Box::new(PathStandingConflict {
-            hop_sig: registered_first.clone(),
-            settled: PathStanding::Registered,
-            attempted: PathStanding::Rejected,
-        })),
-        "a direct deny settle on a registered signature is a typed conflict"
-    );
-
-    // A deny settles first, and the engine's registry outranks it: the
-    // registration settle conflicts until the caller retracts the deny.
-    let rejected_first = vec![(8u64, false)];
-    assert_eq!(
-        ledger.memoize_rejected_path(rejected_first.clone()),
-        Ok(StandingDisposition::Settled)
-    );
-    assert_eq!(
-        ledger.admit_path_with_policy(&[8], None, Some(&[false]), PolicyVerdict::Admitted),
-        PathAdmission::RejectedPathMemo
-    );
-    assert_eq!(
-        ledger.memoize_registered_path(rejected_first.clone()),
-        Err(Box::new(PathStandingConflict {
-            hop_sig: rejected_first.clone(),
-            settled: PathStanding::Rejected,
-            attempted: PathStanding::Registered,
-        }))
-    );
-    assert_eq!(
-        ledger.supersede_path(rejected_first.clone(), PathStanding::Registered),
-        Some(PathStanding::Rejected)
-    );
-    assert!(ledger.path_registered(&rejected_first));
-    assert_eq!(
-        ledger.admit_path_with_policy(&[8], None, Some(&[false]), PolicyVerdict::Admitted),
-        PathAdmission::AlreadyRegistered,
-        "the retracted deny is the dup fast-path's signature now"
     );
 }
 
@@ -3722,11 +4079,11 @@ fn the_ledger_handle_shares_one_store() {
     let key = PreBuildIdentity::Address(alloy::primitives::Address::from([0x04u8; 20]));
 
     assert_eq!(
-        same_store.with(|ledger| ledger.memoize_verified_pool(key)),
-        Ok(StandingDisposition::Settled)
+        same_store.record_completed_verification(key),
+        Settlement::Settled
     );
-    assert!(handle.with(|ledger| ledger.pool_verified(&key)));
-    assert_eq!(handle.with(|ledger| ledger.verified_pool_count()), 1);
+    assert!(handle.pool_verified(&key));
+    assert_eq!(handle.verified_pool_count(), 1);
 }
 
 // ── The fold reports the registration-skip fact ────────────────────────────

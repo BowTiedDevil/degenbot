@@ -397,9 +397,13 @@ The core's owner of the registration memo: the hop-identity key, the typed
 stable-vs-transient build refusal, the bounded outcome vocabulary behind the metric
 tags, and the **Refusal vocabulary** (ADR-077). Its one outcome fold is also the one
 place a unit's outcome is classified and its registration-skip census fact reported —
-one act, so no driver sends a reason string back for the core to classify again. The
-cockpit consumes it through a thin adapter — outcomes and tags are minted from the
-core's exported lists, never re-owned.
+one act, so no driver sends a reason string back for the core to classify again. Pool
+and path standings are settled only as named registration facts (ADR-113): the fact
+determines whether a conflicting standing is displaced, retained, or a loud invariant
+failure, each fact settles in one store acquisition, and the mutable standing store is
+private to the ledger. A displaced standing is reported by the fact that displaced it,
+after the store's lock is released. The cockpit consumes it through a thin adapter —
+outcomes and tags are minted from the core's exported lists, never re-owned.
 _Avoid_: "skip gate", "class-name refusal set"; a Python-side outcome type that mirrors
 the core's; a driver-supplied reason string re-classified at the core; a skip label
 derived outside the ledger.
