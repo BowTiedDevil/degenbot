@@ -100,11 +100,6 @@ class EngineRegistry:
             raise ValueError(msg)
         else:
             self.engine = ArbitrageEngine(py_bot=bot._py_bot)  # ruff:ignore[private-member-access]
-        # The Python `PathInfo` relay is retired. `register_path`
-        # returns the Rust `path_id`; the batch executor's enqueue path
-        # resolves the seam's `PathInfo` from that `path_id` via
-        # `PyArbitrageEngine.path_info_for_core`. The `[profit]` hop-detail
-        # render reads `outcome.path_infos` (Rust→Py), not a stored Python copy.
         # ADR-006 D4: a pluggable path-composition predicate enforces
         # deployment policy (token denylist/allowlist, hop-count bounds,
         # min-liquidity, duplicate-pool guard) BEFORE hop building + engine
@@ -112,14 +107,14 @@ class EngineRegistry:
         # (HookedPoolRejectedError / DynamicFeePoolRejectedError). Default:
         # NoOpPathPredicate (accept all).
         self.path_predicate: PathCompositionPredicate = path_predicate or NoOpPathPredicate()
-        # T1 (ADR-006 D4 + two-step verify prep): the snapshot seed block,
-        # read back from the shared `BotState` in start() for the per-pool
-        # two-step verify (T6) to pass to the verify closures — NOT wired into
-        # the orphaned engine.set_verify_*_block setters (deleted in T5).
-        # `None` on a cold start (no DB seed) — T6 guards accordingly.
-        # (The registry carries no `_verify_backfill_block`: the post-drain pin
-        # carries its OWN block, captured atomically with the drain, so step-2
-        # takes no `block` argument from the registry.)
+        # The snapshot seed block `S`, read back from the shared `BotState` in
+        # start(): the per-pool two-step verify's step 1 passes it to the verify
+        # closures, and `None` on a cold start (no DB seed) is the case those
+        # closures guard. Verify block pins reach the engine through that seed,
+        # never through engine setters. (The registry carries no
+        # `_verify_backfill_block`: the post-drain pin carries its OWN block,
+        # captured atomically with the drain, so step-2 takes no `block` argument
+        # from the registry.)
         self._verify_snapshot_block: int | None = None
 
     def start(
@@ -163,14 +158,13 @@ class EngineRegistry:
 
         """
         # The snapshot seed block `S` is recorded on the shared `BotState` by
-        # `Bot.load_snapshot_from_db` at construction (the DB path) or is
-        # `None` on a cold start; the injected-snapshot setter seam is retired.
-        # Read it back here so the per-pool step-1 verify seed and the core
-        # auto-backfill inside the consumer's `resume` (which closes the
-        # snapshot→WS gap) both see it. `S` is already on `BotState` before
-        # `connect` on the DB path, so the driver-owned backfill anchors on it
-        # (the pump phase is `subscribed` there; no phase depends on the
-        # snapshot).
+        # `Bot.load_snapshot_from_db` at construction (the DB path) and is
+        # `None` on a cold start. Read it back here so the per-pool step-1
+        # verify seed and the core auto-backfill inside the consumer's
+        # `resume` (which closes the snapshot→WS gap) both see it. `S` is
+        # already on `BotState` before `connect` on the DB path, so the
+        # driver-owned backfill anchors on it (the pump phase is `subscribed`
+        # there; no phase depends on the snapshot).
         snapshot_block = self.engine.snapshot_seed_block
         self._verify_snapshot_block = snapshot_block
 
@@ -309,11 +303,10 @@ class EngineRegistry:
     def pool_id(self, pool: UniswapV2Pool | AerodromeV2Pool | UniswapV3Pool | UniswapV4Pool) -> int:
         """Resolve the engine ``pool_id`` of a pool from its canonical identity.
 
-        The read the retired per-family key maps used to serve, now asked of
-        the shared ``BotState``: a family tag plus the pool's own address for
-        the address-keyed families, and the ``(PoolManager, pool_id)`` pair
-        for V4. Identity is the key, so a pool object and the core can never
-        disagree about which id a hop means.
+        The read is asked of the shared ``BotState``: a family tag plus the
+        pool's own address for the address-keyed families, and the
+        ``(PoolManager, pool_id)`` pair for V4. Identity is the key, so a pool
+        object and the core can never disagree about which id a hop means.
 
         Returns:
             The pool's engine ``pool_id``.
@@ -394,11 +387,10 @@ class EngineRegistry:
         ``(PoolManager, pool_id)`` pair) and dispatched as a
         ``(key, zero_for_one)`` tuple to the engine's
         ``register_and_solve_path`` (eager solve — the path is immediately
-        included in the next result batch). The Python ``PathInfo``
-        relay is retired — the batch executor's enqueue path resolves the
-        seam's ``PathInfo`` from the returned ``path_id`` via
-        ``PyArbitrageEngine.path_info_for_core`` (no Python hop build, no
-        stored copy).
+        included in the next result batch). The batch executor's enqueue path
+        resolves the seam's ``PathInfo`` from the returned ``path_id`` via
+        ``PyArbitrageEngine.path_info_for_core``, and the ``[profit]`` hop-detail
+        render reads ``outcome.path_infos`` (Rust→Py, no stored Python copy).
 
         A hop whose pool is not registered in the shared ``BotState`` is
         refused by :meth:`pool_id` with a ``ValueError`` before the engine is

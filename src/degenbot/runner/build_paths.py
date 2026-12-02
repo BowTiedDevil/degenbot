@@ -1,9 +1,10 @@
 """Path discovery + registration for the settlement-arbitrage ``BotRunner``.
 
 The ENGINE owns the crawl: discovery, the windowed submission, the per-unit
-pipeline (memo → build → eligibility → verify → register), the fold, and the
-stage profile all live in ``degenbot_bot::arb_engine::crawl``. This module is the
-driver shell around it:
+pipeline (memo → build → eligibility → verify → register), and the stage profile
+are the crawl's, reached through its crate-root door (``degenbot_bot::crawl``);
+the unit-sequence contract and the fold identities it folds through are
+``bot_core::registration_ledger``'s. This module is the driver shell around it:
 
 - :class:`ConstructionContext` is the boot assembly: it resolves the construction
   route, and the engine holds the ``Arc<Bot>``;
@@ -11,8 +12,7 @@ driver shell around it:
   filter, retry policy, policy data), begins the engine crawl, and consumes the
   receipt stream for the progress cadence and the observation policy;
 - the RENDER is the engine's: ``CrawlSession.progress_line()`` and
-  ``CrawlSession.stage_profile_lines()`` are the core's own fold, byte for byte
-  the block this module used to fold and print.
+  ``CrawlSession.stage_profile_lines()`` report the core's own fold.
 
 The session is kept on :class:`ConstructionContext` for the process's life, so
 the operator surface (``enqueue_path`` / ``trigger_discovery``) keeps working
