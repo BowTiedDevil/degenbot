@@ -40,7 +40,7 @@ pub enum Role {
 #[derive(Debug, Parser)]
 #[command(
     name = "concurrent_soak",
-    about = "The concurrent continuous-sync acceptance soak (M2.6c).",
+    about = "The concurrent continuous-sync acceptance soak.",
     long_about = "Drives the REAL continuous Aave runner and the real run_frame work-admission path concurrently over a production capture's copy, injects the seeded fault schedule through the runner's observation and provider adapters, and renders one verdict table. Never a gate: on-demand only.",
     disable_help_subcommand = true
 )]

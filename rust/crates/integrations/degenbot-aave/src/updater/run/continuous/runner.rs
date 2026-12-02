@@ -138,8 +138,8 @@ pub struct ContinuousSyncReport {
     pub chain_id: i64,
     /// The `aave_v3_markets.id` the run projected.
     pub market_id: i64,
-    /// The branch position the foreground phase started from; `None` when the
-    /// run never held one (an abandoned cold-boot catch-up).
+    /// The branch position the run started from; `None` when it held none (a
+    /// cold-boot catch-up's first commits).
     pub from_block: Option<u64>,
     /// The branch position it stopped at.
     pub to_block: Option<u64>,
@@ -506,6 +506,7 @@ async fn catch_up_to_baseline<'db>(
     spec: &ContinuousSyncSpec,
     started: &Instant,
 ) -> Result<ContinuousSyncReport, ContinuousSyncError> {
+    let start = writer.cursor().height();
     let tally = Arc::new(CatchUpTally {
         committed: AtomicUsize::new(0),
         events: AtomicUsize::new(0),
@@ -545,7 +546,7 @@ async fn catch_up_to_baseline<'db>(
                 return Ok(ContinuousSyncReport {
                     chain_id,
                     market_id,
-                    from_block: committed,
+                    from_block: start,
                     to_block: committed,
                     chunks_committed: tally.blocks(),
                     total_events_applied: tally.events(),

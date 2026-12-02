@@ -515,7 +515,6 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
             start: number,
             end: number,
             terminal,
-            run_terminal: terminal,
             fence_terminal: true,
             is_final: false,
             verify: self.verify,

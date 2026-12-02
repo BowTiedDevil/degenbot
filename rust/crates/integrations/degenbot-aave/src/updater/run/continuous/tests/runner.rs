@@ -246,16 +246,30 @@ impl ObservationProvider for FactsSource {
 #[derive(Default)]
 struct Recorder {
     transitions: Mutex<Vec<ContinuousTransition>>,
+    /// The cancel flag this sink sets when a chunk first commits: the one way a
+    /// test stops a catch-up BETWEEN its chunks.
+    cancel_on_first_commit: Option<Arc<AtomicBool>>,
 }
 
 impl Recorder {
+    fn cancelling_on_first_commit(cancel: &Arc<AtomicBool>) -> Self {
+        Self {
+            transitions: Mutex::new(Vec::new()),
+            cancel_on_first_commit: Some(Arc::clone(cancel)),
+        }
+    }
+
     fn transitions(&self) -> Vec<ContinuousTransition> {
         self.transitions.lock().unwrap().clone()
     }
 }
 
 impl ProgressSink for Recorder {
-    fn report_chunk(&self, _progress: &AaveChunkProgress) {}
+    fn report_chunk(&self, progress: &AaveChunkProgress) {
+        if let (Some(cancel), true) = (&self.cancel_on_first_commit, progress.committed) {
+            cancel.store(true, Ordering::Release);
+        }
+    }
 
     fn report_transition(&self, transition: &ContinuousTransition) {
         self.transitions.lock().unwrap().push(*transition);
@@ -863,6 +877,44 @@ fn a_cancel_during_catch_up_records_one_disposition() {
     .expect("a cancelled catch-up stops clean");
 
     assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_terminal_and_released(&fixture, StopReason::AdministrativeStop, Lifecycle::Stopped);
+}
+
+/// A catch-up cancelled between two of its chunks states the branch position it
+/// started from and the position it stopped at — never one position twice.
+#[test]
+fn a_cancelled_catch_up_reports_the_branch_it_started_from_and_the_one_it_stopped_at() {
+    let fixture = Fixture::with_head(BASE + 6, BASE + 6);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let recorder = Arc::new(Recorder::cancelling_on_first_commit(&cancel));
+    let observations = Arc::new(ScriptedObservation::new(&fixture, vec![Step::live()]));
+    let report = run(
+        &fixture,
+        spec(
+            &fixture,
+            observations,
+            &cancel,
+            &recorder,
+            Duration::from_millis(2),
+        ),
+    )
+    .expect("a cancelled catch-up stops clean");
+
+    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(
+        report.chunks_committed, 1,
+        "the first catch-up chunk commits before the cancel lands"
+    );
+    assert_eq!(
+        report.from_block,
+        Some(BASE),
+        "the branch position the catch-up started from"
+    );
+    assert_eq!(
+        report.to_block,
+        Some(BASE + 2),
+        "the committed chunk end it stopped at"
+    );
     assert_terminal_and_released(&fixture, StopReason::AdministrativeStop, Lifecycle::Stopped);
 }
 

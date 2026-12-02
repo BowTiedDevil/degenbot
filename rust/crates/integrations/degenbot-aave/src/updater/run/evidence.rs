@@ -101,7 +101,7 @@ pub enum EvidenceAcquisitionError {
 /// its operations need one, to its call trace.
 ///
 /// The blocks are resolved first (one header read per distinct candidate block;
-/// the run's already-resolved terminal anchor is reused for its own height), then
+/// the chunk's already-resolved terminal anchor is reused for its own height), then
 /// each group in filtered order acquires its receipt and — only for a
 /// `TraceBacked` requirement — its trace, and binds them through
 /// `bind_transaction_evidence`.
@@ -116,11 +116,10 @@ pub enum EvidenceAcquisitionError {
 #[hotpath::measure(label = "aave.evidence")]
 pub(super) async fn bind_chunk_evidence<'a>(
     provider: &AlloyProvider,
-    chain_id: u64,
     terminal: ChainAnchor,
     tx_groups: Vec<TxGroup<'a>>,
 ) -> Result<Vec<CandidateTransaction<'a>>, EvidenceAcquisitionError> {
-    let anchors = candidate_block_anchors(provider, chain_id, terminal, &tx_groups).await?;
+    let anchors = candidate_block_anchors(provider, terminal, &tx_groups).await?;
     let mut candidates = Vec::with_capacity(tx_groups.len());
     for group in tx_groups {
         // The block map is keyed by every group's own height, so the lookup states
@@ -146,15 +145,15 @@ pub(super) async fn bind_chunk_evidence<'a>(
 
 /// The exact anchor of every block a candidate transaction was emitted in.
 ///
-/// One header read per distinct height, plus the run's terminal anchor for its
-/// own height (the run already resolved it, and a second read of one block states
-/// nothing new).
+/// One header read per distinct height, except the chunk's terminal height: the
+/// chunk already resolved that anchor, and a second read of one block states
+/// nothing new.
 async fn candidate_block_anchors(
     provider: &AlloyProvider,
-    chain_id: u64,
     terminal: ChainAnchor,
     tx_groups: &[TxGroup<'_>],
 ) -> Result<BTreeMap<u64, ChainAnchor>, EvidenceAcquisitionError> {
+    let chain_id = terminal.chain_id();
     let mut numbers: Vec<u64> = tx_groups.iter().map(|group| group.block_number).collect();
     numbers.sort_unstable();
     numbers.dedup();

@@ -337,14 +337,10 @@ pub(super) struct ChunkStage<'a> {
     /// The chunk's terminal block, inclusive: the range end the commit advances
     /// to, never a last-event position.
     pub(super) end: u64,
-    /// The exact anchor of [`Self::end`].
+    /// The exact anchor of [`Self::end`]: the range end the commit advances to,
+    /// the evidence fence, and the one height the candidate binder reads no header
+    /// for.
     pub(super) terminal: ChainAnchor,
-    /// The anchor the candidate evidence binder reuses for its own height: the
-    /// run's already-resolved terminal anchor, so a candidate transaction at that
-    /// height costs no header read. It states the same block as
-    /// [`Self::terminal`] on the final chunk, and a different one on every earlier
-    /// chunk — which is why the two travel separately.
-    pub(super) run_terminal: ChainAnchor,
     /// Whether this chunk's terminal-height evidence is fenced by
     /// [`Self::terminal`]. A chunk's terminal anchor is the cursor it commits, so
     /// every chunk is fenced, not only the run's last one.
@@ -387,7 +383,6 @@ impl ChunkStage<'_> {
         let start = self.start;
         let end = self.end;
         let terminal = self.terminal;
-        let run_terminal = self.run_terminal;
         let (logs, fetch_time, endpoints_dirty) = self.fetch_logs().await?;
         let pool_address = self.spec.pool_address;
         let tx_groups = group_logs_by_tx(&logs)?;
@@ -406,14 +401,9 @@ impl ChunkStage<'_> {
         let evidence_rt_start = degenbot_rpc::provider::rpc_round_trips();
         let candidates = {
             let _evidence_guard = evidence_span.enter();
-            super::evidence::bind_chunk_evidence(
-                provider,
-                terminal.chain_id(),
-                run_terminal,
-                tx_groups,
-            )
-            .await
-            .map_err(|error| RunError::Evidence(Box::new(error)))?
+            super::evidence::bind_chunk_evidence(provider, terminal, tx_groups)
+                .await
+                .map_err(|error| RunError::Evidence(Box::new(error)))?
         };
         evidence_span.record(
             "candidates.n",

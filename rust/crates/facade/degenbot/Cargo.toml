@@ -123,7 +123,7 @@ sql-ledger = ["degenbot-db/sql-ledger"]
 # only consumer — no production build carries a synthetic-market door — and the
 # passthrough implies `degenbot-db/sql-ledger`, which the bench needs anyway.
 fixture-seed = ["degenbot-aave/fixture-seed"]
-# The concurrent continuous-sync acceptance soak (M2.6c): the composition-root
+# The concurrent continuous-sync acceptance soak: the composition-root
 # driver beside the REAL continuous engine and the strategy plane's own soak
 # frame seam, over a production capture's copy. On-demand only — no default
 # lane, gate, or shipped build enables it.

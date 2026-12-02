@@ -319,7 +319,7 @@ ambiguous cursor stays for the administrative reset. `exchange list` reads throu
 `PoolChainReadSession::exchange_by_name` under one chain-only scope per chain, and the cassette
 recorder's seeded-exchange lookup takes the same session. Every statement the retired doors ran is
 still run, in the same order, by the same `_on_conn` bodies — only the per-operation
-`BEGIN DEFERRED`/`COMMIT` pairs collapse into the one transaction each action owns — so the
+`BEGIN`/`COMMIT` pairs collapse into the one transaction each action owns — so the
 functional surface is unchanged: command outputs, the missing/inactive answers, the
 `CursorResetRequired` activation refusal, the exit-code mapping, and every cassette,
 statement-ledger, DB-dump, delta-stream, registry, and fence byte. The registration and activation
@@ -344,10 +344,11 @@ committed historical fixtures (their absent run records and identity floors, and
 seeds' chunk-stamped markers) is pre-existing and unchanged by this migration. The committed
 fixture files were left byte for byte as they were.
 
-Continuous sync is the only part of this record outside milestone one: D5 (exact one-block
+Continuous sync was the only part of this record outside milestone one: D5 (exact one-block
 progress with bounded evidence), D6 (recovery evidence bounded by the finalized watermark), the
-D9 replay clause, and the continuous arms of D8 are **M2** work. `degenbot aave sync` does not
-exist.
+D9 replay clause, and the continuous arms of D8 were **M2** work. Milestone two is complete —
+`degenbot aave sync` drives one foreground run through the reusable `ContinuousSyncRunner`, and
+`docs/updater-durability-acceptance.md` carries its evidence.
 
 ## Context
 

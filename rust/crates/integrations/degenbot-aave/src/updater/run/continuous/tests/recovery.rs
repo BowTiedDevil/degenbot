@@ -1,6 +1,6 @@
 #![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-//! Acceptance for runtime reorg detection and recovery (M2.5b): the branch
+//! Acceptance for runtime reorg detection and recovery: the branch
 //! proof each observation round takes, the canonical-header walk that finds the
 //! common ancestor, the one fenced recovery transaction, and the ordinary block
 //! path that continues on the replacement branch.

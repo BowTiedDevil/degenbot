@@ -924,8 +924,8 @@ pub enum AaveReport {
         chain_id: i64,
         market_id: i64,
         market_name: String,
-        /// The branch position the foreground phase started from; `None` when
-        /// the run never held one (an abandoned cold-boot catch-up).
+        /// The branch position the run started from; `None` when it held none (a
+        /// cold-boot catch-up's first commits).
         from_block: Option<u64>,
         /// The branch position it stopped at.
         to_block: Option<u64>,

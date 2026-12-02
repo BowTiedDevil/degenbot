@@ -659,7 +659,7 @@ test-fork: dev
 aave-soak *args: dev
     bash scripts/aave_reset_sync.sh "$@"
 
-# The concurrent continuous-sync acceptance soak (M2.6c) — ON DEMAND only,
+# The concurrent continuous-sync acceptance soak — ON DEMAND only,
 # never in `test`, pre-push, or CI: it copies a production capture's state and
 # drives the REAL continuous runner (`ContinuousSyncRunner`, the same one
 # `aave sync` drives) and the real `run_frame` work-admission path CONCURRENTLY

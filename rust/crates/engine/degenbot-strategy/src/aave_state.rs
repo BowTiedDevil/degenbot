@@ -361,10 +361,13 @@ impl PinnedScope {
 /// The pin admitted work holds: the chain anchor plus one admitted snapshot
 /// per declared scope.
 ///
-/// This value is the ONLY state an admitted work unit may work against. It
-/// carries no read door and no refresh: work that finishes late finishes on
+/// The pin states the position and the per-scope status the admission judged,
+/// and carries no read door and no refresh: work that finishes late finishes on
 /// this pin rather than re-reading current state under whatever policy is
-/// convenient then.
+/// convenient then. It is not a substitute for a current-state read — an
+/// admitted frame holds no position observation by virtue of this pin, and a
+/// current position read independently requires its own `RequireCurrent`
+/// observation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinnedAaveState {
     anchor: PinnedAnchor,

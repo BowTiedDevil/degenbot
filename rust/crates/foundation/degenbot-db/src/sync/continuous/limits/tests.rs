@@ -1,6 +1,6 @@
-//! Acceptance for the typed evidence policy (ADR-111 D6): the prototype
-//! defaults, the refusal of a zero bound, and the inclusive boundaries both caps
-//! are judged against.
+//! Acceptance for the typed evidence policy (ADR-111 D6): the defaults, the
+//! refusal of a zero bound, and the inclusive boundaries both caps are judged
+//! against.
 
 #![expect(clippy::unwrap_used)]
 
@@ -10,7 +10,7 @@ use super::{
 };
 
 #[test]
-fn the_prototype_defaults_are_256_unfinalized_blocks_and_256_mib() {
+fn the_defaults_are_256_unfinalized_blocks_and_256_mib() {
     assert_eq!(DEFAULT_MAX_UNFINALIZED_BLOCKS, 256);
     assert_eq!(DEFAULT_MAX_EVIDENCE_BYTES, 256 * 1024 * 1024);
     assert_eq!(

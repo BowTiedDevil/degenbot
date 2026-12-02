@@ -1,4 +1,4 @@
-//! The concurrent soak's frame seam (M2.6c).
+//! The concurrent soak's frame seam.
 //!
 //! The one harness door onto the REAL `run_frame` work-admission path: a
 //! gated Aave-declared context, a pool-only context, one frame value, and one

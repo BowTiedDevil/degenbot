@@ -19,7 +19,7 @@ use super::{CanonicalDelta, GenerationActivation, GenerationRef};
 /// alters what [`CanonicalDelta::encode`] emits advances this tag, so a reader
 /// can tell two encodings apart without guessing (ADR-105 D7).
 ///
-/// v2 is the identity-evidence cut-over (card LPRXIO, ADR-111 D12): the same
+/// v2 is the identity-evidence cut-over (ADR-111 D12): the same
 /// text, now over non-reusable surrogate identities whose creations the frame
 /// carries. A v1 subject names an id a deletion and a recreation could have
 /// made ambiguous, so a v1 row is refused at decode — never replayed under

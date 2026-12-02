@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The concurrent-soak recipe's orchestration (M2.6c).
+# The concurrent-soak recipe's orchestration.
 #
 # The soak binary reads NO environment: its capture is argv. This script is the
 # one place that resolves a default, so the recipe stays one command and no

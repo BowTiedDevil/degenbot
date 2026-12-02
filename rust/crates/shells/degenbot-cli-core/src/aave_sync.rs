@@ -288,8 +288,7 @@ mod tests {
             args(2, 10_000, 32)
                 .validate()
                 .expect("the width flags are all nonzero"),
-            EvidenceLimits::new(256, 256 * 1024 * 1024)
-                .expect("the prototype policy states two nonzero bounds"),
+            EvidenceLimits::new(256, 256 * 1024 * 1024).expect("both stated bounds are nonzero"),
             "the width flags state the run's typed evidence policy"
         );
         for (args, flag) in [

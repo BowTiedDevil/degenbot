@@ -33,11 +33,12 @@ use degenbot_db::{DbError, DegenbotDb};
 
 use crate::analysis;
 
-/// The decision-facing position reader settlement and backrun work admits
+/// The decision-facing position reader a position-acting consumer admits
 /// through: every read is a `RequireCurrent` read of the market's Aave state
 /// (ADR-112 D7 activation), judged against a FRESH chain observation this
 /// observer acquires at the read — outside the transaction, like every
-/// acquisition.
+/// acquisition. The observation is the read's own: a work admission's pin states
+/// the anchor and status that admission judged, and never stands in for it.
 ///
 /// This is the composition the strategy session's boot installs. Exploratory
 /// position show and offline analysis keep the `Observe` reader beside it

@@ -154,13 +154,23 @@ phases stay separate — the candidate/reserve-fact RPC, the seed's window, reso
 touched rows' window, the touched chain read, the full rows' window, the full chain read — so no
 transaction or connection guard crosses an `.await` and an empty chunk opens no window. The
 committed statement order is phase-equivalent: the corpus ledgers gain exactly one window's
-`BEGIN DEFERRED`, cursor preflight, registry preflight, and `COMMIT` per chunk, while the delta
+`BEGIN IMMEDIATE`, cursor preflight, registry preflight, and `COMMIT` per chunk, while the delta
 streams and canonical dumps are byte-identical. `compile_fail` doctests pin the four doors that do
 not exist: minting the preparation, borrowing the connection out of it, rolling its transaction
 back, and moving the cursor. Fixture support stays gated and inventoried: the preparation doors'
 `Connection` implementation compiles only under `sql-ledger`, and the one whole-market identity
 loader a unit fixture needs (`ChunkSubstrate::load_all_identity_families`) stays a
 `#[cfg(test)]` raw read beside it.
+
+Every write window here reads before it writes, so it is opened with the lock it will need: a
+`BEGIN IMMEDIATE` transaction takes the database write lock at `BEGIN`, while a deferred one
+takes its read snapshot first and only then asks to upgrade. When another writer has committed in
+between, SQLite refuses that upgrade with `SQLITE_BUSY_SNAPSHOT`; when a competing writer holds the
+lock it refuses with `SQLITE_BUSY` outright, because waiting would hold the read lock that writer
+needs, and neither refusal consults `busy_timeout`. The two writers need not share a scope: markets
+are unrelated rows in one database file, so two independent markets are exactly the pair that races.
+Read windows are the other side of the same intent and stay `DEFERRED`: the bot's held read takes
+one snapshot at startup and every read inside it sees that same cut, with no write lock taken.
 
 M1.8e typed the Aave market lifecycle. `degenbot_db::aave_lifecycle::AaveLifecycleWriter` is
 the capability: one private write connection plus the database's EXCLUSIVE maintenance hold for its
@@ -438,8 +448,8 @@ reporting an absent pair and an already-inactive row as themselves. `exchange li
 `PoolChainReadSession::exchange_by_name` inside it, so a chain's states come from one cut and the
 arm holds a read handle rather than a door. `record_updater_cassette`'s seeded-exchange lookup takes
 the same session. Every statement the retired doors ran is still run, in the same order, by the same
-`_on_conn` bodies — the composition only collapses the per-operation `BEGIN DEFERRED`/`COMMIT`
-pairs into the one transaction each action owns, and the two `_on_conn` helpers it composes are
+`_on_conn` bodies — the composition only collapses the per-operation `BEGIN`/`COMMIT` pairs into
+the one transaction each action owns, and the two `_on_conn` helpers it composes are
 `pub(crate)` rather than private. Command outputs, the missing/inactive answers, the
 `CursorResetRequired` activation refusal, the exit-code mapping, and the registration and exchange
 test suites are unchanged; no cassette, statement-ledger, DB-dump, or delta-stream byte moves
@@ -487,7 +497,9 @@ is acknowledged at its current version no longer blocks.
 
 The maintenance fence and the eligibility/status machinery are live decisions, not pending work:
 fencing exists today, `ContinuousResetRequired` is a reachable status today, and the console reads
-that status today. Only continuous sync is outstanding.
+that status today. Continuous sync landed with milestone two: `degenbot aave sync` drives one
+foreground run through the reusable `ContinuousSyncRunner`, over the same fence, eligibility, and
+status surfaces this record decides.
 
 ## Context
 

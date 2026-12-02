@@ -77,11 +77,13 @@ implementor · **(v)** console operator (`degenbot`).
   `upsert_pool_manager` stay the independent pre-registration and manager
   repair doors), and a fixture — in-memory or `sql-ledger` — seeds through
   `FixtureDb`.
-- **Milestone one is accepted (M1.8n):** the updater-durability and updater-aware-database
-  scope of ADR-111/ADR-112 is complete, every acceptance clause maps to named executable evidence in
+- **Milestones one and two are accepted:** the updater-durability and updater-aware-database
+  scope of ADR-111/ADR-112 is complete — forward-only backfill and finality-bounded continuous Aave
+  sync (`aave sync` over the reusable `ContinuousSyncRunner`, the typed startup classification and
+  its `StartingWriter::catch_up` transition, and the continuous recovery-evidence schema) — every
+  acceptance clause maps to named executable evidence in
   [updater-durability-acceptance](updater-durability-acceptance.md), and the gate ladder behind that
-  claim is recorded there. Milestone two (continuous Aave sync: `aave sync`,
-  `StartingWriter::catch_up`, recovery-evidence schema) is unimplemented.
+  claim is recorded there.
 - **The read-only updater status (M1.8q):** `degenbot_db::read_updater_status`
   is the whole-database status capability behind `degenbot database status`: every
   registered projection's authoritative cursor row, its current run record, and the
@@ -93,7 +95,7 @@ implementor · **(v)** console operator (`degenbot`).
 - The C5 probes run under `just check-consumer-probes` (also part of
   `just test`): the pools-path solve example, the Python FFI solve probe, and
   the console's offline `config show --resolved` task.
-- **The soak harness (M2.6c / ADR-051 D11):** `just concurrent-soak` is the
+- **The soak harness (ADR-051 D11):** `just concurrent-soak` is the
   one on-demand acceptance run over the real runner; `scripts/concurrent-soak.sh`
   owns the capture default (`DEGENBOT_SOAK_DATABASE` overrides it) and injects
   `--database` only when the forwarded arguments name none. The binary's argv

@@ -17,7 +17,7 @@ complexity: complex
 
 The Aave CLI provides commands for managing Aave V3 markets and updating position data. The main command `degenbot aave update` fetches blockchain events, processes them, and synchronizes the database with current user positions (collateral and debt). The argv vocabulary is Rust-owned (ADR-051) — see the [Rust CLI page](../rust-cli.md).
 
-Milestone-one updater durability is **accepted** (ADR-111/ADR-112): `aave update` runs the
+Milestones one and two of updater durability are **accepted** (ADR-111/ADR-112): `aave update` runs the
 forward-only backfill, a run that needs a reset exits `69` naming it, and `degenbot aave reset` is
 that run's declared clear — it writes the acknowledgement with the purge and the next `aave update`
 is admitted. Continuous Aave sync (`degenbot aave sync`) is the foreground console over the reusable
@@ -361,7 +361,7 @@ Emitted when the discount rate strategy for GHO vToken changes. The strategy cal
 3. **Another writer mid-run**: refuses with `AaveMarketMidUpdate`, naming the market and the held projection fence
 4. **No new blocks**: Logs message and skips chain if `start_block >= end_block`
 
-### Strategy admission runbook (M2.6b)
+### Strategy admission runbook
 
 A strategy declares the Aave market DB state it consumes through its facet's `aave_markets`
 config key (unset declares nothing — the pool-only path). A declared strategy refuses to start,

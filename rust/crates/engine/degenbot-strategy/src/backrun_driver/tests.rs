@@ -25,6 +25,50 @@ use super::driver_loop::{
 use super::node_capability::NodeCapability;
 use crate::frame_pipeline::{bid_submission_target, build_broadcast_relays};
 
+/// The `(decision, reason)` buckets the installed frame-decision port recorded.
+/// The substrate's port is process-global and installs once, so every assertion
+/// is a presence claim: frames from other tests in this binary may add entries.
+static FRAME_DECISIONS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+fn capture_frame_decision(decision: &str, reason: &str) {
+    FRAME_DECISIONS
+        .lock()
+        .expect("the frame-decision capture is never poisoned")
+        .push((decision.to_string(), reason.to_string()));
+}
+
+/// Install the frame-decision capture (once per process: a later call is the
+/// substrate's no-op, so every test that drives a frame calls it first).
+fn install_frame_decision_capture() {
+    degenbot_substrate::telemetry_port::register(Some(
+        degenbot_substrate::telemetry_port::PipelineInstruments {
+            set_quarantined_pools: |_| {},
+            observe_state_lock_wait: |_, _, _| {},
+            observe_state_lock_hold: |_, _, _| {},
+            count_log_received: || {},
+            observe_log_decode: |_| {},
+            count_log_decoded: || {},
+            count_log_undecoded: || {},
+            count_log_apply_missed: || {},
+            observe_state_apply: |_| {},
+            count_log_applied: || {},
+            count_backrun_frame: capture_frame_decision,
+        },
+    ));
+}
+
+/// The frame-decision buckets the capture has recorded.
+fn frame_decisions() -> Vec<(String, String)> {
+    FRAME_DECISIONS
+        .lock()
+        .expect("the frame-decision capture is never poisoned")
+        .clone()
+}
+
+fn counted(decision: &str, reason: ObserveReason) -> (String, String) {
+    (decision.to_string(), reason.as_str().to_string())
+}
+
 /// The strategy boot product owns one DB-backed registry, and every concrete
 /// ecosystem composition views those same facts. The fixture seeds the
 /// canonical USDC/WETH V2 connector plus a V3 connector, pinning the order --
@@ -2028,9 +2072,9 @@ async fn a_closed_backrun_clock_paces_without_advancing() {
     );
 }
 
-// ─────────── Aave work admission at the real seams (M2.6b) ───────────
+// ─────────── Aave work admission at the real seams ───────────
 
-/// The M2.6b activation where work actually crosses it: the driver boot's
+/// The activation where work actually crosses it: the driver boot's
 /// startup admission (`DriverHandle::start` over a facet that declares Aave
 /// market DB state through its `aave_markets` config key) and the frame's work
 /// admission (`run_frame`, which keeps the admitted pin and anchors the work
@@ -2352,6 +2396,7 @@ mod aave_admission {
     /// work-admission seam — before any pipeline stage reads state.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_gated_unhealthy_frame_ends_aave_work_refused_before_pipeline_state_reads() {
+        install_frame_decision_capture();
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("aave.db");
         create_new_database(&path).expect("fresh database");
@@ -2418,6 +2463,55 @@ mod aave_admission {
                 .iter()
                 .any(|event| event["kind"] == "frame" || event["kind"] == "stages"),
             "no pipeline stage ran or read state before the refusal: {events:?}"
+        );
+        let decisions = frame_decisions();
+        assert!(
+            decisions.contains(&counted("observe", ObserveReason::AaveWorkRefused)),
+            "the refusal is one frame-funnel bucket like every other exit: {decisions:?}"
+        );
+    }
+
+    /// A frame whose gas reads zero is a decode-stage reject, and it leaves
+    /// through the same frame funnel as every other exit: one counter bucket.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_zero_gas_frame_exits_through_the_frame_funnel() {
+        install_frame_decision_capture();
+        let provider = offline();
+        let (_trace_slot, trace) = traced("zero-gas").await;
+        let mut ev = frame(0x44);
+        ev.gas = 0;
+        let mut rt = MarketContext::new(
+            1,
+            None,
+            crate::strategy_kit::StrategyKit::resolve(
+                None,
+                None,
+                None,
+                None,
+                degenbot_substrate::pool_ingress::VerifyLevel::default(),
+                None,
+            ),
+            8,
+            4,
+        );
+        let outcome = Box::pin(drive_frame(&mut rt, &provider, 7, &ev, false)).await;
+
+        assert_eq!(
+            outcome,
+            FrameOutcome::Terminal(ObserveReason::MalformedTransaction),
+            "the zero-gas reject is the malformed-transaction class"
+        );
+        let events = frame_events(&trace, &ev);
+        assert!(
+            events
+                .iter()
+                .any(|event| event["kind"] == "malformed_transaction" && event["zero_gas"] == true),
+            "the reject states its own class and the measured gas: {events:?}"
+        );
+        let decisions = frame_decisions();
+        assert!(
+            decisions.contains(&counted("observe", ObserveReason::MalformedTransaction)),
+            "the reject is one frame-funnel bucket like every other exit: {decisions:?}"
         );
     }
 

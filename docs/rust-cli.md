@@ -15,11 +15,12 @@ complexity: standard
 
 # Rust CLI (the degenbot console)
 
-The `degenbot` console is a **Rust binary** (ADR-051). Milestone-one updater durability is
-**accepted** (ADR-111/ADR-112) and the exit-code table below is its supervisor contract; continuous
-updater sync (`aave sync`) is milestone-two work whose supervision loop is the reusable
-`ContinuousSyncRunner` (bounded observation rounds, evidence caps, reaper, and reorg recovery,
-M2.5b–c), while production-scale tuning (M2.6) is still ahead. Evidence map:
+The `degenbot` console is a **Rust binary** (ADR-051). Milestones one and two of updater durability
+are **accepted** (ADR-111/ADR-112) and the exit-code table below is their supervisor contract;
+continuous updater sync (`aave sync`) is live over the reusable `ContinuousSyncRunner` (bounded
+observation rounds, evidence caps, reaper, and reorg recovery), with committed market-scale recovery
+[measurements](updater-durability-measurements.md) and the concurrent acceptance soak
+(`just concurrent-soak`) as its evidence. Evidence map:
 [updater-durability-acceptance](updater-durability-acceptance.md).
 
 One argv declaration
@@ -185,7 +186,7 @@ noncanonical branch, and every relational row as it was, so the supervisor's res
 the same evidence.
 | `aave position show` | `<ADDRESS>` (positional), `--market <MARKET>` (default `Aave Ethereum Market`) | Print a user's collateral and debt positions. |
 
-#### Aave-dependent strategy admission (M2.6b)
+#### Aave-dependent strategy admission
 
 A strategy declares the Aave market DB state it consumes through its facet's
 `aave_markets` config key (`strategy.mevblocker_backrun.aave_markets` /

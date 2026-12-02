@@ -267,6 +267,24 @@ pub(super) fn park_blocked_frame(
     parked_count
 }
 
+/// Record one frame's exit in the funnel: its counter bucket and the one
+/// decision INFO line. Every exit from [`run_frame`] — including the seam that
+/// refuses the work before any pipeline stage runs and the decode-stage reject —
+/// calls this exactly once, so no frame is a silent drop (regression for tx
+/// 0x3dcfe).
+fn record_frame_decision(hash: B256, decision: &str, reason: Option<ObserveReason>) {
+    let reason = reason.map_or("", ObserveReason::as_str);
+    if let Some(pipeline) = degenbot_substrate::telemetry_port::pipeline() {
+        pipeline.count_backrun_frame(decision, reason);
+    }
+    tracing::info!(
+        tx = %hash,
+        decision,
+        reason,
+        "backrun frame decided"
+    );
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "the frame handler takes the runtime surfaces it needs"
@@ -317,11 +335,6 @@ pub(super) async fn run_frame(
             match admitted {
                 Ok(pin) => Some(pin),
                 Err(detail) => {
-                    tracing::info!(
-                        tx = %ev.hash,
-                        %detail,
-                        "backrun frame refused at the Aave work-admission seam"
-                    );
                     trace_jsonl(
                         ObserveReason::AaveWorkRefused.as_str(),
                         serde_json::json!({
@@ -329,6 +342,7 @@ pub(super) async fn run_frame(
                             "detail": detail,
                         }),
                     );
+                    record_frame_decision(ev.hash, "observe", Some(ObserveReason::AaveWorkRefused));
                     return FrameOutcome::Terminal(ObserveReason::AaveWorkRefused);
                 }
             }
@@ -344,13 +358,14 @@ pub(super) async fn run_frame(
     // structurally) — dropping here keeps the pipeline histogram
     // truthful about WHICH class the frame died in.
     if ev.gas == 0 {
-        tracing::info!(
-            "observe tx=0x{:x} reason=\"malformed_transaction\" (zero-gas)",
-            ev.hash
-        );
         trace_jsonl(
             ObserveReason::MalformedTransaction.as_str(),
             serde_json::json!({"tx": format!("0x{:x}", ev.hash), "zero_gas": true}),
+        );
+        record_frame_decision(
+            ev.hash,
+            "observe",
+            Some(ObserveReason::MalformedTransaction),
         );
         return FrameOutcome::Terminal(ObserveReason::MalformedTransaction);
     }
@@ -423,21 +438,7 @@ pub(super) async fn run_frame(
             "stop_file": cfg.stop_file.exists(),
         }),
     );
-    // Every frame exits through exactly one counter bucket + one INFO line —
-    // a silent drop (the frame that killed one path registration!) is no
-    // longer observable (Regression for tx 0x3dcfe).
-    if let Some(pipeline) = degenbot_substrate::telemetry_port::pipeline() {
-        pipeline.count_backrun_frame(
-            decision_kind,
-            decision_reason.map_or("", ObserveReason::as_str),
-        );
-    }
-    tracing::info!(
-        tx = %ev.hash,
-        decision = decision_kind,
-        reason = decision_reason.map_or("", ObserveReason::as_str),
-        "backrun frame decided"
-    );
+    record_frame_decision(ev.hash, decision_kind, decision_reason);
     if let Some(degenbot_simulation::sim::frame_replay::ReplayFrameError::GapPending {
         claimed,
         expected,

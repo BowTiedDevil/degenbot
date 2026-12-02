@@ -2,11 +2,10 @@
 //!
 //! A continuous market is bounded by two hard limits: how far above the observed
 //! finalized watermark its branch may reach, and how much recovery evidence it
-//! may retain. Both are policy rather than measurement — the prototype
-//! hypotheses are 256 unfinalized blocks and 256 MiB of retained evidence per
-//! market, and M2.6 derives production values from market-scale measurements —
-//! and both are inclusive: a candidate exactly at a limit is admitted, and the
-//! next block or byte pauses the run.
+//! may retain. Both are policy rather than measurement — the defaults are 256
+//! unfinalized blocks and 256 MiB of retained evidence per market, and a run
+//! states its own bounds — and both are inclusive: a candidate exactly at a
+//! limit is admitted, and the next block or byte pauses the run.
 //!
 //! A zero bound states no policy at all, so construction refuses it rather than
 //! reading as "unbounded". Every judgment here is arithmetic over facts the
@@ -35,7 +34,7 @@ pub struct EvidenceLimits {
 }
 
 impl EvidenceLimits {
-    /// The prototype policy M2.6 validates or rejects.
+    /// The policy the two defaults below state.
     pub const DEFAULT: Self = Self {
         max_unfinalized_blocks: DEFAULT_MAX_UNFINALIZED_BLOCKS,
         max_evidence_bytes: DEFAULT_MAX_EVIDENCE_BYTES,

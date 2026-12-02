@@ -393,7 +393,6 @@ impl ForwardLoop<'_> {
             start,
             end,
             terminal,
-            run_terminal: terminal,
             fence_terminal: true,
             is_final,
             verify: self.verify,

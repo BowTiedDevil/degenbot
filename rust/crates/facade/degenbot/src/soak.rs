@@ -1,4 +1,4 @@
-//! The concurrent continuous-sync acceptance soak driver (M2.6c).
+//! The concurrent continuous-sync acceptance soak driver.
 //!
 //! One on-demand run drives the REAL continuous Aave runner
 //! ([`ContinuousSyncRunner`]: its startup classification, its journal-free
@@ -111,8 +111,8 @@ const HELD_METHOD: &str = "eth_getBlockByNumber";
 /// scale. Production pays `RETRY_DELAY_MS` (30 s) per paused round; the six
 /// fault rounds this schedule takes would spend three minutes of the
 /// `--max-seconds` ceiling on sleep alone. Twenty-five milliseconds keeps the
-/// same order (pause, wait, re-observe) inside the card's 300 s ceiling and the
-/// 60 s sustained window.
+/// same order (pause, wait, re-observe) inside the 300 s ceiling and the 60 s
+/// sustained window.
 const HARNESS_POLL: PollPolicy = PollPolicy {
     idle_poll: Duration::from_millis(20),
     idle_slice: Duration::from_millis(2),
@@ -307,7 +307,7 @@ impl SoakReport {
     #[must_use]
     pub fn render(&self) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "# Concurrent continuous-sync acceptance soak (M2.6c)");
+        let _ = writeln!(out, "# Concurrent continuous-sync acceptance soak");
         let _ = writeln!(out);
         let _ = writeln!(
             out,

@@ -22,6 +22,7 @@ use degenbot_cli_core::{
 };
 use degenbot_config::MapEnv;
 use degenbot_db::ops;
+use degenbot_db::sync::StopReason;
 use tempfile::TempDir;
 
 struct NoPrompt {
@@ -899,6 +900,59 @@ fn reset_dry_run_prints_the_plan_without_deleting() {
         "{lines:?}"
     );
     assert!(lines.iter().any(|l| l.contains("Dry run")), "{lines:?}");
+}
+
+/// The synced line states the branch the run started from and the one it
+/// stopped at: a catch-up that committed a chunk before its cancel is a real
+/// range, so the operator reads progress rather than one position twice.
+#[test]
+fn a_synced_report_renders_the_branch_it_started_from_and_the_one_it_stopped_at() {
+    let report = AaveReport::Synced {
+        chain_id: 1,
+        market_id: 1,
+        market_name: String::from("Aave Ethereum Market"),
+        from_block: Some(120),
+        to_block: Some(122),
+        chunks_committed: 1,
+        total_events_applied: 0,
+        checkpoints: Vec::new(),
+        outcome: StopReason::AdministrativeStop,
+    };
+    let line = report
+        .render_lines()
+        .first()
+        .cloned()
+        .expect("the synced report renders one line");
+    assert!(
+        line.contains("continuous sync from 120 to 122 in 1 chunks"),
+        "{line}"
+    );
+}
+
+/// A cold-boot catch-up that never held a starting branch position says so, and
+/// still states the position it stopped at.
+#[test]
+fn a_synced_report_with_no_starting_branch_renders_the_position_it_stopped_at() {
+    let report = AaveReport::Synced {
+        chain_id: 1,
+        market_id: 1,
+        market_name: String::from("Aave Ethereum Market"),
+        from_block: None,
+        to_block: Some(122),
+        chunks_committed: 2,
+        total_events_applied: 0,
+        checkpoints: Vec::new(),
+        outcome: StopReason::AdministrativeStop,
+    };
+    let line = report
+        .render_lines()
+        .first()
+        .cloned()
+        .expect("the synced report renders one line");
+    assert!(
+        line.contains("continuous sync from no block to 122 in 2 chunks"),
+        "{line}"
+    );
 }
 
 #[test]

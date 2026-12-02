@@ -1,4 +1,4 @@
-//! The concurrent continuous-sync acceptance soak driver (M2.6c).
+//! The concurrent continuous-sync acceptance soak driver.
 //!
 //! One on-demand binary behind the justfile's `concurrent-soak` recipe: it
 //! copies the named production capture, drives the REAL continuous runner and
