@@ -386,6 +386,12 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
         self.writer.branch()
     }
 
+    /// The lifecycle the run has committed.
+    #[must_use]
+    pub const fn lifecycle(&self) -> Lifecycle {
+        self.writer.driver().lifecycle()
+    }
+
     /// The chain the engine's market trades on, as the report states it.
     #[must_use]
     pub const fn chain_id(&self) -> i64 {

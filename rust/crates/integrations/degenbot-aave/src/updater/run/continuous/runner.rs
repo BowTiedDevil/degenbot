@@ -33,9 +33,9 @@ use std::time::{Duration, Instant};
 
 use degenbot_db::read_session::{Observation, ObservationError, ObservationProvider};
 use degenbot_db::sync::{
-    CanonicalRound, CatchUpWriter, ContinuousWriter, ObservationRound, ResetRequired, RoundOutcome,
-    RunOutcome, StartingWriter, StartupError, StartupObservation, StartupOutcome, StopReason,
-    WriterError, RETRY_DELAY_MS,
+    CanonicalRound, CatchUpWriter, ContinuousWriter, Lifecycle, ObservationRound, ResetRequired,
+    RoundOutcome, RunOutcome, StartingWriter, StartupError, StartupObservation, StartupOutcome,
+    StopReason, WriterError, RETRY_DELAY_MS,
 };
 use degenbot_db::AaveUpdaterDb;
 use degenbot_rpc::chain_evidence::resolve_anchor_at;
@@ -939,7 +939,7 @@ async fn prove_branch(
         }
     };
     if verdict == BranchVerdict::Canonical {
-        return Ok(());
+        return establish_proven_lifecycle(engine, observation);
     }
     match engine.recover(observation).await {
         Ok(ContinuousRecovery::Recovered(outcome)) => {
@@ -974,6 +974,49 @@ async fn prove_branch(
                 }),
             })
         }
+        Err(error) => {
+            let reason = error.stop_reason();
+            Err(FollowEnd::Failure {
+                reason,
+                error: Box::new(ContinuousSyncError::Run { reason, error }),
+            })
+        }
+    }
+}
+
+/// Establish the run's lifecycle from the canonical proof a pass just made.
+///
+/// A startup classification whose resume verdict was `Noncanonical` proves
+/// nothing: it hands the runtime a `Starting` run over the stored branch, and
+/// the recovery pass that follows is what records the branch's first claim. When
+/// the next observation finds that branch canonical there is nothing to recover,
+/// so the canonical round the proof states is what persists the run's
+/// `Following`/`CatchingUp` lifecycle before any new work — the same door the
+/// block path's own canonical round takes. A run that already holds an admitted
+/// lifecycle writes nothing here: its block commit, strike resume, or recovery
+/// owns that write.
+fn establish_proven_lifecycle(
+    engine: &mut ContinuousBlockEngine<'_, '_>,
+    observation: Observation,
+) -> Result<(), FollowEnd> {
+    if engine.lifecycle() != Lifecycle::Starting {
+        return Ok(());
+    }
+    let round = match engine
+        .cursor_height()
+        .and_then(|cursor| CanonicalRound::new(observation, cursor).map_err(RunError::Round))
+    {
+        Ok(round) => round,
+        Err(error) => {
+            let reason = error.stop_reason();
+            return Err(FollowEnd::Failure {
+                reason,
+                error: Box::new(ContinuousSyncError::Run { reason, error }),
+            });
+        }
+    };
+    match engine.advance_round(ObservationRound::Canonical(round)) {
+        Ok(_) => Ok(()),
         Err(error) => {
             let reason = error.stop_reason();
             Err(FollowEnd::Failure {

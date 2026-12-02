@@ -23,8 +23,8 @@ use degenbot_db::read_session::{
     CursorPeek, FinalityFacts, Observation, ObservationError, ObservationFacts, ObservationProvider,
 };
 use degenbot_db::sync::{
-    EvidenceLimits, Lifecycle, ProjectionId, ProjectionWriterGuard, RunRecord, RunRegistry,
-    StartingWriter, StopReason, TerminalDisposition,
+    require_current_admits, EvidenceLimits, Health, Lifecycle, ProjectionId, ProjectionWriterGuard,
+    RunRecord, RunRegistry, StartingWriter, StopReason, TerminalDisposition,
 };
 use degenbot_db::AaveUpdaterDb;
 use degenbot_rpc::observation::AlloyObservationProvider;
@@ -121,7 +121,7 @@ impl Step {
 }
 
 /// The scripted observation seam: [`Observation::acquire`] per pass over the facts
-/// and refusals the test schedules, recording the run's persisted lifecycle at
+/// and refusals the test schedules, snapshotting the run's persisted record at
 /// every acquisition.
 struct ScriptedObservation {
     chain: ScriptedChain,
@@ -129,7 +129,7 @@ struct ScriptedObservation {
     path: PathBuf,
     steps: Mutex<VecDeque<Step>>,
     taken: AtomicUsize,
-    lifecycles: Mutex<Vec<Lifecycle>>,
+    snapshots: Mutex<Vec<Option<RunRecord>>>,
 }
 
 impl ScriptedObservation {
@@ -140,7 +140,7 @@ impl ScriptedObservation {
             path: fixture.path.clone(),
             steps: Mutex::new(steps.into()),
             taken: AtomicUsize::new(0),
-            lifecycles: Mutex::new(Vec::new()),
+            snapshots: Mutex::new(Vec::new()),
         }
     }
 
@@ -149,10 +149,28 @@ impl ScriptedObservation {
     }
 
     fn lifecycles(&self) -> Vec<Lifecycle> {
-        self.lifecycles.lock().unwrap().clone()
+        self.records()
+            .into_iter()
+            .map(|record| record.lifecycle)
+            .collect()
     }
 
-    fn record_lifecycle(&self) {
+    /// The persisted run record each acquisition read, in pass order: the
+    /// committed state the run held when its next observation began.
+    fn records(&self) -> Vec<RunRecord> {
+        self.snapshots
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|record| {
+                record
+                    .clone()
+                    .expect("every acquisition admits a run record")
+            })
+            .collect()
+    }
+
+    fn snapshot_run(&self) {
         let connection = rusqlite::Connection::open(&self.path).unwrap();
         let record: Option<RunRecord> = RunRegistry::new(&self.path)
             .unwrap()
@@ -161,9 +179,7 @@ impl ScriptedObservation {
                 &ProjectionId::aave_market(&self.path, MARKET_ID).unwrap(),
             )
             .unwrap();
-        if let Some(record) = record {
-            self.lifecycles.lock().unwrap().push(record.lifecycle);
-        }
+        self.snapshots.lock().unwrap().push(record);
     }
 
     async fn live(&self) -> Result<Observation, ObservationError> {
@@ -173,7 +189,7 @@ impl ScriptedObservation {
 
 impl ObservationSource for ScriptedObservation {
     fn acquire(&self) -> Pin<Box<dyn Future<Output = Result<Observation, ObservationError>> + '_>> {
-        self.record_lifecycle();
+        self.snapshot_run();
         self.taken.fetch_add(1, Ordering::SeqCst);
         let step = self.steps.lock().unwrap().pop_front();
         Box::pin(async move {
@@ -972,4 +988,252 @@ fn the_seam_classes_are_unavailable_finalized_unsupported_and_structural() {
         Lifecycle::Paused,
         "a provider failure at the seam is the unavailable round class: {lifecycles:?}"
     );
+}
+
+/// The committed continuous branch a predecessor run leaves at what the fixture's
+/// stored `Forward` cursor names: the catch-up's baseline at [`BASE`] and its
+/// checkpoint, then the clean idle stop that releases the fence. The restart's
+/// acquisition reads the branch the predecessor committed.
+///
+/// The baseline mints a `Starting` writer, so the predecessor's own first
+/// canonical proof is the other shape this establishment covers: a run with no
+/// block to process leaves `Starting` for `Following` instead of idling there.
+fn predecessor_branch(fixture: &Fixture) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let recorder = Arc::new(Recorder::default());
+    let observations = Arc::new(ScriptedObservation::new(
+        fixture,
+        vec![
+            Step::live(),
+            Step::live(),
+            Step::rescript(
+                Box::new({
+                    let cancel = Arc::clone(&cancel);
+                    move |_chain| cancel.store(true, Ordering::Release)
+                }),
+                Acquire::Live,
+            ),
+        ],
+    ));
+    let report = run(
+        fixture,
+        spec(
+            fixture,
+            observations.clone(),
+            &cancel,
+            &recorder,
+            Duration::from_millis(5),
+        ),
+    )
+    .expect("the predecessor establishes its baseline and stops clean");
+
+    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(
+        observations.records()[2].lifecycle,
+        Lifecycle::Following,
+        "a baseline-minted run's first canonical proof establishes its lifecycle"
+    );
+    assert_eq!(fixture.origin(), "continuous");
+    assert_eq!(
+        fixture.branch(),
+        Some((height(BASE), rendered(hash_at(BASE))))
+    );
+    assert_eq!(fixture.checkpoint_heights(), vec![height(BASE)]);
+    assert_eq!(fixture.stamp(), Some(height(BASE)));
+}
+
+/// One chain height as the stored columns state it.
+fn height(number: u64) -> i64 {
+    i64::try_from(number).unwrap()
+}
+
+/// A restart whose startup classification is `Noncanonical` proves nothing, so the
+/// run's record stays `Starting`. The next observation proves the branch
+/// canonical, and that proof is what must establish the run: the runner persists
+/// the canonical round it states — `Following` with the observed head and
+/// watermark — before the next observation, with the resumed branch, its
+/// evidence, and its eligibility claim exactly as the predecessor committed them.
+#[test]
+fn a_canonical_proof_after_a_noncanonical_restart_establishes_the_run_before_it_idles() {
+    let fixture = Fixture::with_head(BASE, BASE);
+    predecessor_branch(&fixture);
+    let predecessor_claim = fixture.continuous_observation();
+    let predecessor_stamp = fixture.stamp();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let recorder = Arc::new(Recorder::default());
+    let observations = Arc::new(ScriptedObservation::new(
+        &fixture,
+        vec![
+            Step::rescript(
+                Box::new(|chain| {
+                    chain.clone().reorg(BASE);
+                }),
+                Acquire::Live,
+            ),
+            Step::rescript(
+                Box::new(|chain| {
+                    chain.clone().canonical_branch();
+                }),
+                Acquire::Live,
+            ),
+            Step::rescript(
+                Box::new({
+                    let cancel = Arc::clone(&cancel);
+                    move |_chain| cancel.store(true, Ordering::Release)
+                }),
+                Acquire::Live,
+            ),
+        ],
+    ));
+    let report = run(
+        &fixture,
+        spec(
+            &fixture,
+            observations.clone(),
+            &cancel,
+            &recorder,
+            Duration::from_millis(5),
+        ),
+    )
+    .expect("the canonical proof lets the restarted run idle and stop clean");
+
+    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(
+        report.chunks_committed, 0,
+        "the canonical proof processes no block"
+    );
+    assert_eq!(observations.taken(), 3, "one acquisition per pass, no more");
+    let lifecycles = observations.lifecycles();
+    assert_eq!(lifecycles.len(), 3, "{lifecycles:?}");
+    assert_eq!(
+        lifecycles[0],
+        Lifecycle::Starting,
+        "the acquisition admits the run in Starting"
+    );
+    assert_eq!(
+        lifecycles[1],
+        Lifecycle::Starting,
+        "a noncanonical startup resume claims no branch and so no lifecycle"
+    );
+    assert_eq!(
+        lifecycles[2],
+        Lifecycle::Following,
+        "the canonical proof persisted the run's lifecycle before the next observation"
+    );
+    let records = observations.records();
+    assert_eq!(
+        (
+            records[2].observed_head,
+            records[2].observed_finalized,
+            records[2].cursor
+        ),
+        (Some(height(BASE)), Some(height(BASE)), Some(height(BASE))),
+        "the canonical round persisted the observation it proved the branch under"
+    );
+    assert!(
+        require_current_admits(records[2].lifecycle, Health::Live),
+        "a proven run whose observed head is its own branch is the state RequireCurrent admits"
+    );
+
+    assert_eq!(
+        fixture.continuous_observation(),
+        predecessor_claim,
+        "a canonical proof commits no evidence, so it claims no new eligibility"
+    );
+    assert_eq!(
+        fixture.branch(),
+        Some((height(BASE), rendered(hash_at(BASE)))),
+        "the proven branch is the branch the restart resumed"
+    );
+    assert!(fixture.frame_heights().is_empty(), "no block was processed");
+    assert_eq!(fixture.checkpoint_heights(), vec![height(BASE)]);
+    assert_eq!(
+        fixture.stamp(),
+        predecessor_stamp,
+        "the proof moves no cursor"
+    );
+    assert_terminal_and_released(&fixture, StopReason::AdministrativeStop, Lifecycle::Stopped);
+}
+
+/// The other arm of the same restart: the chain no longer serves the resumed
+/// branch and retains no canonical position to recover from, so the pass reaches
+/// the typed `ResetRequired` stop from the `Recovering` lifecycle the recovery
+/// persisted. Nothing is written but the one terminal record: the branch, its
+/// checkpoint, and the numeric mirror stay exactly as the predecessor committed
+/// them, and the fence is released.
+#[test]
+fn a_noncanonical_restart_with_no_canonical_base_stops_reset_required() {
+    let fixture = Fixture::with_head(BASE, BASE);
+    predecessor_branch(&fixture);
+    let predecessor_claim = fixture.continuous_observation();
+    let predecessor_stamp = fixture.stamp();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let recorder = Arc::new(Recorder::default());
+    let observations = Arc::new(ScriptedObservation::new(
+        &fixture,
+        vec![
+            Step::rescript(
+                Box::new(|chain| {
+                    chain.clone().reorg(BASE);
+                }),
+                Acquire::Live,
+            ),
+            Step::live(),
+        ],
+    ));
+    let error = run(
+        &fixture,
+        spec(
+            &fixture,
+            observations.clone(),
+            &cancel,
+            &recorder,
+            Duration::from_millis(5),
+        ),
+    )
+    .expect_err("the chain serves neither the resumed branch nor a canonical base");
+
+    assert_eq!(error.reason(), StopReason::ResetRequired, "{error}");
+    assert!(
+        matches!(error, ContinuousSyncError::RecoveryUnavailable { .. }),
+        "the reset keeps its own typed recovery taxonomy: {error}"
+    );
+    assert_eq!(
+        StopReason::ResetRequired.disposition(),
+        TerminalDisposition::InterventionRequired
+    );
+    assert_eq!(
+        observations.taken(),
+        2,
+        "the reset rests on the pass's own observation"
+    );
+    assert_eq!(
+        observations.lifecycles(),
+        vec![Lifecycle::Starting, Lifecycle::Starting],
+        "a noncanonical classification claims no lifecycle before its recovery"
+    );
+
+    assert_eq!(
+        fixture.continuous_observation(),
+        predecessor_claim,
+        "a reset claims no eligibility"
+    );
+    assert_eq!(
+        fixture.branch(),
+        Some((height(BASE), rendered(hash_at(BASE)))),
+        "a reset moves no branch cursor"
+    );
+    assert!(
+        fixture.frame_heights().is_empty(),
+        "a reset writes no frame"
+    );
+    assert_eq!(fixture.checkpoint_heights(), vec![height(BASE)]);
+    assert_eq!(
+        fixture.stamp(),
+        predecessor_stamp,
+        "a reset moves no cursor"
+    );
+    assert_terminal_and_released(&fixture, StopReason::ResetRequired, Lifecycle::Stopped);
 }
