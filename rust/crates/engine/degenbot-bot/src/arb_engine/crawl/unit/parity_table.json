@@ -83,14 +83,14 @@
       "kind": "skip",
       "tag": "unsupported-capability",
       "stage": "eligibility",
-      "about": "a four-hop mixed V2/V3 route over compose-capable families with no command-stream producer: refused after construction, memoizing the exact hop signature as rejected"
+      "about": "a four-hop mixed V2/V3 route over compose-capable families with no command-stream producer: refused after construction, memoizing the exact hop signature with the denial class that refused it"
     },
     {
       "case": "unsupported_route_shape_memoized",
-      "kind": "reject",
-      "tag": null,
+      "kind": "skip",
+      "tag": "unsupported-capability",
       "stage": "eligibility",
-      "about": "the same refused route re-sighted: the rejected-path memo answers"
+      "about": "the same refused route re-sighted: the rejected-path memo replays the recorded capability denial, so both sightings fold one bounded counted skip"
     },
     {
       "case": "cap_stop",

@@ -570,6 +570,17 @@ impl Harness {
         let guard = state.read_at(LockSite::Registration);
         guard.registered_family(pool_id)
     }
+
+    /// The engine pool id one built hop registered under (the signature the
+    /// eligibility gate keys its memos on).
+    fn registered_pool_id(&self, address: Address) -> u64 {
+        let state = self.bot.state_arc();
+        let guard = state.read_at(LockSite::Registration);
+        guard
+            .registered_pool_by_address(&address)
+            .unwrap_or_else(|| panic!("{address} is a registered pool"))
+            .0
+    }
 }
 
 // ── the parity table ───────────────────────────────────────────────────────
@@ -2000,7 +2011,8 @@ async fn a_route_without_a_producer_refuses_and_memoizes_its_signature() {
         "the exact hop signature is rejected"
     );
 
-    // The same route re-sighted: the rejected-path memo answers, before verify.
+    // The same route re-sighted: the rejected-path memo replays the recorded
+    // capability denial, before verify.
     let again = harness
         .run(&CrawlUnit {
             seq: 1,
@@ -2011,10 +2023,15 @@ async fn a_route_without_a_producer_refuses_and_memoizes_its_signature() {
         .unwrap();
     assert_parity("unsupported_route_shape_memoized", &again);
     assert_eq!(again.answering_stage(), Some(UnitStage::Eligibility));
+    assert!(
+        capability_skip(&again).is_some_and(Option::is_none),
+        "the memo replays the class, not the evaluator: {:?}",
+        again.outcome
+    );
 
     // The reverse cycle over the same four pools is a different route with a
     // different signature: evaluated independently, so it answers with the
-    // bounded refusal rather than the memo's generic deny.
+    // evaluator's own bounded refusal rather than a replayed class.
     let mut reversed = four_hop_hops();
     reversed.reverse();
     let other = harness
@@ -2031,4 +2048,238 @@ async fn a_route_without_a_producer_refuses_and_memoizes_its_signature() {
         "a different route is a different signature"
     );
     assert_eq!(harness.stages.path_count(), 0);
+}
+
+// ── the denial class survives the replay ──────────────────────────────────
+
+/// A route-capability refusal is a stable fact about the hop signature, so a
+/// re-sighting folds the SAME bounded counted skip the first sighting did. The
+/// two receipts are one class with one counter contribution: producer and replay
+/// agree about the fact, and the first refusal's rendering never becomes a
+/// second, contradictory classification.
+#[tokio::test]
+async fn a_resighted_route_capability_refusal_folds_the_same_bounded_skip() {
+    let harness = Harness::new(four_hop_rpc());
+    let first = harness
+        .run(&CrawlUnit {
+            seq: 0,
+            hops: four_hop_hops(),
+            directions: None,
+        })
+        .await
+        .unwrap();
+    assert_parity("unsupported_route_shape", &first);
+    assert!(
+        capability_skip(&first).is_some_and(Option::is_some),
+        "the first sighting carries the evaluator's own rendering"
+    );
+
+    let again = harness
+        .run(&CrawlUnit {
+            seq: 1,
+            hops: four_hop_hops(),
+            directions: None,
+        })
+        .await
+        .unwrap();
+    assert_parity("unsupported_route_shape_memoized", &again);
+    let replayed = capability_skip(&again)
+        .expect("the replay folds the recorded capability denial, not an engine reject");
+    assert_eq!(
+        *replayed, None,
+        "the memo holds the class, not the first sighting's text"
+    );
+    assert_eq!(
+        (first.kind(), first.refusal_tag()),
+        (again.kind(), again.refusal_tag()),
+        "producer and replay answer one class for one stable fact"
+    );
+
+    let report = fold(&[first, again]);
+    assert_eq!(report.skip_count, 2, "both sightings are counted skips");
+    assert_eq!(
+        report.engine_reject_count, 0,
+        "a stable capability refusal is never a counted engine rejection"
+    );
+    assert_eq!(
+        report
+            .skip_reasons
+            .get(RegistrationOutcome::UnsupportedCapability.as_str()),
+        Some(&2),
+        "both sightings fold the same bounded breakdown entry"
+    );
+    assert!(report.fold_identities_hold());
+}
+
+/// A policy deny is a counted engine rejection, and its re-sighting keeps that
+/// class: the memo replays the deny instead of re-deciding it, and neither fold
+/// counts a skip.
+#[tokio::test]
+async fn a_resighted_policy_deny_still_folds_a_counted_reject() {
+    let harness = Harness::with_settings(
+        cycle_rpc(),
+        Arc::new(NoDb),
+        AdmissionSettings {
+            policy: CrawlPathPolicy {
+                tokens: TokenFilter {
+                    deny: [WETH].into_iter().collect(),
+                    ..TokenFilter::default()
+                },
+                ..CrawlPathPolicy::default()
+            },
+            ..default_settings()
+        },
+    );
+    let first = harness.run(&cycle_unit(0)).await.unwrap();
+    assert_parity("policy_denied", &first);
+    assert!(
+        matches!(first.outcome, RegistrationUnitOutcome::Reject { .. }),
+        "a policy deny is a counted rejection: {:?}",
+        first.outcome
+    );
+
+    let again = harness.run(&cycle_unit(1)).await.unwrap();
+    assert_parity("policy_denied_memoized", &again);
+    assert!(
+        matches!(&again.outcome, RegistrationUnitOutcome::Reject { detail } if detail.is_none()),
+        "the re-sighting replays the policy denial without a rendering: {:?}",
+        again.outcome
+    );
+    assert_eq!(
+        (first.kind(), first.refusal_tag()),
+        (again.kind(), again.refusal_tag()),
+        "producer and replay answer one class for one stable fact"
+    );
+
+    let report = fold(&[first, again]);
+    assert_eq!(report.engine_reject_count, 2, "both sightings are rejected");
+    assert_eq!(report.other_exc_count, 2, "the reject pair folds together");
+    assert_eq!(report.skip_count, 0, "a policy deny is never a skip");
+    assert!(report.fold_identities_hold());
+}
+
+/// The gate answers a settled denial from the standing alone: the recorded class
+/// is replayed, and neither the composition assessment nor the policy predicate
+/// runs again.
+///
+/// The witness is the class itself. The candidate is a route the composer
+/// accepts, and the installed policy would deny it, so either re-evaluation
+/// would answer a counted rejection rather than the bounded capability skip.
+#[tokio::test]
+async fn the_gate_replays_the_memo_cause_without_re_evaluating() {
+    let harness = Harness::with_settings(
+        cycle_rpc(),
+        Arc::new(NoDb),
+        AdmissionSettings {
+            policy: CrawlPathPolicy {
+                tokens: TokenFilter {
+                    deny: [WETH].into_iter().collect(),
+                    ..TokenFilter::default()
+                },
+                ..CrawlPathPolicy::default()
+            },
+            ..default_settings()
+        },
+    );
+
+    // A pin that does not cover the path builds and registers both pools without
+    // settling any path standing.
+    let built = harness
+        .run(&CrawlUnit {
+            seq: 0,
+            hops: vec![v2_hop(), v3_hop()],
+            directions: Some(vec![true]),
+        })
+        .await
+        .unwrap();
+    assert_eq!(built.answering_stage(), Some(UnitStage::Eligibility));
+    assert_eq!(built.hop_sig, None, "the mismatch settled no signature");
+
+    let sig = vec![
+        (
+            harness.registered_pool_id(match v2_hop() {
+                DiscoveredHop::V2 { address } => address,
+                DiscoveredHop::V3 { .. } | DiscoveredHop::V4 { .. } => {
+                    unreachable!("the fixture's first hop is a V2 pair")
+                }
+            }),
+            true,
+        ),
+        (harness.registered_pool_id(V3_POOL), false),
+    ];
+    assert_eq!(
+        harness
+            .ledger
+            .record_route_capability_rejection(sig.clone()),
+        Ok(Settlement::Settled),
+        "the route fact settles the signature"
+    );
+
+    let replayed = harness
+        .run(&CrawlUnit {
+            seq: 1,
+            hops: vec![v2_hop(), v3_hop()],
+            directions: Some(vec![true, false]),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        replayed.hop_sig,
+        Some(sig.clone()),
+        "the gate answered the signature the standing settled"
+    );
+    let detail = capability_skip(&replayed)
+        .expect("the standing replays the capability denial, not the policy's");
+    assert_eq!(*detail, None, "no evaluation ran, so no rendering rides it");
+    assert_eq!(harness.stages.path_count(), 0);
+    assert_eq!(
+        harness.verify().verified_pool_count(),
+        0,
+        "a replayed refusal spends no verify work"
+    );
+}
+
+/// The engine's path registry holds the signature whatever a deny settled first:
+/// a registered signature still answers the dup fast-path, and a route-capability
+/// fact over it changes nothing.
+#[tokio::test]
+async fn a_registered_signature_still_outranks_a_memoized_deny() {
+    let harness = Harness::new(cycle_rpc());
+    let first = harness.run(&cycle_unit(0)).await.unwrap();
+    let sig = first
+        .hop_sig
+        .clone()
+        .expect("a registered unit holds a sig");
+    assert!(
+        harness
+            .ledger
+            .record_route_capability_rejection(sig.clone())
+            .is_err(),
+        "a route fact is not evidence against a path the engine holds"
+    );
+    assert!(
+        harness.ledger.path_registered(&sig),
+        "the registration stands"
+    );
+
+    let again = harness.run(&cycle_unit(1)).await.unwrap();
+    assert_parity("duplicate_cycle", &again);
+    assert!(
+        matches!(
+            again.outcome,
+            RegistrationUnitOutcome::Registered {
+                created: false,
+                v4_hops: 0
+            }
+        ),
+        "a registered signature answers the dup fast-path: {:?}",
+        again.outcome
+    );
+
+    let report = fold(&[first, again]);
+    assert_eq!(report.path_count, 1);
+    assert_eq!(report.dup_count, 1);
+    assert_eq!(report.engine_reject_count, 0);
+    assert_eq!(report.skip_count, 0);
+    assert!(report.fold_identities_hold());
 }

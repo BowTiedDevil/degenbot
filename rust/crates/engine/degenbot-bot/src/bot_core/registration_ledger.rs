@@ -15,7 +15,8 @@
 //! [`PoolStanding`] per pool identity and ONE [`PathStanding`] per hop
 //! signature. Contradictions are unrepresentable rather than policed: a pool
 //! is [`PoolStanding::Verified`] or [`PoolStanding::Unregistrable`], a path is
-//! [`PathStanding::Registered`] or [`PathStanding::Rejected`], never both.
+//! [`PathStanding::Registered`] or [`PathStanding::Rejected`] carrying the
+//! [`PathDenial`] that said so, never both.
 //!
 //! # Facts settle themselves
 //!
@@ -1012,8 +1013,12 @@ pub enum PathAdmission {
     /// Operator-pinned directions disagree with the path's hop count.
     DirectionMismatch,
     /// The hop signature already hit a deterministic deny (the rejected-path
-    /// memo).
-    RejectedPathMemo,
+    /// memo); the denial class rides back so the replay folds the same bounded
+    /// outcome the first denial did instead of re-deriving a classification.
+    RejectedPathMemo {
+        /// The denial class the first sighting recorded.
+        denial: PathDenial,
+    },
     /// The submitted policy verdict denied the candidate; the deny is now in
     /// the rejected-path memo.
     PolicyDenied,
@@ -1042,7 +1047,7 @@ impl PathAdmission {
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::DirectionMismatch => "direction-mismatch",
-            Self::RejectedPathMemo => "rejected-path-memo",
+            Self::RejectedPathMemo { .. } => "rejected-path-memo",
             Self::PolicyDenied => "policy-denied",
             Self::Admitted { .. } => "admitted",
             Self::AlreadyRegistered => "already-registered",
@@ -1203,18 +1208,36 @@ impl PoolStanding {
     }
 }
 
+/// Why a hop signature's one standing is [`PathStanding::Rejected`].
+///
+/// A denial is a deterministic fact about the signature, so the standing
+/// records its class once — at the first denial — and every replay reads that
+/// class instead of re-deriving a second classification of the same fact. The
+/// two classes fold through different arms: a policy deny is a counted engine
+/// rejection, a route capability refusal a counted bounded skip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PathDenial {
+    /// The strategy's path-composition pre-filter denied the candidate; the
+    /// gate answered [`PathAdmission::PolicyDenied`].
+    Policy,
+    /// The constructed route's whole shape is permanently outside settlement
+    /// command composition; the gate answered the bounded
+    /// `UnsupportedCapability` skip.
+    RouteCapability,
+}
+
 /// The ONE standing a hop signature holds.
 ///
 /// A completed registration and a deterministic policy deny answer the same
 /// question about a path, so they are variants of one value: a signature is
-/// either registered (the dup fast-path) or rejected, and the store cannot
-/// hold both.
+/// either registered (the dup fast-path) or rejected with the denial class that
+/// rejected it, and the store cannot hold both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathStanding {
     /// A completed registration (engine-created or engine-dedup'd).
     Registered,
-    /// A deterministic policy/predicate deny.
-    Rejected,
+    /// A deterministic deny, carrying the class that recorded it.
+    Rejected(PathDenial),
 }
 
 impl PathStanding {
@@ -1223,7 +1246,16 @@ impl PathStanding {
     pub const fn tag(self) -> &'static str {
         match self {
             Self::Registered => "registered",
-            Self::Rejected => "rejected",
+            Self::Rejected(_) => "rejected",
+        }
+    }
+
+    /// The denial class this standing carries, or `None` when it is registered.
+    #[must_use]
+    pub const fn denial(self) -> Option<PathDenial> {
+        match self {
+            Self::Rejected(denial) => Some(denial),
+            Self::Registered => None,
         }
     }
 }
@@ -1498,7 +1530,14 @@ impl RegistrationLedger {
     /// Whether this hop signature already hit a deterministic deny.
     #[must_use]
     fn path_rejected(&self, hop_sig: &[(u64, bool)]) -> bool {
-        self.path_standing(hop_sig) == Some(PathStanding::Rejected)
+        self.path_denial(hop_sig).is_some()
+    }
+
+    /// The denial class this hop signature's standing carries, or `None` while
+    /// nothing is settled or the signature is registered.
+    #[must_use]
+    fn path_denial(&self, hop_sig: &[(u64, bool)]) -> Option<PathDenial> {
+        self.path_standing(hop_sig).and_then(PathStanding::denial)
     }
 
     // ── the path facts ──
@@ -1515,9 +1554,10 @@ impl RegistrationLedger {
                 Settlement::Settled
             }
             Some(PathStanding::Registered) => Settlement::AlreadySettled,
-            Some(PathStanding::Rejected) => {
+            Some(PathStanding::Rejected(denial)) => {
+                let denial = *denial;
                 self.paths.insert(hop_sig, PathStanding::Registered);
-                Settlement::Displaced(PathStanding::Rejected)
+                Settlement::Displaced(PathStanding::Rejected(denial))
             }
         }
     }
@@ -1527,7 +1567,9 @@ impl RegistrationLedger {
     ///
     /// A [`PathStanding::Registered`] path is not contradicted by a route fact —
     /// the engine's registry holds the signature — so the rejection is refused
-    /// and the registration stands. A repeated rejection keeps the first record.
+    /// and the registration stands. A repeat — of this class or of another —
+    /// keeps the first record: the two denial classes are different facts about
+    /// one signature, and neither is evidence against the other.
     ///
     /// # Errors
     /// The [`PathStandingConflict`] when the signature is settled
@@ -1536,16 +1578,20 @@ impl RegistrationLedger {
         &mut self,
         hop_sig: HopSignature,
     ) -> Result<Settlement<PathStanding>, Box<PathStandingConflict>> {
+        let attempted = PathStanding::Rejected(PathDenial::RouteCapability);
         match self.paths.get(&hop_sig) {
             None => {
-                self.paths.insert(hop_sig, PathStanding::Rejected);
+                self.paths.insert(hop_sig, attempted);
                 Ok(Settlement::Settled)
             }
-            Some(PathStanding::Rejected) => Ok(Settlement::AlreadySettled),
+            // The first denial stands whatever class it recorded: the two
+            // classes are different facts about one signature, and neither is
+            // evidence against the other.
+            Some(PathStanding::Rejected(_)) => Ok(Settlement::AlreadySettled),
             Some(PathStanding::Registered) => Err(Box::new(PathStandingConflict {
                 hop_sig,
                 settled: PathStanding::Registered,
-                attempted: PathStanding::Rejected,
+                attempted,
             })),
         }
     }
@@ -1568,8 +1614,10 @@ impl RegistrationLedger {
     /// The pass, in order: direction agreement → the path's settled standing
     /// → the policy verdict. A policy deny is deterministic per hop signature
     /// — the pre-filter is a pure policy over the path's composition — so it
-    /// settles the signature as [`PathStanding::Rejected`] and is answered as
-    /// [`PathAdmission::PolicyDenied`]; a signature whose standing is already
+    /// settles the signature as [`PathStanding::Rejected`] carrying
+    /// [`PathDenial::Policy`] and is answered as [`PathAdmission::PolicyDenied`];
+    /// a settled rejection answers [`PathAdmission::RejectedPathMemo`] with the
+    /// class it recorded; a signature whose standing is already
     /// [`PathStanding::Registered`] answers the dup fast-path instead, so the
     /// deny can never contradict a completed registration.
     ///
@@ -1601,7 +1649,7 @@ impl RegistrationLedger {
             .collect();
         if let Some(standing) = self.path_standing(&hop_sig) {
             return match standing {
-                PathStanding::Rejected => PathAdmission::RejectedPathMemo,
+                PathStanding::Rejected(denial) => PathAdmission::RejectedPathMemo { denial },
                 PathStanding::Registered => PathAdmission::AlreadyRegistered,
             };
         }
@@ -1609,7 +1657,8 @@ impl RegistrationLedger {
             // The standing check above answers every settled signature within
             // this same acquisition, so an unsettled one is the only one that
             // reaches here and the deny settles.
-            self.paths.insert(hop_sig, PathStanding::Rejected);
+            self.paths
+                .insert(hop_sig, PathStanding::Rejected(PathDenial::Policy));
             return PathAdmission::PolicyDenied;
         }
         PathAdmission::Admitted { hop_sig }
@@ -1690,6 +1739,15 @@ impl RegistrationLedgerHandle {
     #[must_use]
     pub fn path_rejected(&self, hop_sig: &[(u64, bool)]) -> bool {
         self.ledger.lock().path_rejected(hop_sig)
+    }
+
+    /// The denial class this hop signature's standing carries, or `None` while
+    /// nothing is settled or the signature is registered. A replay folds this
+    /// class through the arm its first sighting folded through, so a re-sighting
+    /// never re-evaluates the predicate or the route.
+    #[must_use]
+    pub fn path_denial(&self, hop_sig: &[(u64, bool)]) -> Option<PathDenial> {
+        self.ledger.lock().path_denial(hop_sig)
     }
 
     // ── the eligibility gate ──
@@ -2313,18 +2371,20 @@ mod tests {
         );
 
         // A denied candidate is answered PolicyDenied and its deny enters the
-        // rejected-path memo.
+        // rejected-path memo, recording the class that settled it.
         assert_eq!(
             ledger.admit_path(&[3], None, Some(&[true]), PolicyVerdict::Denied),
             PathAdmission::PolicyDenied
         );
-        assert!(ledger.path_rejected(&[(3, true)]));
+        assert_eq!(ledger.path_denial(&[(3, true)]), Some(PathDenial::Policy));
 
         // The memo answers before the policy verdict on every later ask: a
-        // memoized deny is never re-decided.
+        // memoized deny is never re-decided, and it replays its class.
         assert_eq!(
             ledger.admit_path(&[3], None, Some(&[true]), PolicyVerdict::Admitted),
-            PathAdmission::RejectedPathMemo,
+            PathAdmission::RejectedPathMemo {
+                denial: PathDenial::Policy
+            },
             "the deny is memoized by the ledger, never re-asked"
         );
 
@@ -2349,7 +2409,9 @@ mod tests {
         // The verdict vocabulary is closed and unique.
         let kinds: Vec<&str> = [
             PathAdmission::DirectionMismatch,
-            PathAdmission::RejectedPathMemo,
+            PathAdmission::RejectedPathMemo {
+                denial: PathDenial::Policy,
+            },
             PathAdmission::PolicyDenied,
             PathAdmission::Admitted {
                 hop_sig: Vec::new(),
@@ -3859,7 +3921,10 @@ mod tests {
         );
         let (settled, capture) =
             with_report_capture(|| ledgers.record_completed_registration(&sig));
-        assert_eq!(settled, Settlement::Displaced(PathStanding::Rejected));
+        assert_eq!(
+            settled,
+            Settlement::Displaced(PathStanding::Rejected(PathDenial::RouteCapability))
+        );
         assert_eq!(
             capture.count("a completed registration retracts"),
             1,
@@ -3886,7 +3951,7 @@ mod tests {
             Err(Box::new(PathStandingConflict {
                 hop_sig: sig.clone(),
                 settled: PathStanding::Registered,
-                attempted: PathStanding::Rejected,
+                attempted: PathStanding::Rejected(PathDenial::RouteCapability),
             }))
         );
         assert_eq!(
@@ -3895,6 +3960,41 @@ mod tests {
             "the registration stands"
         );
         assert!(ledgers.path_registered(&sig));
+    }
+
+    /// A first denial stands whatever class it recorded: the two denial classes
+    /// are different facts about one signature and neither is evidence against
+    /// the other, so a later class never rewrites the first record.
+    #[test]
+    fn a_first_path_denial_keeps_its_class_against_a_different_one() {
+        let ledgers = RegistrationLedgerHandle::new();
+        let sig: HopSignature = vec![(15, true), (16, false)];
+        assert_eq!(
+            ledgers.admit_path(&[15, 16], None, Some(&[true, false]), PolicyVerdict::Denied),
+            PathAdmission::PolicyDenied
+        );
+        assert_eq!(ledgers.path_denial(&sig), Some(PathDenial::Policy));
+        assert_eq!(
+            ledgers.record_route_capability_rejection(sig.clone()),
+            Ok(Settlement::AlreadySettled),
+            "a route fact does not outrank a settled policy deny"
+        );
+        assert_eq!(
+            ledgers.path_standing(&sig),
+            Some(PathStanding::Rejected(PathDenial::Policy)),
+            "the first denial's class is the standing's class"
+        );
+        assert_eq!(
+            ledgers.admit_path(
+                &[15, 16],
+                None,
+                Some(&[true, false]),
+                PolicyVerdict::Admitted
+            ),
+            PathAdmission::RejectedPathMemo {
+                denial: PathDenial::Policy
+            }
+        );
     }
 
     /// Every fact's repeat is idempotent and silent: the first record stands,

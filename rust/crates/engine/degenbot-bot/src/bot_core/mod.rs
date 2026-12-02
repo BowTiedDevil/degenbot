@@ -97,11 +97,11 @@ pub use degenbot_ingestion::RELEVANT_TOPICS;
 pub use pump_control::PumpControl;
 pub use registration_ledger::{
     BuildFailure, BuildRefusal, HopSignature, IdentityMismatchShape, LifecyclePrecondition,
-    OutcomeLabel, PathAdmission, PathStanding, PathStandingConflict, PipelineReport, PolicyVerdict,
-    PoolStanding, PoolStandingConflict, PreBuildIdentity, RefusalKind, RegisterRefusal,
-    RegistrationLedgerHandle, RegistrationOutcome, RegistrationPhase, RegistrationUnitOutcome,
-    Settlement, SnapshotLoadReason, UnregistrableRecord, UnsupportedSubject, VerifyOrigin,
-    REFUSAL_KIND_TAGS, REGISTRATION_OUTCOMES,
+    OutcomeLabel, PathAdmission, PathDenial, PathStanding, PathStandingConflict, PipelineReport,
+    PolicyVerdict, PoolStanding, PoolStandingConflict, PreBuildIdentity, RefusalKind,
+    RegisterRefusal, RegistrationLedgerHandle, RegistrationOutcome, RegistrationPhase,
+    RegistrationUnitOutcome, Settlement, SnapshotLoadReason, UnregistrableRecord,
+    UnsupportedSubject, VerifyOrigin, REFUSAL_KIND_TAGS, REGISTRATION_OUTCOMES,
 };
 pub use registration_lifecycle::{
     run_registration_lifecycle, run_verify_lifecycle, LifecycleOutcome,

@@ -12,8 +12,8 @@ ADR-077 gave the registration pipeline one closed refusal vocabulary and moved
 the eligibility gate core-side. The standings that vocabulary settles live in one
 shared ledger: one `PoolStanding` per `PreBuildIdentity` (verified, or
 unregistrable with the refusal that said so) and one `PathStanding` per hop
-signature (registered, or rejected). One store, one answer per key — the shape
-was right.
+signature (registered, or rejected with the denial class that said so). One
+store, one answer per key — the shape was right.
 
 What that store exported was not. Three production writers reached the standings
 through a generic mutable door, `RegistrationLedgerHandle::with(|ledger| ...)`,
@@ -67,6 +67,14 @@ fact-named operations:
 | `record_completed_registration(hop_sig)` | The engine's registry holds this signature |
 | `record_route_capability_rejection(hop_sig)` | The constructed candidate's whole-route shape is permanently uncomposable |
 
+A `PathStanding::Rejected` records its `PathDenial` — `Policy` for the
+strategy pre-filter's deny, `RouteCapability` for the whole-route refusal — at
+the first denial, and the gate replays that class on every re-sighting. The two
+classes fold through different arms (a counted engine rejection, a bounded
+counted skip), so one stable refusal is classified the same way by the producer
+and by the replay; the standing holds the class, never the first sighting's
+rendering.
+
 The eligibility gate's policy deny is the sixth standing transition and stays
 inside the gate that evaluated the policy: the strategy submits its verdict as
 data, and a memoized deny must never re-run the predicate.
@@ -92,6 +100,10 @@ the pair, and each operation encodes its own:
 | Completed registration | Displaces a path deny (the engine holds the signature whatever a policy settled first) | `AlreadySettled` |
 | Stable build refusal | Typed conflict, standing unchanged (a verified pool is a registered pool, so its construction is get-or-register and cannot refuse stably — a settled verified standing here is state corruption, not a skip) | `AlreadySettled` |
 | Route-capability rejection | Typed conflict, registration retained (the route fact is not evidence against a path the engine holds) | `AlreadySettled` |
+
+The two denial classes are different facts about one signature and neither is
+evidence against the other, so the first denial's class stands whichever class
+arrives second.
 
 Every rule names both sides of the pair explicitly, and the two answers
 together make every reachable outcome total: a first application settles, a
@@ -170,10 +182,16 @@ Acceptance tests in `bot_core/registration_ledger.rs`:
 `capability_refusal_against_verified_pool_displaces_and_reports`,
 `completed_registration_displaces_rejected_path_and_reports`,
 `route_capability_refusal_on_registered_path_retains_registration`,
-`each_repeated_fact_is_already_settled_and_reports_nothing`, and
+`each_repeated_fact_is_already_settled_and_reports_nothing`,
+`a_first_path_denial_keeps_its_class_against_a_different_one`, and
 `concurrent_fact_transitions_leave_one_coherent_standing`. Displaced-standing
 reports are counted by a WARN capture layer, so "reported once" is measured
 rather than described. Ported producer tests — the eligibility gate, path dedup,
 crawl admission's memoized-refusal/bounded-skip/capability arms, the verify
 lifecycle's completed-pool fact, and the crawl unit parity suite — remain green
-over the narrowed interface.
+over the narrowed interface. `arb_engine/crawl/unit/tests.rs`'s
+`a_resighted_route_capability_refusal_folds_the_same_bounded_skip`,
+`a_resighted_policy_deny_still_folds_a_counted_reject`,
+`the_gate_replays_the_memo_cause_without_re_evaluating`, and
+`a_registered_signature_still_outranks_a_memoized_deny` pin that the standing's
+denial class is replayed rather than re-derived.

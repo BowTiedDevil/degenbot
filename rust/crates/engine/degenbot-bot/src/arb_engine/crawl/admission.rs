@@ -93,9 +93,9 @@ use crate::arb_engine::lifecycle::PathRegistrationError;
 use crate::arb_engine::EngineStages;
 use crate::bot_core::construction_io::ConstructionIo;
 use crate::bot_core::registration_ledger::{
-    BuildRefusal, HopSignature, OutcomeLabel, PathAdmission, PolicyVerdict, PreBuildIdentity,
-    RefusalKind, RegistrationLedger, RegistrationLedgerHandle, RegistrationOutcome,
-    RegistrationUnitOutcome, UnregistrableRecord,
+    BuildRefusal, HopSignature, OutcomeLabel, PathAdmission, PathDenial, PolicyVerdict,
+    PreBuildIdentity, RefusalKind, RegistrationLedger, RegistrationLedgerHandle,
+    RegistrationOutcome, RegistrationUnitOutcome, UnregistrableRecord,
 };
 use crate::bot_core::VerifyLifecycle;
 use crate::bot_core::{
@@ -670,12 +670,14 @@ impl RegistrationAdmission {
             });
 
         if let Some(sig) = &candidate_sig {
-            // A deterministic deny already recorded for this signature:
-            // answering from the memo keeps the static facts from re-running.
-            if self.ledger.path_rejected(sig) {
+            // A deterministic deny already recorded for this signature: the
+            // standing answers with the class its first sighting recorded, so
+            // neither the composition assessment nor the policy predicate runs
+            // again and the replay folds the same bounded outcome.
+            if let Some(denial) = self.ledger.path_denial(sig) {
                 return Ok(StageAnswer::Answered(clock.answer(
                     seq,
-                    reject(None),
+                    replay_denial(denial),
                     Some(sig.clone()),
                     None,
                 )));
@@ -725,10 +727,11 @@ impl RegistrationAdmission {
                 None,
             ))),
             // Another seat memoized the deny between the read above and this
-            // ask: the same bounded outcome, without a detail.
-            PathAdmission::RejectedPathMemo => Ok(StageAnswer::Answered(clock.answer(
+            // ask: the standing's own class answers, so the seat race cannot
+            // reclassify a stable refusal.
+            PathAdmission::RejectedPathMemo { denial } => Ok(StageAnswer::Answered(clock.answer(
                 seq,
-                reject(None),
+                replay_denial(denial),
                 candidate_sig,
                 None,
             ))),
@@ -1417,13 +1420,28 @@ fn reject(detail: Option<String>) -> RegistrationUnitOutcome {
 
 /// The bounded capability refusal: a counted skip carrying the
 /// `unsupported-capability` vocabulary member (ADR-107 D9), with the
-/// structured refusal — family, hop, route reason — in the log-only detail.
+/// structured refusal — family, hop, route reason — in the log-only detail when
+/// the evaluator that answered still holds it.
+fn capability_refusal_skip(detail: Option<String>) -> RegistrationUnitOutcome {
+    skip(RegistrationOutcome::UnsupportedCapability, true, detail)
+}
+
 fn capability_skip(refusal: &ComposeCapabilityRefusal) -> RegistrationUnitOutcome {
-    skip(
-        RegistrationOutcome::UnsupportedCapability,
-        true,
-        Some(refusal.to_string()),
-    )
+    capability_refusal_skip(Some(refusal.to_string()))
+}
+
+/// The outcome a settled denial replays: the class the first sighting recorded,
+/// folded through the arm that sighting folded through. A policy deny stays a
+/// counted engine rejection; a route capability refusal stays the bounded
+/// counted skip.
+///
+/// The standing holds the class, never the first refusal's rendering, so a
+/// replayed answer carries no detail — the same convention the pool memos keep.
+fn replay_denial(denial: PathDenial) -> RegistrationUnitOutcome {
+    match denial {
+        PathDenial::Policy => reject(None),
+        PathDenial::RouteCapability => capability_refusal_skip(None),
+    }
 }
 
 /// The candidate's stage clock: one running mark, lapped at each stage boundary.
