@@ -46,6 +46,11 @@ pub use degenbot_bot as bot;
 #[cfg(feature = "soak")]
 pub mod soak;
 
+// The soak's measurement vocabulary: compiled with the driver, and with the
+// crate's own tests so the sample/head invariants are proven in the default lane.
+#[cfg(any(feature = "soak", test))]
+pub(crate) mod soak_measurement;
+
 pub mod session_end {
     //! The session's ONE end fact and the pure Session-end ranking: the total
     //! [`SessionEnd`] (`Running` carries no cause), its closed cause vocabulary

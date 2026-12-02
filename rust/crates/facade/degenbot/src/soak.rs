@@ -47,6 +47,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::soak_measurement::{stage_heads, FrameLedger, PassHead};
 use alloy::primitives::B256;
 use degenbot_aave::updater::test_chain::{replacement_hash, ScriptedChain, TagAnswer};
 use degenbot_aave::{
@@ -186,8 +187,9 @@ pub struct Ops {
 /// The measured latency and resource summary.
 #[derive(Debug, Default, Clone)]
 pub struct Measured {
-    /// Frame pass wall time (admission + pipeline), milliseconds.
-    pub frame_ms: Vec<f64>,
+    /// Frame passes: one latency sample per valid driven pass, plus every pass
+    /// a failed observation skipped and classified.
+    frame: FrameLedger,
     /// Block commit wall time, milliseconds.
     pub commit_ms: Vec<f64>,
     /// Peak sampled WAL bytes.
@@ -202,6 +204,42 @@ pub struct Measured {
     pub health_loss: BTreeMap<String, usize>,
     /// Every lifecycle the run registry was observed in.
     pub lifecycles: Vec<String>,
+}
+
+impl Measured {
+    /// One pass a valid observation drove: its wall time is the pass's sample.
+    fn record_driven_frame(&mut self, elapsed: Duration) {
+        self.frame.record_driven(elapsed);
+    }
+
+    /// One pass no valid observation could drive: classified, never sampled.
+    fn record_skipped_frame(&mut self, reason: &str) {
+        self.frame.record_skipped(reason);
+    }
+
+    /// The frame-pass latency samples: one per valid driven pass.
+    #[must_use]
+    pub fn frame_samples(&self) -> &[f64] {
+        self.frame.samples()
+    }
+
+    /// The valid driven-pass count, equal to the latency sample count.
+    #[must_use]
+    pub fn frames_driven(&self) -> usize {
+        self.frame.driven()
+    }
+
+    /// Every pass a failed observation skipped, by classification.
+    #[must_use]
+    pub fn frame_skips(&self) -> &BTreeMap<String, usize> {
+        self.frame.skipped()
+    }
+
+    /// The passes a failed observation skipped.
+    #[must_use]
+    pub fn frames_skipped(&self) -> usize {
+        self.frame.skipped_total()
+    }
 }
 
 /// The soak's report: exact configuration, counts, measurements, verdicts.
@@ -265,8 +303,24 @@ impl SoakReport {
         let _ = writeln!(
             out,
             "- latency: frame pass {} · block commit {}",
-            summarize(&self.measured.frame_ms),
+            summarize(self.measured.frame_samples()),
             summarize(&self.measured.commit_ms)
+        );
+        let _ = writeln!(
+            out,
+            "- frame passes: {} valid driven samples · {} skipped ({})",
+            self.measured.frames_driven(),
+            self.measured.frames_skipped(),
+            if self.measured.frame_skips().is_empty() {
+                String::from("none")
+            } else {
+                self.measured
+                    .frame_skips()
+                    .iter()
+                    .map(|(reason, count)| format!("{reason}={count}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
         );
         let _ = writeln!(
             out,
@@ -363,9 +417,13 @@ impl Seed {
     }
 }
 
-/// The state every lane shares: the copy, the chain, the gate, and the controls.
+/// The state every lane shares: the copy, its one probe connection, the chain,
+/// the gate, and the controls.
 struct Shared {
     copy: PathBuf,
+    /// The one long-lived read handle every probe loop reads through: opening a
+    /// connection per poll churns the copy's WAL readers at sampling speed.
+    probe: FixtureDb,
     market_id: i64,
     provider: AlloyProvider,
     chain: ScriptedChain,
@@ -386,6 +444,14 @@ impl Shared {
 
     fn note_measured(&self, f: impl FnOnce(&mut Measured)) {
         f(&mut self.measured.lock().expect("measured lock"));
+    }
+
+    fn note_driven_frame(&self, elapsed: Duration) {
+        self.note_measured(|measured| measured.record_driven_frame(elapsed));
+    }
+
+    fn note_skipped_frame(&self, reason: &str) {
+        self.note_measured(|measured| measured.record_skipped_frame(reason));
     }
 
     fn control(&self) -> u8 {
@@ -439,10 +505,11 @@ fn file_fingerprint(path: &Path) -> (u64, u64) {
     (bytes.len() as u64, fnv64(&bytes))
 }
 
-/// A fresh typed probe handle over the copy: the fixture's own read
-/// connection, so every raw read goes through the database's declared
-/// capability and no production source in this crate opens a database for
-/// writes (the architecture gates' writer fence).
+/// A typed probe handle over the copy: the fixture's own read connection, so
+/// every raw read goes through the database's declared capability and no
+/// production source in this crate opens a database for writes (the
+/// architecture gates' writer fence). A probe loop opens ONE of these and
+/// reads through it for its whole life.
 fn open_probe(path: &Path) -> FixtureDb {
     FixtureDb::open(path)
         .map(|(db, _state)| db)
@@ -514,8 +581,8 @@ fn run_row(db: &FixtureDb) -> Option<RunRow> {
 
 /// The CURRENT stored branch cursor: every startup classifies against the
 /// cursor the copy holds now, not the capture's original one.
-fn current_cursor(copy: &Path) -> (i64, String) {
-    cursor_row(&open_probe(copy)).expect("the copy holds a branch cursor")
+fn current_cursor(probe: &FixtureDb) -> (i64, String) {
+    cursor_row(probe).expect("the copy holds a branch cursor")
 }
 
 fn cursor_row(db: &FixtureDb) -> Option<(i64, String)> {
@@ -528,21 +595,23 @@ fn cursor_row(db: &FixtureDb) -> Option<(i64, String)> {
     .ok()
 }
 
-fn evidence_counts(db: &FixtureDb) -> (usize, usize, usize) {
+/// The retained evidence and checkpoint counts, or None when the probe could
+/// not read them: an unreadable sample is skipped, never recorded as zero (a
+/// zero would silently satisfy every "stays bounded" verdict).
+fn evidence_counts(db: &FixtureDb) -> Option<(usize, usize, usize)> {
     let conn = db.lock();
-    let count = |table: &str| -> usize {
+    let count = |table: &str| -> Option<usize> {
         conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
             row.get::<_, i64>(0)
         })
-        .unwrap_or(0)
-        .try_into()
-        .unwrap_or(usize::MAX)
+        .ok()
+        .and_then(|value| usize::try_from(value).ok())
     };
-    (
-        count("aave_v3_continuous_frames"),
-        count("aave_v3_continuous_deltas"),
-        count("aave_v3_continuous_checkpoints"),
-    )
+    Some((
+        count("aave_v3_continuous_frames")?,
+        count("aave_v3_continuous_deltas")?,
+        count("aave_v3_continuous_checkpoints")?,
+    ))
 }
 
 /// Every relational and evidence row of the market, in a stable order: the
@@ -681,7 +750,7 @@ fn drive_engine_run(shared: &Arc<Shared>, limits: EvidenceLimits) -> Result<Stri
         .map_err(|error| format!("the run did not acquire: {error}"))?;
     shared.note_op(|ops| ops.runs_started += 1);
 
-    let cursor = current_cursor(&shared.copy);
+    let cursor = current_cursor(&shared.probe);
     let (observation, finalized, resume) =
         match startup_classify(&shared.provider, (cursor.0, &cursor.1)) {
             Ok(parts) => parts,
@@ -733,10 +802,7 @@ fn drive_engine_run(shared: &Arc<Shared>, limits: EvidenceLimits) -> Result<Stri
         }
         Err(refusal) => {
             let (writer, error) = refusal.into_parts();
-            record_start_stop(
-                writer,
-                error.stop_reason().unwrap_or(StopReason::InternalFailure),
-            );
+            record_start_stop(writer, error.stop_reason());
             return Err(format!("the startup refused: {error}"));
         }
     };
@@ -890,7 +956,7 @@ fn drive_writer_lane(shared: &Arc<Shared>, notes: &Mutex<Vec<String>>) -> Result
     let starting = StartingWriter::acquire(&db, &registry, guard, &run_start(now_ms()))
         .map_err(|error| format!("the run did not acquire: {error}"))?;
     shared.note_op(|ops| ops.runs_started += 1);
-    let cursor = current_cursor(&shared.copy);
+    let cursor = current_cursor(&shared.probe);
     let (observation, finalized, resume) =
         match startup_classify(&shared.provider, (cursor.0, &cursor.1)) {
             Ok(parts) => parts,
@@ -939,14 +1005,11 @@ fn drive_writer_lane(shared: &Arc<Shared>, notes: &Mutex<Vec<String>>) -> Result
         }
         Err(refusal) => {
             let (writer, error) = refusal.into_parts();
-            record_start_stop(
-                writer,
-                error.stop_reason().unwrap_or(StopReason::InternalFailure),
-            );
+            record_start_stop(writer, error.stop_reason());
             return Err(format!("the startup refused: {error}"));
         }
     };
-    let run_id = run_row(&open_probe(&shared.copy))
+    let run_id = run_row(&shared.probe)
         .expect("the writer lane's own run record")
         .run_id;
 
@@ -995,11 +1058,11 @@ fn drive_writer_lane(shared: &Arc<Shared>, notes: &Mutex<Vec<String>>) -> Result
             refusal.reason
         ));
     }
-    let resumed_head = u64::try_from(current_cursor(&shared.copy).0).expect("height");
+    let resumed_head = u64::try_from(current_cursor(&shared.probe).0).expect("height");
     shared.chain.clone().head(resumed_head + 2, resumed_head);
     canonical(shared, &mut writer)?;
     {
-        let row = run_row(&open_probe(&shared.copy)).expect("a run row");
+        let row = run_row(&shared.probe).expect("a run row");
         if row.run_id != run_id {
             return Err(format!(
                 "the resume minted a new run: {run_id} -> {}",
@@ -1083,7 +1146,7 @@ fn drive_writer_lane(shared: &Arc<Shared>, notes: &Mutex<Vec<String>>) -> Result
             }
         }
     }
-    let restored_head = u64::try_from(current_cursor(&shared.copy).0).expect("height");
+    let restored_head = u64::try_from(current_cursor(&shared.probe).0).expect("height");
     shared.chain.clone().head(restored_head + 2, restored_head);
     if !terminal {
         return Err(String::from(
@@ -1102,6 +1165,14 @@ fn drive_writer_lane(shared: &Arc<Shared>, notes: &Mutex<Vec<String>>) -> Result
 // The strategy lanes: the real run_frame work-admission path.
 // ─────────────────────────────────────────────────────────────────────────
 
+/// The head one frame pass drives against, or the classification that skipped
+/// it. A failed observation never becomes a head.
+fn acquire_pass_head(provider: &AlloyProvider) -> PassHead {
+    observe(provider).map_or_else(PassHead::skipped, |observation| {
+        PassHead::observed(observation.chain_head())
+    })
+}
+
 /// The strategy lane thread: frames through the real seam until the soak stops
 /// them, recording each pass's outcome and wall time.
 fn frame_lane(shared: &Arc<Shared>, gated: bool) {
@@ -1111,33 +1182,36 @@ fn frame_lane(shared: &Arc<Shared>, gated: bool) {
     while !shared.stop_frames.load(Ordering::SeqCst) {
         seq += 1;
         let ev = seam::frame(seq);
-        let head = observe(&shared.provider).map_or(0, |observation| {
-            u64::try_from(observation.chain_head()).unwrap_or(0)
-        });
-        let started = Instant::now();
-        let outcome = get_runtime().block_on(seam::drive_frame(&mut rt, &provider, head, &ev));
-        let elapsed = started.elapsed().as_secs_f64() * 1000.0;
-        if gated {
-            shared.note_op(|ops| {
-                if outcome.aave_refused {
-                    ops.frames_refused += 1;
+        match acquire_pass_head(&shared.provider) {
+            PassHead::Skipped(reason) => shared.note_skipped_frame(&reason),
+            PassHead::Observed(head) => {
+                let started = Instant::now();
+                let outcome =
+                    get_runtime().block_on(seam::drive_frame(&mut rt, &provider, head.get(), &ev));
+                let elapsed = started.elapsed();
+                if gated {
+                    shared.note_op(|ops| {
+                        if outcome.aave_refused {
+                            ops.frames_refused += 1;
+                        } else {
+                            ops.frames_admitted += 1;
+                        }
+                    });
                 } else {
-                    ops.frames_admitted += 1;
+                    shared.note_op(|ops| ops.frames_pool += 1);
+                    if outcome.aave_refused {
+                        shared.note_measured(|measured| {
+                            measured
+                                .health_loss
+                                .entry(String::from("pool_lane_refused"))
+                                .and_modify(|count| *count += 1)
+                                .or_insert(1);
+                        });
+                    }
                 }
-            });
-        } else {
-            shared.note_op(|ops| ops.frames_pool += 1);
-            if outcome.aave_refused {
-                shared.note_measured(|measured| {
-                    measured
-                        .health_loss
-                        .entry(String::from("pool_lane_refused"))
-                        .and_modify(|count| *count += 1)
-                        .or_insert(1);
-                });
+                shared.note_driven_frame(elapsed);
             }
         }
-        shared.note_measured(|measured| measured.frame_ms.push(elapsed));
         std::thread::sleep(Duration::from_millis(25));
     }
 }
@@ -1146,7 +1220,7 @@ fn frame_lane(shared: &Arc<Shared>, gated: bool) {
 /// observed-set, at the same bounded granularity the probes use.
 fn lifecycle_watch(shared: &Arc<Shared>, seen: &Mutex<Vec<String>>) {
     while !shared.stop_frames.load(Ordering::SeqCst) {
-        if let Some(row) = run_row(&open_probe(&shared.copy)) {
+        if let Some(row) = run_row(&shared.probe) {
             let mut seen = seen.lock().expect("seen lock");
             if !seen.contains(&row.lifecycle) {
                 seen.push(row.lifecycle.clone());
@@ -1170,15 +1244,16 @@ fn resource_watch(shared: &Arc<Shared>, wal: &Path, shm: &Path) {
         let db = size(&shared.copy);
         let wal_bytes = size(wal);
         let shm_bytes = size(shm);
-        let (frames, deltas, checkpoints) = evidence_counts(&open_probe(&shared.copy));
-        shared.note_measured(|measured| {
-            measured.wal_max_bytes = measured.wal_max_bytes.max(wal_bytes);
-            measured.db_max_bytes = measured
-                .db_max_bytes
-                .max(db.saturating_add(wal_bytes).saturating_add(shm_bytes));
-            measured.evidence_rows_max = measured.evidence_rows_max.max(frames + deltas);
-            measured.checkpoints_max = measured.checkpoints_max.max(checkpoints);
-        });
+        if let Some((frames, deltas, checkpoints)) = evidence_counts(&shared.probe) {
+            shared.note_measured(|measured| {
+                measured.wal_max_bytes = measured.wal_max_bytes.max(wal_bytes);
+                measured.db_max_bytes = measured
+                    .db_max_bytes
+                    .max(db.saturating_add(wal_bytes).saturating_add(shm_bytes));
+                measured.evidence_rows_max = measured.evidence_rows_max.max(frames + deltas);
+                measured.checkpoints_max = measured.checkpoints_max.max(checkpoints);
+            });
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -1191,7 +1266,7 @@ fn chain_pump(shared: &Arc<Shared>, top: u64, floor: u64) {
     let mut latest = floor + 2;
     while !shared.stop_frames.load(Ordering::SeqCst) {
         if shared.pump_on.load(Ordering::SeqCst) {
-            let cursor = u64::try_from(current_cursor(&shared.copy).0).unwrap_or(0);
+            let cursor = u64::try_from(current_cursor(&shared.probe).0).unwrap_or(0);
             // One block per tick, never more than two ahead of the market's own
             // cursor: the run always has real work inside the lag threshold, so
             // the lifecycle machine keeps taking the rounds that settle it in
@@ -1229,7 +1304,8 @@ pub fn run_engine_child(
     ready: &Path,
     reorg_from: Option<u64>,
 ) -> i32 {
-    let production = read_production(&open_probe(database));
+    let probe = open_probe(database);
+    let production = read_production(&probe);
     let cursor_height = u64::try_from(production.cursor_height).expect("height");
     let cursor_hash: B256 = production.cursor_hash.parse().expect("a stored hash");
     let mut chain = ScriptedChain::new()
@@ -1242,6 +1318,7 @@ pub fn run_engine_child(
     let provider = get_runtime().block_on(chain.provider());
     let shared = Arc::new(Shared {
         copy: database.to_path_buf(),
+        probe: probe.clone(),
         market_id: 1,
         provider,
         chain,
@@ -1271,8 +1348,7 @@ pub fn run_engine_child(
         if marker.exists() {
             break;
         }
-        let following =
-            run_row(&open_probe(database)).is_some_and(|row| row.lifecycle == "following");
+        let following = run_row(&probe).is_some_and(|row| row.lifecycle == "following");
         if following {
             std::fs::write(&marker, b"armed").expect("the ready marker writes");
             break;
@@ -1313,7 +1389,7 @@ fn probe_admit(
 /// the head tags around it, so every new run's startup anchor check proves the
 /// hash the database actually stores.
 fn reanchor(shared: &Arc<Shared>, blocks: u64) -> u64 {
-    let cursor = current_cursor(&shared.copy);
+    let cursor = current_cursor(&shared.probe);
     let hash: B256 = cursor.1.parse().expect("a stored hash");
     let height = u64::try_from(cursor.0).expect("a chain height");
     shared
@@ -1398,8 +1474,7 @@ fn frame_pin_anchors(trace: &Path) -> (usize, usize, usize) {
 /// Atomicity probe: every delta attaches to a committed frame, every frame
 /// links to its committed parent, and the branch cursor is the last frame's
 /// height.
-fn evidence_atomic(copy: &Path) -> Result<(), String> {
-    let db = open_probe(copy);
+fn evidence_atomic(db: &FixtureDb) -> Result<(), String> {
     let conn = db.lock();
     let orphan_deltas: i64 = conn
         .query_row(
@@ -1426,7 +1501,7 @@ fn evidence_atomic(copy: &Path) -> Result<(), String> {
         ));
     }
     drop(conn);
-    let (cursor, _hash) = cursor_row(&db).ok_or_else(|| String::from("no branch cursor"))?;
+    let (cursor, _hash) = cursor_row(db).ok_or_else(|| String::from("no branch cursor"))?;
     let last_frame: Option<i64> = {
         let conn = db.lock();
         conn.query_row(
@@ -1485,8 +1560,8 @@ fn join_engine_before(
     join_engine(handle)
 }
 
-fn lifecycle_of(copy: &Path) -> Option<String> {
-    run_row(&open_probe(copy)).map(|row| row.lifecycle)
+fn lifecycle_of(probe: &FixtureDb) -> Option<String> {
+    run_row(probe).map(|row| row.lifecycle)
 }
 
 /// The concurrent continuous-sync acceptance soak. Runs every phase to its
@@ -1526,7 +1601,8 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
         let initial_bytes = std::fs::metadata(&copy)
             .map_err(|error| error.to_string())?
             .len();
-        let production = read_production(&open_probe(&copy));
+        let probe = open_probe(&copy);
+        let production = read_production(&probe);
         if production.schema != 13 {
             return Err(format!(
                 "the capture is schema v{}, not the v13 production capture",
@@ -1541,7 +1617,6 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
             ));
         }
         let market_id: i64 = {
-            let probe = open_probe(&copy);
             let conn = probe.lock();
             conn.query_row("SELECT id FROM aave_v3_markets LIMIT 1", [], |row| {
                 row.get(0)
@@ -1576,6 +1651,7 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
         let gate = Arc::new(AaveStateGate::new(db, dependency));
         let shared = Arc::new(Shared {
             copy: copy.clone(),
+            probe: probe.clone(),
             market_id,
             provider,
             chain,
@@ -1617,9 +1693,9 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
         // ── Phase 1: continuous Following beside concurrent maintenance ──
         let engine = spawn_engine(&shared, EvidenceLimits::DEFAULT);
         wait_until("the first run to reach Following", deadline, || {
-            lifecycle_of(&copy).as_deref() == Some("following")
+            lifecycle_of(&probe).as_deref() == Some("following")
         })?;
-        evidence_atomic(&copy)?;
+        evidence_atomic(&probe)?;
         let pin = probe_admit(&shared).map_err(|refusal| {
             format!("Following + live refused the startup admission: {refusal}")
         })?;
@@ -1653,7 +1729,7 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
 
         shared.set_control(1);
         let stop_outcome = join_engine_before(engine, deadline, "the administrative stop")?;
-        let stopped_row = run_row(&open_probe(&copy)).expect("the stopped run's record");
+        let stopped_row = run_row(&probe).expect("the stopped run's record");
         let stopped_refusal = probe_admit(&shared).expect_err("a stopped run blocks new work");
         verdicts.push(verdict(
             "administrative_stop_is_terminal_and_blocks_new_work",
@@ -1684,21 +1760,21 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
                 .expect("a nonzero evidence policy"),
         );
         wait_until("the restarted run to reach Following", deadline, || {
-            lifecycle_of(&copy).as_deref() == Some("following")
+            lifecycle_of(&probe).as_deref() == Some("following")
         })?;
-        let run_before = run_row(&open_probe(&copy)).expect("a run row").run_id;
+        let run_before = run_row(&probe).expect("a run row").run_id;
         let pin_before = probe_admit(&shared).expect("a following run admits");
         let before_anchor = pin_before.anchor().chain_head();
         let before_snapshot = pin_before.scopes()[0].snapshot_block();
         // Freeze the chain's finality and run the head past the cap: the REAL
         // evidence-cap instrument fires and records Paused.
         shared.pump_on.store(false, Ordering::SeqCst);
-        let base = u64::try_from(current_cursor(&shared.copy).0).expect("height");
+        let base = u64::try_from(current_cursor(&shared.probe).0).expect("height");
         let frozen_finality = base.saturating_sub(2);
         let pump_head = base + 8 + seed.below(2);
         shared.chain.clone().head(pump_head, frozen_finality);
         wait_until("the evidence cap to pause the run", deadline, || {
-            lifecycle_of(&copy).as_deref() == Some("paused")
+            lifecycle_of(&probe).as_deref() == Some("paused")
         })?;
         let refusal = probe_admit(&shared).expect_err("a paused run blocks new work");
         let pin_unchanged = pin_before.anchor().chain_head() == before_anchor
@@ -1714,7 +1790,7 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
         shared.chain.clone().head(pump_head, pump_head - 2);
         wait_until("the run to resume after the cap", deadline, || {
             matches!(
-                run_row(&open_probe(&copy)),
+                run_row(&probe),
                 Some(row) if row.run_id == run_before && row.lifecycle == "following"
             )
         })?;
@@ -1734,8 +1810,7 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
         // ── Phase 3: a recoverable reorg, held deterministically at the seam ──
         shared.set_control(2);
         std::thread::sleep(POLL);
-        let (branch_height, _branch_hash) =
-            cursor_row(&open_probe(&copy)).expect("a branch cursor");
+        let (branch_height, _branch_hash) = cursor_row(&probe).expect("a branch cursor");
         // The fork replaces the branch's OWN terminal block: above the pumped
         // finalized watermark (so recovery is available).
         let fork = u64::try_from(branch_height).expect("height");
@@ -1748,16 +1823,16 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
             if let Err(refusal) = probe_admit(&shared) {
                 window_refusals.push(refusal.reason);
             }
-            let conn = open_probe(&copy);
+            let conn = &probe;
             matches!(
-                cursor_row(&conn),
+                cursor_row(conn),
                 Some((cursor, hash))
                     if hash == format!(
                         "{}",
                         replacement_hash(u64::try_from(cursor).unwrap_or(0))
                     )
             ) && matches!(
-                run_row(&conn),
+                run_row(conn),
                 Some(row) if row.lifecycle == "following"
             )
         });
@@ -1766,7 +1841,7 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
             return Err(format!("the updater ended during the recovery: {outcome}"));
         }
         recovered?;
-        let atomic = evidence_atomic(&copy);
+        let atomic = evidence_atomic(&probe);
         let after_reorg = probe_admit(&shared);
         let reasons = window_refusals
             .iter()
@@ -1789,12 +1864,12 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
         shared.set_control(1);
         let _ = join_engine_before(engine, deadline, "the pre-lane stop")?;
         shared.pump_on.store(false, Ordering::SeqCst);
-        let lane_base = u64::try_from(current_cursor(&shared.copy).0).expect("height");
+        let lane_base = u64::try_from(current_cursor(&shared.probe).0).expect("height");
         shared.chain.clone().head(lane_base + 2, lane_base);
         let notes = Mutex::new(Vec::new());
         drive_writer_lane(&shared, &notes)?;
         shared.pump_on.store(true, Ordering::SeqCst);
-        let lane_row = run_row(&open_probe(&copy)).expect("the writer lane's record");
+        let lane_row = run_row(&probe).expect("the writer lane's record");
         let terminal_refusal = probe_admit(&shared).expect_err("a terminal run blocks new work");
         let recovering_proved = notes
             .lock()
@@ -1860,8 +1935,7 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
             &[ProjectionId::aave_market(&copy, market_id).expect("scope")],
             Duration::ZERO,
         );
-        let heartbeat_probe = open_probe(&copy);
-        let heartbeat: i64 = heartbeat_probe
+        let heartbeat: i64 = probe
             .lock()
             .query_row(
                 "SELECT heartbeat_at_ms FROM updater_run_registry ORDER BY rowid DESC LIMIT 1",
@@ -1873,7 +1947,7 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
         let _ = child.wait();
         shared.note_op(|ops| ops.sigkills += 1);
         let killed_at = now_ms();
-        let dead_row = run_row(&open_probe(&copy)).expect("the dead run's record");
+        let dead_row = run_row(&probe).expect("the dead run's record");
         let stale_refusal =
             probe_admit(&shared).expect_err("a SIGKILLed writer fails the fence probe at once");
         let fresh_heartbeat = killed_at.saturating_sub(heartbeat) < 30_000;
@@ -1891,7 +1965,7 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
         shared.set_control(0);
         let mut engine = spawn_engine(&shared, EvidenceLimits::DEFAULT);
         let restarted = wait_until("the successor run to reach Following", deadline, || {
-            lifecycle_of(&copy).as_deref() == Some("following")
+            lifecycle_of(&probe).as_deref() == Some("following")
         });
         if restarted.is_err() {
             // The dead run's record demands its declared clear: the guarded
@@ -1907,7 +1981,7 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
             shared.set_control(0);
             engine = spawn_engine(&shared, EvidenceLimits::DEFAULT);
             wait_until("the successor run after the clear", deadline, || {
-                lifecycle_of(&copy).as_deref() == Some("following")
+                lifecycle_of(&probe).as_deref() == Some("following")
             })?;
         }
         let mut successor = probe_admit(&shared);
@@ -1916,7 +1990,7 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
             std::thread::sleep(POLL);
             successor = probe_admit(&shared);
         }
-        let successor_row = run_row(&open_probe(&copy)).expect("the successor record");
+        let successor_row = run_row(&probe).expect("the successor record");
         verdicts.push(verdict(
             "updater_restart_supersedes_and_admits_again",
             successor.is_ok()
@@ -1951,8 +2025,8 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
             }
             std::thread::sleep(POLL);
         }
-        evidence_atomic(&copy)?;
-        let sustained_row = run_row(&open_probe(&copy)).expect("the sustained run's record");
+        evidence_atomic(&probe)?;
+        let sustained_row = run_row(&probe).expect("the sustained run's record");
         verdicts.push(verdict(
             "sustained_concurrent_traffic_stays_coherent",
             sustained_row.lifecycle == "following" && mid_backup.exists(),
@@ -1971,12 +2045,12 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
         let extension = height + 4 + seed.below(2);
         shared.chain.clone().head(extension + 1, height + 2);
         wait_until("the branch to extend past the watermark", deadline, || {
-            cursor_row(&open_probe(&copy))
+            cursor_row(&probe)
                 .is_some_and(|(cursor, _)| u64::try_from(cursor).unwrap_or(0) >= extension)
         })?;
         shared.set_control(2);
         std::thread::sleep(POLL);
-        let before = state_dump(&open_probe(&copy))
+        let before = state_dump(&probe)
             .into_iter()
             .filter(|(table, _)| table != "aave_v3_markets")
             .collect::<Vec<_>>();
@@ -1985,7 +2059,7 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
         shared.note_op(|ops| ops.faults_reorg_watermark += 1);
         shared.set_control(0);
         let reset = join_engine_before(engine, deadline, "the reset stop to land")?;
-        let after = state_dump(&open_probe(&copy))
+        let after = state_dump(&probe)
             .into_iter()
             .filter(|(table, _)| table != "aave_v3_markets")
             .collect::<Vec<_>>();
@@ -2046,11 +2120,38 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
             pinned > 0 && mismatched == 0,
             format!("{pinned} pinned frames, {mismatched} mismatched anchors"),
         ));
-        let pool_frames = shared.ops.lock().expect("ops").frames_pool;
+        let (stage_records, zero_heads) =
+            stage_heads(&std::fs::read_to_string(&trace).unwrap_or_default());
+        verdicts.push(verdict(
+            "no_frame_or_stage_record_carries_a_zero_head",
+            stage_records > 0 && zero_heads == 0,
+            format!(
+                "{stage_records} stage records, {zero_heads} carried a zero (substituted) head"
+            ),
+        ));
+        let ops = shared.ops.lock().expect("ops").clone();
+        let driven_passes = ops.frames_admitted + ops.frames_refused + ops.frames_pool;
+        let mut measured = shared.measured.lock().expect("measured").clone();
+        let skipped = measured.frames_skipped();
+        verdicts.push(verdict(
+            "frame_latency_samples_equal_valid_driven_passes",
+            u64::try_from(measured.frames_driven()).unwrap_or(u64::MAX) == driven_passes
+                && measured.frames_driven() > 0,
+            format!(
+                "{} latency samples for {driven_passes} valid driven passes ({} admitted + {} refused + {} pool); {skipped} passes skipped by failed observations",
+                measured.frames_driven(),
+                ops.frames_admitted,
+                ops.frames_refused,
+                ops.frames_pool
+            ),
+        ));
         verdicts.push(verdict(
             "pool_only_frames_are_unchanged",
-            pool_frames > 0 && ungated > 0,
-            format!("{pool_frames} pool frames driven with no gate and no pin"),
+            ops.frames_pool > 0 && ungated > 0,
+            format!(
+                "{} pool frames driven with no gate and no pin",
+                ops.frames_pool
+            ),
         ));
         let labels = health_loss_labels(&trace);
         let closed = HealthLossReason::ALL
@@ -2072,7 +2173,6 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
                     .join(", ")
             ),
         ));
-        let mut measured = shared.measured.lock().expect("measured").clone();
         measured.health_loss = health_loss_labels(&trace);
         verdicts.push(verdict(
             "checkpoints_and_evidence_stay_bounded",
@@ -2106,13 +2206,15 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
                 source_fp.0, source_fp.1
             ),
         ));
-        let ops = shared.ops.lock().expect("ops").clone();
         Ok((ops, measured))
     })();
     let duration = started.elapsed();
     let copy = config.work_dir.join("soak.db");
     let facts = if copy.exists() {
-        read_production(&open_probe(&copy))
+        shared_handle.as_ref().map_or_else(
+            || read_production(&open_probe(&copy)),
+            |shared| read_production(&shared.probe),
+        )
     } else {
         read_production(&open_probe(&config.database))
     };

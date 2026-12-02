@@ -57,6 +57,42 @@ M2.6a finding names — block 18353074's creation of a user and a position after
 the later zero-balance deletion, and the recreation (a NEW identity under the never-reused id
 sequence).
 
+## WP5a re-run: a new measurement baseline
+
+The soak measurement-correctness slice (card `ENVZQJ`) changed no code in this lane — the
+continuous-evidence bench, its capture identity step, and the derived policy are untouched. Its
+required evidence run is therefore recorded as a **new baseline**, not as a before/after claim
+about the bench: the committed tables below were measured on the v13 working copy
+`/tmp/m26d/probe-v13.db`, while the re-run measured the source capture the soak uses
+(`/tmp/m26a/lprxio-probe.db`) through the same lane. The two captures carry the SAME relational
+identity: all ten relation row counts and digest prefixes above match the committed report, so the
+delta below is run-to-run variance on the same market, window, and policy, not a code effect.
+
+| measurement | committed M2.6d run | WP5a re-run (source capture) |
+|---|---|---|
+| live finality depth | 79 blocks | 64 blocks |
+| journal-free backfill wall | 0.559 s | 0.485 s |
+| no-checkpoint control commit p50 / p95 | 13.603 / 17.288 ms | 13.975 / 17.325 ms |
+| cadence-32 commit p50 / p95 | 14.975 / 19.044 ms | 15.190 / 19.109 ms |
+| cadence-32 write-I/O bytes per block | 261.5 KiB | 257.0 KiB |
+| cadence-32 write amplification | 5.3x | 5.3x |
+| full-window replay (256 frames, 78 deltas, 29 creations) | 2615.620 ms | 2454.396 ms |
+| restore + writeback (restore-only rehearsal) | 346.573 ms | 342.852 ms |
+| mid-window replacement (129 frames, 25 creations, 149 abandoned rows) | 1494.954 ms | 1455.215 ms |
+| replay per frame (full span) | 8.863 ms | 8.248 ms |
+| one checkpoint's write-I/O bytes (median) | 6.57 MiB | 6.51 MiB |
+| idle prune wall (210 frames / 72 deltas / 1 checkpoint) | 4.202 ms | 4.366 ms |
+| process peak RSS | 46.92 MiB | 48.22 MiB |
+| canonical digest parity, every rehearsal | exact | exact |
+
+Two properties the slice DOES assert about measurements everywhere in this document: the derived
+cadence default stays at 32, and no cadence was tuned from this run — the write-amplification and
+recovery numbers moved within run-to-run variance, and the recovery SLO remains validated with the
+same margin class (2454.396 ms, 4.9x inside 12 s at the measured worst case; the cap-edge stall at
+the shipped cadence scales to 2710.091 ms, 4.4x inside). The across-cadence contention question is
+still open: a single-cadence soak cannot close it, and the WP5a soak ran one cadence with its own
+new baseline recorded in `docs/updater-durability-concurrent-soak.md`.
+
 The headline findings, developed in the tables and verdicts below:
 
 1. **The two retained spans the pre-`LPRXIO` evidence refused now COMPLETE with exact canonical
