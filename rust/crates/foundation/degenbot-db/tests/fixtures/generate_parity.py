@@ -11,6 +11,7 @@ from typing import Any
 
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.db import (
+    ExchangeActivationSeed,
     ExchangeConfigWriter,
     db_apply_v3_pool_chunk,
     db_apply_v4_pool_chunk,
@@ -41,7 +42,9 @@ def _seed_exchange(name: str, factory: str) -> int:
     """Get-or-create + activate an exchange row at its cold-boot cursor."""
     writer = ExchangeConfigWriter(str(DB_PATH))
     exchange = writer.upsert_exchange(chain_id=CHAIN, name=name, factory=factory, deployer=None)
-    writer.set_exchange_active(exchange_id=exchange.id, active=True)
+    writer.activate(
+        ExchangeActivationSeed(chain_id=CHAIN, name=name, factory=factory, deployer=None)
+    )
     del writer
     return exchange.id
 
@@ -104,10 +107,6 @@ def _build_db() -> None:
                 (v3_id, 100, BIG, "1000"),
             ],
         )
-        connection.executemany(
-            "INSERT INTO initialization_maps (pool_id, word, bitmap) VALUES (?, ?, ?)",
-            [(v3_id, 0, U128_MAX), (v3_id, 7, BIG)],
-        )
         connection.execute(
             "UPDATE uniswap_v3_pools SET liquidity_update_block = 12345000, "
             "liquidity_update_log_index = 42 WHERE pool_id = ?",
@@ -124,11 +123,6 @@ def _build_db() -> None:
                 (managed_id, 0, BIG, U128_MAX),
                 (managed_id, 50, BIG, BIG),
             ],
-        )
-        connection.execute(
-            "INSERT INTO managed_pool_initialization_maps (managed_pool_id, word, bitmap) "
-            "VALUES (?, 0, ?)",
-            (managed_id, BIG),
         )
         connection.execute(
             "UPDATE uniswap_v4_pools SET liquidity_update_block = 12340000, "

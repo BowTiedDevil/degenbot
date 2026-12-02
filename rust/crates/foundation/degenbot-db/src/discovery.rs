@@ -464,14 +464,15 @@ impl DegenbotDb {
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::fixture::FixtureDb;
     use crate::migrate::SchemaState;
     use alloy::primitives::address;
 
-    /// A fresh in-memory **write-capable** DB (the writer methods require the
-    /// `open_in_memory_for_writes` handle — `query_only=on` on the read handle
-    /// would refuse the `INSERT`/`UPDATE`).
-    fn write_db() -> DegenbotDb {
-        let (db, state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    /// A fresh in-memory **write-capable** fixture (the exchange primitives and
+    /// the writer methods require the write handle — `query_only=on` on the read
+    /// handle would refuse the `INSERT`/`UPDATE`).
+    fn write_db() -> FixtureDb {
+        let (db, state) = FixtureDb::open_in_memory_for_writes().unwrap();
         assert!(matches!(state, SchemaState::FreshStandalone { .. }));
         db
     }

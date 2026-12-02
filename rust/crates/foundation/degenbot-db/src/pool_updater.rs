@@ -702,7 +702,7 @@ mod tests {
     fn seed_verification_database(path: &Path) -> Seeded {
         use crate::discovery::{V3PoolRowInput, V4PoolRowInput};
 
-        let (db, _state) = DegenbotDb::open_for_writes(path).unwrap();
+        let (db, _state) = crate::fixture::FixtureDb::open_for_writes(path).unwrap();
         let factory = Address::repeat_byte(0xf1);
         let v3_exchange = db
             .upsert_exchange(CHAIN, "uniswap_v3", factory, None)
@@ -898,7 +898,7 @@ mod tests {
     fn exchange_resume_cursors_answer_the_chains_active_rows_ordered_by_name() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("resume.db");
-        let (db, _state) = DegenbotDb::open_for_writes(&path).unwrap();
+        let (db, _state) = crate::fixture::FixtureDb::open_for_writes(&path).unwrap();
         let factory = Address::repeat_byte(0xf1);
         let uniswap_v3 = db
             .upsert_exchange(CHAIN, "uniswap_v3", factory, None)

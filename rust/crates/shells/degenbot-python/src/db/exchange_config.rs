@@ -265,20 +265,6 @@ impl PyExchangeConfigWriter {
         Py::new(py, PyExchangeRow::from(row))
     }
 
-    /// `set_exchange_active(exchange_id, active) -> None`
-    ///
-    /// Activate or deactivate an `exchanges` row by id — the id-keyed door beside
-    /// the atomic `activate` / `deactivate_named`, which register and report in one
-    /// transaction. Activation leaves the stored cursor resumable — accepting a
-    /// `cold_boot` start or exact `forward` progress, stamping `cold_boot` on a row
-    /// that never claimed anything — and raises `ValueError` for ambiguous or
-    /// inconsistent progress instead of resetting it. Deactivation clears the flag
-    /// alone and preserves every cursor. Raises `ValueError` for a missing id.
-    fn set_exchange_active(&self, py: Python<'_>, exchange_id: i64, active: bool) -> PyResult<()> {
-        py.detach(|| self.writer.set_exchange_active(exchange_id, active))
-            .map_err(|error| db_err_to_py(&error))
-    }
-
     /// `activate(seed) -> ExchangeActivation`
     ///
     /// Get-or-create the exchange `seed` names, activate it, and register its V4

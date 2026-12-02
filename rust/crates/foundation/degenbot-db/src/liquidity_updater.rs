@@ -1608,13 +1608,14 @@ mod tests {
     // reconstituted base.
 
     use crate::discovery::{V3PoolRowInput, V4PoolRowInput};
+    use crate::fixture::FixtureDb;
     use crate::migrate::SchemaState;
     use alloy::primitives::address;
 
-    /// A fresh in-memory write-capable DB seeded with one V3 exchange + pool.
-    /// Returns `(db, pool_id, pool_address)`.
-    fn v3_db_with_pool() -> (DegenbotDb, i64, String) {
-        let (db, state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    /// A fresh in-memory write-capable fixture seeded with one V3 exchange +
+    /// pool. Returns `(db, pool_id, pool_address)`.
+    fn v3_db_with_pool() -> (FixtureDb, i64, String) {
+        let (db, state) = FixtureDb::open_in_memory_for_writes().unwrap();
         assert!(matches!(state, SchemaState::FreshStandalone { .. }));
         let factory = address!("0x1F98431c8aD98523631AE4a59f267346ea31F984");
         db.upsert_exchange(1, "uniswap_v3", factory, None).unwrap();
@@ -1804,8 +1805,8 @@ mod tests {
 
     // ── V4 mirror ───────────────────────────────────────────────────────
 
-    fn v4_db_with_pool() -> (DegenbotDb, i64, String) {
-        let (db, state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    fn v4_db_with_pool() -> (FixtureDb, i64, String) {
+        let (db, state) = FixtureDb::open_in_memory_for_writes().unwrap();
         assert!(matches!(state, SchemaState::FreshStandalone { .. }));
         let manager = address!("0xbBbBbBbbBbBbBbbBbBBBBBBBBbbbBbBbBbbBbbBb");
         db.upsert_exchange(1, "uniswap_v4", manager, None).unwrap();

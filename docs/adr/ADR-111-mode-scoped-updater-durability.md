@@ -326,6 +326,24 @@ statement-ledger, DB-dump, delta-stream, registry, and fence byte. The registrat
 statements never appear in a recorded ledger path, and the standing wave-2/wave-3 capture drift
 gates regenerate byte-identically.
 
+WP3 then retired the legacy exchange-configuration doors outright. The delegating
+`DegenbotDb::upsert_exchange` / `set_exchange_active` / `upsert_pool_manager` doors, the id-keyed
+`ExchangeConfigWriter::set_exchange_active` and its PyO3 method, and the orphaned `*_transaction`
+wrappers are deleted; the shared `*_on_conn` bodies they ran are unchanged. Each primitive now has
+exactly two doors: `ExchangeConfigWriter` for file-backed production — `activate` /
+`deactivate_named` for the atomic compositions, `upsert_exchange` / `upsert_pool_manager` for the
+independent pre-registration and manager-repair writes — and `FixtureDb`'s `sql-ledger`/test-lane
+primitives for in-memory and SQL-ledger fixtures, so no production build carries a raw
+configuration door. The already-active no-op (a re-stated activation is not a manager repair) and
+the activation cursor state machine are unchanged. The fixture generators moved to `activate` and
+were then compared A/B against a regeneration at the WP3a baseline in an isolated worktree: every
+table cell of each generated database — with the `updater_run_registry` row identity, process,
+fence inode, database path, and timestamps masked as per-run values — and every regenerable
+expected JSON is identical between the two trees, so the divergence that remains against the
+committed historical fixtures (their absent run records and identity floors, and the liquidity
+seeds' chunk-stamped markers) is pre-existing and unchanged by this migration. The committed
+fixture files were left byte for byte as they were.
+
 Continuous sync is the only part of this record outside milestone one: D5 (exact one-block
 progress with bounded evidence), D6 (recovery evidence bounded by the finalized watermark), the
 D9 replay clause, and the continuous arms of D8 are **M2** work. `degenbot aave sync` does not

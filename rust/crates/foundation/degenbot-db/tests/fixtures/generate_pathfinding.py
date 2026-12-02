@@ -10,6 +10,7 @@ from contextlib import closing
 
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.db import (
+    ExchangeActivationSeed,
     ExchangeConfigWriter,
     db_apply_v2_pool_chunk,
     db_apply_v3_pool_chunk,
@@ -45,7 +46,9 @@ def _seed_exchange(name: str, factory: str) -> int:
     """Get-or-create + activate an exchange row at its cold-boot cursor."""
     writer = ExchangeConfigWriter(str(DB_PATH))
     exchange = writer.upsert_exchange(chain_id=CHAIN, name=name, factory=factory, deployer=None)
-    writer.set_exchange_active(exchange_id=exchange.id, active=True)
+    writer.activate(
+        ExchangeActivationSeed(chain_id=CHAIN, name=name, factory=factory, deployer=None)
+    )
     del writer
     return exchange.id
 

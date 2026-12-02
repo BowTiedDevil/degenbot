@@ -672,7 +672,6 @@ flag, and a V4 `pool_managers` row — are written through one capability,
 | `upsert_exchange(chain_id, name, factory, deployer)` | the `(chain_id, name)` lookup and the insert: a new row is `active=False`, `last_update_block=NULL`, `cursor_origin='cold_boot'`; an existing row comes back unchanged |
 | `activate(seed)` | the get-or-create, the stored-cursor read and the flag write, and the V4 `pool_managers` row: ONE operator action |
 | `deactivate_named(chain_id, name)` | the name lookup on this chain and the flag write |
-| `set_exchange_active(exchange_id, active)` | the stored-cursor read and the flag write (id-keyed; registers no manager) |
 | `upsert_pool_manager(address, chain, kind, state_view, exchange_id)` | the exchange-on-this-chain check and the `ON CONFLICT(address, chain)` upsert; a missing or cross-chain exchange writes no manager row |
 
 `upsert_exchange` and `upsert_pool_manager` stay independently meaningful
@@ -722,7 +721,7 @@ about a chain height.
 Activation is a cursor state machine, because the pair it reads is the resume
 claim the next chunk is validated against:
 
-| Stored `(last_update_block, cursor_origin)` | `activate(...)` / `set_exchange_active(..., True)` |
+| Stored `(last_update_block, cursor_origin)` | `activate(...)` |
 | --- | --- |
 | `(NULL, NULL)` — a row that never claimed anything | stamps `cold_boot` beside the flag |
 | `(NULL, cold_boot)` — a bootstrap start | accepted unchanged |
@@ -734,8 +733,8 @@ An absent `cursor_origin` is the schema's spelling of `unknown` — the chunk
 validation reads it that way — so a marker without an origin is ambiguous
 progress, not a bootstrap start. Nothing is guessed or erased: a refused
 activation writes neither the flag nor the cursor, and deactivation
-(`deactivate_named`, or `active=False`) changes the flag alone, keeping an
-ambiguous cursor for the operator's reset.
+(`deactivate_named`) changes the flag alone, keeping an ambiguous cursor for
+the operator's reset.
 
 ## Dependencies
 

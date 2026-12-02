@@ -465,18 +465,6 @@ class ExchangeConfigWriter:
         Deactivation moves the flag alone and preserves every stored cursor.
         Raises `ValueError` on a database failure.
         """
-    def set_exchange_active(self, /, exchange_id: SupportsIndex, active: bool) -> None:
-        """
-        `set_exchange_active(exchange_id, active) -> None`
-
-        Activate or deactivate an `exchanges` row by id — the id-keyed door beside
-        the atomic `activate` / `deactivate_named`, which register and report in one
-        transaction. Activation leaves the stored cursor resumable — accepting a
-        `cold_boot` start or exact `forward` progress, stamping `cold_boot` on a row
-        that never claimed anything — and raises `ValueError` for ambiguous or
-        inconsistent progress instead of resetting it. Deactivation clears the flag
-        alone and preserves every cursor. Raises `ValueError` for a missing id.
-        """
     def upsert_exchange(
         self, /, chain_id: SupportsIndex, name: str, factory: str, deployer: str | None
     ) -> ExchangeRow:

@@ -643,8 +643,8 @@ def test_rows_and_range_end_land_together(seeded_db: pathlib.Path) -> None:
 # Exchange and pool-manager configuration.
 # Round-trips the one configuration capability over a fresh DB:
 # `ExchangeConfigWriter.upsert_exchange` → an `ExchangeRow` born `cold_boot`
-# and inactive; `set_exchange_active` leaving it resumable (or refusing an
-# ambiguous stored cursor) and a `DatabaseChainReader` reading the flag back;
+# and inactive; `activate` leaving it resumable (or refusing an ambiguous
+# stored cursor) and a `DatabaseChainReader` reading the flag back;
 # `upsert_pool_manager` round-tripping, staying idempotent, and refusing an
 # exchange on another chain.
 
@@ -747,9 +747,9 @@ def test_activation_flips_the_flag_for_a_reader(
     tmp_path: pathlib.Path,
     node: FakeHeadNode,
 ) -> None:
-    """`set_exchange_active` flips active false→true→false; every reader read is
-    a fresh session over a new WAL snapshot, and the cold-boot cursor it accepts
-    is left exactly as it was."""
+    """`activate` flips the flag false→true and `deactivate_named` back; every
+    reader read is a fresh session over a new WAL snapshot, and the cold-boot
+    cursor activation accepts is left exactly as it was."""
     db_path = tmp_path / "exchange_active.db"
     writer = _config_writer(db_path)
     row = writer.upsert_exchange(
@@ -759,14 +759,20 @@ def test_activation_flips_the_flag_for_a_reader(
         deployer=None,
     )
 
-    writer.set_exchange_active(exchange_id=row.id, active=True)
+    activation = writer.activate(
+        ExchangeActivationSeed(chain_id=CHAIN, name="uniswap_v2", factory=FACTORY, deployer=None)
+    )
+    assert activation.exchange_id == row.id
+    assert activation.already_active is False
     fetched = _reader(db_path, CHAIN, node).get_exchange(row.id)
     assert fetched is not None
     assert fetched.active is True
     assert _cursor(db_path, row.id) == (None, "cold_boot")
 
-    writer.set_exchange_active(exchange_id=row.id, active=False)
+    outcome = writer.deactivate_named(CHAIN, "uniswap_v2")
     del writer
+    assert outcome.kind == "deactivated"
+    assert outcome.exchange_id == row.id
     fetched = _reader(db_path, CHAIN, node).get_exchange(row.id)
     assert fetched is not None
     assert fetched.active is False
@@ -787,8 +793,11 @@ def test_activation_makes_a_never_written_row_resumable(tmp_path: pathlib.Path) 
     )
     _store_cursor(db_path, row.id, None, None)
 
-    writer.set_exchange_active(exchange_id=row.id, active=True)
+    activation = writer.activate(
+        ExchangeActivationSeed(chain_id=CHAIN, name="uniswap_v3", factory=FACTORY, deployer=None)
+    )
     del writer
+    assert activation.exchange_id == row.id
 
     assert _active(db_path, row.id) is True
     assert _cursor(db_path, row.id) == (None, "cold_boot")
@@ -805,7 +814,8 @@ def test_activation_makes_a_never_written_row_resumable(tmp_path: pathlib.Path) 
 def test_activation_refuses_an_ambiguous_legacy_cursor(tmp_path: pathlib.Path) -> None:
     """A stamped marker with no carried claim is ambiguous progress: activation
     raises rather than guessing, and neither the flag nor the cursor moves.
-    Deactivation still succeeds and preserves the cursor for the reset."""
+    Deactivation of the still-inactive row reports `already_inactive`, writes
+    nothing, and preserves the cursor for the reset."""
     db_path = tmp_path / "exchange_ambiguous.db"
     writer = _config_writer(db_path)
     row = writer.upsert_exchange(
@@ -817,28 +827,41 @@ def test_activation_refuses_an_ambiguous_legacy_cursor(tmp_path: pathlib.Path) -
     _store_cursor(db_path, row.id, 123, None)
 
     with pytest.raises(ValueError, match="administrative cursor reset"):
-        writer.set_exchange_active(exchange_id=row.id, active=True)
+        writer.activate(
+            ExchangeActivationSeed(
+                chain_id=CHAIN, name="uniswap_v3", factory=FACTORY, deployer=None
+            )
+        )
 
     assert _active(db_path, row.id) is False
     assert _cursor(db_path, row.id) == (123, None)
 
-    writer.set_exchange_active(exchange_id=row.id, active=False)
+    outcome = writer.deactivate_named(CHAIN, "uniswap_v3")
     del writer
+    assert outcome.kind == "already_inactive"
+    assert outcome.exchange_id == row.id
     assert _active(db_path, row.id) is False
     assert _cursor(db_path, row.id) == (123, None)
 
 
-def test_activation_missing_id_raises_value_error(tmp_path: pathlib.Path) -> None:
-    """A nonexistent `exchange_id` surfaces the `DbError::MissingRow` as a
-    `ValueError`."""
+def test_a_missing_exchange_id_raises_value_error(tmp_path: pathlib.Path) -> None:
+    """A nonexistent `exchange_id` at the surviving id-keyed door surfaces the
+    `DbError::MissingRow` as a `ValueError` naming the id, and no manager row is
+    written."""
     db_path = tmp_path / "exchange_missing.db"
     writer = _config_writer(db_path)
 
     with pytest.raises(ValueError, match="9999"):
-        writer.set_exchange_active(exchange_id=9999, active=True)
-    with pytest.raises(ValueError, match="9999"):
-        writer.set_exchange_active(exchange_id=9999, active=False)
+        writer.upsert_pool_manager(
+            address=POOL_MANAGER,
+            chain=CHAIN,
+            kind="uniswap_v4",
+            state_view=STATE_VIEW,
+            exchange_id=9999,
+        )
     del writer
+
+    assert _manager_count(db_path) == 0
 
 
 def test_a_pool_manager_round_trips_and_is_idempotent(tmp_path: pathlib.Path) -> None:

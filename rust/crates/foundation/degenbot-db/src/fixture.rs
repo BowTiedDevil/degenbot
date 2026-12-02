@@ -19,6 +19,12 @@
 //! - the associated `_on_conn` bodies fixtures drive against such a
 //!   transaction. Each one delegates to the body the production capability
 //!   owns, so a fixture states no SQL of its own;
+//! - the exchange/pool-manager primitives (`upsert_exchange`,
+//!   `set_exchange_active`, `upsert_pool_manager`) beside them: the same
+//!   bodies [`ExchangeConfigWriter`](crate::ExchangeConfigWriter) and its
+//!   atomic `activate` / `deactivate_named` compositions run, reachable here
+//!   and nowhere else now that the raw `DegenbotDb` configuration doors are
+//!   retired — a fixture seeds its rows, production opens the capability;
 //! - `token_catalog`, the one coherent READ beside them: an in-memory fixture
 //!   has no file a read session or a held read can be scoped to, so a probe
 //!   that hands a typed consumer the rows it just seeded reads them through
@@ -180,6 +186,80 @@ impl FixtureDb {
     #[must_use]
     pub fn try_lock(&self) -> Option<MutexGuard<'_, Connection>> {
         self.db.try_lock()
+    }
+
+    /// Get-or-create an `exchanges` row by `(chain_id, name)` — the fixture
+    /// lane's primitive beside the production
+    /// [`ExchangeConfigWriter::upsert_exchange`](crate::ExchangeConfigWriter::upsert_exchange),
+    /// running the same body in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] on a query failure, or [`DbError::Decode`] when the
+    /// inserted or selected row fails to decode.
+    pub fn upsert_exchange(
+        &self,
+        chain_id: i64,
+        name: &str,
+        factory: alloy::primitives::Address,
+        deployer: Option<alloy::primitives::Address>,
+    ) -> Result<crate::rows::ExchangeRow, DbError> {
+        let mut connection = self.db.lock();
+        let transaction = connection.transaction()?;
+        let row =
+            DegenbotDb::upsert_exchange_on_conn(&transaction, chain_id, name, factory, deployer)?;
+        transaction.commit()?;
+        Ok(row)
+    }
+
+    /// Flip an `exchanges` row's `active` flag by id — the fixture lane's
+    /// primitive beside the production atomic compositions, running the same
+    /// activation body in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::MissingRow`] when no row matches `exchange_id`,
+    /// [`DbError::CursorResetRequired`] when activation finds ambiguous or
+    /// inconsistent stored progress (nothing is written), or [`DbError::Sqlite`]
+    /// on a query failure.
+    pub fn set_exchange_active(&self, exchange_id: i64, active: bool) -> Result<(), DbError> {
+        let mut connection = self.db.lock();
+        let transaction = connection.transaction()?;
+        DegenbotDb::set_exchange_active_on_conn(&transaction, exchange_id, active)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Upsert a `pool_managers` row by `(address, chain)` — the fixture lane's
+    /// primitive beside the production
+    /// [`ExchangeConfigWriter::upsert_pool_manager`](crate::ExchangeConfigWriter::upsert_pool_manager),
+    /// running the same body in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::MissingRow`] or [`DbError::ExchangeChainMismatch`] when
+    /// `exchange_id` does not name an exchange on `chain` (nothing is written),
+    /// or [`DbError::Sqlite`] on a query failure.
+    pub fn upsert_pool_manager(
+        &self,
+        address: alloy::primitives::Address,
+        chain: i64,
+        kind: &str,
+        state_view: Option<alloy::primitives::Address>,
+        exchange_id: i64,
+    ) -> Result<crate::rows::PoolManagerRow, DbError> {
+        let mut connection = self.db.lock();
+        let transaction = connection.transaction()?;
+        let row = DegenbotDb::upsert_pool_manager_on_conn(
+            &transaction,
+            address,
+            chain,
+            kind,
+            state_view,
+            exchange_id,
+        )?;
+        transaction.commit()?;
+        Ok(row)
     }
 
     /// Get-or-create an `erc20_tokens` row; see

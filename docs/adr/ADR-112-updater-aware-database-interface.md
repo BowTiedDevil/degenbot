@@ -448,6 +448,22 @@ capture drift gates regenerate byte-identically).
 
 M1.8m closed the raw production doors. `DegenbotDb` hands no caller a connection any more: `lock` and `try_lock` are crate-private, `main_database_file` is the whole public identity surface, and every `_on_conn` SQL body in the always-compiled modules and in the write substrate is `pub(crate)`, reachable only through the typed doors that delegate to it. `RunRegistry`'s connection-bound operations (`load`, `start`, `record_status`, `heartbeat`, `stop`, `acknowledge`, `record_diagnostic`, `record_diagnostics`) move behind the `sql-ledger` lane, with `pub(crate)` bodies beside them, so the guarded clear's own composition, each updater handle's `run_record` and diagnostic door, and the read session's registry mirror still run the one body they always ran. The raw bodies with no caller at all are deleted (the asset-row and debt-refresh-context lookups, the whole-DB digest alias); `AssetRow` stays as typed in-memory vocabulary. The one raw surface left is the fixture lane: `FixtureDb` (`sql-ledger`, or this crate's own tests) owns the lock, the `try_lock` probe, and the `_on_conn` wrappers a fixture drives, and it shares its handle as an `Arc<DegenbotDb>` — safe exactly because that handle has no public connection door. The handle's typed boundary and the fixture exception are stated in the module documentation. Nothing else moves: no command output, refusal, exit code, RPC order, statement-ledger row, DB-dump byte, delta stream, or golden.
 
+WP3 grew that fixture exception by exactly the exchange-configuration primitives and deleted the
+legacy doors beside them: `DegenbotDb::upsert_exchange` / `set_exchange_active` /
+`upsert_pool_manager`, the id-keyed `ExchangeConfigWriter::set_exchange_active` and its PyO3
+method, and the orphaned `*_transaction` wrappers are gone, while the `*_on_conn` bodies are
+unchanged. `FixtureDb` carries `upsert_exchange`, `set_exchange_active`, and `upsert_pool_manager`
+for in-memory and `sql-ledger` fixtures; production composes through `ExchangeConfigWriter`
+(`activate` / `deactivate_named`, plus the independent `upsert_exchange` / `upsert_pool_manager`
+pre-registration and manager-repair doors). The already-active no-op and the activation cursor
+state machine keep their exact semantics. The three fixture generators migrated to `activate` and
+were compared A/B against a regeneration at the WP3a baseline in an isolated worktree: every table
+cell of each generated database (masking the `updater_run_registry` per-run identity, process,
+fence inode, database path, and timestamps) and every regenerable expected JSON match between the
+trees, which places the remaining divergence from the committed historical fixtures — absent run
+records and identity floors, and the liquidity seeds' chunk-stamped markers — at the baseline, not
+at this migration. The committed fixture files were left byte for byte as they were.
+
 M1.8o closed the reset half of D10: `degenbot aave reset` acknowledges the record that declares
 `aave reset` inside the transaction that purges and re-seeds the market, pinned to the version that
 clear produces, and writes no acknowledgement for a record declaring another clear, for a record

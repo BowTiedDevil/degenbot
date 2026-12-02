@@ -45,11 +45,18 @@
 //! ambiguous rather than bootstrappable, and only a row that claimed nothing at
 //! all is repairable.
 //!
-//! # The legacy doors
+//! # Where the primitives live
 //!
-//! [`DegenbotDb::upsert_exchange`] / [`DegenbotDb::set_exchange_active`] /
-//! [`DegenbotDb::upsert_pool_manager`] remain as delegating doors over the same
-//! bodies until M1.8 retires the raw production API: one behavior, one SQL, one
+//! The get-or-create, the flag write, and the manager upsert have exactly two
+//! doors. Production — file-backed, one process writing rows another reads —
+//! goes through [`ExchangeConfigWriter`], including the atomic
+//! [`activate`](Self::activate) / [`deactivate_named`](Self::deactivate_named)
+//! compositions. A fixture — in-memory or `sql-ledger` — reaches the same
+//! primitive bodies through
+//! [`FixtureDb`](crate::fixture::FixtureDb), which exists only in this crate's
+//! tests and the `sql-ledger` lane, so no production build carries a raw
+//! configuration door. The `_on_conn` statements below are the shared
+//! implementation detail every door delegates to: one behavior, one SQL, one
 //! place to correct it.
 //!
 //! # The fixture-only Forward seed
@@ -232,23 +239,11 @@ impl ExchangeConfigWriter {
         deployer: Option<Address>,
     ) -> Result<ExchangeRow, DbError> {
         let mut connection = self.handle.lock();
-        DegenbotDb::upsert_exchange_transaction(&mut connection, chain_id, name, factory, deployer)
-    }
-
-    /// Activate or deactivate an `exchanges` row by id.
-    ///
-    /// Activation leaves the row resumable or refuses; it never resets a cursor
-    /// it cannot prove. Deactivation only clears the flag.
-    ///
-    /// # Errors
-    ///
-    /// [`DbError::MissingRow`] when no `exchanges` row matches `exchange_id`,
-    /// [`DbError::CursorResetRequired`] when activation finds ambiguous or
-    /// inconsistent stored progress (nothing is written), or [`DbError::Sqlite`]
-    /// on a query failure.
-    pub fn set_exchange_active(&self, exchange_id: i64, active: bool) -> Result<(), DbError> {
-        let mut connection = self.handle.lock();
-        DegenbotDb::set_exchange_active_transaction(&mut connection, exchange_id, active)
+        let transaction = connection.transaction()?;
+        let row =
+            DegenbotDb::upsert_exchange_on_conn(&transaction, chain_id, name, factory, deployer)?;
+        transaction.commit()?;
+        Ok(row)
     }
 
     /// Upsert a `pool_managers` row by `(address, chain)`.
@@ -273,14 +268,17 @@ impl ExchangeConfigWriter {
         exchange_id: i64,
     ) -> Result<PoolManagerRow, DbError> {
         let mut connection = self.handle.lock();
-        DegenbotDb::upsert_pool_manager_transaction(
-            &mut connection,
+        let transaction = connection.transaction()?;
+        let row = DegenbotDb::upsert_pool_manager_on_conn(
+            &transaction,
             address,
             chain,
             kind,
             state_view,
             exchange_id,
-        )
+        )?;
+        transaction.commit()?;
+        Ok(row)
     }
 
     /// Get-or-create the exchange `seed` names, activate it, and register its
@@ -529,52 +527,20 @@ fn activation(marker: Option<i64>, origin: Option<&str>) -> Result<Activation, R
 }
 
 impl DegenbotDb {
-    /// Get-or-create an `exchanges` row by `(chain_id, name)`, inserting a new
-    /// `active = false`, `last_update_block = NULL`, `cursor_origin =
-    /// 'cold_boot'` row when none exists.
+    /// The get-or-create statements on a borrowed connection: the body
+    /// [`ExchangeConfigWriter::upsert_exchange`],
+    /// [`ExchangeConfigWriter::activate`], and the fixture lane's primitive all
+    /// run inside their own transaction.
     ///
     /// A row that already exists is returned **unchanged**, including its
-    /// `active` flag and stored cursor: flipping `active` is
-    /// [`Self::set_exchange_active`]'s concern.
+    /// `active` flag and stored cursor: flipping `active` belongs to the
+    /// activation body below. A new row is written `active = false`,
+    /// `last_update_block = NULL`, `cursor_origin = 'cold_boot'`.
     ///
     /// `exchanges` has no unique index on `(chain_id, name)` (see
     /// [`crate::schema::SCHEMA_HEAD`]), so this uses the explicit
     /// `SELECT … WHERE chain_id, name` → `INSERT` dedup rather than
-    /// `INSERT … ON CONFLICT`. One transaction covers both statements.
-    ///
-    /// # Errors
-    ///
-    /// [`DbError::Sqlite`] on a query failure, or [`DbError::Decode`] when the
-    /// inserted or selected row fails to decode.
-    pub fn upsert_exchange(
-        &self,
-        chain_id: i64,
-        name: &str,
-        factory: Address,
-        deployer: Option<Address>,
-    ) -> Result<ExchangeRow, DbError> {
-        let mut connection = self.lock();
-        Self::upsert_exchange_transaction(&mut connection, chain_id, name, factory, deployer)
-    }
-
-    /// The body of [`Self::upsert_exchange`], shared with
-    /// [`ExchangeConfigWriter`] so the two doors cannot drift: one transaction
-    /// over the lookup and the insert.
-    fn upsert_exchange_transaction(
-        connection: &mut Connection,
-        chain_id: i64,
-        name: &str,
-        factory: Address,
-        deployer: Option<Address>,
-    ) -> Result<ExchangeRow, DbError> {
-        let transaction = connection.transaction()?;
-        let row = Self::upsert_exchange_on_conn(&transaction, chain_id, name, factory, deployer)?;
-        transaction.commit()?;
-        Ok(row)
-    }
-
-    /// The statements of [`Self::upsert_exchange`] on a borrowed connection, so
-    /// a caller that already owns a transaction can run them inside it.
+    /// `INSERT … ON CONFLICT`.
     pub(crate) fn upsert_exchange_on_conn(
         connection: &Connection,
         chain_id: i64,
@@ -596,35 +562,14 @@ impl DegenbotDb {
         }
     }
 
-    /// Flip an `exchanges` row's `active` flag by id.
+    /// The stored-cursor read and the flag write on a borrowed connection: the
+    /// one activation body [`ExchangeConfigWriter::activate`],
+    /// [`ExchangeConfigWriter::deactivate_named`], and the fixture lane's
+    /// primitive all run inside their own transaction.
     ///
-    /// # Errors
-    ///
-    /// [`DbError::MissingRow`] when no row matches `exchange_id`,
-    /// [`DbError::CursorResetRequired`] when activation finds ambiguous or
-    /// inconsistent stored progress, or [`DbError::Sqlite`] on a query failure.
-    pub fn set_exchange_active(&self, exchange_id: i64, active: bool) -> Result<(), DbError> {
-        let mut connection = self.lock();
-        Self::set_exchange_active_transaction(&mut connection, exchange_id, active)
-    }
-
-    /// The body of [`Self::set_exchange_active`], shared with
-    /// [`ExchangeConfigWriter`] so the two doors cannot drift: one transaction
-    /// over the stored-cursor read and the flag write.
-    fn set_exchange_active_transaction(
-        connection: &mut Connection,
-        exchange_id: i64,
-        active: bool,
-    ) -> Result<(), DbError> {
-        let transaction = connection.transaction()?;
-        Self::set_exchange_active_on_conn(&transaction, exchange_id, active)?;
-        transaction.commit()?;
-        Ok(())
-    }
-
-    /// The statements of [`Self::set_exchange_active`] on a borrowed connection,
-    /// so a caller that already owns a transaction can run them inside it.
-    fn set_exchange_active_on_conn(
+    /// Activation leaves the row resumable or refuses; it never resets a cursor
+    /// it cannot prove. Deactivation only clears the flag.
+    pub(crate) fn set_exchange_active_on_conn(
         connection: &Connection,
         exchange_id: i64,
         active: bool,
@@ -650,64 +595,18 @@ impl DegenbotDb {
         Ok(())
     }
 
-    /// Upsert a `pool_managers` row by `(address, chain)`.
+    /// The manager upsert statements on a borrowed connection: the body
+    /// [`ExchangeConfigWriter::upsert_pool_manager`],
+    /// [`ExchangeConfigWriter::activate`], and the fixture lane's primitive all
+    /// run inside their own transaction.
     ///
     /// `pool_managers` has the `ix_pool_manager_address_chain` unique index on
     /// `(address, chain)` (see [`crate::schema::SCHEMA_HEAD`]), so this is an
     /// `INSERT … ON CONFLICT(address, chain) DO UPDATE …` upsert: idempotent,
     /// keeping the same `id` while `kind` / `state_view` / `exchange_id`
-    /// follow the caller.
-    ///
-    /// # Errors
-    ///
-    /// [`DbError::MissingRow`] or [`DbError::ExchangeChainMismatch`] when
-    /// `exchange_id` does not name an exchange on `chain` (nothing is written),
-    /// or [`DbError::Sqlite`] on a query failure.
-    pub fn upsert_pool_manager(
-        &self,
-        address: Address,
-        chain: i64,
-        kind: &str,
-        state_view: Option<Address>,
-        exchange_id: i64,
-    ) -> Result<PoolManagerRow, DbError> {
-        let mut connection = self.lock();
-        Self::upsert_pool_manager_transaction(
-            &mut connection,
-            address,
-            chain,
-            kind,
-            state_view,
-            exchange_id,
-        )
-    }
-
-    /// The body of [`Self::upsert_pool_manager`], shared with
-    /// [`ExchangeConfigWriter`] so the two doors cannot drift: one transaction
-    /// over the exchange-chain check and the upsert.
-    fn upsert_pool_manager_transaction(
-        connection: &mut Connection,
-        address: Address,
-        chain: i64,
-        kind: &str,
-        state_view: Option<Address>,
-        exchange_id: i64,
-    ) -> Result<PoolManagerRow, DbError> {
-        let transaction = connection.transaction()?;
-        let row = Self::upsert_pool_manager_on_conn(
-            &transaction,
-            address,
-            chain,
-            kind,
-            state_view,
-            exchange_id,
-        )?;
-        transaction.commit()?;
-        Ok(row)
-    }
-
-    /// The statements of [`Self::upsert_pool_manager`] on a borrowed connection,
-    /// so a caller that already owns a transaction can run them inside it.
+    /// follow the caller. `exchange_id` must name an exchange on `chain`
+    /// ([`DbError::MissingRow`] / [`DbError::ExchangeChainMismatch`] refuse
+    /// before the write).
     pub(crate) fn upsert_pool_manager_on_conn(
         connection: &Connection,
         address: Address,
@@ -831,6 +730,7 @@ fn write_pool_manager(
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::fixture::FixtureDb;
     use crate::migrate::SchemaState;
     use alloy::primitives::address;
 
@@ -839,8 +739,11 @@ mod tests {
     const MANAGER: Address = address!("0x00000000000444F6DC9C6A6Fc78Fa31c6a7C8e1d");
     const STATE_VIEW: Address = address!("0x49aab6879414105c7D7C09d2Cb01414e2e9dE828");
 
-    fn write_db() -> DegenbotDb {
-        let (db, state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    /// The fixture lane's primitive doors exercise the shared bodies an
+    /// activation runs: an in-memory fixture is the one shape the file-backed
+    /// [`ExchangeConfigWriter`] cannot open.
+    fn write_db() -> FixtureDb {
+        let (db, state) = FixtureDb::open_in_memory_for_writes().unwrap();
         assert!(matches!(state, SchemaState::FreshStandalone { .. }));
         db
     }
@@ -1216,7 +1119,17 @@ mod tests {
         let exchange = writer
             .upsert_exchange(8453, "uniswap_v4", FACTORY, Some(DEPLOYER))
             .unwrap();
-        writer.set_exchange_active(exchange.id, true).unwrap();
+        let activation = writer
+            .activate(&ExchangeActivationSeed {
+                chain_id: 8453,
+                name: "uniswap_v4",
+                factory: FACTORY,
+                deployer: Some(DEPLOYER),
+                pool_manager: None,
+            })
+            .unwrap();
+        assert_eq!(activation.exchange_id, exchange.id);
+        assert!(!activation.already_active);
         let manager = writer
             .upsert_pool_manager(MANAGER, 8453, "uniswap_v4", Some(STATE_VIEW), exchange.id)
             .unwrap();

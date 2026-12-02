@@ -281,14 +281,16 @@ pub fn load_active_exchange_specs(
 mod tests {
     use super::*;
     use alloy::primitives::address;
-    use degenbot_db::{DegenbotDb, SchemaState};
+    use degenbot_db::fixture::FixtureDb;
+    use degenbot_db::SchemaState;
 
-    /// A fresh in-memory **write-capable** DB (mirrors the `degenbot-db`
-    /// `read`/`discovery` test helpers — `upsert_exchange`/`set_exchange_active`
-    /// need the writable handle). The seeded rows are then read back through the
-    /// updater's own write handle, which is the door the loader is given.
-    fn write_db() -> DegenbotDb {
-        let (db, state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    /// A fresh in-memory **write-capable** fixture (the `degenbot-db`
+    /// `read`/`discovery` test helpers' shape — the fixture lane's exchange
+    /// primitives need the writable handle). The seeded rows are then read back
+    /// through the updater's own write handle, which is the door the loader is
+    /// given.
+    fn write_db() -> FixtureDb {
+        let (db, state) = FixtureDb::open_in_memory_for_writes().unwrap();
         assert!(matches!(state, SchemaState::FreshStandalone { .. }));
         db
     }

@@ -69,6 +69,14 @@ implementor · **(v)** console operator (`degenbot`).
   explicit exception: it owns the lock, the `try_lock` probe, and the
   `_on_conn` wrappers the replay, parity, and cassette suites drive, and it
   compiles only under the `sql-ledger` feature (or `degenbot-db`'s own tests).
+  It also owns the exchange-configuration primitives (`upsert_exchange`,
+  `set_exchange_active`, `upsert_pool_manager`) since WP3 retired the legacy
+  `DegenbotDb` configuration doors and the id-keyed `set_exchange_active`:
+  production writes those rows only through `ExchangeConfigWriter` (`activate`
+  / `deactivate_named` for the atomic compositions; `upsert_exchange` /
+  `upsert_pool_manager` stay the independent pre-registration and manager
+  repair doors), and a fixture — in-memory or `sql-ledger` — seeds through
+  `FixtureDb`.
 - **Milestone one is accepted (M1.8n):** the updater-durability and updater-aware-database
   scope of ADR-111/ADR-112 is complete, every acceptance clause maps to named executable evidence in
   [updater-durability-acceptance](updater-durability-acceptance.md), and the gate ladder behind that

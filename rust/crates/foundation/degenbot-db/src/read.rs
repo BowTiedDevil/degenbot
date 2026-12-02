@@ -200,8 +200,8 @@ impl DegenbotDb {
     /// The by-name companion to [`Self::fetch_exchange`] (the `(chain_id,
     /// name)` lookup the `cli/exchange.py` `activate`/`deactivate` commands
     /// use). The exchange CLI shells now resolve by name + then flip `active`
-    /// via [`crate::discovery::DegenbotDb::set_exchange_active`]; this read is
-    /// the deactivate-command resolution step.
+    /// via [`crate::ExchangeConfigWriter::deactivate_named`]; this read is the
+    /// resolution step a name-keyed command starts from.
     ///
     /// # Errors
     ///
@@ -733,14 +733,15 @@ pub(crate) fn fetch_tokens_for_chain_on_conn(
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::fixture::FixtureDb;
     use crate::migrate::SchemaState;
     use alloy::primitives::address;
 
-    /// A fresh in-memory **write-capable** DB (mirrors the `discovery` test
-    /// helper — `set_exchange_active`/`upsert_exchange` need the writable
+    /// A fresh in-memory **write-capable** fixture (mirrors the `discovery` test
+    /// helper — the fixture lane's exchange primitives need the writable
     /// handle).
-    fn write_db() -> DegenbotDb {
-        let (db, state) = DegenbotDb::open_in_memory_for_writes().unwrap();
+    fn write_db() -> FixtureDb {
+        let (db, state) = FixtureDb::open_in_memory_for_writes().unwrap();
         assert!(matches!(state, SchemaState::FreshStandalone { .. }));
         db
     }
