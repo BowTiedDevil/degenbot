@@ -10,6 +10,12 @@
 //!   `cancelled` report, and committed chunks stay durable.
 //! - **second Ctrl+C** -> [`Action::Abort`]: abort the process.
 //!
+//! The chained handler is the host's: on the Python entry path that is the
+//! interpreter's own, which leaves a `KeyboardInterrupt` pending in it even
+//! though the console consumed the interrupt. The console renders that as the
+//! run's own verdict; the binding's seam (`degenbot_rs::cli::cli_main`) discards
+//! the echo, so it never becomes a host traceback.
+//!
 //! The listener is ONE dedicated std thread running a current-thread runtime.
 //! A one-shot console command must never boot the shared bot runtimes
 //! (`degenbot_core::runtime`) for a single parked signal task, so this surface
@@ -80,9 +86,12 @@ const fn census_entry() -> degenbot_core::worker_census::WorkerCensusEntry {
 ///
 /// Spawns the listener on its OWN current-thread runtime — never the
 /// process-wide shared runtime (`degenbot_core::runtime::get_runtime`), which
-/// a console invocation must not pay for. A runtime- or thread-spawn failure
-/// is handled at this site (a warning is logged): cooperative cancel is then
-/// unavailable, but the run still proceeds.
+/// a console invocation must not pay for. A runtime-, thread-spawn, or handler
+/// registration failure is handled at this site (a warning is logged):
+/// cooperative cancel is then unavailable, but the run still proceeds.
+///
+/// Returns only once the handler is registered, so the caller's first command
+/// work already runs under the policy.
 #[cfg(unix)]
 pub fn install(cancel: CancelHandle) -> Guard {
     degenbot_core::worker_census::register(census_entry());
@@ -104,10 +113,11 @@ pub fn install(cancel: CancelHandle) -> Guard {
     // The abort handle crosses back to the guard; the listen task stays with
     // the runtime that spawned it.
     let (tx, rx) = std::sync::mpsc::channel();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("degenbot-cli-sigint".to_owned())
         .spawn(move || {
-            let task = runtime.spawn(listen(cancel));
+            let task = runtime.spawn(listen(cancel, ready_tx));
             let _ = tx.send(task.abort_handle());
             let _ = runtime.block_on(task);
         });
@@ -129,6 +139,15 @@ pub fn install(cancel: CancelHandle) -> Guard {
             );
         })
         .ok();
+    // The handler is registered on the listener's first poll, so a policy
+    // reported as installed is one a signal arriving from here on meets.
+    if !matches!(ready_rx.recv(), Ok(true)) {
+        degenbot_core::op_warn!(
+            domain = pump,
+            "could not install the SIGINT handler; cooperative cancel is unavailable"
+        );
+        return Guard { listener: None };
+    }
     Guard { listener }
 }
 
@@ -143,16 +162,14 @@ pub fn install(_cancel: CancelHandle) -> Guard {
 }
 
 #[cfg(unix)]
-async fn listen(cancel: CancelHandle) {
+async fn listen(cancel: CancelHandle, ready: std::sync::mpsc::Sender<bool>) {
     let Ok(mut interrupts) =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
     else {
-        degenbot_core::op_warn!(
-            domain = pump,
-            "could not install the SIGINT handler; cooperative cancel is unavailable"
-        );
+        let _ = ready.send(false);
         return;
     };
+    let _ = ready.send(true);
     loop {
         if interrupts.recv().await.is_none() {
             return;

@@ -290,7 +290,10 @@ unless-force confirmations, and `database backup` confirms only when the target
 backup exists. SIGINT is Rust-owned on both entry paths (ADR-051 D7): the first
 Ctrl+C sets the cooperative cancel flag the updaters poll at chunk boundaries
 (committed chunks stay durable); a second Ctrl+C restores the default
-disposition and aborts.
+disposition and aborts. The handler is registered before the command's first
+work, and the pending host exception the chained interpreter handler would
+otherwise leave behind is discarded at the Python seam, so an interrupted run
+prints its own verdict and exits with its own code instead of a traceback.
 
 ## The no-Python gate
 
