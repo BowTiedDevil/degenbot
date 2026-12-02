@@ -17,8 +17,8 @@ use alloy::network::Ethereum;
 use alloy::providers::Provider;
 use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_db::sync::{
-    BackfillChunkTx, BackfillCommitError, BackfillWriter, CatchUpWriter, ChunkEvidence,
-    MarketCursor, StopReason, SyncError,
+    BackfillChunkTx, BackfillWriter, CatchUpWriter, ChunkCommitError, ChunkEvidence, MarketCursor,
+    StopReason, SyncError,
 };
 use degenbot_db::AaveUpdaterDb;
 use degenbot_rpc::block_target::{observe_target_ceiling, ResolvedTarget, TargetObservations};
@@ -314,7 +314,6 @@ impl ForwardLoop<'_> {
             chunk_end,
             fetch_time,
         );
-        let mut committed_core = None;
         let mut verify_time = Duration::ZERO;
         let rpc_round_trips_at_open = degenbot_rpc::provider::rpc_round_trips();
         // The window the capability owns: `commit_with` takes the handle's lock,
@@ -324,7 +323,7 @@ impl ForwardLoop<'_> {
             .chunk(ChunkEvidence::new(first, terminal))?
             .commit_with(
                 |transaction| {
-                    let core = process::apply_journal_free_chunk(
+                    process::apply_journal_free_chunk(
                         transaction,
                         &mut resolution,
                         &truths,
@@ -335,21 +334,14 @@ impl ForwardLoop<'_> {
                             end: chunk_end,
                         },
                         &mut verify_time,
-                    )?;
-                    committed_core = Some(core);
-                    Ok(())
+                    )
                 },
                 self.now_ms(),
             );
         let lock_held = lock_started.elapsed();
 
         let core = match outcome {
-            Ok(_committed) => committed_core.ok_or_else(|| {
-                RunError::Sync(SyncError::Unknown {
-                    field: "backfill chunk apply",
-                    value: "the committed chunk produced no report".to_string(),
-                })
-            })?,
+            Ok(committed) => committed.into_output(),
             Err(error) => {
                 // The refused comparison's wall time survives the rollback: the
                 // chunk reports the verification work it actually did.
@@ -451,9 +443,9 @@ pub(super) fn deployment_start() -> u64 {
 /// The error a failed chunk commit becomes: the protocol's own refusal keeps its
 /// concrete type, and the capability's refusal stays the coordination error it
 /// is (ADR-112 D5).
-pub(super) fn commit_error(error: BackfillCommitError<RunError>) -> RunError {
+pub(super) fn commit_error(error: ChunkCommitError<RunError>) -> RunError {
     match error {
-        BackfillCommitError::Sync(error) => RunError::Sync(error),
-        BackfillCommitError::Apply(error) => error,
+        ChunkCommitError::Sync(error) => RunError::Sync(error),
+        ChunkCommitError::Apply(error) => error,
     }
 }

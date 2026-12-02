@@ -107,13 +107,13 @@ pub struct AavePreparationTx<'tx> {
 /// Why one preparation phase failed: the capability's own coordination verdict,
 /// or the caller's seed/verification body.
 ///
-/// The split is load-bearing in the same way [`BackfillCommitError`]'s is: a
+/// The split is load-bearing in the same way [`ChunkCommitError`]'s is: a
 /// fence, cursor, or registry refusal is the capability's verdict about the run,
 /// so it reaches the driver as a [`SyncError`]; anything the caller's body
 /// returns is that body's own typed refusal — a seed decode, a malformed stored
 /// column, an interning write — and reaches the driver unchanged.
 ///
-/// [`BackfillCommitError`]: crate::sync::backfill::BackfillCommitError
+/// [`ChunkCommitError`]: crate::sync::backfill::ChunkCommitError
 #[derive(Debug)]
 pub enum BackfillPreparationError<E> {
     /// The capability refused the preparation: a replaced or missing fence, a

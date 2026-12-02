@@ -380,15 +380,16 @@ impl ChunkEvidence {
     }
 }
 
-/// What one committed chunk advanced to: the market's new authoritative cursor and
-/// the registry record that mirrors it.
+/// What one committed chunk advanced to: the market's new authoritative cursor,
+/// the registry record that mirrors it, and the apply's own output.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommittedChunk {
+pub struct CommittedChunk<T> {
     cursor: MarketCursor,
     record: RunRecord,
+    output: T,
 }
 
-impl CommittedChunk {
+impl<T> CommittedChunk<T> {
     /// The market row's cursor after the commit.
     #[must_use]
     pub const fn cursor(&self) -> &MarketCursor {
@@ -399,6 +400,18 @@ impl CommittedChunk {
     #[must_use]
     pub const fn record(&self) -> &RunRecord {
         &self.record
+    }
+
+    /// The apply's own output, returned unchanged beside the committed state.
+    #[must_use]
+    pub const fn output(&self) -> &T {
+        &self.output
+    }
+
+    /// The apply's own output, moved out of the commit's report.
+    #[must_use]
+    pub fn into_output(self) -> T {
+        self.output
     }
 }
 
@@ -638,22 +651,22 @@ pub(crate) struct BackfillWriterParts<'db> {
 /// Why one typed chunk commit failed: the capability's own coordination verdict,
 /// or the protocol's relational apply.
 ///
-/// The split is load-bearing. Backfill's apply is the protocol's (ADR-111 D3), so
-/// a verification divergence or a parse refusal belongs to the protocol's own
-/// error type and must reach its caller unchanged; a fence, cursor, registry, or
-/// database refusal belongs to this capability and reaches its caller as a
-/// [`SyncError`] (ADR-112 D5).
+/// The split is load-bearing. Each chunk kind's apply is its own protocol's or
+/// driver's (ADR-111 D3), so a verification divergence or a parse refusal belongs
+/// to that apply's error type and must reach its caller unchanged; a fence,
+/// cursor, registry, or database refusal belongs to this capability and reaches
+/// its caller as a [`SyncError`] (ADR-112 D5).
 #[derive(Debug)]
-pub enum BackfillCommitError<E> {
+pub enum ChunkCommitError<E> {
     /// The capability refused the chunk: a replaced or missing fence, a moved
     /// authoritative cursor or registry mirror, a superseded run, or a failed
     /// write.
     Sync(SyncError),
-    /// The protocol's relational apply refused the chunk.
+    /// The caller's relational apply refused the chunk.
     Apply(E),
 }
 
-impl<E> BackfillCommitError<E> {
+impl<E> ChunkCommitError<E> {
     /// The capability's refusal, or the apply's own failure, as the
     /// [`SyncError`] form when the apply's failures have one.
     ///
@@ -671,13 +684,13 @@ impl<E> BackfillCommitError<E> {
     }
 }
 
-impl<E> From<SyncError> for BackfillCommitError<E> {
+impl<E> From<SyncError> for ChunkCommitError<E> {
     fn from(error: SyncError) -> Self {
         Self::Sync(error)
     }
 }
 
-impl<E: std::fmt::Display> std::fmt::Display for BackfillCommitError<E> {
+impl<E: std::fmt::Display> std::fmt::Display for ChunkCommitError<E> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Sync(error) => error.fmt(formatter),
@@ -686,7 +699,7 @@ impl<E: std::fmt::Display> std::fmt::Display for BackfillCommitError<E> {
     }
 }
 
-impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for BackfillCommitError<E> {}
+impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for ChunkCommitError<E> {}
 
 /// One uncommitted Aave chunk's relational surface: the typed half of the chunk
 /// its apply closure may write through.
@@ -1435,18 +1448,18 @@ impl BackfillChunkTx<'_, '_> {
     /// chunk named, [`SyncError::StaleWriter`] when a successor superseded the run,
     /// [`SyncError::Db`] when the apply or a write fails, and [`SyncError::Unknown`]
     /// when a height does not fit its column.
-    pub fn commit<F>(self, apply: F, now_ms: i64) -> Result<CommittedChunk, SyncError>
+    pub fn commit<F>(self, apply: F, now_ms: i64) -> Result<CommittedChunk<()>, SyncError>
     where
         F: FnOnce(&AaveChunkApply<'_>) -> Result<(), DbError>,
     {
         self.commit_with(apply, now_ms)
-            .map_err(BackfillCommitError::into_sync)
+            .map_err(ChunkCommitError::into_sync)
     }
 
     /// The typed sibling of [`Self::commit`]: the same transaction, the same
     /// order, the same rollback, the same production mint of
     /// [`AaveChunkApply`], with the protocol's own apply failure preserved as
-    /// [`BackfillCommitError::Apply`].
+    /// [`ChunkCommitError::Apply`].
     ///
     /// The two halves stay separate on purpose. A fence, cursor, registry, or
     /// database refusal is the capability's own verdict about the chunk, so it
@@ -1456,18 +1469,22 @@ impl BackfillChunkTx<'_, '_> {
     /// refusal, a relational write failure) reads it back unchanged instead of
     /// decoding a database sentinel.
     ///
+    /// The closure's own output is the commit's output: a caller that builds the
+    /// chunk's report inside the transaction reads it from the committed value
+    /// instead of writing it into caller-owned state beside the commit.
+    ///
     /// # Errors
     ///
-    /// [`BackfillCommitError::Sync`] for every condition [`Self::commit`] reports
-    /// about the capability itself, and [`BackfillCommitError::Apply`] when the
+    /// [`ChunkCommitError::Sync`] for every condition [`Self::commit`] reports
+    /// about the capability itself, and [`ChunkCommitError::Apply`] when the
     /// closure refuses.
-    pub fn commit_with<F, E>(
+    pub fn commit_with<F, T, E>(
         self,
         apply: F,
         now_ms: i64,
-    ) -> Result<CommittedChunk, BackfillCommitError<E>>
+    ) -> Result<CommittedChunk<T>, ChunkCommitError<E>>
     where
-        F: FnOnce(&AaveChunkApply<'_>) -> Result<(), E>,
+        F: FnOnce(&AaveChunkApply<'_>) -> Result<T, E>,
     {
         let evidence = self.evidence;
         let expected = self.expected;
@@ -1479,38 +1496,38 @@ impl BackfillChunkTx<'_, '_> {
         let mut conn = writer.db.lock();
         let transaction = conn
             .transaction()
-            .map_err(|error| BackfillCommitError::Sync(SyncError::from(error)))?;
-        check_fence(writer).map_err(BackfillCommitError::Sync)?;
+            .map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
+        check_fence(writer).map_err(ChunkCommitError::Sync)?;
         let current = read_market_cursor(&transaction, &projection, market_id)
-            .map_err(BackfillCommitError::Sync)?;
+            .map_err(ChunkCommitError::Sync)?;
         if !current.continues(expected) {
-            return Err(BackfillCommitError::Sync(cursor_moved(
+            return Err(ChunkCommitError::Sync(cursor_moved(
                 &projection,
                 expected.claim(),
                 &current,
             )));
         }
         RunRegistry::preflight_on(&transaction, &writer.run, &mirror)
-            .map_err(BackfillCommitError::Sync)?;
-        apply(&AaveChunkApply {
+            .map_err(ChunkCommitError::Sync)?;
+        let output = apply(&AaveChunkApply {
             transaction: &transaction,
         })
-        .map_err(BackfillCommitError::Apply)?;
-        check_fence(writer).map_err(BackfillCommitError::Sync)?;
+        .map_err(ChunkCommitError::Apply)?;
+        check_fence(writer).map_err(ChunkCommitError::Sync)?;
         write_market_cursor(&transaction, &projection, market_id, expected, terminal)
-            .map_err(BackfillCommitError::Sync)?;
-        let status = status_update(terminal).map_err(BackfillCommitError::Sync)?;
+            .map_err(ChunkCommitError::Sync)?;
+        let status = status_update(terminal).map_err(ChunkCommitError::Sync)?;
         let records =
             RunRegistry::chunk_status_on(&transaction, &writer.run, &mirror, &status, now_ms)
-                .map_err(BackfillCommitError::Sync)?;
+                .map_err(ChunkCommitError::Sync)?;
         let record = records
             .into_iter()
             .next()
             .ok_or(SyncError::NoScopes)
-            .map_err(BackfillCommitError::Sync)?;
+            .map_err(ChunkCommitError::Sync)?;
         transaction
             .commit()
-            .map_err(|error| BackfillCommitError::Sync(SyncError::from(error)))?;
+            .map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
         drop(conn);
         let cursor = writer.cursor.advanced(
             terminal.number(),
@@ -1519,7 +1536,11 @@ impl BackfillChunkTx<'_, '_> {
             writer.cursor.continuous.clone(),
         );
         writer.cursor = cursor.clone();
-        Ok(CommittedChunk { cursor, record })
+        Ok(CommittedChunk {
+            cursor,
+            record,
+            output,
+        })
     }
 }
 

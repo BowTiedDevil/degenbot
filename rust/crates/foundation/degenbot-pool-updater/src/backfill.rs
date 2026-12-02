@@ -51,7 +51,7 @@ use alloy::providers::Provider;
 use degenbot_core::errors::ProviderError;
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::sync::{
-    BackfillCommitError, ChunkRefusal, CursorOrigin, DiagnosticWrite, Mode, PoolBackfillWriter,
+    ChunkCommitError, ChunkRefusal, CursorOrigin, DiagnosticWrite, Mode, PoolBackfillWriter,
     PoolChunkEvidence, PoolCursor, PreviewGuard, ProjectionFamily, ProjectionId,
     ProjectionWriterGuard, RunOutcome, RunRecord, RunRegistry, RunStart, StopReason, SyncError,
 };
@@ -609,27 +609,17 @@ impl BackfillFlow<'_> {
             evidence = evidence.starting(scope.projection.clone(), scope.start);
         }
 
-        let mut applied = None;
         // The window the capability owns: `commit_with` takes the handle's lock,
         // opens the chunk's transaction, and releases both before it returns.
         let lock_started = Instant::now();
         let outcome = writer.chunk(evidence)?.commit_with(
-            |apply| {
-                applied = Some(apply_chunk_relations(
-                    apply,
-                    self.chain_id,
-                    &specs,
-                    &inputs,
-                    &preverified,
-                )?);
-                Ok(())
-            },
+            |apply| apply_chunk_relations(apply, self.chain_id, &specs, &inputs, &preverified),
             self.now_ms(),
         );
         let write_lock_hold_time = lock_started.elapsed();
 
         let applied = match outcome {
-            Ok(_) => applied.ok_or_else(|| PoolBackfillError::from(no_applied_report()))?,
+            Ok(committed) => committed.into_output(),
             Err(error) => {
                 // A dropped chunk's stage costs are not attributable, so they
                 // stay zero; the lock hold is reported — it was held.
@@ -752,12 +742,6 @@ impl BackfillFlow<'_> {
             outcome,
         }
     }
-}
-
-fn no_applied_report() -> RunError {
-    RunError::Db(DbError::Decode(
-        "the committed chunk produced no apply report".to_string(),
-    ))
 }
 
 /// One accounted scope of the chunk loop: the exchange spec, its projection, and
@@ -1011,10 +995,10 @@ fn terminal_exit(
 
 /// The error a failed chunk commit becomes: the capability's refusal stays the
 /// coordination error it is, and the apply's own failure keeps its protocol type.
-fn commit_error(error: BackfillCommitError<DbError>) -> PoolBackfillError {
+fn commit_error(error: ChunkCommitError<DbError>) -> PoolBackfillError {
     match error {
-        BackfillCommitError::Sync(error) => PoolBackfillError::Sync(error),
-        BackfillCommitError::Apply(error) => PoolBackfillError::Run(RunError::Db(error)),
+        ChunkCommitError::Sync(error) => PoolBackfillError::Sync(error),
+        ChunkCommitError::Apply(error) => PoolBackfillError::Run(RunError::Db(error)),
     }
 }
 

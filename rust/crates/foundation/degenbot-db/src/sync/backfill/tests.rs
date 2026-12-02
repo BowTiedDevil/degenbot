@@ -17,8 +17,8 @@ use tempfile::TempDir;
 
 use crate::aave_updater::AaveUpdaterDb;
 use crate::sync::backfill::{
-    AavePreparation, AavePreparationTx, BackfillCommitError, BackfillPreparationError,
-    BackfillWriter, ChunkEvidence,
+    AavePreparation, AavePreparationTx, BackfillPreparationError, BackfillWriter, ChunkCommitError,
+    ChunkEvidence,
 };
 use crate::sync::error::{ChunkRefusal, SyncError};
 use crate::sync::registry::{ContinuousObservation, RunOutcome, RunRecord, RunRegistry, RunStart};
@@ -1375,14 +1375,14 @@ fn a_typed_apply_refusal_keeps_its_own_error_and_rolls_the_chunk_back() {
         .commit_with(
             |apply| {
                 apply_user(apply.fixture_connection(), 1, 1);
-                Err(ProtocolRefusal::VerificationFailed(810))
+                Err::<(), ProtocolRefusal>(ProtocolRefusal::VerificationFailed(810))
             },
             1_200,
         )
         .unwrap_err();
 
     match error {
-        BackfillCommitError::Apply(ProtocolRefusal::VerificationFailed(height)) => {
+        ChunkCommitError::Apply(ProtocolRefusal::VerificationFailed(height)) => {
             assert_eq!(
                 height, 810,
                 "the protocol's own refusal survives the commit"
@@ -1429,7 +1429,7 @@ fn a_coordination_refusal_stays_a_sync_error_and_never_runs_the_apply() {
         .unwrap_err();
 
     assert!(
-        matches!(error, BackfillCommitError::Sync(SyncError::CursorMoved(_))),
+        matches!(error, ChunkCommitError::Sync(SyncError::CursorMoved(_))),
         "a moved cursor is the capability's own refusal, got {error:?}"
     );
     assert!(!applied.get(), "a stale chunk never reaches the apply");
@@ -1536,7 +1536,7 @@ fn a_typed_door_refusal_rolls_the_chunk_back_with_its_own_error() {
         .unwrap_err();
 
     assert!(
-        matches!(error, BackfillCommitError::Apply(DbError::MissingRow(_))),
+        matches!(error, ChunkCommitError::Apply(DbError::MissingRow(_))),
         "the typed door's own refusal reaches the caller unchanged, got {error:?}"
     );
     assert_eq!(
@@ -1619,9 +1619,9 @@ fn the_typed_apply_serves_the_verification_reads_its_own_writes() {
 /// states its own message, and a coordination refusal states the capability's.
 #[test]
 fn the_typed_commit_error_states_the_half_that_failed() {
-    let apply: BackfillCommitError<&str> = BackfillCommitError::Apply("diverged at 810");
+    let apply: ChunkCommitError<&str> = ChunkCommitError::Apply("diverged at 810");
     assert_eq!(apply.to_string(), "diverged at 810");
-    let sync: BackfillCommitError<&str> = BackfillCommitError::Sync(SyncError::NoScopes);
+    let sync: ChunkCommitError<&str> = ChunkCommitError::Sync(SyncError::NoScopes);
     assert_eq!(sync.to_string(), SyncError::NoScopes.to_string());
     assert!(std::error::Error::source(&apply).is_none());
 }

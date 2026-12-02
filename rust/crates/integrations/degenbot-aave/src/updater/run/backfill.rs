@@ -587,7 +587,6 @@ impl RunError {
             | Self::ContinuousEvidence(_)
             | Self::ContinuousCheckpoint(_)
             | Self::Dormant { .. }
-            | Self::MissingApplyReport { .. }
             | Self::RecoveryInput(_)
             | Self::Retained(_) => StopReason::InternalFailure,
         }

@@ -17,7 +17,7 @@ use super::{
     run_pool_chunk, PoolBackfillWriter, PoolChunkApply, PoolChunkError, PoolChunkEvidence,
 };
 use crate::pool_updater::PoolUpdaterDb;
-use crate::sync::backfill::BackfillCommitError;
+use crate::sync::backfill::ChunkCommitError;
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
 use crate::sync::lifecycle::{CursorOrigin, Lifecycle, Mode, StopReason};
 use crate::sync::registry::{RunOutcome, RunRecord, RunRegistry, RunStart, StatusUpdate};
@@ -1440,14 +1440,14 @@ fn a_typed_apply_refusal_keeps_its_own_error_and_rolls_back_every_exchange() {
         .commit_with(
             |apply| {
                 apply_token(raw(apply), 1);
-                Err(DriverRefusal::VerificationFailed(810))
+                Err::<(), DriverRefusal>(DriverRefusal::VerificationFailed(810))
             },
             1_200,
         )
         .unwrap_err();
 
     match error {
-        BackfillCommitError::Apply(DriverRefusal::VerificationFailed(height)) => {
+        ChunkCommitError::Apply(DriverRefusal::VerificationFailed(height)) => {
             assert_eq!(height, 810, "the driver's own refusal survives the commit");
         }
         other => panic!("a refused apply must keep the driver's error, got {other:?}"),
@@ -1456,10 +1456,42 @@ fn a_typed_apply_refusal_keeps_its_own_error_and_rolls_back_every_exchange() {
 }
 
 #[test]
+fn a_typed_commit_returns_the_applies_own_output_beside_the_cursor() {
+    let dir = TempDir::new().unwrap();
+    let (db, handle, conn) = fresh(dir.path());
+    cold_boot(&conn, ONE_SCOPE);
+    let registry = registry(&db);
+    let mut writer = acquire(&handle, &registry, &db, &[exchange(&db, ONE_SCOPE)], 1_000);
+
+    let committed = writer
+        .chunk(PoolChunkEvidence::new(10).starting(exchange(&db, ONE_SCOPE), 1))
+        .unwrap()
+        .commit_with(
+            |apply| {
+                apply_token(raw(apply), 1);
+                Ok::<_, std::convert::Infallible>(7_u32)
+            },
+            1_500,
+        )
+        .unwrap();
+
+    assert_eq!(
+        committed.output(),
+        &7,
+        "the apply's own report is the commit's output, not an outer capture"
+    );
+    assert_eq!(
+        exchange_row(&conn, ONE_SCOPE).1,
+        Some(10),
+        "the same commit lands the cursor"
+    );
+}
+
+#[test]
 fn the_typed_commit_error_states_the_half_that_failed() {
-    let apply: BackfillCommitError<&str> = BackfillCommitError::Apply("diverged at 810");
+    let apply: ChunkCommitError<&str> = ChunkCommitError::Apply("diverged at 810");
     assert_eq!(apply.to_string(), "diverged at 810");
-    let sync: BackfillCommitError<&str> = BackfillCommitError::Sync(SyncError::NoScopes);
+    let sync: ChunkCommitError<&str> = ChunkCommitError::Sync(SyncError::NoScopes);
     assert_eq!(sync.to_string(), SyncError::NoScopes.to_string());
 }
 
@@ -1601,7 +1633,7 @@ fn a_refused_chunk_validation_records_its_terminal_outcome() {
 
     assert!(!applied.get(), "a refused chunk never reaches the apply");
     match failure.attempt() {
-        Some(BackfillCommitError::Sync(SyncError::Refused {
+        Some(ChunkCommitError::Sync(SyncError::Refused {
             refusal: ChunkRefusal::AlreadyAdvanced { terminal, stored },
             ..
         })) => assert_eq!((*terminal, *stored), (500, 500)),
@@ -1723,7 +1755,7 @@ fn a_handle_for_another_database_is_refused() {
 #[test]
 fn the_typed_runner_error_retains_both_halves() {
     let commit: PoolChunkError<&str> = PoolChunkError::Commit {
-        attempt: Box::new(BackfillCommitError::Apply("diverged at 810")),
+        attempt: Box::new(ChunkCommitError::Apply("diverged at 810")),
     };
     assert_eq!(commit.to_string(), "diverged at 810");
     let stop_only: PoolChunkError<&str> = PoolChunkError::Stop {
@@ -1738,7 +1770,7 @@ fn the_typed_runner_error_retains_both_halves() {
         )
     );
     let both: PoolChunkError<&str> = PoolChunkError::Stop {
-        attempt: Some(Box::new(BackfillCommitError::Apply("diverged at 810"))),
+        attempt: Some(Box::new(ChunkCommitError::Apply("diverged at 810"))),
         stop: SyncError::NoScopes,
     };
     let stated = both.to_string();
@@ -1831,7 +1863,7 @@ fn an_apply_that_moves_the_record_rolls_back_and_records_the_failure() {
     assert!(
         matches!(
             failure.attempt(),
-            Some(BackfillCommitError::Sync(SyncError::StaleWriter { .. }))
+            Some(ChunkCommitError::Sync(SyncError::StaleWriter { .. }))
         ),
         "the chunk's own status write revalidates the run identity, got {failure:?}"
     );

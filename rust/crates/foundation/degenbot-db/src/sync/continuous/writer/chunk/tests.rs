@@ -16,7 +16,7 @@ use tempfile::TempDir;
 
 use crate::aave_updater::AaveUpdaterDb;
 use crate::read_session::Observation;
-use crate::sync::backfill::{write_market_claim, BackfillCommitError};
+use crate::sync::backfill::{write_market_claim, ChunkCommitError};
 use crate::sync::continuous::retained::retained_evidence;
 use crate::sync::continuous::{
     BlockFrame, BranchCursor, CanonicalDeltaEncoding, CanonicalRound, CheckpointMetadata,
@@ -1319,7 +1319,7 @@ fn a_typed_apply_failure_reaches_its_caller_unchanged() {
         .commit_with(
             |apply| {
                 apply_user(apply.fixture_connection(), 7);
-                Err(ApplyRefusal(1_001))
+                Err::<(), ApplyRefusal>(ApplyRefusal(1_001))
             },
             5_000,
         )
@@ -1327,7 +1327,7 @@ fn a_typed_apply_failure_reaches_its_caller_unchanged() {
 
     assert!(matches!(
         error,
-        BackfillCommitError::Apply(ApplyRefusal(1_001))
+        ChunkCommitError::Apply(ApplyRefusal(1_001))
     ));
     assert_eq!(committed_state(&conn), before);
     assert_eq!(writer.branch(), at(CURSOR));

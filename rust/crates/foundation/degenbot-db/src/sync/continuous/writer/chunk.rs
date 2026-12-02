@@ -41,7 +41,7 @@ use crate::error::DbError;
 use crate::read_session::Observation;
 use crate::sync::backfill::{
     display_column, read_market_cursor, write_market_claim, AaveChunkApply, AavePreparationTx,
-    BackfillCommitError, BackfillPreparationError, MarketCursor, PreparationWindow,
+    BackfillPreparationError, ChunkCommitError, MarketCursor, PreparationWindow,
 };
 use crate::sync::continuous::pressure::{CapPressure, EvidencePressure};
 use crate::sync::continuous::prune::prune_recovery_evidence;
@@ -644,28 +644,33 @@ impl ContinuousChunkTx<'_, '_> {
         F: FnOnce(&AaveChunkApply<'_>) -> Result<(), DbError>,
     {
         self.commit_with(apply, now_ms)
-            .map_err(BackfillCommitError::into_sync)
+            .map_err(ChunkCommitError::into_sync)
     }
 
     /// The typed sibling of [`Self::commit`]: the same transaction, the same
     /// order, the same rollback, the same production mint of [`AaveChunkApply`],
     /// with the protocol's own apply failure preserved as
-    /// [`BackfillCommitError::Apply`].
+    /// [`ChunkCommitError::Apply`].
+    ///
+    /// The closure's own output is the commit's output: a caller that builds the
+    /// block's report inside the transaction reads it from
+    /// [`ContinuousChunkOutcome::Committed`] instead of writing it into
+    /// caller-owned state beside the commit.
     ///
     /// # Errors
     ///
-    /// [`BackfillCommitError::Sync`] for every condition [`Self::commit`] reports
-    /// about the capability itself, and [`BackfillCommitError::Apply`] when the
+    /// [`ChunkCommitError::Sync`] for every condition [`Self::commit`] reports
+    /// about the capability itself, and [`ChunkCommitError::Apply`] when the
     /// closure refuses.
-    pub fn commit_with<F, E>(
+    pub fn commit_with<F, T, E>(
         self,
         apply: F,
         now_ms: i64,
-    ) -> Result<ContinuousChunkOutcome<()>, BackfillCommitError<E>>
+    ) -> Result<ContinuousChunkOutcome<T>, ChunkCommitError<E>>
     where
-        F: FnOnce(&AaveChunkApply<'_>) -> Result<(), E>,
+        F: FnOnce(&AaveChunkApply<'_>) -> Result<T, E>,
     {
-        self.commit_inner(|chunk| apply(chunk).map(|()| ((), None)), now_ms)
+        self.commit_inner(|chunk| apply(chunk).map(|output| (output, None)), now_ms)
     }
 
     /// The capturing sibling of [`Self::commit_with`]: the same transaction, the
@@ -689,23 +694,23 @@ impl ContinuousChunkTx<'_, '_> {
     ///
     /// # Errors
     ///
-    /// [`BackfillCommitError::Sync`] for every condition [`Self::commit`] reports
+    /// [`ChunkCommitError::Sync`] for every condition [`Self::commit`] reports
     /// about the capability itself, for evidence that states a static checkpoint
     /// ([`SyncError::Refused`] with [`ChunkRefusal::CheckpointProvided`]), and for
     /// a returned capture at another market or anchor
     /// ([`EvidenceError::MarketDisagreement`],
-    /// [`EvidenceError::CheckpointDisagreement`]); [`BackfillCommitError::Apply`]
+    /// [`EvidenceError::CheckpointDisagreement`]); [`ChunkCommitError::Apply`]
     /// when the closure refuses.
     pub fn commit_capturing_with<F, T, E>(
         self,
         apply: F,
         now_ms: i64,
-    ) -> Result<ContinuousChunkOutcome<T>, BackfillCommitError<E>>
+    ) -> Result<ContinuousChunkOutcome<T>, ChunkCommitError<E>>
     where
         F: FnOnce(&ContinuousChunkApply<'_>) -> Result<(T, Option<CheckpointRecord>), E>,
     {
         if self.evidence.checkpoint().is_some() {
-            return Err(BackfillCommitError::Sync(refused(
+            return Err(ChunkCommitError::Sync(refused(
                 self.writer.projection(),
                 ChunkRefusal::CheckpointProvided,
             )));
@@ -718,7 +723,7 @@ impl ContinuousChunkTx<'_, '_> {
         self,
         apply: F,
         now_ms: i64,
-    ) -> Result<ContinuousChunkOutcome<T>, BackfillCommitError<E>>
+    ) -> Result<ContinuousChunkOutcome<T>, ChunkCommitError<E>>
     where
         F: FnOnce(&ContinuousChunkApply<'_>) -> Result<(T, Option<CheckpointRecord>), E>,
     {
@@ -735,7 +740,7 @@ impl ContinuousChunkTx<'_, '_> {
             cursor: next_cursor,
             branch: next,
             finalized,
-        } = commit_state(writer, &evidence).map_err(BackfillCommitError::Sync)?;
+        } = commit_state(writer, &evidence).map_err(ChunkCommitError::Sync)?;
         let projection = writer.projection().clone();
         let market_id = writer.market_id();
         let terminal = evidence.frame().terminal();
@@ -745,19 +750,19 @@ impl ContinuousChunkTx<'_, '_> {
         let mut conn = db.lock();
         let transaction = conn
             .transaction()
-            .map_err(|error| BackfillCommitError::Sync(SyncError::from(error)))?;
+            .map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
         prove_extends(&transaction, writer, expected, &market_claim, &mirror)
-            .map_err(BackfillCommitError::Sync)?;
+            .map_err(ChunkCommitError::Sync)?;
         let (output, capture) =
-            apply(&ContinuousChunkApply::over(&transaction)).map_err(BackfillCommitError::Apply)?;
+            apply(&ContinuousChunkApply::over(&transaction)).map_err(ChunkCommitError::Apply)?;
         let checkpoint = captured(terminal, capture, market_id)
-            .map_err(BackfillCommitError::Sync)?
+            .map_err(ChunkCommitError::Sync)?
             .or_else(|| evidence.checkpoint().cloned());
         writer
             .inner
             .guard
             .reconcile()
-            .map_err(BackfillCommitError::Sync)?;
+            .map_err(ChunkCommitError::Sync)?;
         write_evidence(
             &transaction,
             &ChunkRows {
@@ -771,16 +776,16 @@ impl ContinuousChunkTx<'_, '_> {
                 checkpoint: checkpoint.as_ref(),
             },
         )
-        .map_err(BackfillCommitError::Sync)?;
+        .map_err(ChunkCommitError::Sync)?;
         crate::identity::attach_identity_creations_on_conn(
             &transaction,
             market_id,
             &columns.hash,
             &columns.parent_hash,
         )
-        .map_err(|error| BackfillCommitError::Sync(SyncError::from(error)))?;
-        let retained = bound_evidence(&transaction, market_id, finalized)
-            .map_err(BackfillCommitError::Sync)?;
+        .map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
+        let retained =
+            bound_evidence(&transaction, market_id, finalized).map_err(ChunkCommitError::Sync)?;
         if !limits.admits_evidence_bytes(retained.bytes()) {
             let pressure = CapPressure::evidence_bytes(retained.bytes(), limits, observation);
             // Dropping the transaction rolls the whole candidate back: the apply's
@@ -793,7 +798,7 @@ impl ContinuousChunkTx<'_, '_> {
             let (paused, measured) = writer
                 .inner
                 .pause_record(pressure, now_ms)
-                .map_err(BackfillCommitError::Sync)?;
+                .map_err(ChunkCommitError::Sync)?;
             writer.inner.driver = paused;
             return Ok(ContinuousChunkOutcome::Capped(measured));
         }
@@ -803,15 +808,15 @@ impl ContinuousChunkTx<'_, '_> {
         };
         let records =
             RunRegistry::chunk_status_on(&transaction, writer.run(), &mirror, &status, now_ms)
-                .map_err(BackfillCommitError::Sync)?;
+                .map_err(ChunkCommitError::Sync)?;
         let record = records
             .into_iter()
             .next()
             .ok_or(SyncError::NoScopes)
-            .map_err(BackfillCommitError::Sync)?;
+            .map_err(ChunkCommitError::Sync)?;
         transaction
             .commit()
-            .map_err(|error| BackfillCommitError::Sync(SyncError::from(error)))?;
+            .map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
         drop(conn);
         writer.branch = next;
         writer.inner.cursor = next_cursor.clone();

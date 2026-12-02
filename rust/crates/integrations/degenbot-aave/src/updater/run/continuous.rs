@@ -555,7 +555,6 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
         let now_ms = self.now();
         let mut chunk_progress =
             AaveChunkProgress::from_chunk(chain_id, market_id, number, number, fetch_time);
-        let mut applied: Option<(process::ChunkCoreReport, Option<CheckpointIdentity>)> = None;
         let mut verify_time = Duration::ZERO;
         let rpc_round_trips_at_open = degenbot_rpc::provider::rpc_round_trips();
         let lock_started = Instant::now();
@@ -578,18 +577,17 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
                 } else {
                     None
                 };
-                applied = Some((core, captured.as_ref().map(CheckpointIdentity::of)));
-                Ok(((), captured))
+                Ok((
+                    (core, captured.as_ref().map(CheckpointIdentity::of)),
+                    captured,
+                ))
             },
             now_ms,
         );
         let lock_held = lock_started.elapsed();
 
-        let committed = match outcome {
-            Ok(ContinuousChunkOutcome::Committed {
-                committed,
-                output: (),
-            }) => committed,
+        let (committed, (core, checkpoint)) = match outcome {
+            Ok(ContinuousChunkOutcome::Committed { committed, output }) => (committed, output),
             Ok(ContinuousChunkOutcome::Capped(pressure)) => {
                 chunk_progress.verify_time = verify_time;
                 process::report_rolled_back_chunk(
@@ -611,8 +609,6 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
                 return Err(commit_error(error));
             }
         };
-        let (core, checkpoint) =
-            applied.ok_or_else(|| RunError::MissingApplyReport { block: number })?;
         process::report_committed_chunk(
             &mut chunk_progress,
             &core,

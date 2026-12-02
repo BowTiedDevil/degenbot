@@ -19,7 +19,7 @@
 //!    commits once the fence is released.
 //! 3. **The chunk commit is one typed transaction.** A marker moved behind the
 //!    writer's back is `SyncError::CursorMoved` and an apply refusal keeps its
-//!    own type as `BackfillCommitError::Apply` — in both cases every exchange
+//!    own type as `ChunkCommitError::Apply` — in both cases every exchange
 //!    and every registry mirror stays where the last commit left it.
 
 #![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -29,7 +29,7 @@ mod common;
 use common::forward;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{
-    BackfillCommitError, CursorOrigin, Lifecycle, Mode, PoolBackfillWriter, PoolChunkEvidence,
+    ChunkCommitError, CursorOrigin, Lifecycle, Mode, PoolBackfillWriter, PoolChunkEvidence,
     PoolCursor, ProjectionId, ProjectionWriterGuard, RunRecord, RunRegistry, RunStart, StopReason,
     SyncError, TerminalDisposition,
 };
@@ -368,9 +368,9 @@ fn the_chunk_commit_refuses_a_moved_marker_and_preserves_the_apply_refusal() {
     let refused = writer
         .chunk(PoolChunkEvidence::new(20).starting(projection.clone(), 11))
         .expect("the evidence names the held scope")
-        .commit_with::<_, ApplyRefusal>(|_| Ok(()), forward::RUN_NOW_MS);
+        .commit_with::<_, (), ApplyRefusal>(|_| Ok(()), forward::RUN_NOW_MS);
     match refused {
-        Err(BackfillCommitError::Sync(SyncError::CursorMoved(moved))) => {
+        Err(ChunkCommitError::Sync(SyncError::CursorMoved(moved))) => {
             assert_eq!(moved.projection, projection.key());
             assert_eq!(moved.expected.height, Some(10));
             assert_eq!(moved.current.height, Some(12));
@@ -408,9 +408,12 @@ fn the_chunk_commit_refuses_a_moved_marker_and_preserves_the_apply_refusal() {
     let apply_refused = writer
         .chunk(PoolChunkEvidence::new(20).starting(projection.clone(), 11))
         .expect("the chunk names the held scope")
-        .commit_with(|_| Err(ApplyRefusal), forward::RUN_NOW_MS);
+        .commit_with(
+            |_| Err::<(), ApplyRefusal>(ApplyRefusal),
+            forward::RUN_NOW_MS,
+        );
     match apply_refused {
-        Err(BackfillCommitError::Apply(ApplyRefusal)) => {}
+        Err(ChunkCommitError::Apply(ApplyRefusal)) => {}
         other => panic!("the capability preserves the apply's own failure type, got {other:?}"),
     }
     assert_eq!(

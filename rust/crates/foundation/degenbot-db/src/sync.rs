@@ -58,8 +58,8 @@ pub mod pool_backfill;
 pub mod registry;
 
 pub use backfill::{
-    AaveChunkApply, AavePreparationTx, BackfillChunkTx, BackfillCommitError,
-    BackfillPreparationError, BackfillWriter, ChunkEvidence, CommittedChunk, MarketCursor,
+    AaveChunkApply, AavePreparationTx, BackfillChunkTx, BackfillPreparationError, BackfillWriter,
+    ChunkCommitError, ChunkEvidence, CommittedChunk, MarketCursor,
 };
 #[cfg(any(test, feature = "writer"))]
 pub use backfill::{

@@ -109,7 +109,7 @@ use crate::connection::DegenbotDb;
 use crate::error::DbError;
 use crate::pool_updater::PoolUpdaterDb;
 use crate::rows::LiquidityPoolRow;
-use crate::sync::backfill::BackfillCommitError;
+use crate::sync::backfill::ChunkCommitError;
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
 use crate::sync::fence::ProjectionWriterGuard;
 use crate::sync::identity::{ProjectionFamily, ProjectionId};
@@ -276,14 +276,15 @@ impl PoolChunkEvidence {
 }
 
 /// What one committed pool chunk advanced to: every scope's new authoritative
-/// cursor and the registry records that mirror them.
+/// cursor, the registry records that mirror them, and the apply's own output.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PoolCommittedChunk {
+pub struct PoolCommittedChunk<T> {
     scopes: Vec<PoolScope>,
     records: Vec<RunRecord>,
+    output: T,
 }
 
-impl PoolCommittedChunk {
+impl<T> PoolCommittedChunk<T> {
     /// Every scope with the cursor it committed.
     #[must_use]
     pub fn scopes(&self) -> &[PoolScope] {
@@ -303,6 +304,18 @@ impl PoolCommittedChunk {
             .iter()
             .find(|scope| &scope.projection == projection)
             .map(PoolScope::cursor)
+    }
+
+    /// The apply's own output, returned unchanged beside the committed state.
+    #[must_use]
+    pub const fn output(&self) -> &T {
+        &self.output
+    }
+
+    /// The apply's own output, moved out of the commit's report.
+    #[must_use]
+    pub fn into_output(self) -> T {
+        self.output
     }
 }
 
@@ -474,7 +487,7 @@ impl<'db> PoolBackfillWriter<'db> {
 /// the terminal records its stop wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolChunkCompletion {
-    committed: PoolCommittedChunk,
+    committed: PoolCommittedChunk<()>,
     records: Vec<RunRecord>,
 }
 
@@ -482,7 +495,7 @@ impl PoolChunkCompletion {
     /// The committed chunk: every scope's new authoritative cursor and the
     /// registry records that mirror them.
     #[must_use]
-    pub const fn chunk(&self) -> &PoolCommittedChunk {
+    pub const fn chunk(&self) -> &PoolCommittedChunk<()> {
         &self.committed
     }
 
@@ -514,7 +527,7 @@ pub enum PoolChunkError<E> {
     /// this error's text before releasing its fence.
     Commit {
         /// The capability's or the apply's own refusal.
-        attempt: Box<BackfillCommitError<E>>,
+        attempt: Box<ChunkCommitError<E>>,
     },
 
     /// The terminal write failed, so the run's outcome is unrecorded — not
@@ -523,7 +536,7 @@ pub enum PoolChunkError<E> {
     /// the chunk failed too, so neither half is lost.
     Stop {
         /// The chunk's refusal, when it failed before the stop did.
-        attempt: Option<Box<BackfillCommitError<E>>>,
+        attempt: Option<Box<ChunkCommitError<E>>>,
         /// The terminal record's own refusal.
         stop: SyncError,
     },
@@ -532,7 +545,7 @@ pub enum PoolChunkError<E> {
 impl<E> PoolChunkError<E> {
     /// The chunk's own refusal, when the chunk failed.
     #[must_use]
-    pub fn attempt(&self) -> Option<&BackfillCommitError<E>> {
+    pub fn attempt(&self) -> Option<&ChunkCommitError<E>> {
         match self {
             Self::Sync(_) => None,
             Self::Commit { attempt } => Some(attempt),
@@ -620,7 +633,7 @@ where
     let mut writer = PoolBackfillWriter::acquire(db, &registry, guard, request)?;
     let attempt = match writer.chunk(evidence) {
         Ok(chunk) => chunk.commit_with(apply, request.now_ms),
-        Err(error) => Err(BackfillCommitError::Sync(error)),
+        Err(error) => Err(ChunkCommitError::Sync(error)),
     };
     let terminal = RunOutcome {
         reason: if attempt.is_ok() {
@@ -874,30 +887,34 @@ impl PoolBackfillChunkTx<'_, '_> {
     /// [`SyncError::StaleWriter`] when a successor superseded the run,
     /// [`SyncError::Db`] when the apply or a write fails, and
     /// [`SyncError::Unknown`] when a height or chain does not fit its column.
-    pub fn commit<F>(self, apply: F, now_ms: i64) -> Result<PoolCommittedChunk, SyncError>
+    pub fn commit<F>(self, apply: F, now_ms: i64) -> Result<PoolCommittedChunk<()>, SyncError>
     where
         F: FnOnce(&PoolChunkApply<'_>) -> Result<(), DbError>,
     {
         self.commit_with(apply, now_ms)
-            .map_err(BackfillCommitError::into_sync)
+            .map_err(ChunkCommitError::into_sync)
     }
 
     /// The typed sibling of [`Self::commit`]: the same transaction, the same
     /// order, the same rollback, the same minted [`PoolChunkApply`], with the
-    /// driver's own apply failure preserved as [`BackfillCommitError::Apply`].
+    /// driver's own apply failure preserved as [`ChunkCommitError::Apply`].
+    ///
+    /// The closure's own output is the commit's output: a caller that builds the
+    /// chunk's report inside the transaction reads it from the committed value
+    /// instead of writing it into caller-owned state beside the commit.
     ///
     /// # Errors
     ///
-    /// [`BackfillCommitError::Sync`] for every condition [`Self::commit`]
-    /// reports about the capability itself, and [`BackfillCommitError::Apply`]
+    /// [`ChunkCommitError::Sync`] for every condition [`Self::commit`]
+    /// reports about the capability itself, and [`ChunkCommitError::Apply`]
     /// when the closure refuses.
-    pub fn commit_with<F, E>(
+    pub fn commit_with<F, T, E>(
         self,
         apply: F,
         now_ms: i64,
-    ) -> Result<PoolCommittedChunk, BackfillCommitError<E>>
+    ) -> Result<PoolCommittedChunk<T>, ChunkCommitError<E>>
     where
-        F: FnOnce(&PoolChunkApply<'_>) -> Result<(), E>,
+        F: FnOnce(&PoolChunkApply<'_>) -> Result<T, E>,
     {
         let Self {
             writer,
@@ -908,19 +925,16 @@ impl PoolBackfillChunkTx<'_, '_> {
         let mut conn = writer.db.lock();
         let transaction = conn
             .transaction()
-            .map_err(|error| BackfillCommitError::Sync(SyncError::from(error)))?;
-        writer
-            .guard
-            .reconcile()
-            .map_err(BackfillCommitError::Sync)?;
-        let status = chunk_status(terminal).map_err(BackfillCommitError::Sync)?;
+            .map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
+        writer.guard.reconcile().map_err(ChunkCommitError::Sync)?;
+        let status = chunk_status(terminal).map_err(ChunkCommitError::Sync)?;
         let mut mirrors = Vec::with_capacity(writer.scopes.len());
         let mut updates = Vec::with_capacity(writer.scopes.len());
         for (scope, expected) in writer.scopes.iter().zip(&expected) {
             let current = read_pool_cursor(&transaction, scope.projection())
-                .map_err(BackfillCommitError::Sync)?;
+                .map_err(ChunkCommitError::Sync)?;
             if !current.continues(*expected) {
-                return Err(BackfillCommitError::Sync(cursor_moved(
+                return Err(ChunkCommitError::Sync(cursor_moved(
                     scope.projection(),
                     *expected,
                     &current,
@@ -931,18 +945,15 @@ impl PoolBackfillChunkTx<'_, '_> {
             updates.push((key, status.clone()));
         }
         RunRegistry::scope_preflight_on(&transaction, &writer.run, &mirrors)
-            .map_err(BackfillCommitError::Sync)?;
-        apply(&PoolChunkApply {
+            .map_err(ChunkCommitError::Sync)?;
+        let output = apply(&PoolChunkApply {
             transaction: &transaction,
         })
-        .map_err(BackfillCommitError::Apply)?;
-        writer
-            .guard
-            .reconcile()
-            .map_err(BackfillCommitError::Sync)?;
+        .map_err(ChunkCommitError::Apply)?;
+        writer.guard.reconcile().map_err(ChunkCommitError::Sync)?;
         for (scope, expected) in writer.scopes.iter().zip(&expected) {
             write_exchange_cursor(&transaction, scope.projection(), *expected, terminal)
-                .map_err(BackfillCommitError::Sync)?;
+                .map_err(ChunkCommitError::Sync)?;
         }
         let records = RunRegistry::scope_chunk_status_on(
             &transaction,
@@ -951,10 +962,10 @@ impl PoolBackfillChunkTx<'_, '_> {
             &updates,
             now_ms,
         )
-        .map_err(BackfillCommitError::Sync)?;
+        .map_err(ChunkCommitError::Sync)?;
         transaction
             .commit()
-            .map_err(|error| BackfillCommitError::Sync(SyncError::from(error)))?;
+            .map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
         drop(conn);
         for scope in &mut writer.scopes {
             scope.cursor = scope.cursor.advanced(terminal);
@@ -962,6 +973,7 @@ impl PoolBackfillChunkTx<'_, '_> {
         Ok(PoolCommittedChunk {
             scopes: writer.scopes.clone(),
             records,
+            output,
         })
     }
 }

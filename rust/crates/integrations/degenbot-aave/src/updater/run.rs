@@ -373,10 +373,6 @@ pub enum RunError {
     Dormant {
         lifecycle: degenbot_db::sync::Lifecycle,
     },
-    /// A block's commit reported success but its apply produced no report: the
-    /// block wrote no frame's state, so there is nothing to report.
-    #[error("block {block} committed no apply report")]
-    MissingApplyReport { block: u64 },
     /// The canonical headers a recovery acquired are not one linked segment, so
     /// the chain's own answers contradict each other.
     #[error("canonical segment: {0}")]

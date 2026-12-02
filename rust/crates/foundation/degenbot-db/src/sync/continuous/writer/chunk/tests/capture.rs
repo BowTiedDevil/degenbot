@@ -14,7 +14,7 @@ use super::{
     follow, frame, hash_at, inject, observed, record, rendered, row, updater, users, CURSOR,
     MARKET, NOW_MS,
 };
-use crate::sync::backfill::BackfillCommitError;
+use crate::sync::backfill::ChunkCommitError;
 use crate::sync::continuous::{
     BranchCursor, CheckpointError, CheckpointMetadata, CheckpointRecord, ContinuousChunkApply,
     ContinuousChunkEvidence, EvidenceError, AAVE_MARKET_CHECKPOINT_VERSION,
@@ -360,7 +360,7 @@ fn a_returned_capture_at_another_anchor_rolls_the_whole_chunk_back() {
     assert!(
         matches!(
             wrong_anchor,
-            BackfillCommitError::Sync(SyncError::Evidence(EvidenceError::CheckpointDisagreement {
+            ChunkCommitError::Sync(SyncError::Evidence(EvidenceError::CheckpointDisagreement {
                 checkpoint_height: 1_002,
                 terminal_height: 1_001,
                 ..
@@ -399,7 +399,7 @@ fn a_returned_capture_at_another_anchor_rolls_the_whole_chunk_back() {
     assert!(
         matches!(
             wrong_market,
-            BackfillCommitError::Sync(SyncError::Evidence(
+            ChunkCommitError::Sync(SyncError::Evidence(
                 EvidenceError::MarketDisagreement {
                     market: MARKET,
                     stated,
@@ -459,7 +459,7 @@ fn a_capturing_chunk_refuses_evidence_that_already_states_a_checkpoint() {
     assert!(
         matches!(
             error,
-            BackfillCommitError::Sync(SyncError::Refused {
+            ChunkCommitError::Sync(SyncError::Refused {
                 refusal: ChunkRefusal::CheckpointProvided,
                 ..
             })
@@ -510,7 +510,7 @@ fn a_capture_refusal_rolls_back_the_apply_and_leaves_the_writer_usable() {
     assert!(
         matches!(
             error,
-            BackfillCommitError::Apply(CheckpointError::Anchor { .. })
+            ChunkCommitError::Apply(CheckpointError::Anchor { .. })
         ),
         "the capture's own refusal reaches the caller unchanged, got {error:?}"
     );
@@ -600,7 +600,7 @@ fn a_capture_is_rolled_back_by_every_later_stage_and_the_writer_stays_usable() {
         assert!(
             matches!(
                 error,
-                BackfillCommitError::Sync(SyncError::Db(DbError::Sqlite(_)))
+                ChunkCommitError::Sync(SyncError::Db(DbError::Sqlite(_)))
             ),
             "{stage} refused the chunk, got {error:?}"
         );
