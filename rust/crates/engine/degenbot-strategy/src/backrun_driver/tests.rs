@@ -2369,7 +2369,14 @@ mod aave_admission {
             .await
             .err()
             .expect("no run record refuses the startup admission");
-        assert!(refused.contains("cannot start"), "actionable: {refused}");
+        assert!(
+            matches!(refused, crate::aave_state::AaveBootRefusal::Startup(_)),
+            "the refusal is the startup admission's own typed category: {refused:?}"
+        );
+        assert!(
+            refused.to_string().contains("cannot start"),
+            "actionable: {refused}"
+        );
 
         // The runtime a declared facet carries: the gate reached past startup,
         // and the FRAME seam is what blocks the work.

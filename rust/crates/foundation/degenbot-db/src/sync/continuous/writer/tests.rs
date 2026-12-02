@@ -663,7 +663,7 @@ fn a_compromised_fence_refuses_the_write_and_ends_the_run_failed() {
         matches!(error, WriterError::Sync(SyncError::FenceCompromised { .. })),
         "a removed fence is compromised, got {error:?}"
     );
-    assert_eq!(error.stop_reason(), Some(StopReason::FenceCompromised));
+    assert_eq!(error.stop_reason(), StopReason::FenceCompromised);
     assert_eq!(
         StopReason::FenceCompromised.terminal_lifecycle(),
         Lifecycle::Failed

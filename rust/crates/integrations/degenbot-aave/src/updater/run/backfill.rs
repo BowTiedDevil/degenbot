@@ -37,8 +37,9 @@ use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_core::errors::ProviderError;
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::sync::{
-    BackfillWriter, DiagnosticWrite, Mode, PreviewGuard, ProjectionId, ProjectionWriterGuard,
-    RunOutcome, RunRecord, RunRegistry, RunStart, StopReason, SyncError, TerminalDisposition,
+    BackfillWriter, BaselineError, ChunkRefusal, DiagnosticWrite, Mode, PreviewGuard, ProjectionId,
+    ProjectionWriterGuard, RoundRefusal, RunOutcome, RunRecord, RunRegistry, RunStart, StopReason,
+    SyncError, TerminalDisposition,
 };
 use degenbot_db::{AaveUpdaterDb, DbError};
 use degenbot_rpc::block_target::{
@@ -517,10 +518,15 @@ impl RunError {
     /// The terminal stop reason a refused run records (ADR-111 D8): the
     /// classification the registry's disposition derives from, published so a
     /// console reports the run's own disposition instead of re-deriving it.
+    ///
+    /// Total over every variant, and transparent over the refusals that own a
+    /// class: a coordination, database, writer, recovery, or baseline refusal
+    /// states its own stop reason at whatever depth this run wrapped it, so a
+    /// class never degrades to a structural failure at this seam.
     #[must_use]
     pub fn stop_reason(&self) -> StopReason {
         match self {
-            RunError::Target(error) => match error {
+            Self::Target(error) => match error {
                 BlockTargetError::TargetAboveAllowedCeiling { .. } => {
                     StopReason::TargetAboveAllowedCeiling
                 }
@@ -532,28 +538,73 @@ impl RunError {
                     StopReason::ObservationUnavailable
                 }
             },
-            RunError::ResetRequired => StopReason::ResetRequired,
-            RunError::ModeMismatch => StopReason::ModeMismatch,
-            RunError::Cancelled => StopReason::AdministrativeStop,
-            RunError::Recovery(error) => error.stop_reason(),
-            RunError::Segment(_) => StopReason::AnchorUnavailable,
-            RunError::Provider(_)
-            | RunError::TerminalAnchor(ChainEvidenceError::Provider(_))
-            | RunError::ExactRead(ExactReadError::Failed { .. }) => {
-                StopReason::ObservationExhausted
-            }
-            RunError::TerminalAnchor(error) => match error {
+            Self::TerminalAnchor(error) => match error {
                 ChainEvidenceError::Provider(_) => StopReason::ObservationExhausted,
                 ChainEvidenceError::Header(_)
                 | ChainEvidenceError::Projection(_)
                 | ChainEvidenceError::UnboundedFilter
                 | ChainEvidenceError::CrossChainTerminal { .. } => StopReason::AnchorUnavailable,
             },
-            RunError::ExactRead(ExactReadError::Unsupported { .. }) => {
-                StopReason::ObservationUnavailable
-            }
-            RunError::Sync(error) => error.stop_reason(),
-            _ => StopReason::InternalFailure,
+            Self::ExactRead(error) => match error {
+                ExactReadError::Failed { .. } => StopReason::ObservationExhausted,
+                ExactReadError::Unsupported { .. } => StopReason::ObservationUnavailable,
+            },
+            Self::Round(error) => match error {
+                RoundRefusal::NotFinalized => StopReason::FinalizedUnsupported,
+                RoundRefusal::CursorNotHeight { .. } => StopReason::InternalFailure,
+            },
+            Self::Baseline(error) => match error {
+                BaselineError::Sync(error) => error.stop_reason(),
+                BaselineError::NotAtTarget { .. }
+                | BaselineError::ChainMismatch { .. }
+                | BaselineError::BranchPresent
+                | BaselineError::Checkpoint(_)
+                | BaselineError::Evidence(_) => StopReason::InternalFailure,
+            },
+            Self::Provider(_) => StopReason::ObservationExhausted,
+            Self::Db(error) => error.stop_reason(),
+            Self::Sync(error) => error.stop_reason(),
+            Self::ContinuousWriter(error) => error.stop_reason(),
+            Self::Recovery(error) => error.stop_reason(),
+            Self::Segment(_) => StopReason::AnchorUnavailable,
+            Self::ResetRequired => StopReason::ResetRequired,
+            Self::ModeMismatch => StopReason::ModeMismatch,
+            Self::Cancelled => StopReason::AdministrativeStop,
+            Self::ConfigDispatch(_)
+            | Self::ProcessTx(_)
+            | Self::Evidence(_)
+            | Self::Runtime(_)
+            | Self::LogIdentity(_)
+            | Self::MarketNotFound(_)
+            | Self::NotBootstrapped(_)
+            | Self::BootstrapFailed(_)
+            | Self::Verification { .. }
+            | Self::FullVerification { .. }
+            | Self::TerminalEvidence(_)
+            | Self::ActivationMetadata(_)
+            | Self::IncompleteChunkSeed(_)
+            | Self::VerificationEvidence(_)
+            | Self::ContinuousEvidence(_)
+            | Self::ContinuousCheckpoint(_)
+            | Self::Dormant { .. }
+            | Self::MissingApplyReport { .. }
+            | Self::RecoveryInput(_)
+            | Self::Retained(_) => StopReason::InternalFailure,
         }
+    }
+
+    /// Whether this refusal is the run's own lifecycle admitting no unit yet:
+    /// the routine non-fatal answer a bidirectional caller keeps, not a failure.
+    ///
+    /// The decision is the chunk capability's typed [`ChunkRefusal::Dormant`],
+    /// read through the writer and coordination wrappers rather than
+    /// destructured here.
+    #[must_use]
+    pub fn admits_no_reap(&self) -> bool {
+        matches!(
+            self,
+            Self::ContinuousWriter(error)
+                if matches!(error.chunk_refusal(), Some(ChunkRefusal::Dormant { .. }))
+        )
     }
 }

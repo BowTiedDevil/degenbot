@@ -78,8 +78,8 @@ pub mod strategy_plane;
 // it selects. Root re-exports so a consumer names `degenbot_strategy::StrategyName`
 // rather than threading the module path.
 pub use aave_state::{
-    AaveDeclarationError, AaveStartupRefusal, AaveStateDependency, AaveStateGate, AaveWorkRefusal,
-    HealthLossReason, PinnedAaveState,
+    AaveBootRefusal, AaveDeclarationError, AaveStartupRefusal, AaveStateDependency, AaveStateGate,
+    AaveWorkRefusal, HealthLossReason, PinnedAaveState,
 };
 pub use backrun::{BackrunConfig, MevblockerBackrun, SubmissionSlot, TxpoolBackrun};
 pub use candidate_projection::project_candidate;

@@ -524,7 +524,22 @@ fn sync_disposition(err: &SyncError) -> Option<TerminalDisposition> {
         SyncError::OperatorActionPending { .. } => {
             Some(TerminalDisposition::OperatorActionRequired)
         }
-        _ => None,
+        SyncError::Db(_)
+        | SyncError::DatabaseMismatch { .. }
+        | SyncError::ScopeNotHeld { .. }
+        | SyncError::RunActive { .. }
+        | SyncError::ClearMismatch { .. }
+        | SyncError::RecordMissing { .. }
+        | SyncError::NothingToClear { .. }
+        | SyncError::Transition { .. }
+        | SyncError::GuardMismatch { .. }
+        | SyncError::Evidence(_)
+        | SyncError::RecoveryEvidence(_)
+        | SyncError::Unknown { .. }
+        | SyncError::NoScopes
+        | SyncError::ScopeShape { .. }
+        | SyncError::Refused { .. }
+        | SyncError::CursorMoved(_) => None,
     }
 }
 
@@ -573,7 +588,25 @@ impl CliError {
             Self::PoolUpdate(failure) => pool_failure_disposition(&failure.error),
             Self::AaveUpdate(err) => Some(err.stop_reason().disposition()),
             Self::AaveSync { reason, .. } => Some(reason.disposition()),
-            _ => None,
+            Self::BootRefused(_)
+            | Self::Aborted
+            | Self::DatabaseForeign
+            | Self::DatabaseNothingToDo
+            | Self::Database(_)
+            | Self::Io(_)
+            | Self::Config(_)
+            | Self::UnknownChain { .. }
+            | Self::UnknownDeployment { .. }
+            | Self::InvalidBlockTag(_)
+            | Self::BlockResolution(_)
+            | Self::InvalidAddress(_)
+            | Self::InvalidArgument(_)
+            | Self::NoActiveAaveMarkets
+            | Self::UnknownAaveMarket { .. }
+            | Self::RuntimeNested
+            | Self::OperatorRefused(_)
+            | Self::OperatorProtocol(_)
+            | Self::OperatorHygiene(_) => None,
         }
     }
 }
@@ -720,6 +753,154 @@ mod tests {
 
         assert_eq!(ExitCode::from(&err), ExitCode::Failure);
         assert_eq!(ExitCode::from(&err).code(), 1);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one row per coordination refusal is intrinsic to the table"
+    )]
+    fn every_coordination_refusal_states_its_console_disposition() {
+        use degenbot_db::sync::error::CursorClaim;
+        use degenbot_db::sync::{
+            ChunkRefusal, DeclaredClear, Lifecycle, PendingAction, TerminalDisposition,
+        };
+
+        let projection = || "aave-market:1".to_string();
+        let retryable = Some(TerminalDisposition::Retryable);
+        let intervention = Some(TerminalDisposition::InterventionRequired);
+        let action = Some(TerminalDisposition::OperatorActionRequired);
+        let cases: Vec<(SyncError, Option<TerminalDisposition>)> = vec![
+            (
+                SyncError::MarketHeld {
+                    projection: projection(),
+                    lock_path: String::from("market.lock"),
+                },
+                retryable,
+            ),
+            (
+                SyncError::StaleWriter {
+                    projection: projection(),
+                    expected_run: 2,
+                    expected_epoch: 1,
+                },
+                retryable,
+            ),
+            (
+                SyncError::RecordChanged {
+                    projection: projection(),
+                    expected_version: Some(1),
+                    current_version: Some(2),
+                },
+                retryable,
+            ),
+            (
+                SyncError::ClearRequired {
+                    projection: projection(),
+                    declared: DeclaredClear::ClearUpdater,
+                },
+                intervention,
+            ),
+            (
+                SyncError::FenceCompromised {
+                    projection: projection(),
+                    fault: String::from("the fence moved"),
+                },
+                intervention,
+            ),
+            (
+                SyncError::OperatorActionPending {
+                    projection: projection(),
+                    pending: PendingAction::TargetSelection,
+                },
+                action,
+            ),
+            (
+                SyncError::NothingToClear {
+                    projection: projection(),
+                    disposition: TerminalDisposition::Clean,
+                },
+                None,
+            ),
+            (
+                SyncError::Transition {
+                    from: Lifecycle::Stopped,
+                    to: Lifecycle::Following,
+                },
+                None,
+            ),
+            (
+                SyncError::Refused {
+                    projection: projection(),
+                    refusal: ChunkRefusal::Dormant {
+                        lifecycle: Lifecycle::Starting,
+                    },
+                },
+                None,
+            ),
+            (
+                SyncError::cursor_moved(
+                    &projection(),
+                    CursorClaim {
+                        chain: None,
+                        height: None,
+                        hash: None,
+                        origin: None,
+                    },
+                    CursorClaim {
+                        chain: Some(1),
+                        height: Some(2),
+                        hash: None,
+                        origin: None,
+                    },
+                ),
+                None,
+            ),
+            (SyncError::NoScopes, None),
+        ];
+        for (error, disposition) in cases {
+            assert_eq!(
+                CliError::Sync(error).disposition(),
+                disposition,
+                "the console states the substrate's own disposition"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wrapped_run_class_keeps_its_disposition_at_every_wrapper_depth() {
+        let held = || {
+            degenbot_aave::RunError::Sync(SyncError::MarketHeld {
+                projection: "aave-market:1".to_string(),
+                lock_path: "market.lock".to_string(),
+            })
+        };
+        assert_eq!(
+            ExitCode::from(&CliError::AaveUpdate(held())),
+            ExitCode::TempFail,
+            "a held market is the supervisor's next acquisition"
+        );
+        assert_eq!(
+            ExitCode::from(&CliError::AaveSync {
+                market_id: 1,
+                reason: held().stop_reason(),
+                message: String::from("the fence is held"),
+            }),
+            ExitCode::TempFail,
+            "the run's recorded reason and the console agree"
+        );
+        assert_eq!(
+            ExitCode::from(&CliError::AaveUpdate(
+                degenbot_aave::RunError::ContinuousWriter(degenbot_db::sync::WriterError::Sync(
+                    SyncError::FenceCompromised {
+                        projection: "aave-market:1".to_string(),
+                        fault: String::from("the fence moved"),
+                    }
+                ))
+            )),
+            ExitCode::Unavailable,
+            "the writer wrapper does not stop a lost fence's class"
+        );
     }
 
     #[test]

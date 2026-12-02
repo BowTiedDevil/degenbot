@@ -174,10 +174,11 @@ pub enum BackrunBootError {
 
     /// The facet declared Aave market DB state and the startup admission
     /// refused it (ADR-112 D7): no healthy continuous updater admits the
-    /// declared markets, or the declaration itself is malformed. The message
-    /// is the refusal's own typed, actionable text.
+    /// declared markets, or the declaration itself is malformed. The payload is
+    /// the typed refusal — which boot fact refused — and its rendering is the
+    /// refusal's own actionable text.
     #[error("Aave state admission refused at startup: {0}")]
-    AaveAdmission(String),
+    AaveAdmission(crate::aave_state::AaveBootRefusal),
 }
 
 /// The driver's node join: the resolved chain-node HTTP endpoint and the provider

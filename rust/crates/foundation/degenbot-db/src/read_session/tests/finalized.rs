@@ -23,7 +23,9 @@ use crate::read_session::{
 };
 use crate::sync::fence::ProjectionWriterGuard;
 use crate::sync::identity::{ProjectionFamily, ProjectionId};
-use crate::sync::lifecycle::{CursorOrigin, Health, Lifecycle, Mode};
+use crate::sync::lifecycle::{
+    CursorOrigin, Health, Lifecycle, Mode, StopReason, TerminalDisposition,
+};
 use crate::sync::registry::{RunRegistry, RunStart, StartedRun, StatusUpdate};
 
 use super::{database, reader, scope, MARKET, NOW_MS};
@@ -463,6 +465,51 @@ fn finality_evidence_refuses_facts_that_miss_the_peek_or_the_finality_data() {
     );
 }
 
+/// Every finalize-only refusal is decided before the proof transaction opens:
+/// the acquisition refuses with exactly that variant, no second read is issued,
+/// and each refusal is structural — a retry asks the endpoint the same question
+/// and reads the same answer, so no run may treat it as a retryable round.
+#[test]
+fn every_finalize_only_refusal_is_structural_and_precedes_the_proof() {
+    let peek = CursorPeek::new(HEIGHT, Some(CursorOrigin::Continuous));
+
+    let mut advanced = FakeProvider::new(peek, other_hash());
+    advanced.finality.cursor_height = HEIGHT + 1;
+    let mut unfinalized = FakeProvider::new(peek, other_hash());
+    unfinalized.finality.observation.finalized = None;
+    let mut unhashed = FakeProvider::new(peek, other_hash());
+    unhashed.finality.canonical_cursor_hash = None;
+
+    let cases = [
+        (
+            advanced,
+            ObservationError::CursorHeightMismatch {
+                peeked: HEIGHT,
+                reported: HEIGHT + 1,
+            },
+        ),
+        (unfinalized, ObservationError::MissingFinalized),
+        (unhashed, ObservationError::MissingCanonicalHash),
+    ];
+    for (provider, expected) in cases {
+        let refused = block_on(FinalityEvidence::acquire(&provider, peek)).unwrap_err();
+        assert_eq!(refused, expected);
+        assert_eq!(
+            refused.stop_reason(),
+            StopReason::InternalFailure,
+            "a finalize-only refusal is structural: {refused}"
+        );
+        assert_eq!(
+            refused.stop_reason().disposition(),
+            TerminalDisposition::InterventionRequired
+        );
+        assert_eq!(
+            provider.calls.borrow().as_slice(),
+            ["finalize"],
+            "acquisition refuses at the first unusable fact instead of re-reading"
+        );
+    }
+}
 #[test]
 fn a_forward_cursor_at_or_below_the_watermark_proves_finalized() {
     let dir = TempDir::new().unwrap();

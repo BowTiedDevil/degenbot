@@ -189,14 +189,42 @@ impl From<rusqlite::Error> for WriterError {
 }
 
 impl WriterError {
-    /// The stop reason a caller records for a refusal that ends the run, when the
-    /// refusal names one: a fence this writer no longer holds is
-    /// [`StopReason::FenceCompromised`], which lands in [`Lifecycle::Failed`].
+    /// The stop reason a caller records for a refusal that ends the run: a fence
+    /// this writer no longer holds is [`StopReason::FenceCompromised`], which
+    /// lands in [`Lifecycle::Failed`].
+    ///
+    /// Delegates to the nested typed refusal — the driver's transition, the
+    /// coordination substrate, the database underneath it — so a class never
+    /// stops at this wrapper.
     #[must_use]
-    pub const fn stop_reason(&self) -> Option<StopReason> {
+    pub fn stop_reason(&self) -> StopReason {
         match self {
-            Self::Sync(SyncError::FenceCompromised { .. }) => Some(StopReason::FenceCompromised),
-            _ => None,
+            Self::Driver(error) => error.stop_reason(),
+            Self::Sync(error) => error.stop_reason(),
+            Self::Terminal { .. } => StopReason::InternalFailure,
+        }
+    }
+
+    /// The driver-refusal class this writer refusal carries, when it is one.
+    #[must_use]
+    pub const fn driver(&self) -> Option<&DriverError> {
+        match self {
+            Self::Driver(error) => Some(error),
+            Self::Terminal { .. } | Self::Sync(_) => None,
+        }
+    }
+
+    /// The chunk capability's typed refusal, when this writer refusal is one.
+    #[must_use]
+    pub const fn chunk_refusal(&self) -> Option<&crate::sync::error::ChunkRefusal> {
+        match self {
+            Self::Driver(DriverError::Transition(error)) | Self::Sync(error) => {
+                error.chunk_refusal()
+            }
+            Self::Driver(
+                DriverError::NotAcceptingRounds { .. } | DriverError::NotStopping { .. },
+            )
+            | Self::Terminal { .. } => None,
         }
     }
 }

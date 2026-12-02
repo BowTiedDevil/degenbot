@@ -20,13 +20,16 @@ use alloy::providers::{Provider, ProviderBuilder};
 use alloy::rpc::client::ClientBuilder;
 use degenbot_core::address_utils::address_to_checksum_string;
 use degenbot_core::canonical_head::ChainAnchor;
+use degenbot_core::errors::ProviderError;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{
-    AbandonedError, ChunkRefusal, CoverageError, CursorOrigin, EvidenceError, Lifecycle,
-    ProjectionId, PruneError, RecordOrigin, RecoveryError, RecoveryPlanError, RefusedRequest,
-    RunRecord, RunRegistry, StopReason, SyncError, TerminalDisposition,
+    AbandonedError, BaselineError, ChunkRefusal, CoverageError, CursorOrigin, DriverError,
+    EvidenceError, Lifecycle, ProjectionId, PruneError, RecordOrigin, RecoveryError,
+    RecoveryPlanError, RefusedRequest, RoundRefusal, RunRecord, RunRegistry, StopReason, SyncError,
+    TerminalDisposition, WriterError,
 };
 use degenbot_db::AaveUpdaterDb;
+use degenbot_db::DbError;
 use degenbot_rpc::block_target::{BlockTargetError, BlockTargetRequest, DEFAULT_REORG_HORIZON};
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
@@ -1476,5 +1479,202 @@ fn a_mid_run_replacement_is_a_typed_reset_that_never_recovers_in_place() {
             })
             .unwrap();
         assert_eq!(rows, 0, "a backfill run writes no {table} row");
+    }
+}
+
+/// One classification table over the refusals a run records: each physical
+/// refusal is stated at every wrapper depth it can reach, so a class can never
+/// degrade to a structural failure inside a wrapper.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one row per refusal and wrapper depth is intrinsic to the table"
+)]
+fn every_run_refusal_states_its_class_at_every_wrapper_depth() {
+    let projection = || "aave-market:1".to_string();
+    let held = || SyncError::MarketHeld {
+        projection: projection(),
+        lock_path: "market.lock".to_string(),
+    };
+    let stale = || SyncError::StaleWriter {
+        projection: projection(),
+        expected_run: 2,
+        expected_epoch: 1,
+    };
+    let retryable_sql = || DbError::Sqlite(rusqlite::Error::InvalidQuery);
+    let structural_row = || DbError::MissingRow("aave_v3_markets 1".to_string());
+
+    let rows: Vec<(RunError, StopReason)> = vec![
+        (RunError::Sync(held()), StopReason::AnchorUnavailable),
+        (
+            RunError::ContinuousWriter(WriterError::Sync(held())),
+            StopReason::AnchorUnavailable,
+        ),
+        (
+            RunError::ContinuousWriter(WriterError::Driver(DriverError::Transition(held()))),
+            StopReason::AnchorUnavailable,
+        ),
+        (RunError::Sync(stale()), StopReason::AnchorUnavailable),
+        (
+            RunError::ContinuousWriter(WriterError::Sync(stale())),
+            StopReason::AnchorUnavailable,
+        ),
+        (RunError::Db(retryable_sql()), StopReason::AnchorUnavailable),
+        (
+            RunError::Sync(SyncError::Db(retryable_sql())),
+            StopReason::AnchorUnavailable,
+        ),
+        (
+            RunError::ContinuousWriter(WriterError::Sync(SyncError::Db(retryable_sql()))),
+            StopReason::AnchorUnavailable,
+        ),
+        (RunError::Db(structural_row()), StopReason::InternalFailure),
+        (
+            RunError::Sync(SyncError::Db(structural_row())),
+            StopReason::InternalFailure,
+        ),
+        (
+            RunError::ContinuousWriter(WriterError::Sync(SyncError::Db(structural_row()))),
+            StopReason::InternalFailure,
+        ),
+        (
+            RunError::ContinuousWriter(WriterError::Sync(SyncError::FenceCompromised {
+                projection: projection(),
+                fault: "the fence moved".to_string(),
+            })),
+            StopReason::FenceCompromised,
+        ),
+        (
+            RunError::ContinuousWriter(WriterError::Terminal {
+                lifecycle: Lifecycle::Stopped,
+            }),
+            StopReason::InternalFailure,
+        ),
+        (
+            RunError::ContinuousWriter(WriterError::Driver(DriverError::NotStopping {
+                lifecycle: Lifecycle::Following,
+            })),
+            StopReason::InternalFailure,
+        ),
+        (
+            RunError::Provider(ProviderError::Timeout {
+                message: "the endpoint stopped answering".to_string(),
+            }),
+            StopReason::ObservationExhausted,
+        ),
+        (
+            RunError::TerminalAnchor(ChainEvidenceError::UnboundedFilter),
+            StopReason::AnchorUnavailable,
+        ),
+        (
+            RunError::ExactRead(ExactReadError::Unsupported {
+                method: "eth_call",
+                block_hash: B256::ZERO,
+                cause: ProviderError::InvalidParams {
+                    message: "no EIP-1898 lane".to_string(),
+                },
+            }),
+            StopReason::ObservationUnavailable,
+        ),
+        (
+            RunError::Round(RoundRefusal::NotFinalized),
+            StopReason::FinalizedUnsupported,
+        ),
+        (
+            RunError::Round(RoundRefusal::CursorNotHeight { cursor: -1 }),
+            StopReason::InternalFailure,
+        ),
+        (
+            RunError::Baseline(BaselineError::Sync(held())),
+            StopReason::AnchorUnavailable,
+        ),
+        (
+            RunError::Baseline(BaselineError::BranchPresent),
+            StopReason::InternalFailure,
+        ),
+        (
+            RunError::Baseline(BaselineError::NotAtTarget {
+                height: Some(9),
+                hash: Some(hash_at(9)),
+                target: 10,
+            }),
+            StopReason::InternalFailure,
+        ),
+        (
+            RunError::Dormant {
+                lifecycle: Lifecycle::Starting,
+            },
+            StopReason::InternalFailure,
+        ),
+        (
+            RunError::Segment(degenbot_db::sync::SegmentError::Empty),
+            StopReason::AnchorUnavailable,
+        ),
+        (RunError::Cancelled, StopReason::AdministrativeStop),
+        (RunError::ResetRequired, StopReason::ResetRequired),
+        (RunError::ModeMismatch, StopReason::ModeMismatch),
+        (
+            RunError::Target(BlockTargetError::TargetAboveAllowedCeiling {
+                target: 500,
+                ceiling: 400,
+            }),
+            StopReason::TargetAboveAllowedCeiling,
+        ),
+        (
+            RunError::ContinuousEvidence(EvidenceError::NotFinalized),
+            StopReason::InternalFailure,
+        ),
+    ];
+    for (error, reason) in rows {
+        assert_eq!(error.stop_reason(), reason, "{error}");
+        assert_eq!(
+            error.stop_reason().disposition(),
+            reason.disposition(),
+            "the disposition derives from the class the run records: {error}"
+        );
+    }
+}
+
+/// The one routine non-fatal decision: a run whose lifecycle admits no reap yet
+/// is not a failure, and the answer is the capability's own typed refusal read
+/// through every wrapper rather than a match over four levels here.
+#[test]
+fn only_a_dormant_lifecycle_refusal_means_no_reap_yet() {
+    let dormant = || {
+        RunError::ContinuousWriter(WriterError::Sync(SyncError::Refused {
+            projection: "aave-market:1".to_string(),
+            refusal: ChunkRefusal::Dormant {
+                lifecycle: Lifecycle::Starting,
+            },
+        }))
+    };
+    assert!(
+        dormant().admits_no_reap(),
+        "a run with no established lifecycle skips the reap instead of failing"
+    );
+    assert_eq!(
+        dormant().stop_reason(),
+        StopReason::InternalFailure,
+        "if a dormant refusal ever ends a run it is still a structural record"
+    );
+    for refusal in [
+        RunError::ContinuousWriter(WriterError::Sync(SyncError::Refused {
+            projection: "aave-market:1".to_string(),
+            refusal: ChunkRefusal::AlreadyAdvanced {
+                terminal: 10,
+                stored: 10,
+            },
+        })),
+        RunError::ContinuousWriter(WriterError::Terminal {
+            lifecycle: Lifecycle::Paused,
+        }),
+        RunError::Dormant {
+            lifecycle: Lifecycle::Starting,
+        },
+    ] {
+        assert!(
+            !refusal.admits_no_reap(),
+            "a refusal outside the dormant class stands: {refusal}"
+        );
     }
 }

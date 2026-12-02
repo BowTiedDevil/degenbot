@@ -18,8 +18,10 @@ use degenbot_db::{
     create_new_database, DegenbotDb, Lifecycle, Mode, ProjectionId, ProjectionWriterGuard,
     RunRegistry, RunStart, StatusUpdate,
 };
+use degenbot_rpc::provider::AlloyProvider;
 use degenbot_strategy::aave_state::{
-    AaveDeclarationError, AaveStateDependency, AaveStateGate, HealthLossReason, PinnedAaveState,
+    compose_boot_gate, AaveBootRefusal, AaveDeclarationError, AaveStartupRefusal,
+    AaveStateDependency, AaveStateGate, HealthLossReason, PinnedAaveState,
 };
 use degenbot_strategy::market_context::MarketContext;
 use degenbot_strategy::strategy_kit::StrategyKit;
@@ -154,6 +156,108 @@ impl Writer {
 fn gate(path: &Path) -> AaveStateGate {
     let dependency = AaveStateDependency::new([scope(path)]).unwrap();
     AaveStateGate::new(reader(path), dependency)
+}
+
+/// The offline chain the boot judges against: one pinned head and no network.
+fn offline(head: i64) -> AlloyProvider {
+    use degenbot_rpc::offline::OfflineProvider;
+
+    OfflineProvider::from_json_str(
+        &serde_json::json!({
+            "chain_id": 1u64,
+            "block_number": head,
+            "timestamp": 0u64,
+            "calls": {},
+            "code": {},
+        })
+        .to_string(),
+    )
+    .unwrap()
+    .as_alloy_provider()
+}
+
+fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    degenbot_core::runtime::get_runtime().block_on(future)
+}
+
+/// The refusal a declared boot must reach: the gate itself is not a `Debug`
+/// value, so the refusal is the only half this table reads.
+#[expect(
+    clippy::panic,
+    reason = "a boot that admits its declaration must fail the test"
+)]
+fn boot_refusal(
+    declared: &[String],
+    db: Option<&Arc<DegenbotDb>>,
+    provider: &AlloyProvider,
+) -> AaveBootRefusal {
+    match block_on(compose_boot_gate(declared, db, provider)) {
+        Ok(_) => panic!("the declared boot must refuse"),
+        Err(refusal) => refusal,
+    }
+}
+
+/// The boot refusal names the fact that refused, one typed category per fact:
+/// the absent database, the untracked handle, the malformed entry, the
+/// incoherent declaration, the failed observation, and the startup admission.
+#[test]
+fn the_boot_refusal_names_the_fact_that_refused() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = database(dir.path());
+    let declared = vec![String::from("3")];
+    let provider = offline(CHAIN_HEAD);
+
+    let refused = boot_refusal(&declared, None, &provider);
+    assert_eq!(refused, AaveBootRefusal::MissingDatabase);
+    assert!(
+        refused.to_string().contains("carries no database"),
+        "the refusal is actionable: {refused}"
+    );
+
+    let (memory, _state) = DegenbotDb::open_in_memory().unwrap();
+    let refused = boot_refusal(&declared, Some(&Arc::new(memory)), &provider);
+    assert_eq!(refused, AaveBootRefusal::UntrackedDatabase);
+
+    let db = reader(&path);
+    let refused = boot_refusal(&[String::from("not-a-market")], Some(&db), &provider);
+    assert_eq!(
+        refused,
+        AaveBootRefusal::MalformedDeclaration {
+            entry: String::from("not-a-market")
+        }
+    );
+
+    let repeated = vec![String::from("3"), String::from("3")];
+    let refused = boot_refusal(&repeated, Some(&db), &provider);
+    assert!(
+        matches!(
+            refused,
+            AaveBootRefusal::Declaration(AaveDeclarationError::Duplicate { .. })
+        ),
+        "a scope declared twice is the declaration's own refusal: {refused:?}"
+    );
+
+    let unreachable = block_on(AlloyProvider::new("http://offline.invalid:8545", 0)).unwrap();
+    let refused = boot_refusal(&declared, Some(&db), &unreachable);
+    assert!(
+        matches!(
+            refused,
+            AaveBootRefusal::Observation(
+                degenbot_db::read_session::ObservationError::Provider { .. }
+            )
+        ),
+        "an unattachable endpoint is the observation category: {refused:?}"
+    );
+
+    let refused = boot_refusal(&declared, Some(&db), &provider);
+    assert!(
+        matches!(refused, AaveBootRefusal::Startup(AaveStartupRefusal { .. })),
+        "no run record is the startup admission's refusal: {refused:?}"
+    );
+    assert!(
+        refused.to_string().contains("cannot start"),
+        "the startup refusal keeps its actionable text: {refused}"
+    );
 }
 
 #[test]
@@ -398,6 +502,32 @@ fn a_declaration_names_at_least_one_market_once() {
         AaveStateDependency::new([scope(&path), scope(&path)]),
         Err(AaveDeclarationError::Duplicate { .. })
     ));
+}
+
+/// The closed metric value set is every label the telemetry can emit: a reason
+/// missing from `ALL` would be invisible to a dashboard built from it.
+#[test]
+fn the_closed_label_set_lists_every_reason() {
+    let every = [
+        HealthLossReason::NoStatus,
+        HealthLossReason::Starting,
+        HealthLossReason::CatchingUp,
+        HealthLossReason::Recovering,
+        HealthLossReason::Paused,
+        HealthLossReason::Stopping,
+        HealthLossReason::Stopped,
+        HealthLossReason::Failed,
+        HealthLossReason::Stale,
+        HealthLossReason::Lagging,
+        HealthLossReason::Compromised,
+        HealthLossReason::ObservationStale,
+        HealthLossReason::ReadFailure,
+    ];
+    assert_eq!(
+        HealthLossReason::ALL,
+        every.as_slice(),
+        "ALL is every reason, in declaration order"
+    );
 }
 
 #[test]

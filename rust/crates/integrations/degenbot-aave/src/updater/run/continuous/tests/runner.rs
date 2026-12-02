@@ -49,6 +49,35 @@ enum Acquire {
     Facts { head: i64, finalized: Option<u64> },
     /// The seam refuses with a provider-class failure.
     Fault,
+    /// The seam refuses a fact structurally: one of the finalize-only variants
+    /// no retry can repair.
+    Refuse(FactRefusal),
+}
+
+/// The structural fact refusal one scripted pass reports.
+#[derive(Clone, Copy)]
+enum FactRefusal {
+    CursorHeightMismatch,
+    MissingFinalized,
+    MissingCanonicalHash,
+    InvalidFact,
+}
+
+impl FactRefusal {
+    fn error(self) -> ObservationError {
+        match self {
+            Self::CursorHeightMismatch => ObservationError::CursorHeightMismatch {
+                peeked: 1,
+                reported: 2,
+            },
+            Self::MissingFinalized => ObservationError::MissingFinalized,
+            Self::MissingCanonicalHash => ObservationError::MissingCanonicalHash,
+            Self::InvalidFact => ObservationError::InvalidFact {
+                field: "chain_head",
+                value: String::from("-1"),
+            },
+        }
+    }
 }
 
 /// The chain mutation one scripted pass applies before its acquisition.
@@ -73,6 +102,13 @@ impl Step {
         Self {
             rescript: None,
             acquire: Acquire::Fault,
+        }
+    }
+
+    fn refuse(refusal: FactRefusal) -> Self {
+        Self {
+            rescript: None,
+            acquire: Acquire::Refuse(refusal),
         }
     }
 
@@ -151,6 +187,7 @@ impl ObservationSource for ScriptedObservation {
                 Acquire::Fault => Err(ObservationError::Provider {
                     fault: "scripted observation transport fault".to_string(),
                 }),
+                Acquire::Refuse(refusal) => Err(refusal.error()),
                 Acquire::Facts { head, finalized } => {
                     Observation::acquire(&FactsSource(ObservationFacts {
                         observed_at_ms: 1_000,
@@ -349,6 +386,60 @@ fn two_null_rounds_pause_a_canonical_round_resumes_and_the_third_stops() {
             StopReason::FinalizedUnsupported,
             Lifecycle::Stopped,
         );
+    }
+}
+
+/// A finalize-only refusal — the three variants a retry cannot repair and the
+/// unusable fact beside them — ends the run structurally after exactly one
+/// acquisition: no strike round, no pause, one terminal Failed record, and the
+/// fence released.
+#[test]
+fn a_finalize_only_refusal_ends_the_run_structurally_with_no_round() {
+    for refusal in [
+        FactRefusal::CursorHeightMismatch,
+        FactRefusal::MissingFinalized,
+        FactRefusal::MissingCanonicalHash,
+        FactRefusal::InvalidFact,
+    ] {
+        let fixture = Fixture::with_head(BASE, BASE);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let recorder = Arc::new(Recorder::default());
+        let observations = Arc::new(ScriptedObservation::new(
+            &fixture,
+            vec![Step::live(), Step::refuse(refusal)],
+        ));
+        let error = run(
+            &fixture,
+            spec(
+                &fixture,
+                observations.clone(),
+                &cancel,
+                &recorder,
+                Duration::from_millis(5),
+            ),
+        )
+        .expect_err("an unusable fact is structural, never a retryable round");
+
+        assert_eq!(error.reason(), StopReason::InternalFailure, "{error}");
+        assert!(
+            matches!(error, ContinuousSyncError::Observation { .. }),
+            "{error}"
+        );
+        assert_eq!(
+            observations.taken(),
+            2,
+            "the refusal is not retried as a strike round"
+        );
+        assert!(
+            !observations.lifecycles().contains(&Lifecycle::Paused),
+            "no paused round is recorded for a structural refusal: {:?}",
+            observations.lifecycles()
+        );
+        assert!(
+            recorder.transitions().is_empty(),
+            "nothing committed, so no transition is reported"
+        );
+        assert_terminal_and_released(&fixture, StopReason::InternalFailure, Lifecycle::Failed);
     }
 }
 

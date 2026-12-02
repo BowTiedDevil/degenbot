@@ -20,6 +20,7 @@ use thiserror::Error;
 
 use crate::read_session::peek::CursorPeek;
 use crate::read_session::Observation;
+use crate::sync::lifecycle::StopReason;
 
 /// The raw facts one head observation reports: when it was taken, the head it
 /// saw, and the actual finalized watermark when the endpoint answered one.
@@ -115,6 +116,28 @@ pub enum ObservationError {
     /// cannot be hash-pinned.
     #[error("the provider's finalized read carries no canonical cursor hash")]
     MissingCanonicalHash,
+}
+
+impl ObservationError {
+    /// The terminal stop reason this observation refusal records.
+    ///
+    /// Only a provider that could not answer at all is the exhausted
+    /// observation class, because the next attempt is the provider's to serve.
+    /// Every fact the seam refuses to mint — an unusable observation fact, and
+    /// the finalize-only cursor-height, canonical-hash, and watermark refusals —
+    /// is structural: a retry asks the same endpoint the same question and reads
+    /// the same answer, so no round of the run may treat it as a retryable
+    /// observation strike.
+    #[must_use]
+    pub const fn stop_reason(&self) -> StopReason {
+        match self {
+            Self::Provider { .. } => StopReason::ObservationExhausted,
+            Self::InvalidFact { .. }
+            | Self::CursorHeightMismatch { .. }
+            | Self::MissingFinalized
+            | Self::MissingCanonicalHash => StopReason::InternalFailure,
+        }
+    }
 }
 
 /// The injected chain-observation provider a finalized proof is judged against.

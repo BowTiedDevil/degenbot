@@ -19,7 +19,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use degenbot_core::op_warn;
-use degenbot_db::read_session::{Observation, ReadError, Refusal, ScopeStatus};
+use degenbot_db::read_session::{Observation, ObservationError, ReadError, ScopeStatus};
+use degenbot_db::sync::require_current_admits;
 use degenbot_db::{DegenbotDb, Health, Lifecycle, ProjectionId};
 
 use crate::frame_pipeline::trace_jsonl;
@@ -192,26 +193,52 @@ impl HealthLossReason {
         }
     }
 
-    fn from_refusal(refusal: &Refusal) -> Self {
-        match refusal {
-            Refusal::NoStatus => Self::NoStatus,
-            Refusal::NotFollowing { lifecycle } => match lifecycle {
-                Lifecycle::Starting => Self::Starting,
-                Lifecycle::CatchingUp => Self::CatchingUp,
-                Lifecycle::Following => Self::Stale,
-                Lifecycle::Recovering => Self::Recovering,
-                Lifecycle::Paused => Self::Paused,
-                Lifecycle::Stopping => Self::Stopping,
-                Lifecycle::Stopped => Self::Stopped,
-                Lifecycle::Failed => Self::Failed,
-            },
-            Refusal::Stale { .. } => Self::Stale,
-            Refusal::Compromised { .. } => Self::Compromised,
-            Refusal::NotLive { health } => match health {
+    /// The label a refused read states.
+    ///
+    /// Total over every read refusal: the policy's own verdict carries the
+    /// status it judged, so that status names one of the lifecycle or health
+    /// labels, and every refusal that never reached a status judgment is the
+    /// read-failure class.
+    fn of_read_error(error: &ReadError) -> Self {
+        match error {
+            ReadError::Refused { status, .. } => Self::of_status(status),
+            ReadError::ObservationStale { .. } => Self::ObservationStale,
+            ReadError::Db(_)
+            | ReadError::Sync(_)
+            | ReadError::Cursor(_)
+            | ReadError::Scope(_)
+            | ReadError::HeldReadClosed
+            | ReadError::UntrackedHandle => Self::ReadFailure,
+        }
+    }
+
+    /// The label one refused status states: a lifecycle that is not `Following`
+    /// names itself, and a following status is refused by its derived health.
+    ///
+    /// This is the one home for the judgment: [`require_current_admits`] is the
+    /// rule the policy itself applies, so a label can never disagree with the
+    /// admission it explains.
+    fn of_status(status: &ScopeStatus) -> Self {
+        let Some(lifecycle) = status.lifecycle() else {
+            return Self::NoStatus;
+        };
+        if require_current_admits(lifecycle, status.health()) {
+            return Self::ReadFailure;
+        }
+        match lifecycle {
+            Lifecycle::Starting => Self::Starting,
+            Lifecycle::CatchingUp => Self::CatchingUp,
+            Lifecycle::Recovering => Self::Recovering,
+            Lifecycle::Paused => Self::Paused,
+            Lifecycle::Stopping => Self::Stopping,
+            Lifecycle::Stopped => Self::Stopped,
+            Lifecycle::Failed => Self::Failed,
+            Lifecycle::Following => match status.health() {
+                Health::Compromised => Self::Compromised,
+                Health::Stale => Self::Stale,
                 Health::Lagging => Self::Lagging,
-                _ => Self::Stale,
+                Health::Live | Health::NotApplicable => Self::ReadFailure,
             },
-            _ => Self::ReadFailure,
         }
     }
 }
@@ -454,12 +481,91 @@ fn refusal_triplet(
     scope: &ProjectionId,
     error: &ReadError,
 ) -> (ProjectionId, HealthLossReason, String) {
-    let reason = match &error {
-        ReadError::Refused { refusal, .. } => HealthLossReason::from_refusal(refusal),
-        ReadError::ObservationStale { .. } => HealthLossReason::ObservationStale,
-        _ => HealthLossReason::ReadFailure,
-    };
-    (scope.clone(), reason, error.to_string())
+    (
+        scope.clone(),
+        HealthLossReason::of_read_error(error),
+        error.to_string(),
+    )
+}
+
+/// Why the boot's declared Aave dependency could not be admitted: the facts the
+/// declaration, the database handle, or the startup admission refused.
+///
+/// One typed category per boot fact, carried through
+/// [`crate::backrun_driver::BackrunBootError::AaveAdmission`], so a host reports
+/// the category it booted into instead of parsing a rendered message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AaveBootRefusal {
+    /// The facet declared Aave market DB state, but the boot carries no
+    /// database.
+    MissingDatabase,
+    /// The declared state needs a file-backed database: an in-memory handle
+    /// carries no run record or projection fence to admit against.
+    UntrackedDatabase,
+    /// A declared entry is not a market id.
+    MalformedDeclaration {
+        /// The declared entry, verbatim.
+        entry: String,
+    },
+    /// The declaration itself names no coherent dependency.
+    Declaration(AaveDeclarationError),
+    /// The declared market has no projection scope on this database: its path
+    /// identity did not resolve.
+    UnresolvableScope {
+        /// The market the entry named.
+        market_id: i64,
+        /// Why the scope could not be named.
+        reason: String,
+    },
+    /// The startup chain observation could not be acquired.
+    Observation(ObservationError),
+    /// The declared markets' startup admission refused.
+    Startup(AaveStartupRefusal),
+}
+
+impl fmt::Display for AaveBootRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingDatabase => f.write_str(
+                "the strategy declares Aave market DB state but the boot carries no database",
+            ),
+            Self::UntrackedDatabase => f.write_str(
+                "the declared Aave market DB state needs a file-backed database: an in-memory \
+                 handle carries no run record or fence to admit against",
+            ),
+            Self::MalformedDeclaration { entry } => {
+                write!(
+                    f,
+                    "the declared Aave market id {entry:?} is not a market id"
+                )
+            }
+            Self::Declaration(error) => error.fmt(f),
+            Self::UnresolvableScope { market_id, reason } => write!(
+                f,
+                "the declared Aave market {market_id} has no projection scope on this database: \
+                 {reason}"
+            ),
+            Self::Observation(error) => write!(
+                f,
+                "the startup chain observation could not be acquired: {error}"
+            ),
+            Self::Startup(refusal) => refusal.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for AaveBootRefusal {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Declaration(error) => Some(error),
+            Self::Observation(error) => Some(error),
+            Self::Startup(refusal) => Some(refusal),
+            Self::MissingDatabase
+            | Self::UntrackedDatabase
+            | Self::MalformedDeclaration { .. }
+            | Self::UnresolvableScope { .. } => None,
+        }
+    }
 }
 
 /// The boot's declared Aave dependency, admitted before any driver starts
@@ -474,42 +580,48 @@ fn refusal_triplet(
 ///
 /// # Errors
 ///
-/// A message naming the malformed declaration entry, the absent database, the
-/// failed observation, or the startup refusal's own rendered text.
+/// [`AaveBootRefusal`] naming the absent or untracked database, the malformed
+/// declaration entry, the incoherent declaration, the unresolvable market scope,
+/// the failed startup observation, or the startup admission's own refusal.
 pub async fn compose_boot_gate(
     declared: &[String],
     db: Option<&std::sync::Arc<DegenbotDb>>,
     provider: &degenbot_rpc::provider::AlloyProvider,
-) -> Result<Option<Arc<AaveStateGate>>, String> {
+) -> Result<Option<Arc<AaveStateGate>>, AaveBootRefusal> {
     if declared.is_empty() {
         return Ok(None);
     }
-    let db = db.ok_or_else(|| {
-        String::from("the strategy declares Aave market DB state but the boot carries no database")
-    })?;
-    let database = db.main_database_file().ok_or_else(|| {
-        String::from(
-            "the declared Aave market DB state needs a file-backed database: an in-memory \
-             handle carries no run record or fence to admit against",
-        )
-    })?;
+    let db = db.ok_or(AaveBootRefusal::MissingDatabase)?;
+    let database = db
+        .main_database_file()
+        .ok_or(AaveBootRefusal::UntrackedDatabase)?;
     let mut scopes = Vec::with_capacity(declared.len());
     for entry in declared {
-        let market_id = entry
-            .parse::<i64>()
-            .map_err(|_| format!("the declared Aave market id {entry:?} is not a market id"))?;
-        scopes.push(ProjectionId::aave_market(&database, market_id).map_err(|e| e.to_string())?);
+        let market_id =
+            entry
+                .parse::<i64>()
+                .map_err(|_| AaveBootRefusal::MalformedDeclaration {
+                    entry: entry.clone(),
+                })?;
+        scopes.push(
+            ProjectionId::aave_market(&database, market_id).map_err(|error| {
+                AaveBootRefusal::UnresolvableScope {
+                    market_id,
+                    reason: error.to_string(),
+                }
+            })?,
+        );
     }
-    let dependency = AaveStateDependency::new(scopes).map_err(|e| e.to_string())?;
+    let dependency = AaveStateDependency::new(scopes).map_err(AaveBootRefusal::Declaration)?;
     let gate = AaveStateGate::new(Arc::clone(db), dependency);
     let observation =
         Observation::acquire(&degenbot_rpc::observation::AlloyObservationProvider::new(
             degenbot_rpc::provider::AlloyProvider::clone(provider),
         ))
         .await
-        .map_err(|error| format!("the startup chain observation could not be acquired: {error}"))?;
+        .map_err(AaveBootRefusal::Observation)?;
     gate.startup(observation)
-        .map_err(|refusal| refusal.to_string())?;
+        .map_err(AaveBootRefusal::Startup)?;
     Ok(Some(Arc::new(gate)))
 }
 

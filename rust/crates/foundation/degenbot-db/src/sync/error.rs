@@ -447,8 +447,13 @@ impl std::fmt::Display for CursorMove {
 impl SyncError {
     /// The terminal stop reason this coordination refusal records: a lost fence
     /// and a moved cursor keep their own classes, a held market and a superseded
-    /// writer are settled by the supervisor's next acquisition, and a lifecycle,
-    /// evidence, or database-decode defect needs a person.
+    /// writer are settled by the supervisor's next acquisition, a wrapped
+    /// database failure keeps its own class, a chunk capability's typed refusal
+    /// states its own, and every lifecycle, evidence, or record defect needs a
+    /// person.
+    ///
+    /// Total over every variant: a new coordination refusal does not compile
+    /// until this method names the class it records.
     #[must_use]
     pub fn stop_reason(&self) -> StopReason {
         match self {
@@ -457,7 +462,53 @@ impl SyncError {
             Self::Refused { refusal, .. } => refusal.stop_reason(),
             Self::MarketHeld { .. } | Self::StaleWriter { .. } => StopReason::AnchorUnavailable,
             Self::Db(error) => error.stop_reason(),
-            _ => StopReason::InternalFailure,
+            Self::ClearRequired { .. }
+            | Self::OperatorActionPending { .. }
+            | Self::RecordChanged { .. }
+            | Self::DatabaseMismatch { .. }
+            | Self::ScopeNotHeld { .. }
+            | Self::RunActive { .. }
+            | Self::ClearMismatch { .. }
+            | Self::RecordMissing { .. }
+            | Self::NothingToClear { .. }
+            | Self::Transition { .. }
+            | Self::GuardMismatch { .. }
+            | Self::Evidence(_)
+            | Self::RecoveryEvidence(_)
+            | Self::Unknown { .. }
+            | Self::NoScopes
+            | Self::ScopeShape { .. } => StopReason::InternalFailure,
+        }
+    }
+
+    /// The chunk capability's typed refusal, when this coordination refusal is
+    /// one: the caller reads the refusal's own class instead of destructuring
+    /// the wrapper's fields.
+    #[must_use]
+    pub const fn chunk_refusal(&self) -> Option<&ChunkRefusal> {
+        match self {
+            Self::Refused { refusal, .. } => Some(refusal),
+            Self::Db(_)
+            | Self::MarketHeld { .. }
+            | Self::ClearRequired { .. }
+            | Self::OperatorActionPending { .. }
+            | Self::StaleWriter { .. }
+            | Self::RecordChanged { .. }
+            | Self::DatabaseMismatch { .. }
+            | Self::ScopeNotHeld { .. }
+            | Self::RunActive { .. }
+            | Self::ClearMismatch { .. }
+            | Self::FenceCompromised { .. }
+            | Self::RecordMissing { .. }
+            | Self::NothingToClear { .. }
+            | Self::Transition { .. }
+            | Self::GuardMismatch { .. }
+            | Self::Evidence(_)
+            | Self::RecoveryEvidence(_)
+            | Self::Unknown { .. }
+            | Self::NoScopes
+            | Self::ScopeShape { .. }
+            | Self::CursorMoved(_) => None,
         }
     }
 
@@ -483,6 +534,242 @@ impl From<PruneError> for SyncError {
         match error {
             PruneError::Sync(error) => error,
             error => Self::RecoveryEvidence(Box::new(error)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The variant-by-variant coordination table: every chunk claim refusal and
+    //! the classes the coordination refusals delegate. The exhaustive matches in
+    //! [`ChunkRefusal::stop_reason`] and [`SyncError::stop_reason`] are the
+    //! compile-time guard; these tables are the reviewed answer for each variant.
+
+    use super::*;
+    use crate::sync::continuous::EvidenceError;
+    use crate::sync::lifecycle::Lifecycle;
+    use crate::sync::lifecycle::{CursorOrigin, TerminalDisposition};
+
+    /// Every current chunk claim refusal and the stop reason it records.
+    fn every_chunk_refusal() -> Vec<(ChunkRefusal, StopReason)> {
+        vec![
+            (ChunkRefusal::ResetRequired, StopReason::ResetRequired),
+            (ChunkRefusal::BranchMissing, StopReason::ResetRequired),
+            (
+                ChunkRefusal::ParentMismatch {
+                    parent: B256::ZERO,
+                    expected: B256::repeat_byte(1),
+                },
+                StopReason::ResetRequired,
+            ),
+            (ChunkRefusal::ModeMismatch, StopReason::ModeMismatch),
+            (
+                ChunkRefusal::NotContinuous {
+                    origin: CursorOrigin::Forward,
+                },
+                StopReason::ModeMismatch,
+            ),
+            (
+                ChunkRefusal::AlreadyAdvanced {
+                    terminal: 100,
+                    stored: 100,
+                },
+                StopReason::AlreadyAdvanced,
+            ),
+            (
+                ChunkRefusal::ColdBootClaim {
+                    height: Some(1),
+                    hash: None,
+                },
+                StopReason::InternalFailure,
+            ),
+            (
+                ChunkRefusal::ForwardClaim {
+                    height: None,
+                    hash: None,
+                },
+                StopReason::InternalFailure,
+            ),
+            (ChunkRefusal::PoolMarkerMissing, StopReason::InternalFailure),
+            (
+                ChunkRefusal::PoolMarkerStamped { marker: 40 },
+                StopReason::InternalFailure,
+            ),
+            (
+                ChunkRefusal::NotForward {
+                    first: 5,
+                    stored: 6,
+                },
+                StopReason::InternalFailure,
+            ),
+            (
+                ChunkRefusal::Gap {
+                    first: 8,
+                    stored: 6,
+                },
+                StopReason::InternalFailure,
+            ),
+            (
+                ChunkRefusal::FirstChain {
+                    chain: 1,
+                    market: 8453,
+                },
+                StopReason::InternalFailure,
+            ),
+            (
+                ChunkRefusal::TerminalChain {
+                    chain: 1,
+                    market: 8453,
+                },
+                StopReason::InternalFailure,
+            ),
+            (
+                ChunkRefusal::TerminalBelowFirst {
+                    first: 9,
+                    terminal: 8,
+                },
+                StopReason::InternalFailure,
+            ),
+            (
+                ChunkRefusal::MarketMismatch {
+                    evidence: 1,
+                    market: 2,
+                },
+                StopReason::InternalFailure,
+            ),
+            (
+                ChunkRefusal::Dormant {
+                    lifecycle: Lifecycle::Starting,
+                },
+                StopReason::InternalFailure,
+            ),
+            (
+                ChunkRefusal::CheckpointProvided,
+                StopReason::InternalFailure,
+            ),
+        ]
+    }
+
+    #[test]
+    fn every_chunk_claim_refusal_states_its_stop_reason() {
+        for (refusal, reason) in every_chunk_refusal() {
+            assert_eq!(refusal.stop_reason(), reason, "{refusal}");
+        }
+    }
+
+    #[test]
+    fn the_coordination_wrapper_delegates_to_the_refusal_it_carries() {
+        let reset = SyncError::Refused {
+            projection: String::from("aave-market:1"),
+            refusal: ChunkRefusal::ResetRequired,
+        };
+        assert_eq!(reset.stop_reason(), StopReason::ResetRequired);
+        assert_eq!(reset.chunk_refusal(), Some(&ChunkRefusal::ResetRequired));
+        assert_eq!(
+            reset.stop_reason().disposition(),
+            TerminalDisposition::InterventionRequired
+        );
+
+        let mode = SyncError::Refused {
+            projection: String::from("aave-market:1"),
+            refusal: ChunkRefusal::ModeMismatch,
+        };
+        assert_eq!(mode.stop_reason(), StopReason::ModeMismatch);
+        assert_eq!(
+            mode.stop_reason().disposition(),
+            TerminalDisposition::OperatorActionRequired
+        );
+
+        let held = SyncError::MarketHeld {
+            projection: String::from("aave-market:1"),
+            lock_path: String::from("/tmp/degenbot.db.aave-market-1.lock"),
+        };
+        assert_eq!(held.stop_reason(), StopReason::AnchorUnavailable);
+        assert_eq!(held.chunk_refusal(), None);
+        assert_eq!(
+            held.stop_reason().disposition(),
+            TerminalDisposition::Retryable
+        );
+    }
+
+    #[test]
+    fn every_coordination_refusal_keeps_its_own_class_or_a_structural_one() {
+        let projection = String::from("aave-market:1");
+        let cases: Vec<(SyncError, StopReason)> = vec![
+            (
+                SyncError::Db(DbError::Sqlite(rusqlite::Error::InvalidQuery)),
+                StopReason::AnchorUnavailable,
+            ),
+            (
+                SyncError::Db(DbError::CursorResetRequired {
+                    exchange_id: 4,
+                    state: String::from("last_update_block=100 cursor_origin=unknown"),
+                }),
+                StopReason::ResetRequired,
+            ),
+            (
+                SyncError::Db(DbError::MissingRow(String::from("aave_v3_markets 3"))),
+                StopReason::InternalFailure,
+            ),
+            (
+                SyncError::StaleWriter {
+                    projection: projection.clone(),
+                    expected_run: 2,
+                    expected_epoch: 1,
+                },
+                StopReason::AnchorUnavailable,
+            ),
+            (
+                SyncError::FenceCompromised {
+                    projection: projection.clone(),
+                    fault: String::from("the fence file is gone"),
+                },
+                StopReason::FenceCompromised,
+            ),
+            (
+                SyncError::cursor_moved(
+                    &projection,
+                    CursorClaim {
+                        chain: None,
+                        height: None,
+                        hash: None,
+                        origin: None,
+                    },
+                    CursorClaim {
+                        chain: Some(1),
+                        height: Some(100),
+                        hash: None,
+                        origin: None,
+                    },
+                ),
+                StopReason::CursorMoved,
+            ),
+            (
+                SyncError::RecordChanged {
+                    projection: projection.clone(),
+                    expected_version: Some(3),
+                    current_version: Some(4),
+                },
+                StopReason::InternalFailure,
+            ),
+            (
+                SyncError::Unknown {
+                    field: "mode",
+                    value: String::from("sideways"),
+                },
+                StopReason::InternalFailure,
+            ),
+            (
+                SyncError::Evidence(EvidenceError::NegativeColumn {
+                    field: "block_number",
+                    value: -1,
+                }),
+                StopReason::InternalFailure,
+            ),
+            (SyncError::NoScopes, StopReason::InternalFailure),
+        ];
+        for (error, reason) in cases {
+            assert_eq!(error.stop_reason(), reason, "{error}");
         }
     }
 }

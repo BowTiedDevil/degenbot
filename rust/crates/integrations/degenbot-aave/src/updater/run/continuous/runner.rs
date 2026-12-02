@@ -33,9 +33,9 @@ use std::time::{Duration, Instant};
 
 use degenbot_db::read_session::{Observation, ObservationError, ObservationProvider};
 use degenbot_db::sync::{
-    CanonicalRound, CatchUpWriter, ChunkRefusal, ContinuousWriter, ObservationRound, ResetRequired,
-    RoundOutcome, RunOutcome, StartingWriter, StartupError, StartupObservation, StartupOutcome,
-    StopReason, SyncError, WriterError, RETRY_DELAY_MS,
+    CanonicalRound, CatchUpWriter, ContinuousWriter, ObservationRound, ResetRequired, RoundOutcome,
+    RunOutcome, StartingWriter, StartupError, StartupObservation, StartupOutcome, StopReason,
+    WriterError, RETRY_DELAY_MS,
 };
 use degenbot_db::AaveUpdaterDb;
 use degenbot_rpc::chain_evidence::resolve_anchor_at;
@@ -328,10 +328,7 @@ fn wall_ms(started: &Instant, now_ms: i64) -> i64 {
 /// exhausted observation class, and an unusable fact is structural.
 async fn observe(spec: &ContinuousSyncSpec) -> Result<Observation, ContinuousSyncError> {
     spec.observe.acquire().await.map_err(|error| {
-        let reason = match error {
-            ObservationError::Provider { .. } => StopReason::ObservationExhausted,
-            _ => StopReason::InternalFailure,
-        };
+        let reason = error.stop_reason();
         ContinuousSyncError::Observation { reason, error }
     })
 }
@@ -413,7 +410,7 @@ fn startup_failure(error: WriterError) -> ContinuousSyncError {
             ContinuousSyncError::Run { reason, error }
         }
         other => ContinuousSyncError::Startup {
-            reason: other.stop_reason().unwrap_or(StopReason::InternalFailure),
+            reason: other.stop_reason(),
             error: other,
         },
     }
@@ -723,16 +720,17 @@ async fn drive_follow(
         let observation = match spec.observe.acquire().await {
             Ok(observation) => observation,
             Err(error) => {
-                let round = match error {
+                let round = match &error {
                     ObservationError::Provider { .. } => ObservationRound::Unavailable,
-                    error => {
+                    ObservationError::InvalidFact { .. }
+                    | ObservationError::CursorHeightMismatch { .. }
+                    | ObservationError::MissingFinalized
+                    | ObservationError::MissingCanonicalHash => {
+                        let reason = error.stop_reason();
                         return FollowEnd::Failure {
-                            reason: StopReason::InternalFailure,
-                            error: Box::new(ContinuousSyncError::Observation {
-                                reason: StopReason::InternalFailure,
-                                error,
-                            }),
-                        }
+                            reason,
+                            error: Box::new(ContinuousSyncError::Observation { reason, error }),
+                        };
                     }
                 };
                 match strike_round(engine, spec, round, state).await {
@@ -1002,7 +1000,7 @@ fn reap_watermark(
     }
     let report = match engine.reap_idle(observation) {
         Ok(report) => report,
-        Err(error) if admits_no_reap(&error) => return Ok(()),
+        Err(error) if error.admits_no_reap() => return Ok(()),
         Err(error) => {
             let reason = error.stop_reason();
             return Err(FollowEnd::Failure {
@@ -1074,19 +1072,6 @@ fn resume_struck_pause(
     }
 }
 
-/// Whether the refusal is the run's own lifecycle admitting no reap: a run that
-/// has not committed its first block is still `Starting`, and that commit is what
-/// establishes the lifecycle the reaper needs.
-fn admits_no_reap(error: &RunError) -> bool {
-    matches!(
-        error,
-        RunError::ContinuousWriter(WriterError::Sync(SyncError::Refused {
-            refusal: ChunkRefusal::Dormant { .. },
-            ..
-        }))
-    )
-}
-
 /// Wait one poll in cancel-bounded slices; `false` means the cooperative cancel
 /// fired.
 async fn wait_for(spec: &ContinuousSyncSpec, poll: Duration) -> bool {
@@ -1113,31 +1098,63 @@ mod tests {
     //! cancel-bounded wait's contract.
     use super::*;
     use degenbot_core::runtime::get_runtime;
+    use degenbot_db::sync::{ChunkRefusal, DriverError, SyncError};
+
+    fn dormant() -> ChunkRefusal {
+        ChunkRefusal::Dormant {
+            lifecycle: degenbot_db::sync::Lifecycle::Starting,
+        }
+    }
 
     #[test]
     fn a_dormant_reap_refusal_is_not_a_run_failure() {
         let dormant = RunError::ContinuousWriter(WriterError::Sync(SyncError::Refused {
             projection: "aave-market:1".to_string(),
-            refusal: ChunkRefusal::Dormant {
-                lifecycle: degenbot_db::sync::Lifecycle::Starting,
-            },
+            refusal: self::dormant(),
         }));
         assert!(
-            admits_no_reap(&dormant),
+            dormant.admits_no_reap(),
             "a run with no established lifecycle skips the reap instead of failing"
         );
 
         let stopped = RunError::ContinuousWriter(WriterError::Terminal {
             lifecycle: degenbot_db::sync::Lifecycle::Stopped,
         });
-        assert!(!admits_no_reap(&stopped));
+        assert!(!stopped.admits_no_reap());
 
         let evidence = RunError::ContinuousWriter(WriterError::Sync(SyncError::Evidence(
-            degenbot_db::sync::EvidenceError::NotFinalized,
+            degenbot_db::sync::EvidenceError::EmptyEncoding { field: "frames" },
         )));
         assert!(
-            !admits_no_reap(&evidence),
+            !evidence.admits_no_reap(),
             "an unusable observation is still a failure"
+        );
+    }
+
+    #[test]
+    fn the_dormant_decision_reads_the_same_at_every_wrapper_depth() {
+        let refusal = dormant();
+        assert!(
+            matches!(refusal, ChunkRefusal::Dormant { .. }),
+            "the chunk capability's own answer"
+        );
+        let sync = SyncError::Refused {
+            projection: "aave-market:1".to_string(),
+            refusal: dormant(),
+        };
+        assert_eq!(
+            sync.chunk_refusal(),
+            Some(&refusal),
+            "the coordination wrapper hands the refusal through"
+        );
+        let driver = DriverError::Transition(sync);
+        assert_eq!(driver.chunk_refusal(), Some(&refusal));
+        let writer = WriterError::Driver(driver);
+        assert_eq!(writer.chunk_refusal(), Some(&refusal));
+        let run = RunError::ContinuousWriter(writer);
+        assert!(
+            run.admits_no_reap(),
+            "the run's refusal keeps the capability's answer through every wrapper"
         );
     }
 

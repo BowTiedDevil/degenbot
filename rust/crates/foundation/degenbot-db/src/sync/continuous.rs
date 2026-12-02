@@ -52,7 +52,7 @@
 use thiserror::Error;
 
 use crate::read_session::Observation;
-use crate::sync::error::SyncError;
+use crate::sync::error::{ChunkRefusal, SyncError};
 use crate::sync::identity::RunId;
 use crate::sync::lifecycle::{Lifecycle, Machine, StopReason, TerminalDisposition};
 use crate::sync::registry::LAG_THRESHOLD_BLOCKS;
@@ -321,6 +321,32 @@ pub enum DriverError {
         /// The state the finish was refused in.
         lifecycle: Lifecycle,
     },
+}
+
+impl DriverError {
+    /// The terminal stop reason this driver refusal records: the lifecycle
+    /// machine's own transition refusal is the coordination substrate's class
+    /// ([a lost fence](SyncError::FenceCompromised) included), while a run
+    /// handed a round or a finish its state does not admit is a violated
+    /// invariant.
+    #[must_use]
+    pub fn stop_reason(&self) -> StopReason {
+        match self {
+            Self::Transition(error) => error.stop_reason(),
+            Self::NotAcceptingRounds { .. } | Self::NotStopping { .. } => {
+                StopReason::InternalFailure
+            }
+        }
+    }
+
+    /// The chunk capability's typed refusal, when this driver refusal is one.
+    #[must_use]
+    pub const fn chunk_refusal(&self) -> Option<&ChunkRefusal> {
+        match self {
+            Self::Transition(error) => error.chunk_refusal(),
+            Self::NotAcceptingRounds { .. } | Self::NotStopping { .. } => None,
+        }
+    }
 }
 
 /// One run's continuous lifecycle machine.

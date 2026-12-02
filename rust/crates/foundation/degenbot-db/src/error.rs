@@ -222,16 +222,38 @@ pub enum DbError {
 impl DbError {
     /// The terminal stop reason this database refusal records: a fault that
     /// reached no row — the connection, the file, a held maintenance fence — is
-    /// retryable, while a decode or a missing required row is the rows
+    /// retryable, an ambiguous stored identity or cursor is the
+    /// administrative-reset class, and a structural refusal (a decode, a
+    /// missing row, a schema disagreement, a configuration gap) is the rows
     /// themselves, so a retry re-reads the same answer.
+    ///
+    /// Total over every variant: a new database refusal does not compile until
+    /// this method names the class it records.
     #[must_use]
     pub const fn stop_reason(&self) -> StopReason {
         match self {
             Self::Sqlite(_) | Self::Io(_) | Self::MaintenanceHeld { .. } => {
                 StopReason::AnchorUnavailable
             }
-            Self::IdentityAmbiguity { .. } => StopReason::ResetRequired,
-            _ => StopReason::InternalFailure,
+            Self::CursorResetRequired { .. } | Self::IdentityAmbiguity { .. } => {
+                StopReason::ResetRequired
+            }
+            Self::LedgerArmed
+            | Self::Decode(_)
+            | Self::MissingRow(_)
+            | Self::ExchangeChainMismatch { .. }
+            | Self::UnknownPoolKind { .. }
+            | Self::UnknownExchange { .. }
+            | Self::UnrecognizedSchema
+            | Self::IntegrityCheckFailed(_)
+            | Self::InsufficientDisk { .. }
+            | Self::BackupAborted
+            | Self::SourceUnopenable { .. }
+            | Self::HealVerificationFailed { .. }
+            | Self::SchemaAhead { .. }
+            | Self::MigrationRequired { .. }
+            | Self::MissingMigrationStep { .. }
+            | Self::MigrationStepFailed { .. } => StopReason::InternalFailure,
         }
     }
 }
@@ -246,5 +268,212 @@ impl From<DbError> for rusqlite::Error {
         // `FromSqlConversionFailure` semantically fits: the typed row decoder
         // rejected a column value (bad U256 string, bad address checksum, …).
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The variant-by-variant disposition table: every current parameter of the
+    //! database refusal states the stop reason it records and the supervisor
+    //! disposition that reason derives. The exhaustive match in
+    //! [`DbError::stop_reason`] is the compile-time guard; this table is the
+    //! reviewed answer for each variant it guards.
+
+    use super::*;
+    use crate::sync::lifecycle::TerminalDisposition;
+
+    /// The environment class: every refusal that reached no row, so a retry
+    /// after the environment recovers is the whole remedy.
+    fn environment_refusals() -> Vec<(DbError, StopReason, TerminalDisposition)> {
+        use TerminalDisposition::Retryable;
+        vec![
+            (
+                DbError::Sqlite(rusqlite::Error::InvalidQuery),
+                StopReason::AnchorUnavailable,
+                Retryable,
+            ),
+            (
+                DbError::Io(std::io::Error::other("read-only filesystem")),
+                StopReason::AnchorUnavailable,
+                Retryable,
+            ),
+            (
+                DbError::MaintenanceHeld {
+                    lock_path: String::from("/tmp/degenbot.db.maintenance.lock"),
+                },
+                StopReason::AnchorUnavailable,
+                Retryable,
+            ),
+        ]
+    }
+
+    /// The stored-state class: the refusal names state only an administrative
+    /// reset or a person resolves.
+    fn stored_state_refusals() -> Vec<(DbError, StopReason, TerminalDisposition)> {
+        use TerminalDisposition::InterventionRequired;
+        vec![
+            (
+                DbError::CursorResetRequired {
+                    exchange_id: 4,
+                    state: String::from("last_update_block=100 cursor_origin=unknown"),
+                },
+                StopReason::ResetRequired,
+                InterventionRequired,
+            ),
+            (
+                DbError::IdentityAmbiguity {
+                    table: String::from("pools"),
+                    id: 5,
+                    detail: String::from("id 5 is a uniswap_v2 row, the evidence a v3 row"),
+                },
+                StopReason::ResetRequired,
+                InterventionRequired,
+            ),
+        ]
+    }
+
+    /// The stored-row class: the refusal names rows this binary cannot place.
+    fn stored_row_refusals() -> Vec<(DbError, StopReason, TerminalDisposition)> {
+        use TerminalDisposition::InterventionRequired;
+        vec![
+            (
+                DbError::LedgerArmed,
+                StopReason::InternalFailure,
+                InterventionRequired,
+            ),
+            (
+                DbError::Decode(String::from("malformed VARCHAR(78) big-int")),
+                StopReason::InternalFailure,
+                InterventionRequired,
+            ),
+            (
+                DbError::MissingRow(String::from("aave_v3_markets 3")),
+                StopReason::InternalFailure,
+                InterventionRequired,
+            ),
+            (
+                DbError::ExchangeChainMismatch {
+                    address: String::from("0x0000000000000000000000000000000000000001"),
+                    chain: 1,
+                    exchange_id: 7,
+                    exchange_chain: 8453,
+                },
+                StopReason::InternalFailure,
+                InterventionRequired,
+            ),
+            (
+                DbError::UnknownPoolKind {
+                    kind: String::from("uniswap_v5"),
+                    pool_id: 11,
+                },
+                StopReason::InternalFailure,
+                InterventionRequired,
+            ),
+            (
+                DbError::UnknownExchange {
+                    name: String::from("curve_v3"),
+                },
+                StopReason::InternalFailure,
+                InterventionRequired,
+            ),
+        ]
+    }
+
+    /// The schema and file-operation class: the refusal names the database's own
+    /// stamp, shape, or capacity.
+    fn schema_refusals() -> Vec<(DbError, StopReason, TerminalDisposition)> {
+        use TerminalDisposition::InterventionRequired;
+        vec![
+            (
+                DbError::UnrecognizedSchema,
+                StopReason::InternalFailure,
+                InterventionRequired,
+            ),
+            (
+                DbError::IntegrityCheckFailed(String::from("database disk image is malformed")),
+                StopReason::InternalFailure,
+                InterventionRequired,
+            ),
+            (
+                DbError::InsufficientDisk {
+                    available_bytes: 1,
+                    required_bytes: 2,
+                },
+                StopReason::InternalFailure,
+                InterventionRequired,
+            ),
+            (
+                DbError::BackupAborted,
+                StopReason::InternalFailure,
+                InterventionRequired,
+            ),
+            (
+                DbError::SourceUnopenable {
+                    path: String::from("/tmp/degenbot.db"),
+                    reason: String::from("unable to open database file"),
+                },
+                StopReason::InternalFailure,
+                InterventionRequired,
+            ),
+            (
+                DbError::HealVerificationFailed {
+                    table: String::from("pools"),
+                    old_count: 1,
+                    new_count: 2,
+                },
+                StopReason::InternalFailure,
+                InterventionRequired,
+            ),
+            (
+                DbError::SchemaAhead { db: 20, binary: 19 },
+                StopReason::InternalFailure,
+                InterventionRequired,
+            ),
+            (
+                DbError::MigrationRequired {
+                    current: 18,
+                    required: 19,
+                },
+                StopReason::InternalFailure,
+                InterventionRequired,
+            ),
+            (
+                DbError::MissingMigrationStep { version: 20 },
+                StopReason::InternalFailure,
+                InterventionRequired,
+            ),
+            (
+                DbError::MigrationStepFailed {
+                    version: 20,
+                    name: "add_continuous_evidence",
+                    at: 19,
+                    cause: rusqlite::Error::InvalidQuery,
+                },
+                StopReason::InternalFailure,
+                InterventionRequired,
+            ),
+        ]
+    }
+
+    /// Every current database refusal, its recorded stop reason, and the
+    /// disposition that reason derives.
+    fn every_refusal() -> Vec<(DbError, StopReason, TerminalDisposition)> {
+        let mut refusals = environment_refusals();
+        refusals.extend(stored_state_refusals());
+        refusals.extend(stored_row_refusals());
+        refusals.extend(schema_refusals());
+        refusals
+    }
+
+    #[test]
+    fn every_database_refusal_states_its_stop_reason_and_disposition() {
+        for (error, reason, disposition) in every_refusal() {
+            assert_eq!(error.stop_reason(), reason, "{error}");
+            assert_eq!(
+                error.stop_reason().disposition(),
+                disposition,
+                "the disposition derives from the recorded reason: {error}"
+            );
+        }
     }
 }

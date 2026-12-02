@@ -191,7 +191,10 @@ A strategy declares the Aave market DB state it consumes through its facet's
 `aave_markets` config key (`strategy.mevblocker_backrun.aave_markets` /
 `strategy.txpool_backrun.aave_markets`, comma-separated market ids; unset = pool-only). The
 backrun driver's boot runs the startup admission before any driver starts
-(`BackrunDriver::start` refuses with its typed `AaveAdmission` boot error), and every new frame
+(`BackrunDriver::start` refuses with its typed `AaveAdmission` boot error, whose payload is the
+typed boot-refusal category — missing database, untracked database, malformed declaration,
+incoherent declaration, unresolvable scope, failed observation, or the startup admission's own
+refusal — never a rendered string), and every new frame
 crosses the same judgment at `run_frame` — the work-admission seam — before any pipeline stage
 reads state: a refusal ends the pass with the `aave_work_refused` decision reason and a bounded
 `HealthLossReason` label on the `aave` telemetry domain, while a frame already admitted runs

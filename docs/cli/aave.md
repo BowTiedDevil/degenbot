@@ -378,11 +378,26 @@ and refuses new work, whenever the market's continuous updater does not admit a 
 | `lagging` | Wait for the updater to catch up to the observed head. |
 | `compromised` | The projection fence cannot be reconciled: stop the old process, then `degenbot database clear-updater`. |
 | `observation_stale` | The chain observation aged out: the strategy retries under a fresh observation. |
+| `read_failure` | The status read itself failed (a database or coordination refusal): inspect the error and retry. |
 
 Work already admitted is never interrupted by a health loss: it finishes against the anchor and
 market snapshot it pinned at admission, and nothing it holds re-reads current state. Every health
 loss that blocks new work emits one bounded-label event on the `aave` telemetry domain and one on
-the offline-review capture.
+the offline-review capture. The label set is closed: the thirteen labels above are every value the
+event can carry.
+
+A boot that declares Aave market DB state refuses with one typed category per fact, carried through
+`BackrunBootError::AaveAdmission` rather than a rendered string:
+
+| Boot-refusal category | What the operator does |
+|---|---|
+| missing database | The facet declares `aave_markets` but the process booted with no database handle: point the boot at the operator database. |
+| untracked database | The declaration needs a file-backed database; an in-memory handle carries no run record or fence to admit against. |
+| malformed declaration | One `aave_markets` entry is not a market id: name `aave_v3_markets.id` values. |
+| declaration | The declaration names no market, or names one market twice. |
+| unresolvable scope | The declared market's projection scope could not be named on that database (its path identity did not resolve). |
+| observation | The startup chain observation could not be acquired: fix the endpoint, then restart. |
+| startup | No declared market admitted a current read at startup; the table above names the remedy. |
 
 ### Event Processing Validation
 
