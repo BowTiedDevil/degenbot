@@ -24,11 +24,12 @@
 //! hands the next state on: `UnitRun` (nothing known but the clock) →
 //! `Capable` (every discovered family composes) → `Built` (every hop
 //! constructed and registered) → `Eligible` (the gate admitted the candidate's
-//! hop signature). The eligibility gate is the only producer of
-//! `Eligible` and the register stage takes nothing else, so the order cannot be
-//! reordered or half-run by a later edit, and `Eligible` holds the admitted
-//! signature as a value: a run that reaches registration without one has no
-//! spelling.
+//! hop signature) → `Verified` (every pool's verify lifecycle answered). Each
+//! state has one producer — the eligibility gate for `Eligible`, the verify
+//! stage for `Verified` — and the register stage takes nothing but `Verified`,
+//! so the order cannot be reordered, skipped, or half-run by a later edit, and
+//! `Eligible` holds the admitted signature as a value: a run that reaches
+//! registration without one has no spelling.
 //!
 //! # One implementation, two adapters
 //!
@@ -88,7 +89,7 @@ use crate::arb_engine::crawl::policy::{
     oracle_verdict, registered_hop_facts, BatchPolicyOracle, CrawlPathPolicy, PathCompositionView,
     PathPolicyVerdict, PolicyCandidate, RegisteredHopFacts,
 };
-use crate::arb_engine::crawl::receipt::{CrawlReceipt, StageSplit};
+use crate::arb_engine::crawl::receipt::{CrawlReceipt, StageSplit, UnitStage};
 use crate::arb_engine::lifecycle::PathRegistrationError;
 use crate::arb_engine::EngineStages;
 use crate::bot_core::construction_io::ConstructionIo;
@@ -435,8 +436,11 @@ impl RegistrationAdmission {
             StageAnswer::Answered(receipt) => return Ok(receipt),
             StageAnswer::Continue(eligible) => eligible,
         };
-        let eligible = self.verify_stage(eligible).await?;
-        Ok(self.register_stage(seq, eligible))
+        let verified = match self.verify_stage(eligible).await? {
+            StageAnswer::Answered(receipt) => return Ok(receipt),
+            StageAnswer::Continue(verified) => verified,
+        };
+        Ok(self.register_stage(seq, verified))
     }
 
     /// The PRE-CONSTRUCTION stage: the ledger's stable pool refusals, then the
@@ -806,27 +810,39 @@ impl RegistrationAdmission {
     }
 
     /// The verify stage: one lifecycle per pool, at most once per session. The
-    /// admitted run passes through with its verify lap closed.
-    async fn verify_stage(&self, mut eligible: Eligible) -> Result<Eligible, CrawlAbort> {
-        for facts in &eligible.facts {
+    /// admitted run passes through as [`Verified`] — the ONE state the register
+    /// stage accepts — with its verify lap closed.
+    async fn verify_stage(&self, eligible: Eligible) -> Result<StageAnswer<Verified>, CrawlAbort> {
+        let Eligible {
+            mut clock,
+            hop_sig,
+            facts,
+            v4_hops,
+        } = eligible;
+        for facts in &facts {
             self.verify_hop(facts).await?;
         }
-        eligible.clock.lap();
-        Ok(eligible)
+        clock.lap();
+        Ok(StageAnswer::Continue(Verified {
+            clock,
+            hop_sig,
+            v4_hops,
+        }))
     }
 
     /// The REGISTER stage: the engine registry's path registration + eager
     /// solve, with the cap refusal answering the benign `Cap` outcome.
     ///
-    /// Its input is the admitted `Eligible` state and nothing else, so the
-    /// signature submitted here is always the one the gate admitted.
-    fn register_stage(&self, seq: u64, eligible: Eligible) -> CrawlReceipt {
-        let Eligible {
+    /// Its input is the `Verified` state and nothing else, so the signature
+    /// submitted here is always the one the gate admitted, and a candidate whose
+    /// every pool has not been verified has no spelling that reaches the
+    /// registry.
+    fn register_stage(&self, seq: u64, verified: Verified) -> CrawlReceipt {
+        let Verified {
             mut clock,
             hop_sig,
             v4_hops,
-            ..
-        } = eligible;
+        } = verified;
         let hops: Vec<PoolHop> = hop_sig
             .iter()
             .map(|&(pool_id, zero_for_one)| PoolHop {
@@ -1336,11 +1352,11 @@ struct Built {
     v4_hops: usize,
 }
 
-/// A candidate the eligibility gate admitted: the ONE state the register stage
+/// A candidate the eligibility gate admitted: the ONE state the verify stage
 /// accepts.
 ///
 /// The admitted hop signature is a value here, never an `Option`, so a run that
-/// reached registration without one has no spelling: no arm fails on it.
+/// reached verification without one has no spelling: no arm fails on it.
 struct Eligible {
     /// The stage clock, carried across the stage boundary.
     clock: StageClock,
@@ -1349,6 +1365,21 @@ struct Eligible {
     /// The registered state-side facts of every built hop (the verify stage's
     /// input).
     facts: Vec<RegisteredHopFacts>,
+    /// V4 hops the candidate carried — the `v4_pool_count` witness.
+    v4_hops: usize,
+}
+
+/// A candidate whose every pool's verify lifecycle answered: the ONE state the
+/// register stage accepts.
+///
+/// The verify stage is the only producer of `Verified`, so a candidate cannot
+/// reach the registry with a pool whose state verification is still owed — the
+/// removal a bare `Eligible` input could not catch.
+struct Verified {
+    /// The stage clock, carried across the stage boundary.
+    clock: StageClock,
+    /// The hop signature the gate admitted — what the register stage submits.
+    hop_sig: HopSignature,
     /// V4 hops the candidate carried — the `v4_pool_count` witness.
     v4_hops: usize,
 }
@@ -1444,9 +1475,28 @@ fn replay_denial(denial: PathDenial) -> RegistrationUnitOutcome {
     }
 }
 
-/// The candidate's stage clock: one running mark, lapped at each stage boundary.
+/// The stage that runs after `stage`, or `None` at the terminal register
+/// stage.
+///
+/// The admission's ONE successor chain: [`StageClock`] advances by it, so a
+/// lap's meaning is the stage the clock names rather than a position in a
+/// `StageSplit` array.
+const fn successor(stage: UnitStage) -> Option<UnitStage> {
+    match stage {
+        UnitStage::Memo => Some(UnitStage::Build),
+        UnitStage::Build => Some(UnitStage::Eligibility),
+        UnitStage::Eligibility => Some(UnitStage::Verify),
+        UnitStage::Verify => Some(UnitStage::Register),
+        UnitStage::Register => None,
+    }
+}
+
+/// The candidate's stage clock: the stage now running, and the running mark the
+/// next lap closes.
 struct StageClock {
     split: StageSplit,
+    /// The stage the next lap closes, advanced by [`successor`].
+    next: UnitStage,
     mark: Instant,
 }
 
@@ -1454,16 +1504,36 @@ impl StageClock {
     fn new() -> Self {
         Self {
             split: StageSplit::new(),
+            next: UnitStage::Memo,
             mark: Instant::now(),
         }
     }
 
-    /// Close the stage now running into the split.
+    /// Close the stage now running into the split and advance to its successor.
+    ///
+    /// The split has one column per stage and a unit runs them once, so a lap
+    /// past the terminal stage is a sequencing fault: development and test
+    /// builds refuse it here instead of recording nothing.
     fn lap(&mut self) {
         let now = Instant::now();
         let ns = u64::try_from(now.duration_since(self.mark).as_nanos()).unwrap_or(u64::MAX);
-        let _ = self.split.lap(ns);
+        let recorded = self.split.lap(ns);
+        debug_assert!(
+            recorded,
+            "the stage clock lapped a stage past {}: a unit runs {} stages",
+            UnitStage::Register.name(),
+            UnitStage::COUNT,
+        );
+        debug_assert_eq!(
+            self.split.len(),
+            self.next.index() + 1,
+            "the stage clock lapped {} while the split named another stage",
+            self.next.name(),
+        );
         self.mark = now;
+        if let Some(next) = successor(self.next) {
+            self.next = next;
+        }
     }
 
     /// Close the answering stage and mint the candidate's receipt.
@@ -1507,18 +1577,45 @@ mod tests {
         &eligible.hop_sig
     }
 
-    /// The register stage takes the eligibility gate's answer and nothing else,
-    /// by value.
+    /// The verified state's hop signature, read as a value: the coercion at the
+    /// call site is what proves the field's type.
+    fn verified_signature(verified: &Verified) -> &HopSignature {
+        &verified.hop_sig
+    }
+
+    /// The register stage takes the verify stage's answer and nothing else, by
+    /// value.
     ///
     /// The coercions are the assertion: this file stops compiling if the stage
-    /// widens to a `&mut UnitRun`, a `Built`, an `Option<HopSignature>`, or a
-    /// signature threaded beside the state instead of inside it.
+    /// widens back to the admitted `Eligible` — the state a candidate holds
+    /// while its pools' verify lifecycles are still owed — or to a
+    /// `&mut UnitRun`, a `Built`, an `Option<HopSignature>`, or a signature
+    /// threaded beside the state instead of inside it.
     #[test]
-    fn the_register_seam_is_the_admitted_state() {
-        let register: fn(&RegistrationAdmission, u64, Eligible) -> CrawlReceipt =
+    fn the_register_stage_takes_the_verified_state() {
+        let register: fn(&RegistrationAdmission, u64, Verified) -> CrawlReceipt =
             RegistrationAdmission::register_stage;
-        let signature: fn(&Eligible) -> &HopSignature = admitted_signature;
+        let signature: fn(&Verified) -> &HopSignature = verified_signature;
         let _ = (register, signature);
+    }
+
+    /// The verify stage consumes the eligibility gate's admitted state and
+    /// either answers the candidate or hands the `Verified` state on — the ONE
+    /// state the register stage takes.
+    ///
+    /// The wrapper's signature is the assertion: this file stops compiling if
+    /// the stage widens its input back to a `Built` or answers a bare
+    /// `Eligible`, which is exactly the seam that let a verification-free run
+    /// reach registration.
+    #[test]
+    fn the_verify_stage_hands_on_the_verified_state() {
+        async fn stage(
+            admission: &RegistrationAdmission,
+            eligible: Eligible,
+        ) -> Result<StageAnswer<Verified>, CrawlAbort> {
+            admission.verify_stage(eligible).await
+        }
+        let _ = stage;
     }
 
     /// The pre-construction gate answers with the candidate's receipt or hands
@@ -1539,6 +1636,57 @@ mod tests {
     fn the_eligibility_gate_answers_or_hands_on_the_admitted_state() {
         let gate: fn(&RegistrationAdmission, u64, Option<&[bool]>, Built) -> GateAnswer =
             RegistrationAdmission::eligibility_stage;
-        let _ = gate;
+        let signature: fn(&Eligible) -> &HopSignature = admitted_signature;
+        let _ = (gate, signature);
+    }
+
+    /// A unit that reaches registration laps every stage once, in the profile's
+    /// order: the clock's successor chain is the stage order itself.
+    #[test]
+    fn a_registered_unit_laps_all_five_stages_in_order() {
+        let mut clock = StageClock::new();
+        for stage in UnitStage::ALL {
+            assert_eq!(
+                clock.next, stage,
+                "the stage clock's successor chain left the stage order"
+            );
+            clock.lap();
+        }
+        assert_eq!(clock.split.as_slice().len(), UnitStage::COUNT);
+        assert_eq!(
+            clock.split.answering_stage(),
+            Some(UnitStage::Register),
+            "a registered unit's split is front-truncated now: register answered it"
+        );
+    }
+
+    /// The successor chain ends at the register stage, so the split's five
+    /// columns are the whole vocabulary a registered unit can fill and a sixth
+    /// lap records nothing.
+    #[test]
+    fn a_stage_clock_cannot_lap_past_the_register_stage() {
+        let mut clock = StageClock::new();
+        for _ in 0..UnitStage::COUNT {
+            clock.lap();
+        }
+        assert_eq!(clock.next, UnitStage::Register);
+        assert_eq!(clock.split.len(), UnitStage::COUNT);
+        assert!(
+            successor(clock.next).is_none(),
+            "the register stage is the chain's end"
+        );
+    }
+
+    /// The no-overflow precondition is loud: a lap past the register stage is a
+    /// sequencing fault, refused where debug assertions are on rather than
+    /// dropped into a phantom sixth column.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "lapped a stage past register")]
+    fn a_sixth_lap_is_a_sequencing_fault() {
+        let mut clock = StageClock::new();
+        for _ in 0..=UnitStage::COUNT {
+            clock.lap();
+        }
     }
 }
