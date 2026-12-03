@@ -2909,6 +2909,32 @@ impl BotState {
         }
     }
 
+    /// The pool's registration lifecycle — the phase a verify-duty decision
+    /// reads — or `None` when the key names no registered
+    /// concentrated-liquidity pool.
+    ///
+    /// The lifecycle field lives on the family state, so this ONE exhaustive
+    /// `PoolEntry` match is what keeps a new family from silently bypassing the
+    /// decision: an unhandled variant is a compile error, and every
+    /// non-concentrated family is an explicit `None` (a V2 pool has no
+    /// registration lifecycle to read, never a `Live` default). Coverage is a
+    /// different question, answered by [`Self::pool_coverage`]: a `Tracked`
+    /// pool is `Quarantined` while it owes verification and `Live`
+    /// afterwards.
+    #[must_use]
+    pub fn pool_lifecycle(&self, key: PoolLookup) -> Option<RegistrationLifecycle> {
+        let pool_id = key.resolve(self)?;
+        match self.pools.get(pool_id)? {
+            PoolEntry::V3(pool) => Some(pool.1.registration_lifecycle),
+            PoolEntry::V4(pool) => Some(pool.1.registration_lifecycle),
+            PoolEntry::V2(..)
+            | PoolEntry::Curve(..)
+            | PoolEntry::BalancerWeighted(..)
+            | PoolEntry::BalancerStable(..)
+            | PoolEntry::AerodromeV2(..) => None,
+        }
+    }
+
     /// Delegates to the concentrated liquidity orchestration capability - see [`ConcentratedLiquidityOrchestration::release_all_v3_v4_quarantined`].
     pub fn release_all_quarantined(&mut self) {
         self.concentrated_liquidity

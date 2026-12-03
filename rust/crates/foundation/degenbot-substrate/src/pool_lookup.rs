@@ -24,7 +24,7 @@ use crate::concentrated_liquidity_orchestration::{PostDrainPin, V3Family, V4Fami
 use crate::state_lock::StateLock;
 use crate::{
     BotState, ConcentratedLiquidityPoolMut, PoolEntry, PoolIdentity, PoolTickCoverage,
-    RegisteredPoolFamily, TickInfo,
+    RegisteredPoolFamily, RegistrationLifecycle, TickInfo,
 };
 use degenbot_decoders::v4_swap_decoder::V4PoolId;
 use degenbot_pools::TickMap;
@@ -192,6 +192,21 @@ impl PoolLookup {
     #[must_use]
     pub fn coverage(&self, state: &BotState) -> Option<PoolTickCoverage> {
         state.pool_coverage(*self)
+    }
+
+    /// The pool's registration lifecycle — the phase a verify-duty decision
+    /// reads — or `None` when the pool is not registered under this key (the
+    /// decision's "nothing to verify" arm).
+    ///
+    /// Delegates to the state owner's key-shaped projection
+    /// ([`BotState::pool_lifecycle`]), which owns the ONE exhaustive family
+    /// match, so a caller holding a key never names a family state. Coverage is
+    /// a different question: a `Tracked` pool is `Quarantined` while it owes
+    /// verification and `Live` afterwards, so `coverage` cannot stand in for
+    /// the phase.
+    #[must_use]
+    pub fn lifecycle(&self, state: &BotState) -> Option<RegistrationLifecycle> {
+        state.pool_lifecycle(*self)
     }
 
     /// Defer the pool's live events to the pump buffer until verification ends.
@@ -506,9 +521,18 @@ mod tests {
 
     use super::{BotState, PoolLookup, StateLock, TickInfo};
     use crate::state_lock::LockSite;
-    use crate::{PoolTickCoverage, RegisterV3PoolParams, RegisterV4PoolParams, V4PoolKey};
+    use crate::{
+        PoolTickCoverage, RegisterV2PoolParams, RegisterV3PoolParams, RegisterV4PoolParams,
+        RegistrationLifecycle, V4PoolKey,
+    };
+    use alloy::primitives::aliases::U112;
+    use degenbot_core::fee::{fee_ratio, FeeRatio};
     use degenbot_decoders::v4_swap_decoder::V4PoolId;
     use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
+    use degenbot_uniswap::dex_identity::DexVariant;
+
+    /// The canonical 0.3% RETAINED ratio the V2 solver direction uses.
+    const FEE_03: FeeRatio = fee_ratio(997, 1000);
 
     fn new_core() -> Arc<StateLock<BotState>> {
         Arc::new(StateLock::new(BotState::new()))
@@ -544,6 +568,25 @@ mod tests {
             ..Default::default()
         })
         .expect("test setup: V3 registration");
+    }
+
+    fn reg_v2(core: &mut BotState, address: Address) {
+        core.register_v2_pool(&RegisterV2PoolParams {
+            address,
+            token0: Address::ZERO,
+            token1: Address::from([1u8; 20]),
+            reserve0: U112::from(1_000),
+            reserve1: U112::from(2_000),
+            fee_token0: FEE_03,
+            fee_token1: FEE_03,
+            factory: Address::ZERO,
+            deployer: Address::ZERO,
+            init_hash: B256::ZERO,
+            update_block: 0,
+            variant: DexVariant::UniswapV2,
+            stable_swap: false,
+        })
+        .expect("test setup: V2 registration");
     }
 
     fn reg_v4(core: &mut BotState, pool_manager: Address, pool_id: V4PoolId) {
@@ -624,5 +667,96 @@ mod tests {
         assert!(unregistered
             .tick_map_snapshot(&core.read_at(LockSite::Registration))
             .is_none());
+    }
+
+    /// One table over the registry shapes: a key answers the registered entry's
+    /// own phase for each concentrated-liquidity design, and an explicit `None`
+    /// for a non-concentrated family and for an absent key.
+    #[test]
+    fn every_key_shape_answers_its_registered_lifecycle() {
+        let core = new_core();
+        let v3_address = Address::from([0x11u8; 20]);
+        let pool_manager = Address::from([0x22u8; 20]);
+        let v4_pool_id = [0x33u8; 32];
+        let v2_address = Address::from([0x44u8; 20]);
+        {
+            let mut state = core.write_at(LockSite::Registration);
+            reg_v3(&mut state, v3_address);
+            reg_v4(&mut state, pool_manager, v4_pool_id);
+            reg_v2(&mut state, v2_address);
+        }
+
+        let cases = [
+            (
+                PoolLookup::from_address(v3_address),
+                Some(RegistrationLifecycle::Quarantined),
+            ),
+            (
+                PoolLookup::V4 {
+                    pool_manager,
+                    pool_id: v4_pool_id,
+                },
+                Some(RegistrationLifecycle::Quarantined),
+            ),
+            (PoolLookup::from_address(v2_address), None),
+            (PoolLookup::from_address(Address::from([0xeeu8; 20])), None),
+            (
+                PoolLookup::V4 {
+                    pool_manager,
+                    pool_id: [0xeeu8; 32],
+                },
+                None,
+            ),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(
+                key.lifecycle(&core.read_at(LockSite::Registration)),
+                expected,
+                "lifecycle for {key}"
+            );
+        }
+    }
+
+    /// The phase is not the coverage: the same `Tracked` entry answers
+    /// `Quarantined` while it owes verification and `Live` after the terminal
+    /// transition, so `coverage` can never stand in for `lifecycle`.
+    #[test]
+    fn lifecycle_reports_the_phase_while_coverage_stays_tracked() {
+        let core = new_core();
+        let promoted = Address::from([0x55u8; 20]);
+        let parked = Address::from([0x66u8; 20]);
+        {
+            let mut state = core.write_at(LockSite::Registration);
+            reg_v3(&mut state, promoted);
+            reg_v3(&mut state, parked);
+        }
+        let promoted_key = PoolLookup::from_address(promoted);
+        let parked_key = PoolLookup::from_address(parked);
+        assert_eq!(
+            promoted_key.lifecycle(&core.read_at(LockSite::Registration)),
+            Some(RegistrationLifecycle::Quarantined)
+        );
+        assert_eq!(
+            promoted_key.coverage(&core.read_at(LockSite::Registration)),
+            Some(PoolTickCoverage::Tracked),
+            "a quarantined Tracked pool still reports its coverage"
+        );
+
+        promoted_key.mark_registration_live(&mut core.write_at(LockSite::Registration));
+        assert_eq!(
+            promoted_key.lifecycle(&core.read_at(LockSite::Registration)),
+            Some(RegistrationLifecycle::Live),
+            "the terminal transition moved the phase"
+        );
+        assert_eq!(
+            promoted_key.coverage(&core.read_at(LockSite::Registration)),
+            Some(PoolTickCoverage::Tracked),
+            "the coverage answered before promotion is unchanged after it"
+        );
+        assert_eq!(
+            parked_key.lifecycle(&core.read_at(LockSite::Registration)),
+            Some(RegistrationLifecycle::Quarantined),
+            "the untouched sibling keeps its own phase"
+        );
     }
 }

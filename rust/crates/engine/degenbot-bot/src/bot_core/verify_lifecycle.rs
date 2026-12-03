@@ -31,7 +31,7 @@ use degenbot_core::{diag, op_warn};
 use degenbot_rpc::provider::AlloyProvider;
 use degenbot_substrate::state_lock::LockSite;
 use degenbot_substrate::state_lock::StateLock;
-use degenbot_substrate::{BotState, PoolLookup, RegistrationLifecycle, V3PoolState, V4PoolState};
+use degenbot_substrate::{BotState, PoolLookup, RegistrationLifecycle};
 
 use super::registration_ledger::{PreBuildIdentity, RefusalKind, RegistrationLedgerHandle};
 use super::registration_lifecycle::LifecycleOutcome;
@@ -80,24 +80,6 @@ enum VerifyDuty {
     /// fact yet: the verification is owed, whatever an earlier registration
     /// settled.
     Owed,
-}
-
-/// The registered entry's own registration lifecycle, or `None` when the key
-/// names no registered concentrated-liquidity pool.
-///
-/// The lifecycle field lives on the family state, so the registry's typed slice
-/// lens is the read: this is the ONE family mention, and it exists only because
-/// the decision needs the entry's phase rather than its coverage.
-fn registered_lifecycle(state: &BotState, key: PoolLookup) -> Option<RegistrationLifecycle> {
-    let pool_id = key.resolve(state)?;
-    state
-        .pool_slice::<V3PoolState>(pool_id)
-        .map(|pool| pool.registration_lifecycle)
-        .or_else(|| {
-            state
-                .pool_slice::<V4PoolState>(pool_id)
-                .map(|pool| pool.registration_lifecycle)
-        })
 }
 
 /// The one owner of the verify lifecycle's policy: the claim window, the
@@ -275,7 +257,7 @@ impl VerifyLifecycle {
     fn verify_duty(&self, key: PoolLookup, claim_key: &PreBuildIdentity) -> VerifyDuty {
         let registered = {
             let state = self.core.read_at(LockSite::Registration);
-            registered_lifecycle(&state, key)
+            key.lifecycle(&state)
         };
         match registered {
             None => VerifyDuty::NotOwed,
@@ -400,12 +382,12 @@ mod tests {
     }
 
     /// The registered entry's own registration lifecycle (what the verify-duty
-    /// decision reads).
+    /// decision reads, observed through the same key-shaped projection).
     fn entry_lifecycle(
         core: &StateLock<BotState>,
         key: PoolLookup,
     ) -> Option<RegistrationLifecycle> {
-        registered_lifecycle(&core.read_at(LockSite::Registration), key)
+        key.lifecycle(&core.read_at(LockSite::Registration))
     }
 
     fn policy(max_attempts: u32) -> RetryPolicy {
