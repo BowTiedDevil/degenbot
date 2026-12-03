@@ -15,7 +15,8 @@ use alloy::primitives::{Address, B256};
 use alloy::rpc::types::Log;
 use degenbot_core::canonical_head::{ChainAnchor, TxRef};
 use degenbot_rpc::tx_evidence::{
-    join_receipt_trace, ReceiptRefusal, ReceiptTransaction, TraceJoinRefusal, TracedTransaction,
+    join_receipt_trace, CallKind, ReceiptRefusal, ReceiptTransaction, TraceJoinRefusal,
+    TracedTransaction,
 };
 use serde_json::{json, Value};
 
@@ -69,6 +70,16 @@ const ZERO_LOG_FRAME_TRACE: &str = concat!(
     "/../../../../tests/fixtures/aave_receipts/liquidation_trace_zero_log_frames_16919479.json"
 );
 
+const SELFDESTRUCT_RECEIPT: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../../tests/fixtures/aave_receipts/liquidation_receipt_selfdestruct_26520406.json"
+);
+
+const SELFDESTRUCT_TRACE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../../tests/fixtures/aave_receipts/liquidation_trace_selfdestruct_26520406.json"
+);
+
 fn captured_at(receipt_path: &str, trace_path: &str) -> (ReceiptTransaction, TracedTransaction) {
     let receipt_document = json(receipt_path);
     let trace_document = json(trace_path);
@@ -111,6 +122,52 @@ fn zero_log_frames_do_not_make_the_captured_attribution_ambiguous() {
     assert_eq!(joined.logs().len(), 19);
     assert_eq!(call_path(&positions(&joined), 149), vec![0]);
     assert_ne!(call_path(&positions(&joined), 161), vec![0]);
+}
+
+/// reth states a self-destruct as its own `SELFDESTRUCT` frame, sitting among
+/// the calls in `calls`. It parses as a leaf of that kind, so a captured
+/// liquidation's logs still join and the frames after it keep the slots the
+/// tracer gave them. Before the kind existed the whole trace was refused, which
+/// blocked the aave updater at this block.
+#[test]
+fn a_captured_selfdestruct_frame_parses_as_a_leaf_beside_its_siblings() {
+    let (receipt, traced) = captured_at(SELFDESTRUCT_RECEIPT, SELFDESTRUCT_TRACE);
+    assert_eq!(receipt.logs().len(), 32);
+    assert_eq!(traced.log_count(), 32);
+
+    let leaf = traced
+        .calls()
+        .into_iter()
+        .find(|call| call.kind() == CallKind::SelfDestruct)
+        .expect("the capture carries the node's SELFDESTRUCT frame");
+    assert_eq!(leaf.call().call_path(), [3]);
+    assert_eq!(
+        leaf.target(),
+        Some(
+            "0xc0c0ababe80d8f2664d953cfb2c8e664b4d29b3d"
+                .parse()
+                .unwrap()
+        ),
+        "the frame names the beneficiary the node stated"
+    );
+    assert!(leaf.logs().is_empty(), "a self-destruct emits no log");
+    assert!(
+        leaf.children().is_empty(),
+        "a self-destruct runs no sub-call"
+    );
+    assert_eq!(
+        traced.root().children()[0].call().call_path(),
+        [0],
+        "the frames before it keep their own slots"
+    );
+
+    let joined = join_receipt_trace(&receipt, &traced)
+        .expect("a zero-log self-destruct leaf does not change log ownership");
+    assert_eq!(
+        joined.logs().len(),
+        32,
+        "the join is total over the receipt"
+    );
 }
 
 fn positions(joined: &degenbot_rpc::tx_evidence::JoinedTransaction) -> Vec<(u64, Vec<u64>)> {

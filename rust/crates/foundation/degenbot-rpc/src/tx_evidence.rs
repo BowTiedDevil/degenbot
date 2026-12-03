@@ -408,7 +408,7 @@ pub struct TraceLog {
     pub data: Bytes,
 }
 
-/// The call type a frame executed as.
+/// The kind a trace frame states, in the tracer's own vocabulary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallKind {
     /// `CALL` — a call transferring value and running the callee's code.
@@ -423,6 +423,9 @@ pub enum CallKind {
     Create,
     /// `CREATE2` — deterministic contract creation.
     Create2,
+    /// `SELFDESTRUCT` — the frame a contract's self-destruct states: a beneficiary
+    /// and the value sent to it, with no logs of its own and no sub-calls.
+    SelfDestruct,
 }
 
 impl CallKind {
@@ -436,6 +439,7 @@ impl CallKind {
             Self::CallCode => "CALLCODE",
             Self::Create => "CREATE",
             Self::Create2 => "CREATE2",
+            Self::SelfDestruct => "SELFDESTRUCT",
         }
     }
 }
@@ -463,7 +467,7 @@ impl TraceCall {
         &self.call
     }
 
-    /// The call type the frame executed as.
+    /// The kind the frame states.
     #[must_use]
     pub const fn kind(&self) -> CallKind {
         self.kind
@@ -1090,6 +1094,7 @@ fn parse_kind(value: &Value) -> Option<CallKind> {
         "CALLCODE" => Some(CallKind::CallCode),
         "CREATE" => Some(CallKind::Create),
         "CREATE2" => Some(CallKind::Create2),
+        "SELFDESTRUCT" => Some(CallKind::SelfDestruct),
         _ => None,
     }
 }

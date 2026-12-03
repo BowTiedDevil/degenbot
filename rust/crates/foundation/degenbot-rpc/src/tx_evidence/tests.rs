@@ -459,17 +459,73 @@ fn a_receipt_order_the_trace_cannot_reproduce_refuses_the_join() {
     );
 }
 
-/// A frame whose type is not a call type is refused at parse time: an unknown
-/// frame cannot be silently treated as an ordinary call.
+/// A frame whose type the tracer never states is refused at parse time: a frame
+/// this module cannot name cannot be silently treated as an ordinary call.
 #[test]
 fn a_trace_frame_with_an_unknown_type_is_refused() {
-    let document = json!({"type": "SELFDESTRUCT", "to": null});
+    let document = json!({"type": "FOO", "to": null});
 
     assert_eq!(
         TracedTransaction::from_call_tracer_json(tx(), &document).unwrap_err(),
         TraceRefusal::UnknownCallKind {
-            kind: "SELFDESTRUCT".to_string(),
+            kind: "FOO".to_string(),
         }
+    );
+}
+
+/// A self-destruct is a frame the tracer states as `SELFDESTRUCT`: it carries a
+/// beneficiary, emits no log and runs no sub-call, and a liquidation's call tree
+/// routinely contains one. It parses as that kind of leaf, and its own slot in
+/// `calls` is preserved — a sibling after it keeps the trace path the tracer
+/// gave it, so no log is attributed to the wrong call.
+#[test]
+fn a_selfdestruct_frame_is_a_leaf_and_keeps_its_siblings_paths() {
+    let tx = tx();
+    let receipt = receipt(
+        tx,
+        vec![
+            receipt_log(tx, 0, 0x01, 0x0a, 0x01),
+            receipt_log(tx, 1, 0x02, 0x0b, 0x02),
+        ],
+    );
+    let root = trace_frame(
+        "CALL",
+        0x09,
+        vec![],
+        vec![
+            trace_frame("CALL", 0x01, vec![trace_log(0x01, 0x0a, 0x01)], vec![]),
+            json!({
+                "type": "SELFDESTRUCT",
+                "from": format!("{}", Address::repeat_byte(0x09)),
+                "to": format!("{}", Address::repeat_byte(0x07)),
+                "value": "0x3275301c1ff3",
+                "gas": "0x0",
+                "gasUsed": "0x0",
+                "input": "0x",
+            }),
+            trace_frame("CALL", 0x02, vec![trace_log(0x02, 0x0b, 0x02)], vec![]),
+        ],
+    );
+    let traced = traced(tx, &root);
+
+    let leaf = &traced.root().children()[1];
+    assert_eq!(leaf.kind(), CallKind::SelfDestruct);
+    assert_eq!(leaf.target(), Some(Address::repeat_byte(0x07)));
+    assert!(leaf.logs().is_empty() && leaf.children().is_empty());
+    assert_eq!(
+        traced.root().children()[2].call().call_path(),
+        [2],
+        "the frame after the self-destruct keeps the tracer's own index"
+    );
+
+    let joined = join_receipt_trace(&receipt, &traced).expect("the two logs join");
+    assert_eq!(
+        joined
+            .logs()
+            .iter()
+            .map(|entry| entry.call().call_path().to_vec())
+            .collect::<Vec<_>>(),
+        vec![vec![0], vec![2]]
     );
 }
 
