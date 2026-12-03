@@ -39,7 +39,8 @@ use std::sync::{Arc, Mutex};
 
 use alloy::primitives::{keccak256, B256};
 use degenbot_aave::updater::{
-    AaveBackfillReport, AaveChunkProgress, CanonicalDelta, ProgressSink, RunError, VerifyPolicy,
+    AaveBackfillReport, AaveChunkProgress, CanonicalDelta, ConfigurationEffect, DeltaEffect,
+    ProgressSink, RunError, VerifyPolicy,
 };
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sql_ledger::{
@@ -1903,4 +1904,236 @@ fn db_snapshot(path: &Path) -> String {
     let (db, _state) = FixtureDb::open_for_writes(path).unwrap();
     let conn = db.lock();
     dump_tables_golden_json(&conn, DUMP_TABLES).expect("dump the identity and state tables")
+}
+// ── the reserve-init / source-ordering capture ────────────────────────────
+//
+// `aave_reserve_init_source_19859211` is the live-recorded counterpart to the
+// synthetic wave-3 `w3_aave_price_source_resolution`. Mainnet block 19,859,211
+// carries the sUSDe listing transaction: the oracle's `AssetSourceUpdated` for
+// sUSDe lands at logIdx 0x84, the configurator's `ReserveInitialized` for the
+// same asset at logIdx 0x88, in ONE transaction, while the reserve does not
+// exist at the capture parent (19,859,210) — a real cold boot, not a
+// re-initialization. The block's other transaction supplies and borrows WETH
+// and wstETH, so the span still seeds those two reserves at the parent.
+//
+// The by-value pins below are the teeth: the delta stream must carry the
+// source event at its own position BEFORE the initialization that resolves the
+// same source, both inside ONE transaction and each naming the sUSDe rows it
+// owns (the asset row the effects position against, the erc20 row the
+// initialization binds), and the persisted `price_source` must be the EIP-55
+// checksum the oracle answered. A dump-level comparison alone would not state
+// which event produced the row.
+
+/// The reserve-init capture's id in the committed replay-surface authority.
+const RESERVE_INIT_CAPTURE: &str = "aave_reserve_init_source_19859211";
+
+/// The capture's committed replay seed (the recorder's `--seed-out`).
+const RESERVE_INIT_SEED_GOLDEN: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../../tests/fixtures/cassettes/aave_reserve_init_source_19859211.seed.json"
+);
+
+/// The capture's committed canonical delta stream (the recorder's
+/// `--check-seed --cassette --delta` replay half compares this file).
+const RESERVE_INIT_DELTA_GOLDEN: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../../tests/fixtures/sql_goldens/aave_reserve_init_source_19859211.delta-stream.json"
+);
+
+/// The captured block and the parent its seed reads.
+const RESERVE_INIT_BLOCK: u64 = 19_859_211;
+const RESERVE_INIT_PARENT: u64 = 19_859_210;
+
+/// sUSDe — the reserve the block's listing transaction initializes. Both of
+/// its rows are the chunk's own product: the seed cannot intern the reserve
+/// (it does not exist at the parent), so the source event positions against
+/// the asset row the initialization then creates, and that initialization
+/// names the erc20 rows it inserts.
+const SUSDE_UNDERLYING: &str = "0xf1C9acDc66974dFB6dEcB12aA385b9cD01190E38";
+
+/// The EIP-55 checksum of the source the transaction states — the archive's
+/// `getSourceOfAsset(sUSDe)` answer
+/// (`0x0a2af898cec35197e6944d9e0f525c2626393442`) in the column's own casing,
+/// so a lowercasing write fails this pin.
+const SUSDE_SOURCE_CHECKSUMMED: &str = "0x0A2AF898cEc35197e6944D9E0F525C2626393442";
+
+/// The two events' real mainnet log positions inside block 19,859,211: the
+/// ordering asserted below is the chain's, not a replay artifact.
+const SUSDE_SOURCE_LOG_INDEX: u64 = 0x84;
+const SUSDE_INIT_LOG_INDEX: u64 = 0x88;
+
+/// A reserve asset's stored `price_source`, joined through the underlying token
+/// row (the substrate stores addresses EIP-55-checksummed, so the literal is
+/// its checksummed form).
+fn asset_price_source(db_path: &Path, underlying: &str) -> Option<String> {
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    conn.query_row(
+        "SELECT a.price_source FROM aave_v3_assets a \
+         JOIN erc20_tokens t ON t.id = a.underlying_asset_id WHERE t.address = ?1",
+        rusqlite::params![underlying],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// The `aave_v3_assets` row the run created for `underlying` — the id space the
+/// configuration effects position their writes against.
+fn asset_row_id(db_path: &Path, underlying: &str) -> Option<i64> {
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    conn.query_row(
+        "SELECT a.id FROM aave_v3_assets a \
+         JOIN erc20_tokens t ON t.id = a.underlying_asset_id WHERE t.address = ?1",
+        rusqlite::params![underlying],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// The `erc20_tokens` row for `address` — the id space the reserve-init effect's
+/// `underlying`, `a-token` and `v-token` legs name.
+fn token_row_id(db_path: &Path, address: &str) -> Option<i64> {
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    conn.query_row(
+        "SELECT id FROM erc20_tokens WHERE address = ?1",
+        rusqlite::params![address],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+#[expect(clippy::too_many_lines)]
+fn reserve_init_capture_states_the_source_before_the_initialization_it_feeds() {
+    let capture = surface_capture_of(RESERVE_INIT_CAPTURE);
+    let events = capture
+        .aave_applied()
+        .expect("the authority states the reserve-init capture's applied events")
+        .events_applied;
+    let cassette = capture_cassette(&capture);
+    let chain_id = i64::try_from(cassette.chain_id).unwrap();
+    let span = cassette.provenance.span;
+    assert_eq!(
+        (span.from_block, span.to_block),
+        (RESERVE_INIT_BLOCK, RESERVE_INIT_BLOCK),
+        "the capture is one block: the narrowest span that carries the shape"
+    );
+
+    let dir = TempDir::new().unwrap();
+    let (path, market_id) =
+        restored_seed_db(RESERVE_INIT_SEED_GOLDEN, dir.path(), "reserve-init.db");
+    let cassette = forward_ledger(&path, market_id, &cassette, RESERVE_INIT_PARENT);
+    let transport = CassetteReplayTransport::new(cassette);
+    let _ledger_session = ledger_session();
+    let (ledger, _state) = LedgerDb::open_for_writes(&path).unwrap();
+    let sink = Arc::new(ProgressCollector::default());
+    let report = ForwardRun::to(chain_id, market_id, RESERVE_INIT_BLOCK, 1)
+        .with_progress(sink.clone())
+        .run(ledger.db(), transport.as_alloy_provider().provider_arc())
+        .expect("the replayed listing block must commit cleanly");
+    assert_eq!(report.chunks_committed, 1);
+    assert_eq!(report.total_events_applied, events);
+
+    let served = transport.served_snapshot();
+    assert_eq!(
+        served.requests, served.served,
+        "every request must be a served ledger entry - a fixture gap is a loud error, not a silent miss"
+    );
+    assert_eq!(
+        served.served, capture.rpc.round_trips,
+        "RPC round-trip count drifted from the replay-surface authority"
+    );
+    assert_eq!(
+        ledger
+            .records()
+            .expect("the capture session is armed")
+            .len(),
+        capture.sql.statements,
+        "statement count drifted from the replay-surface authority"
+    );
+
+    let chunks = sink.chunks.lock().unwrap().clone();
+    check_or_regen(
+        "reserve-init canonical delta stream",
+        &delta_stream(&chunks),
+        RESERVE_INIT_DELTA_GOLDEN,
+    );
+
+    let deltas: Vec<&CanonicalDelta> = chunks
+        .iter()
+        .flat_map(|chunk| chunk.deltas.iter())
+        .collect();
+    let sources: Vec<(&CanonicalDelta, i64)> = deltas
+        .iter()
+        .filter_map(|delta| match delta.effect() {
+            DeltaEffect::Configuration(ConfigurationEffect::AssetSourceUpdated {
+                asset_id,
+                source_address,
+            }) if source_address.as_str() == SUSDE_SOURCE_CHECKSUMMED => Some((*delta, *asset_id)),
+            _ => None,
+        })
+        .collect();
+    let initializations: Vec<(&CanonicalDelta, i64, Option<&str>)> = deltas
+        .iter()
+        .filter_map(|delta| match delta.effect() {
+            DeltaEffect::Configuration(ConfigurationEffect::ReserveInitialized {
+                underlying_asset_id,
+                price_source,
+                ..
+            }) if price_source.as_deref() == Some(SUSDE_SOURCE_CHECKSUMMED) => {
+                Some((*delta, *underlying_asset_id, price_source.as_deref()))
+            }
+            _ => None,
+        })
+        .collect();
+
+    let [(source_delta, source_asset_id)] = sources.as_slice() else {
+        panic!(
+            "exactly one AssetSourceUpdated states the checksummed source, got {}",
+            sources.len()
+        );
+    };
+    let [(init_delta, init_asset_id, init_source)] = initializations.as_slice() else {
+        panic!(
+            "exactly one ReserveInitialized resolves the checksummed source, got {}",
+            initializations.len()
+        );
+    };
+
+    assert_eq!(
+        Some(*source_asset_id),
+        asset_row_id(&path, SUSDE_UNDERLYING),
+        "the source event positions its effect against the asset row the run creates for sUSDe"
+    );
+    assert_eq!(
+        Some(*init_asset_id),
+        token_row_id(&path, SUSDE_UNDERLYING),
+        "the initialization names sUSDe's own erc20 row"
+    );
+    assert_eq!(
+        *init_source,
+        Some(SUSDE_SOURCE_CHECKSUMMED),
+        "the initialization's resolved source is the checksummed non-zero answer, never NULL"
+    );
+    assert_eq!(
+        (source_delta.source().index(), init_delta.source().index()),
+        (SUSDE_SOURCE_LOG_INDEX, SUSDE_INIT_LOG_INDEX),
+        "the two effects sit at the chain's own log positions"
+    );
+    assert!(
+        source_delta.source().index() < init_delta.source().index(),
+        "the real mainnet order is AssetSourceUpdated FIRST: {} then {}",
+        source_delta.source().index(),
+        init_delta.source().index()
+    );
+    assert_eq!(
+        source_delta.source().tx().hash(),
+        init_delta.source().tx().hash(),
+        "both events belong to ONE transaction: the ordering is that transaction's"
+    );
+
+    assert_eq!(
+        asset_price_source(&path, SUSDE_UNDERLYING),
+        Some(SUSDE_SOURCE_CHECKSUMMED.to_string()),
+        "the persisted price_source is the non-zero checksum, in the column's own casing"
+    );
 }

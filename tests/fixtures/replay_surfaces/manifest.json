@@ -77,6 +77,25 @@
       "applied": {
         "events_applied": 32
       }
+    },
+    {
+      "id": "aave_reserve_init_source_19859211",
+      "kind": "aave_update",
+      "cassette": "tests/fixtures/cassettes/aave_reserve_init_source_19859211.json.zst",
+      "span": {
+        "from_block": 19859211,
+        "to_block": 19859211
+      },
+      "rpc": {
+        "round_trips": 42,
+        "response_bytes": 135137
+      },
+      "sql": {
+        "statements": 144
+      },
+      "applied": {
+        "events_applied": 16
+      }
     }
   ]
 }

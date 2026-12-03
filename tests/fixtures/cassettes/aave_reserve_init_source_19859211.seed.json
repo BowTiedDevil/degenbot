@@ -1,0 +1,215 @@
+{
+  "schema": "degenbot.aave-seed/v1",
+  "tables": [
+    {
+      "columns": [
+        "id",
+        "chain",
+        "address",
+        "name",
+        "symbol",
+        "decimals"
+      ],
+      "rows": [
+        [
+          1,
+          1,
+          "0x40D16FC0246aD3160Ccc09B8D0D3A2cD28aE6C2f",
+          "Gho Token",
+          "GHO",
+          18
+        ],
+        [
+          2,
+          1,
+          "0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0",
+          null,
+          null,
+          null
+        ],
+        [
+          3,
+          1,
+          "0x0B925eD163218f6662a35e0f0371Ac234f9E9371",
+          null,
+          null,
+          null
+        ],
+        [
+          4,
+          1,
+          "0xC96113eED8cAB59cD8A66813bCB0cEb29F06D2e4",
+          null,
+          null,
+          null
+        ],
+        [
+          5,
+          1,
+          "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+          null,
+          null,
+          null
+        ],
+        [
+          6,
+          1,
+          "0x4d5F47FA6A74757f35C14fD3a6Ef8E3C9BC514E8",
+          null,
+          null,
+          null
+        ],
+        [
+          7,
+          1,
+          "0xeA51d7853EEFb32b6ee06b1C12E6dcCA88Be0fFE",
+          null,
+          null,
+          null
+        ]
+      ],
+      "table": "erc20_tokens"
+    },
+    {
+      "columns": [
+        "id",
+        "chain_id",
+        "name",
+        "active",
+        "last_update_block",
+        "last_update_block_hash",
+        "cursor_origin",
+        "continuous_eligibility",
+        "continuous_observed_finalized",
+        "continuous_observed_at_ms"
+      ],
+      "rows": [
+        [
+          1,
+          1,
+          "Aave Ethereum Market",
+          1,
+          19859210,
+          "0x4379f9736cbc945d05ef521ec316be25751add3ff048436e27fa1e03fc65ed89",
+          "forward",
+          "not_evaluated",
+          null,
+          null
+        ]
+      ],
+      "table": "aave_v3_markets"
+    },
+    {
+      "columns": [
+        "id",
+        "market_id",
+        "name",
+        "address",
+        "revision"
+      ],
+      "rows": [
+        [
+          1,
+          1,
+          "POOL_ADDRESS_PROVIDER",
+          "0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e",
+          null
+        ],
+        [
+          2,
+          1,
+          "POOL",
+          "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2",
+          3
+        ],
+        [
+          3,
+          1,
+          "POOL_CONFIGURATOR",
+          "0x64b761D848206f447Fe2dd461b0c635Ec39EbB27",
+          1
+        ],
+        [
+          4,
+          1,
+          "PRICE_ORACLE",
+          "0x54586bE62E3c3580375aE3723C145253060Ca0C2",
+          null
+        ]
+      ],
+      "table": "aave_v3_contracts"
+    },
+    {
+      "columns": [
+        "id",
+        "token_id",
+        "v_token_id",
+        "v_gho_discount_rate_strategy",
+        "v_gho_discount_token"
+      ],
+      "rows": [
+        [
+          1,
+          1,
+          null,
+          "0x4C38Ec4D1D2068540DfC11DFa4de41F733DDF812",
+          "0x4da27a545c0c5B758a6BA100e3a049001de870f5"
+        ]
+      ],
+      "table": "aave_gho_tokens"
+    },
+    {
+      "columns": [
+        "id",
+        "market_id",
+        "underlying_asset_id",
+        "a_token_id",
+        "a_token_revision",
+        "v_token_id",
+        "v_token_revision",
+        "e_mode_category_id",
+        "price_source",
+        "last_update_block",
+        "liquidity_index",
+        "liquidity_rate",
+        "borrow_index",
+        "borrow_rate"
+      ],
+      "rows": [
+        [
+          1,
+          1,
+          2,
+          3,
+          1,
+          4,
+          1,
+          null,
+          null,
+          null,
+          "0",
+          "0",
+          "0",
+          "0"
+        ],
+        [
+          2,
+          1,
+          5,
+          6,
+          1,
+          7,
+          1,
+          null,
+          null,
+          null,
+          "0",
+          "0",
+          "0",
+          "0"
+        ]
+      ],
+      "table": "aave_v3_assets"
+    }
+  ]
+}
