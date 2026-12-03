@@ -82,13 +82,6 @@ pub const RPC_WS_ENV_PREFIX: &str = "DEGENBOT_RPC_WS_CHAINID_";
 /// chain id. The local-socket twin of [`RPC_HTTP_ENV_PREFIX`].
 pub const RPC_IPC_ENV_PREFIX: &str = "DEGENBOT_RPC_IPC_CHAINID_";
 
-/// Prefix of the per-chain ordered endpoint-list env name; the suffix is the
-/// numeric chain id. One list per chain replaces the transport-split families:
-/// each entry's own scheme names its transport, so the list can interleave a
-/// local socket, a websocket and an HTTP endpoint in the operator's stated
-/// order, which the split tables cannot express.
-pub const RPC_ENV_PREFIX: &str = "DEGENBOT_RPC_CHAINID_";
-
 /// The env variable read for `~` expansion in the database-path default.
 const HOME_ENV: &str = "HOME";
 
@@ -126,12 +119,6 @@ pub fn node_ws_env_name(chain_id: u64) -> String {
 #[must_use]
 pub fn node_ipc_env_name(chain_id: u64) -> String {
     format!("{RPC_IPC_ENV_PREFIX}{chain_id}")
-}
-
-/// The `DEGENBOT_RPC_CHAINID_<id>` name for `chain_id`.
-#[must_use]
-pub fn node_env_name(chain_id: u64) -> String {
-    format!("{RPC_ENV_PREFIX}{chain_id}")
 }
 
 /// Split and validate one ordered endpoint list, preserving declaration order.
@@ -186,7 +173,7 @@ pub fn parse_endpoint_list(name: &str, raw: &str) -> Result<Vec<String>, ConfigE
 
 #[cfg(test)]
 mod endpoint_list_tests {
-    use super::{node_env_name, parse_endpoint_list};
+    use super::parse_endpoint_list;
 
     #[test]
     fn preserves_declaration_order_across_transports() {
@@ -207,7 +194,7 @@ mod endpoint_list_tests {
 
     #[test]
     fn refuses_an_empty_list() {
-        let error = parse_endpoint_list("DEGENBOT_RPC_CHAINID_8453", " , ").expect_err("empty");
+        let error = parse_endpoint_list("nodes.endpoints[8453]", " , ").expect_err("empty");
         assert!(
             error
                 .problems
@@ -234,11 +221,6 @@ mod endpoint_list_tests {
             error.problems.iter().any(|p| p.contains("repeats")),
             "{error}"
         );
-    }
-
-    #[test]
-    fn env_name_is_the_chain_suffixed_family_member() {
-        assert_eq!(node_env_name(8453), "DEGENBOT_RPC_CHAINID_8453");
     }
 }
 
