@@ -1978,6 +1978,19 @@ impl RegistrationUnitOutcome {
     /// The closed unit-kind set, in declaration order — the vocabulary a
     /// cross-language consumer builds its kind labels from.
     pub const KINDS: [&'static str; 5] = ["skip", "reject", "cap", "register-fail", "registered"];
+
+    /// This outcome's position in [`Self::KINDS`] — the variant-to-label
+    /// pairing, held beside the labels it indexes.
+    #[must_use]
+    pub(crate) const fn kind_index(&self) -> usize {
+        match self {
+            Self::Skip { .. } => 0,
+            Self::Reject { .. } => 1,
+            Self::Cap => 2,
+            Self::RegisterFailed { .. } => 3,
+            Self::Registered { .. } => 4,
+        }
+    }
 }
 
 /// The registration summary counters — the one definition of how unit
@@ -2439,6 +2452,29 @@ mod tests {
         assert_eq!(
             RegistrationUnitOutcome::KINDS,
             ["skip", "reject", "cap", "register-fail", "registered"]
+        );
+        let outcomes = [
+            RegistrationUnitOutcome::Skip {
+                label: OutcomeLabel::FreeForm(String::new()),
+                counts_as_skip: true,
+                detail: None,
+            },
+            RegistrationUnitOutcome::Reject { detail: None },
+            RegistrationUnitOutcome::Cap,
+            RegistrationUnitOutcome::RegisterFailed { detail: None },
+            RegistrationUnitOutcome::Registered {
+                created: true,
+                v4_hops: 0,
+            },
+        ];
+        let positions: Vec<usize> = outcomes
+            .iter()
+            .map(RegistrationUnitOutcome::kind_index)
+            .collect();
+        assert_eq!(
+            positions,
+            (0..RegistrationUnitOutcome::KINDS.len()).collect::<Vec<usize>>(),
+            "each variant's index is its own position in KINDS"
         );
     }
 

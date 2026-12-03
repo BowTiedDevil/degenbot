@@ -110,8 +110,9 @@ impl StageSplit {
     ///
     /// - `ns`: one delta per stage the unit ran, in [`UnitStage::ALL`] order.
     ///
-    /// Entries past [`UnitStage::COUNT`] are dropped, matching the profile's
-    /// own absorb clamp: the columns are the unit's five stages.
+    /// Entries past [`UnitStage::COUNT`] are dropped: the columns are the
+    /// unit's five stages.
+    #[cfg(test)]
     #[must_use]
     pub fn truncated(ns: &[u64]) -> Self {
         let len = ns.len().min(UnitStage::COUNT);
@@ -123,6 +124,7 @@ impl StageSplit {
     }
 
     /// A split holding every stage's delta.
+    #[cfg(test)]
     #[must_use]
     pub const fn from_array(ns: [u64; UnitStage::COUNT]) -> Self {
         Self {
@@ -227,18 +229,7 @@ impl CrawlReceipt {
     /// mints its own kind enum from.
     #[must_use]
     pub fn kind(&self) -> &'static str {
-        RegistrationUnitOutcome::KINDS[self.kind_index()]
-    }
-
-    /// The position of the unit's kind in [`RegistrationUnitOutcome::KINDS`].
-    const fn kind_index(&self) -> usize {
-        match self.outcome {
-            RegistrationUnitOutcome::Skip { .. } => 0,
-            RegistrationUnitOutcome::Reject { .. } => 1,
-            RegistrationUnitOutcome::Cap => 2,
-            RegistrationUnitOutcome::RegisterFailed { .. } => 3,
-            RegistrationUnitOutcome::Registered { .. } => 4,
-        }
+        RegistrationUnitOutcome::KINDS[self.outcome.kind_index()]
     }
 
     /// The stable refusal tag the summary's breakdown records, if the outcome
