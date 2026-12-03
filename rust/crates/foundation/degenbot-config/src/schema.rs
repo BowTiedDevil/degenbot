@@ -356,6 +356,10 @@ crate::config_schema! {
         ipc [opt strmap] = None, env_prefix = "DEGENBOT_RPC_IPC_CHAINID_", def = "(unset)",
 
             doc = "Per-chain local IPC endpoint per chain id (a node running beside the bot, reachable over a Unix socket or a Windows named pipe), same table and family shape as nodes.http. The env layer is the name family DEGENBOT_RPC_IPC_CHAINID_<chain_id>. Every value must be an `ipc://` URL or an absolute socket path (a leading `/` on Unix, or a Windows named pipe under the `\\\\.\\pipe\\` namespace, e.g. `ipc://\\\\.\\pipe\\node.ipc`). A relative or `~/` path is refused: it resolves against the process working directory, not the config file's directory, and `~` is never expanded here. An IPC entry can serve requests and subscriptions alike.";
+        endpoints [opt strmap] = None, env_prefix = "DEGENBOT_RPC_CHAINID_", def = "(unset)",
+
+            doc = "Per-chain ORDERED endpoint list per chain id, written as a comma-separated string: [nodes] endpoints = { 1 = \"ipc:///run/node.ipc,https://backup.example/rpc\", 8453 = \"http://192.168.1.112:8544,https://mainnet.base.org\" }. Order IS the priority, and each entry's own scheme names its transport, so one list can put a local socket ahead of a websocket ahead of an HTTP endpoint. The env layer is the name family DEGENBOT_RPC_CHAINID_<chain_id>, and an env list replaces the file list for that chain wholesale. A chain that declares both a list and any nodes.http/ws/ipc entry is refused: two spellings for one chain leave no precedence between them.";
+
         rate_limit_rps [opt usize] = None, env = "DEGENBOT_RPC_RATE_LIMIT_RPS", def = "(unset)",
 
             doc = "Sustained requests/second cap applied to AlloyProvider HTTP transports built without an explicit caller limit, for REMOTE endpoints only (localhost/127.0.0.1/[::1]/host.containers.internal/host.docker.internal are exempt: a local node has no per-IP budget to protect). Unset means no throttle; hosted free tiers enforce a per-IP CU budget (dRPC: 120k CU/min nominal, 50.4k CU/min floor) and this keeps the live lanes under it.";
@@ -861,6 +865,15 @@ impl BotConfig {
             self.nodes.ipc.as_ref(),
             &mut problems,
         );
+        validate_endpoint_lists(
+            self.nodes.endpoints.as_ref(),
+            &[
+                ("nodes.http", self.nodes.http.as_ref()),
+                ("nodes.ws", self.nodes.ws.as_ref()),
+                ("nodes.ipc", self.nodes.ipc.as_ref()),
+            ],
+            &mut problems,
+        );
         if self.session.chain_id == Some(0) {
             problems.push(format!(
                 "session.chain_id ({}) is 0; a chain id is a positive integer \u{2014} set it to 1 or more",
@@ -1157,6 +1170,37 @@ fn entry_refusal(key: &str, transport: NodeTransport, chain: &str, value: &str) 
 /// not blank, and the value can serve the key's transport. Each problem names
 /// the offending entry and the fix, because the table is operator-chosen and a
 /// wrong entry is otherwise found at connection time, in another process.
+/// Validate the ordered per-chain endpoint lists: every entry must name a
+/// transport, no entry may repeat, and a chain may not also carry a
+/// transport-table entry — the two spellings would leave no precedence between
+/// them.
+fn validate_endpoint_lists(
+    lists: Option<&std::collections::BTreeMap<String, String>>,
+    tables: &[(&str, Option<&std::collections::BTreeMap<String, String>>)],
+    problems: &mut Vec<String>,
+) {
+    let Some(lists) = lists else {
+        return;
+    };
+    for (chain, raw) in lists {
+        let name = format!("nodes.endpoints[{chain}]");
+        if let Err(error) = crate::resolvers::parse_endpoint_list(&name, raw) {
+            problems.extend(error.problems);
+        }
+        for (table, entries) in tables {
+            let Some(value) = entries.and_then(|table| table.get(chain)) else {
+                continue;
+            };
+            if value.trim().is_empty() {
+                continue;
+            }
+            problems.push(format!(
+                "chain {chain} declares both {name} and {table}.{chain}: one chain has one endpoint list, so name its endpoints in {name} in priority order and drop the {table} entry"
+            ));
+        }
+    }
+}
+
 fn validate_node_table(
     key: &str,
     env_prefix: &str,
@@ -1423,6 +1467,47 @@ mod tests {
         assert!(BotConfig::default().nodes.http.is_none());
         assert!(BotConfig::default().nodes.ws.is_none());
         assert!(BotConfig::default().nodes.ipc.is_none());
+    }
+
+    #[test]
+    fn an_ordered_endpoint_list_accepts_mixed_transports_and_names_a_bad_position() {
+        let mut config = BotConfig::default();
+        config.nodes.endpoints = Some(std::collections::BTreeMap::from([(
+            "8453".to_string(),
+            "ipc:///run/node.ipc,https://mainnet.base.org".to_string(),
+        )]));
+        assert!(config.validate().is_ok());
+
+        config.nodes.endpoints = Some(std::collections::BTreeMap::from([(
+            "8453".to_string(),
+            "https://ok.example,ftp://nope.example".to_string(),
+        )]));
+        let problems = config
+            .validate()
+            .err()
+            .map(|error| error.problems.join(" "))
+            .unwrap_or_default();
+        assert!(problems.contains("entry 2"), "{problems}");
+    }
+
+    #[test]
+    fn a_chain_cannot_declare_both_a_list_and_a_transport_entry() {
+        let mut config = BotConfig::default();
+        config.nodes.endpoints = Some(std::collections::BTreeMap::from([(
+            "1".to_string(),
+            "http://a.example".to_string(),
+        )]));
+        config.nodes.http = Some(std::collections::BTreeMap::from([(
+            "1".to_string(),
+            "http://b.example".to_string(),
+        )]));
+        let problems = config
+            .validate()
+            .err()
+            .map(|error| error.problems.join(" "))
+            .unwrap_or_default();
+        assert!(problems.contains("nodes.endpoints[1]"), "{problems}");
+        assert!(problems.contains("nodes.http.1"), "{problems}");
     }
 
     #[test]
