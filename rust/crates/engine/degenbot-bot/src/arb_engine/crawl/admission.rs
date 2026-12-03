@@ -1216,24 +1216,17 @@ impl RegistrationAdmission {
     /// leaves the pool parked with its verification still owed: this step
     /// reports no abort, and a later lifecycle call for the same pool retries it
     /// (the deferral records no durable fact).
+    ///
+    /// The key is the facts' own projection ([`RegisteredHopFacts::pool_lookup`]):
+    /// the state, the claim window, and the verify-duty decision share one
+    /// lookup vocabulary, so no pre-build identity is rebuilt here and a V4
+    /// pool's manager is never read apart from its pool id.
     async fn verify_hop(&self, facts: &RegisteredHopFacts) -> Result<(), CrawlAbort> {
-        let key = match facts.family {
-            RegisteredPoolFamily::V3 => {
-                let address = facts.address.ok_or_else(|| CrawlAbort::Invariant {
-                    detail: "a V3 pool registered without an address".to_owned(),
-                })?;
-                PreBuildIdentity::Address(address)
-            }
-            RegisteredPoolFamily::V4 => {
-                let (_, pool_id) = facts.v4.ok_or_else(|| CrawlAbort::Invariant {
-                    detail: "a V4 pool registered without a pool id".to_owned(),
-                })?;
-                PreBuildIdentity::V4(pool_id)
-            }
+        match facts.family {
+            // A V2 pair runs no lifecycle; its one verify-stage duty is the
+            // asymmetric-fee warning (both directions priced differently is an
+            // operator-visible pool anomaly).
             RegisteredPoolFamily::V2 => {
-                // A V2 pair runs no lifecycle; its one verify-stage duty is the
-                // asymmetric-fee warning (both directions priced differently is
-                // an operator-visible pool anomaly).
                 if let Some((fee_token0, fee_token1)) = facts.fee_pair {
                     if fee_token0 != fee_token1 {
                         op_warn!(
@@ -1245,36 +1238,39 @@ impl RegistrationAdmission {
                         );
                     }
                 }
-                return Ok(());
+                Ok(())
             }
             // An Aerodrome pair prices both directions with ONE fee, so there is
             // no asymmetry to warn about and no lifecycle to run.
-            RegisteredPoolFamily::AerodromeV2 => return Ok(()),
+            RegisteredPoolFamily::AerodromeV2 => Ok(()),
             // Admission builds only V2/V3/V4 hops: a multi-token registration
             // behind a crawled hop's pool id is a state-side violation.
             RegisteredPoolFamily::Curve
             | RegisteredPoolFamily::BalancerWeighted
-            | RegisteredPoolFamily::BalancerStable => {
-                return Err(CrawlAbort::Invariant {
-                    detail: format!(
-                        "the crawl built a {} pool — only V2/V3/V4 hops are crawlable",
-                        facts.family.tag()
-                    ),
-                });
-            }
-        };
-        let lookup = match key {
-            PreBuildIdentity::Address(address) => PoolLookup::Address(address),
-            PreBuildIdentity::V4(pool_id) => {
-                let (pool_manager, _) = facts.v4.ok_or_else(|| CrawlAbort::Invariant {
-                    detail: "a V4 pool registered without a manager".to_owned(),
+            | RegisteredPoolFamily::BalancerStable => Err(CrawlAbort::Invariant {
+                detail: format!(
+                    "the crawl built a {} pool — only V2/V3/V4 hops are crawlable",
+                    facts.family.tag()
+                ),
+            }),
+            RegisteredPoolFamily::V3 => {
+                let lookup = facts.pool_lookup().ok_or_else(|| CrawlAbort::Invariant {
+                    detail: "a V3 pool registered without an address".to_owned(),
                 })?;
-                PoolLookup::V4 {
-                    pool_manager,
-                    pool_id,
-                }
+                self.verify_pool(lookup).await
             }
-        };
+            RegisteredPoolFamily::V4 => {
+                let lookup = facts.pool_lookup().ok_or_else(|| CrawlAbort::Invariant {
+                    detail: "a V4 pool registered without a pool id".to_owned(),
+                })?;
+                self.verify_pool(lookup).await
+            }
+        }
+    }
+
+    /// Run one concentrated-liquidity pool's verify lifecycle under the admitted
+    /// lookup.
+    async fn verify_pool(&self, lookup: PoolLookup) -> Result<(), CrawlAbort> {
         self.verify
             .run(lookup, self.settings.snapshot_block)
             .await

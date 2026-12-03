@@ -16,7 +16,7 @@ use alloy::primitives::{Address, U256};
 #[cfg(test)]
 use degenbot_core::fee::fee_ratio;
 use degenbot_pools::{PoolEntry, RegisteredPoolFamily};
-use degenbot_substrate::BotState;
+use degenbot_substrate::{BotState, PoolLookup};
 
 /// The declarative path-composition policy: `PathPolicy` as a value.
 ///
@@ -283,6 +283,33 @@ impl RegisteredHopFacts {
             (Some(address), _) => Some(PreBuildIdentity::Address(address)),
             (None, Some((_, pool_id))) => Some(PreBuildIdentity::V4(pool_id)),
             (None, None) => None,
+        }
+    }
+
+    /// The concentrated-liquidity lookup these facts name — the key the state's
+    /// reads, the verify home's claim window, and the verify-duty decision all
+    /// share — or `None` when the family runs no verify lifecycle or the facts
+    /// carry no identity for it.
+    ///
+    /// A V3 pool answers its address and a V4 pool its complete
+    /// `(PoolManager, pool_id)` pair (one manager hosts many pools, so the pair
+    /// is the identity). A reserve pair answers nothing: its verify-stage duty
+    /// is the fee-asymmetry warning, never a lifecycle, so it has no key to
+    /// share. Both V4 coordinates come from the one `v4` fact, so a caller
+    /// holding these facts never reads the pool id and its manager apart.
+    #[must_use]
+    pub fn pool_lookup(&self) -> Option<PoolLookup> {
+        match self.family {
+            RegisteredPoolFamily::V3 => self.address.map(PoolLookup::Address),
+            RegisteredPoolFamily::V4 => self.v4.map(|(pool_manager, pool_id)| PoolLookup::V4 {
+                pool_manager,
+                pool_id,
+            }),
+            RegisteredPoolFamily::V2
+            | RegisteredPoolFamily::AerodromeV2
+            | RegisteredPoolFamily::Curve
+            | RegisteredPoolFamily::BalancerWeighted
+            | RegisteredPoolFamily::BalancerStable => None,
         }
     }
 
@@ -566,7 +593,10 @@ mod registered_hop_facts_tests {
     //! guard keys on, and the liquidity proxy.
 
     use alloy::primitives::{address, aliases::U112, Address, B256};
-    use degenbot_pools::RegisterV2PoolParams;
+    use degenbot_pools::{
+        PoolTickCoverage, RegisterV2PoolParams, RegisterV3PoolParams, RegisterV4PoolParams,
+        V4PoolKey,
+    };
     use degenbot_substrate::BotState;
     use degenbot_uniswap::dex_identity::DexVariant;
 
@@ -575,6 +605,9 @@ mod registered_hop_facts_tests {
     const WETH: Address = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
     const USDC: Address = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
     const POOL: Address = address!("B4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc");
+    const V3_POOL: Address = address!("1d42064Fc4Beb5F8aAF85F4617AE8b3b5B8Bd801");
+    const POOL_MANAGER: Address = address!("000000000004444c5dc75cB358380D2e3dE08A90");
+    const V4_POOL_ID: [u8; 32] = [0x4f; 32];
 
     fn state_with_v2_pool(reserve0: u64, reserve1: u64) -> (BotState, u64) {
         let mut state = BotState::new();
@@ -596,6 +629,46 @@ mod registered_hop_facts_tests {
             })
             .expect("the fixture registers");
         (state, pool_id)
+    }
+
+    fn register_v3(state: &mut BotState) -> u64 {
+        state
+            .register_v3_pool(&RegisterV3PoolParams {
+                address: V3_POOL,
+                token0: USDC,
+                token1: WETH,
+                fee: 500,
+                tick_spacing: 10,
+                sqrt_price_x96: U256::from(1u64) << 96,
+                liquidity: 1_000_000,
+                tick: 0,
+                update_block: 1,
+                coverage: PoolTickCoverage::Sparse,
+                ..Default::default()
+            })
+            .expect("the fixture registers")
+    }
+
+    fn register_v4(state: &mut BotState) -> u64 {
+        state
+            .register_v4_pool(&RegisterV4PoolParams {
+                pool_manager: POOL_MANAGER,
+                pool_id: V4_POOL_ID,
+                pool_key: V4PoolKey {
+                    currency0: USDC,
+                    currency1: WETH,
+                    fee: 500,
+                    tick_spacing: 10,
+                    hooks: Address::ZERO,
+                },
+                sqrt_price_x96: U256::from(1u64) << 96,
+                liquidity: 1_000_000,
+                tick: 0,
+                update_block: 1,
+                coverage: PoolTickCoverage::Sparse,
+                ..Default::default()
+            })
+            .expect("the fixture registers")
     }
 
     #[test]
@@ -664,6 +737,56 @@ mod registered_hop_facts_tests {
     fn an_unregistered_pool_has_no_view() {
         let state = BotState::new();
         assert!(PathCompositionView::from_registered(&state, &[(7, true)], None).is_none());
+    }
+
+    /// The facts answer the lookup each family's verify stage claims under: a
+    /// V3 pool its address, a V4 pool its whole `(PoolManager, pool_id)` pair,
+    /// and a reserve pair nothing (it owns a fee warning, never a lifecycle).
+    #[test]
+    fn the_lookup_projection_names_the_key_each_registered_family_answers() {
+        let (mut state, v2) = state_with_v2_pool(1_000, 2_000);
+        let v3 = register_v3(&mut state);
+        let v4 = register_v4(&mut state);
+
+        let cases = [
+            (v2, None),
+            (v3, Some(PoolLookup::Address(V3_POOL))),
+            (
+                v4,
+                Some(PoolLookup::V4 {
+                    pool_manager: POOL_MANAGER,
+                    pool_id: V4_POOL_ID,
+                }),
+            ),
+        ];
+        for (pool_id, expected) in cases {
+            let facts = registered_hop_facts(&state, pool_id).expect("a registered pool has facts");
+            assert_eq!(facts.pool_lookup(), expected, "lookup for pool {pool_id}");
+        }
+    }
+
+    /// Concentrated-liquidity facts that lost their identity answer no lookup:
+    /// the caller's invariant, never a fabricated key over the other fact.
+    #[test]
+    fn a_hop_without_its_identity_answers_no_lookup() {
+        let (mut state, _) = state_with_v2_pool(1_000, 2_000);
+        let v3 = register_v3(&mut state);
+        let v4 = register_v4(&mut state);
+
+        let v3_facts = registered_hop_facts(&state, v3).expect("a registered pool has facts");
+        assert_eq!(v3_facts.pool_lookup(), Some(PoolLookup::Address(V3_POOL)));
+        let addressless = RegisteredHopFacts {
+            address: None,
+            ..v3_facts
+        };
+        assert_eq!(addressless.pool_lookup(), None);
+
+        let v4_facts = registered_hop_facts(&state, v4).expect("a registered pool has facts");
+        let idless = RegisteredHopFacts {
+            v4: None,
+            ..v4_facts
+        };
+        assert_eq!(idless.pool_lookup(), None);
     }
 }
 
