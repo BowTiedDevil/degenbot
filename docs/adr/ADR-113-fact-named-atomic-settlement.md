@@ -95,7 +95,7 @@ the pair, and each operation encodes its own:
 
 | Fact | Against the contradicting standing | Against the same fact |
 | --- | --- | --- |
-| Completed verification | Displaces a stable refusal (the lifecycle ran over a registered pool, so the negative memo was stale) | `AlreadySettled` |
+| Completed verification | Displaces any settled `Unregistrable` — a stable build refusal or a capability refusal (the lifecycle ran over a registered pool, so the negative memo was stale) | `AlreadySettled` |
 | Capability refusal | Displaces a verification (composition and verification answer different questions; a static refusal says nothing about the lifecycle, and the lifecycle says nothing about composition) | `AlreadySettled` |
 | Completed registration | Displaces a path deny (the engine holds the signature whatever a policy settled first) | `AlreadySettled` |
 | Stable build refusal | Typed conflict, standing unchanged (a verified pool is a registered pool, so its construction is get-or-register and cannot refuse stably — a settled verified standing here is state corruption, not a skip) | `AlreadySettled` |
@@ -109,6 +109,17 @@ Every rule names both sides of the pair explicitly, and the two answers
 together make every reachable outcome total: a first application settles, a
 repeat answers `AlreadySettled`, three facts displace a contradicting standing,
 and two answer a typed conflict without changing anything.
+
+**Priced, not taken: independent latches per fact.** Because the two facts
+displace each other's standing, a capability-refused `Verified` pool and a
+verified `Unregistrable` pool are both writable, which reads as oscillation.
+That flap is unreachable today: a family-level capability refusal settles only
+for the families whose settlement declaration denies `compose` (Solidly stable,
+Balancer, Curve stableswap, `LfjBinned`), while the verify lifecycle runs only
+over a concentrated-liquidity key (V3/V4), so no key can hold both facts.
+Splitting verification and compose capability into independent latches is
+therefore not taken now; reopen the decision if V3/V4 gains a permanent compose
+refusal or verification expands to reserve-pair families.
 
 **D4 — Private mutable storage.** `RegistrationLedger` is `pub(crate)`; its
 `with` door and every raw settle/supersede operation are deleted; the bare store

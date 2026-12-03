@@ -51,17 +51,19 @@ formatted a third variant, and the driver a fourth, so a verify fact written by
 one path was invisible to the others and every insert allocated a
 twice-lowercased string.
 
-`MemoIdentity` (`Address(Address) | V4(V4PoolId)`) is the key type now:
+`PreBuildIdentity` (`Address(Address) | V4(V4PoolId)`) is the key type now:
 `Display`/`FromStr` are the wire form (Python carries text without owning the
-format), the ledger's doors take the typed key, and the driver builds it from
-the `PoolLookup` it already holds. Three consequences are deliberate:
+format), the ledger's doors take the typed key, and admission builds it from a
+discovered hop's pre-build fields. Three consequences are deliberate:
 
 - **Family is not part of the identity.** One contract address holds one pool,
   so `Address` is the whole identity; the old `v3:`/`v4:` prefixes split facts
   that should have been shared.
-- **A malformed identity is not memoizable.** `pool_memo_key` returns `None`
-  rather than keying by whatever text arrived — an identity that is not 20 or 32
-  bytes is a caller bug, and the Python doors raise `ValueError` naming it.
-- **Text stays at the boundary.** `RegistrationLedger.address_memo_key` /
-  `pool_id_memo_key` are the Python-side constructors, so a key is built in
-  one place rather than formatted by hand at each caller.
+- **A malformed identity is not memoizable.** `PreBuildIdentity::pool_memo_key`
+  returns `None` rather than keying by whatever text arrived — an identity that
+  is not 20 or 32 bytes is a caller bug, and the key is built once, before any
+  build, so the bug surfaces where the hop is classified.
+- **Text stays at the boundary.** `PreBuildIdentity::parse` is the one door
+  where wire text becomes the typed key, and `PreBuildIdentity::pool_memo_key`
+  the one constructor from a hop's discovery fields, so a key is built in one
+  place rather than formatted by hand at each caller.

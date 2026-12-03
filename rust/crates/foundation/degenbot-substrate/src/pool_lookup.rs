@@ -35,7 +35,7 @@ use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
 /// The lifecycle is one machine over one key. The two concentrated-liquidity
 /// designs differ only in how the state owner addresses a pool — a V3 pool by
 /// contract address, a V4 pool by `(pool_manager, pool_id)` — so the key is a
-/// value and the eight state verbs the machine needs hang off it. Both arms
+/// value and the nine state verbs the machine needs hang off it. Both arms
 /// delegate to the state owner's own accessors: this is a join, not a second
 /// reading of pool state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

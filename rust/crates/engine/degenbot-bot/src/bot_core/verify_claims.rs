@@ -325,8 +325,9 @@ impl<E: Clone + Send + Sync + 'static> PoolVerifications<E> {
         // verification, so they record nothing and stay retriable.
         if matches!(outcome, Ok(settled) if settled.records_verified_fact()) {
             // A completed lifecycle runs only over a REGISTERED pool, so a
-            // settled stable refusal for this identity is stale. The fact owns
-            // that arbitration and reports the displacement it makes.
+            // settled `Unregistrable` for this identity — a stable refusal or a
+            // capability refusal — is stale. The fact owns that arbitration and
+            // reports the displacement it makes.
             self.ledgers.record_completed_verification(*key);
         }
         outcome

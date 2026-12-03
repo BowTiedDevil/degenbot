@@ -2,17 +2,17 @@
 //!
 //! The choreography a concentrated-liquidity pool runs between admission and
 //! solvability — quarantine, seed verification, drain + pin, post-drain
-//! verification, `Live` — is core-owned (ADR-022 D1): `EngineDriver` in
-//! `degenbot-bot` is its only home, and a Rust consumer reaches it through the
-//! driver's own `run_registration_lifecycle{,_sync,_with_retry*}` entries.
+//! verification, `Live` — is core-owned (ADR-022 D1): `VerifyLifecycle` in
+//! `degenbot-bot` is its only home, and a consumer reaches it through the
+//! driver's `EngineDriver::verify()` handle.
 //!
-//! What this module owns is the Python seam around those entries, once:
+//! What this module owns is the Python seam around that home, once:
 //! resolving the family's target (a pool address, or the
 //! `(pool_manager, pool_id)` pair), selecting how the caller parks the core
 //! future, converting the seam's `RetryPolicy` to the core type, and mapping a
 //! core failure to its typed Python exception. [`PyRegistrationLifecycle`]
-//! carries all of that, so "which driver entry point does this caller need" is
-//! a value rather than a wrapper per (family x mode) cell. The bot handle and
+//! carries all of that, so the seam's one shape is a value rather than a wrapper
+//! per (family x mode) cell. The bot handle and
 //! the arbitrage engine each expose ONE `run_registration_lifecycle` pymethod
 //! over the single implementation below.
 

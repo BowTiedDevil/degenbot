@@ -187,8 +187,8 @@ impl DiscoveredHop {
     }
 
     /// The identity a build flight and the negative memos key on — known before
-    /// any build (the typed spelling of the Python adapter's
-    /// `PreBuildIdentity::pool_memo_key`).
+    /// any build, typed by `PreBuildIdentity` (the same key
+    /// `PreBuildIdentity::pool_memo_key` builds from a discovery row).
     #[must_use]
     pub const fn pre_build_identity(self) -> Option<PreBuildIdentity> {
         match self {

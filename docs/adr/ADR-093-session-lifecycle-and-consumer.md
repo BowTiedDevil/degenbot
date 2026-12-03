@@ -335,11 +335,13 @@ consumer that took the driver asks `driver.stages()` once and keeps the handle.
 ### D4 — The Verify lifecycle is pose-independent; Registration admission is one implementation behind two adapters; `CrawlHost` loses its driver back-reference
 
 - **Verify lifecycle.** `run_verify_lifecycle` and `run_registration_lifecycle`
-  (`bot_core/registration_lifecycle.rs:96,216`) are already runtime-agnostic,
-  pose-free functions over `core`, a `PoolLookup`, and the two verify closures,
-  with at-most-once claims held by `PoolVerifications`
-  (`bot_core/verify_claims.rs:267`). What the driver adds is retry policy and a
-  provider, so the retry loop (`bot_core/verification_retry.rs`) moves beside
+  are already runtime-agnostic, pose-free functions over `core`, a `PoolLookup`,
+  and the two verify closures. The at-most-once claim is the verify home's
+  INTERNAL: `VerifyLifecycle` owns it over the crate-private
+  `bot_core::verify_claims`, and only `VerifyLifecycle::run` enters a claim
+  window — the bare functions above never claim. What the driver adds is retry
+  policy and a provider, so the retry loop
+  (`bot_core/verification_retry.rs`) moves beside
   the machine and the *core* owns the bounded retry the glossary already claims.
   Verify configuration becomes a property of the verify home plus the one
   provider the `Bot` owns (ADR-022 D3), not a session poke. Callers configure
@@ -352,7 +354,7 @@ consumer that took the driver asks `driver.stages()` once and keeps the handle.
   construction → eligibility → Verify lifecycle → registration) lives at
   `arb_engine::crawl::admission`, beside the two adapters it feeds and
   composing the `bot_core` homes it stages — the ledger's mechanical gate is
-  `RegistrationLedger::admit_path_with_policy` (`registration_ledger.rs:1323`).
+  `RegistrationLedgerHandle::admit_path` (`bot_core/registration_ledger.rs`).
   A `bot_core` home would invert the module direction: the admission composes
   `EngineStages`, which lives in `arb_engine`.
   Two **adapters** feed it: the crawl (`degenbot_bot::arb_engine::crawl`) for
@@ -629,8 +631,8 @@ gate-checked claims rather than this ADR's word alone.
 | Capability | Home | Door items | Row added |
 |---|---|---|---|
 | Driver seam | `degenbot_bot::arb_engine` | `EngineDriver`, `DriverError`, `PhaseError`, `PumpPhase`, `PumpEvent`, `PumpDecline` | yes |
-| Verify lifecycle | `degenbot_bot::bot_core` | `run_verify_lifecycle`, `run_registration_lifecycle`, `PoolVerifications`, `VerifyClaims`, `RefusalKind` | yes |
-| Registration admission | `degenbot_bot::bot_core` + `degenbot_bot::arb_engine::crawl` | `RegistrationLedger`, `RegistrationLedgerHandle`, `PathAdmission`, `CrawlPathPolicy`, `BuildFlights` | yes |
+| Verify lifecycle | `degenbot_bot::bot_core` | `VerifyLifecycle`, `build_verify_provider`, `run_verify_lifecycle`, `run_registration_lifecycle`, `RefusalKind` | yes |
+| Registration admission | `degenbot_bot::bot_core` + `degenbot_bot::arb_engine::crawl` | `RegistrationAdmission`, `RegistrationLedgerHandle`, `Settlement`, `PoolStanding`, `PathAdmission`, `CrawlPathPolicy`, `BuildFlights` | yes |
 
 Three capabilities were recorded here without catalog rows while their homes did
 not exist yet. All three have landed, so they are gate-checked catalog rows
@@ -722,7 +724,7 @@ a host-owned `Live` sub-state"), which stays open on the host side.
 | results read | `EngineDriver::latest_results()` | `EngineStages::latest_results()` |
 | verify configuration | `EngineDriver::{set_verify_rpc_url, set_verify_state_view}` | the verify home's own `config()`/`configure()` door (`VerifyLifecycle`), over `bot_core::build_verify_provider` for the one provider (ADR-022 D3) |
 | registration lifecycles | `EngineDriver::{run_registration_lifecycle, _sync, _with_retry, _with_retry_sync}` | `bot_core::{run_registration_lifecycle, run_verify_lifecycle}` over the core-owned retry policy |
-| verify reads | `EngineDriver::{pool_id_for_identity, is_pool_verified, live_verify_claim_count, verified_pool_count}` | `PoolVerifications::{is_verified, live_claim_count, verified_pool_count}`; the identity join stays `EngineDriver::pool_id_for_identity`, a derived `BotState` read whose readers are the FFI identity adapter and the driver's own tests |
+| verify reads | `EngineDriver::{pool_id_for_identity, is_pool_verified, live_verify_claim_count, verified_pool_count}` | `VerifyLifecycle::live_claim_count` for the claim window, and `RegistrationLedgerHandle::{pool_verified, verified_pool_count}` for the completed fact; the identity join stays `EngineDriver::pool_id_for_identity`, a derived `BotState` read whose readers are the FFI identity adapter and the driver's own tests |
 | live-loop health | `EngineDriver::pump_handle_armed()` | `PumpPhase::live_loop_armed` on the pose projection |
 | crawl | `EngineDriver::{begin_crawl, begin_crawl_with, crawl_handle}` reachable through `CrawlHost::driver` | a crawl attach session move plus its handle; `CrawlHost` holds the capability handles it needs, never `Arc<EngineDriver>` |
 | pose storage | `PumpPhase` stored in `EngineStages::phase: PhaseCell` beside five payload slots | a private data-carrying `PumpPose`; `PumpPhase` is a derived `Copy` projection |
@@ -742,7 +744,7 @@ retired name in the "was" column only:
 | 1 | consumer attachment: `take_result_receiver` / `take_block_receiver`, two once-only channel hand-offs | the Session event stream plus the Consumer claim: `claim_consumer()` → `EventHandoff`, then `run(claim)` starts production over the stream |
 | 2 | `subscribe` → `resume` → `stop` | `connect` → `run` → `close`: two serialized moves with typed refusals, and one asynchronous total close that returns the shared `TeardownReport` |
 | 3 | driver engine mirrors: the nine forwarding members (`register_path`, `register_and_solve_path`, `deregister_path`, `set_path_cap`, `path_count`, `path_dedups`, `path_info_for`, `apply_retune`, `set_inline_simulator`, `latest_results`) | `EngineStages` directly: take `driver.stages()` once and keep that handle |
-| 4 | verify method matrix: the verify-config setters, the four verify reads, and the four `run_*_registration_lifecycle` wrappers | one Verify lifecycle — `VerifyLifecycle` in `degenbot_bot::bot_core` with its provider and bounded retry as construction values — plus `PoolVerifications` for the claim facts and `bot_core::{run_verify_lifecycle, run_registration_lifecycle}` |
+| 4 | verify method matrix: the verify-config setters, the four verify reads, and the four `run_*_registration_lifecycle` wrappers | one Verify lifecycle — `VerifyLifecycle` in `degenbot_bot::bot_core` with its provider and bounded retry as construction values — plus `bot_core::{run_verify_lifecycle, run_registration_lifecycle}`; the claim window is that home's own (only `VerifyLifecycle::run` claims, and the claim types are crate-private) |
 | 5 | hand-wired registration: the crawl unit's stage order, `RegistrationPipeline::prepare_candidate`, and `build_paths.py` | one Registration admission (`arb_engine::crawl::admission::RegistrationAdmission`) behind the crawl and direct-registration adapters |
 | 6 | shell consume loops: `examples/settlement_bot/src/consume.rs`'s loop and `src/degenbot/runner/_consume.py`'s loop | the Session consumer (`degenbot_batch_executor::session::SessionConsumer`); both shells keep only the display drain and the report rendering |
 | 7 | `ConsumerError` with no outcome class: a `resume`/`run` refusal read as a leaf failure, which on the Python surface made every `SessionConsumerError` wear the loud-abort prefix | `ConsumerError { kind: ConsumerErrorKind, .. }` — `NoSession` / `ClaimSpent` / `AlreadyAttached` / `DriverRefusedTheMove` / `LeafFailure`, stamped only where the core raises the error; the Python `SessionConsumerError` maps the four refusal kinds prefix-free with the refusal's own text, only the leaf failure under the prefix, and carries the classification as its typed `kind` attribute (`None` for an adapter-local slot refusal) |

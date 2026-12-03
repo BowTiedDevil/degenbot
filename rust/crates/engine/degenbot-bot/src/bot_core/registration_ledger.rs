@@ -33,7 +33,8 @@
 //! nothing: two contradictory facts are not the ledger's to arbitrate.
 //!
 //! Only EVIDENCE outranks a settled standing: a completed verify lifecycle runs
-//! over a registered pool, so it displaces a settled stable refusal; a static
+//! over a registered pool, so it displaces any settled `Unregistrable` — a
+//! stable refusal or a capability refusal; a static
 //! capability refusal proves no candidate path through the pool can ever
 //! register, so it displaces a completed verify lifecycle (verification answers
 //! a different question); the engine's path registry holds the signature, so a
@@ -1494,9 +1495,10 @@ impl RegistrationLedger {
 
     /// A COMPLETED verify lifecycle — a pool fact.
     ///
-    /// The lifecycle runs only over a REGISTERED pool, so a settled stable
-    /// refusal for the same identity is stale and the completion displaces it. A
-    /// repeated completion is silent.
+    /// The lifecycle runs only over a REGISTERED pool, so a settled
+    /// `Unregistrable` for the same identity — a stable refusal or a capability
+    /// refusal — is stale and the completion displaces it. A repeated completion
+    /// reports nothing.
     fn record_completed_verification(&mut self, key: PreBuildIdentity) -> Settlement<PoolStanding> {
         match self.pools.get(&key) {
             None => {
