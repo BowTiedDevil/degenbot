@@ -1442,7 +1442,7 @@ fn non_base_quote_drop_is_truthful() {
 /// No DB/index is attached (offline-review without the workspace DB), so the
 /// discovery lane stays shut and every observe reason must be truthful.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_HTTP_CHAINID_1"]
+#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_CHAINID_1"]
 #[expect(
     clippy::too_many_lines,
     reason = "the live dry-run reads top-to-bottom"
@@ -1463,7 +1463,7 @@ async fn dry_run_fixture_frames_replay_end_to_end_without_classifier() {
     // Arm the guard for the WHOLE run (this target never calls classify).
     std::env::set_var("DEGENBOT_CLASSIFIER_GUARD", "1");
 
-    let rpc_url = std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1").unwrap();
+    let rpc_url = std::env::var("DEGENBOT_RPC_CHAINID_1").unwrap();
     let provider = degenbot_rpc::provider::AlloyProvider::from_provider(Arc::new(
         ProviderBuilder::default().connect_http(rpc_url.parse().unwrap()),
     ));

@@ -22,7 +22,7 @@
 //!    real WETH-quoted V2 connector 0x3016A43B).
 //!
 //! ```text
-//! DEGENBOT_RPC_HTTP_CHAINID_1=http://host.containers.internal:8545/ \
+//! DEGENBOT_RPC_CHAINID_1=http://host.containers.internal:8545/ \
 //!   cargo test -p degenbot-strategy \
 //!     --test sequence_deficit_probe -- --ignored --nocapture
 //! ```
@@ -401,7 +401,7 @@ fn probe_chain(
 async fn sequence_deficit_pools_capture_inject_reproduce() {
     let provider = Arc::new(
         AlloyProvider::new(
-            &std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1")
+            &std::env::var("DEGENBOT_RPC_CHAINID_1")
                 .unwrap_or_else(|_| String::from("http://host.containers.internal:8545")),
             3,
         )
@@ -594,7 +594,7 @@ async fn sequence_deficit_pools_capture_inject_reproduce() {
 async fn sequence_deficit_pool2_capture() {
     let provider = Arc::new(
         AlloyProvider::new(
-            &std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1")
+            &std::env::var("DEGENBOT_RPC_CHAINID_1")
                 .unwrap_or_else(|_| String::from("http://host.containers.internal:8545")),
             3,
         )

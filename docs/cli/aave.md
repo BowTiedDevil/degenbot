@@ -24,8 +24,11 @@ is admitted. Continuous Aave sync (`degenbot aave sync`) is the foreground conso
 `ContinuousSyncRunner` (ADR-111 D5-D8): its observation rounds are bounded — a provider that stops
 answering, or a head whose finalized read came back null, pauses the run twice for the fixed retry
 delay and stops it on the third consecutive strike (`ObservationExhausted`, retryable /
-`FinalizedUnsupported`), while one canonical round resets both budgets. Its flags and recovery
-behavior are on the [Rust CLI page](../rust-cli.md). Evidence map:
+`FinalizedUnsupported`), while one canonical round resets both budgets. While it follows it prints
+one status line on stderr per committed block (its applied deltas and the pre-commit verify gate's
+numbers), per captured checkpoint, and a caught-up heartbeat per minute between blocks; `aave sync
+--silent` detaches those surfaces and keeps the final report. Its flags and recovery behavior are on
+the [Rust CLI page](../rust-cli.md). Evidence map:
 [updater-durability-acceptance](../updater-durability-acceptance.md).
 
 ## Background: Aave V3 Architecture

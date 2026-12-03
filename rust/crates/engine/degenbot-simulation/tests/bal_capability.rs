@@ -518,7 +518,7 @@ async fn the_explicit_hash_helper_probes_one_named_block_without_reading_the_hea
 /// raw/JSON parity leg pins.
 ///
 /// Run through the fork lane (`just test-fork`), or directly with
-/// `DEGENBOT_RPC_HTTP_CHAINID_1` set.
+/// `DEGENBOT_RPC_CHAINID_1` set.
 #[tokio::test]
 #[ignore = "live: needs the mainnet archive node (just test-fork)"]
 async fn live_the_capability_probe_reads_the_canonical_head_and_one_fixed_historical_block() {
@@ -526,8 +526,7 @@ async fn live_the_capability_probe_reads_the_canonical_head_and_one_fixed_histor
     use degenbot_rpc::provider::AlloyProvider;
     use std::sync::Arc;
 
-    let rpc_url =
-        std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1").expect("the fork lane sets the endpoint");
+    let rpc_url = std::env::var("DEGENBOT_RPC_CHAINID_1").expect("the fork lane sets the endpoint");
     let root = ProviderBuilder::default().connect_http(rpc_url.parse().expect("the endpoint URL"));
     let provider = AlloyProvider::from_provider(Arc::new(root));
 

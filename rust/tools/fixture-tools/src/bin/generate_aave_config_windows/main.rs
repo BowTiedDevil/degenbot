@@ -90,7 +90,7 @@ use degenbot_rpc::provider::AlloyProvider;
 use tempfile::TempDir;
 
 /// The default recording endpoint (overridden by `--node` or the configured
-/// node resolution `DEGENBOT_RPC_HTTP_CHAINID_1`).
+/// node resolution `DEGENBOT_RPC_CHAINID_1`).
 const DEFAULT_NODE: &str = "http://localhost:8545/";
 
 /// The chain every window records (mainnet).
@@ -462,10 +462,7 @@ fn main() -> std::process::ExitCode {
         }
     };
     let node_uri = args.iter().position(|a| a == "--node").map_or_else(
-        || {
-            std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1")
-                .unwrap_or_else(|_| DEFAULT_NODE.to_string())
-        },
+        || std::env::var("DEGENBOT_RPC_CHAINID_1").unwrap_or_else(|_| DEFAULT_NODE.to_string()),
         |i| args[i + 1].clone(),
     );
     println!("wave-5 aave config-dispatch span recorder (node {node_uri})");

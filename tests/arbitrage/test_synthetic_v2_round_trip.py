@@ -93,7 +93,7 @@ def _governed_head(
     session, which acquires its chain observation from the configured endpoint
     before it opens SQLite.
     """
-    governed_holder({f"DEGENBOT_RPC_HTTP_CHAINID_{int(CHAIN)}": head_node.url})
+    governed_holder({f"DEGENBOT_RPC_CHAINID_{int(CHAIN)}": head_node.url})
 
 
 @pytest.fixture

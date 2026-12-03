@@ -37,7 +37,7 @@ def _loopback_chain_observation(
         yield
         return
     node = FakeHeadNode(chain_id=ChainId.ETH)
-    governed_holder({f"DEGENBOT_RPC_HTTP_CHAINID_{int(ChainId.ETH)}": node.url})
+    governed_holder({f"DEGENBOT_RPC_CHAINID_{int(ChainId.ETH)}": node.url})
     try:
         yield
     finally:

@@ -87,7 +87,8 @@ where
     }
 
     // Sinks before anything that emits, exactly like the Python module init.
-    let _telemetry = match sinks::boot() {
+    let surfaces = argv::console_surfaces(&cli);
+    let _telemetry = match sinks::boot(surfaces) {
         Ok(telemetry) => telemetry,
         Err(refusal) => {
             let _ = writeln!(std::io::stderr().lock(), "{refusal}");

@@ -185,7 +185,7 @@ pub enum BackrunBootError {
 /// built over it. Every boot resolves this the same
 /// way, so the boot ranker and the driver read one connection pool.
 pub struct BackrunNodeJoin {
-    /// The `DEGENBOT_RPC_HTTP_CHAINID_<id>` endpoint the driver signs against.
+    /// The `DEGENBOT_RPC_CHAINID_<id>` endpoint the driver signs against.
     pub rpc_url: String,
     /// The shared node join.
     pub provider: Arc<AlloyProvider>,

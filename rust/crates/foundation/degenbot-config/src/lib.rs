@@ -47,7 +47,7 @@
 //! A key whose entries the operator picks at runtime (the per-chain
 //! `[nodes.*]` endpoint tables) cannot be spelled as one env variable: its env
 //! layer is a NAME FAMILY. `KeyDecl::env_prefix` holds the `PREFIX_` that
-//! `DEGENBOT_RPC_HTTP_CHAINID_<chain_id>`-style names share, and the loader
+//! `DEGENBOT_RPC_CHAINID_<chain_id>`-style names share, and the loader
 //! reads such a key by ENUMERATION ([`EnvVars::names_with_prefix`]) rather
 //! than by a lookup. The declaration is still one static key, so the
 //! inventory gate and the generated doc cover the family exactly once.
@@ -90,12 +90,11 @@ pub use readiness::{
 };
 pub use redact::redact_uri;
 pub use resolvers::{
-    config_home, expand_state_path, expand_state_path_with, expand_tilde_path, node_http_env_name,
-    node_ipc_env_name, node_ws_env_name, resolve_chain_id, resolve_database_path,
-    resolve_database_path_with, resolve_node_request_uri, resolve_node_subscription_uri,
-    resolve_node_uri, state_home, NodeOverrides, NodeScope, Resolved, DB_PATH_DEFAULT, DB_PATH_ENV,
-    DEFAULT_CHAIN_ID_ENV, RPC_ENV_PREFIX, RPC_HTTP_ENV_PREFIX, RPC_IPC_ENV_PREFIX,
-    RPC_WS_ENV_PREFIX, XDG_CONFIG_HOME_ENV, XDG_STATE_HOME_ENV,
+    config_home, expand_state_path, expand_state_path_with, expand_tilde_path, resolve_chain_id,
+    resolve_database_path, resolve_database_path_with, resolve_node_request_uri,
+    resolve_node_subscription_uri, resolve_node_uri, state_home, NodeOverrides, NodeScope,
+    Resolved, DB_PATH_DEFAULT, DB_PATH_ENV, DEFAULT_CHAIN_ID_ENV, RPC_ENV_PREFIX,
+    XDG_CONFIG_HOME_ENV, XDG_STATE_HOME_ENV,
 };
 pub use schema::{
     AnchorSweep, FleetConfig, FleetProfile, LogLevel, QuiesceMode, StrategyMevblockerBackrunConfig,

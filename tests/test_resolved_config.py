@@ -228,7 +228,7 @@ class TestHypotheticalResolution:
     def test_the_siblings_cover_the_three_cascade_methods(self) -> None:
         """Every argument-taking cascade method has an installing-free sibling."""
         node = resolve_hypothetical_node_uri(
-            {"DEGENBOT_RPC_WS_CHAINID_1": "wss://hypothetical.example/ws"},
+            {"DEGENBOT_RPC_CHAINID_1": "wss://hypothetical.example/ws"},
             None,
             1,
             "request",

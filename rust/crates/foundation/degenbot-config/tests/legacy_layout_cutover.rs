@@ -256,8 +256,8 @@ fn deployments_overlay_section_is_skipped_but_unknown_section_still_refused() {
     let path = temp_toml(
         "deployments",
         concat!(
-            "[nodes]\n",
-            "http = { 1 = \"https://file.example/rpc\" }\n",
+            "[nodes.endpoints]\n",
+            "1 = [\"https://file.example/rpc\"]\n",
             "\n[deployments]\noverlay = \"/tmp/overlay.json\"\n",
             "\n[failure_policy]\nrpc.ratelimit = \"halt\"\n",
         ),
@@ -272,16 +272,16 @@ fn deployments_overlay_section_is_skipped_but_unknown_section_still_refused() {
     };
     cleanup(&path);
 
-    let http = loaded
+    let endpoints = loaded
         .config
         .nodes
-        .http
+        .endpoints
         .as_ref()
         .map_or_else(BTreeMap::new, Clone::clone);
     assert_eq!(
-        http.get("1").map(String::as_str),
-        Some("https://file.example/rpc"),
-        "the typed [nodes] table next to [deployments] still loads"
+        endpoints.get("1").map(Vec::as_slice),
+        Some(["https://file.example/rpc".to_string()].as_slice()),
+        "the typed [nodes.endpoints] table next to [deployments] still loads"
     );
 
     // The distinction: a section outside the sanctioned list is still refused

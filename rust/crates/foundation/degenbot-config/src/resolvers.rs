@@ -21,7 +21,7 @@
 //! |----------|---------------------------------------------------------------------------|
 //! | database | `--database` > `DEGENBOT_DB_PATH` > `database.path` > state-home default   |
 //! | chain id | `--chain-id` > `DEGENBOT_DEFAULT_CHAIN_ID` > `session.chain_id` > fail loud |
-//! | node URI | explicit > `DEGENBOT_RPC_IPC_CHAINID_<id>` / `..._WS_...` / `..._HTTP_...` > the `nodes.*` entry, per scope |
+//! | node URI | explicit > `DEGENBOT_RPC_CHAINID_<id>` / `..._WS_...` / `..._HTTP_...` > the `nodes.*` entry, per scope |
 //!
 //! A node URI is additionally SCOPED: the consumer declares the capability it
 //! needs ([`NodeScope`]) and the scope decides which transports may win, ipc >
@@ -35,8 +35,6 @@
 //!
 //! [`LoadedConfig`]: crate::LoadedConfig
 
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::error::ConfigError;
@@ -70,18 +68,6 @@ const STATE_HOME_PREFIX: &str = "~/.local/state";
 /// no second spelling is invented.
 pub const DEFAULT_CHAIN_ID_ENV: &str = "DEGENBOT_DEFAULT_CHAIN_ID";
 
-/// Prefix of the per-chain HTTP RPC env name; the suffix is the numeric
-/// chain id (dynamic, intentionally not a schema key).
-pub const RPC_HTTP_ENV_PREFIX: &str = "DEGENBOT_RPC_HTTP_CHAINID_";
-
-/// Prefix of the per-chain WS RPC env name; the suffix is the numeric
-/// chain id.
-pub const RPC_WS_ENV_PREFIX: &str = "DEGENBOT_RPC_WS_CHAINID_";
-
-/// Prefix of the per-chain IPC RPC env name; the suffix is the numeric
-/// chain id. The local-socket twin of [`RPC_HTTP_ENV_PREFIX`].
-pub const RPC_IPC_ENV_PREFIX: &str = "DEGENBOT_RPC_IPC_CHAINID_";
-
 /// Prefix of the per-chain ordered endpoint-list env name; the suffix is the
 /// numeric chain id. One list per chain replaces the transport-split families
 /// as the priority mechanism: each entry's scheme names its transport, so a
@@ -108,24 +94,6 @@ impl<T> Resolved<T> {
     pub const fn new(value: T, source: Source) -> Self {
         Self { value, source }
     }
-}
-
-/// The `DEGENBOT_RPC_HTTP_CHAINID_<id>` name for `chain_id`.
-#[must_use]
-pub fn node_http_env_name(chain_id: u64) -> String {
-    format!("{RPC_HTTP_ENV_PREFIX}{chain_id}")
-}
-
-/// The `DEGENBOT_RPC_WS_CHAINID_<id>` name for `chain_id`.
-#[must_use]
-pub fn node_ws_env_name(chain_id: u64) -> String {
-    format!("{RPC_WS_ENV_PREFIX}{chain_id}")
-}
-
-/// The `DEGENBOT_RPC_IPC_CHAINID_<id>` name for `chain_id`.
-#[must_use]
-pub fn node_ipc_env_name(chain_id: u64) -> String {
-    format!("{RPC_IPC_ENV_PREFIX}{chain_id}")
 }
 
 /// Split and validate one ordered endpoint list, preserving declaration order.
@@ -170,8 +138,13 @@ pub fn parse_endpoint_entries(name: &str, entries: &[String]) -> Result<Vec<Stri
     let mut accepted: Vec<String> = Vec::with_capacity(entries.len());
     for (position, entry) in entries.iter().enumerate() {
         if NodeTransport::classify(entry).is_none() {
+            let hint = crate::schema::ipc_path_hint(entry)
+                .map(|hint| format!("; {hint}"))
+                .unwrap_or_default();
             problems.push(format!(
-                "{name} entry {} is not an endpoint any transport can serve: {entry:?} (expected an http(s)://, ws(s):// or ipc:// URL, or an absolute socket path)",
+                "{name} entry {} is not an endpoint any transport can serve: {entry:?} \
+                 (expected an http(s)://, ws(s):// or ipc:// URL, or an absolute socket \
+                 path){hint}",
                 position + 1
             ));
             continue;
@@ -631,58 +604,19 @@ pub fn resolve_node_uri(
             }
         }
         return Err(ConfigError::of(vec![format!(
-            "{name} declares no endpoint a {scope} consumer can use: {scope} accepts ipc and ws,              never http, because an HTTP endpoint cannot carry a feed"
+            "{name} declares no endpoint a {scope} consumer can use: {scope} accepts {}, \
+             because an HTTP endpoint cannot carry a feed",
+            scope
+                .transports()
+                .iter()
+                .map(|transport| transport.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         )]));
     }
-    let mut from_file: Option<Resolved<String>> = None;
-    for transport in scope.transports() {
-        let Some(candidate) = transport_candidate(cfg, *transport, &chain, overrides) else {
-            continue;
-        };
-        match candidate.source {
-            Source::Cli | Source::Env => return Ok(candidate),
-            Source::Default | Source::File => {
-                from_file.get_or_insert(candidate);
-            }
-        }
-    }
-    if let Some(resolved) = from_file {
-        return Ok(resolved);
-    }
     Err(ConfigError::of(vec![unresolved_endpoint_message(
-        cfg, chain_id, scope,
+        chain_id, scope,
     )]))
-}
-
-/// The endpoint one transport resolves to for `chain`, with the layer that
-/// supplied it. The explicit layer wins outright for its transport; otherwise
-/// the loaded table's entry carries its own per-entry provenance (ADR-062 D2).
-fn transport_candidate(
-    cfg: &LoadedConfig,
-    transport: NodeTransport,
-    chain: &str,
-    overrides: &NodeOverrides,
-) -> Option<Resolved<String>> {
-    if let Some(value) = non_empty(overrides.get(transport)) {
-        return Some(Resolved::new(value.to_string(), Source::Cli));
-    }
-    let value = non_empty(node_table(cfg, transport)?.get(chain))?;
-    // Every entry a layer contributed is recorded in `entry_provenance`; an
-    // entry with no record could only have come from the file layer, which is
-    // the floor of the cascade.
-    let source = cfg
-        .entry_source_of(transport.env_prefix(), chain)
-        .unwrap_or(Source::File);
-    Some(Resolved::new(value.to_string(), source))
-}
-
-/// The loaded entries of one transport's table.
-fn node_table(cfg: &LoadedConfig, transport: NodeTransport) -> Option<&BTreeMap<String, String>> {
-    match transport {
-        NodeTransport::Ipc => cfg.config.nodes.ipc.as_ref(),
-        NodeTransport::Ws => cfg.config.nodes.ws.as_ref(),
-        NodeTransport::Http => cfg.config.nodes.http.as_ref(),
-    }
 }
 
 /// Resolve the node URI a REQUEST consumer uses (pool reads, `eth_callMany`,
@@ -721,46 +655,19 @@ pub fn resolve_node_subscription_uri(
 /// The refusal for a chain no layer names: the scope, the transports it
 /// consults in preference order, the layers each is read through, and the
 /// fact that the fourth layer is THIS error rather than a localhost default.
-fn unresolved_endpoint_message(cfg: &LoadedConfig, chain_id: u64, scope: NodeScope) -> String {
-    let transports = scope.transports();
-    let names: Vec<&str> = transports.iter().map(|t| t.as_str()).collect();
-    let env_names: Vec<String> = transports
+fn unresolved_endpoint_message(chain_id: u64, scope: NodeScope) -> String {
+    let accepted = scope
+        .transports()
         .iter()
-        .map(|t| format!("{}{chain_id}", t.env_prefix()))
-        .collect();
-    let keys: Vec<&str> = transports.iter().map(|t| t.key_path()).collect();
-    let remedy = env_names[0].clone();
-    let mut message = format!(
-        "no {scope} endpoint resolved for chain {chain_id}: transports consulted (preference \
-         order) were {}; for each, the layers consulted (highest precedence first) were an \
-         explicit node argument, the {} env families, and the {} file tables — none of \
-         them supplied chain {chain_id}; there is no localhost default, and the refusal is \
-         the fourth layer — declare the endpoint in the operator file, export {remedy}, or \
-         pass the endpoint explicitly",
-        names.join(", "),
-        env_names.join(", "),
-        keys.join(", "),
-    );
-    // A request-only transport holding the chain's endpoint is the surprise
-    // worth naming: the operator wrote one, and the scope may not take it.
-    let chain = chain_id.to_string();
-    for transport in NodeScope::Request.transports() {
-        if scope.transports().contains(transport) {
-            continue;
-        }
-        let entry = node_table(cfg, *transport).and_then(|table| table.get(&chain));
-        if non_empty(entry).is_some() {
-            // A write! cannot fail into a String.
-            let _ = write!(
-                message,
-                " (chain {chain_id} does have a {} entry in {}, which serves requests but not a \
-                 {} feed — give the feed its own nodes.ipc or nodes.ws entry)",
-                transport.as_str(),
-                transport.key_path(),
-                scope.as_str(),
-            );
-            break;
-        }
-    }
-    message
+        .map(|transport| transport.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "no {scope} endpoint resolved for chain {chain_id}: the layers consulted (highest \
+         precedence first) were an explicit node argument, the {RPC_ENV_PREFIX}<chain_id> \
+         env name, and the nodes.endpoints[{chain_id}] operator entry, and none supplied it; \
+         a {scope} consumer accepts {accepted}, there is no localhost default, and this \
+         refusal is the last layer — declare nodes.endpoints[{chain_id}] in declaration \
+         order, export {RPC_ENV_PREFIX}{chain_id}, or pass the endpoint explicitly"
+    )
 }

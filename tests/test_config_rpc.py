@@ -131,13 +131,22 @@ def _nodes_file(
     ws: dict[int, str] | None = None,
     ipc: dict[int, str] | None = None,
 ) -> str:
-    """Render an operator file carrying the declared ``[nodes.*]`` tables."""
-    lines: list[str] = []
-    for table, entries in (("http", http), ("ws", ws), ("ipc", ipc)):
-        if not entries:
-            continue
-        lines.append(f"[nodes.{table}]")
-        lines.extend(f"{chain_id} = {json.dumps(uri)}" for chain_id, uri in entries.items())
+    """Render an operator file carrying the declared ``[nodes.endpoints]`` lists.
+
+    One ORDERED list per chain, in the order the caller named the transports
+    (http, then ws, then ipc) — the list order is the priority.
+    """
+    lists: dict[int, list[str]] = {}
+    for entries in (http, ws, ipc):
+        for chain_id, uri in (entries or {}).items():
+            lists.setdefault(chain_id, []).append(uri)
+    if not lists:
+        return ""
+    lines = ["[nodes.endpoints]"]
+    lines.extend(
+        f"{chain_id} = [{', '.join(json.dumps(uri) for uri in uris)}]"
+        for chain_id, uris in lists.items()
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -205,7 +214,7 @@ class TestFileLayer:
             tmp_path,
             body,
             ["node", 1, "request", None],
-            DEGENBOT_RPC_HTTP_CHAINID_1="https://env-http:8545",
+            DEGENBOT_RPC_CHAINID_1="https://env-http:8545",
         )[0]
         from_cli = _probe(tmp_path, body, ["node", 1, "request", "https://cli-http:8545"])[0]
 
@@ -232,7 +241,7 @@ class TestFileLayer:
             ["node", 2, "subscription", None],
             ["node", 1, "subscription", None],
             ["node", 2, "request", None],
-            DEGENBOT_RPC_HTTP_CHAINID_1="https://env-http:8545",
+            DEGENBOT_RPC_CHAINID_1="https://env-http:8545",
         )
 
         assert env_request == {"uri": "https://env-http:8545", "source": "env"}
@@ -268,7 +277,7 @@ class TestScopes:
         assert "subscription" in subscription["error"]
 
     def test_an_ipc_entry_serves_both_scopes(self, tmp_path: Path) -> None:
-        """The IPC table is a first-class transport in either capability."""
+        """An ipc list entry is a first-class transport in either capability."""
 
         request, subscription = _probe(
             tmp_path,
@@ -289,12 +298,8 @@ class TestNotConfigured:
             resolve_http_rpc_uri(_UNCONFIGURED_CHAIN)
 
         msg = str(exc_info.value)
-        assert f"DEGENBOT_RPC_HTTP_CHAINID_{_UNCONFIGURED_CHAIN}" in msg
-        assert f"DEGENBOT_RPC_WS_CHAINID_{_UNCONFIGURED_CHAIN}" in msg
-        assert f"DEGENBOT_RPC_IPC_CHAINID_{_UNCONFIGURED_CHAIN}" in msg
-        assert "nodes.http" in msg
-        assert "nodes.ws" in msg
-        assert "nodes.ipc" in msg
+        assert f"DEGENBOT_RPC_CHAINID_{_UNCONFIGURED_CHAIN}" in msg
+        assert f"nodes.endpoints[{_UNCONFIGURED_CHAIN}]" in msg
         assert "explicit node argument" in msg
         assert "there is no localhost default" in msg
 

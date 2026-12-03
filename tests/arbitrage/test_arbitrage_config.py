@@ -395,8 +395,8 @@ class TestRpcCascade:
             )
 
         msg = str(exc_info.value)
-        assert f"DEGENBOT_RPC_HTTP_CHAINID_{_UNCONFIGURED_CHAIN}" in msg
-        assert "nodes.http" in msg
+        assert f"DEGENBOT_RPC_CHAINID_{_UNCONFIGURED_CHAIN}" in msg
+        assert f"nodes.endpoints[{_UNCONFIGURED_CHAIN}]" in msg
 
     def test_a_chain_named_only_by_the_file_refuses_on_the_subscription_scope(
         self,

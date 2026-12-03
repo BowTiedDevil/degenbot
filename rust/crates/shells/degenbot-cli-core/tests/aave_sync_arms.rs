@@ -467,7 +467,7 @@ fn sync_command(chunk_size: u64, cadence: u64) -> AaveCommand {
 fn run_sync(fixture: &Fixture, cancel: &CancelHandle, command: AaveCommand) -> CommandOutcome {
     let mut map = BTreeMap::new();
     map.insert(
-        "DEGENBOT_RPC_HTTP_CHAINID_1".to_string(),
+        "DEGENBOT_RPC_CHAINID_1".to_string(),
         fixture.node.url.clone(),
     );
     let env = MapEnv::new(map);

@@ -122,7 +122,7 @@ class TestFactoryRaisesWhenNoSource:
         with pytest.raises(RpcNotConfiguredError) as exc_info:
             get_provider_from_config(chain_id=_UNCONFIGURED_CHAIN)
 
-        assert "DEGENBOT_RPC_HTTP_CHAINID_" + str(_UNCONFIGURED_CHAIN) in str(exc_info.value)
+        assert "DEGENBOT_RPC_CHAINID_" + str(_UNCONFIGURED_CHAIN) in str(exc_info.value)
 
     def test_it_stays_a_value_error(self) -> None:
         with pytest.raises(ValueError):  # ruff: ignore[pytest-raises-too-broad] - the class is the assertion

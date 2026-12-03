@@ -52,7 +52,7 @@ fn write_db(dir: &Path) -> std::path::PathBuf {
 
 fn env_with_rpc_url(url: &str) -> MapEnv {
     let mut map = BTreeMap::new();
-    map.insert("DEGENBOT_RPC_HTTP_CHAINID_1".to_string(), url.to_string());
+    map.insert("DEGENBOT_RPC_CHAINID_1".to_string(), url.to_string());
     MapEnv::new(map)
 }
 

@@ -87,7 +87,7 @@ use tempfile::TempDir;
 
 /// The default recording endpoint: an archive reth serving full-history
 /// `eth_getLogs` + historical `eth_call`/`eth_getStorageAt`. `--node`
-/// overrides it; `DEGENBOT_RPC_HTTP_CHAINID_1` overrides the default too (the
+/// overrides it; `DEGENBOT_RPC_CHAINID_1` overrides the default too (the
 /// configured-node resolution), so the recorder is not pinned to one host.
 const DEFAULT_NODE: &str = "http://localhost:8545/";
 /// The chain every window records (mainnet).
@@ -470,10 +470,7 @@ fn main() -> std::process::ExitCode {
         }
     };
     let node_uri = args.iter().position(|a| a == "--node").map_or_else(
-        || {
-            std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1")
-                .unwrap_or_else(|_| DEFAULT_NODE.to_string())
-        },
+        || std::env::var("DEGENBOT_RPC_CHAINID_1").unwrap_or_else(|_| DEFAULT_NODE.to_string()),
         |i| args[i + 1].clone(),
     );
     println!("wave-4 aave upgrade-span recorder (node {node_uri})");

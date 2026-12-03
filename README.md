@@ -1043,7 +1043,7 @@ uv run python examples/eth_settlement_arbitrage_v2_v3_v4_rust.py --permutation V
 uv run python examples/eth_settlement_arbitrage_v2_v3_v4_rust.py --live
 ```
 
-Endpoints resolve through the shared four-layer cascade: the operator file's `[nodes]` tables are the base layer, the `DEGENBOT_RPC_HTTP_CHAINID_1` / `DEGENBOT_RPC_WS_CHAINID_1` env names override that chain's file entry alone, and the example's own `--node` flag (one self-classifying URI) outranks the environment. Operator/executor identity is declared config (`driver.*`, docs in [`docs/rust-config-keys.md`](docs/rust-config-keys.md)): `OPERATOR_ADDRESS` / `OPERATOR_PRIVATE_KEY` are required in live mode, `EXECUTOR_CONTRACT_ADDRESS` / `EXECUTOR_OWNER_ADDRESS` / `INJECTED_EXECUTOR_ADDRESS` / `EXECUTOR_RUNTIME` are optional overrides, and each name resolves through the same cascade as every other key — operator file, environment, declared default. `BotRunner` performs the driver-side startup handshake, after which the **Rust core owns the hot loop** — event decode, per-block re-solve, in-process simulation, encoding, submission — and the Python driver owns config, result rendering, and dispatch policy. With `--operator-socket PATH`, the bot also hosts an `OperatorServer` that the `degenbot path add` / `degenbot path discover` CLI commands target to steer the live path set without a restart (protocol + design in [`docs/architecture/operator-add-path-surface.md`](docs/architecture/operator-add-path-surface.md)).
+Endpoints resolve through the shared four-layer cascade: the operator file's `[nodes.endpoints]` ordered list is the base layer, the `DEGENBOT_RPC_CHAINID_1` env name replaces that chain's list wholesale, and the example's own `--node` flag (one self-classifying URI) outranks the environment. Operator/executor identity is declared config (`driver.*`, docs in [`docs/rust-config-keys.md`](docs/rust-config-keys.md)): `OPERATOR_ADDRESS` / `OPERATOR_PRIVATE_KEY` are required in live mode, `EXECUTOR_CONTRACT_ADDRESS` / `EXECUTOR_OWNER_ADDRESS` / `INJECTED_EXECUTOR_ADDRESS` / `EXECUTOR_RUNTIME` are optional overrides, and each name resolves through the same cascade as every other key — operator file, environment, declared default. `BotRunner` performs the driver-side startup handshake, after which the **Rust core owns the hot loop** — event decode, per-block re-solve, in-process simulation, encoding, submission — and the Python driver owns config, result rendering, and dispatch policy. With `--operator-socket PATH`, the bot also hosts an `OperatorServer` that the `degenbot path add` / `degenbot path discover` CLI commands target to steer the live path set without a restart (protocol + design in [`docs/architecture/operator-add-path-surface.md`](docs/architecture/operator-add-path-surface.md)).
 
 Both drivers launch through the repo's `./run_bot.sh` wrapper, which owns the
 shared env exports, the RPC-cascade print, build-on-demand for the Rust
@@ -1345,12 +1345,12 @@ degenbot aave digest [--market-name MARKET]
 ```bash
 # Inspect the operator file and the values the process resolves (read-only)
 degenbot config show [--resolved]
-degenbot config get nodes.http.1
+degenbot config get nodes.endpoints.1
 degenbot config path
 
 # Write or drop one declared key / table entry (validated before write)
-degenbot config set nodes.http.1 "http://localhost:8545" [--force]
-degenbot config unset nodes.http.1 [--force]
+degenbot config set nodes.endpoints.1 "http://localhost:8545" [--force]
+degenbot config unset nodes.endpoints.1 [--force]
 
 # Inspect and steer the typed strategy facets (ADR-055)
 degenbot strategy list

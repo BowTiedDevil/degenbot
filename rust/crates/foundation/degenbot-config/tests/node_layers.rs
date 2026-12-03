@@ -1,9 +1,8 @@
-//! ADR-062 D1/D2/D4: one operator file, four layers.
+//! ADR-062 D1/D2/D4: one operator file, four layers, one endpoint list.
 //!
-//! `[nodes]`, `session.chain_id`, and `database.path` are declared typed keys,
-//! so the file layer and the `DEGENBOT_RPC_{HTTP,WS,IPC}_CHAINID_<id>` env
-//! families are the SAME code path, and every entry keeps the layer that
-//! supplied it.
+//! nodes.endpoints is a declared typed key, so the file layer and the
+//! `DEGENBOT_RPC_CHAINID_<id>` env family are the SAME code path, and every chain
+//! keeps the layer that supplied its list.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -39,14 +38,6 @@ fn must_problems(loader: &BotConfigLoader) -> Vec<String> {
     }
 }
 
-#[expect(
-    clippy::expect_used,
-    reason = "test assertion helper: a missing problem entry is a hard test failure; loud panic beats a dummy value"
-)]
-fn must_find<'a>(problems: &'a [String], needle: &str, why: &str) -> &'a String {
-    problems.iter().find(|p| p.contains(needle)).expect(why)
-}
-
 fn map_env(pairs: &[(&str, &str)]) -> Box<dyn degenbot_config::EnvVars> {
     Box::new(MapEnv::new(
         pairs
@@ -56,364 +47,204 @@ fn map_env(pairs: &[(&str, &str)]) -> Box<dyn degenbot_config::EnvVars> {
     ))
 }
 
-/// The `[nodes]` inline-table form: one entry per chain per transport.
-#[test]
-fn nodes_tables_load_from_the_file_with_file_provenance() {
-    let path = temp_toml(
-        "nodes-inline",
-        concat!(
-            "[nodes]\n",
-            "http = { 1 = \"https://a.example/rpc\", 8453 = \"https://base.example/rpc\" }\n",
-            "ws = { 1 = \"wss://a.example/rpc\" }\n",
-            "ipc = { 1 = \"/tmp/anvil.ipc\" }\n",
-        ),
-    );
-    let loaded = must_ok(&BotConfigLoader::new().without_env().with_config_path(&path));
-    cleanup(&path);
-
-    let http = loaded
+fn entries(loaded: &LoadedConfig, chain: &str) -> Vec<String> {
+    loaded
         .config
         .nodes
-        .http
+        .endpoints
         .as_ref()
-        .map_or(BTreeMap::new(), Clone::clone);
-    assert_eq!(
-        http.get("1").map(String::as_str),
-        Some("https://a.example/rpc")
-    );
-    assert_eq!(
-        http.get("8453").map(String::as_str),
-        Some("https://base.example/rpc")
-    );
-    let ws = loaded
-        .config
-        .nodes
-        .ws
-        .as_ref()
-        .map_or(BTreeMap::new(), Clone::clone);
-    assert_eq!(ws.get("1").map(String::as_str), Some("wss://a.example/rpc"));
-    let ipc = loaded
-        .config
-        .nodes
-        .ipc
-        .as_ref()
-        .map_or(BTreeMap::new(), Clone::clone);
-    assert_eq!(ipc.get("1").map(String::as_str), Some("/tmp/anvil.ipc"));
-
-    for (key, entry) in [
-        ("DEGENBOT_RPC_HTTP_CHAINID_", "1"),
-        ("DEGENBOT_RPC_HTTP_CHAINID_", "8453"),
-        ("DEGENBOT_RPC_WS_CHAINID_", "1"),
-        ("DEGENBOT_RPC_IPC_CHAINID_", "1"),
-    ] {
-        assert_eq!(
-            loaded.entry_source_of(key, entry),
-            Some(Source::File),
-            "{key}{entry} came from the file"
-        );
-        assert_eq!(loaded.source_of(key), Some(Source::File));
-    }
+        .and_then(|lists| lists.get(chain))
+        .cloned()
+        .unwrap_or_default()
 }
 
-/// The nested-table form (`[nodes.http]` with `1 = "..."`) is the same
-/// declared key as the inline form.
 #[test]
-fn nested_node_tables_load_from_the_file() {
+fn a_file_list_keeps_its_declaration_order_and_file_provenance() {
     let path = temp_toml(
-        "nodes-nested",
+        "file-list",
         concat!(
-            "[nodes.http]\n1 = \"https://a.example/rpc\"\n",
-            "\n[nodes.ws]\n1 = \"wss://a.example/rpc\"\n",
-            "\n[nodes.ipc]\n1 = \"/tmp/anvil.ipc\"\n",
+            "[nodes.endpoints]\n",
+            "1 = [\"https://a.example/rpc\", \"wss://b.example/rpc\"]\n",
+            "8453 = [\"ipc:///run/base.ipc\"]\n",
         ),
     );
     let loaded = must_ok(&BotConfigLoader::new().without_env().with_config_path(&path));
     cleanup(&path);
 
     assert_eq!(
-        loaded
-            .config
-            .nodes
-            .http
-            .as_ref()
-            .and_then(|m| m.get("1"))
-            .map(String::as_str),
-        Some("https://a.example/rpc")
+        entries(&loaded, "1"),
+        vec![
+            "https://a.example/rpc".to_string(),
+            "wss://b.example/rpc".to_string()
+        ],
+        "a TOML array is already ordered"
     );
     assert_eq!(
-        loaded
-            .config
-            .nodes
-            .ws
-            .as_ref()
-            .and_then(|m| m.get("1"))
-            .map(String::as_str),
-        Some("wss://a.example/rpc")
+        entries(&loaded, "8453"),
+        vec!["ipc:///run/base.ipc".to_string()]
     );
     assert_eq!(
-        loaded
-            .config
-            .nodes
-            .ipc
-            .as_ref()
-            .and_then(|m| m.get("1"))
-            .map(String::as_str),
-        Some("/tmp/anvil.ipc")
-    );
-    assert_eq!(
-        loaded.entry_source_of("DEGENBOT_RPC_HTTP_CHAINID_", "1"),
+        loaded.entry_source_of(degenbot_config::RPC_ENV_PREFIX, "1"),
         Some(Source::File)
     );
 }
 
-/// The flat string form is the same key again: `http = "1=https://…,8453=…"`.
 #[test]
-fn flat_string_node_tables_load_from_the_file() {
+fn an_env_list_replaces_one_chains_list_and_leaves_the_others() {
     let path = temp_toml(
-        "nodes-flat",
-        "[nodes]\nhttp = \"1=https://a.example/rpc,8453=https://base.example/rpc\"\n",
-    );
-    let loaded = must_ok(&BotConfigLoader::new().without_env().with_config_path(&path));
-    cleanup(&path);
-
-    let http = loaded
-        .config
-        .nodes
-        .http
-        .as_ref()
-        .map_or(BTreeMap::new(), Clone::clone);
-    assert_eq!(http.len(), 2);
-    assert_eq!(
-        http.get("8453").map(String::as_str),
-        Some("https://base.example/rpc")
-    );
-    assert_eq!(
-        loaded.entry_source_of("DEGENBOT_RPC_HTTP_CHAINID_", "8453"),
-        Some(Source::File)
-    );
-}
-
-/// The chain id and the database path are ordinary typed keys in the same
-/// cascade (D4), with the historical env names.
-#[test]
-fn session_chain_id_and_database_path_load_from_the_file() {
-    let path = temp_toml(
-        "session-database",
-        "[session]\nchain_id = 1\n\n[database]\npath = \"/tmp/x.db\"\n",
-    );
-    let loaded = must_ok(&BotConfigLoader::new().without_env().with_config_path(&path));
-    cleanup(&path);
-
-    assert_eq!(loaded.config.session.chain_id, Some(1));
-    assert_eq!(loaded.config.database.path, PathBuf::from("/tmp/x.db"));
-    assert_eq!(
-        loaded.source_of("DEGENBOT_DEFAULT_CHAIN_ID"),
-        Some(Source::File)
-    );
-    assert_eq!(loaded.source_of("DEGENBOT_DB_PATH"), Some(Source::File));
-}
-
-/// The env family outranks the file for the chain it NAMES and leaves every
-/// other chain's entry on the file value with the file's provenance.
-#[test]
-fn env_family_overrides_only_the_named_chain_entry() {
-    let path = temp_toml(
-        "family-override",
-        "[nodes]\nhttp = { 1 = \"https://file.example/rpc\", 8453 = \"https://base.example/rpc\" }\n",
+        "env-replace",
+        concat!(
+            "[nodes.endpoints]\n",
+            "1 = [\"https://file.example/rpc\"]\n",
+            "8453 = [\"https://base.example/rpc\"]\n",
+        ),
     );
     let loaded = must_ok(
         &BotConfigLoader::new()
-            .with_config_path(&path)
             .with_env(map_env(&[(
-                "DEGENBOT_RPC_HTTP_CHAINID_1",
-                "https://env.example/rpc",
-            )])),
+                "DEGENBOT_RPC_CHAINID_1",
+                "ws://env.example/rpc,https://env.example/rpc",
+            )]))
+            .with_config_path(&path),
     );
     cleanup(&path);
 
-    let http = loaded
-        .config
-        .nodes
-        .http
-        .as_ref()
-        .map_or(BTreeMap::new(), Clone::clone);
     assert_eq!(
-        http.get("1").map(String::as_str),
-        Some("https://env.example/rpc")
+        entries(&loaded, "1"),
+        vec![
+            "ws://env.example/rpc".to_string(),
+            "https://env.example/rpc".to_string()
+        ],
+        "the env list replaces the chain's file list wholesale"
     );
     assert_eq!(
-        http.get("8453").map(String::as_str),
-        Some("https://base.example/rpc")
+        entries(&loaded, "8453"),
+        vec!["https://base.example/rpc".to_string()],
+        "a chain the export does not name keeps its file entry"
     );
     assert_eq!(
-        loaded.entry_source_of("DEGENBOT_RPC_HTTP_CHAINID_", "1"),
-        Some(Source::Env),
-        "the overridden entry records the env layer"
-    );
-    assert_eq!(
-        loaded.entry_source_of("DEGENBOT_RPC_HTTP_CHAINID_", "8453"),
-        Some(Source::File),
-        "an entry the family did not name keeps the file layer"
-    );
-    // The aggregate is the highest-ranked CONTRIBUTING layer, so an operator
-    // reading `source_of` learns that the environment shaped this key.
-    assert_eq!(
-        loaded.source_of("DEGENBOT_RPC_HTTP_CHAINID_"),
+        loaded.entry_source_of(degenbot_config::RPC_ENV_PREFIX, "1"),
         Some(Source::Env)
     );
-}
-
-/// A blank family value means "this layer supplied nothing" (the loader's
-/// `non_empty` convention): it cannot win the cascade slot and then surface
-/// as a malformed URL.
-#[test]
-fn a_blank_family_value_does_not_win_the_entry() {
-    let path = temp_toml(
-        "blank-family",
-        "[nodes]\nhttp = { 1 = \"https://file.example/rpc\" }\n",
-    );
-    let loaded = must_ok(
-        &BotConfigLoader::new()
-            .with_config_path(&path)
-            .with_env(map_env(&[("DEGENBOT_RPC_HTTP_CHAINID_1", "")])),
-    );
-    cleanup(&path);
-
     assert_eq!(
-        loaded
-            .config
-            .nodes
-            .http
-            .as_ref()
-            .and_then(|m| m.get("1"))
-            .map(String::as_str),
-        Some("https://file.example/rpc"),
-        "a blank export leaves the file entry resolved"
-    );
-    assert_eq!(
-        loaded.entry_source_of("DEGENBOT_RPC_HTTP_CHAINID_", "1"),
+        loaded.entry_source_of(degenbot_config::RPC_ENV_PREFIX, "8453"),
         Some(Source::File)
     );
 }
 
-/// A blank FILE entry is refused: the loader is fail-closed, and the message
-/// names both the chain and the key so the operator can see which line to fix.
 #[test]
-fn a_blank_file_entry_is_refused_naming_the_chain_and_the_key() {
-    let path = temp_toml("blank-file", "[nodes]\nhttp = { 1 = \"\" }\n");
+fn a_blank_env_list_supplies_nothing() {
+    let path = temp_toml(
+        "env-blank",
+        "[nodes.endpoints]\n1 = [\"https://file.example/rpc\"]\n",
+    );
+    let loaded = must_ok(
+        &BotConfigLoader::new()
+            .with_env(map_env(&[("DEGENBOT_RPC_CHAINID_1", "")]))
+            .with_config_path(&path),
+    );
+    cleanup(&path);
+
+    assert_eq!(
+        entries(&loaded, "1"),
+        vec!["https://file.example/rpc".to_string()]
+    );
+    assert_eq!(
+        loaded.entry_source_of(degenbot_config::RPC_ENV_PREFIX, "1"),
+        Some(Source::File),
+        "a blank export is 'this layer supplied nothing', not an empty list"
+    );
+}
+
+#[test]
+fn an_env_name_that_is_not_a_chain_id_is_refused() {
+    let path = temp_toml("env-bad-suffix", "");
+    let problems = must_problems(
+        &BotConfigLoader::new()
+            .with_env(map_env(&[("DEGENBOT_RPC_CHAINID_mainnet", "https://x")]))
+            .with_config_path(&path),
+    );
+    cleanup(&path);
+
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("DEGENBOT_RPC_CHAINID_mainnet")),
+        "the refusal names the offending variable: {problems:?}"
+    );
+}
+
+#[test]
+fn the_retired_transport_families_are_refused_by_name() {
+    let path = temp_toml("retired-family", "");
+    let problems = must_problems(
+        &BotConfigLoader::new()
+            .with_env(map_env(&[("DEGENBOT_RPC_HTTP_CHAINID_1", "https://x")]))
+            .with_config_path(&path),
+    );
+    cleanup(&path);
+
+    let problem = problems
+        .iter()
+        .find(|p| p.contains("DEGENBOT_RPC_HTTP_CHAINID_1"))
+        .unwrap_or_else(|| unreachable!("the retired family must be named: {problems:?}"));
+    assert!(problem.contains("retired"), "{problem}");
+    assert!(
+        problem.contains("DEGENBOT_RPC_CHAINID_"),
+        "the refusal names the replacement: {problem}"
+    );
+}
+
+#[test]
+fn a_list_keyed_by_a_non_chain_id_is_refused() {
+    let path = temp_toml(
+        "file-bad-key",
+        "[nodes.endpoints]\nmainnet = [\"https://x.example\"]\n",
+    );
     let problems = must_problems(&BotConfigLoader::new().without_env().with_config_path(&path));
     cleanup(&path);
 
-    let hit = must_find(&problems, "nodes.http", "the blank entry is reported");
-    assert!(hit.contains('1'), "the message names the chain: {hit}");
     assert!(
-        hit.contains("empty"),
-        "the message says the entry is empty rather than leaving it implicit: {hit}"
+        problems
+            .iter()
+            .any(|p| p.contains("which is not a chain id")),
+        "the table key must be a chain id: {problems:?}"
     );
 }
 
-/// A family name whose suffix is not a chain id is a typo, not a chain named
-/// `eth`: it is refused naming the expected `PREFIX_<chain_id>` form instead of
-/// becoming a map key that only fails later, at chain-id parse time.
 #[test]
-fn a_family_name_whose_suffix_is_not_a_chain_id_is_refused() {
-    let loader = BotConfigLoader::new().with_env(map_env(&[(
-        "DEGENBOT_RPC_HTTP_CHAINID_eth",
-        "https://a.example/rpc",
-    )]));
-    let problems = must_problems(&loader);
-
-    let hit = must_find(
-        &problems,
-        "DEGENBOT_RPC_HTTP_CHAINID_eth",
-        "the typo'd family name is reported",
-    );
-    assert!(
-        hit.contains("DEGENBOT_RPC_HTTP_CHAINID_<chain_id>"),
-        "the message names the expected form: {hit}"
-    );
-}
-
-/// An explicit override is the highest layer: it replaces the WHOLE table, so
-/// every surviving entry is tagged with it.
-#[test]
-fn an_explicit_override_replaces_the_whole_table() {
+fn a_repeated_entry_is_refused_by_position() {
     let path = temp_toml(
-        "cli-override",
-        "[nodes]\nhttp = { 1 = \"https://file.example/rpc\", 8453 = \"https://base.example/rpc\" }\n",
+        "file-repeat",
+        concat!(
+            "[nodes.endpoints]\n",
+            "1 = [\"https://a.example/rpc\", \"https://a.example/rpc\"]\n",
+        ),
     );
-    let loaded = must_ok(
-        &BotConfigLoader::new()
-            .without_env()
-            .with_config_path(&path)
-            .with_cli("nodes.http", "1=https://override.example/rpc"),
-    );
+    let problems = must_problems(&BotConfigLoader::new().without_env().with_config_path(&path));
     cleanup(&path);
 
-    let http = loaded
-        .config
-        .nodes
-        .http
-        .as_ref()
-        .map_or(BTreeMap::new(), Clone::clone);
-    assert_eq!(
-        http.keys().map(String::as_str).collect::<Vec<_>>(),
-        vec!["1"],
-        "the override replaced the table rather than merging into it"
-    );
-    assert_eq!(
-        http.get("1").map(String::as_str),
-        Some("https://override.example/rpc")
-    );
-    assert_eq!(
-        loaded.entry_source_of("DEGENBOT_RPC_HTTP_CHAINID_", "1"),
-        Some(Source::Cli)
-    );
-    assert_eq!(
-        loaded.source_of("DEGENBOT_RPC_HTTP_CHAINID_"),
-        Some(Source::Cli)
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("entry 2") && p.contains("repeats")),
+        "order is the priority, so a repeated endpoint is a mistake: {problems:?}"
     );
 }
 
-/// A chain key that is not a number, a wrong transport scheme, and a
-/// non-positive session chain id each fail the load with the remedy.
 #[test]
-fn invalid_node_entries_are_refused_with_the_remedy() {
-    let cases: [(&str, &str, &str); 5] = [
-        (
-            "bad-chain-key",
-            "[nodes]\nhttp = { eth = \"https://a.example/rpc\" }\n",
-            "chain id",
-        ),
-        (
-            "bad-http-scheme",
-            "[nodes]\nhttp = { 1 = \"wss://a.example/rpc\" }\n",
-            "http:// or https://",
-        ),
-        (
-            "bad-ws-scheme",
-            "[nodes]\nws = { 1 = \"https://a.example/rpc\" }\n",
-            "ws:// or wss://",
-        ),
-        (
-            "bad-ipc",
-            "[nodes]\nipc = { 1 = \"https://a.example/rpc\" }\n",
-            "ipc://",
-        ),
-        (
-            "zero-chain-id",
-            "[session]\nchain_id = 0\n",
-            "session.chain_id",
-        ),
-    ];
-    for (name, body, needle) in cases {
-        let path = temp_toml(name, body);
-        let problems = must_problems(&BotConfigLoader::new().without_env().with_config_path(&path));
-        cleanup(&path);
-        let hit = must_find(&problems, needle, &format!("{name} must name {needle}"));
-        assert!(
-            !hit.contains("unknown key"),
-            "a semantic refusal must not masquerade as an unknown key: {hit}"
-        );
-    }
+fn a_file_list_entry_must_be_an_array_of_strings() {
+    let path = temp_toml(
+        "file-not-array",
+        "[nodes.endpoints]\n1 = \"https://a.example/rpc,https://b.example/rpc\"\n",
+    );
+    let problems = must_problems(&BotConfigLoader::new().without_env().with_config_path(&path));
+    cleanup(&path);
+
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("an array of endpoint strings")),
+        "the file layer takes an array; the comma form is the env layer's: {problems:?}"
+    );
 }

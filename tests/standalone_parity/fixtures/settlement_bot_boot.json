@@ -11,8 +11,8 @@
     "env": {
       "DEGENBOT_FIXTURE_DB": "<resolved at test runtime to the absolute fixture path>",
       "DEGENBOT_DISCOVERY_CHAIN_ID": "8453",
-      "DEGENBOT_RPC_HTTP_CHAINID_1": "http://127.0.0.1:1",
-      "DEGENBOT_RPC_WS_CHAINID_1": "ws://127.0.0.1:1"
+      "DEGENBOT_RPC_CHAINID_1": "http://127.0.0.1:1",
+      "DEGENBOT_RPC_CHAINID_1": "ws://127.0.0.1:1"
     }
   },
   "expected": {

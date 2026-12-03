@@ -87,21 +87,21 @@ const ENVIRONMENTS: &[Environment] = &[
                 value: Some("true"),
             },
             KeyCheck {
-                path: "nodes.http",
+                path: "nodes.endpoints",
                 source: "file",
                 value: Some(
-                    "101=http://file-101.example:8545,103=http://file-103.example:8545,105=http://file-105.example:8545",
+                    "101=[http://file-101.example:8545],102=[/tmp/file-102.ipc],103=[http://file-103.example:8545],104=[ws://file-104.example:8546],105=[/tmp/file-105.ipc, http://file-105.example:8545]",
                 ),
             },
         ],
         entry_checks: &[
             EntryCheck {
-                env_prefix: "DEGENBOT_RPC_HTTP_CHAINID_",
+                env_prefix: "DEGENBOT_RPC_CHAINID_",
                 entry: "101",
                 source: "file",
             },
             EntryCheck {
-                env_prefix: "DEGENBOT_RPC_IPC_CHAINID_",
+                env_prefix: "DEGENBOT_RPC_CHAINID_",
                 entry: "102",
                 source: "file",
             },
@@ -110,21 +110,15 @@ const ENVIRONMENTS: &[Environment] = &[
     Environment {
         id: "env_http",
         env: &[
-            (
-                "DEGENBOT_RPC_HTTP_CHAINID_101",
-                "https://env-101.example:8545",
-            ),
-            (
-                "DEGENBOT_RPC_HTTP_CHAINID_102",
-                "https://env-102.example:8545",
-            ),
+            ("DEGENBOT_RPC_CHAINID_101", "https://env-101.example:8545"),
+            ("DEGENBOT_RPC_CHAINID_102", "https://env-102.example:8545"),
         ],
         key_checks: &[
             KeyCheck {
-                path: "nodes.http",
+                path: "nodes.endpoints",
                 source: "env",
                 value: Some(
-                    "101=https://env-101.example:8545,102=https://env-102.example:8545,103=http://file-103.example:8545,105=http://file-105.example:8545",
+                    "101=[https://env-101.example:8545],102=[https://env-102.example:8545],103=[http://file-103.example:8545],104=[ws://file-104.example:8546],105=[/tmp/file-105.ipc, http://file-105.example:8545]",
                 ),
             },
             KeyCheck {
@@ -135,19 +129,19 @@ const ENVIRONMENTS: &[Environment] = &[
         ],
         entry_checks: &[
             EntryCheck {
-                env_prefix: "DEGENBOT_RPC_HTTP_CHAINID_",
+                env_prefix: "DEGENBOT_RPC_CHAINID_",
                 entry: "101",
                 source: "env",
             },
             EntryCheck {
-                env_prefix: "DEGENBOT_RPC_HTTP_CHAINID_",
+                env_prefix: "DEGENBOT_RPC_CHAINID_",
                 entry: "103",
                 source: "file",
             },
             EntryCheck {
-                env_prefix: "DEGENBOT_RPC_IPC_CHAINID_",
+                env_prefix: "DEGENBOT_RPC_CHAINID_",
                 entry: "102",
-                source: "file",
+                source: "env",
             },
         ],
     },
@@ -254,7 +248,7 @@ const CASES: &[Case] = &[
         },
     },
     Case {
-        id: "env_http_beats_file_ipc",
+        id: "env_list_replaces_the_file_list",
         environment: "env_http",
         resolution: Resolution::NodeUri {
             chain: 102,
@@ -267,7 +261,7 @@ const CASES: &[Case] = &[
         },
     },
     Case {
-        id: "file_ipc_preferred_request",
+        id: "list_order_decides_the_request",
         environment: "base",
         resolution: Resolution::NodeUri {
             chain: 105,
@@ -745,8 +739,8 @@ fn rust_resolution_matches_intent_and_writes_the_shared_oracle() {
                     case.id,
                 );
                 assert!(
-                    message.contains("nodes.http"),
-                    "case {}: refusal names the http entry it did not select: {message}",
+                    message.contains("nodes.endpoints[103]"),
+                    "case {}: refusal names the list it could not use: {message}",
                     case.id,
                 );
             }

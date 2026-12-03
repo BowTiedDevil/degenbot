@@ -58,8 +58,8 @@ def test_live_mixed_v4_paths_with_native_token_boundaries(
     # bot's explicit fork provider does not govern — so the fork's endpoints
     # must be the governed ones before any pathfinding call.
     governed_holder({
-        f"DEGENBOT_RPC_HTTP_CHAINID_{int(CHAIN_ID)}": fork_mainnet_full.http_url,
-        f"DEGENBOT_RPC_WS_CHAINID_{int(CHAIN_ID)}": fork_mainnet_full.ws_url,
+        f"DEGENBOT_RPC_CHAINID_{int(CHAIN_ID)}": fork_mainnet_full.http_url,
+        f"DEGENBOT_RPC_CHAINID_{int(CHAIN_ID)}": fork_mainnet_full.ws_url,
     })
 
     native = bot_mainnet_full.get_native_token()

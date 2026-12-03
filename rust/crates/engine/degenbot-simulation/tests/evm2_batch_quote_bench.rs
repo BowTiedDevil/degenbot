@@ -72,7 +72,7 @@
 //!   bench_batch_quote_path -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! `DEGENBOT_RPC_HTTP_CHAINID_1` (or `TEST_ETHEREUM_HISTORY_NODE_URIS`)
+//! `DEGENBOT_RPC_CHAINID_1` (or `TEST_ETHEREUM_HISTORY_NODE_URIS`)
 //! selects the node; the pinned block needs archive state. Without the
 //! `evm2-jit` feature the harness still runs and reports the INTERPRET row
 //! only.
@@ -788,7 +788,7 @@ async fn provider_code(provider: &AlloyProvider, address: Address) -> Bytes {
 }
 
 fn rpc_url() -> String {
-    std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1")
+    std::env::var("DEGENBOT_RPC_CHAINID_1")
         .or_else(|_| {
             std::env::var("TEST_ETHEREUM_HISTORY_NODE_URIS").map(|uris| {
                 uris.split(',')
@@ -799,7 +799,7 @@ fn rpc_url() -> String {
             })
         })
         .expect(
-            "set DEGENBOT_RPC_HTTP_CHAINID_1 (or TEST_ETHEREUM_HISTORY_NODE_URIS) \
+            "set DEGENBOT_RPC_CHAINID_1 (or TEST_ETHEREUM_HISTORY_NODE_URIS) \
              to an archive mainnet endpoint",
         )
 }

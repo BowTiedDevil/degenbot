@@ -652,13 +652,32 @@ enum FollowEnd {
 
 /// The loop-carried supervision state the runner owns: the recovery request a
 /// discontinuity leaves behind, the reap watermark, the strike pause this
-/// runner's own rounds recorded, and the committed tally.
+/// runner's own rounds recorded, the last no-progress status line, and the
+/// committed tally.
 #[derive(Default)]
 struct LoopState {
     recover: bool,
     reaped: Option<u64>,
     strike_pause: bool,
+    no_progress_at: Option<Instant>,
     tally: FollowTally,
+}
+
+impl LoopState {
+    /// Whether a status line reporting NO progress may print now, stamping the
+    /// interval. A caught-up pass and a candidate paused at an evidence cap both
+    /// repeat on every poll until the chain or a prune moves them, so each is
+    /// worth one line per interval rather than one per poll.
+    fn admit_no_progress_line(&mut self, now: Instant) -> bool {
+        if self
+            .no_progress_at
+            .is_some_and(|previous| now.duration_since(previous) < NO_PROGRESS_STATUS_INTERVAL)
+        {
+            return false;
+        }
+        self.no_progress_at = Some(now);
+        true
+    }
 }
 
 /// Follow the chain to one terminal outcome, then run the one terminal epilogue.
@@ -670,6 +689,7 @@ async fn follow_and_finish(
     started: &Instant,
 ) -> Result<ContinuousSyncReport, ContinuousSyncError> {
     let start = engine.branch().height();
+    announce_run(chain_id, market_id, start);
     let mut state = LoopState::default();
     let end = drive_follow(&mut engine, spec, &mut state).await;
     let now_ms = wall_ms(started, spec.now_ms);
@@ -774,6 +794,9 @@ async fn drive_follow(
             }
             continue;
         }
+        if let Some(finalized) = observation.finalized() {
+            announce_caught_up(engine, state, head, finalized);
+        }
         if !wait_for(spec, spec.poll.idle_poll).await {
             return FollowEnd::AdministrativeStop;
         }
@@ -812,33 +835,25 @@ async fn drive_span(
             Ok(ContinuousBlockOutcome::Committed(report)) => {
                 state.tally.record(&report);
                 state.strike_pause = false;
-                degenbot_core::op_info!(
-                    domain = aave,
-                    chain_id = report.chain_id,
-                    market_id = report.market_id,
-                    block = report.block,
-                    events_applied = report.events_applied(),
-                    checkpoint = report
-                        .checkpoint
-                        .map_or(u64::MAX, CheckpointIdentity::height),
-                    "aave continuous: block committed"
-                );
+                announce_block(&report);
             }
             Ok(ContinuousBlockOutcome::Paused(pressure)) => {
                 state.strike_pause = false;
-                degenbot_core::op_info!(
-                    domain = aave,
-                    chain_id = engine.chain_id(),
-                    market_id = engine.market_id(),
-                    block = number,
-                    unfinalized_blocks = pressure.cap().unfinalized().unwrap_or(u64::MAX),
-                    projected_bytes = pressure.cap().projected().unwrap_or(u64::MAX),
-                    max_unfinalized_blocks = pressure.limits().max_unfinalized_blocks(),
-                    max_evidence_bytes = pressure.limits().max_evidence_bytes(),
-                    retained_rows = pressure.retained().rows(),
-                    retained_bytes = pressure.retained().bytes(),
-                    "aave continuous: candidate paused at an evidence cap"
-                );
+                if state.admit_no_progress_line(Instant::now()) {
+                    degenbot_core::op_info!(
+                        domain = aave,
+                        chain_id = engine.chain_id(),
+                        market_id = engine.market_id(),
+                        block = number,
+                        unfinalized_blocks = pressure.cap().unfinalized().unwrap_or(u64::MAX),
+                        projected_bytes = pressure.cap().projected().unwrap_or(u64::MAX),
+                        max_unfinalized_blocks = pressure.limits().max_unfinalized_blocks(),
+                        max_evidence_bytes = pressure.limits().max_evidence_bytes(),
+                        retained_rows = pressure.retained().rows(),
+                        retained_bytes = pressure.retained().bytes(),
+                        "aave continuous: candidate paused at an evidence cap"
+                    );
+                }
                 paused = true;
                 break;
             }
@@ -864,6 +879,74 @@ async fn drive_span(
     None
 }
 
+/// The interval between the status lines that report NO progress: a caught-up
+/// pass proves the loop is still live and a candidate paused at an evidence cap
+/// states what it waits on, and both would otherwise repeat on every poll.
+const NO_PROGRESS_STATUS_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Announce the run the follow loop is about to drive: the branch position every
+/// later status line advances from.
+fn announce_run(chain_id: i64, market_id: i64, from_block: u64) {
+    degenbot_core::op_info!(
+        domain = aave,
+        chain_id,
+        market_id,
+        from_block,
+        "aave continuous: following"
+    );
+}
+
+/// Announce one committed block: its applied deltas, the pre-commit verify
+/// gate's own numbers, and the checkpoint a cadence block captured beside it.
+fn announce_block(report: &ContinuousBlockReport) {
+    let progress = &report.progress;
+    let verify_ms = u64::try_from(progress.verify_time.as_millis()).unwrap_or(u64::MAX);
+    let touched_users = u64::try_from(progress.touched_user_addresses.len()).unwrap_or(u64::MAX);
+    degenbot_core::op_info!(
+        domain = aave,
+        chain_id = report.chain_id,
+        market_id = report.market_id,
+        block = report.block,
+        events_applied = report.events_applied(),
+        touched_users,
+        verify_ms,
+        "aave continuous: block committed"
+    );
+    if let Some(checkpoint) = report.checkpoint {
+        degenbot_core::op_info!(
+            domain = aave,
+            chain_id = report.chain_id,
+            market_id = report.market_id,
+            block = report.block,
+            checkpoint = CheckpointIdentity::height(checkpoint),
+            "aave continuous: checkpoint captured"
+        );
+    }
+}
+
+/// Announce a caught-up pass: the observed head against the branch the run holds
+/// and the finalized watermark that bounds it prove the loop is live with no
+/// block to process.
+fn announce_caught_up(
+    engine: &ContinuousBlockEngine<'_, '_>,
+    state: &mut LoopState,
+    head: u64,
+    finalized: u64,
+) {
+    if !state.admit_no_progress_line(Instant::now()) {
+        return;
+    }
+    degenbot_core::op_info!(
+        domain = aave,
+        chain_id = engine.chain_id(),
+        market_id = engine.market_id(),
+        branch = engine.branch().height(),
+        head,
+        finalized,
+        "aave continuous: caught up"
+    );
+}
+
 /// Feed one bounded-failure round and answer its outcome: a paused round waits
 /// the policy's retry delay and the pass retries, a terminal round has already
 /// recorded the run's outcome, and anything else keeps the loop going.
@@ -884,8 +967,15 @@ async fn strike_round(
         }
     };
     match outcome {
-        RoundOutcome::Paused { .. } => {
+        RoundOutcome::Paused { retry_delay_ms } => {
             state.strike_pause = true;
+            degenbot_core::op_info!(
+                domain = aave,
+                chain_id = engine.chain_id(),
+                market_id = engine.market_id(),
+                retry_delay_ms,
+                "aave continuous: round paused; retrying after the fixed delay"
+            );
             if wait_for(spec, spec.poll.retry_delay).await {
                 Ok(())
             } else {

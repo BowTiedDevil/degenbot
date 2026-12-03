@@ -903,7 +903,7 @@ fn assert_pinned_pool(verified: &[VerifiedPool], frame: &PinnedFrame) {
 }
 
 fn live_provider() -> alloy::providers::RootProvider {
-    let rpc_url = std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1").unwrap();
+    let rpc_url = std::env::var("DEGENBOT_RPC_CHAINID_1").unwrap();
     alloy::providers::ProviderBuilder::default().connect_http(rpc_url.parse().unwrap())
 }
 
@@ -1283,7 +1283,7 @@ async fn committed_v2_frame_carries_leg(
 /// block, and the newest-first window covers a node that cannot serve the
 /// committed frame.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_HTTP_CHAINID_1"]
+#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_CHAINID_1"]
 async fn live_v2_pair_swap_post_state_matches_the_node() {
     use alloy::eips::BlockNumberOrTag;
     use alloy::providers::Provider;
@@ -1349,7 +1349,7 @@ async fn live_v2_pair_swap_post_state_matches_the_node() {
 /// IN RANGE (no tick crossing) extracts slot0 (sqrtPriceX96 + tick) +
 /// liquidity (+ any touched tick words) matching the node's post-tx words.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_HTTP_CHAINID_1"]
+#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_CHAINID_1"]
 async fn live_v3_in_range_swap_post_state_matches_the_node() {
     v3_live_parity(false).await;
 }
@@ -1358,7 +1358,7 @@ async fn live_v3_in_range_swap_post_state_matches_the_node() {
 /// (indices recovered from keccak preimages via the spacing-aligned grid)
 /// match the node's post-tx `ticks(tick)` words exactly.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_HTTP_CHAINID_1"]
+#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_CHAINID_1"]
 async fn live_v3_tick_crossing_swap_touched_ticks_match_the_node() {
     v3_live_parity(true).await;
 }

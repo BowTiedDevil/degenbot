@@ -31,7 +31,7 @@
 //!   hook_slots_warm_the_second_quote -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! `DEGENBOT_RPC_HTTP_CHAINID_1` (or `TEST_ETHEREUM_HISTORY_NODE_URIS`)
+//! `DEGENBOT_RPC_CHAINID_1` (or `TEST_ETHEREUM_HISTORY_NODE_URIS`)
 //! selects the node; both anchors need archive state.
 
 #![expect(
@@ -98,7 +98,7 @@ const WETH: Address = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
 const DECIMALS_CALLDATA: [u8; 4] = [0x31, 0x3c, 0xe5, 0x67];
 
 fn rpc_url() -> String {
-    std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1")
+    std::env::var("DEGENBOT_RPC_CHAINID_1")
         .or_else(|_| {
             std::env::var("TEST_ETHEREUM_HISTORY_NODE_URIS").map(|uris| {
                 uris.split(',')
@@ -109,7 +109,7 @@ fn rpc_url() -> String {
             })
         })
         .expect(
-            "set DEGENBOT_RPC_HTTP_CHAINID_1 (or TEST_ETHEREUM_HISTORY_NODE_URIS) \
+            "set DEGENBOT_RPC_CHAINID_1 (or TEST_ETHEREUM_HISTORY_NODE_URIS) \
              to an archive mainnet endpoint",
         )
 }

@@ -230,7 +230,7 @@ class TestOverlayMerge:
     def test_config_file_overlay_is_read_from_the_selected_file(self, tmp_path) -> None:
         """The `[deployments] overlay` is read from the file `config_file_path()` selects.
 
-        A real operator file carries `[nodes]`, `[deployments]`, and
+        A real operator file carries `[nodes.endpoints]`, `[deployments]`, and
         `[failure_policy]`; the typed loader sanctions all three, and the
         deployment overlay is read from that same file (not a re-derived
         path) so both readers share one file.
@@ -258,8 +258,8 @@ class TestOverlayMerge:
 
         config_file = tmp_path / "config.toml"
         config_file.write_text(
-            "[nodes]\n"
-            'http = { 1 = "http://localhost:8545" }\n'
+            "[nodes.endpoints]\n"
+            '1 = ["http://localhost:8545"]\n'
             "\n[deployments]\n"
             f"overlay = {json.dumps(str(overlay_file))}\n"
             # A DECLARED bucket: this table is free-form to the typed loader,
@@ -359,7 +359,7 @@ class TestOverlayConfigFailsLoudly:
         """A config file without a ``[deployments]`` section returns shipped defaults."""
         config_file = tmp_path / "config.toml"
         config_file.write_text(
-            '[nodes]\nhttp = { 1 = "http://localhost:8545" }\n', encoding="utf-8"
+            '[nodes.endpoints]\n1 = ["http://localhost:8545"]\n', encoding="utf-8"
         )
         records = load_deployments(config_path=config_file)
         assert records == load_deployments(config_path=None)

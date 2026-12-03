@@ -3,7 +3,7 @@
 
 The oracle is dumped through the production position-query aggregates, which
 acquire one chain observation when they open, so regenerating needs the
-fixture chain's request endpoint configured (the ``DEGENBOT_RPC_HTTP_CHAINID_8453``
+fixture chain's request endpoint configured (the ``DEGENBOT_RPC_CHAINID_8453``
 environment name or the operator file's ``[nodes] http`` entry). The
 observation only stamps the read; no fixture value comes from the chain.
 """

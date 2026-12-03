@@ -7,7 +7,8 @@
 use std::collections::BTreeMap;
 
 use clap::Parser as _;
-use degenbot_cli::argv::{resolve_with_env, Cli};
+use degenbot_cli::argv::{console_surfaces, resolve_with_env, Cli};
+use degenbot_cli::progress::Surfaces;
 use degenbot_cli_core::{
     AaveCommand, CliError, Command, ConfigCommand, DatabaseCommand, ExchangeCommand, FleetCommand,
     PathCommand, PathDirection, PoolCommand, PoolFamily, PosturePatchEntry, PosturePatchValue,
@@ -452,6 +453,27 @@ fn aave_sync_round_trips() {
             verify_all: true,
             verify_all_interval: 7,
         })
+    );
+}
+
+#[test]
+fn aave_sync_silent_detaches_the_console_surfaces() {
+    assert_eq!(
+        console_surfaces(&parse(&["degenbot", "aave", "sync"])),
+        Surfaces::Status
+    );
+    assert_eq!(
+        console_surfaces(&parse(&["degenbot", "aave", "sync", "--silent"])),
+        Surfaces::Silent
+    );
+    assert_eq!(
+        console_surfaces(&parse(&["degenbot", "aave", "update"])),
+        Surfaces::Status,
+        "only the foreground follow loop declares the switch"
+    );
+    assert!(
+        Cli::try_parse_from(["degenbot", "aave", "update", "--silent"]).is_err(),
+        "the switch is `aave sync`'s own, never a global"
     );
 }
 

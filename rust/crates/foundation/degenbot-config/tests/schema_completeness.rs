@@ -18,8 +18,8 @@ mod support;
 /// Raw regex matches that are NOT real static keys:
 /// - `DEGENBOT_JAEGER_E` — the sweep regex stops at the digit of `DEGENBOT_JAEGER_E2E`.
 /// - `DEGENBOT_V` — the regex stops at the `3` of `DEGENBOT_V3_FIXTURE_*`.
-/// - `DEGENBOT_RPC_WS_CHAINID_` — trailing `_` of the DYNAMIC per-chain var
-///   `DEGENBOT_RPC_WS_CHAINID_<chain_id>` (documented next to `SCHEMA`).
+/// - `DEGENBOT_RPC_CHAINID_` — trailing `_` of the DYNAMIC per-chain var
+///   `DEGENBOT_RPC_CHAINID_<chain_id>` (documented next to `SCHEMA`).
 const SWEEP_ARTIFACTS: &[&str] = &[
     "DEGENBOT_JAEGER_E",
     // the sweep regex stops at the `2` of `DEGENBOT_EVM2_OPT_LEVEL`
@@ -126,6 +126,12 @@ const TEST_HARNESS_KEYS: &[&str] = &[
 /// migration doc, so none of them is a schema key and the parity sweep must not
 /// expect one.
 const RETIRED_KEYS: &[&str] = &[
+    // The transport-split endpoint families: one ordered list per chain
+    // replaced them, and the loader refuses any name under these prefixes
+    // (RETIRED_ENV_FAMILIES), so no schema key can exist for one.
+    "DEGENBOT_RPC_HTTP_CHAINID_",
+    "DEGENBOT_RPC_WS_CHAINID_",
+    "DEGENBOT_RPC_IPC_CHAINID_",
     "DEGENBOT_LPT_PARTITION",
     "DEGENBOT_SOLVE_EXECUTOR",
     "DEGENBOT_FLEET",

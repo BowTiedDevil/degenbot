@@ -3,7 +3,7 @@
 //!
 //! Run:
 //! ```text
-//! DEGENBOT_RPC_HTTP_CHAINID_1=... DEGENBOT_DB_PATH=~/.local/state/degenbot/db/degenbot.db \
+//! DEGENBOT_RPC_CHAINID_1=... DEGENBOT_DB_PATH=~/.local/state/degenbot/db/degenbot.db \
 //!   cargo test -p degenbot-submission --test admit_probe -- --ignored --nocapture
 //! ```
 #![expect(clippy::unwrap_used, clippy::expect_used, clippy::print_stdout)]
@@ -91,7 +91,7 @@ const MID1: Address = address!("f641eafb5bce9568c4ff1079c58f36a7e8a6cd8d");
 const MID2: Address = address!("c5a788f63e5d9cf2c324621eed51a98f85ae373b");
 
 fn live_provider() -> Arc<degenbot_rpc::provider::AlloyProvider> {
-    let rpc_url = std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1").unwrap();
+    let rpc_url = std::env::var("DEGENBOT_RPC_CHAINID_1").unwrap();
     let client = alloy::rpc::client::ClientBuilder::default().http(rpc_url.parse().unwrap());
     let inner = alloy::providers::ProviderBuilder::default().connect_client(client);
     Arc::new(degenbot_rpc::provider::AlloyProvider::from_provider(

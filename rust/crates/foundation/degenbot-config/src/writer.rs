@@ -29,7 +29,7 @@ pub enum WriteOutcome {
     Shadowed {
         /// The env var name holding the shadowing value. A `StrMap` entry's
         /// name is built from the key's family prefix plus the entry key
-        /// (`DEGENBOT_RPC_HTTP_CHAINID_1`), so it is owned rather than
+        /// (`DEGENBOT_RPC_CHAINID_1`), so it is owned rather than
         /// `'static`.
         env: String,
     },
@@ -126,7 +126,19 @@ pub fn write_entry_with_env(
 
     let segments: Vec<&str> = key.toml_path.split('.').collect();
     let table = navigate_path_mut(&mut document, &segments);
-    table.insert(entry, valued(key, raw_value));
+    if matches!(key.kind.base, BaseKind::StrList) {
+        let mut array = toml_edit::Array::new();
+        for value in raw_value
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            array.push(value);
+        }
+        table.insert(entry, toml_edit::value(array));
+    } else {
+        table.insert(entry, valued(key, raw_value));
+    }
     write_document(file, &document)?;
 
     let env_name = format!("{}{entry}", key.env);
@@ -172,11 +184,24 @@ fn validate_entries(
     key: &'static KeyDecl,
     entries: &BTreeMap<String, String>,
 ) -> Result<(), ConfigError> {
-    let raw = entries
-        .iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect::<Vec<String>>()
-        .join(",");
+    let raw = if matches!(key.kind.base, BaseKind::StrList) {
+        entries
+            .iter()
+            .flat_map(|(name, value)| {
+                value
+                    .split(',')
+                    .map(move |entry| format!("{name}={entry}"))
+                    .collect::<Vec<String>>()
+            })
+            .collect::<Vec<String>>()
+            .join(",")
+    } else {
+        entries
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<String>>()
+            .join(",")
+    };
     let mut candidate = BotConfig::default();
     candidate
         .assign(key.section, key.field, &raw)
@@ -191,7 +216,7 @@ fn read_entry_table(
     document: &DocumentMut,
     key: &'static KeyDecl,
 ) -> Result<BTreeMap<String, String>, ConfigError> {
-    if !matches!(key.kind.base, BaseKind::StrMap) {
+    if !matches!(key.kind.base, BaseKind::StrMap | BaseKind::StrList) {
         return Err(ConfigError::of(vec![format!(
             "{} is not an operator-keyed table key",
             key.toml_path
@@ -219,6 +244,26 @@ fn read_entry_table(
     };
     let mut entries = BTreeMap::new();
     for (name, value) in table.iter() {
+        if matches!(key.kind.base, BaseKind::StrList) {
+            let Some(list) = value.as_array() else {
+                return Err(ConfigError::of(vec![format!(
+                    "{}.{name} must be an array of endpoint strings",
+                    key.toml_path
+                )]));
+            };
+            let mut joined: Vec<String> = Vec::new();
+            for item in list {
+                let Some(text) = item.as_str() else {
+                    return Err(ConfigError::of(vec![format!(
+                        "{}.{name} must be an array of endpoint strings",
+                        key.toml_path
+                    )]));
+                };
+                joined.push(text.to_string());
+            }
+            entries.insert(name.to_string(), joined.join(","));
+            continue;
+        }
         let Some(text) = value.as_str() else {
             return Err(ConfigError::of(vec![format!(
                 "{}.{name} must be a string",

@@ -38,8 +38,7 @@ async fn live_raw_and_json_block_access_lists_of_one_hash_decode_to_identical_se
     use degenbot_rpc::provider::{AlloyProvider, BlockAccessListResponse};
     use std::sync::Arc;
 
-    let rpc_url =
-        std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1").expect("the fork lane sets the endpoint");
+    let rpc_url = std::env::var("DEGENBOT_RPC_CHAINID_1").expect("the fork lane sets the endpoint");
     let root = ProviderBuilder::default().connect_http(rpc_url.parse().expect("the endpoint URL"));
     let provider = AlloyProvider::from_provider(Arc::new(root));
 

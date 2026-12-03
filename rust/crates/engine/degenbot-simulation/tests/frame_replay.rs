@@ -1037,7 +1037,7 @@ fn committed_router_fixture_is_pinned() {
 /// Live wiring: `scratch_evm()` over a real forked node stacks + replays a
 /// plain (21000-gas) transfer twice; the second replay is warm (0 reads).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_HTTP_CHAINID_1"]
+#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_CHAINID_1"]
 async fn live_scratch_evm_replays_a_plain_transfer_and_warms() {
     use std::sync::Arc;
 
@@ -1045,7 +1045,7 @@ async fn live_scratch_evm_replays_a_plain_transfer_and_warms() {
     use alloy::providers::{Provider, ProviderBuilder};
     use degenbot_simulation::{Evm2BlockSimHandle as BlockSimHandle, SimulationOverrideParams};
 
-    let rpc_url = std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1").unwrap();
+    let rpc_url = std::env::var("DEGENBOT_RPC_CHAINID_1").unwrap();
     let provider: alloy::providers::RootProvider =
         ProviderBuilder::default().connect_http(rpc_url.parse().unwrap());
     let alloy_provider =
@@ -1113,7 +1113,7 @@ async fn live_scratch_evm_replays_a_plain_transfer_and_warms() {
 /// every touched account at the fixture block (the chain post-state for that
 /// pair) — plus the warm-RPC-count criterion over the pre-touched set.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_HTTP_CHAINID_1"]
+#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_CHAINID_1"]
 #[expect(clippy::too_many_lines)]
 async fn live_v2_router_swap_replay_matches_chain_post_state() {
     use std::sync::Arc;
@@ -1123,7 +1123,7 @@ async fn live_v2_router_swap_replay_matches_chain_post_state() {
     use alloy::providers::{Provider, ProviderBuilder};
     use degenbot_simulation::{Evm2BlockSimHandle as BlockSimHandle, SimulationOverrideParams};
 
-    let rpc_url = std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1").unwrap();
+    let rpc_url = std::env::var("DEGENBOT_RPC_CHAINID_1").unwrap();
     let provider: alloy::providers::RootProvider =
         ProviderBuilder::default().connect_http(rpc_url.parse().unwrap());
     let alloy_provider =

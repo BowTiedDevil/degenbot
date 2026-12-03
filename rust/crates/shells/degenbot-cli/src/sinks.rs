@@ -15,7 +15,9 @@
 //!    [`resolve_filters`](degenbot_core::telemetry::resolve_filters) with the
 //!    standalone-Rust wiring default (`warn`; an explicit `RUST_LOG` wins
 //!    verbatim on this sink too), plus the [`progress`](crate::progress) bar
-//!    layer (ADR-051 D9).
+//!    layer (ADR-051 D9). The bar layer self-filters and owns the command's own
+//!    status surfaces; an invocation that declared `--silent` boots with none of
+//!    them ([`Surfaces::Silent`](crate::progress::Surfaces)).
 //! 3. **The shared ADR-043 contracts**: `warn_retired_env_names`,
 //!    `install_panic_hook`. The worker-census boot table is NOT dumped here —
 //!    it belongs to the drivers' boot prelude, not a one-shot command.
@@ -31,7 +33,7 @@ use degenbot_core::telemetry::{resolve_filters, CONSOLE_WIRING_DEFAULT_RUST};
 use tracing_subscriber::layer::{Layer as _, SubscriberExt as _};
 use tracing_subscriber::EnvFilter;
 
-use crate::progress::{Layer as ProgressLayer, Painter};
+use crate::progress::{Layer as ProgressLayer, Painter, Surfaces};
 
 /// The process-lifetime telemetry handles. Dropping it clears the progress bar,
 /// then writes the profiling report when one is armed.
@@ -65,7 +67,7 @@ impl Drop for TelemetryBoot {
 /// The refusal message when the typed configuration is invalid - the process
 /// cannot honor a policy it does not have, so the boot is refused exactly as
 /// the Python module init refuses it.
-pub fn boot() -> Result<TelemetryBoot, String> {
+pub fn boot(surfaces: Surfaces) -> Result<TelemetryBoot, String> {
     // Step 1: the typed config; the loader is the env-reading site for the
     // typed config (the filter resolution below reads `RUST_LOG`).
     match degenbot_config::BotConfigLoader::new()
@@ -83,7 +85,10 @@ pub fn boot() -> Result<TelemetryBoot, String> {
     // telemetry surface; the Python driver resolves its own console filter
     // in driver_boot() with its own default.
     let plan = resolve_filters(CONSOLE_WIRING_DEFAULT_RUST);
-    let painter = Arc::new(Painter::console());
+    let painter = Arc::new(match surfaces {
+        Surfaces::Status => Painter::console(),
+        Surfaces::Silent => Painter::silent(),
+    });
     let console_filter = EnvFilter::new(&plan.console);
     let subscriber = tracing_subscriber::registry()
         .with(
@@ -93,9 +98,9 @@ pub fn boot() -> Result<TelemetryBoot, String> {
                 .with_filter(console_filter),
         )
         // No console filter on the progress layer: it self-filters by target
-        // and level (the two chunk-committed targets at INFO), so the bar and
-        // the redirected-stdout record observe chunks regardless of how quiet
-        // the log sink's default is.
+        // and level (the two chunk-committed targets at INFO), so the bar, the
+        // redirected-stdout record, and the continuous status lines observe the
+        // run regardless of how quiet the log sink's default is.
         .with(ProgressLayer::new(Arc::clone(&painter)));
     let installed = tracing::subscriber::set_global_default(subscriber).is_ok();
 

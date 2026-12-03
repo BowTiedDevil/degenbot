@@ -88,7 +88,7 @@
 //!
 //! Each test is its own census over the shared fixture (they carry no state
 //! between them), so a partial run is a partial report, never a wrong one.
-//! `DEGENBOT_RPC_HTTP_CHAINID_1` (or `TEST_ETHEREUM_HISTORY_NODE_URIS`)
+//! `DEGENBOT_RPC_CHAINID_1` (or `TEST_ETHEREUM_HISTORY_NODE_URIS`)
 //! selects the node; the anchors need archive state.
 
 #![expect(
@@ -805,7 +805,7 @@ fn fee_scales(view: &Slot0View, liquidity: U256, zero_for_one: bool) -> Vec<U256
 }
 
 fn rpc_url() -> String {
-    std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1")
+    std::env::var("DEGENBOT_RPC_CHAINID_1")
         .or_else(|_| {
             std::env::var("TEST_ETHEREUM_HISTORY_NODE_URIS").map(|uris| {
                 uris.split(',')
@@ -816,7 +816,7 @@ fn rpc_url() -> String {
             })
         })
         .expect(
-            "set DEGENBOT_RPC_HTTP_CHAINID_1 (or TEST_ETHEREUM_HISTORY_NODE_URIS) \
+            "set DEGENBOT_RPC_CHAINID_1 (or TEST_ETHEREUM_HISTORY_NODE_URIS) \
              to an archive mainnet endpoint",
         )
 }

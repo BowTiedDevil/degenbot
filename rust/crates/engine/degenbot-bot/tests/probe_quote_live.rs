@@ -52,7 +52,7 @@
 //! rather than a second hand-copied constant.
 //!
 //! ```sh
-//! DEGENBOT_RPC_HTTP_CHAINID_1=<archive endpoint> cargo nextest run \
+//! DEGENBOT_RPC_CHAINID_1=<archive endpoint> cargo nextest run \
 //!   -p degenbot-bot -E 'test(live_hooked_v4_quote)' --run-ignored only --nocapture
 //! ```
 
@@ -86,7 +86,7 @@ const POOL_MANAGER: Address = address!("0x000000000004444c5dc75cB358380D2e3dE08A
 /// The chain-1 endpoint family every Rust live leg in this tree dials:
 /// `just test-fork` exports the declared `TEST_ETHEREUM_HISTORY_NODE_URIS` under
 /// this name, so this proof and the pytest fork legs hit ONE node.
-const LIVE_RPC_ENV: &str = "DEGENBOT_RPC_HTTP_CHAINID_1";
+const LIVE_RPC_ENV: &str = "DEGENBOT_RPC_CHAINID_1";
 
 /// The archived block the live proof prices at — the anchor the committed
 /// hooked-V4 parity census (`degenbot-simulation`'s
@@ -517,7 +517,7 @@ async fn assert_direction_parity(
 /// INDEPENDENT canonical-quoter `eth_call` at the same block, in BOTH
 /// directions.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "live network: needs a chain-1 archive RPC behind DEGENBOT_RPC_HTTP_CHAINID_1"]
+#[ignore = "live network: needs a chain-1 archive RPC behind DEGENBOT_RPC_CHAINID_1"]
 async fn live_hooked_v4_quote_matches_the_canonical_quoter_both_directions() {
     let rpc_url = std::env::var(LIVE_RPC_ENV).unwrap_or_else(|_| {
         panic!("{LIVE_RPC_ENV} must name a chain-1 archive endpoint (just test-fork exports it)")

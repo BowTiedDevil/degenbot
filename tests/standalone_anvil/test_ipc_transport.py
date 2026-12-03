@@ -122,13 +122,22 @@ def _resolve_from_operator_file(tmp_path: Path, body: str, *ops: list[Any]) -> l
 
 
 def _nodes_file(*, http: dict[int, str] | None = None, ipc: dict[int, str] | None = None) -> str:
-    """Render an operator file carrying the declared ``[nodes.*]`` tables."""
-    lines: list[str] = []
-    for table, entries in (("http", http), ("ipc", ipc)):
-        if not entries:
-            continue
-        lines.append(f"[nodes.{table}]")
-        lines.extend(f"{chain_id} = {json.dumps(uri)}" for chain_id, uri in entries.items())
+    """Render an operator file carrying the declared ``[nodes.endpoints]`` lists.
+
+    Each entry is one chain's ORDERED list; the caller's dicts are merged so a
+    chain may name an http endpoint and a socket in the order given.
+    """
+    lists: dict[int, list[str]] = {}
+    for entries in (http, ipc):
+        for chain_id, uri in (entries or {}).items():
+            lists.setdefault(chain_id, []).append(uri)
+    if not lists:
+        return ""
+    lines = ["[nodes.endpoints]"]
+    lines.extend(
+        f"{chain_id} = [{', '.join(json.dumps(uri) for uri in uris)}]"
+        for chain_id, uris in lists.items()
+    )
     return "\n".join(lines) + "\n"
 
 

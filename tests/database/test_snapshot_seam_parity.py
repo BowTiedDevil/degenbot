@@ -46,7 +46,7 @@ def _expected() -> dict:
 
 
 def _rpc_env(node: FakeHeadNode) -> dict[str, str]:
-    return {f"DEGENBOT_RPC_HTTP_CHAINID_{node.chain_id}": node.url}
+    return {f"DEGENBOT_RPC_CHAINID_{node.chain_id}": node.url}
 
 
 @pytest.fixture

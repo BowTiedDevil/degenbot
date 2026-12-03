@@ -1,4 +1,4 @@
-//! Parity: the `nodes.ipc` values the config validator admits are a subset
+//! Parity: the IPC-shaped values the config validator admits are a subset
 //! of the forms the transport classifies as IPC. A form the validator admits
 //! but `is_ipc_path` rejects falls through to the URL parser and silently
 //! routes to a nonexistent IPC file, so the two predicates must not drift.
@@ -7,10 +7,13 @@ use std::collections::BTreeMap;
 
 use degenbot_config::BotConfig;
 
-/// Whether `BotConfig::validate` accepts `value` as a `nodes.ipc` entry.
+/// Whether `BotConfig::validate` accepts `value` as an endpoint-list entry.
 fn config_accepts_ipc(value: &str) -> bool {
     let mut config = BotConfig::default();
-    config.nodes.ipc = Some(BTreeMap::from([(String::from("1"), value.to_string())]));
+    config.nodes.endpoints = Some(BTreeMap::from([(
+        String::from("1"),
+        vec![value.to_string()],
+    )]));
     config.validate().is_ok()
 }
 
@@ -20,20 +23,28 @@ fn config_ipc_vocabulary_is_a_subset_of_the_transport_predicate() {
         "ipc:///tmp/anvil.ipc",
         "/tmp/anvil.ipc",
         "\\\\.\\pipe\\geth.ipc",
+    ] {
+        assert!(
+            config_accepts_ipc(value),
+            "the config validator must admit the IPC form {value:?}"
+        );
+        assert!(
+            degenbot_rpc::provider::is_ipc_path(value),
+            "the config validator admits {value:?}, but the transport does not classify it IPC"
+        );
+    }
+    for value in [
         "~/node.ipc",
         "./node.ipc",
         "../node.ipc",
         "C:\\node.ipc",
         "C:/node.ipc",
-        "http://127.0.0.1:8545",
         "localhost:8545",
     ] {
-        if config_accepts_ipc(value) {
-            assert!(
-                degenbot_rpc::provider::is_ipc_path(value),
-                "the config validator admits {value:?} for nodes.ipc, but the transport does not classify it IPC; every accepted form must be one the transport dials"
-            );
-        }
+        assert!(
+            !config_accepts_ipc(value),
+            "the config validator must refuse {value:?}: no transport dials that shape"
+        );
     }
 }
 

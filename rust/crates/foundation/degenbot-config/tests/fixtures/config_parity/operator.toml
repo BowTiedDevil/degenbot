@@ -24,7 +24,9 @@
 [session]
 chain_id = 201
 
-[nodes]
-http = { 101 = "http://file-101.example:8545", 103 = "http://file-103.example:8545", 105 = "http://file-105.example:8545" }
-ws = { 104 = "ws://file-104.example:8546" }
-ipc = { 102 = "/tmp/file-102.ipc", 105 = "/tmp/file-105.ipc" }
+[nodes.endpoints]
+101 = ["http://file-101.example:8545"]
+103 = ["http://file-103.example:8545"]
+104 = ["ws://file-104.example:8546"]
+105 = ["/tmp/file-105.ipc", "http://file-105.example:8545"]
+102 = ["/tmp/file-102.ipc"]

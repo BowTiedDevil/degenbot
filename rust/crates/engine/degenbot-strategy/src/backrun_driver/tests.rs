@@ -988,28 +988,27 @@ const SESSION_8453_FILE: &str = concat!(
     "[session]\n",
     "chain_id = 8453\n",
     "\n",
-    "[nodes]\n",
-    "http = { 1 = \"http://127.0.0.1:1\", 8453 = \"http://127.0.0.1:8453\" }\n",
-    "ws = { 1 = \"ws://127.0.0.1:1\", 8453 = \"ws://127.0.0.1:8453\" }\n",
+    "[nodes.endpoints]\n",
+    "1 = [\"ws://127.0.0.1:1\", \"http://127.0.0.1:1\"]\n",
+    "8453 = [\"ws://127.0.0.1:8453\", \"http://127.0.0.1:8453\"]\n",
 );
 
-/// The same endpoint tables with no named chain: endpoints without a chain are
-/// unselectable, because the tables are keyed by chain id.
+/// The same lists with no named chain: endpoints without a chain are
+/// unselectable, because each list is keyed by chain id.
 const NO_CHAIN_FILE: &str = concat!(
-    "[nodes]\n",
-    "http = { 1 = \"http://127.0.0.1:1\", 8453 = \"http://127.0.0.1:8453\" }\n",
-    "ws = { 1 = \"ws://127.0.0.1:1\", 8453 = \"ws://127.0.0.1:8453\" }\n",
+    "[nodes.endpoints]\n",
+    "1 = [\"ws://127.0.0.1:1\", \"http://127.0.0.1:1\"]\n",
+    "8453 = [\"ws://127.0.0.1:8453\", \"http://127.0.0.1:8453\"]\n",
 );
 
-/// The chain-1-only endpoint table: a host whose operator file still names
-/// mainnet while its database was built for another chain.
+/// The chain-1-only list: a host whose operator file still names mainnet
+/// while its database was built for another chain.
 const CHAIN_1_ENDPOINTS_FILE: &str = concat!(
     "[session]\n",
     "chain_id = 8453\n",
     "\n",
-    "[nodes]\n",
-    "http = { 1 = \"http://127.0.0.1:1\" }\n",
-    "ws = { 1 = \"ws://127.0.0.1:1\" }\n",
+    "[nodes.endpoints]\n",
+    "1 = [\"ws://127.0.0.1:1\", \"http://127.0.0.1:1\"]\n",
 );
 
 /// The operator file loaded over no environment, so a test reads exactly the
@@ -1494,7 +1493,7 @@ fn eth_call_many_probe() -> serde_json::Value {
 /// built.
 async fn join_and_sim_over(dir: &std::path::Path, endpoint: &str) -> (u64, serde_json::Value) {
     let body =
-        format!("[session]\nchain_id = 31337\n\n[nodes]\nipc = {{ 31337 = \"{endpoint}\" }}\n");
+        format!("[session]\nchain_id = 31337\n\n[nodes.endpoints]\n31337 = [\"{endpoint}\"]\n");
     let loaded = layers_from(dir, &body);
 
     let join =
@@ -1593,14 +1592,14 @@ async fn the_boot_dials_exactly_the_endpoint_the_request_scope_chose() {
     assert_eq!(join.rpc_url, "ws://127.0.0.1:8453");
 }
 
-/// A file whose only entry for the session chain is the http table. A request
-/// consumer can use it; a feed cannot.
+/// A file whose only entry for the session chain is an HTTP endpoint. A
+/// request consumer can use it; a feed cannot.
 const HTTP_ONLY_FEED_FILE: &str = concat!(
     "[session]\n",
     "chain_id = 8453\n",
     "\n",
-    "[nodes]\n",
-    "http = { 8453 = \"http://127.0.0.1:8453\" }\n",
+    "[nodes.endpoints]\n",
+    "8453 = [\"http://127.0.0.1:8453\"]\n",
 );
 
 /// The head feed reads the SUBSCRIPTION scope, and the operator's http entry
@@ -1653,7 +1652,7 @@ async fn an_undialable_join_endpoint_is_a_typed_refusal() {
     let dir = tempfile::tempdir().expect("temp dir");
     let endpoint = dir.path().join("node.ipc");
     let body = format!(
-        "[session]\nchain_id = 31337\n\n[nodes]\nipc = {{ 31337 = \"{}\" }}\n",
+        "[session]\nchain_id = 31337\n\n[nodes.endpoints]\n31337 = [\"{}\"]\n",
         endpoint.display()
     );
     let loaded = layers_from(dir.path(), &body);

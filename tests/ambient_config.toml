@@ -21,9 +21,9 @@
 # The chain id is pinned here rather than left to DEGENBOT_DEFAULT_CHAIN_ID:
 # a developer's devcontainer exports that env name (one machine resolves, CI
 # refuses), and the resolver is fail-loud when no layer names a chain. The
-# value must match the chain the [nodes] tables below are keyed to.
+# value must match the chain the [nodes.endpoints] table below is keyed to.
 #
-# The [nodes] table is the file layer end-to-end: a fresh interpreter with
+# The [nodes.endpoints] table is the file layer end-to-end: a fresh interpreter with
 # every DEGENBOT_* name cleared resolves chain 1's request and subscription
 # endpoints from this file (tests/test_config_parity.py::TestAmbientSuiteConfig).
 
@@ -34,6 +34,5 @@ endpoints = "ws://127.0.0.1:9"
 [session]
 chain_id = 1
 
-[nodes]
-http = { 1 = "http://ambient-file.example:8545" }
-ws = { 1 = "ws://ambient-file.example:8546" }
+[nodes.endpoints]
+1 = ["http://ambient-file.example:8545", "ws://ambient-file.example:8546"]

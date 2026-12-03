@@ -32,7 +32,7 @@ The declared value set is the supervisor vocabulary [ADR-112](ADR-112-updater-aw
 > paragraph describes stands on its own terms, and [ADR-062](ADR-062-one-operator-file-four-layers.md)
 > later made the operator file the third resolution layer.
 
-**D9 — Progress renders at the façade.** `indicatif` paints on a TTY; the existing throttled `op_info!` lines (Q5IKHX) remain the non-TTY surface. Cores' `ProgressSink` shape is untouched.
+**D9 — Progress renders at the façade.** `indicatif` paints on a TTY; the existing throttled `op_info!` lines (Q5IKHX) remain the non-TTY surface. Cores' `ProgressSink` shape is untouched. A run with no bounded range to paint has no percentage either, so the foreground follow loop (`aave sync`) renders one status line per `degenbot::aave` INFO event on stderr instead — the run's opening position, each committed block with the pre-commit verify gate's numbers, each captured checkpoint, each branch recovery and evidence reap, and a caught-up heartbeat while the chain serves no block. `--silent` is that command's own argv-only switch, read by the façade before the command model: it detaches every console surface the run declared (the status lines and the catch-up bar) and leaves the report and the log records untouched.
 
 **D10 — Gates.** A no-Python CI job builds the binary and runs the smoke set (database inspect/backup/compact/heal, exchange activate idempotence, updater progress) against the frozen `parity.db` fixture with a seeded-divergence oracle, `boot_gate.rs`-style. `rust-settlement-bot-parity.md` rows 1/3/4 reclassify DRIVER-POLICY → REACHABLE with evidence links.
 

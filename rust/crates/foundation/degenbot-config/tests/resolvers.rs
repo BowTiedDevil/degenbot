@@ -10,10 +10,9 @@ use std::path::PathBuf;
 use std::str::FromStr as _;
 
 use degenbot_config::{
-    expand_state_path_with, node_http_env_name, node_ipc_env_name, node_ws_env_name,
-    resolve_chain_id, resolve_database_path, resolve_database_path_with, resolve_node_uri,
-    BotConfig, BotConfigLoader, ConfigError, LoadedConfig, MapEnv, NodeOverrides, NodeScope,
-    Source, DB_PATH_ENV, DEFAULT_CHAIN_ID_ENV, XDG_STATE_HOME_ENV,
+    expand_state_path_with, resolve_chain_id, resolve_database_path, resolve_database_path_with,
+    resolve_node_uri, BotConfig, BotConfigLoader, ConfigError, LoadedConfig, MapEnv, NodeOverrides,
+    NodeScope, Source, DB_PATH_ENV, DEFAULT_CHAIN_ID_ENV, XDG_STATE_HOME_ENV,
 };
 
 const HOME: &str = "/home/tester";
@@ -292,13 +291,6 @@ fn chain_id_unresolved_and_invalid_name_their_layers() {
     );
 }
 
-#[test]
-fn per_chain_env_names_embed_the_chain_id() {
-    assert_eq!(node_http_env_name(8453), "DEGENBOT_RPC_HTTP_CHAINID_8453");
-    assert_eq!(node_ws_env_name(8453), "DEGENBOT_RPC_WS_CHAINID_8453");
-    assert_eq!(node_ipc_env_name(8453), "DEGENBOT_RPC_IPC_CHAINID_8453");
-}
-
 /// An empty layer value is "this layer supplied nothing": a blank export and a
 /// blank explicit value both leave the file entry standing, and a
 /// blank-LOOKING export is refused by the load rather than becoming a
@@ -306,14 +298,14 @@ fn per_chain_env_names_embed_the_chain_id() {
 #[test]
 fn an_empty_node_layer_is_absent_not_a_value() {
     let empty_export = loaded(
-        Some("[nodes]\nhttp = { 1 = \"https://file.example/rpc\" }\n"),
-        &[("DEGENBOT_RPC_HTTP_CHAINID_1", "")],
+        Some("[nodes.endpoints]\n1 = [\"https://file.example/rpc\"]\n"),
+        &[("DEGENBOT_RPC_CHAINID_1", "")],
     );
     let resolved = must_ok(resolve_node_uri(
         &empty_export,
         1,
         NodeScope::Request,
-        &NodeOverrides::new().with_http(""),
+        &NodeOverrides::new(),
     ));
     assert_eq!(
         (resolved.value.as_str(), resolved.source),
@@ -321,11 +313,10 @@ fn an_empty_node_layer_is_absent_not_a_value() {
         "blank layers never win the cascade slot"
     );
 
-    let blank = must_fail_to_load(None, &[("DEGENBOT_RPC_WS_CHAINID_1", " ")]);
-    let text = blank.problems.join("\n");
+    let blank = must_ok(load(None, &[("DEGENBOT_RPC_CHAINID_1", " ")]));
     assert!(
-        text.contains("nodes.ws") && text.contains("chain 1"),
-        "a blank-looking export is refused, naming the table and the chain: {text}"
+        blank.config.nodes.endpoints.is_none(),
+        "a blank-looking export supplies nothing, so no chain is invented"
     );
 }
 

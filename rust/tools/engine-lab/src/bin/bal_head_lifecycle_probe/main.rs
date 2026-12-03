@@ -241,12 +241,12 @@ fn first_endpoint(uris: &str) -> String {
 }
 
 fn rpc_url() -> Result<String, String> {
-    std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1")
+    std::env::var("DEGENBOT_RPC_CHAINID_1")
         .or_else(|_| {
             std::env::var("TEST_ETHEREUM_HISTORY_NODE_URIS").map(|uris| first_endpoint(&uris))
         })
         .map_err(|_| {
-            "set DEGENBOT_RPC_HTTP_CHAINID_1 (or TEST_ETHEREUM_HISTORY_NODE_URIS) \
+            "set DEGENBOT_RPC_CHAINID_1 (or TEST_ETHEREUM_HISTORY_NODE_URIS) \
              to an archive mainnet endpoint"
                 .to_string()
         })

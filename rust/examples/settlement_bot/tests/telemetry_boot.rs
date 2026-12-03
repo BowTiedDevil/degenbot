@@ -70,8 +70,8 @@ fn base_command(fixture: &StagedFixture) -> Command {
     command.env("PATH", std::env::var("PATH").unwrap_or_default());
     command.env("DEGENBOT_FIXTURE_DB", &fixture.path);
     // The copy is this boot's alone, so the shared fixture stays frozen.
-    command.env("DEGENBOT_RPC_HTTP_CHAINID_1", "http://127.0.0.1:1");
-    command.env("DEGENBOT_RPC_WS_CHAINID_1", "ws://127.0.0.1:1");
+    command.env("DEGENBOT_RPC_CHAINID_1", "http://127.0.0.1:1");
+    command.env("DEGENBOT_RPC_CHAINID_1", "ws://127.0.0.1:1");
     command.env("DEGENBOT_DISCOVERY_CHAIN_ID", "8453");
     command.env("DEGENBOT_METRICS_ADDR", "127.0.0.1:0");
     // Same facet discipline as boot_gate.rs: the hermetic boot has no config

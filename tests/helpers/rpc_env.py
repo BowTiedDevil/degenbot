@@ -39,8 +39,8 @@ if TYPE_CHECKING:
 #: The chain-1 loopback endpoints. Request scope prefers a WS endpoint over an
 #: HTTP one, so the WS twin is what the request-scope resolution observes.
 _LOOPBACK_ENV: dict[str, str] = {
-    "DEGENBOT_RPC_HTTP_CHAINID_1": "http://localhost:8545",
-    "DEGENBOT_RPC_WS_CHAINID_1": "ws://localhost:8546",
+    "DEGENBOT_RPC_CHAINID_1": "http://localhost:8545",
+    "DEGENBOT_RPC_CHAINID_1": "ws://localhost:8546",
 }
 
 

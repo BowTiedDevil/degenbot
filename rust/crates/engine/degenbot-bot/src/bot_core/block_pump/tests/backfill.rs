@@ -430,9 +430,9 @@ async fn auto_backfill_skipped_when_s_ge_w_in_resume() {
 /// `cargo test -p degenbot-bot --manifest-path rust/Cargo.toml \
 ///   -- --ignored --nocapture ws_getlogs_large_filter_diagnostic`
 ///
-/// Requires `DEGENBOT_RPC_WS_CHAINID_1` (a mainnet WS endpoint).
+/// Requires `DEGENBOT_RPC_CHAINID_1` (a mainnet WS endpoint).
 #[tokio::test]
-#[ignore = "requires a live mainnet WS endpoint (DEGENBOT_RPC_WS_CHAINID_1)"]
+#[ignore = "requires a live mainnet WS endpoint (DEGENBOT_RPC_CHAINID_1)"]
 #[expect(clippy::too_many_lines)]
 async fn ws_getlogs_large_filter_diagnostic() {
     use alloy::network::Ethereum;
@@ -442,8 +442,8 @@ async fn ws_getlogs_large_filter_diagnostic() {
     use tracing_subscriber::util::SubscriberInitExt;
     type Erased = std::sync::Arc<dyn Provider<Ethereum>>;
 
-    let Ok(ws_url) = std::env::var("DEGENBOT_RPC_WS_CHAINID_1") else {
-        eprintln!("skip: DEGENBOT_RPC_WS_CHAINID_1 not set");
+    let Ok(ws_url) = std::env::var("DEGENBOT_RPC_CHAINID_1") else {
+        eprintln!("skip: DEGENBOT_RPC_CHAINID_1 not set");
         return;
     };
 

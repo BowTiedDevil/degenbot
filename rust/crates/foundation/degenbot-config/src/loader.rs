@@ -134,6 +134,26 @@ pub(crate) const RETIRED_LAYOUT_ITEMS: &[(&str, &str)] = &[
 /// session whose operator believed it had switched behaviour. Each entry names
 /// what the setting became. Presence alone is the trigger, so a blank export is
 /// the same refusal, and the list is CLOSED: an unknown name is not an error.
+/// Retired env FAMILIES: a prefix whose per-chain names went with the tables
+/// they overrode. A closed name list cannot express these — the prefix is
+/// fixed and the suffix is operator data — so any name under one is refused,
+/// for the same reason: an export the schema no longer reads would otherwise
+/// be a silent no-op on a session whose operator believed otherwise.
+pub(crate) const RETIRED_ENV_FAMILIES: &[(&str, &str)] = &[
+    (
+        "DEGENBOT_RPC_HTTP_CHAINID_",
+        "nodes.http is retired: one chain has one ordered nodes.endpoints list, exported as DEGENBOT_RPC_CHAINID_<chain_id>",
+    ),
+    (
+        "DEGENBOT_RPC_WS_CHAINID_",
+        "nodes.ws is retired: one chain has one ordered nodes.endpoints list, exported as DEGENBOT_RPC_CHAINID_<chain_id>",
+    ),
+    (
+        "DEGENBOT_RPC_IPC_CHAINID_",
+        "nodes.ipc is retired: one chain has one ordered nodes.endpoints list, exported as DEGENBOT_RPC_CHAINID_<chain_id>",
+    ),
+];
+
 pub(crate) const RETIRED_ENV_NAMES: &[(&str, &str)] = &[
     (
         "DEGENBOT_ERC6909_PROFIT",
@@ -658,6 +678,14 @@ impl LoadState {
                 ));
             }
         }
+        for (prefix, replacement) in RETIRED_ENV_FAMILIES {
+            if let Some(name) = env.names_with_prefix(prefix).into_iter().next() {
+                self.problems.push(format!(
+                    "retired environment variable {name}: {replacement}; \
+                     see {MIGRATION_DOC}"
+                ));
+            }
+        }
         for key in SCHEMA {
             // A family-shaped key is one env name PER entry, so it is read by
             // enumeration rather than by a lookup.
@@ -759,6 +787,9 @@ impl LoadState {
                 .filter(|entry| !entry.is_empty())
                 .map(str::to_string)
                 .collect();
+            if entries.is_empty() {
+                continue;
+            }
             merged.insert(chain.to_string(), entries);
             supplied.push(chain.to_string());
         }

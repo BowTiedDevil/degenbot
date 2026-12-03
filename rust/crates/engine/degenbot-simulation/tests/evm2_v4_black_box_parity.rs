@@ -44,7 +44,7 @@
 //!   parity_census_black_box_v4_legs -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! `DEGENBOT_RPC_HTTP_CHAINID_1` (or `TEST_ETHEREUM_HISTORY_NODE_URIS`)
+//! `DEGENBOT_RPC_CHAINID_1` (or `TEST_ETHEREUM_HISTORY_NODE_URIS`)
 //! selects the node; the anchor needs archive state.
 
 #![expect(
@@ -147,7 +147,7 @@ fn amount_ladder(decimals: u32) -> Vec<U256> {
 }
 
 fn rpc_url() -> String {
-    std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1")
+    std::env::var("DEGENBOT_RPC_CHAINID_1")
         .or_else(|_| {
             std::env::var("TEST_ETHEREUM_HISTORY_NODE_URIS").map(|uris| {
                 uris.split(',')
@@ -158,7 +158,7 @@ fn rpc_url() -> String {
             })
         })
         .expect(
-            "set DEGENBOT_RPC_HTTP_CHAINID_1 (or TEST_ETHEREUM_HISTORY_NODE_URIS) \
+            "set DEGENBOT_RPC_CHAINID_1 (or TEST_ETHEREUM_HISTORY_NODE_URIS) \
              to an archive mainnet endpoint",
         )
 }

@@ -578,7 +578,7 @@ test-rust-binding-no-default: check-toolchain
 #     its own owning lane, `just verify-deployments`);
 #   - the Rust live evm2 fork-truth legs: the `#[ignore]`d `live_*` tests in
 #     degenbot-simulation, gated on the chain-1 endpoint env family
-#     `DEGENBOT_RPC_HTTP_CHAINID_1` (exported here from the probe target).
+#     `DEGENBOT_RPC_CHAINID_1` (exported here from the probe target).
 # Fails CLOSED unless the machine DECLARES an endpoint (process env or the
 # gitignored tests.env, resolved through tests/conftest.py: env > tests.env >
 # table default — the same layers the pytest legs dial, so the probe can never
@@ -618,7 +618,7 @@ test-fork: dev
     rust_rc=0
     # The live_ fork-truth legs run on the engine (ADR-089: post-cutover
     # the evm2 engine is unconditional — no feature flag to carry).
-    DEGENBOT_RPC_HTTP_CHAINID_1="$rpc_uri" cargo nextest run --locked --manifest-path rust/Cargo.toml \
+    DEGENBOT_RPC_CHAINID_1="$rpc_uri" cargo nextest run --locked --manifest-path rust/Cargo.toml \
         -p degenbot-simulation -E 'test(live_)' --run-ignored only --no-fail-fast || rust_rc=$?
     echo
     # Both legs always run: a failing first leg must not starve the lane of
@@ -778,7 +778,7 @@ bal-real-coverage-capture *ARGS:
         echo "ERROR: no RPC declared — set TEST_ETHEREUM_HISTORY_NODE_URIS (process env or tests.env) to a reachable archive endpoint" >&2
         exit 1
     fi
-    cd rust && DEGENBOT_RPC_HTTP_CHAINID_1="$rpc_uri" BAL_WALL_FIXTURE_CAPTURE=1 cargo run --locked --release -p degenbot-engine-lab --bin bal_wall_ceiling_probe -- {{ ARGS }}
+    cd rust && DEGENBOT_RPC_CHAINID_1="$rpc_uri" BAL_WALL_FIXTURE_CAPTURE=1 cargo run --locked --release -p degenbot-engine-lab --bin bal_wall_ceiling_probe -- {{ ARGS }}
 
 
 # The parent-linked BAL carry-forward live probe: EVERY canonical block of the
@@ -798,7 +798,7 @@ bal-carry-probe *ARGS:
         echo "ERROR: no RPC declared — set TEST_ETHEREUM_HISTORY_NODE_URIS (process env or tests.env) to a reachable archive endpoint" >&2
         exit 1
     fi
-    cd rust && DEGENBOT_RPC_HTTP_CHAINID_1="$rpc_uri" cargo run --locked --release -p degenbot-engine-lab --bin bal_carry_probe -- {{ ARGS }}
+    cd rust && DEGENBOT_RPC_CHAINID_1="$rpc_uri" cargo run --locked --release -p degenbot-engine-lab --bin bal_carry_probe -- {{ ARGS }}
 
 
 # The real-candidate READ-SET oracle replay: the BAL soak's own
@@ -830,7 +830,7 @@ bal-real-read-oracle-probe *ARGS:
         exit 1
     fi
     export BAL_READ_ORACLE_TRACE="${BAL_READ_ORACLE_TRACE:-$PWD/logs/bal_postfix_soak_trace.log}"
-    cd rust && DEGENBOT_RPC_HTTP_CHAINID_1="$rpc_uri" cargo run --locked --release -p degenbot-engine-lab --bin bal_real_read_oracle_probe -- {{ ARGS }}
+    cd rust && DEGENBOT_RPC_CHAINID_1="$rpc_uri" cargo run --locked --release -p degenbot-engine-lab --bin bal_real_read_oracle_probe -- {{ ARGS }}
 
 
 # The canonical-head lifecycle probe: real mainnet heads driven through the
@@ -876,7 +876,7 @@ bal-head-lifecycle-probe *ARGS:
         echo "ERROR: no RPC declared — set TEST_ETHEREUM_HISTORY_NODE_URIS (process env or tests.env) to a reachable archive endpoint" >&2
         exit 1
     fi
-    cd rust && DEGENBOT_RPC_HTTP_CHAINID_1="$rpc_uri" cargo run --locked --release -p degenbot-engine-lab --bin bal_head_lifecycle_probe -- {{ ARGS }}
+    cd rust && DEGENBOT_RPC_CHAINID_1="$rpc_uri" cargo run --locked --release -p degenbot-engine-lab --bin bal_head_lifecycle_probe -- {{ ARGS }}
 
 # The BAL head-lifecycle SUMMARY COMPARATOR: the executable form of the
 # lifecycle's regression rule, over exactly three `--before` and three `--after`
@@ -1056,7 +1056,7 @@ bal-live-acquisition-probe *ARGS:
         echo "ERROR: no RPC declared — set TEST_ETHEREUM_HISTORY_NODE_URIS (process env or tests.env) to a reachable archive endpoint" >&2
         exit 1
     fi
-    cd rust && DEGENBOT_RPC_HTTP_CHAINID_1="$rpc_uri" cargo run --locked --release -p degenbot-engine-lab --bin bal_live_acquisition_probe -- {{ ARGS }}
+    cd rust && DEGENBOT_RPC_CHAINID_1="$rpc_uri" cargo run --locked --release -p degenbot-engine-lab --bin bal_live_acquisition_probe -- {{ ARGS }}
 
 
 # The live OFF/ON dispatch capture analysis: parse one pair of

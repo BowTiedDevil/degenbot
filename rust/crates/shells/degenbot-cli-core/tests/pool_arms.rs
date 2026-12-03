@@ -44,7 +44,7 @@ fn env_with_rpc() -> MapEnv {
     let mut map = BTreeMap::new();
     map.insert("DEGENBOT_DEFAULT_CHAIN_ID".to_string(), "8453".to_string());
     map.insert(
-        "DEGENBOT_RPC_HTTP_CHAINID_8453".to_string(),
+        "DEGENBOT_RPC_CHAINID_8453".to_string(),
         "http://127.0.0.1:1".to_string(),
     );
     MapEnv::new(map)
@@ -87,7 +87,7 @@ fn pool_update_resolves_its_target_through_the_chain_before_the_run() {
         let mut map = BTreeMap::new();
         map.insert("DEGENBOT_DEFAULT_CHAIN_ID".to_string(), "8453".to_string());
         map.insert(
-            "DEGENBOT_RPC_HTTP_CHAINID_8453".to_string(),
+            "DEGENBOT_RPC_CHAINID_8453".to_string(),
             DROP_ENDPOINT.to_string(),
         );
         let e = MapEnv::new(map);
@@ -387,7 +387,7 @@ fn drop_failure_message(db_path: &Path) -> String {
     let mut map = BTreeMap::new();
     map.insert("DEGENBOT_DEFAULT_CHAIN_ID".to_string(), "8453".to_string());
     map.insert(
-        "DEGENBOT_RPC_HTTP_CHAINID_8453".to_string(),
+        "DEGENBOT_RPC_CHAINID_8453".to_string(),
         DROP_ENDPOINT.to_string(),
     );
     let e = MapEnv::new(map);
@@ -676,7 +676,7 @@ fn run_pool_update_against(
     let mut map = BTreeMap::new();
     map.insert("DEGENBOT_DEFAULT_CHAIN_ID".to_string(), "8453".to_string());
     map.insert(
-        "DEGENBOT_RPC_HTTP_CHAINID_8453".to_string(),
+        "DEGENBOT_RPC_CHAINID_8453".to_string(),
         node_url.to_string(),
     );
     let e = MapEnv::new(map);

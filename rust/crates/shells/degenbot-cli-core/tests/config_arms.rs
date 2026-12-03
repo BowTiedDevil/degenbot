@@ -181,12 +181,12 @@ fn unset_removes_a_scalar_override() {
 
 #[test]
 fn set_writes_a_node_entry_and_get_returns_it() {
-    let file = write_config("set-entry", "[nodes]\nhttp = { 1 = \"http://a:8545\" }\n");
+    let file = write_config("set-entry", "[nodes.endpoints]\n1 = [\"http://a:8545\"]\n");
     let env = env(&[]);
     let context = ctx(&env, Some(&file));
     let outcome = run(
         &Command::Config(ConfigCommand::Set {
-            key: "nodes.http.2".to_string(),
+            key: "nodes.endpoints.2".to_string(),
             value: "http://b:9999".to_string(),
             force: true,
         }),
@@ -206,15 +206,15 @@ fn set_writes_a_node_entry_and_get_returns_it() {
     let read_ctx = ctx(&env, Some(&file));
     let get = run(
         &Command::Config(ConfigCommand::Get {
-            key: "nodes.http.2".to_string(),
+            key: "nodes.endpoints.2".to_string(),
         }),
         &read_ctx,
         &NoPrompt::new(),
     );
     let lines = get.report().unwrap().render_lines();
     assert_eq!(
-        line_for(&lines, "nodes.http.2"),
-        "nodes.http.2 = http://b:9999 (file)"
+        line_for(&lines, "nodes.endpoints.2"),
+        "nodes.endpoints.2 = http://b:9999 (file)"
     );
     let _ = std::fs::remove_file(&file);
 }
@@ -224,13 +224,13 @@ fn set_reports_the_shadowing_entry_env() {
     use degenbot_cli_core::MutationOutcome;
     let file = write_config(
         "set-entry-shadow",
-        "[nodes]\nhttp = { 1 = \"http://a:8545\" }\n",
+        "[nodes.endpoints]\n1 = [\"http://a:8545\"]\n",
     );
-    let env = env(&[("DEGENBOT_RPC_HTTP_CHAINID_1", "http://shadow:8545")]);
+    let env = env(&[("DEGENBOT_RPC_CHAINID_1", "http://shadow:8545")]);
     let context = ctx(&env, Some(&file));
     let outcome = run(
         &Command::Config(ConfigCommand::Set {
-            key: "nodes.http.1".to_string(),
+            key: "nodes.endpoints.1".to_string(),
             value: "http://b:9999".to_string(),
             force: true,
         }),
@@ -249,7 +249,7 @@ fn set_reports_the_shadowing_entry_env() {
     assert_eq!(
         *outcome,
         MutationOutcome::Shadowed {
-            env: "DEGENBOT_RPC_HTTP_CHAINID_1".to_string()
+            env: "DEGENBOT_RPC_CHAINID_1".to_string()
         }
     );
     let _ = std::fs::remove_file(&file);
@@ -284,12 +284,12 @@ fn mutating_config_arms_prompt_unless_forced() {
 
 #[test]
 fn set_redacts_in_render_but_the_file_keeps_the_credential() {
-    let file = write_config("redact-set", "[nodes]\nhttp = { 1 = \"http://a:8545\" }\n");
+    let file = write_config("redact-set", "[nodes.endpoints]\n1 = [\"http://a:8545\"]\n");
     let env = env(&[]);
     let context = ctx(&env, Some(&file));
     let outcome = run(
         &Command::Config(ConfigCommand::Set {
-            key: "nodes.http.1".to_string(),
+            key: "nodes.endpoints.1".to_string(),
             value: "https://user:secret@host/x?api_key=abc".to_string(),
             force: true,
         }),
@@ -331,22 +331,22 @@ fn set_redacts_in_render_but_the_file_keeps_the_credential() {
     );
     let lines = show.report().unwrap().render_lines();
     assert_eq!(
-        line_for(&lines, "nodes.http[1]"),
-        "nodes.http[1] = https://host/x?api_key=REDACTED (file)"
+        line_for(&lines, "nodes.endpoints[1]"),
+        "nodes.endpoints[1] = https://host/x?api_key=REDACTED (file)"
     );
 
     let get_ctx = ctx(&env, Some(&file));
     let get = run(
         &Command::Config(ConfigCommand::Get {
-            key: "nodes.http.1".to_string(),
+            key: "nodes.endpoints.1".to_string(),
         }),
         &get_ctx,
         &NoPrompt::new(),
     );
     let get_lines = get.report().unwrap().render_lines();
     assert_eq!(
-        line_for(&get_lines, "nodes.http.1"),
-        "nodes.http.1 = https://host/x?api_key=REDACTED (file)"
+        line_for(&get_lines, "nodes.endpoints.1"),
+        "nodes.endpoints.1 = https://host/x?api_key=REDACTED (file)"
     );
     let _ = std::fs::remove_file(&file);
 }
@@ -366,17 +366,14 @@ fn line_for<'a>(lines: &'a [String], key: &str) -> &'a str {
 fn resolved_show_names_the_winning_layer_of_each_endpoint() {
     let file = write_config(
         "resolved",
-        "[nodes]\nhttp = { 1 = \"http://127.0.0.1:8545\" }\n",
+        "[nodes.endpoints]\n1 = [\"http://127.0.0.1:8545\"]\n",
     );
-    let env = env(&[("DEGENBOT_RPC_WS_CHAINID_1", "ws://127.0.0.1:8546")]);
+    let env = env(&[("DEGENBOT_RPC_CHAINID_1", "ws://127.0.0.1:8546")]);
     let lines = lines(&env, Some(&file), ConfigCommand::Show { resolved: true });
     assert_eq!(
-        line_for(&lines, "nodes.http[1]"),
-        "nodes.http[1] = http://127.0.0.1:8545 (file)"
-    );
-    assert_eq!(
-        line_for(&lines, "nodes.ws[1]"),
-        "nodes.ws[1] = ws://127.0.0.1:8546 (env)"
+        line_for(&lines, "nodes.endpoints[1]"),
+        "nodes.endpoints[1] = ws://127.0.0.1:8546 (env)",
+        "the env layer replaced the chain's file list"
     );
     let _ = std::fs::remove_file(&file);
 }
@@ -408,7 +405,10 @@ fn an_explicit_node_reports_the_cli_layer_and_only_that_layer() {
         &prompter,
     );
     let lines = outcome.report().unwrap().render_lines();
-    assert_eq!(line_for(&lines, "nodes.ws"), "nodes.ws = ws://x (cli)");
+    assert_eq!(
+        line_for(&lines, "nodes.endpoints[ws]"),
+        "nodes.endpoints[ws] = ws://x (cli)"
+    );
     let cli_lines: Vec<&String> = lines.iter().filter(|line| line.contains("(cli)")).collect();
     assert_eq!(cli_lines.len(), 1, "only the ws slot: {}", lines.join("\n"));
 }
@@ -425,8 +425,8 @@ fn a_socket_path_node_classifies_as_ipc() {
     );
     let lines = outcome.report().unwrap().render_lines();
     assert_eq!(
-        line_for(&lines, "nodes.ipc"),
-        "nodes.ipc = /tmp/anvil.ipc (cli)"
+        line_for(&lines, "nodes.endpoints[ipc]"),
+        "nodes.endpoints[ipc] = /tmp/anvil.ipc (cli)"
     );
 }
 
@@ -445,27 +445,30 @@ fn every_occurrence_fills_its_own_transport_slot() {
     );
     let lines = outcome.report().unwrap().render_lines();
     assert_eq!(
-        line_for(&lines, "nodes.http"),
-        "nodes.http = http://x (cli)"
+        line_for(&lines, "nodes.endpoints[http]"),
+        "nodes.endpoints[http] = http://x (cli)"
     );
-    assert_eq!(line_for(&lines, "nodes.ws"), "nodes.ws = ws://y (cli)");
+    assert_eq!(
+        line_for(&lines, "nodes.endpoints[ws]"),
+        "nodes.endpoints[ws] = ws://y (cli)"
+    );
 }
 
 #[test]
 fn show_without_resolved_reports_only_the_file_layer() {
     let file = write_config(
         "file-only",
-        "[session]\nchain_id = 8453\n\n[nodes]\nhttp = { 1 = \"http://127.0.0.1:8545\" }\n",
+        "[session]\nchain_id = 8453\n\n[nodes.endpoints]\n1 = [\"http://127.0.0.1:8545\"]\n",
     );
-    let env = env(&[("DEGENBOT_RPC_WS_CHAINID_1", "ws://127.0.0.1:8546")]);
+    let env = env(&[("DEGENBOT_RPC_CHAINID_2", "ws://127.0.0.1:8546")]);
     let lines = lines(&env, Some(&file), ConfigCommand::Show { resolved: false });
     assert_eq!(
         line_for(&lines, "session.chain_id"),
         "session.chain_id = 8453"
     );
     assert_eq!(
-        line_for(&lines, "nodes.http[1]"),
-        "nodes.http[1] = http://127.0.0.1:8545"
+        line_for(&lines, "nodes.endpoints[1]"),
+        "nodes.endpoints[1] = http://127.0.0.1:8545"
     );
     assert!(
         lines.iter().all(|line| !line.ends_with(')')),
@@ -473,8 +476,10 @@ fn show_without_resolved_reports_only_the_file_layer() {
         lines.join("\n")
     );
     assert!(
-        lines.iter().all(|line| !line.starts_with("nodes.ws[1]")),
-        "an env-layer value is not a file value:\n{}",
+        lines
+            .iter()
+            .all(|line| !line.starts_with("nodes.endpoints[2]")),
+        "an env-layer chain is not a file value:\n{}",
         lines.join("\n")
     );
     let _ = std::fs::remove_file(&file);
@@ -572,7 +577,7 @@ fn an_unresolved_value_names_itself_rather_than_guessing() {
 
 #[test]
 fn a_broken_config_file_is_a_typed_refusal() {
-    let file = write_config("broken", "[nodes]\nhttp = { 1 = \"ftp://nope\" }\n");
+    let file = write_config("broken", "[nodes.endpoints]\n1 = [\"ftp://nope\"]\n");
     let env = env(&[]);
     let ctx = ctx(&env, Some(&file));
     let prompter = NoPrompt::new();
@@ -584,7 +589,7 @@ fn a_broken_config_file_is_a_typed_refusal() {
     assert_eq!(outcome.exit_code, ExitCode::Failure);
     let message = outcome.error().expect("the load is refused").to_string();
     assert!(
-        message.contains("nodes.http"),
+        message.contains("nodes.endpoints[1]"),
         "the refusal names the offending key: {message}"
     );
     let _ = std::fs::remove_file(&file);

@@ -874,10 +874,11 @@ fn node_uri_in(
     let overrides = match node.filter(|value| !value.is_empty()) {
         Some(uri) => {
             let transport = ::degenbot_config::NodeTransport::classify(uri).ok_or_else(|| {
-                let forms: Vec<String> = ::degenbot_config::NodeTransport::ALL
-                    .iter()
-                    .map(|transport| format!("{} — {}", transport.key_path(), transport.expected()))
-                    .collect();
+                let forms = [
+                    "http:// or https:// URL (requests)",
+                    "ws:// or wss:// URL (requests and feeds)",
+                    "ipc:// URL or absolute socket path (requests and feeds)",
+                ];
                 ::pyo3::exceptions::PyValueError::new_err(format!(
                     "{uri:?} names no node transport; accepted forms: {}",
                     forms.join("; ")
@@ -961,7 +962,7 @@ mod tests {
     /// endpoint came from would otherwise have to re-derive the cascade.
     #[test]
     fn node_uri_reports_the_layer_that_won() {
-        let cfg = loaded(&[("DEGENBOT_RPC_WS_CHAINID_1", "wss://node.example/ws")]);
+        let cfg = loaded(&[("DEGENBOT_RPC_CHAINID_1", "wss://node.example/ws")]);
         let resolved = node_uri_in(&cfg, 1, NodeScope::Request.as_str(), None)
             .expect("the env layer names a request endpoint");
         assert_eq!(resolved.uri, "wss://node.example/ws");
@@ -973,7 +974,7 @@ mod tests {
     /// exported endpoint for another transport.
     #[test]
     fn explicit_node_override_outranks_the_exported_endpoint() {
-        let cfg = loaded(&[("DEGENBOT_RPC_WS_CHAINID_1", "wss://node.example/ws")]);
+        let cfg = loaded(&[("DEGENBOT_RPC_CHAINID_1", "wss://node.example/ws")]);
         let resolved = node_uri_in(
             &cfg,
             1,
@@ -989,16 +990,15 @@ mod tests {
     /// guessed into a slot.
     #[test]
     fn node_override_naming_no_transport_is_refused() {
-        let cfg = loaded(&[("DEGENBOT_RPC_WS_CHAINID_1", "wss://node.example/ws")]);
+        let cfg = loaded(&[("DEGENBOT_RPC_CHAINID_1", "wss://node.example/ws")]);
         let error = node_uri_in(&cfg, 1, NodeScope::Request.as_str(), Some("node.example"))
             .err()
             .expect("a bare host is not an endpoint");
         let message = error.to_string();
-        for transport in ::degenbot_config::NodeTransport::ALL {
+        for form in ["http://", "ws://", "ipc://"] {
             assert!(
-                message.contains(transport.key_path()),
-                "the refusal must name {}, got: {message}",
-                transport.key_path()
+                message.contains(form),
+                "the refusal must name the {form} form, got: {message}"
             );
         }
     }
@@ -1007,7 +1007,7 @@ mod tests {
     /// resolve refuses here rather than degrading to another transport.
     #[test]
     fn unknown_scope_is_refused() {
-        let cfg = loaded(&[("DEGENBOT_RPC_WS_CHAINID_1", "wss://node.example/ws")]);
+        let cfg = loaded(&[("DEGENBOT_RPC_CHAINID_1", "wss://node.example/ws")]);
         assert!(node_uri_in(&cfg, 1, "polling", None).is_err());
     }
 
@@ -1129,11 +1129,11 @@ mod tests {
     /// per-entry layers are carried beside the key-level one.
     #[test]
     fn entry_provenance_reports_the_layer_of_each_table_entry() {
-        let cfg = loaded(&[("DEGENBOT_RPC_WS_CHAINID_1", "wss://node.example/ws")]);
+        let cfg = loaded(&[("DEGENBOT_RPC_CHAINID_1", "wss://node.example/ws")]);
         let entries = entry_provenance_by_env(&cfg);
         assert_eq!(
             entries
-                .get("DEGENBOT_RPC_WS_CHAINID_")
+                .get("DEGENBOT_RPC_CHAINID_")
                 .and_then(|table| table.get("1"))
                 .map(String::as_str),
             Some("env")

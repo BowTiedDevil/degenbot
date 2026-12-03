@@ -17,8 +17,6 @@
 //! `nodes.ws[8453] = …`; an explicit `--node` fills a whole transport's slot
 //! for the session chain and renders unindexed as `nodes.ws = … (cli)`.
 
-use std::collections::BTreeMap;
-
 use degenbot_config::writer::{remove_entry, remove_key, write_entry_with_env, write_key_with_env};
 use degenbot_config::{
     BaseKind, KeyDecl, LoadedConfig, NodeTransport, Source, RPC_ENV_PREFIX, SCHEMA,
@@ -121,7 +119,7 @@ fn get(ctx: &CliContext<'_>, key: &str) -> Result<ConfigReport, CliError> {
         .ok_or_else(|| {
             CliError::InvalidArgument(format!(
                 "{key:?} does not name a driver-domain config key: try database.path, \
-                 session.chain_id, or a nodes.<transport>[.<chain>] entry"
+                 session.chain_id, or a nodes.endpoints[.<chain>] entry"
             ))
         })?;
     Ok(ConfigReport::Got {
@@ -131,15 +129,15 @@ fn get(ctx: &CliContext<'_>, key: &str) -> Result<ConfigReport, CliError> {
     })
 }
 
-/// Translate an operator-spelled entry path (`nodes.http.1`) into the
-/// inventory's bracketed spelling (`nodes.http[1]`); every other key passes
-/// through unchanged.
+/// Translate an operator-spelled entry path (`nodes.endpoints.1`) into the
+/// inventory's bracketed spelling (`nodes.endpoints[1]`); every other key
+/// passes through unchanged.
 fn inventory_key(key: &str) -> String {
     if let Some((table, entry)) = key.rsplit_once('.') {
-        if SCHEMA
-            .iter()
-            .any(|decl| decl.toml_path == table && matches!(decl.kind.base, BaseKind::StrMap))
-        {
+        if SCHEMA.iter().any(|decl| {
+            decl.toml_path == table
+                && matches!(decl.kind.base, BaseKind::StrMap | BaseKind::StrList)
+        }) {
             return format!("{table}[{entry}]");
         }
     }
@@ -217,10 +215,10 @@ fn resolve_target(path: &str) -> Result<ConfigTarget, CliError> {
         return Ok(ConfigTarget::Scalar(decl));
     }
     if let Some((table, entry)) = path.rsplit_once('.') {
-        if let Some(decl) = SCHEMA
-            .iter()
-            .find(|decl| decl.toml_path == table && matches!(decl.kind.base, BaseKind::StrMap))
-        {
+        if let Some(decl) = SCHEMA.iter().find(|decl| {
+            decl.toml_path == table
+                && matches!(decl.kind.base, BaseKind::StrMap | BaseKind::StrList)
+        }) {
             if entry.is_empty() {
                 return Err(CliError::InvalidArgument(format!(
                     "{path:?} names an empty table entry"
@@ -231,7 +229,7 @@ fn resolve_target(path: &str) -> Result<ConfigTarget, CliError> {
     }
     Err(CliError::InvalidArgument(format!(
         "{path:?} does not name a declared config key: use a dotted key \
-         (session.chain_id) or a str-map entry path (nodes.http.1)"
+         (session.chain_id) or a table entry path (nodes.endpoints.1)"
     )))
 }
 
@@ -268,10 +266,7 @@ fn show(ctx: &CliContext<'_>, resolved: bool) -> Result<ConfigReport, CliError> 
     let mut values = Vec::new();
     database_path(ctx, resolved, &mut values);
     session_chain_id(ctx, resolved, &mut values);
-    for transport in NodeTransport::ALL {
-        nodes(ctx, loaded, transport, resolved, &mut values);
-    }
-    nodes_endpoints(loaded, resolved, &mut values);
+    nodes_endpoints(ctx, loaded, resolved, &mut values);
     Ok(ConfigReport::Shown {
         file: ctx.resolve_config_file().ok(),
         values,
@@ -320,45 +315,24 @@ fn session_chain_id(ctx: &CliContext<'_>, resolved: bool, out: &mut Vec<ConfigVa
 
 /// One transport's endpoint surface: the explicit slot, then the loaded
 /// per-chain entries, each keeping the layer that supplied it.
-fn nodes(
-    ctx: &CliContext<'_>,
-    loaded: &LoadedConfig,
-    transport: NodeTransport,
-    resolved: bool,
-    out: &mut Vec<ConfigValue>,
-) {
-    let mut present = false;
-    if let Some(uri) = ctx.node_overrides().get(transport) {
-        present = true;
-        out.push(ConfigValue::new(
-            transport.key_path(),
-            uri.to_string(),
-            Source::Cli,
-        ));
-    }
-    for (chain, uri) in table(loaded, transport) {
-        let source = loaded
-            .entry_source_of(transport.env_prefix(), chain)
-            .unwrap_or(Source::File);
-        if !resolved && source != Source::File {
-            continue;
-        }
-        present = true;
-        out.push(ConfigValue::new(
-            &format!("{}[{chain}]", transport.key_path()),
-            uri.clone(),
-            source,
-        ));
-    }
-    if resolved && !present {
-        out.push(ConfigValue::unresolved(transport.key_path()));
-    }
-}
-
 /// One line per chain that declares an ordered list, carrying that chain's
 /// winning layer. The list is the per-chain priority, so it renders as one
 /// value rather than one line per entry: the entry order IS the content.
-fn nodes_endpoints(loaded: &LoadedConfig, resolved: bool, out: &mut Vec<ConfigValue>) {
+fn nodes_endpoints(
+    ctx: &CliContext<'_>,
+    loaded: &LoadedConfig,
+    resolved: bool,
+    out: &mut Vec<ConfigValue>,
+) {
+    for transport in NodeTransport::ALL {
+        if let Some(uri) = ctx.node_overrides().get(transport) {
+            out.push(ConfigValue::new(
+                &format!("nodes.endpoints[{}]", transport.as_str()),
+                uri.to_string(),
+                Source::Cli,
+            ));
+        }
+    }
     let Some(lists) = loaded.config.nodes.endpoints.as_ref() else {
         return;
     };
@@ -375,14 +349,4 @@ fn nodes_endpoints(loaded: &LoadedConfig, resolved: bool, out: &mut Vec<ConfigVa
             source,
         ));
     }
-}
-
-fn table(loaded: &LoadedConfig, transport: NodeTransport) -> &BTreeMap<String, String> {
-    static EMPTY: std::sync::OnceLock<BTreeMap<String, String>> = std::sync::OnceLock::new();
-    match transport {
-        NodeTransport::Http => loaded.config.nodes.http.as_ref(),
-        NodeTransport::Ws => loaded.config.nodes.ws.as_ref(),
-        NodeTransport::Ipc => loaded.config.nodes.ipc.as_ref(),
-    }
-    .unwrap_or_else(|| EMPTY.get_or_init(BTreeMap::new))
 }

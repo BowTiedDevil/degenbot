@@ -902,7 +902,7 @@ async fn the_evm_blockhash_opcode_answers_from_the_anchors_ancestry() {
 }
 
 async fn live_provider() -> AlloyProvider {
-    let rpc_url = std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1")
+    let rpc_url = std::env::var("DEGENBOT_RPC_CHAINID_1")
         .expect("the fork lane exports a chain-1 archive endpoint");
     AlloyProvider::for_chain(&rpc_url, CHAIN, 3)
         .await
@@ -939,7 +939,7 @@ async fn assert_evm_zero_rule(db: &mut AlloyAsyncDb<'_>, number: u64) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_HTTP_CHAINID_1"]
+#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_CHAINID_1"]
 async fn live_block_hash_ancestry_matches_the_archive_chain() {
     let provider = live_provider().await;
     provider
@@ -1028,7 +1028,7 @@ async fn live_block_hash_ancestry_matches_the_archive_chain() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_HTTP_CHAINID_1"]
+#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_CHAINID_1"]
 async fn live_block_hash_ancestry_through_the_evm_matches_fork_truth() {
     let provider = live_provider().await;
     provider

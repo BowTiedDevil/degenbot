@@ -70,7 +70,7 @@
 //! this seam must never make:
 //!
 //! ```sh
-//! DEGENBOT_RPC_HTTP_CHAINID_1=<archive endpoint> cargo nextest run \
+//! DEGENBOT_RPC_CHAINID_1=<archive endpoint> cargo nextest run \
 //!   -p degenbot-bot -E 'test(live_hooked_v4_quote)' --run-ignored only --nocapture
 //! ```
 //!

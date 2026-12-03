@@ -103,7 +103,7 @@ def node() -> Iterator[FakeHeadNode]:
 @pytest.fixture
 def governed(governed_holder: Callable[[dict[str, str]], None], node: FakeHeadNode) -> None:
     """Govern the suite's config holder onto the fake endpoint."""
-    governed_holder({f"DEGENBOT_RPC_HTTP_CHAINID_{CHAIN_ID}": node.url})
+    governed_holder({f"DEGENBOT_RPC_CHAINID_{CHAIN_ID}": node.url})
 
 
 @pytest.fixture

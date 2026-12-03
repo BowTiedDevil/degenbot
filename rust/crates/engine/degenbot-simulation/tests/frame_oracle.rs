@@ -1046,7 +1046,7 @@ const V2_PAIR_USDC_WETH: Address = address!("0xB4e16d0168e52d35CACD2c6185b44281E
 const V3_POOL_USDC_WETH_005: Address = address!("0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640");
 
 fn live_provider() -> RootProvider {
-    let rpc_url = std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1").unwrap();
+    let rpc_url = std::env::var("DEGENBOT_RPC_CHAINID_1").unwrap();
     ProviderBuilder::default().connect_http(rpc_url.parse().unwrap())
 }
 
@@ -1918,31 +1918,31 @@ async fn oracle_parity_for(arch: Archetype) {
 // ── the live archetype seats (one fixture each; opt-in tier) ──
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_HTTP_CHAINID_1"]
+#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_CHAINID_1"]
 async fn live_direct_v2_router_frame_matches_fork_truth() {
     oracle_parity_for(Archetype::DirectV2Router).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_HTTP_CHAINID_1"]
+#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_CHAINID_1"]
 async fn live_direct_v3_router_frame_matches_fork_truth() {
     oracle_parity_for(Archetype::DirectV3Router).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_HTTP_CHAINID_1"]
+#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_CHAINID_1"]
 async fn live_swap_router_02_frame_matches_fork_truth() {
     oracle_parity_for(Archetype::SwapRouter02).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_HTTP_CHAINID_1"]
+#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_CHAINID_1"]
 async fn live_universal_router_multihop_frame_matches_fork_truth() {
     oracle_parity_for(Archetype::UniversalRouterMultiHop).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_HTTP_CHAINID_1"]
+#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_CHAINID_1"]
 async fn live_1inch_v5_frame_matches_fork_truth() {
     oracle_parity_for(Archetype::OneInchV5).await;
 }
@@ -1951,7 +1951,7 @@ async fn live_1inch_v5_frame_matches_fork_truth() {
 /// batch settle wrote) is recovered at fork-truth parity — not just the
 /// first pool.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_HTTP_CHAINID_1"]
+#[ignore = "live network: needs a chain-1 RPC behind DEGENBOT_RPC_CHAINID_1"]
 async fn live_cow_batch_settle_recovers_the_full_pool_set() {
     oracle_parity_for(Archetype::CoWBatchSettle).await;
 }

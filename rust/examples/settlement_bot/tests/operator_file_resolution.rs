@@ -6,7 +6,7 @@
 //! database path from ONE operator file, with no RPC environment variables.
 //!
 //! The example's former hand-rolled cascade read `[rpc]`/`[ws]`/`database.path`
-//! raw; this asserts the file's typed `[nodes]`/`[database]` tables drive the
+//! raw; this asserts the file's typed `[nodes.endpoints]`/`[database]` tables drive the
 //! shared `degenbot::config` resolvers instead, including an `ipc` entry naming
 //! a local socket.
 
@@ -42,7 +42,7 @@ fn endpoints_and_db_resolve_from_the_operator_file_ipc_entry() {
     std::fs::write(
         &operator,
         format!(
-            "[database]\npath = {:?}\n\n[nodes]\nipc = {{ 1 = {:?} }}\n",
+            "[database]\npath = {:?}\n\n[nodes.endpoints]\n1 = [{:?}]\n",
             database.display().to_string(),
             socket.display().to_string(),
         ),

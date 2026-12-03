@@ -245,7 +245,7 @@ class TestEndToEndAnalysis:
 
         governed_holder({
             "DEGENBOT_DEFAULT_CHAIN_ID": str(CHAIN),
-            f"DEGENBOT_RPC_HTTP_CHAINID_{CHAIN}": node.url,
+            f"DEGENBOT_RPC_CHAINID_{CHAIN}": node.url,
         })
         expected = _expected()
 

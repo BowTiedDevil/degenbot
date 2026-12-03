@@ -76,7 +76,7 @@ def _governed_head(
     SQLite. The ambient endpoint names no reachable host, so the suite governs
     a loopback one.
     """
-    governed_holder({f"DEGENBOT_RPC_HTTP_CHAINID_{CHAIN_ID}": head_node.url})
+    governed_holder({f"DEGENBOT_RPC_CHAINID_{CHAIN_ID}": head_node.url})
 
 
 @pytest.fixture

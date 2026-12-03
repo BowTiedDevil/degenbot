@@ -353,22 +353,15 @@ pub const UNPREFIXED_ENV_NAMES: &[&str] = &[
 crate::config_schema! {
 
     // The operator's deployment, written in the file the loader selected and
-    // overridden per entry by the environment (ADR-062 D1/D2/D4). The three
-    // node tables are one key per transport with one entry per chain: the
-    // chain is the table key, so the env layer is a NAME FAMILY
-    // (`env_prefix`) rather than one variable, and each entry keeps the layer
-    // that supplied it in `LoadedConfig::entry_provenance`.
+    // overridden per entry by the environment (ADR-062 D1/D2/D4). One chain
+    // has ONE endpoint list in priority order: the chain is the table key, so
+    // the env layer is a NAME FAMILY (`env_prefix`) rather than one variable,
+    // and each entry keeps the layer that supplied it in
+    // `LoadedConfig::entry_provenance`.
     nodes NodesConfig {
-        http [opt strmap] = None, env_prefix = "DEGENBOT_RPC_HTTP_CHAINID_", def = "(unset)",
-            doc = "Per-chain JSON-RPC HTTP endpoint per chain id: [nodes] http = { 1 = \"https://eth.example/rpc\", 8453 = \"https://base.example/rpc\" } (or [nodes.http] with one `1 = \"...\"` line per chain). The env layer is the name family DEGENBOT_RPC_HTTP_CHAINID_<chain_id>, whose entry overrides the file entry for that chain alone. Every value must be an http:// or https:// URL.";
-        ws [opt strmap] = None, env_prefix = "DEGENBOT_RPC_WS_CHAINID_", def = "(unset)",
-            doc = "Per-chain subscription (WebSocket) endpoint per chain id, same table and family shape as nodes.http. The env layer is the name family DEGENBOT_RPC_WS_CHAINID_<chain_id>. Every value must be a ws:// or wss:// URL; a subscription consumer takes this transport or nodes.ipc, never nodes.http.";
-        ipc [opt strmap] = None, env_prefix = "DEGENBOT_RPC_IPC_CHAINID_", def = "(unset)",
-
-            doc = "Per-chain local IPC endpoint per chain id (a node running beside the bot, reachable over a Unix socket or a Windows named pipe), same table and family shape as nodes.http. The env layer is the name family DEGENBOT_RPC_IPC_CHAINID_<chain_id>. Every value must be an `ipc://` URL or an absolute socket path (a leading `/` on Unix, or a Windows named pipe under the `\\\\.\\pipe\\` namespace, e.g. `ipc://\\\\.\\pipe\\node.ipc`). A relative or `~/` path is refused: it resolves against the process working directory, not the config file's directory, and `~` is never expanded here. An IPC entry can serve requests and subscriptions alike.";
         endpoints [opt strlist] = None, env_prefix = "DEGENBOT_RPC_CHAINID_", def = "(unset)",
 
-            doc = "Per-chain ORDERED endpoint list per chain id, written as a TOML array of endpoint strings: [nodes.endpoints] 1 = [\"ipc:///run/node.ipc\", \"https://backup.example/rpc\"] and 8453 = [\"http://192.168.1.112:8544\", \"https://mainnet.base.org\"]. Order IS the priority, and each entry's own scheme names its transport, so one list can put a local socket ahead of a websocket ahead of an HTTP endpoint. The env layer is the name family DEGENBOT_RPC_CHAINID_<chain_id>, whose value is that chain's comma-separated list; an env list replaces the file list for that chain wholesale, never merging into it. A chain that declares both a list and any nodes.http/ws/ipc entry is refused: two spellings for one chain leave no precedence between them.";
+            doc = "Per-chain ORDERED endpoint list per chain id, written as a TOML array of endpoint strings: [nodes.endpoints] 1 = [\"ipc:///run/node.ipc\", \"https://backup.example/rpc\"] and 8453 = [\"http://192.168.1.112:8544\", \"https://mainnet.base.org\"]. Order IS the priority, and each entry's own scheme names its transport, so one list can put a local socket ahead of a websocket ahead of an HTTP endpoint. The env layer is the name family DEGENBOT_RPC_CHAINID_<chain_id>, whose value is that chain's comma-separated list; an env list replaces the file list for that chain wholesale, never merging into it. A consumer takes only the entries its scope can use: a subscription reads ipc and ws entries and refuses a list that has only HTTP ones, because an HTTP endpoint cannot carry a feed.";
 
         rate_limit_rps [opt usize] = None, env = "DEGENBOT_RPC_RATE_LIMIT_RPS", def = "(unset)",
 
@@ -854,36 +847,7 @@ impl BotConfig {
     /// [`ConfigError`](crate::error::ConfigError).
     pub fn validate(&self) -> Result<(), crate::error::ConfigError> {
         let mut problems: Vec<String> = Vec::new();
-        validate_node_table(
-            "nodes.http",
-            crate::resolvers::RPC_HTTP_ENV_PREFIX,
-            NodeTransport::Http,
-            self.nodes.http.as_ref(),
-            &mut problems,
-        );
-        validate_node_table(
-            "nodes.ws",
-            crate::resolvers::RPC_WS_ENV_PREFIX,
-            NodeTransport::Ws,
-            self.nodes.ws.as_ref(),
-            &mut problems,
-        );
-        validate_node_table(
-            "nodes.ipc",
-            crate::resolvers::RPC_IPC_ENV_PREFIX,
-            NodeTransport::Ipc,
-            self.nodes.ipc.as_ref(),
-            &mut problems,
-        );
-        validate_endpoint_lists(
-            self.nodes.endpoints.as_ref(),
-            &[
-                ("nodes.http", self.nodes.http.as_ref()),
-                ("nodes.ws", self.nodes.ws.as_ref()),
-                ("nodes.ipc", self.nodes.ipc.as_ref()),
-            ],
-            &mut problems,
-        );
+        validate_endpoint_lists(self.nodes.endpoints.as_ref(), &mut problems);
         if self.session.chain_id == Some(0) {
             problems.push(format!(
                 "session.chain_id ({}) is 0; a chain id is a positive integer \u{2014} set it to 1 or more",
@@ -1063,37 +1027,6 @@ impl NodeTransport {
         }
     }
 
-    /// The dotted TOML path of the declared key this transport fills.
-    #[must_use]
-    pub const fn key_path(self) -> &'static str {
-        match self {
-            Self::Http => "nodes.http",
-            Self::Ws => "nodes.ws",
-            Self::Ipc => "nodes.ipc",
-        }
-    }
-
-    /// The `PREFIX_` of the per-chain env name family that overrides one entry
-    /// of this transport's table.
-    #[must_use]
-    pub const fn env_prefix(self) -> &'static str {
-        match self {
-            Self::Http => crate::resolvers::RPC_HTTP_ENV_PREFIX,
-            Self::Ws => crate::resolvers::RPC_WS_ENV_PREFIX,
-            Self::Ipc => crate::resolvers::RPC_IPC_ENV_PREFIX,
-        }
-    }
-
-    /// What a valid entry value looks like, spelled for the refusal message.
-    #[must_use]
-    pub const fn expected(self) -> &'static str {
-        match self {
-            Self::Http => "an http:// or https:// URL",
-            Self::Ws => "a ws:// or wss:// URL",
-            Self::Ipc => "an ipc:// URL or an absolute socket path (a leading `/`, or a Windows named pipe under `\\\\.\\pipe\\`)",
-        }
-    }
-
     /// The transport that can serve `value`, or `None` when no transport
     /// accepts it. The value's own shape IS its transport (ADR-062 D6), so a
     /// single flag can carry every transport without disagreeing with itself,
@@ -1138,10 +1071,11 @@ fn is_drive_path(value: &str) -> bool {
         .is_some_and(|c| *c == b':' && matches!(value.as_bytes().get(2), Some(b'\\' | b'/')))
 }
 
-/// Why an `ipc` entry was refused when its shape names a path the transport
-/// does not dial. `None` means the value is not one of those path shapes, so
-/// the generic transport-mismatch message is enough.
-fn ipc_path_hint(value: &str) -> Option<&'static str> {
+/// Why an entry that names a path shape no IPC transport dials was refused.
+/// The operator's mental model (a path relative to the config file, or a `~`
+/// that expands) is the actual error, so it gets the reason rather than the
+/// generic transport-mismatch message.
+pub(crate) fn ipc_path_hint(value: &str) -> Option<&'static str> {
     if value.starts_with("~/") || value.starts_with("./") || value.starts_with("../") {
         Some(
             "a relative or `~` path resolves against the process working directory, not the config file's directory, and `~` is not expanded here — name an absolute socket path (a leading `/`) or an `ipc://` URL",
@@ -1155,91 +1089,27 @@ fn ipc_path_hint(value: &str) -> Option<&'static str> {
     }
 }
 
-/// The refusal for one `[nodes.*]` entry that cannot serve its key's
-/// transport. Http and Ws get the transport-mismatch message; an `ipc` entry
-/// that is a path shape the transport does not dial gets the reason instead,
-/// because the operator's mental model (a path relative to the config file,
-/// or a `~` that expands) is the actual error.
-fn entry_refusal(key: &str, transport: NodeTransport, chain: &str, value: &str) -> String {
-    // The value is echoed so the operator can see what was refused, but a
-    // credential in it must not survive into a diagnostic (ADR-062 D12).
-    let prefix = format!(
-        "{key} entry for chain {chain} is {:?}, which is not {}",
-        crate::redact_uri(value),
-        transport.expected()
-    );
-    match (transport, ipc_path_hint(value)) {
-        (NodeTransport::Ipc, Some(hint)) => format!("{prefix} \u{2014} {hint}"),
-        _ => format!(
-            "{prefix} \u{2014} put the endpoint in the [nodes.*] table that declares its transport"
-        ),
-    }
-}
-
-/// Validate one `[nodes.*]` table: the table key is a chain id, the entry is
-/// not blank, and the value can serve the key's transport. Each problem names
-/// the offending entry and the fix, because the table is operator-chosen and a
-/// wrong entry is otherwise found at connection time, in another process.
-/// Validate the ordered per-chain endpoint lists: every entry must name a
-/// transport, no entry may repeat, and a chain may not also carry a
-/// transport-table entry — the two spellings would leave no precedence between
-/// them.
+/// Validate the ordered per-chain endpoint lists: the table key is a chain id,
+/// every entry must name a transport, and no entry may repeat.
 fn validate_endpoint_lists(
     lists: Option<&std::collections::BTreeMap<String, Vec<String>>>,
-    tables: &[(&str, Option<&std::collections::BTreeMap<String, String>>)],
     problems: &mut Vec<String>,
 ) {
     let Some(lists) = lists else {
         return;
     };
     for (chain, entries) in lists {
+        if chain.parse::<u64>().is_err() {
+            problems.push(format!(
+                "nodes.endpoints ({}) is keyed by {chain:?}, which is not a chain id — \
+                 key the table by the decimal chain id and give it the ordered endpoint \
+                 list (e.g. 1 = [\"https://eth.example/rpc\"])",
+                crate::resolvers::RPC_ENV_PREFIX
+            ));
+        }
         let name = format!("nodes.endpoints[{chain}]");
         if let Err(error) = crate::resolvers::parse_endpoint_entries(&name, entries) {
             problems.extend(error.problems);
-        }
-        for (table, entries) in tables {
-            let Some(value) = entries.and_then(|table| table.get(chain)) else {
-                continue;
-            };
-            if value.trim().is_empty() {
-                continue;
-            }
-            problems.push(format!(
-                "chain {chain} declares both {name} and {table}.{chain}: one chain has one endpoint list, so name its endpoints in {name} in priority order and drop the {table} entry"
-            ));
-        }
-    }
-}
-
-fn validate_node_table(
-    key: &str,
-    env_prefix: &str,
-    transport: NodeTransport,
-    table: Option<&std::collections::BTreeMap<String, String>>,
-    problems: &mut Vec<String>,
-) {
-    let Some(table) = table else {
-        return;
-    };
-    for (chain, value) in table {
-        if chain.parse::<u64>().is_err() {
-            problems.push(format!(
-                "{key} ({env_prefix}<chain_id>) is keyed by {chain:?}, which is not a \
-                 chain id \u{2014} key the table by the decimal chain id (e.g. 1 = \"{}\")",
-                transport.expected()
-            ));
-        }
-        if value.trim().is_empty() {
-            problems.push(format!(
-                "{key} entry for chain {chain} is empty \u{2014} a blank value means \
-                 \"this layer supplied nothing\" in the environment, so an empty entry \
-                 is a mistake: give chain {chain} {} or delete the entry",
-                transport.expected()
-            ));
-            continue;
-        }
-        if !transport.accepts(value) {
-            problems.push(entry_refusal(key, transport, chain, value));
         }
     }
 }
@@ -1294,7 +1164,7 @@ mod tests {
         );
         set(&mut config, "pump", "quiesce_mode", "fixed");
         set(&mut config, "telemetry", "diag", "sim=debug,solver=trace");
-        set(&mut config, "nodes", "http", "1=https://eth.example");
+        set(&mut config, "nodes", "endpoints", "1=https://eth.example");
 
         let value = |section: &str, field: &str| config.value(section, field);
         assert_eq!(value("telemetry", "otel"), Some(ConfigValue::Bool(false)));
@@ -1344,10 +1214,10 @@ mod tests {
             ]))
         );
         assert_eq!(
-            value("nodes", "http"),
-            Some(ConfigValue::Map(vec![(
+            value("nodes", "endpoints"),
+            Some(ConfigValue::Lists(vec![(
                 "1".to_string(),
-                "https://eth.example".to_string()
+                vec!["https://eth.example".to_string()]
             )]))
         );
     }
@@ -1441,13 +1311,10 @@ mod tests {
     #[test]
     fn the_node_and_session_keys_reuse_the_resolver_spellings() {
         use crate::resolvers::{
-            DB_PATH_DEFAULT, DB_PATH_ENV, DEFAULT_CHAIN_ID_ENV, RPC_HTTP_ENV_PREFIX,
-            RPC_IPC_ENV_PREFIX, RPC_WS_ENV_PREFIX,
+            DB_PATH_DEFAULT, DB_PATH_ENV, DEFAULT_CHAIN_ID_ENV, RPC_ENV_PREFIX,
         };
         for (toml_path, env, family) in [
-            ("nodes.http", RPC_HTTP_ENV_PREFIX, Some(RPC_HTTP_ENV_PREFIX)),
-            ("nodes.ws", RPC_WS_ENV_PREFIX, Some(RPC_WS_ENV_PREFIX)),
-            ("nodes.ipc", RPC_IPC_ENV_PREFIX, Some(RPC_IPC_ENV_PREFIX)),
+            ("nodes.endpoints", RPC_ENV_PREFIX, Some(RPC_ENV_PREFIX)),
             ("session.chain_id", DEFAULT_CHAIN_ID_ENV, None),
             ("database.path", DB_PATH_ENV, None),
         ] {
@@ -1474,9 +1341,7 @@ mod tests {
         );
         // Unset by default: no chain is named and no endpoint is invented.
         assert_eq!(BotConfig::default().session.chain_id, None);
-        assert!(BotConfig::default().nodes.http.is_none());
-        assert!(BotConfig::default().nodes.ws.is_none());
-        assert!(BotConfig::default().nodes.ipc.is_none());
+        assert!(BotConfig::default().nodes.endpoints.is_none());
     }
 
     #[test]
@@ -1507,26 +1372,6 @@ mod tests {
     }
 
     #[test]
-    fn a_chain_cannot_declare_both_a_list_and_a_transport_entry() {
-        let mut config = BotConfig::default();
-        config.nodes.endpoints = Some(std::collections::BTreeMap::from([(
-            "1".to_string(),
-            vec!["http://a.example".to_string()],
-        )]));
-        config.nodes.http = Some(std::collections::BTreeMap::from([(
-            "1".to_string(),
-            "http://b.example".to_string(),
-        )]));
-        let problems = config
-            .validate()
-            .err()
-            .map(|error| error.problems.join(" "))
-            .unwrap_or_default();
-        assert!(problems.contains("nodes.endpoints[1]"), "{problems}");
-        assert!(problems.contains("nodes.http.1"), "{problems}");
-    }
-
-    #[test]
     fn a_node_value_classifies_into_the_transport_it_can_serve() {
         for (value, transport) in [
             ("http://127.0.0.1:8545", NodeTransport::Http),
@@ -1540,9 +1385,8 @@ mod tests {
             assert_eq!(
                 NodeTransport::classify(value),
                 Some(transport),
-                "{value:?} classifies into {} over {}",
-                transport.key_path(),
-                transport.expected()
+                "{value:?} classifies into {}",
+                transport.as_str()
             );
         }
     }
@@ -1579,9 +1423,9 @@ mod tests {
             "\\\\.\\pipe\\geth.ipc",
         ] {
             let mut config = BotConfig::default();
-            config.nodes.ipc = Some(std::collections::BTreeMap::from([(
+            config.nodes.endpoints = Some(std::collections::BTreeMap::from([(
                 "1".to_string(),
-                value.to_string(),
+                vec![value.to_string()],
             )]));
             if let Err(error) = config.validate() {
                 panic!("{value:?} must be an accepted ipc entry: {error}");
@@ -1597,9 +1441,9 @@ mod tests {
     fn relative_tilde_and_drive_ipc_entries_are_refused_with_the_reason() {
         for value in ["~/node.ipc", "./node.ipc", "../node.ipc"] {
             let mut config = BotConfig::default();
-            config.nodes.ipc = Some(std::collections::BTreeMap::from([(
+            config.nodes.endpoints = Some(std::collections::BTreeMap::from([(
                 "1".to_string(),
-                value.to_string(),
+                vec![value.to_string()],
             )]));
             let Err(error) = config.validate() else {
                 panic!("a relative or ~ ipc path must be refused: {value:?}");
@@ -1612,9 +1456,9 @@ mod tests {
         }
 
         let mut config = BotConfig::default();
-        config.nodes.ipc = Some(std::collections::BTreeMap::from([(
+        config.nodes.endpoints = Some(std::collections::BTreeMap::from([(
             "1".to_string(),
-            "C:\\node.ipc".to_string(),
+            vec!["C:\\node.ipc".to_string()],
         )]));
         let Err(error) = config.validate() else {
             panic!("a drive path must be refused");

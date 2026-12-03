@@ -33,7 +33,7 @@ from tests.helpers.seam import resolved_node_uri_for_tests
 #: The WS family is used (not HTTP): request scope prefers a WS endpoint over
 #: an HTTP one, so a WS override is the one whose re-governed value the
 #: request-scope resolution observes directly from the holder's typed table.
-_WS_NODE_ENV = "DEGENBOT_RPC_WS_CHAINID_1"
+_WS_NODE_ENV = "DEGENBOT_RPC_CHAINID_1"
 
 _ENV_A = "wss://seam-a.example:1111"
 _ENV_B = "wss://seam-b.example:2222"

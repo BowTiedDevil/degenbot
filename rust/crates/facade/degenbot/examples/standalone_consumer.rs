@@ -537,8 +537,8 @@ fn main() {
 /// surface.
 fn operator_config_standalone_slice() {
     use degenbot::config::{
-        load_process_config, node_http_env_name, node_ipc_env_name, node_ws_env_name,
-        resolve_database_path, resolve_node_request_uri, NodeOverrides, Source, DB_PATH_ENV,
+        load_process_config, resolve_database_path, resolve_node_request_uri, NodeOverrides,
+        Source, DB_PATH_ENV, RPC_ENV_PREFIX,
     };
 
     // One operator file, four layers: a single document carries the database
@@ -554,7 +554,7 @@ fn operator_config_standalone_slice() {
     std::fs::write(
         &operator,
         format!(
-            "[database]\npath = \"{db_file}\"\n\n[nodes]\nhttp = {{ {chain_id} = \"{http_file}\" }}\n"
+            "[database]\npath = \"{db_file}\"\n\n[nodes.endpoints]\n{chain_id} = [\"{http_file}\"]\n"
         ),
     )
     .expect("standalone: temp operator file writes");
@@ -563,13 +563,8 @@ fn operator_config_standalone_slice() {
     // before proving the FILE layer, so a developer's exported override
     // cannot make the file-layer assertion pass for the wrong reason.
     std::env::remove_var(DB_PATH_ENV);
-    for env_name in [
-        node_ipc_env_name(chain_id),
-        node_ws_env_name(chain_id),
-        node_http_env_name(chain_id),
-    ] {
-        std::env::remove_var(env_name);
-    }
+    let family = format!("{RPC_ENV_PREFIX}{chain_id}");
+    std::env::remove_var(&family);
     std::env::set_var("DEGENBOT_CONFIG", &operator);
 
     // 1. No env override: the FILE layer supplies both joins.
@@ -602,7 +597,7 @@ fn operator_config_standalone_slice() {
     let db_env = "/tmp/degenbot-standalone/env.db";
     let http_env = "https://env.example/rpc";
     std::env::set_var(DB_PATH_ENV, db_env);
-    std::env::set_var(node_http_env_name(chain_id), http_env);
+    std::env::set_var(&family, http_env);
     let env_cfg =
         load_process_config().expect("standalone: operator file plus env layers must load");
     let node = resolve_node_request_uri(&env_cfg, chain_id, &NodeOverrides::new())
@@ -630,7 +625,7 @@ fn operator_config_standalone_slice() {
 
     // Cleanup so the temp file + env overlay cannot leak into later slices.
     std::env::remove_var(DB_PATH_ENV);
-    std::env::remove_var(node_http_env_name(chain_id));
+    std::env::remove_var(&family);
     std::env::remove_var("DEGENBOT_CONFIG");
     let _ = std::fs::remove_file(&operator);
 

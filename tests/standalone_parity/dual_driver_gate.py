@@ -303,8 +303,8 @@ def run_live(fork_rpc: str, fork_block: int) -> int:
         # lock file beside the file.
         with fixture_db_copy() as fixture_db:
             runtime_env = {
-                "DEGENBOT_RPC_HTTP_CHAINID_1": f"http://127.0.0.1:{port}",
-                "DEGENBOT_RPC_WS_CHAINID_1": f"ws://127.0.0.1:{port}",
+                "DEGENBOT_RPC_CHAINID_1": f"http://127.0.0.1:{port}",
+                "DEGENBOT_RPC_CHAINID_1": f"ws://127.0.0.1:{port}",
                 "SMOKE_RPC_URL": f"ws://127.0.0.1:{port}",
                 "DEGENBOT_FIXTURE_DB": str(fixture_db),
                 "DEGENBOT_DISCOVERY_CHAIN_ID": str(DISCOVERY_CHAIN_ID),

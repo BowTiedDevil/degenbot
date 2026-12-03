@@ -423,7 +423,7 @@ def test_empty_token_input_resolves_without_database_or_rpc(
     file, so either I/O would fail loudly instead of passing silently.
     """
 
-    governed_holder({f"DEGENBOT_RPC_HTTP_CHAINID_{int(CHAIN_ID)}": "http://127.0.0.1:9"})
+    governed_holder({f"DEGENBOT_RPC_CHAINID_{int(CHAIN_ID)}": "http://127.0.0.1:9"})
 
     assert (
         _pathfinding._resolve_boundary_token_ids(  # ruff: ignore[private-member-access]

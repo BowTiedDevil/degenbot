@@ -52,7 +52,7 @@ Accepted before **or** after the subcommand (clap `global = true`).
 |---|---|
 | `--database <PATH>` | SQLite database path: `--database` > `DEGENBOT_DB_PATH` > `~/.local/state/degenbot/db/degenbot.db` (XDG state home) |
 | `--chain-id <CHAIN_ID>` | Session chain id: `--chain-id` > `DEGENBOT_DEFAULT_CHAIN_ID` |
-| `--node <URI>` (repeatable) | Node RPC endpoint. The value classifies its own transport: `ws://`/`wss://` → `nodes.ws`, `http://`/`https://` → `nodes.http`, `ipc://` or a socket path → `nodes.ipc`. A value no transport can serve (e.g. `ftp://host`) is a usage error, exit 2. The explicit layer outranks the per-chain `DEGENBOT_RPC_*_CHAINID_<id>` env families and the `nodes.*` file tables. |
+| `--node <URI>` (repeatable) | Node RPC endpoint. The value classifies its own transport (`ws://`/`wss://`, `http://`/`https://`, `ipc://` or a socket path), which is what lets a feed consumer take an IPC or WS value and refuse an HTTP one. A value no transport can serve (e.g. `ftp://host`) is a usage error, exit 2. The explicit layer outranks the per-chain `DEGENBOT_RPC_CHAINID_<id>` env name and the `nodes.endpoints` file list. |
 | `-h, --help` | Print help and exit 0. |
 | `-V, --version` | Print the workspace version and exit 0. |
 
@@ -133,7 +133,28 @@ to a tip-relative target.
 | `aave deactivate` | `--name <MARKET>` (default `Aave Ethereum Market`) | Deactivate a market. |
 | `aave reset` | `--name <MARKET>` (default `Aave Ethereum Market`), `--dry-run` | Purge one market's populated state, then re-run the cold-boot update a fresh empty database takes for it. |
 | `aave update` | `--chunk`, `--max-block-range`, `--to-block`, the verify group, `--verify-all-interval`, `--one-chunk`, `--dry-run`, `--backup` / `--no-backup` | Advance Aave V3 position state for active markets, reporting each market's own terminal disposition. |
-| `aave sync` | `--name <MARKET>` (default `Aave Ethereum Market`), `--chunk`, `--max-block-range`, `--checkpoint-cadence` (default `32`), `--max-unfinalized-blocks` (default `256`), `--max-evidence-bytes` (default `268435456`), the verify group, `--verify-all-interval` | Follow one market's continuous branch in the foreground: classify the stored state, run the journal-free catch-up to the finalized baseline when required, then prove the branch and process every block up to the observed head, capturing a checkpoint at the cadence. Every pass first proves the run's own block against the chain's canonical block at that height, bounded by the observed head; a mismatch — including a branch the head sits below — takes the recovery pass described under [Continuous reorg recovery](#continuous-reorg-recovery). A candidate that would leave more than `--max-unfinalized-blocks` blocks above the observed finalized watermark, or whose projected post-reaper evidence would exceed `--max-evidence-bytes`, records `Paused` instead: the run keeps its fence, branch, cursor, and evidence, waits a bounded interruptible interval, and retries the same block under a fresh observation once finality or a prune admits it. Runs until interrupted; `Ctrl+C` records an administrative stop and exits cleanly, including while paused, and external supervision owns the restart. No `--to-block`: the observed head bounds the loop. Observation rounds are bounded (ADR-111 D8): a provider that stops answering pauses the run for the fixed retry delay twice and stops it `ObservationExhausted` (retryable) on the third consecutive spent round, a head whose finalized read came back null pauses twice and stops `FinalizedUnsupported` on the third, and one canonical round resets both budgets. Startup is fail-fast, and a provider failure while fetching a block or resolving a terminal anchor stops immediately with `ObservationExhausted`. |
+| `aave sync` | `--name <MARKET>` (default `Aave Ethereum Market`), `--chunk`, `--max-block-range`, `--checkpoint-cadence` (default `32`), `--max-unfinalized-blocks` (default `256`), `--max-evidence-bytes` (default `268435456`), the verify group, `--verify-all-interval`, `--silent` | Follow one market's continuous branch in the foreground: classify the stored state, run the journal-free catch-up to the finalized baseline when required, then prove the branch and process every block up to the observed head, capturing a checkpoint at the cadence. Every pass first proves the run's own block against the chain's canonical block at that height, bounded by the observed head; a mismatch — including a branch the head sits below — takes the recovery pass described under [Continuous reorg recovery](#continuous-reorg-recovery). A candidate that would leave more than `--max-unfinalized-blocks` blocks above the observed finalized watermark, or whose projected post-reaper evidence would exceed `--max-evidence-bytes`, records `Paused` instead: the run keeps its fence, branch, cursor, and evidence, waits a bounded interruptible interval, and retries the same block under a fresh observation once finality or a prune admits it. Runs until interrupted; `Ctrl+C` records an administrative stop and exits cleanly, including while paused, and external supervision owns the restart. No `--to-block`: the observed head bounds the loop. Observation rounds are bounded (ADR-111 D8): a provider that stops answering pauses the run for the fixed retry delay twice and stops it `ObservationExhausted` (retryable) on the third consecutive spent round, a head whose finalized read came back null pauses twice and stops `FinalizedUnsupported` on the third, and one canonical round resets both budgets. Startup is fail-fast, and a provider failure while fetching a block or resolving a terminal anchor stops immediately with `ObservationExhausted`. The console renders the run's [status lines](#continuous-status) as it works; `--silent` detaches them. |
+
+#### Continuous status
+
+An unbounded follow loop has no percentage to paint, so `aave sync` renders one status line per event
+the run reports, on stderr: its opening position (`aave continuous: following from_block=…`), each
+committed block with the pre-commit verify gate's own numbers (`aave continuous: block committed
+block=… events_applied=… touched_users=… verify_ms=…`), each checkpoint the cadence captured, each
+branch recovery and evidence reap. The two lines that report NO progress are throttled to one per
+minute, because both otherwise repeat on every one-second poll: `aave continuous: caught up
+branch=… head=… finalized=…` while the chain serves no block above the branch — how a live run is
+told apart from a wedged one — and `aave continuous: candidate paused at an evidence cap` with the
+cap it waits on and the evidence it retains. A paused observation round states its retry delay once
+per strike (`aave continuous: round paused; retrying after the fixed delay`), and the three-strike
+exhaustion ends the run as a refusal rather than a status line. During the catch-up phase the chunk
+percentage still paints through the bar (`aave update`'s own surface).
+
+`--silent` is this command's own switch: it detaches every console surface the run declared — the
+status lines and the catch-up bar — and leaves the run's final report on stdout and its log records
+untouched (a WARN or ERROR is never a status line). Nothing is lost by silencing: the same events are
+ordinary `degenbot::aave` INFO records, so `RUST_LOG=degenbot::aave=info` shows them through any sink,
+including Python's driver console.
 
 #### Continuous reorg recovery
 
@@ -231,10 +252,10 @@ mutating arms confirm unless `--force`; every rendered value is redacted.
 
 | Command | Flags | Behaviour |
 |---|---|---|
-| `config show` | — | The driver-domain values the operator FILE declares: `database.path`, `session.chain_id`, and the `[nodes.*]` endpoint tables, one line per value and no layer column. |
-| `config show --resolved` | `--resolved` | The same keys as the process resolves them, each annotated with its winning layer: `cli` > `env` > `file` > `default`. A key no layer supplied renders `(unresolved)` rather than disappearing. A per-chain entry renders as `nodes.ws[8453] = …`; an explicit `--node` fills the transport's slot and renders unindexed as `nodes.ws = … (cli)`. |
-| `config get <key>` | — | Resolve one key (`session.chain_id`, `database.path`, `nodes.http.1`) with its winning layer. |
-| `config set <key> <value>` | `--force` | Write one declared key or `str_map` entry through the validate-before-write writer; reports `Shadowed { env: DEGENBOT_RPC_HTTP_CHAINID_<id> }` when the environment will win for that chain. |
+| `config show` | — | The driver-domain values the operator FILE declares: `database.path`, `session.chain_id`, and the `[nodes.endpoints]` ordered lists, one line per value and no layer column. |
+| `config show --resolved` | `--resolved` | The same keys as the process resolves them, each annotated with its winning layer: `cli` > `env` > `file` > `default`. A key no layer supplied renders `(unresolved)` rather than disappearing. A chain's list renders as one line, `nodes.endpoints[8453] = ipc:///run/node.ipc, https://rpc.example (file)`, because the entry order IS the content; an explicit `--node` renders as `nodes.endpoints[ws] = wss://… (cli)`. |
+| `config get <key>` | — | Resolve one key (`session.chain_id`, `database.path`, `nodes.endpoints.1`) with its winning layer. |
+| `config set <key> <value>` | `--force` | Write one declared key or table entry through the validate-before-write writer; a list entry takes a comma-separated ordered value (`config set nodes.endpoints.1 "ipc:///run/n.ipc,https://rpc.example"`). Reports `Shadowed { env: DEGENBOT_RPC_CHAINID_<id> }` when the environment will win for that chain. |
 | `config unset <key>` | `--force` | Remove one key's or entry's override so the declared default (or a shadowing env var) applies again. |
 | `config path` | — | Print the config file the mutating arms read and write: `--config` > `DEGENBOT_CONFIG` > the XDG config home. |
 
@@ -243,17 +264,15 @@ credential-bearing query parameters (`api_key`, `apikey`, `key`, `token`,
 `secret`, `password`, `access_token`) are redacted in `config show`, `config
 get`, write reports, and config error text. The file on disk keeps what the
 operator wrote, so an operator who writes
-`config set nodes.http.1 'https://user:secret@host/x?api_key=abc'` sees
-`nodes.http[1] = https://host/x?api_key=REDACTED (file)` on the next read.
+`config set nodes.endpoints.1 'https://user:secret@host/x?api_key=abc'` sees
+`nodes.endpoints[1] = https://host/x?api_key=REDACTED (file)` on the next read.
 
 ```console
 $ degenbot --config ./config.toml config show --resolved
 config = ./config.toml
 database.path = /home/you/.local/state/degenbot/db/degenbot.db (default)
 session.chain_id = 8453 (file)
-nodes.http[1] = http://127.0.0.1:8545 (file)
-nodes.ws[1] = ws://127.0.0.1:8546 (env)
-nodes.ipc = (unresolved)
+nodes.endpoints[1] = ws://127.0.0.1:8546 (env)
 ```
 
 ## Exit codes

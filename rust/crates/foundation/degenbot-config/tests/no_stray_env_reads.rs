@@ -111,11 +111,11 @@ fn allowed() -> &'static BTreeMap<&'static str, &'static [&'static str]> {
         // shell contract, not a second operator-config authority.
         m.insert(
             "tools/fixture-tools/src/bin/generate_aave_upgrade_windows/main.rs",
-            &["DEGENBOT_RPC_HTTP_CHAINID_1"][..],
+            &["DEGENBOT_RPC_CHAINID_1"][..],
         );
         m.insert(
             "tools/fixture-tools/src/bin/generate_aave_config_windows/main.rs",
-            &["DEGENBOT_RPC_HTTP_CHAINID_1"][..],
+            &["DEGENBOT_RPC_CHAINID_1"][..],
         );
 
         insert_engine_lab_entries(&mut m);
@@ -162,10 +162,10 @@ fn allowed() -> &'static BTreeMap<&'static str, &'static [&'static str]> {
             &[
                 "DEGENBOT_SELF_ABORT_TEST",
                 "DEGENBOT_DESYNC_TEST_STANCE",
-                // DEGENBOT_RPC_WS_CHAINID_<chain_id> is INTENTIONALLY dynamic
+                // DEGENBOT_RPC_CHAINID_<chain_id> is INTENTIONALLY dynamic
                 // (non-schema); the suffix is the numeric chain id. Documented
                 // next to SCHEMA.
-                "DEGENBOT_RPC_WS_CHAINID_1",
+                "DEGENBOT_RPC_CHAINID_1",
             ][..],
         );
         m.insert(
@@ -373,7 +373,7 @@ fn insert_bal_live_probe_entries(map: &mut BTreeMap<&'static str, &'static [&'st
             "BAL_CARRY_TRACE",
             "BAL_CARRY_FIRST",
             "BAL_CARRY_LAST",
-            "DEGENBOT_RPC_HTTP_CHAINID_1",
+            "DEGENBOT_RPC_CHAINID_1",
             "TEST_ETHEREUM_HISTORY_NODE_URIS",
         ][..],
     );
@@ -394,7 +394,7 @@ fn insert_bal_live_probe_entries(map: &mut BTreeMap<&'static str, &'static [&'st
             "BAL_HEAD_WAIT_HOLD_MS",
             "BAL_HEAD_PLANT_DIVERGENCE",
             "BAL_HEAD_SUMMARY_OUT",
-            "DEGENBOT_RPC_HTTP_CHAINID_1",
+            "DEGENBOT_RPC_CHAINID_1",
             "TEST_ETHEREUM_HISTORY_NODE_URIS",
         ][..],
     );
@@ -411,7 +411,7 @@ fn insert_bal_live_probe_entries(map: &mut BTreeMap<&'static str, &'static [&'st
             "BAL_READ_ORACLE_ANCHORS",
             "BAL_READ_ORACLE_ROWS",
             "BAL_READ_ORACLE_PLANT_WEI",
-            "DEGENBOT_RPC_HTTP_CHAINID_1",
+            "DEGENBOT_RPC_CHAINID_1",
             "TEST_ETHEREUM_HISTORY_NODE_URIS",
         ][..],
     );
@@ -440,7 +440,7 @@ fn insert_bal_live_probe_entries(map: &mut BTreeMap<&'static str, &'static [&'st
             "BAL_WALL_PLANT_STORAGE_DELAY_US",
             "BAL_WALL_PLANT_DIVERGENCE",
             "BAL_WALL_DEBUG",
-            "DEGENBOT_RPC_HTTP_CHAINID_1",
+            "DEGENBOT_RPC_CHAINID_1",
             "TEST_ETHEREUM_HISTORY_NODE_URIS",
         ][..],
     );
@@ -456,7 +456,7 @@ fn insert_bal_live_probe_entries(map: &mut BTreeMap<&'static str, &'static [&'st
             "BAL_ACQ_ANCHOR",
             "BAL_ACQ_REPS",
             "BAL_ACQ_CORPUS_COUNTS",
-            "DEGENBOT_RPC_HTTP_CHAINID_1",
+            "DEGENBOT_RPC_CHAINID_1",
             "TEST_ETHEREUM_HISTORY_NODE_URIS",
         ][..],
     );

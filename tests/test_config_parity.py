@@ -266,13 +266,14 @@ class TestCrossSurfaceParity:
         assert environments["env_chain"]["provenance"]["session.chain_id"] == "env"
         assert environments["env_chain"]["values"]["session.chain_id"] == 202
 
-        # The endpoint table is file in one environment and env in another, and
-        # the per-entry layers prove the env export overrode exactly one chain.
-        assert environments["base"]["provenance"]["nodes.http"] == "file"
-        assert environments["env_http"]["provenance"]["nodes.http"] == "env"
-        http_entries = environments["env_http"]["entry_provenance"]["DEGENBOT_RPC_HTTP_CHAINID_"]
-        assert http_entries["101"] == "env"
-        assert http_entries["103"] == "file"
+        # The endpoint list is file in one environment and env in another, and
+        # the per-chain layers prove each env export replaced exactly its own
+        # chain's list.
+        assert environments["base"]["provenance"]["nodes.endpoints"] == "file"
+        assert environments["env_http"]["provenance"]["nodes.endpoints"] == "env"
+        lists = environments["env_http"]["entry_provenance"]["DEGENBOT_RPC_CHAINID_"]
+        assert lists["101"] == "env"
+        assert lists["103"] == "file"
         assert environments["env_http"]["provenance"]["session.chain_id"] == "file"
 
         # The UNPREFIXED exception is covered: names declared without the
@@ -334,7 +335,7 @@ class TestCrossSurfaceParity:
         assert _verdict_diffs(expected, actual) == []
 
         mutated = json.loads(json.dumps(expected))
-        mutated["entry_provenance"]["DEGENBOT_RPC_HTTP_CHAINID_"]["101"] = "env"
+        mutated["entry_provenance"]["DEGENBOT_RPC_CHAINID_"]["101"] = "env"
         diffs = _verdict_diffs(mutated, actual)
         assert diffs, "a mutated per-entry layer must fail the comparator"
         assert any("entry_provenance" in diff for diff in diffs)
@@ -379,7 +380,7 @@ class TestCrossSurfaceParity:
     def test_seeded_case_value_mutation_fails_the_comparator(self) -> None:
         """Teeth proof: a mutated resolution value must produce a non-empty diff."""
         oracle = _load_oracle()
-        case = next(c for c in oracle["cases"] if c["id"] == "env_http_beats_file_ipc")
+        case = next(c for c in oracle["cases"] if c["id"] == "env_list_replaces_the_file_list")
         actual = _resolve_cases(oracle)[case["id"]]
         assert _case_diffs(case["verdict"], actual) == []
 
@@ -405,7 +406,7 @@ class TestCrossSurfaceParity:
 
 class TestAmbientSuiteConfig:
     def test_ambient_suite_config_exercises_the_file_layer(self) -> None:
-        """The suite's ambient config declares ``[nodes]``, and it resolves live.
+        """The suite's ambient config declares ``[nodes.endpoints]``, and it resolves live.
 
         A hypothetical load of the ambient file with no environment layer
         leaves the file as the only layer, so the reported layer proves the
@@ -425,13 +426,13 @@ class TestAmbientSuiteConfig:
 
         with _AMBIENT_FILE.open("rb") as handle:
             ambient = tomllib.load(handle)
-        nodes = ambient["nodes"]
-        http_uri = nodes["http"]["1"]
-        ws_uri = nodes["ws"]["1"]
+        endpoints = ambient["nodes"]["endpoints"]["1"]
+        http_uri, ws_uri = endpoints
 
-        # Request scope prefers ws over http, so the file's ws entry wins; the
-        # subscription scope can only take ws. Both report the file layer.
-        assert request == {"value": ws_uri, "source": "file"}
+        # The list order is the priority, so the request scope takes the first
+        # entry and the subscription scope skips the HTTP one. Both report the
+        # file layer.
+        assert request == {"value": http_uri, "source": "file"}
         assert subscription == {"value": ws_uri, "source": "file"}
         assert ws_uri != http_uri, "the ambient config declares both transports"
 

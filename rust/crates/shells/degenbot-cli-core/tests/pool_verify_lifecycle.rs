@@ -172,10 +172,7 @@ fn write_response(stream: &mut TcpStream, response: &serde_json::Value) -> std::
 fn env(rpc_url: &str) -> MapEnv {
     let mut map = BTreeMap::new();
     map.insert("DEGENBOT_DEFAULT_CHAIN_ID".to_string(), CHAIN.to_string());
-    map.insert(
-        "DEGENBOT_RPC_HTTP_CHAINID_8453".to_string(),
-        rpc_url.to_string(),
-    );
+    map.insert("DEGENBOT_RPC_CHAINID_8453".to_string(), rpc_url.to_string());
     MapEnv::new(map)
 }
 

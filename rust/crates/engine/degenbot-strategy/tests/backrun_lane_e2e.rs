@@ -9,7 +9,7 @@
 //!
 //! Live (network + local DB dependent); run:
 //! ```text
-//! DEGENBOT_RPC_HTTP_CHAINID_1=... DEGENBOT_DB_PATH=~/.local/state/degenbot/db/degenbot.db \
+//! DEGENBOT_RPC_CHAINID_1=... DEGENBOT_DB_PATH=~/.local/state/degenbot/db/degenbot.db \
 //!   cargo test -p degenbot-bot --test backrun_lane_e2e -- --ignored --nocapture
 //! ```
 
@@ -112,7 +112,7 @@ const BRIBE_BIPS: u16 = 9_800;
 const GAS_FLOOR_WEI: u64 = 50_000_000_000_000;
 
 fn live_provider() -> Arc<AlloyProvider> {
-    let rpc_url = std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1").unwrap();
+    let rpc_url = std::env::var("DEGENBOT_RPC_CHAINID_1").unwrap();
     let client = alloy::rpc::client::ClientBuilder::default().http(rpc_url.parse().unwrap());
     let inner = alloy::providers::ProviderBuilder::default().connect_client(client);
     Arc::new(AlloyProvider::from_provider(Arc::new(inner)))

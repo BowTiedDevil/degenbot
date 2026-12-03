@@ -31,7 +31,7 @@
 //!   finalist_requote_stages_the_chain_figure -- --ignored --nocapture
 //! ```
 //!
-//! `DEGENBOT_RPC_HTTP_CHAINID_1` (or `TEST_ETHEREUM_HISTORY_NODE_URIS`)
+//! `DEGENBOT_RPC_CHAINID_1` (or `TEST_ETHEREUM_HISTORY_NODE_URIS`)
 //! selects the node; the anchor needs archive state.
 
 #![expect(
@@ -133,7 +133,7 @@ fn census() -> Vec<(Address, V4PoolKey)> {
 }
 
 fn rpc_url() -> String {
-    std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1")
+    std::env::var("DEGENBOT_RPC_CHAINID_1")
         .or_else(|_| {
             std::env::var("TEST_ETHEREUM_HISTORY_NODE_URIS").map(|uris| {
                 uris.split(',')
@@ -143,7 +143,7 @@ fn rpc_url() -> String {
                     .to_string()
             })
         })
-        .expect("set DEGENBOT_RPC_HTTP_CHAINID_1 (or TEST_ETHEREUM_HISTORY_NODE_URIS)")
+        .expect("set DEGENBOT_RPC_CHAINID_1 (or TEST_ETHEREUM_HISTORY_NODE_URIS)")
 }
 
 /// V4 `slot0` packing (v4-core `StateLibrary`): `sqrtPriceX96` in the low 160

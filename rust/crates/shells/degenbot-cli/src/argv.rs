@@ -45,6 +45,7 @@ use degenbot_cli_core::{
 };
 use degenbot_config::{EnvVars, NodeTransport, ProcessEnv, DEFAULT_CHAIN_ID_ENV};
 
+use crate::progress::Surfaces;
 use crate::VERSION_LINE;
 
 /// The degenbot console.
@@ -460,6 +461,10 @@ pub enum AaveSub {
             default_value_t = DEFAULT_VERIFY_ALL_INTERVAL
         )]
         verify_all_interval: u64,
+        /// Keep the console quiet for the whole run: no per-block status lines
+        /// and no progress bar. The run's final report still renders.
+        #[arg(long = "silent", action = ArgAction::SetTrue)]
+        silent: bool,
     },
     /// Update positions for active Aave markets.
     Update {
@@ -781,10 +786,11 @@ pub struct NodeArg {
 /// invalid-value error (exit 2).
 fn parse_node(raw: &str) -> Result<NodeArg, String> {
     let Some(transport) = NodeTransport::classify(raw) else {
-        let forms: Vec<String> = NodeTransport::ALL
-            .iter()
-            .map(|transport| format!("{} — {}", transport.key_path(), transport.expected()))
-            .collect();
+        let forms = [
+            "http:// or https:// URL (requests)",
+            "ws:// or wss:// URL (requests and feeds)",
+            "ipc:// URL or absolute socket path (requests and feeds)",
+        ];
         return Err(format!(
             "{raw:?} names no node transport; accepted forms: {}",
             forms.join("; ")
@@ -813,6 +819,22 @@ pub fn context<'a>(cli: &Cli, env: &'a dyn EnvVars) -> CliContext<'a> {
         ctx = ctx.with_config(config.clone());
     }
     ctx
+}
+
+/// The console surfaces this invocation asked for.
+///
+/// `aave sync` alone declares `--silent`, and it never reaches the command
+/// model: a surface is rendering, and rendering is the façade's (ADR-051
+/// D1/D2), so the flag is read here — before `boot` installs the painter the
+/// run's own events are reported through.
+#[must_use]
+pub fn console_surfaces(cli: &Cli) -> Surfaces {
+    match &cli.command {
+        Some(Commands::Aave {
+            command: AaveSub::Sync { silent: true, .. },
+        }) => Surfaces::Silent,
+        _ => Surfaces::Status,
+    }
 }
 
 /// Map argv into a [`Command`], reading the driver-domain env through the real
@@ -966,6 +988,7 @@ fn aave(command: &AaveSub, cli: &Cli, ctx: &CliContext<'_>) -> Result<AaveComman
             max_evidence_bytes,
             verify,
             verify_all_interval,
+            ..
         } => Ok(AaveCommand::Sync {
             chain_id: chain_or_default(cli, ctx, 1)?,
             market_name: market_name.clone(),
