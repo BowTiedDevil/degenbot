@@ -177,8 +177,11 @@ dependency (`vyper == 0.5.0b2` in `pyproject.toml`), imported by
 spawned as a subprocess:
 
 ```python
-vyper.compile_code(path.read_text(encoding="utf-8"), contract_path=path,
-                   output_formats=["abi", "bytecode", "bytecode_runtime"])
+vyper.compile_code(
+    path.read_text(encoding="utf-8"),
+    contract_path=path,
+    output_formats=["abi", "bytecode", "bytecode_runtime"],
+)
 ```
 
 `contract_path` is what performs the resolution forge cannot: vyper anchors the

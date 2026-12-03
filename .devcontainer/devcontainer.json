@@ -227,12 +227,14 @@
     "TZ": "${localEnv:TZ}",
     // Ethereum RPC URIs. A host tests.env may point these at localhost:8545
     // (the local anvil node, reachable via pasta port-forwarding). Inside the
-    // container "localhost" is the container's own loopback, not the host's —
-    // so these containerEnv entries override the shared tests.env values to
-    // host.containers.internal:8545, which podman resolves to the host
-    // loopback where anvil listens. Precedence (envvar > tests.env > default)
-    // is implemented in tests/conftest.py:_rpc, so containerEnv always wins
-    // here without editing the bind-mounted tests.env.
+    // container "localhost" is the container's own loopback, not the host's.
+    // These entries are DELIBERATELY INERT (commented out): the bind-mounted
+    // tests.env owns the harness endpoints, so a host-side edit re-points the
+    // suite without recreating the container. Activating them would pin the
+    // container to host.containers.internal and silently outrank any host
+    // tests.env endpoint, including a remote archive. They are also
+    // create-time only: `rebuild.sh` / Reopen-in-Container honours this file,
+    // while the primary `attach.sh` path (podman start + exec) never reads it.
     // "TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI": "http://host.containers.internal:8545/",
     // "TEST_ETHEREUM_ARCHIVE_NODE_WS_URI": "ws://host.containers.internal:8546/",
     // "TEST_ETHEREUM_FULL_NODE_HTTP_URI": "http://host.containers.internal:8545/",
