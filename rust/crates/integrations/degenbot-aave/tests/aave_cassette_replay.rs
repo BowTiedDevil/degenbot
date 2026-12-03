@@ -1823,13 +1823,11 @@ fn a_rolled_back_chunk_retries_on_identical_identities_deltas_and_state() {
         let before = leftover
             .iter()
             .find(|(name, _)| name == table)
-            .map(|(_, ids)| ids.clone())
-            .unwrap_or_default();
+            .map_or_default(|(_, ids)| ids.clone());
         let after = retried
             .iter()
             .find(|(name, _)| name == table)
-            .map(|(_, ids)| ids.clone())
-            .unwrap_or_default();
+            .map_or_default(|(_, ids)| ids.clone());
         assert_eq!(
             before, after,
             "{table}: the retry must reuse the ids resolution already fixed"

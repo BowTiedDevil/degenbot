@@ -601,7 +601,7 @@ mod tests {
     #[test]
     fn no_sentinel_rows_resolves_to_no_ids() {
         let db = insert_token(4, 1, Address::new([0xC0; 20]));
-        assert!(db.fetch_native_sentinel_token_ids(1).unwrap().is_empty());
+        assert_eq!(db.fetch_native_sentinel_token_ids(1).unwrap().len(), 0);
     }
 
     #[test]

@@ -611,11 +611,11 @@ mod tests {
             .unwrap();
         let market = handle.fetch_aave_market_row(1).unwrap().unwrap();
         assert_eq!(market.id, 1);
-        assert!(handle.fetch_aave_contracts(1).unwrap().is_empty());
-        assert!(handle
-            .fetch_aave_scaled_token_addresses(1)
-            .unwrap()
-            .is_empty());
+        assert_eq!(handle.fetch_aave_contracts(1).unwrap(), []);
+        assert_eq!(
+            handle.fetch_aave_scaled_token_addresses(1).unwrap().len(),
+            0
+        );
         assert!(handle.fetch_aave_gho_asset(1).unwrap().is_none());
     }
 

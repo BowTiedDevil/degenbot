@@ -1438,7 +1438,7 @@ mod publish_cycle_contract {
         // inactivity backfill — there is no window left to wait for.
         let mut fsm = StageMachine::new(200, 0);
         let decisions = fsm.on_stream_end();
-        assert!(publishes(&decisions).is_empty());
+        assert_eq!(publishes(&decisions), [] as [u64; 0]);
         assert_eq!(backfills(&decisions), 0);
         assert!(
             matches!(decisions.as_slice(), [only] if only.stops()),

@@ -205,7 +205,7 @@ fn python_phrases(line: &str) -> Vec<(String, String, String)> {
 
 #[test]
 fn workspace_membership_is_exact_and_role_grouped() {
-    const EXPECTED_NAMES: [&str; 50] = [
+    const EXPECTED_NAMES: [&str; 40] = [
         "degenbot",
         "degenbot-aave",
         "degenbot-abi",
@@ -220,16 +220,6 @@ fn workspace_membership_is_exact_and_role_grouped() {
         "degenbot-decoders",
         "degenbot-engine-lab",
         "degenbot-eventhub",
-        "degenbot-evm2",
-        "degenbot-evm2-jit",
-        "degenbot-evm2-jit-backend",
-        "degenbot-evm2-jit-build",
-        "degenbot-evm2-jit-builtins",
-        "degenbot-evm2-jit-codegen",
-        "degenbot-evm2-jit-context",
-        "degenbot-evm2-jit-llvm",
-        "degenbot-evm2-jit-runtime",
-        "degenbot-evm2-macros",
         "degenbot-execution",
         "degenbot-execution-sample",
         "degenbot-executor",
@@ -280,17 +270,12 @@ fn workspace_membership_is_exact_and_role_grouped() {
                 path.display()
             );
         } else {
-            // Non-role packages live in the tool/sample homes or the vendored
-            // upstream tree (rust/vendor, ADR-096); membership itself stays
-            // pinned by the exact EXPECTED_NAMES list.
+            // Non-role packages live only in the tool/sample homes.
             let examples_root = workspace_root().join("examples");
             let tools_root = workspace_root().join("tools");
-            let vendor_root = workspace_root().join("vendor");
             assert!(
-                path.starts_with(&examples_root)
-                    || path.starts_with(&tools_root)
-                    || path.starts_with(&vendor_root),
-                "non-role package escaped the examples, tools, or vendor directories: {}",
+                path.starts_with(&examples_root) || path.starts_with(&tools_root),
+                "non-role package escaped the examples or tools directories: {}",
                 path.display()
             );
         }
@@ -2726,7 +2711,7 @@ fn consumer_paths_cross_only_the_door() {
 
 fn check_consumer_paths(rule: &DoorRule) {
     let referenced = consumer_references(rule);
-    let census = rule.census.map(census_rows).unwrap_or_default();
+    let census = rule.census.map_or_default(census_rows);
     let verdict = door_verdict(&referenced, &census);
     assert!(
         verdict.unlisted.is_empty(),
@@ -2823,7 +2808,7 @@ fn a_stale_door_census_row_is_a_finding() {
         verdict.stale,
         vec!["degenbot_pools::solve::runtime".to_owned()]
     );
-    assert!(verdict.unlisted.is_empty());
+    assert_eq!(verdict.unlisted, [] as [std::string::String; 0]);
 }
 
 /// The other direction: a bypass with no census row is a finding, so a new deep
@@ -2841,7 +2826,7 @@ fn an_unlisted_door_bypass_is_a_finding() {
         verdict.unlisted,
         vec!["degenbot_pools::resolve::solidly".to_owned()]
     );
-    assert!(verdict.stale.is_empty());
+    assert_eq!(verdict.stale, [] as [std::string::String; 0]);
 }
 
 /// The positive control: an exactly reconciled door reports neither direction,

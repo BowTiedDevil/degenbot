@@ -47,7 +47,7 @@ The load-bearing decisions behind the two-consumer architecture:
 | [005](ADR-005-polars-inspired-three-layer-architecture.md) | Polars-Inspired Three-Layer Architecture | accepted (naming superseded by ADR-032) |
 | [006](ADR-006-bot-as-per-chain-orchestrator.md) | Bot as the per-chain orchestrator | implemented (partially superseded by ADR-041/ADR-047; orchestrator rows stand) |
 | [007](ADR-007-pool-unregister-seam.md) | Pool unregister seam | accepted |
-| [009](ADR-009-single-source-of-truth-versioning.md) | Single-Source-of-Truth Versioning | accepted |
+| [009](ADR-009-single-source-of-truth-versioning.md) | Single-Source-of-Truth Versioning | accepted (internal workspace packages; registry evm2 excluded) |
 | [012](ADR-012-spec-bound-pool-admission.md) | Spec-Bound Pool Admission Contract | accepted |
 | [013](ADR-013-ffi-seam-is-private.md) | The `_ffi` Seam Is Private (Pydantic Barrier) | accepted |
 | [014](ADR-014-pool-state-deepening-layer.md) | Pool-State Deepening — Where the Trait Seams Live | accepted |
@@ -126,7 +126,7 @@ The load-bearing decisions behind the two-consumer architecture:
 | [093](ADR-093-session-lifecycle-and-consumer.md) | The settlement session — a lifecycle-only Driver seam, one ordered Session event stream, one Session consumer | accepted / implemented (§6.7's slices landed; §6.8 pairs each with its commit) |
 | [094](ADR-094-subscription-lifecycle-one-authority.md) | The subscription lifecycle — one Rust state machine, transient reconnect, retained startup, typed drain notices | accepted |
 | [095](ADR-095-explicit-lifecycle-state.md) | Explicit lifecycle state — one named state machine per lifecycle: nonce occupancy, sim-submit lane, hosted sources, ingestion handshake (subscription cross-links ADR-094) | accepted |
-| [096](ADR-096-vendor-evm2-until-upstream-publishes.md) | Vendor the evm2 family under `degenbot-evm2*` until upstream publishes it — switch to the registry dependency and delete `rust/vendor` | implemented |
+| [096](ADR-096-vendor-evm2-until-upstream-publishes.md) | Vendor the evm2 family until upstream publishes it — upstream 1.0.0 registry cutover complete; vendor deleted | implemented |
 | [097](ADR-097-native-token.md) | Conceptual `NativeToken` — one chain-scoped identity, chain-facts metadata, protocol-private sentinel translations | accepted / implemented (conceptual type, chain facts, protocol translations, Python projection, account-cache read-through live) |
 | [098](ADR-098-executor-agnostic-production-execution.md) | Executor-agnostic production execution — `cmd_executor` is one adapter | accepted (implemented) |
 | [099](ADR-099-executor-capability-set-commitments.md) | Executor capability-set commitments — one constant-size hash, the manifest keeps the full list | accepted (implemented) |

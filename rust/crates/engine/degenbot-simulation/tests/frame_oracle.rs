@@ -750,7 +750,7 @@ fn oracle_masks_untracked_bits_and_flags_tracked_divergence() {
         U256::from_be_bytes(engine_tick.0),
         &mut div,
     );
-    assert!(div.is_empty());
+    assert_eq!(div, [] as [SlotDivergence; 0]);
     let flipped = U256::from_be_bytes(engine_tick.0) ^ U256::ONE;
     require_masked_word(
         POOL,

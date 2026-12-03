@@ -192,9 +192,9 @@ RUN uv tool install prek
 # gates, rust-src (rust-analyzer), and llvm-tools-preview (cargo-llvm-cov finds
 # it by itself under a rustup toolchain; the coverage recipe says as much).
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-        | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.98.1 \
-    && rustup component add --toolchain 1.98.1 clippy rustfmt rust-src llvm-tools-preview \
-    && rustup toolchain install 1.97.0 --profile minimal
+        | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.100.1 \
+    && rustup component add --toolchain 1.100.1 clippy rustfmt rust-src llvm-tools-preview \
+    && rustup toolchain install 1.100.0 --profile minimal
 
 # `cargo-edit` provides `cargo upgrade` (rewrites Cargo.toml version requirements
 # to latest published, across semver majors — `cargo update` alone can't cross

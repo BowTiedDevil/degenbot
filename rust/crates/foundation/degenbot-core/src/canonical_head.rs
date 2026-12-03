@@ -456,7 +456,7 @@ mod tests {
         let root = CallRef::new(tx, Vec::new());
         assert!(root.is_root(), "an empty traceAddress IS the root call");
         assert_eq!(root.tx(), &tx, "the root call still names its transaction");
-        assert!(root.call_path().is_empty());
+        assert_eq!(root.call_path(), [] as [u64; 0]);
 
         // The log a ROOT frame emits is a position like any other: it is
         // qualified by the root call and carries a block-wide log index.

@@ -252,7 +252,7 @@ pub fn int_simulate_path(x: U256, hops: &[IntHopState]) -> Result<SimulationResu
             output: hop.swap(amount)?,
             consumed_input: amount,
         });
-        amount = steps.last().map(|s| s.output).unwrap_or_default();
+        amount = steps.last().map_or_default(|s| s.output);
     }
     Ok(SimulationResult {
         final_output: amount,

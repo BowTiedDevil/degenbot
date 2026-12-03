@@ -224,7 +224,7 @@ recipes carry the same prose a code comment does — the 2026-09-15 survey's
 follow-up sweep found citations in `justfile`, CI workflows, `prek.toml`, the
 root `Cargo.toml`, crate manifests, Grafana rule comments and the tier3-oracle
 build scripts once those classes were scanned, so they stay in scope. Excluded:
-`rust/vendor` (upstream sources) and `tier3-oracle/src*` (their bytes are
+`tier3-oracle/src*` (their bytes are
 sha256-pinned in `tier3-oracle/artifacts/manifest.json` — a comment edit there
 fails the committed-artifact match tests until a solc/vyper rebuild). Markdown
 stays out: docs are where tracker discussion legitimately lives.
@@ -498,11 +498,8 @@ among publishable members, which leaves `cargo publish --workspace` no upload
 order at all. Beside them sits ADR-009's lockstep rule: every internal versioned
 requirement in the root manifest's `[workspace.dependencies]` table must carry
 `[workspace.package].version`, or cargo packs crates whose manifests require
-sibling versions the registry does not hold. The instance behind the gate: the
-engine family (`evm2`, `evm2-jit`, and siblings) is vendored under names we own
-(`rust/vendor/`, ADR-096) because crates.io holds only upstream's name
-reservation — the git-declaration shape that once withheld the engine closure is
-exactly what a withheld member reports today.
+sibling versions the registry does not hold. The engine family (`evm2`, `evm2-jit`, and siblings) now resolves from
+crates.io at upstream 1.0.0, so it is outside the internal lockstep set.
 
 **Gate body.** `scripts/publication_plan.py`'s `--check` mode (`check_plan`),
 over the manifests `cargo metadata --no-deps --offline` reports. The plan is the

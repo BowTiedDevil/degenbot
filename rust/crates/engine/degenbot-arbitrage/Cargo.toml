@@ -20,8 +20,8 @@ workspace = true
 # stays thin + generic; the settlement-arbitrage bundle is this strategy's concern, not the
 # engine's.
 degenbot-simulation.workspace = true
-# The evm2 engine (ADR-089 cutover): THE engine, from the vendored fork
-# (rust/vendor/, ADR-096) — same declaration shape as degenbot-simulation's.
+# The evm2 engine (ADR-089 cutover): THE engine, from upstream 1.0.0
+# (ADR-096) — same declaration shape as degenbot-simulation's.
 evm2 = { workspace = true, features = ["asm-keccak", "blst", "c-kzg", "secp256k1", "serde"] }
 degenbot-config.workspace = true
 # `BotState` (ADR-003 state owner) — the snapshot surface the dispatch

@@ -856,8 +856,7 @@ impl SubmissionLedger {
             .lock()
             .by_strategy
             .get(strategy)
-            .map(|records| records.values().cloned().collect())
-            .unwrap_or_default()
+            .map_or_default(|records| records.values().cloned().collect())
     }
 
     /// Every record, grouped by strategy in name order and by nonce within each.
@@ -1241,7 +1240,7 @@ mod tests {
                 .expect("broadcast");
         }
         let notifications = ledger.reconcile(10, &[10, 11, 12]);
-        assert!(notifications.is_empty());
+        assert_eq!(notifications.len(), 0);
         for nonce in 10..=12 {
             assert_eq!(
                 ledger.state_of(&sid("settlement"), nonce),
@@ -1301,7 +1300,7 @@ mod tests {
         let first = ledger.reconcile(11, &[]);
         assert_eq!(first.len(), 1);
         let second = ledger.reconcile(11, &[]);
-        assert!(second.is_empty());
+        assert_eq!(second.len(), 0);
         assert_eq!(
             ledger.state_of(&sid("settlement"), 10),
             Some(SubmissionState::Landed)
@@ -1334,7 +1333,7 @@ mod tests {
         let nonces: Vec<u64> = backrun.iter().map(SubmissionRecord::nonce).collect();
         assert_eq!(nonces, vec![10, 11]);
         assert_eq!(ledger.records().len(), 3);
-        assert!(ledger.records_for(&sid("ghost")).is_empty());
+        assert_eq!(ledger.records_for(&sid("ghost")).len(), 0);
     }
 
     #[test]

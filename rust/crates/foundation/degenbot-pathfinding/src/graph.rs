@@ -829,18 +829,15 @@ impl<B: Borrow<PathGraph>> BundledSearch<B> {
         };
 
         // Per-depth allowed-kind bitmasks (0 bits = no pool qualifies there).
-        let allowed_masks: Vec<u32> = pool_type_per_depth
-            .as_ref()
-            .map(|filter| {
-                filter
-                    .iter()
-                    .map(|allowed| match allowed {
-                        None => u32::MAX,
-                        Some(kinds) => kinds.iter().fold(0u32, |acc, k| acc | (1u32 << k.as_u8())),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let allowed_masks: Vec<u32> = pool_type_per_depth.as_ref().map_or_default(|filter| {
+            filter
+                .iter()
+                .map(|allowed| match allowed {
+                    None => u32::MAX,
+                    Some(kinds) => kinds.iter().fold(0u32, |acc, k| acc | (1u32 << k.as_u8())),
+                })
+                .collect()
+        });
 
         // Per-token bundle incidence, stable-sorted by hop distance to the
         // target (ties keep bundle first-appearance order), so the
@@ -1734,7 +1731,7 @@ mod tests {
     fn test_node_not_in_graph_returns_empty() {
         let graph = build_fixture_graph();
         let paths = graph.find_paths(spec(999, 999, 2, Some(2), false, None), None);
-        assert!(paths.is_empty());
+        assert_eq!(paths, [] as [std::vec::Vec<(u64, PoolKind)>; 0]);
     }
 
     #[test]

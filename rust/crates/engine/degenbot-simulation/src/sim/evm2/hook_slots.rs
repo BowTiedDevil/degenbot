@@ -644,7 +644,7 @@ mod tests {
         fs::write(&path, serde_json::to_vec(&value).expect("re-encode"))
             .expect("the record is overwritten");
 
-        assert!(store(&dir).slots_for(HOOK).is_empty());
+        assert_eq!(store(&dir).slots_for(HOOK).len(), 0);
     }
 
     /// A truncated (empty) record is a miss, never a panic.
@@ -653,7 +653,7 @@ mod tests {
         let dir = ScratchDir::new("truncated");
         let _ = store(&dir).record(HOOK, slots([1]));
         fs::write(record_path(&dir, HOOK, SPEC), b"").expect("the record is truncated");
-        assert!(store(&dir).slots_for(HOOK).is_empty());
+        assert_eq!(store(&dir).slots_for(HOOK).len(), 0);
     }
 
     /// The key is `(hook, spec)`: another spec's record is not this spec's set.

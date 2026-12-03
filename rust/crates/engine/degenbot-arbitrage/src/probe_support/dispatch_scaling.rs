@@ -595,19 +595,17 @@ pub fn verdicts(outcome: &DispatchOutcome) -> Vec<(String, String)> {
 /// `<address>:<slot>` strings, ascending. Empty when the frame recorded none.
 #[must_use]
 pub fn read_set(access_list: Option<&AccessList>) -> String {
-    let mut reads: Vec<String> = access_list
-        .map(|list| {
-            list.0
-                .iter()
-                .flat_map(|item| {
-                    item.storage_keys
-                        .iter()
-                        .map(|slot| format!("{}:{}", item.address, slot))
-                        .collect::<Vec<String>>()
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut reads: Vec<String> = access_list.map_or_default(|list| {
+        list.0
+            .iter()
+            .flat_map(|item| {
+                item.storage_keys
+                    .iter()
+                    .map(|slot| format!("{}:{}", item.address, slot))
+                    .collect::<Vec<String>>()
+            })
+            .collect()
+    });
     reads.sort();
     format!("[{}]", reads.join(","))
 }
@@ -1583,16 +1581,12 @@ fn render_verdicts(bench: &Bench, out: &mut String) {
         let Some(reference) = point.summary(Leg::OffLegacy) else {
             continue;
         };
-        let buckets: Vec<String> = point
-            .leg(Leg::OffLegacy)
-            .first()
-            .map(|run| {
-                run.fail_buckets
-                    .iter()
-                    .map(|(bucket, count)| format!("{bucket}:{count}"))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let buckets: Vec<String> = point.leg(Leg::OffLegacy).first().map_or_default(|run| {
+            run.fail_buckets
+                .iter()
+                .map(|(bucket, count)| format!("{bucket}:{count}"))
+                .collect()
+        });
         let _ = writeln!(
             out,
             "| {} | {} | {} | {} | {} | {} | {} | {} |",

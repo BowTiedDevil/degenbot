@@ -1070,7 +1070,7 @@ mod tests {
             .expect("registered v2 pool encodes a call");
         assert_eq!(call.to, Address::from([0xccu8; 20]));
         assert_eq!(call.value, U256::ZERO);
-        assert!(!call.data.is_empty());
+        assert_ne!(call.data, [] as [u8; 0]);
 
         // Unregistered pool keeps the Ok(None) not-found contract.
         assert!(matches!(

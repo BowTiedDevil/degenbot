@@ -364,8 +364,7 @@ impl ReceiptOwnership {
                             topic: log
                                 .topics()
                                 .first()
-                                .map(|topic| alloy::hex::encode(topic.as_slice()))
-                                .unwrap_or_default(),
+                                .map_or_default(|topic| alloy::hex::encode(topic.as_slice())),
                         })
                     }
                 },

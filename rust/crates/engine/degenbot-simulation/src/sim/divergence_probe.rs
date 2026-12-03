@@ -119,10 +119,7 @@ impl DivergenceTallyHandle {
     /// accumulator keeps counting).
     #[must_use]
     pub fn snapshot(&self) -> DivergenceTally {
-        self.accum
-            .lock()
-            .map(|acc| acc.to_tally())
-            .unwrap_or_default()
+        self.accum.lock().map_or_default(|acc| acc.to_tally())
     }
 
     /// Fold one compared slot into this handle's counts.

@@ -1268,7 +1268,7 @@ mod tests {
         let db = db_with_market_and_assets();
         // market 2 doesn't exist → zero contracts (the orchestrator handles the
         // empty case).
-        assert!(db.fetch_aave_contracts(2).unwrap().is_empty());
+        assert_eq!(db.fetch_aave_contracts(2).unwrap(), []);
     }
 
     #[test]
@@ -1402,7 +1402,7 @@ mod tests {
     fn fetch_aave_scaled_token_addresses_no_assets_for_chain_returns_empty() {
         let db = db_with_market_and_assets();
         // chain 2 has no assets → empty.
-        assert!(db.fetch_aave_scaled_token_addresses(2).unwrap().is_empty());
+        assert_eq!(db.fetch_aave_scaled_token_addresses(2).unwrap().len(), 0);
     }
 
     /// A position whose asset's underlying token row is absent is corruption,
@@ -1549,7 +1549,7 @@ mod tests {
             db.fetch_aave_asset_addresses(1).unwrap(),
             vec!["0xu1".to_owned()]
         );
-        assert!(db.fetch_aave_asset_addresses(2).unwrap().is_empty());
+        assert_eq!(db.fetch_aave_asset_addresses(2).unwrap().len(), 0);
     }
 
     /// An asset whose underlying token row is gone must not vanish from the

@@ -348,7 +348,7 @@ fn a_retained_land_form_never_yields_its_slot_to_issuance() {
     let lease = authority.lease(&sid("a")).expect("lease");
     authority.record_broadcast(&lease).expect("broadcast");
     authority.set_confirmed(1);
-    assert!(authority.outstanding_nonces().is_empty());
+    assert_eq!(authority.outstanding_nonces(), [] as [u64; 0]);
 
     // A stale chain read feeds the monotonic path a lower value; the
     // authority must keep the landed occupant rather than hand its slot out.
@@ -408,7 +408,7 @@ fn a_reorg_restores_exactly_the_rewound_range_and_repeats_idempotently() {
     assert_eq!(authority.outstanding_nonces(), vec![1]);
 
     let again = authority.set_confirmed_reorg(1);
-    assert!(again.is_empty());
+    assert_eq!(again, [] as [degenbot_substrate::nonce::ReorgAdvisory; 0]);
     assert_eq!(
         authority.occupancy(),
         vec![

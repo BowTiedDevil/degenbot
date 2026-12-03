@@ -423,12 +423,12 @@ mod tests {
 
     #[test]
     fn compress_empty() {
-        assert!(compress(b"").unwrap().is_empty());
+        assert_eq!(compress(b"").unwrap(), [] as [u8; 0]);
     }
 
     #[test]
     fn decompress_empty() {
-        assert!(decompress(b"").unwrap().is_empty());
+        assert_eq!(decompress(b"").unwrap(), [] as [u8; 0]);
     }
 
     #[test]

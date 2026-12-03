@@ -669,9 +669,10 @@ mod tests {
             .collect();
         assert_eq!(roster, v4);
 
-        assert!(fetch_v4_discovery_rows_on_conn(&db.lock(), 8453)
-            .unwrap()
-            .is_empty());
+        assert_eq!(
+            fetch_v4_discovery_rows_on_conn(&db.lock(), 8453).unwrap(),
+            []
+        );
     }
 
     /// The connector roster's V3 read covers every manifest V3 species, in

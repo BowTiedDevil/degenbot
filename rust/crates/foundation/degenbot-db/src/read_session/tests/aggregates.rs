@@ -256,7 +256,7 @@ fn path_graph_matches_the_raw_graph_reads() {
         &db.fetch_tokens_with_min_degree(CHAIN, 2, &kinds).unwrap(),
         "the candidate set is the raw degree read"
     );
-    assert!(!graph.edges().is_empty());
+    assert_ne!(graph.edges(), []);
     assert!(!graph.candidate_tokens().is_empty());
 }
 
@@ -286,7 +286,7 @@ fn the_chain_scoped_session_answers_the_same_path_graph() {
          and the graph reads that chain whole"
     );
     assert_eq!(chain_graph.chain_id(), CHAIN);
-    assert!(!chain_graph.edges().is_empty());
+    assert_ne!(chain_graph.edges(), []);
 }
 
 #[test]

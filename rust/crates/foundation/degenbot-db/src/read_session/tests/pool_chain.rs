@@ -350,10 +350,10 @@ fn a_family_with_no_pools_reads_as_an_empty_aggregate() {
 
     let snapshot = chain_of(&db, &scope);
     assert_eq!(snapshot.newest_block(), None);
-    assert!(snapshot.pools().is_empty());
+    assert_eq!(snapshot.pools(), []);
     let liquidity = liquidity_of(&db, &scope);
     assert_eq!(liquidity.chain_id(), CHAIN);
-    assert!(liquidity.liquidity_maps().is_empty());
+    assert_eq!(liquidity.liquidity_maps(), []);
 
     let missing = db
         .observe_pool_chain_at(&scope, observation(), NOW_MS, |session| {
@@ -863,7 +863,7 @@ fn the_lookup_doors_answer_from_the_scope_chain_alone() {
         Some(1),
         "the catalog's address index resolves this chain's token row"
     );
-    assert!(read.tokens.native_sentinel_ids().is_empty());
+    assert_eq!(read.tokens.native_sentinel_ids().len(), 0);
     assert_eq!(
         read.edition,
         GraphEdition {

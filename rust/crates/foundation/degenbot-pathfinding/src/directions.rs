@@ -351,7 +351,7 @@ mod tests {
     #[test]
     fn empty_hop_list_trivially_closes() {
         let resolved = resolve_directions(&[], &erc20(WETH), WETH).expect("empty cycle closes");
-        assert!(resolved.zero_for_one.is_empty());
+        assert_eq!(resolved.zero_for_one, [] as [bool; 0]);
         // n + 1 boundaries: just the (trivially closed) cycle boundary.
         assert_eq!(resolved.bridges, vec![CurrencyBridge::None]);
     }

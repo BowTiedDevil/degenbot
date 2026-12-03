@@ -1034,7 +1034,7 @@ fn a_lane_one_divergence_drops_the_later_lanes_affected_candidates() {
     );
     assert_eq!(second.candidate_count, 0, "lane 2 simulated nothing");
     assert_eq!(second.sim_ok_count(), 0);
-    assert!(outcome.retired.is_empty());
+    assert_eq!(outcome.retired, [] as [degenbot_execution::CandidateId; 0]);
 }
 
 /// The fee-on-transfer feedback is threshold-confirmed per token: ONE failing

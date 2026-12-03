@@ -729,6 +729,6 @@ mod proptests {
         ];
         let result = anchored_mobius_solve(&hops).unwrap();
         assert!(!result.is_profitable);
-        assert!(result.hop_outputs.is_empty());
+        assert_eq!(result.hop_outputs.len(), 0);
     }
 }

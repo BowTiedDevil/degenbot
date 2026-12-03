@@ -681,8 +681,7 @@ fn backrun_feed_instruments_render_one_series_per_source() {
     let series = |family: &str, source: &str| -> String {
         text.lines()
             .find(|line| line.starts_with(family) && line.contains(&format!("source=\"{source}\"")))
-            .map(str::to_owned)
-            .unwrap_or_default()
+            .map_or_default(str::to_owned)
     };
     for family in [
         "degenbot_backrun_feed_connected",

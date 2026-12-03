@@ -86,9 +86,9 @@ fn assert_oracle_equal(outcome: &OracleOutcome, solver_out: U256, hop: &str) {
 fn assert_recorded_incident(fx: &PathFixture) {
     let rec = &fx.recorded_solve;
     let hop = rec.v2_hop_index.expect("fixture pins the V2 hop index");
-    let v2_in = rec.v2_input.as_ref().map(|a| a.0).unwrap_or_default();
-    let v2_pred = rec.v2_predicted.as_ref().map(|a| a.0).unwrap_or_default();
-    let v2_act = rec.v2_actual.as_ref().map(|a| a.0).unwrap_or_default();
+    let v2_in = rec.v2_input.as_ref().map_or_default(|a| a.0);
+    let v2_pred = rec.v2_predicted.as_ref().map_or_default(|a| a.0);
+    let v2_act = rec.v2_actual.as_ref().map_or_default(|a| a.0);
     let (r_in, r_out) = v2_reserves(
         &fx.pools[fx.path[hop].pool.as_str()],
         fx.path[hop].zero_for_one,

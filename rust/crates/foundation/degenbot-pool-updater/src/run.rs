@@ -643,8 +643,7 @@ fn upsert_pool_creations(
             &specs_to_update
                 .iter()
                 .find(|s| s.id == exchange_id)
-                .map(|s| s.factory.to_checksum(None))
-                .unwrap_or_default(),
+                .map_or_default(|s| s.factory.to_checksum(None)),
             1_000_000,
             &rows,
         )?;

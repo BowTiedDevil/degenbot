@@ -399,7 +399,7 @@ fn reorg_window_span_lifecycle_enter_restore_close() {
         .filter(|(n, _, _)| n == "degenbot.epoch.run")
         .map(|(_, id, _)| *id)
         .collect();
-    assert!(!block_spans.is_empty());
+    assert_ne!(block_spans, [] as [u64; 0]);
     let bs_id = block_spans[0];
     assert_eq!(
         fields

@@ -275,7 +275,7 @@ fn pool_verify_builds_one_provider_and_runs_the_gate_green() {
     else {
         panic!("expected Verified, got {:?}", outcome.report());
     };
-    assert!(divergences.is_empty());
+    assert_eq!(divergences.as_slice(), []);
     assert_eq!(
         verify_provider_build_count(),
         1,

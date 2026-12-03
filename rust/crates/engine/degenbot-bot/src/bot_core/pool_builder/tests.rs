@@ -2580,8 +2580,8 @@ async fn discover_curve_coins_empty_when_no_prototype_works() {
     // No coin responses at all → both prototypes revert → empty result.
     let io = io_with(FakeRpc::new());
     let r = curve_choreography::discover_curve_coins(&io, TO, None).await;
-    assert!(r.token_addresses.is_empty());
-    assert!(r.balances.is_empty());
+    assert_eq!(r.token_addresses, [] as [Address; 0]);
+    assert_eq!(r.balances, [] as [U256; 0]);
     assert_eq!(r.coin_prototype, None);
 }
 

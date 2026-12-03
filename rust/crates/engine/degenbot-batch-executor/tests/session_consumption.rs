@@ -236,15 +236,12 @@ fn block_notification(oracle: &Value, name: &str) -> BlockNotification {
 fn solve_result(row: &Value) -> degenbot_pools::solve::SolvePathResult {
     let u256 = |key: &str| row[key].as_u64().map_or_else(|| U256::ZERO, U256::from);
     let list = |key: &str| -> Vec<U256> {
-        row[key]
-            .as_array()
-            .map(|values| {
-                values
-                    .iter()
-                    .map(|v| U256::from(v.as_u64().unwrap()))
-                    .collect()
-            })
-            .unwrap_or_default()
+        row[key].as_array().map_or_default(|values| {
+            values
+                .iter()
+                .map(|v| U256::from(v.as_u64().unwrap()))
+                .collect()
+        })
     };
     degenbot_pools::solve::SolvePathResult {
         optimal_input: u256("optimal_input"),
@@ -253,8 +250,7 @@ fn solve_result(row: &Value) -> degenbot_pools::solve::SolvePathResult {
         consumed_inputs: list("consumed_inputs"),
         state_nonces: row["state_nonces"]
             .as_array()
-            .map(|values| values.iter().map(|v| v.as_u64().unwrap()).collect())
-            .unwrap_or_default(),
+            .map_or_default(|values| values.iter().map(|v| v.as_u64().unwrap()).collect()),
         ..Default::default()
     }
 }
@@ -282,14 +278,12 @@ fn session_event(oracle: &Value, event: &Value) -> SessionEvent {
             SessionEvent::Block(block_notification(oracle, event["block"].as_str().unwrap()))
         }
         "batch" => {
-            let rows: Vec<(u64, degenbot_pools::solve::SolvePathResult)> = event["rows"]
-                .as_array()
-                .map(|rows| {
+            let rows: Vec<(u64, degenbot_pools::solve::SolvePathResult)> =
+                event["rows"].as_array().map_or_default(|rows| {
                     rows.iter()
                         .map(|row| (live_id(row["path"].as_str().unwrap()), solve_result(row)))
                         .collect()
-                })
-                .unwrap_or_default();
+                });
             // The payload map is the engine's own hashbrown map (not a direct
             // dependency here), so it is built through the batch value.
             let mut batch = ResultBatch {
@@ -424,25 +418,22 @@ fn expected_trace(expected: &Value) -> Trace {
         beats: expected["beats"].as_u64().unwrap(),
         aborted_at: expected["aborted_at"].as_u64(),
         detail: None,
-        records: expected["records"]
-            .as_array()
-            .map(|sets| {
-                sets.iter()
-                    .map(|set| {
-                        set.as_array()
-                            .unwrap()
-                            .iter()
-                            .map(|row| RecordRow {
-                                path: row["path"].as_str().unwrap().to_string(),
-                                block: row["block"].as_u64().unwrap(),
-                                assembly: row["assembly"].as_str().unwrap().to_string(),
-                                simulate: row["simulate"].as_str().unwrap().to_string(),
-                            })
-                            .collect()
-                    })
-                    .collect()
-            })
-            .unwrap_or_default(),
+        records: expected["records"].as_array().map_or_default(|sets| {
+            sets.iter()
+                .map(|set| {
+                    set.as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|row| RecordRow {
+                            path: row["path"].as_str().unwrap().to_string(),
+                            block: row["block"].as_u64().unwrap(),
+                            assembly: row["assembly"].as_str().unwrap().to_string(),
+                            simulate: row["simulate"].as_str().unwrap().to_string(),
+                        })
+                        .collect()
+                })
+                .collect()
+        }),
     }
 }
 

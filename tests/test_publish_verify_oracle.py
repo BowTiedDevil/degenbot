@@ -65,7 +65,7 @@ satisfied by a re-typed copy of the script's logic.
     bookkeeping one.
   * ``test_the_loopback_entry_carries_rust_version_and_links_from_the_upload``
     -- the entry carries the Publish payload's ``rust_version`` and ``links``
-    when present (real-Cargo upload evidence: the workspace MSRV 1.97 and a
+    when present (real-Cargo upload evidence: the workspace MSRV 1.100 and a
     ``links``-bearing member with a build script, as cargo itself frames them).
   * ``test_a_dirty_staging_directory_does_not_poison_a_rerun`` and
     ``test_clear_cargo_staging_removes_only_the_tmp_dirs`` -- Cargo's own
@@ -1933,9 +1933,8 @@ def test_a_renamed_library_dependency_verifies_end_to_end(tmp_path: Path) -> Non
     the loopback index, where the Cargo-generated entry's dependency list is
     the only rename carrier: the alias in the entry dependency's `name`, the
     real package name in `package` (the documented index spelling; an entry
-    that loses either name breaks the rename exactly as `degenbot-evm2`'s
-    `use evm2_macros::instruction` died while a dependent member was
-    verified). The non-renamed control proves the run is otherwise sound.
+    that loses either name breaks the alias at the dependent member's
+    verification build). The non-renamed control proves the run is otherwise sound.
     """
     tree = _lockstep_tree(
         tmp_path,
@@ -2159,7 +2158,7 @@ def test_the_loopback_entry_carries_rust_version_and_links_from_the_upload(
 
     Cargo frames both fields in the Publish API payload it uploads; the
     mapping onto the sparse-index spelling must carry them when present.
-    The evidence is a real upload: the workspace MSRV (rust-version = "1.97")
+    The evidence is a real upload: the workspace MSRV (rust-version = "1.100")
     and a `links`-bearing member with a build script, each visible in the
     Cargo-generated entry exactly as cargo sent it. A member with neither
     field carries neither key.
@@ -2175,7 +2174,7 @@ resolver = "2"
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.97"
+rust-version = "1.100"
 """
     )
     for name, links in (("pubfix-plain", ""), ("pubfix-linked", 'links = "pubfix-native"\n')):
@@ -2197,9 +2196,9 @@ rust-version = "1.97"
     linked = json.loads(
         (overlay / "index" / "pu" / "bf" / "pubfix-linked").read_text(encoding="utf-8")
     )
-    assert plain["rust_version"] == "1.97"
+    assert plain["rust_version"] == "1.100"
     assert "links" not in plain
-    assert linked["rust_version"] == "1.97"
+    assert linked["rust_version"] == "1.100"
     assert linked["links"] == "pubfix-native"
 
 

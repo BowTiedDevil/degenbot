@@ -31,6 +31,7 @@
 pub mod alloy_async_db;
 #[cfg(feature = "evm2-jit")]
 pub mod aot_store;
+pub mod async_account_db;
 pub mod async_fanout;
 pub mod bal_capability;
 pub mod bal_heads;

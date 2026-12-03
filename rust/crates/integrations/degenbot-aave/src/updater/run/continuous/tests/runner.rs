@@ -664,7 +664,7 @@ fn a_terminal_anchor_provider_failure_is_immediate_and_moves_no_cursor() {
         2,
         "the failure is immediate: no observation round retried"
     );
-    assert!(fixture.frame_heights().is_empty());
+    assert_eq!(fixture.frame_heights().len(), 0);
     assert_eq!(
         fixture.branch(),
         Some((i64::try_from(BASE).unwrap(), rendered(hash_at(BASE)))),
@@ -715,7 +715,7 @@ fn a_block_fetch_provider_failure_is_immediate_observation_exhausted() {
         2,
         "the failure is immediate: no observation round retried"
     );
-    assert!(fixture.frame_heights().is_empty());
+    assert_eq!(fixture.frame_heights().len(), 0);
     assert_terminal_and_released(
         &fixture,
         StopReason::ObservationExhausted,

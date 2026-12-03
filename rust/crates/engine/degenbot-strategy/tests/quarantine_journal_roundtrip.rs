@@ -158,7 +158,10 @@ fn journal_round_trips_tentative_state_across_a_restart() {
             .record_resolve(dead[0].0.hash(), resolution, now_ms())
             .expect("resolve");
     }
-    assert!(read_pending(&path).expect("final fold").pending.is_empty());
+    assert_eq!(
+        read_pending(&path).expect("final fold").pending,
+        [] as [degenbot_strategy::gap_quarantine_journal::ParkRecord; 0]
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

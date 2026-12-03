@@ -137,7 +137,6 @@ pub fn progress_line(report: &PipelineReport) -> String {
 #[cfg(test)]
 #[expect(
     clippy::unwrap_used,
-    clippy::float_cmp,
     reason = "tests assert on known-valid parsed values and exact declared literals"
 )]
 mod tests {

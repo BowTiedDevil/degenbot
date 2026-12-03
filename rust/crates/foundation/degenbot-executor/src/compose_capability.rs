@@ -389,7 +389,7 @@ mod tests {
             assert_eq!(refusal.family(), Some(family));
             assert_eq!(refusal.hop(), Some(2), "the third hop");
             assert_eq!(refusal.arm(), Some(Arm::Settlement));
-            assert!(refusal.families().is_empty());
+            assert_eq!(refusal.families(), []);
             assert_eq!(
                 refusal.to_string(),
                 format!(

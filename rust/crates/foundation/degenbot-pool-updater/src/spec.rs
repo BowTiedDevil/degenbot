@@ -397,7 +397,7 @@ mod tests {
         let handle = PoolUpdaterDb::borrow_fixture(&db);
 
         // Initially empty (neither chain-1 exchange is active).
-        assert!(load_active_exchange_specs(&handle, 1).unwrap().is_empty());
+        assert_eq!(load_active_exchange_specs(&handle, 1).unwrap().len(), 0);
 
         db.set_exchange_active(v2.id, true).unwrap();
         db.set_exchange_active(v3.id, true).unwrap();

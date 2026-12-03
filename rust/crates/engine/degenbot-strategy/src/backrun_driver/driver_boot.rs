@@ -457,7 +457,6 @@ pub struct BackrunBoot {
 impl BackrunBoot {
     /// The driver's loop future: it drives [`BackrunDriver::start`] to its
     /// terminal return and reports a clean stop to the host.
-    #[must_use]
     pub fn into_driver_future(self) -> DriverFuture {
         let Self {
             strategy,
@@ -897,7 +896,6 @@ pub fn backrun_boot(
 /// The spawn factory a `StrategyHost` registers for a concrete backrun
 /// strategy. The product is moved into the factory once; starting the driver
 /// never reopens the DB or reconstructs its registry.
-#[must_use]
 pub fn backrun_spawn_factory(
     strategy: BackrunStrategyBoot,
     head_source: HeadSubscription,

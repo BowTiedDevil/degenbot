@@ -284,7 +284,6 @@ pub fn exact_relevant_indices(logs: &[Log]) -> std::collections::HashSet<u64> {
 ///
 /// Uses `stream::Select` to fairly interleave events from both subscriptions.
 /// Returns a boxed stream for storage in the subscribe state.
-#[must_use]
 pub fn stream_select(
     block_stream: impl Stream<Item = alloy::rpc::types::Header> + Unpin + Send + 'static,
     log_stream: impl Stream<Item = Log> + Unpin + Send + 'static,

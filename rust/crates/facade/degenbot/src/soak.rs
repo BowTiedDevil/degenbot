@@ -594,7 +594,7 @@ impl ObservationSource for SoakObservation {
             self.served.fetch_add(1, Ordering::SeqCst);
             let armed = self
                 .faults
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |armed| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |armed| {
                     armed.checked_sub(1)
                 })
                 .is_ok();

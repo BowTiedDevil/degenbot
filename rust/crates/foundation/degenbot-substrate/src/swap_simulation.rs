@@ -1285,7 +1285,7 @@ mod tests {
                     -I256::try_from(FIXTURE_AMOUNT_IN).unwrap()
                 );
                 assert!(payload.caveats.is_empty());
-                assert!(payload.fetched_words.is_empty());
+                assert_eq!(payload.fetched_words, [] as [i32; 0]);
             }
             other => panic!("expected Computed(V3), got {other:?}"),
         }

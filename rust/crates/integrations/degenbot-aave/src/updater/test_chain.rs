@@ -617,7 +617,7 @@ impl LogQuery {
                         .map(str::to_lowercase)
                         .collect()
                 })
-                .unwrap_or_default()
+                .map_or_default(|values| values)
         };
         Self {
             span: bound("fromBlock").zip(bound("toBlock")),

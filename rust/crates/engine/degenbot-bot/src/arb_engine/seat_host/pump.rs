@@ -1299,7 +1299,7 @@ mod tests {
         force_cordoned(owner);
         let unit = pooled.next_unit();
         pooled.apply_and_pump(HostMsg::Enqueue(unit));
-        assert!(pooled.seated_units().is_empty());
+        assert_eq!(pooled.seated_units(), [] as [u64; 0]);
         assert_eq!(pooled.backlog.len(), 1, "WaitPosture holds in the backlog");
         // Admit: lift — the held unit plus the next drain.
         lift_cordon(owner);
@@ -1771,7 +1771,7 @@ mod tests {
     fn posture_edge_is_inert_without_a_backlog() {
         let mut driven = DrivenHost::boot(HostKind::Pooled);
         driven.apply_and_pump(HostMsg::PostureEdge);
-        assert!(driven.seated_units().is_empty());
+        assert_eq!(driven.seated_units(), [] as [u64; 0]);
         assert!(driven.backlog.is_empty());
         assert_eq!(driven.pump_handle().progress(), ProgressState::Idle);
     }
@@ -1791,7 +1791,7 @@ mod tests {
             driven.apply_and_pump(HostMsg::PostureEdge);
         }
         assert_eq!(driven.backlog.len(), 2, "hints are inert while held");
-        assert!(driven.seated_units().is_empty());
+        assert_eq!(driven.seated_units(), [] as [u64; 0]);
         lift_cordon(owner);
         for _ in 0..5 {
             driven.apply_and_pump(HostMsg::PostureEdge);

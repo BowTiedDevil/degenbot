@@ -359,7 +359,7 @@ mod tests {
         let sig = parse_signature("transfer(address,uint256)").unwrap();
         assert_eq!(sig.name, "transfer");
         assert_eq!(sig.inputs.len(), 2);
-        assert!(sig.outputs.is_empty());
+        assert_eq!(sig.outputs, []);
     }
 
     #[test]
@@ -395,7 +395,7 @@ mod tests {
     #[test]
     fn test_returns_empty() {
         let sig = parse_signature("foo()returns()").unwrap();
-        assert!(sig.outputs.is_empty());
+        assert_eq!(sig.outputs, []);
     }
 
     #[test]

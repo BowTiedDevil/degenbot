@@ -539,7 +539,7 @@ mod tests {
         assert_eq!(sig.inputs.len(), 2);
         assert_eq!(sig.inputs[0], AbiType::Address);
         assert_eq!(sig.inputs[1], AbiType::Uint(BitWidth::BITS_256));
-        assert!(sig.outputs.is_empty());
+        assert_eq!(sig.outputs.len(), 0);
         assert_eq!(sig.selector.len(), 4);
 
         let sig = FunctionSignature::parse("balanceOf(address) returns (uint256)")
@@ -738,7 +738,7 @@ mod tests {
         // "returns()" with empty outputs should work
         let sig = FunctionSignature::parse("foo()returns()").expect("empty returns should work");
         assert_eq!(sig.name, "foo");
-        assert!(sig.outputs.is_empty());
+        assert_eq!(sig.outputs.len(), 0);
     }
 
     #[test]
@@ -805,7 +805,7 @@ mod tests {
         )
         .expect("should encode empty array");
         match encoded {
-            AbiValue::Array(arr) => assert!(arr.is_empty()),
+            AbiValue::Array(arr) => assert_eq!(arr.len(), 0),
             _ => panic!("Expected Array variant"),
         }
     }

@@ -1176,10 +1176,12 @@ fn a_missing_capability_declines_only_the_release_that_lacks_it() {
         &registry,
     )
     .expect("the major-3 deployment binds");
-    assert!(bound_3
-        .release()
-        .missing_capabilities(&[capability::ERC6909_CLAIMS])
-        .is_empty());
+    assert_eq!(
+        bound_3
+            .release()
+            .missing_capabilities(&[capability::ERC6909_CLAIMS]),
+        [] as [degenbot_arbitrage::release::CapabilityId; 0]
+    );
     let tx = bound_3
         .adapter()
         .encode(&path, &inputs)
@@ -1968,7 +1970,7 @@ fn a_single_bound_deployment_keeps_the_single_target_behavior() {
     );
 
     assert_eq!(outcome.lanes.len(), 1);
-    assert!(outcome.retired.is_empty());
+    assert_eq!(outcome.retired, [] as [degenbot_execution::CandidateId; 0]);
     // The production release's real runtime executes the fixture's command
     // stream against an empty block: it does not revert the fan-out, and the
     // lane reports its own verdict (a real contract with no balances measured a

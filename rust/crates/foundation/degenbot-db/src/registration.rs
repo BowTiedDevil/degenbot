@@ -409,7 +409,7 @@ mod tests {
         let writer = SupportedRegistrationWriter::open(&database).unwrap();
         let report = writer.register(&plan(&[v4()], &[])).unwrap();
 
-        assert!(report.exchanges().is_empty());
+        assert_eq!(report.exchanges(), []);
         assert_eq!(
             active(&database, "exchanges", "uniswap_v4"),
             Some(true),

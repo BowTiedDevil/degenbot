@@ -103,12 +103,11 @@ pub fn dump_to_file() -> Option<std::path::PathBuf> {
             let tid = entry.file_name().to_string_lossy().into_owned();
             let comm = std::fs::read(format!("/proc/self/task/{tid}/comm"))
                 .ok()
-                .map(|b| {
+                .map_or_default(|b| {
                     String::from_utf8_lossy(&b)
                         .trim_matches(|c| c == '\0' || c == '\n')
                         .to_string()
-                })
-                .unwrap_or_default();
+                });
             let state = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat"))
                 .ok()
                 .and_then(|s| {
@@ -139,24 +138,21 @@ pub fn dump_to_file() -> Option<std::path::PathBuf> {
         }
     }
 
-    let span_threads: Vec<serde_json::Value> = registry()
-        .lock()
-        .map(|map| {
-            map.iter()
-                .map(|(id, info)| {
-                    serde_json::json!({
-                        "std_thread_id": format!("{id:?}"),
-                        "os_tid": info.os_tid.to_string(),
-                        "name": info.name,
-                        "last_span": info.last_span,
-                        "last_span_loc": info.last_span_loc,
-                        "idle_ns": mono_ns().saturating_sub(info.last_span_ns),
-                        "state_lock": info.state_lock,
-                    })
+    let span_threads: Vec<serde_json::Value> = registry().lock().map_or_default(|map| {
+        map.iter()
+            .map(|(id, info)| {
+                serde_json::json!({
+                    "std_thread_id": format!("{id:?}"),
+                    "os_tid": info.os_tid.to_string(),
+                    "name": info.name,
+                    "last_span": info.last_span,
+                    "last_span_loc": info.last_span_loc,
+                    "idle_ns": mono_ns().saturating_sub(info.last_span_ns),
+                    "state_lock": info.state_lock,
                 })
-                .collect()
-        })
-        .unwrap_or_default();
+            })
+            .collect()
+    });
 
     // the futex the gil-probe thread itself is blocked on. During a
     // confirmed GIL deadlock every GIL waiter shares that address, and the

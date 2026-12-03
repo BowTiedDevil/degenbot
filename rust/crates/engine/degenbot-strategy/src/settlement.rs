@@ -113,6 +113,6 @@ mod tests {
     fn an_unset_endpoint_set_resolves_to_empty() {
         let settlement = Settlement::from_config(&BotConfig::default());
         assert!(!settlement.config().active);
-        assert!(settlement.config().endpoints.is_empty());
+        assert_eq!(settlement.config().endpoints.len(), 0);
     }
 }

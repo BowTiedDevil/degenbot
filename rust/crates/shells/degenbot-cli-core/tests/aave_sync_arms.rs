@@ -1327,7 +1327,7 @@ fn a_zero_width_is_refused_before_acquisition() {
         );
     }
     assert_eq!(fixture.node.head_reads(), 0, "no chain read was made");
-    assert!(fixture.frames().is_empty());
+    assert_eq!(fixture.frames(), [] as [i64; 0]);
 }
 
 #[test]
@@ -1501,5 +1501,5 @@ fn zero_evidence_caps_are_refused_before_acquisition() {
         0,
         "an unusable evidence policy is refused before the chain is read"
     );
-    assert!(fixture.frames().is_empty());
+    assert_eq!(fixture.frames(), [] as [i64; 0]);
 }

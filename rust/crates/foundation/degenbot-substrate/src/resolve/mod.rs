@@ -859,7 +859,10 @@ mod tests {
         // both profile Arcs are the same allocations (reused, not rebuilt).
         let mut r2 = ResolvedMixedPath::default();
         let mut pc2 = 0u64;
-        assert!(resolve_hops(&core, &refs, &mut r2, &cache, Some(&mut pc2), true).is_empty());
+        assert_eq!(
+            resolve_hops(&core, &refs, &mut r2, &cache, Some(&mut pc2), true),
+            [] as [HopDeficit; 0]
+        );
         assert_eq!(pc2, 0, "unchanged pools are cache hits (no re-projection)");
         assert_eq!(
             profile_ptr(&cache, &(HopType::V3, p, true)),
@@ -903,7 +906,10 @@ mod tests {
         // P's profile Arc is a fresh allocation; Q's is the SAME allocation.
         let mut r3 = ResolvedMixedPath::default();
         let mut pc3 = 0u64;
-        assert!(resolve_hops(&core, &refs, &mut r3, &cache, Some(&mut pc3), true).is_empty());
+        assert_eq!(
+            resolve_hops(&core, &refs, &mut r3, &cache, Some(&mut pc3), true),
+            [] as [HopDeficit; 0]
+        );
         assert_eq!(pc3, 1, "only the minted pool re-projects; Q is a cache hit");
         assert_ne!(
             profile_ptr(&cache, &(HopType::V3, p, true)),
@@ -1162,18 +1168,27 @@ mod tests {
         let cache = HopProjectionCache::new();
         let mut r1 = ResolvedMixedPath::default();
         let mut pc = 0u64;
-        assert!(resolve_hops(&core, &refs, &mut r1, &cache, Some(&mut pc), true).is_empty());
+        assert_eq!(
+            resolve_hops(&core, &refs, &mut r1, &cache, Some(&mut pc), true),
+            [] as [HopDeficit; 0]
+        );
         assert_eq!(pc, 2, "first resolve projects both hops");
         let mut r2 = ResolvedMixedPath::default();
         let mut pc2 = 0u64;
-        assert!(resolve_hops(&core, &refs, &mut r2, &cache, Some(&mut pc2), true).is_empty());
+        assert_eq!(
+            resolve_hops(&core, &refs, &mut r2, &cache, Some(&mut pc2), true),
+            [] as [HopDeficit; 0]
+        );
         assert_eq!(pc2, 0, "second resolve is served from the memo");
 
         // Memo OFF: projections run again; entries must be byte-equal.
         let cache_off = HopProjectionCache::new();
         let mut r3 = ResolvedMixedPath::default();
         let mut pc3 = 0u64;
-        assert!(resolve_hops(&core, &refs, &mut r3, &cache_off, Some(&mut pc3), false).is_empty());
+        assert_eq!(
+            resolve_hops(&core, &refs, &mut r3, &cache_off, Some(&mut pc3), false),
+            [] as [HopDeficit; 0]
+        );
         assert_eq!(pc3, 2, "memo-off projects both hops");
         assert_eq!(
             crossing_pairs(&r2),
@@ -1209,7 +1224,10 @@ mod tests {
         let cache = HopProjectionCache::new();
         let mut r = ResolvedMixedPath::default();
         let mut pc = 0u64;
-        assert!(resolve_hops(&core, &refs, &mut r, &cache, Some(&mut pc), true).is_empty());
+        assert_eq!(
+            resolve_hops(&core, &refs, &mut r, &cache, Some(&mut pc), true),
+            [] as [HopDeficit; 0]
+        );
         assert_eq!(pc, 0, "a single hop is not a projectable path");
         assert!(
             all_concentrated_liquidity_solve(&r).is_none(),
@@ -1229,17 +1247,26 @@ mod tests {
         let cache = HopProjectionCache::new();
         let mut r1 = ResolvedMixedPath::default();
         let mut pc = 0u64;
-        assert!(resolve_hops(&core, &refs, &mut r1, &cache, Some(&mut pc), true).is_empty());
+        assert_eq!(
+            resolve_hops(&core, &refs, &mut r1, &cache, Some(&mut pc), true),
+            [] as [HopDeficit; 0]
+        );
         assert_eq!(pc, 2, "first resolve projects both hops");
         let mut r2 = ResolvedMixedPath::default();
         let mut pc2 = 0u64;
-        assert!(resolve_hops(&core, &refs, &mut r2, &cache, Some(&mut pc2), true).is_empty());
+        assert_eq!(
+            resolve_hops(&core, &refs, &mut r2, &cache, Some(&mut pc2), true),
+            [] as [HopDeficit; 0]
+        );
         assert_eq!(pc2, 0, "second resolve is served from the memo");
 
         let cache_off = HopProjectionCache::new();
         let mut r3 = ResolvedMixedPath::default();
         let mut pc3 = 0u64;
-        assert!(resolve_hops(&core, &refs, &mut r3, &cache_off, Some(&mut pc3), false).is_empty());
+        assert_eq!(
+            resolve_hops(&core, &refs, &mut r3, &cache_off, Some(&mut pc3), false),
+            [] as [HopDeficit; 0]
+        );
         assert_eq!(pc3, 2, "memo-off projects both hops");
         assert_eq!(crossing_pairs(&r2), crossing_pairs(&r3));
 

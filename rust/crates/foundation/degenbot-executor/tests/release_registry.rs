@@ -300,9 +300,12 @@ fn a_capability_the_release_does_not_declare_is_missing() {
         (1..=15).map(CapabilityId::new).collect::<Vec<_>>(),
         "production declares every catalogued capability"
     );
-    assert!(release
-        .missing_capabilities(&[capability::V4_SWAPS, capability::ERC6909_CLAIMS])
-        .is_empty());
+    assert_eq!(
+        release
+            .missing_capabilities(&[capability::V4_SWAPS, capability::ERC6909_CLAIMS])
+            .len(),
+        0
+    );
 
     // An ID this build cannot name is still compared: it is preserved, and it
     // is NOT support.

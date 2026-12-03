@@ -150,6 +150,6 @@ mod tests {
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!(attempt = 1u64);
         });
-        assert!(read().is_empty());
+        assert_eq!(read(), [] as [std::string::String; 0]);
     }
 }

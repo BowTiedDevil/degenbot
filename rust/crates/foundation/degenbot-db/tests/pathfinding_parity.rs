@@ -207,7 +207,7 @@ fn composed_fetch_and_filter_matches_python_prepare_graph() {
 fn empty_pool_kinds_returns_empty() {
     let db = open_db();
     let data = db.fetch_path_graph_edges(8453, &[]).unwrap();
-    assert!(data.edges.is_empty());
+    assert_eq!(data.edges.len(), 0);
     assert!(data.v2v3_addresses.is_empty());
     assert!(data.v4_lookups.is_empty());
 

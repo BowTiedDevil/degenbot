@@ -1254,7 +1254,7 @@ mod tests {
         std::fs::write(&path, format!("{line}\n")).expect("write");
         let read = read_pending(&path).expect("read");
         assert_eq!(read.skipped, 1, "a park with no identity is corrupt");
-        assert!(read.pending.is_empty());
+        assert_eq!(read.pending.len(), 0);
         assert_eq!(read.migrated, 0);
         let sidecar = std::fs::read_to_string(corrupt_sidecar_path(&path)).expect("sidecar");
         assert!(
@@ -1282,7 +1282,7 @@ mod tests {
         assert_eq!(read.skipped, 1, "an unknown label is corrupt input");
         assert_eq!(read.migrated, 0);
         assert_eq!(read.degraded, 0);
-        assert!(read.pending.is_empty(), "no pending record is invented");
+        assert_eq!(read.pending.len(), 0, "no pending record is invented");
         let sidecar = std::fs::read_to_string(corrupt_sidecar_path(&path)).expect("sidecar");
         assert!(
             sidecar.contains(&line),
@@ -1388,7 +1388,7 @@ mod tests {
         let dir = scratch("missing");
         let path = dir.join(JOURNAL_FILE_NAME);
         let read = read_pending(&path).expect("read missing");
-        assert!(read.pending.is_empty());
+        assert_eq!(read.pending.len(), 0);
         assert_eq!(read.skipped, 0);
 
         let record = ParkRecord::new(&event(4, 40, 6_000), 39, now_ms());

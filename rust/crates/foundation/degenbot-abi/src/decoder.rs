@@ -439,7 +439,7 @@ mod tests {
 
         let types: Vec<AbiType> = vec![];
         let decoded = decode_for_types(&types, &[]).expect("empty types should succeed");
-        assert!(decoded.is_empty());
+        assert_eq!(decoded, []);
     }
 
     #[test]

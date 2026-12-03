@@ -28,9 +28,8 @@
 //! them.
 //!
 //! That is exactly what evm2's local entrypoints ask for, not a bar to threading.
-//! [`Evm::transact_async`] and [`Evm::read_account_info_async`] return non-`Send`
-//! futures because the fiber stack lives IN the EVM — a half-run fiber must not
-//! move between threads. A scoped thread that creates the EVM, creates the future,
+//! [`Evm::transact_async`] returns a non-`Send` future because the fiber stack
+//! lives IN the EVM — a half-run fiber must not move between threads. A scoped thread that creates the EVM, creates the future,
 //! polls it, and drops both on its own stack never moves anything across a thread,
 //! so this scheduler needs no `Send` EVM, no `transact_async_send`, and no
 //! `evm_is_send`: W lanes are W `std::thread::scope` threads holding only local
@@ -76,8 +75,8 @@
 //! override-injected rows.
 //!
 //! The sequence runs IN the slot EVM, through
-//! [`Evm2SimSession::run_sequence_async_in_place`]: `transact_async` and
-//! `read_account_info_async` reuse that EVM's own engine configuration and fiber
+//! [`Evm2SimSession::run_sequence_async_in_place`]: `transact_async` and the
+//! downstream async account read reuse that EVM's own engine configuration and fiber
 //! stack across a candidate's steps AND across every candidate the slot carries,
 //! so a reused slot is one EVM, one fiber stack, and one installation per
 //! candidate. Nothing a slot already has is rebuilt per candidate — no EVM, no
@@ -519,6 +518,11 @@ impl PreparedCandidate {
 /// requires it to be [`Sync`] (`&(dyn CandidateStateSource + Sync)`) while the
 /// returned database stays thread-local: a boxed `DynDatabase` is handed to the
 /// lane that asked for it and never crosses a thread.
+///
+/// Sequences containing native-balance reads require
+/// [`AsyncAccountDb`](super::async_account_db::AsyncAccountDb) so a cold account
+/// read can suspend through the async database instead of taking the synchronous
+/// fallback.
 pub trait CandidateStateSource<'a> {
     /// A fresh initial database for `candidate` (an index into the fan-out's
     /// candidate slice).

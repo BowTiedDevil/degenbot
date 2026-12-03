@@ -563,7 +563,7 @@ fn an_empty_candidate_set_is_not_a_refusal() {
         .expect("an empty set carries no identity, so nothing is refused");
     assert_eq!(outcome.lanes.len(), 1, "one lane per registered deployment");
     assert_eq!(outcome.lanes[0].outcome.candidate_count, 0);
-    assert!(outcome.retired.is_empty());
+    assert_eq!(outcome.retired, [] as [degenbot_execution::CandidateId; 0]);
     assert_eq!(calls.load(Ordering::SeqCst), 0, "nothing was composed");
 
     let admitted = run_admitted_fan_out(&registry, Vec::new(), &harness)

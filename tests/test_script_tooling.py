@@ -19,7 +19,6 @@ _ROOT = pathlib.Path(__file__).resolve().parents[1]
 from tests.repo_script import load_script
 
 rap = load_script("rust_affected_packages", _ROOT / "scripts" / "rust_affected_packages.py")
-vm = load_script("vendor_members", _ROOT / "scripts" / "vendor_members.py")
 cmf = load_script("cargo_metadata_field", _ROOT / "scripts" / "cargo_metadata_field.py")
 
 _METADATA = {
@@ -29,7 +28,6 @@ _METADATA = {
             "manifest_path": "/repo/rust/crates/foundation/degenbot-pools/Cargo.toml",
         },
         {"name": "degenbot-solver-lab", "manifest_path": "/repo/rust/tools/solver-lab/Cargo.toml"},
-        {"name": "degenbot-evm2", "manifest_path": "/repo/rust/vendor/evm2/Cargo.toml"},
         {"name": "outside", "manifest_path": "/elsewhere/Cargo.toml"},
     ]
 }
@@ -99,8 +97,8 @@ def _member(
 
 _NESTED = {
     "packages": [
-        _member("degenbot-evm2-jit", "rust/vendor/crates/jit"),
-        _member("degenbot-evm2-jit-backend", "rust/vendor/crates/jit/backend"),
+        _member("engine", "rust/engine"),
+        _member("backend", "rust/engine/backend"),
     ]
 }
 
@@ -108,12 +106,12 @@ _NESTED = {
 # has both a parent directory and a reverse edge to get wrong.
 _WORKSPACE = {
     "packages": [
-        _member("degenbot-evm2-jit", "rust/vendor/crates/jit"),
-        _member("degenbot-evm2-jit-backend", "rust/vendor/crates/jit/backend"),
+        _member("engine", "rust/engine"),
+        _member("backend", "rust/engine/backend"),
         _member(
-            "degenbot-evm2-jit-codegen",
-            "rust/vendor/crates/jit/codegen",
-            {"name": "degenbot-evm2-jit-backend", "rename": "evm2_jit_backend", "kind": None},
+            "codegen",
+            "rust/engine/codegen",
+            {"name": "backend", "rename": "evm2_jit_backend", "kind": None},
         ),
     ]
 }
@@ -143,16 +141,16 @@ def _completed(returncode: int, stdout: str = "", stderr: str = "") -> SimpleNam
 
 def test_a_nested_member_owns_its_own_directory() -> None:
     selected = rap.affected_packages(
-        _NESTED, ["rust/vendor/crates/jit/backend/src/lib.rs"], pathlib.Path("/repo")
+        _NESTED, ["rust/engine/backend/src/lib.rs"], pathlib.Path("/repo")
     )
-    assert selected == ["degenbot-evm2-jit-backend"]
+    assert selected == ["backend"]
 
 
 def test_a_directly_touched_package_selects_its_dependents() -> None:
     selected = rap.affected_packages(
-        _WORKSPACE, ["rust/vendor/crates/jit/backend/src/lib.rs"], pathlib.Path("/repo")
+        _WORKSPACE, ["rust/engine/backend/src/lib.rs"], pathlib.Path("/repo")
     )
-    assert selected == ["degenbot-evm2-jit-backend", "degenbot-evm2-jit-codegen"]
+    assert selected == ["backend", "codegen"]
 
 
 def test_selection_closes_over_multi_level_dependent_chains() -> None:
@@ -187,9 +185,9 @@ def test_every_declared_edge_kind_carries_selection(declared: dict[str, object])
 def test_a_global_build_input_selects_every_member(path: str) -> None:
     selected = rap.affected_packages(_WORKSPACE, [path], pathlib.Path("/repo"))
     assert selected == [
-        "degenbot-evm2-jit",
-        "degenbot-evm2-jit-backend",
-        "degenbot-evm2-jit-codegen",
+        "backend",
+        "codegen",
+        "engine",
     ]
 
 
@@ -220,12 +218,12 @@ def test_a_cross_package_rename_selects_both_ownerships() -> None:
     selected = rap.affected_packages(
         _WORKSPACE,
         [
-            "rust/vendor/crates/jit/backend/src/moved.rs",
-            "rust/vendor/crates/jit/codegen/src/moved.rs",
+            "rust/engine/backend/src/moved.rs",
+            "rust/engine/codegen/src/moved.rs",
         ],
         pathlib.Path("/repo"),
     )
-    assert selected == ["degenbot-evm2-jit-backend", "degenbot-evm2-jit-codegen"]
+    assert selected == ["backend", "codegen"]
 
 
 def test_an_empty_diff_selects_nothing() -> None:
@@ -251,14 +249,13 @@ def test_the_outgoing_diff_reads_both_ends_of_a_rename(monkeypatch: pytest.Monke
             return _completed(0, "origin/main\n")
         return _completed(
             0,
-            "rust/vendor/crates/jit/backend/src/moved.rs\n"
-            "rust/vendor/crates/jit/codegen/src/moved.rs\n",
+            "rust/engine/backend/src/moved.rs\nrust/engine/codegen/src/moved.rs\n",
         )
 
     monkeypatch.setattr(rap, "_run", fake_run)
     assert rap.outgoing_paths() == [
-        "rust/vendor/crates/jit/backend/src/moved.rs",
-        "rust/vendor/crates/jit/codegen/src/moved.rs",
+        "rust/engine/backend/src/moved.rs",
+        "rust/engine/codegen/src/moved.rs",
     ]
     assert "--no-renames" in calls[-1]
     assert calls[-1][-1] == "origin/main...HEAD"
@@ -341,11 +338,11 @@ def test_the_cli_emits_package_flags(
     monkeypatch.chdir(tmp_path)
     metadata = {
         "packages": [
-            _member("degenbot-evm2-jit-backend", "rust/vendor/crates/jit/backend", root=tmp_path),
+            _member("backend", "rust/engine/backend", root=tmp_path),
             _member(
-                "degenbot-evm2-jit-codegen",
-                "rust/vendor/crates/jit/codegen",
-                {"name": "degenbot-evm2-jit-backend", "kind": None},
+                "codegen",
+                "rust/engine/codegen",
+                {"name": "backend", "kind": None},
                 root=tmp_path,
             ),
         ]
@@ -353,12 +350,8 @@ def test_the_cli_emits_package_flags(
     monkeypatch.setattr(
         rap, "_run", lambda argv, *, check=False: _completed(0, json.dumps(metadata))
     )
-    assert rap.main(["rust/vendor/crates/jit/backend/src/lib.rs"]) == 0
-    assert capsys.readouterr().out == "-p degenbot-evm2-jit-backend -p degenbot-evm2-jit-codegen \n"
-
-
-def test_vendored_members_become_exclude_flags() -> None:
-    assert vm.exclusions(_METADATA) == ["--exclude", "degenbot-evm2"]
+    assert rap.main(["rust/engine/backend/src/lib.rs"]) == 0
+    assert capsys.readouterr().out == "-p backend -p codegen \n"
 
 
 def test_a_metadata_field_reads_top_level_values() -> None:

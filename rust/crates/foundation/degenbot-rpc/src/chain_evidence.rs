@@ -1415,7 +1415,7 @@ mod tests {
         assert_eq!(unit.span(), 100..=102);
         assert_eq!(unit.headers().len(), 3, "every block of the range is named");
         assert_eq!(unit.headers().terminal(), anchor(102, 0xa3, 0xa2));
-        assert!(unit.logs().is_empty());
+        assert_eq!(unit.logs(), []);
         assert_eq!(
             stub.methods()
                 .iter()
@@ -2083,8 +2083,8 @@ mod tests {
             .batch(&[])
             .await
             .expect("an empty batch is no request");
-        assert!(empty.is_empty());
-        assert!(stub.packets().is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(stub.packets().len(), 0);
     }
 
     /// A node without the hash-pinned shape refuses the batch's OWN request: the

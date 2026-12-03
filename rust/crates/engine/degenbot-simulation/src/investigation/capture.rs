@@ -439,7 +439,7 @@ mod tests {
             changed.is_empty(),
             "unchanged sources must recapture to the identical document, changed: {changed:?}"
         );
-        assert!(diff_state(&original, &refreshed).is_empty());
+        assert_eq!(diff_state(&original, &refreshed).len(), 0);
     }
 
     #[test]

@@ -489,7 +489,7 @@ fn an_empty_block_commits_its_frame_with_zero_deltas_and_exact_range_end_progres
         fixture.frame_heights(),
         vec![i64::try_from(BASE + 1).unwrap()]
     );
-    assert!(fixture.delta_rows().is_empty());
+    assert_eq!(fixture.delta_rows().len(), 0);
     assert_eq!(fixture.stamp(), Some(i64::try_from(BASE + 1).unwrap()));
     assert_eq!(
         fixture.branch(),
@@ -718,8 +718,8 @@ fn a_cancelled_catch_up_returns_its_writer_and_commits_no_baseline() {
 
     assert_eq!(fixture.origin(), "forward", "no baseline was installed");
     assert_eq!(fixture.branch(), None);
-    assert!(fixture.checkpoint_heights().is_empty());
-    assert!(fixture.frame_heights().is_empty());
+    assert_eq!(fixture.checkpoint_heights().len(), 0);
+    assert_eq!(fixture.frame_heights().len(), 0);
 
     writer
         .stop(

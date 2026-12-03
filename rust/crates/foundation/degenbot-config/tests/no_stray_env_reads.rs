@@ -534,15 +534,11 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
             //   - `autoresearch/` is the gitignored agent-harness scratch tree
             //     holding full repo snapshots (same sources at an older
             //     revision), which would otherwise double-report every hit;
-            //   - `vendor/` is the vendored upstream tree (rust/vendor,
-            //     ADR-096): upstream's code with upstream's env reads, not
-            //     this project's env discipline.
             let fname = entry.file_name();
             let name = fname.to_str().unwrap_or("");
             if name == "target"
                 || name == "autoresearch"
                 || name == "node_modules"
-                || name == "vendor"
                 || name.starts_with('.')
             {
                 continue;
@@ -598,16 +594,14 @@ fn no_stray_env_reads_outside_the_config_loader() {
     for path in &files {
         let rel = path
             .strip_prefix(root)
-            .map(|p| p.display().to_string())
-            .unwrap_or_default()
+            .map_or_default(|p| p.display().to_string())
             // When cargo runs from rust/ the manifest parents land on the
             // repo root; normalize to a crate-relative path either way.
             .strip_prefix("rust/")
             .map_or_else(
                 || {
                     path.strip_prefix(root)
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default()
+                        .map_or_default(|p| p.display().to_string())
                 },
                 str::to_string,
             );
@@ -696,8 +690,7 @@ fn config_crate_env_reads_confined_to_the_loader() {
         }
         let rel = path
             .strip_prefix(workspace_root())
-            .map(|p| p.display().to_string())
-            .unwrap_or_default()
+            .map_or_default(|p| p.display().to_string())
             .strip_prefix("rust/")
             .map_or_else(|| path.display().to_string(), str::to_string);
         let Ok(text) = std::fs::read_to_string(&path) else {

@@ -302,8 +302,8 @@ fn an_unseeded_market_reads_as_empty_rather_than_refusing() {
 
     db.observe_at(&scope, observation(CURSOR), NOW_MS, |session| {
         let snapshot = session.aave_market_snapshot(None)?;
-        assert!(snapshot.users_with_debt().is_empty());
-        assert!(snapshot.asset_addresses().is_empty());
+        assert_eq!(snapshot.users_with_debt(), []);
+        assert_eq!(snapshot.asset_addresses().len(), 0);
         assert_eq!(snapshot.oracle_address(), None);
         assert_eq!(
             session.aave_account(1)?,

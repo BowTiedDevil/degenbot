@@ -1447,7 +1447,7 @@ mod tests {
         assert_eq!(authority.outstanding_nonces(), vec![10]);
         authority.set_confirmed(11);
         assert_eq!(authority.confirmed(), 11);
-        assert!(authority.outstanding_nonces().is_empty());
+        assert_eq!(authority.outstanding_nonces(), [] as [u64; 0]);
     }
 
     #[test]
@@ -1485,7 +1485,7 @@ mod tests {
         let freed = authority.release_strategy(&sid("a"));
         assert_eq!(freed, vec![10, 11]);
         assert!(authority.lease_of(&sid("a")).is_none());
-        assert!(authority.outstanding_nonces().is_empty());
+        assert_eq!(authority.outstanding_nonces(), [] as [u64; 0]);
         assert_eq!(second.nonce(), 11);
     }
 
@@ -1548,8 +1548,8 @@ mod tests {
     #[test]
     fn release_of_an_unknown_strategy_is_idempotent() {
         let authority = NonceAuthority::new(10);
-        assert!(authority.release_strategy(&sid("ghost")).is_empty());
-        assert!(authority.outstanding_nonces().is_empty());
+        assert_eq!(authority.release_strategy(&sid("ghost")), [] as [u64; 0]);
+        assert_eq!(authority.outstanding_nonces(), [] as [u64; 0]);
     }
 
     #[test]
@@ -1628,7 +1628,7 @@ mod tests {
         let lease = authority.lease(&sid("a")).expect("lease");
         authority.record_broadcast(&lease).expect("broadcast");
         authority.set_confirmed(11);
-        assert!(authority.outstanding_nonces().is_empty());
+        assert_eq!(authority.outstanding_nonces(), [] as [u64; 0]);
 
         let advisories = authority.set_confirmed_reorg(10);
         assert!(advisories.is_empty(), "no lease was inside the window");
@@ -1694,9 +1694,9 @@ mod tests {
         authority.record_broadcast(&lease).expect("broadcast");
 
         let advisories = authority.set_confirmed_reorg(11);
-        assert!(advisories.is_empty());
+        assert_eq!(advisories, [] as [ReorgAdvisory; 0]);
         assert_eq!(authority.confirmed(), 11);
-        assert!(authority.outstanding_nonces().is_empty());
+        assert_eq!(authority.outstanding_nonces(), [] as [u64; 0]);
     }
 
     /// A same-value rewind is a no-op: no advisory, no reservation change.
@@ -1707,7 +1707,7 @@ mod tests {
         assert_eq!(lease.nonce(), 10);
 
         let advisories = authority.set_confirmed_reorg(10);
-        assert!(advisories.is_empty());
+        assert_eq!(advisories, [] as [ReorgAdvisory; 0]);
         assert_eq!(
             authority.lease_of(&sid("a")).expect("live lease").nonce(),
             10
@@ -2122,7 +2122,7 @@ mod tests {
         hold_lane(&lane, &lease);
         assert_eq!(authority.release_strategy(lane.strategy()), vec![10]);
         assert!(authority.hold_of(lane.strategy()).is_none());
-        assert!(authority.outstanding_nonces().is_empty());
+        assert_eq!(authority.outstanding_nonces(), [] as [u64; 0]);
     }
 
     #[test]
@@ -2137,7 +2137,7 @@ mod tests {
         // The chain consumes the slot: the hold lapses out of the outstanding
         // set, retained so a rewind can restore it.
         authority.set_confirmed(11);
-        assert!(authority.outstanding_nonces().is_empty());
+        assert_eq!(authority.outstanding_nonces(), [] as [u64; 0]);
         assert!(authority.hold_of(lane.strategy()).is_none());
 
         let advisories = authority.set_confirmed_reorg(10);

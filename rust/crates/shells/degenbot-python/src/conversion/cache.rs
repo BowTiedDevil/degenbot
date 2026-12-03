@@ -126,7 +126,7 @@ mod tests {
         pyo3::Python::attach(|py| {
             let empty_hb = to_py_bytes(py, &[]).unwrap();
             let empty_vec: Vec<u8> = empty_hb.extract().unwrap();
-            assert!(empty_vec.is_empty());
+            assert_eq!(empty_vec, [] as [u8; 0]);
 
             let test_bytes = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
             let hb = to_py_bytes(py, &test_bytes).unwrap();

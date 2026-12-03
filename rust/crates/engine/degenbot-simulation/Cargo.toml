@@ -23,10 +23,9 @@ alloy = { version = "^2.6", features = ["full"] }
 # `debug_getRawBlockAccessList` representation; `serde` the official
 # `eth_getBlockAccessList` JSON one — one type, two codecs.
 alloy-eip7928 = { version = "0.4.13", features = ["rlp", "serde"] }
-# evm2 — THE engine (ADR-089 cutover; ADR-091 retired revm), through the
-# vendored fork (rust/vendor/, ADR-096): imported as `evm2`, published as
-# `degenbot-evm2` because upstream's crate is unpublished. Features are the
-# pure-Rust precompile backends (no GMP/MCL/aws-lc native builds).
+# evm2 — THE engine (ADR-089 cutover; ADR-091 retired revm), from upstream
+# 1.0.0 (ADR-096). Features are the pure-Rust precompile backends (no
+# GMP/MCL/aws-lc native builds).
 # `async` enables the AsyncDatabase coroutine seam — the coroutine
 # replacement for the sync `BlockingAsyncDb` adapter; corosensei is pure Rust.
 evm2 = { workspace = true, features = [
@@ -40,8 +39,8 @@ evm2 = { workspace = true, features = [
     "secp256k1",
     "std",
 ] }
-# evm2-jit — the JIT interpreter runner (ADR-089), from the same vendored
-# fork as evm2.
+# evm2-jit — the JIT interpreter runner (ADR-089), from the same upstream
+# release as evm2.
 # `llvm` compiles against LLVM 23 (`llvm-config`/`llvm-config-23`; the F45
 # devcontainer's `llvm-devel`).
 evm2-jit = { workspace = true, optional = true, features = [
@@ -81,6 +80,7 @@ degenbot-pools.workspace = true
 # the V4 swap-event decoder + the swap-capture inspector).
 degenbot-decoders.workspace = true
 thiserror = { version = "^2.0" }
+typeid = { version = "1.0.3", default-features = false }
 tracing = { version = "^0.1" }
 # `Serialize` derive for the inspector captured structs (`CallTrace`,
 # `CapturedSwap`) — the diagnostic surface crosses the FFI as `#[pyclass]`
@@ -139,7 +139,7 @@ default = []
 # The evm2 engine is THE engine (ADR-089 cutover): the dep is
 # non-optional and the feature alias is gone; the JIT stays opt-in.
 # evm2-jit-build is the build.rs's builtins-symbol export (the README's
-# required wiring), from the same vendored fork as evm2.
+# required wiring), from the same upstream release as evm2.
 evm2-jit = ["dep:evm2-jit", "dep:evm2-jit-build", "dep:evm2-jit-runtime"]
 # The executor-grammar harness (`src/harness/`) is an investigation/oracle lab
 # with no production consumer: the shipped crate root is the engine (`sim`), the

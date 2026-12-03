@@ -1482,7 +1482,7 @@ mod tests {
                 (TOKEN_B, selector(b"decimals()"), PIN),
             ]
         );
-        assert!(subs(&chain).is_empty());
+        assert_eq!(subs(&chain).len(), 0);
     }
 
     #[tokio::test]
@@ -1677,7 +1677,7 @@ mod tests {
             read_batch(&chain, &[], MetadataShape::LowerOnly, None).await,
             Vec::new()
         );
-        assert!(wire(&chain).is_empty());
+        assert_eq!(wire(&chain).len(), 0);
     }
 
     // ── decode edge cases ─────────────────────────────────────────────────

@@ -18,10 +18,11 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use ::evm2::bytecode::Bytecode;
-use ::evm2::evm::r#async::{AsyncDatabase, AsyncDb};
-use ::evm2::evm::{AccountInfo, DynDatabase, InMemoryDB};
+use ::evm2::evm::r#async::AsyncDatabase;
+use ::evm2::evm::{AccountInfo, Bal, BalContext, DynDatabase, InMemoryDB};
 use ::evm2::interpreter::Word;
 use alloy::primitives::{address, keccak256, Address, Bytes, TxKind, B256, U256};
+use degenbot_simulation::sim::evm2::async_account_db::AsyncAccountDb;
 use degenbot_simulation::sim::evm2::build_block_evm2;
 use degenbot_simulation::sim::evm2::session::{
     Evm2CaptureMode, Evm2SimError, Evm2SimRun, Evm2SimSequence, Evm2SimSession, Evm2SimStep,
@@ -447,7 +448,7 @@ async fn the_async_verb_settles_the_sync_result() {
     let suspensions = Arc::new(AtomicUsize::new(0));
     let async_sequence = {
         let mut evm = build_block_evm2(
-            AsyncDb::new(DelayedDb::new(seeded(), Arc::clone(&suspensions))),
+            AsyncAccountDb::new(DelayedDb::new(seeded(), Arc::clone(&suspensions))),
             BASE_FEE_GWEI,
             BLOCK,
             TIMESTAMP,
@@ -487,7 +488,7 @@ async fn both_drivers_report_the_same_refused_step_index() {
     };
     let async_refusal = {
         let mut evm = build_block_evm2(
-            AsyncDb::new(DelayedDb::new(seeded(), Arc::new(AtomicUsize::new(0)))),
+            AsyncAccountDb::new(DelayedDb::new(seeded(), Arc::new(AtomicUsize::new(0)))),
             BASE_FEE_GWEI,
             BLOCK,
             TIMESTAMP,
@@ -541,7 +542,7 @@ async fn a_cold_balance_read_suspends_and_matches_the_sync_value() {
 
     let suspensions = Arc::new(AtomicUsize::new(0));
     let mut evm = build_block_evm2(
-        AsyncDb::new(DelayedDb::new(seeded(), Arc::clone(&suspensions))),
+        AsyncAccountDb::new(DelayedDb::new(seeded(), Arc::clone(&suspensions))),
         BASE_FEE_GWEI,
         BLOCK,
         TIMESTAMP,
@@ -591,7 +592,7 @@ async fn a_balance_read_after_a_value_move_observes_the_accepted_overlay() {
     };
     let async_sequence = {
         let mut evm = build_block_evm2(
-            AsyncDb::new(DelayedDb::new(seeded(), Arc::new(AtomicUsize::new(0)))),
+            AsyncAccountDb::new(DelayedDb::new(seeded(), Arc::new(AtomicUsize::new(0)))),
             BASE_FEE_GWEI,
             BLOCK,
             TIMESTAMP,
@@ -638,54 +639,40 @@ async fn a_balance_read_after_a_value_move_observes_the_accepted_overlay() {
     assert_driver_parity(&sync, &async_sequence);
 }
 
-/// The fiber entrypoint the balance step rides, pinned directly: the same
-/// untracked account-info read that fails outside a fiber on an `AsyncDb`-backed
-/// stack answers on the entrypoint, suspending first. The vendored crate's own
-/// in-crate test modules are not compiled here (`rust/vendor/README.md`: test
-/// targets off, our parity suites are the behavioral gate), so this suite is
-/// where the entrypoint's suspension is executable.
 #[tokio::test]
-async fn the_account_info_async_entrypoint_suspends_on_a_cold_read() {
+async fn a_strict_bal_uncovered_balance_read_refuses_without_a_database_read() {
     let suspensions = Arc::new(AtomicUsize::new(0));
     let mut evm = build_block_evm2(
-        AsyncDb::new(DelayedDb::new(seeded(), Arc::clone(&suspensions))),
+        AsyncAccountDb::new(DelayedDb::new(seeded(), Arc::clone(&suspensions))),
         BASE_FEE_GWEI,
         BLOCK,
         TIMESTAMP,
     );
+    evm.overlay_db_mut().bal_context = BalContext::new()
+        .with_bal(Arc::new(Bal::new()))
+        .with_allow_db_fallback(false);
+    let mut session = Evm2SimSession::new(&mut evm);
 
-    // The entrypoint's future holds the EVM borrow until it drops, so the
-    // suspension and its resolution share one scope.
-    let info = {
-        let mut future = std::pin::pin!(evm.read_account_info_async(COLD));
-        let waker = std::task::Waker::noop();
-        let mut cx = Context::from_waker(waker);
-        assert!(
-            matches!(future.as_mut().poll(&mut cx), Poll::Pending),
-            "the cold account read suspends the fiber"
-        );
-        future
-            .await
-            .expect("the fibered read resolves")
-            .expect("the seeded account exists")
-    };
-    assert_eq!(info.balance, U256::from(COLD_START));
-    assert!(
-        suspensions.load(Ordering::Relaxed) > 0,
-        "the read reached the async database"
-    );
+    let refusal = session
+        .run_sequence_async_in_place(
+            &[Evm2SimStep::ReadNativeBalance(COLD)],
+            Evm2CaptureMode::Seam,
+        )
+        .await
+        .expect_err("an uncovered strict BAL account refuses the read");
 
-    // A synchronous read of a cold account cannot poll the adapter at all: the
-    // fiber, not a warmed cache entry, is what makes a cold read answerable.
-    // (The fibered read above warmed its own account's cache entry, so the
-    // contrast uses an account nothing has read.)
-    let untouched = Address::repeat_byte(0x99);
-    let refusal = evm
-        .read_account_info(&untouched)
-        .expect_err("a synchronous read cannot suspend on an async database");
     assert!(
-        refusal.to_string().contains("async fiber"),
+        matches!(
+            &refusal,
+            Evm2SimError::Sequence { source, .. }
+                if matches!(source.as_ref(), Evm2SimError::Database(_))
+        ),
         "unexpected refusal: {refusal}"
+    );
+    assert_eq!(
+        suspensions.load(Ordering::Relaxed),
+        0,
+        "BAL coverage refuses before the async database is polled"
     );
 }
 
@@ -743,7 +730,7 @@ async fn the_in_place_driver_matches_the_throwaway_driver_and_owns_its_reset() {
     let suspensions = Arc::new(AtomicUsize::new(0));
 
     let mut throwaway_evm = build_block_evm2(
-        AsyncDb::new(DelayedDb::new(seeded(), Arc::clone(&suspensions))),
+        AsyncAccountDb::new(DelayedDb::new(seeded(), Arc::clone(&suspensions))),
         BASE_FEE_GWEI,
         BLOCK,
         TIMESTAMP,
@@ -761,7 +748,7 @@ async fn the_in_place_driver_matches_the_throwaway_driver_and_owns_its_reset() {
     );
 
     let mut slot_evm = build_block_evm2(
-        AsyncDb::new(DelayedDb::new(seeded(), Arc::clone(&suspensions))),
+        AsyncAccountDb::new(DelayedDb::new(seeded(), Arc::clone(&suspensions))),
         BASE_FEE_GWEI,
         BLOCK,
         TIMESTAMP,

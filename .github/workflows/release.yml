@@ -166,7 +166,7 @@ jobs:
           # Pin the native (non-manylinux) legs to the same Rust as ci.yml's
           # dtolnay jobs. A floating stable toolchain would make release output
           # depend on the runner image instead of the repository policy.
-          rust-toolchain: 1.98.1
+          rust-toolchain: 1.100.1
           working-directory: .
 
       - name: Upload wheels
@@ -375,7 +375,9 @@ jobs:
           echo "audit tooling: $(wc -l < scripts/crates_io_pending.sh) audit lines, $(wc -l < scripts/publication_plan.py) planner lines, syntax ok"
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@18f0487477426dce244608110aa2660c2893deb7 # 1.98.1
+        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          toolchain: 1.100.1
 
       - name: Cache Cargo
         # Same source-aware cache the CI jobs use: a Cargo.lock-only key

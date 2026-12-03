@@ -1181,7 +1181,7 @@ fn standalone_discount_transfer_builds_stk_aave_operation() {
 
     assert_eq!(ops.len(), 1);
     assert_eq!(ops[0].operation_type, OperationType::StkAaveTransfer);
-    assert!(ops[0].balance_transfer_events.is_empty());
+    assert_eq!(ops[0].balance_transfer_events.len(), 0);
 }
 
 /// `SINGLE` pattern: one `LiquidationCall` → one debt Burn for the same user.

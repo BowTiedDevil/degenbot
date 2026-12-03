@@ -243,7 +243,7 @@ fn compact_succeeds_without_prompting() {
     let outcome = run_db(DatabaseCommand::Compact, &db, &prompter, &env());
 
     assert_eq!(outcome.exit_code, ExitCode::Success);
-    assert!(prompter.calls().is_empty());
+    assert_eq!(prompter.calls(), [] as [(std::string::String, bool); 0]);
     assert!(matches!(
         outcome.report(),
         Some(CommandReport::Database(DatabaseReport::Compacted { .. }))
@@ -260,7 +260,7 @@ fn inspect_reports_state_without_writing() {
     let outcome = run_db(DatabaseCommand::Inspect, &db, &prompter, &env());
 
     assert_eq!(outcome.exit_code, ExitCode::Success);
-    assert!(prompter.calls().is_empty());
+    assert_eq!(prompter.calls(), [] as [(std::string::String, bool); 0]);
     let report = outcome.report().unwrap();
     let CommandReport::Database(DatabaseReport::Inspected { state, .. }) = report else {
         panic!("expected Inspected, got {report:?}");
@@ -294,7 +294,7 @@ fn cutover_converts_legacy_marker() {
     );
 
     assert_eq!(outcome.exit_code, ExitCode::Success);
-    assert!(prompter.calls().is_empty());
+    assert_eq!(prompter.calls(), [] as [(std::string::String, bool); 0]);
     let report = outcome.report().unwrap();
     let CommandReport::Database(DatabaseReport::Cutover {
         outcome: result, ..
@@ -395,7 +395,7 @@ fn cutover_on_foreign_refuses() {
 
     assert_eq!(outcome.exit_code, ExitCode::Failure);
     assert!(matches!(outcome.error(), Some(CliError::DatabaseForeign)));
-    assert!(prompter.calls().is_empty());
+    assert_eq!(prompter.calls(), [] as [(std::string::String, bool); 0]);
     assert_eq!(inspect(&db), SchemaState::Unrecognized);
 }
 
@@ -420,7 +420,7 @@ fn cutover_on_empty_refuses_nothing_to_do() {
         outcome.error(),
         Some(CliError::DatabaseNothingToDo)
     ));
-    assert!(prompter.calls().is_empty());
+    assert_eq!(prompter.calls(), [] as [(std::string::String, bool); 0]);
 }
 
 #[test]
@@ -440,7 +440,7 @@ fn heal_rebuilds_legacy_marker_to_rust_owned() {
     );
 
     assert_eq!(outcome.exit_code, ExitCode::Success);
-    assert!(prompter.calls().is_empty());
+    assert_eq!(prompter.calls(), [] as [(std::string::String, bool); 0]);
     let report = outcome.report().unwrap();
     let CommandReport::Database(DatabaseReport::Healed { report, .. }) = report else {
         panic!("expected Healed, got {report:?}");
@@ -507,7 +507,7 @@ fn heal_dry_run_reports_and_writes_nothing() {
     );
 
     assert_eq!(outcome.exit_code, ExitCode::Success);
-    assert!(prompter.calls().is_empty());
+    assert_eq!(prompter.calls(), [] as [(std::string::String, bool); 0]);
     let report = outcome.report().unwrap();
     let CommandReport::Database(DatabaseReport::DryRun { kind, .. }) = report else {
         panic!("expected DryRun, got {report:?}");

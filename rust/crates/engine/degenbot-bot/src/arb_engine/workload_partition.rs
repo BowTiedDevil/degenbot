@@ -292,7 +292,7 @@ mod lpt_partition_tests {
     #[test]
     fn lpt_zero_bins_returns_empty_vec() {
         let bins = lpt_partition(5, 0, |_| 1);
-        assert!(bins.is_empty());
+        assert_eq!(bins, [] as [Vec<usize>; 0]);
     }
 }
 // The properties bind through `executor_ab_probe::prod_lpt_bins`, so the

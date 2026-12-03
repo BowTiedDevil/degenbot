@@ -166,6 +166,11 @@ for verification at any point in a release.
 
 ## Amendments
 
+- **2026-12-03 — upstream evm2 leaves the workspace lockstep set.** The
+  family now resolves from crates.io at its own 1.0.0 release, so its renamed
+  workspace members and shared-literal requirements are retired with the
+  vendor tree (ADR-096). Only internal workspace packages remain in the
+  lockstep check.
 - **2026-11-18 — the shared literal's reach, and where it is enforced.** The
   decision's "one version literal" claim is about the shared version itself:
   `[workspace.package].version` stays the only place a release version is

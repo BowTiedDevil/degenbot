@@ -1101,7 +1101,7 @@ mod tests {
             .await
             .expect("a replayed range with no matching logs is still a complete unit");
 
-        assert!(unit.logs().is_empty());
+        assert_eq!(unit.logs(), []);
         assert_eq!(unit.span(), 100..=102);
         assert_eq!(unit.headers().len(), 3, "every block of the range is named");
         assert_eq!(

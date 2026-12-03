@@ -252,7 +252,7 @@ mod tests {
             profit: U256::from(50u64),
             ..Default::default()
         };
-        assert!(result.gas_hops.is_empty());
+        assert_eq!(result.gas_hops, [] as [HopGasProfile; 0]);
         assert_eq!(
             admission_floor(&result, U256::from(100u64), Some(BASE_FEE)),
             U256::from(100u64)
@@ -590,7 +590,7 @@ mod tests {
             ..Default::default()
         };
         commit_measured_leg_gas(&mut result, &plan);
-        assert!(result.gas_hops.is_empty());
+        assert_eq!(result.gas_hops, [] as [HopGasProfile; 0]);
         assert_eq!(
             admission_floor(&result, U256::from(100u64), Some(BASE_FEE)),
             U256::from(100u64),

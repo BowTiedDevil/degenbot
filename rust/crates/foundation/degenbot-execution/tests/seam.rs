@@ -81,7 +81,7 @@ fn payload_adapter_binds_a_composer_to_a_complete_transaction() {
             U256::from(3u64),
         )
     );
-    assert!(bound.probe_spec().is_empty());
+    assert_eq!(bound.probe_spec().as_slice(), []);
     assert_eq!(bound.assess_options(), AssessOptions::default());
     assert_eq!(bound.fee_policy(), FeePolicy::default());
 }

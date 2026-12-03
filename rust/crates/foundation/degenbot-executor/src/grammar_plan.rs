@@ -891,7 +891,7 @@ pub fn plan_to_ledger_ops(plan: &Plan) -> Vec<LedgerOp> {
                         // The 0x43 variant leaves the terminal
                         // (WETH) delta open — arm the pairing gate for the
                         // trailing `V4_MINT_COMPACT`.
-                        let weth = entries.last().map(|e| e.out_currency).unwrap_or_default();
+                        let weth = entries.last().map_or_default(|e| e.out_currency);
                         ops.push(LedgerOp::OpenWethPairing { weth });
                     }
                 }

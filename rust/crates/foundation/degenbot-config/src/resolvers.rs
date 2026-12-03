@@ -138,9 +138,8 @@ pub fn parse_endpoint_entries(name: &str, entries: &[String]) -> Result<Vec<Stri
     let mut accepted: Vec<String> = Vec::with_capacity(entries.len());
     for (position, entry) in entries.iter().enumerate() {
         if NodeTransport::classify(entry).is_none() {
-            let hint = crate::schema::ipc_path_hint(entry)
-                .map(|hint| format!("; {hint}"))
-                .unwrap_or_default();
+            let hint =
+                crate::schema::ipc_path_hint(entry).map_or_default(|hint| format!("; {hint}"));
             problems.push(format!(
                 "{name} entry {} is not an endpoint any transport can serve: {entry:?} \
                  (expected an http(s)://, ws(s):// or ipc:// URL, or an absolute socket \

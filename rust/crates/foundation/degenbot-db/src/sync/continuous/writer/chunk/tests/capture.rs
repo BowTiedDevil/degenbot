@@ -609,8 +609,8 @@ fn a_capture_is_rolled_back_by_every_later_stage_and_the_writer_stays_usable() {
             before,
             "a {stage} fault rolls the capture back with the apply, both cursors, and the status"
         );
-        assert!(checkpoints(&conn).is_empty());
-        assert!(users(&conn).is_empty());
+        assert_eq!(checkpoints(&conn), []);
+        assert_eq!(users(&conn).len(), 0);
         assert_eq!(writer.branch(), at(CURSOR));
         assert_eq!(writer.cursor().height(), Some(CURSOR));
 

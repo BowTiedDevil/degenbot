@@ -4,9 +4,9 @@ This map is the contributor's short guide to the Rust workspace. The
 [workspace manifest](Cargo.toml), crate manifests, and
 [architecture-gate tests](crates/facade/degenbot/tests/architecture_gates.rs) are
 authoritative when this document and the code disagree. The workspace currently
-contains **33 crates under the five role directories, four non-publishable
-development tool packages, and two non-publishable examples** — 49 members in
-all once the ten vendored `evm2` crates (`rust/vendor/`, ADR-096) are counted.
+contains **33 crates under the five role directories, five non-publishable
+development tool packages, and two non-publishable examples** — 40 members in
+all. The evm2 family resolves from crates.io rather than workspace membership.
 
 For the product-level rule, read [AGENTS.md](../AGENTS.md): **Rust is the engine;
 Python is a driver shell, not a co-implementation.** The original split is
@@ -262,10 +262,11 @@ internal crates or accidental second workspace declarations. The audit made no
 manifest or lockfile change. `rust/Cargo.lock` had SHA-256
 `35e6ae51d963a035a31e10bf4835ff0f100242b611b98540d881c745fb995031`;
 locked metadata resolved 645 package records, 504 with a declared `rust-version`
-and none above the workspace's Rust 1.97 MSRV. Packages without a declared
-`rust_version` still require the exact
+and none above the workspace's then-current Rust 1.97 MSRV. Packages without a
+declared `rust_version` required the exact
 `cargo +1.97.0 check --manifest-path rust/Cargo.toml --workspace --all-targets --locked`
-CI gate. A future unification must first demonstrate a graph/feature improvement
+CI gate at that capture. The current MSRV lane follows `rust/Cargo.toml`.
+A future unification must first demonstrate a graph/feature improvement
 and measure clean build time and binary size on the declared lanes.
 
 ### Where should a new capability go?
@@ -368,8 +369,8 @@ oracles have one shared source of truth.
 
 ## Build, feature, and verification matrix
 
-The repository root pins Rust 1.98.1 for local development and releases; the
-workspace MSRV is Rust 1.97. `just toolchain` prints the policy. Local builds
+The repository root pins Rust 1.100.1 for local development and releases; the
+workspace MSRV is Rust 1.100. `just toolchain` prints the policy. Local builds
 use `[profile.dev]` (`opt-level = 1`, line-tables-only debug information, no
 LTO/stripping). Release builds use thin LTO and stripping, with the ADR-088
 codegen shape: every workspace member compiles at 16 codegen units, and the

@@ -1248,10 +1248,7 @@ impl BackrunDriver {
         // account: the driver's first stamp must never re-issue a nonce the
         // chain has already consumed.
         let operator_nonce = provider
-            .get_transaction_count(
-                &signer.as_ref().map(TxSigner::address).unwrap_or_default(),
-                None,
-            )
+            .get_transaction_count(&signer.as_ref().map_or_default(TxSigner::address), None)
             .await
             .unwrap_or_default();
         nonce_lane.authority().observe_confirmed(operator_nonce);

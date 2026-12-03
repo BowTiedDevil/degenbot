@@ -563,7 +563,7 @@ mod tests {
 
         assert_eq!(outcome, WordFetchOutcome::FetchFailed);
         assert!(!outcome.known());
-        assert!(target.words.is_empty());
+        assert_eq!(target.words.len(), 0);
         assert!(target.tick_data.is_empty());
     }
 
@@ -575,7 +575,7 @@ mod tests {
 
         assert_eq!(outcome, WordFetchOutcome::NoSource);
         assert!(!outcome.known());
-        assert!(target.words.is_empty());
+        assert_eq!(target.words.len(), 0);
     }
 
     #[test]

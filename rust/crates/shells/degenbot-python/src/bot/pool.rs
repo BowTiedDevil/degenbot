@@ -1171,8 +1171,7 @@ impl PyLiquidityPool {
                     .map(|i| i.address),
                 _ => None,
             };
-            addr.map(|a| address_utils::address_to_checksum_string(&a))
-                .unwrap_or_default()
+            addr.map_or_default(|a| address_utils::address_to_checksum_string(&a))
         }))
     }
 
@@ -1228,8 +1227,7 @@ impl PyLiquidityPool {
                         .map(|i| i.token1),
                     _ => None,
                 };
-                addr.map(|a| address_utils::address_to_checksum_string(&a))
-                    .unwrap_or_default()
+                addr.map_or_default(|a| address_utils::address_to_checksum_string(&a))
             };
             (read(0), read(1))
         }))
@@ -1254,8 +1252,7 @@ impl PyLiquidityPool {
                     .map(|i| i.factory),
                 _ => None,
             };
-            addr.map(|a| address_utils::address_to_checksum_string(&a))
-                .unwrap_or_default()
+            addr.map_or_default(|a| address_utils::address_to_checksum_string(&a))
         }))
     }
 
@@ -1276,8 +1273,7 @@ impl PyLiquidityPool {
                     .map(|i| i.deployer),
                 _ => None,
             };
-            addr.map(|a| address_utils::address_to_checksum_string(&a))
-                .unwrap_or_default()
+            addr.map_or_default(|a| address_utils::address_to_checksum_string(&a))
         }))
     }
 
@@ -1303,7 +1299,7 @@ impl PyLiquidityPool {
                     .map(|i| i.init_hash),
                 _ => None,
             };
-            h.map(|b| format!("{b:#x}")).unwrap_or_default()
+            h.map_or_default(|b| format!("{b:#x}"))
         }))
     }
 
@@ -1314,8 +1310,7 @@ impl PyLiquidityPool {
     fn fee_token0(&self, py: Python<'_>) -> (u64, u64) {
         self.with_state(py, |core| {
             core.pool_slice::<degenbot_pools::V2PoolIdentity>(self.pool_id)
-                .map(|s| s.fee_token0.as_pair())
-                .unwrap_or_default()
+                .map_or_default(|s| s.fee_token0.as_pair())
         })
     }
 
@@ -1325,8 +1320,7 @@ impl PyLiquidityPool {
     fn fee_token1(&self, py: Python<'_>) -> (u64, u64) {
         self.with_state(py, |core| {
             core.pool_slice::<degenbot_pools::V2PoolIdentity>(self.pool_id)
-                .map(|s| s.fee_token1.as_pair())
-                .unwrap_or_default()
+                .map_or_default(|s| s.fee_token1.as_pair())
         })
     }
 
@@ -1340,12 +1334,10 @@ impl PyLiquidityPool {
         Ok(self.with_state(py, |core| match family {
             "v2" => core
                 .pool_slice::<degenbot_pools::V2PoolIdentity>(self.pool_id)
-                .map(|d| d.variant.as_str().to_string())
-                .unwrap_or_default(),
+                .map_or_default(|d| d.variant.as_str().to_string()),
             "aerodrome-v2" => core
                 .pool_slice::<degenbot_pools::AerodromeV2PoolIdentity>(self.pool_id)
-                .map(|d| d.variant.as_str().to_string())
-                .unwrap_or_default(),
+                .map_or_default(|d| d.variant.as_str().to_string()),
             _ => String::new(),
         }))
     }
@@ -1480,8 +1472,7 @@ impl PyLiquidityPool {
     fn pool_manager_address(&self, py: Python<'_>) -> String {
         self.with_state(py, |core| {
             core.pool_slice::<degenbot_pools::V4PoolIdentity>(self.pool_id)
-                .map(|i| address_utils::address_to_checksum_string(&i.pool_manager))
-                .unwrap_or_default()
+                .map_or_default(|i| address_utils::address_to_checksum_string(&i.pool_manager))
         })
     }
 
@@ -1506,8 +1497,7 @@ impl PyLiquidityPool {
     fn hook_address(&self, py: Python<'_>) -> String {
         self.with_state(py, |core| {
             core.pool_slice::<degenbot_pools::V4PoolIdentity>(self.pool_id)
-                .map(|i| address_utils::address_to_checksum_string(&i.pool_key.hooks))
-                .unwrap_or_default()
+                .map_or_default(|i| address_utils::address_to_checksum_string(&i.pool_key.hooks))
         })
     }
 
@@ -1519,8 +1509,7 @@ impl PyLiquidityPool {
     fn state_view_address(&self, py: Python<'_>) -> String {
         self.with_state(py, |core| {
             core.state_view_for_pool(self.pool_id)
-                .map(|a| address_utils::address_to_checksum_string(&a))
-                .unwrap_or_default()
+                .map_or_default(|a| address_utils::address_to_checksum_string(&a))
         })
     }
 
@@ -1533,8 +1522,7 @@ impl PyLiquidityPool {
             let identity = core.pool_slice::<degenbot_pools::V4PoolIdentity>(self.pool_id);
             identity
                 .and_then(|i| core.try_registered(i.pool_manager, &i.pool_id))
-                .map(|registered| registered.protocol_fee)
-                .unwrap_or_default()
+                .map_or_default(|registered| registered.protocol_fee)
         })
     }
 
@@ -1545,8 +1533,7 @@ impl PyLiquidityPool {
     fn lp_fee(&self, py: Python<'_>) -> u32 {
         self.with_state(py, |core| {
             core.pool_slice::<degenbot_pools::V4PoolIdentity>(self.pool_id)
-                .map(|i| i.pool_key.fee)
-                .unwrap_or_default()
+                .map_or_default(|i| i.pool_key.fee)
         })
     }
 
@@ -1566,8 +1553,7 @@ impl PyLiquidityPool {
     fn aerodrome_fee(&self, py: Python<'_>) -> (u64, u64) {
         self.with_state(py, |core| {
             core.pool_slice::<degenbot_pools::AerodromeV2PoolIdentity>(self.pool_id)
-                .map(|d| (d.fee.fee_numer(), d.fee.denominator()))
-                .unwrap_or_default()
+                .map_or_default(|d| (d.fee.fee_numer(), d.fee.denominator()))
         })
     }
 
@@ -1576,8 +1562,7 @@ impl PyLiquidityPool {
     fn aerodrome_token0_decimals(&self, py: Python<'_>) -> u8 {
         self.with_state(py, |core| {
             core.pool_slice::<degenbot_pools::AerodromeV2PoolIdentity>(self.pool_id)
-                .map(|d| d.token0_decimals)
-                .unwrap_or_default()
+                .map_or_default(|d| d.token0_decimals)
         })
     }
 
@@ -1586,8 +1571,7 @@ impl PyLiquidityPool {
     fn aerodrome_token1_decimals(&self, py: Python<'_>) -> u8 {
         self.with_state(py, |core| {
             core.pool_slice::<degenbot_pools::AerodromeV2PoolIdentity>(self.pool_id)
-                .map(|d| d.token1_decimals)
-                .unwrap_or_default()
+                .map_or_default(|d| d.token1_decimals)
         })
     }
 

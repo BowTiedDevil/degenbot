@@ -277,7 +277,7 @@ impl LedgerDb {
         let slot = SESSION
             .lock()
             .map_err(|_| DbError::Decode("sql-ledger session slot poisoned".to_string()))?;
-        Ok(slot.as_ref().map(|s| s.records.clone()).unwrap_or_default())
+        Ok(slot.as_ref().map_or_default(|s| s.records.clone()))
     }
 }
 

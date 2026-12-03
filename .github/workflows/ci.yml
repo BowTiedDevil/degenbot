@@ -271,7 +271,7 @@ jobs:
         run: just check-executor-release-ratchet-index
 
   msrv:
-    name: MSRV (Rust 1.97)
+    name: MSRV (Rust 1.100)
     needs: changes
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
@@ -282,7 +282,9 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Install Rust MSRV
-        uses: dtolnay/rust-toolchain@f08ac54821369508305fcb9e0121ec6e30ae9ada # 1.97.0
+        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          toolchain: 1.100.0
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -315,8 +317,9 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@18f0487477426dce244608110aa2660c2893deb7 # 1.98.1
+        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
         with:
+          toolchain: 1.100.1
           components: clippy, rustfmt
 
       - name: Cache Cargo
@@ -384,7 +387,9 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@18f0487477426dce244608110aa2660c2893deb7 # 1.98.1
+        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          toolchain: 1.100.1
 
       - name: Cache Cargo
         # Shared ci-rust prefix: every path-gated job chains off the others'
@@ -483,7 +488,9 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@18f0487477426dce244608110aa2660c2893deb7 # 1.98.1
+        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          toolchain: 1.100.1
 
       - name: Cache Cargo
         # Shared ci-rust prefix: every path-gated job chains off the others'
@@ -515,7 +522,9 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@18f0487477426dce244608110aa2660c2893deb7 # 1.98.1
+        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          toolchain: 1.100.1
 
       - name: Cache Cargo
         # Shared ci-rust prefix: every path-gated job chains off the others'
@@ -600,7 +609,9 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@18f0487477426dce244608110aa2660c2893deb7 # 1.98.1
+        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          toolchain: 1.100.1
 
       # `test-rust-policy-lane` runs the package's suites through `cargo
       # nextest` (the narrowing recipe's own choice of runner), and the runner
@@ -659,7 +670,9 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@18f0487477426dce244608110aa2660c2893deb7 # 1.98.1
+        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          toolchain: 1.100.1
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -719,7 +732,9 @@ jobs:
           submodules: recursive
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@18f0487477426dce244608110aa2660c2893deb7 # 1.98.1
+        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          toolchain: 1.100.1
 
       - name: Cache Cargo
         # Shared prefix so the jobs that survive the path gate chain off each
@@ -801,7 +816,9 @@ jobs:
           enable-cache: true
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@18f0487477426dce244608110aa2660c2893deb7 # 1.98.1
+        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          toolchain: 1.100.1
 
       - name: Cache Cargo
         # Shared ci-rust prefix: every path-gated job chains off the others'
@@ -882,7 +899,9 @@ jobs:
           enable-cache: true
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@18f0487477426dce244608110aa2660c2893deb7 # 1.98.1
+        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          toolchain: 1.100.1
 
       - name: Cache Cargo
         # Shared prefix so the jobs that survive the path gate chain off each
@@ -1007,7 +1026,9 @@ jobs:
           enable-cache: true
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@18f0487477426dce244608110aa2660c2893deb7 # 1.98.1
+        uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          toolchain: 1.100.1
 
       - name: Cache Cargo
         # Shares the ci-rust prefix with the rust/python jobs so the common

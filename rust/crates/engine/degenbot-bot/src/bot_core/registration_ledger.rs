@@ -4299,6 +4299,6 @@ mod census_reporting_tests {
                 RegistrationUnitOutcome::Reject { detail: None },
             ],
         );
-        assert!(reasons.is_empty());
+        assert_eq!(reasons, [] as [Option<&str>; 0]);
     }
 }

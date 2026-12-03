@@ -168,7 +168,7 @@ mod tests {
         // decode_for_types with a single-type spec reads exactly one uint256
         // and ignores trailing bytes; confirm we still get one slot and the
         // arity check elsewhere is on the meaningful call path. Smoke:
-        assert!(!decoded.is_empty());
+        assert_ne!(decoded, [] as [degenbot_abi::abi_types::value::AbiValue; 0]);
 
         // Direct arity guard (what the reader enforces):
         let empty: [AbiValue; 0] = [];

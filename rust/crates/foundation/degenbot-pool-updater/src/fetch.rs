@@ -1187,7 +1187,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(fee, None);
-        assert!(transport.calls().is_empty());
+        assert_eq!(transport.calls().len(), 0);
     }
 
     // ── decode_v3_liquidity_log (Mint → positive, Burn → negative) ──────

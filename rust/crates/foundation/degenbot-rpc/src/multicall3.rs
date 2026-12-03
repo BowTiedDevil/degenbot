@@ -466,7 +466,7 @@ mod tests {
         let encoded = encode_aggregate3(&[]).unwrap();
         assert_eq!(encoded.as_ref(), REFERENCE_CALLDATA_0_CALLS);
         let decoded = decode_aggregate3_results(&Bytes::new(), 0).unwrap();
-        assert!(decoded.is_empty());
+        assert_eq!(decoded.len(), 0);
     }
 
     /// A malformed / too-short return payload is a hard decode error (NOT

@@ -988,7 +988,7 @@ mod tests {
         );
         let replacements = chunk_endpoint_replacements(std::slice::from_ref(&log), &spec);
         assert_eq!(replacements.oracle, vec![new_oracle]);
-        assert!(replacements.pool.is_empty());
+        assert_eq!(replacements.pool.len(), 0);
 
         // The supplemental oracle-pass filter: the NEW address, the chunk
         // range, the AssetSourceUpdated topic — the canonical ledger-key form
@@ -1202,7 +1202,7 @@ mod tests {
         assert_eq!(spec.configurator_address, Address::ZERO);
         assert_eq!(spec.address_provider_address, Address::ZERO);
         assert!(spec.oracle_address.is_none());
-        assert!(spec.scaled_token_addresses.is_empty());
+        assert_eq!(spec.scaled_token_addresses.len(), 0);
         assert!(spec.stk_aave_address.is_none());
     }
 

@@ -255,7 +255,10 @@ fn identical_generation_and_cold_values_compare_clean_including_zeros() {
     assert_eq!(comparison.dynamic, 1);
     assert_eq!(comparison.zeros, 2);
     assert_eq!(comparison.served_zeros, 1);
-    assert!(comparison.mismatches.is_empty());
+    assert_eq!(
+        comparison.mismatches,
+        [] as [degenbot_simulation::probe_support::read_oracle::Mismatch; 0]
+    );
 }
 
 /// The negative control: one planted wei makes the comparison fail, naming the
@@ -270,7 +273,10 @@ fn a_planted_one_wei_difference_fails_the_comparison() {
     }];
     let mut cold = BTreeMap::new();
     cold.insert((address(1), U256::from(9)), U256::from(1_000));
-    assert!(compare("8@1", &answers, &cold).mismatches.is_empty());
+    assert_eq!(
+        compare("8@1", &answers, &cold).mismatches,
+        [] as [degenbot_simulation::probe_support::read_oracle::Mismatch; 0]
+    );
     assert!(
         plant_one_wei(&mut answers),
         "the plant applies to an answered read"

@@ -900,7 +900,7 @@ mod tests {
         assert_eq!(table.add(exec).unwrap(), SENTINEL_SELF);
         assert_eq!(table.add(Address::ZERO).unwrap(), SENTINEL_NATIVE);
         // Sentinels are NOT listed for SET_ADDRESS.
-        assert!(table.addresses().is_empty());
+        assert_eq!(table.addresses().len(), 0);
     }
 
     #[test]

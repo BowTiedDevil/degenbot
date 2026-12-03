@@ -684,7 +684,7 @@ fn descriptor_less_touched_accounts_contribute_nothing() {
         .expect("frame executes");
     // The sender + the pool contract are both touched; only STRANGER is a
     // tracked descriptor here.
-    assert!(!out.touched.is_empty());
+    assert_ne!(out.touched.len(), 0);
     let states = extract_pool_post_states(&out, &descriptors([(STRANGER, PoolFamily::V2Pair)]));
     assert!(
         !states.iter().any(|s| s.address == POOL),

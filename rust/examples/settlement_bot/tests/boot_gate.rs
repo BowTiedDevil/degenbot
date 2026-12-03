@@ -137,8 +137,7 @@ fn parse_boot_report(stdout: &str) -> BootReport {
             let kinds = body
                 .split_once('[')
                 .and_then(|(_, rest)| rest.split_once(']'))
-                .map(|(inner, _)| inner.to_string())
-                .unwrap_or_default();
+                .map_or_default(|(inner, _)| inner.to_string());
             report.graph_requested_kinds = kinds
                 .split(',')
                 .map(|kind| kind.trim().to_string())

@@ -5,7 +5,7 @@ use degenbot_core::fee::fee_ratio;
 fn build_backfill_filter_constructs_valid_filter() {
     let filter = build_backfill_filter(100, 200);
     let debug_str = format!("{filter:?}");
-    assert!(!debug_str.is_empty());
+    assert_ne!(debug_str, "");
 }
 
 #[test]

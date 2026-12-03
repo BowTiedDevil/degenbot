@@ -64,7 +64,7 @@ hooks = [
   # disagree). Fix with `just lint-markdown` if it fails. The vendored
   # executor/ tree keeps its own docs conventions — same
   # scoping principle as the src/-only Python lint gates.
-  { id = "markdownlint", name = "Markdown lint", language = "system", entry = "npx --yes markdownlint-cli2@0.24.1", types = ["markdown"], exclude = "^executor/|^logs/|^rust/vendor/", stages = ["pre-commit"] },
+  { id = "markdownlint", name = "Markdown lint", language = "system", entry = "npx --yes markdownlint-cli2@0.24.1", types = ["markdown"], exclude = "^executor/|^logs/", stages = ["pre-commit"] },
 
   # Comment hygiene (AGENTS.md / docs/comments.md): tracker citations,
   # migration-work-item labels and concrete incident labels are banned in code

@@ -1540,8 +1540,7 @@ fn event_age_secs(status: &BackrunFeedStatus, now_ms: u64) -> Option<f64> {
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or_default()
+        .map_or_default(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]
@@ -3398,8 +3397,7 @@ mod tests {
         pub(super) fn events() -> Vec<String> {
             CAPTURED
                 .get()
-                .map(|events| events.lock().clone())
-                .unwrap_or_default()
+                .map_or_default(|events| events.lock().clone())
         }
     }
 }

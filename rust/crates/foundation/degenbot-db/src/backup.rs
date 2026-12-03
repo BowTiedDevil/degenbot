@@ -665,7 +665,7 @@ mod tests {
 
         assert!(matches!(err, DbError::BackupAborted));
         assert_eq!(std::fs::read(&dst).unwrap(), b"previous backup");
-        assert!(temp_leftovers(dir.path()).is_empty());
+        assert_eq!(temp_leftovers(dir.path()).len(), 0);
 
         // The hold released with the failed copy, so the same source is
         // backup-capable again and publishes a complete artifact.
@@ -700,7 +700,7 @@ mod tests {
             inspect_schema_state(&dst).unwrap(),
             SchemaState::RustOwned { .. }
         ));
-        assert!(temp_leftovers(dir.path()).is_empty());
+        assert_eq!(temp_leftovers(dir.path()).len(), 0);
     }
 
     #[test]
@@ -728,7 +728,7 @@ mod tests {
             }
         ));
         assert!(!dst.exists());
-        assert!(temp_leftovers(dir.path()).is_empty());
+        assert_eq!(temp_leftovers(dir.path()).len(), 0);
     }
 
     #[test]
@@ -747,6 +747,6 @@ mod tests {
                 | DbError::SourceUnopenable { .. }
         ));
         assert!(!dst.exists());
-        assert!(temp_leftovers(dir.path()).is_empty());
+        assert_eq!(temp_leftovers(dir.path()).len(), 0);
     }
 }

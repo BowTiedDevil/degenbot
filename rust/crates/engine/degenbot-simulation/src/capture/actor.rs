@@ -786,7 +786,7 @@ mod tests {
         ) else {
             panic!("selector-only call must succeed");
         };
-        assert!(logs.is_empty());
+        assert_eq!(logs.len(), 0);
         let Output::Call(ret) = output else {
             panic!("selector-only return");
         };

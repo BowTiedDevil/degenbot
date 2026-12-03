@@ -62,7 +62,7 @@ fn t02_cancel_wire_shapes() {
     assert_eq!(c["params"][0]["replacementUuid"], json!("blinklabsxyz"));
     let c2 = eth_send_bundle_cancel_request("blinklabsxyz");
     assert_eq!(c2["method"], "eth_sendBundle");
-    assert!(c2["params"][0]["txs"].as_array().unwrap().is_empty());
+    assert_eq!(c2["params"][0]["txs"].as_array().unwrap().len(), 0);
 }
 
 #[test]

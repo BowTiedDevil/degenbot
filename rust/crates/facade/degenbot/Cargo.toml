@@ -229,7 +229,7 @@ degenbot-rpc = { workspace = true, features = ["cassette-artifacts"] }
 async-trait = "0.1"
 alloy = { version = "^2.6", features = ["full"] }
 # The engine (ADR-089 cutover) — the parity tests drive the evm2 in-memory DB.
-# From the vendored fork (rust/vendor/, ADR-096) — test-only, never part of the
+# From upstream (ADR-096) — test-only, never part of the
 # shipped dependency set.
 evm2 = { workspace = true, features = ["asm-keccak", "blst", "secp256k1", "serde"] }
 tokio = { version = "^1.54", features = ["rt-multi-thread", "macros"] }

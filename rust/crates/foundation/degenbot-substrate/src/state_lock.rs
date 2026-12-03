@@ -353,20 +353,18 @@ fn clear_recent_slow_read_drops() {
 fn snapshot_holds(key: usize) -> Vec<(String, String, u64)> {
     let now = now_ms();
     let map = ACTIVE_READS.lock();
-    map.get(&key)
-        .map(|records| {
-            records
-                .iter()
-                .map(|rec| {
-                    (
-                        rec.thread.clone(),
-                        rec.location.to_string(),
-                        now.saturating_sub(rec.acquired_ms),
-                    )
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    map.get(&key).map_or_default(|records| {
+        records
+            .iter()
+            .map(|rec| {
+                (
+                    rec.thread.clone(),
+                    rec.location.to_string(),
+                    now.saturating_sub(rec.acquired_ms),
+                )
+            })
+            .collect()
+    })
 }
 
 /// Render every active read hold in the process (forensic dump).
@@ -526,8 +524,7 @@ impl<T> StateLock<T> {
         let mut map = ACTIVE_READS.lock();
         let aged = map
             .get_mut(&key)
-            .map(|records| flag_aged_records(records, now_ms(), threshold, seq))
-            .unwrap_or_default();
+            .map_or_default(|records| flag_aged_records(records, now_ms(), threshold, seq));
         drop(map);
         log_slow_holds(key, &aged);
         StateReadGuard {
@@ -842,7 +839,10 @@ mod tests {
         assert_eq!(flagged[0].held_ms, 5_000);
         assert_eq!(flagged[0].location, loc1.to_string());
         // Second pass must be silent (warn-once).
-        assert!(flag_aged_records(&mut records, 6_000, 500, 0).is_empty());
+        assert_eq!(
+            flag_aged_records(&mut records, 6_000, 500, 0),
+            [] as [SlowHold; 0]
+        );
     }
 
     #[test]
@@ -859,7 +859,10 @@ mod tests {
         // Even with a 1ms threshold and a clock that has moved since
         // registration, the just-registered hold (seq 9) must not be flagged:
         // flagging it would burn warn-once and suppress the drop-time report.
-        assert!(flag_aged_records(&mut records, 4_000, 1, 9).is_empty());
+        assert_eq!(
+            flag_aged_records(&mut records, 4_000, 1, 9),
+            [] as [SlowHold; 0]
+        );
         assert!(!records[0].warned);
         // A DIFFERENT aged hold is still flagged normally.
         assert_eq!(flag_aged_records(&mut records, 4_000, 1, 8).len(), 1);

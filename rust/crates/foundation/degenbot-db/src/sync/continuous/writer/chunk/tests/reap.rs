@@ -269,7 +269,7 @@ fn an_empty_block_retains_its_frame_and_no_delta() {
     );
     assert_eq!(retained.rows(), 2);
     assert_eq!(frame_heights(&conn, MARKET), heights(1_001, 1_001));
-    assert!(delta_heights(&conn, MARKET).is_empty());
+    assert_eq!(delta_heights(&conn, MARKET).len(), 0);
 }
 
 #[test]

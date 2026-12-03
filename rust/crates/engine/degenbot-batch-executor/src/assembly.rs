@@ -1917,7 +1917,7 @@ mod tests {
         };
         let detail = payload.failure_detail(None).expect("failure detail");
         assert_eq!(detail.optimal_input, 0);
-        assert!(detail.hop_outputs.is_empty());
+        assert_eq!(detail.hop_outputs, [] as [u128; 0]);
         assert_eq!(detail.captured_swaps, vec![captured]);
         assert_eq!(detail.revert_data.as_ref(), &[0xca, 0xfe]);
     }

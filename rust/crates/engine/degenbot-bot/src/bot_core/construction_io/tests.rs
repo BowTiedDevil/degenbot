@@ -254,7 +254,10 @@ async fn no_db_returns_none_and_empty_everywhere() {
         .is_none());
     assert!(no_db.fetch_token_by_id(1).await.unwrap().is_none());
     assert!(no_db.fetch_exchange(1).await.unwrap().is_none());
-    assert!(no_db.fetch_liquidity_positions(1).await.unwrap().is_empty());
+    assert_eq!(
+        no_db.fetch_liquidity_positions(1).await.unwrap(),
+        [] as [LiquidityPositionRow; 0]
+    );
     assert!(no_db
         .fetch_pool_manager(1, Address::ZERO)
         .await
@@ -265,11 +268,10 @@ async fn no_db_returns_none_and_empty_everywhere() {
         .await
         .unwrap()
         .is_none());
-    assert!(no_db
-        .fetch_managed_liquidity_positions(1)
-        .await
-        .unwrap()
-        .is_empty());
+    assert_eq!(
+        no_db.fetch_managed_liquidity_positions(1).await.unwrap(),
+        [] as [ManagedPoolLiquidityPositionRow; 0]
+    );
     no_db
         .update_erc20_token_metadata(1, "0x00", None, None, None)
         .await

@@ -90,8 +90,8 @@ mod tests {
     fn empty_input_yields_empty_vectors() {
         let (rate, precision) =
             derive_rate_and_precision_multipliers(&[], None, PRECISION_DECIMALS);
-        assert!(rate.is_empty());
-        assert!(precision.is_empty());
+        assert_eq!(rate.len(), 0);
+        assert_eq!(precision.len(), 0);
     }
 
     #[test]

@@ -625,7 +625,7 @@ mod tests {
         assert_eq!(types[1], AbiType::Uint(BitWidth::BITS_256));
 
         let types = parse_type_list("").unwrap();
-        assert!(types.is_empty());
+        assert_eq!(types, []);
 
         let types = parse_type_list("uint256").unwrap();
         assert_eq!(types.len(), 1);

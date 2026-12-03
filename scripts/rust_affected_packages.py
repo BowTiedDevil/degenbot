@@ -129,8 +129,7 @@ def _specificity(directories: dict[str, str]) -> list[tuple[str, str]]:
 
     Returns:
         The entries sorted by decreasing directory length, so a nested member
-        (a vendored `.../jit/backend` under `.../jit`) that shares a prefix with
-        its parent still claims its own files.
+        that shares a prefix with its parent still claims its own files.
     """
     return sorted(directories.items(), key=lambda entry: len(entry[0]), reverse=True)
 

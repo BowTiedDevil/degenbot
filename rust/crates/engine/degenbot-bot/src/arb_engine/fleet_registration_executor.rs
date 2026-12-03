@@ -246,12 +246,7 @@ mod tests {
         for _ in 0..8 {
             let tx = tx.clone();
             executor.spawn(move || {
-                let _ = tx.send(
-                    std::thread::current()
-                        .name()
-                        .map(str::to_owned)
-                        .unwrap_or_default(),
-                );
+                let _ = tx.send(std::thread::current().name().map_or_default(str::to_owned));
             });
         }
         drop(tx);
@@ -397,12 +392,7 @@ mod tests {
         for _ in 0..8 {
             let tx = tx.clone();
             executor.spawn(move || {
-                let _ = tx.send(
-                    std::thread::current()
-                        .name()
-                        .map(str::to_owned)
-                        .unwrap_or_default(),
-                );
+                let _ = tx.send(std::thread::current().name().map_or_default(str::to_owned));
             });
         }
         drop(tx);

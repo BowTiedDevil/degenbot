@@ -537,7 +537,7 @@ fn one_named_configuration_serves_both_entries() {
     for outcome in [&raw, &pre] {
         let ids: Vec<DeploymentId> = outcome.lanes.iter().map(|l| l.deployment_id).collect();
         assert_eq!(ids, vec![deployment_a(), deployment_b()]);
-        assert!(outcome.retired.is_empty());
+        assert_eq!(outcome.retired, [] as [degenbot_execution::CandidateId; 0]);
     }
 
     let raw_a = lane(&raw, deployment_a());
@@ -655,7 +655,7 @@ fn an_empty_projection_fans_out_to_empty_lanes() {
 
     let ids: Vec<DeploymentId> = outcome.lanes.iter().map(|l| l.deployment_id).collect();
     assert_eq!(ids, vec![deployment_a(), deployment_b()]);
-    assert!(outcome.retired.is_empty());
+    assert_eq!(outcome.retired, [] as [degenbot_execution::CandidateId; 0]);
     for lane in &outcome.lanes {
         let o = &lane.outcome;
         assert_eq!(o.candidate_count, 0);
@@ -1034,7 +1034,7 @@ fn a_clean_transported_candidate_simulates_and_tallies() {
     assert_eq!(simulated.fail_count, 0);
     assert_eq!(simulated.exception_count, 0);
     assert_eq!(simulated.thin_dropped, 0);
-    assert!(outcome.retired.is_empty());
+    assert_eq!(outcome.retired, [] as [degenbot_execution::CandidateId; 0]);
 }
 
 // -- the projection and the RAW entry run one policy ------------------------

@@ -126,15 +126,11 @@ impl CallTrace {
                 Some(FO::Success { .. }) => "ok",
                 _ => "halt",
             };
-            let gas = f
-                .outcome
-                .as_ref()
-                .map(|o| match o {
-                    FO::Revert { gas_used, .. }
-                    | FO::Halt { gas_used, .. }
-                    | FO::Success { gas_used, .. } => *gas_used,
-                })
-                .unwrap_or_default();
+            let gas = f.outcome.as_ref().map_or_default(|o| match o {
+                FO::Revert { gas_used, .. }
+                | FO::Halt { gas_used, .. }
+                | FO::Success { gas_used, .. } => *gas_used,
+            });
             for _ in 0..f.depth.saturating_sub(1) {
                 out.push_str("  ");
             }

@@ -307,14 +307,12 @@ pub fn dispatch_and_submit_py<'py>(
     // Optional relay fan-out: the SAME signed bytes go to every listed
     // provider; the read provider is broadcast to only when the list is empty.
     let extra_broadcast: Vec<std::sync::Arc<degenbot_rpc::provider::AlloyProvider>> =
-        broadcast_providers
-            .map(|providers| {
-                providers
-                    .into_iter()
-                    .map(|p| p.provider_arc())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
+        broadcast_providers.map_or_default(|providers| {
+            providers
+                .into_iter()
+                .map(|p| p.provider_arc())
+                .collect::<Vec<_>>()
+        });
 
     // The settlement lane is the one this engine's boot filed under its own
     // lane namespace, resolved for the account the signing key proves: a seam

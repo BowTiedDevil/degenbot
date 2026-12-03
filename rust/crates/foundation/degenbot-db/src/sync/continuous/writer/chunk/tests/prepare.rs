@@ -188,7 +188,7 @@ fn a_refused_continuous_preparation_rolls_back_every_identity_it_interned() {
         0,
         "the resolved role rolls back too"
     );
-    assert!(users(&conn).is_empty());
+    assert_eq!(users(&conn).len(), 0);
     assert_eq!(progress(&conn), before);
 }
 
@@ -234,7 +234,7 @@ fn a_fence_replaced_during_a_continuous_preparation_rolls_back_its_interning() {
         0,
         "the fence refusal rolls the interning back"
     );
-    assert!(users(&conn).is_empty());
+    assert_eq!(users(&conn).len(), 0);
     assert_eq!(progress(&conn), before);
 }
 

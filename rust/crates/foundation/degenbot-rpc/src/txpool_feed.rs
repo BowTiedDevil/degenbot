@@ -325,8 +325,7 @@ fn parse_full_tx(
         .or_else(|| v.get("data"))
         .and_then(Json::as_str)
         .and_then(|raw| alloy::hex::decode(raw.trim_start_matches("0x")).ok())
-        .map(Bytes::from)
-        .unwrap_or_default();
+        .map_or_default(Bytes::from);
     let raw = v
         .get("raw")
         .and_then(Json::as_str)
@@ -353,8 +352,7 @@ fn parse_full_tx(
         value: v
             .get("value")
             .and_then(Json::as_str)
-            .map(hex_u256)
-            .unwrap_or_default()
+            .map_or_default(hex_u256)
             .unwrap_or_default(),
         data,
         gas: hex_u64(v.get("gas")).unwrap_or_default(),

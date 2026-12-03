@@ -12,7 +12,7 @@
 //! `1e-8` relative, `fun` bit-for-bit or within `1e-8` scaled absolute. All
 //! four pinned traces currently match SciPy bit-for-bit in both `x` and `fun`.
 
-#![expect(clippy::doc_markdown, clippy::float_cmp, clippy::unreadable_literal)]
+#![expect(clippy::doc_markdown)]
 
 use crate::solve::bounded_brent::{minimize_scalar_bounded, BrentMinimize};
 
@@ -41,7 +41,7 @@ const GOLDENS: &[Golden] = &[
         objective: |x| 1e18 * (x / 12345.678 - 1.0) * (x / 12345.678 - 1.0) + 7.5e-3 * x,
         bounds: (1.0, 30000.0),
         x: 12345.678,
-        fun: 92.592585,
+        fun: 92.592_585,
         nfev: 6,
         success: true,
     },
@@ -52,17 +52,17 @@ const GOLDENS: &[Golden] = &[
                 + 1e-3 * (x - 5000.0) * (x - 5000.0)
         },
         bounds: (1.0, 10000.0),
-        x: 4999.9998205100555,
-        fun: 3.221767807329575e-11,
+        x: 4_999.999_820_510_055_5,
+        fun: 3.221_767_807_329_575e-11,
         nfev: 7,
         success: true,
     },
     Golden {
         name: "SHIFTED_LEFT_MIN",
         objective: |x| (x - 11111.25) * (x - 11111.25),
-        bounds: (1.0, 200000.0),
-        x: 11111.250000000007,
-        fun: 5.293955920339377e-23,
+        bounds: (1.0, 200_000.0),
+        x: 11_111.250_000_000_007,
+        fun: 5.293_955_920_339_377e-23,
         nfev: 6,
         success: true,
     },

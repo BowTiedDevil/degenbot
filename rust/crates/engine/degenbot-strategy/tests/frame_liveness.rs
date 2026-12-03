@@ -164,7 +164,13 @@ fn same_head_rescue_is_not_refired_but_a_later_boundary_waits() {
     );
     assert!(q.is_empty(), "the rescued frame is gone");
     // Same head afterwards: nothing left to re-park, so no ping-pong.
-    assert!(q.poll(SENDER, 12, &[]).is_empty());
+    assert_eq!(
+        q.poll(SENDER, 12, &[]),
+        [] as [(
+            degenbot_strategy::gap_quarantine::ParkedFrame,
+            degenbot_strategy::gap_quarantine::QuarantineDecision
+        ); 0]
+    );
 
     // A fresh captured boundary (a later gap) is its own frame.
     let fresh = frame(15, 12).with_hash(hash(2));
@@ -194,7 +200,13 @@ fn finality_tombstones_only_at_or_below_the_tag() {
             block_hash: hash(7),
         },
     );
-    assert!(q.check_finalized(99).is_empty());
+    assert_eq!(
+        q.check_finalized(99),
+        [] as [(
+            degenbot_strategy::gap_quarantine::ParkedFrame,
+            degenbot_strategy::gap_quarantine::NonceConsumed
+        ); 0]
+    );
     assert_eq!(q.tentative_count(), 1);
     let dead = q.check_finalized(100);
     assert_eq!(dead.len(), 1);
@@ -219,7 +231,10 @@ fn reorg_revives_on_hash_mismatch_but_not_on_match() {
             by: Some(hash(9)),
         },
     );
-    assert!(q.check_reorg(100, Some(hash(7))).is_empty());
+    assert_eq!(
+        q.check_reorg(100, Some(hash(7))),
+        [] as [degenbot_strategy::gap_quarantine::ParkedFrame; 0]
+    );
     assert_eq!(q.tentative_count(), 1);
     let revived = q.check_reorg(100, Some(hash(8)));
     assert_eq!(revived.len(), 1);

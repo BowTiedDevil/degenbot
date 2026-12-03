@@ -1373,11 +1373,14 @@ mod storage_batch_tests {
     async fn get_storage_batch_at_empty_dispatches_nothing() {
         let stub = StorageStub::new();
         let provider = stub.provider();
-        assert!(provider
-            .get_storage_batch_at(&[], BlockId::number(7))
-            .await
-            .unwrap()
-            .is_empty());
+        assert_eq!(
+            provider
+                .get_storage_batch_at(&[], BlockId::number(7))
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
         assert!(
             stub.packets().is_empty(),
             "an empty prefetch must not reach the transport"

@@ -61,20 +61,15 @@
 //! ## Bare state reads on the async verb
 //!
 //! A [`Evm2SimStep::ReadNativeBalance`] step is not a transaction, but it is
-//! still a state read — and on an `AsyncDb`-backed stack a cold account's read
-//! is a database round trip that only exists inside an EVM fiber. The step
-//! therefore takes evm2's untracked account-info read through
-//! `Evm::read_account_info_async`, the async-fiber counterpart of the
-//! synchronous read: the same `state.account_info_untracked` call on the SAME
-//! reusable fiber `transact_async` uses, so a cold read suspends the sequence
-//! exactly as a cold transaction read does, and resolves to the same figure the
-//! synchronous driver blocks for.
+//! still a state read. On an `AsyncAccountDb`-backed stack the step checks the
+//! accepted overlay first, then awaits a cold account directly through evm2's
+//! public `AsyncDatabase` API and installs the answer into the accepted cache.
+//! The official synchronous `Evm::read_account_info` finishes the read so BAL
+//! projection and overlay precedence match the synchronous driver.
 //!
-//! Overlay semantics are unchanged by the fiber: the read consults the
-//! accumulating accepted overlay first and only falls through to the database
-//! for an account no earlier step loaded or moved, so a value-moving step
-//! earlier in the sequence is visible to a later balance read on both drivers.
-//! Nothing is seeded into a cache to make a read answerable.
+//! A value-moving step earlier in the sequence is therefore visible to a later
+//! balance read on both drivers, while a cold read suspends the sequence rather
+//! than blocking the task.
 //!
 //! ## What the async verb refuses
 //!
@@ -206,17 +201,14 @@ fn read_native_balance(
         .map_err(|err| Evm2SimError::Database(err.to_string()))
 }
 
-/// The same balance read on evm2's async fiber: the identical untracked
-/// account-info peek, on the fiber `transact_async` uses, so a cold account's
-/// database round trip suspends the sequence instead of failing outside a fiber.
-/// Overlay precedence is `account_info_untracked`'s either way — the accepted
-/// overlay answers first, the database only for an account no step has loaded or
-/// moved.
+/// The async form of the untracked balance read: accepted state first, then a
+/// cold `AsyncAccountDb` request, with the answer returned through upstream's
+/// ordinary account-info path so overlay and BAL semantics match.
 async fn read_native_balance_async(
     evm: &mut Evm<'_, BaseEvmTypes>,
     account: &Address,
 ) -> Result<U256, Evm2SimError> {
-    evm.read_account_info_async(*account)
+    super::async_account_db::read_account_info_async(evm, account)
         .await
         .map(|info| info.map_or(U256::ZERO, |info| info.balance))
         .map_err(|err| Evm2SimError::Database(err.to_string()))
@@ -493,7 +485,7 @@ impl<'h, 'a> Evm2SimSession<'h, 'a> {
     /// [`Self::run_sequence_async`] builds a fresh EVM over the shared database
     /// handle for every call — engine configuration, block env, and fiber stack
     /// included — and drops it (and its accumulation) when the sequence ends.
-    /// This verb runs `transact_async` and `read_account_info_async` on the
+    /// This verb runs `transact_async` and the downstream async account read on the
     /// caller's own EVM, so the sequence reuses that EVM's engine configuration,
     /// its block env, and its OWN fiber stack across steps and across sequences.
     ///
@@ -595,7 +587,7 @@ impl<'h, 'a> Evm2SimSession<'h, 'a> {
             spec,
             block_env,
             ::evm2::ethereum::ethereum_tx_registry(spec),
-            self.evm.state_mut().initial_mut(),
+            super::async_account_db::SequenceDatabase::new(self.evm.state_mut().initial_mut()),
             ::evm2::Precompiles::base(spec),
         );
         if let Some(runner) = jit {

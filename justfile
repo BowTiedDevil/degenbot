@@ -95,10 +95,10 @@ bump-version version:
 # codegen shape: member default 16 units, the degenbot_rs cdylib pinned to 1.
 
 # Print the active Rust toolchain and the repository policy. The root
-# rust-toolchain.toml pins development and release builds to Rust 1.98.1;
-# the workspace MSRV is Rust 1.97, checked by `just check-msrv` (CI's msrv job).
+# rust-toolchain.toml pins development and release builds to Rust 1.100.1;
+# the workspace MSRV is Rust 1.100, checked by `just check-msrv` (CI's msrv job).
 toolchain:
-    @echo "Pinned Rust policy: 1.98.1 (workspace MSRV: 1.97)"
+    @echo "Pinned Rust policy: 1.100.1 (workspace MSRV: 1.100)"
     @rustc --version
     @cargo --version
 
@@ -216,7 +216,9 @@ test-rust-dev: check-toolchain test-standalone
     # stay EXECUTED here, never silently skipped behind required-features, and
     # the assertion-free green exit of a zero-match filter can not hide a lost
     # corpus.
-    cargo test --locked --manifest-path rust/Cargo.toml --workspace --features degenbot-pools/capture-fixtures,degenbot-pools/cache-lab,degenbot-bot/executor-ab-probe,degenbot-simulation/test-harness
+    # Cargo shares process-global signal and tracing state across test workers;
+    # nextest supplies the process isolation these tests require by default.
+    cargo test --locked --manifest-path rust/Cargo.toml --workspace --features degenbot-pools/capture-fixtures,degenbot-pools/cache-lab,degenbot-bot/executor-ab-probe,degenbot-simulation/test-harness -- --test-threads=1
 
 # Reproduce CI's test-binary build exactly (ci.yml sets these two globally):
 # a crate-private fn's LAYOUT can depend on profile flags -- the ADR-071 D3
@@ -1245,17 +1247,6 @@ publish-dry-run *args:
     python3 ../scripts/publish_verify.py "$@"
 
 
-# Every file the vendored evm2 family carries (rust/vendor/, ADR-096) is tracked
-# by git: the tree is a byte-for-byte source copy, and a silently untracked
-# vendored file builds locally while breaking every clean checkout and every
-# publish. Wired into `lint-rust-check`, so `just test`, CI and the pre-push
-# rust-clippy gate run it over a complete tree.
-#
-# live-invariant gate (ADR-087 D2): watches the vendored source tree under rust/vendor/ against the git index; not tripwire precedent.
-check-vendor-tracked:
-    scripts/vendor_tracked.sh
-
-
 # The publication plan's own check (docs/gates.md section 6): every internal
 # versioned requirement in the root manifest's [workspace.dependencies] table
 # carries [workspace.package].version, and the publishable members' retained
@@ -1325,14 +1316,14 @@ crates-io-pending *args:
 # shipped crate root, so the lab keeps its `--deny warnings` coverage. The
 # feature-OFF production shape — every dependent compiling without either — is
 # `check-rust-default`'s claim.
-lint-rust-check: check-toolchain check-publication-plan check-vendor-tracked check-tool-catalog
+lint-rust-check: check-toolchain check-publication-plan check-tool-catalog
     #!/usr/bin/env bash
     set -euo pipefail
     tier="$(scripts/toolchain_tier.sh)"
     if [ "$tier" = "strict" ]; then
-        cargo clippy --locked --workspace --all-targets $(scripts/vendor_members.sh) --manifest-path rust/Cargo.toml --features degenbot-simulation/test-harness,degenbot-pools/cache-lab -- --deny warnings
+        cargo clippy --locked --workspace --all-targets --manifest-path rust/Cargo.toml --features degenbot-simulation/test-harness,degenbot-pools/cache-lab -- --deny warnings
     else
-        cargo clippy --locked --workspace --all-targets $(scripts/vendor_members.sh) --manifest-path rust/Cargo.toml --features degenbot-simulation/test-harness,degenbot-pools/cache-lab
+        cargo clippy --locked --workspace --all-targets --manifest-path rust/Cargo.toml --features degenbot-simulation/test-harness,degenbot-pools/cache-lab
     fi
 
 # Default Rust lint lane: a CI-identical, non-mutating alias of
@@ -1343,7 +1334,7 @@ lint-rust: lint-rust-check
 # Check every workspace member with its declared default features. This is the
 # independent default-feature check; it is not an all-features build.
 check-rust-default:
-    cargo check --locked --workspace --all-targets $(scripts/vendor_members.sh) --manifest-path rust/Cargo.toml
+    cargo check --locked --workspace --all-targets --manifest-path rust/Cargo.toml
 
 # Check the pure-Rust umbrella consumer surface, including its standalone
 # examples, without selecting the PyO3 binding crate.
@@ -1379,7 +1370,7 @@ check-rust-extension-release:
 # default gate. It intentionally includes test-only and mutually exclusive
 # variants and must never be used to validate default or release behavior.
 check-rust-all-features:
-    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$(scripts/build_extension.sh rustflags)" cargo check --locked --workspace --all-targets --all-features $(scripts/vendor_members.sh) --manifest-path rust/Cargo.toml
+    RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$(scripts/build_extension.sh rustflags)" cargo check --locked --workspace --all-targets --all-features --manifest-path rust/Cargo.toml
 
 # The development-tool lanes (`rust/tools/`): one named check per tool package
 # feature family, each its own cargo invocation. This is a grouping of separate
@@ -1490,13 +1481,13 @@ check-msrv:
     set -euo pipefail
     # Fail CLOSED with a clear reason when `cargo +toolchain` cannot work
     # (cargo not proxied by rustup). Never fall back to the active toolchain:
-    # compiling at 1.98.1 and calling it the MSRV would report a false green.
-    if ! cargo +1.97.0 --version >/dev/null 2>&1; then
-        echo "ERROR: the MSRV check needs rustup with the 1.97.0 toolchain (rustup toolchain install 1.97.0);" >&2
+    # compiling at 1.100.1 and calling it the MSRV would report a false green.
+    if ! cargo +1.100.0 --version >/dev/null 2>&1; then
+        echo "ERROR: the MSRV check needs rustup with the 1.100.0 toolchain (rustup toolchain install 1.100.0);" >&2
         echo "this cargo does not accept +toolchain directives. CI's msrv job runs this check." >&2
         exit 1
     fi
-    cargo +1.97.0 check --manifest-path rust/Cargo.toml --workspace --all-targets --locked $(scripts/vendor_members.sh)
+    cargo +1.100.0 check --manifest-path rust/Cargo.toml --workspace --all-targets --locked
 
 
 # live-invariant gate (ADR-087 D2): watches the live `rust/crates` sources for inner `#![allow]` attributes; not tripwire precedent.
@@ -2476,15 +2467,13 @@ coverage *args:
 
 # Lint Markdown files (fix mode). `lint-markdown-check` is the non-mutating
 # twin CI runs — the same glob list spelled in both, the shape
-# lint-python / lint-python-check already set. rust/vendor/ carries
-# upstream's docs verbatim (ADR-096) and keeps upstream's conventions.
 lint-markdown:
-    npx --yes {{ markdownlint_cli }} --fix "**/*.md" "!**/node_modules/**" "!**/.venv/**" "!tier3-oracle/lib/**" "!logs/**" "!.scratch/**" "!rust/vendor/**" "!**/target/**"
+    npx --yes {{ markdownlint_cli }} --fix "**/*.md" "!**/node_modules/**" "!**/.venv/**" "!tier3-oracle/lib/**" "!logs/**" "!.scratch/**" "!**/target/**"
 
 
 # Lint Markdown (check-only; non-mutating). Mirrors CI's pinned step.
 lint-markdown-check:
-    npx --yes {{ markdownlint_cli }} "**/*.md" "!**/node_modules/**" "!**/.venv/**" "!tier3-oracle/lib/**" "!logs/**" "!.scratch/**" "!rust/vendor/**" "!**/target/**"
+    npx --yes {{ markdownlint_cli }} "**/*.md" "!**/node_modules/**" "!**/.venv/**" "!tier3-oracle/lib/**" "!logs/**" "!.scratch/**" "!**/target/**"
 
 # Lint Python files. The package source and examples, the behavior suites that
 # drive the publication chain, and every script gate by *glob* -- a new gate
@@ -2498,7 +2487,7 @@ lint-python:
     {{ py_run }} ruff check --fix src/ examples/ scripts/*.py scripts/hooks/*.py tests/test_publish_verify_oracle.py tests/test_publication_plan.py tests/test_crates_io_pending.py tests/test_tool_catalog_check.py tests/test_script_tooling.py tests/test_gate_registry.py tests/test_ci_parity.py tests/test_just_recipe_index.py tests/test_worker_census_spawn_gate.py tests/test_hook_ci_equivalence.py tests/test_feature_lane_inventory.py tests/test_env_surface.py tests/test_concurrent_soak_script.py
     # ty runs in the project environment (it resolves third-party imports and the
     # degenbot stubs from the venv), which is where its dev dependency installs it.
-    {{ py_run }} ty check --fix --no-progress src/ scripts/publish_verify.py scripts/publication_plan.py scripts/tool_catalog_check.py scripts/feature_lane_inventory.py scripts/rust_affected_packages.py scripts/vendor_members.py scripts/gate_registry.py scripts/just_recipe_index.py scripts/env_surface.py scripts/hooks/*.py tests/test_concurrent_soak_script.py
+    {{ py_run }} ty check --fix --no-progress src/ scripts/publish_verify.py scripts/publication_plan.py scripts/tool_catalog_check.py scripts/feature_lane_inventory.py scripts/rust_affected_packages.py scripts/gate_registry.py scripts/just_recipe_index.py scripts/env_surface.py scripts/hooks/*.py tests/test_concurrent_soak_script.py
 
 # The AGENTS.md "Comment Hygiene" gate (docs/comments.md): tracker citations and
 # RED/GREEN gate narration never live in code comments.
@@ -2533,7 +2522,7 @@ lint-tripwire-ratchet:
 # repaired. `lint-python` is the same detectors with the repairs applied.
 lint-python-check:
     {{ py_run }} ruff check src/ examples/ scripts/*.py scripts/hooks/*.py tests/test_publish_verify_oracle.py tests/test_publication_plan.py tests/test_crates_io_pending.py tests/test_tool_catalog_check.py tests/test_script_tooling.py tests/test_gate_registry.py tests/test_ci_parity.py tests/test_just_recipe_index.py tests/test_worker_census_spawn_gate.py tests/test_hook_ci_equivalence.py tests/test_feature_lane_inventory.py tests/test_env_surface.py tests/test_concurrent_soak_script.py
-    {{ py_run }} ty check --no-progress src/ scripts/publish_verify.py scripts/publication_plan.py scripts/tool_catalog_check.py scripts/feature_lane_inventory.py scripts/rust_affected_packages.py scripts/vendor_members.py scripts/gate_registry.py scripts/just_recipe_index.py scripts/env_surface.py scripts/hooks/*.py tests/test_concurrent_soak_script.py
+    {{ py_run }} ty check --no-progress src/ scripts/publish_verify.py scripts/publication_plan.py scripts/tool_catalog_check.py scripts/feature_lane_inventory.py scripts/rust_affected_packages.py scripts/gate_registry.py scripts/just_recipe_index.py scripts/env_surface.py scripts/hooks/*.py tests/test_concurrent_soak_script.py
 
 # Dead-code detector (off the gate — output is a triage list). Each hit
 # needs an `rg` call before deletion: vulture is static and can't see
@@ -2561,7 +2550,7 @@ dead-code-deep:
 # carry, so the push sweep and the commit hook can never disagree about a
 # tracked file. Run `just format` to fix.
 fmt-check-python:
-    git ls-files -z '*.py' | grep -zv '^executor/' | xargs -0 -r {{ py_run }} ruff format --check
+    git ls-files -z '*.py' | xargs -0 -r sh -c 'for path do [ ! -f "$path" ] || printf "%s\\0" "$path"; done' sh | grep -zv '^executor/' | xargs -0 -r {{ py_run }} ruff format --check
 
 # Lint commit messages across a range (default: everything not yet pushed).
 # Examples: just lint-commits              # @{push}..HEAD
@@ -2589,7 +2578,7 @@ lint: fmt-check fmt-check-python lint-rust lint-python lint-markdown
 
 # Format all code
 format: check-toolchain
-    git ls-files -z '*.py' | grep -zv '^executor/' | xargs -0 -r {{ py_run }} ruff format
+    git ls-files -z '*.py' | xargs -0 -r sh -c 'for path do [ ! -f "$path" ] || printf "%s\\0" "$path"; done' sh | grep -zv '^executor/' | xargs -0 -r {{ py_run }} ruff format
     cargo fmt --manifest-path rust/Cargo.toml --all
 
 # ========== Dependency Updates ==========

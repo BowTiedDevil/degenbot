@@ -34,7 +34,6 @@ use crate::arb_engine::session_end::{SessionEnd, SessionEndCause};
 /// artifact root of its own. The pump keeps the process-global run-artifact root
 /// it has always written — the lane namespace scopes the nonce lane, not the
 /// pump's journal.
-#[must_use]
 pub fn settlement_spawn(driver: Arc<EngineDriver>) -> DriverSpawnFactory {
     Box::new(move |lane| {
         let label = lane

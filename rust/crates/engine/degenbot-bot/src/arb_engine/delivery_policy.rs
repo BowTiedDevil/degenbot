@@ -338,9 +338,8 @@ impl DeliveryPolicy {
             }
         }
         // A streamed entry carries its own payload.
-        let payloads: HashMap<u64, SimulatedPathResult> = payload
-            .map(|p| HashMap::from([(path_id, p.clone())]))
-            .unwrap_or_default();
+        let payloads: HashMap<u64, SimulatedPathResult> =
+            payload.map_or_default(|p| HashMap::from([(path_id, p.clone())]));
         // The publish's exporter lineage, captured ONCE under the entered
         // block span and carried on the batch: a streaming entry's downstream
         // spans attach exactly this block, never a neighbouring one.

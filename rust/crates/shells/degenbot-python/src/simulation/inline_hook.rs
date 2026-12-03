@@ -1047,7 +1047,10 @@ mod tests {
         assert_eq!(rows[0].liquidity, swap.liquidity);
         assert_eq!(rows[0].tick, swap.tick);
         // An empty capture stays empty (the no-op shape's evidence).
-        assert!(super::captured_swap_rows(&[]).is_empty());
+        assert_eq!(
+            super::captured_swap_rows(&[]),
+            [] as [degenbot_bot::arb_engine::CapturedSwapRow; 0]
+        );
     }
 
     // The override parsing matrix lives in degenbot-config's precedence

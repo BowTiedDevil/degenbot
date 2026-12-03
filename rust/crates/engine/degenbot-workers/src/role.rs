@@ -297,7 +297,7 @@ mod tests {
             threads.push(role.thread_name());
             assert!(role.thread_name().starts_with("work-fleet-"));
             assert!(role.census_kind().starts_with("fleet worker slot"));
-            assert!(!role.census_sizing().is_empty());
+            assert_ne!(role.census_sizing(), "");
         }
         let n = resources.len();
         resources.sort_unstable();
@@ -312,7 +312,7 @@ mod tests {
     fn gauge_labels_are_snake_case() {
         for role in ALL_ROLES {
             let label = role.label();
-            assert!(!label.is_empty());
+            assert_ne!(label, "");
             assert!(label.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
         }
     }

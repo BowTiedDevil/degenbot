@@ -55,9 +55,9 @@ verify oracle's registry is the only resolver):
   `[workspace.dependencies]` table -- a row whose resolved package identity
   (the alias's `package = "..."`, or the key itself) is a workspace member
   and whose source is a `path` -- must carry exactly the shared
-  `[workspace.package].version` literal. The umbrella `degenbot` row and
-  the renamed `evm2*` rows are internal by that rule; a third-party registry
-  row carries its own upstream version and is not. The root manifest is read
+  `[workspace.package].version` literal. The umbrella `degenbot` row is
+  internal by that rule; a third-party registry row carries its own upstream
+  version and is not. The root manifest is read
   with stdlib `tomllib`: `cargo metadata` is the membership and resolution
   authority, and the root text is the only place the raw shared version and
   the raw requirement literals survive (metadata normalizes them into

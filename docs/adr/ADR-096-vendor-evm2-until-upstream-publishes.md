@@ -1,6 +1,6 @@
 # ADR-096: Vendor the evm2 family under names we own until upstream publishes
 
-**Status:** implemented (the vendored tree lands with this ADR; the deletion condition is below)
+**Status:** implemented (vendoring retired; upstream 1.0.0 registry cutover complete)
 
 
 ## Context
@@ -62,3 +62,13 @@ nothing is built to keep the fork gone after that.
   member's manifest (docs/gates.md section 6).
 - ADR-089's clause 2 (dependency tracking) is superseded in practice by this
   tree: the family is pinned and vendored rather than tracked at git HEAD.
+
+## Cutover amendment
+
+Upstream published the complete family as `1.0.0` on 2026-12-03. The workspace
+now consumes those registry packages and `rust/vendor` and its live gates are
+deleted. The two downstream async-read files did not become a residual fork:
+`degenbot-simulation::sim::evm2::async_account_db::AsyncAccountDb` composes
+upstream's public `AsyncDb`, accepted-cache, BAL, and account-read APIs instead.
+The workspace MSRV and development toolchain moved to Rust 1.100 and 1.100.1
+respectively, as upstream now requires.

@@ -54,8 +54,8 @@
 # extensionless justfile; the trigger in scripts/gates.toml names the same set and
 # tests/test_comment_hygiene_gate.py reconciles the two. Build recipes (justfile,
 # CI workflows, prek.toml, the root Cargo.toml) carry the same prose a code
-# comment does, so they are in scope. Excluded: rust/vendor (upstream sources) and
-# tier3-oracle/src* (their bytes are sha256-pinned in
+# comment does, so they are in scope. Excluded: tier3-oracle/src* (their bytes
+# are sha256-pinned in
 # tier3-oracle/artifacts/manifest.json, so a comment edit there fails the
 # committed-artifact match tests until a solc/vyper rebuild). Markdown is out:
 # docs/ is where tracker discussion legitimately lives.
@@ -87,8 +87,8 @@ for ext in "${exts[@]}"; do
   globs+=(-g "*.${ext}")
   pathspecs+=("*.${ext}")
 done
-globs+=(-g 'justfile' -g '!rust/vendor/**' -g '!tier3-oracle/src*/**')
-pathspecs+=('justfile' ':(exclude)rust/vendor/**' ':(exclude)tier3-oracle/src*/**')
+globs+=(-g 'justfile' -g '!tier3-oracle/src*/**')
+pathspecs+=('justfile' ':(exclude)tier3-oracle/src*/**')
 
 paths=()
 if [ -z "${HCR:-}" ]; then

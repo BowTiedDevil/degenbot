@@ -715,7 +715,7 @@ mod tests {
             &FetchMode::Disarmed,
         );
         match outcome {
-            ReadOutcome::Computed { fetched_words, .. } => assert!(fetched_words.is_empty()),
+            ReadOutcome::Computed { fetched_words, .. } => assert_eq!(fetched_words.len(), 0),
             other => panic!("expected Computed, got {other:?}"),
         }
         assert!(target.fetched.borrow().is_empty());

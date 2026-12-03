@@ -477,7 +477,7 @@ mod tests {
 
     #[test]
     fn shipped_manifest_parses_and_validates() {
-        assert!(!manifest().species.is_empty());
+        assert_ne!(manifest().species, []);
     }
 
     #[test]

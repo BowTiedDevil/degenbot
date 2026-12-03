@@ -350,7 +350,7 @@ fn custom_assessment_reads_a_captured_event() {
         .assess(&observation)
         .expect("the Profit event is present");
     assert_eq!(result.gross_profit, U256::from(credited));
-    assert!(result.deltas.is_empty());
+    assert_eq!(result.deltas.len(), 0);
 
     // A different event (or none) is missing evidence, not a zero-profit pass.
     event.topics = vec![keccak256(b"Unrelated(uint256)")];
@@ -512,8 +512,8 @@ fn observation_reports_evidence_availability() {
 
     let bare = observation_of(ExecutionStatus::Success);
     assert!(bare.return_data.is_none());
-    assert!(bare.events.is_empty());
-    assert!(bare.probe_reads.is_empty());
+    assert_eq!(bare.events.len(), 0);
+    assert_eq!(bare.probe_reads.len(), 0);
     assert!(bare.succeeded());
     assert!(!observation_of(ExecutionStatus::Revert).succeeded());
 }

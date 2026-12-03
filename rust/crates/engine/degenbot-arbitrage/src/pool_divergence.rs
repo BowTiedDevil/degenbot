@@ -409,14 +409,14 @@ mod tests {
     fn diverging_pool_keys_empty_when_all_match() {
         let hops = vec![v2_hop(V2_POOL)];
         let f = failure(vec![swap(SwapFamily::V2, -1000, 3000)], vec![3000]);
-        assert!(diverging_pool_keys(&f, &hops).is_empty());
+        assert_eq!(diverging_pool_keys(&f, &hops).len(), 0);
     }
 
     #[test]
     fn diverging_pool_keys_empty_when_no_captured_swaps() {
         let hops = vec![v2_hop(V2_POOL)];
         let f = failure(vec![], vec![]);
-        assert!(diverging_pool_keys(&f, &hops).is_empty());
+        assert_eq!(diverging_pool_keys(&f, &hops).len(), 0);
     }
 
     #[test]
@@ -430,7 +430,7 @@ mod tests {
             ],
             vec![1450],
         );
-        assert!(diverging_pool_keys(&f, &hops).is_empty());
+        assert_eq!(diverging_pool_keys(&f, &hops).len(), 0);
     }
 
     #[test]
@@ -439,7 +439,7 @@ mod tests {
         // (2) != 1 → the defensive triple-length guard fires.
         let hops = vec![v2_hop(V2_POOL), v2_hop(V3_POOL)];
         let f = failure(vec![swap(SwapFamily::V2, -1000, 3000)], vec![1450]);
-        assert!(diverging_pool_keys(&f, &hops).is_empty());
+        assert_eq!(diverging_pool_keys(&f, &hops).len(), 0);
     }
 
     #[test]

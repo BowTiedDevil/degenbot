@@ -663,8 +663,7 @@ fn parse_frame_line(line: &str, now: u64) -> Option<PendingTx> {
         value: obj.get("value").and_then(quantity).unwrap_or_default(),
         data: string_field("data")
             .and_then(|s| alloy::hex::decode(s).ok())
-            .map(Bytes::from)
-            .unwrap_or_default(),
+            .map_or_default(Bytes::from),
         gas: uint_field("gas").unwrap_or(120_000),
         max_fee_per_gas: u128::from(uint_field("max_fee_per_gas").unwrap_or(0)),
         max_priority_fee_per_gas: u128::from(uint_field("max_priority_fee_per_gas").unwrap_or(0)),

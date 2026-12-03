@@ -1195,7 +1195,7 @@ mod tests {
         let leg = V4Leg::canonical(usdc_weth_key(Address::ZERO), true);
 
         let quote = quoter.quote(&mut scratch, &leg, U256::from(1_000)).unwrap();
-        assert!(quote.hook_slots.is_empty());
+        assert_eq!(quote.hook_slots.len(), 0);
         assert_eq!(quote.hook_slots_learned, 0);
         assert_eq!(store.slot_count(), 0);
     }

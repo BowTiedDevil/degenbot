@@ -1594,7 +1594,7 @@ mod tests {
         host.nonce().record_broadcast(&lease).expect("broadcast");
         assert_eq!(host.nonce().outstanding_nonces(), vec![7]);
         host.halt(&id, "local violation").expect("halt");
-        assert!(host.nonce().outstanding_nonces().is_empty());
+        assert_eq!(host.nonce().outstanding_nonces(), [] as [u64; 0]);
     }
 
     #[test]
@@ -1606,7 +1606,7 @@ mod tests {
         host.nonce().record_broadcast(&lease).expect("broadcast");
         assert_eq!(host.nonce().outstanding_nonces(), vec![7]);
         host.disable(&id).expect("disable");
-        assert!(host.nonce().outstanding_nonces().is_empty());
+        assert_eq!(host.nonce().outstanding_nonces(), [] as [u64; 0]);
     }
 
     #[test]

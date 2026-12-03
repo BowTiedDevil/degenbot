@@ -88,7 +88,7 @@ time):
 | Tool        | dnf package(s)                            | Notes                                            |
 |-------------|-------------------------------------------|--------------------------------------------------|
 | Python 3.14 | `python3`, `python3-devel`, `python3-pip` | `python3-devel` ships `libpython3.14.so` in `/usr/lib64` — required by PyO3. |
-| Rust 1.98.1 (+ 1.97 MSRV) | rustup (`sh.rustup.rs`) | Pinned by `rust-toolchain.toml` (1.98.1, minimal + clippy/rustfmt/rust-src/llvm-tools-preview); the MSRV toolchain behind `just check-msrv` tracks `rust/Cargo.toml`'s `rust-version`. Same upstream toolchain binary CI installs. |
+| Rust 1.100.1 (+ 1.100 MSRV) | rustup (`sh.rustup.rs`) | Pinned by `rust-toolchain.toml` (1.100.1, minimal + clippy/rustfmt/rust-src/llvm-tools-preview); the MSRV toolchain behind `just check-msrv` tracks `rust/Cargo.toml`'s `rust-version`. Same upstream toolchain binary CI installs. |
 | Node 24 LTS | `nodejs24`                                | Active LTS (EOL 2028-04). Provides node + npm in one package; npm installs the global `agent-browser` in the Dockerfile. |
 | `just`      | `just`                                    |                                                  |
 | `direnv`    | `direnv`                                  | Hooked into `/etc/bashrc` at build time. The repo `.envrc` is a deliberate no-op inside the container (guarded on `/run/.containerenv`; `containerEnv` owns those vars) — it exists for the host side of the bind mount. |

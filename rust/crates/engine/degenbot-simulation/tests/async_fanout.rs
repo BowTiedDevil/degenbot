@@ -22,7 +22,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use ::evm2::evm::r#async::{AsyncDatabase, AsyncDb};
+use ::evm2::evm::r#async::AsyncDatabase;
 use ::evm2::evm::{AccountInfo, DynDatabase, InMemoryDB};
 use ::evm2::interpreter::Word;
 use alloy::primitives::{address, keccak256, Address, Bytes, TxKind, B256, U256};
@@ -33,6 +33,7 @@ use alloy::rpc::json_rpc::{
 };
 use alloy::transports::{TransportError, TransportFut};
 use degenbot_rpc::provider::AlloyProvider;
+use degenbot_simulation::sim::evm2::async_account_db::AsyncAccountDb;
 use degenbot_simulation::sim::evm2::async_fanout::{
     AsyncEvmFanout, AsyncFanoutSlot, CandidateStateSource, DrainPolicy, FanoutEngineConfig,
     FanoutError, FanoutLimits, FanoutOutcome, PreparedCandidate, ReadHubDb, ReadHubDbError,
@@ -820,7 +821,7 @@ impl SeededSource {
 
 impl CandidateStateSource<'static> for SeededSource {
     fn database(&self, candidate: usize) -> Box<dyn DynDatabase + 'static> {
-        Box::new(AsyncDb::new(DelayedDb {
+        Box::new(AsyncAccountDb::new(DelayedDb {
             inner: funded_sender(),
             delays: self.delays.get(candidate).copied().unwrap_or(0),
             candidate,
@@ -838,7 +839,7 @@ struct HubSource<'h, 'p> {
 
 impl<'h> CandidateStateSource<'h> for HubSource<'h, '_> {
     fn database(&self, _candidate: usize) -> Box<dyn DynDatabase + 'h> {
-        Box::new(AsyncDb::new(ReadHubDb::new(self.hub, self.provider)))
+        Box::new(AsyncAccountDb::new(ReadHubDb::new(self.hub, self.provider)))
     }
 }
 
@@ -1111,7 +1112,7 @@ struct ParkingSource;
 
 impl CandidateStateSource<'static> for ParkingSource {
     fn database(&self, _candidate: usize) -> Box<dyn DynDatabase + 'static> {
-        Box::new(AsyncDb::new(ParkingDb))
+        Box::new(AsyncAccountDb::new(ParkingDb))
     }
 }
 
@@ -1236,7 +1237,7 @@ impl CandidateStateSource<'static> for ThreadedSource {
             .lock()
             .expect("the admission log is not poisoned")
             .push((candidate, std::thread::current().id()));
-        Box::new(AsyncDb::new(RendezvousDb {
+        Box::new(AsyncAccountDb::new(RendezvousDb {
             inner: funded_sender(),
             party: candidate < 2,
             rendezvous: Arc::clone(&self.rendezvous),
@@ -1437,7 +1438,7 @@ struct GatedHubSource<'h, 'p> {
 
 impl<'h> CandidateStateSource<'h> for GatedHubSource<'h, '_> {
     fn database(&self, _candidate: usize) -> Box<dyn DynDatabase + 'h> {
-        Box::new(AsyncDb::new(GatedHubDb::new(
+        Box::new(AsyncAccountDb::new(GatedHubDb::new(
             ReadHubDb::new(self.hub, self.provider),
             Arc::clone(&self.gate),
             Arc::clone(&self.met),
@@ -1641,9 +1642,9 @@ impl<'h> CandidateStateSource<'h> for OwnedReadSource<'h, '_> {
     fn database(&self, candidate: usize) -> Box<dyn DynDatabase + 'h> {
         let inner = ReadHubDb::new(self.hub, self.provider);
         if candidate == 0 {
-            Box::new(AsyncDb::new(inner))
+            Box::new(AsyncAccountDb::new(inner))
         } else {
-            Box::new(AsyncDb::new(HeldBackDb::new(
+            Box::new(AsyncAccountDb::new(HeldBackDb::new(
                 inner,
                 Arc::clone(&self.dispatch),
             )))

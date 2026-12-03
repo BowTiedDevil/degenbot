@@ -810,8 +810,7 @@ fn backup_for_block(
 ) -> Result<std::path::PathBuf, CliError> {
     let stem = database_path
         .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|s| s.to_string_lossy().into_owned());
     let mut backup = database_path.to_path_buf();
     backup.set_file_name(format!("{stem}-{to_block}.db.bak"));
     ops::backup_database(&BackupGuard::acquire(database_path)?, &backup, &mut |_| {

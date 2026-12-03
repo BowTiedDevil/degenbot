@@ -246,8 +246,7 @@ fn slot(touched: &[(Address, Vec<U256>)], addr: Address) -> Vec<U256> {
     touched
         .iter()
         .find(|(a, _)| *a == addr)
-        .map(|(_, slots)| slots.clone())
-        .unwrap_or_default()
+        .map_or_default(|(_, slots)| slots.clone())
 }
 
 /// A successful frame surfaces `Success`, the touched slot set (the write is

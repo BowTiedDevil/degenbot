@@ -1366,8 +1366,7 @@ mod tests {
         let problems = config
             .validate()
             .err()
-            .map(|error| error.problems.join(" "))
-            .unwrap_or_default();
+            .map_or_default(|error| error.problems.join(" "));
         assert!(problems.contains("entry 2"), "{problems}");
     }
 

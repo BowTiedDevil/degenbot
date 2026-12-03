@@ -450,7 +450,7 @@ mod tests {
         assert_eq!(progress.events_applied, 0);
         assert!(!progress.committed);
         assert!(!progress.is_final);
-        assert!(progress.touched_user_addresses.is_empty());
+        assert_eq!(progress.touched_user_addresses.len(), 0);
         assert_eq!(progress.decode_compute_time, Duration::ZERO);
         assert_eq!(progress.verify_time, Duration::ZERO);
         assert_eq!(progress.apply_time, Duration::ZERO);

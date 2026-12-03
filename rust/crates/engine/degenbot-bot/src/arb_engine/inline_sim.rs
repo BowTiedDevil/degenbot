@@ -873,7 +873,10 @@ mod inline_sim_tests {
             state_nonces: vec![0; 2],
             ..Default::default()
         };
-        assert!(unpriced.gas_hops.is_empty());
+        assert_eq!(
+            unpriced.gas_hops,
+            [] as [degenbot_pools::solve::HopGasProfile; 0]
+        );
         let mut pending = PipelinedSims::default();
         assert!(
             pending.schedule_one(&ctx, 0, 9, &unpriced, &tracing::Span::none()),

@@ -227,7 +227,6 @@ impl<'a> ParkedAdvance<'a> {
     }
 
     /// The still-parked advance, for a test that drives it itself.
-    #[must_use]
     pub fn into_future(self) -> Pin<Box<dyn Future<Output = HeadOutcome> + 'a>> {
         self.advance
     }

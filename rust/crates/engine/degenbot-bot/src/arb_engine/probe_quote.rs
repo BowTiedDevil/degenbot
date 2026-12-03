@@ -1099,7 +1099,7 @@ mod tests {
             error,
             ExactInputQuoteError::PathNotRegistered { path_id: 7 }
         ));
-        assert!(transport.calls().is_empty());
+        assert_eq!(transport.calls(), [] as [(Address, Bytes, u64); 0]);
     }
 
     /// A hop whose family has no exact-input arm is refused, never priced by a

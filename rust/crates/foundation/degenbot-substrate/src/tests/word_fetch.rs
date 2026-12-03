@@ -371,7 +371,7 @@ fn swap_simulation_empty_word_is_not_refetched() {
                 first,
                 "the second solve must match the first"
             );
-            assert!(payload.fetched_words.is_empty());
+            assert_eq!(payload.fetched_words, [] as [i32; 0]);
         }
         other => panic!("the second solve must compute without fetching, got {other:?}"),
     }

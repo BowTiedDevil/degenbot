@@ -1156,7 +1156,7 @@ mod tests {
             },
         );
         // Tag below the consumption block: still tentative.
-        assert!(q.check_finalized(99).is_empty());
+        assert_eq!(q.check_finalized(99).len(), 0);
         assert_eq!(q.tentative_count(), 1);
         // Tag reaches the block: the tombstone fires exactly once.
         let dead = q.check_finalized(100);
@@ -1183,7 +1183,7 @@ mod tests {
             },
         );
         // Matching canonical hash: stays tentative.
-        assert!(q.check_reorg(100, Some(hash(7))).is_empty());
+        assert_eq!(q.check_reorg(100, Some(hash(7))).len(), 0);
         assert_eq!(q.tentative_count(), 1);
         // Mismatch: revived to Tracked.
         let revived = q.check_reorg(100, Some(hash(8)));
@@ -1238,7 +1238,7 @@ mod tests {
         q.push(f);
         // A degraded park contributes no gap nonce: there is no predecessor
         // lane for a frame that can never rescue.
-        assert!(q.pool_known_gap(SENDER, 12, 14).is_empty());
+        assert_eq!(q.pool_known_gap(SENDER, 12, 14).len(), 0);
         // head 12: one hold surfaces, never a rescue - even with the whole gap
         // in the pool view.
         let first = q.poll(SENDER, 12, &[12, 13]);
@@ -1250,10 +1250,10 @@ mod tests {
             }
         );
         // Same head: quiet, no repeat.
-        assert!(q.poll(SENDER, 12, &[12, 13]).is_empty());
+        assert_eq!(q.poll(SENDER, 12, &[12, 13]).len(), 0);
         // Head advance: one more hold.
         assert_eq!(q.poll(SENDER, 13, &[12, 13]).len(), 1);
-        assert!(q.poll(SENDER, 13, &[12, 13]).is_empty());
+        assert_eq!(q.poll(SENDER, 13, &[12, 13]).len(), 0);
         assert_eq!(q.state(h), Some(FrameState::Tracked));
         // Head past the claim: chain proof, not a rescue.
         let consumed = q.poll(SENDER, 15, &[]);
@@ -1317,7 +1317,7 @@ mod tests {
                 block_hash: hash(7),
             }
         ));
-        assert!(q.check_finalized(99).is_empty());
+        assert_eq!(q.check_finalized(99).len(), 0);
         // A reorg revives it exactly like a complete frame: the tombstone had
         // no wire to lose.
         assert_eq!(q.check_reorg(100, Some(hash(8))).len(), 1);

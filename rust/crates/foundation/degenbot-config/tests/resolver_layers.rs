@@ -50,10 +50,7 @@ fn loaded(name: &str, body: &str, env: &[(&str, &str)]) -> LoadedConfig {
 fn message(
     result: Result<degenbot_config::Resolved<String>, degenbot_config::ConfigError>,
 ) -> String {
-    result
-        .err()
-        .map(|error| error.to_string())
-        .unwrap_or_default()
+    result.err().map_or_default(|error| error.to_string())
 }
 
 #[test]

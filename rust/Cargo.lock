@@ -97,7 +97,6 @@ dependencies = [
  "alloy-serde",
  "alloy-trie",
  "alloy-tx-macros",
- "arbitrary",
  "auto_impl",
  "borsh",
  "c-kzg",
@@ -190,9 +189,7 @@ checksum = "741bdd7499908b3aa0b159bba11e71c8cddd009a2c2eb7a06e825f1ec87900a5"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
- "arbitrary",
  "crc",
- "rand 0.8.8",
  "serde",
  "thiserror",
 ]
@@ -205,9 +202,7 @@ checksum = "e64579d931b3f8eacc7c9ab0b220e87e9c4816e5c724ede1947b55c2f8e92ae5"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
- "arbitrary",
  "borsh",
- "rand 0.8.8",
  "serde",
 ]
 
@@ -219,10 +214,8 @@ checksum = "515c4fa7c8247e02225201e31986552d903af033c8108a554a48af750eb6df7d"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
- "arbitrary",
  "borsh",
  "k256 0.13.4",
- "rand 0.8.8",
  "serde",
  "thiserror",
 ]
@@ -235,7 +228,6 @@ checksum = "bec2b63ea6d931027baa6fceb5eb6c2eeaccb0747ceff7f4a42dcdaed6890b0a"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
- "arbitrary",
  "borsh",
  "once_cell",
  "serde",
@@ -250,7 +242,6 @@ checksum = "0a572d235bdc2034d1d25d12116f6ce12210cbff7e9ab987763f0f3d2bfcbf82"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
- "arbitrary",
  "borsh",
  "serde",
  "thiserror",
@@ -271,7 +262,6 @@ dependencies = [
  "alloy-rlp",
  "alloy-serde",
  "alloy-sol-types",
- "arbitrary",
  "auto_impl",
  "borsh",
  "c-kzg",
@@ -433,7 +423,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5e9dbd49258ac3ab893a481d46be29b58be7f734dcac46cd80b6b13ee36566c"
 dependencies = [
  "alloy-rlp",
- "arbitrary",
  "bytes",
  "cfg-if",
  "const-hex",
@@ -447,7 +436,6 @@ dependencies = [
  "keccak-asm",
  "paste",
  "proptest",
- "proptest-derive 0.8.0",
  "rand 0.9.5",
  "rapidhash",
  "ruint",
@@ -704,7 +692,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0713ee2bdfe6b0cf6cbee80f064cc9568686bb44f4270d276743bc10df913903"
 dependencies = [
  "alloy-primitives",
- "arbitrary",
  "serde",
  "serde_json",
 ]
@@ -902,12 +889,8 @@ checksum = "70c7c04b6e5a7a2325f53d38c319a47d01c3609b44845ac2801bac9643fe26b9"
 dependencies = [
  "alloy-primitives",
  "alloy-rlp",
- "arbitrary",
- "derive_arbitrary",
  "derive_more",
  "nybbles",
- "proptest",
- "proptest-derive 0.7.0",
  "serde",
  "smallvec",
  "thiserror",
@@ -1004,15 +987,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "523e5e187fff36fcb8d1d19ccf0ca4ca43ec3d158316057f66dc6f72716bc5ec"
 dependencies = [
  "object 0.39.1",
-]
-
-[[package]]
-name = "arbitrary"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed"
-dependencies = [
- "derive_arbitrary",
 ]
 
 [[package]]
@@ -1710,7 +1684,6 @@ version = "2.1.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38d04308254695569fdb9bfe3bacc1c91837a670d0806605eb82d63748fbd3a6"
 dependencies = [
- "arbitrary",
  "blst",
  "cc",
  "glob",
@@ -2279,7 +2252,6 @@ dependencies = [
  "degenbot-db",
  "degenbot-decoders",
  "degenbot-eventhub",
- "degenbot-evm2",
  "degenbot-execution",
  "degenbot-executor",
  "degenbot-fork",
@@ -2299,6 +2271,7 @@ dependencies = [
  "degenbot-substrate",
  "degenbot-uniswap",
  "degenbot-workers",
+ "evm2",
  "hashbrown 0.17.2",
  "serde",
  "serde_json",
@@ -2350,7 +2323,6 @@ dependencies = [
  "degenbot-config",
  "degenbot-core",
  "degenbot-decoders",
- "degenbot-evm2",
  "degenbot-execution",
  "degenbot-executor",
  "degenbot-order-index",
@@ -2359,6 +2331,7 @@ dependencies = [
  "degenbot-simulation",
  "degenbot-submission",
  "degenbot-substrate",
+ "evm2",
  "parking_lot 0.13.0",
  "serde_json",
  "tokio",
@@ -2537,13 +2510,13 @@ dependencies = [
  "degenbot-arbitrage",
  "degenbot-bot",
  "degenbot-config",
- "degenbot-evm2",
- "degenbot-evm2-jit",
  "degenbot-execution",
  "degenbot-executor",
  "degenbot-rpc",
  "degenbot-simulation",
  "degenbot-substrate",
+ "evm2",
+ "evm2-jit",
  "futures-util",
  "hotpath",
  "parking_lot 0.13.0",
@@ -2562,164 +2535,6 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
-]
-
-[[package]]
-name = "degenbot-evm2"
-version = "0.6.0-alpha.21"
-dependencies = [
- "alloy-consensus",
- "alloy-eip7928",
- "alloy-eips",
- "alloy-hardforks 0.4.12",
- "alloy-primitives",
- "ark-bls12-381",
- "ark-bn254",
- "ark-ec",
- "ark-ff 0.6.0",
- "ark-serialize 0.6.0",
- "arrayref",
- "aurora-engine-modexp",
- "auto_impl",
- "aws-lc-rs",
- "bitflags",
- "blst",
- "c-kzg",
- "corosensei",
- "degenbot-evm2-macros",
- "derive-where",
- "gmp-mpfr-sys",
- "k256 0.14.0",
- "mcl_rust",
- "once_cell",
- "p256",
- "paste",
- "phf",
- "ripemd",
- "ruint",
- "secp256k1 0.33.1",
- "serde",
- "sha2 0.11.2",
- "substrate-bn",
- "thiserror",
- "triomphe",
- "typeid",
- "wincode",
-]
-
-[[package]]
-name = "degenbot-evm2-jit"
-version = "0.6.0-alpha.21"
-dependencies = [
- "degenbot-evm2",
- "degenbot-evm2-jit-backend",
- "degenbot-evm2-jit-build",
- "degenbot-evm2-jit-builtins",
- "degenbot-evm2-jit-codegen",
- "degenbot-evm2-jit-context",
- "degenbot-evm2-jit-llvm",
- "degenbot-evm2-jit-runtime",
-]
-
-[[package]]
-name = "degenbot-evm2-jit-backend"
-version = "0.6.0-alpha.21"
-dependencies = [
- "eyre",
- "ruint",
-]
-
-[[package]]
-name = "degenbot-evm2-jit-build"
-version = "0.6.0-alpha.21"
-
-[[package]]
-name = "degenbot-evm2-jit-builtins"
-version = "0.6.0-alpha.21"
-dependencies = [
- "alloy-primitives",
- "degenbot-evm2",
- "degenbot-evm2-jit-backend",
- "degenbot-evm2-jit-context",
- "paste",
- "tracing",
-]
-
-[[package]]
-name = "degenbot-evm2-jit-codegen"
-version = "0.6.0-alpha.21"
-dependencies = [
- "alloy-primitives",
- "bitflags",
- "bitvec",
- "degenbot-evm2",
- "degenbot-evm2-jit-backend",
- "degenbot-evm2-jit-build",
- "degenbot-evm2-jit-builtins",
- "degenbot-evm2-jit-context",
- "degenbot-evm2-jit-llvm",
- "derive_more",
- "either",
- "indexmap 2.14.2",
- "oxc_index",
- "smallvec",
- "tempfile",
- "tracing",
-]
-
-[[package]]
-name = "degenbot-evm2-jit-context"
-version = "0.6.0-alpha.21"
-dependencies = [
- "alloy-primitives",
- "degenbot-evm2",
- "ruint",
-]
-
-[[package]]
-name = "degenbot-evm2-jit-llvm"
-version = "0.6.0-alpha.21"
-dependencies = [
- "alloy-primitives",
- "cc",
- "degenbot-evm2-jit-backend",
- "llvm-sys",
- "object 0.41.0",
- "tracing",
-]
-
-[[package]]
-name = "degenbot-evm2-jit-runtime"
-version = "0.6.0-alpha.21"
-dependencies = [
- "alloy-primitives",
- "crossbeam-channel",
- "crossbeam-queue",
- "dashmap",
- "degenbot-evm2",
- "degenbot-evm2-jit-backend",
- "degenbot-evm2-jit-builtins",
- "degenbot-evm2-jit-codegen",
- "degenbot-evm2-jit-context",
- "degenbot-evm2-jit-llvm",
- "derive_more",
- "eyre",
- "libc",
- "quanta 0.13.0",
- "rayon",
- "tempfile",
- "tracing",
- "wait-timeout",
- "wincode",
-]
-
-[[package]]
-name = "degenbot-evm2-macros"
-version = "0.6.0-alpha.21"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]
@@ -2819,7 +2634,7 @@ dependencies = [
  "alloy",
  "criterion",
  "degenbot-core",
- "degenbot-evm2",
+ "evm2",
  "hashbrown 0.17.2",
  "proptest",
  "serde_json",
@@ -2867,9 +2682,9 @@ dependencies = [
  "criterion",
  "degenbot-core",
  "degenbot-decoders",
- "degenbot-evm2",
  "degenbot-math",
  "degenbot-uniswap",
+ "evm2",
  "hashbrown 0.17.2",
  "hex",
  "hotpath",
@@ -2969,10 +2784,6 @@ dependencies = [
  "degenbot-config",
  "degenbot-core",
  "degenbot-decoders",
- "degenbot-evm2",
- "degenbot-evm2-jit",
- "degenbot-evm2-jit-build",
- "degenbot-evm2-jit-runtime",
  "degenbot-execution",
  "degenbot-executor",
  "degenbot-math",
@@ -2980,6 +2791,10 @@ dependencies = [
  "degenbot-rpc",
  "degenbot-substrate",
  "degenbot-uniswap",
+ "evm2",
+ "evm2-jit",
+ "evm2-jit-build",
+ "evm2-jit-runtime",
  "futures-util",
  "hashbrown 0.17.2",
  "hex",
@@ -2992,6 +2807,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "typeid",
 ]
 
 [[package]]
@@ -3023,7 +2839,6 @@ dependencies = [
  "degenbot-db",
  "degenbot-decoders",
  "degenbot-eventhub",
- "degenbot-evm2",
  "degenbot-execution",
  "degenbot-executor",
  "degenbot-math",
@@ -3034,6 +2849,7 @@ dependencies = [
  "degenbot-simulation",
  "degenbot-submission",
  "degenbot-substrate",
+ "evm2",
  "hashbrown 0.17.2",
  "parking_lot 0.13.0",
  "proptest",
@@ -3063,12 +2879,12 @@ dependencies = [
  "degenbot-bot",
  "degenbot-core",
  "degenbot-eventhub",
- "degenbot-evm2",
  "degenbot-execution",
  "degenbot-rpc",
  "degenbot-runs",
  "degenbot-simulation",
  "degenbot-substrate",
+ "evm2",
  "futures-util",
  "parking_lot 0.13.0",
  "proptest",
@@ -3156,7 +2972,6 @@ dependencies = [
  "degenbot-db",
  "degenbot-decoders",
  "degenbot-eventhub",
- "degenbot-evm2",
  "degenbot-execution",
  "degenbot-executor",
  "degenbot-fork",
@@ -3173,6 +2988,7 @@ dependencies = [
  "degenbot-substrate",
  "degenbot-uniswap",
  "degenbot-workers",
+ "evm2",
  "hashbrown 0.17.2",
  "log",
  "mimalloc",
@@ -3233,17 +3049,6 @@ name = "derive-where"
 version = "1.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2e2b94854e8576378ccda7c8de8a66ed8b4e8acbd2c50ec3418ea6c8aaf4b567"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "derive_arbitrary"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b034bd7d5f032402a2479444dcc6f74e36a03f31854d41680fb240ef682a1ac"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3468,6 +3273,181 @@ checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "evm2"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98278115ebae2ab2e5c169e55fdb5698f23ec1aef3438e62b94e24171a9cf646"
+dependencies = [
+ "alloy-consensus",
+ "alloy-eip7928",
+ "alloy-eips",
+ "alloy-hardforks 0.4.12",
+ "alloy-primitives",
+ "ark-bls12-381",
+ "ark-bn254",
+ "ark-ec",
+ "ark-ff 0.6.0",
+ "ark-serialize 0.6.0",
+ "arrayref",
+ "aurora-engine-modexp",
+ "auto_impl",
+ "bitflags",
+ "blst",
+ "c-kzg",
+ "corosensei",
+ "derive-where",
+ "evm2-macros",
+ "k256 0.14.0",
+ "once_cell",
+ "p256",
+ "paste",
+ "phf",
+ "ripemd",
+ "ruint",
+ "secp256k1 0.33.1",
+ "serde",
+ "sha2 0.11.2",
+ "substrate-bn",
+ "thiserror",
+ "triomphe",
+ "typeid",
+ "wincode",
+]
+
+[[package]]
+name = "evm2-jit"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "313550df16912d9980c35d936ede193388ede0f283347637611bcb792752dd2b"
+dependencies = [
+ "evm2",
+ "evm2-jit-backend",
+ "evm2-jit-build",
+ "evm2-jit-builtins",
+ "evm2-jit-codegen",
+ "evm2-jit-context",
+ "evm2-jit-llvm",
+ "evm2-jit-runtime",
+]
+
+[[package]]
+name = "evm2-jit-backend"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "599b437a8367db6578e087d4df94c492ffc6fdefc13457bcf5f8e3f9a18c0d3e"
+dependencies = [
+ "eyre",
+ "ruint",
+]
+
+[[package]]
+name = "evm2-jit-build"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63f231a3755e767e6d174c34317f0993c6d67804f7383510a89b2c328609e5dc"
+
+[[package]]
+name = "evm2-jit-builtins"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64c9287b32f882bea34faebe90b82bdb30f0ab2d4b412a47c5bf0c14bcb3f698"
+dependencies = [
+ "alloy-primitives",
+ "evm2",
+ "evm2-jit-backend",
+ "evm2-jit-context",
+ "paste",
+ "tracing",
+]
+
+[[package]]
+name = "evm2-jit-codegen"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1516b3a211c8aa53c5c8e5f78f43aa568afa457dd046a7b4c5a0e56ed8c2255c"
+dependencies = [
+ "alloy-primitives",
+ "bitflags",
+ "bitvec",
+ "derive_more",
+ "either",
+ "evm2",
+ "evm2-jit-backend",
+ "evm2-jit-build",
+ "evm2-jit-builtins",
+ "evm2-jit-context",
+ "evm2-jit-llvm",
+ "indexmap 2.14.2",
+ "oxc_index",
+ "smallvec",
+ "tempfile",
+ "tracing",
+]
+
+[[package]]
+name = "evm2-jit-context"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a8c28117c685064394fe8bc5a039a3fb0e42357d5293072f12ddb4871aecbdcd"
+dependencies = [
+ "alloy-primitives",
+ "evm2",
+ "ruint",
+]
+
+[[package]]
+name = "evm2-jit-llvm"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "55ed09fef753a634b58fadee0f7029d4b909a205b61790ee0b0f1d2a8f483651"
+dependencies = [
+ "alloy-primitives",
+ "cc",
+ "evm2-jit-backend",
+ "llvm-sys",
+ "object 0.40.0",
+ "tracing",
+]
+
+[[package]]
+name = "evm2-jit-runtime"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c05f2e6fcc50a8258775a48cde124d15705d3b42656b772bdf216049f505f7e"
+dependencies = [
+ "alloy-primitives",
+ "crossbeam-channel",
+ "crossbeam-queue",
+ "dashmap",
+ "derive_more",
+ "evm2",
+ "evm2-jit-backend",
+ "evm2-jit-builtins",
+ "evm2-jit-codegen",
+ "evm2-jit-context",
+ "evm2-jit-llvm",
+ "eyre",
+ "libc",
+ "quanta 0.13.0",
+ "rayon",
+ "tempfile",
+ "tracing",
+ "wait-timeout",
+ "wincode",
+]
+
+[[package]]
+name = "evm2-macros"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4435338995008484abe702c73c351e2b1510aa52426c958ae852cc881e9f3167"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -3774,16 +3754,6 @@ name = "glob"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
-
-[[package]]
-name = "gmp-mpfr-sys"
-version = "1.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7db155b537cb791b133341f99f68371d86ee7fa4c79aacfbc376d72d23c70531"
-dependencies = [
- "libc",
- "windows-sys 0.61.2",
-]
 
 [[package]]
 name = "goblin"
@@ -4294,7 +4264,6 @@ version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
- "arbitrary",
  "equivalent",
  "hashbrown 0.17.2",
  "serde",
@@ -4674,15 +4643,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "link-cplusplus"
-version = "1.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f78c730aaa7d0b9336a299029ea49f9ee53b0ed06e9202e8cb7db9bae7b8c82"
-dependencies = [
- "cc",
-]
-
-[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4774,17 +4734,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d1525a2a28c7f4fa0fc98bb91ae755d1e2d1505079e05539e35bc876b5d65ae9"
 dependencies = [
  "regex-automata",
-]
-
-[[package]]
-name = "mcl_rust"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88499fcb43004fcd168d24b108c003a54d8f53d72f31bb3d1910df33138e59fb"
-dependencies = [
- "cmake",
- "getrandom 0.2.17",
- "link-cplusplus",
 ]
 
 [[package]]
@@ -4971,7 +4920,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "90e56dd5826c98a5ab882323e4f4fe062892e0e794e9a5c8254e00c666f3f932"
 dependencies = [
  "alloy-rlp",
- "arbitrary",
  "cfg-if",
  "proptest",
  "ruint",
@@ -4999,9 +4947,9 @@ dependencies = [
 
 [[package]]
 name = "object"
-version = "0.41.0"
+version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11dbdb66876026054e4ffc8d757d862bdf5df5aebd5c0b95a41f17832a94f7d2"
+checksum = "dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c"
 dependencies = [
  "memchr",
 ]
@@ -5522,28 +5470,6 @@ dependencies = [
  "rusty-fork",
  "tempfile",
  "unarray",
-]
-
-[[package]]
-name = "proptest-derive"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb6dc647500e84a25a85b100e76c85b8ace114c209432dc174f20aac11d4ed6c"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "proptest-derive"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c57924a81864dddafba92e1bf92f9bf82f97096c44489548a60e888e1547549b"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -6107,7 +6033,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a0de3fa9b4dac39cc2bd65679bacf9f531899d933605e2963b40c2129cdb55f2"
 dependencies = [
  "alloy-rlp",
- "arbitrary",
  "ark-ff 0.3.0",
  "ark-ff 0.4.2",
  "ark-ff 0.5.0",
@@ -6774,7 +6699,6 @@ version = "1.16.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 dependencies = [
- "arbitrary",
  "serde",
 ]
 

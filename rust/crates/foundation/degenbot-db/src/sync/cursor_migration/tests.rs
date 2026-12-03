@@ -566,7 +566,7 @@ fn pool_markers_classify_by_presence() {
     exchange(&conn, 2, Some(500));
     exchange(&conn, 3, Some(-1));
     let plan = evaluate(&conn);
-    assert!(plan.markets.is_empty());
+    assert_eq!(plan.markets, []);
     assert_eq!(plan.pools.len(), 3);
     assert_eq!(plan.pools[0].evidence, PoolCursorEvidence::ColdBoot);
     assert_eq!(plan.pools[0].last_update_block, None);

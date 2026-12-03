@@ -926,8 +926,7 @@ impl V2ConnectorIndex {
         };
         self.v4_by_pair
             .get(&pair)
-            .map(|idxs| idxs.iter().map(|&i| &self.v4_edges[i]).collect())
-            .unwrap_or_default()
+            .map_or_default(|idxs| idxs.iter().map(|&i| &self.v4_edges[i]).collect())
     }
 
     /// Every V4 edge owned by `manager` — the per-manager descriptor set.
@@ -935,8 +934,7 @@ impl V2ConnectorIndex {
     pub fn v4_edges_for_manager(&self, manager: Address) -> Vec<&V4Edge> {
         self.v4_by_manager
             .get(&manager)
-            .map(|idxs| idxs.iter().map(|&i| &self.v4_edges[i]).collect())
-            .unwrap_or_default()
+            .map_or_default(|idxs| idxs.iter().map(|&i| &self.v4_edges[i]).collect())
     }
 
     /// The loaded V4 edge count.

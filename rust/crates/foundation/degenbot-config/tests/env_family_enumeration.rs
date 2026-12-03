@@ -42,8 +42,11 @@ fn a_map_env_lists_a_name_family_in_sorted_order() {
         ],
         "the family is exactly the prefix matches, sorted, with no other key leaking in"
     );
-    assert!(!names.is_empty());
-    assert!(env.names_with_prefix("DEGENBOT_NO_SUCH_FAMILY_").is_empty());
+    assert_ne!(names, [] as [std::string::String; 0]);
+    assert_eq!(
+        env.names_with_prefix("DEGENBOT_NO_SUCH_FAMILY_"),
+        [] as [std::string::String; 0]
+    );
     // Neighbouring prefixes stay separate families: the per-transport name
     // set is one prefix, never a sweep of every name that looks like it.
     assert_eq!(
@@ -56,7 +59,10 @@ fn a_map_env_lists_a_name_family_in_sorted_order() {
 fn a_lookup_only_source_reports_no_family_names() {
     // The default keeps a single-name embedder compiling and honest: it has
     // no inventory, so it claims no family rather than inventing one.
-    assert!(LookupOnlyEnv.names_with_prefix("DEGENBOT_").is_empty());
+    assert_eq!(
+        LookupOnlyEnv.names_with_prefix("DEGENBOT_"),
+        [] as [std::string::String; 0]
+    );
     assert_eq!(
         LookupOnlyEnv.get("DEGENBOT_ONLY_LOOKUP").as_deref(),
         Some("1")

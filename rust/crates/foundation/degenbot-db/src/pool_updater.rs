@@ -632,8 +632,8 @@ mod tests {
         assert_eq!(exchanges.len(), 1);
         assert_eq!(exchanges[0].id, 1);
         assert!(handle.pool_by_address(Address::ZERO, 1).unwrap().is_none());
-        assert!(handle.v3_pool_addresses(1).unwrap().is_empty());
-        assert!(handle.v4_pool_hashes(1).unwrap().is_empty());
+        assert_eq!(handle.v3_pool_addresses(1).unwrap().len(), 0);
+        assert_eq!(handle.v4_pool_hashes(1).unwrap(), []);
         assert!(handle.v3_pool_update_state(1, "0x0").unwrap().is_none());
         assert!(handle.v4_pool_update_state("0x0", 1).unwrap().is_none());
     }
@@ -938,9 +938,6 @@ mod tests {
             "a never-updated exchange keeps its None cursor"
         );
         assert_eq!(cursors[1].last_update_block, Some(1_000));
-        assert!(handle
-            .exchange_resume_cursors(CHAIN + 2)
-            .unwrap()
-            .is_empty());
+        assert_eq!(handle.exchange_resume_cursors(CHAIN + 2).unwrap(), []);
     }
 }

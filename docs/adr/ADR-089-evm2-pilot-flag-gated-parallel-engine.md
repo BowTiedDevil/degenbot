@@ -81,8 +81,8 @@ reth 2.9.0 replaced revm with `evm2` (alloy-rs/evm2, DaniPopes' revm
 successor: a tighter interpreter, claimed up to 2× revm, alloy-primitives
 native, runtime feature flags where revm uses compile-time features). evm2 is
 unpublished on crates.io — reth pins rev `f93318f120f6300599b21170d6c7bef81ed63d87`
-— and carries an explicit "MSRV may be updated at any time" policy against
-this workspace's toolchain pin (1.98.1) and certified MSRV (1.97).
+— and carried an explicit "MSRV may be updated at any time" policy against
+the workspace's then-current toolchain pin (1.98.1) and certified MSRV (1.97).
 
 The engine/strategy seam (ADR-019 D4/D7) contains the swap: revm is named
 inside `degenbot-simulation`'s engine and the `degenbot-arbitrage` strategy's

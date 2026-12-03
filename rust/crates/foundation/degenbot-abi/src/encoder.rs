@@ -377,7 +377,7 @@ mod tests {
     #[test]
     fn test_encode_packed_empty() {
         let encoded = encode_packed_rust(&[], &[]).unwrap();
-        assert!(encoded.is_empty());
+        assert_eq!(encoded, [] as [u8; 0]);
     }
 
     #[test]
@@ -425,7 +425,7 @@ mod tests {
         ])];
 
         let encoded = encode_for_types(&types, &values).unwrap();
-        assert!(!encoded.is_empty());
+        assert_ne!(encoded, [] as [u8; 0]);
 
         let encoded_rust = encode_rust(&["uint256[]"], &values).unwrap();
         assert_eq!(encoded, encoded_rust);
