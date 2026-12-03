@@ -13,4 +13,4 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-alloy = { version = "^2.6" }
+alloy = { version = "^2.7" }

@@ -21,7 +21,7 @@ workspace = true
 # built from `crates/shells/degenbot-python/`) is a separate workspace member that
 # DOES pull pyo3; the umbrella never depends on it.
 [dependencies]
-alloy = { version = "^2.6", features = ["full"] }
+alloy = { version = "^2.7", features = ["full"] }
 serde = { version = "^1.0", features = ["derive"] }
 degenbot-config.workspace = true
 degenbot-aave.workspace = true
@@ -62,7 +62,7 @@ serde_json = { version = "^1.0", optional = true }
 # The soak harness binary's argv surface (ADR-051's one soak-gated exception):
 # clap reaches the soak feature only, so the default/publishable consumer tree
 # gains no argv library.
-clap = { version = "^4.5", features = ["derive"], optional = true }
+clap = { version = "^4.6", features = ["derive"], optional = true }
 # The soak's adapter barriers park an acquisition until the harness admits the
 # pass, in cancel-aware slices: the same timer edge every other crate takes, so
 # a parked pass yields the shared runtime instead of occupying one of its
@@ -227,7 +227,7 @@ tempfile = { version = "^3.27" }
 # zstd (ADR-084 D3).
 degenbot-rpc = { workspace = true, features = ["cassette-artifacts"] }
 async-trait = "0.1"
-alloy = { version = "^2.6", features = ["full"] }
+alloy = { version = "^2.7", features = ["full"] }
 # The engine (ADR-089 cutover) — the parity tests drive the evm2 in-memory DB.
 # From upstream (ADR-096) — test-only, never part of the
 # shipped dependency set.

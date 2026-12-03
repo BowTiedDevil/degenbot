@@ -13,7 +13,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
-alloy = { version = "^2.6" }
+alloy = { version = "^2.7" }
 # ADR-070: updater shell — owns DB writes; enables the writer substrate.
 degenbot-db = { workspace = true, features = ["writer"] }
 # Tick-map types from degenbot-db are hashbrown maps.
@@ -35,7 +35,7 @@ rusqlite = { version = "^0.43" }
 default = []
 
 [dev-dependencies]
-alloy = { version = "^2.6" }
+alloy = { version = "^2.7" }
 # The statement-ledger golden tests capture the chunk apply's SQL through the
 # test-only `LedgerDb` wrapper (ADR-068 D3). Dev-only: the feature (and with it
 # the trace hooks) never reaches production builds of this crate.

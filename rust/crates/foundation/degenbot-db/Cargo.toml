@@ -18,7 +18,7 @@ workspace = true
 # SQLite lookups. Verified pyo3-free under default features by 
 # `just check-no-pyo3-in-cores`.
 [dependencies]
-alloy = { version = "^2.6" }
+alloy = { version = "^2.7" }
 # Species-manifest decode (ADR-059 D3): `serde`/`toml` parse the embedded
 # `species.toml` into typed structs with `deny_unknown_fields`, so a typo'd
 # species key fails at first use. `toml` already resolves in the workspace
@@ -29,7 +29,7 @@ toml = "1.2.3"
 # with `default-features = false` so the attributes are no-ops in default
 # builds; they turn real when any crate in the graph enables
 # `hotpath/hotpath` (the bot's feature, or the console's `--features hotpath`).
-hotpath = { version = "^0.33.0", default-features = false }
+hotpath = { version = "^0.33.2", default-features = false }
 # `op_info!` / `op_warn!` telemetry — the ADR-052 D1 heal-at-open report.
 # Pyo3-free and already in this crate's graph via `degenbot-math` (which
 # depends on `degenbot-core`), so this direct edge only names the macros the

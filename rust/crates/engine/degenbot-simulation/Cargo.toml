@@ -16,7 +16,7 @@ workspace = true
 # The alloy umbrella (single source, matches degenbot-rpc's convention). The
 # umbrella's `DynProvider`/`Provider`/`Ethereum` back the RPC-side cold-fetch
 # seam. `full` brings the RPC types + provider-http.
-alloy = { version = "^2.6", features = ["full"] }
+alloy = { version = "^2.7", features = ["full"] }
 # EIP-7928 block access lists — the CANONICAL decode for the opt-in BAL prefetch
 # (`sim::evm2::bal_prefetch`): the RLP types come from the same alloy family the
 # RPC layer speaks, never a hand-written parser. `rlp` is the raw
