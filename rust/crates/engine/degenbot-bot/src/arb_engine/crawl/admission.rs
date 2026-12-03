@@ -1517,7 +1517,7 @@ impl StageClock {
     fn lap(&mut self) {
         let now = Instant::now();
         let ns = u64::try_from(now.duration_since(self.mark).as_nanos()).unwrap_or(u64::MAX);
-        let recorded = self.split.lap(ns);
+        let recorded = self.split.lap(self.next, ns);
         debug_assert!(
             recorded,
             "the stage clock lapped a stage past {}: a unit runs {} stages",
@@ -1651,6 +1651,11 @@ mod tests {
                 "the stage clock's successor chain left the stage order"
             );
             clock.lap();
+            assert_eq!(
+                clock.split.answering_stage(),
+                Some(stage),
+                "the clock's next stage is the one the lap recorded"
+            );
         }
         assert_eq!(clock.split.as_slice().len(), UnitStage::COUNT);
         assert_eq!(

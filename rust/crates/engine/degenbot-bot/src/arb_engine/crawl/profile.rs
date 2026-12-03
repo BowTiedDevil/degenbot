@@ -18,14 +18,6 @@ use crate::bot_core::registration_ledger::{
     PipelineReport, RegistrationOutcome, RegistrationUnitOutcome,
 };
 
-/// The skip classes, indexed by the answering stage — the memo, build, and
-/// eligibility stages are the only ones that can answer a skip.
-const SKIP_CLASSES: [UnitStageClass; 3] = [
-    UnitStageClass::MemoSkip,
-    UnitStageClass::BuildSkip,
-    UnitStageClass::EligibilitySkip,
-];
-
 /// The line tag the profile and counters blocks carry.
 ///
 /// It is the Python pipeline's own `[build_paths]` prefix, kept because the
@@ -117,20 +109,19 @@ impl UnitStageClass {
     ///
     /// A skip is attributed to the stage that answered it, which is what lets
     /// the profile answer where a refused unit's wall time goes per refusal
-    /// site. A skip whose split did not reach the fold (a caller-built outcome,
-    /// or a split that ran past the eligibility stage) is counted as
-    /// [`UnitStageClass::UnattributedSkip`] — never guessed into a stage class.
+    /// site. Only the memo, build, and eligibility stages answer a skip, so a
+    /// split that answered no stage or answered at verify or register is
+    /// counted as [`UnitStageClass::UnattributedSkip`] — never guessed into a
+    /// stage class.
     #[must_use]
     pub fn classify(outcome: &RegistrationUnitOutcome, split: &StageSplit) -> Self {
         match outcome {
-            RegistrationUnitOutcome::Skip { .. } => {
-                let ran = split.len();
-                if (1..=SKIP_CLASSES.len()).contains(&ran) {
-                    SKIP_CLASSES[ran - 1]
-                } else {
-                    Self::UnattributedSkip
-                }
-            }
+            RegistrationUnitOutcome::Skip { .. } => match split.answering_stage() {
+                Some(UnitStage::Memo) => Self::MemoSkip,
+                Some(UnitStage::Build) => Self::BuildSkip,
+                Some(UnitStage::Eligibility) => Self::EligibilitySkip,
+                None | Some(UnitStage::Verify | UnitStage::Register) => Self::UnattributedSkip,
+            },
             RegistrationUnitOutcome::Registered { .. } => Self::Registered,
             RegistrationUnitOutcome::Reject { .. } => Self::EngineReject,
             RegistrationUnitOutcome::RegisterFailed { .. } => Self::RegisterFail,
@@ -165,7 +156,7 @@ impl StageProfile {
     ///
     /// - `outcome`: the unit's terminal outcome.
     /// - `split`: the stages the unit ran, front-truncated at the answering
-    ///   one; the class for a skip is read off its length.
+    ///   one; the class for a skip is read off that stage.
     pub fn absorb_outcome(&mut self, outcome: &RegistrationUnitOutcome, split: &StageSplit) {
         let class = UnitStageClass::classify(outcome, split).index();
         self.units[class] += 1;
@@ -470,27 +461,39 @@ mod tests {
         profile
     }
 
-    // A memo refusal carries one split entry, a build refusal two, an
-    // eligibility refusal three, and a registration all five.
+    /// A split truncated at the given stage, lapped in stage order.
+    fn split_answered_at(stage: Option<UnitStage>) -> StageSplit {
+        let mut split = StageSplit::new();
+        if let Some(stage) = stage {
+            for ran in UnitStage::ALL.into_iter().take(stage.index() + 1) {
+                assert!(split.lap(ran, 1));
+            }
+        }
+        assert_eq!(split.answering_stage(), stage);
+        split
+    }
+
+    // A memo refusal answers after one stage, a build refusal after two, an
+    // eligibility refusal after three, and a registration after all five.
     #[test]
     fn skip_class_is_the_stage_that_answered_it() {
         let cases = [
-            (0, UnitStageClass::UnattributedSkip),
-            (1, UnitStageClass::MemoSkip),
-            (2, UnitStageClass::BuildSkip),
-            (3, UnitStageClass::EligibilitySkip),
-            (4, UnitStageClass::UnattributedSkip),
-            (5, UnitStageClass::UnattributedSkip),
+            (None, UnitStageClass::UnattributedSkip),
+            (Some(UnitStage::Memo), UnitStageClass::MemoSkip),
+            (Some(UnitStage::Build), UnitStageClass::BuildSkip),
+            (
+                Some(UnitStage::Eligibility),
+                UnitStageClass::EligibilitySkip,
+            ),
+            (Some(UnitStage::Verify), UnitStageClass::UnattributedSkip),
+            (Some(UnitStage::Register), UnitStageClass::UnattributedSkip),
         ];
-        for (ran, expected) in cases {
-            let mut split = StageSplit::new();
-            for _ in 0..ran {
-                assert!(split.lap(1));
-            }
+        for (answered_at, expected) in cases {
+            let split = split_answered_at(answered_at);
             assert_eq!(
                 UnitStageClass::classify(&skip(RegistrationOutcome::BuildV3Refused, true), &split),
                 expected,
-                "a skip that ran {ran} stages"
+                "a skip answered at {answered_at:?}"
             );
         }
         // A deduplicated registration answers at the eligibility gate's

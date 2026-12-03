@@ -4,8 +4,8 @@
 //! The crawl submits candidate paths as units and resolves them in FIFO order,
 //! one receipt each. A receipt carries the core's terminal outcome vocabulary
 //! (`bot_core::registration_ledger::RegistrationUnitOutcome`) beside the unit's
-//! front-truncated stage split: the split's length names the stage that
-//! answered the unit, which is what lets the stage profile answer where a
+//! front-truncated stage split: the split records the stage that answered the
+//! unit, which is what lets the stage profile answer where a
 //! refused unit's wall time went (`build_paths.py`'s `UNIT_STAGES` and
 //! `UnitStageClock`).
 //!
@@ -78,16 +78,19 @@ impl UnitStage {
 /// One unit's per-stage wall time in nanoseconds, front-truncated at the stage
 /// that answered it.
 ///
-/// The length is the answering stage's index + 1: a memo refusal holds one
-/// delta, a build refusal two, an eligibility refusal three, and a completed
+/// Each lap names the stage it closes and the split holds that name rather
+/// than inferring it from the entry count: a memo refusal holds one delta, a
+/// build refusal two, an eligibility refusal three, and a completed
 /// registration all five. Aggregation only — nothing logs a unit's split.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StageSplit {
     /// Per-stage deltas in [`UnitStage::ALL`] order; entries past `len` are
     /// never read (and never written by [`StageSplit::lap`]).
     ns: [u64; UnitStage::COUNT],
-    /// Stages the unit ran.
+    /// Entries recorded — a count, never a stage name.
     len: usize,
+    /// The stage the last lap closed: the split's one stage authority.
+    answering: Option<UnitStage>,
 }
 
 impl StageSplit {
@@ -97,6 +100,7 @@ impl StageSplit {
         Self {
             ns: [0; UnitStage::COUNT],
             len: 0,
+            answering: None,
         }
     }
 
@@ -114,6 +118,7 @@ impl StageSplit {
         let mut split = Self::new();
         split.ns[..len].copy_from_slice(&ns[..len]);
         split.len = len;
+        split.answering = len.checked_sub(1).map(|last| UnitStage::ALL[last]);
         split
     }
 
@@ -123,26 +128,29 @@ impl StageSplit {
         Self {
             ns,
             len: UnitStage::COUNT,
+            answering: Some(UnitStage::Register),
         }
     }
 
-    /// Close the stage now running into the split.
+    /// Close one stage into the split.
     ///
     /// ## Parameters
     ///
+    /// - `stage`: the stage this lap records — the caller's stage authority.
     /// - `ns`: the stage's wall time.
     ///
-    /// The split's own length names the stage (`UnitStage::ALL[self.len()]`),
-    /// so a unit's recorded order cannot drift from [`UnitStage::ALL`]. A split
-    /// already holding every stage ignores the delta and returns `false`: there
-    /// is no sixth column, and the profile records nothing for it.
+    /// A unit runs [`UnitStage::ALL`] in order exactly once, so a lap must name
+    /// the next unfilled stage. A repeated, skipped, or past-the-terminal stage
+    /// has no column to land in: it records nothing and returns `false`, which
+    /// is how a caller's sequencing fault stays observable.
     #[must_use]
-    pub fn lap(&mut self, ns: u64) -> bool {
-        if self.len == UnitStage::COUNT {
+    pub fn lap(&mut self, stage: UnitStage, ns: u64) -> bool {
+        if stage.index() != self.len {
             return false;
         }
-        self.ns[self.len] = ns;
+        self.ns[stage.index()] = ns;
         self.len += 1;
+        self.answering = Some(stage);
         true
     }
 
@@ -166,9 +174,8 @@ impl StageSplit {
 
     /// The stage that answered the unit — the last one it ran.
     #[must_use]
-    pub fn answering_stage(&self) -> Option<UnitStage> {
-        let last = self.len.checked_sub(1)?;
-        UnitStage::ALL.get(last).copied()
+    pub const fn answering_stage(&self) -> Option<UnitStage> {
+        self.answering
     }
 
     /// One stage's delta; `0` when the unit never reached it.
@@ -280,9 +287,9 @@ mod tests {
     fn stage_split_front_truncates_at_the_answering_stage() {
         let mut split = StageSplit::new();
         assert_eq!(split.answering_stage(), None);
-        assert!(split.lap(7));
+        assert!(split.lap(UnitStage::Memo, 7));
         assert_eq!(split.answering_stage(), Some(UnitStage::Memo));
-        assert!(split.lap(11));
+        assert!(split.lap(UnitStage::Build, 11));
         assert_eq!(split.answering_stage(), Some(UnitStage::Build));
         assert_eq!(split.as_slice(), &[7, 11]);
         assert_eq!(split.total_ns(), 18);
@@ -297,12 +304,53 @@ mod tests {
     #[test]
     fn a_split_never_grows_past_the_stage_columns() {
         let mut split = StageSplit::new();
-        for _ in 0..UnitStage::COUNT {
-            assert!(split.lap(1));
+        for stage in UnitStage::ALL {
+            assert!(split.lap(stage, 1));
+            assert_eq!(split.answering_stage(), Some(stage));
         }
-        assert!(!split.lap(1), "an extra lap has no column to land in");
+        assert!(
+            !split.lap(UnitStage::Register, 1),
+            "an extra lap has no column to land in"
+        );
         assert_eq!(split.len(), UnitStage::COUNT);
         assert_eq!(split.answering_stage(), Some(UnitStage::Register));
+    }
+
+    /// The lap names the stage, so a skipped or repeated stage is refused
+    /// rather than landing its delta in a neighbouring column.
+    #[test]
+    fn a_lap_must_name_the_next_unfilled_stage() {
+        let mut split = StageSplit::new();
+        assert!(
+            !split.lap(UnitStage::Build, 5),
+            "a skipped stage is refused"
+        );
+        assert!(split.is_empty());
+        assert_eq!(split.answering_stage(), None);
+        assert!(split.lap(UnitStage::Memo, 3));
+        assert!(!split.lap(UnitStage::Memo, 4), "a stage laps once");
+        assert!(!split.lap(UnitStage::Eligibility, 6), "no stage is skipped");
+        assert_eq!(split.as_slice(), &[3]);
+        assert_eq!(split.answering_stage(), Some(UnitStage::Memo));
+    }
+
+    /// A caller-held array carries no lap order, so its length is the only
+    /// stage evidence it has: the last filled column answers it.
+    #[test]
+    fn a_caller_held_array_answers_at_its_last_column() {
+        assert_eq!(StageSplit::new().answering_stage(), None);
+        assert_eq!(
+            StageSplit::truncated(&[1]).answering_stage(),
+            Some(UnitStage::Memo)
+        );
+        assert_eq!(
+            StageSplit::truncated(&[1, 2]).answering_stage(),
+            Some(UnitStage::Build)
+        );
+        assert_eq!(
+            StageSplit::from_array([1, 2, 3, 4, 5]).answering_stage(),
+            Some(UnitStage::Register)
+        );
     }
 
     #[test]
