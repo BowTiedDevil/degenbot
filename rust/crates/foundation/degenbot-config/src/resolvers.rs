@@ -173,6 +173,8 @@ pub fn parse_endpoint_list(name: &str, raw: &str) -> Result<Vec<String>, ConfigE
 
 #[cfg(test)]
 mod endpoint_list_tests {
+    #![expect(clippy::expect_used)]
+
     use super::parse_endpoint_list;
 
     #[test]
