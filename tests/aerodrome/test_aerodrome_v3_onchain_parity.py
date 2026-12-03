@@ -22,8 +22,8 @@ replay reproduces the exact inputs the record run used.
   call is recorded. The test's own ``assert`` runs too — a record run is also a
   live parity gate. Reverts are recorded as ``reverted`` entries and skipped.
 
-Pinned to Base block 46,875,151 (tip minus ~1M), inside
-``https://mainnet.base.org``'s keyless archive window.
+Pinned to a historical Base block (46,875,151), so record mode reads the
+declared archive tier: a pruned full node cannot serve state that far back.
 """
 
 from __future__ import annotations
@@ -40,6 +40,7 @@ from degenbot.checksum_cache import get_checksum_address
 from degenbot.fork import AnvilFork, ForkLaunchConfig
 from degenbot.uniswap.math import MAX_SQRT_RATIO, MIN_SQRT_RATIO
 from tests.aerodrome.test_aerodrome_pools import AERODROME_V3_QUOTER_ABI
+from tests.conftest import TEST_BASE_ARCHIVE_NODE_HTTP_URI
 from tests.golden.oracle import (
     assert_golden_keys_exact,
     replay_makes_no_network_calls,  # ruff: ignore[unused-import]
@@ -53,7 +54,7 @@ if TYPE_CHECKING:
     from tests.helpers.seam import Bot
 
 AERODROME_V3_PARITY_BLOCK = 46_875_151
-BASE_RPC_URI = "https://mainnet.base.org"
+BASE_RPC_URI = TEST_BASE_ARCHIVE_NODE_HTTP_URI
 
 AERODROME_V3_CBETH_WETH_POOL_ADDRESS = get_checksum_address(
     "0x47cA96Ea59C13F72745928887f84C9F52C3D7348",

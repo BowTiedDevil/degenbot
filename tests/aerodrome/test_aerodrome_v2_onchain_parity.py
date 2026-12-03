@@ -26,8 +26,8 @@ matches exactly — verified across the full multiplier loop both directions).
   live parity gate. Reverts are recorded as ``reverted`` entries and skipped,
   mirroring the live test's ``try/except … continue``.
 
-Pinned to Base block 46,875,151 (tip minus ~1M), inside
-``https://mainnet.base.org``'s keyless archive window.
+Pinned to a historical Base block (46,875,151), so record mode reads the
+declared archive tier: a pruned full node cannot serve state that far back.
 """
 
 from __future__ import annotations
@@ -44,6 +44,7 @@ from degenbot.aerodrome.abi import AERODROME_V2_POOL_ABI
 from degenbot.aerodrome.pools import AerodromeV2Pool
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.fork import AnvilFork, ForkLaunchConfig
+from tests.conftest import TEST_BASE_ARCHIVE_NODE_HTTP_URI
 from tests.golden.oracle import (
     assert_golden_keys_exact,
     replay_makes_no_network_calls,  # ruff: ignore[unused-import]
@@ -56,9 +57,8 @@ from tests.helpers.swap_amount_multipliers import ONCHAIN_PARITY_TOKEN_AMOUNT_MU
 if TYPE_CHECKING:
     from tests.helpers.seam import Bot
 
-# Pinned well inside mainnet.base.org's keyless archive window (tip ~47.8M).
 AERODROME_V2_PARITY_BLOCK = 46_875_151
-BASE_RPC_URI = "https://mainnet.base.org"
+BASE_RPC_URI = TEST_BASE_ARCHIVE_NODE_HTTP_URI
 AERODROME_V2_FACTORY_ADDRESS = get_checksum_address(
     "0x420DD381b31aEf6683db6B902084cB0FFECe40Da",
 )

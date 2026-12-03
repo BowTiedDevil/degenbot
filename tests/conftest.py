@@ -12,6 +12,7 @@ import logging
 import os
 import shutil
 from collections.abc import Callable, Generator, Iterator, Mapping
+from functools import lru_cache
 from pathlib import Path
 
 import pytest
@@ -32,6 +33,7 @@ from tests.fork_endpoint import spawn_fork
 from tests.golden.oracle import GOLDEN_ROOT, GoldenOracle, _nodeid_to_path
 from tests.golden.recorded_pool import RecordedPool
 from tests.helpers.bot_factory import make_bot_with_provider
+from tests.helpers.endpoint_pool import first_reachable
 
 # THE SUITE ENVIRONMENT, DECLARED AS DATA. The declaration and its os.environ
 # pin live in tests/suite_env.py, which the ROOT conftest imports before the
@@ -356,6 +358,24 @@ TEST_ETHEREUM_ARCHIVE_NODE_WS_URI: str = _rpc("TEST_ETHEREUM_ARCHIVE_NODE_WS_URI
 TEST_ETHEREUM_FULL_NODE_HTTP_URI: str = _rpc("TEST_ETHEREUM_FULL_NODE_HTTP_URI")
 TEST_ETHEREUM_FULL_NODE_WS_URI: str = _rpc("TEST_ETHEREUM_FULL_NODE_WS_URI")
 
+BASE_CHAIN_ID = 8453
+
+# Head tests read current state only, so the local node answers them at a
+# fraction of the official endpoint's latency and without a shared rate budget.
+# A pinned block is a different requirement: a pruned full node cannot serve it,
+# and a partial pinned fork poisons anvil's per-block storage cache (see `_fork`),
+# so the history tier never demotes onto the head tier's endpoint.
+BASE_HEAD_NODE_CANDIDATES: tuple[str, ...] = (
+    TEST_BASE_FULL_NODE_HTTP_URI,
+    TEST_BASE_ARCHIVE_NODE_HTTP_URI,
+)
+
+
+@lru_cache(maxsize=1)
+def base_head_node_http_uri() -> str:
+    """The first declared Base head endpoint that answers for chain 8453."""
+    return first_reachable(BASE_HEAD_NODE_CANDIDATES, expected_chain_id=BASE_CHAIN_ID)
+
 
 class AnvilFactory:
     """Build :class:`degenbot.fork.AnvilFork` instances and own their teardown.
@@ -521,7 +541,7 @@ def fork_base_archive(request: pytest.FixtureRequest) -> Generator[AnvilFork, No
 @pytest.fixture
 def fork_base_full() -> Generator[AnvilFork, None, None]:
     yield from _fork(
-        fork_url=TEST_BASE_FULL_NODE_HTTP_URI,
+        fork_url=base_head_node_http_uri(),
         storage_caching=False,
         extra_opts=("--optimism",),
     )

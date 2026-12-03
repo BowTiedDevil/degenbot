@@ -76,6 +76,7 @@ from degenbot.registry.deployment_loader import DeploymentRecord, load_deploymen
 from tests.conftest import (
     TEST_ARBITRUM_FULL_NODE_HTTP_URI,
     TEST_BASE_ARCHIVE_NODE_HTTP_URI,
+    TEST_BASE_FULL_NODE_HTTP_URI,
     TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI,
 )
 from tests.registry.deployment_verification import (
@@ -110,24 +111,23 @@ def _tier(gte: int) -> bool:
 # ---------------------------------------------------------------------------
 
 # Mirrors tests/conftest.py URIs (env var → tests.env → built-in default).
-# The local Ethereum node (tests.env → http://localhost:8545) covers chain 1;
-# Base/Arbitrum default to public RPCs and skip when unreachable.
-_CHAIN_RPC: dict[int, str] = {
-    1: TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI,
-    8453: TEST_BASE_ARCHIVE_NODE_HTTP_URI,
-    42161: TEST_ARBITRUM_FULL_NODE_HTTP_URI,
+# Chain 8453 tries the local node first: these rows read current state only, so
+# latency wins and the official endpoint answers when the local node is down.
+_CHAIN_RPC: dict[int, tuple[str, ...]] = {
+    1: (TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI,),
+    8453: (TEST_BASE_FULL_NODE_HTTP_URI, TEST_BASE_ARCHIVE_NODE_HTTP_URI),
+    42161: (TEST_ARBITRUM_FULL_NODE_HTTP_URI,),
 }
 
 _CAST: CastHarness = FoundryCast()
 
 
-@cache
-def _rpc_reachable(rpc_url: str) -> bool:
-    """Quick ``cast block-number`` to confirm the RPC responds.
+class _NoReachableRpc(RuntimeError):
+    """No declared endpoint for a chain answered a reachability probe."""
 
-    Cached per RPC URL so the 32-row parametrization makes one reachability
-    check per *chain*, not per row.
-    """
+
+def _answers(rpc_url: str) -> bool:
+    """Quick ``cast block-number`` to confirm the endpoint responds."""
     try:
         _CAST.block_number(rpc_url=rpc_url)
     except Exception:  # ruff: ignore[blind-except] — unreachable RPC manifests as any of cast's failure modes
@@ -135,13 +135,28 @@ def _rpc_reachable(rpc_url: str) -> bool:
     return True
 
 
+@cache
+def _select_rpc(chain_id: int) -> str:
+    """The first declared endpoint for ``chain_id`` that answers, cached per chain.
+
+    The parametrization probes each chain once, not once per row.
+    """
+    candidates = _CHAIN_RPC[chain_id]
+    for rpc_url in candidates:
+        if _answers(rpc_url):
+            return rpc_url
+    msg = f"no declared endpoint answered for chain {chain_id}: {', '.join(candidates)}"
+    raise _NoReachableRpc(msg)
+
+
 def _skip_if_unreachable(chain_id: int) -> str | None:
     """Return a skip reason if ``chain_id``'s RPC is unreachable, else None."""
-    entry = _CHAIN_RPC.get(chain_id)
-    if entry is None:
+    if chain_id not in _CHAIN_RPC:
         return f"no RPC mapping for chain_id={chain_id} (harness covers {sorted(_CHAIN_RPC)})"
-    if not _rpc_reachable(entry):
-        return f"chain_id={chain_id} RPC ({entry}) not reachable — set tests.env / env var"
+    try:
+        _select_rpc(chain_id)
+    except _NoReachableRpc as exc:
+        return f"{exc} — set tests.env / env var"
     return None
 
 
@@ -201,7 +216,7 @@ class TestDeploymentOnchainVerification:
         skip = _skip_if_unreachable(record.chain_id)
         if skip is not None:
             pytest.skip(skip)
-        rpc_url = _CHAIN_RPC[record.chain_id]
+        rpc_url = _select_rpc(record.chain_id)
         code = _CAST.code(record.factory, rpc_url=rpc_url)
         assert len(code) > 2, (
             f"{record.name} ({record.factory}, chain {record.chain_id}) has no "
@@ -237,7 +252,7 @@ class TestDeploymentOnchainVerification:
                 f"{record.name}: no known pair registered for this factory — "
                 "add one to KNOWN_PAIRS to cover it"
             )
-        rpc_url = _CHAIN_RPC[record.chain_id]
+        rpc_url = _select_rpc(record.chain_id)
         deployer, init_hash = resolve_runtime_create2_fields(
             record.chain_id,
             record.factory,
@@ -291,7 +306,7 @@ class TestRecordDeploymentGoldenCapture:
             # previous run recorded; the chain facts stay as they were.
             deployment_capture.merge_row(record.chain_id, record.factory, name_facts)
             pytest.skip(skip)
-        rpc_url = _CHAIN_RPC[record.chain_id]
+        rpc_url = _select_rpc(record.chain_id)
         deployment_capture.bind_chain(record.chain_id, rpc_url)
         code = _CAST.code(record.factory, rpc_url=rpc_url)
         row = {

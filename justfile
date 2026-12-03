@@ -628,6 +628,19 @@ test-fork: dev
     fi
     echo "✓ fork lane complete."
 
+# The Base head lane: current-state forks (pool construction, bytecode presence)
+# against the local node first, the official endpoint only as an availability
+# fallback. Pinned-block reads are excluded by construction: they belong to the
+# archive tier, and a pruned full node cannot serve them.
+# Fails closed unless a declared Base candidate answers eth_chainId with 8453.
+# On demand only: a live-RPC lane, never in `test` / pre-push / CI.
+test-base-full *args: dev
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "▶ Base head lane: -m base (declared candidates, local node first)"
+    {{ py_run }} python -m tests.probe_base_head_lane
+    {{ pytest_run }} -n0 -m base -q --no-header {{ args }}
+
 # Aave V3 deployment-to-head soak — ON DEMAND only, never in `test`,
 # pre-push, or CI (it writes an operator database and reads an archive node for
 # minutes).
