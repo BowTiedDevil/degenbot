@@ -41,6 +41,7 @@ fn python_type(kind: &ValueKind) -> String {
         BaseKind::F64 => "float",
         BaseKind::Str | BaseKind::Path | BaseKind::Enum(..) => "str",
         BaseKind::Map(..) | BaseKind::StrMap => "dict[str, str]",
+        BaseKind::StrList => "dict[str, list[str]]",
     };
     if kind.optional {
         format!("{base} | None")

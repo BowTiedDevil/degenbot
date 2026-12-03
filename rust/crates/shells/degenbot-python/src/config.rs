@@ -406,6 +406,13 @@ fn value_into_py<'py>(
             }
             table.into_any()
         }
+        Some(V::Lists(entries)) => {
+            let table = ::pyo3::types::PyDict::new(py);
+            for (key, list) in entries {
+                table.set_item(key, list)?;
+            }
+            table.into_any()
+        }
     })
 }
 

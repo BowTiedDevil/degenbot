@@ -523,6 +523,22 @@ fn render_value(value: &ConfigValue<'_>) -> String {
             out.push('}');
             out
         }
+        ConfigValue::Lists(entries) => {
+            let mut out = String::from("{");
+            for (index, (key, list)) in entries.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                let rendered = list
+                    .iter()
+                    .map(|entry| json_string(entry))
+                    .collect::<Vec<String>>()
+                    .join(", ");
+                let _ = write!(out, "{}: [{}]", json_string(key), rendered);
+            }
+            out.push('}');
+            out
+        }
     }
 }
 

@@ -441,3 +441,67 @@ fn the_scope_wrappers_select_the_transport() {
         "the subscription wrapper refuses the request-only transport"
     );
 }
+
+#[test]
+fn an_ordered_list_serves_the_first_entry_that_can_hold_the_scope() {
+    let load = loaded(
+        "list-scope",
+        "[nodes.endpoints]\n1 = [\"https://a.example/rpc\", \"ws://b.example/rpc\"]\n",
+        &[],
+    );
+    let none = NodeOverrides::default();
+
+    let request = match resolve_node_request_uri(&load, 1, &none) {
+        Ok(resolved) => resolved,
+        Err(error) => unreachable!("the list leads with a request-capable entry: {error}"),
+    };
+    assert_eq!(request.value, "https://a.example/rpc");
+    assert_eq!(request.source, Source::File);
+
+    let subscription = match resolve_node_subscription_uri(&load, 1, &none) {
+        Ok(resolved) => resolved,
+        Err(error) => unreachable!("the list carries a ws entry: {error}"),
+    };
+    assert_eq!(
+        subscription.value, "ws://b.example/rpc",
+        "a subscription skips the HTTP entry rather than degrading to polling"
+    );
+}
+
+#[test]
+fn an_env_list_replaces_the_file_list_wholesale() {
+    let load = loaded(
+        "list-env-replace",
+        "[nodes.endpoints]\n1 = [\"https://file.example/rpc\"]\n",
+        &[("DEGENBOT_RPC_CHAINID_1", "ws://env.example/rpc")],
+    );
+    let none = NodeOverrides::default();
+    let resolved = match resolve_node_request_uri(&load, 1, &none) {
+        Ok(resolved) => resolved,
+        Err(error) => unreachable!("the env list supplies a request endpoint: {error}"),
+    };
+    assert_eq!(resolved.value, "ws://env.example/rpc");
+    assert_eq!(
+        resolved.source,
+        Source::Env,
+        "the env list replaces the file list; it never merges with it"
+    );
+}
+
+#[test]
+fn a_list_with_no_subscription_entry_refuses_by_name() {
+    let load = loaded(
+        "list-http-only",
+        "[nodes.endpoints]\n1 = [\"https://only.example/rpc\"]\n",
+        &[],
+    );
+    let none = NodeOverrides::default();
+    let message = resolve_node_subscription_uri(&load, 1, &none)
+        .err()
+        .map(|error| format!("{error}"))
+        .unwrap_or_default();
+    assert!(
+        message.contains("nodes.endpoints[1]"),
+        "the refusal names the list: {message}"
+    );
+}

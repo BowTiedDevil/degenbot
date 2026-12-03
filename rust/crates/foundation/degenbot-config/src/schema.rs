@@ -56,6 +56,8 @@ pub enum BaseKind {
     /// element enum can type the value, so the value stays text and the key
     /// is paired with a [`KeyDecl::env_prefix`] family.
     StrMap,
+    /// An operator-keyed table of ordered entry lists (map<string, list<string>>).
+    StrList,
 }
 
 /// Who honours a declared key.
@@ -153,6 +155,7 @@ impl fmt::Display for BaseKind {
             Self::Enum(name, variants) => write!(f, "{name}({})", variants.join("|")),
             Self::Map(name) => write!(f, "map<string, {name}>"),
             Self::StrMap => f.write_str("map<string, string>"),
+            Self::StrList => f.write_str("map<string, list<string>>"),
         }
     }
 }
@@ -203,6 +206,8 @@ pub enum ConfigValue<'a> {
     Enum(std::borrow::Cow<'a, str>),
     /// An operator-keyed table in key order.
     Map(Vec<(String, String)>),
+    /// An operator-keyed table of ordered entry lists in key order.
+    Lists(Vec<(String, Vec<String>)>),
 }
 
 impl ConfigValue<'_> {
@@ -220,6 +225,11 @@ impl ConfigValue<'_> {
             Self::Map(entries) => entries
                 .iter()
                 .map(|(key, value)| format!("{key}={value}"))
+                .collect::<Vec<_>>()
+                .join(","),
+            Self::Lists(entries) => entries
+                .iter()
+                .map(|(key, list)| format!("{key}=[{}]", list.join(", ")))
                 .collect::<Vec<_>>()
                 .join(","),
         }
@@ -356,9 +366,9 @@ crate::config_schema! {
         ipc [opt strmap] = None, env_prefix = "DEGENBOT_RPC_IPC_CHAINID_", def = "(unset)",
 
             doc = "Per-chain local IPC endpoint per chain id (a node running beside the bot, reachable over a Unix socket or a Windows named pipe), same table and family shape as nodes.http. The env layer is the name family DEGENBOT_RPC_IPC_CHAINID_<chain_id>. Every value must be an `ipc://` URL or an absolute socket path (a leading `/` on Unix, or a Windows named pipe under the `\\\\.\\pipe\\` namespace, e.g. `ipc://\\\\.\\pipe\\node.ipc`). A relative or `~/` path is refused: it resolves against the process working directory, not the config file's directory, and `~` is never expanded here. An IPC entry can serve requests and subscriptions alike.";
-        endpoints [opt strmap] = None, env_prefix = "DEGENBOT_RPC_CHAINID_", def = "(unset)",
+        endpoints [opt strlist] = None, env_prefix = "DEGENBOT_RPC_CHAINID_", def = "(unset)",
 
-            doc = "Per-chain ORDERED endpoint list per chain id, written as a comma-separated string: [nodes] endpoints = { 1 = \"ipc:///run/node.ipc,https://backup.example/rpc\", 8453 = \"http://192.168.1.112:8544,https://mainnet.base.org\" }. Order IS the priority, and each entry's own scheme names its transport, so one list can put a local socket ahead of a websocket ahead of an HTTP endpoint. The env layer is the name family DEGENBOT_RPC_CHAINID_<chain_id>, and an env list replaces the file list for that chain wholesale. A chain that declares both a list and any nodes.http/ws/ipc entry is refused: two spellings for one chain leave no precedence between them.";
+            doc = "Per-chain ORDERED endpoint list per chain id, written as a TOML array of endpoint strings: [nodes.endpoints] 1 = [\"ipc:///run/node.ipc\", \"https://backup.example/rpc\"] and 8453 = [\"http://192.168.1.112:8544\", \"https://mainnet.base.org\"]. Order IS the priority, and each entry's own scheme names its transport, so one list can put a local socket ahead of a websocket ahead of an HTTP endpoint. The env layer is the name family DEGENBOT_RPC_CHAINID_<chain_id>, whose value is that chain's comma-separated list; an env list replaces the file list for that chain wholesale, never merging into it. A chain that declares both a list and any nodes.http/ws/ipc entry is refused: two spellings for one chain leave no precedence between them.";
 
         rate_limit_rps [opt usize] = None, env = "DEGENBOT_RPC_RATE_LIMIT_RPS", def = "(unset)",
 
@@ -1175,16 +1185,16 @@ fn entry_refusal(key: &str, transport: NodeTransport, chain: &str, value: &str) 
 /// transport-table entry — the two spellings would leave no precedence between
 /// them.
 fn validate_endpoint_lists(
-    lists: Option<&std::collections::BTreeMap<String, String>>,
+    lists: Option<&std::collections::BTreeMap<String, Vec<String>>>,
     tables: &[(&str, Option<&std::collections::BTreeMap<String, String>>)],
     problems: &mut Vec<String>,
 ) {
     let Some(lists) = lists else {
         return;
     };
-    for (chain, raw) in lists {
+    for (chain, entries) in lists {
         let name = format!("nodes.endpoints[{chain}]");
-        if let Err(error) = crate::resolvers::parse_endpoint_list(&name, raw) {
+        if let Err(error) = crate::resolvers::parse_endpoint_entries(&name, entries) {
             problems.extend(error.problems);
         }
         for (table, entries) in tables {
@@ -1474,13 +1484,19 @@ mod tests {
         let mut config = BotConfig::default();
         config.nodes.endpoints = Some(std::collections::BTreeMap::from([(
             "8453".to_string(),
-            "ipc:///run/node.ipc,https://mainnet.base.org".to_string(),
+            vec![
+                "ipc:///run/node.ipc".to_string(),
+                "https://mainnet.base.org".to_string(),
+            ],
         )]));
         assert!(config.validate().is_ok());
 
         config.nodes.endpoints = Some(std::collections::BTreeMap::from([(
             "8453".to_string(),
-            "https://ok.example,ftp://nope.example".to_string(),
+            vec![
+                "https://ok.example".to_string(),
+                "ftp://nope.example".to_string(),
+            ],
         )]));
         let problems = config
             .validate()
@@ -1495,7 +1511,7 @@ mod tests {
         let mut config = BotConfig::default();
         config.nodes.endpoints = Some(std::collections::BTreeMap::from([(
             "1".to_string(),
-            "http://a.example".to_string(),
+            vec!["http://a.example".to_string()],
         )]));
         config.nodes.http = Some(std::collections::BTreeMap::from([(
             "1".to_string(),

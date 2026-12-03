@@ -676,6 +676,10 @@ impl LoadState {
     /// the file supplied for that chain, so a family export overrides exactly
     /// the chain it names and leaves the rest of the table alone.
     fn apply_env_family(&mut self, env: &dyn EnvVars, key: &'static KeyDecl, prefix: &str) {
+        if matches!(key.kind.base, crate::schema::BaseKind::StrList) {
+            self.apply_env_list_family(env, key, prefix);
+            return;
+        }
         let mut merged: BTreeMap<String, String> = self
             .file_raw
             .get(key.env)
@@ -710,6 +714,67 @@ impl LoadState {
             return;
         }
         let raw = render_string_map(&merged);
+        if let Err(problem) = self.config.assign(key.section, key.field, &raw) {
+            self.problems.push(problem);
+            return;
+        }
+        self.provenance.insert(key.env, Source::Env);
+        let entries = self.entry_provenance.entry(key.env).or_default();
+        for chain in supplied {
+            entries.insert(chain, Source::Env);
+        }
+    }
+
+    /// The env layer of a list-shaped family: one name per chain, whose value
+    /// is that chain's comma-separated list. The export REPLACES the chain's
+    /// file list wholesale rather than merging into it — two layers' entries
+    /// interleaved by no stated rule is exactly the ambiguity this key exists
+    /// to remove.
+    fn apply_env_list_family(&mut self, env: &dyn EnvVars, key: &'static KeyDecl, prefix: &str) {
+        let mut merged: BTreeMap<String, Vec<String>> = self
+            .file_raw
+            .get(key.env)
+            .and_then(|raw| crate::parse_string_list_map(raw).ok())
+            .unwrap_or_default();
+        let mut supplied: Vec<String> = Vec::new();
+        for name in env.names_with_prefix(prefix) {
+            let Some(chain) = name.strip_prefix(prefix) else {
+                continue;
+            };
+            if chain.parse::<u64>().is_err() {
+                self.problems.push(format!(
+                    "{name} is not a {prefix}<chain_id> name: the suffix after the \
+                     prefix is the decimal chain id the entry is for \u{2014} expected \
+                     {prefix}<chain_id> (e.g. {prefix}1)"
+                ));
+                continue;
+            }
+            let raw_value = env.get(&name);
+            let Some(value) = crate::resolvers::non_empty(raw_value.as_deref()) else {
+                continue;
+            };
+            let entries: Vec<String> = value
+                .split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(str::to_string)
+                .collect();
+            merged.insert(chain.to_string(), entries);
+            supplied.push(chain.to_string());
+        }
+        if supplied.is_empty() {
+            return;
+        }
+        let raw = merged
+            .iter()
+            .flat_map(|(chain, entries)| {
+                entries
+                    .iter()
+                    .map(move |entry| format!("{chain}={entry}"))
+                    .collect::<Vec<String>>()
+            })
+            .collect::<Vec<String>>()
+            .join(",");
         if let Err(problem) = self.config.assign(key.section, key.field, &raw) {
             self.problems.push(problem);
             return;
@@ -782,7 +847,9 @@ fn resolve_key(name: &str) -> Option<&'static crate::schema::KeyDecl> {
 fn is_map_kind(key: &crate::schema::KeyDecl) -> bool {
     matches!(
         key.kind.base,
-        crate::schema::BaseKind::Map(_) | crate::schema::BaseKind::StrMap
+        crate::schema::BaseKind::Map(_)
+            | crate::schema::BaseKind::StrMap
+            | crate::schema::BaseKind::StrList
     )
 }
 
@@ -802,6 +869,9 @@ fn render_string_map(table: &BTreeMap<String, String>) -> String {
 /// `key=value` form), so a malformed raw is not reported twice: the layer's own
 /// assign reports it.
 fn entry_names(raw: &str) -> Vec<String> {
+    if let Ok(table) = crate::parse_string_list_map(raw) {
+        return table.into_keys().collect();
+    }
     crate::parse_string_map(raw).map_or_else(|_| Vec::new(), |table| table.into_keys().collect())
 }
 
@@ -816,6 +886,39 @@ fn map_value_to_raw(
     let toml::Value::Table(t) = value else {
         return toml_value_to_raw(value, key.toml_path, path, problems);
     };
+    if matches!(key.kind.base, crate::schema::BaseKind::StrList) {
+        let mut parts: Vec<String> = Vec::new();
+        let mut bad = false;
+        for (k, v) in t {
+            let Some(entries) = v.as_array() else {
+                problems.push(format!(
+                    "--config {}: {}.{k} must be {}",
+                    path.display(),
+                    key.toml_path,
+                    map_entry_expectation(key.kind.base)
+                ));
+                bad = true;
+                continue;
+            };
+            for entry in entries {
+                let Some(text) = entry.as_str() else {
+                    problems.push(format!(
+                        "--config {}: {}.{k} must be {}",
+                        path.display(),
+                        key.toml_path,
+                        map_entry_expectation(key.kind.base)
+                    ));
+                    bad = true;
+                    break;
+                };
+                parts.push(format!("{k}={text}"));
+            }
+        }
+        if bad {
+            return None;
+        }
+        return Some(parts.join(","));
+    }
     let mut table: BTreeMap<String, String> = BTreeMap::new();
     let mut bad = false;
     for (k, v) in t {
@@ -843,6 +946,7 @@ fn map_value_to_raw(
 fn map_entry_expectation(base: crate::schema::BaseKind) -> &'static str {
     match base {
         crate::schema::BaseKind::Map(_) => "a string level",
+        crate::schema::BaseKind::StrList => "an array of endpoint strings",
         _ => "a string",
     }
 }

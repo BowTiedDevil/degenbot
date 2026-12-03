@@ -733,6 +733,13 @@ macro_rules! cfg_value {
                 .collect(),
         )
     };
+    (strlist, $v:expr) => {
+        $crate::schema::ConfigValue::Lists(
+            $v.iter()
+                .map(|(key, entries)| (key.clone(), entries.clone()))
+                .collect(),
+        )
+    };
 }
 
 /// Read one declared field as an `Option` of the value its kind names: a
@@ -782,6 +789,8 @@ macro_rules! cfg_ty {
     (map $e:ident) => { ::std::collections::BTreeMap<::std::string::String, $e> };
     (strmap) => { ::std::collections::BTreeMap<::std::string::String, ::std::string::String> };
     (opt strmap) => { Option<::std::collections::BTreeMap<::std::string::String, ::std::string::String>> };
+    (strlist) => { ::std::collections::BTreeMap<::std::string::String, ::std::vec::Vec<::std::string::String>> };
+    (opt strlist) => { Option<::std::collections::BTreeMap<::std::string::String, ::std::vec::Vec<::std::string::String>>> };
     (enum $e:ident $( $v:ident $( = $alias:literal )? )+) => { $e };
 }
 
@@ -894,6 +903,12 @@ macro_rules! cfg_kind {
     (strmap) => {
         $crate::schema::ValueKind { base: $crate::schema::BaseKind::StrMap, optional: false }
     };
+    (opt strlist) => {
+        $crate::schema::ValueKind { base: $crate::schema::BaseKind::StrList, optional: true }
+    };
+    (strlist) => {
+        $crate::schema::ValueKind { base: $crate::schema::BaseKind::StrList, optional: false }
+    };
     (opt $b:ident) => {
         $crate::schema::ValueKind { base: $crate::cfg_base!($b), optional: true }
     };
@@ -943,6 +958,9 @@ macro_rules! cfg_parse_single {
     };
     (strmap, $raw:expr) => {
         $crate::parse_string_map($raw)
+    };
+    (strlist, $raw:expr) => {
+        $crate::parse_string_list_map($raw)
     };
     (opt $b:tt, $raw:expr) => {
         $crate::cfg_parse_single!($b, $raw).map(Some)

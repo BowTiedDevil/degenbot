@@ -82,6 +82,13 @@ pub const RPC_WS_ENV_PREFIX: &str = "DEGENBOT_RPC_WS_CHAINID_";
 /// chain id. The local-socket twin of [`RPC_HTTP_ENV_PREFIX`].
 pub const RPC_IPC_ENV_PREFIX: &str = "DEGENBOT_RPC_IPC_CHAINID_";
 
+/// Prefix of the per-chain ordered endpoint-list env name; the suffix is the
+/// numeric chain id. One list per chain replaces the transport-split families
+/// as the priority mechanism: each entry's scheme names its transport, so a
+/// list can interleave a socket, a websocket and an HTTP endpoint in the
+/// operator's stated order.
+pub const RPC_ENV_PREFIX: &str = "DEGENBOT_RPC_CHAINID_";
+
 /// The env variable read for `~` expansion in the database-path default.
 const HOME_ENV: &str = "HOME";
 
@@ -133,11 +140,26 @@ pub fn node_ipc_env_name(chain_id: u64) -> String {
 /// the operator believes a second choice is in effect where the first already
 /// wins.
 pub fn parse_endpoint_list(name: &str, raw: &str) -> Result<Vec<String>, ConfigError> {
-    let entries: Vec<&str> = raw
+    let entries: Vec<String> = raw
         .split(',')
         .map(str::trim)
         .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
         .collect();
+    parse_endpoint_entries(name, &entries)
+}
+
+/// Validate one already-split ordered endpoint list, preserving its order.
+///
+/// The file layer hands entries in as a TOML array and the env layer as a
+/// comma split; both arrive here, so the naming-by-position refusal has one
+/// home.
+///
+/// # Errors
+///
+/// Refuses an empty list, an entry no transport can serve, and a repeated
+/// entry (see [`parse_endpoint_list`] for why a repeat is a mistake).
+pub fn parse_endpoint_entries(name: &str, entries: &[String]) -> Result<Vec<String>, ConfigError> {
     if entries.is_empty() {
         return Err(ConfigError::of(vec![format!(
             "{name} declares no endpoint"
@@ -145,7 +167,7 @@ pub fn parse_endpoint_list(name: &str, raw: &str) -> Result<Vec<String>, ConfigE
     }
 
     let mut problems: Vec<String> = Vec::new();
-    let mut accepted: Vec<&str> = Vec::with_capacity(entries.len());
+    let mut accepted: Vec<String> = Vec::with_capacity(entries.len());
     for (position, entry) in entries.iter().enumerate() {
         if NodeTransport::classify(entry).is_none() {
             problems.push(format!(
@@ -154,18 +176,18 @@ pub fn parse_endpoint_list(name: &str, raw: &str) -> Result<Vec<String>, ConfigE
             ));
             continue;
         }
-        if accepted.contains(entry) {
+        if accepted.iter().any(|seen| seen == entry) {
             problems.push(format!(
                 "{name} entry {} repeats {entry:?}: order is the priority, so a repeated endpoint is a mistake",
                 position + 1
             ));
             continue;
         }
-        accepted.push(entry);
+        accepted.push(entry.clone());
     }
 
     if problems.is_empty() {
-        Ok(accepted.into_iter().map(str::to_string).collect())
+        Ok(accepted)
     } else {
         Err(ConfigError::of(problems))
     }
@@ -583,6 +605,35 @@ pub fn resolve_node_uri(
     overrides: &NodeOverrides,
 ) -> Result<Resolved<String>, ConfigError> {
     let chain = chain_id.to_string();
+    for transport in scope.transports() {
+        if let Some(value) = non_empty(overrides.get(*transport)) {
+            return Ok(Resolved::new(value.to_string(), Source::Cli));
+        }
+    }
+    if let Some(entries) = cfg
+        .config
+        .nodes
+        .endpoints
+        .as_ref()
+        .and_then(|tables| tables.get(&chain))
+    {
+        let name = format!("nodes.endpoints[{chain}]");
+        let entries = parse_endpoint_entries(&name, entries)?;
+        let source = cfg
+            .entry_source_of(RPC_ENV_PREFIX, &chain)
+            .unwrap_or(Source::File);
+        for entry in entries {
+            let Some(transport) = NodeTransport::classify(&entry) else {
+                continue;
+            };
+            if scope.transports().contains(&transport) {
+                return Ok(Resolved::new(entry, source));
+            }
+        }
+        return Err(ConfigError::of(vec![format!(
+            "{name} declares no endpoint a {scope} consumer can use: {scope} accepts ipc and ws,              never http, because an HTTP endpoint cannot carry a feed"
+        )]));
+    }
     let mut from_file: Option<Resolved<String>> = None;
     for transport in scope.transports() {
         let Some(candidate) = transport_candidate(cfg, *transport, &chain, overrides) else {

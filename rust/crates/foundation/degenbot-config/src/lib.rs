@@ -184,6 +184,49 @@ pub fn parse_string_map(raw: &str) -> Result<std::collections::BTreeMap<String, 
     Ok(out)
 }
 
+/// Parse an operator-keyed table of ORDERED entry lists: the same
+/// comma-separated key=value stream as `parse_string_map`, with a repeated key
+/// collecting its values in the order they appear.
+///
+/// 1=https://a.example/rpc,1=ws://b.example/rpc,8453=https://c.example/rpc is
+/// chain 1's two-entry list in that order, then chain 8453's one entry. The
+/// repetition is the encoding, not an accident: a list needs a separator that
+/// cannot collide with a URL or a socket path, and a repeated key has no
+/// second meaning here.
+///
+/// # Errors
+///
+/// Returns a description for an entry with no =, for an empty key side, or for
+/// an empty entry inside a non-empty stream - the same refusals
+/// `parse_string_map` makes, for the same reason.
+pub fn parse_string_list_map(
+    raw: &str,
+) -> Result<std::collections::BTreeMap<String, Vec<String>>, String> {
+    let mut out: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    if raw.trim().is_empty() {
+        return Ok(out);
+    }
+    for part in raw.split(',') {
+        let part = part.trim();
+        let Some((key, value)) = part.split_once('=') else {
+            return Err(format!(
+                "invalid table entry {part:?} (expected key=value, comma-separated)"
+            ));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(format!(
+                "invalid table entry {part:?} (the key side is empty; expected key=value)"
+            ));
+        }
+        out.entry(key.to_string())
+            .or_default()
+            .push(value.trim().to_string());
+    }
+    Ok(out)
+}
+
 /// Parse a boolean flag value using the bot-wide truthy/falsey word lists.
 ///
 /// Truthy: `1`, `true`, `yes`, `on`, `y`. Falsey: `0`, `false`, `off`, `no`,
