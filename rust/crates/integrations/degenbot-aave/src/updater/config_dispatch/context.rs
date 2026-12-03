@@ -314,13 +314,28 @@ impl<'span> ChunkContext<'span> {
     /// every configuration, revision, metadata and discount read of this
     /// transaction inherits.
     ///
+    /// The anchor is also where the chunk's span is enforced: a transaction
+    /// whose block the chunk does not cover would dispatch reads and persist
+    /// state for another chunk's position, so the read position itself is
+    /// refused. Every build refuses it; there is no debug-only spelling.
+    ///
     /// # Errors
     ///
     /// `ConfigDispatchError::DecodeShape` when a dispatch read arrives before any
-    /// transaction scope was entered.
+    /// transaction scope was entered, and
+    /// [`ConfigDispatchError::OutsideChunkSpan`] when the transaction's block
+    /// lies outside the chunk span.
     pub(super) fn anchor(&self) -> Result<ChainAnchor, ConfigDispatchError> {
         let tx = self.tx()?;
-        Ok(*tx.anchor())
+        let anchor = *tx.anchor();
+        if !self.span.contains(anchor.number()) {
+            return Err(ConfigDispatchError::OutsideChunkSpan {
+                block_number: anchor.number(),
+                chunk_start: self.span.chunk_start,
+                chunk_end: self.span.chunk_end,
+            });
+        }
+        Ok(anchor)
     }
 
     /// The hash-pinned read view of one exact block.
@@ -612,23 +627,23 @@ impl<'span> ChunkContext<'span> {
         )
     }
 
-    /// Read `sig` on `target` at `block_number` through the memo — the one seam
-    /// every revision read in the dispatch goes through, so the memo's block
-    /// lane is applied at exactly the reads that need it.
+    /// Read `sig` on `target` at the transaction's own anchor through the memo —
+    /// the one seam every revision read in the dispatch goes through, so the
+    /// memo's block lane is applied at exactly the reads that need it. The read
+    /// position is [`Self::anchor`]'s, which refuses a block the chunk span does
+    /// not cover.
     ///
     /// # Errors
     ///
-    /// Propagates the underlying `eth_call` failure on a memo miss.
+    /// Propagates the underlying `eth_call` failure on a memo miss, and
+    /// [`ConfigDispatchError::OutsideChunkSpan`] when the transaction's block is
+    /// outside the chunk span.
     pub(super) async fn read_revision(
         &mut self,
         target: &Address,
         sig: &str,
     ) -> Result<U256, ConfigDispatchError> {
         let anchor = self.anchor()?;
-        debug_assert!(
-            self.span.contains(anchor.number()),
-            "chunk-dispatch revision read at a block outside the chunk span"
-        );
         let reads = BlockReads::at(&self.provider, anchor);
         self.memo.read(&reads, target, sig).await
     }

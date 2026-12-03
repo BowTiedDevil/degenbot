@@ -77,8 +77,10 @@ pub enum OperationType {
     MintToTreasury,
     /// stkAAVE (GHO discount-token) transfer.
     StkAaveTransfer,
-    /// Only `DeficitCreated` falls here — placeholder awaiting liquidation
-    /// matching downstream: a `DEFICIT_CREATED` event is always UNKNOWN.
+    /// Only `DeficitCreated` falls here: the post-loop classification's
+    /// terminal answer, not a state awaiting a later match. A
+    /// `DEFICIT_CREATED` event is always `Unknown`, and an `Unknown` operation
+    /// is always a `DeficitCreated` event.
     Unknown,
 }
 

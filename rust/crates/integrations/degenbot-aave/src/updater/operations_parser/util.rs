@@ -91,10 +91,6 @@ pub fn amounts_match_with_tolerance(calculated: U256, expected: U256, tolerance:
     }
 }
 
-/// Bare-bytes comparison helper — repeated in a handful of test expressions.
-fn _amounts_match_eq(a: U256, b: U256) -> bool {
-    a == b
-}
 /// Whether two transfer-report types describe the same balance movement: the
 /// index-less ERC20 report of an aToken/vToken transfer and the index-bearing
 /// `BalanceTransfer` report of the same movement.

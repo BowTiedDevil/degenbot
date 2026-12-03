@@ -169,6 +169,19 @@ pub enum ConfigDispatchError {
     /// position, so a miss is a refusal (ADR-105 D4).
     #[error("{0}")]
     IncompleteSeed(#[from] crate::updater::run::seed::IncompleteChunkSeed),
+    /// A dispatch read named a block the chunk does not cover: the read would
+    /// state another chunk's position, and the revision/configuration state it
+    /// feeds would persist at the wrong one. The block and the span are part of
+    /// the refusal, in every build (ADR-105 D1, D3).
+    #[error("dispatch read at block {block_number} is outside the chunk span [{chunk_start}, {chunk_end}]")]
+    OutsideChunkSpan {
+        /// The block the read claims.
+        block_number: u64,
+        /// The chunk span's first block.
+        chunk_start: u64,
+        /// The chunk span's last block.
+        chunk_end: u64,
+    },
 }
 
 /// The 4-byte selector of a revision signature (the memo key's middle lane).
@@ -1288,27 +1301,75 @@ mod tests {
         assert!(dispatch_reserve_data_updated(&mut ctx, &ev).is_err());
     }
 
-    /// A fresh-market cold-boot can see `AssetSourceUpdated`
-    /// for a not-yet-initialized reserve (it precedes `ReserveInitialized`
-    /// within the same tx on mainnet block 16496792). The handler must SKIP
-    /// (return `Ok(None)`) rather than error — the later `ReserveInitialized`
-    /// creates the asset + its `getSourceOfAsset` RPC recovers the source.
+    /// An `AssetSourceUpdated` naming an asset this chunk never initializes is
+    /// a refusal, not a silent drop: no later `ReserveInitialized` in the chunk
+    /// can restate the source it states, so the event's only evidence is the
+    /// event itself, and the seed holds no row to position it against.
     #[test]
-    fn dispatch_asset_source_updated_missing_asset_skips_returns_none() {
+    fn dispatch_asset_source_updated_for_an_uninterned_asset_refuses() {
         let (db, _) = db_seeded();
         let conn = db.lock();
+        let asset = Address::repeat_byte(0xff);
         let ev = degenbot_decoders::aave_event_decoder::AaveV3AssetSourceUpdatedEvent {
             oracle_address: Address::repeat_byte(0x99),
-            asset: Address::repeat_byte(0xff), // no asset at this underlying.
+            asset,
             source: Address::repeat_byte(0x81),
         };
         let mut substrate = seed(&conn, &[]);
         let mut ctx = ctx_for(&mut substrate);
-        let out = dispatch_asset_source_updated(&mut ctx, &ev).unwrap();
+
+        let err = dispatch_asset_source_updated(&mut ctx, &ev)
+            .expect_err("an asset outside the seed has no position to state the source at");
+
         assert!(
-            out.is_none(),
-            "expected skip (None) for missing asset, got {out:?}"
+            matches!(err, ConfigDispatchError::IncompleteSeed(_)),
+            "the refusal is the seed's own typed miss, got {err:?}"
         );
+        let message = err.to_string();
+        assert!(message.contains("market 1"), "names the market: {message}");
+        assert!(
+            message.contains(&checksum(&asset)),
+            "names the underlying: {message}"
+        );
+    }
+
+    /// A fresh-market cold-boot sees `AssetSourceUpdated` for a reserve whose
+    /// `ReserveInitialized` is later in the same chunk (mainnet block 16496792:
+    /// `AssetSourceUpdated` at logIdx 409, `ReserveInitialized` at logIdx 413).
+    /// The seed interned that reserve, so the event states its source at its own
+    /// position against the interned asset — the chunk's evidence records the
+    /// event instead of dropping it and relying on a later read.
+    #[test]
+    fn dispatch_asset_source_updated_before_its_reserve_initialized_states_the_interned_asset() {
+        let (db, _) = db_seeded();
+        let conn = db.lock();
+        let underlying = reserve_init_tokens()[0].0;
+        let source = Address::repeat_byte(0x81);
+        let mut substrate = seed_with_reserve(&conn, &[]);
+        let interned = substrate
+            .reserve(&checksum(&underlying))
+            .expect("the fixture seed interned this reserve")
+            .asset_id;
+        let ev = degenbot_decoders::aave_event_decoder::AaveV3AssetSourceUpdatedEvent {
+            oracle_address: Address::repeat_byte(0x99),
+            asset: underlying,
+            source,
+        };
+        let mut ctx = ctx_for(&mut substrate);
+
+        let out = dispatch_asset_source_updated(&mut ctx, &ev)
+            .expect("an interned reserve positions the event at its own log");
+
+        match out {
+            Some(ConfigurationEffect::AssetSourceUpdated {
+                asset_id,
+                source_address,
+            }) => {
+                assert_eq!(asset_id, interned);
+                assert_eq!(source_address, checksum(&source));
+            }
+            other => panic!("expected Some(AssetSourceUpdated), got {other:?}"),
+        }
     }
 
     /// The existing-asset path: when the asset EXISTS, `AssetSourceUpdated`

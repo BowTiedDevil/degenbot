@@ -45,9 +45,17 @@ pub(crate) const EIP_1967_IMPLEMENTATION_SLOT: U256 = match U256::from_str_radix
 
 // ── the 8 sync config handlers (no RPC — testable with in-memory DB) ───────
 
-/// `ReserveDataUpdated` → [`ConfigurationEffect::ReserveDataUpdated`]. A missing
-/// asset lifts to a `DecodeShape` error — the orchestrator pre-seeds assets
-/// via `ReserveInitialized`.
+/// `ReserveDataUpdated` → [`ConfigurationEffect::ReserveDataUpdated`].
+///
+/// A reserve is visible here only once it exists at this read position: the
+/// chunk's seed interns the reserves its own `ReserveInitialized` events
+/// initialize (indexed, so a later event resolves them) plus every asset row
+/// the database already holds. An underlying the seed proves absent — cached as
+/// an absence for the chunk's candidate addresses — refuses with
+/// [`ConfigDispatchError::DecodeShape`]; one the seed never loaded refuses with
+/// [`ConfigDispatchError::IncompleteSeed`]. This event has no deferred shape:
+/// a rate/index update for a reserve that does not exist yet states no position
+/// the chunk could persist against.
 pub(super) fn dispatch_reserve_data_updated(
     ctx: &mut ChunkContext<'_>,
     decoded: &degenbot_decoders::aave_event_decoder::AaveV3ReserveDataUpdatedEvent,
@@ -132,30 +140,42 @@ pub(super) fn dispatch_price_oracle_updated(
     })
 }
 
-/// `AssetSourceUpdated(asset, source)` → [`ConfigurationEffect::AssetSourceUpdated`].
+/// `AssetSourceUpdated(asset, source)` → [`ConfigurationEffect::AssetSourceUpdated`],
+/// stated at the event's own position in every case.
+///
+/// A reserve's `ReserveInitialized` may be LATER in the chunk than a source
+/// update that names it (mainnet block 16496792: `AssetSourceUpdated` at logIdx
+/// 409, `ReserveInitialized` at logIdx 413), because the seed interns a
+/// reserve's asset row without indexing it — a configuration event that precedes
+/// the reserve's own initialization must observe it as absent. The row's id is
+/// nevertheless the seed's, so the event still states a positioned effect
+/// against a not-yet-visible asset: the chunk's delta stream carries the source
+/// the event named, and the interned row exists for the chunk's writer to
+/// update.
+///
+/// An asset the seed does not hold at all is a refusal, never a silent drop:
+/// nothing later in the chunk restates the source, so dropping the event would
+/// leave the chunk with no evidence it was ever emitted.
+///
+/// # Errors
+///
+/// [`ConfigDispatchError::IncompleteSeed`] when the seed holds no asset row and
+/// no reserve for the underlying — the asset row's own miss, or
+/// [`ChunkContext::reserve`]'s refusal when this chunk never initializes it.
 pub(super) fn dispatch_asset_source_updated(
     ctx: &mut ChunkContext<'_>,
     decoded: &degenbot_decoders::aave_event_decoder::AaveV3AssetSourceUpdatedEvent,
 ) -> Result<Option<ConfigurationEffect>, ConfigDispatchError> {
     let asset_str = checksum(&decoded.asset);
-    let Some(asset) = ctx
+    let visible = ctx
         .substrate_mut()
-        .lookup_asset_row("underlying", &asset_str)?
-    else {
-        // Cold-boot tolerance: on a fresh-market cold-boot, the
-        // `AssetSourceUpdated` for a not-yet-initialized reserve can precede
-        // its `ReserveInitialized` within the same tx (mainnet block
-        // 16496792: `AssetSourceUpdated` at logIdx 409, `ReserveInitialized`
-        // at logIdx 413). Skip the event — the later `ReserveInitialized`
-        // creates the asset + its `getSourceOfAsset(underlying)` RPC at
-        // `block_number` reads the on-chain current source (which this
-        // `AssetSourceUpdated` just set), recovering the `price_source`.
-        // No data loss: a later `AssetSourceUpdated` for an asset that by
-        // then exists dispatches normally (the unchanged path below).
-        return Ok(None);
+        .lookup_asset_row("underlying", &asset_str)?;
+    let asset_id = match visible {
+        Some(asset) => asset.id,
+        None => ctx.reserve(&asset_str)?.asset_id,
     };
     Ok(Some(ConfigurationEffect::AssetSourceUpdated {
-        asset_id: asset.id,
+        asset_id,
         source_address: checksum(&decoded.source),
     }))
 }

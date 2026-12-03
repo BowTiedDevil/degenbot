@@ -167,6 +167,22 @@ pub enum ParseError {
     /// complete read position, so a miss refuses (ADR-105 D4).
     #[error("{0}")]
     IncompleteSeed(#[from] crate::updater::run::seed::IncompleteChunkSeed),
+    /// A decoded event states a field the protocol cannot emit, or a debt-burn
+    /// set the `SINGLE`/`COMBINED_BURN`/`SEPARATE_BURNS` classification cannot
+    /// place (a `DebtBurn` whose ray-scale `index` is absent or zero, a burn
+    /// count above its liquidation count, a burn an earlier operation already
+    /// claimed). The event's own position names the refusal, so the parse
+    /// refuses in every build rather than leaving a later position mismatch to
+    /// stand in for it.
+    #[error("ill-formed {event} at log {log_index}: {detail}")]
+    IllFormedEvent {
+        /// The block-wide index of the log the refusal names.
+        log_index: u64,
+        /// The event kind the refusal names (`DebtBurn`, `GhoDebtBurn`).
+        event: &'static str,
+        /// What the event states that the protocol cannot have emitted.
+        detail: String,
+    },
 }
 
 // ── the entry-point types ─────────────────────────────────────────────────

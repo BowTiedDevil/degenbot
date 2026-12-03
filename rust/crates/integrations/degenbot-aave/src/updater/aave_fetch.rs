@@ -1148,8 +1148,9 @@ mod tests {
     fn sort_handles_missing_block_or_index() {
         let pool = Address::from([0x01; 20]);
         let tx = [0xaa; 32];
-        // a log with block_number=None, log_index=None sorts first (the
-        // `unwrap_or(0)` fallback). Shouldn't happen for fetched logs but
+        // a log with block_number=None, log_index=None sorts first: the sort
+        // compares the `Option` and orders by the absence itself (None first),
+        // never by a fabricated zero. Shouldn't happen for fetched logs but
         // sort must not panic.
         let mut logs: Vec<Log> = vec![
             Log {

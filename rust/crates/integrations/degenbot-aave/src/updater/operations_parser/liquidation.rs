@@ -344,13 +344,25 @@ impl<'a> TransactionOperationsParser<'a, '_> {
     ///   - **`COMBINED_BURN`** (`liquidation_count_for_asset > total_burn_count` +
     ///     `liquidation_position == 0`): all burns go to the first liquidation.
     ///
-    /// # Parity-gate note (the ray-scale `index` quirk)
+    /// # The ray-scale `index` lane
     ///
     /// The Burn event's `index` (a ray-scale u256 liquidity-index value) is
     /// deliberately NOT stored in `assigned_indices` — every membership query
     /// is against the small-int logIndex, and a u64 set can't hold ray
-    /// values. The ill-formed-event assertions (`index` present + > 0)
-    /// survive as `debug_assert!`.
+    /// values. The index's own contract is enforced here instead: a burn that
+    /// states no `index`, or a zero one, is a
+    /// [`ParseError::IllFormedEvent`] refusal, in every build. The parse is the
+    /// only check on the field, so the refusal belongs at the event's own
+    /// position rather than at the position mismatch a zero would produce
+    /// downstream.
+    ///
+    /// # Errors
+    ///
+    /// [`ParseError::IllFormedEvent`] for a burn whose `index` is absent or
+    /// zero, for a burn count above its liquidation count (the
+    /// `SEPARATE_BURNS`/`COMBINED_BURN` classification has no answer), and for
+    /// a `SEPARATE_BURNS` target an earlier operation already claimed. A
+    /// refused burn is never entered in `assigned_indices`.
     pub(super) fn collect_debt_burns<'b>(
         user: Address,
         debt_v_token_address: Option<Address>,
@@ -359,7 +371,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
         liquidation_analysis: &HashMap<(Address, Address), usize>,
         user_liquidation_count: usize,
         liquidation_position: usize,
-    ) -> Vec<&'b ScaledTokenEvent<'a>>
+    ) -> Result<Vec<&'b ScaledTokenEvent<'a>>, ParseError>
     where
         'a: 'b,
     {
@@ -377,16 +389,9 @@ impl<'a> TransactionOperationsParser<'a, '_> {
                 .collect();
             candidate_burns.sort_by_key(|e| e.log_index);
             for ev in candidate_burns {
+                require_debt_burn_index(ev)?;
                 burns.push(ev);
                 assigned_indices.insert(ev.log_index);
-                let idx = ev.index.unwrap_or(U256::ZERO);
-                debug_assert!(
-                    !idx.is_zero(),
-                    "DebtBurn index must be > 0 (parity: assert ev.index > 0)"
-                );
-                // The ray-scale `index` is deliberately not stored in
-                // `assigned_indices` (every membership query is logIndex; a
-                // u64 set can't hold ray values).
             }
         } else {
             #[expect(clippy::expect_used)] // required on the multi-liquidation path (documented)
@@ -419,46 +424,41 @@ impl<'a> TransactionOperationsParser<'a, '_> {
             // Determine pattern: COMBINED_BURN vs SEPARATE_BURNS.
             let total_burn_count = all_burns_for_asset.len();
             if is_multi_liquidation && !candidate_burns.is_empty() {
-                debug_assert!(
-                    liquidation_count_for_asset >= total_burn_count,
-                    "parity: assert liquidation_count_for_asset >= total_burn_count"
-                );
+                if liquidation_count_for_asset < total_burn_count {
+                    return Err(unplaceable_burn_set(
+                        candidate_burns[0],
+                        total_burn_count,
+                        liquidation_count_for_asset,
+                    ));
+                }
                 if liquidation_count_for_asset == total_burn_count {
                     // SEPARATE_BURNS pattern: each liquidation gets exactly one burn.
-                    debug_assert!(
-                        liquidation_position < total_burn_count,
-                        "parity: assert liquidation_position < total_burn_count"
-                    );
                     let target_burn = all_burns_for_asset[liquidation_position];
-                    debug_assert!(
-                        !assigned_indices.contains(&target_burn.log_index),
-                        "SEPARATE_BURNS target burn already assigned"
-                    );
+                    if assigned_indices.contains(&target_burn.log_index) {
+                        return Err(already_claimed_burn(target_burn, liquidation_position));
+                    }
+                    require_debt_burn_index(target_burn)?;
                     burns.push(target_burn);
                     assigned_indices.insert(target_burn.log_index);
-                    let idx = target_burn.index.unwrap_or(U256::ZERO);
-                    debug_assert!(!idx.is_zero());
                 } else if liquidation_position == 0 {
                     // COMBINED_BURN pattern: more liquidations than burns.
                     // All burns go to the first liquidation.
                     for ev in candidate_burns {
+                        require_debt_burn_index(ev)?;
                         burns.push(ev);
                         assigned_indices.insert(ev.log_index);
-                        let idx = ev.index.unwrap_or(U256::ZERO);
-                        debug_assert!(!idx.is_zero());
                     }
                 }
             } else {
                 // Single liquidation or no burns: collect all available burns.
                 for ev in candidate_burns {
+                    require_debt_burn_index(ev)?;
                     burns.push(ev);
                     assigned_indices.insert(ev.log_index);
-                    let idx = ev.index.unwrap_or(U256::ZERO);
-                    debug_assert!(!idx.is_zero());
                 }
             }
         }
-        burns
+        Ok(burns)
     }
 
     /// Collect the collateral events this liquidation owns: the semantic
@@ -617,6 +617,9 @@ impl<'a> TransactionOperationsParser<'a, '_> {
     /// event; its payload names the `LiquidationCall` anchor, the liquidation
     /// window, and the collateral scan's skip tally, so the refusal states its
     /// own cause.
+    ///
+    /// Returns [`ParseError::IllFormedEvent`] when
+    /// [`Self::collect_debt_burns`] refuses one of the transaction's debt burns.
     #[expect(clippy::too_many_lines, clippy::too_many_arguments)] // 5-nested-branch fn — intrinsic; one arg per parse coordinate
     pub(super) fn create_liquidation_operation(
         &mut self,
@@ -686,7 +689,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
             &liquidation_analysis,
             user_liquidation_count,
             liquidation_position,
-        );
+        )?;
         // Collect collateral events (burns + transfers) from the call frame that
         // emitted this liquidation's `LiquidationCall`. The receipt cannot name
         // that frame, so a parse without call evidence is refused here rather
@@ -796,5 +799,63 @@ impl<'a> TransactionOperationsParser<'a, '_> {
             debt_to_cover: Some(debt_to_cover),
             validation_errors: Vec::new(),
         })
+    }
+}
+
+/// The event kind a debt-burn refusal names.
+fn debt_burn_kind(ev: &ScaledTokenEvent<'_>) -> &'static str {
+    match ev.event_type {
+        ScaledTokenEventType::GhoDebtBurn => "GhoDebtBurn",
+        _ => "DebtBurn",
+    }
+}
+
+/// More debt burns than liquidations for one user and one debt asset: the
+/// `SEPARATE_BURNS`/`COMBINED_BURN` classification has no answer, and the burns
+/// past the liquidation count would be attributed to no liquidation.
+fn unplaceable_burn_set(
+    burn: &ScaledTokenEvent<'_>,
+    burns: usize,
+    liquidations: usize,
+) -> ParseError {
+    ParseError::IllFormedEvent {
+        log_index: burn.log_index,
+        event: debt_burn_kind(burn),
+        detail: format!(
+            "{burns} debt burns for {liquidations} liquidations of one user and one debt asset: \
+             the SEPARATE_BURNS/COMBINED_BURN classification has no answer, and the burns past \
+             the liquidation count would be collected for no liquidation"
+        ),
+    }
+}
+
+/// A `SEPARATE_BURNS` target an earlier operation already claimed: the
+/// burn/liquidation pairing would attribute one log to two operations.
+fn already_claimed_burn(burn: &ScaledTokenEvent<'_>, position: usize) -> ParseError {
+    ParseError::IllFormedEvent {
+        log_index: burn.log_index,
+        event: debt_burn_kind(burn),
+        detail: format!(
+            "the SEPARATE_BURNS target of liquidation {position} is already claimed: the \
+             burn/liquidation pairing would attribute one log to two operations"
+        ),
+    }
+}
+
+/// A debt burn states the ray-scale index it was emitted at; the protocol never
+/// emits one without it, and zero is no index. The field feeds the position math
+/// downstream, where a zero would surface as a position mismatch long after this
+/// event, so the refusal is here, in every build.
+fn require_debt_burn_index(ev: &ScaledTokenEvent<'_>) -> Result<(), ParseError> {
+    match ev.index {
+        Some(index) if !index.is_zero() => Ok(()),
+        stated => Err(ParseError::IllFormedEvent {
+            log_index: ev.log_index,
+            event: debt_burn_kind(ev),
+            detail: format!(
+                "index is {}, and a debt burn always states the ray-scale index it was emitted at",
+                stated.map_or_else(|| "absent".to_string(), |index| index.to_string())
+            ),
+        }),
     }
 }

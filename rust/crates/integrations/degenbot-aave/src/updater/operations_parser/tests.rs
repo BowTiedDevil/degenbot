@@ -1211,7 +1211,8 @@ fn collect_debt_burns_single_user_one_burn() {
         &analysis,
         1,
         0,
-    );
+    )
+    .expect("a positive-index DebtBurn parses");
     assert_eq!(burns.len(), 1);
     assert_eq!(burns[0].log_index, 10);
     assert!(assigned.contains(&10));
@@ -1257,7 +1258,8 @@ fn collect_debt_burns_combined_burn_pattern() {
         &analysis,
         2,
         0,
-    );
+    )
+    .expect("the combined burn parses");
     assert_eq!(
         burns0.len(),
         1,
@@ -1273,7 +1275,8 @@ fn collect_debt_burns_combined_burn_pattern() {
         &analysis,
         2,
         1,
-    );
+    )
+    .expect("the second liquidation's pass parses");
     assert!(
         burns1.is_empty(),
         "second liquidation gets no burn (already taken)"
@@ -1318,7 +1321,8 @@ fn collect_debt_burns_separate_burns_pattern() {
         &analysis,
         2,
         0,
-    );
+    )
+    .expect("the first separate burn parses");
     assert_eq!(burns0.len(), 1);
     assert_eq!(burns0[0].log_index, 10);
     // Position 1 → second burn (log_index 20).
@@ -1330,9 +1334,107 @@ fn collect_debt_burns_separate_burns_pattern() {
         &analysis,
         2,
         1,
-    );
+    )
+    .expect("the second separate burn parses");
     assert_eq!(burns1.len(), 1);
     assert_eq!(burns1[0].log_index, 20);
+}
+
+/// A `DebtBurn` whose ray-scale `index` is zero refuses at the parse, in
+/// every build: the index is the event's own statement and the parse is its only
+/// check, so a zero must never survive into a later position mismatch. The
+/// refusal leaves the claim set untouched — a refused burn is never claimed.
+#[test]
+fn collect_debt_burns_refuses_a_zero_index_debt_burn() {
+    let user = Address::from([0xA0; 20]);
+    let v_token = Address::from([0xB0; 20]);
+    let burn = scaled_event(
+        10,
+        ScaledTokenEventType::DebtBurn,
+        user,
+        v_token,
+        U256::from(1_000),
+        Some(U256::ZERO),
+    );
+    let events = vec![burn];
+    let mut assigned = HashSet::new();
+    let analysis = HashMap::new();
+
+    let err = TransactionOperationsParser::collect_debt_burns(
+        user,
+        Some(v_token),
+        &events,
+        &mut assigned,
+        &analysis,
+        1,
+        0,
+    )
+    .expect_err("a zero-index DebtBurn is a typed refusal, never a parsed burn");
+
+    match err {
+        ParseError::IllFormedEvent {
+            log_index,
+            event,
+            detail,
+        } => {
+            assert_eq!(log_index, 10, "the refusal names the event's own log");
+            assert_eq!(event, "DebtBurn");
+            assert!(detail.contains("index"), "states the field: {detail}");
+        }
+        other => panic!("expected the typed event refusal, got {other:?}"),
+    }
+    assert!(
+        assigned.is_empty(),
+        "a refused burn is never entered in the claim set"
+    );
+}
+
+/// The `SEPARATE_BURNS` branch carries its own assignment; a zero index there
+/// is the same typed refusal, and the refusal precedes the claim.
+#[test]
+fn collect_debt_burns_separate_burns_refuses_a_zero_index_burn() {
+    let user = Address::from([0xA0; 20]);
+    let v_token = Address::from([0xB0; 20]);
+    let first = scaled_event(
+        10,
+        ScaledTokenEventType::DebtBurn,
+        user,
+        v_token,
+        U256::from(1000),
+        Some(U256::from(1_000_000_000u64)),
+    );
+    let second = scaled_event(
+        20,
+        ScaledTokenEventType::DebtBurn,
+        user,
+        v_token,
+        U256::from(2000),
+        Some(U256::ZERO),
+    );
+    let events = vec![first, second];
+    let mut assigned = HashSet::new();
+    let mut analysis = HashMap::new();
+    analysis.insert((user, v_token), 2usize);
+
+    let err = TransactionOperationsParser::collect_debt_burns(
+        user,
+        Some(v_token),
+        &events,
+        &mut assigned,
+        &analysis,
+        2,
+        1,
+    )
+    .expect_err("the second liquidation's burn states no index");
+
+    assert!(
+        matches!(err, ParseError::IllFormedEvent { log_index: 20, .. }),
+        "got {err:?}"
+    );
+    assert!(
+        !assigned.contains(&20),
+        "the refused burn is never entered in the claim set"
+    );
 }
 
 /// `analyze_user_liquidation_count`: counts `LiquidationCall` events per
