@@ -95,8 +95,8 @@ use crate::arb_engine::EngineStages;
 use crate::bot_core::construction_io::ConstructionIo;
 use crate::bot_core::registration_ledger::{
     BuildRefusal, HopSignature, OutcomeLabel, PathAdmission, PathDenial, PolicyVerdict,
-    PreBuildIdentity, RefusalKind, RegistrationLedger, RegistrationLedgerHandle,
-    RegistrationOutcome, RegistrationUnitOutcome, UnregistrableRecord,
+    PreBuildIdentity, RefusalKind, RegistrationLedgerHandle, RegistrationOutcome,
+    RegistrationUnitOutcome, UnregistrableRecord,
 };
 use crate::bot_core::VerifyLifecycle;
 use crate::bot_core::{
@@ -525,7 +525,7 @@ impl RegistrationAdmission {
             // build refusal, exactly as the Python facade's head read does
             // inside its per-hop try.
             Err(err) => {
-                let refusal = RegistrationLedger::classify_build_refusal(
+                let refusal = BuildRefusal::classify(
                     &BuildFailure::Rpc(format!("chain head read: {err}")),
                     PoolKind::V2,
                     Some(format!("chain head read: {err}")),
@@ -1394,7 +1394,7 @@ pub(crate) fn classify_construction_refusal(
             }
         },
     };
-    HopRefusal::Skip(RegistrationLedger::classify_build_refusal(
+    HopRefusal::Skip(BuildRefusal::classify(
         &failure,
         hop.kind(),
         Some(format!("{failure:?}")),

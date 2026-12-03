@@ -1001,7 +1001,7 @@ mod tests {
     #[test]
     fn the_dynamic_fee_sentinel_registers_and_the_retained_vocabulary_classifies() {
         use crate::bot_core::registration_ledger::{
-            OutcomeLabel, PipelineReport, RegistrationLedger, RegistrationOutcome,
+            BuildRefusal, OutcomeLabel, PipelineReport, RegistrationOutcome,
             RegistrationUnitOutcome,
         };
 
@@ -1020,11 +1020,8 @@ mod tests {
         // on the registration path any more, but the boundary mapping (the PyO3
         // exception + the ledger census) still answers.
         let failure = BuildFailure::DynamicFee;
-        let refusal = RegistrationLedger::classify_build_refusal(
-            &failure,
-            degenbot_pathfinding::graph::PoolKind::V4,
-            None,
-        );
+        let refusal =
+            BuildRefusal::classify(&failure, degenbot_pathfinding::graph::PoolKind::V4, None);
         assert_eq!(refusal.outcome, RegistrationOutcome::V4DynamicFeeRejected);
         assert!(refusal.stable, "an immutable pool fact is stable");
         assert!(
@@ -1044,7 +1041,7 @@ mod tests {
 
         // The encoder-limit arm is untouched: a static high fee still folds as
         // a COUNTED build skip under its own tag.
-        let high = RegistrationLedger::classify_build_refusal(
+        let high = BuildRefusal::classify(
             &BuildFailure::HighFee,
             degenbot_pathfinding::graph::PoolKind::V4,
             None,

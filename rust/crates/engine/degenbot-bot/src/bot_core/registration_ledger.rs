@@ -975,6 +975,62 @@ pub struct BuildRefusal {
     pub detail: Option<String>,
 }
 
+impl BuildRefusal {
+    /// Classify a hop-build failure by TYPE, never by message or class name.
+    ///
+    /// A stable refusal is a pool fact and memoizes; a transient one stays
+    /// retryable. The V4 admission classes (a hooked pool, the dynamic-fee
+    /// sentinel) carry their own counters and do not add to the generic skip
+    /// count; every other class is an ordinary counted build skip under its
+    /// pool kind's tag.
+    #[must_use]
+    pub(crate) fn classify(
+        failure: &BuildFailure,
+        pool_kind: PoolKind,
+        detail: Option<String>,
+    ) -> Self {
+        match failure {
+            BuildFailure::HookedPool => Self {
+                outcome: RegistrationOutcome::V4HookRejected,
+                stable: true,
+                counts_as_skip: false,
+                detail,
+            },
+            BuildFailure::DynamicFee => Self {
+                outcome: RegistrationOutcome::V4DynamicFeeRejected,
+                stable: true,
+                counts_as_skip: false,
+                detail,
+            },
+            // The stable skip classes: a fee above the encoder limit (a
+            // pool-key fact), a fee refusal (a pool fact — the same read
+            // refuses on every retry), and a snapshot/chain tick disagreement
+            // (a session-snapshot fact). All memoize under the ordinary
+            // build-skip tag.
+            BuildFailure::HighFee | BuildFailure::Fee(_) | BuildFailure::TickMapInconsistent(_) => {
+                Self {
+                    outcome: RegistrationOutcome::build_refused_for(pool_kind),
+                    stable: true,
+                    counts_as_skip: true,
+                    detail,
+                }
+            }
+            BuildFailure::Rpc(_)
+            | BuildFailure::Spec(_)
+            | BuildFailure::Decoding(_)
+            | BuildFailure::Db(_)
+            | BuildFailure::MissingIdentity(_)
+            | BuildFailure::TickAssembly(_)
+            | BuildFailure::Transient(_) => Self {
+                outcome: RegistrationOutcome::build_refused_for(pool_kind),
+                stable: false,
+                counts_as_skip: true,
+                detail,
+            },
+        }
+    }
+}
+
 /// A memoized stable refusal of one pool.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnregistrableRecord {
@@ -1335,7 +1391,7 @@ impl std::fmt::Display for PathStandingConflict {
     }
 }
 
-/// The registration standings plus the typed build-refusal classification.
+/// The registration standings.
 ///
 /// The store is crate-private on purpose: a standing is a fact the ledger OWNS,
 /// so the only doors onto it are the named facts on
@@ -1349,54 +1405,6 @@ pub(crate) struct RegistrationLedger {
 }
 
 impl RegistrationLedger {
-    /// Classify a hop-build failure by TYPE, never by message or class name.
-    #[must_use]
-    pub(crate) fn classify_build_refusal(
-        failure: &BuildFailure,
-        pool_kind: PoolKind,
-        detail: Option<String>,
-    ) -> BuildRefusal {
-        match failure {
-            BuildFailure::HookedPool => BuildRefusal {
-                outcome: RegistrationOutcome::V4HookRejected,
-                stable: true,
-                counts_as_skip: false,
-                detail,
-            },
-            BuildFailure::DynamicFee => BuildRefusal {
-                outcome: RegistrationOutcome::V4DynamicFeeRejected,
-                stable: true,
-                counts_as_skip: false,
-                detail,
-            },
-            // The stable skip classes: a fee above the encoder limit (a
-            // pool-key fact), a fee refusal (a pool fact — the same read
-            // refuses on every retry), and a snapshot/chain tick disagreement
-            // (a session-snapshot fact). All memoize under the ordinary
-            // build-skip tag.
-            BuildFailure::HighFee | BuildFailure::Fee(_) | BuildFailure::TickMapInconsistent(_) => {
-                BuildRefusal {
-                    outcome: RegistrationOutcome::build_refused_for(pool_kind),
-                    stable: true,
-                    counts_as_skip: true,
-                    detail,
-                }
-            }
-            BuildFailure::Rpc(_)
-            | BuildFailure::Spec(_)
-            | BuildFailure::Decoding(_)
-            | BuildFailure::Db(_)
-            | BuildFailure::MissingIdentity(_)
-            | BuildFailure::TickAssembly(_)
-            | BuildFailure::Transient(_) => BuildRefusal {
-                outcome: RegistrationOutcome::build_refused_for(pool_kind),
-                stable: false,
-                counts_as_skip: true,
-                detail,
-            },
-        }
-    }
-
     // ── pool standings ──
 
     /// The settled standing of one pool identity, or `None` while nothing is
@@ -2196,8 +2204,8 @@ mod tests {
     }
 
     #[test]
-    fn classify_build_refusal_by_type() {
-        let hooked = RegistrationLedger::classify_build_refusal(
+    fn build_refusal_classifies_by_type() {
+        let hooked = BuildRefusal::classify(
             &BuildFailure::HookedPool,
             PoolKind::V4,
             Some("hooked".to_string()),
@@ -2206,22 +2214,17 @@ mod tests {
         assert!(hooked.stable);
         assert!(!hooked.counts_as_skip);
 
-        let dynamic = RegistrationLedger::classify_build_refusal(
-            &BuildFailure::DynamicFee,
-            PoolKind::V4,
-            None,
-        );
+        let dynamic = BuildRefusal::classify(&BuildFailure::DynamicFee, PoolKind::V4, None);
         assert_eq!(dynamic.outcome, RegistrationOutcome::V4DynamicFeeRejected);
         assert!(dynamic.stable);
         assert!(!dynamic.counts_as_skip);
 
-        let high_fee =
-            RegistrationLedger::classify_build_refusal(&BuildFailure::HighFee, PoolKind::V3, None);
+        let high_fee = BuildRefusal::classify(&BuildFailure::HighFee, PoolKind::V3, None);
         assert_eq!(high_fee.outcome, RegistrationOutcome::BuildV3Refused);
         assert!(high_fee.stable);
         assert!(high_fee.counts_as_skip);
 
-        let fee = RegistrationLedger::classify_build_refusal(
+        let fee = BuildRefusal::classify(
             &BuildFailure::Fee("no preset fee".to_string()),
             PoolKind::V2,
             Some("no preset fee".to_string()),
@@ -2230,7 +2233,7 @@ mod tests {
         assert!(fee.stable, "a fee refusal is a pool fact");
         assert!(fee.counts_as_skip);
 
-        let transient = RegistrationLedger::classify_build_refusal(
+        let transient = BuildRefusal::classify(
             &BuildFailure::Transient("blip".to_string()),
             PoolKind::V2,
             Some("blip".to_string()),
@@ -2263,7 +2266,7 @@ mod tests {
 
         // The stable-fact classification is what decides memoization, so the
         // fee refusal must classify stable+skip through the shared classifier.
-        let refusal = RegistrationLedger::classify_build_refusal(
+        let refusal = BuildRefusal::classify(
             &BuildFailure::from(RegisterV4PoolError::FeeExceedsEncoderLimit { fee: 65_536 }),
             PoolKind::V4,
             None,
@@ -3236,7 +3239,7 @@ mod tests {
             let failure = build_failure(&kind).expect("a builder failure is carried");
             assert!(expected(failure), "typed arm preserved: {err:?}");
             assert!(
-                !RegistrationLedger::classify_build_refusal(failure, PoolKind::V3, None).stable,
+                !BuildRefusal::classify(failure, PoolKind::V3, None).stable,
                 "a builder I/O failure stays retryable: {err:?}"
             );
         }
@@ -3271,7 +3274,7 @@ mod tests {
                 matches!(failure, BuildFailure::Fee(_)),
                 "the fee refusal keeps its own typed arm: {err:?}"
             );
-            let refusal = RegistrationLedger::classify_build_refusal(failure, PoolKind::V2, None);
+            let refusal = BuildRefusal::classify(failure, PoolKind::V2, None);
             assert_eq!(refusal.outcome, RegistrationOutcome::BuildV2Refused);
             assert!(
                 refusal.stable,
@@ -3301,7 +3304,7 @@ mod tests {
             matches!(failure, BuildFailure::TickMapInconsistent(_)),
             "the intake disagreement keeps its own type: {inconsistent:?}"
         );
-        let refusal = RegistrationLedger::classify_build_refusal(failure, PoolKind::V3, None);
+        let refusal = BuildRefusal::classify(failure, PoolKind::V3, None);
         assert!(
             refusal.stable,
             "the snapshot disagreement is a session-stable refusal"
@@ -3496,7 +3499,7 @@ mod tests {
             );
             assert_eq!(build_failure(&kind), Some(&failure));
             assert_eq!(
-                RegistrationLedger::classify_build_refusal(&failure, PoolKind::V2, None).stable,
+                BuildRefusal::classify(&failure, PoolKind::V2, None).stable,
                 stable,
                 "the carried failure classifies through the ledger's one taxonomy"
             );
