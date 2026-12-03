@@ -94,8 +94,8 @@ pub use resolvers::{
     node_ipc_env_name, node_ws_env_name, resolve_chain_id, resolve_database_path,
     resolve_database_path_with, resolve_node_request_uri, resolve_node_subscription_uri,
     resolve_node_uri, state_home, NodeOverrides, NodeScope, Resolved, DB_PATH_DEFAULT, DB_PATH_ENV,
-    DEFAULT_CHAIN_ID_ENV, RPC_HTTP_ENV_PREFIX, RPC_IPC_ENV_PREFIX, RPC_WS_ENV_PREFIX,
-    XDG_CONFIG_HOME_ENV, XDG_STATE_HOME_ENV,
+    DEFAULT_CHAIN_ID_ENV, RPC_ENV_PREFIX, RPC_HTTP_ENV_PREFIX, RPC_IPC_ENV_PREFIX,
+    RPC_WS_ENV_PREFIX, XDG_CONFIG_HOME_ENV, XDG_STATE_HOME_ENV,
 };
 pub use schema::{
     AnchorSweep, FleetConfig, FleetProfile, LogLevel, QuiesceMode, StrategyMevblockerBackrunConfig,

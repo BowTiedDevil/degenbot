@@ -382,6 +382,22 @@ fn resolved_show_names_the_winning_layer_of_each_endpoint() {
 }
 
 #[test]
+fn a_resolved_list_renders_as_one_line_with_its_layer() {
+    let file = write_config(
+        "endpoints-resolved",
+        "[nodes.endpoints]\n1 = [\"https://a.example/rpc\", \"ws://b.example/rpc\"]\n",
+    );
+    let env = env(&[]);
+    let lines = lines(&env, Some(&file), ConfigCommand::Show { resolved: true });
+    assert_eq!(
+        line_for(&lines, "nodes.endpoints[1]"),
+        "nodes.endpoints[1] = https://a.example/rpc, ws://b.example/rpc (file)",
+        "the entry order is the content, so the list renders as one value"
+    );
+    let _ = std::fs::remove_file(&file);
+}
+
+#[test]
 fn an_explicit_node_reports_the_cli_layer_and_only_that_layer() {
     let env = env(&[]);
     let ctx = ctx(&env, None).with_node("ws://x", NodeTransport::Ws);

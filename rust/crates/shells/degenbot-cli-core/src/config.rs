@@ -20,7 +20,9 @@
 use std::collections::BTreeMap;
 
 use degenbot_config::writer::{remove_entry, remove_key, write_entry_with_env, write_key_with_env};
-use degenbot_config::{BaseKind, KeyDecl, LoadedConfig, NodeTransport, Source, SCHEMA};
+use degenbot_config::{
+    BaseKind, KeyDecl, LoadedConfig, NodeTransport, Source, RPC_ENV_PREFIX, SCHEMA,
+};
 
 use crate::context::CliContext;
 use crate::error::CliError;
@@ -269,6 +271,7 @@ fn show(ctx: &CliContext<'_>, resolved: bool) -> Result<ConfigReport, CliError> 
     for transport in NodeTransport::ALL {
         nodes(ctx, loaded, transport, resolved, &mut values);
     }
+    nodes_endpoints(loaded, resolved, &mut values);
     Ok(ConfigReport::Shown {
         file: ctx.resolve_config_file().ok(),
         values,
@@ -349,6 +352,28 @@ fn nodes(
     }
     if resolved && !present {
         out.push(ConfigValue::unresolved(transport.key_path()));
+    }
+}
+
+/// One line per chain that declares an ordered list, carrying that chain's
+/// winning layer. The list is the per-chain priority, so it renders as one
+/// value rather than one line per entry: the entry order IS the content.
+fn nodes_endpoints(loaded: &LoadedConfig, resolved: bool, out: &mut Vec<ConfigValue>) {
+    let Some(lists) = loaded.config.nodes.endpoints.as_ref() else {
+        return;
+    };
+    for (chain, entries) in lists {
+        let source = loaded
+            .entry_source_of(RPC_ENV_PREFIX, chain)
+            .unwrap_or(Source::File);
+        if !resolved && source != Source::File {
+            continue;
+        }
+        out.push(ConfigValue::new(
+            &format!("nodes.endpoints[{chain}]"),
+            entries.join(", "),
+            source,
+        ));
     }
 }
 
