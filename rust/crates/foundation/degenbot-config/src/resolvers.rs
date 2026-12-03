@@ -82,6 +82,13 @@ pub const RPC_WS_ENV_PREFIX: &str = "DEGENBOT_RPC_WS_CHAINID_";
 /// chain id. The local-socket twin of [`RPC_HTTP_ENV_PREFIX`].
 pub const RPC_IPC_ENV_PREFIX: &str = "DEGENBOT_RPC_IPC_CHAINID_";
 
+/// Prefix of the per-chain ordered endpoint-list env name; the suffix is the
+/// numeric chain id. One list per chain replaces the transport-split families:
+/// each entry's own scheme names its transport, so the list can interleave a
+/// local socket, a websocket and an HTTP endpoint in the operator's stated
+/// order, which the split tables cannot express.
+pub const RPC_ENV_PREFIX: &str = "DEGENBOT_RPC_CHAINID_";
+
 /// The env variable read for `~` expansion in the database-path default.
 const HOME_ENV: &str = "HOME";
 
@@ -119,6 +126,120 @@ pub fn node_ws_env_name(chain_id: u64) -> String {
 #[must_use]
 pub fn node_ipc_env_name(chain_id: u64) -> String {
     format!("{RPC_IPC_ENV_PREFIX}{chain_id}")
+}
+
+/// The `DEGENBOT_RPC_CHAINID_<id>` name for `chain_id`.
+#[must_use]
+pub fn node_env_name(chain_id: u64) -> String {
+    format!("{RPC_ENV_PREFIX}{chain_id}")
+}
+
+/// Split and validate one ordered endpoint list, preserving declaration order.
+///
+/// Order IS the priority, and each entry's scheme names its transport, so one
+/// list can put a local socket ahead of a websocket ahead of an HTTP endpoint.
+///
+/// # Errors
+///
+/// Refuses an empty list, an entry no transport can serve, and a repeated
+/// entry. A repeat is a priority mistake rather than a harmless redundancy:
+/// the operator believes a second choice is in effect where the first already
+/// wins.
+pub fn parse_endpoint_list(name: &str, raw: &str) -> Result<Vec<String>, ConfigError> {
+    let entries: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    if entries.is_empty() {
+        return Err(ConfigError::of(vec![format!(
+            "{name} declares no endpoint"
+        )]));
+    }
+
+    let mut problems: Vec<String> = Vec::new();
+    let mut accepted: Vec<&str> = Vec::with_capacity(entries.len());
+    for (position, entry) in entries.iter().enumerate() {
+        if NodeTransport::classify(entry).is_none() {
+            problems.push(format!(
+                "{name} entry {} is not an endpoint any transport can serve: {entry:?} (expected an http(s)://, ws(s):// or ipc:// URL, or an absolute socket path)",
+                position + 1
+            ));
+            continue;
+        }
+        if accepted.contains(entry) {
+            problems.push(format!(
+                "{name} entry {} repeats {entry:?}: order is the priority, so a repeated endpoint is a mistake",
+                position + 1
+            ));
+            continue;
+        }
+        accepted.push(entry);
+    }
+
+    if problems.is_empty() {
+        Ok(accepted.into_iter().map(str::to_string).collect())
+    } else {
+        Err(ConfigError::of(problems))
+    }
+}
+
+#[cfg(test)]
+mod endpoint_list_tests {
+    use super::{node_env_name, parse_endpoint_list};
+
+    #[test]
+    fn preserves_declaration_order_across_transports() {
+        let parsed = parse_endpoint_list(
+            "TEST",
+            " ipc:///run/node.ipc , ws://127.0.0.1:8546 , https://remote.example ",
+        )
+        .expect("a mixed list of valid transports parses");
+        assert_eq!(
+            parsed,
+            vec![
+                "ipc:///run/node.ipc",
+                "ws://127.0.0.1:8546",
+                "https://remote.example"
+            ]
+        );
+    }
+
+    #[test]
+    fn refuses_an_empty_list() {
+        let error = parse_endpoint_list("DEGENBOT_RPC_CHAINID_8453", " , ").expect_err("empty");
+        assert!(
+            error
+                .problems
+                .iter()
+                .any(|p| p.contains("declares no endpoint")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn names_the_offending_position_and_value() {
+        let error = parse_endpoint_list("L", "http://ok.example,ftp://bad.example")
+            .expect_err("one entry names no transport");
+        let joined = error.problems.join(" ");
+        assert!(joined.contains("entry 2"), "{joined}");
+        assert!(joined.contains("ftp://bad.example"), "{joined}");
+    }
+
+    #[test]
+    fn refuses_a_repeated_entry() {
+        let error = parse_endpoint_list("L", "http://a.example,http://a.example")
+            .expect_err("a repeat is a priority mistake");
+        assert!(
+            error.problems.iter().any(|p| p.contains("repeats")),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn env_name_is_the_chain_suffixed_family_member() {
+        assert_eq!(node_env_name(8453), "DEGENBOT_RPC_CHAINID_8453");
+    }
 }
 
 /// The capability a consumer needs from a node (ADR-062 D3).
