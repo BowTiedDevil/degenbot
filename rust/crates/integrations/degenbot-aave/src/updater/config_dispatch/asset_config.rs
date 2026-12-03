@@ -289,10 +289,18 @@ pub(super) async fn resolve_collateral_configuration(
 /// visible). The price source reaches the row through the effect's delta; the
 /// chunk's write transaction is the only place it is persisted.
 ///
+/// The answer's zero word is the zero-address value, not an absent source: the
+/// column stores it exactly as the `EModeCategoryAdded` arm stores the zero
+/// oracle (`AddressAnswer::price_source`). A NULL therefore means "no
+/// resolution stated a source" and never "the oracle answered zero", which is
+/// what lets a re-initialization preserve an already-resolved source.
+///
 /// # Errors
 ///
 /// A seed miss refuses with [`crate::updater::run::seed::IncompleteChunkSeed`];
-/// a reverting or malformed `getSourceOfAsset` read refuses the chunk.
+/// a reverting `getSourceOfAsset` read refuses the chunk as a transport error,
+/// and a malformed one refuses it with
+/// [`ConfigDispatchError::AddressDecode`] naming the read and the oracle.
 pub(super) async fn resolve_reserve_initialized(
     ctx: &mut ChunkContext<'_>,
     decoded: &degenbot_decoders::aave_event_decoder::AaveV3ReserveInitializedEvent,
@@ -306,7 +314,7 @@ pub(super) async fn resolve_reserve_initialized(
             encode_single_address_call("getSourceOfAsset(address)", &decoded.asset),
         )
         .await?;
-    let price_source = decode_address_return(&ret);
+    let answer = decode_address_return(&ret, "getSourceOfAsset(address)", &oracle_address)?;
     let gho_link_token_id = ctx
         .gho_asset()
         .filter(|gho| {
@@ -321,7 +329,7 @@ pub(super) async fn resolve_reserve_initialized(
         a_token_revision: reserve.facts.a_token_revision,
         v_token_id: reserve.v_token_id,
         v_token_revision: reserve.facts.v_token_revision,
-        price_source,
+        price_source: Some(answer.price_source()),
         gho_link_token_id,
     })
 }

@@ -776,7 +776,7 @@ pub async fn resolve_aave_substrate(
     let list_ret = transport
         .call(pool, no_arg_calldata("getReservesList()"), None)
         .await?;
-    let underlyings = decode_address_array(&list_ret);
+    let underlyings = decode_address_array("getReservesList()", &list_ret)?;
 
     let mut reserves = Vec::with_capacity(underlyings.len());
     for underlying in underlyings {
@@ -863,16 +863,22 @@ fn decode_uint_answer(signature: &str, ret: &[u8]) -> ProviderResult<u64> {
 /// Decode an ABI-encoded `address[]` return.
 ///
 /// The array and every address word inside it cross Alloy's VALIDATING decoder,
-/// so a malformed return — a short or misaligned array, or an element whose high
-/// twelve bytes are dirty — yields an empty set instead of addresses assembled
-/// from bytes the contract never answered.
-fn decode_address_array(ret: &[u8]) -> Vec<Address> {
-    Vec::<Address>::abi_decode_validate(ret).unwrap_or_default()
+/// so a malformed return — a short or misaligned array, an element whose high
+/// twelve bytes are dirty, or an array declaring more elements than it carries —
+/// is a typed decode failure naming the signature. An empty reserve set would be
+/// a claim about the Pool's reserves that the answer never made, and a zero-reserve
+/// fixture is the wrong input to every generator that seeds from this substrate.
+fn decode_address_array(signature: &str, ret: &[u8]) -> ProviderResult<Vec<Address>> {
+    Vec::<Address>::abi_decode_validate(ret).map_err(|e| decode_failure(signature, &e))
 }
 
 /// `getReserveData(address)` -> the `(a_token, v_token)` pair (the address
-/// words of the Aave 3.2+ return shape), or `None` for a non-reserve (the
-/// Pool returns a zeroed struct).
+/// words of the Aave 3.2+ return shape), or `None` for a non-reserve: the
+/// Pool's answer for an address it holds no reserve for is a zeroed struct, and
+/// those zero words are the "not a reserve" fact. A word the validating decoder
+/// refuses is NOT that fact — an unreadable answer is a typed decode failure, so
+/// a reserve the Pool lists can never be dropped from the seed by a
+/// non-canonical word.
 async fn reserve_tokens(
     transport: &impl ContractRead,
     pool: Address,
@@ -885,19 +891,19 @@ async fn reserve_tokens(
     calldata.extend_from_slice(candidate.as_slice());
     let ret = transport.call(pool, Bytes::from(calldata), None).await?;
     if ret.len() < 11 * 32 {
-        return Ok(None);
+        return Err(ProviderError::DecodingError {
+            message: format!(
+                "getReserveData(address) decode: short return data ({} bytes, expected at least 352)",
+                ret.len()
+            ),
+        });
     }
-    // The a/v token addresses are words 8 and 10 of the return; each crosses the
-    // validating `address` decoder, so a non-canonical word is treated as "not a
-    // reserve" exactly like a zeroed one instead of being truncated into an
-    // address.
-    let word = |i: usize| -> &[u8] { &ret[i * 32..(i + 1) * 32] };
-    let (Ok(a_token), Ok(v_token)) = (
-        Address::abi_decode_validate(word(8)),
-        Address::abi_decode_validate(word(10)),
-    ) else {
-        return Ok(None);
+    let word = |i: usize, name: &str| -> ProviderResult<Address> {
+        Address::abi_decode_validate(&ret[i * 32..(i + 1) * 32])
+            .map_err(|e| decode_failure(&format!("getReserveData(address) {name}"), &e))
     };
+    let a_token = word(8, "aToken word")?;
+    let v_token = word(10, "vToken word")?;
     if a_token.is_zero() || v_token.is_zero() {
         return Ok(None);
     }
@@ -1384,6 +1390,70 @@ mod tests {
         );
     }
 
+    /// A `getReservesList()` answer that declares more elements than it carries
+    /// is a typed decode failure out of the resolver — never an empty reserve
+    /// set that seeds a fixture with no reserves at all.
+    #[test]
+    fn resolve_aave_substrate_refuses_a_truncated_reserves_list() {
+        use degenbot_rpc::offline::OfflineProvider;
+
+        let ap = Address::from([0xa0; 20]);
+        let pool = Address::from([0xb0; 20]);
+        let configurator = Address::from([0xc0; 20]);
+        let underlying_1 = Address::from([0x11; 20]);
+
+        let word =
+            |a: Address| -> String { format!("000000000000000000000000{}", alloy::hex::encode(a)) };
+        let uint = |n: u64| -> String { format!("{n:064x}") };
+        // The array declares two elements and carries one: the trailing element
+        // word never arrived.
+        let truncated_list = format!("{}{}{}", uint(0x20), uint(2), word(underlying_1));
+
+        let key = |to: Address, selector: &str| {
+            format!("{}:0x{}", to.to_checksum(None).to_lowercase(), selector)
+        };
+        let sel =
+            |sig: &str| alloy::hex::encode(&alloy::primitives::keccak256(sig.as_bytes())[..4]);
+        let calls = [
+            (key(ap, &sel("getPool()")), word(pool)),
+            (key(ap, &sel("getPoolConfigurator()")), word(configurator)),
+            (
+                key(ap, &sel("getPriceOracle()")),
+                word(Address::from([0xd0; 20])),
+            ),
+            (
+                key(ap, &sel("getPoolDataProvider()")),
+                word(Address::from([0xe0; 20])),
+            ),
+            (key(pool, &sel("POOL_REVISION()")), uint(11)),
+            (key(configurator, &sel("CONFIGURATOR_REVISION()")), uint(8)),
+            (key(pool, &sel("getReservesList()")), truncated_list),
+        ];
+        let calls_json: Vec<String> = calls
+            .iter()
+            .map(|(k, v)| format!("\"{k}\":\"{v}\""))
+            .collect();
+        let recorded = format!(
+            "{{\"chain_id\":1,\"block_number\":22839357,\"calls\":{{{}}}}}",
+            calls_json.join(",")
+        );
+        let provider = OfflineProvider::from_json_str(&recorded)
+            .unwrap()
+            .as_alloy_provider();
+
+        let err = degenbot_core::runtime::get_runtime()
+            .block_on(resolve_aave_substrate(&provider, ap))
+            .expect_err("a truncated reserve list must not resolve a substrate");
+
+        let ProviderError::DecodingError { message } = err else {
+            panic!("a truncated getReservesList answer is a decode failure, got {err:?}");
+        };
+        assert!(
+            message.contains("getReservesList()"),
+            "the failure names the read it decoded: {message}"
+        );
+    }
+
     // ── the fixed-width substrate decoders ──
 
     /// The no-arg calldata is the bare selector, arguments and all: `getPool()`
@@ -1504,29 +1574,29 @@ mod tests {
         let expected = vec![Address::from([0x11; 20]), Address::from([0x22; 20])];
 
         assert_eq!(
-            decode_address_array(&expected.abi_encode()),
+            decode_address_array("getReservesList()", &expected.abi_encode()).unwrap(),
             expected,
             "offset word, length word, then one canonical word per element"
         );
     }
 
-    /// One non-canonical element fails the whole array: a malformed return is an
-    /// empty reserve set, never a list holding an address assembled from bytes
-    /// the Pool never answered.
+    /// One non-canonical element fails the whole array as a typed decode
+    /// failure: never an empty reserve set, and never a list holding an address
+    /// assembled from bytes the Pool never answered.
     #[test]
     fn address_array_refuses_a_non_canonical_element() {
         let canonical = vec![Address::from([0x11; 20]), Address::from([0x22; 20])].abi_encode();
         let mut dirty = canonical.clone();
         dirty[64] = 0x01; // the first element word's high byte
 
-        assert_eq!(
-            decode_address_array(&canonical).len(),
-            2,
-            "the baseline reads"
-        );
+        let err = decode_address_array("getReservesList()", &dirty).unwrap_err();
+
+        let ProviderError::DecodingError { message } = err else {
+            panic!("a dirty element word is a decode failure, got {err:?}");
+        };
         assert!(
-            decode_address_array(&dirty).is_empty(),
-            "a dirty element word is not a reserve"
+            message.contains("getReservesList()"),
+            "the failure names the read it decoded: {message}"
         );
     }
 
@@ -1535,11 +1605,105 @@ mod tests {
     #[test]
     fn address_array_refuses_a_truncated_return() {
         let canonical = vec![Address::from([0x11; 20])].abi_encode();
+        let short_word: &[u8] = &canonical[..canonical.len() - 1];
+        let short_answer: &[u8] = &[0u8; 31];
 
-        assert!(
-            decode_address_array(&canonical[..canonical.len() - 1]).is_empty(),
-            "a short element word is not an address"
+        for truncated in [short_word, short_answer] {
+            assert!(
+                matches!(
+                    decode_address_array("getReservesList()", truncated),
+                    Err(ProviderError::DecodingError { .. })
+                ),
+                "a short array answer is not a reserve set"
+            );
+        }
+    }
+
+    /// The two `getReserveData` facts stay apart: zeroed a/v token words are the
+    /// Pool's "not a reserve" answer, while a word the validating decoder refuses
+    /// is a typed failure — a listed reserve is never dropped from the seed by a
+    /// non-canonical word.
+    #[test]
+    fn reserve_tokens_separates_a_zeroed_struct_from_a_malformed_word() {
+        use degenbot_rpc::offline::OfflineProvider;
+
+        let pool = Address::from([0xb0; 20]);
+        let candidate = Address::from([0x11; 20]);
+        let key = format!(
+            "{}:0x{}000000000000000000000000{}",
+            pool.to_checksum(None).to_lowercase(),
+            alloy::hex::encode(&alloy::primitives::keccak256(b"getReserveData(address)")[..4]),
+            alloy::hex::encode(candidate)
         );
-        assert!(decode_address_array(&[0u8; 63]).is_empty());
+        let uint = |n: u64| -> String { format!("{n:064x}") };
+        let word =
+            |a: Address| -> String { format!("000000000000000000000000{}", alloy::hex::encode(a)) };
+        let reserve_data = |a_token: &str, v_token: &str| -> String {
+            let mut words = vec![uint(0); 11];
+            words[8] = a_token.to_string();
+            words[10] = v_token.to_string();
+            words.concat()
+        };
+        let provider_for = |answer: String| {
+            let recorded = format!(
+                "{{\"chain_id\":1,\"block_number\":22839357,\"calls\":{{\"{key}\":\"{answer}\"}}}}"
+            );
+            OfflineProvider::from_json_str(&recorded)
+                .unwrap()
+                .as_alloy_provider()
+        };
+        let a_token = Address::from([0x12; 20]);
+        let v_token = Address::from([0x13; 20]);
+
+        let zeroed = degenbot_core::runtime::get_runtime()
+            .block_on(reserve_tokens(
+                &provider_for(reserve_data(&uint(0), &uint(0))),
+                pool,
+                candidate,
+            ))
+            .unwrap();
+        assert_eq!(
+            zeroed, None,
+            "the zeroed struct is the Pool's not-a-reserve answer"
+        );
+
+        let resolved = degenbot_core::runtime::get_runtime()
+            .block_on(reserve_tokens(
+                &provider_for(reserve_data(&word(a_token), &word(v_token))),
+                pool,
+                candidate,
+            ))
+            .unwrap();
+        assert_eq!(resolved, Some((a_token, v_token)));
+
+        let mut dirty = vec![0u8; 32];
+        dirty[0] = 0x01;
+        dirty[31] = 0x12;
+        let err = degenbot_core::runtime::get_runtime()
+            .block_on(reserve_tokens(
+                &provider_for(reserve_data(&alloy::hex::encode(&dirty), &word(v_token))),
+                pool,
+                candidate,
+            ))
+            .unwrap_err();
+        let ProviderError::DecodingError { message } = err else {
+            panic!("a non-canonical aToken word is a decode failure, got {err:?}");
+        };
+        assert!(
+            message.contains("aToken"),
+            "the failure names the word it decoded: {message}"
+        );
+
+        let truncated = degenbot_core::runtime::get_runtime()
+            .block_on(reserve_tokens(
+                &provider_for("00".repeat(10 * 32)),
+                pool,
+                candidate,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(truncated, ProviderError::DecodingError { .. }),
+            "a short getReserveData answer is unreadable, not a non-reserve"
+        );
     }
 }

@@ -74,6 +74,7 @@ mod revision;
 
 use crate::projection::{ConfigurationEffect, GenerationRef, ProjectionError};
 use alloy::primitives::{keccak256, Address, Bytes, U256};
+use alloy::sol_types::SolValue;
 use degenbot_core::canonical_head::LogRef;
 use degenbot_db::DbError;
 use degenbot_decoders::aave_event_decoder::{decode_aave_log, DecodedAaveEvent};
@@ -129,6 +130,16 @@ pub enum ConfigDispatchError {
         read: String,
         target: String,
         value: U256,
+    },
+    /// An `address`-shaped read answered a word that is not a canonical ABI
+    /// `address` — short return data, or one whose high twelve bytes are dirty.
+    /// The read and the contract it was issued to are part of the failure: a
+    /// malformed answer is never the zero address, and it never reaches a column.
+    #[error("{read} on {target} did not answer a canonical address: {reason}")]
+    AddressDecode {
+        read: String,
+        target: String,
+        reason: String,
     },
     /// An RPC failure from a `ReserveInitialized` / `CollateralConfiguration`
     /// resolution.
@@ -542,19 +553,63 @@ pub(crate) fn require_word0_u256(
     })
 }
 
-/// Decode an `eth_call` return as an `address` (the low 20 bytes of the first
-/// 32-byte word). Returns `None` when the return is < 32 bytes (shouldn't
-/// happen for a well-formed `getSourceOfAsset` / oracle return).
-pub(crate) fn decode_address_return(ret: &[u8]) -> Option<String> {
-    if ret.len() < 32 {
-        return None;
+/// The address fact an `address`-returning `eth_call` stated, with the two
+/// decisions kept apart: an answer that names an address, an answer that names
+/// no source, and — at the decode — a word that is no answer at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AddressAnswer {
+    /// A canonical `address` word naming a non-zero address.
+    Value(Address),
+    /// The canonical zero address: the contract stated "no source". That is an
+    /// answer about the chain, not a failed read.
+    ZeroSource,
+}
+
+impl AddressAnswer {
+    /// The `aave_v3_assets.price_source` text this answer states.
+    ///
+    /// The zero-address fact is stored as a VALUE — the zero-address checksum —
+    /// exactly as the `EModeCategoryAdded` arm stores the zero oracle on
+    /// `aave_v3_emode_categories.price_source`: on both columns an address
+    /// answer is a value, so a NULL means "this resolution stated no source" and
+    /// never "the oracle answered zero". The write layer's UPDATE relies on that
+    /// reading (`degenbot_db::write::pools`) to preserve a previously-resolved
+    /// source when a pass states nothing.
+    pub(crate) fn price_source(self) -> String {
+        match self {
+            Self::Value(addr) => checksum(&addr),
+            Self::ZeroSource => checksum(&Address::ZERO),
+        }
     }
-    let addr = Address::from_slice(&ret[12..32]);
-    if addr.is_zero() {
-        None
+}
+
+/// Decode the return of an `address`-shaped read into the [`AddressAnswer`] it
+/// states.
+///
+/// The word crosses Alloy's VALIDATING `address` decoder, so a return shorter
+/// than one word and a word whose high twelve bytes are dirty are typed
+/// refusals naming the read and the contract — never a zero source, which would
+/// be an answer the contract never gave.
+///
+/// # Errors
+///
+/// [`ConfigDispatchError::AddressDecode`] naming the read and its target.
+pub(crate) fn decode_address_return(
+    ret: &[u8],
+    read: &str,
+    target: &Address,
+) -> Result<AddressAnswer, ConfigDispatchError> {
+    let addr =
+        Address::abi_decode_validate(ret).map_err(|e| ConfigDispatchError::AddressDecode {
+            read: read.to_string(),
+            target: checksum(target),
+            reason: e.to_string(),
+        })?;
+    Ok(if addr.is_zero() {
+        AddressAnswer::ZeroSource
     } else {
-        Some(checksum(&addr))
-    }
+        AddressAnswer::Value(addr)
+    })
 }
 
 /// EIP-55 checksum an address (for DB storage + RPC addresses).
@@ -722,21 +777,79 @@ mod tests {
         assert!(word0_to_u256(&[0u8; 16]).is_none());
     }
 
-    #[test]
-    fn decode_address_return_zero_address_yields_none() {
-        let ret = vec![0u8; 32];
-        assert!(decode_address_return(&ret).is_none());
+    /// The oracle every codec test reads through (only its address is named in
+    /// the refusals).
+    fn codec_oracle() -> Address {
+        Address::repeat_byte(0x99)
     }
 
     #[test]
-    fn decode_address_return_nonzero_yields_checksummed() {
+    fn decode_address_return_zero_address_is_the_zero_source_answer() {
+        let answer =
+            decode_address_return(&[0u8; 32], "getSourceOfAsset(address)", &codec_oracle())
+                .unwrap();
+
+        assert_eq!(answer, AddressAnswer::ZeroSource);
+        assert_eq!(
+            answer.price_source(),
+            checksum(&Address::ZERO),
+            "the zero source is a value the column states"
+        );
+    }
+
+    #[test]
+    fn decode_address_return_nonzero_yields_the_checksummed_value() {
         let mut ret = vec![0u8; 32];
         ret[31] = 0x42;
-        let s = decode_address_return(&ret).unwrap();
+        let answer =
+            decode_address_return(&ret, "getSourceOfAsset(address)", &codec_oracle()).unwrap();
+
+        let mut expected = [0u8; 20];
+        expected[19] = 0x42;
+        assert_eq!(answer, AddressAnswer::Value(Address::from(expected)));
+        let s = answer.price_source();
         assert!(s.starts_with("0x"));
         assert_eq!(s.len(), 42);
-        // the last byte of the address is 0x42.
         assert!(s.ends_with("42"));
+    }
+
+    /// A return shorter than one word is no answer at all: the refusal names the
+    /// read and the contract, and it is never the zero source.
+    #[test]
+    fn decode_address_return_refuses_a_short_return() {
+        for len in [0usize, 31] {
+            let err = decode_address_return(
+                &vec![0u8; len],
+                "getSourceOfAsset(address)",
+                &codec_oracle(),
+            )
+            .unwrap_err();
+
+            let ConfigDispatchError::AddressDecode { read, target, .. } = err else {
+                panic!("a {len}-byte address answer is a decode failure, got {err:?}");
+            };
+            assert!(
+                read.contains("getSourceOfAsset"),
+                "the refusal names the read"
+            );
+            assert_eq!(target, checksum(&codec_oracle()));
+        }
+    }
+
+    /// The padding is part of the type: dirty high bytes are not an address.
+    #[test]
+    fn decode_address_return_refuses_a_dirty_word() {
+        let mut ret = vec![0u8; 32];
+        ret[0] = 0x01;
+        ret[31] = 0x42;
+
+        let err =
+            decode_address_return(&ret, "getSourceOfAsset(address)", &codec_oracle()).unwrap_err();
+
+        assert!(
+            matches!(err, ConfigDispatchError::AddressDecode { .. }),
+            "a dirty address word is a decode failure, got {err:?}"
+        );
     }
 
     #[test]
@@ -2489,6 +2602,7 @@ mod tests {
         a_token: &Address,
         v_token: &Address,
         oracle: &Address,
+        source_answer_hex: &str,
     ) -> Vec<(String, String)> {
         let a_impl = Address::repeat_byte(0xb2);
         let v_impl = Address::repeat_byte(0xb3);
@@ -2518,7 +2632,7 @@ mod tests {
                     &format!("0x{}", alloy::hex::encode(oracle)),
                     100,
                 ),
-                address_word_hex(&Address::repeat_byte(0xc1)),
+                source_answer_hex.to_string(),
             ),
         ]
     }
@@ -2569,6 +2683,21 @@ mod tests {
     /// oracle — the `Some(A) -> Some(B)` replacement regression answers only
     /// the replacement address, so a stale-cache resolution is a loud miss.
     fn reserve_init_entries_oracle(with_metadata: bool, oracle: &Address) -> Vec<(String, String)> {
+        reserve_init_entries_oracle_source(
+            with_metadata,
+            oracle,
+            &address_word_hex(&Address::repeat_byte(0xc1)),
+        )
+    }
+
+    /// The same builder with the `getSourceOfAsset` answer chosen by the caller:
+    /// the malformed word and the zero word are the two facts the answer
+    /// codec's decisions are pinned on.
+    fn reserve_init_entries_oracle_source(
+        with_metadata: bool,
+        oracle: &Address,
+        source_answer_hex: &str,
+    ) -> Vec<(String, String)> {
         let t = reserve_init_tokens();
         let mut entries = Vec::new();
         if with_metadata {
@@ -2576,7 +2705,12 @@ mod tests {
                 entries.extend(metadata_entries(&addr, name, symbol, decimals));
             }
         }
-        entries.extend(reserve_init_aux_entries(&t[1].0, &t[2].0, oracle));
+        entries.extend(reserve_init_aux_entries(
+            &t[1].0,
+            &t[2].0,
+            oracle,
+            source_answer_hex,
+        ));
         entries
     }
 
@@ -2681,6 +2815,119 @@ mod tests {
             }
             other => panic!("expected ReserveInitialized, got {other:?}"),
         }
+    }
+
+    /// An `EModeCategoryAdded` carrying the zero oracle — the same "no source"
+    /// fact the reserve arm reads off `getSourceOfAsset`.
+    fn zero_oracle_category() -> degenbot_decoders::aave_event_decoder::AaveV3EModeCategoryAddedEvent
+    {
+        degenbot_decoders::aave_event_decoder::AaveV3EModeCategoryAddedEvent {
+            pool_configurator_address: Address::ZERO,
+            category_id: 1,
+            ltv: U256::ZERO,
+            liquidation_threshold: U256::ZERO,
+            liquidation_bonus: U256::ZERO,
+            oracle: Address::ZERO,
+            label: "No Oracle".to_string(),
+        }
+    }
+
+    /// One context over `reserve_init_tokens`' seed + the caller's cassette
+    /// entries, positioned at the fixture read block.
+    fn reserve_init_context<'a>(
+        transport: &'a CassetteReplayTransport,
+        substrate: &'a mut ChunkSubstrate,
+    ) -> ChunkContext<'a> {
+        let mut ctx = ChunkContext::for_chunk(
+            super::context::whole_range_span(),
+            transport.as_alloy_provider(),
+            1,
+            1,
+            Address::ZERO,
+            substrate,
+        );
+        ctx.begin_transaction_at(100);
+        ctx
+    }
+
+    /// A `getSourceOfAsset` answer that is not a canonical address word refuses
+    /// the chunk: the failure names the read and the oracle it was issued to.
+    /// The column is not written at all — an unreadable answer is neither the
+    /// zero source nor a NULL.
+    #[test]
+    fn reserve_initialized_malformed_source_answer_refuses_the_chunk() {
+        let (db, _) = db_seeded();
+        let conn = db.lock();
+        let transport = CassetteReplayTransport::new(test_cassette(
+            reserve_init_entries_oracle_source(true, &reserve_init_oracle(), "0x01"),
+        ));
+        let mut substrate = seed_with_reserve(&conn, &[reserve_init_tokens()[0].0]);
+        let mut ctx = reserve_init_context(&transport, &mut substrate);
+        let result = degenbot_core::runtime::get_runtime().block_on(resolve_reserve_initialized(
+            &mut ctx,
+            &reserve_initialized_event(),
+            reserve_init_oracle(),
+        ));
+        let err = match result {
+            Ok(ev) => {
+                panic!("a malformed getSourceOfAsset answer must refuse the chunk, got {ev:?}")
+            }
+            Err(err) => err,
+        };
+        let reason = err.to_string();
+        assert!(
+            reason.contains("getSourceOfAsset"),
+            "the refusal names the read: {reason}"
+        );
+        assert!(
+            reason.contains(&checksum(&reserve_init_oracle())),
+            "the refusal names the oracle it read: {reason}"
+        );
+    }
+
+    /// The zero-address source is a VALUE the column states, encoded exactly as
+    /// the e-mode arm encodes the same fact: the zero-address checksum. NULL is
+    /// reserved for "this resolution stated no source", so the two facts never
+    /// share one encoding.
+    #[test]
+    fn reserve_initialized_zero_source_answer_is_the_zero_address_value() {
+        let (db, _) = db_seeded();
+        let conn = db.lock();
+        let transport =
+            CassetteReplayTransport::new(test_cassette(reserve_init_entries_oracle_source(
+                true,
+                &reserve_init_oracle(),
+                &address_word_hex(&Address::ZERO),
+            )));
+        let mut substrate = seed_with_reserve(&conn, &[reserve_init_tokens()[0].0]);
+        let mut ctx = reserve_init_context(&transport, &mut substrate);
+        let ev = degenbot_core::runtime::get_runtime()
+            .block_on(resolve_reserve_initialized(
+                &mut ctx,
+                &reserve_initialized_event(),
+                reserve_init_oracle(),
+            ))
+            .unwrap();
+        let ConfigurationEffect::ReserveInitialized { price_source, .. } = ev else {
+            panic!("expected ReserveInitialized, got {ev:?}");
+        };
+        let e_mode = dispatch_e_mode_category_added(&mut ctx, &zero_oracle_category()).unwrap();
+        let ConfigurationEffect::EModeCategoryAdded {
+            price_source: e_mode_source,
+            ..
+        } = e_mode
+        else {
+            panic!("expected EModeCategoryAdded, got {e_mode:?}");
+        };
+        assert_eq!(
+            price_source,
+            Some(checksum(&Address::ZERO)),
+            "the zero-address source is stored as the zero address, never NULL"
+        );
+        assert_eq!(
+            price_source, e_mode_source,
+            "one address fact, one encoding — the reserve and e-mode arms agree"
+        );
     }
 
     /// The idempotency contract: a re-dispatch over rows that already carry

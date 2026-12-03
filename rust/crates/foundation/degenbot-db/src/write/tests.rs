@@ -1127,6 +1127,60 @@ fn apply_reserve_initialized_leaves_gho_vtoken_fk_null_for_regular_reserve() {
         "a regular-reserve event must not touch the GHO FK"
     );
 }
+// ── ReserveInitialized re-initialization + the price source ─────
+// A re-initialization whose resolution states no oracle answer must not erase a
+// source an earlier resolution proved.
+#[test]
+fn apply_reserve_initialized_preserves_a_previously_resolved_price_source() {
+    let db = write_db_with_market();
+    let resolved_source = "0x00000000000000000000000000000000000000c1";
+    {
+        let conn = db.lock();
+        for (id, addr) in [
+            (2_i64, "0xund"),
+            (3, "0xa1"),
+            (4, "0xv1"),
+            (22, "0xa22"),
+            (33, "0xv33"),
+        ] {
+            conn.execute(
+                "INSERT INTO erc20_tokens (id, chain, address) VALUES (?1, 1, ?2)",
+                params![id, addr],
+            )
+            .unwrap();
+        }
+        DegenbotDb::apply_reserve_initialized_on_conn(
+            &conn,
+            1,
+            2,
+            3,
+            7,
+            4,
+            9,
+            Some(resolved_source),
+            None,
+        )
+        .unwrap();
+        DegenbotDb::apply_reserve_initialized_on_conn(&conn, 1, 2, 22, 8, 33, 10, None, None)
+            .unwrap();
+        let (price_source, a_token_id, v_token_id): (Option<String>, i64, i64) = conn
+            .query_row(
+                "SELECT price_source, a_token_id, v_token_id FROM aave_v3_assets \
+                 WHERE market_id = 1 AND underlying_asset_id = 2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(a_token_id, 22, "the re-initialization's bindings land");
+        assert_eq!(v_token_id, 33, "the re-initialization's bindings land");
+        assert_eq!(
+            price_source.as_deref(),
+            Some(resolved_source),
+            "a pass that states no source never erases the resolved one"
+        );
+    }
+}
+
 // ── the write-seam pin (pair-path equivalence + chunk rollback) ──────────
 
 /// Pin the `get_or_create_e_mode_category` pair: the `&self` form (locks

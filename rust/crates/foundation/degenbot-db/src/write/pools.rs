@@ -101,6 +101,13 @@ impl DegenbotDb {
         ///   `v_token_revision`/`price_source` to the event's current values (a
         ///   reserve can be re-initialized across a Pool revision upgrade; the
         ///   Python path re-runs `get_or_create` + mutates on the existing row).
+        ///   A `None` price source states nothing about the source, and the
+        ///   UPDATE keeps the row's already-resolved source rather than erasing
+        ///   it: a reserve re-initialization without an oracle answer must not
+        ///   destroy a source an earlier resolution proved. The two facts `None`
+        ///   could conflate never reach this writer — an unreadable oracle answer
+        ///   refuses the chunk upstream, and the zero-address source is a value
+        ///   (the zero-address checksum).
         ///
         /// The RPC-resolved revisions (`ATOKEN_REVISION()`/`DEBT_TOKEN_REVISION()`
         /// via the EIP-1967 implementation slot) + `price_source`
@@ -139,7 +146,7 @@ impl DegenbotDb {
                     "UPDATE aave_v3_assets SET \
                         a_token_id = ?1, a_token_revision = ?2, \
                         v_token_id = ?3, v_token_revision = ?4, \
-                        price_source = ?5 \
+                        price_source = COALESCE(?5, price_source) \
                      WHERE id = ?6",
                     params![
                         a_token_id,
