@@ -120,6 +120,16 @@ pub enum ConfigDispatchError {
     /// a missing id).
     #[error("decode shape error: {0}")]
     DecodeShape(String),
+    /// A chain answer outside the domain of the column it feeds
+    /// (`aave_v3_users.gho_discount` / `*_revision` are signed 64-bit). The read
+    /// and the target it was read from are part of the failure: truncating to
+    /// the low eight bytes stores a value the chain never answered.
+    #[error("{read} on {target} answered {value}, which does not fit a signed 64-bit column")]
+    OutOfColumn {
+        read: String,
+        target: String,
+        value: U256,
+    },
     /// An RPC failure from a `ReserveInitialized` / `CollateralConfiguration`
     /// resolution.
     #[error("rpc error: {0}")]
@@ -548,15 +558,31 @@ pub(crate) fn decode_address_return(ret: &[u8]) -> Option<String> {
 }
 
 /// EIP-55 checksum an address (for DB storage + RPC addresses).
-fn checksum(addr: &Address) -> String {
+pub(crate) fn checksum(addr: &Address) -> String {
     degenbot_core::address_utils::address_to_checksum_string(addr)
 }
 
-/// Clamp a `U256` discount/revision percent to `i64` (the `aave_v3_users
-/// .gho_discount` / `*_revision` column type): the Aave protocol caps the
-/// discount at 100% and revisions at single digits, so `i64` holds either.
-pub(crate) fn discount_to_i64(v: U256) -> i64 {
-    v.to::<u64>().try_into().unwrap_or(i64::MAX)
+/// Narrow a `U256` discount/revision answer to the signed 64-bit column domain
+/// (`aave_v3_users.gho_discount` / `*_revision`): the ONE checked narrowing
+/// every consumer shares. The Aave protocol caps the discount at 100% and
+/// revisions at single digits, so the domain holds every legitimate answer; a
+/// value outside it is a chain answer the column cannot represent.
+///
+/// # Errors
+///
+/// [`ConfigDispatchError::OutOfColumn`] naming the read and its target. A
+/// `2^64 + 3` revision is never revision 3, and a `2^63` revision is never a
+/// negative one.
+pub(crate) fn discount_to_i64(
+    v: U256,
+    read: &str,
+    target: &impl core::fmt::Display,
+) -> Result<i64, ConfigDispatchError> {
+    i64::try_from(v).map_err(|_| ConfigDispatchError::OutOfColumn {
+        read: read.to_string(),
+        target: target.to_string(),
+        value: v,
+    })
 }
 
 /// ASCII-decode a bytes32 + strip the trailing NUL bytes (the `AddressSet`
@@ -2063,6 +2089,11 @@ mod tests {
         format!("0x{v:064x}")
     }
 
+    /// The same return shape for a word wider than `u64`.
+    fn word_result_hex_u256(v: U256) -> String {
+        format!("0x{}", alloy::hex::encode(v.to_be_bytes::<32>()))
+    }
+
     /// An ABI dynamic-`string` return: the 0x20 offset word, the length word,
     /// the data right-padded to a 32-byte multiple.
     fn dynamic_string_return(s: &str) -> Vec<u8> {
@@ -2282,6 +2313,86 @@ mod tests {
             }
             other => panic!("expected DecodeShape, got {other:?}"),
         }
+    }
+
+    /// A chain answer the `i64` column cannot hold is refused, naming the read
+    /// and its target: truncating to the low eight bytes would store a `2^64 +
+    /// 3` revision as revision 3, and saturating the sign bit would store a
+    /// `2^63` revision as a negative one.
+    #[test]
+    fn discount_to_i64_refuses_a_word_outside_the_column_domain() {
+        let target = checksum(&Address::repeat_byte(0x33));
+        for over in [
+            U256::from(u64::MAX) + U256::from(3u8),
+            U256::from(1u8) << 63,
+            U256::MAX,
+        ] {
+            let err = discount_to_i64(over, "ATOKEN_REVISION()", &target)
+                .expect_err("a word past the signed column domain is a refusal");
+            let ConfigDispatchError::OutOfColumn {
+                read,
+                target: named_target,
+                value,
+            } = &err
+            else {
+                panic!("{over} does not fit the column, got {err:?}");
+            };
+            assert_eq!(read, "ATOKEN_REVISION()", "names the read");
+            assert_eq!(named_target, &target, "names the target");
+            assert_eq!(*value, over);
+        }
+        assert_eq!(
+            discount_to_i64(U256::from(7u8), "ATOKEN_REVISION()", &target)
+                .expect("a revision the column holds narrows unchanged"),
+            7
+        );
+    }
+
+    /// A revision read answering `U256::from(u64::MAX) + 5` refuses with a typed
+    /// error naming the read and the target: the truncated low word (revision 5)
+    /// would select the wrong rounding row for the market.
+    #[test]
+    fn revision_read_past_the_column_domain_refuses_naming_read_and_target() {
+        let (db, _) = db_seeded();
+        let conn = db.lock();
+        let target = Address::repeat_byte(0x22);
+        let key = eth_call_key(
+            &canonical_selector_input("POOL_REVISION()"),
+            &format!("0x{}", alloy::hex::encode(target)),
+            100,
+        );
+        let over = U256::from(u64::MAX) + U256::from(5u8);
+        let transport =
+            CassetteReplayTransport::new(test_cassette(vec![(key, word_result_hex_u256(over))]));
+        let mut substrate = seed(&conn, &[]);
+        let mut ctx = ChunkContext::for_chunk(
+            super::context::whole_range_span(),
+            transport.as_alloy_provider(),
+            1,
+            1,
+            Address::ZERO,
+            &mut substrate,
+        );
+        ctx.begin_transaction_at(100);
+        let err = degenbot_core::runtime::get_runtime()
+            .block_on(resolve_contract_revision_updated(
+                &mut ctx,
+                target,
+                "POOL",
+                "POOL_REVISION()",
+            ))
+            .expect_err("a revision past the column domain is a refusal");
+        let ConfigDispatchError::OutOfColumn {
+            read,
+            target: named_target,
+            value,
+        } = err
+        else {
+            panic!("expected OutOfColumn, got {err:?}");
+        };
+        assert_eq!(read, "POOL_REVISION()");
+        assert_eq!(named_target, checksum(&target));
+        assert_eq!(value, over);
     }
 
     // ── the `ReserveInitialized` token-metadata burst (row 9's erc20 rows) ──

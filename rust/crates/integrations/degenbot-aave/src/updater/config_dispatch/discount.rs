@@ -45,7 +45,11 @@ pub(super) fn dispatch_discount_percent_updated(
     let user_id = ctx.substrate_mut().user_id_or_create(&user_str, 0)?;
     Ok(ConfigurationEffect::GhoDiscountPercentUpdated {
         user_id,
-        new_discount_percent: discount_to_i64(decoded.new_discount_percent),
+        new_discount_percent: discount_to_i64(
+            decoded.new_discount_percent,
+            "DiscountPercentUpdated.newDiscountPercent",
+            &user_str,
+        )?,
     })
 }
 

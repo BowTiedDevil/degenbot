@@ -48,8 +48,9 @@ use rusqlite::Connection;
 use super::evidence::CandidateTransaction;
 use super::substrate::{candidate_addresses, ChunkSubstrate, PositionTable};
 use crate::config_dispatch::{
-    discount_to_i64, encode_no_arg_call, eth_calls_batched_or_direct, read_implementation_slot,
-    require_word0_u256, revision_selector, ConfigDispatchError, RevisionMemo,
+    checksum, discount_to_i64, encode_no_arg_call, eth_calls_batched_or_direct,
+    read_implementation_slot, require_word0_u256, revision_selector, ConfigDispatchError,
+    RevisionMemo,
 };
 use crate::updater::operations_parser::addr_to_hex;
 
@@ -538,12 +539,18 @@ pub(crate) async fn acquire_reserve_facts(
             ],
         )
         .await?;
+        let a_token_target = checksum(&event.a_token);
+        let v_token_target = checksum(&event.variable_debt_token);
         facts.push(ReserveFacts {
             underlying: event.asset,
             a_token: event.a_token,
             v_token: event.variable_debt_token,
-            a_token_revision: discount_to_i64(a_revision),
-            v_token_revision: discount_to_i64(v_revision),
+            a_token_revision: discount_to_i64(a_revision, "ATOKEN_REVISION()", &a_token_target)?,
+            v_token_revision: discount_to_i64(
+                v_revision,
+                "DEBT_TOKEN_REVISION()",
+                &v_token_target,
+            )?,
             metadata,
         });
     }

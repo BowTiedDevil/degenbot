@@ -391,7 +391,11 @@ impl<'a, 'span> TransactionResolution<'a, 'span> {
                         "calculate_gho_discount_rate: {error}"
                     )))
                 })?;
-        let gho_discount = crate::config_dispatch::discount_to_i64(rate);
+        let gho_discount = crate::config_dispatch::discount_to_i64(
+            rate,
+            "calculate_gho_discount_rate",
+            &format_args!("user {user_id}"),
+        )?;
         self.ctx
             .substrate_mut()
             .record_user_gho_discount_by_id(user_id, gho_discount);
@@ -764,7 +768,12 @@ mod tests {
         let rate =
             crate::gho_processor::calculate_gho_discount_rate(debt_balance, stk_aave_balance)
                 .unwrap();
-        crate::config_dispatch::discount_to_i64(rate)
+        crate::config_dispatch::discount_to_i64(
+            rate,
+            "calculate_gho_discount_rate",
+            &format_args!("user"),
+        )
+        .expect("the fixture's rate fits the column")
     }
 
     fn observed_users(deltas: &[CanonicalDelta]) -> Vec<i64> {

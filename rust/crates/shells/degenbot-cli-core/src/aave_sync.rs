@@ -92,12 +92,20 @@ impl SyncArgs {
 
     /// The pre-commit gates these flags select. The completion half never fires
     /// on an ordinary block, so it stays the run's own opt-in.
-    fn verify(&self) -> degenbot_aave::VerifyPolicy {
-        degenbot_aave::VerifyPolicy {
+    ///
+    /// # Errors
+    ///
+    /// The interval refusal [`crate::aave::verify_all_interval`] states.
+    fn verify(&self) -> Result<degenbot_aave::VerifyPolicy, CliError> {
+        Ok(degenbot_aave::VerifyPolicy {
             verify_chunk: self.verify_chunk,
-            verify_all_interval: self.verify_all.then_some(self.verify_all_interval),
+            verify_all_interval: if self.verify_all {
+                Some(crate::aave::verify_all_interval(self.verify_all_interval)?)
+            } else {
+                None
+            },
             verify_all_at_completion: self.verify_all,
-        }
+        })
     }
 }
 
@@ -172,7 +180,7 @@ pub(crate) fn sync(
         max_chunks: None,
         cadence,
         limits,
-        verify: args.verify(),
+        verify: args.verify()?,
         progress: Arc::new(NoProgress),
         now_ms,
     };
@@ -267,6 +275,8 @@ mod tests {
         clippy::expect_used,
         reason = "a fixture that misses its expected refusal must fail the test loudly"
     )]
+    use std::num::NonZeroU64;
+
     use super::*;
 
     fn args(chunk: u64, max_block_range: u64, cadence: u64) -> SyncArgs {
@@ -332,7 +342,9 @@ mod tests {
 
     #[test]
     fn the_verify_flags_project_onto_one_policy() {
-        let plain = args(2, 10_000, 32).verify();
+        let plain = args(2, 10_000, 32)
+            .verify()
+            .expect("an unset --verify-all states no interval");
         assert!(plain.verify_chunk);
         assert_eq!(plain.verify_all_interval, None);
         assert!(!plain.verify_all_at_completion);
@@ -340,8 +352,24 @@ mod tests {
         let mut full = args(2, 10_000, 32);
         full.verify_all = true;
         full.verify_all_interval = 7;
-        let policy = full.verify();
-        assert_eq!(policy.verify_all_interval, Some(7));
+        let policy = full.verify().expect("a nonzero interval projects");
+        assert_eq!(policy.verify_all_interval, NonZeroU64::new(7));
         assert!(policy.verify_all_at_completion);
+    }
+
+    /// Zero is not a cadence: it would silently disable the market-wide gate for
+    /// the whole run, so the projection that states the policy refuses it.
+    #[test]
+    fn a_zero_verify_all_interval_is_refused_by_its_own_flag() {
+        let mut zero = args(2, 10_000, 32);
+        zero.verify_all = true;
+        zero.verify_all_interval = 0;
+        match zero.verify() {
+            Err(CliError::InvalidArgument(message)) => assert!(
+                message.contains("--verify-all-interval") && message.contains("at least one block"),
+                "{message}"
+            ),
+            other => panic!("a zero interval must refuse: {other:?}"),
+        }
     }
 }

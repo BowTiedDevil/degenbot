@@ -111,7 +111,8 @@ pub(super) async fn resolve_upgraded(
         "DEBT_TOKEN_REVISION()"
     };
     let new_revision = ctx.read_revision(&decoded.implementation, rev_fn).await?;
-    let new_revision_i64 = discount_to_i64(new_revision);
+    let new_revision_i64 =
+        discount_to_i64(new_revision, rev_fn, &checksum(&decoded.implementation))?;
     // 3. GHO-discount-deprecation (vToken only).
     let deprecated_gho_token_id = if is_a_token {
         None
@@ -155,7 +156,7 @@ pub(super) async fn resolve_contract_revision_updated(
     Ok(ConfigurationEffect::ContractRevisionUpdated {
         market_id: ctx.market_id(),
         contract_name: contract_name.to_string(),
-        new_revision: discount_to_i64(revision),
+        new_revision: discount_to_i64(revision, revision_fn, &checksum(&new_address))?,
     })
 }
 
@@ -188,6 +189,6 @@ pub(crate) async fn match_proxy_id(
     Ok(Some(ProxyCreationResolution {
         name: name.to_string(),
         address: checksum(proxy_address),
-        revision: discount_to_i64(revision),
+        revision: discount_to_i64(revision, rev_fn, &checksum(implementation_address))?,
     }))
 }

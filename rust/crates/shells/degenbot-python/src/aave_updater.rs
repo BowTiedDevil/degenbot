@@ -26,6 +26,7 @@
 //! a runtime"). The CLI driver runs the update from a worker thread with NO
 //! ambient tokio runtime. See [`crate::pool`] for the same constraint.
 
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -164,6 +165,7 @@ fn run_aave_update(
     verify_all_at_completion: bool,
     max_block_range: u64,
 ) -> PyResult<Py<PyDict>> {
+    let verify_all_interval = verify_all_interval.map(nonzero_interval).transpose()?;
     let path = PathBuf::from(database_path);
     let cancel = cancel_handle.flag.clone();
     // The core emits its own throttled operator progress lines; the
@@ -222,6 +224,19 @@ fn run_aave_update(
         .map_err(run_err_to_py)?;
 
     aave_report_to_dict(py, &report)
+}
+
+/// The `verify_all_interval` kwarg as the non-zero block count the run's policy
+/// states.
+///
+/// # Errors
+///
+/// A `PyValueError` naming the kwarg: zero would disable the market-wide gate
+/// for a whole run while reading like a cadence.
+fn nonzero_interval(blocks: u64) -> PyResult<NonZeroU64> {
+    NonZeroU64::new(blocks).ok_or_else(|| {
+        pyo3::exceptions::PyValueError::new_err("verify_all_interval must be at least one block")
+    })
 }
 
 /// The run's acquisition time, in Unix milliseconds — the wall clock every
@@ -637,6 +652,30 @@ pub mod aave {
         activate_aave_market, cleanup_zero_balance_positions, deactivate_aave_market,
         run_aave_update, verify_all_positions_on_chain, verify_touched_positions_on_chain,
     };
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::expect_used,
+    reason = "a fixture that misses its expected refusal must fail loudly"
+)]
+mod interval_tests {
+    use super::{nonzero_interval, NonZeroU64};
+
+    /// Zero is not a cadence: it would silently disable the market-wide gate for
+    /// the whole run, so the seam refuses it instead of passing it through.
+    #[test]
+    fn a_zero_verify_all_interval_is_refused_at_the_seam() {
+        let error = nonzero_interval(0).expect_err("zero is not a block count");
+        assert!(
+            error.to_string().contains("verify_all_interval"),
+            "the refusal names the kwarg: {error}"
+        );
+        assert_eq!(
+            nonzero_interval(5).expect("five blocks is a block count"),
+            NonZeroU64::new(5).expect("five is nonzero")
+        );
+    }
 }
 
 #[cfg(all(test, feature = "auto-initialize"))]

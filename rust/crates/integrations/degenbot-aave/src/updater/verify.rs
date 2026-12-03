@@ -28,6 +28,7 @@
 //! read.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 
 use alloy::primitives::{Address, Bytes, U256};
 use degenbot_db::sync::{AaveChunkApply, AavePreparationTx};
@@ -1127,20 +1128,18 @@ pub async fn acquire_verification_truth_at(
 /// floor(chunk_end / n)`. A chunk larger than `n` (`chunk_size` > n) still
 /// fires because it spans a multiple. `interval = None` never fires.
 ///
-/// Edge cases: `chunk_end == 0` → false (no block processed); `n == 0` is
-/// the caller's bug (the CLI clamps it to >= 1) but is treated as never-fires
-/// to avoid a divide-by-zero panic.
+/// Edge case: `chunk_end == 0` → false (no block processed). The interval is a
+/// non-zero block count by type, so the zero that would divide by zero — and,
+/// worse, silently disable the market-wide gate for a whole run — cannot be
+/// stated at all.
 pub(crate) fn should_run_full_verify_at_interval(
     working_start: u64,
     chunk_end: u64,
-    interval: Option<u64>,
+    interval: Option<NonZeroU64>,
 ) -> bool {
-    let Some(n) = interval else {
+    let Some(n) = interval.map(NonZeroU64::get) else {
         return false;
     };
-    if n == 0 {
-        return false;
-    }
     if chunk_end == 0 {
         return false;
     }
@@ -1685,17 +1684,22 @@ mod tests {
         assert!(!should_run_full_verify_at_interval(1, 1_000_000, None));
     }
 
+    /// An interval the policy can state — the type itself refuses zero.
+    fn interval(blocks: u64) -> Option<NonZeroU64> {
+        NonZeroU64::new(blocks)
+    }
+
     #[test]
     fn interval_verify_exact_multiple_lands() {
         assert!(should_run_full_verify_at_interval(
             1,
             1_000_000,
-            Some(1_000_000)
+            interval(1_000_000)
         ));
         assert!(should_run_full_verify_at_interval(
             990_001,
             1_000_000,
-            Some(1_000_000)
+            interval(1_000_000)
         ));
     }
 
@@ -1704,12 +1708,12 @@ mod tests {
         assert!(should_run_full_verify_at_interval(
             999_999,
             1_000_001,
-            Some(1_000_000)
+            interval(1_000_000)
         ));
         assert!(should_run_full_verify_at_interval(
             500_000,
             1_500_000,
-            Some(1_000_000)
+            interval(1_000_000)
         ));
     }
 
@@ -1718,35 +1722,38 @@ mod tests {
         assert!(!should_run_full_verify_at_interval(
             1,
             999_999,
-            Some(1_000_000)
+            interval(1_000_000)
         ));
         assert!(!should_run_full_verify_at_interval(
             100,
             200,
-            Some(1_000_000)
+            interval(1_000_000)
         ));
         assert!(!should_run_full_verify_at_interval(
             1,
             5_000,
-            Some(1_000_000)
+            interval(1_000_000)
         ));
     }
 
     #[test]
     fn interval_verify_n_one_fires_every_chunk() {
-        assert!(should_run_full_verify_at_interval(1, 1, Some(1)));
-        assert!(should_run_full_verify_at_interval(100, 200, Some(1)));
+        assert!(should_run_full_verify_at_interval(1, 1, interval(1)));
+        assert!(should_run_full_verify_at_interval(100, 200, interval(1)));
     }
 
     #[test]
     fn interval_verify_chunk_end_zero_does_not_fire() {
-        assert!(!should_run_full_verify_at_interval(0, 0, Some(1_000_000)));
-        assert!(!should_run_full_verify_at_interval(1, 0, Some(1_000_000)));
-    }
-
-    #[test]
-    fn interval_verify_n_zero_does_not_panic() {
-        assert!(!should_run_full_verify_at_interval(1, 100, Some(0)));
+        assert!(!should_run_full_verify_at_interval(
+            0,
+            0,
+            interval(1_000_000)
+        ));
+        assert!(!should_run_full_verify_at_interval(
+            1,
+            0,
+            interval(1_000_000)
+        ));
     }
 
     #[test]

@@ -23,6 +23,7 @@
 //!   counts + digests over the market tables, rendered as the manifest
 //!   JSON a drive pins.
 
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use alloy::primitives::{address, Address};
@@ -402,16 +403,35 @@ struct UpdateArgs<'a> {
     enable_backup: bool,
 }
 
+/// The `--verify-all-interval` block count as the non-zero type the run's policy
+/// states.
+///
+/// # Errors
+///
+/// [`CliError::InvalidArgument`] naming the flag: zero would disable the
+/// market-wide gate for a whole run while reading like a cadence.
+pub(crate) fn verify_all_interval(blocks: u64) -> Result<NonZeroU64, CliError> {
+    NonZeroU64::new(blocks).ok_or_else(|| {
+        CliError::InvalidArgument("--verify-all-interval must be at least one block".to_string())
+    })
+}
+
 /// The `aave update` flags' projection onto the run's [`VerifyPolicy`]: the
 /// market-wide interval gate is live only when `--verify-all` is set.
-impl From<&UpdateArgs<'_>> for VerifyPolicy {
-    fn from(args: &UpdateArgs<'_>) -> Self {
-        Self {
-            verify_chunk: args.verify_chunk,
-            verify_all_interval: args.verify_all.then_some(args.verify_all_interval),
-            verify_all_at_completion: args.verify_all,
-        }
-    }
+///
+/// # Errors
+///
+/// The interval refusal [`verify_all_interval`] states.
+fn verify_policy(args: &UpdateArgs<'_>) -> Result<VerifyPolicy, CliError> {
+    Ok(VerifyPolicy {
+        verify_chunk: args.verify_chunk,
+        verify_all_interval: if args.verify_all {
+            Some(verify_all_interval(args.verify_all_interval)?)
+        } else {
+            None
+        },
+        verify_all_at_completion: args.verify_all,
+    })
 }
 
 /// `aave update`.
@@ -536,6 +556,7 @@ fn run_market_backfill(
     rpc_url: &str,
     cancel: &CancelHandle,
 ) -> Result<AaveBackfillReport, CliError> {
+    let verify = verify_policy(args)?;
     let provider = match crate::pool::shared_runtime_block_on(async {
         AlloyProvider::new(rpc_url, RPC_MAX_RETRIES).await
     }) {
@@ -554,7 +575,7 @@ fn run_market_backfill(
             chunk_size: args.chunk_size,
             max_block_range: args.max_block_range,
             max_chunks: args.stop_after_one_chunk.then_some(1),
-            verify: VerifyPolicy::from(args),
+            verify,
             cancel: cancel.flag(),
             progress: Arc::new(NoProgress),
             provider,
@@ -1046,5 +1067,46 @@ mod tests {
             None,
         );
         assert!(matches!(other, CliError::AaveUpdate(_)), "got {other:?}");
+    }
+
+    fn update_flags(verify_all: bool, verify_all_interval: u64) -> UpdateArgs<'static> {
+        UpdateArgs {
+            chunk_size: 10_000,
+            max_block_range: 10_000,
+            to_block: None,
+            verify_chunk: true,
+            verify_all,
+            verify_all_interval,
+            stop_after_one_chunk: false,
+            dry_run: false,
+            enable_backup: false,
+        }
+    }
+
+    /// A zero interval reads like a cadence but disables the market-wide gate for
+    /// the whole run, so the projection refuses it before any acquisition; a
+    /// disabled gate carries no interval at all.
+    #[test]
+    fn a_zero_verify_all_interval_is_refused_before_the_run() {
+        let refusal = verify_policy(&update_flags(true, 0)).err();
+        assert!(
+            matches!(
+                &refusal,
+                Some(CliError::InvalidArgument(message))
+                    if message.contains("--verify-all-interval")
+                        && message.contains("at least one block")
+            ),
+            "got {refusal:?}"
+        );
+        let projected = verify_policy(&update_flags(true, 7));
+        assert!(
+            matches!(projected, Ok(policy) if policy.verify_all_interval == NonZeroU64::new(7)),
+            "a nonzero interval projects onto the policy"
+        );
+        let off = verify_policy(&update_flags(false, 0));
+        assert!(
+            matches!(off, Ok(policy) if policy.verify_all_interval.is_none()),
+            "a disabled gate states no interval"
+        );
     }
 }

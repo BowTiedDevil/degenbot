@@ -423,8 +423,9 @@ pub struct VerifyPolicy {
     pub verify_chunk: bool,
     /// When `Some(n)`, run the FULL (market-wide, all 4-check) verification on
     /// any chunk whose `[working_start, chunk_end]` crosses or lands on a
-    /// multiple of `n` blocks. `None` = no interval gate.
-    pub verify_all_interval: Option<u64>,
+    /// multiple of `n` blocks. `None` = no interval gate; a zero interval —
+    /// which would disable the gate for a whole run — is unrepresentable.
+    pub verify_all_interval: Option<std::num::NonZeroU64>,
     /// Run the FULL verification on the run's final chunk (`chunk_end >=
     /// last_block` or the chunk cap hit).
     pub verify_all_at_completion: bool,

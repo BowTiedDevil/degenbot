@@ -469,6 +469,13 @@ fn apply_configuration_effect(
 /// read of a position or a configuration fact this chunk just wrote sees
 /// exactly what the SQL probe would return.
 ///
+/// The `ScaledTransfer` arm narrows the transfer's `U256` amount with an
+/// `unwrap_or` clip. That clip is a defensive last resort for raw deltas
+/// written straight to this public writer (recovery replay, external callers),
+/// never the contract: a resolved delta reaches this arm only after
+/// `ProjectionView::apply` accepted it, and that view refuses a movement
+/// outside the signed domain at the sender.
+///
 /// # Errors
 ///
 /// Returns [`degenbot_db::DbError`] on any apply failure; the caller drops the

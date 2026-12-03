@@ -263,7 +263,8 @@ pub enum PoolSub {
         #[arg(
             long = "verify-all-interval",
             value_name = "BLOCKS",
-            default_value_t = DEFAULT_VERIFY_ALL_INTERVAL
+            default_value_t = DEFAULT_VERIFY_ALL_INTERVAL,
+            value_parser = clap::value_parser!(u64).range(1..)
         )]
         verify_all_interval: u64,
     },
@@ -458,7 +459,8 @@ pub enum AaveSub {
         #[arg(
             long = "verify-all-interval",
             value_name = "BLOCKS",
-            default_value_t = DEFAULT_VERIFY_ALL_INTERVAL
+            default_value_t = DEFAULT_VERIFY_ALL_INTERVAL,
+            value_parser = clap::value_parser!(u64).range(1..)
         )]
         verify_all_interval: u64,
         /// Keep the console quiet for the whole run: no per-block status lines
@@ -494,7 +496,8 @@ pub enum AaveSub {
         #[arg(
             long = "verify-all-interval",
             value_name = "BLOCKS",
-            default_value_t = DEFAULT_VERIFY_ALL_INTERVAL
+            default_value_t = DEFAULT_VERIFY_ALL_INTERVAL,
+            value_parser = clap::value_parser!(u64).range(1..)
         )]
         verify_all_interval: u64,
         /// Stop processing after the first chunk.

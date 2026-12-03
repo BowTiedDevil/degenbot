@@ -216,10 +216,14 @@ pub enum ProcessorError {
         "event carries no enriched scaled amount — the TokenMath value is the only rounding source"
     )]
     MissingScaledAmount,
-    /// The computed `balance_delta` doesn't fit in `I256` (overflow). This
-    /// surfaces only on pathological inputs; the apply layer clips to
-    /// `I256::MAX`/`MIN` instead (the position-balance never legitimately
-    /// exceeds `I256`).
+    /// The computed `balance_delta` doesn't fit in `I256` (overflow): a
+    /// movement outside the signed domain is refused here, never clipped.
+    /// `ProjectionView::apply` owns that refusal for every resolved delta —
+    /// `DeltaSink::emit` applies the view BEFORE journaling the delta, so an
+    /// out-of-domain movement refuses at the sender — and the clip
+    /// [`apply_canonical_deltas`](crate::updater::apply_canonical_deltas)
+    /// still carries is a defensive last resort for raw deltas written
+    /// straight to that public writer.
     #[error("balance_delta overflow: {0}")]
     DeltaOverflow(String),
 }
