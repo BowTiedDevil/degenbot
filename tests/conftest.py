@@ -264,7 +264,7 @@ def _set_degenbot_logging():
 # declared layers through ``declared_rpc_uris``), so the bindings stay real
 # module-level assignments.
 _DEFAULT_RPC_LISTS: dict[str, str] = {
-    "TEST_ARBITRUM_HEAD_NODE_URIS": "https://arbitrum-one-rpc.publicnode.com",
+    "TEST_ARBITRUM_HEAD_NODE_URIS": "https://arb1.arbitrum.io/rpc,https://arbitrum-one-rpc.publicnode.com",
     "TEST_ARBITRUM_HISTORY_NODE_URIS": "https://arb1.arbitrum.io/rpc",
     "TEST_BASE_HEAD_NODE_URIS": "https://mainnet.base.org",
     "TEST_BASE_HISTORY_NODE_URIS": "https://mainnet.base.org",
