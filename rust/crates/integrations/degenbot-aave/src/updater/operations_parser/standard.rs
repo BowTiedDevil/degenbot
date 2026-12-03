@@ -504,7 +504,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
     /// `REPAY_WITH_ATOKENS` paired
     /// vToken-Burn + aToken-Transfer matching). Both Burn + Mint branches
     /// (the interest-exceeds-repayment edge).
-    fn find_collateral_adjustment_event<'b>(
+    pub(super) fn find_collateral_adjustment_event<'b>(
         &mut self,
         user: Address,
         reserve: Address,
@@ -533,9 +533,9 @@ impl<'a> TransactionOperationsParser<'a, '_> {
             if ev.user_address != user {
                 continue;
             }
-            let _ = expected_a_token; // Boundary: matching is by `user` + amount
-                                      // (not token contract); an aToken-address match could be added
-                                      // if multiple collateral tokens exist for a single user.
+            if ev.token_address != expected_a_token {
+                continue;
+            }
             let bal_inc = ev.balance_increase.unwrap_or(U256::ZERO);
             let adjustment = if ev.event_type == ScaledTokenEventType::CollateralMint {
                 bal_inc - ev.amount

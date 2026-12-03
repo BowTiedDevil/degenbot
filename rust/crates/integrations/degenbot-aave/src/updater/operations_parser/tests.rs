@@ -2930,3 +2930,203 @@ fn mint_to_treasury_propagates_a_seed_hole_instead_of_the_zero_address() {
         "the refusal keeps its typed variant: {err:?}"
     );
 }
+
+// ── the REPAY_WITH_ATOKENS collateral adjustment's aToken pairing ─────────
+//
+// One user can hold two collateral positions (two aTokens) in one transaction.
+// The `Repay` event names the reserve, so the aToken discriminator is what
+// keeps the adjustment from debiting the other position.
+
+/// A market with two reserves whose aTokens are distinct — the
+/// two-collateral-position shape. Both reserves share one vToken row: neither
+/// matcher here reads it.
+fn fresh_db_with_two_collateral_reserves(
+    first_underlying: Address,
+    first_a_token: Address,
+    second_underlying: Address,
+    second_a_token: Address,
+) -> FixtureDb {
+    let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
+    {
+        let conn = db.lock();
+        conn.execute(
+            "INSERT INTO aave_v3_markets (id, chain_id, name, active, last_update_block) VALUES (1, 1, 'mainnet', 1, NULL)",
+            [],
+        )
+        .unwrap();
+        FixtureDb::apply_contract_inserted_if_absent_on_conn(
+            &conn,
+            1,
+            "POOL",
+            &Address::repeat_byte(0x99).to_checksum(None),
+            Some(9),
+        )
+        .unwrap();
+        let v_token_id = FixtureDb::get_or_create_erc20_token_on_conn(
+            &conn,
+            1,
+            &Address::repeat_byte(0x39).to_checksum(None),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        for (underlying, a_token) in [
+            (first_underlying, first_a_token),
+            (second_underlying, second_a_token),
+        ] {
+            let underlying_id = FixtureDb::get_or_create_erc20_token_on_conn(
+                &conn,
+                1,
+                &underlying.to_checksum(None),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let a_token_id = FixtureDb::get_or_create_erc20_token_on_conn(
+                &conn,
+                1,
+                &a_token.to_checksum(None),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            FixtureDb::apply_reserve_initialized_on_conn(
+                &conn,
+                1,
+                underlying_id,
+                a_token_id,
+                1,
+                v_token_id,
+                1,
+                None,
+                None,
+            )
+            .unwrap();
+        }
+    }
+    db
+}
+
+/// `find_collateral_adjustment_event`: both positions of the same user report
+/// the same amount, so only the reserve's aToken can tell the repay's own
+/// collateral leg from the other position's.
+#[test]
+fn collateral_adjustment_pairs_the_repaid_reserves_a_token_not_the_first_amount_match() {
+    let user = Address::repeat_byte(0xA0);
+    let other_underlying = Address::repeat_byte(0x31);
+    let other_a_token = Address::repeat_byte(0x32);
+    let repaid_underlying = Address::repeat_byte(0x33);
+    let repaid_a_token = Address::repeat_byte(0x34);
+    let db = fresh_db_with_two_collateral_reserves(
+        other_underlying,
+        other_a_token,
+        repaid_underlying,
+        repaid_a_token,
+    );
+    let conn = db.lock();
+    let mut substrate =
+        crate::updater::run::seed::ChunkSeed::for_tests(&conn, 1, 1, &[]).into_substrate();
+    let mut parser = TransactionOperationsParser::new(
+        1,
+        1,
+        Address::repeat_byte(0x99),
+        None,
+        None,
+        &mut substrate,
+    )
+    .unwrap();
+    let amount = U256::from(1_000u64);
+    let events = vec![
+        scaled_event(
+            10,
+            ScaledTokenEventType::CollateralBurn,
+            user,
+            other_a_token,
+            amount,
+            None,
+        ),
+        scaled_event(
+            11,
+            ScaledTokenEventType::CollateralBurn,
+            user,
+            repaid_a_token,
+            amount,
+            None,
+        ),
+    ];
+    let matched = parser
+        .find_collateral_adjustment_event(user, repaid_underlying, amount, &events, &HashSet::new())
+        .expect("the repaid reserve's aToken carries the collateral adjustment");
+    assert_eq!(
+        matched.token_address, repaid_a_token,
+        "the adjustment belongs to the aToken of the reserve the Repay names,          not the first same-user same-amount position"
+    );
+    assert_eq!(matched.log_index, 11);
+}
+
+/// The interest-exceeds branch (`Mint` whose `balance_increase` exceeds its
+/// `amount`) carries the same aToken discriminator as the `Burn` branch.
+#[test]
+fn collateral_adjustment_pairs_the_interest_exceeds_mint_to_the_repaid_reserves_a_token() {
+    let user = Address::repeat_byte(0xA0);
+    let other_underlying = Address::repeat_byte(0x31);
+    let other_a_token = Address::repeat_byte(0x32);
+    let repaid_underlying = Address::repeat_byte(0x33);
+    let repaid_a_token = Address::repeat_byte(0x34);
+    let db = fresh_db_with_two_collateral_reserves(
+        other_underlying,
+        other_a_token,
+        repaid_underlying,
+        repaid_a_token,
+    );
+    let conn = db.lock();
+    let mut substrate =
+        crate::updater::run::seed::ChunkSeed::for_tests(&conn, 1, 1, &[]).into_substrate();
+    let mut parser = TransactionOperationsParser::new(
+        1,
+        1,
+        Address::repeat_byte(0x99),
+        None,
+        None,
+        &mut substrate,
+    )
+    .unwrap();
+    let scaled_amount = U256::from(10u64);
+    let adjustment = U256::from(1_000u64);
+    let mut other_mint = scaled_event(
+        10,
+        ScaledTokenEventType::CollateralMint,
+        user,
+        other_a_token,
+        scaled_amount,
+        None,
+    );
+    other_mint.balance_increase = Some(scaled_amount + adjustment);
+    let mut repaid_mint = scaled_event(
+        11,
+        ScaledTokenEventType::CollateralMint,
+        user,
+        repaid_a_token,
+        scaled_amount,
+        None,
+    );
+    repaid_mint.balance_increase = Some(scaled_amount + adjustment);
+    let events = vec![other_mint, repaid_mint];
+    let matched = parser
+        .find_collateral_adjustment_event(
+            user,
+            repaid_underlying,
+            adjustment,
+            &events,
+            &HashSet::new(),
+        )
+        .expect("the interest-exceeds Mint of the repaid reserve's aToken is the adjustment");
+    assert_eq!(
+        matched.token_address, repaid_a_token,
+        "the interest-exceeds Mint is filtered by the same aToken discriminator"
+    );
+    assert_eq!(matched.log_index, 11);
+}
