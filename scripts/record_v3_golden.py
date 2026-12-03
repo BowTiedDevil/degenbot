@@ -20,7 +20,7 @@ Usage:
         --block 17600000 --tick-spacing 60 \
         --out tests/golden/data/uniswap/v3/wbtc_weth/17600000.json.gz
 
-Requires the live archive RPC (TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI).
+Requires the live archive RPC (TEST_ETHEREUM_HISTORY_NODE_URIS).
 """
 
 from __future__ import annotations
@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.exceptions.pool import IncompleteSwap, LiquidityPoolError, MissingLiquidityData
 from degenbot.fork import AnvilFork, ForkLaunchConfig
-from tests.conftest import TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI
+from tests.conftest import ETHEREUM_CHAIN_ID, history_endpoint
 from tests.golden.recorded_pool import record_pool
 from tests.helpers.bot_factory import make_bot_with_provider
 
@@ -97,7 +97,7 @@ def main() -> None:
     max_word = PROTOCOL_TICK_BOUND // (args.tick_spacing * 256)
 
     fork = AnvilFork(
-        fork_url=TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI,
+        fork_url=history_endpoint(ETHEREUM_CHAIN_ID),
         fork_block=args.block,
         launch=ForkLaunchConfig(storage_caching=False, anvil_opts=["--accounts=0"]),
     )

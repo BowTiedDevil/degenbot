@@ -20,7 +20,7 @@ corpus at the pin. Re-record only when the pin moves:
 
     uv run --no-sync python scripts/record_balancer_pool_registrations.py --block 26204126
 
-Requires a reachable archive node (``TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI`` from
+Requires a reachable archive node (``TEST_ETHEREUM_HISTORY_NODE_URIS`` from
 ``tests.env`` / the process environment).
 """
 
@@ -39,7 +39,7 @@ from degenbot.balancer.deployments import BALANCER_V2_VAULT_ADDRESS
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.crypto import keccak256
 from degenbot.provider import AlloyProvider
-from tests.conftest import TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI
+from tests.conftest import ETHEREUM_CHAIN_ID, history_endpoint
 
 # `PoolRegistered(bytes32,address,uint8)` — the Vault's `PoolSpecialization` is
 # a Solidity enum, which ABI-encodes as `uint8`. The `uint256` spelling of the
@@ -175,7 +175,7 @@ def main() -> None:
     args = parser.parse_args()
 
     out = args.out or Path(f"tests/balancer/data/balancer_v2_pool_registrations_{args.block}.json")
-    url = TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI
+    url = history_endpoint(ETHEREUM_CHAIN_ID)
 
     print(f"scanning {BALANCER_V2_VAULT_ADDRESS} PoolRegistered logs -> {args.block}")
     started = time.time()

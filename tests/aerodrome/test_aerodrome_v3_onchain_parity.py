@@ -40,7 +40,7 @@ from degenbot.checksum_cache import get_checksum_address
 from degenbot.fork import AnvilFork, ForkLaunchConfig
 from degenbot.uniswap.math import MAX_SQRT_RATIO, MIN_SQRT_RATIO
 from tests.aerodrome.test_aerodrome_pools import AERODROME_V3_QUOTER_ABI
-from tests.conftest import TEST_BASE_ARCHIVE_NODE_HTTP_URI
+from tests.conftest import BASE_CHAIN_ID, history_endpoint
 from tests.golden.oracle import (
     assert_golden_keys_exact,
     replay_makes_no_network_calls,  # ruff: ignore[unused-import]
@@ -54,7 +54,6 @@ if TYPE_CHECKING:
     from tests.helpers.seam import Bot
 
 AERODROME_V3_PARITY_BLOCK = 46_875_151
-BASE_RPC_URI = TEST_BASE_ARCHIVE_NODE_HTTP_URI
 
 AERODROME_V3_CBETH_WETH_POOL_ADDRESS = get_checksum_address(
     "0x47cA96Ea59C13F72745928887f84C9F52C3D7348",
@@ -174,7 +173,7 @@ class _RecordFork(AbstractContextManager):
     def __enter__(self) -> Self:
         if self._recording:
             self.fork = AnvilFork(
-                fork_url=BASE_RPC_URI,
+                fork_url=history_endpoint(BASE_CHAIN_ID),
                 fork_block=AERODROME_V3_PARITY_BLOCK,
                 launch=ForkLaunchConfig(
                     storage_caching=True,

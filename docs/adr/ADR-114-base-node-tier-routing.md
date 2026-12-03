@@ -53,8 +53,8 @@ avoidable round trip.
 
 ### D4 — The declared names are the only spelling
 
-`BASE_HEAD_NODE_CANDIDATES`, `base_head_node_http_uri()`, and the declared
-`TEST_BASE_*` names are the harness's endpoint vocabulary; the four hardcoded
+`endpoint_candidates()` / `first_reachable_endpoint()` and the declared
+`TEST_*_{HEAD,HISTORY}_NODE_URIS` lists are the harness's endpoint vocabulary; the four hardcoded
 `mainnet.base.org` literals in the Base parity modules and the construction
 cassette recorder are retired. A recorded cassette's endpoint is the declared
 archive tier, defaulting to the official endpoint when no layer declares one.
@@ -65,6 +65,17 @@ archive tier, defaulting to the official endpoint when no layer declares one.
 resolves a declared candidate that answers `eth_chainId` with 8453. A lane that
 started pytest against an endpoint the fixtures would reject would report a
 fixture error instead of the endpoint problem.
+
+## Amendment 2026-12-02 — the tier pair becomes a declared ordered list
+
+D1-D3 stand unchanged. The vocabulary moved: each chain now declares one ordered
+comma-separated list per capability (`TEST_<CHAIN>_<HEAD|HISTORY>_NODE_URIS`);
+the two fixed tiers and the per-transport WS twins retire. Priority is
+declaration order, and the first entry that answers `eth_chainId` for the chain
+wins, so "the local node leads a head list" is declared rather than assembled in
+code. The operator cascade gains the same shape independently (epic `BJI6S7`):
+one `nodes.endpoints[chain]` list with transport implied per entry, env
+replacing the file list wholesale.
 
 ## Non-goals
 

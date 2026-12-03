@@ -75,7 +75,7 @@ offline gate must never dial. `DEGENBOT_POOL_MANAGER_PARITY_FORK` is set only by
 instead of letting it skip, so `just test-executor-tree` runs 427 tests and never
 dials a node.
 
-The recipe resolves `TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI` through the declared
+The recipe resolves `TEST_ETHEREUM_HISTORY_NODE_URIS` through the declared
 layers `test-fork` probes (process env > `tests.env`), probes `eth_chainId`
 (chain 1) and `web3_clientVersion` BEFORE Forge starts, and fails closed on a
 missing or unreachable endpoint. The suite repeats the check that matters for its

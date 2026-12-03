@@ -135,7 +135,7 @@ On the host, direnv loads a gitignored `.envrc` (template: `.envrc.example`) tha
 
 ## Node access
 
-An archive-capable Ethereum mainnet node (reth) is ALWAYS available in this environment. The URIs come from the devcontainer's `containerEnv` (`TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI`, WS on `:8546`), which overrides `tests.env` inside the container; a host `tests.env`'s `localhost:8545` form is the same node seen from the host. Never conclude "no node access" from tests.env alone, and never defer live-node work (golden-capture recording, probes, span reconnaissance) on that basis.
+An archive-capable Ethereum mainnet node (reth) is ALWAYS available in this environment. The suite reaches it through the declared harness lists (`TEST_ETHEREUM_HEAD_NODE_URIS` / `TEST_ETHEREUM_HISTORY_NODE_URIS`, ordered and comma-separated); inside the container those resolve `host.containers.internal` (the host's `localhost:8545`, WS on `:8546`), which podman maps to the host loopback. The devcontainer's `containerEnv` endpoint entries are deliberately commented out, so the bind-mounted `tests.env` owns those values — the containerEnv override is create-time and inert as checked in. Never conclude "no node access" from tests.env alone, and never defer live-node work (golden-capture recording, probes, span reconnaissance) on that basis.
 
 ## Local node identity
 

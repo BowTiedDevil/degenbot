@@ -3,7 +3,7 @@
 //!
 //! One `#[ignore]`d case (the fork-lane convention): it needs a chain-1
 //! archive endpoint behind `DEGENBOT_RPC_HTTP_CHAINID_1` (or
-//! `TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI`; the repo's `tests.env` declares the
+//! `TEST_ETHEREUM_HISTORY_NODE_URIS`; the repo's `tests.env` declares the
 //! devcontainer's reth). It proves three things the offline cases can only model:
 //! the node serves a COMPLETE parent-linked header chain for the captured range,
 //! it answers every EIP-1898 hash-pinned read at that anchor, and it refuses a
@@ -42,12 +42,20 @@ fn pool() -> Address {
 }
 
 #[tokio::test]
-#[ignore = "live network: needs a chain-1 archive endpoint (DEGENBOT_RPC_HTTP_CHAINID_1 or TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI)"]
+#[ignore = "live network: needs a chain-1 archive endpoint (DEGENBOT_RPC_HTTP_CHAINID_1 or TEST_ETHEREUM_HISTORY_NODE_URIS)"]
 async fn live_headers_and_hash_pinned_reads_hold_at_the_captured_liquidation_anchor() {
     let uri = std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1")
-        .or_else(|_| std::env::var("TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI"))
+        .or_else(|_| {
+            std::env::var("TEST_ETHEREUM_HISTORY_NODE_URIS").map(|uris| {
+                uris.split(',')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            })
+        })
         .expect(
-            "set DEGENBOT_RPC_HTTP_CHAINID_1 (or TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI) to a \
+            "set DEGENBOT_RPC_HTTP_CHAINID_1 (or TEST_ETHEREUM_HISTORY_NODE_URIS) to a \
              chain-1 archive endpoint",
         );
     let provider = AlloyProvider::new(&uri, 3)

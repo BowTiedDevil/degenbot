@@ -125,32 +125,61 @@ def test_empty_pool_is_refused() -> None:
         first_reachable((), expected_chain_id=BASE_CHAIN_ID)
 
 
-def test_base_head_declares_the_local_node_before_the_official_endpoint() -> None:
-    assert harness.BASE_HEAD_NODE_CANDIDATES == (
-        harness.TEST_BASE_FULL_NODE_HTTP_URI,
-        harness.TEST_BASE_ARCHIVE_NODE_HTTP_URI,
+def test_parse_endpoint_list_preserves_declared_order() -> None:
+    assert harness.parse_endpoint_list("KEY", " http://a , ws://b ,, ") == (
+        "http://a",
+        "ws://b",
     )
 
 
-def test_base_head_resolves_the_first_answering_candidate(
+def test_parse_endpoint_list_refuses_an_empty_list() -> None:
+    with pytest.raises(ValueError, match="declares no endpoint"):
+        harness.parse_endpoint_list("KEY", " , ")
+
+
+def test_a_chain_capability_reads_its_declared_binding() -> None:
+    assert (
+        harness.endpoint_candidates(harness.BASE_CHAIN_ID, harness.CAPABILITY_HEAD)
+        == harness.TEST_BASE_HEAD_NODE_URIS
+    )
+    assert (
+        harness.endpoint_candidates(harness.ARBITRUM_CHAIN_ID, harness.CAPABILITY_HISTORY)
+        == harness.TEST_ARBITRUM_HISTORY_NODE_URIS
+    )
+
+
+def _serve_base_head(monkeypatch: pytest.MonkeyPatch, candidates: tuple[str, ...]) -> None:
+    monkeypatch.setitem(
+        harness._CAPABILITY_LISTS,
+        (harness.BASE_CHAIN_ID, harness.CAPABILITY_HEAD),
+        candidates,
+    )
+    harness.first_reachable_endpoint.cache_clear()
+
+
+def test_the_first_answering_candidate_wins(
     monkeypatch: pytest.MonkeyPatch,
     node: _FakeNode,
 ) -> None:
-    monkeypatch.setattr(harness, "BASE_HEAD_NODE_CANDIDATES", (node.url, _refusing_url()))
-    harness.base_head_node_http_uri.cache_clear()
+    _serve_base_head(monkeypatch, (node.url, _refusing_url()))
     try:
-        assert harness.base_head_node_http_uri() == node.url
+        assert (
+            harness.first_reachable_endpoint(harness.BASE_CHAIN_ID, harness.CAPABILITY_HEAD)
+            == node.url
+        )
     finally:
-        harness.base_head_node_http_uri.cache_clear()
+        harness.first_reachable_endpoint.cache_clear()
 
 
-def test_base_head_demotes_when_the_preferred_candidate_is_down(
+def test_a_downed_leading_candidate_demotes(
     monkeypatch: pytest.MonkeyPatch,
     node: _FakeNode,
 ) -> None:
-    monkeypatch.setattr(harness, "BASE_HEAD_NODE_CANDIDATES", (_refusing_url(), node.url))
-    harness.base_head_node_http_uri.cache_clear()
+    _serve_base_head(monkeypatch, (_refusing_url(), node.url))
     try:
-        assert harness.base_head_node_http_uri() == node.url
+        assert (
+            harness.first_reachable_endpoint(harness.BASE_CHAIN_ID, harness.CAPABILITY_HEAD)
+            == node.url
+        )
     finally:
-        harness.base_head_node_http_uri.cache_clear()
+        harness.first_reachable_endpoint.cache_clear()

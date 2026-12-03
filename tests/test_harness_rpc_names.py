@@ -1,9 +1,9 @@
 """The ``TEST_*_NODE_*_URI`` names stay inside the test harness.
 
 The suite resolves endpoints through ``tests/conftest.py``'s
-``TEST_*_{ARCHIVE,FULL}_NODE_{HTTP,WS}_URI`` names. They are test-scoped on purpose:
-the suite needs two node tiers per chain, while the operator file's ``[nodes]``
-tables hold one endpoint per transport per chain. Three properties follow, and
+``TEST_*_{HEAD,HISTORY}_NODE_URIS`` ordered lists. They are test-scoped on
+purpose: a chain declares a list per capability, while the operator cascade
+holds one endpoint per transport per chain. Three properties follow, and
 each is guarded here because the failure mode is a silently wrong endpoint
 rather than an error:
 
@@ -109,7 +109,7 @@ def test_hidden_execution_regions_are_not_reader_facing() -> None:
 
 def test_tests_env_example_states_the_harness_boundary() -> None:
     text = (REPO_ROOT / "tests.env.example").read_text()
-    for statement in ("test harness", "DEGENBOT_RPC_", "[nodes]", "declared_rpc_uri"):
+    for statement in ("test harness", "DEGENBOT_RPC_", "[nodes]", "declared_rpc_uris"):
         assert statement in text, f"tests.env.example does not state the boundary via {statement!r}"
 
 
@@ -117,7 +117,7 @@ def test_tests_env_example_states_the_harness_boundary() -> None:
 # resolver, which must keep the harness and `DEGENBOT_*` namespaces separate; not
 # tripwire precedent.
 def test_rpc_resolver_has_no_degenbot_namespace_fallback() -> None:
-    code = harness._rpc.__code__
+    code = harness._rpc_list.__code__
     # co_consts[0] is the function docstring, which names the operator namespace
     # BY DESIGN; scanning it would make this guard contradict its own subject, so
     # the literals under test start at index 1.
@@ -133,11 +133,11 @@ def test_rpc_resolver_has_no_degenbot_namespace_fallback() -> None:
 # resolved URI while the pytest legs DIAL one, so a resolver that drops a layer
 # sends those two to different machines and the gate verifies the wrong node.
 
-_RESOLVABLE = "TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI"
+_RESOLVABLE = "TEST_ETHEREUM_HISTORY_NODE_URIS"
 
 
 def test_resolution_prefers_the_process_environment() -> None:
-    resolved = harness._resolve_rpc_uri(
+    resolved = harness._resolve_rpc_list(
         _RESOLVABLE,
         {_RESOLVABLE: "https://from-env.example"},
         {_RESOLVABLE: "https://from-tests-env.example"},
@@ -147,7 +147,7 @@ def test_resolution_prefers_the_process_environment() -> None:
 
 
 def test_resolution_falls_through_tests_env_to_the_table_default() -> None:
-    resolved = harness._resolve_rpc_uri(
+    resolved = harness._resolve_rpc_list(
         _RESOLVABLE,
         {},
         {_RESOLVABLE: "https://from-tests-env.example"},
@@ -155,7 +155,7 @@ def test_resolution_falls_through_tests_env_to_the_table_default() -> None:
     )
     assert resolved == "https://from-tests-env.example"
 
-    resolved = harness._resolve_rpc_uri(
+    resolved = harness._resolve_rpc_list(
         _RESOLVABLE,
         {},
         {},
@@ -166,7 +166,7 @@ def test_resolution_falls_through_tests_env_to_the_table_default() -> None:
 
 def test_an_empty_declared_value_is_absent() -> None:
     """A half-set override must not shadow a working lower layer."""
-    resolved = harness._resolve_rpc_uri(
+    resolved = harness._resolve_rpc_list(
         _RESOLVABLE,
         {_RESOLVABLE: ""},
         {_RESOLVABLE: "https://from-tests-env.example"},
@@ -178,7 +178,7 @@ def test_an_empty_declared_value_is_absent() -> None:
 def test_an_undeclared_name_raises_even_when_the_environment_supplies_it() -> None:
     """The table is the vocabulary; ambient state cannot add names to it."""
     with pytest.raises(KeyError):
-        harness._resolve_rpc_uri(
+        harness._resolve_rpc_list(
             "TEST_NOT_IN_THE_VOCABULARY",
             {"TEST_NOT_IN_THE_VOCABULARY": "https://sneaky.example"},
             {},
@@ -188,7 +188,7 @@ def test_an_undeclared_name_raises_even_when_the_environment_supplies_it() -> No
 
 def test_rpc_honors_the_process_environment_layer(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(_RESOLVABLE, "https://from-env.example")
-    assert harness._rpc(_RESOLVABLE) == "https://from-env.example"
+    assert harness._rpc_list(_RESOLVABLE) == ("https://from-env.example",)
 
 
 def test_the_lane_probe_sees_only_machine_declared_endpoints(
@@ -198,6 +198,6 @@ def test_the_lane_probe_sees_only_machine_declared_endpoints(
     fallback for the offline suite's imports, never a lane declaration."""
     monkeypatch.delenv(_RESOLVABLE, raising=False)
     monkeypatch.setattr(harness, "_TESTS_ENV_VALUES", {})
-    assert harness.declared_rpc_uri(_RESOLVABLE) is None
+    assert harness.declared_rpc_uris(_RESOLVABLE) is None
     monkeypatch.setenv(_RESOLVABLE, "https://from-env.example")
-    assert harness.declared_rpc_uri(_RESOLVABLE) == "https://from-env.example"
+    assert harness.declared_rpc_uris(_RESOLVABLE) == ("https://from-env.example",)

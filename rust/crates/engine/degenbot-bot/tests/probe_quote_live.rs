@@ -84,7 +84,7 @@ use hashbrown::HashMap;
 const POOL_MANAGER: Address = address!("0x000000000004444c5dc75cB358380D2e3dE08A90");
 
 /// The chain-1 endpoint family every Rust live leg in this tree dials:
-/// `just test-fork` exports `TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI`'s value under
+/// `just test-fork` exports the declared `TEST_ETHEREUM_HISTORY_NODE_URIS` under
 /// this name, so this proof and the pytest fork legs hit ONE node.
 const LIVE_RPC_ENV: &str = "DEGENBOT_RPC_HTTP_CHAINID_1";
 

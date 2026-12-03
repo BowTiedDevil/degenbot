@@ -43,7 +43,7 @@
 //!   -- --ignored --nocapture --test-threads=1
 //! ```
 //!
-//! `DEGENBOT_RPC_HTTP_CHAINID_1` (or `TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI`)
+//! `DEGENBOT_RPC_HTTP_CHAINID_1` (or `TEST_ETHEREUM_HISTORY_NODE_URIS`)
 //! selects the node; the anchor needs archive state. Without the `evm2-jit`
 //! feature the harness still runs and reports the INTERPRET rows only.
 
@@ -206,9 +206,17 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 
 fn rpc_url() -> String {
     std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1")
-        .or_else(|_| std::env::var("TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI"))
+        .or_else(|_| {
+            std::env::var("TEST_ETHEREUM_HISTORY_NODE_URIS").map(|uris| {
+                uris.split(',')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            })
+        })
         .expect(
-            "set DEGENBOT_RPC_HTTP_CHAINID_1 (or TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI) \
+            "set DEGENBOT_RPC_HTTP_CHAINID_1 (or TEST_ETHEREUM_HISTORY_NODE_URIS) \
              to an archive mainnet endpoint",
         )
 }

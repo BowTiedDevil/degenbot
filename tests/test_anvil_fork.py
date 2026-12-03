@@ -9,9 +9,10 @@ from degenbot.utils.bytes import to_bytes
 from tests.standalone_anvil import seed as seed_catalog
 
 from .conftest import (
-    TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI,
-    TEST_ETHEREUM_FULL_NODE_HTTP_URI,
+    ETHEREUM_CHAIN_ID,
     AnvilFactory,
+    head_endpoint,
+    history_endpoint,
 )
 
 VITALIK_ADDRESS = get_checksum_address("0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045")
@@ -108,7 +109,7 @@ def test_rpc_methods(standalone_anvil: AnvilFork):
 @pytest.mark.online_rpc
 def test_mine_and_reset(anvil_factory: AnvilFactory):
     fork = anvil_factory(
-        fork_url=TEST_ETHEREUM_FULL_NODE_HTTP_URI,
+        fork_url=head_endpoint(ETHEREUM_CHAIN_ID),
         launch=ForkLaunchConfig(storage_caching=False),
     )
     starting_block = fork.provider.get_block_number()
@@ -123,7 +124,7 @@ def test_mine_and_reset(anvil_factory: AnvilFactory):
 @pytest.mark.online_rpc
 def test_fork_from_transaction_hash(anvil_factory: AnvilFactory):
     fork = anvil_factory(
-        fork_url=TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI,
+        fork_url=history_endpoint(ETHEREUM_CHAIN_ID),
         launch=ForkLaunchConfig(
             fork_transaction_hash=PINNED_FORK_TX_HASH,
         ),
@@ -152,7 +153,7 @@ def test_set_next_block_base_fee_in_constructor(anvil_factory: AnvilFactory):
 @pytest.mark.online_rpc
 def test_reset_and_set_next_block_base_fee(anvil_factory: AnvilFactory):
     fork = anvil_factory(
-        fork_url=TEST_ETHEREUM_FULL_NODE_HTTP_URI,
+        fork_url=head_endpoint(ETHEREUM_CHAIN_ID),
         launch=ForkLaunchConfig(storage_caching=False),
     )
     base_fee_override = 69 * 10**9
@@ -188,7 +189,7 @@ def test_reset_to_new_endpoint(anvil_factory: AnvilFactory):
 @pytest.mark.online_rpc
 def test_reset_to_new_transaction_hash(anvil_factory: AnvilFactory):
     fork = anvil_factory(
-        fork_url=TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI,
+        fork_url=history_endpoint(ETHEREUM_CHAIN_ID),
     )
     fork.reset(transaction_hash=PINNED_FORK_TX_HASH)
     assert fork.provider.get_block_number() == PINNED_FORK_TX_BLOCK
@@ -199,7 +200,7 @@ def test_ipc_kwargs(anvil_factory: AnvilFactory) -> None:
     # IPCProvider type check retired — AnvilFork now uses Rust DynProvider
     # timeout check retired — Rust provider manages its own timeouts
     anvil_factory(
-        fork_url=TEST_ETHEREUM_FULL_NODE_HTTP_URI,
+        fork_url=head_endpoint(ETHEREUM_CHAIN_ID),
         launch=ForkLaunchConfig(localhost="127.0.0.1", storage_caching=False),
     )
 

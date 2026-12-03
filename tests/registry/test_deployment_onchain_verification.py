@@ -74,10 +74,11 @@ import pytest
 
 from degenbot.registry.deployment_loader import DeploymentRecord, load_deployments
 from tests.conftest import (
-    TEST_ARBITRUM_FULL_NODE_HTTP_URI,
-    TEST_BASE_ARCHIVE_NODE_HTTP_URI,
-    TEST_BASE_FULL_NODE_HTTP_URI,
-    TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI,
+    ARBITRUM_CHAIN_ID,
+    BASE_CHAIN_ID,
+    CAPABILITY_HEAD,
+    ETHEREUM_CHAIN_ID,
+    endpoint_candidates,
 )
 from tests.registry.deployment_verification import (
     KNOWN_PAIRS,
@@ -114,9 +115,9 @@ def _tier(gte: int) -> bool:
 # Chain 8453 tries the local node first: these rows read current state only, so
 # latency wins and the official endpoint answers when the local node is down.
 _CHAIN_RPC: dict[int, tuple[str, ...]] = {
-    1: (TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI,),
-    8453: (TEST_BASE_FULL_NODE_HTTP_URI, TEST_BASE_ARCHIVE_NODE_HTTP_URI),
-    42161: (TEST_ARBITRUM_FULL_NODE_HTTP_URI,),
+    1: endpoint_candidates(ETHEREUM_CHAIN_ID, CAPABILITY_HEAD),
+    8453: endpoint_candidates(BASE_CHAIN_ID, CAPABILITY_HEAD),
+    42161: endpoint_candidates(ARBITRUM_CHAIN_ID, CAPABILITY_HEAD),
 }
 
 _CAST: CastHarness = FoundryCast()

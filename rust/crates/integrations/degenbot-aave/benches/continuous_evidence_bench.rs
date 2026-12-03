@@ -426,7 +426,14 @@ impl Args {
 
 fn node_uri(args: &Args) -> String {
     args.node.clone().unwrap_or_else(|| {
-        std::env::var("TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI")
+        std::env::var("TEST_ETHEREUM_HISTORY_NODE_URIS")
+            .map(|uris| {
+                uris.split(',')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            })
             .unwrap_or_else(|_| "http://host.containers.internal:8545/".to_string())
     })
 }

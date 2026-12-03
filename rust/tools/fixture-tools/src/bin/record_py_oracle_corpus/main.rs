@@ -72,8 +72,8 @@
 //!         --fixtures-home <copied tests/fixtures>
 //!
 //! Node resolution mirrors the parity tests: the ethereum scenarios read
-//! `TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI` (the `tests/conftest.py` name) and the
-//! base scenarios read `TEST_BASE_ARCHIVE_NODE_HTTP_URI` (falling back to the
+//! `TEST_ETHEREUM_HISTORY_NODE_URIS` (the `tests/conftest.py` name) and the
+//! base scenarios read `TEST_BASE_HISTORY_NODE_URIS` (falling back to the
 //! keyless endpoint the aerodrome/pancakeswap tests fork);
 //! `--ethereum-node` / `--base-node` / `--arbitrum-node` override. Every node
 //! flag is repeatable: its values form that tier's ordered endpoint pool
@@ -205,9 +205,9 @@ const CURVE_METAPOOL_MULTIBLOCK_CASSETTE: &str =
 /// Which endpoint tier serves a scenario, resolved like the parity tests do.
 #[derive(Clone, Copy)]
 enum NodeTier {
-    /// `TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI` - the ethereum parity fork URL.
+    /// `TEST_ETHEREUM_HISTORY_NODE_URIS` - the ethereum parity fork URL.
     Ethereum,
-    /// `TEST_BASE_ARCHIVE_NODE_HTTP_URI` - what the base parity tests fork.
+    /// `TEST_BASE_HISTORY_NODE_URIS` - what the base parity tests fork.
     Base,
     /// The camelot test's keyless public endpoint.
     Arbitrum,
@@ -1646,16 +1646,24 @@ fn parse_args(raw_args: &[String]) -> Result<Args, String> {
 /// in flag order (a single flag is the original single-endpoint behavior);
 /// with no flags, the conftest env var - or the historical keyless default -
 /// stands in as a one-endpoint pool.
+fn split_endpoints(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn pool_for(tier: NodeTier, args: &Args) -> Result<Vec<String>, String> {
     match tier {
         NodeTier::Ethereum => {
             if !args.ethereum_nodes.is_empty() {
                 return Ok(args.ethereum_nodes.clone());
             }
-            match std::env::var("TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI").ok() {
-                Some(uri) => Ok(vec![uri]),
+            match std::env::var("TEST_ETHEREUM_HISTORY_NODE_URIS").ok() {
+                Some(uris) => Ok(split_endpoints(&uris)),
                 None => Err(
-                    "no ethereum node: set TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI (the conftest name) or --ethereum-node"
+                    "no ethereum node: set TEST_ETHEREUM_HISTORY_NODE_URIS (the conftest name) or --ethereum-node"
                         .to_string(),
                 ),
             }
@@ -1664,10 +1672,10 @@ fn pool_for(tier: NodeTier, args: &Args) -> Result<Vec<String>, String> {
             if !args.base_nodes.is_empty() {
                 return Ok(args.base_nodes.clone());
             }
-            Ok(vec![std::env::var("TEST_BASE_ARCHIVE_NODE_HTTP_URI")
-                .unwrap_or_else(|_| {
-                    "https://mainnet.base.org".to_string()
-                })])
+            Ok(split_endpoints(
+                &std::env::var("TEST_BASE_HISTORY_NODE_URIS")
+                    .unwrap_or_else(|_| "https://mainnet.base.org".to_string()),
+            ))
         }
         NodeTier::Arbitrum => {
             if !args.arbitrum_nodes.is_empty() {

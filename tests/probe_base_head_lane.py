@@ -8,14 +8,14 @@ from __future__ import annotations
 
 import sys
 
-from tests.conftest import BASE_CHAIN_ID, BASE_HEAD_NODE_CANDIDATES
-from tests.helpers.endpoint_pool import EndpointUnavailable, first_reachable
+from tests.conftest import BASE_CHAIN_ID, CAPABILITY_HEAD, first_reachable_endpoint
+from tests.helpers.endpoint_pool import EndpointUnavailable
 
 
 def main() -> int:
     """Write the chosen endpoint to stdout, or the refusal to stderr."""
     try:
-        uri = first_reachable(BASE_HEAD_NODE_CANDIDATES, expected_chain_id=BASE_CHAIN_ID)
+        uri = first_reachable_endpoint(BASE_CHAIN_ID, CAPABILITY_HEAD)
     except EndpointUnavailable as exc:
         sys.stderr.write(f"ERROR: {exc}\n")
         return 1

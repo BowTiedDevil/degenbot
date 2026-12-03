@@ -24,7 +24,7 @@ Usage::
     uv run --no-sync python scripts/record_readme_cassette.py            # write
     uv run --no-sync python scripts/record_readme_cassette.py --check    # drift gate
 
-Requires a reachable archive node (``TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI``).
+Requires a reachable archive node (``TEST_ETHEREUM_HISTORY_NODE_URIS``).
 """
 
 from __future__ import annotations
@@ -211,9 +211,9 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=OUT)
     args = parser.parse_args()
 
-    from tests.conftest import TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI
+    from tests.conftest import ETHEREUM_CHAIN_ID, history_endpoint
 
-    recorder = _Recorder(TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI, PIN)
+    recorder = _Recorder(history_endpoint(ETHEREUM_CHAIN_ID), PIN)
     with recorder as url:
         _drive(url)
     rendered = _render(_project(recorder.entries))

@@ -253,29 +253,23 @@ def _set_degenbot_logging():
     _STDOUT_HANDLER.setLevel(getattr(logging, console_level, logging.WARNING))
 
 
-# The harness's endpoint vocabulary: one row per (env-var name, default URI),
-# resolved through ``_rpc`` and bound below. Archive and full tiers deliberately
-# share a default wherever one public endpoint serves both today (Arbitrum and
-# Ethereum via publicnode, Base via mainnet.base.org) -- the table makes that
-# sharing visible, and a tier that needs its own endpoint (a real archive node)
-# declares it through ``tests.env`` or the process environment. A name absent
-# from the table raises at collection, so the vocabulary cannot drift from its
-# defaults. The names are imported across
-# the suite (``tests/test_anvil_fork.py``, the parity suites) and the ``_FULL_``
-# env spellings are an external contract (the ``just`` fork and executor recipes
-# resolve the same declared layers), so the bindings stay real module-level
-# assignments.
-_DEFAULT_RPC_URIS: dict[str, str] = {
-    "TEST_ARBITRUM_FULL_NODE_HTTP_URI": "https://arbitrum-one-rpc.publicnode.com",
-    "TEST_ARBITRUM_FULL_NODE_WS_URI": "wss://arbitrum-one-rpc.publicnode.com",
-    "TEST_BASE_ARCHIVE_NODE_HTTP_URI": "https://mainnet.base.org",
-    "TEST_BASE_ARCHIVE_NODE_WS_URI": "wss://mainnet.base.org",
-    "TEST_BASE_FULL_NODE_HTTP_URI": "https://mainnet.base.org",
-    "TEST_BASE_FULL_NODE_WS_URI": "wss://mainnet.base.org",
-    "TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI": "https://ethereum-rpc.publicnode.com",
-    "TEST_ETHEREUM_ARCHIVE_NODE_WS_URI": "wss://ethereum-rpc.publicnode.com",
-    "TEST_ETHEREUM_FULL_NODE_HTTP_URI": "https://ethereum-rpc.publicnode.com",
-    "TEST_ETHEREUM_FULL_NODE_WS_URI": "wss://ethereum-rpc.publicnode.com",
+# The harness's endpoint vocabulary: one ordered URI list per (chain,
+# capability), resolved through ``_rpc_list`` and bound below. ``head`` covers
+# current-state reads and ``history`` a pinned historical block (ADR-114); entries
+# are tried in declaration order, so a local node can lead a head list while a
+# history-capable endpoint leads the history list. A name absent from the table
+# raises at collection, so the vocabulary cannot drift from its defaults. The
+# names are imported across the suite (``tests/test_anvil_fork.py``, the parity
+# suites) and are an external contract (the ``just`` lanes resolve the same
+# declared layers through ``declared_rpc_uris``), so the bindings stay real
+# module-level assignments.
+_DEFAULT_RPC_LISTS: dict[str, str] = {
+    "TEST_ARBITRUM_HEAD_NODE_URIS": "https://arbitrum-one-rpc.publicnode.com",
+    "TEST_ARBITRUM_HISTORY_NODE_URIS": "https://arb1.arbitrum.io/rpc",
+    "TEST_BASE_HEAD_NODE_URIS": "https://mainnet.base.org",
+    "TEST_BASE_HISTORY_NODE_URIS": "https://mainnet.base.org",
+    "TEST_ETHEREUM_HEAD_NODE_URIS": "https://ethereum-rpc.publicnode.com",
+    "TEST_ETHEREUM_HISTORY_NODE_URIS": "https://ethereum-rpc.publicnode.com",
 }
 
 
@@ -293,13 +287,22 @@ def _declared_value(
     return environ.get(key) or file_values.get(key) or None
 
 
-def _resolve_rpc_uri(
+def parse_endpoint_list(key: str, raw: str) -> tuple[str, ...]:
+    """Split a declared ordered list, preserving order and refusing an empty one."""
+    entries = tuple(entry.strip() for entry in raw.split(",") if entry.strip())
+    if not entries:
+        msg = f"{key} declares no endpoint"
+        raise ValueError(msg)
+    return entries
+
+
+def _resolve_rpc_list(
     key: str,
     environ: Mapping[str, str],
     file_values: Mapping[str, str],
     defaults: Mapping[str, str],
 ) -> str:
-    """Resolve one endpoint name through the precedence contract.
+    """Resolve one endpoint list through the precedence contract.
 
     Process environment > ``tests.env`` > table default, as ``tests.env.example``
     documents. The table is the visible keyless fallback, not a pin: an endpoint
@@ -315,66 +318,86 @@ def _resolve_rpc_uri(
     return _declared_value(key, environ, file_values) or defaults[key]
 
 
-def declared_rpc_uri(key: str) -> str | None:
-    """The endpoint the machine declared for ``key``, or ``None`` if none did.
+def declared_rpc_uris(key: str) -> tuple[str, ...] | None:
+    """The ordered list the machine declared for ``key``, or ``None`` if none did.
 
     The ``test-fork`` lane fails closed through this seam: it probes exactly
-    what the pytest legs dial (``_rpc`` consults the same layers first) and
+    what the pytest legs dial (``_rpc_list`` consults the same layers first) and
     refuses to run against the table's public fallback, which serves the offline
     suite's imports rather than declaring a lane endpoint.
     """
-    if key not in _DEFAULT_RPC_URIS:
+    if key not in _DEFAULT_RPC_LISTS:
         raise KeyError(key)
-    return _declared_value(key, os.environ, _TESTS_ENV_VALUES)
+    declared = _declared_value(key, os.environ, _TESTS_ENV_VALUES)
+    return None if declared is None else parse_endpoint_list(key, declared)
 
 
-def _rpc(key: str) -> str:
-    """Look up a harness endpoint: process env > ``tests.env`` > table default.
+def _rpc_list(key: str) -> tuple[str, ...]:
+    """Look up a harness endpoint list: process env > ``tests.env`` > default.
 
     The names this resolves are the harness's own vocabulary, deliberately kept
-    out of the operator namespace: the suite needs two node tiers per chain
-    (archive and full), while the operator file's ``[nodes]`` tables hold one
-    endpoint per transport per chain, so a second HTTP endpoint for the same
-    chain has nowhere to fold into. They are therefore not
-    ``DEGENBOT_RPC_{HTTP,WS}_CHAINID_<id>`` names and must not grow a fallback
-    onto them — a second namespace that shares a fallback is how the next
-    ambiguity starts. The out-of-process lanes (the ``just`` fork and executor
-    recipes) resolve the same declared layers through ``declared_rpc_uri``,
-    which is why the ``_FULL_`` names are not private to this module.
+    out of the operator namespace: a chain declares an ordered list per
+    capability, while the operator cascade holds one endpoint per transport per
+    chain. They are therefore not ``DEGENBOT_RPC_*`` names and must not grow a
+    fallback onto them — a second namespace that shares a fallback is how the
+    next ambiguity starts. The out-of-process lanes (the ``just`` lanes) resolve
+    the same declared layers through ``declared_rpc_uris``, which is why these
+    bindings are not private to this module.
     """
-    return _resolve_rpc_uri(key, os.environ, _TESTS_ENV_VALUES, _DEFAULT_RPC_URIS)
+    declared = _resolve_rpc_list(key, os.environ, _TESTS_ENV_VALUES, _DEFAULT_RPC_LISTS)
+    return parse_endpoint_list(key, declared)
 
 
-TEST_ARBITRUM_FULL_NODE_HTTP_URI: str = _rpc("TEST_ARBITRUM_FULL_NODE_HTTP_URI")
-TEST_ARBITRUM_FULL_NODE_WS_URI: str = _rpc("TEST_ARBITRUM_FULL_NODE_WS_URI")
+TEST_ARBITRUM_HEAD_NODE_URIS: tuple[str, ...] = _rpc_list("TEST_ARBITRUM_HEAD_NODE_URIS")
+TEST_ARBITRUM_HISTORY_NODE_URIS: tuple[str, ...] = _rpc_list("TEST_ARBITRUM_HISTORY_NODE_URIS")
 
-TEST_BASE_ARCHIVE_NODE_HTTP_URI: str = _rpc("TEST_BASE_ARCHIVE_NODE_HTTP_URI")
-TEST_BASE_ARCHIVE_NODE_WS_URI: str = _rpc("TEST_BASE_ARCHIVE_NODE_WS_URI")
-TEST_BASE_FULL_NODE_HTTP_URI: str = _rpc("TEST_BASE_FULL_NODE_HTTP_URI")
-TEST_BASE_FULL_NODE_WS_URI: str = _rpc("TEST_BASE_FULL_NODE_WS_URI")
+TEST_BASE_HEAD_NODE_URIS: tuple[str, ...] = _rpc_list("TEST_BASE_HEAD_NODE_URIS")
+TEST_BASE_HISTORY_NODE_URIS: tuple[str, ...] = _rpc_list("TEST_BASE_HISTORY_NODE_URIS")
 
-TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI: str = _rpc("TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI")
-TEST_ETHEREUM_ARCHIVE_NODE_WS_URI: str = _rpc("TEST_ETHEREUM_ARCHIVE_NODE_WS_URI")
-TEST_ETHEREUM_FULL_NODE_HTTP_URI: str = _rpc("TEST_ETHEREUM_FULL_NODE_HTTP_URI")
-TEST_ETHEREUM_FULL_NODE_WS_URI: str = _rpc("TEST_ETHEREUM_FULL_NODE_WS_URI")
+TEST_ETHEREUM_HEAD_NODE_URIS: tuple[str, ...] = _rpc_list("TEST_ETHEREUM_HEAD_NODE_URIS")
+TEST_ETHEREUM_HISTORY_NODE_URIS: tuple[str, ...] = _rpc_list("TEST_ETHEREUM_HISTORY_NODE_URIS")
 
+ETHEREUM_CHAIN_ID = 1
 BASE_CHAIN_ID = 8453
+ARBITRUM_CHAIN_ID = 42161
 
-# Head tests read current state only, so the local node answers them at a
-# fraction of the official endpoint's latency and without a shared rate budget.
-# A pinned block is a different requirement: a pruned full node cannot serve it,
-# and a partial pinned fork poisons anvil's per-block storage cache (see `_fork`),
-# so the history tier never demotes onto the head tier's endpoint.
-BASE_HEAD_NODE_CANDIDATES: tuple[str, ...] = (
-    TEST_BASE_FULL_NODE_HTTP_URI,
-    TEST_BASE_ARCHIVE_NODE_HTTP_URI,
-)
+CAPABILITY_HEAD = "head"
+CAPABILITY_HISTORY = "history"
+
+# Head tests read current state only, so a local node answers them at a fraction
+# of a public endpoint's latency and without sharing its rate budget. A pinned
+# block is a different requirement: a pruned node cannot serve it, and a partial
+# pinned fork poisons anvil's per-block storage cache (see `_fork`), so a history
+# list never leads with an endpoint that only reads current state.
+_CAPABILITY_LISTS: dict[tuple[int, str], tuple[str, ...]] = {
+    (ETHEREUM_CHAIN_ID, CAPABILITY_HEAD): TEST_ETHEREUM_HEAD_NODE_URIS,
+    (ETHEREUM_CHAIN_ID, CAPABILITY_HISTORY): TEST_ETHEREUM_HISTORY_NODE_URIS,
+    (BASE_CHAIN_ID, CAPABILITY_HEAD): TEST_BASE_HEAD_NODE_URIS,
+    (BASE_CHAIN_ID, CAPABILITY_HISTORY): TEST_BASE_HISTORY_NODE_URIS,
+    (ARBITRUM_CHAIN_ID, CAPABILITY_HEAD): TEST_ARBITRUM_HEAD_NODE_URIS,
+    (ARBITRUM_CHAIN_ID, CAPABILITY_HISTORY): TEST_ARBITRUM_HISTORY_NODE_URIS,
+}
 
 
-@lru_cache(maxsize=1)
-def base_head_node_http_uri() -> str:
-    """The first declared Base head endpoint that answers for chain 8453."""
-    return first_reachable(BASE_HEAD_NODE_CANDIDATES, expected_chain_id=BASE_CHAIN_ID)
+def endpoint_candidates(chain_id: int, capability: str) -> tuple[str, ...]:
+    """The declared ordered endpoint list for one chain capability."""
+    return _CAPABILITY_LISTS[chain_id, capability]
+
+
+def head_endpoint(chain_id: int) -> str:
+    """The first declared head endpoint for ``chain_id`` that answers."""
+    return first_reachable_endpoint(chain_id, CAPABILITY_HEAD)
+
+
+def history_endpoint(chain_id: int) -> str:
+    """The first declared history endpoint for ``chain_id`` that answers."""
+    return first_reachable_endpoint(chain_id, CAPABILITY_HISTORY)
+
+
+@lru_cache(maxsize=8)
+def first_reachable_endpoint(chain_id: int, capability: str) -> str:
+    """The first declared endpoint for a chain capability that answers for the chain."""
+    return first_reachable(endpoint_candidates(chain_id, capability), expected_chain_id=chain_id)
 
 
 class AnvilFactory:
@@ -514,7 +537,7 @@ def _fork(
 @pytest.fixture
 def fork_arbitrum_full() -> Generator[AnvilFork, None, None]:
     yield from _fork(
-        fork_url=TEST_ARBITRUM_FULL_NODE_HTTP_URI,
+        fork_url=first_reachable_endpoint(ARBITRUM_CHAIN_ID, CAPABILITY_HEAD),
         storage_caching=False,
     )
 
@@ -531,7 +554,7 @@ def fork_base_archive(request: pytest.FixtureRequest) -> Generator[AnvilFork, No
 
     """
     yield from _fork(
-        fork_url=TEST_BASE_ARCHIVE_NODE_HTTP_URI,
+        fork_url=first_reachable_endpoint(BASE_CHAIN_ID, CAPABILITY_HISTORY),
         fork_block=getattr(request, "param", None),
         storage_caching=True,
         extra_opts=("--optimism",),
@@ -541,7 +564,7 @@ def fork_base_archive(request: pytest.FixtureRequest) -> Generator[AnvilFork, No
 @pytest.fixture
 def fork_base_full() -> Generator[AnvilFork, None, None]:
     yield from _fork(
-        fork_url=base_head_node_http_uri(),
+        fork_url=first_reachable_endpoint(BASE_CHAIN_ID, CAPABILITY_HEAD),
         storage_caching=False,
         extra_opts=("--optimism",),
     )
@@ -559,7 +582,7 @@ def fork_mainnet_archive(request: pytest.FixtureRequest) -> Generator[AnvilFork,
 
     """
     yield from _fork(
-        fork_url=TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI,
+        fork_url=first_reachable_endpoint(ETHEREUM_CHAIN_ID, CAPABILITY_HISTORY),
         fork_block=getattr(request, "param", None),
         storage_caching=True,
     )
@@ -568,7 +591,7 @@ def fork_mainnet_archive(request: pytest.FixtureRequest) -> Generator[AnvilFork,
 @pytest.fixture
 def fork_mainnet_full() -> Generator[AnvilFork, None, None]:
     yield from _fork(
-        fork_url=TEST_ETHEREUM_FULL_NODE_HTTP_URI,
+        fork_url=first_reachable_endpoint(ETHEREUM_CHAIN_ID, CAPABILITY_HEAD),
         storage_caching=False,
     )
 

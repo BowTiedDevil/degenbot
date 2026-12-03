@@ -130,8 +130,8 @@ fn allowed() -> &'static BTreeMap<&'static str, &'static [&'static str]> {
         m.insert(
             "tools/fixture-tools/src/bin/record_py_oracle_corpus/main.rs",
             &[
-                "TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI",
-                "TEST_BASE_ARCHIVE_NODE_HTTP_URI",
+                "TEST_ETHEREUM_HISTORY_NODE_URIS",
+                "TEST_BASE_HISTORY_NODE_URIS",
             ][..],
         );
 
@@ -374,7 +374,7 @@ fn insert_bal_live_probe_entries(map: &mut BTreeMap<&'static str, &'static [&'st
             "BAL_CARRY_FIRST",
             "BAL_CARRY_LAST",
             "DEGENBOT_RPC_HTTP_CHAINID_1",
-            "TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI",
+            "TEST_ETHEREUM_HISTORY_NODE_URIS",
         ][..],
     );
 
@@ -395,7 +395,7 @@ fn insert_bal_live_probe_entries(map: &mut BTreeMap<&'static str, &'static [&'st
             "BAL_HEAD_PLANT_DIVERGENCE",
             "BAL_HEAD_SUMMARY_OUT",
             "DEGENBOT_RPC_HTTP_CHAINID_1",
-            "TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI",
+            "TEST_ETHEREUM_HISTORY_NODE_URIS",
         ][..],
     );
 
@@ -412,7 +412,7 @@ fn insert_bal_live_probe_entries(map: &mut BTreeMap<&'static str, &'static [&'st
             "BAL_READ_ORACLE_ROWS",
             "BAL_READ_ORACLE_PLANT_WEI",
             "DEGENBOT_RPC_HTTP_CHAINID_1",
-            "TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI",
+            "TEST_ETHEREUM_HISTORY_NODE_URIS",
         ][..],
     );
 
@@ -441,7 +441,7 @@ fn insert_bal_live_probe_entries(map: &mut BTreeMap<&'static str, &'static [&'st
             "BAL_WALL_PLANT_DIVERGENCE",
             "BAL_WALL_DEBUG",
             "DEGENBOT_RPC_HTTP_CHAINID_1",
-            "TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI",
+            "TEST_ETHEREUM_HISTORY_NODE_URIS",
         ][..],
     );
 
@@ -457,7 +457,7 @@ fn insert_bal_live_probe_entries(map: &mut BTreeMap<&'static str, &'static [&'st
             "BAL_ACQ_REPS",
             "BAL_ACQ_CORPUS_COUNTS",
             "DEGENBOT_RPC_HTTP_CHAINID_1",
-            "TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI",
+            "TEST_ETHEREUM_HISTORY_NODE_URIS",
         ][..],
     );
 }

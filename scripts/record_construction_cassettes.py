@@ -27,7 +27,7 @@ Usage::
     uv run --no-sync python scripts/record_construction_cassettes.py --scenario camelot_v2_mim_usdc
 
 Requires endpoints serving pinned-block state: Base on the declared archive
-endpoint (``TEST_BASE_ARCHIVE_NODE_HTTP_URI``, defaulting to the official
+endpoint (``TEST_BASE_HISTORY_NODE_URIS``, defaulting to the official
 ``https://mainnet.base.org``), Arbitrum on
 ``https://arbitrum-one.public.blastapi.io`` (serves the camelot pin keyless;
 the official arb1 endpoint rejects historical state).
@@ -66,7 +66,11 @@ BASE_BLOCK = 46_875_151
 # Arbitrum pin: the block the existing camelot corpus serves.
 ARBITRUM_BLOCK = 477_785_000
 
-BASE_UPSTREAM = os.environ.get("TEST_BASE_ARCHIVE_NODE_HTTP_URI") or "https://mainnet.base.org"
+BASE_UPSTREAM = (
+    (os.environ.get("TEST_BASE_HISTORY_NODE_URIS") or "https://mainnet.base.org")
+    .split(",")[0]
+    .strip()
+)
 ARBITRUM_UPSTREAM = "https://arbitrum-one.public.blastapi.io"
 
 # Pin spellings the proxy rewrites to the scenario's block before forwarding.

@@ -43,7 +43,7 @@ contract PoolManagerParityTest is TestBase {
     uint256 internal constant FORK_BLOCK = 22_000_000;
 
     string internal constant FORK_LANE_ENV = "DEGENBOT_POOL_MANAGER_PARITY_FORK";
-    string internal constant RPC_ENV = "TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI";
+    string internal constant RPC_ENV = "TEST_ETHEREUM_HISTORY_NODE_URIS";
 
     /// A mainnet token address, used only as a slot-input that must NOT collide
     /// with the native delta slot.

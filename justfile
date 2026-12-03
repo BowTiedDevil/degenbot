@@ -118,9 +118,10 @@ check-toolchain:
 # conclusion from a reth response. Ask the node; never infer from PATH.
 # Measured shape matrix and sim-gate implications: /skill:node-identity
 node-identity:
-    @curl -s -X POST -H 'content-type: application/json' \
+    @node="${TEST_ETHEREUM_HEAD_NODE_URIS:?set TEST_ETHEREUM_HEAD_NODE_URIS}"; \
+        curl -s -X POST -H 'content-type: application/json' \
         --data '{"jsonrpc":"2.0","id":1,"method":"web3_clientVersion","params":[]}' \
-        "${TEST_ETHEREUM_FULL_NODE_HTTP_URI:?set TEST_ETHEREUM_FULL_NODE_HTTP_URI}"
+        "${node%%,*}"
 
 # Run the standalone-Rust-consumer smoke (ADR-005 standalone claim). Proves a
 # `cargo add degenbot` consumer reaches BotState/DexIdentity/calc math with no
@@ -592,9 +593,9 @@ test-fork: dev
     set -euo pipefail
     # Resolve the probe target through tests/conftest.py's declared layers so
     # this gate dials exactly what the pytest legs dial.
-    rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uri; print(declared_rpc_uri("TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI") or "")')"
+    rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uris; print(next(iter(declared_rpc_uris("TEST_ETHEREUM_HISTORY_NODE_URIS") or ()), ""))')"
     if [ -z "$rpc_uri" ]; then
-        echo "ERROR: no RPC declared — set TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI (process env or tests.env) to a reachable Ethereum endpoint" >&2
+        echo "ERROR: no RPC declared — set TEST_ETHEREUM_HISTORY_NODE_URIS (process env or tests.env) to a reachable Ethereum endpoint" >&2
         echo "       (the devcontainer sets http://host.containers.internal:8545/ for its reth)" >&2
         exit 1
     fi
@@ -603,7 +604,7 @@ test-fork: dev
         --data '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' "$rpc_uri")" \
         || chain_id=""
     if [[ ! $chain_id == *'"result"'* ]]; then
-        echo "ERROR: no reachable Ethereum RPC at TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI=$rpc_uri" >&2
+        echo "ERROR: no reachable Ethereum RPC at TEST_ETHEREUM_HISTORY_NODE_URIS=$rpc_uri" >&2
         echo "       (eth_chainId response: ${chain_id:-<none>}) — start the node or re-point the URI" >&2
         exit 1
     fi
@@ -772,9 +773,9 @@ bal-wall-ceiling-probe *ARGS:
 bal-real-coverage-capture *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
-    rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uri; print(declared_rpc_uri("TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI") or "")')"
+    rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uris; print(next(iter(declared_rpc_uris("TEST_ETHEREUM_HISTORY_NODE_URIS") or ()), ""))')"
     if [ -z "$rpc_uri" ]; then
-        echo "ERROR: no RPC declared — set TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI (process env or tests.env) to a reachable archive endpoint" >&2
+        echo "ERROR: no RPC declared — set TEST_ETHEREUM_HISTORY_NODE_URIS (process env or tests.env) to a reachable archive endpoint" >&2
         exit 1
     fi
     cd rust && DEGENBOT_RPC_HTTP_CHAINID_1="$rpc_uri" BAL_WALL_FIXTURE_CAPTURE=1 cargo run --locked --release -p degenbot-engine-lab --bin bal_wall_ceiling_probe -- {{ ARGS }}
@@ -792,9 +793,9 @@ bal-real-coverage-capture *ARGS:
 bal-carry-probe *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
-    rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uri; print(declared_rpc_uri("TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI") or "")')"
+    rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uris; print(next(iter(declared_rpc_uris("TEST_ETHEREUM_HISTORY_NODE_URIS") or ()), ""))')"
     if [ -z "$rpc_uri" ]; then
-        echo "ERROR: no RPC declared — set TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI (process env or tests.env) to a reachable archive endpoint" >&2
+        echo "ERROR: no RPC declared — set TEST_ETHEREUM_HISTORY_NODE_URIS (process env or tests.env) to a reachable archive endpoint" >&2
         exit 1
     fi
     cd rust && DEGENBOT_RPC_HTTP_CHAINID_1="$rpc_uri" cargo run --locked --release -p degenbot-engine-lab --bin bal_carry_probe -- {{ ARGS }}
@@ -823,9 +824,9 @@ bal-carry-probe *ARGS:
 bal-real-read-oracle-probe *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
-    rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uri; print(declared_rpc_uri("TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI") or "")')"
+    rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uris; print(next(iter(declared_rpc_uris("TEST_ETHEREUM_HISTORY_NODE_URIS") or ()), ""))')"
     if [ -z "$rpc_uri" ]; then
-        echo "ERROR: no RPC declared — set TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI (process env or tests.env) to a reachable archive endpoint" >&2
+        echo "ERROR: no RPC declared — set TEST_ETHEREUM_HISTORY_NODE_URIS (process env or tests.env) to a reachable archive endpoint" >&2
         exit 1
     fi
     export BAL_READ_ORACLE_TRACE="${BAL_READ_ORACLE_TRACE:-$PWD/logs/bal_postfix_soak_trace.log}"
@@ -870,9 +871,9 @@ bal-real-read-oracle-probe *ARGS:
 bal-head-lifecycle-probe *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
-    rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uri; print(declared_rpc_uri("TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI") or "")')"
+    rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uris; print(next(iter(declared_rpc_uris("TEST_ETHEREUM_HISTORY_NODE_URIS") or ()), ""))')"
     if [ -z "$rpc_uri" ]; then
-        echo "ERROR: no RPC declared — set TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI (process env or tests.env) to a reachable archive endpoint" >&2
+        echo "ERROR: no RPC declared — set TEST_ETHEREUM_HISTORY_NODE_URIS (process env or tests.env) to a reachable archive endpoint" >&2
         exit 1
     fi
     cd rust && DEGENBOT_RPC_HTTP_CHAINID_1="$rpc_uri" cargo run --locked --release -p degenbot-engine-lab --bin bal_head_lifecycle_probe -- {{ ARGS }}
@@ -1050,9 +1051,9 @@ bal-dispatch-scaling-probe *ARGS:
 bal-live-acquisition-probe *ARGS:
     #!/usr/bin/env bash
     set -euo pipefail
-    rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uri; print(declared_rpc_uri("TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI") or "")')"
+    rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uris; print(next(iter(declared_rpc_uris("TEST_ETHEREUM_HISTORY_NODE_URIS") or ()), ""))')"
     if [ -z "$rpc_uri" ]; then
-        echo "ERROR: no RPC declared — set TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI (process env or tests.env) to a reachable archive endpoint" >&2
+        echo "ERROR: no RPC declared — set TEST_ETHEREUM_HISTORY_NODE_URIS (process env or tests.env) to a reachable archive endpoint" >&2
         exit 1
     fi
     cd rust && DEGENBOT_RPC_HTTP_CHAINID_1="$rpc_uri" cargo run --locked --release -p degenbot-engine-lab --bin bal_live_acquisition_probe -- {{ ARGS }}
@@ -1133,7 +1134,7 @@ bench-updaters:
 #
 # The capture is LARGE and stays out of git: the default database is
 # $CARGO_TARGET_DIR/evidence-bench/production.db (gitignored). Both recipes need
-# a reachable archive node (default: TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI, the
+# a reachable archive node (default: TEST_ETHEREUM_HISTORY_NODE_URIS, the
 # devcontainer's reth). The measurement pins a HISTORICAL window relative to the
 # captured cursor (finalized-offset blocks above it, then --blocks more), so two
 # runs of one capture apply the same real blocks, and it reports the live chain's
@@ -1153,7 +1154,7 @@ evidence_block := "18351070"
 bench-evidence-capture:
     #!/usr/bin/env bash
     set -euo pipefail
-    node="${TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI:-http://host.containers.internal:8545/}"
+    node="${TEST_ETHEREUM_HISTORY_NODE_URIS:-http://host.containers.internal:8545/}"
     database="{{ evidence_db }}"
     mkdir -p "$(dirname "$database")"
     cli() { cargo run --locked -q --manifest-path rust/Cargo.toml -p degenbot-cli -- --node "$node" --database "$database" "$@"; }
@@ -1168,7 +1169,7 @@ bench-evidence-capture:
 bench-continuous-evidence *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    node="${TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI:-http://host.containers.internal:8545/}"
+    node="${TEST_ETHEREUM_HISTORY_NODE_URIS:-http://host.containers.internal:8545/}"
     cargo bench --locked --manifest-path rust/Cargo.toml -p degenbot-aave --features measurement --bench continuous_evidence_bench -- --database {{ evidence_db }} --node "$node" "$@"
 
 # The wave-2 EVM-oracle capture generator's gate: regenerate the
@@ -1834,9 +1835,9 @@ test-executor-artifacts:
 _executor-archive-rpc:
     #!/usr/bin/env bash
     set -euo pipefail
-    rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uri; print(declared_rpc_uri("TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI") or "")')"
+    rpc_uri="$({{ py_run }} python -c 'from tests.conftest import declared_rpc_uris; print(next(iter(declared_rpc_uris("TEST_ETHEREUM_HISTORY_NODE_URIS") or ()), ""))')"
     if [ -z "$rpc_uri" ]; then
-        echo "ERROR: no RPC declared — set TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI (process env or tests.env) to a reachable archive endpoint" >&2
+        echo "ERROR: no RPC declared — set TEST_ETHEREUM_HISTORY_NODE_URIS (process env or tests.env) to a reachable archive endpoint" >&2
         echo "       (the devcontainer's reth: http://host.containers.internal:8545/)" >&2
         exit 1
     fi
@@ -1844,7 +1845,7 @@ _executor-archive-rpc:
         --data '{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}' "$rpc_uri")" \
         || chain_id=""
     if [[ ! $chain_id == *'"result"'* ]]; then
-        echo "ERROR: no reachable Ethereum RPC at TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI=$rpc_uri" >&2
+        echo "ERROR: no reachable Ethereum RPC at TEST_ETHEREUM_HISTORY_NODE_URIS=$rpc_uri" >&2
         echo "       (eth_chainId response: ${chain_id:-<none>}) — start the node or re-point the URI" >&2
         exit 1
     fi
@@ -1930,7 +1931,7 @@ test-executor-pool-manager-parity *args: test-executor-artifacts
     log="$(mktemp)"
     trap 'rm -f "$log"' EXIT
     env DEGENBOT_POOL_MANAGER_PARITY_FORK=1 \
-        TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI="$rpc_uri" \
+        TEST_ETHEREUM_HISTORY_NODE_URIS="$rpc_uri" \
         forge test --match-path test/PoolManagerParity.t.sol "$@" 2>&1 | tee "$log"
     {{ justfile_directory() }}/scripts/forge_lane_summary.sh test-executor-pool-manager-parity "$log"
 
@@ -1954,7 +1955,7 @@ test-executor-access-list *args: test-executor-artifacts
     log="$(mktemp)"
     trap 'rm -f "$log"' EXIT
     env DEGENBOT_ACCESS_LIST_RPC=1 \
-        TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI="$rpc_uri" \
+        TEST_ETHEREUM_HISTORY_NODE_URIS="$rpc_uri" \
         forge test --match-path test/AccessListBenchmark.t.sol -vv "$@" 2>&1 | tee "$log"
     {{ justfile_directory() }}/scripts/forge_lane_summary.sh test-executor-access-list "$log"
 

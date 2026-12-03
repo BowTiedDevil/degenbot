@@ -1719,11 +1719,21 @@ fn print_memory(carry: &LegSummary) {
 
 /// The node the dev-only capture phase dials: the chain-1 endpoint env family,
 /// or the conftest name. Neither means no declared endpoint — fail loud.
+fn first_endpoint(uris: &str) -> String {
+    uris.split(',')
+        .map(str::trim)
+        .find(|entry| !entry.is_empty())
+        .unwrap_or_default()
+        .to_string()
+}
+
 fn rpc_url() -> Result<String, String> {
     std::env::var("DEGENBOT_RPC_HTTP_CHAINID_1")
-        .or_else(|_| std::env::var("TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI"))
+        .or_else(|_| {
+            std::env::var("TEST_ETHEREUM_HISTORY_NODE_URIS").map(|uris| first_endpoint(&uris))
+        })
         .map_err(|_| {
-            "set DEGENBOT_RPC_HTTP_CHAINID_1 (or TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI) \
+            "set DEGENBOT_RPC_HTTP_CHAINID_1 (or TEST_ETHEREUM_HISTORY_NODE_URIS) \
              to an archive mainnet endpoint"
                 .to_string()
         })

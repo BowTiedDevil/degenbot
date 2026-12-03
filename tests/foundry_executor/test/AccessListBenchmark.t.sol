@@ -11,7 +11,7 @@ import {TestBase} from "../src/TestBase.sol";
 ///   - Lane switch. `DEGENBOT_ACCESS_LIST_RPC` is set only by
 ///     `just test-executor-access-list`; the canonical lanes exclude this suite,
 ///     so they compile it and never dial an endpoint.
-///   - Endpoint. `TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI` resolves through the
+///   - Endpoint. `TEST_ETHEREUM_HISTORY_NODE_URIS` resolves through the
 ///     same declared layers `test-fork` uses (process env > tests.env), and
 ///     the recipe probes `eth_chainId` (chain 1) plus `web3_clientVersion`
 ///     BEFORE forge runs, failing closed on a missing or unreachable node.
@@ -54,7 +54,7 @@ contract AccessListBenchmarkTest is TestBase {
     /// Lane switch, set only by `just test-executor-access-list`.
     string internal constant LANE_ENV = "DEGENBOT_ACCESS_LIST_RPC";
     /// The declared archive endpoint (same resolution layers as `test-fork`).
-    string internal constant RPC_ENV = "TEST_ETHEREUM_ARCHIVE_NODE_HTTP_URI";
+    string internal constant RPC_ENV = "TEST_ETHEREUM_HISTORY_NODE_URIS";
 
     /// Pinned mainnet height: past the V4 deployment and inside the archive
     /// window, so every request in this file reads identical remote state.
