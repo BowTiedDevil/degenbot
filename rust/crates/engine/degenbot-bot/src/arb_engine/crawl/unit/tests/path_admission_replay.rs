@@ -46,7 +46,7 @@ fn camelot_hop() -> DiscoveredHop {
 
 fn line(out: &mut Vec<String>, harness: &Harness, case: &str, seq: u64, receipt: &CrawlReceipt) {
     let claims = harness.verify().live_claim_count();
-    let completed = harness.verify().verified_pool_count();
+    let completed = harness.ledger.verified_pool_count();
     out.push(format!(
         "case={case} seq={seq} stages={} outcome={:?} verify_claims={claims} verify_completed={completed} registered_paths={}",
         receipt.split.len(),
@@ -117,7 +117,7 @@ async fn crawl_admission_replay_solve_only_family() {
         "first sighting stage count"
     );
     assert_eq!(
-        harness.verify().verified_pool_count(),
+        harness.ledger.verified_pool_count(),
         env_usize("DEGENBOT_CRAWL_EXPECT_FIRST_VERIFY"),
         "first sighting completed verifications"
     );
@@ -147,7 +147,7 @@ async fn crawl_admission_replay_solve_only_family() {
         "re-sighting registration"
     );
     assert_eq!(
-        harness.verify().verified_pool_count(),
+        harness.ledger.verified_pool_count(),
         env_usize("DEGENBOT_CRAWL_EXPECT_RESIGHT_VERIFY"),
         "re-sighting completed verifications"
     );
@@ -179,7 +179,7 @@ async fn crawl_admission_replay_supported_control() {
         "supported control stage count"
     );
     assert_eq!(
-        harness.verify().verified_pool_count(),
+        harness.ledger.verified_pool_count(),
         env_usize("DEGENBOT_CRAWL_EXPECT_CONTROL_VERIFY"),
         "supported control completed verifications"
     );

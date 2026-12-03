@@ -121,7 +121,6 @@ pub use stage_handlers::{
     PublishOutcome, QuiesceOutcome, QuiesceVerdict, Resolve, Rewind, RewindOutcome, Simulate,
     SimulateOutcome, Solve, SolveOutcome, Stage, StageError, StageHandlers,
 };
-pub use verify_claims::{PoolVerifications, VerifyClaims};
 pub use verify_lifecycle::{build_verify_provider, VerifyLifecycle, VerifyLifecycleConfig};
 
 // Re-export the unified block stage machine : the

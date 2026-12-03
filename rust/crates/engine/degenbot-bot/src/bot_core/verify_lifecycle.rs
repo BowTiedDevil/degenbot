@@ -135,25 +135,10 @@ impl VerifyLifecycle {
         self.config.lock().clone()
     }
 
-    /// Whether this pool's verify lifecycle already COMPLETED.
-    ///
-    /// A witness, never a skip authority: whether work is owed is
-    /// [`Self::run`]'s duty decision, taken from the registered entry.
-    #[must_use]
-    pub fn is_verified(&self, key: &PreBuildIdentity) -> bool {
-        self.verifications.is_verified(key)
-    }
-
     /// How many claim windows are live (the at-most-once witness).
     #[must_use]
     pub fn live_claim_count(&self) -> usize {
         self.verifications.live_claim_count()
-    }
-
-    /// How many pools hold a completed-lifecycle fact.
-    #[must_use]
-    pub fn verified_pool_count(&self) -> usize {
-        self.verifications.verified_pool_count()
     }
 
     /// Run one pool's verify lifecycle: at most once per live claim window, and
@@ -509,8 +494,10 @@ mod tests {
             .run(PoolLookup::from_address(address), Some(SNAPSHOT))
             .await
             .expect("a sparse pool verifies without a provider");
-        assert!(lifecycle.is_verified(&PreBuildIdentity::Address(address)));
-        assert_eq!(lifecycle.verified_pool_count(), 1);
+        assert!(lifecycle
+            .ledger()
+            .pool_verified(&PreBuildIdentity::Address(address)));
+        assert_eq!(lifecycle.ledger().verified_pool_count(), 1);
         assert_eq!(
             lifecycle.live_claim_count(),
             0,
@@ -547,7 +534,7 @@ mod tests {
             1,
             "the skip spent no attempt"
         );
-        assert_eq!(lifecycle.verified_pool_count(), 1);
+        assert_eq!(lifecycle.ledger().verified_pool_count(), 1);
     }
 
     /// The duty precedence: a durable `Verified` standing never short-circuits a
@@ -604,7 +591,7 @@ mod tests {
             .run(key, Some(SNAPSHOT))
             .await
             .expect("first lifecycle");
-        assert!(lifecycle.is_verified(&identity));
+        assert!(lifecycle.ledger().pool_verified(&identity));
 
         lifecycle
             .core
@@ -624,7 +611,7 @@ mod tests {
             "an absent entry spends no attempt"
         );
         assert_eq!(
-            lifecycle.verified_pool_count(),
+            lifecycle.ledger().verified_pool_count(),
             1,
             "the standing survives the unregistration; it is not a new fact"
         );
@@ -648,14 +635,18 @@ mod tests {
             entry_lifecycle(&lifecycle.core, key),
             Some(RegistrationLifecycle::Live)
         );
-        assert!(lifecycle.is_verified(&PreBuildIdentity::Address(address)));
+        assert!(lifecycle
+            .ledger()
+            .pool_verified(&PreBuildIdentity::Address(address)));
 
         lifecycle
             .core
             .write_at(LockSite::Registration)
             .unregister_pool(key);
         assert!(
-            lifecycle.is_verified(&PreBuildIdentity::Address(address)),
+            lifecycle
+                .ledger()
+                .pool_verified(&PreBuildIdentity::Address(address)),
             "unregistering a pool does not retract its durable standing"
         );
 
@@ -681,7 +672,7 @@ mod tests {
             Some(RegistrationLifecycle::Live),
             "the verification ran and promoted the replacement entry"
         );
-        assert_eq!(lifecycle.verified_pool_count(), 1);
+        assert_eq!(lifecycle.ledger().verified_pool_count(), 1);
     }
 
     /// An unregistered pool verified nothing: the lifecycle answers
@@ -701,8 +692,10 @@ mod tests {
             "nothing was there to verify"
         );
         assert!(!outcome.records_verified_fact());
-        assert!(!lifecycle.is_verified(&PreBuildIdentity::Address(address)));
-        assert_eq!(lifecycle.verified_pool_count(), 0);
+        assert!(!lifecycle
+            .ledger()
+            .pool_verified(&PreBuildIdentity::Address(address)));
+        assert_eq!(lifecycle.ledger().verified_pool_count(), 0);
     }
 
     /// A DEFERRED answer is not a pool fact: nothing is recorded, and the next
@@ -720,10 +713,12 @@ mod tests {
             .expect("a deferred answer is not an error");
         assert_eq!(outcome, LifecycleOutcome::Deferred);
         assert!(
-            !lifecycle.is_verified(&PreBuildIdentity::Address(address)),
+            !lifecycle
+                .ledger()
+                .pool_verified(&PreBuildIdentity::Address(address)),
             "a deferred lifecycle records no durable verified-pool fact"
         );
-        assert_eq!(lifecycle.verified_pool_count(), 0);
+        assert_eq!(lifecycle.ledger().verified_pool_count(), 0);
 
         // An empty script runs the real lifecycle: the retry completes it.
         let retried = lifecycle
@@ -731,8 +726,10 @@ mod tests {
             .await
             .expect("the deferred pool is retried");
         assert_eq!(retried, LifecycleOutcome::Completed);
-        assert!(lifecycle.is_verified(&PreBuildIdentity::Address(address)));
-        assert_eq!(lifecycle.verified_pool_count(), 1);
+        assert!(lifecycle
+            .ledger()
+            .pool_verified(&PreBuildIdentity::Address(address)));
+        assert_eq!(lifecycle.ledger().verified_pool_count(), 1);
     }
 
     /// A transient failure is retried until the lifecycle answers; the policy's
@@ -750,7 +747,9 @@ mod tests {
             .await
             .expect("the third attempt runs the real lifecycle");
         assert_eq!(lifecycle.remaining_script_for_test(), 0);
-        assert!(lifecycle.is_verified(&PreBuildIdentity::Address(address)));
+        assert!(lifecycle
+            .ledger()
+            .pool_verified(&PreBuildIdentity::Address(address)));
     }
 
     /// The same transient failure under a one-attempt policy is returned at
@@ -781,7 +780,7 @@ mod tests {
             "a one-attempt policy never re-tries"
         );
         assert_eq!(
-            lifecycle.verified_pool_count(),
+            lifecycle.ledger().verified_pool_count(),
             0,
             "a failure records no fact"
         );
@@ -807,7 +806,7 @@ mod tests {
             1,
             "a fatal failure is not retried"
         );
-        assert_eq!(lifecycle.verified_pool_count(), 0);
+        assert_eq!(lifecycle.ledger().verified_pool_count(), 0);
     }
 
     /// The verified fact is key-scoped, never address-scoped: a V3 pool at an
@@ -824,9 +823,13 @@ mod tests {
             .run(PoolLookup::from_address(shared), Some(SNAPSHOT))
             .await
             .expect("V3 lifecycle");
-        assert!(lifecycle.is_verified(&PreBuildIdentity::Address(shared)));
+        assert!(lifecycle
+            .ledger()
+            .pool_verified(&PreBuildIdentity::Address(shared)));
         assert!(
-            !lifecycle.is_verified(&PreBuildIdentity::V4(sibling)),
+            !lifecycle
+                .ledger()
+                .pool_verified(&PreBuildIdentity::V4(sibling)),
             "a V3 fact is not a V4 fact at the same address"
         );
 
@@ -840,7 +843,7 @@ mod tests {
             )
             .await
             .expect("V4 lifecycle");
-        assert_eq!(lifecycle.verified_pool_count(), 2);
+        assert_eq!(lifecycle.ledger().verified_pool_count(), 2);
     }
 
     /// The completed-lifecycle standing lands in the store injected at

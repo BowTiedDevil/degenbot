@@ -240,12 +240,6 @@ impl<T: Clone + Send + Sync + 'static, E: Clone + Send + Sync + 'static> VerifyC
     pub fn live_claim_count(&self) -> usize {
         self.table.lock().len()
     }
-
-    /// Whether `key` currently holds a live claim window.
-    #[must_use]
-    pub fn has_live_claim(&self, key: &str) -> bool {
-        self.table.lock().contains_key(key)
-    }
 }
 
 /// The per-pool registration-verify entry: the live-window claim policy
@@ -342,13 +336,6 @@ impl<E: Clone + Send + Sync + 'static> PoolVerifications<E> {
     #[must_use]
     pub fn live_claim_count(&self) -> usize {
         self.claims.live_claim_count()
-    }
-
-    /// How many pools have a durable completed-lifecycle fact
-    /// (test/diagnostic witness).
-    #[must_use]
-    pub fn verified_pool_count(&self) -> usize {
-        self.ledgers.verified_pool_count()
     }
 }
 
@@ -490,7 +477,7 @@ mod tests {
             })
         };
         claimed.notified().await;
-        assert!(claims.has_live_claim("v3:0xcancel"));
+        assert_eq!(claims.live_claim_count(), 1, "the leader's window is live");
         leader.abort();
         let _ = leader.await;
 
@@ -615,7 +602,7 @@ mod tests {
             .await;
         assert_eq!(first, Ok(LifecycleOutcome::Completed));
         assert!(verifications.is_verified(&v3_key(0xab)));
-        assert_eq!(verifications.verified_pool_count(), 1);
+        assert_eq!(verifications.ledger().verified_pool_count(), 1);
 
         let second = verifications
             .run_exclusive(&v3_key(0xab), || {
@@ -633,7 +620,7 @@ mod tests {
             "the claims owner never decides that a pool owes nothing"
         );
         assert_eq!(
-            verifications.verified_pool_count(),
+            verifications.ledger().verified_pool_count(),
             1,
             "re-recording the same fact settles one standing"
         );
@@ -664,7 +651,7 @@ mod tests {
             !verifications.is_verified(&v3_key(0xdd)),
             "a deferred drain still owes its verification"
         );
-        assert_eq!(verifications.verified_pool_count(), 0);
+        assert_eq!(verifications.ledger().verified_pool_count(), 0);
         assert_eq!(
             verifications.live_claim_count(),
             0,
@@ -694,7 +681,7 @@ mod tests {
             verifications.is_verified(&v3_key(0xdd)),
             "only the completed call records the durable fact"
         );
-        assert_eq!(verifications.verified_pool_count(), 1);
+        assert_eq!(verifications.ledger().verified_pool_count(), 1);
     }
 
     /// A lifecycle that verified NOTHING (`NotOwed`: the key named no registered
@@ -720,7 +707,7 @@ mod tests {
             !verifications.is_verified(&v3_key(0xdf)),
             "an unverified no-op is not a durable fact"
         );
-        assert_eq!(verifications.verified_pool_count(), 0);
+        assert_eq!(verifications.ledger().verified_pool_count(), 0);
         assert_eq!(
             verifications.live_claim_count(),
             0,
@@ -755,7 +742,7 @@ mod tests {
             .await;
         assert_eq!(first, Err(FakeVerifyError { kind: "rpc" }));
         assert!(!verifications.is_verified(&v3_key(0xde)));
-        assert_eq!(verifications.verified_pool_count(), 0);
+        assert_eq!(verifications.ledger().verified_pool_count(), 0);
 
         let second = verifications
             .run_exclusive(&v3_key(0xde), || async { COMPLETED })
@@ -801,7 +788,7 @@ mod tests {
             assert_eq!(handle.await.unwrap(), Ok(LifecycleOutcome::Completed));
         }
         assert_eq!(runs.load(Ordering::SeqCst), 1, "one run per live window");
-        assert_eq!(verifications.verified_pool_count(), 1);
+        assert_eq!(verifications.ledger().verified_pool_count(), 1);
         assert_eq!(verifications.live_claim_count(), 0);
     }
 

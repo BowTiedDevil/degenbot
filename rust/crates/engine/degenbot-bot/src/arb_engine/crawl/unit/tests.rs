@@ -810,7 +810,7 @@ async fn a_pinned_direction_mismatch_skips_before_verify() {
     assert_parity("pinned_direction_mismatch", &receipt);
     assert_eq!(receipt.split.len(), 3, "the gate answered at eligibility");
     assert_eq!(
-        harness.verify().verified_pool_count(),
+        harness.ledger.verified_pool_count(),
         0,
         "a direction mismatch never reaches verify"
     );
@@ -1051,10 +1051,10 @@ async fn the_verify_memo_answers_one_lifecycle_per_pool() {
         directions: None,
     };
     harness.run(&first).await.unwrap();
-    assert_eq!(harness.verify().verified_pool_count(), 1);
+    assert_eq!(harness.ledger.verified_pool_count(), 1);
     harness.run(&second).await.unwrap();
     assert_eq!(
-        harness.verify().verified_pool_count(),
+        harness.ledger.verified_pool_count(),
         1,
         "a completed lifecycle is a pool fact: the V3 pool verifies once"
     );
@@ -1422,7 +1422,7 @@ async fn a_policy_denial_answers_before_verify() {
         receipt.outcome
     );
     assert_eq!(
-        harness.verify().verified_pool_count(),
+        harness.ledger.verified_pool_count(),
         0,
         "an eligibility answer never reaches verify"
     );
@@ -1534,13 +1534,13 @@ async fn the_verify_fact_is_joined_across_the_two_adapters() {
     };
     harness.run_direct(&offered).await.unwrap();
     assert_eq!(
-        harness.verify().verified_pool_count(),
+        harness.ledger.verified_pool_count(),
         1,
         "the direct adapter ran the V3 pool's lifecycle"
     );
     harness.run(&submitted).await.unwrap();
     assert_eq!(
-        harness.verify().verified_pool_count(),
+        harness.ledger.verified_pool_count(),
         1,
         "the crawl adapter joined the completed lifecycle"
     );
@@ -1634,7 +1634,7 @@ async fn a_fatal_verify_failure_aborts_the_admission() {
         matches!(&err, CrawlAbort::Verify(kind) if *kind == mismatch),
         "a fatal mismatch is a loud abort, never a counted skip: {err}"
     );
-    assert_eq!(harness.verify().verified_pool_count(), 0);
+    assert_eq!(harness.ledger.verified_pool_count(), 0);
     assert_eq!(harness.stages.path_count(), 0, "no path registered");
 }
 
@@ -1674,7 +1674,7 @@ async fn a_transient_verify_failure_is_retried_inside_one_admission() {
         },
         "the retry recovered inside one admission"
     );
-    assert_eq!(harness.verify().verified_pool_count(), 1);
+    assert_eq!(harness.ledger.verified_pool_count(), 1);
 }
 
 /// A policy denial is a counted reject that memoizes the hop signature, and a
@@ -1778,7 +1778,7 @@ async fn an_unsupported_built_family_refuses_before_verify_and_memoizes_the_pool
         "the refusal answers right after construction"
     );
     assert_eq!(
-        harness.verify().verified_pool_count(),
+        harness.ledger.verified_pool_count(),
         0,
         "a refused candidate spends no verify work"
     );
@@ -1896,7 +1896,7 @@ async fn a_capability_refusal_supersedes_a_verified_standing_and_then_memoizes()
         1,
         "the pool fact answered at the memo stage"
     );
-    assert_eq!(harness.verify().verified_pool_count(), 0);
+    assert_eq!(harness.ledger.verified_pool_count(), 0);
     assert_eq!(harness.stages.path_count(), 0);
 }
 
@@ -2000,7 +2000,7 @@ async fn a_route_without_a_producer_refuses_and_memoizes_its_signature() {
         "the structured refusal names the route shape: {detail:?}"
     );
     assert_eq!(receipt.answering_stage(), Some(UnitStage::Eligibility));
-    assert_eq!(harness.verify().verified_pool_count(), 0);
+    assert_eq!(harness.ledger.verified_pool_count(), 0);
     assert_eq!(harness.stages.path_count(), 0);
     let sig = receipt
         .hop_sig
@@ -2233,7 +2233,7 @@ async fn the_gate_replays_the_memo_cause_without_re_evaluating() {
     assert_eq!(*detail, None, "no evaluation ran, so no rendering rides it");
     assert_eq!(harness.stages.path_count(), 0);
     assert_eq!(
-        harness.verify().verified_pool_count(),
+        harness.ledger.verified_pool_count(),
         0,
         "a replayed refusal spends no verify work"
     );

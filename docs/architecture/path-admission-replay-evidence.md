@@ -170,9 +170,10 @@ de-registered-pool case).
 ## Results — crawl leg
 
 Two candidates and one supported control, same fixture in both runs.
-`verify_completed` is `VerifyLifecycle::verified_pool_count()` (completed verify
-lifecycles); `stages` is the receipt's stage-split length (1 = answered by the
-pre-build pool fact, 3 = pre-build gate + build + eligibility, 5 = every stage).
+`verify_completed` is `RegistrationLedgerHandle::verified_pool_count()`
+(completed verify lifecycles, read through the shared standings handle);
+`stages` is the receipt's stage-split length (1 = answered by the pre-build
+pool fact, 3 = pre-build gate + build + eligibility, 5 = every stage).
 
 | case | old | new |
 |---|---|---|

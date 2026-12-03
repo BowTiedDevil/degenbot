@@ -374,32 +374,14 @@ impl RegistrationAdmission {
 
     /// The engine's stage seam — the registration sink the admission writes to.
     #[must_use]
-    pub fn stages(&self) -> &Arc<EngineStages> {
+    pub(crate) fn stages(&self) -> &Arc<EngineStages> {
         &self.stages
     }
 
     /// The verify home the admission enters per pool.
     #[must_use]
-    pub fn verify(&self) -> &Arc<VerifyLifecycle> {
+    pub(crate) fn verify(&self) -> &Arc<VerifyLifecycle> {
         &self.verify
-    }
-
-    /// The shared registration standings.
-    #[must_use]
-    pub fn ledger(&self) -> &RegistrationLedgerHandle {
-        &self.ledger
-    }
-
-    /// The in-flight build table.
-    #[must_use]
-    pub fn flights(&self) -> &Arc<CrawlFlights> {
-        &self.flights
-    }
-
-    /// The admission-wide policy values.
-    #[must_use]
-    pub fn settings(&self) -> &Arc<AdmissionSettings> {
-        &self.settings
     }
 
     /// Admit one candidate path.
