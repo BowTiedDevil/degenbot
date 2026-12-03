@@ -410,6 +410,22 @@ pub fn seed_slots(evm: &mut FixtureEvm, account: Address, slots: &[(U256, U256)]
     }
 }
 
+/// Read one storage slot of an account from the evm's DB — the read side of
+/// [`seed_slots`], for the RPC surfaces that serve raw contract storage
+/// (`eth_getStorageAt`). A slot the state never wrote reads zero, exactly as a
+/// node answers for an unwritten slot.
+#[must_use]
+pub fn storage_word(evm: &FixtureEvm, account: Address, slot: U256) -> U256 {
+    evm.evm
+        .overlay_db()
+        .cache
+        .storage
+        .get(&account)
+        .and_then(|storage| storage.slots.get(&slot))
+        .copied()
+        .unwrap_or_default()
+}
+
 /// Set the native (ETH) balance of an account, preserving its code + nonce + storage.
 /// This is how the harness funds native-V4 flows (the PoolManager's holdings
 /// that back `take` of a native delta, and the executor's native seed). The

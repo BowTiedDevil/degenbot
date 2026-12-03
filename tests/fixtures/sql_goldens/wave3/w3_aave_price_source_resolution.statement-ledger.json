@@ -1,0 +1,405 @@
+{
+  "schema": "degenbot.statement-ledger/v1",
+  "statements": [
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT id, chain_id, name, active, last_update_block FROM aave_v3_markets WHERE id = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "BEGIN IMMEDIATE"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 1,
+      "sql": "INSERT OR REPLACE INTO updater_run_registry (projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family) VALUES (:projection_key, :database_identity, :run_id, :writer_epoch, :process_id, :mode, :fence_device, :fence_inode, :lifecycle, :stop_reason, :cursor, :cursor_hash, :cursor_origin, :observed_head, :observed_finalized, :heartbeat_at_ms, :started_at_ms, :stopped_at_ms, :evidence_rows, :evidence_bytes, :checkpoint_identity, :continuous_eligibility, :continuous_observed_finalized, :continuous_observed_at_ms, :last_error, :disposition, :record_origin, :predecessor_run_id, :superseded_origin, :record_version, :clear_ack_at_ms, :clear_ack_reason, :clear_ack_record_version, :clear_ack_predecessor_run_id, :clear_ack_record_origin, :refused_target_spec, :refused_family)"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT chain_id, last_update_block, last_update_block_hash, cursor_origin, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms FROM aave_v3_markets WHERE id = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 1,
+      "sql": "INSERT OR REPLACE INTO updater_run_registry (projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family) VALUES (:projection_key, :database_identity, :run_id, :writer_epoch, :process_id, :mode, :fence_device, :fence_inode, :lifecycle, :stop_reason, :cursor, :cursor_hash, :cursor_origin, :observed_head, :observed_finalized, :heartbeat_at_ms, :started_at_ms, :stopped_at_ms, :evidence_rows, :evidence_bytes, :checkpoint_identity, :continuous_eligibility, :continuous_observed_finalized, :continuous_observed_at_ms, :last_error, :disposition, :record_origin, :predecessor_run_id, :superseded_origin, :record_version, :clear_ack_at_ms, :clear_ack_reason, :clear_ack_record_version, :clear_ack_predecessor_run_id, :clear_ack_record_origin, :refused_target_spec, :refused_family)"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "COMMIT"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT id, market_id, name, address, revision FROM aave_v3_contracts WHERE market_id = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "BEGIN DEFERRED"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT id, market_id, name, address, revision FROM aave_v3_contracts WHERE market_id = ?"
+    },
+    {
+      "arg_count": 2,
+      "rows_changed": 0,
+      "sql": "SELECT DISTINCT et.address FROM aave_v3_assets a JOIN aave_v3_markets m ON m.id = a.market_id JOIN erc20_tokens et ON et.id = a.a_token_id WHERE m.chain_id = ? UNION SELECT DISTINCT et.address FROM aave_v3_assets a JOIN aave_v3_markets m ON m.id = a.market_id JOIN erc20_tokens et ON et.id = a.v_token_id WHERE m.chain_id = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "SELECT g.id, g.token_id, g.v_token_id, g.v_gho_discount_rate_strategy, g.v_gho_discount_token, et_gho.chain, et_gho.address, et_v.address FROM aave_gho_tokens g LEFT JOIN erc20_tokens et_gho ON et_gho.id = g.token_id LEFT JOIN erc20_tokens et_v ON et_v.id = g.v_token_id"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "ROLLBACK"
+    },
+    {
+      "arg_count": 2,
+      "rows_changed": 0,
+      "sql": "SELECT DISTINCT et.address FROM aave_v3_assets a JOIN aave_v3_markets m ON m.id = a.market_id JOIN erc20_tokens et ON et.id = a.a_token_id WHERE m.chain_id = ? UNION SELECT DISTINCT et.address FROM aave_v3_assets a JOIN aave_v3_markets m ON m.id = a.market_id JOIN erc20_tokens et ON et.id = a.v_token_id WHERE m.chain_id = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "SELECT g.id, g.token_id, g.v_token_id, g.v_gho_discount_rate_strategy, g.v_gho_discount_token, et_gho.chain, et_gho.address, et_v.address FROM aave_gho_tokens g LEFT JOIN erc20_tokens et_gho ON et_gho.id = g.token_id LEFT JOIN erc20_tokens et_v ON et_v.id = g.v_token_id"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "BEGIN IMMEDIATE"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT chain_id, last_update_block, last_update_block_hash, cursor_origin, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms FROM aave_v3_markets WHERE id = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT a.id, a.a_token_revision, a.v_token_revision, t_underlying.address AS underlying, t_a.address AS a_token, t_v.address AS v_token FROM aave_v3_assets a JOIN erc20_tokens t_underlying ON t_underlying.id = a.underlying_asset_id JOIN erc20_tokens t_a ON t_a.id = a.a_token_id JOIN erc20_tokens t_v ON t_v.id = a.v_token_id WHERE a.market_id = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT name, revision, address FROM aave_v3_contracts WHERE market_id = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "SELECT g.id, g.token_id, g.v_token_id, g.v_gho_discount_rate_strategy, g.v_gho_discount_token, et_gho.chain, et_gho.address, et_v.address FROM aave_gho_tokens g LEFT JOIN erc20_tokens et_gho ON et_gho.id = g.token_id LEFT JOIN erc20_tokens et_v ON et_v.id = g.v_token_id"
+    },
+    {
+      "arg_count": 2,
+      "rows_changed": 0,
+      "sql": "SELECT id FROM erc20_tokens WHERE chain = ? AND address = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 1,
+      "sql": "INSERT INTO aave_v3_identity_sequences (table_name, next_id) VALUES (?, (SELECT COALESCE(MAX(id), ?) + ? FROM erc20_tokens)) ON CONFLICT(table_name) DO UPDATE SET next_id = max(aave_v3_identity_sequences.next_id + ?, (SELECT COALESCE(MAX(id), ?) + ? FROM erc20_tokens))"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT next_id FROM aave_v3_identity_sequences WHERE table_name = ?"
+    },
+    {
+      "arg_count": 6,
+      "rows_changed": 1,
+      "sql": "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES (?, ?, ?, ?, ?, ?)"
+    },
+    {
+      "arg_count": 2,
+      "rows_changed": 0,
+      "sql": "SELECT id FROM erc20_tokens WHERE chain = ? AND address = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 1,
+      "sql": "INSERT INTO aave_v3_identity_sequences (table_name, next_id) VALUES (?, (SELECT COALESCE(MAX(id), ?) + ? FROM erc20_tokens)) ON CONFLICT(table_name) DO UPDATE SET next_id = max(aave_v3_identity_sequences.next_id + ?, (SELECT COALESCE(MAX(id), ?) + ? FROM erc20_tokens))"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT next_id FROM aave_v3_identity_sequences WHERE table_name = ?"
+    },
+    {
+      "arg_count": 6,
+      "rows_changed": 1,
+      "sql": "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES (?, ?, ?, ?, ?, ?)"
+    },
+    {
+      "arg_count": 2,
+      "rows_changed": 0,
+      "sql": "SELECT id FROM erc20_tokens WHERE chain = ? AND address = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 1,
+      "sql": "INSERT INTO aave_v3_identity_sequences (table_name, next_id) VALUES (?, (SELECT COALESCE(MAX(id), ?) + ? FROM erc20_tokens)) ON CONFLICT(table_name) DO UPDATE SET next_id = max(aave_v3_identity_sequences.next_id + ?, (SELECT COALESCE(MAX(id), ?) + ? FROM erc20_tokens))"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT next_id FROM aave_v3_identity_sequences WHERE table_name = ?"
+    },
+    {
+      "arg_count": 6,
+      "rows_changed": 1,
+      "sql": "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES (?, ?, ?, ?, ?, ?)"
+    },
+    {
+      "arg_count": 2,
+      "rows_changed": 0,
+      "sql": "SELECT id FROM aave_v3_assets WHERE market_id = ? AND underlying_asset_id = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 1,
+      "sql": "INSERT INTO aave_v3_identity_sequences (table_name, next_id) VALUES (?, (SELECT COALESCE(MAX(id), ?) + ? FROM aave_v3_assets)) ON CONFLICT(table_name) DO UPDATE SET next_id = max(aave_v3_identity_sequences.next_id + ?, (SELECT COALESCE(MAX(id), ?) + ? FROM aave_v3_assets))"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT next_id FROM aave_v3_identity_sequences WHERE table_name = ?"
+    },
+    {
+      "arg_count": 8,
+      "rows_changed": 1,
+      "sql": "INSERT INTO aave_v3_assets (id, market_id, underlying_asset_id, a_token_id, a_token_revision, v_token_id, v_token_revision, price_source, liquidity_index, liquidity_rate, borrow_index, borrow_rate) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT id, market_id, underlying_asset_id, a_token_id, a_token_revision, v_token_id, v_token_revision, e_mode_category_id, price_source, last_update_block, liquidity_index, liquidity_rate, borrow_index, borrow_rate FROM aave_v3_assets WHERE id = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT c.block_hash FROM aave_v3_markets m JOIN aave_v3_continuous_cursor c ON c.market_id = m.id WHERE m.id = ? AND m.cursor_origin = ?"
+    },
+    {
+      "arg_count": 2,
+      "rows_changed": 0,
+      "sql": "SELECT id FROM erc20_tokens WHERE chain = ? AND address = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 1,
+      "sql": "INSERT INTO aave_v3_identity_sequences (table_name, next_id) VALUES (?, (SELECT COALESCE(MAX(id), ?) + ? FROM erc20_tokens)) ON CONFLICT(table_name) DO UPDATE SET next_id = max(aave_v3_identity_sequences.next_id + ?, (SELECT COALESCE(MAX(id), ?) + ? FROM erc20_tokens))"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT next_id FROM aave_v3_identity_sequences WHERE table_name = ?"
+    },
+    {
+      "arg_count": 6,
+      "rows_changed": 1,
+      "sql": "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES (?, ?, ?, ?, ?, ?)"
+    },
+    {
+      "arg_count": 2,
+      "rows_changed": 0,
+      "sql": "SELECT id FROM erc20_tokens WHERE chain = ? AND address = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 1,
+      "sql": "INSERT INTO aave_v3_identity_sequences (table_name, next_id) VALUES (?, (SELECT COALESCE(MAX(id), ?) + ? FROM erc20_tokens)) ON CONFLICT(table_name) DO UPDATE SET next_id = max(aave_v3_identity_sequences.next_id + ?, (SELECT COALESCE(MAX(id), ?) + ? FROM erc20_tokens))"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT next_id FROM aave_v3_identity_sequences WHERE table_name = ?"
+    },
+    {
+      "arg_count": 6,
+      "rows_changed": 1,
+      "sql": "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES (?, ?, ?, ?, ?, ?)"
+    },
+    {
+      "arg_count": 2,
+      "rows_changed": 0,
+      "sql": "SELECT id FROM erc20_tokens WHERE chain = ? AND address = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 1,
+      "sql": "INSERT INTO aave_v3_identity_sequences (table_name, next_id) VALUES (?, (SELECT COALESCE(MAX(id), ?) + ? FROM erc20_tokens)) ON CONFLICT(table_name) DO UPDATE SET next_id = max(aave_v3_identity_sequences.next_id + ?, (SELECT COALESCE(MAX(id), ?) + ? FROM erc20_tokens))"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT next_id FROM aave_v3_identity_sequences WHERE table_name = ?"
+    },
+    {
+      "arg_count": 6,
+      "rows_changed": 1,
+      "sql": "INSERT INTO erc20_tokens (id, chain, address, name, symbol, decimals) VALUES (?, ?, ?, ?, ?, ?)"
+    },
+    {
+      "arg_count": 2,
+      "rows_changed": 0,
+      "sql": "SELECT id FROM aave_v3_assets WHERE market_id = ? AND underlying_asset_id = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 1,
+      "sql": "INSERT INTO aave_v3_identity_sequences (table_name, next_id) VALUES (?, (SELECT COALESCE(MAX(id), ?) + ? FROM aave_v3_assets)) ON CONFLICT(table_name) DO UPDATE SET next_id = max(aave_v3_identity_sequences.next_id + ?, (SELECT COALESCE(MAX(id), ?) + ? FROM aave_v3_assets))"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT next_id FROM aave_v3_identity_sequences WHERE table_name = ?"
+    },
+    {
+      "arg_count": 8,
+      "rows_changed": 1,
+      "sql": "INSERT INTO aave_v3_assets (id, market_id, underlying_asset_id, a_token_id, a_token_revision, v_token_id, v_token_revision, price_source, liquidity_index, liquidity_rate, borrow_index, borrow_rate) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT id, market_id, underlying_asset_id, a_token_id, a_token_revision, v_token_id, v_token_revision, e_mode_category_id, price_source, last_update_block, liquidity_index, liquidity_rate, borrow_index, borrow_rate FROM aave_v3_assets WHERE id = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT c.block_hash FROM aave_v3_markets m JOIN aave_v3_continuous_cursor c ON c.market_id = m.id WHERE m.id = ? AND m.cursor_origin = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "COMMIT"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "BEGIN IMMEDIATE"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT chain_id, last_update_block, last_update_block_hash, cursor_origin, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms FROM aave_v3_markets WHERE id = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 2,
+      "rows_changed": 1,
+      "sql": "UPDATE aave_v3_assets SET price_source = ? WHERE id = ?"
+    },
+    {
+      "arg_count": 2,
+      "rows_changed": 0,
+      "sql": "SELECT id FROM aave_v3_assets WHERE market_id = ? AND underlying_asset_id = ?"
+    },
+    {
+      "arg_count": 6,
+      "rows_changed": 1,
+      "sql": "UPDATE aave_v3_assets SET a_token_id = ?, a_token_revision = ?, v_token_id = ?, v_token_revision = ?, price_source = COALESCE(?, price_source) WHERE id = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT a.id, a.a_token_revision, a.v_token_revision, t_underlying.address AS underlying, t_a.address AS a_token, t_v.address AS v_token FROM aave_v3_assets a JOIN erc20_tokens t_underlying ON t_underlying.id = a.underlying_asset_id JOIN erc20_tokens t_a ON t_a.id = a.a_token_id JOIN erc20_tokens t_v ON t_v.id = a.v_token_id WHERE a.id = ?"
+    },
+    {
+      "arg_count": 2,
+      "rows_changed": 0,
+      "sql": "SELECT id FROM aave_v3_assets WHERE market_id = ? AND underlying_asset_id = ?"
+    },
+    {
+      "arg_count": 6,
+      "rows_changed": 1,
+      "sql": "UPDATE aave_v3_assets SET a_token_id = ?, a_token_revision = ?, v_token_id = ?, v_token_revision = ?, price_source = COALESCE(?, price_source) WHERE id = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT a.id, a.a_token_revision, a.v_token_revision, t_underlying.address AS underlying, t_a.address AS a_token, t_v.address AS v_token FROM aave_v3_assets a JOIN erc20_tokens t_underlying ON t_underlying.id = a.underlying_asset_id JOIN erc20_tokens t_a ON t_a.id = a.a_token_id JOIN erc20_tokens t_v ON t_v.id = a.v_token_id WHERE a.id = ?"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "DELETE FROM aave_v3_collateral_positions WHERE id IN ( SELECT p.id FROM aave_v3_collateral_positions p JOIN aave_v3_users u ON u.id = p.user_id WHERE u.market_id = ? AND (p.balance = ? OR p.balance = ?) )"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "DELETE FROM aave_v3_debt_positions WHERE id IN ( SELECT p.id FROM aave_v3_debt_positions p JOIN aave_v3_users u ON u.id = p.user_id WHERE u.market_id = ? AND (p.balance = ? OR p.balance = ?) )"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 1,
+      "sql": "UPDATE aave_v3_markets SET last_update_block = :height, last_update_block_hash = :hash, cursor_origin = ? WHERE id = :market AND chain_id = :expected_chain AND last_update_block IS :expected_height AND last_update_block_hash IS :expected_hash AND cursor_origin IS :expected_origin"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 1,
+      "sql": "INSERT OR REPLACE INTO updater_run_registry (projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family) VALUES (:projection_key, :database_identity, :run_id, :writer_epoch, :process_id, :mode, :fence_device, :fence_inode, :lifecycle, :stop_reason, :cursor, :cursor_hash, :cursor_origin, :observed_head, :observed_finalized, :heartbeat_at_ms, :started_at_ms, :stopped_at_ms, :evidence_rows, :evidence_bytes, :checkpoint_identity, :continuous_eligibility, :continuous_observed_finalized, :continuous_observed_at_ms, :last_error, :disposition, :record_origin, :predecessor_run_id, :superseded_origin, :record_version, :clear_ack_at_ms, :clear_ack_reason, :clear_ack_record_version, :clear_ack_predecessor_run_id, :clear_ack_record_origin, :refused_target_spec, :refused_family)"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "COMMIT"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "BEGIN IMMEDIATE"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family FROM updater_run_registry WHERE projection_key = ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 1,
+      "sql": "INSERT OR REPLACE INTO updater_run_registry (projection_key, database_identity, run_id, writer_epoch, process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, evidence_rows, evidence_bytes, checkpoint_identity, continuous_eligibility, continuous_observed_finalized, continuous_observed_at_ms, last_error, disposition, record_origin, predecessor_run_id, superseded_origin, record_version, clear_ack_at_ms, clear_ack_reason, clear_ack_record_version, clear_ack_predecessor_run_id, clear_ack_record_origin, refused_target_spec, refused_family) VALUES (:projection_key, :database_identity, :run_id, :writer_epoch, :process_id, :mode, :fence_device, :fence_inode, :lifecycle, :stop_reason, :cursor, :cursor_hash, :cursor_origin, :observed_head, :observed_finalized, :heartbeat_at_ms, :started_at_ms, :stopped_at_ms, :evidence_rows, :evidence_bytes, :checkpoint_identity, :continuous_eligibility, :continuous_observed_finalized, :continuous_observed_at_ms, :last_error, :disposition, :record_origin, :predecessor_run_id, :superseded_origin, :record_version, :clear_ack_at_ms, :clear_ack_reason, :clear_ack_record_version, :clear_ack_predecessor_run_id, :clear_ack_record_origin, :refused_target_spec, :refused_family)"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "COMMIT"
+    }
+  ]
+}

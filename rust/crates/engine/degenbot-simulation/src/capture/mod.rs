@@ -39,10 +39,16 @@
 //! # Strictness
 //!
 //! Unknown RPC methods and malformed params are answered with JSON-RPC
-//! FAILURE payloads, never defaults: there is no catch-all arm that silently
-//! classifies an unrecognized surface as something it is not. `eth_call`
-//! block tags beyond the served head are refused (a read of state the
-//! generator has not driven must not masquerade as empty state).
+//! FAILURE payloads, never defaults: every served method is named in the
+//! dispatch, and there is no catch-all arm that silently classifies an
+//! unrecognized surface as something it is not. The served set is exactly the
+//! surfaces the driven code reads: `eth_chainId`, `eth_blockNumber`,
+//! `eth_getLogs`, `eth_call`, `eth_getStorageAt`, `eth_getBlockByNumber`, and
+//! `eth_getTransactionReceipt` — `eth_getStorageAt` answers real state (see
+//! [`ScratchDriver::seed_slots`]), which is a served read, not a fallback.
+//! `eth_call` and `eth_getStorageAt` block tags beyond the served head are
+//! refused (a read of state the generator has not driven must not masquerade
+//! as empty state).
 
 use std::sync::Arc;
 
@@ -64,7 +70,8 @@ use crate::oracle::{self, FixtureEvm, Output, TxSpec, Verdict};
 pub mod actor;
 
 pub use actor::{
-    scripted_actor_creation_code, scripted_coordinator_creation_code, ActorBranch, ScriptedLog,
+    scripted_actor_creation_code, scripted_argument_actor_creation_code,
+    scripted_coordinator_creation_code, ActorBranch, ScriptedAnswer, ScriptedLog,
 };
 
 /// One executed frame's log, pinned to its block with a deterministic
@@ -137,13 +144,15 @@ impl ScratchChain {
             }
             "eth_getLogs" => self.serve_get_logs(req),
             "eth_call" => self.serve_eth_call(req),
+            "eth_getStorageAt" => self.serve_eth_get_storage_at(req),
             "eth_getBlockByNumber" => self.serve_get_block_by_number(req),
             "eth_getTransactionReceipt" => self.serve_get_transaction_receipt(req),
             other => failure_payload(
                 -32601,
                 &format!(
                     "scratch chain serves eth_chainId/eth_blockNumber/eth_getLogs/eth_call/\
-                     eth_getBlockByNumber/eth_getTransactionReceipt only, got {other:?}"
+                     eth_getStorageAt/eth_getBlockByNumber/eth_getTransactionReceipt only, \
+                     got {other:?}"
                 ),
             ),
         };
@@ -208,6 +217,80 @@ impl ScratchChain {
             .map(|log| inner.rpc_log_json(log))
             .collect();
         success_payload_value(&Value::Array(logs))
+    }
+
+    /// `eth_getStorageAt [address, slot, block?]`: one storage slot read from the
+    /// published state.
+    ///
+    /// The answer is real EVM state — a slot the frames wrote, or one a scenario
+    /// stated through [`ScratchDriver::seed_slots`], reads back its word; an
+    /// unwritten slot reads zero, exactly as a node answers for it. The block id
+    /// resolves exactly as `eth_call`'s does: a hash pin no served block owns is
+    /// refused, never read as the head.
+    fn serve_eth_get_storage_at(&self, req: &SerializedRequest) -> ResponsePayload {
+        let Some(items) = request_param_array(req) else {
+            return failure_payload(
+                -32602,
+                "eth_getStorageAt params must be one [address, slot, block?] array",
+            );
+        };
+        let (Some(Value::String(address_text)), Some(slot_value)) = (items.first(), items.get(1))
+        else {
+            return failure_payload(
+                -32602,
+                "eth_getStorageAt requires a string address and a slot",
+            );
+        };
+        let Ok(address) = address_text.parse::<Address>() else {
+            return failure_payload(
+                -32602,
+                &format!("eth_getStorageAt address {address_text:?} is not an address"),
+            );
+        };
+        let slot_text = match slot_value {
+            Value::String(s) => s,
+            other => {
+                return failure_payload(
+                    -32602,
+                    &format!("eth_getStorageAt slot {other:?} must be a hex string"),
+                )
+            }
+        };
+        let slot_digits = slot_text.strip_prefix("0x").unwrap_or(slot_text);
+        let Ok(slot) = U256::from_str_radix(slot_digits, 16) else {
+            return failure_payload(
+                -32602,
+                &format!("eth_getStorageAt slot {slot_text:?} is not a hex quantity"),
+            );
+        };
+        let head = self.0.lock().head;
+        let block = match items.get(2) {
+            None | Some(Value::Null) => head,
+            Some(id) => match parse_block_id(id, head) {
+                Ok(block) => block,
+                Err(BlockIdError::Malformed(message)) => {
+                    return failure_payload(-32602, &message);
+                }
+                Err(BlockIdError::Unknown(message)) => {
+                    return failure_payload(-32_000, &message);
+                }
+            },
+        };
+        let inner = self.0.lock();
+        if block > inner.head {
+            return failure_payload(
+                -32602,
+                &format!(
+                    "eth_getStorageAt block {block} is beyond the served head {} — the driver must advance the frames first",
+                    inner.head
+                ),
+            );
+        }
+        let evm = throwaway_evm(&inner.db_snapshot);
+        let word = oracle::storage_word(&evm, address, slot);
+        success_payload_value(&Value::String(hex_data(
+            word.to_be_bytes::<32>().as_slice(),
+        )))
     }
 
     /// `eth_getBlockByNumber`: one height's block IDENTITY from the served
@@ -570,6 +653,21 @@ impl ScratchDriver {
     /// Returns the revert data / halt reason verbatim.
     pub fn call_view(&mut self, to: Address, data: Bytes, gas: u64) -> Result<Bytes, String> {
         oracle::call_bytes(&mut self.evm, to, data, gas)
+    }
+
+    /// State one account's storage slots in the published state, outside any
+    /// frame.
+    ///
+    /// This is how a scenario states state its frames never wrote — the
+    /// EIP-1967 implementation slot a proxy was constructed with, for instance,
+    /// which is a fact about the account as the window's first block found it.
+    /// Nothing about it is a frame: no log, no transaction-index bump, and the
+    /// published snapshot is refreshed so served storage reads see the words.
+    pub fn seed_slots(&mut self, account: Address, slots: &[(U256, U256)]) {
+        oracle::seed_slots(&mut self.evm, account, slots);
+        let snapshot = self.evm.engine().overlay_db().cache.clone();
+        let mut inner = self.chain.0.lock();
+        inner.db_snapshot = snapshot;
     }
 
     fn record_logs(&mut self, logs: Vec<alloy::primitives::Log>) {
@@ -1371,6 +1469,70 @@ mod tests {
         assert_eq!(json["data"], "0x000102");
         assert_eq!(json["blockNumber"], "0x3e9");
         assert_eq!(json["removed"], false);
+    }
+
+    /// One `eth_getStorageAt` answer through the served surface: the 32-byte
+    /// DATA word, or `None` when the chain refused the read.
+    fn storage_at(
+        chain: &ScratchChain,
+        account: Address,
+        slot: U256,
+        block: &Value,
+    ) -> Option<String> {
+        let request = alloy::rpc::json_rpc::Request::new(
+            "eth_getStorageAt",
+            alloy::rpc::json_rpc::Id::Number(1),
+            serde_json::json!([format!("{account}"), format!("{slot:#x}"), block]),
+        );
+        let served = chain.serve_eth_get_storage_at(&SerializedRequest::try_from(request).unwrap());
+        match served {
+            ResponsePayload::Success(raw) => {
+                let body: Value = serde_json::from_str(raw.get()).unwrap();
+                Some(body.as_str().unwrap().to_string())
+            }
+            ResponsePayload::Failure(_) => None,
+        }
+    }
+
+    /// `eth_getStorageAt` answers REAL state: the EIP-1967 implementation slot a
+    /// scenario states through [`ScratchDriver::seed_slots`] reads back its word
+    /// (the exact read `acquire_reserve_facts` issues for a reserve's tokens), an
+    /// unwritten slot reads as the zero word a node answers with, and a block the
+    /// capture never served is REFUSED rather than read as empty state.
+    #[test]
+    fn eth_get_storage_at_serves_seeded_state_and_refuses_an_unserved_block() {
+        let mut driver = ScratchDriver::new(1, 1000, 1_700_000_000);
+        let proxy = Address::from([0x5a; 20]);
+        let implementation = Address::from([0x77; 20]);
+        let slot = U256::from_str_radix(
+            "360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc",
+            16,
+        )
+        .unwrap();
+        let mut implementation_word = [0u8; 32];
+        implementation_word[12..].copy_from_slice(implementation.as_slice());
+        driver.seed_slots(proxy, &[(slot, U256::from_be_bytes(implementation_word))]);
+        let pin = |number: u64| {
+            serde_json::json!({
+                "blockHash": hex_data(block_hash(number).as_slice()),
+                "requireCanonical": true,
+            })
+        };
+
+        assert_eq!(
+            storage_at(driver.chain(), proxy, slot, &pin(1000)).as_deref(),
+            Some(format!("0x{}", alloy::primitives::hex::encode(implementation_word)).as_str()),
+            "the seeded implementation slot reads back through the served surface"
+        );
+        assert_eq!(
+            storage_at(driver.chain(), proxy, U256::from(1u64), &pin(1000)).as_deref(),
+            Some(format!("0x{}", "00".repeat(32)).as_str()),
+            "an unwritten slot is the zero word, not a refusal"
+        );
+        assert!(
+            storage_at(driver.chain(), proxy, slot, &pin(1001)).is_none(),
+            "a block the capture never served is refused"
+        );
     }
 
     /// The height a ceiling tag answers, read through the served surface.

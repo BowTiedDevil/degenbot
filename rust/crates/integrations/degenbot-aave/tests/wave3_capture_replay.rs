@@ -32,11 +32,32 @@
 //! answer flows into the applied revision and the dump gate goes LOUD — the
 //! stale pre-upgrade memo value is never served (the boundary probe).
 //!
+//! `w3_aave_emode_zero_oracle_source` — the zero-is-a-value encoding
+//! decision on `aave_v3_emode_categories.price_source`: one configurator tx
+//! emits two `EModeCategoryAdded` logs, one naming a real oracle and one the
+//! zero address. The column stores the EIP-55 checksum of each answer, so the
+//! zero oracle is the zero-address VALUE and never NULL (the by-value pins
+//! below are the teeth; dump byte-identity alone would not state which answer
+//! produced the row).
+//!
 //! `w3_aave_discount_revival_fixture` — the named counterfactual: the
 //! fixture chain's vToken revision is 1 (< the deprecation revision 4) so
 //! the option-(a) fact-run shape stays executable; the provenance
 //! label is machine-gated here, and seeding the deprecation revision
 //! collapses the RPC shape (the revival probe).
+//!
+//! `w3_aave_price_source_resolution` — the reserve arm's
+//! `ReserveInitialized` -> `getSourceOfAsset` resolution, through the corpus at
+//! last: five scripted actors and the two proxies' EIP-1967 slots stated in the
+//! published state make the chunk read `eth_getStorageAt` (both slots per
+//! reserve) and ONE oracle answer per reserve. Reserve A stores the EIP-55
+//! checksum of a real source address; reserve B stores the ZERO-ADDRESS VALUE
+//! (never NULL) because the oracle answered the zero word. A cold-boot
+//! `AssetSourceUpdated` for B, earlier in the chunk than B's initialization,
+//! states its positioned effect (one ledger `UPDATE ... SET price_source = ?`,
+//! one row) and B's later resolution then replaces the value it stated — the
+//! observed half of the `COALESCE`; its preservation branch is unreachable
+//! here (the arm always states a value) and stays in-crate.
 
 #![expect(
     clippy::unwrap_used,
@@ -47,6 +68,8 @@
 
 use std::path::Path;
 
+use degenbot_aave::updater::config_dispatch::ConfigDispatchError;
+use degenbot_aave::updater::run::RunError;
 use degenbot_aave::updater::RevisionChange;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sql_ledger::{dump_tables_golden_json, ledger_golden_json, LedgerDb};
@@ -111,6 +134,19 @@ const SPAN_TO: u64 = 1002;
 /// its own evidence heights. The scenarios carry no `LiquidationCall`, so none
 /// asks for a call trace.
 const S1_EXPECTED_RPC_ROUND_TRIPS: u64 = 19;
+/// Scenario 4's whole surface: FIVE getLogs passes (address-provider,
+/// configurator, pool, oracle, discount-config — no scaled-token pass, the
+/// market seeds no reserve), the forward driver's own facts (the `Forward`
+/// claim's header proof, one exact anchor per chunk boundary, the run-scoped
+/// chain binding, the latest/finalized pair), and ONE transaction receipt for
+/// the configurator frame. No `eth_call`: the dispatch is sync.
+const S4_EXPECTED_RPC_ROUND_TRIPS: u64 = 14;
+/// Scenario 5's whole surface: six getLogs passes, the forward driver's own
+/// facts, one receipt per candidate transaction, FIVE `eth_call` answers (one
+/// `getSourceOfAsset` per reserve plus the metadata burst per reserve and the
+/// memo-hit revision batch, both through Multicall3), and FOUR
+/// `eth_getStorageAt` reads (both proxies of both reserves).
+const S5_EXPECTED_RPC_ROUND_TRIPS: u64 = 25;
 const S2_EXPECTED_RPC_ROUND_TRIPS: u64 = 18;
 const S3_EXPECTED_RPC_ROUND_TRIPS: u64 = 19;
 
@@ -141,6 +177,40 @@ const W3_S2_UNDERLYING_1: &str = "0x5151515151515151515151515151515151515151";
 const W3_S2_ATOKEN_1: &str = "0x5252525252525252525252525252525252525252";
 const W3_S2_UNDERLYING_2: &str = "0x5353535353535353535353535353535353535353";
 const W3_S2_ATOKEN_2: &str = "0x5454545454545454545454545454545454545454";
+/// The scenario-4 pool row (no pool logs; its getLogs pass serves nothing).
+const W3_S4_POOL: &str = "0x5656565656565656565656565656565656565656";
+/// The scenario-4 non-zero category oracle, in the substrate's stored (EIP-55)
+/// form — the pin a checksum-algorithm change fails. It is NOT the emitted
+/// literal: the stored column is the checksum, which is why this pin states
+/// the checksumming step itself.
+const W3_S4_ORACLE_CHECKSUMMED: &str = "0xABaBaBaBABabABabAbAbABAbABabababaBaBABaB";
+/// The zero address's checksummed form: what the zero-oracle category stores.
+/// Not NULL — the zero answer is a VALUE.
+const ZERO_ADDRESS_CHECKSUMMED: &str = "0x0000000000000000000000000000000000000000";
+/// The scenario-5 pool row (no pool logs; its getLogs pass serves nothing).
+const W3_S5_POOL: &str = "0x5757575757575757575757575757575757575757";
+/// Scenario 5's deployed oracle (the 4th CREATE on a fresh driver): the contract
+/// the reserve arm's `getSourceOfAsset` reads target and one getLogs pass
+/// filters on.
+const S5_ORACLE_ACTOR: &str = "0x8Be503bcdEd90ED42Eff31f56199399B2b0154CA";
+const S5_ORACLE_ACTOR_LOWER: &str = "0x8be503bcded90ed42eff31f56199399b2b0154ca";
+/// Scenario 5's deployed configurator (the 5th CREATE): the emitter the
+/// reserve-init log pass filters on.
+const S5_CONFIGURATOR_ACTOR: &str = "0x47c5e40890bcE4a473A49D7501808b9633F29782";
+/// The Multicall3 address the metadata and revision batches dispatch to (alloy
+/// serializes addresses lowercased, so the recorded-key comparisons do too).
+const MULTICALL3_ADDRESS_LOWER: &str = "0xca11bde05977b3631167028862be2a173976ca11";
+/// Reserve A's stored `price_source`: the EIP-55 checksum of the oracle's
+/// non-zero answer — NOT the emitted literal's casing, so this pin states the
+/// checksumming step itself.
+const W3_S5_SOURCE_CHECKSUMMED: &str = "0xCdCDCdCdcdcdcdCdcDcDCdcDcDCdCdcdCdcDCDcD";
+/// The `AssetSourceUpdated` writer's statement: one row, stated at the event's
+/// own position (the cold-boot evidence that must not be a silent drop).
+const ASSET_SOURCE_UPDATED_STATEMENT: &str =
+    "UPDATE aave_v3_assets SET price_source = ? WHERE id = ?";
+/// The reserve-initialized writer's statement: the COALESCE-update both
+/// initializations restate.
+const RESERVE_INITIALIZED_STATEMENT: &str = "UPDATE aave_v3_assets SET a_token_id = ?, a_token_revision = ?, v_token_id = ?, v_token_revision = ?, price_source = COALESCE(?, price_source) WHERE id = ?";
 
 /// The seeded aToken/vToken revision (era-accurate for the discount-era
 /// fixture chain; the revival probe seeds the deprecation revision instead).
@@ -209,6 +279,10 @@ enum ScenarioSeed {
     S2,
     /// `w3_aave_discount_revival_fixture`.
     S3,
+    /// `w3_aave_emode_zero_oracle_source`.
+    S4,
+    /// `w3_aave_price_source_resolution`.
+    S5,
 }
 
 impl ScenarioSeed {
@@ -216,11 +290,36 @@ impl ScenarioSeed {
         match self {
             Self::S1 | Self::S3 => POOL_ACTOR,
             Self::S2 => W3_S2_POOL,
+            Self::S4 => W3_S4_POOL,
+            Self::S5 => W3_S5_POOL,
+        }
+    }
+
+    /// The seeded `POOL_CONFIGURATOR` row: the emitter the reserve-init log
+    /// pass filters on. Scenario 4's configurator is the deployed actor that
+    /// emits the `EModeCategoryAdded` logs, so it is that scenario's FIRST
+    /// CREATE — the coordinate every scenario's first deploy lands at.
+    fn configurator(&self) -> &'static str {
+        match self {
+            Self::S1 | Self::S2 | Self::S3 => W3_CONFIGURATOR,
+            Self::S4 => POOL_ACTOR,
+            Self::S5 => S5_CONFIGURATOR_ACTOR,
+        }
+    }
+
+    /// The seeded `PRICE_ORACLE` row: the contract the reserve arm's
+    /// `getSourceOfAsset` read targets. Scenario 5 deploys its own (one oracle
+    /// answering per reserve); the rest share the fixture literal.
+    fn oracle(&self) -> &'static str {
+        match self {
+            Self::S1 | Self::S2 | Self::S3 | Self::S4 => W3_PRICE_ORACLE,
+            Self::S5 => S5_ORACLE_ACTOR,
         }
     }
 
     fn reserves(&self) -> Vec<ReserveSeed> {
         match self {
+            Self::S4 | Self::S5 => Vec::new(),
             Self::S1 | Self::S3 => vec![ReserveSeed {
                 underlying: W3_GHO,
                 a_token: W3_ATOKEN,
@@ -252,7 +351,7 @@ impl ScenarioSeed {
 fn seeded_db(
     dir: &Path,
     file_name: &str,
-    pool: &str,
+    seed: &ScenarioSeed,
     reserves: &[ReserveSeed],
     span_from: u64,
     token_revision: i64,
@@ -270,13 +369,13 @@ fn seeded_db(
         let market_id = conn.last_insert_rowid();
         for (name, address, revision) in [
             ("POOL_ADDRESS_PROVIDER", W3_ADDRESS_PROVIDER, None),
-            ("POOL", pool, Some(SEED_POOL_REVISION)),
+            ("POOL", seed.pool(), Some(SEED_POOL_REVISION)),
             (
                 "POOL_CONFIGURATOR",
-                W3_CONFIGURATOR,
+                seed.configurator(),
                 Some(SEED_CONFIGURATOR_REVISION),
             ),
-            ("PRICE_ORACLE", W3_PRICE_ORACLE, None),
+            ("PRICE_ORACLE", seed.oracle(), None),
         ] {
             FixtureDb::apply_contract_inserted_if_absent_on_conn(
                 &conn, market_id, name, address, revision,
@@ -380,7 +479,7 @@ fn replay_and_gate(name: &str, seed: &ScenarioSeed) -> ReplayRun {
     let (db_path, market_id) = seeded_db(
         dir.path(),
         "golden.db",
-        seed.pool(),
+        seed,
         &seed.reserves(),
         SPAN_FROM,
         SEED_TOKEN_REVISION,
@@ -450,7 +549,7 @@ fn replay_probe(
     let (db_path, market_id) = seeded_db(
         dir.path(),
         "probe.db",
-        seed.pool(),
+        seed,
         &seed.reserves(),
         SPAN_FROM,
         token_revision,
@@ -482,6 +581,34 @@ fn replay_probe(
     }
 }
 
+/// A probe replay that EXPECTS a refusal: the same seed, a cassette whose
+/// recorded answer the probe mutated. A refused chunk produces no goldens, so a
+/// dispatch refusal cannot be a committed artifact — this is where its shape is
+/// proven.
+fn replay_expecting_refusal(name: &str, seed: &ScenarioSeed, replace: &Cassette) -> RunError {
+    let dir = TempDir::new().unwrap();
+    let (db_path, market_id) = seeded_db(
+        dir.path(),
+        "refusal.db",
+        seed,
+        &seed.reserves(),
+        SPAN_FROM,
+        SEED_TOKEN_REVISION,
+    );
+    let cassette = forward_cassette(&db_path, market_id, replace);
+    let transport = CassetteReplayTransport::new(cassette);
+    let (db, _state) = FixtureDb::open_for_writes(&db_path).unwrap();
+    match ForwardRun::to(1, market_id, SPAN_TO, SPAN_TO - SPAN_FROM + 1)
+        .run(&db, transport.as_alloy_provider().provider_arc())
+    {
+        Ok(report) => panic!(
+            "{name}: the mutated cassette must refuse the chunk, it committed {} chunk(s)",
+            report.chunks_committed
+        ),
+        Err(err) => err,
+    }
+}
+
 /// The `eth_call` entries the snapshot served (0 when the run issued no
 /// `eth_call` at all — `per_method` only records requested methods).
 fn served_eth_calls(served: &ServedSnapshot) -> u64 {
@@ -504,6 +631,44 @@ fn scalar(db_path: &Path, sql: &str) -> i64 {
 /// The single user row's `(address, gho_discount)` — the row the ops parser
 /// created. The address is stored EIP-55-checksummed (the substrate's
 /// canonical form; the dump golden normalizes), so the pin lowercases.
+fn emode_price_source(db_path: &Path, category_id: i64) -> Option<String> {
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    conn.query_row(
+        "SELECT price_source FROM aave_v3_emode_categories WHERE category_id = ?1",
+        rusqlite::params![category_id],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// A reserve asset's stored `price_source`, joined through the underlying token
+/// row (the substrate stores addresses EIP-55-checksummed, so the literal must
+/// be its checksummed form).
+fn asset_price_source(db_path: &Path, underlying: &str) -> Option<String> {
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    conn.query_row(
+        "SELECT a.price_source FROM aave_v3_assets a \
+         JOIN erc20_tokens t ON t.id = a.underlying_asset_id WHERE t.address = ?1",
+        rusqlite::params![underlying],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+/// The committed statement ledger's `rows_changed` for every statement whose SQL
+/// text is `sql` — in execution order, so the sequence is the position evidence.
+fn ledger_statements(name: &str, sql: &str) -> Vec<i64> {
+    let text = std::fs::read_to_string(ledger_golden_path(name)).unwrap();
+    let doc: Value = serde_json::from_str(&text).unwrap();
+    doc["statements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|statement| statement["sql"].as_str() == Some(sql))
+        .map(|statement| statement["rows_changed"].as_i64().unwrap())
+        .collect()
+}
+
 fn user_row(db_path: &Path) -> (String, i64) {
     let conn = rusqlite::Connection::open(db_path).unwrap();
     conn.query_row(
@@ -596,13 +761,29 @@ fn expected_eth_calls() -> Vec<(String, Vec<(String, String)>)> {
             "w3_aave_discount_revival_fixture".to_string(),
             vec![("1001".to_string(), SECOND_DEPLOY_ACTOR_LOWER.to_string())],
         ),
+        // The sync dispatch issues no `eth_call` at all: the encoding decision
+        // is stated from the event's own payload words.
+        ("w3_aave_emode_zero_oracle_source".to_string(), Vec::new()),
+        // Two `getSourceOfAsset(address)` reads (one per reserve) plus the three
+        // Multicall3 envelopes (each reserve's metadata burst, then the
+        // memo-hit revision pair).
+        (
+            "w3_aave_price_source_resolution".to_string(),
+            vec![
+                ("1001".to_string(), S5_ORACLE_ACTOR_LOWER.to_string()),
+                ("1001".to_string(), S5_ORACLE_ACTOR_LOWER.to_string()),
+                ("1001".to_string(), MULTICALL3_ADDRESS_LOWER.to_string()),
+                ("1001".to_string(), MULTICALL3_ADDRESS_LOWER.to_string()),
+                ("1001".to_string(), MULTICALL3_ADDRESS_LOWER.to_string()),
+            ],
+        ),
     ]
 }
 
 /// ONE serialized test: the statement-ledger session is a process-global
 /// slot (only one `LedgerDb` may be armed at a time), so the scenario
 /// replays — and the per-scenario probes — run in sequence here. The length
-/// is the serialization's price: three drift-gated replays + three negative
+/// is the serialization's price: five drift-gated replays + four negative
 /// probes in one ordered pass.
 #[test]
 #[expect(clippy::too_many_lines)]
@@ -693,6 +874,148 @@ fn wave3_generated_captures_replay_to_the_committed_goldens() {
         source.contains("DISCOUNT-REVIVAL FIXTURE") && source.contains("NOT live behavior"),
         "s3: the provenance must label the capture as the revival FIXTURE: {source}"
     );
+
+    // ── scenario 4: the zero-oracle encoding decision ────────────────────
+    // The dispatch is fully sync, so the recorded surface is the log passes and
+    // the forward driver's own chain facts — no eth_call at all. The two
+    // categories state the decision: a real oracle stores its EIP-55 checksum,
+    // the zero oracle stores the ZERO-ADDRESS checksum, never NULL.
+    let s4_name = "w3_aave_emode_zero_oracle_source";
+    let s4 = replay_and_gate(s4_name, &ScenarioSeed::S4);
+    assert_eq!(
+        s4.served.served, S4_EXPECTED_RPC_ROUND_TRIPS,
+        "s4: the sync config dispatch's whole recorded surface"
+    );
+    assert_eq!(
+        served_eth_calls(&s4.served),
+        0,
+        "s4: no eth_call — the encoding decision is stated from the event's payload \
+         words, not a resolution read"
+    );
+    assert_eq!(
+        row_count(&s4.db_path, "aave_v3_emode_categories"),
+        2,
+        "s4: both categories landed"
+    );
+    assert_eq!(
+        emode_price_source(&s4.db_path, 2).as_deref(),
+        Some(ZERO_ADDRESS_CHECKSUMMED),
+        "s4: a zero-oracle EModeCategoryAdded stores the ZERO-ADDRESS VALUE — the \
+         same AddressAnswer::price_source encoding the reserve arm states for a zero \
+         getSourceOfAsset answer — and never NULL"
+    );
+    assert_eq!(
+        emode_price_source(&s4.db_path, 1).as_deref(),
+        Some(W3_S4_ORACLE_CHECKSUMMED),
+        "s4: a real oracle stores its EIP-55 checksum (the pin is not the emitted \
+         literal)"
+    );
+    assert_eq!(
+        scalar(
+            &s4.db_path,
+            "SELECT COUNT(*) FROM aave_v3_emode_categories WHERE price_source IS NULL"
+        ),
+        0,
+        "s4: no e-mode row carries a NULL price source"
+    );
+
+    // ── scenario 5: the reserve arm's price-source resolution ────────────
+    // The corpus now reads what only in-crate tests read before: both proxies'
+    // EIP-1967 slots (`eth_getStorageAt`) and ONE `getSourceOfAsset` answer per
+    // reserve. The by-value pins are the point — dump byte-identity alone would
+    // not say which answer produced a row.
+    let s5_name = "w3_aave_price_source_resolution";
+    let s5 = replay_and_gate(s5_name, &ScenarioSeed::S5);
+    assert_eq!(
+        s5.served.served, S5_EXPECTED_RPC_ROUND_TRIPS,
+        "s5: the reserve-fact acquisition + dispatch surface"
+    );
+    assert_eq!(
+        s5.served.per_method["eth_getStorageAt"].served, 4,
+        "s5: both proxies of both reserves resolve their implementation slot"
+    );
+    assert_eq!(
+        s5.served.per_method["eth_call"].served, 5,
+        "s5: two getSourceOfAsset reads + two metadata bursts + one memo-hit \
+         revision batch"
+    );
+    assert_eq!(
+        asset_price_source(&s5.db_path, SECOND_DEPLOY_ACTOR).as_deref(),
+        Some(W3_S5_SOURCE_CHECKSUMMED),
+        "s5: reserve A stores the EIP-55 checksum of the oracle's non-zero answer"
+    );
+    assert_eq!(
+        asset_price_source(&s5.db_path, THIRD_DEPLOY_ACTOR).as_deref(),
+        Some(ZERO_ADDRESS_CHECKSUMMED),
+        "s5: reserve B's zero answer is the ZERO-ADDRESS VALUE — never NULL (the same \
+         AddressAnswer::price_source encoding the e-mode arm states)"
+    );
+    assert_eq!(
+        scalar(
+            &s5.db_path,
+            "SELECT COUNT(*) FROM aave_v3_assets WHERE price_source IS NULL"
+        ),
+        0,
+        "s5: no resolved reserve carries a NULL price source"
+    );
+    assert_eq!(
+        ledger_statements(s5_name, ASSET_SOURCE_UPDATED_STATEMENT),
+        vec![1],
+        "s5: the cold-boot AssetSourceUpdated states its positioned effect — ONE row \
+         updated at its own logIndex, never a silent drop"
+    );
+    assert_eq!(
+        ledger_statements(s5_name, RESERVE_INITIALIZED_STATEMENT).len(),
+        2,
+        "s5: both initializations restate the column through the COALESCE update"
+    );
+
+    // ── probe 5 (s5 negative): a malformed getSourceOfAsset answer ───────
+    // The zero-vs-absent decision has an error arm: an answer that is not a
+    // canonical address word refuses the chunk with the typed AddressDecode
+    // naming the read and the oracle — never a silent zero source. A refused run
+    // cannot be a generator artifact (both passes must commit), so the shape is
+    // proven here by mutation.
+    let s5_bytes = degenbot_rpc::cassette::read_artifact(cassette_path(s5_name)).unwrap();
+    let mut mutated = Cassette::from_json_bytes(&s5_bytes).unwrap();
+    let mut mutated_source_reads = 0usize;
+    for (key, entry) in &mut mutated.entries {
+        if !key.contains("eth_call") || key.contains("eth_getLogs") {
+            continue;
+        }
+        let arr: Vec<Value> = serde_json::from_str(key).expect("a recorded request key");
+        let Some(call) = arr[1].as_array().and_then(|params| params.first()) else {
+            continue;
+        };
+        let data = call.get("data").and_then(Value::as_str).unwrap_or_default();
+        if !data.starts_with("0x92bf2be0") || !data.ends_with(&SECOND_DEPLOY_ACTOR_LOWER[2..]) {
+            continue;
+        }
+        if let CassetteResponse::Success { result } = &mut entry.response {
+            *result = Value::String("0x0000000000000000".to_string());
+            entry.digest = entry_digest(&entry.response);
+            mutated_source_reads += 1;
+        }
+    }
+    assert_eq!(
+        mutated_source_reads, 1,
+        "exactly reserve A's getSourceOfAsset answer was mutated"
+    );
+    match replay_expecting_refusal(s5_name, &ScenarioSeed::S5, &mutated) {
+        RunError::ConfigDispatch(ConfigDispatchError::AddressDecode { read, target, .. }) => {
+            assert_eq!(
+                read, "getSourceOfAsset(address)",
+                "the refusal names the read it decoded"
+            );
+            assert_eq!(
+                target, S5_ORACLE_ACTOR,
+                "the refusal names the oracle that answered"
+            );
+        }
+        other => {
+            panic!("a short getSourceOfAsset answer must refuse with AddressDecode, got {other}")
+        }
+    }
 
     // ── probe 1 (s1 negative): the committed-DB fact-phase shape ─────────
     // Pre-seed the user row — the view a fact phase consulting the COMMITTED

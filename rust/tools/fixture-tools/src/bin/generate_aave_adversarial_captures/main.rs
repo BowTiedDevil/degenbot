@@ -3,7 +3,7 @@
 //! writers; the replay suite (`wave3_capture_replay`) consumes the committed
 //! cassette bytes and SQL goldens.
 //!
-//! Three scenarios on the ScratchEvm/frame-replay seam
+//! Five scenarios on the ScratchEvm/frame-replay seam
 //! ([`ScratchDriver`](degenbot_simulation::capture::ScratchDriver)) with the
 //! scripted actor contracts (`degenbot_simulation::capture::actor` — the aave
 //! sibling of the wave-2 `V3CaptureHarness` precedent). Each drives the REAL
@@ -44,6 +44,34 @@
 //!    shape stays executable if the discount path ever revives on the live
 //!    chain. This is a FIXTURE, not live behavior — the provenance source
 //!    string says so.
+//! 4. `w3_aave_emode_zero_oracle_source` — the zero-is-a-value encoding
+//!    decision on its own column: one configurator tx emits two
+//!    `EModeCategoryAdded` logs, category 1 naming a real oracle and category
+//!    2 the zero address. The stored `aave_v3_emode_categories.price_source` is
+//!    the EIP-55 checksum of each answer, so the zero oracle is the zero-address
+//!    VALUE and never NULL — the same `AddressAnswer::price_source` encoding the
+//!    reserve arm states for a zero `getSourceOfAsset` answer. Both arms reach
+//!    that one codec, so this scenario is the corpus evidence for the decision
+//!    on a column the sync dispatch can state without a reserve-fact read.
+//! 5. `w3_aave_price_source_resolution` — the reserve arm's
+//!    `ReserveInitialized` → `getSourceOfAsset` resolution, driven through
+//!    the corpus for the first time: five scripted actors (the EIP-1967
+//!    implementation responder, two underlyings answering the metadata burst,
+//!    ONE oracle answering `getSourceOfAsset` per reserve through the argument
+//!    lane, and the configurator), the two reserves' proxies' implementation
+//!    slots stated in the published state. Reserve A's oracle answer is a real
+//!    source address and its row's `price_source` is that address's EIP-55
+//!    checksum. Reserve B's answer is the ZERO WORD and its row's
+//!    `price_source` is the zero-address VALUE — never NULL, the same
+//!    `AddressAnswer::price_source` encoding the e-mode arm states. A
+//!    cold-boot `AssetSourceUpdated` for B rides the oracle's own signal frame
+//!    EARLIER in the chunk than B's `ReserveInitialized`: it states a
+//!    positioned effect (the statement ledger carries its `UPDATE`, one row),
+//!    and B's later resolution then replaces the value it stated — the
+//!    observable half of the `COALESCE` contract, whose preservation branch
+//!    the reserve arm can never state (it always states a value) and which the
+//!    in-crate `apply_reserve_initialized_preserves_a_previously_resolved_price_source`
+//!    owns.
 //!
 //! # Determinism
 //!
@@ -121,8 +149,9 @@ use degenbot_rpc::cassette::{
 };
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
 use degenbot_simulation::capture::{
-    scripted_actor_creation_code, scripted_coordinator_creation_code, ActorBranch, ScratchDriver,
-    ScriptedLog, FINALITY_LAG,
+    scripted_actor_creation_code, scripted_argument_actor_creation_code,
+    scripted_coordinator_creation_code, ActorBranch, ScratchDriver, ScriptedAnswer, ScriptedLog,
+    FINALITY_LAG,
 };
 use tempfile::TempDir;
 
@@ -235,6 +264,53 @@ const W3_S2_ATOKEN_2: &str = "0x5454545454545454545454545454545454545454";
 /// (scenario 3) — free address literals.
 const W3_S1_USER: &str = "0xa1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
 const W3_S3_USER: &str = "0xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+/// The scenario-4 pool row (its getLogs pass serves an empty answer — the
+/// scenario emits configurator events only).
+const W3_S4_POOL: &str = "0x5656565656565656565656565656565656565656";
+/// The scenario-4 non-zero category oracle: a free literal (the emitted
+/// payload word only, nothing reads it). Its letters differ in case under
+/// EIP-55, so the stored checksum is distinguishable from the literal and the
+/// replay's pin is load-bearing.
+const W3_S4_ORACLE: &str = "0xabababababababababababababababababababab";
+/// The scenario-4 category ids: the real-oracle category and the zero-oracle
+/// one.
+const W3_S4_CATEGORY_REAL: u8 = 1;
+const W3_S4_CATEGORY_ZERO: u8 = 2;
+
+/// The scenario-5 pool row (no pool logs; its getLogs pass serves nothing).
+const W3_S5_POOL: &str = "0x5757575757575757575757575757575757575757";
+/// The scenario-5 reserves' token addresses. The two UNDERLYINGS are the
+/// deployed metadata actors (each reserve's metadata burst must state at least
+/// one field); the aToken/vToken/stable/strategy addresses are free literals
+/// whose EIP-1967 implementation slots the scenario states.
+const W3_S5_ATOKEN_A: &str = "0x6161616161616161616161616161616161616161";
+const W3_S5_VTOKEN_A: &str = "0x6262626262626262626262626262626262626262";
+const W3_S5_STABLE_A: &str = "0x6363636363636363636363636363636363636363";
+const W3_S5_STRATEGY_A: &str = "0x6464646464646464646464646464646464646464";
+const W3_S5_ATOKEN_B: &str = "0x6565656565656565656565656565656565656565";
+const W3_S5_VTOKEN_B: &str = "0x6666666666666666666666666666666666666666";
+const W3_S5_STABLE_B: &str = "0x6767676767676767676767676767676767676767";
+const W3_S5_STRATEGY_B: &str = "0x6868686868686868686868686868686868686868";
+/// Reserve A's `getSourceOfAsset` answer — a real source address, so the row's
+/// `price_source` is that address's EIP-55 checksum.
+const W3_S5_SOURCE: &str = "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+/// The cold-boot `AssetSourceUpdated`'s source: stated at an EARLIER logIndex
+/// than reserve B's `ReserveInitialized`, whose zero answer then overwrites it.
+/// The final row proves the ordering; the statement ledger keeps both.
+const W3_S5_EARLY_SOURCE: &str = "0xefefefefefefefefefefefefefefefefefefefef";
+/// The oracle actor's fallback answer — a sentinel no reserve's source can be,
+/// so a dispatch miss would land in the golden as an obviously wrong value.
+const W3_S5_ORACLE_SENTINEL: &str = "0xdead000000000000000000000000000000000000";
+/// The oracle actor's SIGNAL argument word: the frame that drives it emits the
+/// cold-boot `AssetSourceUpdated` from the oracle's own address. It cannot
+/// collide with a reserve's argument (an ABI address word's high twelve bytes
+/// are zero).
+const W3_S5_ORACLE_SIGNAL: [u8; 32] = [0x5e; 32];
+/// The EIP-1967 implementation slot
+/// (`bytes32(uint256(keccak256("eip1967.proxy.implementation")) - 1)`): the slot
+/// a proxy's logic address lives in.
+const EIP_1967_IMPLEMENTATION_SLOT_HEX: &str =
+    "360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc";
 
 /// The CREATE-derived actor addresses (pinned literals — the replay suite
 /// seeds the same addresses; a frame-sequence change fails these pins loudly
@@ -275,6 +351,27 @@ const ACTOR_PINS: &[(&str, &str)] = &[
     (
         "s3.coordinator",
         "0x47e9Fbef8C83A1714F1951F142132E6e90F5fa5D",
+    ),
+    (
+        "s4.configurator",
+        "0xBd770416a3345F91E4B34576cb804a576fa48EB1",
+    ),
+    (
+        "s5.impl_actor",
+        "0xBd770416a3345F91E4B34576cb804a576fa48EB1",
+    ),
+    (
+        "s5.underlying_a",
+        "0x5a443704dd4B594B382c22a083e2BD3090A6feF3",
+    ),
+    (
+        "s5.underlying_b",
+        "0x47e9Fbef8C83A1714F1951F142132E6e90F5fa5D",
+    ),
+    ("s5.oracle", "0x8Be503bcdEd90ED42Eff31f56199399B2b0154CA"),
+    (
+        "s5.configurator",
+        "0x47c5e40890bcE4a473A49D7501808b9633F29782",
     ),
 ];
 
@@ -484,12 +581,217 @@ fn s3_actors(user: Address, gho: Address) -> (Vec<u8>, Vec<u8>) {
     (pool_actor, v_token_actor)
 }
 
+/// The `keccak256("EModeCategoryAdded(uint8,uint256,uint256,uint256,address,string)")`
+/// topic — the decoder constant's value; the configurator pass' topic filter
+/// must match it exactly.
+fn aave_emode_category_added_topic() -> B256 {
+    alloy::primitives::b256!("0x0acf8b4a3cace10779798a89a206a0ae73a71b63acdd3be2801d39c2ef7ab3cb")
+}
+
+/// One `EModeCategoryAdded` log's data: the three LTV words, the oracle word,
+/// the dynamic `label`'s offset, then the length-prefixed label payload (the
+/// decoder reads exactly that layout).
+fn emode_category_data(
+    oracle: Address,
+    ltv: u64,
+    threshold: u64,
+    bonus: u64,
+    label: &str,
+) -> Vec<u8> {
+    let mut data = Vec::with_capacity(7 * 32);
+    data.extend_from_slice(&word(U256::from(ltv)));
+    data.extend_from_slice(&word(U256::from(threshold)));
+    data.extend_from_slice(&word(U256::from(bonus)));
+    data.extend_from_slice(&addr_word(&oracle));
+    data.extend_from_slice(&word(U256::from(5u64 * 32))); // the label's offset
+    data.extend_from_slice(&word(U256::from(label.len() as u64)));
+    let mut padded = label.as_bytes().to_vec();
+    padded.resize(32, 0);
+    data.extend_from_slice(&padded);
+    data
+}
+
+/// Scenario 4: the configurator actor emits BOTH `EModeCategoryAdded` logs in
+/// one branch — category 1 with a real oracle, category 2 with the zero oracle.
+/// The pair is the encoding decision's contrast: the real answer checksums to
+/// itself, the zero answer checksums to the zero-address value.
+fn s4_configurator_creation_code() -> Vec<u8> {
+    let category = |id: u8, oracle: Address, label: &str| {
+        ScriptedLog::new(
+            vec![
+                aave_emode_category_added_topic(),
+                B256::from(word(U256::from(id))),
+            ],
+            emode_category_data(oracle, 9_000, 9_500, 10_100, label),
+        )
+    };
+    scripted_actor_creation_code(
+        &[ActorBranch::new(
+            1,
+            vec![
+                category(
+                    W3_S4_CATEGORY_REAL,
+                    fixture_address(W3_S4_ORACLE),
+                    "Fixture EMode",
+                ),
+                category(W3_S4_CATEGORY_ZERO, Address::ZERO, "Zero Oracle"),
+            ],
+            word(U256::ONE),
+        )],
+        word(U256::ZERO),
+    )
+    .expect("scenario-4 configurator actor assembles")
+}
+
+/// The `keccak256("ReserveInitialized(address,address,address,address,address)")`
+/// topic (the decoder constant's value).
+fn aave_reserve_initialized_topic() -> B256 {
+    alloy::primitives::b256!("0x3a0ca721fc364424566385a1aa271ed508cc2c0949c2272575fb3013a163a45f")
+}
+
+/// The `keccak256("AssetSourceUpdated(address,address)")` topic (the decoder
+/// constant's value).
+fn aave_asset_source_updated_topic() -> B256 {
+    alloy::primitives::b256!("0x22c5b7b2d8561d39f7f210b6b326a1aa69f15311163082308ac4877db6339dc1")
+}
+
+/// The EIP-1967 implementation slot as a `U256`.
+fn eip_1967_slot() -> U256 {
+    U256::from_str_radix(EIP_1967_IMPLEMENTATION_SLOT_HEX, 16)
+        .expect("the EIP-1967 implementation slot hex is a U256")
+}
+
+/// One `ReserveInitialized` log: `asset` and `aToken` indexed, then the
+/// stable/variable/strategy address words.
+fn reserve_initialized_log(
+    asset: Address,
+    a_token: Address,
+    stable_debt_token: Address,
+    variable_debt_token: Address,
+    strategy: Address,
+) -> ScriptedLog {
+    let mut data = Vec::with_capacity(96);
+    data.extend_from_slice(&addr_word(&stable_debt_token));
+    data.extend_from_slice(&addr_word(&variable_debt_token));
+    data.extend_from_slice(&addr_word(&strategy));
+    ScriptedLog::new(
+        vec![
+            aave_reserve_initialized_topic(),
+            B256::from(addr_word(&asset)),
+            B256::from(addr_word(&a_token)),
+        ],
+        data,
+    )
+}
+
+/// Scenario 5's oracle actor: ONE contract answering `getSourceOfAsset(address)`
+/// per reserve — the argument lane's reason to exist. Reserve A's answer is a
+/// real source address, reserve B's the zero word; any other argument (or any
+/// other calldata shape) falls through to the sentinel.
+fn s5_oracle_creation_code(underlying_a: Address, underlying_b: Address) -> Vec<u8> {
+    scripted_argument_actor_creation_code(
+        &[
+            ScriptedAnswer::new(
+                addr_word(&underlying_a),
+                Vec::new(),
+                addr_word(&fixture_address(W3_S5_SOURCE)),
+            ),
+            ScriptedAnswer::new(addr_word(&underlying_b), Vec::new(), word(U256::ZERO)),
+            // The signal answer: a frame calling the oracle with this argument
+            // emits the cold-boot `AssetSourceUpdated` for reserve B from the
+            // oracle's own address — the emitter the oracle log pass filters on.
+            ScriptedAnswer::new(
+                W3_S5_ORACLE_SIGNAL,
+                vec![ScriptedLog::new(
+                    vec![
+                        aave_asset_source_updated_topic(),
+                        B256::from(addr_word(&underlying_b)),
+                        B256::from(addr_word(&fixture_address(W3_S5_EARLY_SOURCE))),
+                    ],
+                    Vec::new(),
+                )],
+                word(U256::ZERO),
+            ),
+        ],
+        addr_word(&fixture_address(W3_S5_ORACLE_SENTINEL)),
+    )
+    .expect("scenario-5 oracle actor assembles")
+}
+
+/// Scenario 5's configurator actor: the branch one call frame drives emits both
+/// reserves' `ReserveInitialized` (the cold-boot `AssetSourceUpdated` comes
+/// from the oracle's own signal frame, earlier in the same block).
+fn s5_configurator_creation_code(
+    underlying_a: Address,
+    underlying_b: Address,
+    a_token_a: Address,
+    v_token_a: Address,
+    a_token_b: Address,
+    v_token_b: Address,
+) -> Vec<u8> {
+    scripted_actor_creation_code(
+        &[ActorBranch::new(
+            1,
+            vec![
+                reserve_initialized_log(
+                    underlying_a,
+                    a_token_a,
+                    fixture_address(W3_S5_STABLE_A),
+                    v_token_a,
+                    fixture_address(W3_S5_STRATEGY_A),
+                ),
+                reserve_initialized_log(
+                    underlying_b,
+                    a_token_b,
+                    fixture_address(W3_S5_STABLE_B),
+                    v_token_b,
+                    fixture_address(W3_S5_STRATEGY_B),
+                ),
+            ],
+            word(U256::ZERO),
+        )],
+        word(U256::ZERO),
+    )
+    .expect("scenario-5 configurator actor assembles")
+}
+
 // ── the seed (the replay-suite substrate shape, per scenario) ────────────
 
 /// The address one pinned fixture literal names (the seed values are scenario
 /// constants, so a malformed literal is a generator bug).
 fn fixture_address(literal: &str) -> Address {
     literal.parse().expect("fixture address literal parses")
+}
+
+/// The contract rows one scenario's seed states: the roles the fetch plan
+/// filters its log passes by, and the role the reserve arm reads a price source
+/// from. The oracle is the wave-3 fixture literal unless a scenario deploys its
+/// own; the pool and configurator are per scenario because a scenario's log
+/// emitter must be an account its code actually runs on.
+#[derive(Clone, Copy)]
+struct SeedContracts {
+    pool: Address,
+    configurator: Address,
+    oracle: Address,
+}
+
+impl SeedContracts {
+    /// The fixture-default seed: the scenario's pool + configurator emitters and
+    /// the shared price-oracle literal.
+    fn new(pool: Address, configurator: Address) -> Self {
+        Self {
+            pool,
+            configurator,
+            oracle: fixture_address(W3_PRICE_ORACLE),
+        }
+    }
+
+    /// The same seed with a scenario-deployed price oracle (the contract a
+    /// reserve initialization's `getSourceOfAsset` read targets).
+    fn with_oracle(mut self, oracle: Address) -> Self {
+        self.oracle = oracle;
+        self
+    }
 }
 
 /// Seed the harness DB the recorder's `--kind aave-run` flow builds (the
@@ -502,7 +804,7 @@ fn fixture_address(literal: &str) -> Address {
 fn seeded_db(
     dir: &Path,
     file_name: &str,
-    pool: Address,
+    contracts: SeedContracts,
     reserves: &[AaveReserveSeed<'_>],
     cursor: AaveForwardCursor,
 ) -> (PathBuf, i64) {
@@ -521,17 +823,17 @@ fn seeded_db(
             },
             AaveContractSeed {
                 name: "POOL",
-                address: pool,
+                address: contracts.pool,
                 revision: Some(SEED_POOL_REVISION),
             },
             AaveContractSeed {
                 name: "POOL_CONFIGURATOR",
-                address: fixture_address(W3_CONFIGURATOR),
+                address: contracts.configurator,
                 revision: Some(SEED_CONFIGURATOR_REVISION),
             },
             AaveContractSeed {
                 name: "PRICE_ORACLE",
-                address: fixture_address(W3_PRICE_ORACLE),
+                address: contracts.oracle,
                 revision: None,
             },
         ],
@@ -743,7 +1045,7 @@ fn generate_s1() -> ScenarioArtifacts {
     let (db_path, market_id) = seeded_db(
         dir.path(),
         "record.db",
-        pool_actor,
+        SeedContracts::new(pool_actor, fixture_address(W3_CONFIGURATOR)),
         &reserves(v_token_actor),
         cursor,
     );
@@ -763,7 +1065,13 @@ fn generate_s1() -> ScenarioArtifacts {
     );
     let cassette_bytes = cassette.canonical_bytes().expect("canonical bytes");
     let (ledger, dump) = golden_pass(&cassette_bytes, |dir, file| {
-        seeded_db(dir, file, pool_actor, &reserves(v_token_actor), cursor)
+        seeded_db(
+            dir,
+            file,
+            SeedContracts::new(pool_actor, fixture_address(W3_CONFIGURATOR)),
+            &reserves(v_token_actor),
+            cursor,
+        )
     });
     ScenarioArtifacts {
         name,
@@ -846,7 +1154,10 @@ fn generate_s2() -> ScenarioArtifacts {
     let (db_path, market_id) = seeded_db(
         dir.path(),
         "record.db",
-        fixture_address(W3_S2_POOL),
+        SeedContracts::new(
+            fixture_address(W3_S2_POOL),
+            fixture_address(W3_CONFIGURATOR),
+        ),
         &reserves(proxy_1, proxy_2),
         cursor,
     );
@@ -869,7 +1180,10 @@ fn generate_s2() -> ScenarioArtifacts {
         seeded_db(
             dir,
             file,
-            fixture_address(W3_S2_POOL),
+            SeedContracts::new(
+                fixture_address(W3_S2_POOL),
+                fixture_address(W3_CONFIGURATOR),
+            ),
             &reserves(proxy_1, proxy_2),
             cursor,
         )
@@ -951,7 +1265,7 @@ fn generate_s3() -> ScenarioArtifacts {
     let (db_path, market_id) = seeded_db(
         dir.path(),
         "record.db",
-        pool_actor,
+        SeedContracts::new(pool_actor, fixture_address(W3_CONFIGURATOR)),
         &reserves(v_token_actor),
         cursor,
     );
@@ -975,7 +1289,190 @@ fn generate_s3() -> ScenarioArtifacts {
     );
     let cassette_bytes = cassette.canonical_bytes().expect("canonical bytes");
     let (ledger, dump) = golden_pass(&cassette_bytes, |dir, file| {
-        seeded_db(dir, file, pool_actor, &reserves(v_token_actor), cursor)
+        seeded_db(
+            dir,
+            file,
+            SeedContracts::new(pool_actor, fixture_address(W3_CONFIGURATOR)),
+            &reserves(v_token_actor),
+            cursor,
+        )
+    });
+    ScenarioArtifacts {
+        name,
+        cassette: cassette_bytes,
+        ledger,
+        dump,
+    }
+}
+
+/// The scenario-4 recording pass (the zero-oracle encoding decision on the
+/// e-mode column): one configurator tx emits both `EModeCategoryAdded` logs,
+/// then the chunk loop + goldens. The dispatch is sync, so no reserve-fact
+/// acquisition reads the chain — the recorded surface is the log passes, the
+/// evidence headers, and the forward driver's own chain facts.
+fn generate_s4() -> ScenarioArtifacts {
+    let name = "w3_aave_emode_zero_oracle_source";
+    let mut driver = ScratchDriver::new(CHAIN_ID, DEPLOY_BLOCK, TS_BASE);
+    let configurator = driver
+        .deploy_frame(Bytes::from(s4_configurator_creation_code()), FRAME_GAS)
+        .expect("configurator actor deploys");
+    assert_pin("s4.configurator", configurator);
+    driver.advance_to(1001).expect("head advances");
+    driver
+        .call_frame(configurator, Bytes::from(vec![0u8; 1]), FRAME_GAS)
+        .expect("scenario-4 configurator frame");
+
+    let dir = TempDir::new().expect("temp dir");
+    let (recorder, cursor) = scripted_recorder(&mut driver);
+    let (db_path, market_id) = seeded_db(
+        dir.path(),
+        "record.db",
+        SeedContracts::new(fixture_address(W3_S4_POOL), configurator),
+        &[],
+        cursor,
+    );
+    let provider = recorder.as_alloy_provider();
+    let report = run_recorded_chunk(&db_path, market_id, provider);
+    println!(
+        "  {name}: {} events applied, {} chunks",
+        report.total_events_applied, report.chunks_committed
+    );
+
+    let cassette = recorder.cassette(
+        CHAIN_ID,
+        provenance(
+            name,
+            "degenbot-scratchevm/wave3 (scripted aave actors, fixture EVM)",
+        ),
+    );
+    let cassette_bytes = cassette.canonical_bytes().expect("canonical bytes");
+    let (ledger, dump) = golden_pass(&cassette_bytes, |dir, file| {
+        seeded_db(
+            dir,
+            file,
+            SeedContracts::new(fixture_address(W3_S4_POOL), configurator),
+            &[],
+            cursor,
+        )
+    });
+    ScenarioArtifacts {
+        name,
+        cassette: cassette_bytes,
+        ledger,
+        dump,
+    }
+}
+
+/// The scenario-5 recording pass (the reserve arm's price-source resolution):
+/// five actors deploy — the EIP-1967 implementation responder, the two
+/// underlyings whose metadata bursts state each reserve's identity, the oracle
+/// (one contract, two per-reserve answers), and the configurator — the two
+/// reserves' proxies have their implementation slots stated in the published
+/// state, ONE configurator frame emits the cold-boot `AssetSourceUpdated` plus
+/// both `ReserveInitialized` logs, then the chunk loop + goldens.
+///
+/// The expected final `aave_v3_assets.price_source` values are stated here
+/// because they ARE the scenario:
+///
+/// - reserve A: the EIP-55 checksum of `W3_S5_SOURCE` (the oracle's non-zero
+///   answer).
+/// - reserve B: the ZERO-ADDRESS checksum, never NULL — the oracle answered
+///   zero, and that answer is a value. Its earlier `AssetSourceUpdated` stated
+///   `W3_S5_EARLY_SOURCE`; the later resolution's stated value replaces it, and
+///   the statement ledger keeps both, so the positioned effect is corpus
+///   evidence rather than a silent drop.
+fn generate_s5() -> ScenarioArtifacts {
+    let name = "w3_aave_price_source_resolution";
+    let mut driver = ScratchDriver::new(CHAIN_ID, DEPLOY_BLOCK, TS_BASE);
+    let implementation = driver
+        .deploy_frame(
+            Bytes::from(
+                scripted_actor_creation_code(&[] as &[ActorBranch], word(U256::ONE))
+                    .expect("scenario-5 implementation responder assembles"),
+            ),
+            FRAME_GAS,
+        )
+        .expect("implementation responder deploys");
+    assert_pin("s5.impl_actor", implementation);
+    let metadata_word = scripted_actor_creation_code(&[] as &[ActorBranch], word(U256::ZERO))
+        .expect("scenario-5 metadata responder assembles");
+    let underlying_a = driver
+        .deploy_frame(Bytes::from(metadata_word.clone()), FRAME_GAS)
+        .expect("underlying A deploys");
+    assert_pin("s5.underlying_a", underlying_a);
+    let underlying_b = driver
+        .deploy_frame(Bytes::from(metadata_word), FRAME_GAS)
+        .expect("underlying B deploys");
+    assert_pin("s5.underlying_b", underlying_b);
+    let oracle = driver
+        .deploy_frame(
+            Bytes::from(s5_oracle_creation_code(underlying_a, underlying_b)),
+            FRAME_GAS,
+        )
+        .expect("oracle actor deploys");
+    assert_pin("s5.oracle", oracle);
+    let a_token_a = fixture_address(W3_S5_ATOKEN_A);
+    let v_token_a = fixture_address(W3_S5_VTOKEN_A);
+    let a_token_b = fixture_address(W3_S5_ATOKEN_B);
+    let v_token_b = fixture_address(W3_S5_VTOKEN_B);
+    let configurator = driver
+        .deploy_frame(
+            Bytes::from(s5_configurator_creation_code(
+                underlying_a,
+                underlying_b,
+                a_token_a,
+                v_token_a,
+                a_token_b,
+                v_token_b,
+            )),
+            FRAME_GAS,
+        )
+        .expect("configurator actor deploys");
+    assert_pin("s5.configurator", configurator);
+
+    // The proxies' logic address, where the reserve-fact acquisition reads it:
+    // state the window found, stated as state rather than played as a frame.
+    let implementation_word = U256::from_be_bytes(addr_word(&implementation));
+    for proxy in [a_token_a, v_token_a, a_token_b, v_token_b] {
+        driver.seed_slots(proxy, &[(eip_1967_slot(), implementation_word)]);
+    }
+
+    // Block 1001, two transactions: the oracle's signal frame states the
+    // cold-boot `AssetSourceUpdated` for reserve B, then the configurator's
+    // frame initializes both reserves. The source update is therefore EARLIER
+    // in the chunk than the initialization that resolves the same column.
+    driver.advance_to(1001).expect("head advances");
+    let mut signal_calldata = vec![0u8; 4];
+    signal_calldata.extend_from_slice(&W3_S5_ORACLE_SIGNAL);
+    driver
+        .call_frame(oracle, Bytes::from(signal_calldata), FRAME_GAS)
+        .expect("scenario-5 oracle signal frame");
+    driver
+        .call_frame(configurator, Bytes::from(vec![0u8; 1]), FRAME_GAS)
+        .expect("scenario-5 configurator frame");
+
+    let dir = TempDir::new().expect("temp dir");
+    let contracts =
+        SeedContracts::new(fixture_address(W3_S5_POOL), configurator).with_oracle(oracle);
+    let (recorder, cursor) = scripted_recorder(&mut driver);
+    let (db_path, market_id) = seeded_db(dir.path(), "record.db", contracts, &[], cursor);
+    let provider = recorder.as_alloy_provider();
+    let report = run_recorded_chunk(&db_path, market_id, provider);
+    println!(
+        "  {name}: {} events applied, {} chunks",
+        report.total_events_applied, report.chunks_committed
+    );
+
+    let cassette = recorder.cassette(
+        CHAIN_ID,
+        provenance(
+            name,
+            "degenbot-scratchevm/wave3 (scripted aave actors, fixture EVM)",
+        ),
+    );
+    let cassette_bytes = cassette.canonical_bytes().expect("canonical bytes");
+    let (ledger, dump) = golden_pass(&cassette_bytes, |dir, file| {
+        seeded_db(dir, file, contracts, &[], cursor)
     });
     ScenarioArtifacts {
         name,
@@ -986,7 +1483,13 @@ fn generate_s3() -> ScenarioArtifacts {
 }
 
 fn generate_all() -> Vec<ScenarioArtifacts> {
-    vec![generate_s1(), generate_s2(), generate_s3()]
+    vec![
+        generate_s1(),
+        generate_s2(),
+        generate_s3(),
+        generate_s4(),
+        generate_s5(),
+    ]
 }
 
 fn main() -> std::process::ExitCode {

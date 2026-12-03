@@ -31,6 +31,12 @@
 //!   and the RPC answers, not the fixture EVM's shift/byte lane, and the
 //!   length lane is collision-free against the 36-byte selector calls by
 //!   construction.
+//! - [`scripted_argument_actor_creation_code`]: an actor whose runtime
+//!   dispatches on a 36-byte call's FIRST ARGUMENT WORD (`CALLDATALOAD(4)` +
+//!   equality tests, Frontier-era opcodes like the length lane). It exists
+//!   because `getSourceOfAsset(address)` is always selector + one address
+//!   word: a length-dispatched actor cannot tell two reserves apart, while one
+//!   oracle contract must answer them differently.
 //! - [`scripted_coordinator_creation_code`]: a *coordinator* whose runtime
 //!   sub-`CALL`s one or more actors with a zero-padded calldata of the
 //!   branch's length (the fresh frame's memory is zero, so no stores are
@@ -104,6 +110,7 @@ const JUMPI: u8 = 0x57;
 const JUMPDEST: u8 = 0x5b;
 const POP: u8 = 0x50;
 const CALLDATASIZE: u8 = 0x36;
+const CALLDATALOAD: u8 = 0x35;
 const CODECOPY: u8 = 0x39;
 const LOG0: u8 = 0xa0;
 const MSTORE: u8 = 0x52;
@@ -160,6 +167,10 @@ fn emit_return_word(buf: &mut Vec<u8>, word: &[u8; 32]) {
     buf.push(RETURN);
 }
 
+/// The calldata length an argument-dispatch actor answers: a 4-byte selector
+/// plus one 32-byte argument (`getSourceOfAsset(address)`'s shape).
+const ARGUMENT_CALLDATA_LEN: u8 = 36;
+
 /// The epilogue's exact size (the layout pass needs body sizes).
 const RETURN_WORD_EPILOGUE_LEN: usize = 2 + 33 + 1 + 2 + 2 + 1;
 
@@ -198,6 +209,70 @@ fn validate_log(log: &ScriptedLog, context: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Emit one dispatch body: `JUMPDEST; POP`, each log's `CODECOPY` + `LOGn`,
+/// then the return-word epilogue. `blob_base` is the ABSOLUTE code offset of
+/// this body's first data blob.
+///
+/// Every body's memory pages start at zero (a body emits its logs and returns,
+/// so two bodies' pages never coexist), while the blobs are code-resident and
+/// therefore disjoint.
+fn emit_body(
+    code: &mut Vec<u8>,
+    logs: &[ScriptedLog],
+    return_word: &[u8; 32],
+    blob_base: usize,
+) -> Result<(), String> {
+    code.push(JUMPDEST);
+    code.push(POP);
+    for (log_index, log) in logs.iter().enumerate() {
+        // `LOGn` reads topic1 from the stack slot just below the size word (the
+        // topics fill downward from there), so the LAST topic pushes deepest:
+        // iterate REVERSED, ending on topic0 at the `size` boundary. A forward
+        // loop silently reverses every multi-topic log — the single-topic tests
+        // cannot see it and the served topics come out backwards.
+        for topic in log.topics.iter().rev() {
+            push32(code, topic.as_ref());
+        }
+        let size = u8::try_from(log.data.len()).map_err(|_| "log data exceeds 255 bytes")?;
+        // CODECOPY(dest = log's memory page, src = its blob, size = len): the
+        // stack is size (deepest), src, dest (top).
+        push1(code, size);
+        let blob_offset = blob_base + log_index * LOG_MEMORY_PAGE;
+        push2(
+            code,
+            u16::try_from(blob_offset).map_err(|_| "log blob offset exceeds the 16-bit layout")?,
+        );
+        let page = log_index * LOG_MEMORY_PAGE;
+        push2(
+            code,
+            u16::try_from(page).map_err(|_| "log memory page exceeds the 16-bit layout")?,
+        );
+        code.push(CODECOPY);
+        // `LOGn`'s OWN size + offset words on top of the topics: stack is
+        // topicN..topic1 (deepest, the reversed push above), size, offset
+        // (top). The offset is the uniform two-byte immediate — the second
+        // log's page base (256) does not fit a `PUSH1`.
+        push1(code, size);
+        push2(
+            code,
+            u16::try_from(page).map_err(|_| "log memory page exceeds the 16-bit layout")?,
+        );
+        code.push(LOG0 + u8::try_from(log.topics.len()).map_err(|_| "topic count")?);
+    }
+    emit_return_word(code, return_word);
+    Ok(())
+}
+
+/// Append one dispatcher's data blobs (each padded to its 256-byte page), in
+/// body order — the offsets [`emit_body`] sources from.
+fn append_blobs<'a>(code: &mut Vec<u8>, bodies: impl Iterator<Item = &'a ScriptedLog>) {
+    for log in bodies {
+        let mut blob = log.data.clone();
+        blob.resize(LOG_MEMORY_PAGE, 0);
+        code.extend_from_slice(&blob);
+    }
 }
 
 /// Assemble the actor runtime: a dispatch head (CALLDATASIZE on the stack),
@@ -257,67 +332,15 @@ fn assemble_actor_runtime(
     // Branch bodies.
     for (index, branch) in branches.iter().enumerate() {
         debug_assert_eq!(code.len(), body_starts[index]);
-        code.push(JUMPDEST);
-        code.push(POP);
-        for (log_index, log) in branch.logs.iter().enumerate() {
-            // `LOGn` reads topic1 from the stack slot just below the size
-            // word (the topics fill downward from there), so the LAST topic
-            // pushes deepest: iterate REVERSED, ending on topic0 at the
-            // `size` boundary. A forward loop silently reverses every
-            // multi-topic log — the single-topic tests cannot see it and the
-            // served topics come out backwards.
-            for topic in log.topics.iter().rev() {
-                push32(&mut code, topic.as_ref());
-            }
-            // CODECOPY(dest = log's memory page, src = its blob, size = len):
-            // the stack is size (deepest), src, dest (top).
-            push1(
-                &mut code,
-                u8::try_from(log.data.len()).map_err(|_| "log data exceeds 255 bytes")?,
-            );
-            let blob_offset = blob_base
-                + branches[..index]
-                    .iter()
-                    .map(|b| b.logs.len() * LOG_MEMORY_PAGE)
-                    .sum::<usize>()
-                + log_index * LOG_MEMORY_PAGE;
-            push2(
-                &mut code,
-                u16::try_from(blob_offset)
-                    .map_err(|_| "log blob offset exceeds the 16-bit layout")?,
-            );
-            push2(
-                &mut code,
-                u16::try_from(log_index * LOG_MEMORY_PAGE)
-                    .map_err(|_| "log memory page exceeds the 16-bit layout")?,
-            );
-            code.push(CODECOPY);
-            // `LOGn`'s OWN size + offset words on top of the topics: stack is
-            // topicN..topic1 (deepest, the reversed push above), size,
-            // offset (top). The offset is the uniform two-byte immediate —
-            // the second log's page base (256) does not fit a `PUSH1`.
-            push1(
-                &mut code,
-                u8::try_from(log.data.len()).map_err(|_| "log data exceeds 255 bytes")?,
-            );
-            push2(
-                &mut code,
-                u16::try_from(log_index * LOG_MEMORY_PAGE)
-                    .map_err(|_| "log memory page exceeds the 16-bit layout")?,
-            );
-            code.push(LOG0 + u8::try_from(log.topics.len()).map_err(|_| "topic count")?);
-        }
-        emit_return_word(&mut code, &branch.return_word);
+        let blobs_before = blob_base
+            + branches[..index]
+                .iter()
+                .map(|b| b.logs.len() * LOG_MEMORY_PAGE)
+                .sum::<usize>();
+        emit_body(&mut code, &branch.logs, &branch.return_word, blobs_before)?;
     }
     debug_assert_eq!(code.len(), blob_base);
-    // The data blobs (each padded to its 256-byte memory page).
-    for branch in branches {
-        for log in &branch.logs {
-            let mut blob = log.data.clone();
-            blob.resize(LOG_MEMORY_PAGE, 0);
-            code.extend_from_slice(&blob);
-        }
-    }
+    append_blobs(&mut code, branches.iter().flat_map(|b| b.logs.iter()));
     Ok(code)
 }
 
@@ -398,6 +421,130 @@ pub fn scripted_coordinator_creation_code(
         runtime.push(POP);
     }
     emit_return_word(&mut runtime, &return_word);
+    creation_code_for(&runtime)
+}
+
+/// One answer of an argument-dispatch actor
+/// ([`scripted_argument_actor_creation_code`]): a 36-byte call whose first
+/// argument word equals `arg` emits `logs` and returns `return_word`.
+#[derive(Clone, Debug)]
+pub struct ScriptedAnswer {
+    /// The first argument's exact 32-byte word (calldata bytes 4..36).
+    pub arg: [u8; 32],
+    /// The log burst the answer emits (real `LOG` opcodes, in order).
+    pub logs: Vec<ScriptedLog>,
+    /// The 32-byte word the answer returns (the call's `eth_call` answer).
+    pub return_word: [u8; 32],
+}
+
+impl ScriptedAnswer {
+    /// A new argument-keyed answer.
+    #[must_use]
+    pub fn new(arg: [u8; 32], logs: Vec<ScriptedLog>, return_word: [u8; 32]) -> Self {
+        Self {
+            arg,
+            logs,
+            return_word,
+        }
+    }
+}
+
+/// Assemble an argument-dispatch actor runtime: the 36-byte calldata test, its
+/// fallback word, the argument lane (`CALLDATALOAD(4)` + one equality test per
+/// answer), then each answer's body and data blobs.
+fn assemble_argument_actor_runtime(
+    answers: &[ScriptedAnswer],
+    fallback_word: &[u8; 32],
+) -> Result<Vec<u8>, String> {
+    let mut seen: Vec<[u8; 32]> = Vec::new();
+    for answer in answers {
+        if seen.contains(&answer.arg) {
+            return Err(format!(
+                "scripted argument actor: duplicate argument word 0x{}",
+                alloy::primitives::hex::encode(answer.arg)
+            ));
+        }
+        seen.push(answer.arg);
+        for log in &answer.logs {
+            validate_log(log, "scripted argument actor answer")?;
+        }
+    }
+
+    // Layout: the calldata-length test and its fallback, the argument lane and
+    // its own fallback, the answer bodies, then the blobs.
+    let size_test_len = 1 + 2 + 1 + 3 + 1; // CALLDATASIZE; PUSH1 36; EQ; PUSH2 dest; JUMPI
+    let head_len = size_test_len + RETURN_WORD_EPILOGUE_LEN;
+    let lane_head_len = 1 + 2 + 1; // JUMPDEST; PUSH1 4; CALLDATALOAD
+    let answer_test_len = 1 + 33 + 1 + 3 + 1; // DUP1; PUSH32 arg; EQ; PUSH2 dest; JUMPI
+    let lane_tail_len = 1 + RETURN_WORD_EPILOGUE_LEN; // POP; epilogue
+    let lane_start = head_len;
+    let mut body_starts = Vec::with_capacity(answers.len());
+    let mut cursor = head_len + lane_head_len + answers.len() * answer_test_len + lane_tail_len;
+    for answer in answers {
+        body_starts.push(cursor);
+        cursor += branch_code_len(&answer.logs);
+    }
+    let blob_base = cursor;
+
+    let mut code = Vec::new();
+    // Anything that is not the one-argument shape never reaches the lane. The
+    // length word is consumed by `JUMPI` (no `DUP1` here), so this fallback
+    // needs no `POP`.
+    code.push(CALLDATASIZE);
+    push1(&mut code, ARGUMENT_CALLDATA_LEN);
+    code.push(EQ);
+    push2(
+        &mut code,
+        u16::try_from(lane_start).map_err(|_| "argument lane exceeds the 16-bit layout")?,
+    );
+    code.push(JUMPI);
+    emit_return_word(&mut code, fallback_word);
+    debug_assert_eq!(code.len(), lane_start);
+    // The lane dispatches on calldata[4..36] — the argument word — held below
+    // the tests: every body and the lane's fallback `POP` it.
+    code.push(JUMPDEST);
+    push1(&mut code, 0x04);
+    code.push(CALLDATALOAD);
+    for (index, answer) in answers.iter().enumerate() {
+        code.push(DUP1);
+        push32(&mut code, &answer.arg);
+        code.push(EQ);
+        push2(
+            &mut code,
+            u16::try_from(body_starts[index])
+                .map_err(|_| "answer body offset exceeds the 16-bit layout")?,
+        );
+        code.push(JUMPI);
+    }
+    code.push(POP);
+    emit_return_word(&mut code, fallback_word);
+    for (index, answer) in answers.iter().enumerate() {
+        debug_assert_eq!(code.len(), body_starts[index]);
+        let blobs_before = blob_base
+            + answers[..index]
+                .iter()
+                .map(|a| a.logs.len() * LOG_MEMORY_PAGE)
+                .sum::<usize>();
+        emit_body(&mut code, &answer.logs, &answer.return_word, blobs_before)?;
+    }
+    debug_assert_eq!(code.len(), blob_base);
+    append_blobs(&mut code, answers.iter().flat_map(|a| a.logs.iter()));
+    Ok(code)
+}
+
+/// Build the creation code of an argument-dispatch scripted actor: a 36-byte
+/// call answers by its argument word, everything else falls through to
+/// `fallback_word`.
+///
+/// # Errors
+///
+/// Errors on a duplicated argument word, a log outside the 1..=4-topic /
+/// 0..=255-byte grammar, or a runtime past the 16-bit layout bounds.
+pub fn scripted_argument_actor_creation_code(
+    answers: &[ScriptedAnswer],
+    fallback_word: [u8; 32],
+) -> Result<Vec<u8>, String> {
+    let runtime = assemble_argument_actor_runtime(answers, &fallback_word)?;
     creation_code_for(&runtime)
 }
 
@@ -556,6 +703,111 @@ mod tests {
             word(2)
         )
         .is_err());
+    }
+
+    /// Execution-level smoke for the argument lane: one oracle-shaped contract
+    /// answers `getSourceOfAsset(address)` per reserve word, so two reserves on
+    /// ONE oracle are two answers; an unrecognized argument and a call of any
+    /// other length both fall through to the fallback word.
+    #[test]
+    fn argument_actor_answers_per_calldata_word() {
+        use crate::oracle::{self, Output, TxSpec, Verdict};
+        use alloy::primitives::Bytes;
+
+        let mut evm = oracle::new_fixture_evm();
+        oracle::set_disable_nonce_check(&mut evm, true);
+        oracle::set_code_size_limits(&mut evm, Some(usize::MAX));
+        let topic = B256::from([9u8; 32]);
+        let asset_a = [0x11u8; 32];
+        let asset_b = [0x22u8; 32];
+        let creation = scripted_argument_actor_creation_code(
+            &[
+                ScriptedAnswer::new(asset_a, Vec::new(), word(0xaa)),
+                ScriptedAnswer::new(
+                    asset_b,
+                    vec![ScriptedLog::new(vec![topic], vec![0x01, 0x02])],
+                    word(0xbb),
+                ),
+            ],
+            word(0xcc),
+        )
+        .unwrap();
+        let Verdict::Accepted {
+            output: Output::Create(_, Some(actor)),
+            logs: deploy_logs,
+        } = oracle::transact(
+            &mut evm,
+            TxSpec::Deploy {
+                init_code: Bytes::from(creation),
+                gas: 16_700_000,
+            },
+        )
+        else {
+            panic!("argument actor deploy must succeed");
+        };
+        assert!(deploy_logs.is_empty(), "the deploy emits nothing");
+
+        // A 36-byte call carries selector + one argument word.
+        let call = |evm: &mut crate::oracle::FixtureEvm, word: [u8; 32], log_expected: bool| {
+            let mut data = vec![0x92, 0xbf, 0x2b, 0xe0];
+            data.extend_from_slice(&word);
+            let verdict = oracle::transact(
+                evm,
+                TxSpec::Call {
+                    to: actor,
+                    data: Bytes::from(data),
+                    gas: 16_700_000,
+                },
+            );
+            let Verdict::Accepted { output, logs } = verdict else {
+                panic!("argument call must succeed, got {verdict:?}");
+            };
+            assert_eq!(logs.len(), usize::from(log_expected), "log burst size");
+            let Output::Call(ret) = output else {
+                panic!("argument call return");
+            };
+            let mut ret_word = [0u8; 32];
+            ret_word.copy_from_slice(ret.as_ref());
+            ret_word
+        };
+
+        assert_eq!(call(&mut evm, asset_a, false), word(0xaa));
+        assert_eq!(call(&mut evm, asset_b, true), word(0xbb));
+        assert_eq!(call(&mut evm, [0x33u8; 32], false), word(0xcc));
+
+        // Any other calldata length never reaches the lane.
+        let Verdict::Accepted { output, logs } = oracle::transact(
+            &mut evm,
+            TxSpec::Call {
+                to: actor,
+                data: Bytes::from(vec![0u8; 4]),
+                gas: 16_700_000,
+            },
+        ) else {
+            panic!("selector-only call must succeed");
+        };
+        assert!(logs.is_empty());
+        let Output::Call(ret) = output else {
+            panic!("selector-only return");
+        };
+        assert_eq!(ret.as_ref(), &word(0xcc));
+    }
+
+    #[test]
+    fn argument_actor_rejects_a_duplicated_argument_word() {
+        let arg = [0x11u8; 32];
+        let dup = scripted_argument_actor_creation_code(
+            &[
+                ScriptedAnswer::new(arg, Vec::new(), word(1)),
+                ScriptedAnswer::new(arg, Vec::new(), word(2)),
+            ],
+            word(3),
+        );
+        assert!(dup.is_err());
+        assert!(
+            scripted_argument_actor_creation_code(&[], word(3)).is_ok(),
+            "an actor with no answers is a pure fallback responder"
+        );
     }
 
     /// Execution-level smoke: deploy + call the actor on a real fixture EVM.
