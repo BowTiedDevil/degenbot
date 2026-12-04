@@ -45,8 +45,9 @@ use degenbot_rpc::chain_evidence::ChainEvidenceError;
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 
 use super::fetch::build_fetch_spec;
-use super::forward::{commit_error, deployment_start, ForwardLoop, ForwardProgress};
+use super::forward::{commit_error, deployment_start, ForwardLoop, ForwardProgress, ForwardTarget};
 use super::process::{self, ChunkScope, ChunkStage, PreparedChunk};
+use super::stopping::{FinalizedWatermark, JournalFreeTarget};
 use super::{AaveChunkProgress, ProgressSink, RunError, VerifyPolicy};
 use crate::projection::{CanonicalDelta, DELTA_ENCODING_VERSION};
 use degenbot_db::sync::RoundOutcome;
@@ -896,6 +897,13 @@ async fn run_aave_catch_up_driver<'db>(
         ));
     };
     let target = writer.target();
+    // The catch-up's target IS the startup observation's finalized anchor, so the
+    // journal-free phase names its own ceiling and cannot advance past it
+    // (ADR-111 D2).
+    let journal_free = ForwardTarget::journal_free(JournalFreeTarget::resolve(
+        target.number(),
+        FinalizedWatermark::observed(target.number()),
+    ));
     let start = writer
         .cursor()
         .height()
@@ -923,7 +931,7 @@ async fn run_aave_catch_up_driver<'db>(
     }
     let progress = if start <= target.number() {
         match forward
-            .drive_chunks(&mut writer, start, start, target.number())
+            .drive_chunks(&mut writer, start, start, journal_free)
             .await
         {
             Ok(progress) => progress,

@@ -28,6 +28,7 @@ use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 use super::activate::ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK;
 use super::fetch::{bootstrap_pool_contracts, build_fetch_spec};
 use super::process::{self, ChunkPreparation, ChunkScope, ChunkStage, PreparedChunk};
+use super::stopping::{journal_free_chunk, JournalFreeChunk, JournalFreeTarget};
 use super::{AaveChunkProgress, ProgressSink, RunError, VerifyPolicy};
 use crate::aave_fetch::AaveFetchSpec;
 
@@ -69,6 +70,60 @@ pub(super) struct ForwardProgress {
     pub(super) to_block: u64,
     /// The disposition the loop reached.
     pub(super) outcome: StopReason,
+}
+
+/// The stop one forward chunk loop walks to, and the selection its candidates
+/// come from.
+///
+/// Two arms, and only one of them is the unified engine's: the retiring
+/// forward-only arm names its resolved target alone (ADR-111 D1), while the
+/// journal-free phase names a [`JournalFreeTarget`], whose candidate selection can
+/// never exceed the observed finalized watermark (D2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForwardTarget {
+    /// The retiring forward-only arm's selection: the chunk width capped at the
+    /// resolved target. It retires with the arm at the cutover card.
+    Resolved(u64),
+    /// The unified engine's journal-free selection, bounded by the watermark.
+    JournalFree(JournalFreeTarget),
+}
+
+impl ForwardTarget {
+    /// The retiring arm's target: the chunk width capped at `stop` and nothing
+    /// else.
+    pub(super) const fn target(stop: u64) -> Self {
+        Self::Resolved(stop)
+    }
+
+    /// The journal-free phase's target, whose stop the type already capped at the
+    /// observed watermark.
+    pub(super) const fn journal_free(target: JournalFreeTarget) -> Self {
+        Self::JournalFree(target)
+    }
+
+    /// The last block this loop may commit.
+    pub(super) const fn stop(self) -> u64 {
+        match self {
+            Self::Resolved(stop) => stop,
+            Self::JournalFree(target) => target.stop(),
+        }
+    }
+
+    /// The next chunk this loop may commit at `start`, or [`None`] when the run has
+    /// nothing left it may advance.
+    fn next_chunk(self, start: u64, width: u64) -> Option<JournalFreeChunk> {
+        match self {
+            Self::Resolved(stop) => {
+                if start > stop {
+                    return None;
+                }
+                let last = start.saturating_add(width.saturating_sub(1));
+                let end = if last < stop { last } else { stop };
+                JournalFreeChunk::spanning(start, end)
+            }
+            Self::JournalFree(target) => journal_free_chunk(start, width, target),
+        }
+    }
 }
 
 /// The acquired loop: the run's provider, fetcher, policies, and clock, over the
@@ -176,6 +231,10 @@ impl ForwardLoop<'_> {
 
     /// Commit every chunk from `start` through `target`.
     ///
+    /// The candidate comes from [`ForwardTarget::next_chunk`], so a journal-free
+    /// run cannot name a chunk above its observed finalized watermark: the
+    /// selection is where THE RULE is enforced (ADR-111 D2).
+    ///
     /// # Errors
     ///
     /// Every stage refusal the chunk's read phase and commit report.
@@ -184,7 +243,7 @@ impl ForwardLoop<'_> {
         writer: &mut W,
         from_block: u64,
         start: u64,
-        target: u64,
+        target: ForwardTarget,
     ) -> Result<ForwardProgress, RunError> {
         // Substrate completeness belongs to the market, not to the cursor mode:
         // a freshly activated market carries only POOL_ADDRESS_PROVIDER, and the
@@ -199,19 +258,20 @@ impl ForwardLoop<'_> {
             start,
         )
         .await?;
+        let stop = target.stop();
         let mut spec = build_fetch_spec(self.db, self.market_id, self.chain_id)?.0;
         let mut endpoints_dirty = false;
         let mut progress = ForwardProgress {
             chunks_committed: 0,
             total_events_applied: 0,
             terminal: None,
-            to_block: target,
+            to_block: stop,
             outcome: StopReason::TargetComplete,
         };
         let mut working_start = start;
         let mut last_progress_log = Instant::now();
 
-        while working_start <= target {
+        while let Some(chunk) = target.next_chunk(working_start, self.chunk_size) {
             if self.cancelled() {
                 progress.outcome = StopReason::AdministrativeStop;
                 return Ok(progress);
@@ -221,8 +281,8 @@ impl ForwardLoop<'_> {
                     writer,
                     &mut spec,
                     endpoints_dirty,
-                    working_start,
-                    target,
+                    chunk,
+                    stop,
                     progress.chunks_committed,
                 )
                 .await?;
@@ -231,8 +291,7 @@ impl ForwardLoop<'_> {
             progress.terminal = Some(outcome.terminal);
             endpoints_dirty = outcome.endpoints_dirty;
 
-            if last_progress_log.elapsed() >= super::PROGRESS_LOG_INTERVAL || outcome.end >= target
-            {
+            if last_progress_log.elapsed() >= super::PROGRESS_LOG_INTERVAL || outcome.end >= stop {
                 degenbot_core::op_info!(
                     domain = aave,
                     chain_id = self.chain_id,
@@ -241,7 +300,7 @@ impl ForwardLoop<'_> {
                     chunk_end = outcome.end,
                     chunks_committed = progress.chunks_committed,
                     events_applied = outcome.events_applied,
-                    progress_pct = super::progress_percent(from_block, outcome.end, target),
+                    progress_pct = super::progress_percent(from_block, outcome.end, stop),
                     "aave backfill: chunk committed"
                 );
                 last_progress_log = Instant::now();
@@ -251,7 +310,7 @@ impl ForwardLoop<'_> {
             if let Some(limit) = self.max_chunks {
                 if progress.chunks_committed >= limit {
                     progress.to_block = outcome.end;
-                    if outcome.end < target {
+                    if outcome.end < stop {
                         // A cap that lands short of the request stops the run
                         // administratively; only the exact landing completes.
                         progress.outcome = StopReason::AdministrativeStop;
@@ -270,11 +329,12 @@ impl ForwardLoop<'_> {
         writer: &mut W,
         spec: &mut AaveFetchSpec,
         endpoints_dirty: bool,
-        working_start: u64,
+        chunk: JournalFreeChunk,
         target: u64,
         committed: usize,
     ) -> Result<ChunkOutcome, RunError> {
-        let chunk_end = target.min(working_start.saturating_add(self.chunk_size - 1));
+        let working_start = chunk.start();
+        let chunk_end = chunk.end();
         // The chunk's exact first block and terminal block: the terminal anchor
         // is the range end the commit advances to, and the first block's parent is
         // what proves the previous commit was not replaced.

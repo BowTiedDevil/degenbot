@@ -48,7 +48,7 @@ use degenbot_rpc::block_target::{
 use degenbot_rpc::chain_evidence::{ChainEvidenceError, ExactReadError};
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 
-use super::forward::{ForwardLoop, ForwardProgress};
+use super::forward::{ForwardLoop, ForwardProgress, ForwardTarget};
 use super::{ProgressSink, RunError, VerifyPolicy};
 
 #[cfg(test)]
@@ -374,7 +374,9 @@ impl BackfillFlow<'_> {
             return Ok(self.report(start, target, StopReason::AlreadyAdvanced));
         }
         observations.validate(target)?;
-        let progress = forward.drive_chunks(writer, start, start, target).await?;
+        let progress = forward
+            .drive_chunks(writer, start, start, ForwardTarget::target(target))
+            .await?;
         Ok(self.landed(start, &progress))
     }
 
@@ -588,7 +590,8 @@ impl RunError {
             | Self::ContinuousCheckpoint(_)
             | Self::Dormant { .. }
             | Self::RecoveryInput(_)
-            | Self::Retained(_) => StopReason::InternalFailure,
+            | Self::Retained(_)
+            | Self::UnsequencedFollow { .. } => StopReason::InternalFailure,
         }
     }
 

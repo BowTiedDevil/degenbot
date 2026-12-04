@@ -13,6 +13,10 @@
 //! transactions, each closed before the chain read beside it; its write phase
 //! commits the relational apply, the pre-commit comparisons, and the capability's
 //! cursor in ONE transaction.
+//!
+//! The unified engine's stopping policy — `update` and `sync` as data on one
+//! runner — and THE RULE that bounds the journal-free advance live in
+//! [`stopping`] (ADR-111 D1/D2/D4).
 
 mod activate;
 mod apply;
@@ -27,6 +31,7 @@ mod reset;
 pub(crate) mod resolution;
 mod resolver;
 pub mod seed;
+mod stopping;
 pub mod substrate;
 
 pub use activate::{
@@ -46,6 +51,10 @@ pub use evidence::EvidenceAcquisitionError;
 pub use recovery::{apply_continuous_recovery, RecoveryApplyError, RecoveryApplyReport};
 pub use reset::{reset_aave_market, MarketReset, MarketResetClear, MarketResetFacts};
 pub use seed::{IncompleteChunkSeed, SeedEntity};
+pub use stopping::{
+    journal_free_chunk, FinalizedWatermark, FollowCandidate, JournalFreeChunk, JournalFreeTarget,
+    ResolvedStop, StoppingPolicy, TargetSpec,
+};
 
 use std::time::Duration;
 
@@ -398,6 +407,11 @@ pub enum RunError {
     /// for a corrected retry.
     #[error("continuous recovery: {0}")]
     Recovery(Box<RecoveryError<RecoveryApplyError>>),
+    /// A follow pass offered a block that is not the branch's next: a gap above
+    /// the finalized watermark would be an advance the journal-free phase cannot
+    /// claim and the follow phase never proved (ADR-111 D2).
+    #[error("follow candidate {candidate} does not extend the branch at {branch}")]
+    UnsequencedFollow { branch: u64, candidate: u64 },
 }
 
 /// The boxed activation refusal keeps `RunError` pointer-sized for the `Err` half

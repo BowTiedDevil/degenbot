@@ -47,7 +47,8 @@ use super::{
     ContinuousRecovery, EvidenceLimits,
 };
 use crate::updater::run::{
-    AaveChunkProgress, ContinuousTransition, ProgressSink, RunError, VerifyPolicy,
+    AaveChunkProgress, ContinuousTransition, FollowCandidate, ProgressSink, ResolvedStop, RunError,
+    StoppingPolicy, VerifyPolicy,
 };
 
 /// The chain-observation adapter one runner acquires validated evidence through
@@ -221,11 +222,16 @@ impl ContinuousSyncError {
 }
 
 /// One market's continuous sync run: the acquired starting writer (fence and run
-/// identity included) and the spec every phase is parameterized by.
+/// identity included), the spec every phase is parameterized by, and the stopping
+/// policy that decides where the run ends.
+///
+/// The policy is DATA on one runner: `update` and `sync` are the same run with
+/// different stops, never two pipelines (ADR-111 D1).
 pub struct ContinuousSyncRunner<'a, 'db: 'a> {
     db: &'a AaveUpdaterDb<'db>,
     starting: StartingWriter<'db>,
     spec: ContinuousSyncSpec,
+    stopping: StoppingPolicy,
     started: Instant,
 }
 
@@ -243,7 +249,19 @@ impl<'a, 'db: 'a> ContinuousSyncRunner<'a, 'db> {
             db,
             starting,
             spec,
+            stopping: StoppingPolicy::sync(),
             started: Instant::now(),
+        }
+    }
+
+    /// The same runner carrying the bounded stopping policy: an `update` that stops
+    /// at a target this run resolves ONCE against the head it observed, through the
+    /// SAME terminal path an interrupted run takes (ADR-111 D1/D4).
+    #[must_use]
+    pub fn bounded(self, policy: StoppingPolicy) -> Self {
+        Self {
+            stopping: policy,
+            ..self
         }
     }
 
@@ -261,12 +279,21 @@ impl<'a, 'db: 'a> ContinuousSyncRunner<'a, 'db> {
             db,
             starting,
             spec,
+            stopping,
             started,
         } = self;
         let market_id = starting.market_id();
+        // The height the RUN started with, read before any phase advances the
+        // cursor: it is what decides whether a covered target was a no-op or the
+        // end of work the run actually did (ADR-111 D4).
+        let ran_from = starting.cursor().height();
         let now_ms = spec.now_ms;
         let startup = match startup_observation(&spec, &starting).await {
             Ok(startup) => startup,
+            Err(error) => return Err(record_starting_failure(starting, error, now_ms)),
+        };
+        let stop = match resolved_stop(stopping, &startup) {
+            Ok(stop) => stop,
             Err(error) => return Err(record_starting_failure(starting, error, now_ms)),
         };
         let outcome = match starting.start(startup, now_ms) {
@@ -295,14 +322,37 @@ impl<'a, 'db: 'a> ContinuousSyncRunner<'a, 'db> {
                         return Err(record_continuous_stop(writer, error, now_ms));
                     }
                 };
-                follow_and_finish(engine, chain_id, market_id, &spec, &started).await
+                follow_and_finish(engine, chain_id, market_id, &spec, &started, stop, ran_from)
+                    .await
             }
             StartupOutcome::CatchUp(writer) => {
                 let chain_id = chain_id_of(writer.cursor().chain_id(), market_id)?;
-                catch_up_to_baseline(db, writer, chain_id, market_id, &spec, &started).await
+                catch_up_to_baseline(db, writer, chain_id, market_id, &spec, &started, stop).await
             }
         }
     }
+}
+
+/// The stop this run's policy names against the head its startup observation
+/// reported.
+///
+/// An `update` resolves "now" to that head ONCE, so the stop the run is measured
+/// against cannot move while the run works; `sync` names none (ADR-111 D4).
+///
+/// # Errors
+///
+/// [`ContinuousSyncError::Refused`] when the observed head is not a chain height,
+/// which no target can be resolved against.
+fn resolved_stop(
+    stopping: StoppingPolicy,
+    startup: &StartupObservation,
+) -> Result<Option<ResolvedStop>, ContinuousSyncError> {
+    let observed = startup.observation().chain_head();
+    let head = u64::try_from(observed).map_err(|_| ContinuousSyncError::Refused {
+        reason: StopReason::InternalFailure,
+        message: format!("the observed head {observed} is not a chain height"),
+    })?;
+    Ok(stopping.stop_at(head))
 }
 
 /// The chain identity as the report states it, or the same decode refusal the
@@ -505,6 +555,7 @@ async fn catch_up_to_baseline<'db>(
     market_id: i64,
     spec: &ContinuousSyncSpec,
     started: &Instant,
+    stop: Option<ResolvedStop>,
 ) -> Result<ContinuousSyncReport, ContinuousSyncError> {
     let start = writer.cursor().height();
     let tally = Arc::new(CatchUpTally {
@@ -569,7 +620,7 @@ async fn catch_up_to_baseline<'db>(
             ));
         }
     };
-    follow_and_finish(engine, chain_id, market_id, spec, started).await
+    follow_and_finish(engine, chain_id, market_id, spec, started, stop, start).await
 }
 
 /// What one catch-up committed, as its progress sink reported it, forwarded to
@@ -632,8 +683,10 @@ impl FollowTally {
 /// vocabulary is wider than a reference-sized value, and every supervision step
 /// returns one.
 enum FollowEnd {
-    /// The cooperative cancel stopped the run at a boundary.
-    AdministrativeStop,
+    /// The run reached a clean stop at a boundary: the caller's interrupt, the
+    /// policy's target, or a target its cursor already covered. The reason rides
+    /// along because ONE terminal path serves all three (ADR-111 D4).
+    Reached(StopReason),
     /// The run failed; the epilogue records this reason as its terminal outcome
     /// and surfaces the error.
     Failure {
@@ -681,26 +734,31 @@ impl LoopState {
 }
 
 /// Follow the chain to one terminal outcome, then run the one terminal epilogue.
+///
+/// Every clean end — the caller's interrupt, the policy's target, and a target the
+/// cursor already covered — takes the SAME `finish` call and leaves the same
+/// record, evidence, and fence release; only the recorded reason differs
+/// (ADR-111 D4, Q22).
 async fn follow_and_finish(
     mut engine: ContinuousBlockEngine<'_, '_>,
     chain_id: i64,
     market_id: i64,
     spec: &ContinuousSyncSpec,
     started: &Instant,
+    stop: Option<ResolvedStop>,
+    ran_from: Option<u64>,
 ) -> Result<ContinuousSyncReport, ContinuousSyncError> {
     let start = engine.branch().height();
     announce_run(chain_id, market_id, start);
     let mut state = LoopState::default();
-    let end = drive_follow(&mut engine, spec, &mut state).await;
+    let end = drive_follow(&mut engine, spec, &mut state, stop, ran_from).await;
     let now_ms = wall_ms(started, spec.now_ms);
     match end {
-        FollowEnd::AdministrativeStop => {
-            let stop = engine
-                .finish(StopReason::AdministrativeStop, None, now_ms)
-                .map_err(|error| {
-                    let reason = error.stop_reason();
-                    ContinuousSyncError::Run { reason, error }
-                })?;
+        FollowEnd::Reached(reason) => {
+            let stopped = engine.finish(reason, None, now_ms).map_err(|error| {
+                let reason = error.stop_reason();
+                ContinuousSyncError::Run { reason, error }
+            })?;
             Ok(ContinuousSyncReport {
                 chain_id,
                 market_id,
@@ -709,7 +767,7 @@ async fn follow_and_finish(
                 chunks_committed: state.tally.blocks,
                 total_events_applied: state.tally.events,
                 checkpoints: state.tally.checkpoints,
-                outcome: stop.reason(),
+                outcome: stopped.reason(),
             })
         }
         FollowEnd::Failure { reason, error } => {
@@ -727,16 +785,18 @@ async fn follow_and_finish(
 
 /// The follow loop: one observation round per pass, the branch proof and its
 /// recovery, the idle reap, and every block from the branch's next height through
-/// the observed head. It returns how it ended; the epilogue owns the one terminal
-/// record.
+/// the observed head, bounded by the policy's stop when there is one. It returns
+/// how it ended; the epilogue owns the one terminal record.
 async fn drive_follow(
     engine: &mut ContinuousBlockEngine<'_, '_>,
     spec: &ContinuousSyncSpec,
     state: &mut LoopState,
+    stop: Option<ResolvedStop>,
+    ran_from: Option<u64>,
 ) -> FollowEnd {
     loop {
         if spec.cancel.load(Ordering::Acquire) {
-            return FollowEnd::AdministrativeStop;
+            return FollowEnd::Reached(StopReason::AdministrativeStop);
         }
         let observation = match spec.observe.acquire().await {
             Ok(observation) => observation,
@@ -788,17 +848,35 @@ async fn drive_follow(
             return end;
         }
         let branch = engine.branch().height();
-        if branch < head {
-            if let Some(end) = drive_span(engine, spec, observation, head, state).await {
+        let pass_head = match stop {
+            Some(stop) => head.min(stop.block()),
+            None => head,
+        };
+        if branch < pass_head {
+            if let Some(end) = drive_span(engine, spec, observation, pass_head, state).await {
                 return end;
             }
             continue;
+        }
+        if let Some(stop) = stop {
+            if branch >= stop.block() {
+                // A target the run's STARTING cursor already covered is the no-op
+                // outcome; one the run reached from below is work it did. The
+                // distinction reads the starting height, never the height a
+                // journal-free catch-up advanced to before the follow phase began.
+                let reason = if ran_from.is_some_and(|height| height >= stop.block()) {
+                    StopReason::AlreadyAdvanced
+                } else {
+                    StopReason::TargetComplete
+                };
+                return FollowEnd::Reached(reason);
+            }
         }
         if let Some(finalized) = observation.finalized() {
             announce_caught_up(engine, state, head, finalized);
         }
         if !wait_for(spec, spec.poll.idle_poll).await {
-            return FollowEnd::AdministrativeStop;
+            return FollowEnd::Reached(StopReason::AdministrativeStop);
         }
     }
 }
@@ -818,9 +896,9 @@ async fn drive_span(
     let mut paused = false;
     for number in engine.branch().height().saturating_add(1)..=head {
         if spec.cancel.load(Ordering::Acquire) {
-            return Some(FollowEnd::AdministrativeStop);
+            return Some(FollowEnd::Reached(StopReason::AdministrativeStop));
         }
-        let terminal = match resolve_anchor_at(&spec.provider, number).await {
+        let anchor = match resolve_anchor_at(&spec.provider, number).await {
             Ok(anchor) => anchor,
             Err(error) => {
                 let error = RunError::TerminalAnchor(error);
@@ -831,7 +909,17 @@ async fn drive_span(
                 });
             }
         };
-        match engine.process_block(terminal, observation).await {
+        let candidate = match FollowCandidate::next_after(engine.branch(), anchor) {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                let reason = error.stop_reason();
+                return Some(FollowEnd::Failure {
+                    reason,
+                    error: Box::new(ContinuousSyncError::Run { reason, error }),
+                });
+            }
+        };
+        match engine.process_block(candidate.anchor(), observation).await {
             Ok(ContinuousBlockOutcome::Committed(report)) => {
                 state.tally.record(&report);
                 state.strike_pause = false;
@@ -874,7 +962,7 @@ async fn drive_span(
         return None;
     }
     if paused && !wait_for(spec, spec.poll.idle_poll).await {
-        return Some(FollowEnd::AdministrativeStop);
+        return Some(FollowEnd::Reached(StopReason::AdministrativeStop));
     }
     None
 }
@@ -979,7 +1067,7 @@ async fn strike_round(
             if wait_for(spec, spec.poll.retry_delay).await {
                 Ok(())
             } else {
-                Err(FollowEnd::AdministrativeStop)
+                Err(FollowEnd::Reached(StopReason::AdministrativeStop))
             }
         }
         RoundOutcome::Stopped(stop) | RoundOutcome::Failed(stop) => Err(FollowEnd::Recorded {
