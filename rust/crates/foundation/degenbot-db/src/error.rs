@@ -28,6 +28,12 @@ pub enum DbError {
     #[error("decode error: {0}")]
     Decode(String),
 
+    /// The liquidity map refused a movement delta: the map's phase does not
+    /// admit the caller's feeder, or the delta's position is not strictly after
+    /// the map's stamp. Nothing was written.
+    #[error("liquidity map refused the delta: {0}")]
+    LiquidityMap(#[from] degenbot_math::concentrated_liquidity::liquidity_map::MapRefusal),
+
     /// A single-row lookup that expected exactly one row found none.
     #[error("required row not found: {0}")]
     MissingRow(String),
@@ -240,6 +246,7 @@ impl DbError {
             }
             Self::LedgerArmed
             | Self::Decode(_)
+            | Self::LiquidityMap(_)
             | Self::MissingRow(_)
             | Self::ExchangeChainMismatch { .. }
             | Self::UnknownPoolKind { .. }

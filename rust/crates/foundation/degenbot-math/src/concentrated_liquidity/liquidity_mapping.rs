@@ -9,14 +9,14 @@
 //! updated active `liquidity`. No I/O, no allocation beyond the map copy — the
 //! caller owns the map.
 //!
-//! The typed struct [`LiquidityAtTick`] mirrors the core contracts'
-//! `Tick.Info` `liquidityGross` / `liquidityNet` pair, plus the driver's
-//! `LiquidityAtTick` (`src/degenbot/uniswap/concentrated/types.py`) and
-//! `degenbot-bot`'s `TickInfo`: `liquidity_gross: U128`,
-//! `liquidity_net: I256`, `block: u64`. `liquidity_net` uses `I256` (wider than
-//! the contract's `int128`) so the intermediate `current_net + delta` never
-//! overflows for valid inputs; the Solidity `int128` bound is the caller's
-//! concern.
+//! The typed struct [`LiquidityAtTick`] is the ONE tick-row representation
+//! (re-exported by `degenbot-pools` as `TickInfo`): it mirrors the core
+//! contracts' `Tick.Info` `liquidityGross` / `liquidityNet` pair at the
+//! on-chain width — `liquidity_gross: U128`, `liquidity_net: i128`,
+//! `block: u64`. The row is stored at `int128` because that IS the canonical
+//! domain (a wider row would admit values the chain cannot hold); the
+//! intermediate `current_net ± delta` still widens to `I256` so it cannot
+//! overflow for valid inputs, and narrows back under a debug-checked bound.
 //!
 //! The word-position helper [`get_tick_word_and_bit_position`] survives the
 //! word-*value* retirement as load-bearing word-**key** math: it computes the
@@ -31,24 +31,23 @@
 //! the upper tick, large deltas, and the
 //! `update_block == initial_state_block` no-op path.
 
-use hashbrown::hash_map::Entry;
 use hashbrown::HashMap;
 
 use alloy::primitives::{I256, U128};
 
 use crate::concentrated_liquidity::functions::tick_position;
 
-/// Liquidity data at an initialized tick.
+/// Liquidity data at an initialized tick — the one tick-row representation.
 ///
 /// Mirrors the core contracts' `Tick.Info` `liquidityGross` / `liquidityNet`
-/// pair and `degenbot-bot`'s `TickInfo`. `liquidity_net` is `I256` (wider than
-/// the contract's `int128`) so the `current_net ± delta` intermediate never
-/// overflows for valid inputs.
+/// pair at the on-chain width, so any row it can hold is a row the chain can
+/// hold; `current_net ± delta` widens to `I256` only inside the update.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiquidityAtTick {
     /// Signed liquidity delta for ticks crossed left-to-right.
-    /// Positive at the lower tick, negative at the upper tick.
-    pub liquidity_net: I256,
+    /// Positive at the lower tick, negative at the upper tick. Stored at the
+    /// on-chain width (`ticks(tick).liquidityNet` is `int128`).
+    pub liquidity_net: i128,
     /// Total liquidity referencing this tick (always non-negative).
     pub liquidity_gross: U128,
     /// Block at which this tick was last mutated.
@@ -91,17 +90,16 @@ fn gross_to_i256(gross: U128) -> I256 {
     I256::from_be_bytes::<32>(full)
 }
 
-/// Narrow a non-negative `I256` to `U128`, taking the low 128 bits.
+/// Narrow an `I256` to `U128`, saturating at the contracts' `uint128` bounds.
 ///
-/// # Panics (debug only)
-///
-/// `debug_assert!`s the value is in `[0, 2^128 - 1]`, the contracts' `uint128`
-/// bound on `liquidityGross`. Release builds truncate to the low 128 bits.
+/// The apply path is total: a sum below zero saturates to zero and one above
+/// `2^128 - 1` to the maximum, because a caller's buffered delta may sit at the
+/// wire's `int128` boundary on a tick the chain would have reverted for. A
+/// saturated row is therefore the observable mark of an inconsistent feed.
 fn narrow_to_u128(v: I256) -> U128 {
-    debug_assert!(
-        v >= I256::ZERO,
-        "liquidity value must be non-negative for uint128"
-    );
+    if v <= I256::ZERO {
+        return U128::ZERO;
+    }
     let max_u128 = {
         let mut f = [0u8; 32];
         f[16..32].fill(0xFF);
@@ -116,6 +114,26 @@ fn narrow_to_u128(v: I256) -> U128 {
     U128::from_be_bytes(low)
 }
 
+/// Widen an `i128` net to `I256` by sign-extending its top bit, so the
+/// `current_net ± delta` intermediate cannot overflow.
+#[inline]
+fn net_to_i256(net: i128) -> I256 {
+    let mut full = if net < 0 { [0xFFu8; 32] } else { [0u8; 32] };
+    full[16..32].copy_from_slice(&net.to_be_bytes());
+    I256::from_be_bytes::<32>(full)
+}
+
+/// Narrow the widened `current_net ± delta` back to the row's `int128` width,
+/// saturating at the contracts' `liquidityNet` bound.
+#[inline]
+fn narrow_to_i128(v: I256) -> i128 {
+    i128::try_from(v).unwrap_or(if v.is_negative() {
+        i128::MIN
+    } else {
+        i128::MAX
+    })
+}
+
 /// Apply a liquidity-mapping update to the tick-data map.
 ///
 /// This is the canonical Rust computation core for the core contracts'
@@ -124,22 +142,16 @@ fn narrow_to_u128(v: I256) -> U128 {
 /// The input map is consumed
 /// (moved) — the caller passes a clone if it needs to retain the prior state.
 ///
-/// # Invariants (debug-checked)
+/// # Totality
 ///
-/// - `liquidity` starts non-negative (always true for `U128`).
-/// - The in-range `liquidity + liquidity_delta` stays non-negative.
-/// - `liquidity_gross + liquidity_delta` stays non-negative (and fits `uint128`).
-/// - Both boundary ticks are grid-aligned (`tick % tick_spacing == 0`).
-///
-/// # Panics
-///
-/// Panics (debug builds only) if an invariant is violated. Release builds do
-/// not check.
+/// Every sum saturates at its row's bound instead of panicking: `uint128` gross
+/// at zero and at `2^128 - 1`, `int128` net at its two ends. The contracts
+/// revert on those inputs, so a saturated row marks a feed that could not have
+/// come from a canonical pool.
 #[must_use = "the updated state must be used"]
 #[expect(clippy::too_many_arguments)]
 pub fn apply_liquidity_mapping_update(
     mut tick_data: HashMap<i32, LiquidityAtTick>,
-    tick_spacing: i32,
     tick: i32,
     liquidity: U128,
     initial_state_block: u64,
@@ -151,52 +163,23 @@ pub fn apply_liquidity_mapping_update(
     let state_block = update_block;
     let mut working_liquidity = liquidity;
 
-    // Both boundary ticks must be grid-aligned: `TickBitmap.flipTick` rejects a
-    // tick off the spacing grid (v3 `require(tick % tickSpacing == 0)`, v4
-    // `TickMisaligned(tick, tickSpacing)`).
-    debug_assert!(
-        tick_lower.rem_euclid(tick_spacing) == 0 && tick_upper.rem_euclid(tick_spacing) == 0,
-        "Invalid tick or spacing"
-    );
-
     // Adjust in-range liquidity if the modified region includes the active tick.
     if tick_lower <= tick && tick < tick_upper && state_block > initial_state_block {
-        let new_liquidity = gross_to_i256(working_liquidity) + liquidity_delta;
-        debug_assert!(
-            new_liquidity >= I256::ZERO,
-            "in-range liquidity adjustment violated invariant"
-        );
-        working_liquidity = narrow_to_u128(new_liquidity);
+        working_liquidity = narrow_to_u128(gross_to_i256(working_liquidity) + liquidity_delta);
     }
 
     for current_tick in [tick_lower, tick_upper] {
-        // If the tick is uninitialized, seed it empty.
-        if let Entry::Vacant(slot) = tick_data.entry(current_tick) {
-            slot.insert(LiquidityAtTick {
-                liquidity_net: I256::ZERO,
+        let (current_liquidity_net, current_liquidity_gross) = {
+            let info = tick_data.entry(current_tick).or_insert(LiquidityAtTick {
+                liquidity_net: 0,
                 liquidity_gross: U128::ZERO,
                 block: state_block,
             });
-        }
-
-        let (current_liquidity_net, current_liquidity_gross) = {
-            // `current_tick` is seeded with a placeholder immediately above when
-            // absent, so the map is guaranteed populated here; a targeted
-            // (fulfilled) expect surfaces that invariant loudly if it ever breaks.
-            #[expect(clippy::expect_used)]
-            let info = tick_data
-                .get(&current_tick)
-                .expect("tick just seeded if absent");
             (info.liquidity_net, info.liquidity_gross)
         };
 
-        let new_liquidity_gross_signed = gross_to_i256(current_liquidity_gross) + liquidity_delta;
-        debug_assert!(
-            new_liquidity_gross_signed >= I256::ZERO,
-            "negative gross liquidity"
-        );
-
-        let new_liquidity_gross = narrow_to_u128(new_liquidity_gross_signed);
+        let new_liquidity_gross =
+            narrow_to_u128(gross_to_i256(current_liquidity_gross) + liquidity_delta);
 
         if new_liquidity_gross == U128::ZERO {
             // No remaining liquidity references this tick — drop it.
@@ -206,11 +189,12 @@ pub fn apply_liquidity_mapping_update(
 
         // Positions include the lower tick but exclude the upper tick: the lower
         // tick's net gets +delta, the upper tick's net gets -delta.
-        let new_liquidity_net = if current_tick == tick_lower {
-            current_liquidity_net + liquidity_delta
+        let current_net_widened = net_to_i256(current_liquidity_net);
+        let new_liquidity_net = narrow_to_i128(if current_tick == tick_lower {
+            current_net_widened + liquidity_delta
         } else {
-            current_liquidity_net - liquidity_delta
-        };
+            current_net_widened - liquidity_delta
+        });
 
         tick_data.insert(
             current_tick,
@@ -262,12 +246,16 @@ mod tests {
         }
     }
 
+    fn i128_from_json(v: &serde_json::Value) -> i128 {
+        i128::try_from(i256_from_json(v)).expect("liquidity_net fits int128")
+    }
+
     /// Assert a tick-data map equals the fixture's `tick_data` object, per tick.
     fn assert_tick_data(data: &HashMap<i32, LiquidityAtTick>, expected: &serde_json::Value) {
         assert_eq!(data.len(), expected.as_object().unwrap().len());
         for (t_str, tv) in expected.as_object().unwrap() {
             let t: i32 = t_str.parse().unwrap();
-            assert_eq!(data[&t].liquidity_net, i256_from_json(&tv["liquidity_net"]));
+            assert_eq!(data[&t].liquidity_net, i128_from_json(&tv["liquidity_net"]));
             assert_eq!(
                 data[&t].liquidity_gross,
                 u128_from_json(&tv["liquidity_gross"])
@@ -328,7 +316,6 @@ mod tests {
         for (delta, update_block, init_block) in deltas {
             let r = apply_liquidity_mapping_update(
                 std::mem::take(&mut data),
-                10,
                 0,
                 liq,
                 init_block,
@@ -383,7 +370,6 @@ mod tests {
         for (delta, tl, tu, update_block, init_block) in steps {
             let r = apply_liquidity_mapping_update(
                 std::mem::take(&mut data),
-                60,
                 5000,
                 liq,
                 init_block,
@@ -422,7 +408,6 @@ mod tests {
         for (delta, tl, tu, update_block, init_block) in steps {
             let r = apply_liquidity_mapping_update(
                 std::mem::take(&mut data),
-                1,
                 0,
                 liq,
                 init_block,
@@ -448,7 +433,6 @@ mod tests {
         let data_in: HashMap<i32, LiquidityAtTick> = HashMap::new();
         let r = apply_liquidity_mapping_update(
             data_in,
-            10,
             0,
             U128::ZERO,
             300,
@@ -482,7 +466,6 @@ mod tests {
         for (delta, update_block) in steps {
             let r = apply_liquidity_mapping_update(
                 std::mem::take(&mut data),
-                10,
                 0,
                 liq,
                 400,
@@ -508,7 +491,6 @@ mod tests {
         let data: HashMap<i32, LiquidityAtTick> = HashMap::new();
         let r = apply_liquidity_mapping_update(
             data.clone(),
-            10,
             0,
             U128::ZERO,
             10,

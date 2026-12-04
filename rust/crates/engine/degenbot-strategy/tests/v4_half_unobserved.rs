@@ -39,7 +39,7 @@ impl degenbot_substrate::pool_ingress::LiquidityLogSource for NoBackfill {
         _pool: alloy::primitives::Address,
         _from: u64,
         _to: u64,
-    ) -> Result<Vec<degenbot_db::LiquidityUpdateEvent>, String> {
+    ) -> Result<Vec<degenbot_db::LiquidityDelta>, String> {
         Err("this fixture wires no backfill transport".into())
     }
 
@@ -49,7 +49,7 @@ impl degenbot_substrate::pool_ingress::LiquidityLogSource for NoBackfill {
         _pool_id: alloy::primitives::B256,
         _from: u64,
         _to: u64,
-    ) -> Result<Vec<degenbot_db::LiquidityUpdateEvent>, String> {
+    ) -> Result<Vec<degenbot_db::LiquidityDelta>, String> {
         Err("this fixture wires no backfill transport".into())
     }
 }

@@ -48,12 +48,13 @@
 use std::sync::Arc;
 
 use alloy::primitives::aliases::U112;
-use alloy::primitives::{Address, B256, I256, U128, U256};
+use alloy::primitives::{Address, B256, U128, U256};
 use degenbot_db::snapshot::{LiquidityAtTick as DbLiquidityAtTick, LiquidityMap, TickMapDb};
-use degenbot_db::LiquidityUpdateEvent;
-use degenbot_math::concentrated_liquidity::liquidity_mapping::{
-    apply_liquidity_mapping_update, LiquidityAtTick as ApplyLiquidityAtTick,
+use degenbot_db::LiquidityDelta;
+use degenbot_math::concentrated_liquidity::liquidity_map::{
+    Feeder as MapFeeder, LiquidityMap as Map,
 };
+use degenbot_math::concentrated_liquidity::liquidity_mapping::LiquidityAtTick as ApplyLiquidityAtTick;
 pub use degenbot_pool_updater::fetch::{AlloyLiquidityLogSource, LiquidityLogSource};
 use degenbot_pools::ConcentratedLiquiditySlotLayout;
 use degenbot_pools::TickInfo;
@@ -1046,81 +1047,62 @@ fn derive_verifier_bitmaps(
     bitmaps
 }
 
-/// Apply decoded liquidity events to a Db-staged map, sharing the updater's
-/// exact per-tick accounting ([`apply_liquidity_mapping_update`]) so a
-/// backfilled frame map equals the map the settlement pump would maintain.
+/// Apply decoded liquidity events to a Db-staged map through the liquidity map's
+/// one apply path, so a backfilled frame map equals the map the settlement pump
+/// maintains.
 ///
 /// Family-agnostic: V4 `ModifyLiquidity` events decode to the same
-/// [`LiquidityUpdateEvent`], so the V4 ingress reuses this step unchanged.
+/// [`LiquidityDelta`], so the V4 ingress reuses this step unchanged.
 fn backfill_liquidity_map(
     map: LiquidityMap,
     tick_spacing: i32,
-    events: &[LiquidityUpdateEvent],
+    events: &[LiquidityDelta],
 ) -> Result<LiquidityMap, IngressDecline> {
     if events.is_empty() {
         return Ok(map);
     }
-    let mut tick_data = db_ticks_to_apply(map.tick_data)?;
-    for event in events {
-        // Passing the event block as both `initial_state_block` and
-        // `update_block` skips the in-range liquidity adjustment (the staged
-        // seed's scalars are the caller's, read from slot0); only the tick map
-        // matters here.
-        let result = apply_liquidity_mapping_update(
-            tick_data,
-            tick_spacing,
-            0,
-            U128::ZERO,
-            event.block_number,
-            event.block_number,
-            event.tick_lower,
-            event.tick_upper,
-            event.liquidity_delta,
-        );
-        tick_data = result.tick_data;
+    let mut liquidity_map =
+        Map::restored(tick_spacing, db_ticks_to_apply(map.tick_data), None, None);
+    for delta in events {
+        liquidity_map
+            .apply_canonical(delta, MapFeeder::Historical)
+            .map_err(|refusal| IngressDecline::Db(format!("backfill map: {refusal}")))?;
     }
     Ok(LiquidityMap {
-        tick_data: apply_ticks_to_db(tick_data)?,
+        tick_data: apply_ticks_to_db(liquidity_map.into_tick_data()),
     })
 }
 
-/// Widen the Db snapshot tick rows into the updater math's `I256`/`U128` form.
-fn db_ticks_to_apply(
-    ticks: HashMap<i32, DbLiquidityAtTick>,
-) -> Result<HashMap<i32, ApplyLiquidityAtTick>, IngressDecline> {
+/// Map the Db snapshot tick rows into the map's `U128` gross form; the net is
+/// the same on-chain `int128` width on both sides.
+fn db_ticks_to_apply(ticks: HashMap<i32, DbLiquidityAtTick>) -> HashMap<i32, ApplyLiquidityAtTick> {
     ticks
         .into_iter()
         .map(|(tick, entry)| {
-            let net = I256::try_from(entry.liquidity_net)
-                .map_err(|_| IngressDecline::Db(format!("tick {tick} net out of I256 range")))?;
-            Ok((
+            (
                 tick,
                 ApplyLiquidityAtTick {
-                    liquidity_net: net,
+                    liquidity_net: entry.liquidity_net,
                     liquidity_gross: entry.liquidity_gross.to::<U128>(),
                     block: 0,
                 },
-            ))
+            )
         })
         .collect()
 }
 
-/// Narrow the updater math tick rows back into the Db snapshot shape.
-fn apply_ticks_to_db(
-    ticks: HashMap<i32, ApplyLiquidityAtTick>,
-) -> Result<HashMap<i32, DbLiquidityAtTick>, IngressDecline> {
+/// Map the map's tick rows back into the Db snapshot shape.
+fn apply_ticks_to_db(ticks: HashMap<i32, ApplyLiquidityAtTick>) -> HashMap<i32, DbLiquidityAtTick> {
     ticks
         .into_iter()
         .map(|(tick, entry)| {
-            let net = i128::try_from(entry.liquidity_net)
-                .map_err(|_| IngressDecline::Db(format!("tick {tick} net out of i128 range")))?;
-            Ok((
+            (
                 tick,
                 DbLiquidityAtTick {
                     liquidity_gross: U256::from(entry.liquidity_gross.to::<u128>()),
-                    liquidity_net: net,
+                    liquidity_net: entry.liquidity_net,
                 },
-            ))
+            )
         })
         .collect()
 }
@@ -1139,10 +1121,11 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use alloy::primitives::{aliases::U128, B256};
+    use alloy::primitives::{aliases::U128, B256, I256};
     use degenbot_db::error::DbError;
     use degenbot_db::fixture::FixtureDb;
     use degenbot_db::snapshot::LiquidityAtTick;
+    use degenbot_db::ChainPosition;
     use degenbot_db::{ApplyLiquidityAtTick, ExchangeFamily};
     use degenbot_pools::PoolTickCoverage;
     use degenbot_pools::{FetchedTickWord, TickWordFetchError, TickWordKey, TickWordSource};
@@ -1868,7 +1851,7 @@ mod tests {
     /// A backfill source fake: records requested ranges and returns a fixed
     /// event list.
     struct FakeLogSource {
-        events: Vec<LiquidityUpdateEvent>,
+        events: Vec<LiquidityDelta>,
         calls: Arc<AtomicUsize>,
         ranges: Arc<Mutex<Vec<(Address, u64, u64)>>>,
     }
@@ -1879,7 +1862,7 @@ mod tests {
             pool_address: Address,
             from_block: u64,
             to_block: u64,
-        ) -> Result<Vec<LiquidityUpdateEvent>, String> {
+        ) -> Result<Vec<LiquidityDelta>, String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.ranges
                 .lock()
@@ -1893,7 +1876,7 @@ mod tests {
             _pool_id: B256,
             _from_block: u64,
             _to_block: u64,
-        ) -> Result<Vec<LiquidityUpdateEvent>, String> {
+        ) -> Result<Vec<LiquidityDelta>, String> {
             Err("unexpected V4 fetch".into())
         }
     }
@@ -1935,13 +1918,12 @@ mod tests {
 
     fn mint_source(calls: &Arc<AtomicUsize>) -> Arc<FakeLogSource> {
         Arc::new(FakeLogSource {
-            events: vec![LiquidityUpdateEvent {
-                block_number: 101,
-                log_index: 0,
-                tick_lower: 120,
-                tick_upper: 180,
-                liquidity_delta: I256::try_from(1_000u64).unwrap(),
-            }],
+            events: vec![LiquidityDelta::range(
+                ChainPosition::at_log(101, 0),
+                120,
+                180,
+                I256::try_from(1_000u64).unwrap(),
+            )],
             calls: Arc::clone(calls),
             ranges: Arc::new(Mutex::new(Vec::new())),
         })
@@ -2107,7 +2089,7 @@ mod tests {
             _pool: Address,
             _from: u64,
             _to: u64,
-        ) -> Result<Vec<LiquidityUpdateEvent>, String> {
+        ) -> Result<Vec<LiquidityDelta>, String> {
             Err("unexpected V3 fetch".into())
         }
 
@@ -2117,23 +2099,21 @@ mod tests {
             pool_id: B256,
             from: u64,
             to: u64,
-        ) -> Result<Vec<LiquidityUpdateEvent>, String> {
+        ) -> Result<Vec<LiquidityDelta>, String> {
             self.calls.lock().push((manager, pool_id, from, to));
             Ok(vec![
-                LiquidityUpdateEvent {
-                    block_number: 201,
-                    log_index: 0,
-                    tick_lower: -10,
-                    tick_upper: 10,
-                    liquidity_delta: I256::try_from(500_i64).unwrap(),
-                },
-                LiquidityUpdateEvent {
-                    block_number: 202,
-                    log_index: 0,
-                    tick_lower: -10,
-                    tick_upper: 10,
-                    liquidity_delta: -I256::try_from(200_i64).unwrap(),
-                },
+                LiquidityDelta::range(
+                    ChainPosition::at_log(201, 0),
+                    -10,
+                    10,
+                    I256::try_from(500_i64).unwrap(),
+                ),
+                LiquidityDelta::range(
+                    ChainPosition::at_log(202, 0),
+                    -10,
+                    10,
+                    -I256::try_from(200_i64).unwrap(),
+                ),
             ])
         }
     }
@@ -2146,7 +2126,7 @@ mod tests {
             _pool: Address,
             _from: u64,
             _to: u64,
-        ) -> Result<Vec<LiquidityUpdateEvent>, String> {
+        ) -> Result<Vec<LiquidityDelta>, String> {
             Err("unexpected V3 fetch".into())
         }
 
@@ -2156,7 +2136,7 @@ mod tests {
             _pool_id: B256,
             _from: u64,
             _to: u64,
-        ) -> Result<Vec<LiquidityUpdateEvent>, String> {
+        ) -> Result<Vec<LiquidityDelta>, String> {
             Err("archive node unavailable".into())
         }
     }
@@ -2446,7 +2426,7 @@ mod tests {
         ticks.insert(
             -10,
             ApplyLiquidityAtTick {
-                liquidity_net: I256::try_from(1_000_i64).unwrap(),
+                liquidity_net: 1_000,
                 liquidity_gross: U128::from(1_000_u64),
                 block: 0,
             },
@@ -2455,20 +2435,18 @@ mod tests {
             .upsert_v4_liquidity_positions(902, &ticks)
             .unwrap();
         let events = vec![
-            LiquidityUpdateEvent {
-                block_number: 201,
-                log_index: 0,
-                tick_lower: -10,
-                tick_upper: 10,
-                liquidity_delta: I256::try_from(500_i64).unwrap(),
-            },
-            LiquidityUpdateEvent {
-                block_number: 202,
-                log_index: 0,
-                tick_lower: -10,
-                tick_upper: 10,
-                liquidity_delta: -I256::try_from(200_i64).unwrap(),
-            },
+            LiquidityDelta::range(
+                ChainPosition::at_log(201, 0),
+                -10,
+                10,
+                I256::try_from(500_i64).unwrap(),
+            ),
+            LiquidityDelta::range(
+                ChainPosition::at_log(202, 0),
+                -10,
+                10,
+                -I256::try_from(200_i64).unwrap(),
+            ),
         ];
         let conn = fx.writer.lock();
         let expected = FixtureDb::compute_v4_liquidity_update_on_conn(
@@ -2501,10 +2479,7 @@ mod tests {
         for (tick, expected_tick) in expected.tick_data {
             let actual_tick = actual.ticks.get(&tick).expect("tick row");
             assert_eq!(actual_tick.liquidity_gross, expected_tick.liquidity_gross);
-            assert_eq!(
-                actual_tick.liquidity_net,
-                i128::try_from(expected_tick.liquidity_net).unwrap()
-            );
+            assert_eq!(actual_tick.liquidity_net, expected_tick.liquidity_net);
         }
     }
 

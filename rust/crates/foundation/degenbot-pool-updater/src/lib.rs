@@ -5,14 +5,14 @@
 //!   for the RPC fetching the chunk loop drives,
 //! - [`degenbot_decoders`] (the `PoolCreated`/`Mint`/`Burn`/`ModifyLiquidity`
 //!   decode leaves) for hand-slicing the returned `alloy::Log`s,
-//! - [`degenbot_db`] (`V2/V3/V4PoolRowInput` + `LiquidityUpdateEvent`) for
+//! - [`degenbot_db`] (`V2/V3/V4PoolRowInput` + `LiquidityDelta`) for
 //!   the row-input types the chunk-loop writers consume.
 //!
 //! The fetcher wrappers here are the foundation for The chunk loop (the
 //! `run_pool_update` core function): they expose the chunk loop's exact needs
 //! as a typed async API (`fetch_pool_created_logs` + per-family
 //! `fetch_*_liquidity_logs`) returning decoder-native structs (for pool
-//! creation) and the DB-ready [`LiquidityUpdateEvent`] (for liquidity), so the
+//! creation) and the workspace's one [`LiquidityDelta`] (for liquidity), so the
 //! chunk loop never touches raw `alloy::Log`s itself.
 //!
 //! The `PoolCreated` decoders themselves live in `degenbot-decoders`

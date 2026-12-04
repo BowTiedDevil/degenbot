@@ -2,7 +2,7 @@
 //!
 //! The write path is two explicit halves: a **compute** (`compute_*_update`
 //! reconstitutes the pool's committed map and applies each
-//! [`LiquidityUpdateEvent`] via
+//! [`LiquidityDelta`] via
 //! `apply_liquidity_mapping_update`, persisting NOTHING) and a **persist**
 //! (`persist_*` writes the survivors, deletes the drained ticks, and stamps
 //! `liquidity_update_block`/`liquidity_update_log_index`). Splitting them is
@@ -43,9 +43,10 @@
 use hashbrown::HashMap;
 
 use alloy::primitives::{I256, U128, U256};
-use degenbot_math::concentrated_liquidity::liquidity_mapping::{
-    apply_liquidity_mapping_update, LiquidityAtTick,
+use degenbot_math::concentrated_liquidity::liquidity_map::{
+    ChainPosition, Feeder, LiquidityDelta, LiquidityMap,
 };
+use degenbot_math::concentrated_liquidity::liquidity_mapping::LiquidityAtTick;
 
 use crate::connection::DegenbotDb;
 use crate::error::DbError;
@@ -55,28 +56,6 @@ use crate::schema::table::{
     LIQUIDITY_POSITIONS, MANAGED_POOLS, MANAGED_POOL_LIQUIDITY_POSITIONS, POOLS, POOL_MANAGERS,
     UNISWAP_V4_POOLS,
 };
-
-/// One liquidity event decoded into the (`tick_lower`, `tick_upper`, `delta`,
-/// `block`, `log_index`) tuple the apply loop consumes.
-///
-/// `liquidity_delta` is signed (Burn events are negative; Mint/V4 Modify
-/// already signed). The driver loop (Python) decodes the raw log receipt +
-/// builds this record; the Rust core applies it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LiquidityUpdateEvent {
-    /// The pool row's stored `liquidity_update_block` guard lower bound — must
-    /// be `>=` the last-applied block.
-    pub block_number: u64,
-    /// The log index within `block_number` (tiebreaker for same-block events).
-    pub log_index: u64,
-    /// The lower tick of the modified range.
-    pub tick_lower: i32,
-    /// The upper tick of the modified range.
-    pub tick_upper: i32,
-    /// Signed liquidity delta (Burn = negative; Mint = positive; V4 Modify =
-    /// signed already).
-    pub liquidity_delta: I256,
-}
 
 /// A decoded pool row the updater mutates against: the `pool_id` (the rows'
 /// composite-key first half) + `tick_spacing` + the optional
@@ -127,7 +106,7 @@ pub struct BlockLog {
 /// computed map — the verification-armed path, which needs the FULL map for
 /// the pre-commit gate and only the delta for the write).
 #[derive(Debug, Clone)]
-pub struct LiquidityDelta {
+pub struct LiquidityWriteSet {
     /// V3: `pools.id`; V4: `managed_pools.id` (the 0 sentinel on a new-pool
     /// compute — the consumer resolves the real id post-upsert).
     pub pool_id: i64,
@@ -409,8 +388,7 @@ impl DegenbotDb {
                     tick,
                     LiquidityAtTick {
                         liquidity_gross: u256_to_u128(&decode_u256(&gross_str)?),
-                        liquidity_net: I256::try_from(decode_i128_net(&net_str)?)
-                            .map_err(|e| DbError::Decode(format!("net decode: {e}")))?,
+                        liquidity_net: decode_i128_net(&net_str)?,
                         block,
                     },
                 );
@@ -467,8 +445,7 @@ impl DegenbotDb {
                     tick,
                     LiquidityAtTick {
                         liquidity_gross: u256_to_u128(&decode_u256(&gross_str)?),
-                        liquidity_net: I256::try_from(decode_i128_net(&net_str)?)
-                            .map_err(|e| DbError::Decode(format!("net decode: {e}")))?,
+                        liquidity_net: decode_i128_net(&net_str)?,
                         block,
                     },
                 );
@@ -495,7 +472,7 @@ impl DegenbotDb {
         conn: &rusqlite::Connection,
         chain_id: i64,
         pool_address: &str,
-        events: &[LiquidityUpdateEvent],
+        events: &[LiquidityDelta],
     ) -> Result<Option<ComputedLiquidityUpdate>, DbError> {
         let Some(state) = Self::fetch_v3_pool_update_state_on_conn(conn, chain_id, pool_address)?
         else {
@@ -506,8 +483,7 @@ impl DegenbotDb {
         let mut tick_data =
             Self::fetch_v3_liquidity_map_on_conn(conn, pool_id, state.snapshot_block())?;
 
-        let mut current_liquidity = U128::ZERO;
-        let last_event = apply_event_loop(&mut tick_data, &mut current_liquidity, state, events);
+        let last_event = apply_event_loop(&mut tick_data, state, events)?;
 
         Ok(Some(ComputedLiquidityUpdate {
             pool_id,
@@ -554,7 +530,7 @@ impl DegenbotDb {
         conn: &rusqlite::Connection,
         pool_hash: &str,
         pool_manager_chain: i64,
-        events: &[LiquidityUpdateEvent],
+        events: &[LiquidityDelta],
     ) -> Result<Option<ComputedLiquidityUpdate>, DbError> {
         let Some(state) =
             Self::fetch_v4_pool_update_state_on_conn(conn, pool_hash, pool_manager_chain)?
@@ -566,8 +542,7 @@ impl DegenbotDb {
         let mut tick_data =
             Self::fetch_v4_liquidity_map_on_conn(conn, pool_id, state.snapshot_block())?;
 
-        let mut current_liquidity = U128::ZERO;
-        let last_event = apply_event_loop(&mut tick_data, &mut current_liquidity, state, events);
+        let last_event = apply_event_loop(&mut tick_data, state, events)?;
 
         Ok(Some(ComputedLiquidityUpdate {
             pool_id,
@@ -605,7 +580,7 @@ impl DegenbotDb {
     /// [`Self::compute_v3_liquidity_update_on_conn`] + the derive path, whose
     /// projection is what the persist writes. Because the subset cannot see
     /// untouched rows, the returned delta never claims `drained_pool` (see
-    /// [`LiquidityDelta::drained_pool`]).
+    /// [`LiquidityWriteSet::drained_pool`]).
     ///
     /// Returns `Ok(None)` when the pool row is absent.
     ///
@@ -617,8 +592,8 @@ impl DegenbotDb {
         conn: &rusqlite::Connection,
         chain_id: i64,
         pool_address: &str,
-        events: &[LiquidityUpdateEvent],
-    ) -> Result<Option<LiquidityDelta>, DbError> {
+        events: &[LiquidityDelta],
+    ) -> Result<Option<LiquidityWriteSet>, DbError> {
         let Some(state) = Self::fetch_v3_pool_update_state_on_conn(conn, chain_id, pool_address)?
         else {
             return Ok(None);
@@ -640,8 +615,8 @@ impl DegenbotDb {
         conn: &rusqlite::Connection,
         pool_hash: &str,
         pool_manager_chain: i64,
-        events: &[LiquidityUpdateEvent],
-    ) -> Result<Option<LiquidityDelta>, DbError> {
+        events: &[LiquidityDelta],
+    ) -> Result<Option<LiquidityWriteSet>, DbError> {
         let Some(state) =
             Self::fetch_v4_pool_update_state_on_conn(conn, pool_hash, pool_manager_chain)?
         else {
@@ -657,14 +632,14 @@ impl DegenbotDb {
     /// upserts the full-map persist uses), `DELETE` exactly the drained keys
     /// (`... AND tick IN (...)` — no complement scan), and stamp the marker.
     /// An empty post-apply map takes the EXPLICIT complement delete-all branch
-    /// instead (see [`LiquidityDelta::drained_pool`]).
+    /// instead (see [`LiquidityWriteSet::drained_pool`]).
     ///
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on any delete/upsert/stamp failure.
     pub(crate) fn persist_v3_liquidity_delta_on_conn(
         conn: &rusqlite::Connection,
-        delta: &LiquidityDelta,
+        delta: &LiquidityWriteSet,
     ) -> Result<(), DbError> {
         persist_delta_tables(conn, &V3_TABLES, delta)?;
         if let Some(last) = delta.last_event {
@@ -686,7 +661,7 @@ impl DegenbotDb {
     /// Returns [`DbError::Sqlite`] on any delete/upsert/stamp failure.
     pub(crate) fn persist_v4_liquidity_delta_on_conn(
         conn: &rusqlite::Connection,
-        delta: &LiquidityDelta,
+        delta: &LiquidityWriteSet,
     ) -> Result<(), DbError> {
         persist_delta_tables(conn, &V4_TABLES, delta)?;
         if let Some(last) = delta.last_event {
@@ -712,11 +687,15 @@ impl DegenbotDb {
     /// `pool_id` is a 0 sentinel (no row exists to key yet); the consumer
     /// verifies `tick_data`/`last_event`, never the id - the in-transaction
     /// apply resolves the real id after the upsert and keys the delta with it.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::LiquidityMap`] when an event's position is not strictly after
+    /// the one before it.
     pub fn compute_v3_liquidity_update_for_new_pool(
         tick_spacing: i32,
-        events: &[LiquidityUpdateEvent],
-    ) -> ComputedLiquidityUpdate {
+        events: &[LiquidityDelta],
+    ) -> Result<ComputedLiquidityUpdate, DbError> {
         let state = PoolUpdateState {
             pool_id: 0,
             tick_spacing,
@@ -730,11 +709,15 @@ impl DegenbotDb {
     /// events, no persist, sentinel `pool_id`. The V4 event math is
     /// spacing-keyed and identical to V3's (the table target is the only
     /// difference, chosen at persist time).
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::LiquidityMap`] when an event's position is not strictly after
+    /// the one before it.
     pub fn compute_v4_liquidity_update_for_new_pool(
         tick_spacing: i32,
-        events: &[LiquidityUpdateEvent],
-    ) -> ComputedLiquidityUpdate {
+        events: &[LiquidityDelta],
+    ) -> Result<ComputedLiquidityUpdate, DbError> {
         Self::compute_v3_liquidity_update_for_new_pool(tick_spacing, events)
     }
 
@@ -743,17 +726,16 @@ impl DegenbotDb {
     /// `compute_*_for_new_pool` fns are the public surface.
     fn compute_liquidity_update_from_base(
         state: PoolUpdateState,
-        events: &[LiquidityUpdateEvent],
-    ) -> ComputedLiquidityUpdate {
+        events: &[LiquidityDelta],
+    ) -> Result<ComputedLiquidityUpdate, DbError> {
         let mut tick_data = HashMap::new();
-        let mut current_liquidity = U128::ZERO;
-        let last_event = apply_event_loop(&mut tick_data, &mut current_liquidity, state, events);
-        ComputedLiquidityUpdate {
+        let last_event = apply_event_loop(&mut tick_data, state, events)?;
+        Ok(ComputedLiquidityUpdate {
             pool_id: state.pool_id,
             tick_spacing: state.tick_spacing,
             tick_data,
             last_event,
-        }
+        })
     }
 
     /// Set the V3 pool's `liquidity_update_block`/`liquidity_update_log_index`
@@ -1093,68 +1075,41 @@ impl DegenbotDb {
     }
 }
 
-/// The shared per-event apply loop — reconstituted map → apply
-/// `apply_liquidity_mapping_update` per event (guarded by the block/log-index
-/// invariants) → return the LAST event's `(block, log_index)` (or `None` if
-/// no events hit a non-zero delta).
+/// The shared per-event apply loop: reconstitute the map at its stamp, hand the
+/// one apply path each event's movement delta, and return the stamp the map
+/// advanced to.
 ///
-/// `MAX_UINT256` is passed as `initial_state_block` to skip the in-range
-/// liquidity adjustment, which always passes `MAX_UINT256` (no fee cap).
+/// The map's phase guard is the ordering invariant: an event whose
+/// `(block, log_index)` is not strictly after the map's stamp is refused, not
+/// silently applied.
 fn apply_event_loop(
     tick_data: &mut HashMap<i32, LiquidityAtTick>,
-    current_liquidity: &mut U128,
     state: PoolUpdateState,
-    events: &[LiquidityUpdateEvent],
-) -> Option<BlockLog> {
-    const MAX_UINT256: u64 = u64::MAX;
-    let mut last_event: Option<BlockLog> = state.last_update;
+    events: &[LiquidityDelta],
+) -> Result<Option<BlockLog>, DbError> {
+    let stamp = state
+        .last_update
+        .map(|last| ChainPosition::at_log(last.block, last.log_index));
+    let mut map = LiquidityMap::restored(
+        state.tick_spacing,
+        std::mem::take(tick_data),
+        stamp,
+        state.last_update.map(|last| last.block),
+    );
 
-    for event in events {
-        // Guard: the new event must be >= the last-applied (block, log_index).
-        if let Some(last) = last_event {
-            if event.block_number == last.block {
-                debug_assert!(
-                    event.log_index > last.log_index,
-                    "liquidity event log_index {} not > last {} (same block {})",
-                    event.log_index,
-                    last.log_index,
-                    last.block
-                );
-            } else {
-                debug_assert!(
-                    event.block_number > last.block,
-                    "liquidity event block {} not > last {}",
-                    event.block_number,
-                    last.block
-                );
-            }
-        }
-
-        if event.liquidity_delta == I256::ZERO {
+    for delta in events {
+        if delta.liquidity_delta == I256::ZERO {
             continue;
         }
-
-        let result = apply_liquidity_mapping_update(
-            std::mem::take(tick_data),
-            state.tick_spacing,
-            0,
-            *current_liquidity,
-            MAX_UINT256, // skip in-range liquidity adjustment (matches Python)
-            event.block_number,
-            event.tick_lower,
-            event.tick_upper,
-            event.liquidity_delta,
-        );
-        *tick_data = result.tick_data;
-        *current_liquidity = result.liquidity;
-
-        last_event = Some(BlockLog {
-            block: event.block_number,
-            log_index: event.log_index,
-        });
+        map.apply_canonical(delta, Feeder::Historical)?;
     }
 
-    last_event
+    let stamp = map.stamp();
+    *tick_data = map.into_tick_data();
+    Ok(stamp.map(|position| BlockLog {
+        block: position.block(),
+        log_index: position.log_index().unwrap_or(0),
+    }))
 }
 
 /// The V3 persist step: delete stale positions, upsert the live ones, + stamp
@@ -1258,7 +1213,7 @@ fn delete_stale_rows(
 /// `tick_lower`/`tick_upper` pairs of every NON-zero-delta event (the apply
 /// loop skips zero-delta events before any mutation), sorted + deduped. The
 /// delta paths' read filter and write set — O(events) keys, never O(map).
-fn event_dirty_ticks(events: &[LiquidityUpdateEvent]) -> Vec<i32> {
+fn event_dirty_ticks(events: &[LiquidityDelta]) -> Vec<i32> {
     let mut ticks: Vec<i32> = events
         .iter()
         .filter(|event| event.liquidity_delta != I256::ZERO)
@@ -1323,13 +1278,13 @@ fn fetch_rows_for_keys(
 /// always `false` here: the subset cannot see an untouched live tick, so a
 /// subset-empty claim would delete rows the events never touched — the
 /// per-key deletes are complete by drain-implies-touch instead (see
-/// [`LiquidityDelta::drained_pool`]).
+/// [`LiquidityWriteSet::drained_pool`]).
 fn compute_liquidity_delta_on_tables(
     conn: &rusqlite::Connection,
     tables: &LiquidityTables,
     state: PoolUpdateState,
-    events: &[LiquidityUpdateEvent],
-) -> Result<LiquidityDelta, DbError> {
+    events: &[LiquidityDelta],
+) -> Result<LiquidityWriteSet, DbError> {
     let dirty_ticks = event_dirty_ticks(events);
 
     // The dirty rows are the pool's committed map's rows (its bulk-sync block
@@ -1356,15 +1311,13 @@ fn compute_liquidity_delta_on_tables(
             tick,
             LiquidityAtTick {
                 liquidity_gross: u256_to_u128(&decode_u256(&gross_str)?),
-                liquidity_net: I256::try_from(decode_i128_net(&net_str)?)
-                    .map_err(|e| DbError::Decode(format!("net decode: {e}")))?,
+                liquidity_net: decode_i128_net(&net_str)?,
                 block: snapshot_block,
             },
         );
     }
 
-    let mut current_liquidity = U128::ZERO;
-    let last_event = apply_event_loop(&mut tick_data, &mut current_liquidity, state, events);
+    let last_event = apply_event_loop(&mut tick_data, state, events)?;
 
     Ok(split_dirty_delta(
         state.pool_id,
@@ -1383,8 +1336,8 @@ fn compute_liquidity_delta_on_tables(
 #[must_use]
 pub fn derive_liquidity_delta_from_computed(
     computed: &ComputedLiquidityUpdate,
-    events: &[LiquidityUpdateEvent],
-) -> LiquidityDelta {
+    events: &[LiquidityDelta],
+) -> LiquidityWriteSet {
     split_dirty_delta(
         computed.pool_id,
         computed.tick_spacing,
@@ -1408,7 +1361,7 @@ fn split_dirty_delta(
     tick_data: &HashMap<i32, LiquidityAtTick>,
     drained_pool: bool,
     last_event: Option<BlockLog>,
-) -> LiquidityDelta {
+) -> LiquidityWriteSet {
     let mut survive_ticks = HashMap::new();
     let mut drained_ticks = Vec::new();
     for tick in dirty_ticks {
@@ -1419,7 +1372,7 @@ fn split_dirty_delta(
             None => drained_ticks.push(tick),
         }
     }
-    LiquidityDelta {
+    LiquidityWriteSet {
         pool_id,
         tick_spacing,
         tick_data: survive_ticks,
@@ -1429,7 +1382,7 @@ fn split_dirty_delta(
     }
 }
 
-impl LiquidityDelta {
+impl LiquidityWriteSet {
     /// Clone-with override for a chunk-new plan's sentinel `pool_id` 0: the
     /// apply keys the delta to the id its own pool upsert assigned.
     #[must_use]
@@ -1445,7 +1398,7 @@ impl LiquidityDelta {
 fn persist_delta_tables(
     conn: &rusqlite::Connection,
     tables: &LiquidityTables,
-    delta: &LiquidityDelta,
+    delta: &LiquidityWriteSet,
 ) -> Result<(), DbError> {
     if delta.drained_pool {
         // Fully-drained pool: the pinned complement semantic — empty live set
@@ -1560,7 +1513,7 @@ fn u128_to_u256(v: U128) -> U256 {
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used)]
+#[expect(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -1734,38 +1687,14 @@ mod tests {
         );
         let pos = |n: i64| I256::try_from(n).unwrap();
         let events = [
-            LiquidityUpdateEvent {
-                block_number: 100,
-                log_index: 0,
-                tick_lower: -10,
-                tick_upper: 10,
-                liquidity_delta: pos(500_000),
-            },
+            LiquidityDelta::range(ChainPosition::at_log(100, 0), -10, 10, pos(500_000)),
             // A second pair (ticks 100/110) so the partial-drain NOT IN delete
             // path is exercised before the final full drain.
-            LiquidityUpdateEvent {
-                block_number: 100,
-                log_index: 1,
-                tick_lower: 100,
-                tick_upper: 110,
-                liquidity_delta: pos(250_000),
-            },
+            LiquidityDelta::range(ChainPosition::at_log(100, 1), 100, 110, pos(250_000)),
             // Burn the -10..10 pair back to gross=0 (pruned → dropped first).
-            LiquidityUpdateEvent {
-                block_number: 101,
-                log_index: 0,
-                tick_lower: -10,
-                tick_upper: 10,
-                liquidity_delta: pos(-1_500_000),
-            },
+            LiquidityDelta::range(ChainPosition::at_log(101, 0), -10, 10, pos(-1_500_000)),
             // Burn the 100..110 pair to gross=0 too → every tick pruned → empty.
-            LiquidityUpdateEvent {
-                block_number: 102,
-                log_index: 0,
-                tick_lower: 100,
-                tick_upper: 110,
-                liquidity_delta: pos(-250_000),
-            },
+            LiquidityDelta::range(ChainPosition::at_log(102, 0), 100, 110, pos(-250_000)),
         ];
         {
             let conn = db.lock();
@@ -1912,13 +1841,12 @@ mod tests {
             I256::try_from(5).unwrap(),
             U128::from(5u64),
         );
-        let events = [LiquidityUpdateEvent {
-            block_number: 600,
-            log_index: 0,
-            tick_lower: -10,
-            tick_upper: 10,
-            liquidity_delta: I256::try_from(1_000).unwrap(),
-        }];
+        let events = [LiquidityDelta::range(
+            ChainPosition::at_log(600, 0),
+            -10,
+            10,
+            I256::try_from(1_000).unwrap(),
+        )];
 
         let conn = db.lock();
         // The pool's committed liquidity clock — the snapshot block its base
@@ -2046,31 +1974,13 @@ mod tests {
         let pos = |n: i64| I256::try_from(n).unwrap();
         let events = [
             // Grow an existing tick pair (dirty, survives).
-            LiquidityUpdateEvent {
-                block_number: 100,
-                log_index: 0,
-                tick_lower: 1000,
-                tick_upper: 1100,
-                liquidity_delta: pos(250_000),
-            },
+            LiquidityDelta::range(ChainPosition::at_log(100, 0), 1000, 1100, pos(250_000)),
             // Mint a brand-new pair OUTSIDE the seeded range (dirty,
             // survives — the create path).
-            LiquidityUpdateEvent {
-                block_number: 100,
-                log_index: 1,
-                tick_lower: 1400,
-                tick_upper: 1500,
-                liquidity_delta: pos(50_000),
-            },
+            LiquidityDelta::range(ChainPosition::at_log(100, 1), 1400, 1500, pos(50_000)),
             // Burn an existing seeded pair to zero (dirty, DRAINED — the
             // per-key delete's target; each tick's gross hits exactly 0).
-            LiquidityUpdateEvent {
-                block_number: 101,
-                log_index: 0,
-                tick_lower: 1300,
-                tick_upper: 1390,
-                liquidity_delta: pos(-1_000_000),
-            },
+            LiquidityDelta::range(ChainPosition::at_log(101, 0), 1300, 1390, pos(-1_000_000)),
         ];
 
         {
@@ -2126,20 +2036,8 @@ mod tests {
         seed_v3_deep_map(&db, pool_id, 30);
         let pos = |n: i64| I256::try_from(n).unwrap();
         let events = [
-            LiquidityUpdateEvent {
-                block_number: 100,
-                log_index: 0,
-                tick_lower: 1000,
-                tick_upper: 1100,
-                liquidity_delta: pos(125_000),
-            },
-            LiquidityUpdateEvent {
-                block_number: 100,
-                log_index: 1,
-                tick_lower: 1160,
-                tick_upper: 1200,
-                liquidity_delta: pos(-1_000_000),
-            },
+            LiquidityDelta::range(ChainPosition::at_log(100, 0), 1000, 1100, pos(125_000)),
+            LiquidityDelta::range(ChainPosition::at_log(100, 1), 1160, 1200, pos(-1_000_000)),
         ];
         let (full, delta) = {
             let conn = db.lock();
@@ -2185,13 +2083,12 @@ mod tests {
         }
         // Burn the (-10, 10) range to zero: its two ticks are the whole dirty
         // key set, while (100, 110) stay live and untouched.
-        let events = [LiquidityUpdateEvent {
-            block_number: 200,
-            log_index: 0,
-            tick_lower: -10,
-            tick_upper: 10,
-            liquidity_delta: I256::try_from(-1_000_000).unwrap(),
-        }];
+        let events = [LiquidityDelta::range(
+            ChainPosition::at_log(200, 0),
+            -10,
+            10,
+            I256::try_from(-1_000_000).unwrap(),
+        )];
         {
             let conn = db.lock();
             let delta = DegenbotDb::compute_v3_liquidity_delta_on_conn(&conn, 1, &addr, &events)
@@ -2250,8 +2147,8 @@ mod tests {
     /// caller-supplied creation-row value while the dirty compute's is read
     /// back from the upserted row, so the pin is that both sources agree.
     fn assert_fallback_seam_delta_matches_the_plan(
-        plan: &LiquidityDelta,
-        dirty: &LiquidityDelta,
+        plan: &LiquidityWriteSet,
+        dirty: &LiquidityWriteSet,
         real_pool_id: i64,
         expect_plan_drained_pool: bool,
     ) {
@@ -2284,19 +2181,18 @@ mod tests {
         tick_lower: i32,
         tick_upper: i32,
         liquidity_delta: i64,
-    ) -> LiquidityUpdateEvent {
-        LiquidityUpdateEvent {
-            block_number,
-            log_index,
+    ) -> LiquidityDelta {
+        LiquidityDelta::range(
+            ChainPosition::at_log(block_number, log_index),
             tick_lower,
             tick_upper,
-            liquidity_delta: I256::try_from(liquidity_delta).unwrap(),
-        }
+            I256::try_from(liquidity_delta).unwrap(),
+        )
     }
 
     /// Chunk-new activity one chunk deep: mint two ranges, then burn one back
     /// to gross=0. The burned pair drains; the minted pair survives.
-    fn chunk_new_mint_burn_events() -> Vec<LiquidityUpdateEvent> {
+    fn chunk_new_mint_burn_events() -> Vec<LiquidityDelta> {
         vec![
             ev(100, 0, -10, 10, 1_000_000),
             ev(100, 1, 100, 110, 250_000),
@@ -2306,7 +2202,7 @@ mod tests {
 
     /// Two mints, both burned back to gross=0 in the SAME chunk: every tick of
     /// the chunk-new pool is pruned, so the post-apply map is empty.
-    fn chunk_new_fully_drained_events() -> Vec<LiquidityUpdateEvent> {
+    fn chunk_new_fully_drained_events() -> Vec<LiquidityDelta> {
         vec![
             ev(100, 0, -10, 10, 500_000),
             ev(100, 1, 100, 110, 250_000),
@@ -2317,7 +2213,7 @@ mod tests {
 
     /// Two mints then a ZERO-delta event last: the apply loop skips it before
     /// any mutation, so it neither dirties ticks nor advances the stamp.
-    fn chunk_new_zero_delta_events() -> Vec<LiquidityUpdateEvent> {
+    fn chunk_new_zero_delta_events() -> Vec<LiquidityDelta> {
         vec![
             ev(100, 0, -10, 10, 1_000_000),
             ev(100, 1, 100, 110, 250_000),
@@ -2334,7 +2230,8 @@ mod tests {
         let (db, pool_id, addr) = v3_db_with_pool();
         let events = chunk_new_mint_burn_events();
         let plan = derive_liquidity_delta_from_computed(
-            &DegenbotDb::compute_v3_liquidity_update_for_new_pool(10, &events),
+            &DegenbotDb::compute_v3_liquidity_update_for_new_pool(10, &events)
+                .expect("new-pool compute"),
             &events,
         );
         let dirty = {
@@ -2360,7 +2257,8 @@ mod tests {
         let (db, pool_id, addr) = v3_db_with_pool();
         let events = chunk_new_fully_drained_events();
         let plan = derive_liquidity_delta_from_computed(
-            &DegenbotDb::compute_v3_liquidity_update_for_new_pool(10, &events),
+            &DegenbotDb::compute_v3_liquidity_update_for_new_pool(10, &events)
+                .expect("new-pool compute"),
             &events,
         );
         let dirty = {
@@ -2389,7 +2287,8 @@ mod tests {
         let (db, pool_id, addr) = v3_db_with_pool();
         let events = chunk_new_zero_delta_events();
         let plan = derive_liquidity_delta_from_computed(
-            &DegenbotDb::compute_v3_liquidity_update_for_new_pool(10, &events),
+            &DegenbotDb::compute_v3_liquidity_update_for_new_pool(10, &events)
+                .expect("new-pool compute"),
             &events,
         );
         let dirty = {
@@ -2429,7 +2328,8 @@ mod tests {
         let (db, managed_pool_id, hash) = v4_db_with_pool();
         let events = chunk_new_mint_burn_events();
         let plan = derive_liquidity_delta_from_computed(
-            &DegenbotDb::compute_v4_liquidity_update_for_new_pool(10, &events),
+            &DegenbotDb::compute_v4_liquidity_update_for_new_pool(10, &events)
+                .expect("new-pool compute"),
             &events,
         );
         let dirty = {
@@ -2450,7 +2350,8 @@ mod tests {
         let (db, managed_pool_id, hash) = v4_db_with_pool();
         let events = chunk_new_fully_drained_events();
         let plan = derive_liquidity_delta_from_computed(
-            &DegenbotDb::compute_v4_liquidity_update_for_new_pool(10, &events),
+            &DegenbotDb::compute_v4_liquidity_update_for_new_pool(10, &events)
+                .expect("new-pool compute"),
             &events,
         );
         let dirty = {
@@ -2471,7 +2372,8 @@ mod tests {
         let (db, managed_pool_id, hash) = v4_db_with_pool();
         let events = chunk_new_zero_delta_events();
         let plan = derive_liquidity_delta_from_computed(
-            &DegenbotDb::compute_v4_liquidity_update_for_new_pool(10, &events),
+            &DegenbotDb::compute_v4_liquidity_update_for_new_pool(10, &events)
+                .expect("new-pool compute"),
             &events,
         );
         let dirty = {
@@ -2513,34 +2415,10 @@ mod tests {
         );
         let pos = |n: i64| I256::try_from(n).unwrap();
         let events = [
-            LiquidityUpdateEvent {
-                block_number: 200,
-                log_index: 0,
-                tick_lower: -10,
-                tick_upper: 10,
-                liquidity_delta: pos(500_000),
-            },
-            LiquidityUpdateEvent {
-                block_number: 200,
-                log_index: 1,
-                tick_lower: 100,
-                tick_upper: 110,
-                liquidity_delta: pos(250_000),
-            },
-            LiquidityUpdateEvent {
-                block_number: 201,
-                log_index: 0,
-                tick_lower: -10,
-                tick_upper: 10,
-                liquidity_delta: pos(-1_500_000),
-            },
-            LiquidityUpdateEvent {
-                block_number: 202,
-                log_index: 0,
-                tick_lower: 100,
-                tick_upper: 110,
-                liquidity_delta: pos(-250_000),
-            },
+            LiquidityDelta::range(ChainPosition::at_log(200, 0), -10, 10, pos(500_000)),
+            LiquidityDelta::range(ChainPosition::at_log(200, 1), 100, 110, pos(250_000)),
+            LiquidityDelta::range(ChainPosition::at_log(201, 0), -10, 10, pos(-1_500_000)),
+            LiquidityDelta::range(ChainPosition::at_log(202, 0), 100, 110, pos(-250_000)),
         ];
         {
             let conn = db.lock();

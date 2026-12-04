@@ -112,16 +112,11 @@ fn shared_map(computed: &ComputedLiquidityUpdate) -> Result<LiquidityMap, RunErr
                 message: format!("tick {tick} gross does not fit uint128"),
             })
         })?;
-        let net = i128::try_from(value.liquidity_net).map_err(|_| {
-            RunError::Provider(ProviderError::DecodingError {
-                message: format!("tick {tick} net does not fit int128"),
-            })
-        })?;
         ticks.insert(
             tick,
             degenbot_pools::TickInfo {
                 liquidity_gross: gross,
-                liquidity_net: net,
+                liquidity_net: value.liquidity_net,
                 block: value.block,
             },
         );
@@ -430,7 +425,7 @@ mod tests {
             0,
             ApplyLiquidityAtTick {
                 liquidity_gross: U128::from(1),
-                liquidity_net: alloy::primitives::I256::try_from(1i128).unwrap(),
+                liquidity_net: 1,
                 block: 0,
             },
         );

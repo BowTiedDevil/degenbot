@@ -92,15 +92,14 @@ fn copy_fixture_to_tmp(src: &str, suffix: &str) -> PathBuf {
     tmp
 }
 
-fn to_event(packed: (u64, u64, i32, i32, I256)) -> degenbot_db::LiquidityUpdateEvent {
+fn to_event(packed: (u64, u64, i32, i32, I256)) -> degenbot_db::LiquidityDelta {
     let (block_number, log_index, tick_lower, tick_upper, liquidity_delta) = packed;
-    degenbot_db::LiquidityUpdateEvent {
-        block_number,
-        log_index,
+    degenbot_db::LiquidityDelta::range(
+        degenbot_db::ChainPosition::at_log(block_number, log_index),
         tick_lower,
         tick_upper,
         liquidity_delta,
-    }
+    )
 }
 
 /// Apply the fixture's V3 event sequence through the sanctioned pair

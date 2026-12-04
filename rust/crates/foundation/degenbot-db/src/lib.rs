@@ -186,6 +186,10 @@ pub use aave_lifecycle::{
 pub use aave_updater::{AaveFetchSpecRows, AaveUpdaterDb, AaveVerificationTx};
 pub use backup::{BackupGuard, BackupProgress, BackupReport};
 pub use connection::DegenbotDb;
+/// Re-export the workspace's one movement delta: the apply path's input type
+/// (a fetch seam decodes straight into it) and the liquidity updater's
+/// per-event currency.
+pub use degenbot_math::concentrated_liquidity::liquidity_map::{ChainPosition, LiquidityDelta};
 /// Re-export the concentrated-liquidity-math in-memory tick type
 /// (`liquidity_gross: U128`, `liquidity_net: I256`) the liquidity updater
 /// applies against — aliased so it doesn't collide with the snapshot batch-read
@@ -223,8 +227,8 @@ pub use identity::{
     IDENTITY_CREATION_ENCODING,
 };
 pub use liquidity_updater::{
-    derive_liquidity_delta_from_computed, BlockLog, ComputedLiquidityUpdate, LiquidityDelta,
-    LiquidityUpdateEvent, PoolUpdateState,
+    derive_liquidity_delta_from_computed, BlockLog, ComputedLiquidityUpdate, LiquidityWriteSet,
+    PoolUpdateState,
 };
 pub use maintenance::{maintenance_lock_path, MaintenanceGuard, ParticipantGuard};
 pub use metadata::MetadataWriter;

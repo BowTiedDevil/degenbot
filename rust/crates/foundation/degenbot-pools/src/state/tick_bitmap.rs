@@ -13,7 +13,7 @@
 
 use hashbrown::HashMap;
 
-use alloy::primitives::{U128, U256};
+use alloy::primitives::U256;
 
 use degenbot_math::concentrated_liquidity::functions::tick_position;
 use degenbot_math::concentrated_liquidity::tick_math::{MAX_TICK, MIN_TICK};
@@ -542,9 +542,7 @@ pub fn compute_tick_ranges<S: std::hash::BuildHasher>(
             // liquidity. This matches the real PM, which floors
             // `computeSwapStep` at the boundary without changing liquidity.
             || 0i128,
-            // liquidity_net is I256 — the shared low-128-bit int128
-            // projection (TickInfo::liquidity_net_i128).
-            TickInfo::liquidity_net_i128,
+            |info| info.liquidity_net,
         );
 
         let sqrt_price_lower =
@@ -676,95 +674,6 @@ pub struct V3TickRangeForSolver {
     /// [`RangeExitKind`] documents why the crossing math does not care and the
     /// gas model's census does.
     pub exit_kind: RangeExitKind,
-}
-
-/// Update a single tick's `liquidity_gross` and `liquidity_net` in-place.
-///
-/// Matches the Uniswap V3 `Tick.update()` logic:
-/// - `liquidity_gross += delta` (always, for both lower and upper ticks)
-/// - `liquidity_net += delta` for the lower tick
-/// - `liquidity_net -= delta` for the upper tick
-///
-/// The `is_lower_tick` parameter controls whether to add or subtract the
-/// delta from `liquidity_net` (matches Solidity's `if (upper)` check).
-///
-/// If a tick doesn't exist yet, it's inserted with appropriate initial values.
-/// Ticks with `liquidity_gross == 0` after the update should be removed by the caller.
-pub fn update_tick_liquidity<S: std::hash::BuildHasher>(
-    tick_data: &mut HashMap<i32, TickInfo, S>,
-    tick: i32,
-    delta: i128,
-    is_lower_tick: bool,
-    block: u64,
-) {
-    let entry = tick_data.entry(tick).or_insert(TickInfo {
-        liquidity_gross: U128::ZERO,
-        liquidity_net: 0,
-        block,
-    });
-    // Update the per-tick block to the event block: a touched tick's stamp must
-    // reflect the last mutation, or the stale-read guard keeps skipping it.
-    entry.block = block;
-
-    // Update liquidity_gross: += delta (always the same direction for both ticks)
-    let current_gross = entry.liquidity_gross.to::<u128>();
-    let new_gross_i128 = current_gross.cast_signed() + delta;
-    // liquidity_gross is always >= 0 in valid state; negative means an underflow bug
-    let new_gross = if new_gross_i128 < 0 {
-        U128::ZERO
-    } else {
-        U128::from(new_gross_i128.cast_unsigned())
-    };
-    entry.liquidity_gross = new_gross;
-
-    // Update liquidity_net: += delta for lower tick, -= delta for upper tick
-    // (i128 native arithmetic at the on-chain width; a checked overflow
-    // clamps to zero, matching the previous I256 checked-unwrap_or contract).
-    let current_net = entry.liquidity_net;
-    entry.liquidity_net = if is_lower_tick {
-        current_net.checked_add(delta).unwrap_or(0)
-    } else {
-        current_net.checked_sub(delta).unwrap_or(0)
-    };
-}
-
-/// Apply a liquidity delta to a tick range [`tick_lower`, `tick_upper`].
-///
-/// Updates both boundary ticks and removes ticks whose `liquidity_gross`
-/// has dropped to zero. This is the standard `Tick.update()` pattern for
-/// Mint/Burn/ModifyLiquidity events.
-///
-/// # Panics
-///
-/// Never panics in normal operation. Uses `checked_add`/`checked_sub` for
-/// `liquidity_net` and saturates at zero for `liquidity_gross`.
-pub fn apply_liquidity_to_tick_range<S: std::hash::BuildHasher>(
-    tick_data: &mut HashMap<i32, TickInfo, S>,
-    tick_lower: i32,
-    tick_upper: i32,
-    liquidity_delta: i128,
-    block: u64,
-) {
-    update_tick_liquidity(tick_data, tick_lower, liquidity_delta, true, block);
-    update_tick_liquidity(tick_data, tick_upper, liquidity_delta, false, block);
-    // Match Uniswap V3 `Tick.update`: only the two touched boundary ticks can
-    // have transitioned to zero `liquidity_gross` on this call, so only those
-    // need a gross-zero removal check. A full `HashMap::retain` here would be
-    // O(N) in the number of initialized ticks (mainnet V3 pools routinely
-    // have hundreds–thousands), turning every Mint/Burn/ModifyLiquidity event
-    // into an O(N) map walk + rehash on the hot path.
-    //
-    // By the `apply_liquidity_to_tick_range` invariant, no zero-gross tick is
-    // left in `tick_data` at the end of a call, so any zero-gross tick present
-    // at entry must be one we just touched this call.
-    for tick in [tick_lower, tick_upper] {
-        if tick_data
-            .get(&tick)
-            .is_some_and(|info| info.liquidity_gross.is_zero())
-        {
-            tick_data.remove(&tick);
-        }
-    }
 }
 
 #[expect(
@@ -982,67 +891,6 @@ mod tests {
                 Err(GenTicksError::ZeroTickSpacing)
             ),
             "gen_ticks_iter must reject zero tick_spacing"
-        );
-    }
-
-    #[test]
-    fn flip_equivalence_apply_maintains_bit_row_consistency() {
-        let spacing = 60i32; // tick 0 → word0 bit0; tick 60 → word0 bit1
-                             // Mirror the FFI derivation: bit position per initialized-row key.
-        let derived_bits = |map: &HashMap<i32, TickInfo>| -> HashMap<i64, U256> {
-            let mut out: HashMap<i64, U256> = HashMap::new();
-            for tick in map.keys().copied() {
-                let compressed = tick / spacing;
-                let word = i64::from(compressed >> 8);
-                let bit = compressed.rem_euclid(256) as u32;
-                *out.entry(word).or_default() |= U256::from(1u64) << bit;
-            }
-            out
-        };
-        let mut map: HashMap<i32, TickInfo> = HashMap::new();
-
-        // Initialize [60] (a position opening at tick 60): the tick FLIPS
-        // from gross 0 → nonzero, so the row must materialize + bit set.
-        apply_liquidity_to_tick_range(&mut map, 60, 120, 100, 5);
-        assert!(map.contains_key(&60), "initialize must materialize the row");
-        assert_eq!(
-            map[&60].liquidity_gross,
-            U128::from(100u128),
-            "initialize gross = |delta|"
-        );
-        assert!(
-            derived_bits(&map).get(&0).is_some_and(|b| b.bit(1)),
-            "the derived bit must be set for the initialized tick (bit 1)"
-        );
-        assert!(
-            !map.contains_key(&120) || map[&120].liquidity_gross > U128::ZERO,
-            "no zero-gross row may survive the apply (bit ⟺ row)"
-        );
-
-        // Full burn flips [60] back to gross 0: the row must be REMOVED and
-        // the derived bit cleared (the archived flip_tick discipline).
-        apply_liquidity_to_tick_range(&mut map, 60, 120, -100, 9);
-        assert!(
-            !map.contains_key(&60),
-            "a fully-burned (gross→0) tick row must be removed — the bit clears"
-        );
-        assert!(
-            !derived_bits(&map).get(&0).is_some_and(|b| b.bit(1)),
-            "the derived bit must clear when the row is removed"
-        );
-
-        // Partial burn never flips: an overlapping second position keeps
-        // gross > 0, so the row + bit survive (the flip is all-or-nothing per
-        // tick's gross).
-        apply_liquidity_to_tick_range(&mut map, 60, 120, 100, 12);
-        apply_liquidity_to_tick_range(&mut map, 60, 120, -50, 13);
-        assert!(
-            map.contains_key(&60),
-            "partial burn keeps the row (gross > 0)"
-        );
-        assert!(
-            derived_bits(&map).get(&0).is_some_and(|b| b.bit(1)),
-            "the derived bit must stay set while gross > 0"
         );
     }
 
@@ -1585,77 +1433,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    #[test]
-    fn test_apply_liquidity_removes_touched_tick_when_gross_zero() {
-        // Mint then burn the same liquidity: both boundary ticks should drop
-        // to zero gross and be removed (matches Solidity `Tick.update`).
-        let mut tick_data: HashMap<i32, TickInfo> = HashMap::new();
-        apply_liquidity_to_tick_range(&mut tick_data, 100, 200, 1_000_000, 0);
-        assert!(tick_data.contains_key(&100));
-        assert!(tick_data.contains_key(&200));
-
-        apply_liquidity_to_tick_range(&mut tick_data, 100, 200, -1_000_000, 0);
-        assert!(
-            !tick_data.contains_key(&100),
-            "lower tick not pruned at zero gross"
-        );
-        assert!(
-            !tick_data.contains_key(&200),
-            "upper tick not pruned at zero gross"
-        );
-    }
-
-    #[test]
-    fn test_apply_liquidity_only_prunes_touched_ticks() {
-        // A pre-existing zero-gross tick *outside* the touched pair is left
-        // alone — we no longer run a full `retain`. This is the O(1) contract:
-        // apply touches only `tick_lower` / `tick_upper`.
-        let mut tick_data: HashMap<i32, TickInfo> = HashMap::new();
-        // Seed an initialized tick we will not touch.
-        tick_data.insert(50, make_tick_info(100, 50));
-        // Seed a (transient, out-of-contract) zero-gross tick elsewhere.
-        tick_data.insert(12345, make_tick_info(0, 0));
-
-        apply_liquidity_to_tick_range(&mut tick_data, 100, 200, 1_000_000, 0);
-
-        assert!(
-            tick_data.contains_key(&50),
-            "untouched live tick must survive"
-        );
-        // The pre-existing zero-gross tick is NOT pruned by the touched-pair
-        // fast path; it persists until its own range is touched (matching
-        // Solidity's per-tick `Tick.update`).
-        assert!(
-            tick_data.contains_key(&12345),
-            "untouched zero-gross tick must survive (no full retain)"
-        );
-    }
-
-    #[test]
-    fn test_apply_liquidity_is_o1_in_pool_size() {
-        // A single apply must not scale with the number of initialized ticks.
-        // We don't benchmark wall-clock (flaky in CI); instead we assert the
-        // post-apply map size grows by exactly 2 regardless of starting size —
-        // i.e. no wholesale scan/rehash touched the rest of the map.
-        // (seed_count, untouched range to add)
-        for (seed_count, lower, upper) in [
-            (0usize, 100i32, 200i32),
-            (100usize, 1_000i32, 1_100i32),
-            (1000usize, 10_000i32, 10_100i32),
-        ] {
-            let mut tick_data: HashMap<i32, TickInfo> = HashMap::with_capacity(seed_count + 2);
-            for t in 0..seed_count {
-                tick_data.insert(i32::try_from(t).unwrap(), make_tick_info(100, 50));
-            }
-            apply_liquidity_to_tick_range(&mut tick_data, lower, upper, 1_000_000, 0);
-            assert_eq!(
-                tick_data.len(),
-                seed_count + 2,
-                "apply must add exactly the two touched ticks, regardless of pool size (n={seed_count})"
-            );
         }
     }
 }

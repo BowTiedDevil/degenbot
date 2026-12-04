@@ -19,7 +19,7 @@
 )]
 use hashbrown::HashMap;
 
-use alloy::primitives::{aliases::U128, Address, I256, U256};
+use alloy::primitives::{aliases::U128, Address, U256};
 use degenbot_db::discovery::{V3PoolRowInput, V4PoolRowInput};
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::ApplyLiquidityAtTick;
@@ -154,7 +154,7 @@ fn seed_v3_ticks(db: &FixtureDb, pool_id: i64, ticks: &[i32], _spacing: i32) {
             tick,
             ApplyLiquidityAtTick {
                 liquidity_gross: info.liquidity_gross,
-                liquidity_net: I256::try_from(info.liquidity_net).unwrap(),
+                liquidity_net: info.liquidity_net,
                 block: 0,
             },
         );
@@ -172,7 +172,7 @@ fn seed_v4_ticks(db: &FixtureDb, managed_pool_id: i64, ticks: &[i32], _spacing: 
             tick,
             ApplyLiquidityAtTick {
                 liquidity_gross: info.liquidity_gross,
-                liquidity_net: I256::try_from(info.liquidity_net).unwrap(),
+                liquidity_net: info.liquidity_net,
                 block: 0,
             },
         );
@@ -657,7 +657,7 @@ fn seed_v3_divergent(db: &FixtureDb, pool_id: i64, _bitmap: U256, rows: &[(i32, 
             *tick,
             ApplyLiquidityAtTick {
                 liquidity_gross: U128::from(*gross),
-                liquidity_net: I256::try_from(*gross as i64).unwrap(),
+                liquidity_net: i128::from(*gross as i64),
                 block: 0,
             },
         );
@@ -673,7 +673,7 @@ fn seed_v4_divergent(db: &FixtureDb, managed_pool_id: i64, _bitmap: U256, rows: 
             *tick,
             ApplyLiquidityAtTick {
                 liquidity_gross: U128::from(*gross),
-                liquidity_net: I256::try_from(*gross as i64).unwrap(),
+                liquidity_net: i128::from(*gross as i64),
                 block: 0,
             },
         );

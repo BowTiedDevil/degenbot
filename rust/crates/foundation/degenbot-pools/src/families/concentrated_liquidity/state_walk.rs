@@ -294,13 +294,9 @@ pub(crate) fn build_int_v3_sequence<H: WalkHost>(
     // liquidity. ofz uses `gt` (exclusive) and does NOT re-cross the
     // current tick, so no net applies there.
     let current_tick_net: i128 = if zero_for_one {
-        // liquidity_net is I256; the low-128-bit int128 projection
-        // (the shared `TickInfo::liquidity_net_i128` — the extraction
-        // `compute_tick_ranges` uses too; documents the path-13827
-        // 1-wei over-prediction trap).
         host.tick_data()
             .get(&host.tick())
-            .map_or(0, TickInfo::liquidity_net_i128)
+            .map_or(0, |info| info.liquidity_net)
     } else {
         0
     };
@@ -424,11 +420,9 @@ pub(crate) fn build_int_v4_sequence<H: WalkHost>(
     // zero-liquidity first range when the drain equals the stored liquidity
     // (a silent missed opportunity).
     let current_tick_net: i128 = if zero_for_one {
-        // The low-128-bit int128 projection (shared
-        // `TickInfo::liquidity_net_i128`).
         host.tick_data()
             .get(&host.tick())
-            .map_or(0, TickInfo::liquidity_net_i128)
+            .map_or(0, |info| info.liquidity_net)
     } else {
         0
     };

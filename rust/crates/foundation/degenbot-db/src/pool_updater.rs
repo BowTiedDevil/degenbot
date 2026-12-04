@@ -89,7 +89,7 @@ use crate::sync::error::SyncError;
 use crate::sync::fence::PreviewGuard;
 use crate::sync::identity::ProjectionId;
 use crate::sync::registry::{DiagnosticWrite, RunRecord, RunRegistry};
-use crate::{ComputedLiquidityUpdate, LiquidityUpdateEvent, PoolUpdateState};
+use crate::{ComputedLiquidityUpdate, LiquidityDelta, PoolUpdateState};
 
 /// Where the handle's connection comes from.
 enum PoolUpdaterConnection<'db> {
@@ -288,7 +288,7 @@ impl<'db> PoolUpdaterDb<'db> {
         &self,
         chain_id: i64,
         pool_address: &str,
-        events: &[LiquidityUpdateEvent],
+        events: &[LiquidityDelta],
     ) -> Result<Option<ComputedLiquidityUpdate>, DbError> {
         let conn = self.connection.lock();
         DegenbotDb::compute_v3_liquidity_update_on_conn(&conn, chain_id, pool_address, events)
@@ -343,7 +343,7 @@ impl<'db> PoolUpdaterDb<'db> {
         &self,
         pool_hash: &str,
         pool_manager_chain: i64,
-        events: &[LiquidityUpdateEvent],
+        events: &[LiquidityDelta],
     ) -> Result<Option<ComputedLiquidityUpdate>, DbError> {
         let conn = self.connection.lock();
         DegenbotDb::compute_v4_liquidity_update_on_conn(
@@ -684,7 +684,7 @@ mod tests {
 
     fn tick(net: i64, gross: u64) -> LiquidityAtTick {
         LiquidityAtTick {
-            liquidity_net: alloy::primitives::I256::try_from(net).unwrap(),
+            liquidity_net: i128::from(net),
             liquidity_gross: alloy::primitives::U128::from(gross),
             block: 0,
         }

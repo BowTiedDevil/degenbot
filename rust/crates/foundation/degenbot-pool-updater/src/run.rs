@@ -75,7 +75,7 @@ use degenbot_core::errors::ProviderError;
 use degenbot_db::sync::{PoolChunkApply, StopReason, SyncError};
 use degenbot_db::{
     derive_liquidity_delta_from_computed, ComputedLiquidityUpdate, DegenbotDb, LiquidityDelta,
-    LiquidityUpdateEvent, PoolUpdaterDb, V2PoolRowInput, V3PoolRowInput, V4PoolRowInput,
+    LiquidityWriteSet, PoolUpdaterDb, V2PoolRowInput, V3PoolRowInput, V4PoolRowInput,
 };
 use degenbot_rpc::abi::ContractRead;
 use degenbot_rpc::block_target::{BlockTargetError, BlockTargetRequest};
@@ -225,9 +225,9 @@ pub struct ChunkInputs {
     pub pool_creations: Vec<PoolCreationToWrite>,
     /// V3 liquidity events grouped by emitting pool address (whole-chain
     /// scan for the chunk range; the inner fn in-scope-filters).
-    pub v3_liquidity: HashMap<Address, Vec<LiquidityUpdateEvent>>,
+    pub v3_liquidity: HashMap<Address, Vec<LiquidityDelta>>,
     /// V4 liquidity events grouped by `pool_hash` hex (per-PoolManager scan).
-    pub v4_liquidity: HashMap<String, Vec<LiquidityUpdateEvent>>,
+    pub v4_liquidity: HashMap<String, Vec<LiquidityDelta>>,
     /// `pool_hash` hex → the V4 `PoolManager` address that emitted each pool's
     /// `ModifyLiquidity` events (collected during the per-PoolManager fetch
     /// loop). The pre-commit on-chain gate needs this to call `extsload` on
@@ -256,7 +256,7 @@ pub struct PlannedLiquidityMap {
     /// The event-touched write set the apply persists: dirty
     /// survivors + drained keys, O(events) — the full map is verification
     /// input, the delta is the write set.
-    pub delta: LiquidityDelta,
+    pub delta: LiquidityWriteSet,
     /// `true` = chunk-new pool (the delta's sentinel `pool_id` 0 is keyed to
     /// the upserted row id before persist).
     pub is_new_pool: bool,
@@ -473,7 +473,7 @@ pub fn apply_chunk_relations(
     //    the chunk apply's statement sequence - and the row ids its upserts
     //    assign - must not depend on it (golden-capture replay, ADR-068
     //    D3/D6).
-    let mut v3_pools: Vec<(Address, &Vec<LiquidityUpdateEvent>)> =
+    let mut v3_pools: Vec<(Address, &Vec<LiquidityDelta>)> =
         inputs.v3_liquidity.iter().map(|(a, e)| (*a, e)).collect();
     v3_pools.sort_by_key(|(a, _)| *a);
     for (pool_address, events) in &v3_pools {
@@ -533,8 +533,7 @@ pub fn apply_chunk_relations(
     // 3. V4 liquidity - per-pool apply (the V4 fetch is per-PoolManager,
     //    already per-exchange-scoped). Same split as the V3 loop.
     //    Deterministic per-pool order (same reason as the V3 loop above).
-    let mut v4_pools: Vec<(&String, &Vec<LiquidityUpdateEvent>)> =
-        inputs.v4_liquidity.iter().collect();
+    let mut v4_pools: Vec<(&String, &Vec<LiquidityDelta>)> = inputs.v4_liquidity.iter().collect();
     v4_pools.sort_by_key(|(h, _)| *h);
     for (pool_hash, events) in v4_pools {
         if let Some(plan) = preverified.v4.get(pool_hash) {
@@ -766,7 +765,7 @@ pub(crate) fn compute_preverified_liquidity(
 ) -> Result<PreVerifiedLiquidity, degenbot_db::DbError> {
     let mut preverified = PreVerifiedLiquidity::default();
 
-    let mut v3_pools: Vec<(Address, &Vec<LiquidityUpdateEvent>)> =
+    let mut v3_pools: Vec<(Address, &Vec<LiquidityDelta>)> =
         inputs.v3_liquidity.iter().map(|(a, e)| (*a, e)).collect();
     v3_pools.sort_by_key(|(a, _)| *a);
     for (pool_address, events) in &v3_pools {
@@ -785,7 +784,7 @@ pub(crate) fn compute_preverified_liquidity(
                     "pool {pool_address} creation tick_spacing {tick_spacing} out of i32: {e}"
                 ))
             })?;
-            let computed = DegenbotDb::compute_v3_liquidity_update_for_new_pool(spacing, events);
+            let computed = DegenbotDb::compute_v3_liquidity_update_for_new_pool(spacing, events)?;
             let delta = derive_liquidity_delta_from_computed(&computed, events);
             preverified.v3.insert(
                 *pool_address,
@@ -820,8 +819,7 @@ pub(crate) fn compute_preverified_liquidity(
         );
     }
 
-    let mut v4_pools: Vec<(&String, &Vec<LiquidityUpdateEvent>)> =
-        inputs.v4_liquidity.iter().collect();
+    let mut v4_pools: Vec<(&String, &Vec<LiquidityDelta>)> = inputs.v4_liquidity.iter().collect();
     v4_pools.sort_by_key(|(h, _)| *h);
     for (pool_hash, events) in v4_pools {
         if let Some(tick_spacing) =
@@ -832,7 +830,7 @@ pub(crate) fn compute_preverified_liquidity(
                     "pool_hash {pool_hash} creation tick_spacing {tick_spacing} out of i32: {e}"
                 ))
             })?;
-            let computed = DegenbotDb::compute_v4_liquidity_update_for_new_pool(spacing, events);
+            let computed = DegenbotDb::compute_v4_liquidity_update_for_new_pool(spacing, events)?;
             let delta = derive_liquidity_delta_from_computed(&computed, events);
             preverified.v4.insert(
                 (*pool_hash).clone(),
@@ -1172,7 +1170,7 @@ pub async fn map_pool_creations(
 
 #[expect(clippy::panic)]
 #[cfg(test)]
-#[expect(clippy::unwrap_used)]
+#[expect(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::path::Path;
 
@@ -1287,21 +1285,20 @@ mod tests {
         tick_lower: i32,
         tick_upper: i32,
         liquidity_delta: i64,
-    ) -> LiquidityUpdateEvent {
-        LiquidityUpdateEvent {
-            block_number,
-            log_index,
+    ) -> LiquidityDelta {
+        LiquidityDelta::range(
+            degenbot_db::ChainPosition::at_log(block_number, log_index),
             tick_lower,
             tick_upper,
-            liquidity_delta: I256::try_from(liquidity_delta).unwrap(),
-        }
+            I256::try_from(liquidity_delta).unwrap(),
+        )
     }
 
     /// A traced DB with one `uniswap_v3` exchange, the chunk-new pool row, and
     /// the chunk inputs that create that pool + apply `events` to it.
     fn chunk_new_v3_fixture(
         path: &Path,
-        events: &[LiquidityUpdateEvent],
+        events: &[LiquidityDelta],
     ) -> (LedgerDb, ExchangeSpec, ChunkInputs, V3PoolRowInput) {
         let (ledger, _state) = LedgerDb::open_for_writes(path).unwrap();
         let factory = Address::from([0x1f; 20]);
@@ -1344,9 +1341,10 @@ mod tests {
     /// the chunk's events (the row does not exist yet, so the delta keeps the
     /// sentinel `pool_id`).
     fn chunk_new_v3_plan(
-        events: &[LiquidityUpdateEvent],
-    ) -> (ComputedLiquidityUpdate, LiquidityDelta) {
-        let computed = DegenbotDb::compute_v3_liquidity_update_for_new_pool(10, events);
+        events: &[LiquidityDelta],
+    ) -> (ComputedLiquidityUpdate, LiquidityWriteSet) {
+        let computed = DegenbotDb::compute_v3_liquidity_update_for_new_pool(10, events)
+            .expect("new-pool compute");
         let delta = derive_liquidity_delta_from_computed(&computed, events);
         (computed, delta)
     }

@@ -6,7 +6,7 @@
 //! [`degenbot_decoders::pool_created_decoder`] and the existing V3/V4
 //! liquidity decoders), returning either decoder-native structs (pool
 //! creation — mapped to `V*PoolRowInput` by the chunk loop)
-//! or DB-ready [`LiquidityUpdateEvent`]s (liquidity — the apply step
+//! or DB-ready [`LiquidityDelta`]s (liquidity — the apply step
 //! consumes these directly).
 //!
 //! The pure decode helpers ([`decode_pool_created_log`] /
@@ -20,7 +20,7 @@ use std::sync::Arc;
 use alloy::primitives::{Address, B256, I256};
 use alloy::rpc::types::Log;
 use degenbot_core::errors::{ProviderError, ProviderResult};
-use degenbot_db::LiquidityUpdateEvent;
+use degenbot_db::{ChainPosition, LiquidityDelta};
 use degenbot_decoders::pool_created_decoder::{
     decode_aerodrome_v2_pool_created_log, decode_aerodrome_v3_pool_created_log,
     decode_v2_pair_created_log, decode_v3_pool_created_log, decode_v4_initialize_log,
@@ -273,7 +273,7 @@ fn fee_answer_to_i64(fee: u64) -> ProviderResult<i64> {
     })
 }
 
-/// Decode a V3 `Mint`/`Burn` log into a DB-ready [`LiquidityUpdateEvent`].
+/// Decode a V3 `Mint`/`Burn` log into the workspace's one [`LiquidityDelta`].
 ///
 /// Pure (no RPC). Mint events carry a positive `liquidity_delta`; Burn events
 /// carry a negative one. Zero-amount events are skipped (the Python chunk
@@ -283,7 +283,7 @@ fn fee_answer_to_i64(fee: u64) -> ProviderResult<i64> {
 /// `block_number`/`log_index` are skipped (the apply guard requires them as a
 /// `(block, log_index)` ordering invariant).
 #[must_use]
-pub fn decode_v3_liquidity_log(log: &Log) -> Option<LiquidityUpdateEvent> {
+pub fn decode_v3_liquidity_log(log: &Log) -> Option<LiquidityDelta> {
     let (tick_lower, tick_upper, magnitude) = decode_v3_mint_log(log)
         .map(|mint| (mint.tick_lower, mint.tick_upper, mint.amount))
         .or_else(|| {
@@ -301,40 +301,38 @@ pub fn decode_v3_liquidity_log(log: &Log) -> Option<LiquidityUpdateEvent> {
         Some(_) => -signed_magnitude,
         None => signed_magnitude,
     };
-    Some(LiquidityUpdateEvent {
-        block_number,
-        log_index,
+    Some(LiquidityDelta::range(
+        ChainPosition::at_log(block_number, log_index),
         tick_lower,
         tick_upper,
         liquidity_delta,
-    })
+    ))
 }
 
-/// Decode a V4 `ModifyLiquidity` log into a DB-ready [`LiquidityUpdateEvent`].
+/// Decode a V4 `ModifyLiquidity` log into the workspace's one [`LiquidityDelta`].
 ///
 /// Pure (no RPC). The V4 `liquidity_delta` is already signed (positive for
 /// additions, negative for removals — the V4 equivalent of V3's Mint/Burn).
 /// Zero-delta events are skipped (mirror the V3 zero-amount skip). Logs
 /// missing `block_number`/`log_index` are skipped.
 #[must_use]
-pub fn decode_v4_liquidity_log(log: &Log) -> Option<LiquidityUpdateEvent> {
+pub fn decode_v4_liquidity_log(log: &Log) -> Option<LiquidityDelta> {
     let event = decode_v4_modify_liquidity_log(log)?;
     if event.liquidity_delta.is_zero() {
         return None;
     }
     let block_number = log.block_number?;
     let log_index = log.log_index?;
-    Some(LiquidityUpdateEvent {
-        block_number,
-        log_index,
-        tick_lower: event.tick_lower,
-        tick_upper: event.tick_upper,
-        liquidity_delta: event.liquidity_delta,
-    })
+    Some(LiquidityDelta::range(
+        ChainPosition::at_log(block_number, log_index),
+        event.tick_lower,
+        event.tick_upper,
+        event.liquidity_delta,
+    ))
 }
 
 /// Fetch V3 `Mint`/`Burn` liquidity events across a block range + decode each
-/// into a DB-ready [`LiquidityUpdateEvent`].
+/// into a DB-ready [`LiquidityDelta`].
 ///
 /// `pool_address` filters to a single pool's Mint/Burn events when `Some`
 /// (the per-pool chunk update); `None` fetches ALL V3 pool Mint/Burn events
@@ -349,7 +347,7 @@ pub async fn fetch_v3_liquidity_logs(
     from_block: u64,
     to_block: u64,
     pool_address: Option<Address>,
-) -> ProviderResult<Vec<LiquidityUpdateEvent>> {
+) -> ProviderResult<Vec<LiquidityDelta>> {
     let mint_topic = degenbot_decoders::v3_mint_burn_decoder::V3_MINT_TOPIC;
     let burn_topic = degenbot_decoders::v3_mint_burn_decoder::V3_BURN_TOPIC;
     let logs = fetch_logs_with_topics(
@@ -364,7 +362,7 @@ pub async fn fetch_v3_liquidity_logs(
 }
 
 /// Fetch V4 `ModifyLiquidity` events across a block range + decode each into a
-/// DB-ready [`LiquidityUpdateEvent`].
+/// DB-ready [`LiquidityDelta`].
 ///
 /// `pool_manager_address` filters to a single `PoolManager`'s events when
 /// `Some`; `None` fetches ALL V4 `PoolManager` `ModifyLiquidity` events in the
@@ -382,7 +380,7 @@ pub async fn fetch_v4_liquidity_logs(
     from_block: u64,
     to_block: u64,
     pool_manager_address: Option<Address>,
-) -> ProviderResult<Vec<LiquidityUpdateEvent>> {
+) -> ProviderResult<Vec<LiquidityDelta>> {
     let modify_liquidity_topic =
         degenbot_decoders::v4_modify_liquidity_decoder::V4_MODIFY_LIQUIDITY_TOPIC;
     let logs = fetch_logs_with_topics(
@@ -415,7 +413,7 @@ pub async fn fetch_v4_liquidity_logs(
 /// `main`'s `get_v3_liquidity_events` returns a `{pool_address: [events]}`
 /// dict — this decode is the building block for that grouping.
 #[must_use]
-pub fn decode_v3_liquidity_log_with_pool(log: &Log) -> Option<(Address, LiquidityUpdateEvent)> {
+pub fn decode_v3_liquidity_log_with_pool(log: &Log) -> Option<(Address, LiquidityDelta)> {
     // Decode once (avoid the original `decode_v3_liquidity_log`'s double
     // `decode_v3_burn_log` — it re-decodes to decide the sign). Capture
     // `pool_address` from the leaf (it set it from `log.address()`).
@@ -453,13 +451,12 @@ pub fn decode_v3_liquidity_log_with_pool(log: &Log) -> Option<(Address, Liquidit
     };
     Some((
         pool_address,
-        LiquidityUpdateEvent {
-            block_number,
-            log_index,
+        LiquidityDelta::range(
+            ChainPosition::at_log(block_number, log_index),
             tick_lower,
             tick_upper,
             liquidity_delta,
-        },
+        ),
     ))
 }
 
@@ -486,7 +483,7 @@ pub async fn fetch_v3_liquidity_logs_grouped(
     from_block: u64,
     to_block: u64,
     pool_address: Option<Address>,
-) -> ProviderResult<HashMap<Address, Vec<LiquidityUpdateEvent>>> {
+) -> ProviderResult<HashMap<Address, Vec<LiquidityDelta>>> {
     let mint_topic = degenbot_decoders::v3_mint_burn_decoder::V3_MINT_TOPIC;
     let burn_topic = degenbot_decoders::v3_mint_burn_decoder::V3_BURN_TOPIC;
     let logs = fetch_logs_with_topics(
@@ -497,7 +494,7 @@ pub async fn fetch_v3_liquidity_logs_grouped(
         Some(vec![mint_topic, burn_topic]),
     )
     .await?;
-    let mut grouped: HashMap<Address, Vec<LiquidityUpdateEvent>> = HashMap::new();
+    let mut grouped: HashMap<Address, Vec<LiquidityDelta>> = HashMap::new();
     for log in &logs {
         if let Some((addr, event)) = decode_v3_liquidity_log_with_pool(log) {
             grouped.entry(addr).or_default().push(event);
@@ -514,7 +511,7 @@ pub async fn fetch_v3_liquidity_logs_grouped(
 /// `main`'s `get_v4_liquidity_events` returns a `{pool_id: [events]}` dict —
 /// this decode is the building block for that grouping.
 #[must_use]
-pub fn decode_v4_liquidity_log_with_pool(log: &Log) -> Option<(String, LiquidityUpdateEvent)> {
+pub fn decode_v4_liquidity_log_with_pool(log: &Log) -> Option<(String, LiquidityDelta)> {
     let (_, pool_id, event) = decode_v4_liquidity_log_with_identity(log)?;
     Some((pool_id.to_string(), event))
 }
@@ -522,9 +519,7 @@ pub fn decode_v4_liquidity_log_with_pool(log: &Log) -> Option<(String, Liquidity
 /// Decode one V4 `ModifyLiquidity` log while preserving the full pool identity:
 /// the emitting `PoolManager` plus the indexed `PoolId`.
 #[must_use]
-pub fn decode_v4_liquidity_log_with_identity(
-    log: &Log,
-) -> Option<(Address, B256, LiquidityUpdateEvent)> {
+pub fn decode_v4_liquidity_log_with_identity(log: &Log) -> Option<(Address, B256, LiquidityDelta)> {
     let event = decode_v4_modify_liquidity_log(log)?;
     if event.liquidity_delta.is_zero() {
         return None;
@@ -534,30 +529,27 @@ pub fn decode_v4_liquidity_log_with_identity(
     Some((
         log.address(),
         B256::from(event.pool_id),
-        LiquidityUpdateEvent {
-            block_number,
-            log_index,
-            tick_lower: event.tick_lower,
-            tick_upper: event.tick_upper,
-            liquidity_delta: event.liquidity_delta,
-        },
+        LiquidityDelta::range(
+            ChainPosition::at_log(block_number, log_index),
+            event.tick_lower,
+            event.tick_upper,
+            event.liquidity_delta,
+        ),
     ))
 }
 
 /// Group decoded V4 liquidity logs by their full `(PoolManager, PoolId)`
 /// identity and order every group by `(block, log_index)`.
 #[must_use]
-pub fn group_v4_liquidity_logs(
-    logs: &[Log],
-) -> HashMap<(Address, B256), Vec<LiquidityUpdateEvent>> {
-    let mut grouped: HashMap<(Address, B256), Vec<LiquidityUpdateEvent>> = HashMap::new();
+pub fn group_v4_liquidity_logs(logs: &[Log]) -> HashMap<(Address, B256), Vec<LiquidityDelta>> {
+    let mut grouped: HashMap<(Address, B256), Vec<LiquidityDelta>> = HashMap::new();
     for log in logs {
         if let Some((manager, pool_id, event)) = decode_v4_liquidity_log_with_identity(log) {
             grouped.entry((manager, pool_id)).or_default().push(event);
         }
     }
     for events in grouped.values_mut() {
-        events.sort_by_key(|event| (event.block_number, event.log_index));
+        events.sort_by_key(|event| (event.position.block(), event.position.log_index()));
     }
     grouped
 }
@@ -583,7 +575,7 @@ pub async fn fetch_v4_liquidity_logs_grouped(
     from_block: u64,
     to_block: u64,
     pool_manager_address: Option<Address>,
-) -> ProviderResult<HashMap<String, Vec<LiquidityUpdateEvent>>> {
+) -> ProviderResult<HashMap<String, Vec<LiquidityDelta>>> {
     let modify_liquidity_topic =
         degenbot_decoders::v4_modify_liquidity_decoder::V4_MODIFY_LIQUIDITY_TOPIC;
     let logs = fetch_logs_with_topics(
@@ -661,7 +653,7 @@ pub trait LiquidityLogSource: Send + Sync {
         pool_address: Address,
         from_block: u64,
         to_block: u64,
-    ) -> Result<Vec<LiquidityUpdateEvent>, String>;
+    ) -> Result<Vec<LiquidityDelta>, String>;
 
     /// Fetch one `(PoolManager, PoolId)`'s decoded `ModifyLiquidity` events.
     ///
@@ -674,7 +666,7 @@ pub trait LiquidityLogSource: Send + Sync {
         pool_id: B256,
         from_block: u64,
         to_block: u64,
-    ) -> Result<Vec<LiquidityUpdateEvent>, String>;
+    ) -> Result<Vec<LiquidityDelta>, String>;
 }
 
 /// The [`LogFetcher`]-backed [`LiquidityLogSource`].
@@ -704,7 +696,7 @@ impl LiquidityLogSource for AlloyLiquidityLogSource {
         pool_address: Address,
         from_block: u64,
         to_block: u64,
-    ) -> Result<Vec<LiquidityUpdateEvent>, String> {
+    ) -> Result<Vec<LiquidityDelta>, String> {
         let fetcher = Arc::clone(&self.fetcher);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.runtime.spawn(async move {
@@ -724,7 +716,7 @@ impl LiquidityLogSource for AlloyLiquidityLogSource {
         pool_id: B256,
         from_block: u64,
         to_block: u64,
-    ) -> Result<Vec<LiquidityUpdateEvent>, String> {
+    ) -> Result<Vec<LiquidityDelta>, String> {
         let fetcher = Arc::clone(&self.fetcher);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         self.runtime.spawn(async move {
@@ -765,7 +757,7 @@ mod tests {
 
     /// Build a minimal `alloy::rpc::types::Log` with the given emitter,
     /// topics, data, block number + log index (the liquidity decoders need
-    /// `block_number`/`log_index` to materialize a `LiquidityUpdateEvent`).
+    /// `block_number`/`log_index` to materialize a `LiquidityDelta`).
     fn make_log(
         address: Address,
         topics: Vec<B256>,
@@ -1223,8 +1215,8 @@ mod tests {
             7,
         );
         let event = decode_v3_liquidity_log(&log).unwrap();
-        assert_eq!(event.block_number, 1234);
-        assert_eq!(event.log_index, 7);
+        assert_eq!(event.position.block(), 1234);
+        assert_eq!(event.position.log_index(), Some(7));
         assert_eq!(event.tick_lower, tick_lower);
         assert_eq!(event.tick_upper, tick_upper);
         assert_eq!(event.liquidity_delta, I256::try_from(amount).unwrap());
@@ -1365,8 +1357,8 @@ mod tests {
             3,
         );
         let event = decode_v4_liquidity_log(&log).unwrap();
-        assert_eq!(event.block_number, 99);
-        assert_eq!(event.log_index, 3);
+        assert_eq!(event.position.block(), 99);
+        assert_eq!(event.position.log_index(), Some(3));
         assert_eq!(event.tick_lower, tick_lower);
         assert_eq!(event.tick_upper, tick_upper);
         assert_eq!(event.liquidity_delta, delta);
@@ -1464,16 +1456,15 @@ mod tests {
             make_mint(0, 4), // zero → skipped
             make_mint(200, 5),
         ];
-        let events: Vec<LiquidityUpdateEvent> =
-            logs.iter().filter_map(decode_v3_liquidity_log).collect();
+        let events: Vec<LiquidityDelta> = logs.iter().filter_map(decode_v3_liquidity_log).collect();
         assert_eq!(events.len(), 3);
         assert_eq!(events[0].liquidity_delta, I256::try_from(100).unwrap());
         assert_eq!(events[1].liquidity_delta, -I256::try_from(50).unwrap());
         assert_eq!(events[2].liquidity_delta, I256::try_from(200).unwrap());
         // Block ordering preserved (the apply guard requires in-order delivery).
-        assert_eq!(events[0].block_number, 1);
-        assert_eq!(events[1].block_number, 3);
-        assert_eq!(events[2].block_number, 5);
+        assert_eq!(events[0].position.block(), 1);
+        assert_eq!(events[1].position.block(), 3);
+        assert_eq!(events[2].position.block(), 5);
     }
 
     // ── u256 sanity (silence unused-import in case the build trims it) ───
@@ -1522,11 +1513,15 @@ mod tests {
         assert_eq!(
             a_events
                 .iter()
-                .map(|event| (event.block_number, event.log_index, event.liquidity_delta))
+                .map(|event| (
+                    event.position.block(),
+                    event.position.log_index(),
+                    event.liquidity_delta
+                ))
                 .collect::<Vec<_>>(),
             vec![
-                (11, 2, I256::try_from(10_i64).unwrap()),
-                (12, 4, -I256::try_from(20_i64).unwrap()),
+                (11, Some(2), I256::try_from(10_i64).unwrap()),
+                (12, Some(4), -I256::try_from(20_i64).unwrap()),
             ]
         );
         assert_eq!(grouped[&(manager_b, pool_a)].len(), 1);
@@ -1566,7 +1561,7 @@ mod tests {
         );
         let (addr, event) = decode_v3_liquidity_log_with_pool(&log).unwrap();
         assert_eq!(addr, pool, "pool address preserved (the emitter)");
-        assert_eq!(event.block_number, 1234);
+        assert_eq!(event.position.block(), 1234);
         assert_eq!(event.tick_lower, tick_lower);
         assert_eq!(event.tick_upper, tick_upper);
         assert!(event.liquidity_delta.is_positive());

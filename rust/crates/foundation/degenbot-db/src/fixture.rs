@@ -55,15 +55,14 @@ use crate::aave::AaveGhoAsset;
 use crate::aave_lifecycle::{seed_market_activation_on_conn, AaveActivationSeed};
 use crate::connection::DegenbotDb;
 use crate::error::DbError;
-use crate::liquidity_updater::{
-    BlockLog, ComputedLiquidityUpdate, LiquidityUpdateEvent, PoolUpdateState,
-};
+use crate::liquidity_updater::{BlockLog, ComputedLiquidityUpdate, PoolUpdateState};
 use crate::migrate::SchemaState;
 use crate::schema::ScaledTokenPosition;
 use crate::write::{
     AaveGhoDiscountHolderRow, AaveMarketPurgeCount, AaveStkAaveHolderRow,
     AaveVerificationPositionRow,
 };
+use crate::LiquidityDelta;
 
 /// A fixture/test lane's database handle: the production read handle plus the
 /// raw connection a fixture composes its own transactions over.
@@ -464,7 +463,7 @@ impl FixtureDb {
         conn: &Connection,
         chain_id: i64,
         pool_address: &str,
-        events: &[LiquidityUpdateEvent],
+        events: &[LiquidityDelta],
     ) -> Result<Option<ComputedLiquidityUpdate>, DbError> {
         DegenbotDb::compute_v3_liquidity_update_on_conn(conn, chain_id, pool_address, events)
     }
@@ -479,7 +478,7 @@ impl FixtureDb {
         conn: &Connection,
         pool_hash: &str,
         pool_manager_chain: i64,
-        events: &[LiquidityUpdateEvent],
+        events: &[LiquidityDelta],
     ) -> Result<Option<ComputedLiquidityUpdate>, DbError> {
         DegenbotDb::compute_v4_liquidity_update_on_conn(conn, pool_hash, pool_manager_chain, events)
     }

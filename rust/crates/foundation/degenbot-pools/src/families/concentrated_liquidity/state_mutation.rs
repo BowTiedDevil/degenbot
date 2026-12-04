@@ -28,6 +28,9 @@
 //! nonce nor invalidates the tick-range cache.
 
 use alloy::primitives::{I256, U256};
+use degenbot_math::concentrated_liquidity::liquidity_map::{
+    ChainPosition, LiquidityDelta, LiquidityMap,
+};
 use hashbrown::HashMap;
 
 use super::state_journal::JournalHost;
@@ -258,12 +261,14 @@ pub(crate) fn apply_liquidity_update<H: StateMutationHost>(
         journaled_priors.push((tick_idx, tick_before(prior.as_ref())));
     }
 
-    crate::state::tick_bitmap::apply_liquidity_to_tick_range(
+    LiquidityMap::apply_movement(
         host.tick_data_mut(),
-        tick_lower,
-        tick_upper,
-        liquidity_delta,
-        block_number,
+        &LiquidityDelta::range_i128(
+            ChainPosition::at_block(block_number),
+            tick_lower,
+            tick_upper,
+            liquidity_delta,
+        ),
     );
 
     // A liquidity event ALWAYS mutates the tick map (advance the liquidity

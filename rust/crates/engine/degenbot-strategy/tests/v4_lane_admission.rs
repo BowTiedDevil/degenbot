@@ -16,7 +16,7 @@
 
 mod common;
 
-use alloy::primitives::{address, aliases::U112, Address, B256, I256, U256};
+use alloy::primitives::{address, aliases::U112, Address, B256, U256};
 
 use degenbot_core::fee::V2FeePair;
 use degenbot_db::fixture::FixtureDb;
@@ -49,7 +49,7 @@ impl degenbot_substrate::pool_ingress::LiquidityLogSource for NoBackfill {
         _pool: alloy::primitives::Address,
         _from: u64,
         _to: u64,
-    ) -> Result<Vec<degenbot_db::LiquidityUpdateEvent>, String> {
+    ) -> Result<Vec<degenbot_db::LiquidityDelta>, String> {
         Err("this fixture wires no backfill transport".into())
     }
 
@@ -59,7 +59,7 @@ impl degenbot_substrate::pool_ingress::LiquidityLogSource for NoBackfill {
         _pool_id: alloy::primitives::B256,
         _from: u64,
         _to: u64,
-    ) -> Result<Vec<degenbot_db::LiquidityUpdateEvent>, String> {
+    ) -> Result<Vec<degenbot_db::LiquidityDelta>, String> {
         Err("this fixture wires no backfill transport".into())
     }
 }
@@ -159,7 +159,7 @@ fn runtime_fixture_with(
     ticks.insert(
         -120,
         ApplyLiquidityAtTick {
-            liquidity_net: I256::try_from(-4_000_i64).unwrap(),
+            liquidity_net: -4_000_i128,
             liquidity_gross: alloy::primitives::U128::from(8_000_u64),
             block: 0,
         },
@@ -167,7 +167,7 @@ fn runtime_fixture_with(
     ticks.insert(
         120,
         ApplyLiquidityAtTick {
-            liquidity_net: I256::try_from(5_000_i64).unwrap(),
+            liquidity_net: 5_000_i128,
             liquidity_gross: alloy::primitives::U128::from(10_000_u64),
             block: 0,
         },

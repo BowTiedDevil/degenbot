@@ -338,66 +338,13 @@ pub use families::liquidity_event_buffer::LiquidityEventBuffer;
 #[cfg(feature = "capture-fixtures")]
 pub use solve::fixtures::read_fixture;
 
-/// Liquidity data at an initialized tick.
+/// Liquidity data at an initialized tick — the one tick-row representation,
+/// shared with the liquidity map that owns every writer of it.
 ///
-/// One tick's liquidity delta + block stamp. Used by
-/// the V3/V4 pool-state structs and by [`tick_fetch::FetchedTickWord`]. Pulled
-/// into this crate ahead of the full state-struct move
-/// because the `TickWordSource` seam returns `HashMap<i32, TickInfo>`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TickInfo {
-    /// The total liquidity that references this tick.
-    pub liquidity_gross: alloy::primitives::U128,
-    /// The liquidity delta for ticks entered from left to right.
-    /// Positive for lower ticks, negative for upper ticks. Stored at the
-    /// on-chain width (`ticks(tick).liquidityNet` is `int128`) — the
-    /// int128 narrowing from the previous `alloy::primitives::I256`.
-    pub liquidity_net: i128,
-    /// The block at which this tick was last mutated/confirmed — the event
-    /// block, the registration seed block, or the bulk-sync block. Mirrors the
-    /// Python ``LiquidityAtTick.block`` field; preserved through the FFI
-    /// round-trip (``update_tick_data`` writes it, ``tick_data_snapshot``
-    /// reads it). ``0`` is a legal stamp (a chain can launch at genesis), never
-    /// a sentinel. The simulation math does NOT read this — it's diagnostic
-    /// metadata + the snapshot round-trip's per-tick block contract.
-    pub block: u64,
-}
-
-impl TickInfo {
-    /// The `liquidity_net` value as a plain `i128`. The field is stored at
-    /// the on-chain width (int128 narrowing), so this is now the identity
-    /// projection; kept as the read seam for all consumers that used to
-    /// route through the low-16-byte extraction of the old `I256` field.
-    ///
-    /// The trap this seam historically guarded (the path-13827 1-wei
-    /// over-prediction incident, the 25641093 divergence fixture) is
-    /// structurally retired: there is no wider representation left to
-    /// mis-project.
-    #[must_use]
-    pub fn liquidity_net_i128(&self) -> i128 {
-        self.liquidity_net
-    }
-}
-
-#[cfg(test)]
-mod tick_info_tests {
-    use super::TickInfo;
-    use alloy::primitives::U128;
-
-    fn tick_info(net: i128) -> TickInfo {
-        TickInfo {
-            liquidity_gross: U128::from(7u128),
-            liquidity_net: net,
-            block: 0,
-        }
-    }
-
-    /// The stored field IS the on-chain int128 width; the legacy
-    /// low-16-byte projection of the old I256 field is now the identity.
-    #[test]
-    fn liquidity_net_i128_is_identity() {
-        for net in [i128::MIN, -1, 0, 1, -5_000, 5_000, i128::MAX] {
-            assert_eq!(tick_info(net).liquidity_net_i128(), net);
-        }
-    }
-}
+/// One tick's liquidity delta + block stamp, used by the V3/V4 pool-state
+/// structs and by [`tick_fetch::FetchedTickWord`]. The fields carry the same
+/// meaning they carry in the map: `liquidity_gross` is the total referencing
+/// this tick, `liquidity_net` the on-chain `int128` delta for ticks entered
+/// left to right, and `block` the block the row was last mutated at (`0` is a
+/// legal stamp, never a sentinel).
+pub use degenbot_math::concentrated_liquidity::liquidity_mapping::LiquidityAtTick as TickInfo;

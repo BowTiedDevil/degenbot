@@ -125,7 +125,7 @@ use crate::sync::registry::{
 };
 use crate::sync::stopping::FinalizedWatermark;
 use crate::sync::tx;
-use crate::{LiquidityDelta, LiquidityUpdateEvent, PoolUpdateState};
+use crate::{LiquidityDelta, LiquidityWriteSet, PoolUpdateState};
 #[cfg(any(test, feature = "writer"))]
 use crate::{V2PoolRowInput, V3PoolRowInput, V4PoolRowInput};
 
@@ -1053,8 +1053,8 @@ impl PoolChunkApply<'_> {
         &self,
         chain_id: i64,
         pool_address: &str,
-        events: &[LiquidityUpdateEvent],
-    ) -> Result<Option<LiquidityDelta>, DbError> {
+        events: &[LiquidityDelta],
+    ) -> Result<Option<LiquidityWriteSet>, DbError> {
         DegenbotDb::compute_v3_liquidity_delta_on_conn(
             self.transaction,
             chain_id,
@@ -1072,8 +1072,8 @@ impl PoolChunkApply<'_> {
         &self,
         pool_hash: &str,
         pool_manager_chain: i64,
-        events: &[LiquidityUpdateEvent],
-    ) -> Result<Option<LiquidityDelta>, DbError> {
+        events: &[LiquidityDelta],
+    ) -> Result<Option<LiquidityWriteSet>, DbError> {
         DegenbotDb::compute_v4_liquidity_delta_on_conn(
             self.transaction,
             pool_hash,
@@ -1088,7 +1088,7 @@ impl PoolChunkApply<'_> {
     ///
     /// [`DbError::Sqlite`] when a position row or the pool's stamp cannot be
     /// written.
-    pub fn persist_v3_liquidity_delta(&self, delta: &LiquidityDelta) -> Result<(), DbError> {
+    pub fn persist_v3_liquidity_delta(&self, delta: &LiquidityWriteSet) -> Result<(), DbError> {
         DegenbotDb::persist_v3_liquidity_delta_on_conn(self.transaction, delta)
     }
 
@@ -1098,7 +1098,7 @@ impl PoolChunkApply<'_> {
     ///
     /// [`DbError::Sqlite`] when a position row or the pool's stamp cannot be
     /// written.
-    pub fn persist_v4_liquidity_delta(&self, delta: &LiquidityDelta) -> Result<(), DbError> {
+    pub fn persist_v4_liquidity_delta(&self, delta: &LiquidityWriteSet) -> Result<(), DbError> {
         DegenbotDb::persist_v4_liquidity_delta_on_conn(self.transaction, delta)
     }
 }

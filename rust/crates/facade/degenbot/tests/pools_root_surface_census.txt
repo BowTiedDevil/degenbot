@@ -5,7 +5,7 @@
 #
 # The pin is review-required: `architecture_gates.rs::pools_root_surface_is_pinned`
 # fails when a module is added, removed, or re-homed without a review of this
-# file, and the root `pub` name count (1111) is asserted so untracked surface
+# file, and the root `pub` name count (1108) is asserted so untracked surface
 # growth fails loudly. The tick-word merge policy (the `sim::tick_fetch`
 # capability's `policy` half) is the review that moved 966 -> 1012: every new
 # door name has a named consumer outside the capability crate (substrate, bot,
@@ -170,6 +170,15 @@
 # remains doc-hidden capture-fixture lab support; solver-lab uses it to parse
 # the temporary budget JSON before rename, with validation failure preserving
 # the previous artifact. No capture-fixture shadow rule or solve API changes.
+#
+# The 1111 -> 1108 review is the liquidity map's door (OAATZ7): the live writer
+# now routes through `degenbot-math`'s `LiquidityMap::apply_movement`, so the
+# pools-local tick-range kernel leaves the crate — `update_tick_liquidity`,
+# `apply_liquidity_to_tick_range`, and the `TickInfo::liquidity_net_i128`
+# projection retire with it. `TickInfo` itself becomes a re-export of the map's
+# one tick row (`LiquidityAtTick`), which the gate counts as one name either
+# way, so the surface shrinks by exactly the three retired names. No new pool
+# capability or door is exported.
 #
 # Regenerate: rg -n '^pub mod' rust/crates/foundation/degenbot-pools/src/lib.rs
 # plus the name count from `count_pub_items` in the gate.
