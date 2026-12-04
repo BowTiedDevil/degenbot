@@ -16,6 +16,7 @@ import json
 import pytest
 
 from degenbot.builders.erc20_builder import Erc20Builder
+from degenbot.checksum_cache import get_checksum_address
 from degenbot.exceptions import DegenbotValueError
 from degenbot.registry import TokenRegistry
 from tests.helpers.seam import AlloyProvider as RustAlloyProvider
@@ -47,7 +48,8 @@ def test_build_many_resolves_each_token_in_order() -> None:
 
     t_a, t_b = erc20.build_many([TOKEN_A, TOKEN_B], chain_id=1, silent=True)
 
-    assert t_a.address == t_a.address  # built, in input order
+    assert t_a.address == get_checksum_address(TOKEN_A)
+    assert t_b.address == get_checksum_address(TOKEN_B)
     assert (t_a.symbol, t_b.symbol) == ("UNKNOWN", "UNKNOWN")
     assert (t_a.decimals, t_b.decimals) == (18, 18)
     # Registration is per token and complete before the call returns.

@@ -128,7 +128,7 @@ In this repo:
 - `tests/uniswap/v4/…::test_first_200_pools` / `…_with_snapshot`
 
 These tests catch arbitrary exceptions and re-raise them as `AssertionError`
-with a "Reproduce with `test_single_pool @ <addr>`" hint — that is a discovery
+with a "Reproduce: add `<addr>` to the `test_single_pool` pool_address list" hint — that is a discovery
 contract, not a fixed-truth assertion. They must stay on a live fork (mark them
 `slow` + the chain marker and exclude from CI via `-m`).
 

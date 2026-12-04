@@ -86,7 +86,7 @@ def _test_calculations(lp: CurveStableswapPool, provider: AlloyProvider):
             except Exception:
                 print(
                     f"Failure simulating swap (in-pool) at block {state_block} for {lp.address}. "
-                    f"Reproduce with test_single_pool @ {lp.address}",
+                    f"Reproduce by adding {lp.address} to the test_single_pool pool_address list",
                 )
                 raise
 
@@ -119,7 +119,7 @@ def _test_calculations(lp: CurveStableswapPool, provider: AlloyProvider):
                 f"Swap mismatch at block {state_block} for {lp.address}: "
                 f"{amount} {token_in} for {token_out} — "
                 f"got {calc_amount}, expected {contract_amount}. "
-                f"Reproduce with test_single_pool @ {lp.address}"
+                f"Reproduce by adding {lp.address} to the test_single_pool pool_address list"
             )
 
     if lp.base_pool is not None:
@@ -159,7 +159,7 @@ def _test_calculations(lp: CurveStableswapPool, provider: AlloyProvider):
                     f"Metapool swap mismatch at block {state_block} for {lp.address}: "
                     f"{amount} {token_in} for {token_out} — "
                     f"got {calc_amount}, expected {contract_amount}. "
-                    f"Reproduce with test_single_pool @ {lp.address}"
+                    f"Reproduce by adding {lp.address} to the test_single_pool pool_address list"
                 )
 
 
@@ -237,18 +237,14 @@ def test_bot_update_curve_pool(fork_mainnet_archive: AnvilFork):
 
 
 @pytest.mark.online_rpc
-@pytest.mark.parametrize(
-    "fork_mainnet_archive",
-    [None],  # Provide block number here if testing against a specific block
-    indirect=True,
-)
-def test_single_pool(
-    fork_mainnet_archive: AnvilFork,
-):
-    pool_address = ""
-    if not pool_address:
-        return
+@pytest.mark.parametrize("pool_address", [TRIPOOL_ADDRESS])
+@pytest.mark.parametrize("fork_mainnet_archive", [SWEEP_FORK_BLOCK], indirect=True)
+def test_single_pool(fork_mainnet_archive: AnvilFork, pool_address: str):
+    """One pool's swap math against the live contract — the sweeps' reproduction surface.
 
+    A sweep failure names a pool and block; replay it alone by adding that address
+    here and its block to this test's ``fork_mainnet_archive`` parametrize.
+    """
     lp = _build_pool(fork_mainnet_archive, pool_address)
     _test_calculations(lp=lp, provider=fork_mainnet_archive.provider)
 
@@ -281,9 +277,8 @@ def test_factory_stableswap_pools(fork_mainnet_archive: AnvilFork):
             msg = (
                 f"{type(e).__name__}: {e} — "
                 f"pool {i}/{pool_count} @ {pool_address}, block {block_number}. "
-                f'Reproduce: set pool_address="{pool_address}" in test_single_pool '
-                f"with @pytest.mark.parametrize('fork_mainnet_archive', [{block_number}], "
-                f"indirect=True)"
+                f"Reproduce: add {pool_address} to the test_single_pool pool_address list "
+                f"and [{block_number}] to its fork_mainnet_archive parametrize"
             )
             print(msg)
             raise AssertionError(msg) from e
@@ -315,9 +310,8 @@ def test_base_registry_pools(fork_mainnet_archive: AnvilFork):
             msg = (
                 f"{type(e).__name__}: {e} — "
                 f"registry pool {i}/{pool_count} @ {pool_address}, block {block_number}. "
-                f'Reproduce: set pool_address="{pool_address}" in test_single_pool '
-                f"with @pytest.mark.parametrize('fork_mainnet_archive', [{block_number}], "
-                f"indirect=True)"
+                f"Reproduce: add {pool_address} to the test_single_pool pool_address list "
+                f"and [{block_number}] to its fork_mainnet_archive parametrize"
             )
             print(msg)
             raise AssertionError(msg) from e
@@ -328,9 +322,8 @@ def test_base_registry_pools(fork_mainnet_archive: AnvilFork):
             msg = (
                 f"{type(e).__name__}: {e} — "
                 f"registry pool {i}/{pool_count} @ {pool_address}, block {block_number}. "
-                f'Reproduce: set pool_address="{pool_address}" in test_single_pool '
-                f"with @pytest.mark.parametrize('fork_mainnet_archive', [{block_number}], "
-                f"indirect=True)"
+                f"Reproduce: add {pool_address} to the test_single_pool pool_address list "
+                f"and [{block_number}] to its fork_mainnet_archive parametrize"
             )
             print(msg)
             raise AssertionError(msg) from e
