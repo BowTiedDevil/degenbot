@@ -21,131 +21,29 @@ use alloy::primitives::{U256, U512};
 /// `Uint<2048, 32>`.
 pub type U2048 = alloy::primitives::Uint<2048, 32>;
 
-/// Integer square root of a U512 value.
-///
-/// Uses Newton's method with an initial approximation from the bit length.
-/// Converges in `O(log(bit_width))` iterations.
+/// Floor square root of a `U512` value, defined for every input.
 #[must_use]
 pub fn isqrt_u512(n: U512) -> U512 {
-    if n.is_zero() {
-        return U512::ZERO;
-    }
-
-    let bit_len = n.bit_len();
-    if bit_len == 1 {
-        return U512::from(1u64);
-    }
-
-    // Initial guess: 2^((bit_len+1)/2). This is >= ceil(sqrt(n)).
-    // Starting above the root and iterating downward ensures correct convergence.
-    let half_bits = (bit_len + 1).div_ceil(2);
-    let mut x = U512::from(1u64) << half_bits;
-
-    // Newton's method: x_{k+1} = (x_k + n / x_k) / 2
-    // Since we start above the root, x_{k+1} <= x_k always.
-    // We converge when x_{k+1} >= x_k (interleaving) or x_{k+1} == x_k.
-    loop {
-        let q = n / x;
-        let next = (x + q) >> 1;
-        if next >= x {
-            // Converged — x is the floor sqrt, or next is.
-            // Since x >= sqrt(n), check if x is correct.
-            break;
-        }
-        x = next;
-    }
-
-    // Post-condition: x is the floor sqrt of n.
-    // Verify: x^2 <= n < (x+1)^2
-    // Due to integer division, x might be off by 1.
-    // If x^2 > n, decrement.
-    while x * x > n {
-        x -= U512::from(1u64);
-    }
-    // If (x+1)^2 <= n, increment.
-    while (x + U512::from(1u64)) * (x + U512::from(1u64)) <= n {
-        x += U512::from(1u64);
-    }
-
-    x
+    n.root(2)
 }
 
-/// Integer square root of a U2048 value.
+/// Floor square root of a `U2048` value, defined for every input.
 ///
 /// The composed determinant `A·D − B·C` — a product of two 1024-bit
 /// magnitudes, widened from the fast-path coefficients — reaches up to ~2046
 /// bits for deep paths whose coefficients still fit 1024 bits, which overflows
-/// `U1024`. Newton's method, same shape as [`isqrt_u512`].
-///
-/// Returns the floor of √n. Panics are impossible: `U2048` is wide enough that
-/// no input from a valid 1024-bit-coefficient determinant overflows.
+/// `U1024`.
 #[must_use]
 pub fn isqrt_u2048(n: U2048) -> U2048 {
-    if n.is_zero() {
-        return U2048::ZERO;
-    }
-
-    let bit_len = n.bit_len();
-    if bit_len == 1 {
-        return U2048::from(1u64);
-    }
-
     // The walk's anchor argmax calls this per piece, and real 1-3-hop
     // determinants are far narrower than U2048 (each hop multiplies ~140-bit
-    // per-hop determinants). Narrow the Newton iteration to the smallest limb
-    // count: mathematically the same floor-√ algorithm on the same value, so
-    // the result is provably identical at a fraction of the wide-division
-    // cost.
-    if bit_len <= 256 {
-        let narrow = u2048_to_u256_lossy(n);
-        return u512_to_u2048(isqrt_u512(u512_from_u256(narrow)));
-    }
-    if bit_len <= 512 {
+    // per-hop determinants). A narrow value roots at U512 for the same
+    // width-invariant floor root at a fraction of the wide-division cost; only
+    // a value that does not fit U512 roots here.
+    if n.bit_len() <= 512 {
         return u512_to_u2048(isqrt_u512(u2048_to_u512(n)));
     }
-
-    let half_bits = (bit_len + 1).div_ceil(2);
-    let mut x = U2048::from(1u64) << half_bits;
-
-    loop {
-        let q = n / x;
-        let next = (x + q) >> 1;
-        if next >= x {
-            break;
-        }
-        x = next;
-    }
-
-    // The correction walks square their probe, and near the domain ceiling the
-    // exact square lands past `U2048` (for `n` just under `2^2048` the probe
-    // stands at `2^1024`, whose square is `2^2048`). A wrapped product compares
-    // as tiny and the upward walk never terminates; an overflowing square is by
-    // definition `> n`, so checked squares decide both walks.
-    while x.checked_mul(x).is_none_or(|sq| sq > n) {
-        x -= U2048::from(1u64);
-    }
-    while x
-        .checked_add(U2048::from(1u64))
-        .and_then(|next| next.checked_mul(next))
-        .is_some_and(|sq| sq <= n)
-    {
-        x += U2048::from(1u64);
-    }
-
-    x
-}
-
-fn u2048_to_u256_lossy(n: U2048) -> U256 {
-    let limbs = n.into_limbs();
-    debug_assert!(limbs[4..].iter().all(|&l| l == 0));
-    U256::from_limbs([limbs[0], limbs[1], limbs[2], limbs[3]])
-}
-
-fn u512_from_u256(v: U256) -> U512 {
-    let limbs = v.into_limbs();
-    let mut wide = [0u64; 8];
-    wide[..4].copy_from_slice(&limbs);
-    U512::from_limbs(wide)
+    n.root(2)
 }
 
 /// Narrow a `U2048` to a `U512`.
@@ -330,6 +228,115 @@ mod tests {
 }
 
 #[cfg(test)]
+mod parity {
+    use super::*;
+
+    fn u512_cases() -> Vec<U512> {
+        let one = U512::from(1u64);
+        let max_root = U512::from(U256::MAX);
+        let roots = [
+            U512::ZERO,
+            one,
+            U512::from(2u64),
+            U512::from(10u64),
+            one << 128,
+            one << 255,
+            (one << 255) + U512::from(12_345u64),
+            max_root - one,
+            max_root,
+        ];
+        let mut cases = vec![
+            U512::MAX,
+            U512::MAX - one,
+            (one << 511) - one,
+            one << 510,
+            one << 511,
+            (one << 511) + one,
+            (one << 256) - one,
+            one << 256,
+            (one << 256) + one,
+            U512::from(U256::MAX),
+        ];
+        for r in roots {
+            let square = r * r;
+            cases.push(square);
+            if !square.is_zero() {
+                cases.push(square - one);
+            }
+            if let Some(above) = square.checked_add(one) {
+                cases.push(above);
+            }
+        }
+        cases
+    }
+
+    fn u2048_cases() -> Vec<U2048> {
+        let one = U2048::from(1u64);
+        let ceil_root = (one << 1024) - one;
+        let roots = [
+            U2048::ZERO,
+            one,
+            U2048::from(2u64),
+            U2048::from(10u64),
+            one << 127,
+            (one << 127) + one,
+            one << 128,
+            (one << 128) + one,
+            one << 255,
+            (one << 255) + one,
+            one << 256,
+            (one << 256) + one,
+            one << 1023,
+            ceil_root,
+        ];
+        let mut cases = vec![
+            U2048::MAX,
+            U2048::MAX - one,
+            one << 1024,
+            (one << 1024) + one,
+            (one << 512) - one,
+            one << 512,
+            (one << 512) + one,
+            (one << 257) - one,
+            one << 257,
+            (one << 256) - one,
+            one << 256,
+            (one << 256) + one,
+            (one << 1023) - one,
+        ];
+        for r in roots {
+            let square = r * r;
+            cases.push(square);
+            if !square.is_zero() {
+                cases.push(square - one);
+            }
+            if let Some(above) = square.checked_add(one) {
+                cases.push(above);
+            }
+        }
+        cases
+    }
+
+    #[test]
+    fn isqrt_u512_parity_with_uint_root() {
+        for n in u512_cases() {
+            assert_eq!(isqrt_u512(n), n.root(2), "isqrt_u512 disagrees for {n:#x}");
+        }
+    }
+
+    #[test]
+    fn isqrt_u2048_parity_with_uint_root() {
+        for n in u2048_cases() {
+            assert_eq!(
+                isqrt_u2048(n),
+                n.root(2),
+                "isqrt_u2048 disagrees for {n:#x}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod proptests {
     use super::*;
     use proptest::prelude::*;
@@ -341,6 +348,18 @@ mod proptests {
     }
 
     proptest! {
+        #[test]
+        fn isqrt_u512_matches_uint_root(limbs in proptest::array::uniform8(any::<u64>())) {
+            let n = U512::from_limbs(limbs);
+            prop_assert_eq!(isqrt_u512(n), n.root(2), "isqrt_u512({:#x})", n);
+        }
+
+        #[test]
+        fn isqrt_u2048_matches_uint_root(limbs in proptest::array::uniform32(any::<u64>())) {
+            let n = U2048::from_limbs(limbs);
+            prop_assert_eq!(isqrt_u2048(n), n.root(2), "isqrt_u2048({:#x})", n);
+        }
+
         /// isqrt(n)^2 <= n < (isqrt(n)+1)^2 for all n
         #[test]
         fn isqrt_is_floor_sqrt(n in arb_u256()) {

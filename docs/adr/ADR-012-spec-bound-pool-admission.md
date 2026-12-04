@@ -186,13 +186,18 @@ The changes:
      narrowed back to `U256` via `u512_to_u256_internal`. This is the
      canonical "matrix recurrence" shape — extended precision for a
      *composition*, not a single swap.
-  2. **Integer square root** (`isqrt_u512` in `mobius_int_exact.rs`).
+  2. **Integer square root** (`isqrt_u512` in
+     `rust/crates/foundation/degenbot-math/src/bigint.rs`).
      The closed-form optimum `x* = (√(K·M) − M) / N` needs an integer
      square root. `U256` exposes no `isqrt`; `U512` does, and the
      `K·M` product is already `U512`-wide (see #1). `isqrt_u512` is the
-     exact floor `isqrt` (Newton iteration, `EVM`-parity floor). This is
-     the canonical "isqrt" shape — `U512` is needed because the 
-     sqrt input is the `U512` matrix coefficient, not because a single
+     exact floor `isqrt` (`ruint::Uint::root(2)`, `EVM`-parity floor), and
+     `isqrt_u2048` narrows to that `U512` root whenever the value fits
+     `U512` — the Möbius callers in
+     `degenbot-pools/src/solve/mobius_int_anchor.rs` and
+     `mobius_shifted_piece.rs` compose their discriminants at `U2048`
+     first. This is the canonical "isqrt" shape — `U512` is needed because
+     the sqrt input is the `U512` matrix coefficient, not because a single
      swap overflowed.
   3. **V3/V4 concentrated-liquidity swap math** (`mobius_v3_int.rs`).
      The CL swap step multiplies `uint128` liquidity by `uint160`
