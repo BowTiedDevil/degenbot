@@ -21,12 +21,14 @@
 use std::time::Instant;
 
 use crate::discovery::{BatchedPathFinder, BuiltGraph, DiscoveryParams};
-use crate::pipeline::{admitted_hops, node_indices, resolve_path};
-use crate::policy::PathPolicy;
+use crate::pipeline::{
+    admitted_hops, node_indices, policy_verdict, refusal_detail, PolicyGateError,
+};
 use crate::progress::{progress_line, ProgressCadence};
 use alloy::primitives::Address;
 use degenbot::bot::bot_core::{PipelineReport, RegistrationOutcome, RegistrationUnitOutcome};
 use degenbot::bot::crawl::RegistrationAdmission;
+use degenbot::bot::crawl::{CrawlPathPolicy, PathPolicyVerdict};
 use degenbot::bot_core::ConstructionRoute;
 use degenbot::db::discovery_read::DiscoveryPoolRow;
 use degenbot::db::snapshot::TickMapDb;
@@ -43,7 +45,7 @@ pub async fn run_live(
     admission: &RegistrationAdmission,
     built: &BuiltGraph,
     params: &DiscoveryParams,
-    policy: &PathPolicy,
+    policy: &CrawlPathPolicy,
     input_token_lower: &str,
     weth_lower: &str,
     db: Option<&dyn TickMapDb>,
@@ -62,54 +64,62 @@ pub async fn run_live(
             let mut stop = false;
             match node_indices(built, path) {
                 Ok(pool_indices) => {
-                    match resolve_path(built, &pool_indices, input_token_lower, weth_lower) {
-                        Ok((_zfos, hops)) => match policy.evaluate(&hops) {
-                            Err(rejection) => {
-                                report.policy_rejected += 1;
-                                let outcome = RegistrationUnitOutcome::Reject {
-                                    detail: Some(rejection.to_string()),
-                                };
-                                observe_folded(&outcome);
-                                report.absorb(&outcome);
-                            }
-                            Ok(()) => match admitted_hops(built, &pool_indices) {
-                                Ok(hops) => match admission.admit(seq, &hops, None, db).await {
-                                    Ok(receipt) => {
-                                        stop = crawl_stops_on(&receipt.outcome);
-                                        observe_folded(&receipt.outcome);
-                                        report.absorb(&receipt.outcome);
-                                    }
-                                    Err(abort) => {
-                                        // The core's loud contract: admission refuses
-                                        // to continue, so this adapter offers no next
-                                        // candidate. Counted as an engine rejection
-                                        // (never a skip) and named for the operator.
-                                        degenbot::op_warn!(
-                                            domain = path,
-                                            error = %abort,
-                                            "g3-live: registration admission aborted the crawl"
-                                        );
-                                        println!("[g3-live] admission aborted the crawl: {abort}");
-                                        stop = true;
-                                        let outcome = RegistrationUnitOutcome::Reject {
-                                            detail: Some(abort.to_string()),
-                                        };
-                                        observe_folded(&outcome);
-                                        report.absorb(&outcome);
-                                    }
-                                },
-                                Err(outcome) => {
+                    match policy_verdict(
+                        built,
+                        &pool_indices,
+                        policy,
+                        input_token_lower,
+                        weth_lower,
+                    ) {
+                        Ok(PathPolicyVerdict::Deny { refusal }) => {
+                            report.policy_rejected += 1;
+                            let outcome = RegistrationUnitOutcome::Reject {
+                                detail: Some(refusal_detail(&refusal)),
+                            };
+                            observe_folded(&outcome);
+                            report.absorb(&outcome);
+                        }
+                        Ok(PathPolicyVerdict::Admit) => match admitted_hops(built, &pool_indices) {
+                            Ok(hops) => match admission.admit(seq, &hops, None, db).await {
+                                Ok(receipt) => {
+                                    stop = crawl_stops_on(&receipt.outcome);
+                                    observe_folded(&receipt.outcome);
+                                    report.absorb(&receipt.outcome);
+                                }
+                                Err(abort) => {
+                                    // The core's loud contract: admission refuses
+                                    // to continue, so this adapter offers no next
+                                    // candidate. Counted as an engine rejection
+                                    // (never a skip) and named for the operator.
+                                    degenbot::op_warn!(
+                                        domain = path,
+                                        error = %abort,
+                                        "g3-live: registration admission aborted the crawl"
+                                    );
+                                    println!("[g3-live] admission aborted the crawl: {abort}");
+                                    stop = true;
+                                    let outcome = RegistrationUnitOutcome::Reject {
+                                        detail: Some(abort.to_string()),
+                                    };
                                     observe_folded(&outcome);
                                     report.absorb(&outcome);
                                 }
                             },
+                            Err(outcome) => {
+                                observe_folded(&outcome);
+                                report.absorb(&outcome);
+                            }
                         },
-                        Err(message) => {
+                        Err(PolicyGateError::Direction(message)) => {
                             report.direction_errors += 1;
                             *report
                                 .skip_reasons
                                 .entry(format!("direction-fatal:{message}"))
                                 .or_insert(0) += 1;
+                        }
+                        Err(PolicyGateError::Hop(outcome)) => {
+                            observe_folded(&outcome);
+                            report.absorb(&outcome);
                         }
                     }
                 }

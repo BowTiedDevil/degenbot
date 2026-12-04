@@ -7,10 +7,16 @@
 //! ([`RegistrationAdmission`](degenbot::bot::crawl::RegistrationAdmission)); this
 //! module contributes the two things an adapter owns — where candidates come
 //! from (the batched graph enumeration) and this driver's observation policy
-//! (the pre-registration [`PathPolicy`] gate and the progress cadence). It
-//! declares no admission rule of its own: the typed outcome vocabulary, the
-//! `PipelineReport` fold, the negative memos, the build flights, the verify
-//! claim table and its bounded retry are all the core's.
+//! (the pre-registration gate and the progress cadence). It declares no
+//! admission rule of its own: the typed outcome vocabulary, the `PipelineReport`
+//! fold, the negative memos, the build flights, the verify claim table and its
+//! bounded retry are all the core's.
+//!
+//! The pre-registration gate is the CORE's too. This module builds a
+//! `PathCompositionView` from the graph's own hop facts — the family the node
+//! carries, its duplicate-guard identity, its oriented token pair — and asks
+//! `CrawlPathPolicy` for the verdict; it states no hop bound, token rule,
+//! duplicate guard, or liquidity floor of its own.
 //!
 //! Two arms:
 //! - **offline-dry** ([`run_offline`]): enumeration + direction resolution +
@@ -32,20 +38,23 @@ use degenbot::pathfinding::{
 };
 
 use crate::discovery::{BatchedPathFinder, BuiltGraph, DiscoveryParams};
-use crate::policy::{HopView, PathPolicy};
 use degenbot::bot::bot_core::{
     OutcomeLabel, PipelineReport, RegistrationOutcome, RegistrationUnitOutcome,
 };
-use degenbot::bot::crawl::DiscoveredHop;
+use degenbot::bot::crawl::{
+    CrawlPathPolicy, DiscoveredHop, HopComposition, PathCompositionView, PathPolicyVerdict,
+    PolicyRefusal, PoolIdentityTag,
+};
+use degenbot::pools::RegisteredPoolFamily;
 
-/// One enumerated path resolved to its graph nodes and oriented hop views.
-pub struct ResolvedPath {
-    /// Indices into [`BuiltGraph::nodes`], in path order.
-    pub pool_indices: Vec<usize>,
-    /// The oriented hop views (the graph-side policy's input).
-    pub hops: Vec<HopView>,
-    /// The per-hop directions, parallel to `pool_indices`.
-    pub zfos: Vec<bool>,
+/// Why a path never reached the policy: the chain cannot close (the driver's
+/// loud direction refusal) or a hop carries no identity the graph can compose
+/// (the admission's own bounded skip).
+pub enum PolicyGateError {
+    /// The direction resolver's rendering.
+    Direction(String),
+    /// A hop the graph cannot describe.
+    Hop(RegistrationUnitOutcome),
 }
 
 /// Map one enumerated path onto graph nodes, refusing a pool the graph does not
@@ -106,7 +115,7 @@ pub fn resolve_path(
     pool_indices: &[usize],
     input_token_lower: &str,
     weth_lower: &str,
-) -> Result<(Vec<bool>, Vec<HopView>), String> {
+) -> Result<Vec<bool>, String> {
     let direction_hops: Vec<DirectionHop<'_>> = pool_indices
         .iter()
         .map(|idx| {
@@ -123,29 +132,114 @@ pub fn resolve_path(
     } else {
         DirectionToken::Erc20(input_token_lower)
     };
-    let zfos = core_resolve_directions(&direction_hops, &input, weth_lower)
+    Ok(core_resolve_directions(&direction_hops, &input, weth_lower)
         .map_err(|error| error.to_string())?
-        .zero_for_one;
+        .zero_for_one)
+}
 
-    let hops = pool_indices
-        .iter()
-        .zip(zfos.iter())
-        .map(|(idx, zfo)| {
-            let node = &built.nodes[*idx];
-            let (token_in, token_out) = if *zfo {
-                (node.token0.clone(), node.token1.clone())
-            } else {
-                (node.token1.clone(), node.token0.clone())
-            };
-            HopView {
-                pool_identity: node.identity.clone(),
-                pool_kind: node.kind,
-                token_in,
-                token_out,
+/// The registered family a graph node's kind names; `None` for a kind this
+/// driver's graph does not carry (the bounded `UnknownPoolType` skip).
+const fn family_of(kind: PoolKind) -> Option<RegisteredPoolFamily> {
+    match kind {
+        PoolKind::V2 => Some(RegisteredPoolFamily::V2),
+        PoolKind::V3 => Some(RegisteredPoolFamily::V3),
+        PoolKind::V4 => Some(RegisteredPoolFamily::V4),
+        _ => None,
+    }
+}
+
+/// Build the composition view one enumerated path presents to the core's
+/// policy: each hop's family, its duplicate-guard identity, its oriented token
+/// pair, and no liquidity reading (this driver names no floor proxy).
+///
+/// # Errors
+///
+/// The bounded `UnknownPoolType` skip when a hop carries no identity for its
+/// family — the same answer the admission gives a hashless V4 hop, so this gate
+/// never invents one.
+pub fn composition_view(
+    built: &BuiltGraph,
+    pool_indices: &[usize],
+    zfos: &[bool],
+) -> Result<PathCompositionView, RegistrationUnitOutcome> {
+    let mut hops = Vec::with_capacity(pool_indices.len());
+    for (&idx, &zero_for_one) in pool_indices.iter().zip(zfos) {
+        let node = &built.nodes[idx];
+        let family = family_of(node.kind).ok_or_else(unknown_pool)?;
+        let identity = if family == RegisteredPoolFamily::V4 {
+            PoolIdentityTag::V4(
+                node.pool_hash
+                    .as_deref()
+                    .and_then(|hash| hash.parse::<alloy::primitives::B256>().ok())
+                    .map(|hash| hash.0)
+                    .ok_or_else(unknown_pool)?,
+            )
+        } else {
+            PoolIdentityTag::Address(parse_address(node.address.as_deref())?)
+        };
+        let token0 = parse_address(Some(node.token0.as_str()))?;
+        let token1 = parse_address(Some(node.token1.as_str()))?;
+        let (token_in, token_out) = if zero_for_one {
+            (token0, token1)
+        } else {
+            (token1, token0)
+        };
+        hops.push(HopComposition {
+            pool_id: node.raw_id,
+            family,
+            identity,
+            zero_for_one,
+            token_in,
+            token_out,
+            liquidity: None,
+        });
+    }
+    Ok(PathCompositionView { hops })
+}
+
+/// The core policy's verdict for one enumerated path.
+///
+/// # Errors
+///
+/// [`PolicyGateError`]: the chain cannot close, or a hop carries no identity.
+pub fn policy_verdict(
+    built: &BuiltGraph,
+    pool_indices: &[usize],
+    policy: &CrawlPathPolicy,
+    input_token_lower: &str,
+    weth_lower: &str,
+) -> Result<PathPolicyVerdict, PolicyGateError> {
+    let zfos = resolve_path(built, pool_indices, input_token_lower, weth_lower)
+        .map_err(PolicyGateError::Direction)?;
+    let view = composition_view(built, pool_indices, &zfos).map_err(PolicyGateError::Hop)?;
+    Ok(policy.evaluate(&view))
+}
+
+/// The refusal's report rendering — this driver's own observation vocabulary,
+/// never a rule.
+#[must_use]
+pub fn refusal_detail(refusal: &PolicyRefusal) -> String {
+    match refusal {
+        PolicyRefusal::HopCountInsufficient { hops, min } => {
+            format!("path has {hops} hops, below the minimum of {min}")
+        }
+        PolicyRefusal::HopCountExceeded { hops, max } => {
+            format!("path has {hops} hops, exceeding the maximum of {max}")
+        }
+        PolicyRefusal::TokenDenylisted { token, .. } => format!("token {token} is not allowed"),
+        PolicyRefusal::DuplicatePool { pool } => match pool {
+            PoolIdentityTag::Address(address) => format!("path repeats pool {address}"),
+            PoolIdentityTag::V4(pool_id) => {
+                format!("path repeats pool v4:0x{}", alloy::hex::encode(pool_id))
             }
-        })
-        .collect();
-    Ok((zfos, hops))
+        },
+        PolicyRefusal::InsufficientLiquidity {
+            pool_id,
+            liquidity,
+            min,
+        } => format!("pool {pool_id} liquidity {liquidity} below the minimum of {min}"),
+        PolicyRefusal::Oracle { detail } => detail.clone(),
+    }
 }
 
 /// The admission's candidate hops for one resolved path — the family identity
@@ -200,7 +294,7 @@ fn parse_address(
 pub async fn run_offline(
     built: &BuiltGraph,
     params: &DiscoveryParams,
-    policy: &PathPolicy,
+    policy: &CrawlPathPolicy,
     input_token_lower: &str,
     weth_lower: &str,
 ) -> PipelineReport {
@@ -210,23 +304,28 @@ pub async fn run_offline(
         for path in &batch {
             match node_indices(built, path) {
                 Ok(pool_indices) => {
-                    match resolve_path(built, &pool_indices, input_token_lower, weth_lower) {
-                        Ok((_zfos, hops)) => match policy.evaluate(&hops) {
-                            Ok(()) => report.candidates += 1,
-                            Err(rejection) => {
-                                report.policy_rejected += 1;
-                                report.absorb(&RegistrationUnitOutcome::Reject {
-                                    detail: Some(rejection.to_string()),
-                                });
-                            }
-                        },
-                        Err(message) => {
+                    match policy_verdict(
+                        built,
+                        &pool_indices,
+                        policy,
+                        input_token_lower,
+                        weth_lower,
+                    ) {
+                        Ok(PathPolicyVerdict::Admit) => report.candidates += 1,
+                        Ok(PathPolicyVerdict::Deny { refusal }) => {
+                            report.policy_rejected += 1;
+                            report.absorb(&RegistrationUnitOutcome::Reject {
+                                detail: Some(refusal_detail(&refusal)),
+                            });
+                        }
+                        Err(PolicyGateError::Direction(message)) => {
                             report.direction_errors += 1;
                             *report
                                 .skip_reasons
                                 .entry(format!("direction-fatal:{message}"))
                                 .or_insert(0) += 1;
                         }
+                        Err(PolicyGateError::Hop(outcome)) => report.absorb(&outcome),
                     }
                 }
                 Err(outcome) => report.absorb(&outcome),
@@ -247,6 +346,7 @@ mod tests {
     use super::*;
     use crate::discovery::{build_graph, DiscoveryParams, V4_POOL_ID_OFFSET};
     use alloy::primitives::{address, Address};
+    use degenbot::bot::crawl::HopBounds;
     use degenbot::db::discovery_read::DiscoveryPoolRow;
     use std::path::Path;
 
@@ -360,10 +460,12 @@ mod tests {
             pool_type_per_depth: None,
             batch_size: 1000,
         };
-        let policy = PathPolicy {
-            min_hops: 2,
-            max_hops: 3,
-            ..PathPolicy::default()
+        let policy = CrawlPathPolicy {
+            hop_bounds: HopBounds {
+                min: 2,
+                max: Some(3),
+            },
+            ..CrawlPathPolicy::default()
         };
         let report = run_offline(
             &built,
@@ -458,9 +560,16 @@ mod tests {
 
         let indices = node_indices(&built, &path).expect("the path maps");
         assert_eq!(indices.len(), 2);
-        let (zfos, views) = resolve_path(&built, &indices, usdc, weth).expect("the cycle closes");
+        let zfos = resolve_path(&built, &indices, usdc, weth).expect("the cycle closes");
         assert_eq!(zfos, vec![true, false], "USDC → WETH → USDC");
-        assert_eq!(views.len(), 2);
+        let view = composition_view(&built, &indices, &zfos).expect("both hops compose");
+        assert_eq!(view.hops.len(), 2);
+        assert_eq!(view.hops[0].token_in, PIN_USDC);
+        assert_eq!(view.hops[1].token_in, PIN_WETH);
+        assert_eq!(
+            view.hops[0].identity,
+            PoolIdentityTag::Address(Address::from([0x51u8; 20]))
+        );
 
         let hops = admitted_hops(&built, &indices).expect("both hops carry an identity");
         assert_eq!(hops.len(), 2);
@@ -484,6 +593,44 @@ mod tests {
                 label: OutcomeLabel::Vocabulary(RegistrationOutcome::UnknownPoolType),
                 counts_as_skip: true,
                 ..
+            })
+        ));
+    }
+
+    /// The driver's gate is the CORE's policy over the view it composes: the
+    /// same graph path admits under one hop window and refuses under another,
+    /// naming the core's own rule — no example-side rule is consulted.
+    #[test]
+    fn the_gate_answers_the_cores_policy_over_the_composed_view() {
+        let built = pin_graph();
+        let path = pin_path(&built);
+        let indices = node_indices(&built, &path).expect("the path maps");
+        let usdc = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+        let weth = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+
+        let admits = CrawlPathPolicy {
+            hop_bounds: HopBounds {
+                min: 2,
+                max: Some(2),
+            },
+            ..CrawlPathPolicy::default()
+        };
+        assert_eq!(
+            policy_verdict(&built, &indices, &admits, usdc, weth).ok(),
+            Some(PathPolicyVerdict::Admit)
+        );
+
+        let refuses = CrawlPathPolicy {
+            hop_bounds: HopBounds {
+                min: 1,
+                max: Some(1),
+            },
+            ..CrawlPathPolicy::default()
+        };
+        assert!(matches!(
+            policy_verdict(&built, &indices, &refuses, usdc, weth),
+            Ok(PathPolicyVerdict::Deny {
+                refusal: PolicyRefusal::HopCountExceeded { hops: 2, max: 1 }
             })
         ));
     }

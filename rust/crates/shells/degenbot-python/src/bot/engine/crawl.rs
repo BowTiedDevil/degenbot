@@ -7,9 +7,9 @@
 //!
 //! - [`crawl_config_from_python`] turns the driver's resolved configuration —
 //!   route, cap, discovery scope, retry value — into the core's `CrawlConfig`,
-//!   and [`crawl_path_policy_from_python`] turns the strategy's policy into the
-//!   core's policy-as-data (`CrawlPathPolicy`). The adapter lives HERE, never in
-//!   the cores: the core crate carries no pyo3.
+//!   and the policy seam (`engine::path_policy`) turns the strategy's policy
+//!   into the core's policy-as-data (`CrawlPathPolicy`). The adapters live in
+//!   this crate, never in the cores: the core crate carries no pyo3.
 //! - [`PyBatchPolicyOracle`] is the bulk-verdict escape: a foreign predicate the
 //!   core cannot evaluate as data, consulted through the core's
 //!   `BatchPolicyOracle` trait. A policy expressible as data never crosses.
@@ -29,13 +29,13 @@ use crate::prelude::*;
 use pyo3::exceptions::{PyRuntimeError, PyStopAsyncIteration, PyValueError};
 use pyo3::types::{PyDict, PyList};
 
+use super::path_policy::crawl_path_policy_from_python;
 use degenbot_bot::arb_engine::{CrawlBoot, CrawlRefusal, EngineDriver};
 use degenbot_bot::bot_core::ConstructionRoute;
 use degenbot_bot::crawl::{
     BatchPolicyOracle, CrawlAbort, CrawlConfig, CrawlConfigError, CrawlController, CrawlPathPolicy,
-    CrawlReceipt, CrawlRequestError, DiscoveredHop, DiscoveredPath, DuplicatePoolPolicy, HopBounds,
-    LiquidityFloor, LiquidityProxy, OracleError, PathPolicyVerdict, PolicyCandidate, PolicyRefusal,
-    RunOutcome, SnapshotArm, TokenFilter, UnitStage,
+    CrawlReceipt, CrawlRequestError, DiscoveredHop, DiscoveredPath, OracleError, PathPolicyVerdict,
+    PolicyCandidate, PolicyRefusal, RunOutcome, SnapshotArm, UnitStage,
 };
 use degenbot_core::retry::RetryPolicy;
 use degenbot_db::snapshot::TickMapDb;
@@ -498,97 +498,6 @@ pub(crate) fn crawl_config_from_python(
     Ok((crawl, oracle))
 }
 
-/// The core's path-composition policy, from the strategy's policy as data.
-///
-/// The Python `PathPolicy` carries a caller-supplied `liquidity_of` callable;
-/// the core cannot hold a callable, so the driver names the proxy it resolved
-/// (`reserve_sum` / `active_liquidity`) and a floor with no named proxy is a
-/// configuration error rather than a silently disabled rule.
-///
-/// # Errors
-///
-/// `ValueError` naming the rule that cannot be translated (a malformed token
-/// address, an unknown proxy, a non-integer bound).
-pub(crate) fn crawl_path_policy_from_python(value: &Bound<'_, PyAny>) -> PyResult<CrawlPathPolicy> {
-    let policy = value
-        .cast::<PyDict>()
-        .map_err(|_| PyValueError::new_err("begin_crawl: `policy` must be a dict"))?;
-    let optional = |key: &str| -> PyResult<Option<Bound<'_, PyAny>>> {
-        Ok(policy.get_item(key)?.filter(|value| !value.is_none()))
-    };
-
-    let hop_bounds = HopBounds {
-        min: optional("min_hops")?
-            .map(|value| value.extract::<usize>())
-            .transpose()?
-            .unwrap_or(1),
-        max: optional("max_hops")?
-            .map(|value| value.extract::<usize>())
-            .transpose()?,
-    };
-    let deny = match optional("disallowed_tokens")? {
-        Some(value) => config_addresses(&value, "policy.disallowed_tokens")?
-            .into_iter()
-            .collect(),
-        None => std::collections::BTreeSet::new(),
-    };
-    let allow = match optional("allowed_tokens")? {
-        Some(value) => Some(
-            config_addresses(&value, "policy.allowed_tokens")?
-                .into_iter()
-                .collect(),
-        ),
-        None => None,
-    };
-    let duplicate_pools = if optional("reject_duplicate_pools")?
-        .map(|value| value.extract::<bool>())
-        .transpose()?
-        .unwrap_or(true)
-    {
-        DuplicatePoolPolicy::Reject
-    } else {
-        DuplicatePoolPolicy::Allow
-    };
-    let liquidity_floor = match optional("min_liquidity")? {
-        Some(value) => {
-            let min = value.extract::<u128>()?;
-            if min == 0 {
-                None
-            } else {
-                let proxy = match optional("liquidity_proxy")?
-                    .map(|proxy| proxy.extract::<String>())
-                    .transpose()?
-                    .as_deref()
-                {
-                    Some("reserve_sum") => LiquidityProxy::ReserveSum,
-                    Some("active_liquidity") => LiquidityProxy::ActiveLiquidity,
-                    Some(other) => {
-                        return Err(PyValueError::new_err(format!(
-                            "begin_crawl: policy.liquidity_proxy `{other}` is not a proxy the core evaluates (reserve_sum, active_liquidity)"
-                        )));
-                    }
-                    None => {
-                        return Err(PyValueError::new_err(
-                            "begin_crawl: policy.min_liquidity needs policy.liquidity_proxy (the callable `liquidity_of` cannot cross the seam)",
-                        ));
-                    }
-                };
-                Some(LiquidityFloor {
-                    min: alloy::primitives::U256::from(min),
-                    proxy,
-                })
-            }
-        }
-        None => None,
-    };
-    Ok(CrawlPathPolicy {
-        hop_bounds,
-        tokens: TokenFilter { deny, allow },
-        duplicate_pools,
-        liquidity_floor,
-    })
-}
-
 /// The bulk-verdict escape: a foreign Python policy the core cannot evaluate as
 /// data.
 ///
@@ -685,22 +594,42 @@ fn candidate_to_py(py: Python<'_>, candidate: &PolicyCandidate) -> PyResult<Py<P
 }
 
 /// Read a boundary/profit address list, each entry a `0x`-hex string.
-fn config_addresses(
+/// Parse a configured address list under a caller-named context — the one
+/// address parse every configuration surface shares, the policy dictionary's
+/// token sets included.
+pub(crate) fn config_addresses_in(
+    context: &str,
     value: &Bound<'_, PyAny>,
     field: &str,
 ) -> PyResult<Vec<alloy::primitives::Address>> {
     value
         .extract::<Vec<String>>()?
         .iter()
-        .map(|text| parse_config_address(field, text))
+        .map(|text| parse_address_in(context, field, text))
         .collect()
 }
 
 /// Parse one configured address, naming the field on failure.
 fn parse_config_address(field: &str, text: &str) -> PyResult<alloy::primitives::Address> {
+    parse_address_in("begin_crawl", field, text)
+}
+
+/// Parse one configured address under a caller-named context, naming the field
+/// on failure.
+///
+/// # Errors
+///
+/// `ValueError` when the text is not an address, or names a raw protocol
+/// native-asset sentinel: one protocol's wire spelling is never a token
+/// contract (ADR-097 D1), refused loudly rather than resolved.
+pub(crate) fn parse_address_in(
+    context: &str,
+    field: &str,
+    text: &str,
+) -> PyResult<alloy::primitives::Address> {
     let address = text.parse::<alloy::primitives::Address>().map_err(|err| {
         PyValueError::new_err(format!(
-            "begin_crawl: {field}: `{text}` is not an address: {err}"
+            "{context}: {field}: `{text}` is not an address: {err}"
         ))
     })?;
     // A raw protocol sentinel is one protocol's wire spelling, never a token
@@ -708,7 +637,7 @@ fn parse_config_address(field: &str, text: &str) -> PyResult<alloy::primitives::
     // (ADR-097 D1).
     if degenbot_db::is_protocol_native_sentinel(&address) {
         return Err(PyValueError::new_err(format!(
-            "begin_crawl: {field}: `{text}` is a protocol native-asset sentinel, not a \
+            "{context}: {field}: `{text}` is a protocol native-asset sentinel, not a \
 token contract address; name the native asset through NativeToken (Bot.get_native_token)"
         )));
     }
@@ -717,7 +646,7 @@ token contract address; name the native asset through NativeToken (Bot.get_nativ
 
 /// Read one boundary-token entry: the conceptual `NativeToken` (its Python
 /// companion or the FFI handle) or an ERC-20 address spelling. A raw
-/// protocol sentinel in the address arm is refused by [`parse_config_address`]
+/// protocol sentinel in the address arm is refused by [`parse_address_in`]
 /// (ADR-097 D1).
 fn config_boundary_token(item: &Bound<'_, PyAny>, field: &str) -> PyResult<TokenIdentity> {
     if item.extract::<PyRef<'_, PyNativeToken>>().is_ok() {

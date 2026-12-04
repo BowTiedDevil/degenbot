@@ -319,7 +319,7 @@ mod _ffi {
     #[pymodule_export]
     use crate::bot::engine::{
         session_phase_next, PyArbEngine, PyBuildFailureKind, PyCrawlReceiptStream, PyCrawlSession,
-        PyUnsupportedCapabilityKind,
+        PyPathCompositionView, PyUnsupportedCapabilityKind,
     };
 
     // The core Session-end ranking over the stable fact spellings: the Python

@@ -326,8 +326,9 @@ pub mod crawl {
         FlightTarget,
     };
     pub use crate::arb_engine::crawl::policy::{
-        BatchPolicyOracle, CrawlPathPolicy, DuplicatePoolPolicy, HopBounds, LiquidityFloor,
-        LiquidityProxy, OracleError, PathPolicyVerdict, PolicyCandidate, PolicyRefusal,
+        touched_tokens, BatchPolicyOracle, CrawlPathPolicy, DenyWhy, DuplicatePoolPolicy,
+        HopBounds, HopComposition, LiquidityFloor, LiquidityProxy, OracleError,
+        PathCompositionView, PathPolicyVerdict, PolicyCandidate, PolicyRefusal, PoolIdentityTag,
         TokenFilter,
     };
     pub use crate::arb_engine::crawl::profile::CrawlSummary;

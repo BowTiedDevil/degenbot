@@ -68,6 +68,43 @@ def _mutated(tmp_path: Path, source: Path, old: str, new: str) -> Path:
     return copy
 
 
+def _ledger_status_edit(number: int, replacement: str) -> tuple[str, str]:
+    """The `(old, new)` ledger-row lines that rewrite one row's STATUS cell.
+
+    The anchor is the row's own line — its number cell plus the status cell the
+    oracle pins — so a rewrite of that row's description or notes cannot strand
+    the probe, while a drifted status word still trips the check here instead of
+    a silently misaimed mutation.
+    """
+    rows = _oracle_rows()
+    keys = [key for key in rows if key.startswith(f"{number:02d}-")]
+    assert len(keys) == 1, f"the oracle states {len(keys)} rows numbered {number}"
+    expected = rows[keys[0]]
+
+    prefix = f"| {number} |"
+    lines = _DOC.read_text(encoding="utf-8").splitlines()
+    matches = [line for line in lines if line.startswith(prefix)]
+    assert len(matches) == 1, (
+        f"the mutation anchor is gone from {_DOC}: {len(matches)} lines start with {prefix!r}"
+    )
+    row = matches[0]
+    cells = row.split("|")
+    assert len(cells) >= 5, (
+        f"the mutation anchor is gone from {_DOC}: row {number} carries no status cell"
+    )
+    assert cells[3].strip() == expected, (
+        f"the mutation anchor is gone from {_DOC}: row {number} states "
+        f"{cells[3].strip()!r}, not {expected!r}"
+    )
+    status_cell = f"|{cells[3]}|"
+    assert row.count(status_cell) == 1, (
+        f"the mutation anchor is gone from {_DOC}: row {number} states no single "
+        f"{status_cell!r} cell"
+    )
+    assert expected != replacement, "the probe needs two distinct statuses"
+    return row, row.replace(status_cell, f"| {replacement} |", 1)
+
+
 def _without_line(tmp_path: Path, source: Path, prefix: str) -> Path:
     """Write `source` without its first line starting with `prefix`."""
     lines = source.read_text(encoding="utf-8").splitlines(keepends=True)
@@ -102,15 +139,9 @@ def test_the_committed_prose_agrees_with_the_committed_oracle() -> None:
 
 
 def test_a_doc_status_edit_fails_and_names_the_row(tmp_path: Path) -> None:
-    rows = _oracle_rows()
-    replacement = rows["11-discovery-db-enumeration"]
-    assert replacement != rows["13-path-policy"], "the probe needs two distinct statuses"
-    doc = _mutated(
-        tmp_path,
-        _DOC,
-        "| DRIVER-POLICY | example-implemented",
-        f"| {replacement} | example-implemented",
-    )
+    replacement = _oracle_rows()["11-discovery-db-enumeration"]
+    old, new = _ledger_status_edit(13, replacement)
+    doc = _mutated(tmp_path, _DOC, old, new)
 
     result = _run(doc=doc)
 

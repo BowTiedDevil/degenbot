@@ -17,6 +17,7 @@ mod crawl;
 mod errors;
 mod identity;
 mod path_info;
+mod path_policy;
 mod payload_path_info;
 mod register;
 mod result_channel;
@@ -29,6 +30,7 @@ pub(crate) use strategy::session_phase_next;
 
 pub use crawl::{PyCrawlReceiptStream, PyCrawlSession};
 pub use errors::*;
+pub use path_policy::PyPathCompositionView;
 
 use crate::prelude::*;
 use degenbot_substrate::state_lock::StateLock;

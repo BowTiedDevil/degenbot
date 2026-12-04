@@ -66,8 +66,8 @@ mod discovery;
 mod dispatch;
 mod live;
 mod operator_channel;
+mod permutation;
 mod pipeline;
-mod policy;
 mod progress;
 mod run_loop;
 mod session_watch;
@@ -75,8 +75,8 @@ mod submission;
 mod telemetry;
 
 use crate::discovery::{build_graph, DiscoveryParams, NATIVE_CURRENCY};
+use crate::permutation::parse_permutation_filter;
 use crate::pipeline::run_offline;
-use crate::policy::{parse_permutation_filter, PathPolicy};
 use degenbot::pathfinding::PoolKind;
 
 /// The settled arbitration chain for this driver (Ethereum mainnet),
@@ -392,7 +392,7 @@ fn print_parity_ledger(snapshot_seed_block: Option<u64>) {
         ("10-pool-construction", "REACHABLE", "probe_pool_type + build_v2/v3/v4/... (umbrella)"),
         ("11-discovery-db-enumeration", "REACHABLE", "degenbot::db::DegenbotDb::read_pool_chain + PoolChainReadSession::discovery_rows (degenbot-db::read_session; unobserved chain scope) + tests/discovery_read_parity.rs"),
         ("12-path-discovery-batching", "REACHABLE", "discovery.rs: graph build over G2 rows + batched lazy OwnedPathFinder (batch_size<=1 per-path; one cooperative async hop per batch)"),
-        ("13-path-policy", "DRIVER-POLICY", "policy.rs (hop bounds 2/3, allow/deny, duplicate-pool, permutation); discovery admits every token as an intermediate hop"),
+        ("13-path-policy", "DRIVER-POLICY", "the RULE SET is the core's CrawlPathPolicy over the PathCompositionView pipeline.rs composes from the graph's hop facts (hop bounds 2/3); permutation.rs is the remaining driver-only input (the per-depth family filter); discovery admits every token as an intermediate hop"),
         ("14-in-process-sim", "REACHABLE", "simulate_in_process_with_db + SimulateContext"),
         ("15-dispatch-selection", "REACHABLE", "degenbot::batch_executor::BatchExecutor stage-1 assembly: typed AssemblyVerdict pre-sim policy (empty-hops / resolve-miss / payload-served / suppression / thin-margin / divergent-pool / fee-on-transfer); the batch-local payload-served set (derived per BatchWork from the payload rows) and the cross-block suppression registry (ExecutorConfig.suppression) stay DISTINCT policy inputs; dispatch.rs keeps only the seam extraction (raw_row/payload_row/batch_work)"),
         ("16-sim-fanout-submitter", "REACHABLE", "degenbot::batch_executor::SessionConsumer over BatchExecutor over degenbot::submission::SimSubmitPipeline: the consumer reads the session's ordered stream (the Block arm is the clock, the Batch arm the work), enqueues BatchWork (caps as plain counts) and drains the typed BatchOutcome record stream; bounded sim fan-out + single ordered FIFO submit lane + fail-loud raise_if_failed; consume.rs drains the records for display only"),
@@ -666,13 +666,16 @@ fn run() -> Result<(), String> {
         batch_size,
     };
 
-    // 5. Driver policy (row 13): hop bounds pinned to the discovery floor/cap,
-    //    duplicate-pool guard on. Discovery admits every token as an
-    //    intermediate hop, mirroring the Python driver's discovery sweep.
-    let policy = PathPolicy {
-        min_hops: 2,
-        max_hops: 3,
-        ..PathPolicy::default()
+    // 5. The pre-registration gate is the core's policy: hop bounds pinned to
+    //    the discovery floor/cap, duplicate-pool guard on. Discovery admits
+    //    every token as an intermediate hop, mirroring the Python driver's
+    //    discovery sweep.
+    let policy = degenbot::bot::crawl::CrawlPathPolicy {
+        hop_bounds: degenbot::bot::crawl::HopBounds {
+            min: 2,
+            max: Some(3),
+        },
+        ..degenbot::bot::crawl::CrawlPathPolicy::default()
     };
     let retry_policy = cfg.verification_retry_policy;
     // 6. Offline-dry run: enumeration → directions → policy → candidate counts.

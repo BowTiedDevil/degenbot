@@ -45,7 +45,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 use crate::discovery::{build_graph, BatchedPathFinder, BuiltGraph, DiscoveryParams, PoolNode};
-use crate::policy::PathPolicy;
+use degenbot::bot::crawl::{CrawlPathPolicy, PathPolicyVerdict};
 
 /// Default per-request read timeout (mirrors `OperatorServer`'s
 /// `request_timeout` default).
@@ -162,7 +162,7 @@ pub trait PathOps: Send + Sync {
 pub struct PipelinePathOps {
     graph: BuiltGraph,
     params: DiscoveryParams,
-    policy: PathPolicy,
+    policy: CrawlPathPolicy,
     input_token: String,
     weth: String,
 }
@@ -174,7 +174,7 @@ impl PipelinePathOps {
         rows: &[DiscoveryPoolRow],
         requested_kinds: &[PoolKind],
         params: &DiscoveryParams,
-        policy: PathPolicy,
+        policy: CrawlPathPolicy,
         input_token: String,
         weth: String,
     ) -> Self {
@@ -188,13 +188,18 @@ impl PipelinePathOps {
     }
 
     /// Prepare one graph path: the adapter's mapping, the direction resolution,
-    /// and the graph-side policy gate.
+    /// and the core's policy verdict over the composition view.
     fn prepare(&self, path: &[(u64, PoolKind)]) -> Option<()> {
         let indices = crate::pipeline::node_indices(&self.graph, path).ok()?;
-        let (_zfos, hops) =
-            crate::pipeline::resolve_path(&self.graph, &indices, &self.input_token, &self.weth)
-                .ok()?;
-        self.policy.evaluate(&hops).ok()
+        crate::pipeline::policy_verdict(
+            &self.graph,
+            &indices,
+            &self.policy,
+            &self.input_token,
+            &self.weth,
+        )
+        .is_ok_and(|verdict| verdict == PathPolicyVerdict::Admit)
+        .then_some(())
     }
 }
 

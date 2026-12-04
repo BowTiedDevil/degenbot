@@ -3356,6 +3356,52 @@ class PathBatchIterator:
         """
 
 @final
+class PathCompositionView:
+    """
+    A path composition as a driver supplies it, evaluated by the core.
+
+    Build one from hop facts and ask it twice: the touched tokens a path exposes
+    and the policy verdict over them. Both answers are the core's
+    (`CrawlPathPolicy`, `touched_tokens`), so a driver never evaluates a
+    composition rule itself.
+    """
+    def evaluate(self, /, policy: Any) -> dict | None:
+        """
+        Evaluate the policy over this view.
+
+        Returns None when the path passes every enabled rule, or the core's
+        refusal rendered as a dict keyed by `kind` (`hop-count-insufficient`,
+        `hop-count-exceeded`, `token-denylisted`, `duplicate-pool`,
+        `insufficient-liquidity`) with that rule's own payload.
+
+        # Errors
+
+        `ValueError` when the policy dictionary cannot be parsed.
+        """
+    @staticmethod
+    def from_hops(hops: Any) -> PathCompositionView:
+        """
+        Build the view from hop facts, in hop order.
+
+        Each hop is a dict naming its registered pool id, its registration
+        family tag, its duplicate-guard identity (`address` for the
+        address-keyed families, `v4_pool_id` for a V4 pool), its
+        `zero_for_one` orientation with the pool's `token0`/`token1` wire
+        spellings, and its `liquidity` reading (or None).
+
+        # Errors
+
+        `ValueError` naming the first fact a hop is missing or spells outside
+        the vocabulary the core admits.
+        """
+    def touched_tokens(self, /) -> list[str]:
+        """
+        The ordered, de-duplicated tokens this path touches — the core's
+        `touched_tokens`: the input token, then each hop's output, first
+        occurrence winning.
+        """
+
+@final
 class PathGraph:
     """
     One typed `build_path_graph` result: the filtered flat edge list, the
@@ -5363,6 +5409,7 @@ __all__ = [
     "HypotheticalConfig",
     "NativeToken",
     "PathBatchIterator",
+    "PathCompositionView",
     "PathGraph",
     "PathIterator",
     "PathRegistryFullError",

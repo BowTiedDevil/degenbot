@@ -1,11 +1,11 @@
 """Arbitrage path construction + solver integration.
 
-The Rust-backed ``ArbitrageEngine`` pyclass and the
-``solve_balancer_weighted_basket`` pyfunction are re-exported here (bridged
-from ``_ffi``) so consumers import ``from degenbot.arbitrage import
-ArbitrageEngine`` / ``solve_balancer_weighted_basket`` rather than reaching
-into ``_ffi`` (ADR-013: the Pydantic barrier — ``_ffi`` only in
-``__init__.py``).
+The Rust-backed symbols this domain owns — the ``ArbitrageEngine`` pyclass,
+the ``PathCompositionView`` a path candidate is evaluated through, the
+session-phase/end folds, and the ``solve_balancer_weighted_basket`` pyfunction
+— are re-exported here (bridged from ``_ffi``) so consumers import them from
+this domain package rather than reaching into ``_ffi`` (ADR-013: the Pydantic
+barrier — ``_ffi`` only in ``__init__.py``).
 
 The engine-facing orchestrator (:mod:`.engine_registry`) and path policies
 (:mod:`.policy`) are intentionally NOT re-exported here: they import concrete
@@ -18,6 +18,7 @@ directly from their submodules:
 
 from degenbot._ffi import (
     ArbitrageEngine,
+    PathCompositionView,
     RegistrationLifecycle,
     RetryPolicy,
     session_end_rank,
@@ -27,6 +28,7 @@ from degenbot._ffi import (
 
 __all__ = (
     "ArbitrageEngine",
+    "PathCompositionView",
     "RegistrationLifecycle",
     "RetryPolicy",
     "session_end_rank",

@@ -5,13 +5,17 @@ A :class:`~degenbot.arbitrage.EngineRegistry` can refuse an
 *policy* — token denylist/allowlist, hop-count min/max, min-liquidity gate,
 duplicate-pool guard. This is the distinct, policy-layer concern; the Rust
 core's pool *admission* floor (hooked/dynamic-fee V4 refusal, surfaced as
-``HookedPoolRejectedError`` / ``DynamicFeePoolRejectedError``) stays in the
+``HookedPoolRejectedError` / ``DynamicFeePoolRejectedError``) stays in the
 Rust core (ADR-005 standalone-core constraint).
 
-Rejections surface as the typed :class:`~degenbot.exceptions.PathRejectedError`
-family (subclassing :class:`~degenbot.exceptions.ArbitrageError`, NOT
-``ValueError``) so callers classify by type — the same typed-exception
-pattern used for pool admission + verification.
+The rule set is the CORE's (`CrawlPathPolicy` over a
+`PathCompositionView`): this module adapts a driver's `(pool, zero_for_one)`
+sequence into the view's hop facts, drives the core through the FFI, and
+renders the core's typed refusal as a member of the
+:class:`~degenbot.exceptions.PathRejectedError` family (subclassing
+:class:`~degenbot.exceptions.ArbitrageError`, NOT ``ValueError``) so callers
+classify by type — the same typed-exception pattern used for pool admission +
+verification.
 
 The predicate is a pluggable protocol: callers inject a
 :class:`PathPolicy` (or any structural implementation of
@@ -24,6 +28,7 @@ import dataclasses
 import sys
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+from degenbot.arbitrage import PathCompositionView
 from degenbot.builders.erc20_builder import NATIVE_SENTINEL_ADDRESSES
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.erc20 import Erc20Token
@@ -84,22 +89,6 @@ class NoOpPathPredicate:
         # Intentionally empty: the default predicate enforces no policy.
 
 
-def _pool_identity(pool: ArbPathPool) -> str:
-    """Return the stable identity key for duplicate detection.
-
-    V2/V3 pools: checksummed ``address``. V4 pools: ``pool_id`` hex (the V4
-    address is the shared ``PoolManager`` — not unique per pool). Mirrors the
-    example's ``build_paths`` ``pool_sig`` logic.
-
-    Returns:
-        The pool's identity key (checksummed address or V4 pool_id hex).
-
-    """
-    if isinstance(pool, UniswapV4Pool):
-        return to_0x_hex(pool.pool_id)
-    return get_checksum_address(pool.address)
-
-
 def _policy_address(token: ChecksummedAddress | str) -> ChecksummedAddress:
     """Return the checksummed token address a policy entry names.
 
@@ -123,32 +112,79 @@ def _policy_address(token: ChecksummedAddress | str) -> ChecksummedAddress:
     return address
 
 
-def _hop_token_pair(pool: ArbPathPool, zfo: bool) -> tuple[str, str]:  # ruff:ignore[boolean-type-hint-positional-argument]
-    """Return the ``(token_in, token_out)`` wire addresses a hop swaps between.
+def _hop_wire_tokens(pool: ArbPathPool) -> tuple[str, str]:
+    """Return the ``(token0, token1)`` wire addresses a hop's pool holds.
 
-    ``zfo=True`` → token0→token1; ``zfo=False`` → token1→token0. Each leg
-    carries the wire spelling its pool's protocol gives it — the same key
-    space the core's ``touched_tokens`` (``policy.rs``) reads off the hop
-    facts. A V4 pair's key already carries its currencies (a native leg is
-    that protocol's ``address(0)`` currency there); a raw sentinel never
-    NAMES the native asset in a policy input (ADR-097 D1), and
-    :func:`_policy_address` refuses one there.
+    Each leg carries the wire spelling its pool's protocol gives it — the key
+    space the core's ``touched_tokens`` reads off the view's hop facts. A V4
+    pair's key already carries its currencies (a native leg is that protocol's
+    ``address(0)`` currency there); a raw sentinel never NAMES the native
+    asset in a policy input (ADR-097 D1), and :func:`_policy_address` refuses
+    one there.
 
     Returns:
-        The ``(token_in, token_out)`` wire addresses for this hop.
+        The pool's ``(token0, token1)`` wire addresses, in on-chain order.
 
     """
     if isinstance(pool, UniswapV4Pool):
-        currency0, currency1 = pool.pool_key.currency0, pool.pool_key.currency1
-        return (currency0, currency1) if zfo else (currency1, currency0)
-    token_in = pool.token0 if zfo else pool.token1
-    token_out = pool.token1 if zfo else pool.token0
-    # A V2/V3/Aerodrome pair holds only ERC-20 contracts — the native asset
-    # gets a wire spelling only from a protocol that carries one (the V4
-    # currencies above) (ADR-097 D3).
-    assert isinstance(token_in, Erc20Token)
-    assert isinstance(token_out, Erc20Token)
-    return token_in.address, token_out.address
+        return pool.pool_key.currency0, pool.pool_key.currency1
+    # A V2/V3 pair holds only ERC-20 contracts — the native asset gets a wire
+    # spelling only from a protocol that carries one (the V4 currencies above)
+    # (ADR-097 D3).
+    assert isinstance(pool.token0, Erc20Token)
+    assert isinstance(pool.token1, Erc20Token)
+    return pool.token0.address, pool.token1.address
+
+
+def _hop_facts(
+    pool: ArbPathPool,
+    zfo: bool,  # ruff:ignore[boolean-type-hint-positional-argument]
+    liquidity_of: Callable[[ArbPathPool], int] | None,
+) -> dict[str, object]:
+    """Return one hop's composition facts, the core view's input.
+
+    The family tag, the pool id, and the duplicate-guard identity all come from
+    the pool's own registered identity, so this adapter never derives a family
+    or an id of its own.
+
+    Returns:
+        The hop's facts, keyed as ``PathCompositionView.from_hops`` reads
+        them.
+
+    """
+    token0, token1 = _hop_wire_tokens(pool)
+    facts: dict[str, object] = {
+        "pool_id": pool.engine_pool_id,
+        "family": pool.engine_family,
+        "zero_for_one": zfo,
+        "token0": token0,
+        "token1": token1,
+        "liquidity": None if liquidity_of is None else liquidity_of(pool),
+    }
+    if isinstance(pool, UniswapV4Pool):
+        # A V4 pool's identity is its own pool id: one ``PoolManager`` hosts
+        # many pools, so its address is not unique per pool.
+        facts["address"] = None
+        facts["v4_pool_id"] = to_0x_hex(pool.pool_id)
+    else:
+        facts["address"] = get_checksum_address(pool.address)
+        facts["v4_pool_id"] = None
+    return facts
+
+
+def _composition_view(
+    pools_and_zfos: Sequence[tuple[ArbPathPool, bool]],
+    liquidity_of: Callable[[ArbPathPool], int] | None = None,
+) -> PathCompositionView:
+    """Return the core composition view of a path candidate.
+
+    Returns:
+        The view the core evaluates and reads touched tokens from.
+
+    """
+    return PathCompositionView.from_hops([
+        _hop_facts(pool, zfo, liquidity_of) for pool, zfo in pools_and_zfos
+    ])
 
 
 def touched_tokens(pools_and_zfos: Sequence[tuple[ArbPathPool, bool]]) -> list[str]:
@@ -157,36 +193,77 @@ def touched_tokens(pools_and_zfos: Sequence[tuple[ArbPathPool, bool]]) -> list[s
     Captures the input token (first hop's ``token_in``) + every hop's
     ``token_out`` (which includes all intermediate connecting tokens and the
     final profit token). Order: input first, then each hop's output in path
-    order; duplicates removed preserving first occurrence. The addresses are
-    the hops' wire spellings (:func:`_hop_token_pair`) — the same key space
-    the core's ``touched_tokens`` (``policy.rs``) reads.
+    order; duplicates removed preserving first occurrence. The core answers the
+    fold (``touched_tokens`` in ``policy.rs``) and this wrapper renders each
+    wire spelling as a checksummed address.
 
     Returns:
         The ordered, de-duplicated list of touched token addresses (input +
         intermediates + profit token).
 
     """
-    touched: list[str] = []
-    seen: set[str] = set()
-    for idx, (pool, zfo) in enumerate(pools_and_zfos):
-        token_in, token_out = _hop_token_pair(pool, zfo)
-        # The first hop's token_in is the path's input token.
-        if idx == 0 and token_in not in seen:
-            seen.add(token_in)
-            touched.append(token_in)
-        if token_out not in seen:
-            seen.add(token_out)
-            touched.append(token_out)
-    return touched
+    return [
+        get_checksum_address(token) for token in _composition_view(pools_and_zfos).touched_tokens()
+    ]
+
+
+def _raise_refusal(refusal: dict[str, object]) -> None:
+    """Raise the typed rejection the core's refusal names.
+
+    The verdict is the core's, so the refusal's ``kind`` picks the
+    ``PathRejectedError`` subtype that renders it — never a message a caller
+    would have to parse.
+
+    Raises:
+        HopCountInsufficientError: The path is below the core's minimum hops.
+        HopCountExceededError: The path exceeds the core's maximum hops.
+        TokenDenylistedError: A touched token is denylisted, or absent from a
+            configured allowlist.
+        DuplicatePoolError: The path repeats a pool identity.
+        InsufficientLiquidityError: A hop's liquidity reading is below the
+            floor.
+        DegenbotValueError: The core answered a refusal this driver does not
+            know.
+
+    """
+    kind = refusal["kind"]
+    if kind == "hop-count-insufficient":
+        raise HopCountInsufficientError(
+            hop_count=int(str(refusal["hops"])),
+            min_hops=int(str(refusal["min"])),
+        )
+    if kind == "hop-count-exceeded":
+        raise HopCountExceededError(
+            hop_count=int(str(refusal["hops"])),
+            max_hops=int(str(refusal["max"])),
+        )
+    if kind == "token-denylisted":
+        raise TokenDenylistedError(token=get_checksum_address(str(refusal["token"])))
+    if kind == "duplicate-pool":
+        address = refusal.get("address")
+        identity = (
+            get_checksum_address(str(address))
+            if address is not None
+            else str(refusal["v4_pool_id"])
+        )
+        raise DuplicatePoolError(pool=identity)
+    if kind == "insufficient-liquidity":
+        raise InsufficientLiquidityError(
+            liquidity=int(str(refusal["liquidity"])),
+            min_liquidity=int(str(refusal["min"])),
+        )
+    msg = f"The core answered a path verdict this driver does not know: {refusal!r}"
+    raise DegenbotValueError(message=msg)
 
 
 @dataclasses.dataclass(frozen=True)
 class PathPolicy:
     """Composable path-composition policy implementing the predicate protocol.
 
-    Every rule is opt-in via its fields; the defaults accept any path. Rules
-    evaluate in a fixed order so the *first* violation raises (deterministic
-    for callers' classification):
+    Every rule is opt-in via its fields; the defaults accept any path. The
+    rules are the CORE's (``CrawlPathPolicy`` over the view this module
+    adapts), evaluated in the core's fixed order so the *first* violation raises
+    (deterministic for callers' classification):
 
     1. hop-count bounds (min then max)
     2. token denylist / allowlist
@@ -201,7 +278,8 @@ class PathPolicy:
     The library deliberately does NOT encode pool-type-specific liquidity
     math (V2 reserves vs. V3/V4 ``liquidity``/``sqrt_price_x96``). Supply a
     ``liquidity_of`` callable that returns the liquidity proxy for a pool, or
-    leave it ``None`` to skip the gate.
+    leave it ``None`` to skip the gate; the callable's answer crosses as each
+    hop's liquidity reading.
     """
 
     disallowed_tokens: frozenset[str] = frozenset()
@@ -215,62 +293,34 @@ class PathPolicy:
     def evaluate(self, pools_and_zfos: Sequence[tuple[ArbPathPool, bool]]) -> None:
         """Evaluate all enabled rules; raise on the first violation.
 
-        Raises:
-            HopCountInsufficientError: If the hop count is below ``min_hops``.
-            HopCountExceededError: If the hop count exceeds ``max_hops``.
-            TokenDenylistedError: If a touched token is denylisted, or (when an
-                allowlist is set) absent from the allowlist.
-            DuplicatePoolError: If the same pool appears more than once and
-                ``reject_duplicate_pools`` is set.
-            InsufficientLiquidityError: If a pool's ``liquidity_of`` proxy is
-                below ``min_liquidity`` (only when ``liquidity_of`` is set).
+        The core evaluates the view and names the first rule it refuses, so a
+        violation surfaces as that rule's ``PathRejectedError` subtype: hop
+        count (``HopCountInsufficientError`` / ``HopCountExceededError``), the
+        token filter (``TokenDenylistedError`` for a denylisted token or one
+        absent from an allowlist), the duplicate-pool guard
+        (``DuplicatePoolError``), or the liquidity floor
+        (``InsufficientLiquidityError``).
+        """
+        refusal = _composition_view(pools_and_zfos, self.liquidity_of).evaluate(self._policy_data())
+        if refusal is not None:
+            _raise_refusal(refusal)
+
+    def _policy_data(self) -> dict[str, object]:
+        """Return the policy as the data dict the core's parse reads.
+
+        Returns:
+            The policy's rules, its token sets normalized by checksum.
 
         """
-        hop_count = len(pools_and_zfos)
-
-        # 1. Hop-count bounds.
-        if hop_count < self.min_hops:
-            raise HopCountInsufficientError(
-                hop_count=hop_count,
-                min_hops=self.min_hops,
-            )
-        if hop_count > self.max_hops:
-            raise HopCountExceededError(
-                hop_count=hop_count,
-                max_hops=self.max_hops,
-            )
-
-        # Normalize denylist/allowlist to checksummed addresses once.
-        disallowed = frozenset(_policy_address(t) for t in self.disallowed_tokens)
-        allowed = (
-            None
-            if self.allowed_tokens is None
-            else frozenset(_policy_address(t) for t in self.allowed_tokens)
-        )
-
-        # 2. Token denylist / allowlist (input + intermediates + profit).
-        if disallowed or allowed is not None:
-            for token in touched_tokens(pools_and_zfos):
-                if disallowed and token in disallowed:
-                    raise TokenDenylistedError(token=token)
-                if allowed is not None and token not in allowed:
-                    raise TokenDenylistedError(token=token)
-
-        # 3. Duplicate-pool guard.
-        if self.reject_duplicate_pools:
-            seen_pools: set[str] = set()
-            for pool, _zfo in pools_and_zfos:
-                identity = _pool_identity(pool)
-                if identity in seen_pools:
-                    raise DuplicatePoolError(pool=identity)
-                seen_pools.add(identity)
-
-        # 4. Min-liquidity gate (caller-supplied extractor only).
-        if self.liquidity_of is not None and self.min_liquidity > 0:
-            for pool, _zfo in pools_and_zfos:
-                liquidity = self.liquidity_of(pool)
-                if liquidity < self.min_liquidity:
-                    raise InsufficientLiquidityError(
-                        liquidity=liquidity,
-                        min_liquidity=self.min_liquidity,
-                    )
+        return {
+            "min_hops": self.min_hops,
+            "max_hops": self.max_hops,
+            "disallowed_tokens": sorted(_policy_address(token) for token in self.disallowed_tokens),
+            "allowed_tokens": (
+                None
+                if self.allowed_tokens is None
+                else sorted(_policy_address(token) for token in self.allowed_tokens)
+            ),
+            "min_liquidity": self.min_liquidity,
+            "reject_duplicate_pools": self.reject_duplicate_pools,
+        }

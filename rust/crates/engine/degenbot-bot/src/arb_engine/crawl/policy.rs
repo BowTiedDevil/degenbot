@@ -1,14 +1,16 @@
-//! The crawl's path-composition policy, as data.
+//! The path-composition policy, as data — the ONE evaluator of the rule set.
 //!
-//! `PathPolicy` (`arbitrage/policy.py`) carries its rules and a caller-supplied
-//! liquidity extractor as Python callables. The core cannot hold a callable, so
-//! the same policy lands here as a value whose every rule the core evaluates
-//! itself, and a refusal is a typed value instead of a raised exception.
+//! Hop-count bounds, the touched-token denylist/allowlist, the duplicate-pool
+//! guard, and the liquidity floor are evaluated here and nowhere else. A
+//! driver adapts its own inputs into a [`PathCompositionView`] and asks
+//! [`CrawlPathPolicy::evaluate`]: the Python `PathPolicy` crosses the FFI
+//! (`degenbot._ffi.PathCompositionView`), and a Rust composition gate builds
+//! the same view from its own hop facts.
 //!
-//! Rule order is `policy.py:190-231`'s: hop-count (min then max), the
-//! touched-token denylist/allowlist, the duplicate-pool guard, then the
-//! liquidity floor. The FIRST violation is the verdict — callers classify
-//! refusals by variant, so the order is part of the contract.
+//! Rule order — hop-count (min then max), the touched-token denylist/allowlist,
+//! the duplicate-pool guard, then the liquidity floor — is part of the
+//! contract: the FIRST violation is the verdict, so callers classify refusals
+//! by variant.
 
 use std::collections::BTreeSet;
 
@@ -30,9 +32,9 @@ pub struct CrawlPathPolicy {
     pub tokens: TokenFilter,
     /// Whether a repeated pool identity refuses the path (`policy.py:169`).
     pub duplicate_pools: DuplicatePoolPolicy,
-    /// `None` = the floor is off. Python's two conditions (`liquidity_of is
-    /// None` and `min_liquidity == 0`) are one here: a floor with no proxy is
-    /// not a policy any core can evaluate (`policy.py:225`).
+    /// `None` = the floor is off. A floor whose view carries no readings (a
+    /// driver-supplied extractor that answered nothing for a hop) compares no
+    /// hop there.
     pub liquidity_floor: Option<LiquidityFloor>,
 }
 
@@ -72,10 +74,11 @@ pub enum DuplicatePoolPolicy {
     Allow,
 }
 
-/// Which per-pool liquidity proxy the floor compares.
+/// Which registered-state liquidity proxy fills a hop's floor reading.
 ///
-/// Python's `PathPolicy.liquidity_of` is a callable, so the core names the
-/// proxies it can compute itself and refuses anything else at configure time.
+/// A view built from registered state names one of these. A driver supplying
+/// its own readings names none: Python's `PathPolicy.liquidity_of` is a
+/// caller's callable, so its answer crosses as the hop's reading.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiquidityProxy {
     /// V2/Aerodrome: `reserve0 + reserve1` (the shape
@@ -88,10 +91,12 @@ pub enum LiquidityProxy {
 /// An active minimum-liquidity floor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LiquidityFloor {
-    /// The floor; a hop whose proxy reads below it is refused.
+    /// The floor; a hop whose reading is below it is refused.
     pub min: U256,
-    /// The proxy the floor reads.
-    pub proxy: LiquidityProxy,
+    /// Which registered-state proxy a state-built view reads per hop. `None`
+    /// when the driver supplies each hop's reading itself, so the builder
+    /// reads no state and the floor compares only what the view carries.
+    pub proxy: Option<LiquidityProxy>,
 }
 
 /// One policy violation — a closed set, one variant per `PathRejectedError`
@@ -172,10 +177,10 @@ pub struct HopComposition {
     pub token_in: Address,
     /// The direction-filtered output token (`policy.py:113`).
     pub token_out: Address,
-    /// The configured floor's proxy reading for this hop, populated only when
-    /// the policy has a floor. `None` means the configured proxy does not
-    /// apply to this hop (the builder's per-family answer), so the floor does
-    /// not compare it.
+    /// This hop's liquidity reading: what the configured floor's proxy
+    /// answered, or what a driver supplied. `None` means no reading exists —
+    /// the proxy does not apply to this family, or the driver has none — so
+    /// the floor does not compare the hop.
     pub liquidity: Option<U256>,
 }
 
@@ -374,7 +379,9 @@ impl HopComposition {
             zero_for_one,
             token_in,
             token_out,
-            liquidity: floor.and_then(|floor| facts.liquidity(floor.proxy)),
+            liquidity: floor
+                .and_then(|floor| floor.proxy)
+                .and_then(|proxy| facts.liquidity(proxy)),
         })
     }
 }
@@ -701,7 +708,7 @@ mod registered_hop_facts_tests {
             &[(pool_id, true)],
             Some(&LiquidityFloor {
                 min: U256::from(500u64),
-                proxy: LiquidityProxy::ReserveSum,
+                proxy: Some(LiquidityProxy::ReserveSum),
             }),
         )
         .expect("a registered pool composes");
@@ -710,7 +717,7 @@ mod registered_hop_facts_tests {
             CrawlPathPolicy {
                 liquidity_floor: Some(LiquidityFloor {
                     min: U256::from(100_000u64),
-                    proxy: LiquidityProxy::ReserveSum,
+                    proxy: Some(LiquidityProxy::ReserveSum),
                 }),
                 ..CrawlPathPolicy::default()
             }
@@ -726,7 +733,7 @@ mod registered_hop_facts_tests {
             &[(pool_id, true)],
             Some(&LiquidityFloor {
                 min: U256::ZERO,
-                proxy: LiquidityProxy::ActiveLiquidity,
+                proxy: Some(LiquidityProxy::ActiveLiquidity),
             }),
         )
         .expect("a registered pool composes");
@@ -814,6 +821,8 @@ mod tests {
     const V2_POOL_ID: u64 = 100;
     const V3_POOL_ID: u64 = 200;
     const V4_POOL_ID: u64 = 300;
+    const V4_NATIVE_POOL_ID: u64 = 400;
+    const V4_NATIVE_POOL_ID_BYTES: [u8; 32] = [0x5a; 32];
 
     /// The V2 fixture's `reserves_token0 + reserves_token1`:
     /// `2_000_000 * 10**6` USDC wei + `1000 * 10**18` WETH wei.
@@ -873,6 +882,25 @@ mod tests {
         }
     }
 
+    /// A V4 hop whose `currency0` is that protocol's `address(0)` wire
+    /// spelling — the native leg a policy input can never name (ADR-097 D1).
+    fn v4_native_hop(zero_for_one: bool) -> HopComposition {
+        let (token_in, token_out) = if zero_for_one {
+            (Address::ZERO, WETH)
+        } else {
+            (WETH, Address::ZERO)
+        };
+        HopComposition {
+            pool_id: V4_NATIVE_POOL_ID,
+            family: RegisteredPoolFamily::V4,
+            identity: PoolIdentityTag::V4(V4_NATIVE_POOL_ID_BYTES),
+            zero_for_one,
+            token_in,
+            token_out,
+            liquidity: Some(U256::from(9_876_543_210u64)),
+        }
+    }
+
     fn view(hops: Vec<HopComposition>) -> PathCompositionView {
         PathCompositionView { hops }
     }
@@ -883,11 +911,14 @@ mod tests {
         }
     }
 
-    /// One row of the ported `test_path_policy.py` table: the same policy
-    /// input, the same composition view, the same verdict (variant *and*
-    /// payload).
+    /// One row of the spec corpus: the policy input, the composition view the
+    /// driver adapts, and the verdict (variant *and* payload).
+    ///
+    /// The Python suite (`tests/arbitrage/test_path_policy.py`) runs these
+    /// same rules through the FFI, so one corpus answers on both sides of the
+    /// seam.
     struct ParityCase {
-        /// The `tests/arbitrage/test_path_policy.py` case this row ports.
+        /// The `tests/arbitrage/test_path_policy.py` case this row states.
         python_case: &'static str,
         policy: CrawlPathPolicy,
         view: PathCompositionView,
@@ -959,6 +990,20 @@ mod tests {
                 },
                 view: view(vec![v2_hop(true)]),
                 verdict: deny_tokens(USDC, DenyWhy::NotAllowlisted),
+            },
+            // An address allowlist excludes the native leg: its wire key is a
+            // protocol sentinel no allowlist entry can name (ADR-097 D1).
+            ParityCase {
+                python_case: "test_policy_allowlist_excludes_the_native_leg",
+                policy: CrawlPathPolicy {
+                    tokens: TokenFilter {
+                        allow: Some(BTreeSet::from([WETH])),
+                        ..TokenFilter::default()
+                    },
+                    ..CrawlPathPolicy::default()
+                },
+                view: view(vec![v4_native_hop(true)]),
+                verdict: deny_tokens(Address::ZERO, DenyWhy::NotAllowlisted),
             },
             ParityCase {
                 python_case: "test_policy_token_allowlist_accepts_when_all_allowed",
@@ -1041,10 +1086,19 @@ mod tests {
         ]
     }
 
+    /// The V2 fixture hop with no liquidity reading: what a driver-supplied
+    /// extractor leaves behind when it answers nothing.
+    fn unmeasured_v2_hop() -> HopComposition {
+        HopComposition {
+            liquidity: None,
+            ..v2_hop(true)
+        }
+    }
+
     fn liquidity_cases() -> Vec<ParityCase> {
         let floor = LiquidityFloor {
             min: U256::from(1_000_000_000_000_000_000_000_000_000_000u128),
-            proxy: LiquidityProxy::ReserveSum,
+            proxy: Some(LiquidityProxy::ReserveSum),
         };
 
         vec![
@@ -1064,12 +1118,18 @@ mod tests {
                     },
                 },
             },
-            // Python's `liquidity_of=None` makes the floor a no-op; the value
-            // model spells that as `liquidity_floor: None`.
+            // Python's `liquidity_of=None` makes the floor a no-op: a floor
+            // whose hops carry no reading compares nothing.
             ParityCase {
                 python_case: "test_policy_liquidity_gate_skipped_without_extractor",
-                policy: CrawlPathPolicy::default(),
-                view: view(vec![v2_hop(true)]),
+                policy: CrawlPathPolicy {
+                    liquidity_floor: Some(LiquidityFloor {
+                        min: floor.min,
+                        proxy: None,
+                    }),
+                    ..CrawlPathPolicy::default()
+                },
+                view: view(vec![unmeasured_v2_hop()]),
                 verdict: PathPolicyVerdict::Admit,
             },
         ]
@@ -1124,12 +1184,12 @@ mod tests {
     }
 
     #[test]
-    fn parity_table_matches_python_verdicts() {
+    fn the_spec_corpus_answers_every_case() {
         let cases = parity_cases();
 
         // Every evaluation case in `test_path_policy.py` has a row; the table
-        // is the port's completeness census.
-        assert_eq!(cases.len(), 15, "ported test_path_policy.py cases");
+        // is the corpus's completeness census.
+        assert_eq!(cases.len(), 16, "spec corpus cases");
 
         for case in cases {
             assert_eq!(
@@ -1159,6 +1219,14 @@ mod tests {
     }
 
     #[test]
+    fn touched_tokens_keys_the_v4_native_leg_as_the_wire_currency() {
+        assert_eq!(
+            touched_tokens(&view(vec![v4_native_hop(true)])),
+            vec![Address::ZERO, WETH]
+        );
+    }
+
+    #[test]
     fn first_violation_follows_python_rule_order() {
         // The duplicate guard (rule 3) is violated on the same view, but the
         // token rule (rule 2) runs first and is the verdict.
@@ -1181,7 +1249,7 @@ mod tests {
         let policy = CrawlPathPolicy {
             liquidity_floor: Some(LiquidityFloor {
                 min: U256::from(500u64),
-                proxy: LiquidityProxy::ReserveSum,
+                proxy: Some(LiquidityProxy::ReserveSum),
             }),
             ..CrawlPathPolicy::default()
         };
