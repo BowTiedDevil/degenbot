@@ -201,7 +201,7 @@ fn the_block_cap_admits_its_boundary_and_pauses_the_next_height() {
         "the paused run still holds its fence"
     );
     let stop = engine
-        .finish(StopReason::AdministrativeStop, 2_000)
+        .finish(StopReason::AdministrativeStop, None, 2_000)
         .expect("a paused run ends cleanly on cancellation");
     assert_eq!(stop.reason(), StopReason::AdministrativeStop);
 }
@@ -260,7 +260,7 @@ fn a_capped_run_resumes_the_same_block_under_a_fresh_finality() {
     );
     assert_eq!(persisted.stop_reason, None);
     engine
-        .finish(StopReason::AdministrativeStop, 2_000)
+        .finish(StopReason::AdministrativeStop, None, 2_000)
         .expect("the run ends cleanly");
 }
 
@@ -307,7 +307,7 @@ fn a_run_still_over_the_cap_stays_paused_and_writes_no_evidence() {
     }
     assert_eq!(registered(&fixture).stop_reason, None);
     engine
-        .finish(StopReason::AdministrativeStop, 2_000)
+        .finish(StopReason::AdministrativeStop, None, 2_000)
         .expect("the run ends cleanly");
 }
 
@@ -369,7 +369,7 @@ fn a_byte_capped_candidate_rolls_back_and_commits_once_finality_prunes_it() {
         "the candidate's own prune dropped every frame at or below the new base"
     );
     engine
-        .finish(StopReason::AdministrativeStop, 2_000)
+        .finish(StopReason::AdministrativeStop, None, 2_000)
         .expect("the run ends cleanly");
 }
 
@@ -456,7 +456,7 @@ fn a_reap_resumes_a_paused_run_once_the_block_cap_admits() {
         "the resume takes no chain read"
     );
     engine
-        .finish(StopReason::AdministrativeStop, 2_000)
+        .finish(StopReason::AdministrativeStop, None, 2_000)
         .expect("the run ends cleanly");
 }
 
@@ -536,6 +536,6 @@ fn a_reap_resumes_a_paused_run_once_the_byte_cap_admits() {
         "the resume takes no chain read"
     );
     engine
-        .finish(StopReason::AdministrativeStop, 2_000)
+        .finish(StopReason::AdministrativeStop, None, 2_000)
         .expect("the run ends cleanly");
 }

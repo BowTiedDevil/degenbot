@@ -424,7 +424,7 @@ fn record_starting_failure(
     now_ms: i64,
 ) -> ContinuousSyncError {
     let reason = error.reason();
-    match writer.request_stop(reason, now_ms) {
+    match writer.request_stop(reason, Some(error.to_string()), now_ms) {
         Ok(outcome) if outcome.stop().is_some() => return error,
         Ok(_) => {}
         Err(refusal) => {
@@ -452,7 +452,7 @@ fn record_continuous_stop(
     now_ms: i64,
 ) -> ContinuousSyncError {
     let reason = error.reason();
-    match writer.request_stop(reason, now_ms) {
+    match writer.request_stop(reason, Some(error.to_string()), now_ms) {
         Ok(outcome) if outcome.stop().is_some() => return error,
         Ok(_) => {}
         Err(refusal) => {
@@ -696,7 +696,7 @@ async fn follow_and_finish(
     match end {
         FollowEnd::AdministrativeStop => {
             let stop = engine
-                .finish(StopReason::AdministrativeStop, now_ms)
+                .finish(StopReason::AdministrativeStop, None, now_ms)
                 .map_err(|error| {
                     let reason = error.stop_reason();
                     ContinuousSyncError::Run { reason, error }
@@ -713,7 +713,7 @@ async fn follow_and_finish(
             })
         }
         FollowEnd::Failure { reason, error } => {
-            if let Err(refusal) = engine.finish(reason, now_ms) {
+            if let Err(refusal) = engine.finish(reason, Some(error.to_string()), now_ms) {
                 tracing::error!(
                     error = %refusal,
                     "could not record the continuous run's terminal outcome"

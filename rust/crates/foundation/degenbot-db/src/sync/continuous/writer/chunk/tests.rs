@@ -1159,7 +1159,7 @@ fn a_paused_or_stopping_run_admits_no_chunk() {
         .advance(ObservationRound::Canonical(round), 3_000)
         .unwrap();
     writer
-        .request_stop(StopReason::AdministrativeStop, 3_500)
+        .request_stop(StopReason::AdministrativeStop, None, 3_500)
         .unwrap();
     assert_eq!(writer.driver().lifecycle(), Lifecycle::Stopping);
     let before = committed_state(&conn);
@@ -1628,7 +1628,7 @@ fn the_writer_delegates_the_run_lifecycle_and_releases_the_fence_when_finished()
     );
 
     writer
-        .request_stop(StopReason::AdministrativeStop, 3_000)
+        .request_stop(StopReason::AdministrativeStop, None, 3_000)
         .unwrap();
     let stop = writer.finish(3_500).unwrap();
     assert_eq!(stop.reason(), StopReason::AdministrativeStop);

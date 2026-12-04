@@ -2542,6 +2542,7 @@ fn continuous_session_over(
     engine
         .finish(
             degenbot_db::sync::StopReason::AdministrativeStop,
+            None,
             RUN_NOW_MS,
         )
         .unwrap_or_else(|error| {

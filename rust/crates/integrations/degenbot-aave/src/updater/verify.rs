@@ -85,6 +85,35 @@ pub struct PositionDivergence {
     pub actual: U256,
 }
 
+impl PositionDivergence {
+    /// The operator-facing names for this divergence's kind and field.
+    const fn names(&self) -> (&'static str, &'static str) {
+        let kind = match self.kind {
+            PositionKind::Collateral => "collateral",
+            PositionKind::Debt => "debt",
+        };
+        let field = match self.field {
+            DivergenceField::Balance => "balance",
+            DivergenceField::LastIndex => "last_index",
+        };
+        (kind, field)
+    }
+}
+
+/// The one named-mismatch line every failure surface prints: the CLI error,
+/// the run record's `last_error`, and the Python seam's `AssertionError` all
+/// render this same fact, so an operator sees the same words everywhere.
+impl std::fmt::Display for PositionDivergence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (kind, field) = self.names();
+        write!(
+            f,
+            "{kind} {field} pos={}: user {:?} token {:?} expected={} actual={}",
+            self.position_id, self.user_address, self.token_address, self.expected, self.actual,
+        )
+    }
+}
+
 /// A row loaded from the DB for the verify pass: one position, the identity the
 /// on-chain read is issued for, and the DB's expectation.
 #[derive(Debug, Clone, Copy)]
@@ -723,6 +752,38 @@ pub enum VerificationDivergence {
         expected: i64,
         actual: i64,
     },
+}
+
+/// The one-line rendering of any of the 4 checks' divergences, under the same
+/// words [`PositionDivergence`] uses.
+impl std::fmt::Display for VerificationDivergence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ScaledToken(divergence) => divergence.fmt(f),
+            Self::StkAaveBalance {
+                user_address,
+                token_address,
+                expected,
+                actual,
+                ..
+            } => write!(
+                f,
+                "stkAAVE balance: user {user_address:?} token {token_address:?} \
+                 expected={expected} actual={actual}",
+            ),
+            Self::GhoDiscount {
+                user_address,
+                token_address,
+                expected,
+                actual,
+                ..
+            } => write!(
+                f,
+                "gho discount: user {user_address:?} token {token_address:?} \
+                 expected={expected} actual={actual}",
+            ),
+        }
+    }
 }
 
 /// The chain truth for one user's stkAAVE balance, joined by user id.

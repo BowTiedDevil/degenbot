@@ -252,40 +252,14 @@ fn acquisition_ms() -> i64 {
 /// Map a [`RunError`] to a Python exception. Mirrors the pool seam's
 /// `run_err_to_py`: `RunError::Cancelled` → `RuntimeError` (so the driver
 /// distinguishes a cooperative cancel from a failure);
-/// `RunError::Verification` → `AssertionError` (formatted with divergence
-/// details — the in-flight chunk was rolled back, `last_update_block` did
-/// NOT advance); everything else → `ValueError`.
+/// `RunError::Verification` → `AssertionError` (the `RunError` `Display`
+/// names every divergence — the in-flight chunk was rolled back,
+/// `last_update_block` did NOT advance); everything else → `ValueError`.
 fn run_err_to_py(err: RunError) -> PyErr {
     use pyo3::exceptions::{PyAssertionError, PyRuntimeError, PyValueError};
     match err {
         RunError::Cancelled => PyRuntimeError::new_err("run_aave_update cancelled by cancel flag"),
-        RunError::Verification {
-            chunk_start,
-            chunk_end,
-            divergences,
-        } => {
-            use std::fmt::Write as _;
-            let mut lines = format!(
-                "{} divergence(s) at chunk {chunk_start}-{chunk_end}:",
-                divergences.len()
-            );
-            for d in &divergences {
-                let kind = match d.kind {
-                    degenbot_aave::verify::PositionKind::Collateral => "collateral",
-                    degenbot_aave::verify::PositionKind::Debt => "debt",
-                };
-                let field = match d.field {
-                    degenbot_aave::verify::DivergenceField::Balance => "balance",
-                    degenbot_aave::verify::DivergenceField::LastIndex => "last_index",
-                };
-                let _ = write!(
-                    lines,
-                    "\n  {kind} {field}: {:?} expected={} actual={}",
-                    d.user_address, d.expected, d.actual
-                );
-            }
-            PyAssertionError::new_err(lines)
-        }
+        error @ RunError::Verification { .. } => PyAssertionError::new_err(error.to_string()),
         other => PyValueError::new_err(other.to_string()),
     }
 }

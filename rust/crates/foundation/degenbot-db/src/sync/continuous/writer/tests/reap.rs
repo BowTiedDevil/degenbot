@@ -360,7 +360,7 @@ fn a_terminal_run_takes_no_idle_reap() {
     let mut writer = continuous_writer(&handle, &registry, &db);
     following(&mut writer);
     writer
-        .request_stop(StopReason::InternalFailure, 4_000)
+        .request_stop(StopReason::InternalFailure, None, 4_000)
         .unwrap();
     assert_eq!(writer.driver().lifecycle(), Lifecycle::Failed);
     let before = record(&db);
@@ -392,7 +392,7 @@ fn a_stopping_run_takes_no_idle_reap_and_writes_nothing() {
     let mut writer = continuous_writer(&handle, &registry, &db);
     following(&mut writer);
     writer
-        .request_stop(StopReason::AdministrativeStop, 4_000)
+        .request_stop(StopReason::AdministrativeStop, None, 4_000)
         .unwrap();
     assert_eq!(writer.driver().lifecycle(), Lifecycle::Stopping);
     let before = record(&db);

@@ -340,7 +340,7 @@ fn a_replacement_with_no_canonical_position_above_the_watermark_stops_reset_requ
     assert_eq!(registered(&fixture).lifecycle, Lifecycle::Recovering);
 
     let stop = engine
-        .finish(StopReason::ResetRequired, NOW_MS)
+        .finish(StopReason::ResetRequired, None, NOW_MS)
         .expect("the reset records the run's typed outcome and releases the fence");
     assert_eq!(stop.reason(), StopReason::ResetRequired);
     assert_eq!(
@@ -395,7 +395,7 @@ fn a_replacement_of_the_finalized_block_is_a_finalized_boundary_reset() {
     assert_eq!(state(&fixture.reader()), before);
 
     let stop = engine
-        .finish(StopReason::ResetRequired, NOW_MS)
+        .finish(StopReason::ResetRequired, None, NOW_MS)
         .expect("the boundary records the run's typed outcome");
     assert_eq!(stop.reason(), StopReason::ResetRequired);
     assert_eq!(state(&fixture.reader()), before);
@@ -854,7 +854,7 @@ fn a_restart_into_a_noncanonical_branch_claims_nothing_until_the_recovery_commit
         commit(&mut engine, &fixture, number);
     }
     engine
-        .finish(StopReason::AdministrativeStop, NOW_MS)
+        .finish(StopReason::AdministrativeStop, None, NOW_MS)
         .expect("the first run stops at its block boundary");
     let before = registered(&fixture).continuous;
     assert_eq!(
@@ -1179,7 +1179,7 @@ fn a_recovered_run_pauses_its_replacement_candidate_at_the_block_cap() {
     let (outcome, _reads) = recovery_pass(&mut engine, &fixture);
     assert_eq!(outcome.branch().height(), BASE + 1);
     engine
-        .finish(StopReason::AdministrativeStop, NOW_MS)
+        .finish(StopReason::AdministrativeStop, None, NOW_MS)
         .expect("the first run stops at its block boundary");
 
     let writer = restarted(&handle, &fixture, ResumeVerdict::Canonical);
@@ -1246,7 +1246,7 @@ fn a_recovered_run_pauses_its_replacement_candidate_at_the_block_cap() {
     assert_eq!(fixture.stamp(), Some(height_column(BASE + 2)));
     assert_evidence_covers_the_branch(&fixture);
     engine
-        .finish(StopReason::AdministrativeStop, NOW_MS)
+        .finish(StopReason::AdministrativeStop, None, NOW_MS)
         .expect("the run ends cleanly");
 }
 
@@ -1266,7 +1266,7 @@ fn a_recovered_run_rolls_back_its_replacement_candidate_over_the_byte_cap() {
     let (outcome, _reads) = recovery_pass(&mut engine, &fixture);
     let recovered_bytes = outcome.retained().bytes();
     engine
-        .finish(StopReason::AdministrativeStop, NOW_MS)
+        .finish(StopReason::AdministrativeStop, None, NOW_MS)
         .expect("the first run stops at its block boundary");
 
     let writer = restarted(&handle, &fixture, ResumeVerdict::Canonical);
@@ -1322,6 +1322,6 @@ fn a_recovered_run_rolls_back_its_replacement_candidate_over_the_byte_cap() {
     assert_eq!(paused.stop_reason, None);
     assert!(paused.is_active(), "the paused run keeps its fence");
     engine
-        .finish(StopReason::AdministrativeStop, NOW_MS)
+        .finish(StopReason::AdministrativeStop, None, NOW_MS)
         .expect("the run ends cleanly");
 }

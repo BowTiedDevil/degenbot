@@ -482,7 +482,7 @@ fn resume_verdict(
 /// Request the run's administrative stop, then release its fence.
 fn finish_writer(writer: ContinuousWriter<'_>, now: i64) -> Result<(), Box<dyn Error>> {
     let mut writer = writer;
-    let outcome = writer.request_stop(StopReason::AdministrativeStop, now)?;
+    let outcome = writer.request_stop(StopReason::AdministrativeStop, None, now)?;
     if outcome.stop().is_none() {
         writer.finish(now)?;
     }
@@ -804,7 +804,7 @@ fn run_continuous_arm(
     let io_total = io_write_bytes().saturating_sub(io_before);
     let peak = peak_heap().saturating_sub(peak_base);
     let to_block = rows.last().map_or(from_block, |row| row.number);
-    engine.finish(StopReason::AdministrativeStop, now)?;
+    engine.finish(StopReason::AdministrativeStop, None, now)?;
     Ok(ArmMeasurement {
         cadence,
         label: label.to_string(),
@@ -947,7 +947,7 @@ fn run_recovery_rehearsal(
             // the inner fault (the exact row the replay could not resolve).
             let message = format!("{error:?}");
             let mut writer = writer;
-            let _ = writer.request_stop(reason, now);
+            let _ = writer.request_stop(reason, None, now);
             let _ = writer.finish(now);
             return Err(format!(
                 "the production recovery refused the {scenario} rehearsal (first replaced \
@@ -1235,7 +1235,7 @@ fn run_prune_rehearsal(
         wall,
         transient,
     };
-    engine.finish(StopReason::AdministrativeStop, now)?;
+    engine.finish(StopReason::AdministrativeStop, None, now)?;
     Ok(measurement)
 }
 

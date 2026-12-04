@@ -268,9 +268,14 @@ pub enum RunError {
     BootstrapFailed(i64),
     /// Pre-commit verification found divergences. The chunk's `Transaction`
     /// was DROPPED (rolled back) — `last_update_block` did NOT advance, so
-    /// the next run re-processes the same chunk. Carries the divergence
-    /// details so the caller can format them.
-    #[error("verification failed at chunk {chunk_start}-{chunk_end}")]
+    /// the next run re-processes the same chunk. The divergence details ride
+    /// along and the `Display` names each one, so every failure surface (the
+    /// CLI error, the run record's `last_error`) shows WHICH rows moved wrong.
+    #[error(
+        "verification failed at chunk {chunk_start}-{chunk_end}: {} divergence(s)\n  {}",
+        divergences.len(),
+        render_divergences(divergences)
+    )]
     Verification {
         chunk_start: u64,
         chunk_end: u64,
@@ -280,8 +285,13 @@ pub enum RunError {
     /// completion boundary. Same rollback contract as `Verification`: drop
     /// `tx` so `last_update_block` does NOT advance; the next run re-processes
     /// the same chunk. Carries the broader `VerificationDivergence` enum
-    /// (all 4 checks: scaled-token, stkAAVE, GHO discount).
-    #[error("full verification failed at chunk {chunk_start}-{chunk_end}")]
+    /// (all 4 checks: scaled-token, stkAAVE, GHO discount), named one per line
+    /// by the `Display`.
+    #[error(
+        "full verification failed at chunk {chunk_start}-{chunk_end}: {} divergence(s)\n  {}",
+        divergences.len(),
+        render_divergences(divergences)
+    )]
     FullVerification {
         chunk_start: u64,
         chunk_end: u64,
@@ -397,6 +407,17 @@ impl From<ActivationMetadataError> for RunError {
     fn from(error: ActivationMetadataError) -> Self {
         Self::ActivationMetadata(Box::new(error))
     }
+}
+
+/// The named divergence list one verification refusal renders under its
+/// summary line — the details that make a rolled-back chunk diagnosable
+/// without a debugger.
+fn render_divergences(divergences: &[impl std::fmt::Display]) -> String {
+    divergences
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n  ")
 }
 
 /// The boxed verification refusal, under the same rule as
@@ -518,5 +539,94 @@ mod tests {
         assert_eq!(progress_percent(51, 75, 100), 50);
         // A single-block run reports 100 on its only chunk.
         assert_eq!(progress_percent(100, 100, 100), 100);
+    }
+
+    /// A verification refusal's message names every divergence it carries —
+    /// kind, field, position, user, token, expected, actual. This `Display` is
+    /// the operator's only view of WHY the chunk rolled back: the CLI prints it
+    /// and the run record stores it.
+    #[test]
+    fn verification_error_display_names_each_divergence() {
+        use crate::verify::{
+            DivergenceField, PositionDivergence, PositionKind, VerificationDivergence,
+        };
+        use alloy::primitives::{Address, U256};
+
+        let user = Address::repeat_byte(0x11);
+        let token = Address::repeat_byte(0x22);
+        let balance = PositionDivergence {
+            kind: PositionKind::Collateral,
+            position_id: 7,
+            user_address: user,
+            token_address: token,
+            block_number: 26_549_546,
+            field: DivergenceField::Balance,
+            expected: U256::from(1u64),
+            actual: U256::from(2u64),
+        };
+        let last_index = PositionDivergence {
+            kind: PositionKind::Debt,
+            field: DivergenceField::LastIndex,
+            expected: U256::from(3u64),
+            actual: U256::from(4u64),
+            ..balance.clone()
+        };
+        let rendered = RunError::Verification {
+            chunk_start: 26_549_546,
+            chunk_end: 26_549_546,
+            divergences: vec![balance.clone(), last_index],
+        }
+        .to_string();
+        for needle in [
+            "verification failed at chunk 26549546-26549546",
+            "2 divergence(s)",
+            "collateral balance",
+            "debt last_index",
+            "expected=1",
+            "actual=2",
+            "expected=3",
+            "actual=4",
+        ] {
+            assert!(
+                rendered.contains(needle),
+                "missing {needle:?} in:\n{rendered}"
+            );
+        }
+        let full = RunError::FullVerification {
+            chunk_start: 5,
+            chunk_end: 6,
+            divergences: vec![
+                VerificationDivergence::ScaledToken(balance),
+                VerificationDivergence::StkAaveBalance {
+                    user_id: 9,
+                    user_address: user,
+                    token_address: token,
+                    block_number: 6,
+                    expected: U256::from(5u64),
+                    actual: U256::from(6u64),
+                },
+                VerificationDivergence::GhoDiscount {
+                    user_id: 9,
+                    user_address: user,
+                    token_address: token,
+                    block_number: 6,
+                    expected: 7,
+                    actual: 8,
+                },
+            ],
+        }
+        .to_string();
+        for needle in [
+            "full verification failed at chunk 5-6",
+            "3 divergence(s)",
+            "stkAAVE balance",
+            "gho discount",
+            "expected=5",
+            "actual=6",
+            "expected=7",
+            "actual=8",
+        ] {
+            assert!(full.contains(needle), "missing {needle:?} in:\n{full}");
+        }
     }
 }

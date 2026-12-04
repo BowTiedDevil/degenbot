@@ -1871,11 +1871,18 @@ impl OperationReducer<'_> {
             }
             // The per-event-type raw-amount extractor resolves debt burn/transfer
             // → word 0, collateral burn/transfer → word 1.
-            let mut ev_raw = extract_raw_amount_for_event(pool_event, ev, op);
-            // COMBINED_BURN aggregation: size the single shared
-            // debt burn by the group's aggregate `debt_to_cover` across ALL its
-            // liquidations — NOT this single LiquidationCall's `debtToCover` —
-            // rounded by the debt-burn rounding row.
+            let ev_raw = extract_raw_amount_for_event(pool_event, ev, op);
+            // COMBINED_BURN: N liquidations share one debt burn, and the chain's
+            // `_burnDebtTokens` runs once per leg — each leg divides its OWN
+            // `LiquidationCall` `debtToCover` at the debt-burn rounding row, and
+            // the storage movement is their sum. Dividing the summed
+            // `debt_to_cover` once is a second rounding: `floor(a) + floor(b)`
+            // lands one scaled unit below `floor(a + b)` whenever the two
+            // residues sum past a whole (the chunk-26549546 drift). So the shared
+            // burn covers the group's debt as one delta per leg — every leg's
+            // own `debtToCover`, never one leg alone and never their sum divided
+            // once — while the repay-path `DebtMint` stays skipped above (both
+            // legs are burns).
             // `mark_processed` guards double-application; the parser attached the
             // shared burn to exactly one op (position 0), so it fires once.
             if is_debt
@@ -1884,19 +1891,28 @@ impl OperationReducer<'_> {
                     .liq_patterns
                     .get_pattern(ev.user_address, ev.token_address)
                     == Some(LiquidationPattern::CombinedBurn)
+                && !self
+                    .liq_patterns
+                    .is_processed(ev.user_address, ev.token_address)
             {
-                if let Some(group) = self
+                let legs = self
                     .liq_patterns
                     .get_group(ev.user_address, ev.token_address)
-                {
-                    if !self
-                        .liq_patterns
-                        .is_processed(ev.user_address, ev.token_address)
-                    {
-                        ev_raw = group.total_debt_to_cover();
-                        self.liq_patterns
-                            .mark_processed(ev.user_address, ev.token_address);
+                    .map(|group| {
+                        group
+                            .liquidations
+                            .iter()
+                            .map(|&(_, debt_to_cover, _)| debt_to_cover)
+                            .collect::<Vec<U256>>()
+                    });
+                if let Some(legs) = legs {
+                    self.liq_patterns
+                        .mark_processed(ev.user_address, ev.token_address);
+                    for leg_raw in legs.into_iter().filter(|leg_raw| !leg_raw.is_zero()) {
+                        let resolved = self.build_scaled_event_chunk_event(ev, op, leg_raw)?;
+                        self.emit(resolved)?;
                     }
+                    continue;
                 }
             }
             let resolved = self.build_scaled_event_chunk_event(ev, op, ev_raw)?;
@@ -2891,11 +2907,13 @@ mod tests {
     // ── COMBINED_BURN (N liquidations share 1 burn) ──────────────────────
     // A Balancer flash-loan liquidation with 2 LiquidationCalls on the same
     // (user, USDC debt) produces exactly 1 vUSDC DebtBurn (value = liq#2's
-    // debtToCover) + 1 repay-path DebtMint (balInc > value). Python detects
-    // `LiquidationPattern.COMBINED_BURN`, sizes the single burn by the group's
-    // `total_debt_to_cover` (sum), and skips the Mint entirely. Sizing the
-    // burn by each op's LiquidationCall word0 under-burns, and applying the
-    // DebtMint as a standard borrow over-mints: the pair diverges from chain
+    // debtToCover) + 1 repay-path DebtMint (balInc > value). The parser detects
+    // `LiquidationPattern.COMBINED_BURN`; the dispatch covers EVERY leg's
+    // `debtToCover` (one divided delta per leg, as the chain's per-leg
+    // `_burnDebtTokens` moves storage) and skips the Mint entirely (both legs
+    // are burns). Sizing the burn by the one op the shared burn attached to
+    // under-burns by the other leg's scaled amount, and applying the DebtMint
+    // as a standard borrow over-mints: the pair diverges from chain
     // `scaledBalanceOf` by 262_371_189_504.
 
     /// Build a synthetic `LiquidationCall` log.
@@ -3013,12 +3031,12 @@ mod tests {
     }
 
     /// `build_liquidation_patterns` detects `COMBINED_BURN` for the
-    /// 2-liquidations/1-burn group, and `dispatch_liquidation` (a) sizes the
-    /// single shared burn by the group's aggregate `total_debt_to_cover`, and
-    /// (b) skips the `DebtMint` entirely.
+    /// 2-liquidations/1-burn group, and `dispatch_liquidation` (a) covers the
+    /// group's whole debt as one divided delta per leg's `debtToCover` — both
+    /// legs, at each leg's own rounding — and (b) skips the `DebtMint` entirely.
     ///
-    /// Sizing the burn by liq#1's `debtToCover` (`47_005_978`, ~42 scaled — vs
-    /// the aggregate `292_585_135_322`) and applying the `DebtMint` once per op
+    /// Sizing the burn by liq#1's `debtToCover` alone (`47_005_978`, ~42 scaled —
+    /// vs the two legs' `292_585_135_322`) and applying the `DebtMint` once per op
     /// as a positive borrow delta diverges by `262_371_189_504`
     /// (`rayDiv(292_538_129_344, idx)`).
     #[test]
@@ -3162,40 +3180,190 @@ mod tests {
             .filter(|delta| matches!(delta.effect(), DeltaEffect::ScaledBalance { subject, balance_delta, .. } if subject.position == ScaledTokenPosition::Debt && !balance_delta.is_negative()))
             .collect();
         assert_eq!(
-            debt_burns.len(),
-            1,
-            "the shared burn must fire exactly once"
-        );
-        assert_eq!(
             debt_mints.len(),
             0,
             "the COMBINED_BURN Mint must be skipped"
         );
 
-        // The burn's delta = -ray_div(total, index, HalfUp) — the aggregate
-        // (rev 1 → `enricher_debt_burn` = HalfUp).
-        let expected_scaled = ray_div(total, index, Some(RayRounding::HalfUp)).unwrap();
-        match debt_burns[0].effect() {
-            DeltaEffect::ScaledBalance {
-                balance_delta,
-                index: new_index,
-                ..
-            } => {
-                // balance_delta is negative I256; the magnitude equals the
-                // aggregate scaled burn (HalfUp for rev 1).
-                let actual_magnitude = if balance_delta.is_negative() {
-                    U256::try_from(-*balance_delta).unwrap()
-                } else {
-                    U256::try_from(*balance_delta).unwrap()
-                };
-                assert_eq!(
-                    actual_magnitude, expected_scaled,
-                    "the burn must be sized by total_debt_to_cover ({total}), not liq#1's debtToCover ({dtc1})",
-                );
-                assert_eq!(*new_index, index);
+        // Each leg's delta = -ray_div(its own debtToCover, index, HalfUp) —
+        // (rev 1 → `enricher_debt_burn` = HalfUp) — and together they cover the
+        // group's whole debt.
+        let expected_scaled = ray_div(dtc1, index, Some(RayRounding::HalfUp)).unwrap()
+            + ray_div(dtc2, index, Some(RayRounding::HalfUp)).unwrap();
+        assert_eq!(
+            debt_burns.len(),
+            2,
+            "one burn delta per liquidation leg; the shared burn must not fire twice",
+        );
+        let mut actual_magnitude = U256::ZERO;
+        for burn in &debt_burns {
+            match burn.effect() {
+                DeltaEffect::ScaledBalance {
+                    balance_delta,
+                    index: new_index,
+                    ..
+                } => {
+                    actual_magnitude += if balance_delta.is_negative() {
+                        U256::try_from(-*balance_delta).unwrap()
+                    } else {
+                        U256::try_from(*balance_delta).unwrap()
+                    };
+                    assert_eq!(*new_index, index);
+                }
+                other => panic!("expected ScaledTokenBurn, got {other:?}"),
             }
-            other => panic!("expected ScaledTokenBurn, got {other:?}"),
         }
+        assert_eq!(
+            actual_magnitude, expected_scaled,
+            "the burn must cover BOTH legs' debtToCover ({dtc1} + {dtc2} = {total}), not liq#1's alone",
+        );
+    }
+
+    /// The live chunk-26549546 divergence shape (block 26549546, tx
+    /// `0xc5c725e4…`, the vUSDT debt of `0x20ad9884…`): a `COMBINED_BURN`
+    /// window whose two legs' `debtToCover` rounding residues sum past a whole
+    /// scaled unit. The chain's two `_burnDebtTokens` calls divide each leg at
+    /// its own `debtToCover` (the rev-5 debt-burn row divides FLOOR) and move
+    /// 13,367,204,692 scaled in total; dividing the summed `debtToCover`
+    /// (16,799,612,205) once lands on 13,367,204,693 — the one-unit drift the
+    /// pre-commit gate rolled block 26549546 back for.
+    #[test]
+    fn dispatch_liquidation_combined_burn_rounds_each_legs_debt_to_cover_separately() {
+        use degenbot_core::address_utils::address_to_checksum_string;
+        use rusqlite::params;
+
+        let db = fresh_db_with_asset();
+        let vtoken = Address::from([0x72; 20]);
+        let vtoken_str = address_to_checksum_string(&vtoken);
+        let underlying = Address::from([0xA0; 20]);
+        let underlying_str = address_to_checksum_string(&underlying);
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE erc20_tokens SET address = ?1 WHERE id = 1",
+                params![underlying_str],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE erc20_tokens SET address = ?1 WHERE id = 3",
+                params![vtoken_str],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE aave_v3_assets SET v_token_revision = 5 WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        }
+
+        let user = Address::from([0x4A; 20]);
+        let index = U256::from(1_256_778_256_207_834_380_074_120_340u128);
+        let dtc1 = U256::from(991_139_305u64);
+        let dtc2 = U256::from(15_808_472_900u64);
+
+        let liq1 = Box::leak(Box::new(make_liquidation_call_log(
+            17,
+            Address::from([0xC0; 20]),
+            underlying,
+            user,
+            dtc1,
+        )));
+        let liq2 = Box::leak(Box::new(make_liquidation_call_log(
+            30,
+            Address::from([0xC1; 20]),
+            underlying,
+            user,
+            dtc2,
+        )));
+        let burn = make_debt_burn_event(19, vtoken, user, U256::from(15_808_472_899u64), index);
+        let mint = make_debt_mint_repay_event(
+            6,
+            vtoken,
+            user,
+            U256::from(97_000_241u64),
+            U256::from(1_088_208_153u64),
+            index,
+        );
+
+        let op0 = Operation {
+            operation_id: 0,
+            operation_type: OperationType::Liquidation,
+            pool_revision: 9,
+            pool_event: Some(liq1),
+            scaled_events: vec![burn.clone(), mint.clone()],
+            transfer_events: Vec::new(),
+            balance_transfer_events: Vec::new(),
+            minted_to_treasury_amount: None,
+            debt_to_cover: Some(dtc1),
+            validation_errors: Vec::new(),
+        };
+        let op1 = Operation {
+            operation_id: 1,
+            operation_type: OperationType::Liquidation,
+            pool_revision: 9,
+            pool_event: Some(liq2),
+            scaled_events: vec![mint.clone()],
+            transfer_events: Vec::new(),
+            balance_transfer_events: Vec::new(),
+            minted_to_treasury_amount: None,
+            debt_to_cover: Some(dtc2),
+            validation_errors: Vec::new(),
+        };
+        let operations = vec![op0.clone(), op1.clone()];
+
+        let conn = db.lock();
+        let discounts = HashMap::new();
+        let logs: Vec<&Log> = Vec::new();
+        let gho_ctx = GhoDiscountContext::new(&logs, &discounts, None, fixture_pool());
+        let mut substrate = fixture_seed(&conn, &[user]);
+        let mut view = ProjectionView::new();
+        let mut reducer = OperationReducer::new(
+            fixture_market(None),
+            fixture_tx(),
+            &discounts,
+            &mut substrate,
+            &mut view,
+        );
+        reducer
+            .build_liquidation_patterns(&operations)
+            .expect("the fixture seed holds the debt reserve");
+        assert_eq!(
+            reducer.liq_patterns.get_pattern(user, vtoken),
+            Some(LiquidationPattern::CombinedBurn),
+            "2 liquidations sharing 1 burn must detect COMBINED_BURN",
+        );
+        reducer
+            .dispatch_liquidation(&op0, &gho_ctx)
+            .expect("op0 dispatch");
+        reducer
+            .dispatch_liquidation(&op1, &gho_ctx)
+            .expect("op1 dispatch");
+
+        let mut total_burned = U256::ZERO;
+        for delta in reducer.deltas() {
+            if let DeltaEffect::ScaledBalance {
+                subject,
+                balance_delta,
+                ..
+            } = delta.effect()
+            {
+                if subject.position != ScaledTokenPosition::Debt {
+                    continue;
+                }
+                assert!(
+                    balance_delta.is_negative(),
+                    "the repay-path DebtMint must stay skipped; got debt delta {balance_delta:?}",
+                );
+                total_burned += U256::try_from(-*balance_delta).unwrap();
+            }
+        }
+        assert_eq!(
+            total_burned,
+            U256::from(13_367_204_692u64),
+            "the debt reduction must equal the chain's per-leg _burnDebtTokens movement \
+             (floor(991,139,305·RAY/idx) + floor(15,808,472,900·RAY/idx) = 13,367,204,692), \
+             not floor of the summed debtToCover (13,367,204,693)",
+        );
     }
 
     // A debt burn whose vToken does NOT match any LiquidationCall's debt

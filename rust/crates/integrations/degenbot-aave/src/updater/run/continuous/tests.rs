@@ -758,7 +758,7 @@ fn a_refused_engine_construction_hands_back_its_writer() {
     );
 
     let requested = writer
-        .request_stop(StopReason::ObservationUnavailable, 2_000)
+        .request_stop(StopReason::ObservationUnavailable, None, 2_000)
         .expect("the recovered writer requests a stop");
     assert!(!requested.is_terminal());
     let stop = writer

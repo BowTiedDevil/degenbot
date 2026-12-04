@@ -714,9 +714,10 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
     pub fn finish(
         mut self,
         reason: StopReason,
+        last_error: Option<String>,
         now_ms: i64,
     ) -> Result<degenbot_db::sync::StopOutcome, RunError> {
-        let outcome = self.writer.request_stop(reason, now_ms)?;
+        let outcome = self.writer.request_stop(reason, last_error, now_ms)?;
         if let Some(stop) = outcome.stop() {
             return Ok(stop);
         }

@@ -221,7 +221,7 @@ fn a_stopping_run_takes_no_cap_pressure_and_writes_nothing() {
     let mut writer = continuous_writer(&handle, &registry, &db);
     following(&mut writer);
     writer
-        .request_stop(StopReason::AdministrativeStop, 4_000)
+        .request_stop(StopReason::AdministrativeStop, None, 4_000)
         .unwrap();
     let before = record(&db);
 
@@ -253,7 +253,7 @@ fn a_terminal_run_takes_no_cap_pressure() {
     let mut writer = continuous_writer(&handle, &registry, &db);
     following(&mut writer);
     writer
-        .request_stop(StopReason::InternalFailure, 4_000)
+        .request_stop(StopReason::InternalFailure, None, 4_000)
         .unwrap();
     let before = record(&db);
 
@@ -286,7 +286,7 @@ fn cancellation_while_paused_records_a_clean_stop_and_releases_the_fence() {
         .unwrap();
 
     let outcome = writer
-        .request_stop(StopReason::AdministrativeStop, 6_000)
+        .request_stop(StopReason::AdministrativeStop, None, 6_000)
         .unwrap();
     assert!(!outcome.is_terminal());
     let stop = writer.finish(6_000).unwrap();

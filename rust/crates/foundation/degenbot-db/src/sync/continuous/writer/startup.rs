@@ -370,7 +370,7 @@ impl<'db> StartingWriter<'db> {
         reason: StopReason,
         now_ms: i64,
     ) -> Result<StartupOutcome<'db>, StartupRefusal<'db>> {
-        match self.request_stop(reason, now_ms) {
+        match self.request_stop(reason, None, now_ms) {
             Ok(outcome) => {
                 if let Some(stop) = outcome.stop() {
                     return Ok(StartupOutcome::Stopped(stop));
@@ -389,7 +389,7 @@ impl<'db> StartingWriter<'db> {
     }
 
     fn catch_up(self, startup: StartupObservation) -> CatchUpWriter<'db> {
-        let StartingWriter { holder, driver } = self;
+        let StartingWriter { holder, driver, .. } = self;
         CatchUpWriter {
             inner: BackfillWriter::over(holder),
             driver,
@@ -545,7 +545,11 @@ impl<'db> CatchUpWriter<'db> {
         };
         holder.adopt_cursor(baseline.cursor);
         Ok(ContinuousWriter::from_converted(
-            StartingWriter { holder, driver },
+            StartingWriter {
+                holder,
+                driver,
+                terminal_error: None,
+            },
             baseline.branch,
         ))
     }

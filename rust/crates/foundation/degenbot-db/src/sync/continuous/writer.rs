@@ -279,6 +279,10 @@ impl<W, E> WriterRefusal<W, E> {
 pub struct StartingWriter<'db> {
     pub(super) holder: RunHolder<'db>,
     pub(super) driver: ContinuousDriver,
+    /// The failure text the terminal outcome records: handed to
+    /// [`Self::request_stop`] and written by whichever terminal door lands —
+    /// the stop's own terminal write or [`Self::finish`]'s.
+    terminal_error: Option<String>,
 }
 
 impl<'db> StartingWriter<'db> {
@@ -298,7 +302,11 @@ impl<'db> StartingWriter<'db> {
     ) -> Result<Self, SyncError> {
         let holder = RunHolder::admit(db, registry, guard, request, Mode::Continuous)?;
         let driver = ContinuousDriver::new(holder.run.run_id());
-        Ok(Self { holder, driver })
+        Ok(Self {
+            holder,
+            driver,
+            terminal_error: None,
+        })
     }
 
     /// The scope this writer holds.
@@ -373,7 +381,7 @@ impl<'db> StartingWriter<'db> {
                 transaction,
                 &self.holder.run,
                 &status,
-                &outcome_of(stop),
+                &outcome_of(stop, self.terminal_error.clone()),
                 now_ms,
             ),
             None => RunRegistry::status_on(transaction, &self.holder.run, &status, now_ms),
@@ -567,7 +575,9 @@ impl<'db> StartingWriter<'db> {
     /// Request a stop. An ordinary reason enters `Stopping`, where no unit or
     /// round is admitted until [`Self::finish`] reaches the terminal state; a
     /// reason that terminates in [`Lifecycle::Failed`] lands there and is
-    /// persisted at once.
+    /// persisted at once. The `last_error` is the failure text the terminal
+    /// outcome records, whichever door writes it: this stop's own terminal
+    /// write, or [`Self::finish`]'s for a stop that lands later.
     ///
     /// The failure outcome is written without reconciling the fence on purpose:
     /// a fence that is already gone is exactly the condition that reason reports,
@@ -582,6 +592,7 @@ impl<'db> StartingWriter<'db> {
     pub fn request_stop(
         &mut self,
         reason: StopReason,
+        last_error: Option<String>,
         now_ms: i64,
     ) -> Result<RoundOutcome, WriterError> {
         let mut driver = self.driver.clone();
@@ -592,14 +603,12 @@ impl<'db> StartingWriter<'db> {
                     transaction,
                     &self.holder.run,
                     &StatusUpdate::default(),
-                    &RunOutcome {
-                        reason,
-                        last_error: None,
-                    },
+                    &RunOutcome { reason, last_error },
                     now_ms,
                 )
             })?;
         } else {
+            self.terminal_error = last_error;
             self.holder.fenced_status(|transaction| {
                 let status = StatusUpdate {
                     lifecycle: Some(Lifecycle::Stopping),
@@ -657,7 +666,7 @@ impl<'db> StartingWriter<'db> {
                 transaction,
                 &self.holder.run,
                 &StatusUpdate::default(),
-                &outcome_of(stop),
+                &outcome_of(stop, self.terminal_error.clone()),
                 now_ms,
             )
         })?;
@@ -697,9 +706,9 @@ fn observed_column(finalized: u64) -> Result<i64, SyncError> {
     })
 }
 
-const fn outcome_of(stop: StopOutcome) -> RunOutcome {
+fn outcome_of(stop: StopOutcome, last_error: Option<String>) -> RunOutcome {
     RunOutcome {
         reason: stop.reason(),
-        last_error: None,
+        last_error,
     }
 }

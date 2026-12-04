@@ -272,7 +272,8 @@ impl<'db> ContinuousWriter<'db> {
         self.inner.heartbeat(now_ms)
     }
 
-    /// Request a stop at the current unit's atomic boundary.
+    /// Request a stop at the current unit's atomic boundary. The `last_error`
+    /// is the failure text the terminal outcome records.
     ///
     /// # Errors
     ///
@@ -280,9 +281,10 @@ impl<'db> ContinuousWriter<'db> {
     pub fn request_stop(
         &mut self,
         reason: StopReason,
+        last_error: Option<String>,
         now_ms: i64,
     ) -> Result<RoundOutcome, WriterError> {
-        self.inner.request_stop(reason, now_ms)
+        self.inner.request_stop(reason, last_error, now_ms)
     }
 
     /// Finish a requested stop and release the fence by consuming the writer.

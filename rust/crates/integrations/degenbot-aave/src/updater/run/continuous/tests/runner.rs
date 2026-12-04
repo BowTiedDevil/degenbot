@@ -620,6 +620,12 @@ fn an_unusable_fact_is_an_immediate_structural_failure_with_no_retry_sleep() {
     );
     assert_eq!(observations.taken(), 2, "no strike rounds followed");
     assert_terminal_and_released(&fixture, StopReason::InternalFailure, Lifecycle::Failed);
+    let record = registered(&fixture);
+    assert_eq!(
+        record.last_error.as_deref(),
+        Some(error.to_string().as_str()),
+        "the run record names the failure the run surfaced",
+    );
 }
 
 #[test]

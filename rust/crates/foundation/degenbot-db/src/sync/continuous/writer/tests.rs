@@ -363,7 +363,7 @@ fn a_superseded_writer_propagates_stale_without_writing() {
         Err(WriterError::Sync(SyncError::StaleWriter { .. }))
     ));
     assert!(matches!(
-        writer.request_stop(StopReason::AdministrativeStop, 3_000),
+        writer.request_stop(StopReason::AdministrativeStop, None, 3_000),
         Err(WriterError::Sync(SyncError::StaleWriter { .. }))
     ));
     assert_eq!(
@@ -382,7 +382,7 @@ fn a_finish_never_overwrites_a_successors_record() {
     let handle = updater(&db);
     let mut writer = acquire(&handle, &registry, &db, NOW_MS);
     writer
-        .request_stop(StopReason::AdministrativeStop, 2_000)
+        .request_stop(StopReason::AdministrativeStop, None, 2_000)
         .unwrap();
     conn.execute(
         "UPDATE updater_run_registry SET run_id = 424242, writer_epoch = 424242",
@@ -486,7 +486,7 @@ fn a_graceful_stop_records_stopping_finishes_and_releases_the_fence() {
 
     assert_eq!(
         writer
-            .request_stop(StopReason::AdministrativeStop, 2_500)
+            .request_stop(StopReason::AdministrativeStop, None, 2_500)
             .unwrap(),
         RoundOutcome::Stopping(StopReason::AdministrativeStop)
     );
@@ -532,7 +532,7 @@ fn a_pending_refusal_finishes_into_its_own_disposition() {
 
     assert_eq!(
         writer
-            .request_stop(StopReason::ModeMismatch, 2_000)
+            .request_stop(StopReason::ModeMismatch, None, 2_000)
             .unwrap(),
         RoundOutcome::Stopping(StopReason::ModeMismatch)
     );
@@ -617,7 +617,7 @@ fn a_compromised_fence_refuses_the_write_and_ends_the_run_failed() {
 
     let stop = failed(
         writer
-            .request_stop(StopReason::FenceCompromised, 4_000)
+            .request_stop(StopReason::FenceCompromised, None, 4_000)
             .unwrap(),
     );
     assert_eq!(stop.reason(), StopReason::FenceCompromised);
@@ -665,7 +665,7 @@ fn a_finish_under_a_compromised_fence_refuses_and_keeps_the_record() {
     let mut writer = acquire(&handle, &registry, &db, NOW_MS);
     writer.advance(following(), 2_000).unwrap();
     writer
-        .request_stop(StopReason::AdministrativeStop, 2_500)
+        .request_stop(StopReason::AdministrativeStop, None, 2_500)
         .unwrap();
     let stopping = record(&db);
     std::fs::remove_file(market(&db).lock_path()).unwrap();
@@ -695,7 +695,7 @@ fn an_internal_failure_lands_failed_immediately() {
 
     let stop = failed(
         writer
-            .request_stop(StopReason::InternalFailure, 3_000)
+            .request_stop(StopReason::InternalFailure, None, 3_000)
             .unwrap(),
     );
     assert_eq!(stop.reason(), StopReason::InternalFailure);
