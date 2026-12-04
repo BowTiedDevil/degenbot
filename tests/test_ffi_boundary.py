@@ -91,6 +91,11 @@ ALLOWED_LEAF_FFI_IMPORTS: dict[str, frozenset[str]] = {
     # identity carried as a value, with no Python twin to translate to. This
     # module is its domain home; every caller imports it from here.
     "src/degenbot/builders/construction.py": frozenset({"PoolConstructionRequest"}),
+    # The pool-variant vocabulary's ONE owner is the core's spelling table, and
+    # this module is the Python home of `PoolVariant`: it reads the exported
+    # table at import and refuses unless its members are exactly that table,
+    # so the enum can never be a silent hand-kept twin.
+    "src/degenbot/types/pool_type.py": frozenset({"pool_variant_spellings"}),
 }
 
 # The suite's one door onto the seam. It is allowlisted for the whole ``_ffi``

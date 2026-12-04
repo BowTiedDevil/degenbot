@@ -1,4 +1,12 @@
-"""PoolFamily and kind enums for pool type resolution."""
+"""PoolFamily and kind enums for pool type resolution.
+
+The pool-variant vocabulary has ONE owner: :func:`degenbot._ffi.pool_variant_spellings`
+(the core's `KNOWN_POOL_VARIANTS`). :class:`PoolVariant`'s members are declared
+here because the type checker reads a class body, never a runtime mint, and this
+module REFUSES to import unless those members are exactly the core's exported
+table plus the local `UNRECOGNIZED` sentinel — the parity is live, so a
+hand-kept twin cannot drift.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +14,11 @@ from dataclasses import dataclass
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING
 
+from degenbot._ffi import pool_variant_spellings
+
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from degenbot.types.chain import ChecksummedAddress
 
 
@@ -30,6 +42,11 @@ class PoolFamily(Enum):
     UNMODELED = "unmodeled"
 
 
+#: The KNOWN variant spellings, in the core's order — READ from the one owner
+#: (:func:`degenbot._ffi.pool_variant_spellings`), never re-declared here.
+KNOWN_VARIANT_SPELLINGS: tuple[str, ...] = tuple(pool_variant_spellings())
+
+
 class PoolVariant(StrEnum):
     """The KNOWN pool-variant vocabulary — an intentionally OPEN set.
 
@@ -42,7 +59,9 @@ class PoolVariant(StrEnum):
     (:func:`classify_pool_variant`) and raise loudly at the decision points
     that must act on variant semantics — never silently guessed.
 
-    Members enumerate the variants shipped in this repository.
+    Members enumerate the variants shipped in this repository; the spelling
+    table itself is owned by the core and checked against it at import (see
+    :data:`KNOWN_VARIANT_SPELLINGS`).
     """
 
     BALANCER_STABLE = "balancer_stable"
@@ -54,6 +73,33 @@ class PoolVariant(StrEnum):
     SUSHISWAP = "sushiswap"
     SWAPBASED = "swapbased"
     UNRECOGNIZED = "unrecognized"
+
+
+def _verified_variant_members(exported: Iterable[str]) -> None:
+    """Refuse a variant table the declared members do not match.
+
+    Args:
+        exported: The core's spelling table, as exported.
+
+    Raises:
+        RuntimeError: If the table and the declared members disagree — a stale
+            binding, a spelling added on one side only, or a duplicated
+            spelling. Never guesses which side is right.
+
+    """
+    spellings = tuple(exported)
+    core = set(spellings)
+    declared = {member.value for member in PoolVariant} - {PoolVariant.UNRECOGNIZED.value}
+    if core == declared and len(core) == len(spellings):
+        return
+    msg = (
+        "PoolVariant has drifted from the core's pool_variant_spellings: "
+        f"declared-only {sorted(declared - core)}, core-only {sorted(core - declared)}"
+    )
+    raise RuntimeError(msg)
+
+
+_verified_variant_members(KNOWN_VARIANT_SPELLINGS)
 
 
 #: The vault-dependent variants: they REQUIRE a factory registration and have

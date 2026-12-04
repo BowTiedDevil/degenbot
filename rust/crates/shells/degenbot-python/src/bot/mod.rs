@@ -398,13 +398,18 @@ impl PyBot {
         // read `Option` (absent = use the family's own default route).
         let registries = (!request.registries.is_empty()).then(|| request.registries.clone());
         match family {
-            RequestFamily::ConstantProduct if variant == Some("aerodrome") => Ok((
+            RequestFamily::ConstantProduct if variant == Some(VARIANT_AERODROME) => Ok((
                 PoolConstruction::AerodromeV2 {
                     address: addr,
                     factory,
                 },
                 false,
             )),
+            // The generic constant-product arm is variant-agnostic: a known DEX
+            // spelling refines the registered identity core-side, and an
+            // unlisted one is the third-party `<variant>_v2` fork the kind
+            // grammar admits (ADR-085) — the open set the driver's
+            // `request_for` documents on its own arm.
             RequestFamily::ConstantProduct => Ok((
                 PoolConstruction::V2 {
                     address: addr,
@@ -438,7 +443,7 @@ impl PyBot {
                     false,
                 ))
             }
-            RequestFamily::Stableswap if variant == Some("balancer_stable") => {
+            RequestFamily::Stableswap if variant == Some(VARIANT_BALANCER_STABLE) => {
                 let vault = vault.ok_or_else(|| {
                     pyo3::exceptions::PyValueError::new_err(
                         "construct_pool: the stableswap family requires `vault`",
@@ -454,6 +459,17 @@ impl PyBot {
                 ))
             }
             RequestFamily::ManagedV4 => Ok((Self::translate_v4_request(request, addr, db)?, true)),
+            // The stableswap family's default arm is ONE protocol's math, so a
+            // spelling this seam cannot classify must refuse rather than
+            // masquerade as generic Curve — the same refusal the driver's
+            // `_refuse_variant` states at the request vocabulary.
+            RequestFamily::Stableswap if variant.is_some() => {
+                Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "construct_pool: the stableswap family cannot classify variant {:?}; \
+                     refusing the Curve construction arm",
+                    variant.unwrap_or_default()
+                )))
+            }
             // Curve — the discovery-only stableswap family with no `factory()`.
             // The driver supplies the registry/factory addresses the LP-token +
             // metapool lookups consult (driver values, like the V3 route's factory
@@ -514,7 +530,7 @@ impl PyBot {
             // fresh build answers, identity included), and the unmodeled family
             // is refused at the boundary before any echo is shaped.
             RequestFamily::ManagedV4 | RequestFamily::Unmodeled => None,
-            RequestFamily::ConstantProduct if variant == Some("aerodrome") => self
+            RequestFamily::ConstantProduct if variant == Some(VARIANT_AERODROME) => self
                 .registered_family_identity(py, addr, RegisteredPoolFamily::AerodromeV2)
                 .map(|(pool_id, tokens)| {
                     keyed(
@@ -522,7 +538,7 @@ impl PyBot {
                         String::new(),
                         String::new(),
                         tokens.iter().map(|t| t.to_checksum(None)).collect(),
-                        "aerodrome",
+                        VARIANT_AERODROME,
                     )
                 }),
             RequestFamily::ConstantProduct => {
@@ -547,7 +563,7 @@ impl PyBot {
                         "balancer_weighted",
                     )
                 }),
-            RequestFamily::Stableswap if variant == Some("balancer_stable") => self
+            RequestFamily::Stableswap if variant == Some(VARIANT_BALANCER_STABLE) => self
                 .registered_family_identity(py, addr, RegisteredPoolFamily::BalancerStable)
                 .map(|(pool_id, tokens)| {
                     keyed(
@@ -555,7 +571,7 @@ impl PyBot {
                         String::new(),
                         String::new(),
                         tokens.iter().map(|t| t.to_checksum(None)).collect(),
-                        "balancer_stable",
+                        VARIANT_BALANCER_STABLE,
                     )
                 }),
             RequestFamily::Stableswap => self
@@ -982,22 +998,38 @@ impl PyBot {
     }
 }
 
-/// The KNOWN pool-variant spellings — the Rust twin of the Python
-/// `PoolVariant` / `classify_pool_variant` conversion point. The variant guard
-/// compares membership, exactly as the driver's classification did. The set is
-/// intentionally open (third-party DEXes register their own spellings), so an
-/// unlisted spelling classifies as unknown and SKIPS the guard: a
+/// The KNOWN pool-variant spellings — the ONE owner of the variant vocabulary
+/// this engine models.
+///
+/// The driver's `degenbot.types.pool_type.PoolVariant` reads this list through
+/// `pool_variant_spellings` and refuses to import unless its members are
+/// exactly this table plus its local `UNRECOGNIZED` sentinel, so the enum and
+/// the seam's membership guard cannot drift apart. The set is intentionally
+/// open (third-party DEXes register their own spellings), so an unlisted
+/// spelling classifies as unknown and SKIPS the guard: a
 /// canonical/unrecognized spelling is the registry census's business, never a
 /// seam mismatch to raise on.
+/// The variant vocabulary's entries, named once: the construction and echo arms
+/// below select on a name, and the exported table is assembled from the same
+/// names, so no arm re-spells a variant.
+const VARIANT_BALANCER_STABLE: &str = "balancer_stable";
+const VARIANT_BALANCER_WEIGHTED: &str = "balancer_weighted";
+const VARIANT_BALANCER_UNMODELED: &str = "balancer_unmodeled";
+const VARIANT_AERODROME: &str = "aerodrome";
+const VARIANT_CAMELOT: &str = "camelot";
+const VARIANT_PANCAKESWAP: &str = "pancakeswap";
+const VARIANT_SUSHISWAP: &str = "sushiswap";
+const VARIANT_SWAPBASED: &str = "swapbased";
+
 const KNOWN_POOL_VARIANTS: [&str; 8] = [
-    "balancer_stable",
-    "balancer_weighted",
-    "balancer_unmodeled",
-    "aerodrome",
-    "camelot",
-    "pancakeswap",
-    "sushiswap",
-    "swapbased",
+    VARIANT_BALANCER_STABLE,
+    VARIANT_BALANCER_WEIGHTED,
+    VARIANT_BALANCER_UNMODELED,
+    VARIANT_AERODROME,
+    VARIANT_CAMELOT,
+    VARIANT_PANCAKESWAP,
+    VARIANT_SUSHISWAP,
+    VARIANT_SWAPBASED,
 ];
 
 /// Classify one raw variant string into the known vocabulary (`None` = not a
@@ -1007,6 +1039,18 @@ fn classify_known_variant(raw: &str) -> Option<&'static str> {
         .iter()
         .copied()
         .find(|known| *known == raw)
+}
+
+/// The KNOWN pool-variant spellings, in the vocabulary's own order.
+///
+/// One owner: `KNOWN_POOL_VARIANTS`. The driver's `PoolVariant` and its
+/// `classify_pool_variant` conversion point derive from this export instead of
+/// re-declaring the eight spellings beside it.
+#[must_use]
+#[pyfunction]
+#[pyo3(name = "pool_variant_spellings")]
+pub fn pool_variant_spellings() -> Vec<&'static str> {
+    KNOWN_POOL_VARIANTS.to_vec()
 }
 
 /// The construction request's family vocabulary, parsed ONCE at the seam
@@ -1261,7 +1305,7 @@ impl PyPoolConstructionRequest {
         let mut request = Self::make(
             address,
             "constant_product",
-            Some("aerodrome"),
+            Some(VARIANT_AERODROME),
             block,
             db,
             None,
@@ -1319,7 +1363,7 @@ impl PyPoolConstructionRequest {
         Self::make(
             address,
             "stableswap",
-            Some("balancer_stable"),
+            Some(VARIANT_BALANCER_STABLE),
             block,
             db,
             None,
@@ -3570,6 +3614,38 @@ mod tests {
     const V2_TOKEN0: &str = "0x1111111111111111111111111111111111111111";
     const V2_TOKEN1: &str = "0x2222222222222222222222222222222222222222";
 
+    /// The stableswap family's default arm is ONE protocol's math, so a variant
+    /// spelling this seam cannot classify refuses at the boundary instead of
+    /// silently building the Curve request — the same rule the driver's
+    /// `_refuse_variant` states at the request vocabulary.
+    #[test]
+    fn stableswap_translate_refuses_an_unclassified_variant() {
+        let addr = Address::from([0xaa; 20]);
+        for spelling in ["mycustom", VARIANT_BALANCER_WEIGHTED] {
+            let request = PyPoolConstructionRequest::make(
+                V2_ADDRESS,
+                "stableswap",
+                Some(spelling),
+                None,
+                true,
+                None,
+                None,
+                None,
+                None,
+            );
+            let err = PyBot::translate_construction_request(
+                &request,
+                RequestFamily::Stableswap,
+                addr,
+                None,
+            )
+            .expect_err("an unclassified stableswap variant must refuse the Curve arm");
+            let msg = err.to_string();
+            assert!(msg.contains("stableswap"), "family named: {msg}");
+            assert!(msg.contains(spelling), "spelling named: {msg}");
+        }
+    }
+
     /// An echo shaped by hand, so a case can contradict the handle the seam
     /// would otherwise answer.
     fn parity_echo(token0: &str, token1: &str, variant: &str) -> ConstructionEcho {
@@ -3631,11 +3707,11 @@ mod tests {
     fn identity_parity_raises_on_a_known_variant_divergence() {
         pyo3::Python::attach(|py| {
             let (_bot, pool) = registered_v2_handle(py);
-            let echo = parity_echo("", "", "balancer_stable");
+            let echo = parity_echo("", "", VARIANT_BALANCER_STABLE);
             let request = PyPoolConstructionRequest::make(
                 V2_ADDRESS,
                 "constant_product",
-                Some("balancer_weighted"),
+                Some(VARIANT_BALANCER_WEIGHTED),
                 None,
                 true,
                 None,
@@ -4005,7 +4081,7 @@ mod tests {
     /// must return the seeded ticks with coverage `"tracked"`.
     #[test]
     fn assemble_v3_tick_map_returns_tracked_after_snapshot_load() {
-        use alloy::primitives::{address, aliases::U128, Address, I256, U256};
+        use alloy::primitives::{address, aliases::U128, Address, U256};
         use degenbot_db::discovery::V3PoolRowInput;
         use degenbot_db::ApplyLiquidityAtTick;
         use hashbrown::HashMap;
@@ -4055,7 +4131,7 @@ mod tests {
                 10,
                 ApplyLiquidityAtTick {
                     liquidity_gross: U128::from(1_000_000u64),
-                    liquidity_net: I256::try_from(500i128).unwrap(),
+                    liquidity_net: 500i128,
                     block: 0,
                 },
             );
@@ -4118,7 +4194,7 @@ mod tests {
     #[expect(clippy::too_many_lines)]
     #[test]
     fn assemble_v3_tick_map_chain_truth_gate() {
-        use alloy::primitives::{address, aliases::U128, Address, I256, U256};
+        use alloy::primitives::{address, aliases::U128, Address, U256};
         use degenbot_db::discovery::V3PoolRowInput;
         use degenbot_db::ApplyLiquidityAtTick;
         use hashbrown::HashMap;
@@ -4164,7 +4240,7 @@ mod tests {
                 10,
                 ApplyLiquidityAtTick {
                     liquidity_gross: U128::from(1_000_000u64),
-                    liquidity_net: I256::try_from(500i128).unwrap(),
+                    liquidity_net: 500i128,
                     block: 0,
                 },
             );

@@ -46,7 +46,12 @@ from degenbot.provider import (
 )
 from degenbot.provider.factory import get_provider_from_config
 from degenbot.registry import ManagedPoolRegistry, PoolRegistry, TokenRegistry
-from degenbot.types.pool_type import PoolFamily, PoolTypeDescriptor
+from degenbot.types.pool_type import (
+    PoolFamily,
+    PoolTypeDescriptor,
+    PoolVariant,
+    classify_pool_variant,
+)
 from degenbot.uniswap.v4_liquidity_pool import UniswapV4Pool
 from degenbot.utils.bytes import to_0x_hex, to_bytes
 
@@ -478,7 +483,10 @@ class Bot(AccountQueryMixin):
         # The `(family, variant)` identity is what the core dispatches on —
         # DATA from the resolver, never a subclass test.
         family = pool_type.family
-        variant = pool_type.variant
+        # The descriptor's raw spelling converts ONCE, at the one conversion
+        # point; every comparison and the request below read the classified
+        # answer instead of matching strings.
+        variant = classify_pool_variant(pool_type.variant)
 
         # Resolve the snapshot block: when no explicit `state_block` is given,
         # use the current chain head — the core fetches at this block (a `None`
@@ -508,7 +516,7 @@ class Bot(AccountQueryMixin):
 
         # The Curve registries hint rides the request for the resolver-known
         # Curve identity — a construction param, supplied before the door call.
-        is_curve = family is PoolFamily.STABLESWAP and variant != "balancer_stable"
+        is_curve = family is PoolFamily.STABLESWAP and variant is not PoolVariant.BALANCER_STABLE
 
         # ONE core entry (ADR-059 D6: dispatch at the tier boundary). The
         # `(family, variant)` identity is DATA from the resolver, never a

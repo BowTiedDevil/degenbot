@@ -14,8 +14,10 @@ import pytest
 from degenbot.types.pool_type import (
     BALANCER_VARIANTS,
     PoolVariant,
+    _verified_variant_members,
     classify_pool_variant,
 )
+from tests.helpers.seam import pool_variant_spellings
 
 
 @pytest.mark.parametrize(
@@ -44,6 +46,27 @@ def test_classify_surfaces_unknown_spellings_as_unrecognized(raw: str) -> None:
     # overlay variant, a case drift) is UNRECOGNIZED, not an error and not a
     # guess. Decision points that must act on variant semantics raise on it.
     assert classify_pool_variant(raw) is PoolVariant.UNRECOGNIZED
+
+
+def test_the_known_spellings_are_the_core_export() -> None:
+    # One owner: the core's exported spelling table. The members are declared
+    # here for the type checker, and the module refuses to import unless they
+    # are exactly that table plus the local `UNRECOGNIZED` sentinel — a
+    # silent hand-kept twin cannot ship.
+    exported = tuple(pool_variant_spellings())
+    assert exported
+    assert len(set(exported)) == len(exported)
+    assert "unrecognized" not in exported
+    assert {member.value for member in PoolVariant} - {"unrecognized"} == set(exported)
+
+
+def test_a_divergent_spelling_table_refuses_at_import() -> None:
+    # The parity check is a gate, not a vacuous assert: a table the declared
+    # members do not match raises instead of letting the twin drift.
+    with pytest.raises(RuntimeError, match="drifted"):
+        _verified_variant_members(("aerodrome", "a_spelling_no_member_declares"))
+    with pytest.raises(RuntimeError, match="drifted"):
+        _verified_variant_members(())
 
 
 def test_balancer_variants_are_exactly_the_vault_dependent_pair() -> None:

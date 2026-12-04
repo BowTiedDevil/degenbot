@@ -345,7 +345,10 @@ mod _ffi {
     use crate::bot::token::PyNativeToken;
     #[cfg(feature = "bot")]
     #[pymodule_export]
-    use crate::bot::{PyBot, PyConstructionOutcome, PyLiquidityPool, PyPoolConstructionRequest};
+    use crate::bot::{
+        pool_variant_spellings, PyBot, PyConstructionOutcome, PyLiquidityPool,
+        PyPoolConstructionRequest,
+    };
     // The resolved pool identity: the structured facts (species, family,
     // variant, factory, persisted kind) the core ladder answers — the
     // companion's class-selection input, never a class name.

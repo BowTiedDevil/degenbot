@@ -5052,6 +5052,15 @@ def pool_kind_labels() -> list[str]:
     internal tags ↔ wire labels).
     """
 
+def pool_variant_spellings() -> list[str]:
+    """
+    The KNOWN pool-variant spellings, in the vocabulary's own order.
+
+    One owner: `KNOWN_POOL_VARIANTS`. The driver's `PoolVariant` and its
+    `classify_pool_variant` conversion point derive from this export instead of
+    re-declaring the eight spellings beside it.
+    """
+
 def prepare_traversal_plan(
     start_token_ids: SupportsGetItem[int, SupportsIndex],
     end_token_ids: SupportsGetItem[int, SupportsIndex],
@@ -5413,6 +5422,7 @@ __all__ = [
     "keccak256",
     "pool_family_tags",
     "pool_kind_labels",
+    "pool_variant_spellings",
     "prepare_traversal_plan",
     "reinstall_config_holder_for_tests",
     "resolve_directions",
