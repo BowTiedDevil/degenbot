@@ -64,6 +64,13 @@
 //! transactions rather than a connection or transaction a caller could write
 //! through (see [`aave_lifecycle`]).
 //!
+//! [`pool_lifecycle::PoolLifecycleWriter`] is the pool family's lifecycle
+//! capability beside it: one private write connection under the SAME exclusive
+//! maintenance hold, exposing one exchange's purge plan and its whole reset
+//! composition (purge, cold-boot rewind, re-seed, read-back) as single
+//! transactions. Every door takes exactly one `exchanges.id` — there is no
+//! all-exchanges form (see [`pool_lifecycle`], ADR-111 D15).
+//!
 //! [`aave_updater::AaveUpdaterDb`] is the run's write handle: the connection an
 //! Aave forward-backfill run writes through, opened by `AaveUpdaterDb::open`
 //! and — in the `sql-ledger` lane only — borrowed from the capture suite's
@@ -137,6 +144,11 @@ pub mod migrate;
 pub mod migrations;
 pub mod ops;
 pub mod pathfinding;
+/// The pool exchange-lifecycle capability; see [`pool_lifecycle`] on the one
+/// exchange a reset names and this crate's writer-fence section (ADR-070,
+/// ADR-111 D15).
+#[cfg(any(test, feature = "writer"))]
+pub mod pool_lifecycle;
 /// The pool updater's write handle; see [`pool_updater`].
 pub mod pool_updater;
 pub(crate) mod pragma;
@@ -223,6 +235,11 @@ pub use ops::{
     inspect_schema_state, upgrade_database, UpgradeOutcome,
 };
 pub use pathfinding::{is_protocol_native_sentinel, PathEdge, PathGraphData};
+#[cfg(any(test, feature = "writer"))]
+pub use pool_lifecycle::{
+    PoolExchangePurgePlan, PoolExchangeReset, PoolExchangeResetFacts, PoolLifecycleWriter,
+    PoolResetClear, PoolResetClearOutcome, PoolResetError,
+};
 pub use pool_updater::PoolUpdaterDb;
 pub use read::{ExchangeClocks, ExchangeFamily, GraphEdition, UnsupportedPoolAddress};
 pub use read_session::{
@@ -268,6 +285,8 @@ pub use updater_status::{
 };
 #[cfg(any(test, feature = "writer"))]
 pub use write::AaveMarketPurgeCount;
+#[cfg(any(test, feature = "writer"))]
+pub use write::PoolExchangePurgeCount;
 #[cfg(any(test, feature = "writer"))]
 pub use write::{
     decode_reserve_configuration_bitmap, AaveGhoDiscountHolderRow, AaveReserveDataUpdate,

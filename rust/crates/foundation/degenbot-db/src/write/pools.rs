@@ -30,6 +30,7 @@ impl DegenbotDb {
     /// # Errors
     ///
     /// Returns [`DbError::Sqlite`] on a query failure.
+    #[cfg(any(test, feature = "sql-ledger"))]
     pub(crate) fn set_market_last_update_block_on_conn(
         conn: &rusqlite::Connection,
         market_id: i64,
@@ -500,30 +501,5 @@ impl DegenbotDb {
             Ok(())
         })?;
         Ok(true)
-    }
-
-    /// Resolve the Pool contract revision (the `_get_pool_revision` port).
-    /// Read once per tx at parse-start; mid-tx `PoolUpdated` config events are
-    /// the orchestrator's concern.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DbError::Sqlite`] on a query failure.
-    pub(crate) fn lookup_pool_revision_on_conn(
-        conn: &rusqlite::Connection,
-        market_id: i64,
-        contract_name: &str,
-    ) -> Result<Option<u32>, DbError> {
-        // `revision` is NULL-able; the row may also be missing. `.optional()` on
-        // the `QueryResult` converts a no-row case to `Ok(None)`; `.flatten()`
-        // then collapses the NULL column.
-        let rev: Option<Option<i64>> = conn
-            .query_row(
-                "SELECT revision FROM aave_v3_contracts WHERE market_id = ?1 AND name = ?2",
-                params![market_id, contract_name],
-                |r| r.get::<_, Option<i64>>(0),
-            )
-            .optional()?;
-        Ok(rev.flatten().map(|v| u32::try_from(v).unwrap_or(0)))
     }
 }

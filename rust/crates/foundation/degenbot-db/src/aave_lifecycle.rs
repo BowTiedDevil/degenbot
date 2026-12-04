@@ -81,7 +81,7 @@ use crate::maintenance::MaintenanceGuard;
 use crate::ops::canonical_database_path;
 use crate::rows::AaveV3MarketRow;
 use crate::sync::{
-    Acknowledge, DeclaredClear, ProjectionId, RunRecord, RunRegistry, StopReason, SyncError,
+    Acknowledge, DeclaredClear, ProjectionId, RunRecord, RunRegistry, SyncError,
     TerminalDisposition,
 };
 use crate::write::AaveMarketPurgeCount;
@@ -517,9 +517,7 @@ fn clear_record(
             disposition: record.disposition,
         });
     }
-    let declared = record
-        .stop_reason
-        .map_or(DeclaredClear::ClearUpdater, StopReason::declared_clear);
+    let declared = record.declared_clear()?;
     if declared != DeclaredClear::AaveReset {
         return Ok(AaveResetClearOutcome::OtherClear { declared });
     }
@@ -587,7 +585,7 @@ mod tests {
 
     use super::*;
     use crate::maintenance::ParticipantGuard;
-    use crate::sync::{Mode, ProjectionWriterGuard, RunId, RunOutcome, RunStart};
+    use crate::sync::{Mode, ProjectionWriterGuard, RunId, RunOutcome, RunStart, StopReason};
 
     const CHAIN: i64 = 1;
     const NAME: &str = "Aave Ethereum Market";

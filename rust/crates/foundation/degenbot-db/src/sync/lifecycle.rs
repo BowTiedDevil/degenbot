@@ -1,6 +1,7 @@
 use std::fmt;
 
 use crate::sync::error::SyncError;
+use crate::sync::identity::ProjectionFamily;
 
 /// Which write mode a run record belongs to (ADR-112 D6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -346,11 +347,19 @@ impl StopReason {
     }
 
     /// The administrative clear this outcome declares when it blocks automatic
-    /// restart.
+    /// restart, for a projection of `family`.
+    ///
+    /// A reset is one door per family — `degenbot aave reset` for a market,
+    /// `degenbot pool reset` for one exchange — because a reset's blast radius is
+    /// the projection it names. Every other intervention declares
+    /// `clear-updater` whichever family it belongs to.
     #[must_use]
-    pub const fn declared_clear(self) -> DeclaredClear {
-        match self {
-            Self::ResetRequired => DeclaredClear::AaveReset,
+    pub const fn declared_clear(self, family: ProjectionFamily) -> DeclaredClear {
+        match (self, family) {
+            (Self::ResetRequired, ProjectionFamily::AaveMarket(_)) => DeclaredClear::AaveReset,
+            (Self::ResetRequired, ProjectionFamily::PoolExchange { .. }) => {
+                DeclaredClear::PoolReset
+            }
             _ => DeclaredClear::ClearUpdater,
         }
     }
@@ -573,8 +582,11 @@ impl RecordOrigin {
 pub enum DeclaredClear {
     /// `degenbot database clear-updater` acknowledges the record.
     ClearUpdater,
-    /// `degenbot aave reset` is the administrative clear for this outcome.
+    /// `degenbot aave reset` is the administrative clear for a market's outcome.
     AaveReset,
+    /// `degenbot pool reset` is the administrative clear for one exchange's
+    /// outcome.
+    PoolReset,
 }
 
 impl DeclaredClear {
@@ -584,6 +596,7 @@ impl DeclaredClear {
         match self {
             Self::ClearUpdater => "clear-updater",
             Self::AaveReset => "aave reset",
+            Self::PoolReset => "pool reset",
         }
     }
 }

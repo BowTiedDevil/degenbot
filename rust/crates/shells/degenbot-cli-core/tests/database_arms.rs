@@ -1361,6 +1361,40 @@ fn market_run(db: &Path, market_id: i64, reason: StopReason) -> (StartedRun, Run
     (started, market_record(db, market_id))
 }
 
+/// A registered pool exchange row: the pool family's `exchanges` identity.
+fn registered_exchange(db: &Path, chain_id: i64, exchange_id: i64, name: &str) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute(
+            "INSERT INTO exchanges (id, chain_id, name, active, factory, cursor_origin) \
+             VALUES (?1, ?2, ?3, 1, '0x1F98431c8aD98523631AE4a59f267346ea31F984', 'cold_boot')",
+            rusqlite::params![exchange_id, chain_id, name],
+        )
+        .unwrap();
+}
+
+/// A started-then-stopped run on one pool exchange's projection.
+fn exchange_run(db: &Path, chain_id: i64, exchange_id: i64, reason: StopReason) -> RunRecord {
+    let projection = ProjectionId::pool_exchange(db, chain_id, exchange_id).unwrap();
+    let guard = ProjectionWriterGuard::acquire(db, std::slice::from_ref(&projection)).unwrap();
+    let mut conn = rusqlite::Connection::open(db).unwrap();
+    let registry = RunRegistry::new(db).unwrap();
+    let started = registry.start(&mut conn, &guard, run_start()).unwrap();
+    let stopped = registry
+        .stop(
+            &mut conn,
+            &started,
+            RunOutcome {
+                reason,
+                last_error: None,
+            },
+            STOP_MS,
+        )
+        .unwrap();
+    drop(guard);
+    stopped[0].clone()
+}
+
 fn status(db: &Path) -> CommandOutcome {
     run_db(
         DatabaseCommand::Status,
@@ -1593,6 +1627,32 @@ fn status_renders_a_refused_request_and_the_pending_action() {
             .iter()
             .any(|line| line.starts_with("  declared clear: ")),
         "an operator action owes no administrative clear: {lines:?}"
+    );
+}
+
+#[test]
+fn status_names_each_family_s_own_reset_door() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    registered_market(&db, 1, "MockAave", true);
+    registered_exchange(&db, 1, 7, "uniswap_v3");
+    market_run(&db, 1, StopReason::ResetRequired);
+    let pool = exchange_run(&db, 1, 7, StopReason::ResetRequired);
+    assert_eq!(pool.disposition, TerminalDisposition::InterventionRequired);
+
+    let lines = status_lines(&status(&db));
+
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("  declared clear: "))
+            .map(std::string::String::as_str)
+            .collect::<Vec<_>>(),
+        vec![
+            "  declared clear: aave reset (degenbot aave reset)",
+            "  declared clear: pool reset (degenbot pool reset)",
+        ],
+        "each family names its own reset door"
     );
 }
 

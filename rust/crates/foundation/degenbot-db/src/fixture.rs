@@ -400,20 +400,6 @@ impl FixtureDb {
         DegenbotDb::reset_aave_market_on_conn(conn, market_id, cold_boot_block)
     }
 
-    /// A warm-boot contract's revision; see
-    /// [`DegenbotDb::lookup_pool_revision_on_conn`].
-    ///
-    /// # Errors
-    ///
-    /// See [`DegenbotDb::lookup_pool_revision_on_conn`].
-    pub fn lookup_pool_revision_on_conn(
-        conn: &Connection,
-        market_id: i64,
-        contract_name: &str,
-    ) -> Result<Option<u32>, DbError> {
-        DegenbotDb::lookup_pool_revision_on_conn(conn, market_id, contract_name)
-    }
-
     /// Apply a scaled token balance delta against the balance the caller read;
     /// see [`DegenbotDb::apply_scaled_token_balance_delta_with_current_on_conn`].
     ///

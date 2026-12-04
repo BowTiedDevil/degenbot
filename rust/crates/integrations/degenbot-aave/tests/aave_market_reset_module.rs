@@ -509,8 +509,8 @@ fn a_reset_never_acknowledges_a_record_that_declares_another_clear() {
             .clone()
     };
     assert_eq!(
-        stopped.stop_reason.map(StopReason::declared_clear),
-        Some(DeclaredClear::ClearUpdater),
+        stopped.declared_clear().unwrap(),
+        DeclaredClear::ClearUpdater,
         "this outcome's clear is another command"
     );
 

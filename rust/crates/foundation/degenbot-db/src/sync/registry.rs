@@ -9,7 +9,7 @@ use crate::sync::error::{CursorClaim, SyncError};
 use crate::sync::fence::{
     FenceIdentity, FenceProbe, PreviewGuard, ProjectionScope, ProjectionWriterGuard,
 };
-use crate::sync::identity::{ProjectionId, RunId, WriterEpoch};
+use crate::sync::identity::{ProjectionFamily, ProjectionId, RunId, WriterEpoch};
 use crate::sync::lifecycle::{
     ContinuousEligibility, CursorOrigin, DeclaredClear, Health, Lifecycle, Machine, Mode,
     PendingAction, RecordOrigin, StopReason, TerminalDisposition,
@@ -212,6 +212,22 @@ impl RunRecord {
     #[must_use]
     pub fn is_active(&self) -> bool {
         self.origin == RecordOrigin::RunOwned && !self.lifecycle.is_terminal()
+    }
+
+    /// The administrative clear this record declares, named by the family its
+    /// projection key belongs to: a reset is one door per family, so a blocked
+    /// pool exchange names the pool door and a blocked market names the aave one.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::Unknown`] when the record's projection key names no family.
+    pub fn declared_clear(&self) -> Result<DeclaredClear, SyncError> {
+        let family = ProjectionFamily::parse(&self.projection)?;
+        Ok(self
+            .stop_reason
+            .map_or(DeclaredClear::ClearUpdater, |stop| {
+                stop.declared_clear(family)
+            }))
     }
 
     /// Whether automatic restart is admitted: an `InterventionRequired` record
@@ -601,9 +617,12 @@ impl RunRegistry {
         update: StatusUpdate,
         now_ms: i64,
     ) -> Result<Vec<RunRecord>, SyncError> {
-        Self::write_scoped(conn, run, |record| {
+        let transaction = tx::write(conn)?;
+        let records = Self::write_run_records_on(&transaction, run, |record, _| {
             apply_status_update(record, &update, now_ms)
-        })
+        })?;
+        transaction.commit()?;
+        Ok(records)
     }
 
     /// Write one chunk's status into every scoped record on a connection the
@@ -779,10 +798,13 @@ impl RunRegistry {
         run: &StartedRun,
         now_ms: i64,
     ) -> Result<Vec<RunRecord>, SyncError> {
-        Self::write_scoped(conn, run, |record| {
+        let transaction = tx::write(conn)?;
+        let records = Self::write_run_records_on(&transaction, run, |record, _| {
             record.heartbeat_at_ms = Some(now_ms);
             Ok(())
-        })
+        })?;
+        transaction.commit()?;
+        Ok(records)
     }
 
     /// Record the run's terminal outcome on every scoped record.
@@ -966,9 +988,7 @@ impl RunRegistry {
                 disposition: record.disposition,
             });
         }
-        let expected_clear = record
-            .stop_reason
-            .map_or(DeclaredClear::ClearUpdater, StopReason::declared_clear);
+        let expected_clear = record.declared_clear()?;
         if acknowledgement.declared != expected_clear {
             return Err(SyncError::ClearMismatch {
                 projection: projection.key(),
@@ -1199,31 +1219,6 @@ impl RunRegistry {
         }
     }
 
-    fn write_scoped<F>(
-        conn: &mut Connection,
-        run: &StartedRun,
-        mutate: F,
-    ) -> Result<Vec<RunRecord>, SyncError>
-    where
-        F: Fn(&mut RunRecord) -> Result<(), SyncError>,
-    {
-        let transaction = tx::write(conn)?;
-        let records = Self::write_scoped_on(&transaction, run, mutate)?;
-        transaction.commit()?;
-        Ok(records)
-    }
-
-    fn write_scoped_on<F>(
-        conn: &Connection,
-        run: &StartedRun,
-        mutate: F,
-    ) -> Result<Vec<RunRecord>, SyncError>
-    where
-        F: Fn(&mut RunRecord) -> Result<(), SyncError>,
-    {
-        Self::write_run_records_on(conn, run, |record, _| mutate(record))
-    }
-
     fn write_scoped_entries_on<T, F>(
         conn: &Connection,
         run: &StartedRun,
@@ -1382,9 +1377,7 @@ fn admit(
     {
         return Err(SyncError::ClearRequired {
             projection: previous.projection.clone(),
-            declared: previous
-                .stop_reason
-                .map_or(DeclaredClear::ClearUpdater, StopReason::declared_clear),
+            declared: previous.declared_clear()?,
         });
     }
     if previous.disposition == TerminalDisposition::OperatorActionRequired

@@ -787,6 +787,18 @@ switches — both are stopping policies on one engine), and the `--adopt-finaliz
 deleted with the ceiling it existed to reach. An implicit rebase — a run re-cutting its own starting
 point to make a refusal go away — dies with them too (Q6, Q22).
 
+**Retirement note (`QC2CKB`).** Both retired uses are gone from the tree, not merely unused: no door
+resets a projection to move it between update and sync, and no `--adopt-finalized` spelling exists to
+re-adopt the ceiling's target. What remains at `QC2CKB` is the two disaster doors and nothing else.
+The pool door is `pool_lifecycle::PoolLifecycleWriter` in `degenbot-db`: every door takes exactly one
+`exchanges.id` — there is no batch form and no all-exchanges selection — and it purges that
+exchange's pools, tick maps, V4 managed pools, and continuous evidence and re-seeds the substrate
+the cold boot resolves (the exchange row's identity, its V4 `pool_managers` anchor, and the cold-boot
+cursor triple) in ONE transaction under the exclusive maintenance fence, with a dry-run plan stating
+the per-relation counts. A blocked pool exchange's record now declares `degenbot pool reset` — the
+pool family's own clear, not the aave door — and the `pool reset` arm itself lands with the
+cutover. The aave door is unchanged and stays disaster-recovery only.
+
 ## Consequences
 
 Durability cost stays proportional to reorg exposure, and D2's rule says where the line falls: below

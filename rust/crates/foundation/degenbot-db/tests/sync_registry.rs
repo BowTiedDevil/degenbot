@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
 use degenbot_db::maintenance::MaintenanceGuard;
@@ -1221,6 +1221,128 @@ fn a_diagnostic_batch_writes_all_scopes_or_none() {
         assert_eq!(record.run_id, None);
         assert_eq!(record.writer_epoch, None);
     }
+}
+
+/// One `ResetRequired` run on `projection`, stopped through the registry's own
+/// admission and stop doors, with the fence released.
+fn reset_required_run(
+    db: &Path,
+    conn: &mut Connection,
+    registry: &RunRegistry,
+    projection: &ProjectionId,
+) -> RunRecord {
+    let guard = ProjectionWriterGuard::acquire(db, std::slice::from_ref(projection)).unwrap();
+    let started = registry.start(conn, &guard, request(1_000)).unwrap();
+    let stopped = registry
+        .stop(
+            conn,
+            &started,
+            RunOutcome {
+                reason: StopReason::ResetRequired,
+                last_error: None,
+            },
+            2_000,
+        )
+        .unwrap();
+    drop(guard);
+    stopped[0].clone()
+}
+
+/// A registered pool-exchange row: the pool projection's authoritative cursor.
+fn register_exchange(db: &Path, chain_id: i64, exchange_id: i64) {
+    Connection::open(db)
+        .unwrap()
+        .execute(
+            "INSERT INTO exchanges (id, chain_id, name, active, factory, cursor_origin) \
+             VALUES (?1, ?2, 'uniswap_v3', 1, '0x1F98431c8aD98523631AE4a59f267346ea31F984', \
+             'cold_boot')",
+            params![exchange_id, chain_id],
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_reset_required_record_declares_its_family_s_own_door() {
+    let dir = TempDir::new().unwrap();
+    let db = database(dir.path());
+    let mut conn = open(&db);
+    let registry = RunRegistry::new(&db).unwrap();
+    register_exchange(&db, 1, 9);
+    let pool = ProjectionId::pool_exchange(&db, 1, 9).unwrap();
+
+    let market_record = reset_required_run(&db, &mut conn, &registry, &market(&db, 1));
+    let pool_record = reset_required_run(&db, &mut conn, &registry, &pool);
+
+    assert_eq!(
+        market_record.declared_clear().unwrap(),
+        DeclaredClear::AaveReset,
+        "a blocked market names the aave door"
+    );
+    assert_eq!(
+        pool_record.declared_clear().unwrap(),
+        DeclaredClear::PoolReset,
+        "a blocked pool exchange names the pool door"
+    );
+
+    let maintenance = MaintenanceGuard::acquire(&db).unwrap();
+    assert!(
+        matches!(
+            registry.acknowledge(
+                &mut conn,
+                &maintenance,
+                &pool,
+                Acknowledge {
+                    expected_version: pool_record.record_version,
+                    reason: "the other family's clear".to_string(),
+                    declared: DeclaredClear::AaveReset,
+                    now_ms: 3_000,
+                },
+            ),
+            Err(SyncError::ClearMismatch {
+                declared: DeclaredClear::AaveReset,
+                expected: DeclaredClear::PoolReset,
+                ..
+            })
+        ),
+        "the aave door never clears a pool record"
+    );
+    let cleared = registry
+        .acknowledge(
+            &mut conn,
+            &maintenance,
+            &pool,
+            Acknowledge {
+                expected_version: pool_record.record_version,
+                reason: "pool reset".to_string(),
+                declared: DeclaredClear::PoolReset,
+                now_ms: 3_000,
+            },
+        )
+        .unwrap();
+    drop(maintenance);
+    assert_eq!(cleared.clear_ack.as_ref().unwrap().reason, "pool reset");
+    assert!(cleared.clear_satisfied(), "the pool door admits a restart");
+
+    let maintenance = MaintenanceGuard::acquire(&db).unwrap();
+    let aave_cleared = registry
+        .acknowledge(
+            &mut conn,
+            &maintenance,
+            &market(&db, 1),
+            Acknowledge {
+                expected_version: market_record.record_version,
+                reason: "aave reset".to_string(),
+                declared: DeclaredClear::AaveReset,
+                now_ms: 3_000,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        aave_cleared.declared_clear().unwrap(),
+        DeclaredClear::AaveReset,
+        "the aave clear keeps working unchanged"
+    );
+    assert!(aave_cleared.clear_satisfied());
 }
 
 #[test]

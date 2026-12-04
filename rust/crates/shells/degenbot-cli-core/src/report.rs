@@ -1402,14 +1402,18 @@ fn updater_record_lines(entry: &UpdaterStatus) -> Vec<String> {
         ));
     }
     if record.disposition == TerminalDisposition::InterventionRequired {
-        let declared = record
-            .stop_reason
-            .map_or(DeclaredClear::ClearUpdater, StopReason::declared_clear);
-        lines.push(format!(
-            "  declared clear: {} ({})",
-            declared.as_str(),
-            declared_clear_command(declared, &entry.key())
-        ));
+        let guidance = match record.declared_clear() {
+            Ok(declared) => format!(
+                "  declared clear: {} ({})",
+                declared.as_str(),
+                declared_clear_command(declared, &entry.key())
+            ),
+            Err(_) => format!(
+                "  declared clear: unknown (projection {:?} names no family)",
+                record.projection
+            ),
+        };
+        lines.push(guidance);
     }
     if let Some(ack) = record.clear_ack.as_ref() {
         let state = if ack.record_version == record.record_version {
@@ -1447,6 +1451,7 @@ fn declared_clear_command(declared: DeclaredClear, projection: &str) -> String {
             format!("degenbot database clear-updater --projection {projection}")
         }
         DeclaredClear::AaveReset => "degenbot aave reset".to_string(),
+        DeclaredClear::PoolReset => "degenbot pool reset".to_string(),
     }
 }
 
