@@ -33,8 +33,8 @@ pub mod spec;
 pub mod verify;
 
 pub use backfill::{
-    run_pool_backfill, PoolBackfillError, PoolBackfillReport, PoolBackfillSpec,
-    POOL_BACKFILL_FAMILY,
+    run_pool_backfill, run_pool_sync, PoolBackfillError, PoolBackfillReport, PoolBackfillSpec,
+    PoolSyncSpec, POOL_BACKFILL_FAMILY, POOL_SYNC_FAMILY,
 };
 pub use fetch::{
     decode_pool_created_log, decode_v3_liquidity_log, decode_v3_liquidity_log_with_pool,

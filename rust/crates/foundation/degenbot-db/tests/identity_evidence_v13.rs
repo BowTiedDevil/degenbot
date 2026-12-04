@@ -68,7 +68,13 @@ fn table_exists(path: &Path, name: &str) -> bool {
 /// stamped at 12 — the shape the v12 step left behind.
 fn as_v12(path: &Path) {
     let conn = connect(path);
-    for name in ["aave_v3_identity_creations", "aave_v3_identity_sequences"] {
+    for name in [
+        "aave_v3_identity_creations",
+        "aave_v3_identity_sequences",
+        "pool_exchange_continuous_checkpoints",
+        "pool_exchange_continuous_deltas",
+        "pool_exchange_continuous_frames",
+    ] {
         conn.execute_batch(&format!("DROP TABLE {name};")).unwrap();
     }
     conn.execute(
@@ -129,7 +135,7 @@ fn an_ordinary_open_of_a_pre_identity_file_refuses_the_migration() {
             error,
             degenbot_db::DbError::MigrationRequired {
                 current: 12,
-                required: 13
+                required: degenbot_db::schema::RUST_SCHEMA_VERSION
             }
         ),
         "{error}"
@@ -161,8 +167,19 @@ fn the_identity_step_creates_the_relations_and_seeds_the_sequence_floor() {
     let outcome = upgrade_database(&maintenance).unwrap();
     drop(maintenance);
 
-    assert_eq!(outcome, UpgradeOutcome::Migrated { from: 12, to: 13 });
-    assert_eq!(stamp(&path), 13);
+    // The chain from 12 runs through every later step, so this fixture is also the
+    // pre-bump evidence for the pool continuity step it lands on.
+    assert_eq!(
+        outcome,
+        UpgradeOutcome::Migrated {
+            from: 12,
+            to: degenbot_db::schema::RUST_SCHEMA_VERSION
+        }
+    );
+    assert_eq!(
+        stamp(&path),
+        i64::from(degenbot_db::schema::RUST_SCHEMA_VERSION)
+    );
     assert!(table_exists(&path, "aave_v3_identity_sequences"));
     assert!(table_exists(&path, "aave_v3_identity_creations"));
     let next: i64 = Connection::open(&path)

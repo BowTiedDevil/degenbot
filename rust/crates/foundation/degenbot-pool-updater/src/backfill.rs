@@ -33,6 +33,16 @@
 //! commit, and the terminal stop, so no lock, connection, or transaction here
 //! crosses an RPC.
 //!
+//! TWO STOP SOURCES, ONE ENGINE (ADR-111 D1). The forward-only arm resolves its
+//! request against the chain's ceiling and retires at the cutover; the unified
+//! engine (`run_pool_sync`) resolves a [`StoppingPolicy`] against the head its own
+//! observation reports and caps it at the observed finalized watermark, so every
+//! span it commits is a [`JournalFreeChunk`] minted by the shared
+//! [`journal_free_chunk`] selector. The chunk loop, the cursor classification,
+//! the fetch/compute/verify pipeline, the atomic commit, and the ONE terminal
+//! epilogue are the same for both: the arms differ in where they stop and in
+//! nothing else.
+//!
 //! This driver IS the pool updater's chunk loop. The public entry point
 //! ([`crate::run::run_pool_update`]) states one
 //! [`PoolBackfillSpec`] and map this driver's report onto their own report
@@ -46,21 +56,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use alloy::eips::BlockNumberOrTag;
 use alloy::network::Ethereum;
 use alloy::providers::Provider;
+use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_core::errors::ProviderError;
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::sync::{
-    ChunkCommitError, ChunkRefusal, CursorOrigin, DiagnosticWrite, Mode, PoolBackfillWriter,
-    PoolChunkEvidence, PoolCursor, PreviewGuard, ProjectionFamily, ProjectionId,
-    ProjectionWriterGuard, RunOutcome, RunRecord, RunRegistry, RunStart, StopReason, SyncError,
+    journal_free_chunk, BranchCursor, ChunkCommitError, ChunkRefusal, CursorOrigin,
+    DiagnosticWrite, FinalizedWatermark, FollowCandidate, JournalFreeChunk, JournalFreeTarget,
+    Mode, PoolBackfillWriter, PoolChunkEvidence, PoolCursor, PoolFollowEvidence, PreviewGuard,
+    ProjectionFamily, ProjectionId, ProjectionWriterGuard, ResolvedStop, RunOutcome, RunRecord,
+    RunRegistry, RunStart, StopReason, StoppingPolicy, SurvivingAnchor, SyncError, TargetSpec,
+    TouchedPool,
 };
 use degenbot_db::{DbError, PoolUpdaterDb};
 use degenbot_rpc::block_target::{
     observe_target_ceiling, resolve_target, BlockTargetError, BlockTargetRequest, ResolvedTarget,
     TargetObservations,
 };
-use degenbot_rpc::chain_evidence::ChainEvidenceError;
+use degenbot_rpc::chain_evidence::{resolve_anchor_at, ChainEvidenceError};
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 
 use crate::fetch::{
@@ -69,7 +84,8 @@ use crate::fetch::{
 };
 use crate::run::{
     apply_chunk_relations, compute_preverified_liquidity, map_pool_creations,
-    verify_precomputed_maps, ChunkInputs, ChunkProgress, ProgressSink, RunError,
+    verify_precomputed_maps, ChunkInputs, ChunkProgress, PoolCreationToWrite, ProgressSink,
+    RunError,
 };
 use crate::spec::{load_active_exchange_specs, ExchangeSpec};
 use crate::verify::{
@@ -80,6 +96,11 @@ use crate::verify::{
 /// compares a repeated refused request by (target text, family), so the family
 /// names the command rather than the crate.
 pub const POOL_BACKFILL_FAMILY: &str = "pool-backfill";
+
+/// The command family a unified pool run's admission records: the same
+/// (target text, family) identity shape the forward-only arm states, so the two
+/// surfaces never mistake one command's refused request for the other's.
+pub const POOL_SYNC_FAMILY: &str = "pool-sync";
 
 /// The canonical token a request without a target records: the default request
 /// is one request, so it needs one identity rather than an absent one.
@@ -134,8 +155,14 @@ pub struct PoolBackfillReport {
     /// The lowest block this run had to process: the coldest selected exchange's
     /// next block.
     pub from_block: u64,
-    /// The concrete target the run resolved, whether or not it reached it.
+    /// The concrete target the run resolved, whether or not it reached it. The
+    /// unified engine states the journal-free stop here: the lower of its own
+    /// request and the observed finalized watermark.
     pub to_block: u64,
+    /// The blocks the run's own request named above that watermark, which are
+    /// follow-phase work and no journal-free advance (ADR-111 D2). `None` when
+    /// the request sat at or below the watermark.
+    pub deferred_above: Option<u64>,
     /// The common terminal height of the run's last committed chunk. `None` when
     /// no chunk committed, and never an overstatement of durable progress.
     pub committed_through: Option<u64>,
@@ -278,6 +305,7 @@ fn drive(
             chain_id,
             from_block: preview.block.saturating_add(1),
             to_block: preview.block,
+            deferred_above: None,
             committed_through: None,
             chunks_committed: 0,
             total_pools_written: 0,
@@ -308,20 +336,6 @@ fn drive(
         }
     }
 
-    let guard = ProjectionWriterGuard::acquire(database, &selected_projections)?;
-    let mut writer = PoolBackfillWriter::acquire(
-        db,
-        &registry,
-        guard,
-        &RunStart {
-            mode: Mode::Backfill,
-            target_spec: Some(request.target_spec.clone()),
-            family: Some(request.family.clone()),
-            pending_action_resolved,
-            now_ms,
-        },
-    )?;
-
     let alloy_provider = Arc::new(AlloyProvider::from_provider(Arc::clone(&provider)));
     let fetcher = LogFetcher::new(Arc::clone(&alloy_provider), max_block_range);
     let flow = BackfillFlow {
@@ -330,8 +344,10 @@ fn drive(
         alloy_provider: &alloy_provider,
         fetcher: &fetcher,
         chain_id,
-        target,
-        preview,
+        stop: StopSource::Ceiling {
+            request: target,
+            preview,
+        },
         chunk_size,
         max_chunks,
         verify_all_interval,
@@ -340,16 +356,210 @@ fn drive(
         progress: &progress,
         now_ms,
         started: Instant::now(),
+        poll_ms: 0,
+        checkpoint_cadence: 0,
     };
+    drive_selected(
+        db,
+        &registry,
+        &selected,
+        &selected_projections,
+        pending_action_resolved,
+        &request,
+        &flow,
+    )
+}
 
-    let outcome = flow.drive(&mut writer, &selected);
+/// Run one unified pool run over the chain's active exchanges (ADR-111 D1,
+/// Q10/Q25/Q11).
+///
+/// The policy decides where the run stops and nothing else: `sync` follows until
+/// the caller's interrupt, `update` stops at its target, and both resolve that stop
+/// against the head this run observes. THE RULE then caps it at the observed
+/// finalized watermark, so every committed span is a journal-free chunk and the
+/// blocks above the watermark are reported as deferred follow-phase work.
+///
+/// # Errors
+///
+/// Every refusal the forward-only arm states, minus the retiring ceiling's: the
+/// coordination refusals, the chain-binding refusals, and the shared pipeline's.
+pub fn run_pool_sync(
+    db: &PoolUpdaterDb<'_>,
+    spec: PoolSyncSpec,
+) -> Result<PoolBackfillReport, PoolBackfillError> {
+    let PoolSyncSpec {
+        chain_id,
+        stopping,
+        chunk_size,
+        max_block_range,
+        max_chunks,
+        verify_all_interval,
+        verify_all_at_completion,
+        cancel,
+        progress,
+        provider,
+        now_ms,
+        poll_ms,
+        checkpoint_cadence,
+    } = spec;
+    if chunk_size == 0 || max_block_range == 0 {
+        return Err(RunError::Provider(ProviderError::InvalidBlockRange { from: 1, to: 0 }).into());
+    }
+    let Some(database) = db.main_database_file() else {
+        return Err(no_database().into());
+    };
+    let registry = RunRegistry::new(database)?;
+    let specs = load_active_exchange_specs(db, chain_id).map_err(RunError::from)?;
+    let projections = specs
+        .iter()
+        .map(|exchange| ProjectionId::pool_exchange(database, chain_id, exchange.id))
+        .collect::<Result<Vec<_>, _>>()?;
+    let request = RequestIdentity::sync(stopping);
+    let alloy_provider = Arc::new(AlloyProvider::from_provider(Arc::clone(&provider)));
+    let fetcher = LogFetcher::new(Arc::clone(&alloy_provider), max_block_range);
+    let flow = BackfillFlow {
+        db,
+        provider: &provider,
+        alloy_provider: &alloy_provider,
+        fetcher: &fetcher,
+        chain_id,
+        stop: StopSource::Policy(stopping),
+        chunk_size,
+        max_chunks,
+        verify_all_interval,
+        verify_all_at_completion,
+        cancel: &cancel,
+        progress: &progress,
+        now_ms,
+        started: Instant::now(),
+        poll_ms,
+        checkpoint_cadence,
+    };
+    drive_selected(db, &registry, &specs, &projections, false, &request, &flow)
+}
+
+/// The acquisition and ONE terminal epilogue every pool run shares: one sorted
+/// multi-scope guard, one admitted run over the selected scopes, the flow's own
+/// chunk loop, and the terminal outcome recorded before the fences are released
+/// (ADR-111 D4/D8).
+fn drive_selected(
+    db: &PoolUpdaterDb<'_>,
+    registry: &RunRegistry,
+    selected: &[ExchangeSpec],
+    selected_projections: &[ProjectionId],
+    pending_action_resolved: bool,
+    request: &RequestIdentity,
+    flow: &BackfillFlow<'_>,
+) -> Result<PoolBackfillReport, PoolBackfillError> {
+    let Some(database) = db.main_database_file() else {
+        return Err(no_database().into());
+    };
+    let guard = ProjectionWriterGuard::acquire(database, selected_projections)?;
+    let mut writer = PoolBackfillWriter::acquire(
+        db,
+        registry,
+        guard,
+        &RunStart {
+            mode: flow.mode(),
+            target_spec: Some(request.target_spec.clone()),
+            family: Some(request.family.clone()),
+            pending_action_resolved,
+            now_ms: flow.now_ms,
+        },
+    )?;
+    let outcome = flow.drive(&mut writer, selected);
     let reason = match &outcome {
         Ok(report) => report.outcome,
         Err(error) => stop_reason(error),
     };
     let last_error = outcome.as_ref().err().map(ToString::to_string);
     let stopped = writer.stop(RunOutcome { reason, last_error }, flow.now_ms());
-    terminal_exit(outcome, stopped, chain_id)
+    terminal_exit(outcome, stopped, flow.chain_id)
+}
+
+/// Every knob ONE unified pool run is parameterized by: where it stops, how it
+/// chunks the advance, which verification policies it runs, the cooperative cancel
+/// flag, the per-chunk progress sink, and the injected provider.
+pub struct PoolSyncSpec {
+    /// The chain whose exchanges this run advances.
+    pub chain_id: i64,
+    /// Where the run stops: the `update` target resolved at run start, or the
+    /// caller's own interrupt (ADR-111 D1).
+    pub stopping: StoppingPolicy,
+    /// The chunk width in blocks. Must be non-zero.
+    pub chunk_size: u64,
+    /// The widest block range a single `eth_getLogs` request may span. Must be
+    /// non-zero.
+    pub max_block_range: u64,
+    /// Stop after committing this many chunks; `None` runs through the
+    /// journal-free stop.
+    pub max_chunks: Option<usize>,
+    /// The additional market-wide verification interval gate, when enabled.
+    pub verify_all_interval: Option<u64>,
+    /// Whether the run's final chunk carries a market-wide verification.
+    pub verify_all_at_completion: bool,
+    /// The cooperative cancel flag, checked at each chunk boundary.
+    pub cancel: Arc<AtomicBool>,
+    /// The per-chunk progress sink.
+    pub progress: Arc<dyn ProgressSink>,
+    /// The injected provider (ADR-068 D5).
+    pub provider: Arc<dyn Provider<Ethereum>>,
+    /// When the run's acquisition happens, in Unix milliseconds.
+    pub now_ms: i64,
+    /// How long a caught-up follow pass waits before it re-observes the head.
+    pub poll_ms: u64,
+    /// Capture a checkpoint every this many followed blocks; `0` captures only the
+    /// catch-up's baseline.
+    pub checkpoint_cadence: u64,
+}
+
+/// The longest single sleep inside one idle poll: a cooperative cancel is observed
+/// within one slice, never after the whole poll.
+const IDLE_SLICE_MS: u64 = 50;
+
+/// One exchange's follow evidence for the block a follow chunk commits.
+struct FollowBlock {
+    exchange_id: i64,
+    anchor: ChainAnchor,
+}
+
+/// Every projection the writer holds, in its sorted acquisition order.
+fn held_projections(writer: &PoolBackfillWriter<'_>) -> Vec<ProjectionId> {
+    writer
+        .scopes()
+        .iter()
+        .map(|scope| scope.projection().clone())
+        .collect()
+}
+
+/// Every pool identity one chunk's inputs name: its creations and the pools whose
+/// liquidity events it carries.
+fn touched_pools(inputs: &ChunkInputs) -> Vec<TouchedPool> {
+    let mut touched = Vec::new();
+    for creation in &inputs.pool_creations {
+        match creation {
+            PoolCreationToWrite::V2 { row, .. } => touched.push(TouchedPool::Pool {
+                address: row.address,
+            }),
+            PoolCreationToWrite::V3 { row, .. } => touched.push(TouchedPool::Pool {
+                address: row.address,
+            }),
+            PoolCreationToWrite::V4 { row, .. } => touched.push(TouchedPool::ManagedPool {
+                pool_hash: row.pool_hash.clone(),
+            }),
+        }
+    }
+    for address in inputs.v3_liquidity.keys() {
+        touched.push(TouchedPool::Pool { address: *address });
+    }
+    for pool_hash in inputs.v4_liquidity.keys() {
+        touched.push(TouchedPool::ManagedPool {
+            pool_hash: pool_hash.clone(),
+        });
+    }
+    touched.sort();
+    touched.dedup();
+    touched
 }
 
 fn no_database() -> RunError {
@@ -357,6 +567,22 @@ fn no_database() -> RunError {
         "a forward-only pool backfill needs a file-backed database: its fences name a path"
             .to_string(),
     ))
+}
+
+/// Where a pool run's stop comes from (ADR-111 D1): the retiring forward-only arm
+/// resolves a request against the chain's ceiling, and the unified engine resolves
+/// a stopping policy at the observed finalized watermark.
+#[derive(Debug, Clone, Copy)]
+enum StopSource {
+    /// The forward-only arm's request, resolved and validated against the ceiling.
+    Ceiling {
+        /// The request the run's target came from.
+        request: BlockTargetRequest,
+        /// The advisory preview the request resolved to.
+        preview: ResolvedTarget,
+    },
+    /// The unified engine's policy, capped by the observed watermark (D2).
+    Policy(StoppingPolicy),
 }
 
 /// One run's flow: the chunk loop, its cursor classification, and the clock its
@@ -368,8 +594,7 @@ struct BackfillFlow<'a> {
     alloy_provider: &'a Arc<AlloyProvider>,
     fetcher: &'a LogFetcher,
     chain_id: i64,
-    target: BlockTargetRequest,
-    preview: ResolvedTarget,
+    stop: StopSource,
     chunk_size: u64,
     max_chunks: Option<usize>,
     verify_all_interval: Option<u64>,
@@ -378,9 +603,20 @@ struct BackfillFlow<'a> {
     progress: &'a Arc<dyn ProgressSink>,
     now_ms: i64,
     started: Instant,
+    poll_ms: u64,
+    checkpoint_cadence: u64,
 }
 
 impl BackfillFlow<'_> {
+    /// The registry mode the run records: the forward-only arm is a backfill, and the
+    /// unified engine is a continuous run whatever its stopping policy (ADR-111 D1).
+    const fn mode(&self) -> Mode {
+        match self.stop {
+            StopSource::Ceiling { .. } => Mode::Backfill,
+            StopSource::Policy(_) => Mode::Continuous,
+        }
+    }
+
     /// The run's clock: the acquisition time advanced by the run's own elapsed
     /// time, so every registry write states a monotonic wall time.
     fn now_ms(&self) -> i64 {
@@ -388,18 +624,13 @@ impl BackfillFlow<'_> {
         self.now_ms.saturating_add(elapsed)
     }
 
-    /// Drive one run to its target: classify every held cursor, resolve the
-    /// concrete target against the authoritative fresh observation, and then
+    /// Drive one run to its stop: classify every held cursor, resolve the stop the
+    /// run's own source names against the authoritative fresh observation, and then
     /// commit chunk after chunk.
     ///
     /// A cancel raised before the run starts is answered FIRST: the operator
     /// asked for a stop, so the run states no position it did not read and
     /// refuses nothing it was not asked to continue.
-    ///
-    /// The coverage judgment comes before any observation: a scope that reached
-    /// the preview target between selection and acquisition is already covered,
-    /// so an all-covered run pays no ceiling read at all. Only a run with real
-    /// work left resolves (and validates) the target it will reach.
     fn drive(
         &self,
         writer: &mut PoolBackfillWriter,
@@ -419,7 +650,7 @@ impl BackfillFlow<'_> {
                 .unwrap_or(COLD_BOOT_START);
             return Ok(self.report(
                 from_block,
-                self.preview.block,
+                self.unresolved_stop(from_block),
                 StopReason::AdministrativeStop,
             ));
         }
@@ -429,20 +660,328 @@ impl BackfillFlow<'_> {
             .map(|scope| scope.start)
             .min()
             .unwrap_or(COLD_BOOT_START);
-        let mut report = self.report(from_block, self.preview.block, StopReason::TargetComplete);
-        if scopes.iter().all(|scope| scope.start > self.preview.block) {
+        match self.stop {
+            StopSource::Ceiling { request, preview } => {
+                self.drive_ceiling(writer, specs, request, preview, &scopes, from_block)
+            }
+            StopSource::Policy(policy) => {
+                self.drive_policy(writer, specs, policy, &scopes, from_block)
+            }
+        }
+    }
+
+    /// The block a run that stopped before resolving its stop states: the
+    /// forward-only arm's preview, and the unified engine's first block, which is
+    /// the one position an unobserved run has read.
+    fn unresolved_stop(&self, from_block: u64) -> u64 {
+        match self.stop {
+            StopSource::Ceiling { preview, .. } => preview.block,
+            StopSource::Policy(_) => from_block,
+        }
+    }
+
+    /// The forward-only arm's stop: its request resolved and validated against the
+    /// chain's ceiling, then the one chunk loop (ADR-111 D1's retiring arm).
+    ///
+    /// The coverage judgment comes before any observation: a scope that reached
+    /// the preview target between selection and acquisition is already covered,
+    /// so an all-covered run pays no ceiling read at all. Only a run with real
+    /// work left resolves (and validates) the target it will reach.
+    fn drive_ceiling(
+        &self,
+        writer: &mut PoolBackfillWriter,
+        specs: &[ExchangeSpec],
+        request: BlockTargetRequest,
+        preview: ResolvedTarget,
+        scopes: &[ScopeStart],
+        from_block: u64,
+    ) -> Result<PoolBackfillReport, PoolBackfillError> {
+        let mut report = self.report(from_block, preview.block, StopReason::TargetComplete);
+        if scopes.iter().all(|scope| scope.start > preview.block) {
             report.outcome = StopReason::AlreadyAdvanced;
             return Ok(report);
         }
         self.bind_chain(writer)?;
-        let (target, observations) = self.concrete_target()?;
+        let (target, observations) = self.concrete_target(request, preview)?;
         report.to_block = target;
         observations.validate(target)?;
         if scopes.iter().all(|scope| scope.start > target) {
             report.outcome = StopReason::AlreadyAdvanced;
             return Ok(report);
         }
-        self.drive_chunks(writer, specs, target, report)
+        let target = JournalFreeTarget::resolve(
+            target,
+            FinalizedWatermark::observed(observations.finalized),
+        );
+        self.drive_chunks(writer, specs, target, target.stop(), report)
+    }
+
+    /// The unified engine's stop: the policy resolved ONCE against the head this
+    /// run observes, capped at the observed finalized watermark by THE RULE
+    /// (ADR-111 D1/D2/D4). A request above that watermark is named as deferred
+    /// follow-phase work and never advanced journal-free.
+    fn drive_policy(
+        &self,
+        writer: &mut PoolBackfillWriter,
+        specs: &[ExchangeSpec],
+        policy: StoppingPolicy,
+        scopes: &[ScopeStart],
+        from_block: u64,
+    ) -> Result<PoolBackfillReport, PoolBackfillError> {
+        let mut report = self.report(from_block, from_block, StopReason::TargetComplete);
+        self.bind_chain(writer)?;
+        let observations = get_runtime().block_on(observe_target_ceiling(self.provider))?;
+        let watermark = FinalizedWatermark::observed(observations.finalized);
+        let requested = policy
+            .stop_at(observations.latest)
+            .map_or(observations.latest, ResolvedStop::block);
+        let target = JournalFreeTarget::resolve(requested, watermark);
+        report.to_block = target.stop();
+        report.deferred_above = target.defers(requested).then_some(requested);
+        if !scopes.iter().all(|scope| scope.start > target.stop()) {
+            report = self.drive_chunks(writer, specs, target, requested, report)?;
+        } else if policy.is_bounded() {
+            report.outcome = exhausted_outcome(target, requested, false);
+            return Ok(report);
+        }
+        self.mint_baseline(writer, target)?;
+        match policy {
+            StoppingPolicy::Update(_) => Ok(report),
+            StoppingPolicy::Sync => {
+                report.to_block = report.committed_through.unwrap_or(report.to_block);
+                self.follow(writer, specs, report, target)
+            }
+        }
+    }
+
+    /// Follow the chain one block at a time from the anchor the catch-up minted,
+    /// committing every block's frame, deltas, and hash-bearing anchor in the same
+    /// transaction as its relational apply (ADR-111 D1/D2/D5).
+    ///
+    /// A block whose parent is not the anchor an exchange holds is a branch
+    /// discontinuity: the exchange rewinds through its retained evidence to the
+    /// deepest frame the chain still serves and continues on the replacement branch
+    /// (D6). The run's only stop is the caller's interrupt, and it stops through the
+    /// one terminal epilogue every other stop takes (D4).
+    fn follow(
+        &self,
+        writer: &mut PoolBackfillWriter,
+        specs: &[ExchangeSpec],
+        mut report: PoolBackfillReport,
+        target: JournalFreeTarget,
+    ) -> Result<PoolBackfillReport, PoolBackfillError> {
+        let mut reaped: Option<u64> = None;
+        loop {
+            if self.cancel.load(Ordering::Acquire) {
+                report.outcome = StopReason::AdministrativeStop;
+                return Ok(report);
+            }
+            let observations = get_runtime().block_on(observe_target_ceiling(self.provider))?;
+            let watermark = FinalizedWatermark::observed(observations.finalized);
+            if reaped.is_none_or(|previous| watermark.number() > previous) {
+                for projection in held_projections(writer) {
+                    writer.reap(&projection, watermark)?;
+                }
+                reaped = Some(watermark.number());
+            }
+            let Some(height) = writer
+                .scopes()
+                .first()
+                .and_then(|scope| scope.cursor().height())
+            else {
+                report.outcome = StopReason::AdministrativeStop;
+                return Ok(report);
+            };
+            if height >= observations.latest {
+                if !self.idle_wait() {
+                    report.outcome = StopReason::AdministrativeStop;
+                    return Ok(report);
+                }
+                continue;
+            }
+            let number = height.saturating_add(1);
+            let anchor = get_runtime()
+                .block_on(resolve_anchor_at(self.alloy_provider, number))
+                .map_err(PoolBackfillError::Chain)?;
+            let parent = anchor.parent_hash().to_string();
+            let mut recovered = false;
+            for projection in held_projections(writer) {
+                let held = writer.anchor_hash(&projection)?;
+                if held.as_deref() != Some(parent.as_str()) {
+                    self.rewind(writer, &projection, watermark)?;
+                    recovered = true;
+                }
+            }
+            if recovered {
+                continue;
+            }
+            let follows: Vec<FollowBlock> = held_projections(writer)
+                .into_iter()
+                .map(|projection| {
+                    let exchange_id = exchange_id_of(&projection)?;
+                    let branch =
+                        BranchCursor::new(exchange_id, height, parent.parse().unwrap_or_default())
+                            .map_err(|error| {
+                                PoolBackfillError::Sync(SyncError::Unknown {
+                                    field: "pool follow branch",
+                                    value: error.to_string(),
+                                })
+                            })?;
+                    FollowCandidate::next_after(branch, anchor).map_err(|refusal| {
+                        PoolBackfillError::Sync(SyncError::Unknown {
+                            field: "pool follow candidate",
+                            value: refusal.to_string(),
+                        })
+                    })?;
+                    Ok(FollowBlock {
+                        exchange_id,
+                        anchor,
+                    })
+                })
+                .collect::<Result<Vec<_>, PoolBackfillError>>()?;
+            let scopes = Self::scopes(writer, specs)?;
+            let committed = self.drive_chunk(
+                writer,
+                &scopes,
+                number,
+                target.stop(),
+                report.chunks_committed,
+                &follows,
+            )?;
+            report.chunks_committed += 1;
+            report.committed_through = Some(number);
+            report.to_block = number;
+            report.total_pools_written += committed.pools_written;
+            report.total_liquidity_applies += committed.liquidity_apply_count;
+            if self.checkpoint_cadence > 0 && number % self.checkpoint_cadence == 0 {
+                for scope in &scopes {
+                    writer.checkpoint(&scope.projection, anchor)?;
+                }
+            }
+        }
+    }
+
+    /// Rewind one exchange to the deepest retained frame the chain still serves,
+    /// through the typed recovery plan: the reconstruction from the evidence, the
+    /// abandoned branch's removal, and the surviving anchor (ADR-111 D6).
+    fn rewind(
+        &self,
+        writer: &mut PoolBackfillWriter,
+        projection: &ProjectionId,
+        watermark: FinalizedWatermark,
+    ) -> Result<(), PoolBackfillError> {
+        let anchors = writer.retained_anchors(projection)?;
+        for (height, hash) in anchors.iter().rev() {
+            let served = get_runtime()
+                .block_on(self.alloy_provider.get_block_hash_at(*height))
+                .map_err(RunError::Provider)?;
+            if served.map(alloy::hex::encode_prefixed).as_deref() != Some(hash.as_str()) {
+                continue;
+            }
+            let anchor = get_runtime()
+                .block_on(resolve_anchor_at(self.alloy_provider, *height))
+                .map_err(PoolBackfillError::Chain)?;
+            writer
+                .recover(
+                    projection,
+                    SurvivingAnchor::new(anchor),
+                    watermark,
+                    self.now_ms(),
+                )
+                .map_err(|refusal| {
+                    if refusal.stop_reason() == StopReason::ResetRequired {
+                        PoolBackfillError::Sync(SyncError::Refused {
+                            projection: projection.key(),
+                            refusal: ChunkRefusal::ResetRequired,
+                        })
+                    } else {
+                        PoolBackfillError::Run(RunError::Db(DbError::Decode(refusal.to_string())))
+                    }
+                })?;
+            return Ok(());
+        }
+        Err(PoolBackfillError::Sync(SyncError::Refused {
+            projection: projection.key(),
+            refusal: ChunkRefusal::ResetRequired,
+        }))
+    }
+
+    /// Wait one idle poll in cancel-bounded slices; `false` means the cooperative
+    /// cancel fired.
+    fn idle_wait(&self) -> bool {
+        let slices = (self.poll_ms / IDLE_SLICE_MS).max(1);
+        for _ in 0..slices {
+            if self.cancel.load(Ordering::Acquire) {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(IDLE_SLICE_MS));
+        }
+        !self.cancel.load(Ordering::Acquire)
+    }
+
+    /// Mint every held exchange's first hash-bearing baseline: the checkpoint its
+    /// rewind would restore, and the anchor hash its cursor states from here on
+    /// (ADR-111 D7, Q12).
+    ///
+    /// A scope that already holds an anchor — or that has no committed height to
+    /// anchor — is left alone.
+    fn mint_baseline(
+        &self,
+        writer: &mut PoolBackfillWriter,
+        target: JournalFreeTarget,
+    ) -> Result<(), PoolBackfillError> {
+        let heights: Vec<Option<u64>> = writer
+            .scopes()
+            .iter()
+            .map(|scope| scope.cursor().height())
+            .collect();
+        let Some(height) = heights.first().copied().flatten() else {
+            return Ok(());
+        };
+        if heights.iter().any(|other| *other != Some(height)) {
+            return Ok(());
+        }
+        for projection in held_projections(writer) {
+            if writer.anchor_hash(&projection)?.is_some() {
+                continue;
+            }
+            let anchor = self.baseline_anchor(height, target, writer.chain_id())?;
+            writer.baseline(anchor, self.now_ms())?;
+            return Ok(());
+        }
+        Ok(())
+    }
+
+    /// The anchor the run's first baseline states: the observed finalized header when
+    /// the advance reached the watermark it judged its spans against, and the exact
+    /// header at the reached block otherwise.
+    fn baseline_anchor(
+        &self,
+        height: u64,
+        target: JournalFreeTarget,
+        chain_id: u64,
+    ) -> Result<ChainAnchor, PoolBackfillError> {
+        if height == target.watermark().number() {
+            let provider = Arc::clone(self.provider);
+            let block = get_runtime().block_on(async move {
+                provider
+                    .get_block_by_number(BlockNumberOrTag::Finalized)
+                    .await
+            });
+            if let Some(header) = block.ok().flatten().map(|block| block.header) {
+                if header.number == height {
+                    return ChainAnchor::new(chain_id, height, header.hash, header.parent_hash)
+                        .map_err(|error| {
+                            PoolBackfillError::Target(BlockTargetError::BlockResolution(format!(
+                                "the finalized header states no usable anchor: {error}"
+                            )))
+                        });
+                }
+            }
+        }
+        get_runtime()
+            .block_on(resolve_anchor_at(self.alloy_provider, height))
+            .map_err(PoolBackfillError::Chain)
     }
 
     /// Bind the endpoint to this run's chain ONCE, before any chunk work
@@ -461,11 +1000,15 @@ impl BackfillFlow<'_> {
     /// against. The fresh latest/finalized observation wins any disagreement with
     /// the advisory preview: the default request IS the ceiling and is recomputed
     /// from that pair, while every explicit form keeps its previewed block.
-    fn concrete_target(&self) -> Result<(u64, TargetObservations), PoolBackfillError> {
+    fn concrete_target(
+        &self,
+        request: BlockTargetRequest,
+        preview: ResolvedTarget,
+    ) -> Result<(u64, TargetObservations), PoolBackfillError> {
         let observations = get_runtime().block_on(observe_target_ceiling(self.provider))?;
-        let target = match self.target {
+        let target = match request {
             BlockTargetRequest::Default => observations.ceiling(),
-            BlockTargetRequest::Explicit(_) => self.preview.block,
+            BlockTargetRequest::Explicit(_) => preview.block,
         };
         Ok((target, observations))
     }
@@ -500,13 +1043,15 @@ impl BackfillFlow<'_> {
         Ok(scopes)
     }
 
-    /// Commit every chunk from the scopes' next blocks through `target`, one
-    /// common terminal height per chunk.
+    /// Commit every chunk from the scopes' next blocks through the phase's stop,
+    /// one common terminal height per chunk, each terminal minted by THE RULE's own
+    /// selector so no committed span ends above the watermark (ADR-111 D2).
     fn drive_chunks(
         &self,
         writer: &mut PoolBackfillWriter,
         specs: &[ExchangeSpec],
-        target: u64,
+        target: JournalFreeTarget,
+        requested: u64,
         mut report: PoolBackfillReport,
     ) -> Result<PoolBackfillReport, PoolBackfillError> {
         let mut last_progress_log = Instant::now();
@@ -517,19 +1062,27 @@ impl BackfillFlow<'_> {
             }
             let scopes = Self::scopes(writer, specs)?;
             let starts: Vec<u64> = scopes.iter().map(|scope| scope.start).collect();
-            if starts.iter().all(|start| *start > target) {
+            let Some(span) = next_span(&starts, self.chunk_size, target) else {
+                report.outcome =
+                    exhausted_outcome(target, requested, report.committed_through.is_some());
                 return Ok(report);
-            }
-            let chunk_start = starts.iter().copied().min().unwrap_or(target);
-            let chunk_end = common_chunk_end(&starts, self.chunk_size, target);
-            let committed =
-                self.drive_chunk(writer, &scopes, chunk_end, target, report.chunks_committed)?;
+            };
+            let chunk_start = span.start();
+            let chunk_end = span.end();
+            let committed = self.drive_chunk(
+                writer,
+                &scopes,
+                chunk_end,
+                target.stop(),
+                report.chunks_committed,
+                &[],
+            )?;
             report.chunks_committed += 1;
             report.committed_through = Some(chunk_end);
             report.total_pools_written += committed.pools_written;
             report.total_liquidity_applies += committed.liquidity_apply_count;
             if last_progress_log.elapsed() >= crate::run::PROGRESS_LOG_INTERVAL
-                || chunk_end >= target
+                || chunk_end >= target.stop()
             {
                 degenbot_core::op_info!(
                     domain = ingest,
@@ -540,7 +1093,7 @@ impl BackfillFlow<'_> {
                     pools_written = committed.pools_written,
                     liquidity_apply_count = committed.liquidity_apply_count,
                     progress_pct =
-                        crate::run::progress_percent(report.from_block, chunk_end, target),
+                        crate::run::progress_percent(report.from_block, chunk_end, target.stop()),
                     "pool update: chunk committed"
                 );
                 last_progress_log = Instant::now();
@@ -549,9 +1102,11 @@ impl BackfillFlow<'_> {
                 .max_chunks
                 .is_some_and(|limit| report.chunks_committed >= limit)
             {
-                if chunk_end < target {
-                    report.outcome = StopReason::AdministrativeStop;
-                }
+                report.outcome = if chunk_end < target.stop() {
+                    StopReason::AdministrativeStop
+                } else {
+                    exhausted_outcome(target, requested, true)
+                };
                 return Ok(report);
             }
         }
@@ -566,6 +1121,7 @@ impl BackfillFlow<'_> {
         chunk_end: u64,
         target: u64,
         committed: usize,
+        follows: &[FollowBlock],
     ) -> Result<CommittedScope, PoolBackfillError> {
         let chunk_start = scopes
             .iter()
@@ -607,6 +1163,16 @@ impl BackfillFlow<'_> {
         let mut evidence = PoolChunkEvidence::new(chunk_end);
         for scope in scopes {
             evidence = evidence.starting(scope.projection.clone(), scope.start);
+        }
+        if !follows.is_empty() {
+            let touched = touched_pools(&inputs);
+            for follow in follows {
+                evidence = evidence.following(PoolFollowEvidence::new(
+                    follow.exchange_id,
+                    follow.anchor,
+                    touched.clone(),
+                ));
+            }
         }
 
         // The window the capability owns: `commit_with` takes the handle's lock,
@@ -735,6 +1301,7 @@ impl BackfillFlow<'_> {
             chain_id: self.chain_id,
             from_block,
             to_block,
+            deferred_above: None,
             committed_through: None,
             chunks_committed: 0,
             total_pools_written: 0,
@@ -803,14 +1370,17 @@ fn observe_chunk(progress: &ChunkProgress, rpc_round_trips_start: u64) {
 fn resume_start(projection: &ProjectionId, cursor: &PoolCursor) -> Result<u64, PoolBackfillError> {
     match (cursor.origin(), cursor.height()) {
         (CursorOrigin::ColdBoot, None) => Ok(COLD_BOOT_START),
-        (CursorOrigin::Forward, Some(height)) => Ok(height.saturating_add(1)),
+        (CursorOrigin::Forward | CursorOrigin::Continuous, Some(height)) => {
+            Ok(height.saturating_add(1))
+        }
         (CursorOrigin::Unknown, _) => Err(refused(projection, ChunkRefusal::ResetRequired)),
-        (CursorOrigin::Continuous, _) => Err(refused(projection, ChunkRefusal::ModeMismatch)),
         (CursorOrigin::ColdBoot, Some(marker)) => Err(refused(
             projection,
             ChunkRefusal::PoolMarkerStamped { marker },
         )),
-        (CursorOrigin::Forward, None) => Err(refused(projection, ChunkRefusal::PoolMarkerMissing)),
+        (CursorOrigin::Forward | CursorOrigin::Continuous, None) => {
+            Err(refused(projection, ChunkRefusal::PoolMarkerMissing))
+        }
     }
 }
 
@@ -846,16 +1416,40 @@ fn start_hint(marker: Option<i64>) -> u64 {
     }
 }
 
-/// The common terminal height one chunk advances every scope to: the lowest next
+/// The next journal-free span one chunk advances every scope to: the lowest next
 /// block's own chunk window, floored at the highest next block so no scope is
-/// named a terminal below its first block, and capped at the run's target.
-fn common_chunk_end(starts: &[u64], chunk_size: u64, target: u64) -> u64 {
-    let Some(lowest) = starts.iter().copied().min() else {
-        return target;
-    };
+/// named a terminal below its first block, and minted by THE RULE's selector so
+/// its end cannot sit above the watermark (ADR-111 D2).
+///
+/// `None` when the phase has nothing left it may advance: every scope's next block
+/// sits above the stop.
+fn next_span(
+    starts: &[u64],
+    chunk_size: u64,
+    target: JournalFreeTarget,
+) -> Option<JournalFreeChunk> {
+    let lowest = starts.iter().copied().min()?;
     let highest = starts.iter().copied().max().unwrap_or(lowest);
-    let window = lowest.saturating_add(chunk_size.saturating_sub(1));
-    target.min(window.max(highest))
+    let window = chunk_size.max(highest.saturating_sub(lowest).saturating_add(1));
+    journal_free_chunk(lowest, window, target)
+}
+
+/// The outcome a run records when its journal-free phase has no block left it may
+/// advance: a request above the watermark is the follow-phase work it did not follow
+/// (ADR-111 D2), a run that committed at least one chunk reached the target it
+/// resolved, and a run that committed nothing was already covered (ADR-111 D4).
+const fn exhausted_outcome(
+    target: JournalFreeTarget,
+    requested: u64,
+    advanced: bool,
+) -> StopReason {
+    if target.defers(requested) {
+        StopReason::FollowPhaseOwed
+    } else if advanced {
+        StopReason::TargetComplete
+    } else {
+        StopReason::AlreadyAdvanced
+    }
 }
 
 /// The registry identity of the request this run serves.
@@ -865,6 +1459,20 @@ struct RequestIdentity {
 }
 
 impl RequestIdentity {
+    /// The identity a unified-engine run records: the stopping policy the request
+    /// came from.
+    fn sync(stopping: StoppingPolicy) -> Self {
+        let target_spec = match stopping {
+            StoppingPolicy::Update(TargetSpec::Now) => "now".to_string(),
+            StoppingPolicy::Update(TargetSpec::At(block)) => block.to_string(),
+            StoppingPolicy::Sync => "sync".to_string(),
+        };
+        Self {
+            target_spec,
+            family: POOL_SYNC_FAMILY.to_string(),
+        }
+    }
+
     fn new(raw: Option<&str>) -> Self {
         Self {
             target_spec: raw.map_or_else(|| DEFAULT_TARGET_SPEC.to_string(), ToString::to_string),
@@ -1087,24 +1695,97 @@ mod tests {
         assert!(!unprocessed_at(Some(11), 10));
     }
 
+    fn journal_free(stop: u64, watermark: u64) -> JournalFreeTarget {
+        JournalFreeTarget::resolve(stop, FinalizedWatermark::observed(watermark))
+    }
+
     #[test]
     fn aligned_scopes_share_the_plain_chunk_window() {
-        assert_eq!(common_chunk_end(&[1, 1], 5, 100), 5);
-        assert_eq!(common_chunk_end(&[100, 100], 5, 101), 101);
+        let target = journal_free(100, 200);
+        assert_eq!(
+            next_span(&[1, 1], 5, target).map(JournalFreeChunk::end),
+            Some(5)
+        );
+        assert_eq!(
+            next_span(&[100, 100], 5, journal_free(101, 200)).map(JournalFreeChunk::end),
+            Some(101)
+        );
     }
 
     #[test]
     fn a_mixed_height_chunk_ends_on_one_common_height_at_or_past_the_highest_start() {
+        let target = journal_free(200, 300);
         // The laggard's window would end below the ahead scope's first block, so
         // the common end is floored at that first block.
-        assert_eq!(common_chunk_end(&[90, 100], 5, 200), 100);
+        assert_eq!(
+            next_span(&[90, 100], 5, target).map(JournalFreeChunk::end),
+            Some(100)
+        );
         // Past the divergence, the window and the ahead scope agree.
-        assert_eq!(common_chunk_end(&[101, 101], 5, 200), 105);
+        assert_eq!(
+            next_span(&[101, 101], 5, target).map(JournalFreeChunk::end),
+            Some(105)
+        );
     }
 
     #[test]
-    fn the_target_caps_every_chunk_window() {
-        assert_eq!(common_chunk_end(&[1, 3], 10, 7), 7);
+    fn the_stop_caps_every_chunk_window() {
+        assert_eq!(
+            next_span(&[1, 3], 10, journal_free(7, 100)).map(JournalFreeChunk::end),
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn no_pool_span_ends_above_the_observed_finalized_watermark() {
+        // THE RULE (ADR-111 D2): a request far above the watermark leaves the
+        // journal-free phase AT the watermark, and no span the selector can mint
+        // ends past it.
+        let requested = 10_000;
+        let target = journal_free(requested, 1_000);
+        assert_eq!(target.stop(), 1_000, "the watermark caps the request");
+        assert!(target.defers(requested));
+        let mut start = 1;
+        while let Some(span) = next_span(&[start, start], 5, target) {
+            assert!(
+                span.end() <= 1_000,
+                "a journal-free span ended at {} above the watermark",
+                span.end()
+            );
+            start = span.end() + 1;
+        }
+        assert_eq!(
+            start, 1_001,
+            "the walk lands on the watermark and stops there"
+        );
+        assert_eq!(next_span(&[1_001], 5, target), None);
+        assert_eq!(
+            next_span(&[990, 5_000], 5, target).map(JournalFreeChunk::end),
+            Some(1_000),
+            "an ahead scope past the watermark cannot drag the common end above it"
+        );
+    }
+
+    #[test]
+    fn an_exhausted_phase_states_its_own_outcome() {
+        let deferred = journal_free(1_000, 900);
+        assert_eq!(
+            exhausted_outcome(deferred, 1_000, true),
+            StopReason::FollowPhaseOwed
+        );
+        assert_eq!(
+            exhausted_outcome(deferred, 1_000, false),
+            StopReason::FollowPhaseOwed
+        );
+        let reached = journal_free(900, 900);
+        assert_eq!(
+            exhausted_outcome(reached, 900, true),
+            StopReason::TargetComplete
+        );
+        assert_eq!(
+            exhausted_outcome(reached, 900, false),
+            StopReason::AlreadyAdvanced
+        );
     }
 
     #[test]
@@ -1219,8 +1900,10 @@ mod tests {
             alloy_provider: &alloy_provider,
             fetcher: &fetcher,
             chain_id: CHAIN,
-            target: BlockTargetRequest::parse(Some("10")).unwrap(),
-            preview: ResolvedTarget::numeric(10),
+            stop: StopSource::Ceiling {
+                request: BlockTargetRequest::parse(Some("10")).unwrap(),
+                preview: ResolvedTarget::numeric(10),
+            },
             chunk_size: 5,
             max_chunks: None,
             verify_all_interval: None,
@@ -1229,6 +1912,8 @@ mod tests {
             progress: &progress,
             now_ms: 1_000,
             started: Instant::now(),
+            poll_ms: 0,
+            checkpoint_cadence: 0,
         };
 
         let report = flow
@@ -1238,6 +1923,10 @@ mod tests {
         assert_eq!(report.outcome, StopReason::AlreadyAdvanced);
         assert_eq!(report.chunks_committed, 0);
         assert_eq!(report.committed_through, None);
+        assert_eq!(
+            report.deferred_above, None,
+            "the forward-only arm states no deferred follow-phase work"
+        );
         assert_eq!(
             report.to_block, 10,
             "the no-op keeps the preview target it judged coverage against"

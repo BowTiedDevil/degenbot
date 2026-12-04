@@ -232,6 +232,9 @@ pub enum StopReason {
     ContinuousResetRequired,
     /// The requested target sits above the allowed ceiling.
     TargetAboveAllowedCeiling,
+    /// The journal-free advance reached the observed finalized watermark and the
+    /// blocks above it are follow-phase work this run did not follow (ADR-111 D2).
+    FollowPhaseOwed,
     /// The requested mode does not match the stored projection state.
     ModeMismatch,
     /// State cannot be trusted or used (unknown origin, noncanonical parent).
@@ -259,6 +262,7 @@ impl StopReason {
         Self::AnchorUnavailable,
         Self::ContinuousResetRequired,
         Self::TargetAboveAllowedCeiling,
+        Self::FollowPhaseOwed,
         Self::ModeMismatch,
         Self::ResetRequired,
         Self::CursorMoved,
@@ -280,6 +284,7 @@ impl StopReason {
             Self::AnchorUnavailable => "anchor_unavailable",
             Self::ContinuousResetRequired => "continuous_reset_required",
             Self::TargetAboveAllowedCeiling => "target_above_allowed_ceiling",
+            Self::FollowPhaseOwed => "follow_phase_owed",
             Self::ModeMismatch => "mode_mismatch",
             Self::ResetRequired => "reset_required",
             Self::CursorMoved => "cursor_moved",
@@ -310,9 +315,10 @@ impl StopReason {
     #[must_use]
     pub const fn disposition(self) -> TerminalDisposition {
         match self {
-            Self::TargetComplete | Self::AlreadyAdvanced | Self::AdministrativeStop => {
-                TerminalDisposition::Clean
-            }
+            Self::TargetComplete
+            | Self::AlreadyAdvanced
+            | Self::AdministrativeStop
+            | Self::FollowPhaseOwed => TerminalDisposition::Clean,
             Self::ObservationExhausted
             | Self::FinalizedObservationFailed
             | Self::AnchorUnavailable

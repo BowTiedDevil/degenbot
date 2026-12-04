@@ -96,6 +96,10 @@ pub enum MigrationBody {
     /// `continuous_reset_required` outcome for the markets whose retained
     /// evidence predates the identity fix.
     IdentityEvidence,
+    /// The pool continuous evidence (ADR-111 D3/D7, Q12): the exchange's
+    /// hash-bearing anchor, the widened cursor-origin and stop-reason CHECKs, and
+    /// the pool family's frames, deltas, and checkpoints.
+    PoolContinuous,
 }
 
 impl MigrationBody {
@@ -116,6 +120,7 @@ impl MigrationBody {
                 .map(|_plan| ())
                 .map_err(rusqlite::Error::from),
             Self::IdentityEvidence => crate::identity::apply_identity_evidence_step(conn),
+            Self::PoolContinuous => crate::sync::pool_continuous::apply_pool_continuous_step(conn),
         }
     }
 }
@@ -211,6 +216,11 @@ pub const RUST_MIGRATIONS: &[MigrationStep] = &[
         version: 13,
         name: "identity_evidence",
         body: MigrationBody::IdentityEvidence,
+    },
+    MigrationStep {
+        version: 14,
+        name: "pool_continuous_evidence",
+        body: MigrationBody::PoolContinuous,
     },
 ];
 
@@ -432,7 +442,7 @@ CREATE TABLE IF NOT EXISTS aave_v3_checkpoint_emode_categories (
 /// The same DDL is carried by [`SCHEMA_HEAD`], so a fresh standalone file and a
 /// migrated v8 file converge on one schema; the mirror is asserted in this
 /// module's tests.
-const RUN_REGISTRY_DDL: &str = "\
+pub(crate) const RUN_REGISTRY_DDL: &str = "\
 CREATE TABLE IF NOT EXISTS updater_run_registry (
 	projection_key TEXT NOT NULL,
 	database_identity TEXT NOT NULL,
@@ -480,7 +490,7 @@ CREATE TABLE IF NOT EXISTS updater_run_registry (
 	CHECK (record_origin IN ('run_owned', 'diagnostic')),
 	CHECK (record_origin = 'run_owned' OR (run_id IS NULL AND process_id IS NULL AND mode IS NULL)),
 	CHECK (lifecycle IN ('starting', 'catching_up', 'following', 'recovering', 'paused', 'stopping', 'stopped', 'failed')),
-	CHECK (stop_reason IS NULL OR stop_reason IN ('target_complete', 'already_advanced', 'administrative_stop', 'observation_exhausted', 'finalized_observation_failed', 'anchor_unavailable', 'continuous_reset_required', 'target_above_allowed_ceiling', 'mode_mismatch', 'reset_required', 'cursor_moved', 'finalized_unsupported', 'observation_unavailable', 'fence_compromised', 'internal_failure')),
+	CHECK (stop_reason IS NULL OR stop_reason IN ('target_complete', 'already_advanced', 'administrative_stop', 'observation_exhausted', 'finalized_observation_failed', 'anchor_unavailable', 'continuous_reset_required', 'target_above_allowed_ceiling', 'mode_mismatch', 'reset_required', 'cursor_moved', 'finalized_unsupported', 'observation_unavailable', 'fence_compromised', 'internal_failure', 'follow_phase_owed')),
 	CHECK (cursor_origin IS NULL OR cursor_origin IN ('cold_boot', 'forward', 'continuous', 'unknown')),
 	CHECK (continuous_eligibility IS NULL OR continuous_eligibility IN ('not_evaluated', 'eligible', 'continuous_reset_required')),
 	CHECK (disposition IN ('clean', 'retryable', 'operator_action_required', 'intervention_required')),
@@ -652,6 +662,32 @@ pub(crate) fn apply_forward_migrations(
         });
     }
 
+    // A schema step is the documented `SQLite` exception to foreign-key
+    // enforcement: `PRAGMA foreign_keys` is a no-op inside a transaction, so the
+    // guard is set here — outside every per-step transaction — and restored to the
+    // caller's own setting before this function returns on EITHER path. A step that
+    // rebuilds a referenced table (a CHECK `SQLite` cannot alter in place) would
+    // otherwise fail its own `DROP` against the children that still name the parent;
+    // leaving the guard off after a failed step would mask every later foreign-key
+    // violation on a connection the caller still owns.
+    let enforced = conn.query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))? != 0;
+    if enforced {
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+    }
+    let applied = apply_steps(conn, steps, current, target);
+    if enforced {
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    }
+    applied
+}
+
+/// The step loop [`apply_forward_migrations`] runs under its foreign-key guard.
+fn apply_steps(
+    conn: &Connection,
+    steps: &[MigrationStep],
+    current: u32,
+    target: u32,
+) -> Result<MigrationOutcome, DbError> {
     for version in (current + 1)..=target {
         let step = steps
             .iter()
@@ -850,6 +886,55 @@ mod tests {
         );
         // no silent write-ahead: the ahead stamp is untouched
         assert_eq!(stamp(&conn), 5);
+    }
+
+    fn enforcement(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    const FK_POISON: &[MigrationStep] = &[
+        MigrationStep {
+            version: 1,
+            name: "base",
+            body: MigrationBody::Sql("CREATE TABLE base (x INTEGER);"),
+        },
+        MigrationStep {
+            version: 2,
+            name: "poison",
+            body: MigrationBody::Sql("SYNTAX ERROR;"),
+        },
+    ];
+
+    #[test]
+    fn the_foreign_key_guard_restores_the_callers_setting_on_both_paths() {
+        let failed = Connection::open_in_memory().unwrap();
+        failed.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        assert_eq!(enforcement(&failed), 1);
+        assert!(apply_forward_migrations(&failed, FK_POISON, 2).is_err());
+        assert_eq!(
+            enforcement(&failed),
+            1,
+            "a failed step leaves the caller's enforcement exactly as it found it"
+        );
+        assert_eq!(stamp(&failed), 1, "the last good step's stamp stands");
+
+        let applied = Connection::open_in_memory().unwrap();
+        applied.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        apply_forward_migrations(&applied, SYNTH, 3).unwrap();
+        assert_eq!(enforcement(&applied), 1, "a successful run restores it too");
+
+        let unenforced = Connection::open_in_memory().unwrap();
+        unenforced
+            .execute_batch("PRAGMA foreign_keys = OFF;")
+            .unwrap();
+        assert_eq!(enforcement(&unenforced), 0);
+        apply_forward_migrations(&unenforced, SYNTH, 3).unwrap();
+        assert_eq!(
+            enforcement(&unenforced),
+            0,
+            "a caller that never opted in is never switched on"
+        );
     }
 
     #[test]

@@ -103,6 +103,7 @@
 use std::path::Path;
 
 use alloy::primitives::Address;
+use degenbot_core::canonical_head::ChainAnchor;
 use rusqlite::{named_params, params, Connection, OptionalExtension};
 
 use crate::connection::DegenbotDb;
@@ -113,10 +114,16 @@ use crate::sync::backfill::ChunkCommitError;
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
 use crate::sync::fence::ProjectionWriterGuard;
 use crate::sync::identity::{ProjectionFamily, ProjectionId};
-use crate::sync::lifecycle::{CursorOrigin, Lifecycle, Mode, StopReason};
+use crate::sync::lifecycle::{CursorOrigin, Lifecycle, StopReason};
+use crate::sync::pool_continuous::{
+    apply_pool_recovery, plan_pool_recovery, reap_pool_evidence, record_follow_evidence,
+    retained_pool_evidence, write_pool_baseline, write_pool_checkpoint, PoolFollowEvidence,
+    PoolReapReport, PoolRecoveryRefusal, PoolRecoveryReport, SurvivingAnchor,
+};
 use crate::sync::registry::{
     RunOutcome, RunRecord, RunRegistry, RunStart, StartedRun, StatusUpdate,
 };
+use crate::sync::stopping::FinalizedWatermark;
 use crate::sync::tx;
 use crate::{LiquidityDelta, LiquidityUpdateEvent, PoolUpdateState};
 #[cfg(any(test, feature = "writer"))]
@@ -130,6 +137,16 @@ const EXCHANGE_ROW_READ: &str =
 
 const EXCHANGE_CURSOR_WRITE: &str = "\
 UPDATE exchanges SET last_update_block = :height, cursor_origin = 'forward' \
+WHERE id = :exchange AND chain_id = :expected_chain \
+  AND last_update_block IS :expected_height \
+  AND cursor_origin IS :expected_origin";
+
+/// The journal-free arm's forward write above is untouched on purpose: a shared pool
+/// chunk's statements are the committed goldens'. A FOLLOW chunk states its anchor
+/// instead, so the two writes are two statements rather than one branching one.
+const EXCHANGE_ANCHOR_WRITE: &str = "\
+UPDATE exchanges SET last_update_block = :height, last_update_block_hash = :hash, \
+    cursor_origin = 'continuous' \
 WHERE id = :exchange AND chain_id = :expected_chain \
   AND last_update_block IS :expected_height \
   AND cursor_origin IS :expected_origin";
@@ -195,15 +212,20 @@ impl PoolCursor {
                     && matches!(self.origin, CursorOrigin::Forward)
                     && self.height == Some(height)
             }
+            PoolResume::Continuous { chain, height } => {
+                self.chain_id == chain
+                    && matches!(self.origin, CursorOrigin::Continuous)
+                    && self.height == Some(height)
+            }
         }
     }
 
-    fn advanced(&self, terminal: u64) -> Self {
+    fn advanced(&self, terminal: u64, origin: CursorOrigin) -> Self {
         Self {
             exchange_id: self.exchange_id,
             chain_id: self.chain_id,
             height: Some(terminal),
-            origin: CursorOrigin::Forward,
+            origin,
         }
     }
 }
@@ -241,6 +263,7 @@ impl PoolScope {
 pub struct PoolChunkEvidence {
     terminal: u64,
     starts: Vec<(ProjectionId, u64)>,
+    follow: Option<PoolFollowEvidence>,
 }
 
 impl PoolChunkEvidence {
@@ -250,7 +273,27 @@ impl PoolChunkEvidence {
         Self {
             terminal,
             starts: Vec::new(),
+            follow: None,
         }
+    }
+
+    /// The follow-phase evidence this chunk commits beside its relational apply:
+    /// its frame, the touched pools' post-states, and the hash-bearing anchor the
+    /// exchange row is left stating (ADR-111 D2/D3).
+    ///
+    /// A chunk carrying evidence is one scope's block: the frame's anchor IS the
+    /// chunk's terminal height, so the two can never disagree.
+    #[must_use]
+    pub fn following(mut self, follow: PoolFollowEvidence) -> Self {
+        self.terminal = follow.anchor().number();
+        self.follow = Some(follow);
+        self
+    }
+
+    /// The follow-phase evidence this chunk commits, when it carries one.
+    #[must_use]
+    pub const fn follow(&self) -> Option<&PoolFollowEvidence> {
+        self.follow.as_ref()
     }
 
     /// Name one scope's first height.
@@ -352,9 +395,8 @@ impl<'db> PoolBackfillWriter<'db> {
     /// # Errors
     ///
     /// [`SyncError::ScopeShape`] when the guard does not hold one chain's pool
-    /// exchange scopes, [`SyncError::Refused`] with
-    /// [`ChunkRefusal::ModeMismatch`] for a continuous request,
-    /// [`SyncError::CursorMoved`] when an exchange row belongs to another chain
+    /// exchange scopes, [`SyncError::CursorMoved`] when an exchange row belongs to
+    /// another chain
     /// than its scope names, any admission refusal the registry raises,
     /// [`SyncError::Unknown`] when a stored chain or marker cannot be decoded,
     /// or [`SyncError::Db`] when a row is missing or a write fails.
@@ -368,9 +410,7 @@ impl<'db> PoolBackfillWriter<'db> {
         let Some(announced) = projections.first() else {
             return Err(SyncError::NoScopes);
         };
-        if request.mode != Mode::Backfill {
-            return Err(refused(announced, ChunkRefusal::ModeMismatch));
-        }
+        let _ = announced;
         let now_ms = request.now_ms;
         let mut conn = db.lock();
         let transaction = tx::write(&mut conn)?;
@@ -470,6 +510,190 @@ impl<'db> PoolBackfillWriter<'db> {
         })
     }
 
+    /// Mint every held scope's first hash-bearing baseline: the checkpoint over the
+    /// exchange's pools at `anchor` and the anchor on its row, in ONE transaction
+    /// under the handle's lock (ADR-111 D7, Q12). The writer's cursors advance to the
+    /// anchor's block with the `continuous` origin, so a resumed run continues from a
+    /// proven lineage instead of the hash-less marker.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::ScopeShape`] when the writer holds no pool exchange scope,
+    /// [`SyncError::FenceCompromised`] when a held fence was replaced, or
+    /// [`SyncError::Db`] when a read or a write fails — the transaction rolls the
+    /// whole baseline back.
+    pub fn baseline(&mut self, anchor: ChainAnchor, now_ms: i64) -> Result<usize, SyncError> {
+        let mut conn = self.db.lock();
+        let transaction = tx::write(&mut conn)?;
+        self.guard.reconcile()?;
+        let mut subjects = 0_usize;
+        for scope in &mut self.scopes {
+            let exchange_id =
+                exchange_of(scope.projection()).ok_or_else(|| SyncError::ScopeShape {
+                    scopes: vec![scope.projection().key()],
+                })?;
+            subjects += write_pool_baseline(&transaction, exchange_id, anchor)?;
+            scope.cursor = scope
+                .cursor
+                .advanced(anchor.number(), CursorOrigin::Continuous);
+        }
+        let mut mirrors = Vec::with_capacity(self.scopes.len());
+        for scope in &self.scopes {
+            mirrors.push((scope.projection().key(), mirror_update(scope.cursor())?));
+        }
+        RunRegistry::scope_status_on(&transaction, &self.run, &mirrors, now_ms)?;
+        self.guard.reconcile()?;
+        transaction.commit()?;
+        Ok(subjects)
+    }
+
+    /// One scope's hash-bearing anchor, read under the handle's lock for this call
+    /// only: the exchange row's `last_update_block_hash`, absent for a hash-less
+    /// marker.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::ScopeShape`] when the projection is not a pool exchange, or
+    /// [`SyncError::Db`] when the row cannot be read.
+    pub fn anchor_hash(&mut self, projection: &ProjectionId) -> Result<Option<String>, SyncError> {
+        let (_, exchange_id) = pool_family(projection)?;
+        let conn = self.db.lock();
+        Ok(conn.query_row(
+            "SELECT last_update_block_hash FROM exchanges WHERE id = ?1",
+            params![exchange_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Capture one scope's checkpoint at `anchor`, in ONE transaction under the
+    /// handle's lock.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::ScopeShape`], [`SyncError::FenceCompromised`] when a held fence
+    /// was replaced, or [`SyncError::Db`] when a read or a write fails.
+    pub fn checkpoint(
+        &mut self,
+        projection: &ProjectionId,
+        anchor: ChainAnchor,
+    ) -> Result<usize, SyncError> {
+        let exchange_id = exchange_of(projection).ok_or_else(|| SyncError::ScopeShape {
+            scopes: vec![projection.key()],
+        })?;
+        let mut conn = self.db.lock();
+        let transaction = tx::write(&mut conn)?;
+        self.guard.reconcile()?;
+        let subjects = write_pool_checkpoint(&transaction, exchange_id, anchor)?;
+        self.guard.reconcile()?;
+        transaction.commit()?;
+        Ok(subjects)
+    }
+
+    /// Retain one scope's recovery base at `watermark` and retire what sits below it.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::ScopeShape`] or [`SyncError::Db`].
+    pub fn reap(
+        &mut self,
+        projection: &ProjectionId,
+        watermark: FinalizedWatermark,
+    ) -> Result<PoolReapReport, SyncError> {
+        let exchange_id = exchange_of(projection).ok_or_else(|| SyncError::ScopeShape {
+            scopes: vec![projection.key()],
+        })?;
+        let conn = self.db.lock();
+        Ok(reap_pool_evidence(&conn, exchange_id, watermark)?)
+    }
+
+    /// Every anchor one scope retains, oldest first: each followed frame's and each
+    /// checkpoint's `(height, hash)`. The caller proves canonicity with the chain;
+    /// nothing here reads one.
+    ///
+    /// # Errors
+    ///
+    /// [`SyncError::ScopeShape`] or [`SyncError::Db`].
+    pub fn retained_anchors(
+        &mut self,
+        projection: &ProjectionId,
+    ) -> Result<Vec<(u64, String)>, SyncError> {
+        let exchange_id = exchange_of(projection).ok_or_else(|| SyncError::ScopeShape {
+            scopes: vec![projection.key()],
+        })?;
+        let conn = self.db.lock();
+        let retained = retained_pool_evidence(&conn, exchange_id)?;
+        let mut anchors: Vec<(u64, String)> = retained
+            .frames
+            .iter()
+            .map(|frame| (frame.height, frame.hash.clone()))
+            .chain(
+                retained
+                    .checkpoints
+                    .iter()
+                    .map(|checkpoint| (checkpoint.height, checkpoint.hash.clone())),
+            )
+            .collect();
+        anchors.sort();
+        anchors.dedup();
+        Ok(anchors)
+    }
+
+    /// Rewind one scope to `surviving` in ONE transaction: the reconstruction from the
+    /// retained evidence, the abandoned branch's rows and frames, and the anchor the
+    /// exchange row states from here on (ADR-111 D6).
+    ///
+    /// # Errors
+    ///
+    /// [`PoolRecoveryDoorError::Refused`] for a rewind the retained evidence cannot
+    /// prove — nothing was written — and [`PoolRecoveryDoorError::Sync`] for a
+    /// coordination refusal or a failed write, whose transaction rolled back.
+    pub fn recover(
+        &mut self,
+        projection: &ProjectionId,
+        surviving: SurvivingAnchor,
+        watermark: FinalizedWatermark,
+        now_ms: i64,
+    ) -> Result<PoolRecoveryReport, PoolRecoveryDoorError> {
+        let exchange_id = exchange_of(projection).ok_or_else(|| {
+            PoolRecoveryDoorError::Sync(SyncError::ScopeShape {
+                scopes: vec![projection.key()],
+            })
+        })?;
+        let mut conn = self.db.lock();
+        let transaction = tx::write(&mut conn)
+            .map_err(|error| PoolRecoveryDoorError::Sync(SyncError::from(error)))?;
+        self.guard
+            .reconcile()
+            .map_err(PoolRecoveryDoorError::Sync)?;
+        let plan = plan_pool_recovery(&transaction, exchange_id, surviving, watermark)
+            .map_err(PoolRecoveryDoorError::Refused)?;
+        let report = apply_pool_recovery(&transaction, plan)
+            .map_err(|error| PoolRecoveryDoorError::Sync(SyncError::from(error)))?;
+        for scope in &mut self.scopes {
+            if scope.projection() == projection {
+                scope.cursor = scope
+                    .cursor
+                    .advanced(report.anchor().number(), CursorOrigin::Continuous);
+            }
+        }
+        let mut mirrors = Vec::with_capacity(self.scopes.len());
+        for scope in &self.scopes {
+            mirrors.push((
+                scope.projection().key(),
+                mirror_update(scope.cursor()).map_err(PoolRecoveryDoorError::Sync)?,
+            ));
+        }
+        RunRegistry::scope_status_on(&transaction, &self.run, &mirrors, now_ms)
+            .map_err(PoolRecoveryDoorError::Sync)?;
+        self.guard
+            .reconcile()
+            .map_err(PoolRecoveryDoorError::Sync)?;
+        transaction
+            .commit()
+            .map_err(|error| PoolRecoveryDoorError::Sync(SyncError::from(error)))?;
+        Ok(report)
+    }
+
     /// Record the run's terminal outcome on every scoped record in one
     /// transaction, under the handle's lock, for this call only. Consuming the
     /// writer releases every held fence after the outcome lands.
@@ -504,6 +728,39 @@ impl PoolChunkCompletion {
     #[must_use]
     pub fn records(&self) -> &[RunRecord] {
         &self.records
+    }
+}
+
+/// Why one scope's rewind could not run, or ran and failed to land.
+#[derive(Debug)]
+pub enum PoolRecoveryDoorError {
+    /// The retained evidence cannot prove a common ancestor: the typed refusal,
+    /// with nothing written and the projection owed to the reset door.
+    Refused(PoolRecoveryRefusal),
+    /// The coordination substrate or the database refused the write; the rewind's
+    /// transaction rolled back.
+    Sync(SyncError),
+}
+
+impl std::fmt::Display for PoolRecoveryDoorError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(refusal) => refusal.fmt(formatter),
+            Self::Sync(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for PoolRecoveryDoorError {}
+
+impl PoolRecoveryDoorError {
+    /// The stop reason a run records for this refusal.
+    #[must_use]
+    pub fn stop_reason(&self) -> StopReason {
+        match self {
+            Self::Refused(refusal) => refusal.stop_reason(),
+            Self::Sync(error) => error.stop_reason(),
+        }
     }
 }
 
@@ -923,11 +1180,31 @@ impl PoolBackfillChunkTx<'_, '_> {
             expected,
         } = self;
         let terminal = evidence.terminal();
+        let follow = evidence.follow().cloned();
+        if let Some(follow) = &follow {
+            if writer.scopes.len() != 1
+                || writer.scopes.first().is_some_and(|scope| {
+                    exchange_of(scope.projection()) != Some(follow.exchange_id())
+                })
+            {
+                return Err(ChunkCommitError::Sync(SyncError::ScopeShape {
+                    scopes: writer
+                        .scopes
+                        .iter()
+                        .map(|scope| scope.projection().key())
+                        .collect(),
+                }));
+            }
+        }
+        let origin = match &follow {
+            Some(_) => CursorOrigin::Continuous,
+            None => CursorOrigin::Forward,
+        };
         let mut conn = writer.db.lock();
         let transaction =
             tx::write(&mut conn).map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
         writer.guard.reconcile().map_err(ChunkCommitError::Sync)?;
-        let status = chunk_status(terminal).map_err(ChunkCommitError::Sync)?;
+        let status = chunk_status(terminal, origin).map_err(ChunkCommitError::Sync)?;
         let mut mirrors = Vec::with_capacity(writer.scopes.len());
         let mut updates = Vec::with_capacity(writer.scopes.len());
         for (scope, expected) in writer.scopes.iter().zip(&expected) {
@@ -951,9 +1228,25 @@ impl PoolBackfillChunkTx<'_, '_> {
         })
         .map_err(ChunkCommitError::Apply)?;
         writer.guard.reconcile().map_err(ChunkCommitError::Sync)?;
+        if let Some(follow) = &follow {
+            let chain = i64::try_from(writer.chain_id()).map_err(|_| {
+                ChunkCommitError::Sync(SyncError::Unknown {
+                    field: "exchanges.chain_id",
+                    value: writer.chain_id().to_string(),
+                })
+            })?;
+            record_follow_evidence(&transaction, follow.exchange_id(), chain, follow)
+                .map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
+        }
         for (scope, expected) in writer.scopes.iter().zip(&expected) {
-            write_exchange_cursor(&transaction, scope.projection(), *expected, terminal)
-                .map_err(ChunkCommitError::Sync)?;
+            write_exchange_cursor(
+                &transaction,
+                scope.projection(),
+                *expected,
+                terminal,
+                follow.as_ref(),
+            )
+            .map_err(ChunkCommitError::Sync)?;
         }
         let records = RunRegistry::scope_chunk_status_on(
             &transaction,
@@ -968,7 +1261,7 @@ impl PoolBackfillChunkTx<'_, '_> {
             .map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
         drop(conn);
         for scope in &mut writer.scopes {
-            scope.cursor = scope.cursor.advanced(terminal);
+            scope.cursor = scope.cursor.advanced(terminal, origin);
         }
         Ok(PoolCommittedChunk {
             scopes: writer.scopes.clone(),
@@ -984,12 +1277,15 @@ impl PoolBackfillChunkTx<'_, '_> {
 enum PoolResume {
     ColdBoot { chain: u64 },
     Forward { chain: u64, height: u64 },
+    Continuous { chain: u64, height: u64 },
 }
 
 impl PoolResume {
     const fn chain(self) -> u64 {
         match self {
-            Self::ColdBoot { chain } | Self::Forward { chain, .. } => chain,
+            Self::ColdBoot { chain }
+            | Self::Forward { chain, .. }
+            | Self::Continuous { chain, .. } => chain,
         }
     }
 
@@ -997,13 +1293,14 @@ impl PoolResume {
         match self {
             Self::ColdBoot { .. } => CursorOrigin::ColdBoot,
             Self::Forward { .. } => CursorOrigin::Forward,
+            Self::Continuous { .. } => CursorOrigin::Continuous,
         }
     }
 
     const fn height(self) -> Option<u64> {
         match self {
             Self::ColdBoot { .. } => None,
-            Self::Forward { height, .. } => Some(height),
+            Self::Forward { height, .. } | Self::Continuous { height, .. } => Some(height),
         }
     }
 
@@ -1137,12 +1434,12 @@ fn mirror_update(cursor: &PoolCursor) -> Result<StatusUpdate, SyncError> {
     })
 }
 
-fn chunk_status(terminal: u64) -> Result<StatusUpdate, SyncError> {
+fn chunk_status(terminal: u64, origin: CursorOrigin) -> Result<StatusUpdate, SyncError> {
     Ok(StatusUpdate {
         lifecycle: Some(Lifecycle::CatchingUp),
         cursor: Some(stored_column(terminal, "exchanges.last_update_block")?),
         clear_cursor: true,
-        cursor_origin: Some(CursorOrigin::Forward),
+        cursor_origin: Some(origin),
         ..StatusUpdate::default()
     })
 }
@@ -1152,18 +1449,33 @@ fn write_exchange_cursor(
     projection: &ProjectionId,
     expected: PoolResume,
     terminal: u64,
+    follow: Option<&PoolFollowEvidence>,
 ) -> Result<(), SyncError> {
     let (_, exchange_id) = pool_family(projection)?;
-    let written = conn.execute(
-        EXCHANGE_CURSOR_WRITE,
-        named_params! {
-            ":exchange": exchange_id,
-            ":height": stored_column(terminal, "exchanges.last_update_block")?,
-            ":expected_chain": stored_column(expected.chain(), "exchanges.chain_id")?,
-            ":expected_height": expected.height().and_then(display_column),
-            ":expected_origin": expected.origin().as_str(),
-        },
-    )?;
+    let height = stored_column(terminal, "exchanges.last_update_block")?;
+    let written = match follow.map(PoolFollowEvidence::anchor) {
+        Some(anchor) => conn.execute(
+            EXCHANGE_ANCHOR_WRITE,
+            named_params! {
+                ":exchange": exchange_id,
+                ":height": height,
+                ":hash": anchor.hash().to_string(),
+                ":expected_chain": stored_column(expected.chain(), "exchanges.chain_id")?,
+                ":expected_height": expected.height().and_then(display_column),
+                ":expected_origin": expected.origin().as_str(),
+            },
+        )?,
+        None => conn.execute(
+            EXCHANGE_CURSOR_WRITE,
+            named_params! {
+                ":exchange": exchange_id,
+                ":height": height,
+                ":expected_chain": stored_column(expected.chain(), "exchanges.chain_id")?,
+                ":expected_height": expected.height().and_then(display_column),
+                ":expected_origin": expected.origin().as_str(),
+            },
+        )?,
+    };
     if written == 1 {
         return Ok(());
     }
@@ -1179,12 +1491,23 @@ fn resumable(scope: &PoolScope) -> Result<PoolResume, SyncError> {
         (CursorOrigin::ColdBoot, None) => Ok(PoolResume::ColdBoot { chain }),
         (CursorOrigin::Forward, Some(height)) => Ok(PoolResume::Forward { chain, height }),
         (CursorOrigin::Unknown, _) => Err(refused(projection, ChunkRefusal::ResetRequired)),
-        (CursorOrigin::Continuous, _) => Err(refused(projection, ChunkRefusal::ModeMismatch)),
+        (CursorOrigin::Continuous, Some(height)) => Ok(PoolResume::Continuous { chain, height }),
+        (CursorOrigin::Continuous, None) => {
+            Err(refused(projection, ChunkRefusal::PoolMarkerMissing))
+        }
         (CursorOrigin::ColdBoot, Some(marker)) => Err(refused(
             projection,
             ChunkRefusal::PoolMarkerStamped { marker },
         )),
         (CursorOrigin::Forward, None) => Err(refused(projection, ChunkRefusal::PoolMarkerMissing)),
+    }
+}
+
+/// The `exchanges.id` a pool scope names.
+fn exchange_of(projection: &ProjectionId) -> Option<i64> {
+    match projection.family() {
+        ProjectionFamily::PoolExchange { exchange_id, .. } => Some(exchange_id),
+        ProjectionFamily::AaveMarket(_) => None,
     }
 }
 
@@ -1219,7 +1542,7 @@ fn validate_start(
     first: u64,
     terminal: u64,
 ) -> Result<(), SyncError> {
-    if let PoolResume::Forward { height, .. } = expected {
+    if let Some(height) = expected.height() {
         if terminal <= height {
             return Err(refused(
                 scope.projection(),

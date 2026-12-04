@@ -1,273 +1,28 @@
-//! The unified runner's stopping policy, and THE RULE that decides what a run
-//! may advance without evidence (ADR-111 D1/D2/D4).
+//! The unified runner's stopping policy and THE RULE (ADR-111 D1/D2/D4).
 //!
-//! One engine carries both policies as data. [`StoppingPolicy::Update`] stops at a
-//! target resolved ONCE against the head the run observed at its start;
-//! [`StoppingPolicy::Sync`] stops only at the caller's interrupt. The two differ
-//! in where the run stops and in nothing else: the same fetch, resolution,
-//! verification, reduction, apply, commit, and terminal path serve both.
+//! The contract's home is `degenbot_db::sync::stopping`, shared with the pool
+//! family's engine, and this module is this crate's face on it.
 //!
-//! THE RULE is stated once, in [`journal_free_chunk`], and the types it mints are
-//! the only names an advance has: a [`JournalFreeChunk`] cannot end above the
-//! [`FinalizedWatermark`], a [`JournalFreeTarget`] cannot ask for one, and a
-//! [`FollowCandidate`] is exactly the block above the run's branch, whose commit
-//! always writes its frame. A block above the watermark is therefore follow-phase
-//! work by construction rather than by convention, and every target is safe.
+//! [`FollowCandidate`] is the one crate-typed face: the shared rule answers the
+//! sequencing refusal, and the run taxonomy the runner and the console already
+//! classify states it as [`RunError::UnsequencedFollow`]. The rule keeps one
+//! statement; each family keeps its own error vocabulary.
+
+pub use degenbot_db::sync::stopping::{
+    journal_free_chunk, FinalizedWatermark, JournalFreeChunk, JournalFreeTarget, ResolvedStop,
+    StoppingPolicy, TargetSpec,
+};
 
 use degenbot_core::canonical_head::ChainAnchor;
-use degenbot_db::sync::BranchCursor;
+use degenbot_db::sync::{BranchCursor, FollowCandidate as SharedFollowCandidate};
 
 use super::RunError;
-
-/// The observed finalized watermark: the highest block a journal-free advance may
-/// name (ADR-111 D2).
-///
-/// The value is one observation's answer, so a run states the watermark it judged
-/// its candidates against rather than whichever watermark arrived later.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct FinalizedWatermark(u64);
-
-impl FinalizedWatermark {
-    /// The watermark one validated observation reported.
-    #[must_use]
-    pub const fn observed(number: u64) -> Self {
-        Self(number)
-    }
-
-    /// The block the watermark names.
-    #[must_use]
-    pub const fn number(self) -> u64 {
-        self.0
-    }
-
-    /// The highest block a journal-free advance may reach: the watermark itself.
-    #[must_use]
-    pub const fn ceiling(self) -> u64 {
-        self.0
-    }
-}
-
-/// The stop an `update` names, before the run's own observation resolves it
-/// (ADR-111 D4, Q24).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TargetSpec {
-    /// The head observed at run start: the `update` default, and no lag and no
-    /// finality-derived substitute for it.
-    Now,
-    /// The block the operator named. `--to-block` is this spec and nothing more
-    /// at the engine level.
-    At(u64),
-}
-
-impl TargetSpec {
-    /// Resolve this spec against the head the run observed at its start.
-    ///
-    /// Resolution happens once, so a head that advances during the run cannot
-    /// move the stop the run is measured against.
-    #[must_use]
-    pub const fn resolve(self, head: u64) -> ResolvedStop {
-        match self {
-            Self::Now => ResolvedStop::at(head),
-            Self::At(number) => ResolvedStop::at(number),
-        }
-    }
-}
-
-/// A target the run resolved at its start: the block its last commit must name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ResolvedStop(u64);
-
-impl ResolvedStop {
-    /// The stop at an exact block.
-    #[must_use]
-    pub const fn at(block: u64) -> Self {
-        Self(block)
-    }
-
-    /// The block the stop names.
-    #[must_use]
-    pub const fn block(self) -> u64 {
-        self.0
-    }
-}
-
-/// How one run ends (ADR-111 D1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StoppingPolicy {
-    /// Stop at the target this policy names, resolved at run start.
-    Update(TargetSpec),
-    /// Follow the chain until the caller interrupts: the observed head bounds each
-    /// pass, never the run.
-    Sync,
-}
-
-impl StoppingPolicy {
-    /// The unbounded policy: follow until the caller's own interrupt.
-    #[must_use]
-    pub const fn sync() -> Self {
-        Self::Sync
-    }
-
-    /// The bounded policy whose target defaults to the head observed at run start.
-    #[must_use]
-    pub const fn update_now() -> Self {
-        Self::Update(TargetSpec::Now)
-    }
-
-    /// The bounded policy stopped at an exact block.
-    #[must_use]
-    pub const fn update_at(block: u64) -> Self {
-        Self::Update(TargetSpec::At(block))
-    }
-
-    /// The stop this policy names against the head the run observed at its start.
-    /// [`None`] for [`Self::Sync`], whose only stop is the caller's interrupt.
-    #[must_use]
-    pub const fn stop_at(self, head: u64) -> Option<ResolvedStop> {
-        match self {
-            Self::Update(spec) => Some(spec.resolve(head)),
-            Self::Sync => None,
-        }
-    }
-
-    /// Whether the policy bounds the run at all.
-    #[must_use]
-    pub const fn is_bounded(self) -> bool {
-        matches!(self, Self::Update(_))
-    }
-}
-
-/// The stop one journal-free phase may walk to: the run's request capped at the
-/// observed finalized watermark (ADR-111 D2).
-///
-/// A request above the watermark leaves everything above the watermark to the
-/// follow phase, which is what makes such a request safe instead of refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct JournalFreeTarget {
-    stop: u64,
-    watermark: FinalizedWatermark,
-}
-
-impl JournalFreeTarget {
-    /// The target a request of `requested` leaves the journal-free phase: the
-    /// lower of the request and the watermark.
-    #[must_use]
-    pub const fn resolve(requested: u64, watermark: FinalizedWatermark) -> Self {
-        let stop = if requested < watermark.ceiling() {
-            requested
-        } else {
-            watermark.ceiling()
-        };
-        Self { stop, watermark }
-    }
-
-    /// The last block the journal-free phase may commit.
-    #[must_use]
-    pub const fn stop(self) -> u64 {
-        self.stop
-    }
-
-    /// The watermark that capped it.
-    #[must_use]
-    pub const fn watermark(self) -> FinalizedWatermark {
-        self.watermark
-    }
-
-    /// Whether a request of `requested` stops short of the watermark, so the
-    /// follow phase owes the blocks above it.
-    #[must_use]
-    pub const fn defers(self, requested: u64) -> bool {
-        requested > self.stop
-    }
-}
-
-/// One journal-free chunk's exact span: a range whose end is at or below the
-/// watermark (ADR-111 D2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct JournalFreeChunk {
-    start: u64,
-    end: u64,
-}
-
-impl JournalFreeChunk {
-    /// The span `start..=end` judged against `watermark`, or [`None`] when the
-    /// end sits above it.
-    ///
-    /// Every journal-free span a run may commit is built here, so a block above
-    /// the watermark has no journal-free name at all.
-    #[must_use]
-    pub const fn new(start: u64, end: u64, watermark: FinalizedWatermark) -> Option<Self> {
-        if end < start || end > watermark.ceiling() {
-            return None;
-        }
-        Some(Self { start, end })
-    }
-
-    /// The span a caller already judged: the retiring forward-only arm's own
-    /// selection, which names no watermark because it is the arm the watermark's
-    /// rule retires (ADR-111 D1).
-    #[must_use]
-    pub(super) const fn spanning(start: u64, end: u64) -> Option<Self> {
-        if end < start {
-            return None;
-        }
-        Some(Self { start, end })
-    }
-
-    /// The chunk's first block.
-    #[must_use]
-    pub const fn start(self) -> u64 {
-        self.start
-    }
-
-    /// The chunk's range end: the block its commit names.
-    #[must_use]
-    pub const fn end(self) -> u64 {
-        self.end
-    }
-
-    /// The blocks the span covers.
-    #[must_use]
-    pub const fn blocks(self) -> u64 {
-        self.end - self.start + 1
-    }
-}
-
-/// THE RULE, in the one place a journal-free candidate is selected (ADR-111 D2):
-/// the next chunk of at most `width` blocks, starting at `start`, ending at the
-/// phase's stop, which the target already capped at the observed finalized
-/// watermark.
-///
-/// [`None`] means the phase has nothing it may advance: `start` is above the
-/// stop, either because the phase reached it or because the request named a block
-/// above the watermark that the follow phase owns.
-#[must_use]
-pub const fn journal_free_chunk(
-    start: u64,
-    width: u64,
-    target: JournalFreeTarget,
-) -> Option<JournalFreeChunk> {
-    if start > target.stop() {
-        return None;
-    }
-    let last = start.saturating_add(width.saturating_sub(1));
-    let end = if last < target.stop() {
-        last
-    } else {
-        target.stop()
-    };
-    JournalFreeChunk::new(start, end, target.watermark())
-}
 
 /// The one block a follow pass may advance: exactly the block above the run's
 /// branch cursor, whose commit always writes the frame, deltas, and checkpoint a
 /// branch change there would need (ADR-111 D2, D5).
-///
-/// Nothing above the watermark is reachable journal-free, so every such block is
-/// this type, and this type can only be the branch's next: a pass cannot skip a
-/// block whose evidence the followed span owes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FollowCandidate(ChainAnchor);
+pub struct FollowCandidate(SharedFollowCandidate);
 
 impl FollowCandidate {
     /// The candidate `anchor` states, when it extends `branch`.
@@ -277,19 +32,18 @@ impl FollowCandidate {
     /// [`RunError::UnsequencedFollow`] when the anchor is not the branch's next
     /// block: a gap above the watermark would be an advance no phase may claim.
     pub fn next_after(branch: BranchCursor, anchor: ChainAnchor) -> Result<Self, RunError> {
-        if anchor.number() == branch.height().saturating_add(1) {
-            return Ok(Self(anchor));
-        }
-        Err(RunError::UnsequencedFollow {
-            branch: branch.height(),
-            candidate: anchor.number(),
-        })
+        SharedFollowCandidate::next_after(branch, anchor)
+            .map(Self)
+            .map_err(|refusal| RunError::UnsequencedFollow {
+                branch: refusal.branch,
+                candidate: refusal.candidate,
+            })
     }
 
     /// The exact anchor this candidate advances to.
     #[must_use]
     pub const fn anchor(self) -> ChainAnchor {
-        self.0
+        self.0.anchor()
     }
 }
 

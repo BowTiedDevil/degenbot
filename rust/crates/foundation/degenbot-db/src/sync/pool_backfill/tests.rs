@@ -962,7 +962,7 @@ fn an_unresumable_origin_refuses_toward_a_reset() {
 }
 
 #[test]
-fn a_continuous_origin_is_a_mode_mismatch() {
+fn a_continuous_origin_resumes_where_its_anchor_states() {
     let dir = TempDir::new().unwrap();
     let (db, _handle, _conn) = fresh(dir.path());
     let scope = super::PoolScope {
@@ -975,18 +975,14 @@ fn a_continuous_origin_is_a_mode_mismatch() {
         },
     };
 
-    let error = super::resumable(&scope).unwrap_err();
+    let resume = super::resumable(&scope).expect("a proven anchor is a resumable claim");
 
-    assert!(matches!(
-        error,
-        SyncError::Refused {
-            refusal: ChunkRefusal::ModeMismatch,
-            ..
-        }
-    ));
+    assert_eq!(resume.origin(), CursorOrigin::Continuous);
+    assert_eq!(resume.height(), Some(100));
     assert_eq!(
         ChunkRefusal::ModeMismatch.stop_reason(),
-        StopReason::ModeMismatch
+        StopReason::ModeMismatch,
+        "the mode refusal keeps its own taxonomy reading"
     );
 }
 
@@ -1071,7 +1067,7 @@ fn a_negative_marker_is_malformed_instead_of_clamped() {
 }
 
 #[test]
-fn a_continuous_request_is_refused_by_the_pool_capability() {
+fn a_continuous_request_acquires_the_same_pool_capability() {
     let dir = TempDir::new().unwrap();
     let (db, handle, conn) = fresh(dir.path());
     cold_boot(&conn, 1);
@@ -1080,16 +1076,15 @@ fn a_continuous_request_is_refused_by_the_pool_capability() {
     let mut continuous = request(1_000);
     continuous.mode = Mode::Continuous;
 
-    let error = PoolBackfillWriter::acquire(&handle, &registry, guard, &continuous).unwrap_err();
+    let writer = PoolBackfillWriter::acquire(&handle, &registry, guard, &continuous)
+        .expect("the unified engine's mode is data on one capability, not a second pipeline");
 
-    assert!(matches!(
-        error,
-        SyncError::Refused {
-            refusal: ChunkRefusal::ModeMismatch,
-            ..
-        }
-    ));
-    assert_eq!(registry_rows(&conn), 0);
+    assert_eq!(writer.scopes().len(), 1);
+    assert_eq!(
+        registry_rows(&conn),
+        1,
+        "the run is admitted under its own mode"
+    );
 }
 
 #[test]

@@ -40,6 +40,11 @@
 //! [`lifecycle`] holds the vocabulary those layers share: modes, the two
 //! lifecycle machines, stop reasons and their dispositions, cursor origins,
 //! continuous eligibility, record origins, and the reader-time health judgment.
+//!
+//! [`stopping`] is the one stopping contract both families' engines read: the
+//! `update`/`sync` policies, the observed finalized watermark, and THE RULE's
+//! types — the journal-free target, chunk, and selector, and the follow
+//! candidate (ADR-111 D1/D2/D4).
 
 pub mod backfill;
 pub mod continuous;
@@ -55,7 +60,9 @@ pub mod fence;
 pub mod identity;
 pub mod lifecycle;
 pub mod pool_backfill;
+pub mod pool_continuous;
 pub mod registry;
+pub mod stopping;
 pub(crate) mod tx;
 
 pub use backfill::{
@@ -97,6 +104,14 @@ pub use pool_backfill::{
     run_pool_chunk, PoolBackfillChunkTx, PoolBackfillWriter, PoolChunkApply, PoolChunkCompletion,
     PoolChunkError, PoolChunkEvidence, PoolCommittedChunk, PoolCursor, PoolScope,
 };
+pub use pool_continuous::{
+    apply_pool_recovery, decode_checkpoint, decode_snapshot, encode_checkpoint, encode_snapshot,
+    plan_pool_recovery, reap_pool_evidence, record_follow_evidence, write_pool_baseline,
+    PoolCheckpointEncoding, PoolDeltaEncoding, PoolEvidenceError, PoolFollowEvidence,
+    PoolReapReport, PoolRecoveryPlan, PoolRecoveryRefusal, PoolRecoveryReport, PoolStamp,
+    PoolStateSet, PoolStateSnapshot, PoolSubject, PoolTickRow, SurvivingAnchor, TouchedPool,
+    POOL_CHECKPOINT_ENCODING_VERSION, POOL_DELTA_ENCODING_VERSION,
+};
 pub use registry::{
     Acknowledge, ClearAck, ContinuousObservation, DiagnosticWrite, EvidenceUsage, RefusedRequest,
     RunOutcome, RunRecord, RunRegistry, RunStart, StartedRun, StatusUpdate, HEARTBEAT_STALE_MS,
@@ -104,3 +119,7 @@ pub use registry::{
 };
 #[cfg(any(test, feature = "writer"))]
 pub use registry::{UpdaterClear, UpdaterClearError};
+pub use stopping::{
+    journal_free_chunk, FinalizedWatermark, FollowCandidate, JournalFreeChunk, JournalFreeTarget,
+    ResolvedStop, StoppingPolicy, TargetSpec, UnsequencedFollow,
+};

@@ -39,7 +39,8 @@
         "last_update_block",
         "factory",
         "deployer",
-        "cursor_origin"
+        "cursor_origin",
+        "last_update_block_hash"
       ],
       "rows": [
         [
@@ -50,7 +51,8 @@
           26102626,
           "0x1f98431c8ad98523631ae4a59f267346ea31f984",
           null,
-          "forward"
+          "forward",
+          null
         ]
       ],
       "table": "exchanges"
