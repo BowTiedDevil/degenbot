@@ -1302,18 +1302,6 @@ fn a_record_write_after_the_clear_requires_the_clear_again() {
     );
 }
 
-/// The wall clock in Unix milliseconds: the clock a status snapshot judges
-/// heartbeat ages against.
-fn wall_clock_ms() -> i64 {
-    i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis(),
-    )
-    .unwrap()
-}
-
 /// A registered Aave market row: a projection `database status` reports even
 /// before any run has touched it.
 fn registered_market(db: &Path, market_id: i64, name: &str, active: bool) {
@@ -1820,7 +1808,11 @@ fn status_renders_stale_and_live_health() {
         .unwrap();
     RunRegistry::new(&db)
         .unwrap()
-        .heartbeat(&mut conn, &started, wall_clock_ms())
+        .heartbeat(
+            &mut conn,
+            &started,
+            i64::try_from(degenbot_core::time::unix_ms()).unwrap_or(i64::MAX),
+        )
         .unwrap();
 
     let lines = status_lines(&status(&db));

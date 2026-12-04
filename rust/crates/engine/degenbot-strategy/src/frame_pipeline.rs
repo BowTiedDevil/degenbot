@@ -124,12 +124,7 @@ pub fn trace_jsonl(kind: &str, mut v: serde_json::Value) {
         return;
     };
     let mut line = serde_json::json!({
-        "ts_unix_ms": u64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0_u128, |d| d.as_millis()),
-        )
-        .unwrap_or_default(),
+        "ts_unix_ms": degenbot_core::time::unix_ms(),
         "kind": kind,
     });
     if let (Some(dst), Some(src)) = (line.as_object_mut(), v.as_object_mut()) {
@@ -141,12 +136,7 @@ pub fn trace_jsonl(kind: &str, mut v: serde_json::Value) {
 }
 
 fn now_unix_ms() -> u64 {
-    u64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0_u128, |d| d.as_millis()),
-    )
-    .unwrap_or_default()
+    degenbot_core::time::unix_ms()
 }
 
 // ─────────────────────────────────────────────────────────────────────────

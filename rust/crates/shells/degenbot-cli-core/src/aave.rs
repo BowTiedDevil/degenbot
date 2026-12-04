@@ -579,7 +579,7 @@ fn run_market_backfill(
             cancel: cancel.flag(),
             progress: Arc::new(NoProgress),
             provider,
-            now_ms: acquisition_ms()?,
+            now_ms: crate::database::now_ms()?,
         },
     )
     .map_err(|error| map_market_run_error(error, market_id, args.to_block))
@@ -617,15 +617,6 @@ fn run_outcome(report: &AaveBackfillReport, cancelled: bool) -> AaveUpdateOutcom
             total_events_applied,
         },
     }
-}
-
-/// When the run's acquisition happens, in Unix milliseconds — the wall clock
-/// every later registry write is stated against.
-pub(crate) fn acquisition_ms() -> Result<i64, CliError> {
-    let elapsed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|err| CliError::Io(std::io::Error::other(err)))?;
-    Ok(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// `aave reset`.

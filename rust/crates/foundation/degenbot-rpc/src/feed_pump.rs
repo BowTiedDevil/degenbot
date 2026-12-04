@@ -16,7 +16,7 @@
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use alloy::primitives::U256;
 use futures_util::{SinkExt, StreamExt};
@@ -133,7 +133,7 @@ impl PumpShared {
     pub(crate) fn push(&self, ev: PendingTx) {
         self.accepted.fetch_add(1, Ordering::Relaxed);
         self.last_event_unix_ms
-            .store(now_unix_ms(), Ordering::Relaxed);
+            .store(degenbot_core::time::unix_ms(), Ordering::Relaxed);
         self.source.push(ev);
     }
 
@@ -240,15 +240,6 @@ pub(crate) trait FeedSession: Send + 'static {
         sub_id: Option<&str>,
         frame: Json,
     ) -> impl Future<Output = FrameVerdict> + Send;
-}
-
-/// The one clock read both feeds stamp frames with. A clock before the epoch
-/// reports 0 and a millisecond count past `u64` reports `u64::MAX`: one clamp
-/// policy, so the two feeds' stamps always compare the same way.
-pub(crate) fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or_default(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// The JSON hex-field parses the pending-tx wires share: `0x` optional,

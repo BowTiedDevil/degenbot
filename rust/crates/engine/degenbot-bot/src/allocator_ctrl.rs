@@ -44,7 +44,6 @@ use degenbot_core::{op_debug, op_info, op_warn};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
 
 /// mimalloc v2 `mi_option_purge_delay` enum index (vendored
 /// `libmimalloc-sys` 0.1.49 builds mimalloc 2.3.02 by default; the Rust
@@ -348,13 +347,6 @@ fn apply_delay_ms(delay_ms: i64) {
 
 static CADENCE: Mutex<Option<CadenceState>> = Mutex::new(None);
 
-#[must_use]
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
 /// Startup: apply any fixed override immediately; arm auto-discovery.
 /// Called once from the pump start (next to the hotpath guard).
 pub fn init_from_env_at_pump_start() {
@@ -385,7 +377,7 @@ pub fn init_from_env_at_pump_start() {
 /// loop, next to the telemetry beat). Cheap: a mutex-guarded struct update,
 /// and the mimalloc option write is hysteresis-rate-limited.
 pub fn on_header_observed() {
-    observe_at(now_ms());
+    observe_at(degenbot_core::time::unix_ms());
 }
 
 fn observe_at(now_ms: u64) {

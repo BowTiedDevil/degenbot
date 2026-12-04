@@ -4407,13 +4407,7 @@ mod tests {
             let (fixture, _state) =
                 degenbot_db::fixture::FixtureDb::open_for_writes(path).expect("fixture handle");
             let registry = degenbot_db::RunRegistry::new(path).expect("run registry");
-            let now_ms = i64::try_from(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis(),
-            )
-            .unwrap();
+            let now_ms = i64::try_from(degenbot_core::time::unix_ms()).unwrap_or(i64::MAX);
             let run = {
                 let mut conn = fixture.lock();
                 registry
@@ -4468,13 +4462,7 @@ mod tests {
                         lifecycle: Some(Lifecycle::Paused),
                         ..StatusUpdate::default()
                     },
-                    i64::try_from(
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap()
-                            .as_millis(),
-                    )
-                    .unwrap(),
+                    i64::try_from(degenbot_core::time::unix_ms()).unwrap_or(i64::MAX),
                 )
                 .expect("record the pause");
         }

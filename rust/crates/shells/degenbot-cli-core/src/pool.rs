@@ -216,7 +216,7 @@ fn update(
         cancel: cancel.flag(),
         progress: Arc::new(NoProgress),
         provider: provider.provider_arc(),
-        now_ms: acquisition_ms()?,
+        now_ms: crate::database::now_ms()?,
     };
     let (database, _schema_state) = PoolUpdaterDb::open(&database_path)?;
     match run_pool_backfill(&database, spec) {
@@ -259,15 +259,6 @@ fn pool_failure(
         to_block,
         resume: read_exchange_cursors(database_path, chain_id).ok(),
     }))
-}
-
-/// When the run's acquisition happens, in Unix milliseconds — the wall clock
-/// every registry write of the run is stated against.
-fn acquisition_ms() -> Result<i64, CliError> {
-    let elapsed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|err| CliError::Io(std::io::Error::other(err)))?;
-    Ok(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// The operator-facing report for a finished run: a run that stopped

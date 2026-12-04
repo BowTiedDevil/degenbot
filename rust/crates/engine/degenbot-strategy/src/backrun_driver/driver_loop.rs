@@ -527,9 +527,7 @@ pub(super) async fn run_frame(
 
 /// The current wall clock in unix milliseconds.
 fn now_unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    degenbot_core::time::unix_ms()
 }
 
 /// One canonical block-hash read (the reorg check's truth).

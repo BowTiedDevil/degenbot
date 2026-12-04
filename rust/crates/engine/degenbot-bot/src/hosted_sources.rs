@@ -80,7 +80,7 @@
 //! be alive (the `AnvilFork` ordering discipline).
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use alloy::network::Ethereum;
 use alloy::providers::Provider;
@@ -1477,7 +1477,11 @@ fn spawn_feed_sampler(
                 _ = shutdown.changed() => break,
                 () = tokio::time::sleep(FEED_SAMPLE_TICK) => {}
             }
-            publish_feed_samples(&mut last, feed_snapshot(&pumps), now_unix_ms());
+            publish_feed_samples(
+                &mut last,
+                feed_snapshot(&pumps),
+                degenbot_core::time::unix_ms(),
+            );
         }
     });
 }
@@ -1535,12 +1539,6 @@ fn event_age_secs(status: &BackrunFeedStatus, now_ms: u64) -> Option<f64> {
     )]
     let age_secs = now_ms.saturating_sub(status.last_event_unix_ms) as f64 / 1_000.0;
     Some(age_secs)
-}
-
-fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or_default(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]

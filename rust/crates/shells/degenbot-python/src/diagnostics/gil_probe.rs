@@ -43,7 +43,7 @@ use degenbot_core::{op_error, op_info, op_warn};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use pyo3::prelude::*;
 
@@ -67,9 +67,7 @@ static PROBE_RUNNING: AtomicBool = AtomicBool::new(false);
 /// Wall-clock ms since UNIX epoch (best-effort; wraps only in 584 million
 /// years). `0` is the sentinel "not yet set".
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    degenbot_core::time::unix_ms()
 }
 
 /// The effective reaction for a failure bucket (ADR-040): the closed

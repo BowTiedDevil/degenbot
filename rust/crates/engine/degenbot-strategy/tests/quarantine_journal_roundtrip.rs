@@ -11,7 +11,6 @@
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloy::primitives::{Address, Bytes, B256, U256};
 use degenbot_eventhub::PendingTx;
@@ -39,9 +38,7 @@ fn scratch(tag: &str) -> PathBuf {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    degenbot_core::time::unix_ms()
 }
 
 const SENDER: Address = Address::new([0x7; 20]);

@@ -21,7 +21,6 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use alloy::network::Ethereum;
 use alloy::primitives::B256;
@@ -126,9 +125,8 @@ async fn finalized_facts(
 /// validation refuses as `InvalidFact`: the refusal stays in one place.
 #[must_use]
 pub fn observed_at_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    degenbot_core::time::try_unix_ms()
         .ok()
-        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+        .and_then(|unix_ms| i64::try_from(unix_ms).ok())
         .unwrap_or(-1)
 }

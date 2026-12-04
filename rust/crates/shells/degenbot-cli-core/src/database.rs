@@ -353,13 +353,12 @@ fn projection_of(database: &Path, key: &str) -> Result<ProjectionId, CliError> {
 /// The reason an acknowledgement records when the operator supplies none.
 const DEFAULT_CLEAR_REASON: &str = "operator cleared the updater record";
 
-/// When the clear happens, in Unix milliseconds — the wall clock the
-/// acknowledgement is stated against.
-fn now_ms() -> Result<i64, CliError> {
-    let elapsed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|err| CliError::Io(std::io::Error::other(err)))?;
-    Ok(i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+/// The wall clock every registry write is stated against, in Unix
+/// milliseconds — the crate's one fallible epoch read.
+pub(crate) fn now_ms() -> Result<i64, CliError> {
+    degenbot_core::time::try_unix_ms()
+        .map(|unix_ms| i64::try_from(unix_ms).unwrap_or(i64::MAX))
+        .map_err(|err| CliError::Io(std::io::Error::other(err)))
 }
 
 /// How often a long copy reports progress to the operator.

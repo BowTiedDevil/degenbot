@@ -32,12 +32,12 @@ use alloy::hex::FromHex;
 use alloy::primitives::{Address, Bytes, B256, U256};
 use serde_json::Value as Json;
 
-use degenbot_core::op_info;
+use degenbot_core::{op_info, time::unix_ms};
 use degenbot_eventhub::{detached_pending_ring, PendingTx, PendingTxPublisher, PendingTxView};
 
 use crate::feed_pump::{
-    hex_u128, hex_u256, hex_u64, now_unix_ms, run_loop, Count, FeedSession, FrameVerdict,
-    PumpConfig, PumpCounters, PumpShared, WsStream,
+    hex_u128, hex_u256, hex_u64, run_loop, Count, FeedSession, FrameVerdict, PumpConfig,
+    PumpCounters, PumpShared, WsStream,
 };
 use crate::feed_shell::{spawn_feed_loop, DeferredFeedShell};
 
@@ -385,7 +385,7 @@ fn parse_event(v: &Json, expected_chain: u64, shared: &PumpShared) -> Option<Pen
         tx_type: hex_u64(v.get("type"))
             .and_then(|t| u8::try_from(t).ok())
             .unwrap_or_default(),
-        received_unix_ms: now_unix_ms(),
+        received_unix_ms: unix_ms(),
         raw_signed_tx: None,
     })
 }

@@ -57,7 +57,7 @@ use std::pin::Pin;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 pub mod args;
 
@@ -422,13 +422,7 @@ pub struct SoakFailure {
 }
 
 fn now_ms() -> i64 {
-    i64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("the clock is after the epoch")
-            .as_millis(),
-    )
-    .expect("the wall clock fits i64")
+    i64::try_from(degenbot_core::time::unix_ms()).unwrap_or(i64::MAX)
 }
 
 /// The seeded schedule: one xorshift stream every scheduling choice draws from,

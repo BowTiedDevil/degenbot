@@ -42,12 +42,12 @@ use futures_util::SinkExt;
 use serde_json::Value as Json;
 use tokio_tungstenite::tungstenite::Message;
 
-use degenbot_core::{op_info, op_warn};
+use degenbot_core::{op_info, op_warn, time::unix_ms};
 use degenbot_eventhub::{PendingTx, PendingTxPublisher};
 
 use crate::feed_pump::{
-    hex_u128, hex_u256, hex_u64, now_unix_ms, run_loop, str_field, Count, FeedSession,
-    FrameVerdict, PumpConfig, PumpCounters, PumpShared, WsStream,
+    hex_u128, hex_u256, hex_u64, run_loop, str_field, Count, FeedSession, FrameVerdict, PumpConfig,
+    PumpCounters, PumpShared, WsStream,
 };
 use crate::feed_shell::{spawn_feed_loop, DeferredFeedShell};
 
@@ -364,7 +364,7 @@ fn parse_full_tx(
         tx_type: hex_u64(v.get("type"))
             .and_then(|t| u8::try_from(t).ok())
             .unwrap_or_default(),
-        received_unix_ms: now_unix_ms(),
+        received_unix_ms: unix_ms(),
         raw_signed_tx: raw,
     })
 }

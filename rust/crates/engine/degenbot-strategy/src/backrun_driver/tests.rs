@@ -2099,13 +2099,7 @@ mod aave_admission {
     const CHAIN_HEAD: u64 = 21_000_000;
 
     fn now_ms() -> i64 {
-        i64::try_from(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("the clock is after the epoch")
-                .as_millis(),
-        )
-        .expect("the clock fits in i64")
+        i64::try_from(degenbot_core::time::unix_ms()).unwrap_or(i64::MAX)
     }
 
     /// The offline chain the arms judge against: one pinned head, no network,

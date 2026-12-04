@@ -328,20 +328,8 @@ mod tests {
         format!(
             "{}:0x{}",
             to.to_checksum(None).to_lowercase(),
-            to_hex(calldata)
+            alloy::hex::encode(calldata)
         )
-    }
-
-    /// Encode a byte slice as lowercase hex (no `0x` prefix). Inline to
-    /// avoid a `hex` crate dependency for tests only.
-    fn to_hex(bytes: &[u8]) -> String {
-        const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
-        let mut s = String::with_capacity(bytes.len() * 2);
-        for &b in bytes {
-            s.push(HEX_CHARS[(b >> 4) as usize] as char);
-            s.push(HEX_CHARS[(b & 0x0f) as usize] as char);
-        }
-        s
     }
 
     /// 32-byte ABI-encoded `uint256` value, big-endian.
@@ -350,13 +338,13 @@ mod tests {
         v.to_be_bytes::<32>().iter().enumerate().for_each(|(i, b)| {
             buf[i] = *b;
         });
-        to_hex(&buf)
+        alloy::hex::encode(buf)
     }
     /// 32-byte ABI-encoded `uint128` value (right-aligned in 32-byte word).
     fn word_u128(v: u128) -> String {
         let mut buf = [0u8; 32];
         buf[16..].copy_from_slice(&v.to_be_bytes());
-        to_hex(&buf)
+        alloy::hex::encode(buf)
     }
 
     /// 32-byte ABI-encoded `int128` value, sign-extended.
@@ -367,7 +355,7 @@ mod tests {
             buf[..16].fill(0xff);
         }
         buf[16..].copy_from_slice(&be);
-        to_hex(&buf)
+        alloy::hex::encode(buf)
     }
 
     /// Build an `OfflineProvider` recording the V3 tick-bitmap + tick-data

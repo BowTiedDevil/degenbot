@@ -31,7 +31,7 @@ use degenbot_db::AaveUpdaterDb;
 use degenbot_rpc::observation::AlloyObservationProvider;
 use degenbot_rpc::provider::AlloyProvider;
 
-use crate::aave::{acquisition_ms, map_market_run_error, RPC_MAX_RETRIES};
+use crate::aave::{map_market_run_error, RPC_MAX_RETRIES};
 use crate::cancel::CancelHandle;
 use crate::context::CliContext;
 use crate::error::CliError;
@@ -156,7 +156,7 @@ pub(crate) fn sync(
     let projection = ProjectionId::aave_market(&database_path, market.id)?;
     let guard = ProjectionWriterGuard::acquire(&database_path, std::slice::from_ref(&projection))
         .map_err(|error| map_sync_error(error, market.id))?;
-    let now_ms = acquisition_ms()?;
+    let now_ms = crate::database::now_ms()?;
     let starting = StartingWriter::acquire(
         &db,
         &registry,

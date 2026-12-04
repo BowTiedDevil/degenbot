@@ -27,5 +27,6 @@ pub mod retry;
 pub mod runtime;
 pub mod session_positions;
 pub mod telemetry;
+pub mod time;
 pub mod updater_telemetry;
 pub mod worker_census;

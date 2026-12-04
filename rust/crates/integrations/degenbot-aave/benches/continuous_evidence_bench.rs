@@ -103,7 +103,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use degenbot_aave::{
     apply_continuous_recovery, run_aave_catch_up, AaveChunkProgress, CatchUpSpec,
@@ -349,10 +349,7 @@ fn pinned_observation(facts: ObservationFacts) -> Result<Observation, Box<dyn Er
 }
 
 fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as i64)
-        .unwrap_or(i64::MAX)
+    i64::try_from(degenbot_core::time::unix_ms()).unwrap_or(i64::MAX)
 }
 
 fn block_on<F: std::future::Future>(future: F) -> F::Output {

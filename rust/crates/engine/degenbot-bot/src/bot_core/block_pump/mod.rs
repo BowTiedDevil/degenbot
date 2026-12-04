@@ -135,9 +135,7 @@ fn feed_executor_throttle_sample(now_ms: u64, events: u64, throttled_usec: u64) 
 /// (`drive_publish`) are both stamped here so the race can be diffed in a
 /// method that does not own the run loop's `tick_epoch` local.
 fn wall_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    degenbot_core::time::unix_ms()
 }
 
 /// Milliseconds -> seconds with a 32-bit guard (the `event_dispatch`

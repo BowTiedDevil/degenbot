@@ -172,9 +172,7 @@ pub fn trace_wire_jsonl(kind: &str, v: &Json) {
         return;
     };
     let mut line = json!({
-        "ts_unix_ms": std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0_u128, |d| d.as_millis()),
+        "ts_unix_ms": degenbot_core::time::unix_ms(),
         "kind": kind,
     });
     if let (Some(dst), Some(src)) = (line.as_object_mut(), v.as_object()) {

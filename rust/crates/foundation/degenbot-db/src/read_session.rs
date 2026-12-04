@@ -157,7 +157,6 @@ pub(crate) use pools::pool_snapshot_on;
 pub(crate) use tokens::token_catalog_on;
 
 use std::marker::PhantomData;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, Transaction};
 
@@ -439,9 +438,5 @@ fn refuse_stale_evidence<P: Policy>(
 }
 
 pub(crate) fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-        })
+    i64::try_from(degenbot_core::time::unix_ms()).unwrap_or(i64::MAX)
 }

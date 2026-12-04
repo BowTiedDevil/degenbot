@@ -1138,11 +1138,7 @@ fn update_report(report: PoolBackfillReport) -> UpdateReport {
 /// When the run's acquisition happened, in Unix milliseconds — the wall clock
 /// every registry write of the run is stated against.
 fn acquisition_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-        })
+    i64::try_from(degenbot_core::time::unix_ms()).unwrap_or(i64::MAX)
 }
 
 /// Price and map one exchange's decoded pool-creation events: the per-pool RPC

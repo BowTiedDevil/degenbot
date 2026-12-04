@@ -387,7 +387,7 @@ fn value_ref_to_json(value: rusqlite::types::ValueRef<'_>) -> serde_json::Value 
             let s = String::from_utf8_lossy(t);
             serde_json::Value::from(hex_normalize(&s))
         }
-        V::Blob(b) => serde_json::Value::from(hex_bytes(b)),
+        V::Blob(b) => serde_json::Value::from(alloy::hex::encode_prefixed(b)),
     }
 }
 
@@ -569,7 +569,7 @@ fn seed_cell_json(value: rusqlite::types::ValueRef<'_>) -> Result<serde_json::Va
             }),
         V::Blob(blob) => Ok(sorted_object([(
             "blob",
-            serde_json::Value::from(hex_bytes(blob)),
+            serde_json::Value::from(alloy::hex::encode_prefixed(blob)),
         )])),
     }
 }
@@ -601,35 +601,13 @@ fn seed_cell_value(cell: &serde_json::Value) -> Result<rusqlite::types::Value, D
 
 /// `0x`-prefixed hex → bytes (the blob encoder's inverse).
 fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, DbError> {
-    let digits = hex
-        .strip_prefix("0x")
-        .ok_or_else(|| DbError::Decode(format!("aave seed: blob {hex} is not 0x-prefixed hex")))?;
-    if digits.len() % 2 != 0 {
+    if !hex.starts_with("0x") {
         return Err(DbError::Decode(format!(
-            "aave seed: blob {hex} carries an odd digit count"
+            "aave seed: blob {hex} is not 0x-prefixed hex"
         )));
     }
-    digits
-        .as_bytes()
-        .chunks(2)
-        .map(|pair| {
-            let text = std::str::from_utf8(pair)
-                .map_err(|error| DbError::Decode(format!("aave seed: blob {hex}: {error}")))?;
-            u8::from_str_radix(text, 16)
-                .map_err(|error| DbError::Decode(format!("aave seed: blob {hex}: {error}")))
-        })
-        .collect()
-}
-
-/// Lowercase bytes as `0x`-prefixed hex (the one blob encoder).
-fn hex_bytes(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut hex = String::with_capacity(2 + bytes.len() * 2);
-    hex.push_str("0x");
-    for byte in bytes {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
+    alloy::hex::decode(hex)
+        .map_err(|error| DbError::Decode(format!("aave seed: blob {hex}: {error}")))
 }
 
 /// Normalize SQL text for the ledger: collapse whitespace runs to one space,
@@ -1133,6 +1111,39 @@ CREATE TABLE aave_v3_assets (
             )
             .unwrap();
         assert_eq!(code, vec![0x60, 0x80, 0x60, 0x40, 0x52]);
+    }
+
+    #[test]
+    fn blob_cell_codec_round_trips_and_maps_the_hex_errors() {
+        for bytes in [
+            Vec::new(),
+            vec![0x00],
+            vec![0x60, 0x80, 0x60, 0x40, 0x52],
+            vec![0xff; 33],
+        ] {
+            let hex = alloy::hex::encode_prefixed(&bytes);
+            assert_eq!(decode_hex_bytes(&hex).unwrap(), bytes, "{hex}");
+        }
+        assert_eq!(
+            decode_hex_bytes("0x6080604052").unwrap(),
+            vec![0x60, 0x80, 0x60, 0x40, 0x52]
+        );
+        assert!(
+            matches!(
+                decode_hex_bytes("6080604052"),
+                Err(DbError::Decode(message))
+                    if message == "aave seed: blob 6080604052 is not 0x-prefixed hex"
+            ),
+            "an unprefixed blob cell keeps its own refusal"
+        );
+        assert!(
+            matches!(
+                decode_hex_bytes("0x608"),
+                Err(DbError::Decode(message))
+                    if message == "aave seed: blob 0x608: odd number of digits"
+            ),
+            "an odd digit count keeps the hex crate's own wording, in the local error"
+        );
     }
 
     #[test]

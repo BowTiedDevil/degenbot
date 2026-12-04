@@ -810,7 +810,7 @@ fn digest_market_table(conn: &Connection, table: &str) -> Result<TableDigest, Db
     Ok(TableDigest {
         table: table.to_string(),
         rows: row_count,
-        digest: to_hex(&hasher.finalize()),
+        digest: alloy::hex::encode(hasher.finalize()),
     })
 }
 
@@ -897,7 +897,7 @@ pub fn digest_encoded_rows(rows: &[String]) -> String {
         hasher.update(row.as_bytes());
         hasher.update(b"\n");
     }
-    to_hex(&hasher.finalize())
+    alloy::hex::encode(hasher.finalize())
 }
 
 /// TEXT fields escape the encoding's metacharacters — the backslash first,
@@ -954,15 +954,6 @@ fn push_quoted(sql: &mut String, identifier: &str) {
     sql.push('"');
     sql.push_str(&identifier.replace('"', "\"\""));
     sql.push('"');
-}
-
-/// Lowercase hex — the digest alphabet every committed record uses.
-fn to_hex(bytes: &[u8]) -> String {
-    let mut hex = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
 }
 
 #[cfg(test)]
@@ -1071,7 +1062,10 @@ mod tests {
             digest_encoded_rows(&rows),
             digest_encoded_rows(&rows.clone())
         );
-        assert_eq!(digest_encoded_rows(&[]), to_hex(&Sha256::new().finalize()));
+        assert_eq!(
+            digest_encoded_rows(&[]),
+            alloy::hex::encode(Sha256::new().finalize())
+        );
         assert_eq!(digest_encoded_rows(&rows).len(), 64);
         // The row boundary is part of the hashed bytes: two rows never encode
         // like one row of the same text.
@@ -1079,6 +1073,14 @@ mod tests {
             digest_encoded_rows(&["1|x2|y".to_string()]),
             digest_encoded_rows(&rows)
         );
+    }
+
+    #[test]
+    fn every_digest_is_lowercase_hex_of_the_hashed_bytes() {
+        let digest = digest_encoded_rows(&["1|x".to_string()]);
+        assert_eq!(digest, digest.to_lowercase());
+        assert_eq!(alloy::hex::decode(&digest).unwrap().len(), 32);
+        assert_eq!(digest.len(), 64);
     }
 
     #[test]

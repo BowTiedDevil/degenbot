@@ -242,11 +242,9 @@ fn nonzero_interval(blocks: u64) -> PyResult<NonZeroU64> {
 /// The run's acquisition time, in Unix milliseconds — the wall clock every
 /// later registry write is stated against.
 fn acquisition_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(i64::MAX, |elapsed| {
-            i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-        })
+    degenbot_core::time::try_unix_ms().map_or(i64::MAX, |unix_ms| {
+        i64::try_from(unix_ms).unwrap_or(i64::MAX)
+    })
 }
 
 /// Map a [`RunError`] to a Python exception. Mirrors the pool seam's
