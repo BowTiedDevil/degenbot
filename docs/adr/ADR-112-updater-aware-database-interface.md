@@ -1,11 +1,20 @@
 # ADR-112: The database interface is updater-aware — typed read policies, domain doors, and runtime fences
 
-**Status: accepted (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is complete and accepted: recovery, market-scale benchmark validation, Aave current-state strategy activation, and the concurrent acceptance soak complete at cards `LPRXIO`, `TZWSTD`, `GERUB2`, and `6B3BAT`; epic `S5PQFM` closed).**
+**Status: accepted (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is complete and accepted: recovery, market-scale benchmark validation, Aave current-state strategy activation, and the concurrent acceptance soak complete at cards `LPRXIO`, `TZWSTD`, `GERUB2`, and `6B3BAT`; epic `S5PQFM` closed; amended 2026-12-04, epic `YOCYZH`: the freshness contract spans both families and one typed supervision contract serves both hosts — accepted design, implemented by the epic's later cards).**
 (2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8q.) Extends
 [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md) (updater-owned writes, read-only opens) and
 [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup), records the read and runtime
-coordination half of [ADR-111](ADR-111-mode-scoped-updater-durability.md) (mode-scoped updater
-durability), and names its clause-level partial supersessions of ADR-052 and ADR-070 in D12.
+coordination half of [ADR-111](ADR-111-mode-scoped-updater-durability.md) (updater durability), and names
+its clause-level partial supersessions of ADR-052 and ADR-070 in D12.
+
+**Amendment (2026-12-04) — both families, both hosts.** [ADR-111](ADR-111-mode-scoped-updater-durability.md)
+was amended by epic `YOCYZH` (recording card `SZUM3F`) to one updater engine per family, with `update`
+and `sync` as stopping policies on it; that record now carries the design as its D1-D15. Two interface
+clauses follow, and they are stated here: D3 gains the freshness contract's span across BOTH families
+(Q13), and D11 gains the one typed supervision contract the CLI and an embedded host share (Q14). Both
+are **accepted design, not code** — the epic's later cards (`IMFA7P`, `HVVLV4`, `OAATZ7`, `JBG5LY`,
+`QC2CKB`, `GYR56F`, `RVGIA4`) implement them, and until `GYR56F` cuts over the tree behaves as the
+implementation history below records (`RVGIA4` is the acceptance demonstration that follows).
 
 **M1.8n acceptance.** Milestone one is accepted: every plan-section-11.1 interface requirement maps
 to named executable evidence in
@@ -612,6 +621,16 @@ A changed height returns `CursorAdvanced`. Missing or noncanonical evidence fail
 `Observe` plus its exact target and does not mint this Aave finalized witness: the session marker
 alone never certifies arbitrary rows.
 
+**One freshness contract, both families (Q13, 2026-12-04).** The read policies are family-blind: a pool
+chain and an Aave market answer `RequireCurrent` from the same session and the same status rows, so one
+judgment covers both and no second freshness notion may appear for the pool family. A strategy's
+DECLARED INPUTS are the unit of that judgment — the `AaveStateDependency` gate D7 describes generalizes
+to every declared input, pool chain state included, and a strategy arms only when every one of them
+reports current. A partial answer is a refusal, never a per-input fallback to `Observe`. The
+`FinalizedAt` witness keeps its shape and narrows with ADR-111 D7: the stored origin it accepts is
+`Continuous`, and `Forward` names only the pre-cutover state that adopts through the canonical check on
+its first unified run.
+
 ### D4 — Reads are domain-family doors, and unsafe separations are coherent aggregates
 
 One read session exposes domain-family doors:
@@ -969,6 +988,14 @@ repair. Generic `Failure` remains 1 and requires diagnosis rather than automatic
 pre-existing invocation errors (`InvalidBlockTag`, `InvalidArgument`, `OperatorRefused`) stay at
 1: `OperatorActionRequired` is an updater disposition, not a general argv verdict. The rule is
 console-wide through the one `CliError -> ExitCode` mapping site.
+
+**One supervision contract, both hosts (Q14, 2026-12-04).** The typed disposition table (ADR-111 D8) is
+the supervision contract itself, and it is host-neutral: the console maps each disposition to the exit
+code above, while an embedded host maps the same typed value to restart-or-stand-down. No host restates the policy — a bot
+arm does not derive a retry choice from lifecycle or health, does not turn a `Retryable` outcome into a
+hard stop, and never auto-restarts an `InterventionRequired` one. Adding a host adds an adapter over the
+one contract; the pool family's policies join the command model as commands (ADR-111 D1), never as a
+second supervision policy.
 
 ### D12 — Clause-level supersession and coordination
 

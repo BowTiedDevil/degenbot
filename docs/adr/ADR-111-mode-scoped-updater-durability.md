@@ -1,20 +1,50 @@
-# ADR-111: Updater durability is mode-scoped — forward-only backfill and bounded continuous recovery
+# ADR-111: Updater durability is one engine — a journal-free advance below the finalized watermark, evidence above it
 
-**Status: accepted (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is complete and accepted (recovery, market-scale benchmark validation, Aave current-state strategy activation, and the concurrent acceptance soak complete at cards `LPRXIO`, `TZWSTD`, `GERUB2`, and `6B3BAT`; epic `S5PQFM` closed); D12, the identity-evidence vocabulary, is implemented at card `LPRXIO`; WP5b consolidated the console, the concurrent soak, and the evidence lane's canonical reference pass onto the one reusable runner at `FTUL7Z`).**
+**Status: accepted, and amended 2026-12-04 into accepted design whose implementation is pending (milestone one complete and accepted at M1.8n — M1.7a-M1.7k, M1.8a-M1.8l, M1.8m1-M1.8m4, M1.8m's raw production door closure, M1.8o's reset clear, M1.8p's console exits, M1.8q's read-only status, and M1.8n's acceptance rehearsal; milestone two — continuous Aave sync — is complete and accepted (recovery, market-scale benchmark validation, Aave current-state strategy activation, and the concurrent acceptance soak complete at cards `LPRXIO`, `TZWSTD`, `GERUB2`, and `6B3BAT`; epic `S5PQFM` closed); D12, the identity-evidence vocabulary, is implemented at card `LPRXIO`; WP5b consolidated the console, the concurrent soak, and the evidence lane's canonical reference pass onto the one reusable runner at `FTUL7Z`; the 2026-12-04 amendment replaces the mode-scoped engine with one engine per family and `update`/`sync` as stopping policies on it — accepted design, implemented by epic `YOCYZH`'s later cards `IMFA7P`, `HVVLV4`, `OAATZ7`, `JBG5LY`, `QC2CKB`, `GYR56F`, and `RVGIA4`).**
 (2026-11-27; ergo task `JKBOLA`; implementation epic `S5PQFM`, through M1.8q.) Builds on
 [ADR-105](ADR-105-block-anchored-event-sourced-chain-state.md) (exact lineage, position-aware
 projections, projection persistence), [ADR-070](ADR-070-updaters-are-the-sole-db-writers.md)
 (updater-owned writes), [ADR-068](ADR-068-updater-golden-capture-replay.md) (recorded updater
 coherence), and [ADR-106](ADR-106-pinned-snapshot-atomic-backup.md) (pinned backup).
 
+**Amendment (2026-12-04) — one engine, not two modes.** A grill-with-docs design interview
+(2026-12-04, Q1-Q31, epic `YOCYZH`) replaced the two-arm decision this record made. The clause map:
+
+| Clause | Now |
+|---|---|
+| D1-D4 | restated: one engine per family with `update` and `sync` as stopping policies on it, one cursor axis, THE RULE, and one stop |
+| D5, D6 | retained as the follow phase: exact one-block progress and finality-bounded evidence |
+| D7 | collapsed to `ColdBoot -> Continuous`, plus the adoption rule for the markers already in the field |
+| D8 | retained with ONE lifecycle; `ModeMismatch` and the manual subset die with the arms |
+| D9, D10, D12 | retained; their mode names read through the unified engine (D10) |
+| D11 | amended: pool sync is first class, and no run repairs what it cannot prove |
+| D13-D15 | new: the trust posture, the failure posture, and reset's narrowed role |
+
+This amendment is **accepted design, not code**. Every clause below states the unified engine the
+epic's implementation cards build:
+
+| Card | Title |
+|---|---|
+| `IMFA7P` | Unified runner: bounded update and the one rule |
+| `HVVLV4` | Pool sync on the unified runner |
+| `OAATZ7` | Map module: one state machine, two feeders |
+| `JBG5LY` | Map verification gates, both families |
+| `QC2CKB` | Disaster doors: per-exchange pool reset |
+| `GYR56F` | Cutover: swap the verbs, delete the backfill arm |
+| `RVGIA4` | Acceptance: zero-backfill online |
+
+Until `GYR56F` cuts over, the tree runs the mode-scoped engine the implementation history below
+records; `RVGIA4` is the acceptance demonstration that follows it, and where this record and the code
+disagree the code is right (the ADR index's rule).
+
 **M1.8n acceptance.** Milestone one is accepted: every plan-section-11.1 requirement maps to named executable evidence in
 [docs/updater-durability-acceptance.md](../updater-durability-acceptance.md). M1.8n re-audited that map against behavior — every referenced test resolves to a real function in the tree, the reset-clear -> next-acquisition pair, every `database status` and console exit class, and the no-RPC/no-maintenance-hold proofs were re-run green, and the migration/compact/participant/reset rehearsals were re-measured — and ran the whole gate ladder green (`just test`, `just test-rust-ci`, `just pre-push`, `just check-rust-binding-no-default`, `just test-rust-binding-no-default`). At that acceptance milestone two was unimplemented: no `aave sync` command, no `StartingWriter::catch_up`, and no continuous recovery-evidence schema existed yet.
 
-What is implemented is the backfill half of the decision: D1-D4 as the forward-only Aave driver
-and its atomic typed backfill writer (M1.4c-e, cut over at M1.4g-l), D7-D9's backfill clauses,
-and the D10 clause-level partial supersession of ADR-105 at the M1.4 cards it names. The retired
-projection-persistence tables are dropped and the delta vocabulary survives as the forward apply
-contract (M1.4m).
+What was implemented, through epic `S5PQFM`, is the backfill half of the mode-scoped decision:
+D1-D4 as the forward-only Aave driver and its atomic typed backfill writer (M1.4c-e, cut over at
+M1.4g-l), D7-D9's backfill clauses, and the D10 clause-level partial supersession of ADR-105 at the
+M1.4 cards it names. The retired projection-persistence tables are dropped and the delta vocabulary
+survives as the forward apply contract (M1.4m).
 
 Milestone one has since landed through M1.6: **M1.5** converted the pool, token, and discovery
 families to the typed read and write paths, and **M1.6** covers the bot's held reads, the metadata
@@ -385,99 +415,90 @@ or below both the chain-reported finalized watermark and the operator's reorg ho
 replaced by a branch change that changes what "complete through this height" means for that
 target. Paying retained rollback evidence for such a target is waste. A follower of the
 unfinalized tail is the opposite case: exact one-block progress and bounded recovery evidence are
-the only way a branch change becomes recoverable rather than a reset.
+the only way a branch change becomes recoverable rather than a reset. Both cases are one commit rule
+seen from two heights, which is what D2 now states: the finalized watermark alone decides where
+retained evidence begins, and the operator's reorg horizon stops being a durability input (Q23).
 
 ## Decision
 
-### D1 — Durability follows the target's reorg exposure
+### D1 — One engine per family; `update` and `sync` are stopping policies on it
 
-Two modes, one forward pipeline:
+Each family — the Aave markets and the pool exchanges — has ONE updater engine. `update` and `sync`
+are the same run under different stopping policies, never two pipelines:
 
-- **Backfill** — a manual, forward-only update to a target at or below
-  `min(finalized watermark, latest - reorg horizon)`. It commits a numeric cursor, a cursor
-  origin, and one terminal resume anchor, and writes no delta journal, checkpoint, or global
-  block/transaction anchor row.
-- **Continuous sync** — an externally supervised, foreground, CLI-accessible process that follows
-  the tip. It commits exact one-block progress and bounded recovery evidence for the unfinalized
-  tail only.
-
-Both modes fetch, resolve, verify, reduce, and apply through the same forward pipeline. They
-differ in the evidence they commit, never in protocol semantics. Mode is a property of the
-requested target and the stored cursor origin, not of a protocol crate: a protocol that gains a
-continuous follower later reuses the same pipeline and the same registry.
-
-### D2 — Backfill targets are finalized-bounded and origin-first
-
-Before the writer is acquired, a pending above-ceiling record takes one advisory latest/finalized
-preview with no guard held. The writer then reads the cursor origin, validates the stored Aave
-resume anchor, and performs an authoritative fresh ceiling check that wins any preview
-disagreement. Only after that detection may target and chain observations be compared:
-
-| Cursor origin | Result before any target comparison |
-|---|---|
-| `Continuous` | typed `ModeMismatch` directing to continuous sync; never an implicit reset |
-| `Unknown` | typed `ResetRequired`; ambiguous legacy state is not silently adopted |
-| `ColdBoot` | ordinary bootstrap path; no resume anchor is required |
-| `Forward` | the forward target table below |
-
-| Forward target condition | Aave | Pool (evaluated independently per exchange) |
+| Policy | Stops at | Default |
 |---|---|---|
-| `target <= numeric cursor` | `AlreadyAdvanced`, a no-op | exclude and report `AlreadyAdvanced` for that exchange |
-| `cursor < target <= min(finalized, latest - reorg horizon)` | forward update | forward update for each eligible exchange |
-| target above that ceiling | typed refusal | typed refusal |
+| `update` | a target the operator names | the head observed at run start; `--to-block` names any other stop |
+| `sync` | the caller's own interrupt | unbounded; the observed head bounds each pass, never the run |
 
-A NULL cursor is always `ColdBoot`, including a never-updated pool exchange; `Forward` requires
-a non-NULL numeric cursor. A pool run reports each excluded exchange and is an overall no-op when
-every exchange is excluded.
+Both fetch, resolve, verify, reduce, and apply through that one engine, and both commit through the
+same durability contract (D2-D4). The forward-only backfill arm retires completely: `BackfillWriter`,
+the `Forward` cursor arm, `ModeMismatch`, and the target-ceiling refusal are deleted rather than kept
+behind a flag (ADR-087). The extension is first class in both families at once — pool `sync` joins
+in the same cutover (Q2) — and it lands as one additive build with one hard cutover and no
+user-visible feature flag (Q28).
 
-Operator-visible target rules:
+The engine is a library component, embedded first class; the CLI stays the thin foreground driver
+and owns no policy of its own (Q8). One supervisor per family covers every active projection, and
+`--name` narrows that set rather than adding a second supervisor (Q25). Test, cassette, and
+golden-replay surfaces move to the one runner in the same cutover, with the old forward claims
+becoming baseline seeds (Q3), so no fixture-only driver survives the retirement.
 
-- The reorg horizon is operator policy, initial default 64 blocks. It is not a claim of protocol
-  finality.
-- The default target is the lower of the actual finalized watermark and `latest - 64`. Routine
-  backfill is therefore both behind the reorg horizon and eligible for continuous startup without
-  a rebase.
-- Bare `latest` cannot silently select forward-only backfill. Bare `finalized` resolves to the
-  actual finalized block, never to latest. An explicitly requested target above the finalized
-  watermark is refused even when it is inside the 64-block horizon.
-- Invalid-params, method-not-found, and unknown-tag responses return `FinalizedUnsupported`;
-  transport, timeout, decode, and null-result responses return `FinalizedObservationFailed`.
-  There is no `latest:-64` fallback.
-- Backfill and pools gain these rules in milestone one. Until continuous sync exists, the
-  above-ceiling refusal says to choose a finalized target; milestone two adds
-  `degenbot aave sync` to the same message.
+### D2 — THE RULE: the journal-free advance never exceeds the finalized watermark
 
-### D3 — Backfill commits a numeric cursor, an origin, and one terminal resume anchor
+One rule decides every durability question a target can raise:
 
-- `aave_v3_markets.last_update_block` remains the sole authoritative Aave backfill cursor. It is
-  persisted beside `last_update_block_hash` and `cursor_origin`; the run registry mirrors all
-  three for status but is never their authority.
+> A run advances journal-free only up to the finalized watermark. Everything above that watermark is
+> follow-phase work, backed by the evidence a branch change there would need.
+
+The rule is a property of the commit, not of the request, so the requested target stops mattering
+for safety: a target at or below the watermark is protected by finality, and the blocks between the
+watermark and the target are followed like any other tail, with the frames, deltas, and checkpoints
+(D5, D6) that make a branch change recoverable. Every target is therefore safe, and the machinery
+that existed to refuse unsafe ones retires with the ceiling it served: the target ceiling, the
+`min(finalized, latest - 64)` default, the above-ceiling `--to-block` refusal, the 64-block reorg
+horizon, and the "choose a finalized target" remedy (Q23, Q24).
+
+The rule bounds what a run may CLAIM, not what an observation may have missed: a stored cursor
+above the observed watermark still re-refuses as `ContinuousResetRequired` until finality passes
+it (D5, D8), and no exit moves its starting point upward to dodge that (D4).
+
+### D3 — A commit names the height, the origin, and the anchor its evidence supports
+
+- `aave_v3_markets.last_update_block` remains the sole authoritative Aave range-end cursor, persisted
+  beside `last_update_block_hash` and `cursor_origin`; the run registry mirrors all three for status
+  and is never their authority.
+- Pool `exchanges.last_update_block` remains the authoritative range-end cursor and commits with
+  every in-scope chunk. Per-pool `liquidity_update_block`/`log_index` is last-event state, not a
+  resume cursor.
 - The height/hash pair is the committed chunk **range end**, never the last event position.
-- Pool `exchanges.last_update_block` remains the authoritative range-end cursor and is committed
-  with every in-scope chunk. Per-pool `liquidity_update_block`/`log_index` is last-event state,
-  not a resume cursor. Pools receive no new hash or adoption protocol.
-- `BackfillChunkTx` commits relational state, the cursor, the origin, and the resume anchor in one
-  transaction, and exposes no recovery-evidence method.
-- Crash recovery resumes after the last committed numeric cursor. Nothing else must be replayed.
+- A journal-free chunk commits relational state, the cursor, the origin, and — from a baseline on —
+  the hash-bearing anchor, in one transaction, and exposes no recovery-evidence method.
+- A follow-phase commit adds the frame, its canonical deltas, and the checkpoint boundary the branch
+  evidence needs (D5, D6), in that same transaction.
+- Crash recovery resumes after the last committed cursor. Below the watermark nothing else was
+  retained because finality protects it (D2); above it the retained branch evidence is what a
+  restart or a recovery reads (D5).
 
-### D4 — Backfill recovery is detect-and-reset, never rollback
+### D4 — Every stop is the same stop
 
-Startup from `Forward` resolves the stored cursor header against canonical chain state.
-A height/hash that is not canonical raises `ResetRequired` and transitions `Stopping -> Stopped`
-without moving state. At every chunk boundary the next chunk's first-block parent hash must equal
-the stored range-end hash, so a mid-run replacement is detected before apply, not after commit.
+`update` and `sync` end through one terminal path. A run that reaches its target, refuses a unit, or
+takes an administrative stop finishes clean: the evidence and the branch it holds are retained, and
+its exit never re-cuts a starting point. That last clause is load-bearing — re-cutting a baseline
+on exit would put recovery's starting point above the finalized watermark, which is the one thing
+D2's rule forbids (Q22).
 
-`ColdBoot` needs no anchor. `Unknown` refuses toward reset. `Continuous` returns
-`ModeMismatch`. Reset writes `ColdBoot`, clears the hash, and resets continuous eligibility in
-the same `MaintenanceGuard` operation, so a reset never leaves a reset/refusal wedge behind.
-Existing exact-cursor hashes migrate beside the numeric cursor (see the migration design).
+A clean stop is therefore never a reason for the next run to reset, re-plan, or re-baseline: the
+next run classifies the state the last one left and continues from it (D5, D7). `AlreadyAdvanced`
+stays a no-op outcome for a target the cursor already covers — not a refusal and not a reset (D8).
 
-Detect-and-reset is the complete backfill recovery contract. Backfill never replays, never
-rewinds state, and keeps no journal with which it could do either.
+`update`'s default target is the head observed at run start — "now", not a lagged tip and not a
+finality-derived default — and `--to-block` names any other stop (Q24). `sync` takes no target at
+all: the observed head bounds each pass, and only the caller's interrupt ends the run.
 
-### D5 — Continuous sync commits exact one-block progress with bounded evidence
+### D5 — The follow phase commits exact one-block progress with bounded evidence
 
-A block frame is the continuous unit's durable progress record:
+A block frame is the follow phase's durable progress record:
 
 ```text
 BlockFrame {
@@ -501,9 +522,10 @@ readers, updates watermark, lifecycle, heartbeat, and evidence usage, runs the s
 commits atomically.
 
 Startup acquires `StartingWriter` and its fence, then classifies existing state: a valid
-continuous state resumes and performs a canonical fence check; `Forward` state resolves the
-initial finalized watermark `F0` outside the DB transaction, checks the resume anchor, catches up
-to `F0` journal-free when below it, and writes the baseline there; `Unknown` and malformed or
+follow-phase state resumes and performs a canonical fence check; a journal-free state — every
+pre-cutover `Forward` cursor, D7 — resolves the initial finalized watermark `F0` outside the DB
+transaction, checks the resume anchor, catches up to `F0` journal-free when below it, and writes the
+baseline there; `Unknown` and malformed or
 incomplete continuous evidence stop with `ResetRequired`; `ColdBoot` follows the same catch-up
 path and claims no completeness through its numeric marker. The baseline or resume commit records
 continuous eligibility `Eligible` with its finalized observation in the same transaction; a resume
@@ -532,49 +554,50 @@ stops, which the next section's taxonomy distinguishes from reset.
   re-derives every value standing (docs/updater-durability-measurements.md). The cadence tradeoff
   is re-openable by the concurrent soak's contention measurements (card `M2.6c`).
 
-### D7 — Cursor origins select startup mode before any comparison
+### D7 — Cursor origins are one axis, `ColdBoot -> Continuous`, adopted by one canonical check
 
-| Origin | Writer and meaning |
+| Origin | Meaning |
 |---|---|
-| `ColdBoot` | Reset/activation establishes a bootstrap start with no completeness claim and no hash. |
-| `Forward` | `BackfillChunkTx` commits numeric range-end height plus terminal hash, including partial target progress; migration assigns it from an existing exact cursor. Pool chunks commit only their existing numeric range-end marker. |
-| `Continuous` | Baseline creation and every `ContinuousChunkTx` commit install exact branch progress and mirror its height/hash. |
-| `Unknown` | Migration-only ambiguous Aave numeric state with no exact anchor; reset is required. Non-NULL pool markers migrate to `Forward` without a new hash requirement; NULL markers become `ColdBoot`. |
+| `ColdBoot` | A bootstrap start: no completeness claim and no hash. Reset and registration establish it. |
+| `Continuous` | A proven lineage: a hash-bearing baseline anchor, and the frames, deltas, and checkpoints above the finalized watermark. |
 
-Origin is read before anchor validation and before target evaluation, so a mode decision is never
-inferred from a numeric cursor alone. Continuous sync performs the same canonical check before
-adopting `Forward` state and owns automatic branch recovery thereafter.
+`Forward` and `Unknown` stop being stored origins; what they name is resolved once, at the first
+unified run:
 
-### D8 — Lifecycle and terminal dispositions are mode-scoped
+- **An existing `Forward` cursor** — every Aave market and pool exchange the mode-scoped engine
+  wrote — adopts through the canonical check this record has always required: a stored header that
+  is canonical on the current chain seeds the baseline, the projection's origin reads `Continuous`
+  from then on, and a header that is not canonical stops with `ResetRequired` before anything is
+  written (Q5).
+- **A hash-less pool marker** is trusted on its first run, because those markers were always written
+  below the finalized watermark (D2); that run's first baseline mints the first hash-bearing anchor.
+  A garbled marker still refuses (Q12).
+- **`Unknown`** still demands reset: ambiguous numeric state with no anchor proves nothing about
+  lineage, and adopting it would be a guess dressed as a check (Q5).
 
-Backfill uses the manual subset `Starting | CatchingUp | Stopping | Failed | Stopped`:
+Origin is read before anchor validation and before any target comparison, so a run's trust decision
+is never inferred from a numeric cursor alone, and the canonical check that decides adoption runs in
+exactly one place — the run's startup classification.
 
-```text
-Starting -> CatchingUp | Failed | Stopping | Stopped
-CatchingUp -> CatchingUp | Failed | Stopping | Stopped
-Stopping -> Stopped | Failed
-```
+### D8 — Lifecycle and terminal dispositions belong to the one engine
 
-Target completion, `AlreadyAdvanced`, and mid-target administrative stops enter `Stopped`
-directly. `Failed` and `Stopped` are terminal for one `RunId`; a restart creates a new one.
-Backfill health is `NotApplicable`: a finalized target does not make a manual run `Lagging`.
-
-Continuous sync uses the full lifecycle and derived health recorded in
-[ADR-112](ADR-112-updater-aware-database-interface.md) D7. Its transitions are
-`Starting -> CatchingUp | Following | Paused | Stopping | Failed`, with `Recovering` reachable
-from `CatchingUp`/`Following` and the same exits, and `Stopping -> Stopped | Failed`.
+Both stopping policies run the full lifecycle and derived health recorded in
+[ADR-112](ADR-112-updater-aware-database-interface.md) D7: `update` and `sync` differ in where they
+stop, never in the states they travel through. An `update` that reaches its target enters `Stopped`
+from wherever its last unit committed, and health derives from the same registry facts for both
+policies — the mode-scoped `NotApplicable` exception retires with the modes. `Failed` and `Stopped`
+stay terminal for one `RunId`; a restart creates a new one.
 
 Its failure supervision is two machine-owned bounded budgets beside that lifecycle: the
 finalized-null budget (`FINALIZED_UNSUPPORTED_STRIKES = 3`) and the observation-unavailable budget
-(`OBSERVATION_UNAVAILABLE_STRIKES = 3`). The reusable `ContinuousSyncRunner` classifies each
-acquisition at `Observation::acquire` and feeds the driver its round: a provider-class failure is an
-`Unavailable` strike, a successful head whose finalized read came back null is a
-`FinalizedUnsupported` strike, and any other unusable fact is an immediate structural
-`InternalFailure`. Rounds one and two of either budget pause the run for the fixed
-`RETRY_DELAY_MS`; the third stops it with `FinalizedUnsupported` or `ObservationExhausted`
-(`Retryable`). Startup is fail-fast and takes no strikes, and a provider failure while fetching a
-block or resolving a terminal anchor stays an immediate `ObservationExhausted`, never a round
-pause. The reset matrix is exact:
+(`OBSERVATION_UNAVAILABLE_STRIKES = 3`). The reusable runner classifies each acquisition at
+`Observation::acquire` and feeds the driver its round: a provider-class failure is an `Unavailable`
+strike, a successful head whose finalized read came back null is a `FinalizedUnsupported` strike, and
+any other unusable fact is an immediate structural `InternalFailure`. Rounds one and two of either
+budget pause the run for the fixed `RETRY_DELAY_MS`; the third stops it with `FinalizedUnsupported` or
+`ObservationExhausted` (`Retryable`). Startup is fail-fast and takes no strikes, and a provider
+failure while fetching a block or resolving a terminal anchor stays an immediate
+`ObservationExhausted`, never a round pause. The reset matrix is exact:
 
 | Round class | finalized-null budget | observation-unavailable budget |
 |---|---|---|
@@ -590,15 +613,17 @@ pure-failure schedule (`finalized, finalized, unavailable` repeated) on round ni
 discontinuity is a typed `RecoveryDue` block outcome, not an error: the runner takes a fresh
 observation and recovers under it, with no caller-owned recovery flag or reap watermark.
 
-One supervision implementation serves every consumer: the console's `aave sync`, the concurrent
-acceptance soak, and the continuous-evidence lane's canonical reference pass all construct the
-SAME `ContinuousSyncRunner` over their own adapters. The observation and provider adapters are the
-fault seam — a harness refuses an acquisition there or scripts the chain's answers there — so no
-consumer needs a production writer's round door, and a soak phase asserts a COMMITTED lifecycle
-(the engine reports `Recovering` after the round's transaction commits and before its retained or
-canonical header reads) instead of minting one. The harness's compressed `PollPolicy` substitutes
-wall-clock waits only: the machine's `RETRY_DELAY_MS` contract is unchanged and the production
-console keeps `PollPolicy::production`.
+One supervision implementation serves every consumer AND both hosts: the console's `aave update` /
+`aave sync` / `pool update` / `pool sync`, the concurrent acceptance soak, and the evidence lane's
+canonical reference pass all construct the SAME runner over their own adapters. The host, not the
+engine, decides what a disposition means — the CLI maps each outcome to its exit code and an
+embedded host maps the same typed outcome to restart-or-stand-down (ADR-112 D11, Q14) — and no host
+restates the policy. The observation and provider adapters stay the fault seam, so a harness refuses
+an acquisition or scripts the chain's answers there instead of demanding a production writer's round
+door, and a soak phase asserts a COMMITTED lifecycle (the engine reports `Recovering` after the
+round's transaction commits and before its retained or canonical header reads) instead of minting
+one. The harness's compressed `PollPolicy` substitutes wall-clock waits only: the machine's
+`RETRY_DELAY_MS` contract is unchanged and the production console keeps `PollPolicy::production`.
 
 Every terminal outcome maps to one disposition that a supervisor acts on:
 
@@ -606,23 +631,25 @@ Every terminal outcome maps to one disposition that a supervisor acts on:
 |---|---|---|
 | Target completed, `AlreadyAdvanced`, mid-target administrative stop | `Clean` | Restart or resume is harmless. |
 | Observation/provider exhaustion | `Retryable` | Restart after fixing transport or provider availability. |
-| Above-ceiling target, `ModeMismatch` | `OperatorActionRequired` | Select an eligible target or the compatible mode; no clear is needed. |
 | `ContinuousResetRequired` | `Retryable` | Re-refuses harmlessly until finality passes or the operator resets. |
 | `ResetRequired`, `CursorMoved` exhaustion, `FenceCompromised` | `InterventionRequired` | No automatic restart; the declared administrative clear is required first. |
 | `FinalizedUnsupported`, `ObservationUnavailable` | `InterventionRequired` | Correct configuration, then clear. |
 | `StaleWriter` | none — successor-governed | Exit locally to stderr/trace with no DB record. |
 
+`OperatorActionRequired` keeps one producer — a registry record whose pending action the current
+request does not resolve (ADR-112 D11). Its target-comparison producers, the ceiling and
+`ModeMismatch`, retire with the modes.
+
 `ResetRequired` is a stop reason, not a failed state: the run reaches `Stopped` and releases its
 fence, then an explicit reset and a new `RunId` may proceed. `ContinuousResetRequired` is the
 retryable eligibility refusal, not a demand to reset stored state. `AlreadyAdvanced` is a no-op
-outcome, not a refusal and not a reset. ADR-112 D8 owns the authoritative distinction between
-these three.
-
+outcome, not a refusal and not a reset. ADR-112 D8 owns the authoritative distinction between these
+three.
 ### D9 — Per-market ownership and atomic cursor commit survive
 
 `ProjectionId` identifies an Aave market or a pool exchange on one canonical DB identity. Each
-market owns its cursor, origin, resume anchor, eligibility evidence, and (in continuous mode) its
-frames, deltas, and checkpoints. One market's recovery cannot rewrite another market's rows.
+market owns its cursor, origin, resume anchor, eligibility evidence, and (in the follow phase, origin `Continuous`)
+its frames, deltas, and checkpoints. One market's recovery cannot rewrite another market's rows.
 Cursor, origin, evidence, and relational state commit in one transaction against the expected
 parent; a failed compare-and-swap rolls the whole chunk back. Disjoint projections advance
 concurrently. There is no whole-database rollback.
@@ -632,6 +659,8 @@ concurrently. There is no whole-database rollback.
 This record does not retire ADR-105. It replaces named persistence clauses and preserves the rest.
 The ADR-105 status line and its README row changed at M1.4m, the implementing card for the M1.4
 clauses below; the M2.5 replay clause moves them again when continuous reorg recovery lands.
+The table's mode names read through the unified engine: "backfill" is the journal-free advance below
+the watermark and "continuous sync" is the follow phase above it (D2, D7).
 
 | ADR-105 clause | Preserved | Replaced, and when |
 |---|---|---|
@@ -646,17 +675,20 @@ and delta semantics are untouched by this record.
 
 ### D11 — Not claimed here
 
-- No pool continuous sync, and no generic event-sourcing framework or shared recovery storage:
-  shared scopes, status, fences, and read policies are generic, recovery storage is Aave-specific
-  until a second real consumer exists.
+- No generic event-sourcing framework and no shared recovery storage: scopes, status, fences, and
+  read policies are generic, while recovery evidence stays each family's own projection rows until
+  a card proves one shared shape. Pool `sync` is first class in both families in the same cutover
+  (D1) — that is a second engine over the same contract, not a second framework.
 - No physical before-image undo log, copy-on-write overlay, dirty-row checkpoint, or
   resolution-seed-only checkpoint.
-- No permanent dual-mode API or compatibility toggle; each family hard-cuts over.
+- No permanent dual-mode API or compatibility toggle; each family hard-cuts over once, and `update`
+  stays a stopping policy on the one engine rather than a second mode (D1).
 - No RPC inside a DB read or write transaction.
 - No unbounded heartbeat history, full chain-event history, global anchor tables, or unbounded
   checkpoints.
-- No automatic repair of a reorg that reaches a backfill prefix, and no claim that the 64-block
-  reorg horizon equals the finalized watermark.
+- No automatic repair of a branch change at or below the finalized watermark, and no silent repair
+  anywhere: a mismatch refuses, records, and stops for a person (D14). No horizon equals the
+  watermark — the watermark is the only bound this record names (D2).
 - No production signoff from small synthetic fixtures: the cadence, the caps, and the 12-second
   recovery target carry signoff only from the real-market measurement lane
   (docs/updater-durability-measurements.md).
@@ -675,10 +707,10 @@ the real retained span with `MissingRow`. Two explicit mechanisms replace the de
   there. A deletion, a purge, or a restore can never hand a dead id to a different logical row.
 - **the identity-creation journal** (`aave_v3_identity_creations`) records every identity-row
   creation with the row exactly as the creating `INSERT` wrote it, in the transaction that created
-  it — and only when the owning market is in continuous mode, judged by the `cursor_origin` and
-  branch cursor the market row already holds. A backfill, forward, or fixture write emits NO
-  creation-journal statement or row: the journal is a continuous-mode cost, and the sequence
-  allocation (ids never recur) applies in every mode. Each pending row is bound to the continuous
+  it — and only when the owning market's origin is `Continuous`, judged by the `cursor_origin`
+  and branch cursor the market row already holds. A backfill, forward, or fixture write emits NO
+  creation-journal statement or row: the journal is a follow-phase cost, and the sequence
+  allocation (ids never recur) applies in every run. Each pending row is bound to the continuous
   branch's parent hash current at its preparation, a continuous chunk commit attaches only the
   rows bound to its frame's parent — so a chunk that refuses and is retried over the same parent,
   and a process that restarts between preparation and commit, still carry every identity their
@@ -702,18 +734,86 @@ statement or row at all. Effective at card `LPRXIO`; the real-market revalidatio
 M2.6a refusal on the production capture is card `TZWSTD`'s
 (docs/updater-durability-measurements.md).
 
+### D13 — Trust is construction where identity is immutable, read-back where it is not
+
+A pool's identity is verified by construction: the row and its immutable facts are written by an
+apply that could only write them that way, so no later write can make them wrong and identity earns
+no per-commit check (Q15). The liquidity map is the verification target, and the two kinds of
+evidence stay apart:
+
+| Evidence | What it proves | Its source |
+|---|---|---|
+| verified by construction | the row is what its typed writer could write, and nothing else | the apply's typed doors (ADR-112 D5) |
+| verified by read-back | the map the run holds equals the chain's map at the commit block | the touched pools' liquidity, read back per commit |
+
+The map's updates become movement-derived canonical deltas — swaps, mints, and burns carry their own
+liquidity change — so a chunk's map is a fold of facts the same commit wrote. That is the route to
+by-construction trust and, in time, to an active sync that needs no per-block verification (Q21).
+Until then the gate is exact and permanent:
+
+- **Every commit** reads back the touched pools' liquidity at the commit block and compares it with
+  the map about to be committed. Only touched pools are read, so the cost is per chunk, not per map
+  (Q19).
+- **The first run over inherited data** takes ONE full pass over the whole inherited map before its
+  first commit, because the deltas that built that map were never gated (Q16).
+- **Periodic full passes** are optional afterward, on the operator's cadence (Q16).
+- The gate is permanent, not a bridge: removing it later is an ordinary retirement card with its own
+  evidence (Q20).
+- Both families carry both surfaces — the in-run gate and the ad-hoc check — `pool verify` exists and
+  `aave verify` joins it (Q31).
+
+### D14 — A mismatch refuses the commit, records the difference, and stops for a person
+
+A mismatch on the run's own writes refuses the commit, records the exact differences — pool,
+computed map, chain's map, block — and stops the run for an operator. The run does not retry it,
+reconcile it, or repair it (Q17).
+
+The first full pass is the one case that reads rows this run did not write. A failure there says the
+inherited map is not what the chain says it is: that is suspect state, and suspect state belongs to
+the reset door (D15). The pass reports the differences and stops so a person decides — no run
+rewrites old rows to make its own gate pass (Q18).
+
+### D15 — Reset is the disaster door
+
+Reset exists for a state no evidence can restore. The operator decides, the projection returns to
+`ColdBoot`, and a new `RunId` starts. It is not a phase of ordinary operation and not a repair tool
+for a refused chunk (Q6). Its surface narrows to exactly two doors:
+
+- `aave reset` — one market.
+- `pool reset` — ONE exchange, never every exchange; the request carries the scope (Q26).
+
+Two uses die with the arms: reset is no longer how a run switches between update and sync (nothing
+switches — both are stopping policies on one engine), and the `--adopt-finalized` soft reset is
+deleted with the ceiling it existed to reach. An implicit rebase — a run re-cutting its own starting
+point to make a refusal go away — dies with them too (Q6, Q22).
+
 ## Consequences
 
-Durability cost becomes proportional to reorg exposure. A backfill target that finality protects
-carries one hash and one origin column; only the unfinalized tail carries frames, deltas, and
-checkpoints. The storage defect dissolves with the global anchor families, and the reachability
-defect dissolves because backfill no longer has a recovery path whose evidence it cannot retain.
+Durability cost stays proportional to reorg exposure, and D2's rule says where the line falls: below
+the finalized watermark a run carries one hash and one origin column, and above it the frames,
+deltas, and checkpoints that make a branch change recoverable. The storage defect dissolves with the
+global anchor families, and the reachability defect dissolves because the journal-free advance has no
+recovery path whose evidence it would have to retain.
 
-The cost is that backfill cannot repair a branch change over its processed prefix: it stops and
-requires an explicit reset, and the operator pays a re-backfill. Continuous sync carries the
-opposite cost — bounded evidence, a reaper, and cap pressure that pauses rather than prunes
-unsafely. Finalized-tag availability becomes a hard dependency: a provider that cannot answer
-`finalized` makes backfill and continuous startup refuse rather than silently degrade to latest.
+The cost is relocated, not removed. A branch change at or below the watermark cannot be repaired over
+the processed prefix: the run stops and requires an explicit reset, and the operator pays a
+re-advance, while the tail pays bounded evidence, a reaper, and cap pressure that pauses rather than
+prunes unsafely. Finalized-tag availability becomes a harder dependency than it was — the rule
+cannot say where evidence begins without the watermark, so a provider that cannot answer `finalized`
+makes every run refuse rather than silently degrade to latest.
+
+The trust posture adds the cost this record did not previously carry: a read-back of the touched
+pools at every commit, one full pass over inherited data on the first run, and optional periodic
+passes after that (D13). It buys the property that a map mismatch is found by the run that would
+have committed it, and it is permanent, so deleting it later is an ordinary retirement card with its
+own evidence (Q20).
+
+The unified engine's benefit is subtraction: one pipeline, one lifecycle, one stop, one supervision
+contract, one runner for the console, the soak, and the evidence lane, and one place a durability
+claim is stated. The two predicates that made two arms necessary — the requested target's height and
+the stored mode — stop being durability inputs (Q23). The epic's acceptance demonstration is the
+consequence to measure: a bot online at the chain head with zero backfill blocks — a database
+restore, the runner started, strategies armed on `Following`, and both feeds advancing one map (Q9).
 
 Concurrent operation becomes a contract rather than an accident: a continuous updater, a running
 strategy bot, disjoint protocol updaters, readers, and backups coexist through scoped fences and
@@ -733,6 +833,12 @@ and registry machinery is [ADR-112](ADR-112-updater-aware-database-interface.md)
   change, which converts a bounded recovery into a full market reconstruction.
 - **Verify-and-rebase numeric state.** Rejected after the existing verifier was confirmed to assert
   four position facts, not the relational trust boundary. Rebase would adopt unproven state.
-- **One mode per protocol behind a flag.** Rejected: mode follows the target and the stored origin,
-  so a flag would let one process produce a cursor whose durability contract does not match the
-  next process's assumption.
+- **Two runners, one per stopping policy.** Rejected: the policies differ only in where the run
+  stops, so a second pipeline would duplicate fetch, resolve, verify, and apply and leave one family
+  holding two durability contracts to keep aligned (Q1).
+- **Keep the target ceiling.** Rejected: with the journal-free advance bounded by the watermark and
+  everything above it evidenced, no target is unsafe, so a ceiling would refuse work the engine can
+  do correctly (Q23).
+- **Repair a liquidity-map mismatch in place.** Rejected: a mismatch is either a defect in the run's
+  own writes or suspect inherited state, and rewriting rows to make a gate pass destroys the
+  evidence that would diagnose both (Q18).
