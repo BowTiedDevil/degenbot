@@ -956,6 +956,36 @@ The benchmark that runs a fixed workload against a golden capture rather than a 
 node.
 _Avoid_: "offline bench", "fixture benchmark"
 
+## Updater runs and phases
+
+**Catch-up**:
+The forward advance of a projection from its stored **Projection cursor** toward the chain's finalized position, over atomic chunks. Every updater run begins with it, and it is the only forward machinery the updater has.
+_Avoid_: backfill (the retired name for this work); "sync" for the advance itself.
+
+**Update**:
+An updater run whose stopping policy ends it at the run's target: the bounded way to advance a projection. It shares one engine, one durability contract, and its **Catch-up** with **Sync**.
+_Avoid_: "backfill"; a separate mode, engine, or durability contract from **Sync**; safety-by-staleness target folklore.
+
+**Sync**:
+An updater run whose stopping policy follows the chain head after **Catch-up** and stops only when interrupted: a projection's ordinary steady state. It shares one engine and one durability contract with **Update**.
+_Avoid_: "continuous mode" as a distinct updater; implying **Update** is a lesser or different path.
+
+**Liquidity map**:
+The registered pools' mutable on-chain state at a position: the reserves and tick data that move with every swap, mint, and burn. It is the pool side's drift-prone state — the part that can become inconsistent when an update is inaccurate.
+_Avoid_: "pool state" for the whole of a pool's records; treating pool identity as part of the map.
+
+**Map feeder**:
+Everything that advances the **Liquidity map** enters its one state machine through a feeder: the historical feeder applies **Canonical delta**s from the chain's own statements over a range of blocks, and the live feeder applies the same deltas in real time with pending work layered on top. Two feeders, one map — no feeder owns a second copy of the state or its own apply path.
+_Avoid_: a second map per feeder; treating pending overlays as canonical facts.
+
+**Verified by construction**:
+A recorded fact that cannot drift: immutable once established (a pool's identity), or derived deterministically from the chain's own statements (**Canonical delta**). It needs no read-back check.
+_Avoid_: treating mutable state as verified by construction; assuming a construction-time read was right just because it cannot change afterwards.
+
+**Verified by read-back**:
+The trust source for a recorded fact that can drift: re-reading the chain at the commit position and comparing what is found to what is about to land. The **Liquidity map**'s trust source while its updates can still be inaccurate.
+_Avoid_: trusting a mutable fact because it was written recently; comparing against the updater's own computed value instead of a fresh chain read.
+
 ## Aave updater and digest
 
 **Entity generation**:
@@ -1002,7 +1032,7 @@ _Avoid_: an optional trigger index; re-deriving a trigger's index from the view'
 
 **Market writer** (`AaveMarketWriter`):
 The one exclusion over a (canonical database path, market id) pair, held for the whole
-of a market's reset or update run. It is an advisory flock on a database-sibling lock
+of a market's reset or updater run. It is an advisory flock on a database-sibling lock
 file that is created if absent and never unlinked, so a crashed holder cannot wedge the
 next writer and an unlink cannot split the lock across two inodes. Acquisition refuses
 when another writer holds the market; it never waits. The CLI, the PyO3 seam, and
@@ -1040,15 +1070,15 @@ _Avoid_: `last_insert_rowid` allocation; rewinding the floor at a restore.
 
 **Identity creation journal** (`aave_v3_identity_creations`):
 The per-market record of every identity-row creation, written with the row exactly as
-the creating insert wrote it, in the transaction that created it — and only when the
-owning market is in continuous mode. A backfill, forward, or fixture write emits no
+the creating insert wrote it, in the transaction that created it — and only during a run's
+follow. A **Catch-up** advance or a fixture write emits no
 creation-journal statement or row. Each pending row is bound to the continuous branch's
 parent hash current at its preparation; a continuous chunk commit attaches only the rows
 bound to its frame's parent and discards the pending rows a replaced branch left behind;
 a replay recreates the attached rows at their exact ids before the frame's deltas apply.
 _Avoid_: deriving creations from the frame's deltas; a creation fact that states the
 row's later state instead of its creation state; journaling a creation outside the
-continuous mode that pays for replay evidence.
+follow that pays for replay evidence.
 
 ## Curve stableswap vocabulary
 
