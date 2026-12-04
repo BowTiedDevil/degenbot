@@ -3474,9 +3474,10 @@ class Pool:
     @property
     def address(self, /) -> str:
         """
-        Pool contract address (EIP-55 checksummed hex). Empty string when the
-        registered family has no address field; raises if the id is not
-        registered.
+        Pool contract address (EIP-55 checksummed hex), read off the registered
+        family's identity. Empty string only for V4, whose identity is its
+        (`PoolManager`, `pool_id`) key rather than a pool address — its contract
+        answers from `pool_manager_address`. Raises if the id is not registered.
         """
     @property
     def aerodrome_fee(self, /) -> tuple[int, int]:
@@ -3623,8 +3624,9 @@ class Pool:
         """
         The CREATE2 deployer this pool's address was verified against.
         The JSON row's `deployer` (or the factory for ``null``), resolved at
-        registration. V2 and V3 pools carry this; other registered families
-        return an empty string; raises if the id is not registered.
+        registration. Empty string for a family whose identity carries no
+        deployer field — only the V2 and V3 rows resolve one — and raises if the
+        id is not registered.
         """
     @property
     def dex(self, /) -> DexIdentity | None:
@@ -3656,9 +3658,10 @@ class Pool:
     @property
     def factory(self, /) -> str:
         """
-        Factory contract address (EIP-55 checksummed hex). Empty string when the
-        registered family has no factory field; raises if the id is not
-        registered.
+        Factory contract address (EIP-55 checksummed hex). Empty string for a
+        family whose identity carries no factory field — V4 registers through
+        its `PoolManager`, and the Curve / Balancer rows name a data provider or
+        the Vault instead. Raises if the id is not registered.
         """
     @property
     def fee_denominator(self, /) -> int | None:
@@ -3837,7 +3840,9 @@ class Pool:
         """
     def structure(self, /) -> str:
         """
-        Structural family discriminator.
+        Structural family discriminator — total over the registered families,
+        so a family added to the vocabulary is a compile error here rather than
+        an unsupported-structure refusal at runtime.
         """
     @property
     def token0_address(self, /) -> str:

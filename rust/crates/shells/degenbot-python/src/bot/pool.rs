@@ -45,6 +45,13 @@ use super::narrow_reserve;
 use degenbot_core::fee::fee_ratio;
 use degenbot_substrate::{BotState, CurveInputsError};
 
+/// Which side of a pair-keyed family's identity a token read names.
+#[derive(Clone, Copy)]
+enum PairSide {
+    Token0,
+    Token1,
+}
+
 /// `PyO3` adapter wrapping a Python fetch-word callable as a
 /// [`TickWordSource`].
 /// The callable is `fetcher(word: int, block: int) ->
@@ -486,6 +493,91 @@ impl PyLiquidityPool {
         family.ok_or_else(|| pool_unregistered(self.pool_id))
     }
 
+    /// The registered family of this handle's pool id, typed — the dispatch
+    /// key every family-dependent getter matches on.
+    ///
+    /// Raises the same unregistered-pool refusal as [`Self::family_of`]: an id
+    /// with no registration has no family to dispatch on, so it can never
+    /// answer a not-applicable sentinel.
+    fn registered_family_of(&self, py: Python<'_>) -> PyResult<RegisteredPoolFamily> {
+        self.with_state(py, |core| core.registered_family(self.pool_id))
+            .ok_or_else(|| pool_unregistered(self.pool_id))
+    }
+
+    /// Refuse an unregistered id — the guard every family-neutral accessor
+    /// answers through, so a vanished registration can never read as that
+    /// accessor's not-applicable sentinel.
+    fn require_registered(&self, py: Python<'_>) -> PyResult<()> {
+        self.registered_family_of(py).map(|_| ())
+    }
+
+    /// An identity address read off the arm `T` proves, rendered as EIP-55
+    /// hex.
+    fn checksummed_identity<T>(
+        &self,
+        py: Python<'_>,
+        read: impl FnOnce(&T) -> Address + Send,
+    ) -> PyResult<String>
+    where
+        T: degenbot_pools::PoolEntrySlice,
+    {
+        self.require_slice::<T, _>(py, move |identity| {
+            address_utils::address_to_checksum_string(&read(identity))
+        })
+    }
+
+    /// The companion token handle for one side of a pair-keyed family's
+    /// identity, or `None` for a family whose identity holds a token SET
+    /// instead of a pair (and when the token is not registered in the shared
+    /// `BotState`).
+    ///
+    /// V4's `address(0)` currency is that protocol's private spelling of the
+    /// native asset: translated here, at the V4 identity read, and nowhere
+    /// else (ADR-097 D3).
+    fn pair_token(&self, py: Python<'_>, side: PairSide) -> PyResult<Option<Py<PyAny>>> {
+        let family = self.registered_family_of(py)?;
+        let token_addr = match (family, side) {
+            (RegisteredPoolFamily::V2, PairSide::Token0) => {
+                self.require_slice::<degenbot_pools::V2PoolIdentity, _>(py, |i| i.token0)?
+            }
+            (RegisteredPoolFamily::V2, PairSide::Token1) => {
+                self.require_slice::<degenbot_pools::V2PoolIdentity, _>(py, |i| i.token1)?
+            }
+            (RegisteredPoolFamily::V3, PairSide::Token0) => {
+                self.require_slice::<degenbot_pools::V3PoolIdentity, _>(py, |i| i.token0)?
+            }
+            (RegisteredPoolFamily::V3, PairSide::Token1) => {
+                self.require_slice::<degenbot_pools::V3PoolIdentity, _>(py, |i| i.token1)?
+            }
+            (RegisteredPoolFamily::V4, PairSide::Token0) => self
+                .require_slice::<degenbot_pools::V4PoolIdentity, _>(py, |i| i.pool_key.currency0)?,
+            (RegisteredPoolFamily::V4, PairSide::Token1) => self
+                .require_slice::<degenbot_pools::V4PoolIdentity, _>(py, |i| i.pool_key.currency1)?,
+            (RegisteredPoolFamily::AerodromeV2, PairSide::Token0) => {
+                self.require_slice::<degenbot_pools::AerodromeV2PoolIdentity, _>(py, |i| i.token0)?
+            }
+            (RegisteredPoolFamily::AerodromeV2, PairSide::Token1) => {
+                self.require_slice::<degenbot_pools::AerodromeV2PoolIdentity, _>(py, |i| i.token1)?
+            }
+            // Not applicable: the multi-token families carry a token set on
+            // their identity, so there is no pair side to answer.
+            (
+                RegisteredPoolFamily::Curve
+                | RegisteredPoolFamily::BalancerWeighted
+                | RegisteredPoolFamily::BalancerStable,
+                _,
+            ) => return Ok(None),
+        };
+        let slot = if family == RegisteredPoolFamily::V4 && token_addr.is_zero() {
+            TokenSlot::Native
+        } else if self.with_state(py, |core| core.has_token(&token_addr)) {
+            TokenSlot::Erc20(token_addr)
+        } else {
+            return Ok(None);
+        };
+        token_slot_object(py, &self.core, self.chain_id, slot).map(Some)
+    }
+
     /// Read one registered state slice and map it through `f`, refusing with the
     /// unregistered-pool error when the slice is absent.
     ///
@@ -567,21 +659,23 @@ impl PyLiquidityPool {
         override_state: &Bound<'_, PyAny>,
     ) -> PyResult<OverrideState> {
         let to_u256 = crate::conversion::alloy::extract_python_u256;
-        Ok(match self.family_of(py)? {
+        Ok(match self.registered_family_of(py)? {
             // Reserve-pair: the caller's view of the pair, narrowed to the
             // on-chain `uint112` width at this ingestion seam.
-            "v2" | "aerodrome-v2" => OverrideState::ReservePair {
-                reserves_token0: narrow_reserve(
-                    to_u256(&override_state.getattr("reserves_token0")?)?,
-                    "reserves_token0",
-                )?,
-                reserves_token1: narrow_reserve(
-                    to_u256(&override_state.getattr("reserves_token1")?)?,
-                    "reserves_token1",
-                )?,
-            },
+            RegisteredPoolFamily::V2 | RegisteredPoolFamily::AerodromeV2 => {
+                OverrideState::ReservePair {
+                    reserves_token0: narrow_reserve(
+                        to_u256(&override_state.getattr("reserves_token0")?)?,
+                        "reserves_token0",
+                    )?,
+                    reserves_token1: narrow_reserve(
+                        to_u256(&override_state.getattr("reserves_token1")?)?,
+                        "reserves_token1",
+                    )?,
+                }
+            }
             // Concentrated liquidity: the hypothetical scalars + tick rows.
-            "v3" | "v4" => {
+            RegisteredPoolFamily::V3 | RegisteredPoolFamily::V4 => {
                 let liquidity = u128::try_from(to_u256(&override_state.getattr("liquidity")?)?)
                     .map_err(|_| {
                         pyo3::exceptions::PyOverflowError::new_err(
@@ -608,7 +702,9 @@ impl PyLiquidityPool {
             // families answer override reads through their own pair doors
             // (`curve().get_dy` / `calculate_tokens_out_for_pair`), which carry
             // the balances as data.
-            "curve" | "balancer-weighted" | "balancer-stable" => {
+            RegisteredPoolFamily::Curve
+            | RegisteredPoolFamily::BalancerWeighted
+            | RegisteredPoolFamily::BalancerStable => {
                 let balances = override_state.getattr("balances")?;
                 let balances = balances.cast::<pyo3::types::PyList>().map_err(|_| {
                     pyo3::exceptions::PyTypeError::new_err(
@@ -618,11 +714,6 @@ impl PyLiquidityPool {
                 OverrideState::BalanceVector {
                     balances: crate::bot::extract_u256_list(balances)?,
                 }
-            }
-            other => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "unsupported pool family {other}"
-                )));
             }
         })
     }
@@ -644,56 +735,53 @@ impl PyLiquidityPool {
         self.pool_id
     }
 
-    /// Structural family discriminator.
+    /// Structural family discriminator — total over the registered families,
+    /// so a family added to the vocabulary is a compile error here rather than
+    /// an unsupported-structure refusal at runtime.
     fn structure(&self, py: Python<'_>) -> PyResult<String> {
-        Ok(match self.family_of(py)? {
-            "v2" | "aerodrome-v2" => "reserve_pair",
-            "v3" | "v4" => "concentrated_liquidity",
-            "curve" | "balancer-weighted" | "balancer-stable" => "balance_vector",
-            other => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "unsupported pool structure {other}"
-                )));
-            }
+        Ok(match self.registered_family_of(py)? {
+            RegisteredPoolFamily::V2 | RegisteredPoolFamily::AerodromeV2 => "reserve_pair",
+            RegisteredPoolFamily::V3 | RegisteredPoolFamily::V4 => "concentrated_liquidity",
+            RegisteredPoolFamily::Curve
+            | RegisteredPoolFamily::BalancerWeighted
+            | RegisteredPoolFamily::BalancerStable => "balance_vector",
         }
         .to_string())
     }
 
     /// Structural identity and concrete variant discriminator.
     fn identity(&self, py: Python<'_>) -> PyResult<(String, Option<String>)> {
-        let family = self.family_of(py)?;
-        Ok(match family {
-            "v2" => ("reserve_pair".to_string(), Some("uniswap_v2".to_string())),
-            "aerodrome-v2" => (
+        Ok(match self.registered_family_of(py)? {
+            RegisteredPoolFamily::V2 => {
+                ("reserve_pair".to_string(), Some("uniswap_v2".to_string()))
+            }
+            RegisteredPoolFamily::AerodromeV2 => (
                 "reserve_pair".to_string(),
-                Some(if self.aerodrome_stable(py) {
+                Some(if self.aerodrome_stable(py)? {
                     "aerodrome_v2_stable".to_string()
                 } else {
                     "aerodrome_v2_volatile".to_string()
                 }),
             ),
-            "v3" => (
+            RegisteredPoolFamily::V3 => (
                 "concentrated_liquidity".to_string(),
                 Some("uniswap_v3".to_string()),
             ),
-            "v4" => (
+            RegisteredPoolFamily::V4 => (
                 "concentrated_liquidity".to_string(),
                 Some("uniswap_v4".to_string()),
             ),
-            "curve" => ("balance_vector".to_string(), Some("curve".to_string())),
-            "balancer-weighted" => (
+            RegisteredPoolFamily::Curve => {
+                ("balance_vector".to_string(), Some("curve".to_string()))
+            }
+            RegisteredPoolFamily::BalancerWeighted => (
                 "balance_vector".to_string(),
                 Some("balancer_weighted".to_string()),
             ),
-            "balancer-stable" => (
+            RegisteredPoolFamily::BalancerStable => (
                 "balance_vector".to_string(),
                 Some("balancer_stable".to_string()),
             ),
-            other => {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "unsupported pool family {other}"
-                )));
-            }
         })
     }
 
@@ -1149,30 +1237,41 @@ impl PyLiquidityPool {
     // registered identity slice, so the Python companion's `from_handle` can
     // be self-describing.
 
-    /// Pool contract address (EIP-55 checksummed hex). Empty string when the
-    /// registered family has no address field; raises if the id is not
-    /// registered.
+    /// Pool contract address (EIP-55 checksummed hex), read off the registered
+    /// family's identity. Empty string only for V4, whose identity is its
+    /// (`PoolManager`, `pool_id`) key rather than a pool address — its contract
+    /// answers from `pool_manager_address`. Raises if the id is not registered.
     #[getter]
     fn address(&self, py: Python<'_>) -> PyResult<String> {
-        let family = self.family_of(py)?;
-        Ok(self.with_state(py, |core| {
-            let addr = match family {
-                "v2" => core
-                    .pool_slice::<degenbot_pools::V2PoolIdentity>(self.pool_id)
-                    .map(|i| i.address),
-                "v3" => core
-                    .pool_slice::<degenbot_pools::V3PoolIdentity>(self.pool_id)
-                    .map(|i| i.address),
-                "aerodrome-v2" => core
-                    .pool_slice::<degenbot_pools::AerodromeV2PoolIdentity>(self.pool_id)
-                    .map(|i| i.address),
-                "curve" => core
-                    .pool_slice::<degenbot_pools::CurvePoolIdentity>(self.pool_id)
-                    .map(|i| i.address),
-                _ => None,
-            };
-            addr.map_or_default(|a| address_utils::address_to_checksum_string(&a))
-        }))
+        Ok(match self.registered_family_of(py)? {
+            RegisteredPoolFamily::V2 => {
+                self.checksummed_identity::<degenbot_pools::V2PoolIdentity>(py, |i| i.address)?
+            }
+            RegisteredPoolFamily::V3 => {
+                self.checksummed_identity::<degenbot_pools::V3PoolIdentity>(py, |i| i.address)?
+            }
+            // Not applicable: a V4 pool is named by its manager and 32-byte
+            // pool id, so its identity carries no pool address.
+            RegisteredPoolFamily::V4 => String::new(),
+            RegisteredPoolFamily::AerodromeV2 => self
+                .checksummed_identity::<degenbot_pools::AerodromeV2PoolIdentity>(py, |i| {
+                    i.address
+                })?,
+            RegisteredPoolFamily::Curve => {
+                self.checksummed_identity::<degenbot_pools::CurvePoolIdentity>(py, |i| i.address)?
+            }
+            RegisteredPoolFamily::BalancerWeighted => {
+                self.checksummed_identity::<degenbot_pools::BalancerWeightedPoolIdentity>(
+                    py,
+                    |i| i.address,
+                )?
+            }
+            RegisteredPoolFamily::BalancerStable => {
+                self.checksummed_identity::<degenbot_pools::BalancerStablePoolIdentity>(py, |i| {
+                    i.address
+                })?
+            }
+        })
     }
 
     /// Token0 contract address (EIP-55 checksummed hex). Empty string when the
@@ -1197,84 +1296,80 @@ impl PyLiquidityPool {
     /// they carry no token0/token1 field (their set rides the registered
     /// tokens), so there is no pair to answer.
     pub(crate) fn token_addresses(&self, py: Python<'_>) -> PyResult<(String, String)> {
-        let family = self.family_of(py)?;
-        Ok(self.with_state(py, |core| {
-            let read = |which: u8| {
-                let addr = match (family, which) {
-                    ("v2", 0) => core
-                        .pool_slice::<degenbot_pools::V2PoolIdentity>(self.pool_id)
-                        .map(|i| i.token0),
-                    ("v2", _) => core
-                        .pool_slice::<degenbot_pools::V2PoolIdentity>(self.pool_id)
-                        .map(|i| i.token1),
-                    ("v3", 0) => core
-                        .pool_slice::<degenbot_pools::V3PoolIdentity>(self.pool_id)
-                        .map(|i| i.token0),
-                    ("v3", _) => core
-                        .pool_slice::<degenbot_pools::V3PoolIdentity>(self.pool_id)
-                        .map(|i| i.token1),
-                    ("v4", 0) => core
-                        .pool_slice::<degenbot_pools::V4PoolIdentity>(self.pool_id)
-                        .map(|i| i.pool_key.currency0),
-                    ("v4", _) => core
-                        .pool_slice::<degenbot_pools::V4PoolIdentity>(self.pool_id)
-                        .map(|i| i.pool_key.currency1),
-                    ("aerodrome-v2", 0) => core
-                        .pool_slice::<degenbot_pools::AerodromeV2PoolIdentity>(self.pool_id)
-                        .map(|i| i.token0),
-                    ("aerodrome-v2", _) => core
-                        .pool_slice::<degenbot_pools::AerodromeV2PoolIdentity>(self.pool_id)
-                        .map(|i| i.token1),
-                    _ => None,
-                };
-                addr.map_or_default(|a| address_utils::address_to_checksum_string(&a))
-            };
-            (read(0), read(1))
-        }))
+        let pair = match self.registered_family_of(py)? {
+            RegisteredPoolFamily::V2 => self
+                .require_slice::<degenbot_pools::V2PoolIdentity, _>(py, |i| (i.token0, i.token1))?,
+            RegisteredPoolFamily::V3 => self
+                .require_slice::<degenbot_pools::V3PoolIdentity, _>(py, |i| (i.token0, i.token1))?,
+            RegisteredPoolFamily::V4 => self
+                .require_slice::<degenbot_pools::V4PoolIdentity, _>(py, |i| {
+                    (i.pool_key.currency0, i.pool_key.currency1)
+                })?,
+            RegisteredPoolFamily::AerodromeV2 => self
+                .require_slice::<degenbot_pools::AerodromeV2PoolIdentity, _>(py, |i| {
+                    (i.token0, i.token1)
+                })?,
+            // Not applicable: the multi-token families carry a token set on
+            // their identity, never a token0/token1 pair.
+            RegisteredPoolFamily::Curve
+            | RegisteredPoolFamily::BalancerWeighted
+            | RegisteredPoolFamily::BalancerStable => return Ok((String::new(), String::new())),
+        };
+        Ok((
+            address_utils::address_to_checksum_string(&pair.0),
+            address_utils::address_to_checksum_string(&pair.1),
+        ))
     }
 
-    /// Factory contract address (EIP-55 checksummed hex). Empty string when the
-    /// registered family has no factory field; raises if the id is not
-    /// registered.
+    /// Factory contract address (EIP-55 checksummed hex). Empty string for a
+    /// family whose identity carries no factory field — V4 registers through
+    /// its `PoolManager`, and the Curve / Balancer rows name a data provider or
+    /// the Vault instead. Raises if the id is not registered.
     #[getter]
     fn factory(&self, py: Python<'_>) -> PyResult<String> {
-        let family = self.family_of(py)?;
-        Ok(self.with_state(py, |core| {
-            let addr = match family {
-                "v2" => core
-                    .pool_slice::<degenbot_pools::V2PoolIdentity>(self.pool_id)
-                    .map(|i| i.factory),
-                "v3" => core
-                    .pool_slice::<degenbot_pools::V3PoolIdentity>(self.pool_id)
-                    .map(|i| i.factory),
-                "aerodrome-v2" => core
-                    .pool_slice::<degenbot_pools::AerodromeV2PoolIdentity>(self.pool_id)
-                    .map(|i| i.factory),
-                _ => None,
-            };
-            addr.map_or_default(|a| address_utils::address_to_checksum_string(&a))
-        }))
+        Ok(match self.registered_family_of(py)? {
+            RegisteredPoolFamily::V2 => {
+                self.checksummed_identity::<degenbot_pools::V2PoolIdentity>(py, |i| i.factory)?
+            }
+            RegisteredPoolFamily::V3 => {
+                self.checksummed_identity::<degenbot_pools::V3PoolIdentity>(py, |i| i.factory)?
+            }
+            RegisteredPoolFamily::AerodromeV2 => self
+                .checksummed_identity::<degenbot_pools::AerodromeV2PoolIdentity>(py, |i| {
+                    i.factory
+                })?,
+            // Not applicable: V4 registers through its PoolManager, and the
+            // Curve / Balancer identities carry no factory field — the
+            // per-family key sits in their own arm views.
+            RegisteredPoolFamily::V4
+            | RegisteredPoolFamily::Curve
+            | RegisteredPoolFamily::BalancerWeighted
+            | RegisteredPoolFamily::BalancerStable => String::new(),
+        })
     }
 
     /// The CREATE2 deployer this pool's address was verified against.
     /// The JSON row's `deployer` (or the factory for ``null``), resolved at
-    /// registration. V2 and V3 pools carry this; other registered families
-    /// return an empty string; raises if the id is not registered.
+    /// registration. Empty string for a family whose identity carries no
+    /// deployer field — only the V2 and V3 rows resolve one — and raises if the
+    /// id is not registered.
     #[getter]
     fn deployer(&self, py: Python<'_>) -> PyResult<String> {
-        let family = self.family_of(py)?;
-        Ok(self.with_state(py, |core| {
-            let addr = match family {
-                "v2" => core
-                    .pool_slice::<degenbot_pools::V2PoolIdentity>(self.pool_id)
-                    .map(|i| i.deployer),
-                "v3" => core
-                    .pool_slice::<degenbot_pools::V3PoolIdentity>(self.pool_id)
-                    .map(|i| i.deployer),
-                _ => None,
-            };
-            addr.map_or_default(|a| address_utils::address_to_checksum_string(&a))
-        }))
+        Ok(match self.registered_family_of(py)? {
+            RegisteredPoolFamily::V2 => {
+                self.checksummed_identity::<degenbot_pools::V2PoolIdentity>(py, |i| i.deployer)?
+            }
+            RegisteredPoolFamily::V3 => {
+                self.checksummed_identity::<degenbot_pools::V3PoolIdentity>(py, |i| i.deployer)?
+            }
+            // Not applicable: the other families carry no CREATE2 deployer on
+            // their identity, so there is none to report.
+            RegisteredPoolFamily::V4
+            | RegisteredPoolFamily::AerodromeV2
+            | RegisteredPoolFamily::Curve
+            | RegisteredPoolFamily::BalancerWeighted
+            | RegisteredPoolFamily::BalancerStable => String::new(),
+        })
     }
 
     /// The CREATE2 init code hash this pool's identity carries, resolved from
@@ -1288,40 +1383,46 @@ impl PyLiquidityPool {
     /// string; raises if the id is not registered.
     #[getter]
     fn init_hash(&self, py: Python<'_>) -> PyResult<String> {
-        let family = self.family_of(py)?;
-        Ok(self.with_state(py, |core| {
-            let h = match family {
-                "v2" => core
-                    .pool_slice::<degenbot_pools::V2PoolIdentity>(self.pool_id)
-                    .map(|i| i.init_hash),
-                "v3" => core
-                    .pool_slice::<degenbot_pools::V3PoolIdentity>(self.pool_id)
-                    .map(|i| i.init_hash),
-                _ => None,
-            };
-            h.map_or_default(|b| format!("{b:#x}"))
-        }))
+        Ok(match self.registered_family_of(py)? {
+            RegisteredPoolFamily::V2 => self
+                .require_slice::<degenbot_pools::V2PoolIdentity, _>(py, |i| {
+                    format!("{:#x}", i.init_hash)
+                })?,
+            RegisteredPoolFamily::V3 => self
+                .require_slice::<degenbot_pools::V3PoolIdentity, _>(py, |i| {
+                    format!("{:#x}", i.init_hash)
+                })?,
+            // Not applicable: only the V2 and V3 rows resolve a CREATE2 init
+            // code hash, so the other families have none to report.
+            RegisteredPoolFamily::V4
+            | RegisteredPoolFamily::AerodromeV2
+            | RegisteredPoolFamily::Curve
+            | RegisteredPoolFamily::BalancerWeighted
+            | RegisteredPoolFamily::BalancerStable => String::new(),
+        })
     }
 
     /// `token0→token1` fee parameters: `(gamma_numer, fee_denom)` — the
     /// retained post-fee fraction (e.g. `(997, 1000)` for 0.3%). `(0, 0)` if
     /// not a V2 pool.
     #[getter]
-    fn fee_token0(&self, py: Python<'_>) -> (u64, u64) {
-        self.with_state(py, |core| {
+    fn fee_token0(&self, py: Python<'_>) -> PyResult<(u64, u64)> {
+        self.require_registered(py)?;
+        Ok(self.with_state(py, |core| {
             core.pool_slice::<degenbot_pools::V2PoolIdentity>(self.pool_id)
                 .map_or_default(|s| s.fee_token0.as_pair())
-        })
+        }))
     }
 
     /// `token1→token0` fee parameters: `(gamma_numer, fee_denom)`. `(0, 0)` if
     /// not a V2 pool.
     #[getter]
-    fn fee_token1(&self, py: Python<'_>) -> (u64, u64) {
-        self.with_state(py, |core| {
+    fn fee_token1(&self, py: Python<'_>) -> PyResult<(u64, u64)> {
+        self.require_registered(py)?;
+        Ok(self.with_state(py, |core| {
             core.pool_slice::<degenbot_pools::V2PoolIdentity>(self.pool_id)
                 .map_or_default(|s| s.fee_token1.as_pair())
-        })
+        }))
     }
 
     /// The DEX+variant discriminator as a kebab-case string (e.g.
@@ -1330,26 +1431,35 @@ impl PyLiquidityPool {
     /// registered.
     #[getter]
     fn variant(&self, py: Python<'_>) -> PyResult<String> {
-        let family = self.family_of(py)?;
-        Ok(self.with_state(py, |core| match family {
-            "v2" => core
-                .pool_slice::<degenbot_pools::V2PoolIdentity>(self.pool_id)
-                .map_or_default(|d| d.variant.as_str().to_string()),
-            "aerodrome-v2" => core
-                .pool_slice::<degenbot_pools::AerodromeV2PoolIdentity>(self.pool_id)
-                .map_or_default(|d| d.variant.as_str().to_string()),
-            _ => String::new(),
-        }))
+        Ok(match self.registered_family_of(py)? {
+            RegisteredPoolFamily::V2 => self
+                .require_slice::<degenbot_pools::V2PoolIdentity, _>(py, |d| {
+                    d.variant.as_str().to_string()
+                })?,
+            RegisteredPoolFamily::AerodromeV2 => self
+                .require_slice::<degenbot_pools::AerodromeV2PoolIdentity, _>(py, |d| {
+                    d.variant.as_str().to_string()
+                })?,
+            // Not applicable: this kebab-case discriminator is the reserve-pair
+            // families' field; the concentrated-liquidity and balance-vector
+            // identities carry their own typed variant axes instead.
+            RegisteredPoolFamily::V3
+            | RegisteredPoolFamily::V4
+            | RegisteredPoolFamily::Curve
+            | RegisteredPoolFamily::BalancerWeighted
+            | RegisteredPoolFamily::BalancerStable => String::new(),
+        })
     }
 
     /// Camelot solidly-stable strategy flag. `false` for all non-Camelot V2
     /// and for non-V2 `pool_ids`.
     #[getter]
-    fn stable_swap(&self, py: Python<'_>) -> bool {
-        self.with_state(py, |core| {
+    fn stable_swap(&self, py: Python<'_>) -> PyResult<bool> {
+        self.require_registered(py)?;
+        Ok(self.with_state(py, |core| {
             core.pool_slice::<degenbot_pools::V2PoolIdentity>(self.pool_id)
                 .is_some_and(|d| d.stable_swap)
-        })
+        }))
     }
 
     /// The pool-family tag for this handle's registered pool (`"v2"`,
@@ -1368,11 +1478,12 @@ impl PyLiquidityPool {
     /// DERIVED from the identity's retained pair (the pair is the only owner).
     /// `None` for non-Camelot V2 / non-V2.
     #[getter]
-    fn fee_denominator(&self, py: Python<'_>) -> Option<u64> {
-        self.with_state(py, |core| {
+    fn fee_denominator(&self, py: Python<'_>) -> PyResult<Option<u64>> {
+        self.require_registered(py)?;
+        Ok(self.with_state(py, |core| {
             core.pool_slice::<degenbot_pools::V2PoolIdentity>(self.pool_id)
                 .and_then(|d| d.stable_swap.then(|| d.fee_token0.denominator()))
-        })
+        }))
     }
 
     /// The resolved `DexIdentity` for this pool's registered variant, with the
@@ -1385,15 +1496,16 @@ impl PyLiquidityPool {
     /// mainnet default admitted for an unshipped `(chain, factory)` on chain 1
     /// and the chain-0 placeholder.
     #[getter]
-    fn dex(&self, py: Python<'_>) -> Option<crate::bot::dex_identity::PyDexIdentity> {
-        self.with_state(py, |core| {
+    fn dex(&self, py: Python<'_>) -> PyResult<Option<crate::bot::dex_identity::PyDexIdentity>> {
+        self.require_registered(py)?;
+        Ok(self.with_state(py, |core| {
             let id = core.pool_slice::<degenbot_pools::V2PoolIdentity>(self.pool_id)?;
             let mut ident = degenbot_uniswap::dex_identity::preset_for_variant(id.variant);
             ident.factory = id.factory;
             ident.deployer = id.deployer;
             ident.init_hash = Some(id.init_hash);
             Some(crate::bot::dex_identity::PyDexIdentity::from_core(&ident))
-        })
+        }))
     }
 
     // Token-recovery getters read the SAME shared BotState (ADR-006: one Bot
@@ -1405,75 +1517,25 @@ impl PyLiquidityPool {
     /// zero-address currency. `None` when the registered family has no token
     /// field or the address is not registered in the shared `BotState`.
     fn get_token0(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        let family = self.family_of(py)?;
-        let slot = self.with_state(py, |core| {
-            let token_addr = match family {
-                "v2" => core
-                    .pool_slice::<degenbot_pools::V2PoolIdentity>(self.pool_id)
-                    .map(|i| i.token0),
-                "v3" => core
-                    .pool_slice::<degenbot_pools::V3PoolIdentity>(self.pool_id)
-                    .map(|i| i.token0),
-                "v4" => core
-                    .pool_slice::<degenbot_pools::V4PoolIdentity>(self.pool_id)
-                    .map(|i| i.pool_key.currency0),
-                "aerodrome-v2" => core
-                    .pool_slice::<degenbot_pools::AerodromeV2PoolIdentity>(self.pool_id)
-                    .map(|i| i.token0),
-                _ => None,
-            }?;
-            // V4's `address(0)` currency is that protocol's private spelling
-            // of the native asset: translated here, at the V4 identity read,
-            // and nowhere else (ADR-097 D3).
-            if family == "v4" && token_addr.is_zero() {
-                return Some(TokenSlot::Native);
-            }
-            core.has_token(&token_addr)
-                .then_some(TokenSlot::Erc20(token_addr))
-        });
-        slot.map(|slot| token_slot_object(py, &self.core, self.chain_id, slot))
-            .transpose()
+        self.pair_token(py, PairSide::Token0)
     }
 
     /// Token1 companion handle: `Erc20Token`, or `NativeToken` for V4's
     /// zero-address currency. `None` when the registered family has no token
     /// field or the address is not registered in the shared `BotState`.
     fn get_token1(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        let family = self.family_of(py)?;
-        let slot = self.with_state(py, |core| {
-            let token_addr = match family {
-                "v2" => core
-                    .pool_slice::<degenbot_pools::V2PoolIdentity>(self.pool_id)
-                    .map(|i| i.token1),
-                "v3" => core
-                    .pool_slice::<degenbot_pools::V3PoolIdentity>(self.pool_id)
-                    .map(|i| i.token1),
-                "v4" => core
-                    .pool_slice::<degenbot_pools::V4PoolIdentity>(self.pool_id)
-                    .map(|i| i.pool_key.currency1),
-                "aerodrome-v2" => core
-                    .pool_slice::<degenbot_pools::AerodromeV2PoolIdentity>(self.pool_id)
-                    .map(|i| i.token1),
-                _ => None,
-            }?;
-            if family == "v4" && token_addr.is_zero() {
-                return Some(TokenSlot::Native);
-            }
-            core.has_token(&token_addr)
-                .then_some(TokenSlot::Erc20(token_addr))
-        });
-        slot.map(|slot| token_slot_object(py, &self.core, self.chain_id, slot))
-            .transpose()
+        self.pair_token(py, PairSide::Token1)
     }
 
     /// Pool manager contract address (EIP-55 checksummed hex). Empty string if
     /// not a V4 pool.
     #[getter]
-    fn pool_manager_address(&self, py: Python<'_>) -> String {
-        self.with_state(py, |core| {
+    fn pool_manager_address(&self, py: Python<'_>) -> PyResult<String> {
+        self.require_registered(py)?;
+        Ok(self.with_state(py, |core| {
             core.pool_slice::<degenbot_pools::V4PoolIdentity>(self.pool_id)
                 .map_or_default(|i| address_utils::address_to_checksum_string(&i.pool_manager))
-        })
+        }))
     }
 
     /// On-chain V4 pool ID (validated 32 bytes).
@@ -1494,11 +1556,12 @@ impl PyLiquidityPool {
     /// Hook contract address (EIP-55 checksummed hex). Empty string if not a
     /// V4 pool.
     #[getter]
-    fn hook_address(&self, py: Python<'_>) -> String {
-        self.with_state(py, |core| {
+    fn hook_address(&self, py: Python<'_>) -> PyResult<String> {
+        self.require_registered(py)?;
+        Ok(self.with_state(py, |core| {
             core.pool_slice::<degenbot_pools::V4PoolIdentity>(self.pool_id)
                 .map_or_default(|i| address_utils::address_to_checksum_string(&i.pool_key.hooks))
-        })
+        }))
     }
 
     /// The `StateView` contract this pool's manager registered (EIP-55
@@ -1506,73 +1569,80 @@ impl PyLiquidityPool {
     /// registered for its manager — the companion's `from_handle` reads it
     /// so no builder-supplied override threads the value (ADR-085 D4).
     #[getter]
-    fn state_view_address(&self, py: Python<'_>) -> String {
-        self.with_state(py, |core| {
+    fn state_view_address(&self, py: Python<'_>) -> PyResult<String> {
+        self.require_registered(py)?;
+        Ok(self.with_state(py, |core| {
             core.state_view_for_pool(self.pool_id)
                 .map_or_default(|a| address_utils::address_to_checksum_string(&a))
-        })
+        }))
     }
 
     /// The packed `slot0.protocolFee` the core's state machine tracks
     /// (`zero_for_one` in the low 12 bits, `one_for_zero` in the high 12).
     /// `0` if not a V4 pool.
     #[getter]
-    fn protocol_fee(&self, py: Python<'_>) -> u32 {
-        self.with_state(py, |core| {
+    fn protocol_fee(&self, py: Python<'_>) -> PyResult<u32> {
+        self.require_registered(py)?;
+        Ok(self.with_state(py, |core| {
             let identity = core.pool_slice::<degenbot_pools::V4PoolIdentity>(self.pool_id);
             identity
                 .and_then(|i| core.try_registered(i.pool_manager, &i.pool_id))
                 .map_or_default(|registered| registered.protocol_fee)
-        })
+        }))
     }
 
     /// The pool key's `fee` pips — the LP fee on a static pool, and the
     /// `0x800000` dynamic-fee sentinel (NOT a price) on a dynamic-fee pool,
     /// which registers like any other. `0` if not a V4 pool.
     #[getter]
-    fn lp_fee(&self, py: Python<'_>) -> u32 {
-        self.with_state(py, |core| {
+    fn lp_fee(&self, py: Python<'_>) -> PyResult<u32> {
+        self.require_registered(py)?;
+        Ok(self.with_state(py, |core| {
             core.pool_slice::<degenbot_pools::V4PoolIdentity>(self.pool_id)
                 .map_or_default(|i| i.pool_key.fee)
-        })
+        }))
     }
 
     /// Aerodrome V2 Solidly stable-invariant flag. `false` for volatile mode
     /// or non-Aerodrome pools.
     #[getter]
-    fn aerodrome_stable(&self, py: Python<'_>) -> bool {
-        self.with_state(py, |core| {
+    fn aerodrome_stable(&self, py: Python<'_>) -> PyResult<bool> {
+        self.require_registered(py)?;
+        Ok(self.with_state(py, |core| {
             core.pool_slice::<degenbot_pools::AerodromeV2PoolIdentity>(self.pool_id)
                 .is_some_and(|d| d.stable)
-        })
+        }))
     }
 
     /// Aerodrome V2 unidirectional fee as `(fee_numer, fee_denom)`. `(0, 0)` if
     /// not an Aerodrome pool.
     #[getter]
-    fn aerodrome_fee(&self, py: Python<'_>) -> (u64, u64) {
-        self.with_state(py, |core| {
+    fn aerodrome_fee(&self, py: Python<'_>) -> PyResult<(u64, u64)> {
+        self.require_registered(py)?;
+        Ok(self.with_state(py, |core| {
             core.pool_slice::<degenbot_pools::AerodromeV2PoolIdentity>(self.pool_id)
                 .map_or_default(|d| (d.fee.fee_numer(), d.fee.denominator()))
-        })
+        }))
     }
 
     /// Aerodrome V2 token0 ERC-20 decimal count. `0` for non-Aerodrome pools.
     #[getter]
-    fn aerodrome_token0_decimals(&self, py: Python<'_>) -> u8 {
-        self.with_state(py, |core| {
+    fn aerodrome_token0_decimals(&self, py: Python<'_>) -> PyResult<u8> {
+        self.require_registered(py)?;
+        Ok(self.with_state(py, |core| {
             core.pool_slice::<degenbot_pools::AerodromeV2PoolIdentity>(self.pool_id)
                 .map_or_default(|d| d.token0_decimals)
-        })
+        }))
     }
 
     /// Aerodrome V2 token1 ERC-20 decimal count. `0` for non-Aerodrome pools.
     #[getter]
-    fn aerodrome_token1_decimals(&self, py: Python<'_>) -> u8 {
-        self.with_state(py, |core| {
+    fn aerodrome_token1_decimals(&self, py: Python<'_>) -> PyResult<u8> {
+        self.require_registered(py)?;
+        Ok(self.with_state(py, |core| {
             core.pool_slice::<degenbot_pools::AerodromeV2PoolIdentity>(self.pool_id)
                 .map_or_default(|d| d.token1_decimals)
-        })
+        }))
     }
 
     /// Registration/seed genesis anchor (two-stamp rule): push a
@@ -1767,11 +1837,19 @@ impl PyLiquidityPool {
         balances: &Bound<'_, PyList>,
         block_number: u64,
     ) -> PyResult<bool> {
-        let family = self.family_of(py)?;
-        if !matches!(family, "curve" | "balancer-weighted" | "balancer-stable") {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "apply_balances requires a balance-vector pool, got {family}"
-            )));
+        match self.registered_family_of(py)? {
+            RegisteredPoolFamily::Curve
+            | RegisteredPoolFamily::BalancerWeighted
+            | RegisteredPoolFamily::BalancerStable => {}
+            family @ (RegisteredPoolFamily::V2
+            | RegisteredPoolFamily::V3
+            | RegisteredPoolFamily::V4
+            | RegisteredPoolFamily::AerodromeV2) => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "apply_balances requires a balance-vector pool, got {}",
+                    family.tag()
+                )));
+            }
         }
         let values = balances
             .iter()
@@ -2687,6 +2765,122 @@ mod tests {
 
             assert!(weighted.balancer_stable(py).map(|_| ()).is_err());
             assert!(stable.balancer_weighted(py).map(|_| ()).is_err());
+        });
+    }
+
+    /// Every family whose identity carries an address answers THAT address:
+    /// the typed family match has one arm per family, so a registered family
+    /// cannot fall through to the empty-string sentinel a string table's
+    /// catch-all used to answer.
+    #[test]
+    fn address_answers_every_address_carrying_family() {
+        Python::attach(|py| {
+            let (weighted, stable) = balancer_handles();
+            assert_eq!(
+                weighted.address(py).unwrap(),
+                address_utils::address_to_checksum_string(&Address::repeat_byte(0xb1))
+            );
+            assert_eq!(
+                stable.address(py).unwrap(),
+                address_utils::address_to_checksum_string(&Address::repeat_byte(0xb2))
+            );
+        });
+    }
+
+    /// A field a family genuinely lacks answers its documented sentinel from a
+    /// NAMED arm, asserted family by family — the sentinel is a decision, not a
+    /// catch-all that also hides a missing registration.
+    #[test]
+    fn not_applicable_fields_answer_their_documented_sentinels() {
+        Python::attach(|py| {
+            let checksum = address_utils::address_to_checksum_string;
+            let token_pair = |t0: u8, t1: u8| {
+                (
+                    checksum(&Address::repeat_byte(t0)),
+                    checksum(&Address::repeat_byte(t1)),
+                )
+            };
+
+            // The reserve-pair V2 arm carries every optional identity field.
+            let v2 = v2_handle();
+            assert_eq!(
+                v2.address(py).unwrap(),
+                checksum(&Address::repeat_byte(0x11))
+            );
+            assert_eq!(
+                v2.factory(py).unwrap(),
+                checksum(&Address::repeat_byte(0xfa))
+            );
+            assert_eq!(v2.variant(py).unwrap(), "uniswap-v2");
+            assert_eq!(v2.token_addresses(py).unwrap(), token_pair(0x01, 0x02));
+
+            // V4's identity is its manager + 32-byte pool id: no pool address,
+            // no factory, no CREATE2 deployer or init hash, no V2 variant.
+            let v4 = v4_handle();
+            assert_eq!(v4.address(py).unwrap(), "");
+            assert_eq!(v4.factory(py).unwrap(), "");
+            assert_eq!(v4.deployer(py).unwrap(), "");
+            assert_eq!(v4.init_hash(py).unwrap(), "");
+            assert_eq!(v4.variant(py).unwrap(), "");
+            assert_eq!(v4.token_addresses(py).unwrap(), token_pair(0x01, 0x02));
+
+            // The multi-token families carry a token set, not a token pair.
+            let curve = curve_handle();
+            assert_eq!(
+                curve.address(py).unwrap(),
+                checksum(&Address::repeat_byte(0xd1))
+            );
+            assert_eq!(curve.factory(py).unwrap(), "");
+            assert_eq!(curve.deployer(py).unwrap(), "");
+            assert_eq!(curve.init_hash(py).unwrap(), "");
+            assert_eq!(curve.variant(py).unwrap(), "");
+            assert_eq!(
+                curve.token_addresses(py).unwrap(),
+                (String::new(), String::new())
+            );
+            assert!(curve.get_token0(py).unwrap().is_none());
+            assert!(curve.get_token1(py).unwrap().is_none());
+        });
+    }
+
+    /// An unregistered id has no family to dispatch on, so every family getter
+    /// refuses through the typed lookup instead of answering the sentinel a
+    /// family gap or an empty value would leave behind.
+    #[test]
+    fn an_unregistered_id_refuses_instead_of_answering_a_sentinel() {
+        Python::attach(|py| {
+            let unknown = handle_for(BotState::new(), 999);
+            for refused in [
+                unknown.address(py).map(|_| ()),
+                unknown.token_addresses(py).map(|_| ()),
+                unknown.factory(py).map(|_| ()),
+                unknown.deployer(py).map(|_| ()),
+                unknown.init_hash(py).map(|_| ()),
+                unknown.variant(py).map(|_| ()),
+                unknown.get_token0(py).map(|_| ()),
+                unknown.get_token1(py).map(|_| ()),
+                unknown.pool_family(py).map(|_| ()),
+                unknown.structure(py).map(|_| ()),
+                unknown.identity(py).map(|_| ()),
+                unknown.fee_token0(py).map(|_| ()),
+                unknown.fee_token1(py).map(|_| ()),
+                unknown.stable_swap(py).map(|_| ()),
+                unknown.fee_denominator(py).map(|_| ()),
+                unknown.dex(py).map(|_| ()),
+                unknown.pool_manager_address(py).map(|_| ()),
+                unknown.hook_address(py).map(|_| ()),
+                unknown.state_view_address(py).map(|_| ()),
+                unknown.protocol_fee(py).map(|_| ()),
+                unknown.lp_fee(py).map(|_| ()),
+                unknown.aerodrome_stable(py).map(|_| ()),
+                unknown.aerodrome_fee(py).map(|_| ()),
+                unknown.aerodrome_token0_decimals(py).map(|_| ()),
+                unknown.aerodrome_token1_decimals(py).map(|_| ()),
+            ] {
+                let err = refused.expect_err("an unregistered id has no family to answer for");
+                assert!(err.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+                assert_eq!(err.to_string(), "ValueError: pool 999 is not registered");
+            }
         });
     }
 
