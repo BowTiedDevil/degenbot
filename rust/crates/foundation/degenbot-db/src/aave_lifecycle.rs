@@ -178,6 +178,13 @@ pub enum AaveResetClearOutcome {
         /// The clear the record declares.
         declared: DeclaredClear,
     },
+    /// The record stores a mode no run this binary admits, so the reset
+    /// acknowledged it: a dead record's declared clear is not consulted, and a
+    /// record left unacknowledged would refuse every run after the reset.
+    HistoricalCleared {
+        /// The `record_version` the acknowledgement pins.
+        record_version: i64,
+    },
 }
 
 /// Why a reset refused to commit.
@@ -512,6 +519,22 @@ fn clear_record(
             current_version: Some(record.record_version),
         });
     }
+    if record.refused_run_mode().is_some() {
+        let cleared = registry.acknowledge_in(
+            conn,
+            maintenance,
+            clear.projection,
+            Acknowledge {
+                expected_version: record.record_version,
+                reason: clear.reason.to_string(),
+                declared: DeclaredClear::AaveReset,
+                now_ms: clear.now_ms,
+            },
+        )?;
+        return Ok(AaveResetClearOutcome::HistoricalCleared {
+            record_version: cleared.record_version,
+        });
+    }
     if record.disposition != TerminalDisposition::InterventionRequired {
         return Ok(AaveResetClearOutcome::NotBlocked {
             disposition: record.disposition,
@@ -585,7 +608,9 @@ mod tests {
 
     use super::*;
     use crate::maintenance::ParticipantGuard;
-    use crate::sync::{Mode, ProjectionWriterGuard, RunId, RunOutcome, RunStart, StopReason};
+    use crate::sync::{
+        Mode, ProjectionWriterGuard, RecordedMode, RunId, RunOutcome, RunStart, StopReason,
+    };
 
     const CHAIN: i64 = 1;
     const NAME: &str = "Aave Ethereum Market";
@@ -1293,5 +1318,70 @@ mod tests {
             (true, Some(WARM), None, "cold_boot".to_string()),
             "a foreign projection rolls the purge back"
         );
+    }
+
+    #[test]
+    fn reset_opens_on_a_pre_cutover_record_and_admits_the_next_run() {
+        let dir = TempDir::new().unwrap();
+        let path = database(dir.path());
+        let market_id = AaveLifecycleWriter::open(&path)
+            .unwrap()
+            .activate(&seed(NAME))
+            .unwrap()
+            .market_id;
+        populate(&path, market_id);
+        let projection = market_projection(&path, market_id);
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO updater_run_registry (projection_key, database_identity, run_id, \
+                 writer_epoch, process_id, mode, lifecycle, stop_reason, cursor, cursor_origin, \
+                 disposition, record_origin, record_version) \
+                 VALUES (?1, ?2, 7, 1, 4242, 'backfill', 'stopped', 'target_complete', ?3, \
+                 'forward', 'clean', 'run_owned', 3)",
+                params![projection.key(), path.display().to_string(), WARM],
+            )
+            .unwrap();
+
+        let writer = AaveLifecycleWriter::open(&path).unwrap();
+        let recorded = writer
+            .record(&projection)
+            .unwrap()
+            .expect("the historical record reads");
+        assert_eq!(
+            recorded.mode.as_ref().map(RecordedMode::as_str),
+            Some("backfill")
+        );
+        let reset = writer
+            .reset(
+                market_id,
+                &seed(NAME),
+                &clear_request(&projection, Some(recorded.record_version)),
+            )
+            .unwrap();
+        drop(writer);
+        assert_eq!(
+            reset.clear,
+            AaveResetClearOutcome::HistoricalCleared { record_version: 4 },
+            "a reset acknowledges a record no run can advance under"
+        );
+
+        let guard =
+            ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection)).unwrap();
+        let mut connection = Connection::open(&path).unwrap();
+        RunRegistry::new(&path)
+            .unwrap()
+            .start(
+                &mut connection,
+                &guard,
+                RunStart {
+                    mode: Mode::Continuous,
+                    target_spec: Some("finalized".to_string()),
+                    family: Some("aave".to_string()),
+                    pending_action_resolved: false,
+                    now_ms: 4_000,
+                },
+            )
+            .expect("the disaster door admits the next run");
     }
 }

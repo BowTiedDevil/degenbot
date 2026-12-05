@@ -10,9 +10,10 @@ use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
 use degenbot_db::sync::{
-    ContinuousEligibility, CursorOrigin, DiagnosticWrite, FenceProbe, Mode, PreviewGuard,
-    ProjectionFamily, ProjectionId, ProjectionWriterGuard, RecordOrigin, RunOutcome, RunRegistry,
-    RunStart, StartedRun, StatusUpdate, StopReason, HEARTBEAT_STALE_MS,
+    ContinuousEligibility, CursorOrigin, DiagnosticWrite, FenceProbe, Lifecycle, Mode,
+    PreviewGuard, ProjectionFamily, ProjectionId, ProjectionWriterGuard, RecordOrigin,
+    RecordedMode, RunOutcome, RunRegistry, RunStart, StartedRun, StatusUpdate, StopReason,
+    HEARTBEAT_STALE_MS,
 };
 use degenbot_db::{
     read_updater_status, ContinuousEvidence, DbError, FenceIdentity, Health, MaintenanceGuard,
@@ -687,5 +688,60 @@ fn evidence_usage_and_last_error_read_back() {
     assert_eq!(
         record.last_error.as_deref(),
         Some("the provider cannot answer finalized")
+    );
+}
+
+/// A registry row the deleted backfill mode wrote, exactly as the RVGIA4 restore
+/// carried it: the cross-family snapshot must render it, never refuse whole on
+/// one historical row.
+fn seed_pre_cutover_record(db: &Path, projection_key: &str, cursor: i64) {
+    Connection::open(db)
+        .unwrap()
+        .execute(
+            "INSERT INTO updater_run_registry (projection_key, database_identity, run_id, \
+             writer_epoch, process_id, mode, lifecycle, stop_reason, cursor, cursor_origin, \
+             disposition, record_origin, record_version) \
+             VALUES (?1, ?2, 7, 1, 4242, 'backfill', 'stopped', 'target_complete', ?3, \
+             'forward', 'clean', 'run_owned', 3)",
+            params![projection_key, db.display().to_string(), cursor],
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_pre_cutover_record_renders_in_the_status_snapshot() {
+    let dir = TempDir::new().unwrap();
+    let db = database(dir.path());
+    register_exchange(&db, 3, 1, "uniswap-v3", true);
+    let projection = projection(
+        &db,
+        ProjectionFamily::PoolExchange {
+            chain_id: 1,
+            exchange_id: 3,
+        },
+    );
+    seed_pre_cutover_record(&db, &projection.key(), 26_544_623);
+
+    let snapshot = read(&db, RUN_MS);
+    let entry = snapshot
+        .find(ProjectionFamily::PoolExchange {
+            chain_id: 1,
+            exchange_id: 3,
+        })
+        .expect("the historical row's projection is reported");
+    let record = entry.record().expect("the snapshot renders the record");
+
+    assert_eq!(
+        record.mode.as_ref().map(RecordedMode::as_str),
+        Some("backfill"),
+        "the snapshot renders the mode the row stores"
+    );
+    assert_eq!(record.lifecycle, Lifecycle::Stopped);
+    assert_eq!(record.disposition, TerminalDisposition::Clean);
+    assert_eq!(snapshot.recorded(), 1);
+    assert_eq!(
+        snapshot.disposition(),
+        Some(TerminalDisposition::Clean),
+        "a clean historical record blocks no operator intervention"
     );
 }

@@ -37,6 +37,27 @@ Until `GYR56F` cuts over, the tree runs the mode-scoped engine the implementatio
 records; `RVGIA4` is the acceptance demonstration that follows it, and where this record and the code
 disagree the code is right (the ADR index's rule).
 
+**Amendment (2026-12-05) — a pre-cutover record is readable, refused by runs, and cleared by the
+doors.** The `RVGIA4` measurement found the cutover's boundary had closed every door that remedies
+the state it refuses (task `INUYM4`). `Mode::Backfill` stays deleted as a runnable mode —
+`Mode::ALL` remains `[Continuous]`, the schema column and its CHECK remain, and a run still refuses
+loud with `SyncError::Unknown { field: "mode", .. }`. Three clauses keep the record it leaves
+readable and remediable:
+
+- **What a record stores is a lenient read.** The registry renders the stored mode as a historical
+  rendering (`RecordedMode::Historical`), like the kept
+  `StopReason::{TargetAboveAllowedCeiling, ModeMismatch}` and `CursorOrigin::Forward` arms, so the
+  read-only status snapshot reports the row and returns, the D10 guarded clear acts on the record's
+  identity, and both resets' previews and purges open.
+- **Whether a run advances is the strict boundary.** Acquisition refuses a record whose stored mode
+  this binary cannot run, unchanged, as `SyncError::Unknown`.
+- **A door clears it and never re-governs it.** Both resets acknowledge a record storing a
+  non-runnable mode inside their own purge transaction — its disposition and declared clear are not
+  consulted, because a dead record declares nothing a run can honour — and
+  `database clear-updater` acknowledges it directly. The acknowledgement pins the version it
+  produces, the stored mode is never rewritten, and a satisfied acknowledgement is what admits the
+  next run.
+
 **M1.8n acceptance.** Milestone one is accepted: every plan-section-11.1 requirement maps to named executable evidence in
 [docs/updater-durability-acceptance.md](../updater-durability-acceptance.md). M1.8n re-audited that map against behavior — every referenced test resolves to a real function in the tree, the reset-clear -> next-acquisition pair, every `database status` and console exit class, and the no-RPC/no-maintenance-hold proofs were re-run green, and the migration/compact/participant/reset rehearsals were re-measured — and ran the whole gate ladder green (`just test`, `just test-rust-ci`, `just pre-push`, `just check-rust-binding-no-default`, `just test-rust-binding-no-default`). At that acceptance milestone two was unimplemented: no `aave sync` command, no `StartingWriter::catch_up`, and no continuous recovery-evidence schema existed yet.
 

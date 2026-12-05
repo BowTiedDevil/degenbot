@@ -21,8 +21,8 @@ use degenbot_db::ops::{self, UpgradeOutcome};
 use degenbot_db::schema::RUST_SCHEMA_VERSION;
 use degenbot_db::sync::{
     DeclaredClear, DiagnosticWrite, FenceIdentity, Mode, PreviewGuard, ProjectionId,
-    ProjectionWriterGuard, RecordOrigin, RunOutcome, RunRecord, RunRegistry, RunStart, StartedRun,
-    StatusUpdate, StopReason, SyncError, TerminalDisposition,
+    ProjectionWriterGuard, RecordOrigin, RecordedMode, RunOutcome, RunRecord, RunRegistry,
+    RunStart, StartedRun, StatusUpdate, StopReason, SyncError, TerminalDisposition,
 };
 use degenbot_db::{DbError, MaintenanceGuard, ParticipantGuard, SchemaState};
 use tempfile::TempDir;
@@ -1349,6 +1349,23 @@ fn market_run(db: &Path, market_id: i64, reason: StopReason) -> (StartedRun, Run
     (started, market_record(db, market_id))
 }
 
+/// A registry row the deleted backfill mode wrote — the exact state the RVGIA4
+/// restore carried. Only a historical rendering renders it; no run advances
+/// under it until an operator clears it.
+fn seed_pre_cutover_record(db: &Path, projection_key: &str, cursor: i64) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute(
+            "INSERT INTO updater_run_registry (projection_key, database_identity, run_id, \
+             writer_epoch, process_id, mode, lifecycle, stop_reason, cursor, cursor_origin, \
+             disposition, record_origin, record_version) \
+             VALUES (?1, ?2, 7, 1, 4242, 'backfill', 'stopped', 'target_complete', ?3, \
+             'forward', 'clean', 'run_owned', 3)",
+            rusqlite::params![projection_key, db.display().to_string(), cursor],
+        )
+        .unwrap();
+}
+
 /// A registered pool exchange row: the pool family's `exchanges` identity.
 fn registered_exchange(db: &Path, chain_id: i64, exchange_id: i64, name: &str) {
     rusqlite::Connection::open(db)
@@ -1483,7 +1500,8 @@ fn status_renders_every_disposition_class_and_exits_the_worst() {
     for (market_id, reason) in cases {
         let record = market_record(&db, market_id);
         let expected = format!(
-            "  record: lifecycle {}, disposition {}, stop reason {}, version {}, origin {}",
+            "  record: lifecycle {}, disposition {}, stop reason {}, version {}, origin {}, \
+             mode continuous",
             record.lifecycle.as_str(),
             record.disposition.as_str(),
             reason.as_str(),
@@ -1885,4 +1903,74 @@ fn status_refuses_a_foreign_file() {
         "a foreign SQLite file is refused, never adopted: {:?}",
         outcome.error()
     );
+}
+
+#[test]
+fn status_renders_a_pre_cutover_registry_row() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    registered_market(&db, 1, "MockAave", true);
+    seed_pre_cutover_record(&db, "aave-market:1", 26_544_623);
+
+    let outcome = status(&db);
+
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "one historical row never refuses the cross-family snapshot: {:?}",
+        outcome.error()
+    );
+    let lines = status_lines(&outcome);
+    assert!(
+        lines[0].contains("1 with a run record"),
+        "the historical record is counted: {lines:?}"
+    );
+    assert_eq!(
+        line_starting_with(&lines, "  record: "),
+        "  record: lifecycle stopped, disposition clean, stop reason target_complete, version \
+         3, origin run_owned, mode backfill (historical)",
+        "the row renders the mode it stores"
+    );
+}
+
+#[test]
+fn clear_updater_acknowledges_a_pre_cutover_record() {
+    let dir = TempDir::new().unwrap();
+    let db = rust_owned(dir.path());
+    registered_market(&db, 1, "MockAave", true);
+    seed_pre_cutover_record(&db, "aave-market:1", 26_544_623);
+
+    let mut conn = rusqlite::Connection::open(&db).unwrap();
+    let registry = RunRegistry::new(&db).unwrap();
+    let projection = market(&db);
+    let guard = ProjectionWriterGuard::acquire(&db, std::slice::from_ref(&projection)).unwrap();
+    let refused = registry.start(&mut conn, &guard, run_start()).unwrap_err();
+    drop(guard);
+    assert!(
+        matches!(&refused, SyncError::Unknown { field, .. } if *field == "mode"),
+        "a run still refuses the record it cannot advance under, got {refused}"
+    );
+
+    let outcome = clear_updater(&db, "aave-market:1", Some("cleared the pre-cutover record"));
+
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    let cleared = cleared(&outcome);
+    assert_eq!(cleared.projection, "aave-market:1");
+    assert_eq!(
+        cleared.acknowledgement.record_version, 4,
+        "the acknowledgement pins the version the clear produced"
+    );
+    assert_eq!(
+        cleared.acknowledgement.reason,
+        "cleared the pre-cutover record"
+    );
+    assert_eq!(
+        market_record(&db, 1)
+            .mode
+            .as_ref()
+            .map(RecordedMode::as_str),
+        Some("backfill"),
+        "the clear acknowledges the dead record; it never rewrites its mode"
+    );
+    assert_acquisition_admitted(&db);
 }

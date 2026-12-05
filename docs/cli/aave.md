@@ -217,7 +217,11 @@ maintenance hold, so the cold-boot cursor and the clearance it authorizes can
 never separate, and a record that moved under the hold rolls the whole reset
 back. A market with no run record writes no acknowledgement, and a record that
 declares another clear (`degenbot database clear-updater`) is reported as such
-and left for that command. The re-seed
+and left for that command. A record that stores a mode no run this binary can
+advance under — a row a pre-cutover binary wrote — is acknowledged whatever its
+disposition and declared clear, because a dead record declares nothing a run can
+honour; the stored mode is left as the row spells it, and the acknowledgement is
+what admits the run that follows. The re-seed
 reads the on-chain market name and the GHO metadata through the configured RPC,
 so a reset needs a working endpoint. `--dry-run` prints the per-table row counts
 the purge would remove and writes nothing. An unknown market name is refused

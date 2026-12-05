@@ -22,7 +22,7 @@ use crate::sync::error::SyncError;
 use crate::sync::registry::RunRegistry;
 use crate::sync::{
     ContinuousEligibility, CursorOrigin, Lifecycle, Mode, ProjectionId, ProjectionWriterGuard,
-    StopOutcome, StopReason, TerminalDisposition,
+    RecordedMode, StopOutcome, StopReason, TerminalDisposition,
 };
 
 fn acquire<'db>(
@@ -103,7 +103,10 @@ fn acquisition_admits_one_continuous_market_and_mirrors_its_cursor() {
     );
 
     let admitted = record(&db);
-    assert_eq!(admitted.mode, Some(Mode::Continuous));
+    assert_eq!(
+        admitted.mode,
+        Some(RecordedMode::Runnable(Mode::Continuous))
+    );
     assert_eq!(admitted.lifecycle, Lifecycle::Starting);
     assert_eq!(admitted.run_id, Some(writer.run().run_id()));
     assert_eq!(admitted.writer_epoch, Some(writer.run().writer_epoch()));

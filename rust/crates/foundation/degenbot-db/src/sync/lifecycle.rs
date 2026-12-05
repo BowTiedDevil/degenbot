@@ -43,6 +43,62 @@ impl Mode {
     }
 }
 
+/// The mode a run record stores, as the row spells it (ADR-112 D6).
+///
+/// What a record stores and whether a run can advance under it are two
+/// questions. A row an older binary wrote keeps its stored value as a historical
+/// rendering, so the registry's reads — status, the guarded clear, the disaster
+/// doors — render it and return instead of refusing whole on one pre-cutover
+/// row. Only a runnable mode admits a run.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RecordedMode {
+    /// A mode this binary's engine runs.
+    Runnable(Mode),
+    /// A value no run this binary admits can advance under.
+    Historical(String),
+}
+
+impl RecordedMode {
+    /// Read a stored discriminator without refusing an unknown one.
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
+        Mode::parse(value).map_or_else(|_| Self::Historical(value.to_string()), Self::Runnable)
+    }
+
+    /// The stored discriminator, as the row spells it.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Runnable(mode) => mode.as_str(),
+            Self::Historical(value) => value,
+        }
+    }
+
+    /// The runnable mode, when the stored value names one.
+    #[must_use]
+    pub fn runnable(&self) -> Option<Mode> {
+        match self {
+            Self::Runnable(mode) => Some(*mode),
+            Self::Historical(_) => None,
+        }
+    }
+
+    /// The stored value, when no run this binary admits can advance under it.
+    #[must_use]
+    pub fn historical(&self) -> Option<&str> {
+        match self {
+            Self::Runnable(_) => None,
+            Self::Historical(value) => Some(value),
+        }
+    }
+}
+
+impl fmt::Display for RecordedMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// The updater lifecycle (ADR-112 D7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lifecycle {

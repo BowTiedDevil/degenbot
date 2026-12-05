@@ -12,7 +12,7 @@ use crate::sync::fence::{
 use crate::sync::identity::{ProjectionFamily, ProjectionId, RunId, WriterEpoch};
 use crate::sync::lifecycle::{
     ContinuousEligibility, CursorOrigin, DeclaredClear, Health, Lifecycle, Machine, Mode,
-    PendingAction, RecordOrigin, StopReason, TerminalDisposition,
+    PendingAction, RecordOrigin, RecordedMode, StopReason, TerminalDisposition,
 };
 use crate::sync::tx;
 #[cfg(any(test, feature = "writer"))]
@@ -159,8 +159,9 @@ pub struct RunRecord {
     pub writer_epoch: Option<WriterEpoch>,
     /// The writing process; absent on a diagnostic.
     pub process_id: Option<u32>,
-    /// The write mode; absent on a diagnostic.
-    pub mode: Option<Mode>,
+    /// The mode the row stores, exactly as it spells it: a runnable one, or a
+    /// pre-cutover value kept as a historical rendering. Absent on a diagnostic.
+    pub mode: Option<RecordedMode>,
     /// The fence device+inode captured at acquisition.
     pub fence: Option<FenceIdentity>,
     /// Where the run is in its lifecycle.
@@ -230,6 +231,24 @@ impl RunRecord {
             }))
     }
 
+    /// The stored mode no run this binary admits can advance under, unless an
+    /// operator's acknowledgement pinned to the record's current version declared
+    /// the dead record cleared. This is the run boundary's question; the record's
+    /// own read never asks it.
+    #[must_use]
+    pub(crate) fn refused_run_mode(&self) -> Option<&str> {
+        let stored = self.mode.as_ref().and_then(RecordedMode::historical)?;
+        let acknowledged = self
+            .clear_ack
+            .as_ref()
+            .is_some_and(|ack| ack.record_version == self.record_version);
+        if acknowledged {
+            None
+        } else {
+            Some(stored)
+        }
+    }
+
     /// Whether automatic restart is admitted: an `InterventionRequired` record
     /// needs an acknowledgement pinned to its current version.
     #[must_use]
@@ -276,7 +295,9 @@ impl RunRecord {
         let Some(refused) = self.refused.as_ref() else {
             return false;
         };
-        self.mode.is_none_or(|mode| mode == request.mode)
+        self.mode
+            .as_ref()
+            .is_none_or(|mode| mode.runnable() == Some(request.mode))
             && refused.target_spec == request.target_spec.clone().unwrap_or_default()
             && refused.family == request.family.clone().unwrap_or_default()
     }
@@ -892,6 +913,11 @@ impl RunRegistry {
     /// record write increments that version and invalidates the
     /// acknowledgement.
     ///
+    /// A record that stores a mode no run this binary can advance under owes no
+    /// declared clear: a pre-cutover record is acknowledged on the operator's
+    /// word, because a clear is the only remedy such a record admits and a clear
+    /// never rewrites the mode it stores.
+    ///
     /// The maintenance hold is the capability, so a clear cannot be spelled
     /// without one:
     ///
@@ -982,19 +1008,21 @@ impl RunRegistry {
             load_on(conn, &projection.key())?.ok_or_else(|| SyncError::RecordMissing {
                 projection: projection.key(),
             })?;
-        if record.disposition != TerminalDisposition::InterventionRequired {
-            return Err(SyncError::NothingToClear {
-                projection: projection.key(),
-                disposition: record.disposition,
-            });
-        }
-        let expected_clear = record.declared_clear()?;
-        if acknowledgement.declared != expected_clear {
-            return Err(SyncError::ClearMismatch {
-                projection: projection.key(),
-                declared: acknowledgement.declared,
-                expected: expected_clear,
-            });
+        if record.refused_run_mode().is_none() {
+            if record.disposition != TerminalDisposition::InterventionRequired {
+                return Err(SyncError::NothingToClear {
+                    projection: projection.key(),
+                    disposition: record.disposition,
+                });
+            }
+            let expected_clear = record.declared_clear()?;
+            if acknowledgement.declared != expected_clear {
+                return Err(SyncError::ClearMismatch {
+                    projection: projection.key(),
+                    declared: acknowledgement.declared,
+                    expected: expected_clear,
+                });
+            }
         }
         if acknowledgement.expected_version != record.record_version {
             return Err(SyncError::RecordChanged {
@@ -1359,10 +1387,15 @@ fn apply_status_update(
     now_ms: i64,
 ) -> Result<(), SyncError> {
     if let Some(next) = update.lifecycle {
-        let machine = if record.mode.is_some() {
-            Machine::Continuous
-        } else {
-            Machine::Manual
+        let machine = match record.mode.as_ref() {
+            Some(RecordedMode::Runnable(_)) => Machine::Continuous,
+            Some(RecordedMode::Historical(value)) => {
+                return Err(SyncError::Unknown {
+                    field: "mode",
+                    value: value.clone(),
+                });
+            }
+            None => Machine::Manual,
         };
         machine.transition(record.lifecycle, next)?;
     }
@@ -1376,6 +1409,12 @@ fn admit(
     request: &RunStart,
     scope: &ProjectionScope,
 ) -> Result<(), SyncError> {
+    if let Some(value) = previous.refused_run_mode() {
+        return Err(SyncError::Unknown {
+            field: "mode",
+            value: value.to_string(),
+        });
+    }
     if previous.disposition == TerminalDisposition::InterventionRequired
         && !previous.clear_satisfied()
     {
@@ -1434,7 +1473,7 @@ fn started_record(
         run_id: Some(run_id),
         writer_epoch: Some(writer_epoch),
         process_id: Some(std::process::id()),
-        mode: Some(request.mode),
+        mode: Some(RecordedMode::Runnable(request.mode)),
         fence: Some(scope.fence),
         lifecycle: Lifecycle::Starting,
         stop_reason: None,
@@ -1533,7 +1572,7 @@ fn store_on(conn: &Connection, record: &RunRecord) -> Result<(), SyncError> {
     let run_id = record.run_id.map(|id| stored_id(id.get()));
     let writer_epoch = record.writer_epoch.map(|epoch| stored_id(epoch.get()));
     let process_id = record.process_id.map(i64::from);
-    let mode = record.mode.map(Mode::as_str);
+    let mode = record.mode.as_ref().map(RecordedMode::as_str);
     let fence_device = record.fence.map(|fence| stored_id(fence.device));
     let fence_inode = record.fence.map(|fence| stored_id(fence.inode));
     let stop_reason = record.stop_reason.map(StopReason::as_str);
@@ -1731,7 +1770,7 @@ impl StoredRow {
             }),
             _ => None,
         };
-        let mode = self.mode.as_deref().map(Mode::parse).transpose()?;
+        let mode = self.mode.as_deref().map(RecordedMode::parse);
         let stop_reason = self
             .stop_reason
             .as_deref()

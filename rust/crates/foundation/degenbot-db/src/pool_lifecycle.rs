@@ -155,6 +155,13 @@ pub enum PoolResetClearOutcome {
         /// The clear the record declares.
         declared: DeclaredClear,
     },
+    /// The record stores a mode no run this binary admits, so the reset
+    /// acknowledged it: a dead record's declared clear is not consulted, and a
+    /// record left unacknowledged would refuse every run after the reset.
+    HistoricalCleared {
+        /// The `record_version` the acknowledgement pins.
+        record_version: i64,
+    },
 }
 
 /// Why a reset refused to commit.
@@ -466,6 +473,22 @@ fn clear_record(
             current_version: Some(record.record_version),
         });
     }
+    if record.refused_run_mode().is_some() {
+        let cleared = registry.acknowledge_in(
+            conn,
+            maintenance,
+            clear.projection,
+            Acknowledge {
+                expected_version: record.record_version,
+                reason: clear.reason.to_string(),
+                declared: DeclaredClear::PoolReset,
+                now_ms: clear.now_ms,
+            },
+        )?;
+        return Ok(PoolResetClearOutcome::HistoricalCleared {
+            record_version: cleared.record_version,
+        });
+    }
     if record.disposition != TerminalDisposition::InterventionRequired {
         return Ok(PoolResetClearOutcome::NotBlocked {
             disposition: record.disposition,
@@ -548,7 +571,9 @@ mod tests {
     use crate::exchange_config::{ExchangeConfigWriter, PoolManagerRegistration};
     use crate::maintenance::ParticipantGuard;
     use crate::pool_updater::PoolUpdaterDb;
-    use crate::sync::{Mode, ProjectionWriterGuard, RunOutcome, RunStart, StopReason};
+    use crate::sync::{
+        Mode, ProjectionWriterGuard, RecordedMode, RunOutcome, RunStart, StopReason,
+    };
 
     const CHAIN: i64 = 1;
     const V3_NAME: &str = "uniswap_v3";
@@ -1478,5 +1503,77 @@ mod tests {
             before,
             "a clear that refuses rolls the purge back with it"
         );
+    }
+
+    /// A registry row the deleted backfill mode wrote for one exchange: the
+    /// disaster door must open on state it cannot run, and clear it.
+    fn seed_pre_cutover_record(path: &Path, exchange_id: i64, cursor: i64) {
+        let projection = ProjectionId::pool_exchange(path, CHAIN, exchange_id).unwrap();
+        connection(path)
+            .execute(
+                "INSERT INTO updater_run_registry (projection_key, database_identity, run_id, \
+                 writer_epoch, process_id, mode, lifecycle, stop_reason, cursor, cursor_origin, \
+                 disposition, record_origin, record_version) \
+                 VALUES (?1, ?2, 7, 1, 4242, 'backfill', 'stopped', 'target_complete', ?3, \
+                 'forward', 'clean', 'run_owned', 3)",
+                params![projection.key(), path.display().to_string(), cursor],
+            )
+            .unwrap();
+    }
+
+    fn run_request(now_ms: i64) -> RunStart {
+        RunStart {
+            mode: Mode::Continuous,
+            target_spec: Some("finalized".to_string()),
+            family: Some("pool".to_string()),
+            pending_action_resolved: false,
+            now_ms,
+        }
+    }
+
+    #[test]
+    fn reset_opens_on_a_pre_cutover_record_and_admits_the_next_run() {
+        let dir = TempDir::new().unwrap();
+        let (path, v3, _v4) = two_exchange_database(dir.path());
+        seed_pre_cutover_record(&path, v3, WARM);
+        let projection = ProjectionId::pool_exchange(&path, CHAIN, v3).unwrap();
+
+        let writer = PoolLifecycleWriter::open(&path).unwrap();
+        let recorded = writer.record(&projection).unwrap().unwrap();
+        assert_eq!(
+            recorded.mode.as_ref().map(RecordedMode::as_str),
+            Some("backfill")
+        );
+        let plan = writer.plan(v3).unwrap();
+        assert!(
+            !plan.counts().is_empty(),
+            "the preview opens on the garbled state"
+        );
+        let reset = writer
+            .reset(
+                v3,
+                &seed(V3_NAME),
+                &clear_request(&path, v3, Some(recorded.record_version)),
+            )
+            .unwrap();
+        drop(writer);
+        assert_eq!(
+            reset.clear,
+            PoolResetClearOutcome::HistoricalCleared { record_version: 4 },
+            "a reset acknowledges a record no run can advance under"
+        );
+        assert_eq!(
+            stored_cursor(&path, v3),
+            (true, None, Some("cold_boot".to_string()), None),
+            "the purge and the cold-boot re-seed commit with the clear"
+        );
+
+        let guard =
+            ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection)).unwrap();
+        let mut conn = Connection::open(&path).unwrap();
+        RunRegistry::new(&path)
+            .unwrap()
+            .start(&mut conn, &guard, run_request(4_000))
+            .unwrap();
     }
 }

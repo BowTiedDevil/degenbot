@@ -227,6 +227,12 @@ degenbot database clear-updater --projection pool-exchange:8453:1 --reason "stop
    acknowledged record's origin (`run_owned` or `diagnostic`), the predecessor run
    it names, the fence identity, and the recorded reason.
 
+A record that stores a mode no run this binary can advance under — a row a
+pre-cutover binary wrote — is acknowledged on the operator's word, whatever its
+disposition and declared clear: such a record declares nothing a run can honour,
+and the clear is the only remedy it admits. The acknowledgement never rewrites
+the stored mode, and it is what admits the next acquisition after the clear.
+
 An absent lock file never authorizes a clear on its own: the record's
 `InterventionRequired` disposition still refuses any acquisition. Every later
 record write of either origin increments `record_version` and invalidates the
@@ -278,8 +284,8 @@ degenbot database status
 4. **Render** one block per projection: the `ProjectionId` and registered
    identity, the cursor (origin, block, hash), continuous eligibility with the
    finalized observation and time that produced it, the run record (lifecycle,
-   disposition, stop reason, `record_version`, origin), the refused target
-   spec/family, the pending operator action, the predecessor `RunId` and
+   disposition, stop reason, `record_version`, origin, and the mode it stores),
+   the refused target spec/family, the pending operator action, the predecessor `RunId` and
    `superseded_origin`, the declared administrative clear, the pinned `clear_ack`,
    the recovery evidence usage, the last error, and the fence-derived health.
 5. **Exit its most severe outstanding disposition** through the same table as
@@ -297,6 +303,10 @@ degenbot database status
   still reports its own disposition, but it no longer blocks the next
   acquisition, so it does not raise the report's exit code. Every later record
   write invalidates that acknowledgement and the block returns.
+- A row a pre-cutover binary wrote renders the mode it stores, as-is, marked
+  `(historical)` (for example `mode backfill (historical)`): one such row never
+  refuses the cross-family report, and the marking is why no run advances under
+  it. The mode a run stores is never rewritten by a read.
 
 Example output:
 
@@ -305,7 +315,7 @@ Updater status for /state/degenbot.db: 2 projection(s), 1 with a run record; sna
 aave-market:1 (AaveV3 Ethereum, chain 1, active)
   cursor: origin forward, block 23100000, hash 0x9f...
   continuous eligibility: eligible (observed finalized 23099990 at 1767225500000 ms)
-  record: lifecycle stopped, disposition intervention_required, stop reason finalized_unsupported, version 4, origin run_owned
+  record: lifecycle stopped, disposition intervention_required, stop reason finalized_unsupported, version 4, origin run_owned, mode continuous
   refused request: target "finalized", family "aave"
   predecessor: runid-0000000017d1a0c3 (superseded run_owned)
   declared clear: clear-updater (degenbot database clear-updater --projection aave-market:1)

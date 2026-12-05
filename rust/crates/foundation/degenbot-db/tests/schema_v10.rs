@@ -19,7 +19,7 @@ use degenbot_db::maintenance::MaintenanceGuard;
 use degenbot_db::ops::{create_new_database, upgrade_database, UpgradeOutcome};
 use degenbot_db::sync::fence::ProjectionWriterGuard;
 use degenbot_db::sync::registry::{RunRegistry, RunStart};
-use degenbot_db::sync::{Lifecycle, Mode, ProjectionId};
+use degenbot_db::sync::{Lifecycle, Mode, ProjectionId, RecordedMode};
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
@@ -652,7 +652,7 @@ fn upgrading_a_genuine_v8_file_replays_every_step_and_admits_its_first_run() {
         .unwrap();
     assert_eq!(started.records().len(), 1);
     let record = &started.records()[0];
-    assert_eq!(record.mode, Some(Mode::Continuous));
+    assert_eq!(record.mode, Some(RecordedMode::Runnable(Mode::Continuous)));
     assert_eq!(record.lifecycle, Lifecycle::Starting);
     let after: (Option<i64>, Option<String>, String) = conn
         .query_row(

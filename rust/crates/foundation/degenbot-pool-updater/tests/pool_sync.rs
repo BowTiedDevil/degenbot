@@ -22,7 +22,10 @@ use std::sync::Arc;
 
 use common::forward;
 use degenbot_db::fixture::FixtureDb;
-use degenbot_db::sync::{CursorOrigin, Lifecycle, StopReason, StoppingPolicy, TerminalDisposition};
+use degenbot_db::sync::{
+    CursorOrigin, Lifecycle, ProjectionId, RecordedMode, RunRegistry, StopReason, StoppingPolicy,
+    TerminalDisposition,
+};
 use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{run_pool_sync, NoProgress, PoolSyncError, PoolSyncSpec};
 use degenbot_rpc::block_target::DEFAULT_REORG_HORIZON;
@@ -124,6 +127,27 @@ fn seeded_claim(span_from: u64) -> (Option<i64>, Option<String>) {
     )
 }
 
+/// The exact registry state the RVGIA4 restore carried beside an old forward
+/// marker: the deleted backfill mode's row for the exchange's own projection.
+fn seed_pre_cutover_record(replay: &Replay) {
+    let projection_key = format!("pool-exchange:{}:{}", replay.chain_id, replay.exchange_id);
+    rusqlite::Connection::open(&replay.path)
+        .unwrap()
+        .execute(
+            "INSERT INTO updater_run_registry (projection_key, database_identity, run_id, \
+             writer_epoch, process_id, mode, lifecycle, stop_reason, cursor, cursor_origin, \
+             disposition, record_origin, record_version) \
+             VALUES (?1, ?2, 7, 1, 4242, 'backfill', 'stopped', 'target_complete', ?3, \
+             'forward', 'clean', 'run_owned', 3)",
+            rusqlite::params![
+                projection_key,
+                replay.path.display().to_string(),
+                i64::try_from(replay.capture.span.from_block - 1).unwrap()
+            ],
+        )
+        .unwrap();
+}
+
 #[test]
 fn an_old_pool_backfill_marker_is_adopted_without_a_reset() {
     let replay = Replay::committed("adopted.db");
@@ -132,6 +156,46 @@ fn an_old_pool_backfill_marker_is_adopted_without_a_reset() {
         replay.claim(),
         seeded_claim(span.from_block),
         "the fixture states the old forward marker and nothing else"
+    );
+    seed_pre_cutover_record(&replay);
+    let projection =
+        ProjectionId::pool_exchange(&replay.path, replay.chain_id, replay.exchange_id).unwrap();
+
+    let refused = replay
+        .run(
+            StoppingPolicy::update_now(),
+            span.to_block - span.from_block + 1,
+        )
+        .expect_err("a run never advances under the mode the record stores");
+    assert_eq!(
+        refused.to_string(),
+        "backfill coordination: mode has an unknown value \"backfill\"",
+        "the boundary keeps its exact refusal"
+    );
+    assert_eq!(
+        replay.claim(),
+        seeded_claim(span.from_block),
+        "the refused run moved no marker"
+    );
+
+    let cleared = RunRegistry::new(&replay.path)
+        .unwrap()
+        .acknowledge_updater(
+            &projection,
+            "operator cleared the pre-cutover record",
+            forward::RUN_NOW_MS,
+        )
+        .expect("the D10 door opens on the pre-cutover record");
+    assert_eq!(
+        cleared.acknowledgement().record_version,
+        4,
+        "the acknowledgement pins the version the clear produced"
+    );
+    let record = replay.record();
+    assert_eq!(
+        record.mode.as_ref().map(RecordedMode::as_str),
+        Some("backfill"),
+        "a clear acknowledges the dead record; it never re-governs its mode"
     );
 
     let report = replay

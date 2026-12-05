@@ -277,12 +277,13 @@ pub use sync::{
     ContinuousRecoveryApply, CursorOrigin, DeclaredClear, DeltaSequence, DiagnosticWrite,
     DriverError, EvidenceError, EvidenceUsage, FenceIdentity, FenceProbe, Health, Lifecycle,
     Machine, Mode, ObservationRound, PendingAction, PlanFailure, PreviewGuard, ProjectionFamily,
-    ProjectionId, ProjectionScope, ProjectionWriterGuard, RecordOrigin, RecoveryError,
-    RecoveryInput, RecoveryInputError, RecoveryOutcome, RecoveryPlan, RecoveryPlanError,
-    RefusedRequest, ResetRequired, RetainedFrame, RoundOutcome, RoundRefusal, RunId, RunOutcome,
-    RunRecord, RunRegistry, RunStart, SegmentError, StartedRun, StatusUpdate, StopOutcome,
-    StopReason, SyncError, TerminalDisposition, WriterEpoch, AAVE_MARKET_CHECKPOINT_VERSION,
-    FINALIZED_UNSUPPORTED_STRIKES, OBSERVATION_UNAVAILABLE_STRIKES, RETRY_DELAY_MS,
+    ProjectionId, ProjectionScope, ProjectionWriterGuard, RecordOrigin, RecordedMode,
+    RecoveryError, RecoveryInput, RecoveryInputError, RecoveryOutcome, RecoveryPlan,
+    RecoveryPlanError, RefusedRequest, ResetRequired, RetainedFrame, RoundOutcome, RoundRefusal,
+    RunId, RunOutcome, RunRecord, RunRegistry, RunStart, SegmentError, StartedRun, StatusUpdate,
+    StopOutcome, StopReason, SyncError, TerminalDisposition, WriterEpoch,
+    AAVE_MARKET_CHECKPOINT_VERSION, FINALIZED_UNSUPPORTED_STRIKES, OBSERVATION_UNAVAILABLE_STRIKES,
+    RETRY_DELAY_MS,
 };
 #[cfg(any(test, feature = "writer"))]
 pub use sync::{UpdaterClear, UpdaterClearError};

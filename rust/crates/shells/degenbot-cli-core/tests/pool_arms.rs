@@ -13,6 +13,8 @@ use degenbot_cli_core::{
 use degenbot_config::MapEnv;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::ops;
+use degenbot_db::sync::{Mode, ProjectionId, ProjectionWriterGuard, RunRegistry, RunStart};
+use degenbot_db::PoolResetClearOutcome;
 use tempfile::TempDir;
 
 struct NoPrompt {
@@ -958,4 +960,106 @@ fn pool_update_default_target_surfaces_an_unsupported_finalized_tag() {
         }
         other => panic!("expected the typed finalized refusal, got {other:?}"),
     }
+}
+
+/// A registry row the deleted backfill mode wrote for one exchange. Only a
+/// historical rendering reads it; no run advances under it until an operator
+/// clears it.
+fn seed_pre_cutover_record(db: &Path, projection_key: &str, cursor: i64) {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute(
+            "INSERT INTO updater_run_registry (projection_key, database_identity, run_id, \
+             writer_epoch, process_id, mode, lifecycle, stop_reason, cursor, cursor_origin, \
+             disposition, record_origin, record_version) \
+             VALUES (?1, ?2, 7, 1, 4242, 'backfill', 'stopped', 'target_complete', ?3, \
+             'forward', 'clean', 'run_owned', 3)",
+            rusqlite::params![projection_key, db.display().to_string(), cursor],
+        )
+        .unwrap();
+}
+
+#[test]
+fn pool_reset_opens_on_a_pre_cutover_registry_record() {
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    seed_active_exchanges(&db, 8453);
+    let exchange_id: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT id FROM exchanges WHERE chain_id = 8453 AND name = 'uniswap_v3'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    seed_pre_cutover_record(
+        &db,
+        &format!("pool-exchange:8453:{exchange_id}"),
+        26_544_623,
+    );
+
+    let e = bare_env();
+    let ctx = CliContext::new(&e).with_database(db.display().to_string());
+    let preview = run(
+        &Command::Pool(PoolCommand::Reset {
+            chain: "8453".to_string(),
+            name: "uniswap_v3".to_string(),
+            dry_run: true,
+        }),
+        &ctx,
+        &NoPrompt::new(),
+    );
+    assert_eq!(
+        preview.exit_code,
+        ExitCode::Success,
+        "the preview opens on the garbled state: {:?}",
+        preview.error()
+    );
+
+    let outcome = run(
+        &Command::Pool(PoolCommand::Reset {
+            chain: "8453".to_string(),
+            name: "uniswap_v3".to_string(),
+            dry_run: false,
+        }),
+        &ctx,
+        &NoPrompt::new(),
+    );
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "the disaster door opens on a record it cannot run: {:?}",
+        outcome.error()
+    );
+    match outcome.report() {
+        Some(CommandReport::Pool(PoolReport::Reset {
+            reinit: Some(reinit),
+            ..
+        })) => {
+            assert_eq!(
+                reinit.clear,
+                PoolResetClearOutcome::HistoricalCleared { record_version: 4 },
+                "the reset acknowledges the dead record in the purge transaction"
+            );
+        }
+        other => panic!("expected a reset report, got {other:?}"),
+    }
+
+    let projection = ProjectionId::pool_exchange(&db, 8453, exchange_id).unwrap();
+    let guard = ProjectionWriterGuard::acquire(&db, std::slice::from_ref(&projection)).unwrap();
+    let mut conn = rusqlite::Connection::open(&db).unwrap();
+    RunRegistry::new(&db)
+        .unwrap()
+        .start(
+            &mut conn,
+            &guard,
+            RunStart {
+                mode: Mode::Continuous,
+                target_spec: Some("finalized".to_string()),
+                family: Some("pool".to_string()),
+                pending_action_resolved: false,
+                now_ms: 1_000,
+            },
+        )
+        .expect("the disaster door admits the next run");
 }

@@ -90,7 +90,7 @@ pub use fence::{
 pub use identity::{ProjectionFamily, ProjectionId, RunId, WriterEpoch};
 pub use lifecycle::{
     require_current_admits, ContinuousEligibility, CursorOrigin, DeclaredClear, Health, Lifecycle,
-    Machine, Mode, PendingAction, RecordOrigin, StopReason, TerminalDisposition,
+    Machine, Mode, PendingAction, RecordOrigin, RecordedMode, StopReason, TerminalDisposition,
 };
 pub use pool_chunk::{
     run_pool_chunk, PoolChunkApply, PoolChunkCompletion, PoolChunkError, PoolChunkEvidence,

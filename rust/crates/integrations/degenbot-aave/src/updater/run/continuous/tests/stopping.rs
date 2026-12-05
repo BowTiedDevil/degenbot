@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::sync::{
     ContinuousEligibility, CursorOrigin, EvidenceLimits, EvidenceUsage, Lifecycle, Mode,
-    ProjectionId, ProjectionWriterGuard, RecordOrigin, RunRecord, RunRegistry, RunStart,
-    StartingWriter, StopReason, TerminalDisposition,
+    ProjectionId, ProjectionWriterGuard, RecordOrigin, RecordedMode, RunRecord, RunRegistry,
+    RunStart, StartingWriter, StopReason, TerminalDisposition,
 };
 use degenbot_db::AaveUpdaterDb;
 use degenbot_rpc::provider::LogFetcher;
@@ -162,7 +162,7 @@ impl ProgressSink for CancelAfter {
 /// itself.
 #[derive(Debug, PartialEq, Eq)]
 struct RecordShape {
-    mode: Option<Mode>,
+    mode: Option<RecordedMode>,
     lifecycle: Lifecycle,
     cursor: Option<i64>,
     cursor_hash: Option<String>,
@@ -180,7 +180,7 @@ struct RecordShape {
 impl RecordShape {
     fn of(record: &RunRecord) -> Self {
         Self {
-            mode: record.mode,
+            mode: record.mode.clone(),
             lifecycle: record.lifecycle,
             cursor: record.cursor,
             cursor_hash: record.cursor_hash.clone(),

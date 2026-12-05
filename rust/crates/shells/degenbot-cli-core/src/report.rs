@@ -7,8 +7,8 @@ use alloy::primitives::U256;
 use degenbot_db::aave_lifecycle::AaveResetClearOutcome;
 use degenbot_db::ops::{HealReport, UpgradeOutcome};
 use degenbot_db::sync::{
-    ClearAck, DeclaredClear, FenceIdentity, Health, PendingAction, RecordOrigin, RunId, StopReason,
-    TerminalDisposition, HEARTBEAT_STALE_MS,
+    ClearAck, DeclaredClear, FenceIdentity, Health, PendingAction, RecordOrigin, RecordedMode,
+    RunId, StopReason, TerminalDisposition, HEARTBEAT_STALE_MS,
 };
 use degenbot_db::{
     render_completed_market_manifest, AaveMarketPurgeCount, BackupReport, CompletedMarketManifest,
@@ -779,6 +779,10 @@ fn pool_reset_clear_line(clear: &PoolResetClearOutcome) -> String {
             "no acknowledgement written: the updater run record declares the {} clear.",
             declared.as_str()
         ),
+        PoolResetClearOutcome::HistoricalCleared { record_version } => format!(
+            "cleared the updater run record: acknowledged record version {record_version} \
+             (a pre-cutover record no run can advance under)."
+        ),
     }
 }
 
@@ -1432,6 +1436,10 @@ fn reset_clear_line(clear: &AaveResetClearOutcome) -> String {
             "no acknowledgement written: the updater run record declares the {} clear.",
             declared.as_str()
         ),
+        AaveResetClearOutcome::HistoricalCleared { record_version } => format!(
+            "cleared the updater run record: acknowledged record version {record_version} \
+             (a pre-cutover record no run can advance under)."
+        ),
     }
 }
 
@@ -1616,12 +1624,13 @@ fn updater_record_lines(entry: &UpdaterStatus) -> Vec<String> {
         return vec!["  record: none".to_string()];
     };
     let mut lines = vec![format!(
-        "  record: lifecycle {}, disposition {}, stop reason {}, version {}, origin {}",
+        "  record: lifecycle {}, disposition {}, stop reason {}, version {}, origin {}, mode {}",
         record.lifecycle.as_str(),
         record.disposition.as_str(),
         record.stop_reason.map_or("none", StopReason::as_str),
         record.record_version,
-        record.origin.as_str()
+        record.origin.as_str(),
+        recorded_mode(record.mode.as_ref())
     )];
     if let Some(refused) = record.refused.as_ref() {
         lines.push(format!(
@@ -1688,6 +1697,19 @@ fn updater_record_lines(entry: &UpdaterStatus) -> Vec<String> {
         lines.push(format!("  last error: {error}"));
     }
     lines
+}
+
+/// The mode a record stores, as the row spells it. A value this binary cannot
+/// run is rendered as the historical rendering it is, so an operator reading one
+/// status line sees both the stored fact and why a run refuses it.
+fn recorded_mode(mode: Option<&RecordedMode>) -> String {
+    mode.map_or_else(
+        || "none".to_string(),
+        |mode| match mode.historical() {
+            Some(_) => format!("{mode} (historical)"),
+            None => mode.to_string(),
+        },
+    )
 }
 
 fn declared_clear_command(declared: DeclaredClear, projection: &str) -> String {

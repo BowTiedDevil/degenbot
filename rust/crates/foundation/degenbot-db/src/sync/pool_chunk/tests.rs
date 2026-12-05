@@ -1061,8 +1061,7 @@ fn a_continuous_request_acquires_the_same_pool_capability() {
     cold_boot(&conn, 1);
     let registry = registry(&db);
     let guard = ProjectionWriterGuard::acquire(&db, &[exchange(&db, 1)]).unwrap();
-    let mut continuous = request(1_000);
-    continuous.mode = Mode::Continuous;
+    let continuous = request(1_000);
 
     let writer = PoolChunkWriter::acquire(&handle, &registry, guard, &continuous)
         .expect("the unified engine's mode is data on one capability, not a second pipeline");

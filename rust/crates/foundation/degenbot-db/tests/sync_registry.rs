@@ -20,8 +20,8 @@ use degenbot_db::sync::registry::{
 };
 use degenbot_db::sync::{
     require_current_admits, ContinuousEligibility, CursorOrigin, DeclaredClear, Health, Lifecycle,
-    Machine, Mode, PendingAction, ProjectionFamily, ProjectionId, RecordOrigin, RefusedRequest,
-    RunId, StopReason, SyncError, TerminalDisposition,
+    Machine, Mode, PendingAction, ProjectionFamily, ProjectionId, RecordOrigin, RecordedMode,
+    RefusedRequest, RunId, StopReason, SyncError, TerminalDisposition,
 };
 use degenbot_db::{upgrade_database, UpgradeOutcome};
 
@@ -180,7 +180,7 @@ fn a_run_start_records_one_row_per_scope_sharing_run_identity() {
         assert_eq!(record.run_id, Some(run.run_id()));
         assert_eq!(record.writer_epoch, Some(run.writer_epoch()));
         assert_eq!(record.process_id, Some(std::process::id()));
-        assert_eq!(record.mode, Some(Mode::Continuous));
+        assert_eq!(record.mode, Some(RecordedMode::Runnable(Mode::Continuous)));
         assert_eq!(record.fence, Some(scope.fence));
         assert_eq!(record.lifecycle, Lifecycle::Starting);
         assert_eq!(record.disposition, TerminalDisposition::Clean);
@@ -1620,4 +1620,115 @@ fn a_proven_eligible_repeat_clears_only_an_above_ceiling_action() {
         }
         other => panic!("a mode selection needs the operator, got {other:?}"),
     }
+}
+
+/// The exact registry state the RVGIA4 restore produced: a row the deleted
+/// backfill mode wrote. The schema's CHECK still admits the value, so the row is
+/// storable; what it stores and whether a run can advance under it are two
+/// questions.
+fn seed_pre_cutover_record(db: &Path, projection_key: &str, cursor: i64) {
+    Connection::open(db)
+        .unwrap()
+        .execute(
+            "INSERT INTO updater_run_registry (projection_key, database_identity, run_id, \
+             writer_epoch, process_id, mode, lifecycle, stop_reason, cursor, cursor_origin, \
+             disposition, record_origin, record_version) \
+             VALUES (?1, ?2, 7, 1, 4242, 'backfill', 'stopped', 'target_complete', ?3, \
+             'forward', 'clean', 'run_owned', 3)",
+            params![projection_key, db.display().to_string(), cursor],
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_pre_cutover_record_renders_the_mode_it_stores() {
+    let dir = TempDir::new().unwrap();
+    let db = database(dir.path());
+    let conn = open(&db);
+    let registry = RunRegistry::new(&db).unwrap();
+    let projection = market(&db, 1);
+    seed_pre_cutover_record(&db, &projection.key(), 900);
+
+    let record = registry
+        .load(&conn, &projection)
+        .unwrap()
+        .expect("the historical row reads");
+
+    assert_eq!(
+        record.mode.as_ref().map(RecordedMode::as_str),
+        Some("backfill"),
+        "the record renders the mode it stores, as-is"
+    );
+    assert_eq!(
+        record.mode.as_ref().and_then(RecordedMode::runnable),
+        None,
+        "no run this binary admits advances under the stored value"
+    );
+    assert_eq!(record.lifecycle, Lifecycle::Stopped);
+    assert_eq!(record.stop_reason, Some(StopReason::TargetComplete));
+    assert_eq!(record.record_version, 3);
+}
+
+#[test]
+fn a_pre_cutover_record_refuses_a_run_until_the_record_is_cleared() {
+    let dir = TempDir::new().unwrap();
+    let db = database(dir.path());
+    let mut conn = open(&db);
+    let registry = RunRegistry::new(&db).unwrap();
+    let projection = market(&db, 1);
+    seed_pre_cutover_record(&db, &projection.key(), 900);
+
+    let guard = ProjectionWriterGuard::acquire(&db, std::slice::from_ref(&projection)).unwrap();
+    let refused = registry
+        .start(&mut conn, &guard, request(1_000))
+        .expect_err("a run does not advance under a mode this binary cannot run");
+    drop(guard);
+    assert!(
+        matches!(
+            &refused,
+            SyncError::Unknown { field, value } if *field == "mode" && value == "backfill"
+        ),
+        "the strict boundary keeps its exact refusal, got {refused}"
+    );
+    assert_eq!(
+        refused.to_string(),
+        "mode has an unknown value \"backfill\""
+    );
+
+    let maintenance = MaintenanceGuard::acquire(&db).unwrap();
+    let cleared = registry
+        .acknowledge(
+            &mut conn,
+            &maintenance,
+            &projection,
+            Acknowledge {
+                expected_version: 3,
+                reason: "operator cleared the pre-cutover record".to_string(),
+                declared: DeclaredClear::ClearUpdater,
+                now_ms: 3_000,
+            },
+        )
+        .unwrap();
+    drop(maintenance);
+    assert_eq!(
+        cleared.clear_ack.as_ref().map(|ack| ack.record_version),
+        Some(4),
+        "the acknowledgement pins the version the clear produced"
+    );
+    let reloaded = registry.load(&conn, &projection).unwrap().unwrap();
+    assert_eq!(
+        reloaded.mode.as_ref().map(RecordedMode::as_str),
+        Some("backfill"),
+        "a clear acknowledges the dead record; it never re-governs its mode"
+    );
+
+    let guard = ProjectionWriterGuard::acquire(&db, std::slice::from_ref(&projection)).unwrap();
+    let admitted = registry
+        .start(&mut conn, &guard, request(4_000))
+        .expect("the acknowledged record admits the next run");
+    assert_eq!(
+        admitted.records()[0].mode,
+        Some(RecordedMode::Runnable(Mode::Continuous)),
+        "the admitted run states its own mode"
+    );
 }

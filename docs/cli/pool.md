@@ -220,7 +220,12 @@ cursor triple), commit in ONE transaction under the database's exclusive
 maintenance fence. `--dry-run` prints the per-relation row counts and touches
 nothing. The run record a blocked exchange carries is acknowledged in the same
 transaction when it declares this clear, so a supervisor's retry sees the
-resolution.
+resolution. A record that stores a mode no run this binary can advance under — a
+row a pre-cutover binary wrote — is acknowledged in that same transaction
+whatever its disposition and declared clear, because a dead record declares
+nothing a run can honour and the reset is the door for the state it describes;
+the stored mode is left as the row spells it, and the acknowledgement is what
+admits the run that follows.
 
 ```bash
 degenbot pool reset --chain base --name uniswap_v3 --dry-run
