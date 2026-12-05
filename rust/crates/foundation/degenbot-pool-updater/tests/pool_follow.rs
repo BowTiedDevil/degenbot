@@ -12,9 +12,9 @@
 mod common;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use alloy::primitives::{keccak256, B256};
+use alloy::primitives::{keccak256, Address, B256};
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{CursorOrigin, Lifecycle, StopReason, StoppingPolicy, TerminalDisposition};
 use degenbot_db::PoolUpdaterDb;
@@ -31,6 +31,9 @@ use common::forward;
 const CHAIN: i64 = 1;
 const WATERMARK: u64 = 100;
 const HEAD: u64 = 103;
+/// The second exchange's factory: a distinct address on the same V3 family, so its
+/// pool-created filter is the recorded one with its own address.
+const SECOND_FACTORY: &str = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45";
 
 fn hash_at(branch: u8, height: u64) -> B256 {
     keccak256(format!("pool-follow:{branch}:{height}"))
@@ -419,5 +422,208 @@ fn a_follow_pass_captures_its_checkpoint_on_the_cadence() {
             i64::try_from(WATERMARK + 2).unwrap()
         ],
         "the baseline's checkpoint, then the cadence's"
+    );
+}
+
+/// A second ACTIVE exchange beside the seeded one: the same V3 family at its own
+/// factory, at the watermark's predecessor, so the run owes the watermark itself and
+/// reaches the follow boundary with every scope held.
+fn two_exchange_fixture(dir: &TempDir, name: &str) -> (Fixture, i64) {
+    let (path, first) = forward::seeded_db(dir.path(), CHAIN, WATERMARK, name);
+    let second = {
+        let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+        let factory: Address = SECOND_FACTORY.parse().expect("the second factory parses");
+        let row = db
+            .upsert_exchange(CHAIN, "sushiswap_v3", factory, None)
+            .expect("the second exchange row is writable");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE exchanges SET active = 1, last_update_block = ?1, cursor_origin = 'forward' \
+             WHERE id = ?2",
+            rusqlite::params![i64::try_from(WATERMARK - 1).unwrap(), row.id],
+        )
+        .expect("the seed states the resume claim");
+        row.id
+    };
+    let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
+    (
+        Fixture {
+            db,
+            path,
+            exchange_id: first,
+            _dir: TempDir::new().unwrap(),
+        },
+        second,
+    )
+}
+
+/// The same scripted chain with every address-filtered log request recorded again
+/// for a second factory: the pool-created filter is the recorded one with its own
+/// address, so a second scope's fetch pays an answer the capture already shaped.
+fn for_factory(mut cassette: Cassette, factory: Address) -> Cassette {
+    let rendered = alloy::hex::encode_prefixed(factory);
+    let copies: Vec<(String, CassetteEntry)> = cassette
+        .entries
+        .iter()
+        .filter_map(|(key, entry)| {
+            let Value::Array(parts) = serde_json::from_str::<Value>(key).ok()? else {
+                return None;
+            };
+            if parts.first().and_then(Value::as_str) != Some("eth_getLogs") {
+                return None;
+            }
+            let Value::Array(params) = parts.get(1)? else {
+                return None;
+            };
+            let Value::Object(filter) = params.first()? else {
+                return None;
+            };
+            filter.get("address")?;
+            let mut filter = filter.clone();
+            filter.insert("address".to_string(), Value::String(rendered.clone()));
+            Some((
+                entry_key("eth_getLogs", &Value::Array(vec![Value::Object(filter)])),
+                entry.clone(),
+            ))
+        })
+        .collect();
+    for (key, entry) in copies {
+        cassette.entries.insert(key, entry);
+    }
+    cassette
+}
+
+/// The lifecycles every held scope's record states at each committed chunk's
+/// boundary: the operator's status view, sampled while the run is live. A record
+/// read after the run only states its terminal lifecycle, so the transition itself
+/// is only observable at the chunk boundary.
+struct WatchLifecycles {
+    path: std::path::PathBuf,
+    exchange_ids: Vec<i64>,
+    seen: Mutex<Vec<(u64, Vec<Lifecycle>)>>,
+    cancel: Arc<AtomicBool>,
+    blocks: usize,
+    committed: AtomicUsize,
+}
+
+impl ProgressSink for WatchLifecycles {
+    fn report_chunk(&self, progress: &ChunkProgress) {
+        if !progress.committed {
+            return;
+        }
+        let lifecycles = self
+            .exchange_ids
+            .iter()
+            .map(|exchange_id| {
+                forward::run_record(&self.path, CHAIN, *exchange_id)
+                    .expect("the scope's run record")
+                    .lifecycle
+            })
+            .collect();
+        self.seen
+            .lock()
+            .expect("the observation lock")
+            .push((progress.chunk_end, lifecycles));
+        if self.committed.fetch_add(1, Ordering::Relaxed) + 1 >= self.blocks {
+            self.cancel.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[test]
+fn a_multi_exchange_sync_run_passes_catch_up_into_following() {
+    let dir = TempDir::new().unwrap();
+    let (fixture, second) = two_exchange_fixture(&dir, "boundary.db");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let sink = Arc::new(WatchLifecycles {
+        path: fixture.path.clone(),
+        exchange_ids: vec![fixture.exchange_id, second],
+        seen: Mutex::new(Vec::new()),
+        cancel: Arc::clone(&cancel),
+        blocks: 4,
+        committed: AtomicUsize::new(0),
+    });
+    let progress: Arc<dyn ProgressSink> = sink.clone();
+    let factory: Address = SECOND_FACTORY.parse().unwrap();
+
+    let report = run_pool_sync(
+        &PoolUpdaterDb::borrow_fixture(&fixture.db),
+        spec(
+            for_factory(scripted(WATERMARK, HEAD, None), factory),
+            cancel,
+            progress,
+        ),
+    )
+    .expect("a run that holds every scope passes catch-up into follow");
+
+    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(
+        report.chunks_committed, 4,
+        "the watermark's own chunk, then one per followed block"
+    );
+    assert_eq!(report.committed_through, Some(HEAD));
+    for exchange_id in [fixture.exchange_id, second] {
+        let conn = forward::read_only(&fixture.path);
+        let row: (Option<i64>, Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT last_update_block, last_update_block_hash, cursor_origin FROM exchanges \
+                 WHERE id = ?1",
+                rusqlite::params![exchange_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row,
+            (
+                Some(i64::try_from(HEAD).unwrap()),
+                Some(rendered(hash_at(0, HEAD))),
+                Some(CursorOrigin::Continuous.as_str().to_string())
+            ),
+            "every held scope states the followed branch's own anchor"
+        );
+        let mut statement = conn
+            .prepare(
+                "SELECT block_number FROM pool_exchange_continuous_frames \
+                 WHERE exchange_id = ?1 ORDER BY block_number",
+            )
+            .unwrap();
+        let frames: Vec<i64> = statement
+            .query_map(rusqlite::params![exchange_id], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            frames,
+            ((WATERMARK + 1)..=HEAD)
+                .map(|height| i64::try_from(height).unwrap())
+                .collect::<Vec<_>>(),
+            "every held scope retains every followed block's frame"
+        );
+        let record =
+            forward::run_record(&fixture.path, CHAIN, exchange_id).expect("the scope's run record");
+        assert_eq!(record.lifecycle, Lifecycle::Stopped);
+        assert_eq!(record.stop_reason, Some(StopReason::AdministrativeStop));
+        assert_eq!(record.disposition, TerminalDisposition::Clean);
+    }
+    let seen = sink.seen.lock().expect("the observation lock").clone();
+    let expected: Vec<(u64, Vec<Lifecycle>)> = vec![
+        (
+            WATERMARK,
+            vec![Lifecycle::CatchingUp, Lifecycle::CatchingUp],
+        ),
+        (
+            WATERMARK + 1,
+            vec![Lifecycle::Following, Lifecycle::Following],
+        ),
+        (
+            WATERMARK + 2,
+            vec![Lifecycle::Following, Lifecycle::Following],
+        ),
+        (HEAD, vec![Lifecycle::Following, Lifecycle::Following]),
+    ];
+    assert_eq!(
+        seen, expected,
+        "the catch-up's own chunk is catching up and the follow boundary places every \
+         held scope in following"
     );
 }

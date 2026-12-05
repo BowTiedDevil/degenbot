@@ -1066,7 +1066,7 @@ pub enum RunError {
     /// The run was refused before it advanced anything: a stored cursor state
     /// the driver cannot continue forward from, a held fence, or a competing
     /// scope owner. Nothing was written.
-    #[error("backfill coordination: {0}")]
+    #[error("coordination: {0}")]
     Sync(#[from] SyncError),
     /// The injected endpoint is not the run's chain: the run-scoped binding
     /// refused it before any chunk evidence, so nothing was fetched or written.

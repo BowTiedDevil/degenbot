@@ -55,7 +55,7 @@ use crate::read_session::Observation;
 use crate::sync::error::{ChunkRefusal, SyncError};
 use crate::sync::identity::RunId;
 use crate::sync::lifecycle::{Lifecycle, Machine, StopReason, TerminalDisposition};
-use crate::sync::registry::LAG_THRESHOLD_BLOCKS;
+use crate::sync::registry::lifecycle_at_lag;
 
 pub mod aave_apply;
 pub(crate) mod catch_up;
@@ -177,11 +177,7 @@ impl CanonicalRound {
     /// The lifecycle this round's lag places the run in.
     #[must_use]
     pub const fn target(&self) -> Lifecycle {
-        if self.chain_head() - self.cursor > LAG_THRESHOLD_BLOCKS {
-            Lifecycle::CatchingUp
-        } else {
-            Lifecycle::Following
-        }
+        lifecycle_at_lag(self.chain_head() - self.cursor)
     }
 }
 

@@ -25,6 +25,20 @@ pub const HEARTBEAT_STALE_MS: i64 = 30_000;
 /// How far the cursor may trail the caller's head and still count as `Live`.
 pub const LAG_THRESHOLD_BLOCKS: i64 = 2;
 
+/// The lifecycle a committed cursor `lag` blocks behind the head it observed
+/// places the run in (ADR-112 D7): within [`LAG_THRESHOLD_BLOCKS`] of that head is
+/// [`Lifecycle::Following`], and anything further behind is
+/// [`Lifecycle::CatchingUp`]. A run's placement is its position relative to the
+/// head it observed, never the command it was given.
+#[must_use]
+pub const fn lifecycle_at_lag(lag: i64) -> Lifecycle {
+    if lag > LAG_THRESHOLD_BLOCKS {
+        Lifecycle::CatchingUp
+    } else {
+        Lifecycle::Following
+    }
+}
+
 const REGISTRY_COLUMNS: &str = "projection_key, database_identity, run_id, writer_epoch, \
 process_id, mode, fence_device, fence_inode, lifecycle, stop_reason, cursor, cursor_hash, \
 cursor_origin, observed_head, observed_finalized, heartbeat_at_ms, started_at_ms, stopped_at_ms, \

@@ -169,7 +169,7 @@ fn an_old_pool_backfill_marker_is_adopted_without_a_reset() {
         .expect_err("a run never advances under the mode the record stores");
     assert_eq!(
         refused.to_string(),
-        "backfill coordination: mode has an unknown value \"backfill\"",
+        "coordination: mode has an unknown value \"backfill\"",
         "the boundary keeps its exact refusal"
     );
     assert_eq!(

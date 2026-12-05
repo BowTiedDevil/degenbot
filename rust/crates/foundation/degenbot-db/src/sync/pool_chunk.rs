@@ -121,7 +121,7 @@ use crate::sync::pool_continuous::{
     PoolReapReport, PoolRecoveryRefusal, PoolRecoveryReport, SurvivingAnchor,
 };
 use crate::sync::registry::{
-    RunOutcome, RunRecord, RunRegistry, RunStart, StartedRun, StatusUpdate,
+    lifecycle_at_lag, RunOutcome, RunRecord, RunRegistry, RunStart, StartedRun, StatusUpdate,
 };
 use crate::sync::stopping::FinalizedWatermark;
 use crate::sync::tx;
@@ -263,7 +263,8 @@ impl PoolScope {
 pub struct PoolChunkEvidence {
     terminal: u64,
     starts: Vec<(ProjectionId, u64)>,
-    follow: Option<PoolFollowEvidence>,
+    follows: Vec<PoolFollowEvidence>,
+    observed_head: Option<u64>,
 }
 
 impl PoolChunkEvidence {
@@ -273,27 +274,47 @@ impl PoolChunkEvidence {
         Self {
             terminal,
             starts: Vec::new(),
-            follow: None,
+            follows: Vec::new(),
+            observed_head: None,
         }
     }
 
-    /// The follow-phase evidence this chunk commits beside its relational apply:
-    /// its frame, the touched pools' post-states, and the hash-bearing anchor the
-    /// exchange row is left stating (ADR-111 D2/D3).
+    /// The follow-phase evidence one held scope commits beside its relational
+    /// apply: its frame, the touched pools' post-states, and the hash-bearing
+    /// anchor its exchange row is left stating (ADR-111 D2/D3).
     ///
-    /// A chunk carrying evidence is one scope's block: the frame's anchor IS the
-    /// chunk's terminal height, so the two can never disagree.
+    /// A chunk carrying follow evidence advances exactly the scopes it names: the
+    /// driver pushes one per held scope, and the capability refuses a set that does
+    /// not name every held scope exactly once. Every frame's anchor IS the chunk's
+    /// common terminal height, so the two can never disagree.
     #[must_use]
     pub fn following(mut self, follow: PoolFollowEvidence) -> Self {
         self.terminal = follow.anchor().number();
-        self.follow = Some(follow);
+        self.follows.push(follow);
         self
     }
 
-    /// The follow-phase evidence this chunk commits, when it carries one.
+    /// The follow-phase evidence this chunk commits, one per scope it advances;
+    /// empty for a journal-free catch-up chunk.
     #[must_use]
-    pub const fn follow(&self) -> Option<&PoolFollowEvidence> {
-        self.follow.as_ref()
+    pub fn follows(&self) -> &[PoolFollowEvidence] {
+        &self.follows
+    }
+
+    /// The head this chunk's terminal was resolved against, when the driver
+    /// observed one: the fact the chunk's lifecycle placement is judged from
+    /// (ADR-112 D7).
+    #[must_use]
+    pub const fn observed_head(&self) -> Option<u64> {
+        self.observed_head
+    }
+
+    /// State the head this chunk's terminal was resolved against. A chunk that
+    /// names no head cannot prove it is current, so it is placed as catching up.
+    #[must_use]
+    pub const fn placed_against(mut self, head: u64) -> Self {
+        self.observed_head = Some(head);
+        self
     }
 
     /// Name one scope's first height.
@@ -482,7 +503,8 @@ impl<'db> PoolChunkWriter<'db> {
     /// # Errors
     ///
     /// [`SyncError::ScopeShape`] when the evidence does not name each held scope
-    /// exactly once, and [`SyncError::Refused`] carrying the typed
+    /// exactly once — its starts, and its follow evidence when it carries any — and
+    /// [`SyncError::Refused`] carrying the typed
     /// [`ChunkRefusal`]: an `Unknown` origin refuses toward a reset, a
     /// `Continuous` origin reports a mode mismatch, a malformed marker/origin
     /// pair names the origin that contradicts it, a whole chunk at or below the
@@ -500,6 +522,7 @@ impl<'db> PoolChunkWriter<'db> {
             .map(resumable)
             .collect::<Result<_, _>>()?;
         let starts = chunk_starts(&self.scopes, &evidence)?;
+        let follows = chunk_follows(&self.scopes, &evidence)?;
         for ((scope, expected), first) in self.scopes.iter().zip(&expected).zip(&starts) {
             validate_start(scope, *expected, *first, evidence.terminal())?;
         }
@@ -507,6 +530,7 @@ impl<'db> PoolChunkWriter<'db> {
             writer: self,
             evidence,
             expected,
+            follows,
         })
     }
 
@@ -1113,6 +1137,10 @@ pub struct PoolChunkTx<'writer, 'db> {
     writer: &'writer mut PoolChunkWriter<'db>,
     evidence: PoolChunkEvidence,
     expected: Vec<PoolResume>,
+    /// Each held scope's follow evidence, resolved to its index in the chunk's own
+    /// [`PoolChunkEvidence::follows`] in the writer's scope order; `None` for a
+    /// journal-free catch-up chunk.
+    follows: Option<Vec<usize>>,
 }
 
 impl PoolChunkTx<'_, '_> {
@@ -1178,25 +1206,18 @@ impl PoolChunkTx<'_, '_> {
             writer,
             evidence,
             expected,
+            follows,
         } = self;
         let terminal = evidence.terminal();
-        let follow = evidence.follow().cloned();
-        if let Some(follow) = &follow {
-            if writer.scopes.len() != 1
-                || writer.scopes.first().is_some_and(|scope| {
-                    exchange_of(scope.projection()) != Some(follow.exchange_id())
-                })
-            {
-                return Err(ChunkCommitError::Sync(SyncError::ScopeShape {
-                    scopes: writer
-                        .scopes
-                        .iter()
-                        .map(|scope| scope.projection().key())
-                        .collect(),
-                }));
-            }
-        }
-        let origin = match &follow {
+        // The set was resolved from THIS chunk's own evidence when it was named, so
+        // every index names an entry beside it and the order is the writer's.
+        let follows: Option<Vec<&PoolFollowEvidence>> = follows.map(|indices| {
+            indices
+                .iter()
+                .map(|index| &evidence.follows()[*index])
+                .collect()
+        });
+        let origin = match &follows {
             Some(_) => CursorOrigin::Continuous,
             None => CursorOrigin::Forward,
         };
@@ -1204,7 +1225,12 @@ impl PoolChunkTx<'_, '_> {
         let transaction =
             tx::write(&mut conn).map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
         writer.guard.reconcile().map_err(ChunkCommitError::Sync)?;
-        let status = chunk_status(terminal, origin).map_err(ChunkCommitError::Sync)?;
+        let status = chunk_status(
+            terminal,
+            origin,
+            placement(evidence.observed_head(), terminal),
+        )
+        .map_err(ChunkCommitError::Sync)?;
         let mut mirrors = Vec::with_capacity(writer.scopes.len());
         let mut updates = Vec::with_capacity(writer.scopes.len());
         for (scope, expected) in writer.scopes.iter().zip(&expected) {
@@ -1228,23 +1254,27 @@ impl PoolChunkTx<'_, '_> {
         })
         .map_err(ChunkCommitError::Apply)?;
         writer.guard.reconcile().map_err(ChunkCommitError::Sync)?;
-        if let Some(follow) = &follow {
+        if let Some(follows) = &follows {
             let chain = i64::try_from(writer.chain_id()).map_err(|_| {
                 ChunkCommitError::Sync(SyncError::Unknown {
                     field: "exchanges.chain_id",
                     value: writer.chain_id().to_string(),
                 })
             })?;
-            record_follow_evidence(&transaction, follow.exchange_id(), chain, follow)
-                .map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
+            for follow in follows {
+                record_follow_evidence(&transaction, follow.exchange_id(), chain, follow)
+                    .map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;
+            }
         }
-        for (scope, expected) in writer.scopes.iter().zip(&expected) {
+        for (index, (scope, expected)) in writer.scopes.iter().zip(&expected).enumerate() {
             write_exchange_cursor(
                 &transaction,
                 scope.projection(),
                 *expected,
                 terminal,
-                follow.as_ref(),
+                follows
+                    .as_ref()
+                    .and_then(|follows| follows.get(index).copied()),
             )
             .map_err(ChunkCommitError::Sync)?;
         }
@@ -1434,9 +1464,22 @@ fn mirror_update(cursor: &PoolCursor) -> Result<StatusUpdate, SyncError> {
     })
 }
 
-fn chunk_status(terminal: u64, origin: CursorOrigin) -> Result<StatusUpdate, SyncError> {
+/// The lifecycle a chunk's terminal places the run in, judged against the head the
+/// driver resolved that terminal against (ADR-112 D7). A chunk that names no head
+/// cannot prove it is current, so it is placed as catching up.
+fn placement(observed_head: Option<u64>, terminal: u64) -> Lifecycle {
+    observed_head.map_or(Lifecycle::CatchingUp, |head| {
+        i64::try_from(head.saturating_sub(terminal)).map_or(Lifecycle::CatchingUp, lifecycle_at_lag)
+    })
+}
+
+fn chunk_status(
+    terminal: u64,
+    origin: CursorOrigin,
+    lifecycle: Lifecycle,
+) -> Result<StatusUpdate, SyncError> {
     Ok(StatusUpdate {
-        lifecycle: Some(Lifecycle::CatchingUp),
+        lifecycle: Some(lifecycle),
         cursor: Some(stored_column(terminal, "exchanges.last_update_block")?),
         clear_cursor: true,
         cursor_origin: Some(origin),
@@ -1534,6 +1577,49 @@ fn chunk_starts(scopes: &[PoolScope], evidence: &PoolChunkEvidence) -> Result<Ve
         });
     }
     Ok(starts)
+}
+
+/// Each held scope's follow evidence, resolved to its index in the chunk's own
+/// follows, in the writer's scope order; `None` when the chunk carries none.
+///
+/// A follow chunk advances exactly the scopes it names: the set must name every
+/// held scope exactly once, name no scope the writer does not hold, and state the
+/// chunk's one common terminal. Anything else is [`SyncError::ScopeShape`] with
+/// nothing written.
+fn chunk_follows(
+    scopes: &[PoolScope],
+    evidence: &PoolChunkEvidence,
+) -> Result<Option<Vec<usize>>, SyncError> {
+    if evidence.follows().is_empty() {
+        return Ok(None);
+    }
+    let shape = || SyncError::ScopeShape {
+        scopes: scopes.iter().map(|held| held.projection().key()).collect(),
+    };
+    let mut resolved = Vec::with_capacity(scopes.len());
+    for scope in scopes {
+        let exchange_id = exchange_of(scope.projection()).ok_or_else(shape)?;
+        let mut matching = evidence
+            .follows()
+            .iter()
+            .enumerate()
+            .filter(|(_, follow)| follow.exchange_id() == exchange_id);
+        match (matching.next(), matching.next()) {
+            (Some((index, _)), None) => resolved.push(index),
+            _ => return Err(shape()),
+        }
+    }
+    if evidence.follows().len() != scopes.len() {
+        return Err(shape());
+    }
+    if evidence
+        .follows()
+        .iter()
+        .any(|follow| follow.anchor().number() != evidence.terminal())
+    {
+        return Err(shape());
+    }
+    Ok(Some(resolved))
 }
 
 fn validate_start(

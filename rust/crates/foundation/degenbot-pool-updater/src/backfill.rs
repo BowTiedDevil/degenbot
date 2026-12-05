@@ -127,7 +127,7 @@ pub enum PoolSyncError {
     Target(#[from] BlockTargetError),
     /// The run registry, the fence hierarchy, or the typed chunk capability
     /// refused the run. The refused chunk rolled back, so nothing advanced.
-    #[error("backfill coordination: {0}")]
+    #[error("coordination: {0}")]
     Sync(#[from] SyncError),
     /// The injected endpoint is not the run's chain: the run-scoped binding
     /// refused it before any chunk evidence, so nothing was fetched or written.
@@ -343,6 +343,19 @@ struct FollowBlock {
     anchor: ChainAnchor,
 }
 
+/// The facts ONE chunk is driven to: the common terminal height it advances every
+/// scope to, the head it was resolved against, the phase's stop, how many chunks
+/// the run already committed, and the follow evidence it commits (empty for a
+/// journal-free catch-up chunk).
+#[derive(Clone, Copy)]
+struct ChunkFacts<'a> {
+    end: u64,
+    head: u64,
+    target: u64,
+    committed: usize,
+    follows: &'a [FollowBlock],
+}
+
 /// Every projection the writer holds, in its sorted acquisition order.
 fn held_projections(writer: &PoolChunkWriter<'_>) -> Vec<ProjectionId> {
     writer
@@ -380,6 +393,31 @@ fn touched_pools(inputs: &ChunkInputs) -> Vec<TouchedPool> {
     touched.sort();
     touched.dedup();
     touched
+}
+
+/// The evidence ONE chunk states: its common terminal height, the head it was
+/// resolved against, every held scope's own first height, and — for a follow
+/// chunk — one frame entry per scope, so no scope rides another's block.
+fn chunk_evidence(
+    scopes: &[ScopeStart],
+    facts: &ChunkFacts<'_>,
+    inputs: &ChunkInputs,
+) -> PoolChunkEvidence {
+    let mut evidence = PoolChunkEvidence::new(facts.end).placed_against(facts.head);
+    for scope in scopes {
+        evidence = evidence.starting(scope.projection.clone(), scope.start);
+    }
+    if !facts.follows.is_empty() {
+        let touched = touched_pools(inputs);
+        for follow in facts.follows {
+            evidence = evidence.following(PoolFollowEvidence::new(
+                follow.exchange_id,
+                follow.anchor,
+                touched.clone(),
+            ));
+        }
+    }
+    evidence
 }
 
 fn no_database() -> RunError {
@@ -477,7 +515,14 @@ impl SyncFlow<'_> {
         report.to_block = target.stop();
         report.deferred_above = target.defers(requested).then_some(requested);
         if !scopes.iter().all(|scope| scope.start > target.stop()) {
-            report = self.drive_chunks(writer, specs, target, requested, report)?;
+            report = self.drive_chunks(
+                writer,
+                specs,
+                observations.latest,
+                target,
+                requested,
+                report,
+            )?;
         } else if policy.is_bounded() {
             report.outcome = exhausted_outcome(target, requested, false);
             return Ok(report);
@@ -581,10 +626,13 @@ impl SyncFlow<'_> {
             let committed = self.drive_chunk(
                 writer,
                 &scopes,
-                number,
-                target.stop(),
-                report.chunks_committed,
-                &follows,
+                ChunkFacts {
+                    end: number,
+                    head: observations.latest,
+                    target: target.stop(),
+                    committed: report.chunks_committed,
+                    follows: &follows,
+                },
             )?;
             report.chunks_committed += 1;
             report.committed_through = Some(number);
@@ -771,6 +819,7 @@ impl SyncFlow<'_> {
         &self,
         writer: &mut PoolChunkWriter,
         specs: &[ExchangeSpec],
+        head: u64,
         target: JournalFreeTarget,
         requested: u64,
         mut report: PoolSyncReport,
@@ -794,10 +843,13 @@ impl SyncFlow<'_> {
             let committed = self.drive_chunk(
                 writer,
                 &scopes,
-                chunk_end,
-                target.stop(),
-                report.chunks_committed,
-                &[],
+                ChunkFacts {
+                    end: chunk_end,
+                    head,
+                    target: target.stop(),
+                    committed: report.chunks_committed,
+                    follows: &[],
+                },
             )?;
             report.chunks_committed += 1;
             report.committed_through = Some(chunk_end);
@@ -912,11 +964,14 @@ impl SyncFlow<'_> {
         &self,
         writer: &mut PoolChunkWriter,
         scopes: &[ScopeStart],
-        chunk_end: u64,
-        target: u64,
-        committed: usize,
-        follows: &[FollowBlock],
+        facts: ChunkFacts<'_>,
     ) -> Result<CommittedScope, PoolSyncError> {
+        let ChunkFacts {
+            end: chunk_end,
+            target,
+            committed,
+            ..
+        } = facts;
         let chunk_start = scopes
             .iter()
             .map(|scope| scope.start)
@@ -954,20 +1009,7 @@ impl SyncFlow<'_> {
             verify_time += full_started.elapsed();
         }
 
-        let mut evidence = PoolChunkEvidence::new(chunk_end);
-        for scope in scopes {
-            evidence = evidence.starting(scope.projection.clone(), scope.start);
-        }
-        if !follows.is_empty() {
-            let touched = touched_pools(&inputs);
-            for follow in follows {
-                evidence = evidence.following(PoolFollowEvidence::new(
-                    follow.exchange_id,
-                    follow.anchor,
-                    touched.clone(),
-                ));
-            }
-        }
+        let evidence = chunk_evidence(scopes, &facts, &inputs);
 
         // The window the capability owns: `commit_with` takes the handle's lock,
         // opens the chunk's transaction, and releases both before it returns.

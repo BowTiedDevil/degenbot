@@ -344,11 +344,11 @@ pub enum RunError {
     /// rolls back and no cursor moves.
     #[error("verification evidence: {0}")]
     VerificationEvidence(Box<crate::verify::VerificationEvidenceError>),
-    /// A coordination refusal from the run registry or the backfill writer: the
+    /// A coordination refusal from the run registry or the chunk capability: the
     /// held fence, the authoritative cursor, or the run identity moved under this
     /// run (ADR-112 D5). The chunk's own transaction rolled back, so nothing
     /// advanced.
-    #[error("backfill coordination: {0}")]
+    #[error("coordination: {0}")]
     Sync(#[from] degenbot_db::sync::SyncError),
     /// The stored cursor's completeness claim is ambiguous (`Unknown`), or a
     /// `Forward` cursor's anchor is no longer canonical: forward-only backfill

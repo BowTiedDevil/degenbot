@@ -1861,3 +1861,250 @@ fn an_apply_that_moves_the_record_rolls_back_and_records_the_failure() {
         TerminalDisposition::InterventionRequired
     );
 }
+
+const SECOND_SCOPE: i64 = 2;
+
+fn follow_anchor(height: u64) -> degenbot_core::canonical_head::ChainAnchor {
+    let hash = alloy::primitives::keccak256(format!("pool-chunk-follow:{height}"));
+    let parent = alloy::primitives::keccak256(format!("pool-chunk-follow:{}", height - 1));
+    degenbot_core::canonical_head::ChainAnchor::new(
+        u64::try_from(chain_column()).unwrap(),
+        height,
+        hash,
+        parent,
+    )
+    .unwrap()
+}
+
+fn exchange_anchor_row(
+    conn: &Connection,
+    exchange_id: i64,
+) -> (Option<i64>, Option<String>, Option<String>) {
+    conn.query_row(
+        "SELECT last_update_block, last_update_block_hash, cursor_origin FROM exchanges WHERE id = ?1",
+        params![exchange_id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .unwrap()
+}
+
+fn frames(conn: &Connection, exchange_id: i64) -> Vec<i64> {
+    let mut statement = conn
+        .prepare(
+            "SELECT block_number FROM pool_exchange_continuous_frames \
+             WHERE exchange_id = ?1 ORDER BY block_number",
+        )
+        .unwrap();
+    statement
+        .query_map(params![exchange_id], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap()
+}
+
+#[test]
+fn a_follow_chunk_names_every_held_scope_and_anchors_each_exchange() {
+    let dir = TempDir::new().unwrap();
+    let (db, handle, conn) = fresh(dir.path());
+    forward(&conn, ONE_SCOPE, 900);
+    forward(&conn, SECOND_SCOPE, 900);
+    let registry = registry(&db);
+    let mut writer = acquire(
+        &handle,
+        &registry,
+        &db,
+        &[exchange(&db, ONE_SCOPE), exchange(&db, SECOND_SCOPE)],
+        1_000,
+    );
+    let anchor = follow_anchor(901);
+
+    let committed = writer
+        .chunk(
+            PoolChunkEvidence::new(anchor.number())
+                .starting(exchange(&db, ONE_SCOPE), 901)
+                .starting(exchange(&db, SECOND_SCOPE), 901)
+                .following(super::PoolFollowEvidence::new(
+                    ONE_SCOPE,
+                    anchor,
+                    Vec::new(),
+                ))
+                .following(super::PoolFollowEvidence::new(
+                    SECOND_SCOPE,
+                    anchor,
+                    Vec::new(),
+                ))
+                .placed_against(902),
+        )
+        .unwrap()
+        .commit(|_apply| Ok(()), 1_500)
+        .unwrap();
+
+    for scope in [ONE_SCOPE, SECOND_SCOPE] {
+        assert_eq!(
+            exchange_anchor_row(&conn, scope),
+            (
+                Some(901),
+                Some(anchor.hash().to_string()),
+                Some("continuous".to_string())
+            ),
+            "every scope states the followed branch's own anchor"
+        );
+        assert_eq!(
+            frames(&conn, scope),
+            vec![901],
+            "every scope retains the followed block's frame"
+        );
+        let mirrored = record(&registry, &conn, &db, &exchange(&db, scope));
+        assert_eq!(mirrored.cursor, Some(901));
+        assert_eq!(mirrored.cursor_origin, Some(CursorOrigin::Continuous));
+        assert_eq!(
+            mirrored.lifecycle,
+            Lifecycle::Following,
+            "a chunk placed against a head one block above its terminal is following"
+        );
+    }
+    for scope in committed.scopes() {
+        assert_eq!(scope.cursor().origin(), CursorOrigin::Continuous);
+        assert_eq!(scope.cursor().height(), Some(901));
+    }
+}
+
+#[test]
+fn a_follow_chunk_transitions_a_lagging_run_to_catching_up() {
+    let dir = TempDir::new().unwrap();
+    let (db, handle, conn) = fresh(dir.path());
+    forward(&conn, ONE_SCOPE, 900);
+    let registry = registry(&db);
+    let mut writer = acquire(&handle, &registry, &db, &[exchange(&db, ONE_SCOPE)], 1_000);
+    let anchor = follow_anchor(901);
+
+    writer
+        .chunk(
+            PoolChunkEvidence::new(anchor.number())
+                .starting(exchange(&db, ONE_SCOPE), 901)
+                .following(super::PoolFollowEvidence::new(
+                    ONE_SCOPE,
+                    anchor,
+                    Vec::new(),
+                ))
+                .placed_against(950),
+        )
+        .unwrap()
+        .commit(|_apply| Ok(()), 1_500)
+        .unwrap();
+
+    let mirrored = record(&registry, &conn, &db, &exchange(&db, ONE_SCOPE));
+    assert_eq!(
+        mirrored.lifecycle,
+        Lifecycle::CatchingUp,
+        "the placement is the lag, not the phase: a follow chunk far behind the head is catching up"
+    );
+}
+
+#[test]
+fn a_follow_chunk_that_omits_a_held_scope_refuses_before_the_apply() {
+    let dir = TempDir::new().unwrap();
+    let (db, handle, conn) = fresh(dir.path());
+    forward(&conn, ONE_SCOPE, 900);
+    forward(&conn, SECOND_SCOPE, 900);
+    let registry = registry(&db);
+    let mut writer = acquire(
+        &handle,
+        &registry,
+        &db,
+        &[exchange(&db, ONE_SCOPE), exchange(&db, SECOND_SCOPE)],
+        1_000,
+    );
+    let anchor = follow_anchor(901);
+    let before = committed_state(&conn);
+
+    let error = writer
+        .chunk(
+            PoolChunkEvidence::new(anchor.number())
+                .starting(exchange(&db, ONE_SCOPE), 901)
+                .starting(exchange(&db, SECOND_SCOPE), 901)
+                .following(super::PoolFollowEvidence::new(
+                    ONE_SCOPE,
+                    anchor,
+                    Vec::new(),
+                )),
+        )
+        .expect_err("a follow chunk names every scope it advances");
+
+    assert!(
+        matches!(error, SyncError::ScopeShape { .. }),
+        "the omitted scope is a shape refusal, got {error:?}"
+    );
+    assert_eq!(committed_state(&conn), before, "nothing was written");
+}
+
+#[test]
+fn a_follow_chunk_naming_a_scope_the_writer_does_not_hold_refuses() {
+    let dir = TempDir::new().unwrap();
+    let (db, handle, conn) = fresh(dir.path());
+    forward(&conn, ONE_SCOPE, 900);
+    let registry = registry(&db);
+    let mut writer = acquire(&handle, &registry, &db, &[exchange(&db, ONE_SCOPE)], 1_000);
+    let anchor = follow_anchor(901);
+
+    let error = writer
+        .chunk(
+            PoolChunkEvidence::new(anchor.number())
+                .starting(exchange(&db, ONE_SCOPE), 901)
+                .following(super::PoolFollowEvidence::new(
+                    ONE_SCOPE,
+                    anchor,
+                    Vec::new(),
+                ))
+                .following(super::PoolFollowEvidence::new(
+                    SECOND_SCOPE,
+                    anchor,
+                    Vec::new(),
+                )),
+        )
+        .expect_err("a foreign scope cannot ride a follow chunk");
+
+    assert!(
+        matches!(error, SyncError::ScopeShape { .. }),
+        "the scope the writer does not hold is a shape refusal, got {error:?}"
+    );
+}
+
+#[test]
+fn a_follow_chunk_whose_scopes_name_two_terminals_refuses() {
+    let dir = TempDir::new().unwrap();
+    let (db, handle, conn) = fresh(dir.path());
+    forward(&conn, ONE_SCOPE, 900);
+    forward(&conn, SECOND_SCOPE, 900);
+    let registry = registry(&db);
+    let mut writer = acquire(
+        &handle,
+        &registry,
+        &db,
+        &[exchange(&db, ONE_SCOPE), exchange(&db, SECOND_SCOPE)],
+        1_000,
+    );
+
+    let error = writer
+        .chunk(
+            PoolChunkEvidence::new(901)
+                .starting(exchange(&db, ONE_SCOPE), 901)
+                .starting(exchange(&db, SECOND_SCOPE), 901)
+                .following(super::PoolFollowEvidence::new(
+                    ONE_SCOPE,
+                    follow_anchor(901),
+                    Vec::new(),
+                ))
+                .following(super::PoolFollowEvidence::new(
+                    SECOND_SCOPE,
+                    follow_anchor(902),
+                    Vec::new(),
+                )),
+        )
+        .expect_err("one chunk commits one common terminal");
+
+    assert!(
+        matches!(error, SyncError::ScopeShape { .. }),
+        "two terminals in one chunk is a shape refusal, got {error:?}"
+    );
+}
