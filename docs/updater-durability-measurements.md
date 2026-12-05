@@ -247,6 +247,36 @@ At the observed finality depth (79 blocks) every cadence's worst-case retained w
 
 ---
 
+## Write-window budget (card `X7GVPD`)
+
+The two updater families share one database file and hold disjoint projection scopes, so nothing but
+SQLite's file-level write lock serializes their commits, and the only thing that absorbs the wait is
+the connection's `busy_timeout`. Measured on the shipped 5 s budget, two connections on one WAL file,
+the window shapes the runners open (`BEGIN IMMEDIATE`):
+
+| contention shape | contender outcome |
+|---|---|
+| peer holds one write window 8 s | refused after **5.004 s** (`database is locked`) |
+| peer re-takes the lock in 300 ms windows, back to back (20 windows) | refused after **5.004 s** (1 of 200 windows) |
+| contender opens `DEFERRED`, reads, then writes while the peer commits | refused after **~0.02 s** (41 of 50 windows, `SQLITE_BUSY_SNAPSHOT`) |
+
+The first two are the shapes production met: the failure lands at the budget to the millisecond, so a
+sibling's chunk commit that outlasts it kills the other family's run mid-chunk — the mutual repro in
+`RVGIA4` (the pool's chunk commit killed the Aave run at 06:45:56; the Aave's per-block writes killed
+the pool run at 06:59:43). The third is the trap the `BEGIN IMMEDIATE` discipline already closes: no
+write window in the coordination substrate is deferred.
+
+The steady state is 11-13 ms of write-lock hold per commit (88 ms p95 with a cadence-8 capture; table
+above), so the 5 s budget sat ~400x above it — but a catch-up chunk commit is seconds long, and that
+is the window the budget must cover. The declared budget is therefore **30 s**
+(`degenbot_db::pragma::BUSY_TIMEOUT_MS`): two orders of magnitude above the steady state and wider
+than a whole catch-up chunk. Its cost is a single write window's worst
+case — a run stopping while a sibling commits waits at most the budget for its terminal record — and a
+window that still exhausts it stays the typed `database is locked` (recorded `anchor_unavailable`,
+disposition `retryable`), so supervision restarts it without a lost lifecycle. The seam is pinned by
+`sync::tx::tests::a_held_chunk_commit_does_not_kill_a_sibling_writer`: two real processes, one file, a
+held chunk commit 6 s long (longer than the pre-fix budget), and the sibling committing its rounds.
+
 ## Before and after: the resolved recovery-evidence blocker
 
 **Before (M2.6a, card `ZHVTXK`, 2026-11-30).** The lane found a soundness defect in the

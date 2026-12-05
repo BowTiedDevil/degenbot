@@ -9,8 +9,9 @@
 //!
 //! # Open path
 //!
-//! [`DegenbotDb::open`] sets `PRAGMA journal_mode=WAL; busy_timeout=5000;
-//! synchronous=NORMAL;` (matching the Python open path), runs the schema gate
+//! [`DegenbotDb::open`] sets `PRAGMA journal_mode=WAL; busy_timeout` at the
+//! declared write-window budget (`pragma::BUSY_TIMEOUT_MS`), then
+//! synchronous=NORMAL (matching the Python open path), runs the schema gate
 //! (`migrate::ensure_schema_at_open`) — a legacy DB carrying the
 //! `alembic_version` marker table opens `SchemaState::LegacyAlembic`
 //! read-only and unhealed (the out-of-place heal to `RustOwned` is opt-in:

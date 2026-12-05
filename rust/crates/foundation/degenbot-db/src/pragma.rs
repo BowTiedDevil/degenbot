@@ -1,8 +1,45 @@
 //! The concurrency PRAGMA prefix every open path asserts before the schema step,
 //! hardened against a concurrent fresh-open.
 //!
-//! The sequence is `busy_timeout=5000; synchronous=NORMAL; journal_mode=WAL;`.
-//! WAL is file-persistent; `busy_timeout`/`synchronous` are per-connection.
+//! The sequence is `busy_timeout` at [`BUSY_TIMEOUT_MS`],
+//! `synchronous=NORMAL`, then `journal_mode=WAL`. WAL is file-persistent;
+//! `busy_timeout`/`synchronous` are per-connection.
+//!
+//! # Why `busy_timeout` is the whole cross-writer discipline
+//!
+//! Every write window opens `BEGIN IMMEDIATE` ([`crate::sync::tx::write`]): the
+//! database write lock is taken at `BEGIN`, so no window upgrades a read
+//! snapshot and none reads a claim it then writes against stale. What serializes
+//! two runs — two families, or two markets — is therefore `SQLite`'s own
+//! file-level write lock, and the only thing that absorbs the wait is this
+//! connection's `busy_timeout`: a window that finds the lock held sleeps on the
+//! busy handler instead of failing.
+//!
+//! The budget must outlast the longest legitimate peer window, and that is a
+//! catch-up chunk commit — one transaction carrying a whole chunk's relational
+//! apply, its frames, deltas, checkpoint, cursors, and registry mirror. The
+//! contention ladder in `docs/updater-durability-measurements.md` ("Write-window
+//! budget"): a sibling window against a held write lock fails at the budget to
+//! the millisecond (5.004 s against a 5 s budget), while a peer's steady-state
+//! windows hold the lock 13-88 ms. A budget shorter than a chunk commit
+//! therefore kills the sibling mid-chunk in both directions — the pool's chunk
+//! commit killed the Aave run, and the Aave's per-block writes killed the pool
+//! run (card X7GVPD). 30 s covers a whole catch-up chunk and stays two orders of
+//! magnitude above the steady state; `sync::tx`'s
+//! `a_held_chunk_commit_does_not_kill_a_sibling_writer` pins it.
+//!
+//! A database-wide writer latch is the other shape the seam could take, and it is
+//! the wrong one: disjoint projections commit concurrently by design (two
+//! markets, two families), and a latch would serialize them while moving the wait
+//! rather than shortening the hold it waits for. `BEGIN IMMEDIATE` plus this
+//! budget leaves concurrent writers concurrent and makes an overlapping pair
+//! wait.
+//!
+//! The budget is also the worst-case delay of a write window: a run stopping
+//! while a sibling commits a chunk waits at most the budget before its terminal
+//! record lands. A window that still exhausts it surfaces `SQLITE_BUSY`
+//! (`database is locked`), which the run records as
+//! `StopReason::AnchorUnavailable` (`Retryable`), so supervision restarts it.
 //!
 //! # Why `journal_mode=WAL` needs its own retry
 //!
@@ -29,6 +66,16 @@ use rusqlite::Connection;
 
 use crate::error::DbError;
 
+/// The wait every opened connection grants a competing writer before `SQLite`
+/// reports `SQLITE_BUSY` ([`apply_open_pragmas`]).
+///
+/// Sized to the longest legitimate peer write window — a catch-up chunk commit
+/// (see the module docs) — because this budget is the one absorption point
+/// between two updater runs on one file. A window held past it is a real
+/// refusal, not a tuning miss: the run records `database is locked` as a
+/// retryable stop.
+pub(crate) const BUSY_TIMEOUT_MS: u64 = 30_000;
+
 /// Bounded backoff for the WAL-activation retry: up to 12 attempts, base 5 ms
 /// doubling to a 400 ms cap (~2.2 s total). Only ever consumed while a peer
 /// holds the fresh-file WAL-conversion lock, so a generous budget costs nothing
@@ -53,7 +100,9 @@ pub(crate) fn apply_open_pragmas(conn: &Connection) -> Result<(), DbError> {
     // `busy_timeout` first: it covers every later statement on this connection
     // (the schema DDL included), and it is what makes the DDL batch itself
     // serialize cleanly between two fresh openers.
-    conn.execute_batch("PRAGMA busy_timeout=5000;\nPRAGMA synchronous=NORMAL;")?;
+    conn.execute_batch(&format!(
+        "PRAGMA busy_timeout={BUSY_TIMEOUT_MS};\nPRAGMA synchronous=NORMAL;"
+    ))?;
     enable_wal(conn)
 }
 
@@ -104,7 +153,11 @@ mod tests {
         let busy: i64 = conn
             .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(busy, 5000);
+        assert_eq!(
+            busy,
+            i64::try_from(BUSY_TIMEOUT_MS).unwrap(),
+            "the connection grants a competing writer the declared write-window budget"
+        );
         let sync: i64 = conn
             .query_row("PRAGMA synchronous;", [], |r| r.get(0))
             .unwrap();

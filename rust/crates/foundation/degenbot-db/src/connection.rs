@@ -8,7 +8,9 @@
 //! # Open PRAGMA sequence
 //!
 //! Every read connection runs, in order:
-//! 1. `PRAGMA busy_timeout=5000;` — per-connection.
+//! 1. `PRAGMA busy_timeout` at the declared write-window budget
+//!    (`crate::pragma::BUSY_TIMEOUT_MS`) — per-connection, and the one point where
+//!    two writers on one file wait instead of failing.
 //! 2. `PRAGMA synchronous=NORMAL;` — per-connection.
 //! 3. `PRAGMA journal_mode=WAL;` — file-persistent, idempotent; matches the
 //!    Python open path so production DBs are WAL-on by the time any
@@ -349,7 +351,7 @@ mod tests {
         let busy: i64 = conn
             .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(busy, 5000);
+        assert_eq!(busy, i64::try_from(crate::pragma::BUSY_TIMEOUT_MS).unwrap());
         let sync: i64 = conn
             .query_row("PRAGMA synchronous;", [], |r| r.get(0))
             .unwrap();

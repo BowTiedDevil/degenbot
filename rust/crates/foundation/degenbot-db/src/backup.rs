@@ -58,7 +58,10 @@ use crate::ops::{
     AdvisoryLock,
 };
 
-/// Bounded wait for a source lock, matching the open path's `busy_timeout`.
+/// Bounded wait for a source lock. Deliberately shorter than the open path's
+/// write-window budget (`crate::pragma::BUSY_TIMEOUT_MS`): a backup is an
+/// operator door and fails loud while a writer is committing, rather than
+/// stalling the operator behind a sibling's chunk commit.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
 /// Pages per backup step. Each step reports progress, so this bounds how stale

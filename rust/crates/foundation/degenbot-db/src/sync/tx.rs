@@ -20,6 +20,11 @@
 //!
 //! `tests::independent_market_writers_commit_concurrently` is the cross-process
 //! regression: two real processes, one market each, running this window in rounds.
+//! `tests::a_held_chunk_commit_does_not_kill_a_sibling_writer` is its contention
+//! sibling: one process holds a chunk commit's write lock past the pre-fix
+//! `busy_timeout` budget while the other commits its own windows, so the budget
+//! that absorbs a sibling's chunk commit ([`crate::pragma::BUSY_TIMEOUT_MS`]) is
+//! pinned at the seam that fails without it.
 
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 

@@ -177,8 +177,15 @@ fn a_held_chunk_transaction_serializes_a_second_writer_via_the_file_level_lock()
 
     // A second updater handle on the same file: its own mutex, so the in-process
     // guard does NOT serialize it — `SQLite` does, through the handle's own busy
-    // timeout, and the refusal is the typed `DatabaseBusy` error.
+    // timeout, and the refusal is the typed `DatabaseBusy` error. This test
+    // states its own budget: the production window is sized to a held chunk
+    // commit (`degenbot_db::pragma`), and this held transaction is refused
+    // rather than waited out.
     let (second, _second_state) = FixtureDb::open_for_writes(&path).unwrap();
+    second
+        .lock()
+        .busy_timeout(std::time::Duration::from_millis(1))
+        .expect("the competitor's wait is stated by this test");
     let second_handle = PoolUpdaterDb::borrow_fixture(&second);
     let refused = {
         let guard = ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection))
