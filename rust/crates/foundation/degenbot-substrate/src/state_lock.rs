@@ -165,7 +165,7 @@ pub enum LockSite {
     Registration,
     /// Arbitrage-engine solver paths (`arb_engine/*`).
     Solver,
-    /// Simulation dispatch (`degenbot-arbitrage/src/dispatch.rs` and sim paths).
+    /// Simulation dispatch (`degenbot-arbitrage/src/dispatch/` and sim paths).
     Sim,
     /// General bot-core machinery (incl. the lock's own internals).
     Core,

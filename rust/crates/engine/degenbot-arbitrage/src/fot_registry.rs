@@ -15,7 +15,7 @@
 //! (the failing hop's input token, selected by `zfo` direction — `token0` if
 //! `zfo`, else `token1`)? The attribution is a pure lookup off the hop list,
 //! no engine accessor required — the dispatch path already builds
-//! `path_info_by_id: HashMap<u64, PathInfo>` in `dispatch.rs`'s
+//! `path_info_by_id: HashMap<u64, PathInfo>` in `dispatch/feedback.rs`'s
 //! `record_fot_suspicions`.
 //!
 //! # Classification source

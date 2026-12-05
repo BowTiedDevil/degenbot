@@ -13,14 +13,16 @@ use degenbot_arbitrage::candidate::{
     DispatchCandidate as CandidateAtCandidate, SolveStep as SolveStepAtCandidate,
 };
 use degenbot_arbitrage::dispatch::{
-    candidate_is_stale as candidate_is_stale_at_dispatch,
+    candidate_is_stale as candidate_is_stale_at_dispatch, dispatch_profitable_results,
     filter_thin_margin_results as filter_thin_margin_results_at_dispatch,
-    DispatchCandidate as CandidateAtDispatch, SolveStep as SolveStepAtDispatch, BPS_DENOM,
-    MAX_SIMULATE_CONCURRENT,
+    is_gas_profitable as is_gas_profitable_at_dispatch, DispatchCandidate as CandidateAtDispatch,
+    DispatchOutcome as OutcomeAtDispatch, SolveStep as SolveStepAtDispatch, BPS_DENOM,
+    MAX_SIMULATE_CONCURRENT, MIN_PROFIT_NET,
 };
 use degenbot_arbitrage::{
     candidate_is_stale, filter_thin_margin_results, DispatchCandidate, SolveStep,
 };
+use degenbot_arbitrage::{is_gas_profitable, DispatchOutcome, MIN_PROFIT_NET as FLOOR_AT_ROOT};
 use degenbot_execution::{CandidateId, DeploymentId, PathInfo};
 use degenbot_substrate::BotState;
 
@@ -59,6 +61,26 @@ fn the_staleness_leaf_resolves_at_both_public_paths() {
         !candidate_is_stale_at_dispatch(&core, &candidate),
         "dispatch-module path"
     );
+}
+
+/// The dispatch floor and its outcome type keep their published
+/// `dispatch::` spellings even though their home is now the `outcome` leaf of
+/// the dispatch module tree: a moved home is an implementation fact, never a
+/// consumer-visible one.
+#[test]
+fn the_outcome_vocabulary_resolves_at_the_dispatch_path() {
+    let outcome: OutcomeAtDispatch = DispatchOutcome::default();
+    assert_eq!(outcome.sim_ok_count(), 0, "the dispatch-module path");
+    assert_eq!(MIN_PROFIT_NET, FLOOR_AT_ROOT, "one floor, two spellings");
+    assert!(
+        is_gas_profitable_at_dispatch(alloy::primitives::U256::from(MIN_PROFIT_NET)),
+        "the predicate at the dispatch-module path"
+    );
+    assert!(
+        is_gas_profitable(alloy::primitives::U256::from(MIN_PROFIT_NET)),
+        "the predicate at the crate root"
+    );
+    let _ = &dispatch_profitable_results;
 }
 
 #[test]
