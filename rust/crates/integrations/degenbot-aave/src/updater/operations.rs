@@ -237,21 +237,19 @@ pub struct ScaledTokenEvent<'a> {
 
 impl ScaledTokenEvent<'_> {
     /// Whether this event is one of the debt movements a liquidation group's
-    /// `(user, debt_v_token)` emitted: a `Burn`, or — on a non-GHO vToken — the
-    /// interest-exceeds `Mint` Aave's `_burnScaled` emits when a leg's accrued
-    /// interest exceeds the amount being repaid (`value < balance_increase`),
-    /// whose net effect on the scaled balance is also a burn.
+    /// `(user, debt_v_token)` emitted: a `Burn`, or the interest-exceeds `Mint`
+    /// Aave's `_burnScaled` emits when a leg's accrued interest exceeds the
+    /// amount being repaid (`value < balance_increase`), whose net effect on the
+    /// scaled balance is also a burn. The GHO vToken reports that shape the same
+    /// way, so its report is a movement like any other leg's — one rule, both
+    /// emitters.
     ///
     /// A `Mint` with `value >= balance_increase` is a borrow, never a movement.
-    /// The GHO vToken's interest-exceeds mint is its own dispatch's shape
-    /// ([`crate::gho_processor::UnifiedGhoProcessor`] states it as a debt burn
-    /// from the event's own fields), so a GHO group's movement set stays its
-    /// burns.
     #[must_use]
     pub fn is_debt_movement(&self) -> bool {
         match self.event_type {
             ScaledTokenEventType::DebtBurn | ScaledTokenEventType::GhoDebtBurn => true,
-            ScaledTokenEventType::DebtMint => {
+            ScaledTokenEventType::DebtMint | ScaledTokenEventType::GhoDebtMint => {
                 self.balance_increase.unwrap_or(U256::ZERO) > self.amount
             }
             _ => false,

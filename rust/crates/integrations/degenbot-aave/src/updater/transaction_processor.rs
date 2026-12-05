@@ -1474,9 +1474,12 @@ impl OperationReducer<'_> {
 
     /// Dispatch the GHO `LiquidationCall`. Mirrors the GHO branch of
     /// `_process_debt_burn_with_match` (the bad-debt override) + the GHO branch of
-    /// `_process_debt_mint_with_match` (the `COMBINED_BURN` Mint-skip for the
-    /// aggregated-burn pattern). The collateral leg goes through the standard
-    /// builder (aToken); the GHO debt leg goes through [`UnifiedGhoProcessor`].
+    /// `_process_debt_mint_with_match`. The collateral leg goes through the
+    /// standard builder (aToken); each GHO debt report goes through
+    /// [`UnifiedGhoProcessor`] sized from its own `LiquidationCall`'s
+    /// `debtToCover` — a leg's interest-exceeds `Mint` is a movement like any
+    /// `Burn` ([`ScaledTokenEvent::is_debt_movement`]), so the group states one
+    /// report per leg.
     fn dispatch_gho_liquidation(
         &mut self,
         op: &Operation<'_>,
@@ -1659,12 +1662,17 @@ impl OperationReducer<'_> {
             index,
             scaled_amount,
         };
-        // For GhoRepay, thread the actual repay amount from the paired Repay pool
-        // event (the 1-wei rounding-error avoidance param).
-        let actual_repay_amount = if op.operation_type == OperationType::GhoRepay {
-            pool_event.map(extract_pool_amount_word0)
-        } else {
-            None
+        // Thread the leg's own repay amount from the Pool event that states it:
+        // `Repay.amount` for a GhoRepay, `LiquidationCall.debtToCover` for a
+        // GhoLiquidation leg. `_burnScaled` divides THAT amount at the debt-burn
+        // rounding row and reports its `value` as a `ray_mul` of the quotient, so
+        // a scaled repayment derived from the event's fields can sit one scaled
+        // unit below what the contract burned.
+        let actual_repay_amount = match op.operation_type {
+            OperationType::GhoRepay | OperationType::GhoLiquidation => {
+                pool_event.map(extract_pool_amount_word0)
+            }
+            _ => None,
         };
         let position_id =
             self.resolve_position_id(ScaledTokenPosition::Debt, ev.user_address, asset.id)?;
