@@ -1,10 +1,10 @@
 # Executor migration manifest: Ape (`tests/executor/`) → Foundry (`tests/foundry_executor/`)
 
-Checklist manifest for ergo epic N24TXM. Published by **636OFE**; every later port
+Checklist manifest for the Ape → Foundry executor migration. Every later port
 task updates its rows (Status column) instead of re-deriving scope. This is a
-living checklist, not a retirement tripwire.
+living checklist.
 
-## Baseline evidence (frozen by 636OFE, 2026-11-17)
+## Baseline evidence (frozen 2026-11-17)
 
 Tree at capture: `HEAD` = `adc5501d4cbf9641e65a1ebe8f4a131edae50fe5` (the required
 baseline is `HEAD`, so ancestry holds trivially). Baseline logs are retained under
@@ -47,8 +47,8 @@ table above.
 
 ## Count reconciliation
 
-Task bodies N24TXM/636OFE cite "45 modules"; the tree at baseline has **47**
-`test_*.py` modules, while N24TXM's "371 Python test functions" matches exactly.
+The migration's charter cited "45 modules"; the tree at baseline has **47**
+`test_*.py` modules, while its "371 Python test functions" count matches exactly.
 All 47 modules are assigned below — coverage is a superset of the stale count, so no
 module is unassigned.
 

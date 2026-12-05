@@ -19,7 +19,7 @@
 //! and reduces its positioned delta; [`ChunkContext::resolve_operation_identity`]
 //! then reads the overlay those projections left behind.
 //!
-//! Surface table: `tests/fixtures/cassettes/wave4/UPGRADE-MAP.md` §(A)
+//! Surface table: `tests/fixtures/cassettes/aave_upgrade_spans/UPGRADE-MAP.md` §(A)
 //! row 3 (the memo key MUST include the block lane), row 7 (stage 1 of
 //! `begin_dispatch` re-resolves the GHO vToken revision per
 //! transaction — a chunk-start snapshot is the mutated-replay shape),

@@ -46,7 +46,7 @@
 //!   jog — a jog-scale lottery on a minority of paths — and the solve
 //!   evaluates the anchor once and stops.
 
-// The module is `pub(crate)` since the W2 demotion, so
+// The module is `pub(crate)` since the door cut demoted it, so
 // `clippy::must_use_candidate` (a public-API pedantic lint) no longer applies
 // here; the door cut retired the former module-level expectation.
 

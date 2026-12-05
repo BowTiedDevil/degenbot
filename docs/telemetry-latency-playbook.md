@@ -40,7 +40,7 @@ span start
   └─ span end                                     total_us}
 ```
 
-Span children of `degenbot.arb.solve` (phase spans, MQUKB6-T2 pattern):
+Span children of `degenbot.arb.solve` (phase spans):
 `degenbot.arb.fanout`, `degenbot.arb.resolve`, `degenbot.arb.stage`,
 `degenbot.arb.lpt`, `degenbot.arb.merge`. Time between two adjacent child
 spans is a regression signal — on trace `f701ccd3` (block 25906841,
@@ -66,8 +66,7 @@ the block span it published under) is captured once at the publish, stamped on
 the `ResultBatch`, and travels through `BatchWork` / `FanOutInputs` into
 `telemetry::simulate_dispatch_span`, so ONE Jaeger trace carries
 `degenbot.epoch.run → arb.solve → simulate.dispatch → bundle.*` (the per-epoch
-`degenbot.epoch.run` root succeeded the retired `pump.block` waterfall,
-BF43PM).
+`degenbot.epoch.run` root succeeded the retired `pump.block` waterfall).
 
 There is no lookup and no clock-keyed fallback: the lineage names its own
 block, so an N/N+1 interleaving (block N's batch consumed while N+1 is already
@@ -200,7 +199,7 @@ the sum of child solves by a lot, time is going to: header decode, log decode,
 state apply (each has a Prometheus histogram: `degenbot_log_decode`,
 `degenbot_state_apply_seconds`), or the settle wait (`degenbot_block_settle_wait_seconds`;
  the DispatchOwner queue-wait series `degenbot_drain_queue_wait_seconds`/`_depth` are
- RETIRED, SZJUKL — queue age now rides the `degenbot.stage.*` span attrs as `queue.age_us`).
+ RETIRED — queue age now rides the `degenbot.stage.*` span attrs as `queue.age_us`).
 Cross-
 check the matching metric histogram percentiles in Prometheus before adding
 new spans.
@@ -263,7 +262,7 @@ Jaeger spans: `degenbot.epoch.run` (trace ROOT per block epoch, attrs
 `epoch.block`/`epoch.seq`), `degenbot.stage.{streaming,quiesced,publish,finalize,rewind}`
 (one span per ADR-041 stage transition; `streaming`/`rewind` hold open, the rest are point
 spans), `degenbot.arb.solve` (child, per solve cycle), `degenbot.path.register`
-(registration worker). RETIRED (BF43PM/AJIOCU, epic MROOY7):
+(registration worker). RETIRED:
 `degenbot.pump.block` / `pump.log_wait` / `pump.apply_stream`. Lifecycle tier (once per run / per log, named via
 `#[tracing::instrument(name = ...)]` — the pre-convention tier kept on bare
 function names before the 2026-09-04 rename):
@@ -280,7 +279,7 @@ block-to-solve leg — header accept → the settle/drain solve completing; the
 one `scripts/soak_percentiles.py` reads), `degenbot_stage_streaming_age_seconds`,
 `degenbot_epoch_stale_drops_total`, `degenbot_stage_publish_cycle_seconds` /
 `degenbot_stage_rewind_total` / `_duration_seconds` (the DispatchOwner
-`degenbot_drain_queue_wait_seconds` / `_depth` families are RETIRED, SZJUKL),
+`degenbot_drain_queue_wait_seconds` / `_depth` families are RETIRED),
 `degenbot_log_decode_seconds`, `degenbot_state_apply_seconds`,
 `degenbot_state_head_lag_blocks`,
 `degenbot_candidates_found_total{arm}` (`fanout` = the dispatch batch arms,

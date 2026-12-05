@@ -651,7 +651,7 @@ Recorded here as future choices, not open deviations:
 - Standalone cosmetic module splits.
 - `eth_call` on the typed `BlockId` builder lane, which rewrites the recorded
   pinned corpus and is its own change.
-- Migrating the wave-3/4/5 per-scenario expectations into the replay-surface
+- Migrating the adversarial/upgrade-span/config-span per-scenario expectations into the replay-surface
   authority: no duplicated consumer exists yet, and a broader fixture-framework
   rewrite is out of scope.
 - Exact-read evidence for the unresolved simulation ingress sources: the Python

@@ -1,6 +1,6 @@
 //! The evm2 per-block shared-EVM handle — the twin of the retired revm-side
-//! `sim::evm::simulator::BlockSimHandle` (ADR-089 phase 4/5: the hard-swap
-//! wiring, not a genericization layer; the revm handle retires at cutover).
+//! `sim::evm::simulator::BlockSimHandle` (ADR-089: the hard-swap wiring, not a
+//! genericization layer; the revm handle retires at cutover).
 //!
 //! Same build inputs, same stack shape, same verbs: the layered DB
 //! (`AlloyAsyncDb` → `BlockingAsyncDb` → `BotStateDb` → `WarmCodeCache` →

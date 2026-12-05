@@ -1,6 +1,6 @@
 //! The pool-state capability: per-family value structs and storage slots, the
 //! tick map/bitmap machinery, spec-bound validators, the reorg-journal data,
-//! and the shared family-capability declarations (ADR-084 W5b).
+//! and the shared family-capability declarations (ADR-084).
 
 pub mod aerodrome_v2_state;
 

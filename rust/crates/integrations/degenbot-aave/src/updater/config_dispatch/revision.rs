@@ -10,7 +10,7 @@
 //! gate). `ProxyCreated` → match the right-padded ASCII proxy id and RPC the
 //! revision on the implementation through the caller's memo.
 //!
-//! Surface table: `tests/fixtures/cassettes/wave4/UPGRADE-MAP.md` §(A)
+//! Surface table: `tests/fixtures/cassettes/aave_upgrade_spans/UPGRADE-MAP.md` §(A)
 //! row 4 (resolution order and the deprecation gate), row 5 (revision-only
 //! contract update), and row 11 ([`match_proxy_id`] serves BOTH the chunk
 //! dispatch (through [`ChunkContext::resolve_proxy_created`]) and the

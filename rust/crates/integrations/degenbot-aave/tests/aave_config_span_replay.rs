@@ -1,4 +1,4 @@
-//! The wave-5 config-dispatch span replay gate: the three spans the recorder
+//! The Aave config-dispatch span replay gate: the three spans the recorder
 //! captured (`generate_aave_config_windows`, a `degenbot-fixture-tools` `[[bin]]` under
 //! the `sql-ledger` lane) replay through the REAL `run_aave_sync`
 //! forward driver over the committed cassette BYTES and must reproduce BOTH
@@ -104,26 +104,29 @@ fn home() -> String {
 }
 
 fn cassette_path(name: &str) -> String {
-    format!("{}tests/fixtures/cassettes/wave5/{name}.json", home())
+    format!(
+        "{}tests/fixtures/cassettes/aave_config_spans/{name}.json",
+        home()
+    )
 }
 
 fn seed_path(name: &str) -> String {
     format!(
-        "{}tests/fixtures/sql_goldens/wave5/{name}.seed.json",
+        "{}tests/fixtures/sql_goldens/aave_config_spans/{name}.seed.json",
         home()
     )
 }
 
 fn ledger_golden_path(name: &str) -> String {
     format!(
-        "{}tests/fixtures/sql_goldens/wave5/{name}.statement-ledger.json",
+        "{}tests/fixtures/sql_goldens/aave_config_spans/{name}.statement-ledger.json",
         home()
     )
 }
 
 fn dump_golden_path(name: &str) -> String {
     format!(
-        "{}tests/fixtures/sql_goldens/wave5/{name}.db-dump.json",
+        "{}tests/fixtures/sql_goldens/aave_config_spans/{name}.db-dump.json",
         home()
     )
 }
@@ -511,7 +514,7 @@ fn load_cassette(name: &str) -> Cassette {
 
 #[test]
 #[expect(clippy::too_many_lines)]
-fn wave5_config_spans_replay_to_the_committed_goldens() {
+fn aave_config_spans_replay_to_the_committed_goldens() {
     // ── the committed surfaces (pinned before any replay) ───────────────
     for expect in SPANS {
         let bytes = degenbot_rpc::cassette::read_artifact(cassette_path(expect.name)).unwrap();

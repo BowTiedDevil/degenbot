@@ -1,4 +1,4 @@
-//! The wave-4 upgrade-span replay gate: every window the recorder captured
+//! The Aave upgrade-span replay gate: every window the recorder captured
 //! (`generate_aave_upgrade_windows`, a `degenbot-fixture-tools` `[[bin]]` under the
 //! `sql-ledger` lane) replays through the REAL `run_aave_sync`
 //! forward driver over the committed cassette BYTES and must reproduce BOTH
@@ -101,26 +101,29 @@ fn home() -> String {
 }
 
 fn cassette_path(name: &str) -> String {
-    format!("{}tests/fixtures/cassettes/wave4/{name}.json", home())
+    format!(
+        "{}tests/fixtures/cassettes/aave_upgrade_spans/{name}.json",
+        home()
+    )
 }
 
 fn seed_path(name: &str) -> String {
     format!(
-        "{}tests/fixtures/sql_goldens/wave4/{name}.seed.json",
+        "{}tests/fixtures/sql_goldens/aave_upgrade_spans/{name}.seed.json",
         home()
     )
 }
 
 fn ledger_golden_path(name: &str) -> String {
     format!(
-        "{}tests/fixtures/sql_goldens/wave4/{name}.statement-ledger.json",
+        "{}tests/fixtures/sql_goldens/aave_upgrade_spans/{name}.statement-ledger.json",
         home()
     )
 }
 
 fn dump_golden_path(name: &str) -> String {
     format!(
-        "{}tests/fixtures/sql_goldens/wave4/{name}.db-dump.json",
+        "{}tests/fixtures/sql_goldens/aave_upgrade_spans/{name}.db-dump.json",
         home()
     )
 }
@@ -548,10 +551,10 @@ fn mutate_one_eth_call(cassette: &mut Cassette, key_marker: &str, new_word: u64)
     mutated
 }
 
-/// live-invariant gate (ADR-087 D2): watches the committed wave-4 cassette surfaces against live updater output; not tripwire precedent.
+/// live-invariant gate (ADR-087 D2): watches the committed upgrade-span cassette surfaces against live updater output; not tripwire precedent.
 #[test]
 #[expect(clippy::too_many_lines)]
-fn wave4_upgrade_span_replays_to_the_committed_goldens() {
+fn aave_upgrade_spans_replay_to_the_committed_goldens() {
     // ── the committed surfaces (pinned before any replay) ────────────────
     for expect in WINDOWS {
         let bytes = degenbot_rpc::cassette::read_artifact(cassette_path(expect.name)).unwrap();

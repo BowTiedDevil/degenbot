@@ -1,4 +1,4 @@
-//! The profit-envelope gate door (ADR-084 W2).
+//! The profit-envelope gate door (ADR-084).
 //!
 //! The boundary types and entry points of the gate, hoisted from the former
 //! `solve::profit_envelope` path so callers name

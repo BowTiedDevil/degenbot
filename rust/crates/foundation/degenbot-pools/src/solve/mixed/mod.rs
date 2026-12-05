@@ -643,7 +643,7 @@ pub use crate::families::balancer_stable::solve::BalancerStableHopState;
 pub use crate::families::balancer_weighted::solve::BalancerWeightedHopState;
 pub use crate::families::curve_stableswap::solve::CurveStableswapHopState;
 pub use crate::families::solidly::solve::SolidlyHopState;
-// The solve entry re-exports live at the `solve` root door (ADR-084 W2).
+// The solve entry re-exports live at the `solve` root door (ADR-084).
 
 #[cfg(test)]
 mod taxonomy_tests {

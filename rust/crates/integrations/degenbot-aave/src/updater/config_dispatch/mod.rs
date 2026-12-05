@@ -23,7 +23,7 @@
 //! configuration stage projects the effect onto the chunk substrate's read
 //! position in logIndex order, so a later event's resolution sees an earlier
 //! event's effect — surface-table row 6
-//! (`tests/fixtures/cassettes/wave4/UPGRADE-MAP.md` §(A)). The dispatch takes no
+//! (`tests/fixtures/cassettes/aave_upgrade_spans/UPGRADE-MAP.md` §(A)). The dispatch takes no
 //! `Connection`: the chunk's one writer persists the delta stream at the write
 //! stage, and the VIEW advance is the sequencer's — configuration and operation
 //! deltas advance the projection in canonical event order

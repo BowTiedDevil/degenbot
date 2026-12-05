@@ -1,4 +1,4 @@
-# hotpath profiling on Prometheus/Grafana (epic 5GXLG5)
+# hotpath profiling on Prometheus/Grafana
 
 [hotpath-rs](https://hotpath.rs) profiles the block-pump -> solve path (the
 `#[hotpath::measure]` sites across `block_pump`, `SolveCoordinator`,
@@ -152,7 +152,7 @@ those goes unfulfilled in this lane — put that probe at the call site with
 
 - **Process & runtime** — `hotpath_build_info`, `hotpath_uptime_seconds`,
   `hotpath_rss_bytes`, `hotpath_threads`, `hotpath_thread_cpu_percent{,_max}`.
-- **Tokio runtime** (ergo 2N6UKZ: `tokio_runtime!` in the pump loop +
+- **Tokio runtime** (`tokio_runtime!` in the pump loop +
   `RUSTFLAGS=--cfg tokio_unstable` on hotpath builds) — alive tasks / workers /
   global queue depth always; steals / worker-local queue / polls export when
   nonzero; the blocking pool exports once spawn_blocking work exists.

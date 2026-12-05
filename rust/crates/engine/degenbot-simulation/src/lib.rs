@@ -57,7 +57,7 @@ pub mod harness;
 /// investigation harness. See [`oracle`] for the API.
 pub mod oracle;
 
-/// The wave-2 golden-capture generator seam (the wave-2 capture program, ADR-068 approach
+/// The golden-capture generator seam (the capture program, ADR-068 approach
 /// C): a node-free JSON-RPC chain over the fixture EVM whose served answers
 /// are real frame-execution products, wrapped by the recorder's canonical
 /// writer to manufacture cassettes without a node. See [`capture`] for the

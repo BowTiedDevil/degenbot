@@ -1,7 +1,7 @@
-# ADR-084 W5 (phase 1, W5b) — the degenbot-pools root surface after the
-# namespacing execution. The 34 former root modules (33 pre-W2 + `affected`)
-# moved under the four capability modules recorded in the phase-0 snapshot;
-# this file now pins the EXECUTED state.
+# ADR-084 — the degenbot-pools root surface after the namespacing execution.
+# The 34 former root modules (33 of them pre-namespacing, plus `affected`)
+# moved under the four capability modules in the pre-move snapshot; this file
+# pins the executed state.
 #
 # The pin is review-required: `architecture_gates.rs::pools_root_surface_is_pinned`
 # fails when a module is added, removed, or re-homed without a review of this

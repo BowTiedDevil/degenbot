@@ -135,40 +135,30 @@ the two-tunnel switch has no equivalent knob. Setting it warns at boot.
 
 ## Implementation status
 
-The standard is being migrated in five phases (ergo epic `RAYW7I`). Until a
-phase lands, its knob is not yet live; the tables above describe the target
-contract and this section tracks the gap.
+The standard is live; the tables above describe the shipped contract.
 
-- **Phase 1** (docs + ADR) — landed.
-- **Phase 2** — telemetry facade + closed domain targets landed.
-- **Phase 3** — landed. Every verbosity key in ADR-043 §5 is retired; the
-  probes are unconditional DEBUG (or TRACE for the forensic dumps) events on
-  their domain, and the per-entity INFO firehose is demoted. Two keys were
-  reclassified from the §5 retire table into the behavior-flag list:
-  `state_lock.trace` and `state_lock.diag` gate diagnostic *collection* cost,
-  not log emission, so they keep their boolean config (the ADR table is
-  corrected accordingly).
-- **Phase 4** — landed: `telemetry.log_level` (closed enum, defaults to the
-  wiring default) and `telemetry.diag` (validated map, ships empty) resolve
-  both record-layer filters through `degenbot_core::telemetry::resolve_filters`;
-  an explicit `RUST_LOG` is a branch that wins verbatim on every sink (the
-  config knobs are ignored, with one WARN naming the active source). The
-  console writer is single-owner and bounded with its drop counter;
-  `DEGENBOT_LOG_FMT` is retired (boot-time WARN). `telemetry.forensic`
-  remains the one unimplemented knob of this phase.
-- **Phase 5** — landed: the naming gate (`degenbot-bot/tests/
-  observability_naming.rs` sweeps production sources; spans are
-  `degenbot.<area>.<verb>`, metrics `degenbot.<area>.<noun>` — the block-epoch
-  root span is now `degenbot.epoch.run`), the message sweep (no `[area]` tag in
-  a production message; the console `_AreaFormatter` derives it from the logger
-  name instead), the metric-cardinality gate
-  (`metric_cardinality.rs`: label names are a closed reviewed allowlist and
-  unbounded-looking names fail outright), and the `degenbot.metric_series`
-  self-metric + `DegenbotMetricCardinalityHigh` alert. Tracked successors for
-  the rest: `ZJUEXH` (behavioral volume gate), `RL7X4C` (golden snapshots for
-  boot / one block / one revert) — both landed; every `[area]` message tag is
-  deleted (147 in `src`, plus tests/examples) and the console prefix is derived
-  (`4QYTPH`).
+- `telemetry.log_level` (closed enum, defaults to the wiring default) and
+  `telemetry.diag` (validated map, ships empty) resolve both record-layer
+  filters through `degenbot_core::telemetry::resolve_filters`; an explicit
+  `RUST_LOG` is a branch that wins verbatim on every sink (the config knobs are
+  ignored, with one WARN naming the active source). The console writer is
+  single-owner and bounded with its drop counter. `telemetry.forensic` is the
+  one knob that does not exist yet.
+- Every verbosity key in ADR-043 §5 is retired; the probes are unconditional
+  DEBUG (or TRACE for the forensic dumps) events on their domain, and the
+  per-entity INFO firehose is demoted. Two keys are behavior flags rather than
+  log-level keys: `state_lock.trace` and `state_lock.diag` gate diagnostic
+  *collection* cost, not log emission, so they keep their boolean config (ADR-043
+  §5 records them that way).
+- The naming gate (`degenbot-bot/tests/observability_naming.rs` sweeps
+  production sources; spans are `degenbot.<area>.<verb>`, metrics
+  `degenbot.<area>.<noun>` — the block-epoch root span is
+  `degenbot.epoch.run`), the message rule (no `[area]` tag in a production
+  message; the console `_AreaFormatter` derives it from the logger name
+  instead), and the metric-cardinality gate (`metric_cardinality.rs`: label
+  names are a closed reviewed allowlist and unbounded-looking names fail
+  outright) hold that contract, with the `degenbot.metric_series` self-metric
+  and the `DegenbotMetricCardinalityHigh` alert watching it.
 
 ## See also
 

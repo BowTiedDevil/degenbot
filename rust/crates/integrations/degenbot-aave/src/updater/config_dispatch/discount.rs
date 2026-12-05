@@ -16,7 +16,7 @@
 //! chunk-start revision snapshot produces exactly the mutated replay's RPC
 //! shape).
 //!
-//! Surface table: `tests/fixtures/cassettes/wave4/UPGRADE-MAP.md` §(A)
+//! Surface table: `tests/fixtures/cassettes/aave_upgrade_spans/UPGRADE-MAP.md` §(A)
 //! row 7 (consumer side of the per-tx revision re-resolve) + §(C) + the
 //! deprecation negative probe.
 

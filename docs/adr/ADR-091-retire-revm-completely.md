@@ -1,6 +1,6 @@
 # ADR-091: Retire revm completely — evm2 as the sole EVM dependency
 
-**Status:** implemented (R0–R5 landed). revm is removed from every manifest and the lockfile; the Tier-3 suites, the oracle/harness/capture labs, and the wave-2/wave-3 cassette generators run on evm2 with zero divergence (the cassettes regenerate byte-identical).
+**Status:** implemented (R0–R5 landed). revm is removed from every manifest and the lockfile; the Tier-3 suites, the oracle/harness/capture labs, and the EVM-oracle/adversarial cassette generators run on evm2 with zero divergence (the cassettes regenerate byte-identical).
 
 ## Context
 

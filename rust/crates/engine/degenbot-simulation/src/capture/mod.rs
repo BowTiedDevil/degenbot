@@ -1,4 +1,4 @@
-//! The wave-2 golden-capture generator seam (ADR-068 approach C):
+//! The golden-capture generator seam (ADR-068 approach C):
 //! a **node-free JSON-RPC chain** backed by the contract-agnostic fixture
 //! EVM ([`crate::oracle`]).
 //!
@@ -1161,7 +1161,7 @@ fn push_word(buf: &mut Vec<u8>, value: u64) {
     buf.extend_from_slice(&value.to_be_bytes());
 }
 
-// ── V3CaptureHarness frame vocabulary (the wave-2 generator's calls) ──
+// ── V3CaptureHarness frame vocabulary (the generator's calls) ──
 
 /// Load the committed `V3CaptureHarness` creation bytecode (the real
 /// UniswapV3Pool deployer/callback harness, artifact + manifest drift-gated
@@ -1286,7 +1286,7 @@ pub fn encode_capture_swap(
 /// stack convention (μs[0] = offset on top, topics deepest).
 ///
 /// Topic order is as-produced: the emitter serves its topics in the order
-/// the wave-2 corpus was recorded with, and the committed pin test
+/// the oracle corpus was recorded with, and the committed pin test
 /// `log_emitter_initcode_is_exact_stack_order` locks that order. Consumers
 /// must treat recorded emitter topics as as-produced — a future order
 /// change is a corpus regen decision, not a silent fix.

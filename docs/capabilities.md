@@ -15,7 +15,7 @@ implementor · **(v)** console operator (`degenbot`).
 
 | Capability | Rust home | Python name | Door items | C5 consumer · probe | Must not pull |
 | --- | --- | --- | --- | --- | --- |
-| **Configuration** | `degenbot_config` | `degenbot.config` | crate root (`Config`) | (i) typed config load in `examples/settlement_bot`; consumer probe (v) `degenbot config show --resolved` (W8) | no tokio, no alloy, no pyo3 |
+| **Configuration** | `degenbot_config` | `degenbot.config` | crate root (`Config`) | (i) typed config load in `examples/settlement_bot`; consumer probe (v) `degenbot config show --resolved` | no tokio, no alloy, no pyo3 |
 | **Engine session & workers** | `degenbot_workers` | Rust-only | crate root (`WorkerRole`, `FleetBudget`, telemetry) | (i) pure-Rust consumer in `examples/settlement_bot` | no pyo3; no C-build dep |
 | **Core runtime & telemetry** | `degenbot_core` | Rust-only | `runtime`, `telemetry`, `block_notification`, `retry` | (i) pure-Rust consumer in `examples/settlement_bot` | no pyo3; no C-build dep |
 | **Pool builder & registration lifecycle** | `degenbot_bot::bot_core` | Rust-only | `build_v2`, `build_v3`, `build_v4`, `ConstructionVerdict`, `PoolBuilderError`, `degenbot_pools::sim::registration_refusal::SpecRefusal` | (i) `run_registration_lifecycle` used by the pure-Rust driver | no pyo3 in `pools`; the builder owns no family match arms (ADR-078) |
@@ -23,7 +23,7 @@ implementor · **(v)** console operator (`degenbot`).
 | **Registration verify lifecycle** | `degenbot_bot::bot_core` | Rust-only | `VerifyLifecycle`, `build_verify_provider`, `run_verify_lifecycle`, `run_registration_lifecycle`, `RefusalKind` | (i) registration admission runs the lifecycle per pool (`arb_engine/crawl/admission.rs`) | no pump pose, no `EngineDriver`; no per-family verify verb matrix (ADR-022); the at-most-once claim table and the verified-pool projection are the lifecycle's internals — `VerifyLifecycle::live_claim_count` is the claim witness and `RegistrationLedgerHandle::pool_verified` / `verified_pool_count` read the completed fact |
 | **Registration admission** | `degenbot_bot::bot_core` + `degenbot_bot::arb_engine::crawl` | Rust-only | `RegistrationAdmission`, `RegistrationLedgerHandle`, `Settlement`, `PoolStanding`, `PoolStandingConflict`, `PathStanding`, `PathDenial`, `PathStandingConflict`, `PathAdmission`, `CrawlPathPolicy`, `BuildFlights` | (i) the crawl adapter submits candidates to the one implementation (`arb_engine/crawl/unit.rs`) and `examples/settlement_bot` calls it directly (`live.rs`); both answer the same receipt and the same report for the same candidate sequence | no EngineDriver back-reference from the crawl (ADR-093 D4); no hand-wired admission twin; the standings store is private to the ledger and only fact-named operations write it (ADR-113) |
 | **Pool state & swap simulation** | `degenbot_pools::families` | Rust-only | `sim::registry::PoolEntry`, `simulate_swap`, family read modules (ADR-073) | (ii) pools-path solve probe: `just check-consumer-probes` (`solve_path_probe` example) | no tokio, no registry/db, no pyo3; no C-build dep outside `capture-fixtures` |
-| **Multi-hop solve** | `degenbot_pools::solve` | Rust-only | `solve_path_with_min_profit`, `SolveOutcome`, `GateDeps`, `WalkMemo` (the W2 door, watched by the facade crate's door table) | (ii) pools-path solve probe: `just check-consumer-probes`; production caller `bot` `solve_cycle` | no pyo3, no db, no async runtime; fixture I/O gated behind `capture-fixtures` |
+| **Multi-hop solve** | `degenbot_pools::solve` | Rust-only | `solve_path_with_min_profit`, `SolveOutcome`, `GateDeps`, `WalkMemo` (the solve door, watched by the facade crate's door table) | (ii) pools-path solve probe: `just check-consumer-probes`; production caller `bot` `solve_cycle` | no pyo3, no db, no async runtime; fixture I/O gated behind `capture-fixtures` |
 | **CL walk memo & telemetry** | `degenbot_pools::solve::concentrated_liquidity` | Rust-only | `WalkMemo`, `WalkTelemetry`, `PreparedConcentratedLiquidityHop` | production: `bot` lane walk + telemetry | no I/O; telemetry shapes pinned by the pipeline census (ADR-083) |
 | **Path search** | `degenbot_pathfinding` | Rust-only | crate root | production: `bot` path registry | no tokio, no db, no pyo3 |
 | **Dense-index primitives** | `degenbot_primitives` | Rust-only | `Interner`, `FrozenInterner` | (i) pure-Rust consumer: registry-side tables indexed by interned ids | no alloy, no tokio, no pyo3 |
@@ -38,14 +38,14 @@ implementor · **(v)** console operator (`degenbot`).
 | **Submission** | `degenbot_submission` | `degenbot._ffi.submission` | crate root | production: engine submit stage | no pyo3 |
 | **Transaction simulation** | `degenbot_simulation` | `degenbot._ffi.simulation` | crate root | production: sim gate | no pyo3 |
 | **Log decoding** | `degenbot_decoders` | Rust-only | crate root | production: ingestion + updaters | no db, no async runtime |
-| **Log ingestion plane** | `degenbot_ingestion` | Rust-only | crate root | production: `substrate`/`bot` consumers | foundation-resident (W4): nothing above the engine depends down |
+| **Log ingestion plane** | `degenbot_ingestion` | Rust-only | crate root | production: `substrate`/`bot` consumers | foundation-resident: nothing above the engine depends down |
 | **RPC transport** | `degenbot_rpc` | Rust-only | crate root | production: every chain-facing consumer | no pyo3; no C-build dep outside `capture-fixtures` |
 | **ERC-20 metadata & account reads** | `degenbot_rpc::erc20` | Rust-only | `MetadataShape`, `FieldMask`, `TokenMetadata`, `read`, `read_batch`, `decode_string_return`, `balance_of`, `balance_of_batch`, `allowance`, `total_supply`, `AccountReadError` | (i) standalone token-metadata resolution (`build_erc20_metadata`), parity-pinned against the Python consumer in `rust/crates/facade/degenbot/tests/parity_erc20.rs` + `tests/standalone_parity/test_erc20_dual_driver.py`; account reads serve the Curve data provider, Aave's stkAAVE refresh, and the `Bot.fetch_token_*` session read-through | no pyo3; no consumer policy (UNKNOWN sentinels, DB write-back, nullable columns, zero-intolerance, provider absence) inside the read |
 | **Native token identity & chain facts** | `degenbot_core::chain_facts` + `degenbot_substrate::session_registry` | `degenbot._ffi.NativeToken` (`degenbot.NativeToken`) | `NativeTokenFacts`, `native_facts`, `UnknownChainFacts`, `TokenIdentity` | (i) a pure-Rust consumer names the native asset without a protocol address; session identity treats it as one chain-scoped token | no operator config and no species manifest (ADR-065/ADR-097 D2); no sentinel address in any generic input; no pyo3 in the cores |
 | **Persistence** | `degenbot_db` | `degenbot._ffi.db` | crate root | production: updaters; Aave update in pure Rust | no pyo3 |
 | **Run artifacts** | `degenbot_runs` | Rust-only | crate root | production: session logging | std-only |
 | **Aave updater** | `degenbot_aave` | `degenbot.aave` | `run_aave_sync` over a `degenbot_db::AaveUpdaterDb` handle + a `ContinuousSyncSpec`; `ContinuousSyncRunner` over the same spec (the reusable full-lifecycle continuous run: startup classification, catch-up handoff, branch proof and recovery, bounded observation rounds, reap watermark, one terminal epilogue), with `ObservationSource` and `PollPolicy` as its observation/fault seam and wall-clock policy | (i) a `cargo add degenbot` consumer opens `degenbot::db::AaveUpdaterDb` and runs `run_aave_sync` over a `ContinuousSyncSpec`, updating with no Python; the console's `aave sync` drives one foreground continuous run through `ContinuousSyncRunner`, and the on-demand concurrent soak plus the continuous-evidence lane's canonical reference pass drive the SAME runner over their own adapters | no pyo3; the handle owns the write connection, the writer locks it internally |
-| **Standalone pool updater** | `degenbot_pool_updater` | Rust-only | `run_pool_sync` over a `degenbot_db::PoolUpdaterDb` handle + a `PoolSyncSpec` (the update/sync stopping policies on one engine, ADR-111 D1) | (i) a `cargo add degenbot` consumer opens `degenbot::db::PoolUpdaterDb` and runs `run_pool_sync` over a `PoolSyncSpec`, advancing every active exchange with no Python | foundation-resident (W4); the handle owns the write connection, the writer locks it internally |
+| **Standalone pool updater** | `degenbot_pool_updater` | Rust-only | `run_pool_sync` over a `degenbot_db::PoolUpdaterDb` handle + a `PoolSyncSpec` (the update/sync stopping policies on one engine, ADR-111 D1) | (i) a `cargo add degenbot` consumer opens `degenbot::db::PoolUpdaterDb` and runs `run_pool_sync` over a `PoolSyncSpec`, advancing every active exchange with no Python | foundation-resident; the handle owns the write connection, the writer locks it internally |
 | **Fork management** | `degenbot_fork` | `degenbot._ffi.fork` | crate root | production: fork lanes | no pyo3 |
 | **External command executor** | `degenbot_executor` | `degenbot._ffi.executor` | crate root | production: strategy `CmdExecutorAdapter` | no pyo3 |
 | **Price feeds** | `degenbot_price` | `degenbot._ffi.price` | crate root | production: engine pricing | no pyo3 |
@@ -102,22 +102,21 @@ implementor · **(v)** console operator (`degenbot`).
   `dep:clap`), it reads no environment, and its faults enter through the
   runner's observation and provider adapters — a scripted chain answer or a
   refused acquisition — never through a production writer's round door.
-- **W5 (ADR-084/W5a+W5b):** the `degenbot-pools` root surface is now the four
+- **The pools root surface (ADR-084):** the `degenbot-pools` root is the four
   capability modules - `state` / `families` / `sim` / `solve` - with the
   umbrella-grade re-exports (`TickInfo`, the storage-slot encoders, the seam
   traits) kept at the crate root. The executed mapping is pinned by
   `rust/crates/facade/degenbot/tests/pools_root_surface_census.txt` (the
-  phase-0 34-row record is preserved in the ADR-084 plan). ADR-080's
+  pre-move 34-row record is preserved in ADR-084). ADR-080's
   concentrated-liquidity state module lives at
   `families/concentrated_liquidity/` with `v3_state`/`v4_state` as its
   storage adapters; the shared state verbs live once in
   `state_journal`/`state_seeding`/`state_walk` over the
-  `JournalHost`/`WalkHost` seams (the ADR README's decisions table briefly
-  lagged at ADR-074, which mis-gated W5b on a landed ADR).
+  `JournalHost`/`WalkHost` seams.
 - The door discipline (ADR-084 D2): `pub` items are a curated surface, the
   trees beneath are `pub(crate)` unless a named consumer needs them, and a
   type reachable through a door item's public fields is itself a door item.
-  The solve tree's door lands with W2, and the door table's solve row
+  The solve tree's door is its module boundary, and the door table's solve row
   (`consumer_paths_cross_only_the_door`) judges every external solve-tree
   module reference; the tree carries no census.
 - The dependency charter (ADR-084 D3) is the "must not pull" column turned

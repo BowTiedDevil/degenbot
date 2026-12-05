@@ -1963,7 +1963,7 @@ fn db_snapshot(path: &Path) -> String {
 // ── the reserve-init / source-ordering capture ────────────────────────────
 //
 // `aave_reserve_init_source_19859211` is the live-recorded counterpart to the
-// synthetic wave-3 `w3_aave_price_source_resolution`. Mainnet block 19,859,211
+// synthetic adversarial capture `w3_aave_price_source_resolution`. Mainnet block 19,859,211
 // carries the sUSDe listing transaction: the oracle's `AssetSourceUpdated` for
 // sUSDe lands at logIdx 0x84, the configurator's `ReserveInitialized` for the
 // same asset at logIdx 0x88, in ONE transaction, while the reserve does not

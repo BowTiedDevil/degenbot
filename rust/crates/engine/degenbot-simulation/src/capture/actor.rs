@@ -1,4 +1,4 @@
-//! The scripted actor contracts for the wave-3 aave-side capture scenarios
+//! The scripted actor contracts for the aave-side adversarial capture scenarios
 //! (the aave sibling of the `V3CaptureHarness` precedent): hand-assembled
 //! EVM bytecode deployed onto the [`ScratchDriver`](crate::capture::ScratchDriver)
 //! chain, whose real `LOG` opcodes and real call frames manufacture the
@@ -6,7 +6,7 @@
 //!
 //! # Why hand-assembled bytecode (not a Solidity artifact)
 //!
-//! The wave-2 pool scenarios drive the REAL canonical `UniswapV3Pool` because
+//! The oracle-corpus pool scenarios drive the REAL canonical `UniswapV3Pool` because
 //! the capture must execute real pool bytecode (mint/burn/swap callbacks,
 //! verification getters). The aave-side scenarios' load-bearing surface is
 //! different: the *event grammar* (the exact topics/data shapes the decoders

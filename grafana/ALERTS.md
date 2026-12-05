@@ -1,4 +1,4 @@
-# degenbot alerts (T5, epic RMH23E)
+# degenbot alerts
 
 **Install:** a ready-to-load rules file previously shipped alongside this doc
 (`degenbot-alerts.yml`, since removed — regenerate rules from the Prometheus
@@ -29,12 +29,12 @@ kept advancing - this alert would have fired within 2 minutes.
 ### Drainer stall (solve/dispatch not advancing)
     expr: degenbot_detached_in_flight >= 8
     for: 5m
-SUCCESSOR (MROOY7): the DispatchOwner queue gauge `degenbot_drain_queue_depth`
-is retired (SZJUKL); the detached-solve straggler backlog owns the signal now.
+SUCCESSOR: the DispatchOwner queue gauge `degenbot_drain_queue_depth`
+is retired; the detached-solve straggler backlog owns the signal now.
 Stragglers sit at 0 healthy and are dropped stale under churn; a sustained
 in-flight count at cap 8 means the sidecar merge is wedged.
 
-### State head divergence (freeze signature, ergo 3YA7ZJ)
+### State head divergence (freeze signature)
     expr: abs(degenbot_state_head_lag_blocks) >= 3
     for: 1m
 Pool state and engine clock disagreeing by multiple blocks is the pre-condition
@@ -70,13 +70,13 @@ threshold deliberately or delete the offending label.
     expr: sum(rate(degenbot_simulate_verdicts_total{outcome="error"}[10m]))
       / clamp_min(sum(rate(degenbot_simulate_verdicts_total[10m])), 0.001) > 0.1
 
-### Recorded failures (epic D63GSE)
+### Recorded failures
     expr: sum(rate(degenbot_errors_total[5m])) > 0
 Any failure surfaced through `telemetry::record_exception` increments
 `degenbot_errors_total{kind=...}`. The `kind` label is the CLOSED SET
 (`telemetry::error_kind`: ws_completeness, sim_failure, submit_failure,
 monitor_failure, verify_mismatch, drain_stall, drain_dead — the
-`solver_state_desync` kind retired with the ADR-021 tripwire, MROOY7 2UVG3E) —
+`solver_state_desync` kind retired with the ADR-021 tripwire) —
 triage with e.g.
 `degenbot_errors_total{kind="sim_failure"}`. Full context lives in Jaeger:
 filter traces by tag `error=true` (service `degenbot-bot`); the failed span
@@ -120,7 +120,6 @@ shared instruments.
   fields); the ADR-041 stage spans (`degenbot.stage.streaming` / `quiesced` /
   `publish` / `finalize` / `rewind`) and the solve arm nest under it. The
   `degenbot.pump.block` / `pump.log_wait` / `pump.apply_stream` spans are
-  RETIRED (BF43PM/AJIOCU, epic MROOY7).
 
 
 
@@ -155,7 +154,7 @@ Rule inventory (14 rules, 2 groups; `degenbot-critical` evaluates every
   normalized: every comparison rule ends `or vector(0)` so Grafana reads
   Normal instead of NoData.
 - **DegenbotDrainerStall** (degenbot_detached_in_flight >= 8 for 5m — successor
-  of the retired `drain_queue_depth` gauge, MROOY7).
+  of the retired `drain_queue_depth` gauge).
 - **DegenbotStateHeadDivergence** (abs(state_head_lag) >= 3 for 1m).
 
 ### Warning (degraded but not bleeding money)
@@ -167,7 +166,7 @@ Rule inventory (14 rules, 2 groups; `degenbot-critical` evaluates every
 - **DegenbotDesyncQuarantine** - dedicated quarantine signal, now
   `max_over_time(degenbot_engine_quarantined_pools[30m]) > 0`. The retired
   `degenbot_quarantine_events_total` counter and the `solver_state_desync`
-  errors kind are gone (ADR-021 publish tripwire retired, MROOY7 2UVG3E;
+  errors kind are gone (ADR-021 publish tripwire retired;
   containment moved to the resolve-seam quarantine gate gauge), so a
   containment is still visible as its OWN event, not buried in the any-error
   rate.

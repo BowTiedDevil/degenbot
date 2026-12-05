@@ -1,8 +1,8 @@
-# config-span map: the wave-5 corpora provenance
+# config-span map: the config-span corpora provenance
 
 Chain-derived in this workspace from the always-available archive reth node
 (`http://host.containers.internal:8545/`, chain id 1, `reth/v2.7.0`), read-only.
-The three wave-5 windows and the negative finding below are selected from a
+The three config-span windows and the negative finding below are selected from a
 log scan of the mainnet `PoolAddressesProvider`
 (`0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e`). What follows is the discovery
 output.
@@ -65,7 +65,7 @@ rests on its unit test (the `ChunkContext` seam).
 | 24,247,927 | PoolUpdated, PoolConfiguratorUpdated |
 | 25,199,939 | PoolUpdated, PoolConfiguratorUpdated |
 
-## The three wave-5 windows
+## The three config-span windows
 
 Each window drives the real `run_aave_update` chunk loop over the recording
 transport. The warm-boot substrate is the chain-current reserve set
@@ -105,13 +105,13 @@ scaled-token set, discount config) plus the config-dispatch `eth_call`s:
 
 Recorded by `cargo run --manifest-path rust/Cargo.toml -p degenbot-fixture-tools
 --features sql-ledger --bin generate_aave_config_windows -- --node <uri>`: cassette under
-`tests/fixtures/cassettes/wave5/`, statement-ledger + db-dump + seed manifest
-under `tests/fixtures/sql_goldens/wave5/`. The recorder runs every window
+`tests/fixtures/cassettes/aave_config_spans/`, statement-ledger + db-dump + seed manifest
+under `tests/fixtures/sql_goldens/aave_config_spans/`. The recorder runs every window
 twice and aborts unless both passes are byte-identical. `--check` regenerates
 and exits non-zero on drift; the `degenbot-fixture-tools` binary
 `record_updater_cassette --check <cassette.json.zst>...` (no feature lane; offline)
 re-verifies the canonical bytes through the other writer. The replay gate is
-`rust/crates/integrations/degenbot-aave/tests/wave5_config_span_replay.rs`,
+`rust/crates/integrations/degenbot-aave/tests/aave_config_span_replay.rs`,
 with the `REGENERATE_SQL_GOLDENS=1` arm through the same writer.
 
 ## Not covered

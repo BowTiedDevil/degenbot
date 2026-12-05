@@ -1,4 +1,4 @@
-//! The process-shared JIT runner holder (ADR-089 phase 6): one
+//! The process-shared JIT runner holder (ADR-089): one
 //! `JitBackend` per process, Arc-shared into per-epoch handles, gated by
 //! `simulation.sim_jit`.
 //!

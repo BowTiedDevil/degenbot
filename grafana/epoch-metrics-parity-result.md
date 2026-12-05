@@ -1,4 +1,4 @@
-# T5 final validation result (epoch-stage dashboard metrics, epic 4QTLNG)
+# Epoch-stage dashboard metrics: validation result
 
 ## Metric-name parity (instruments <-> dashboard <-> alerts)
 - Model: unit-aware rendering of all 55 instrument declarations in

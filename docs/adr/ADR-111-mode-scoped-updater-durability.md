@@ -270,7 +270,7 @@ transaction either way); no read holds the connection across an RPC. It has no `
 The fence ordering (multi-scope reconcile, per-exchange cursor compare-and-swap, registry-last),
 the rollback contract, the empty-chunk cursor advance, the run's terminal recording, and every
 result shape are unchanged; the committed SQL statement-ledger goldens, DB-dump goldens, replay
-counters, and wave-2 captures reproduce byte-for-byte, because the reads still ride the ONE
+counters, and the EVM-oracle captures reproduce byte-for-byte, because the reads still ride the ONE
 connection the chunk commits on.
 
 M1.8i moved the standalone Aave verification and the post-run zero-balance cleanup onto the same
@@ -374,7 +374,7 @@ still run, in the same order, by the same `_on_conn` bodies — only the per-ope
 functional surface is unchanged: command outputs, the missing/inactive answers, the
 `CursorResetRequired` activation refusal, the exit-code mapping, and every cassette,
 statement-ledger, DB-dump, delta-stream, registry, and fence byte. The registration and activation
-statements never appear in a recorded ledger path, and the standing wave-2/wave-3 capture drift
+statements never appear in a recorded ledger path, and the standing EVM-oracle/adversarial capture drift
 gates regenerate byte-identically.
 
 WP3 then retired the legacy exchange-configuration doors outright. The delegating

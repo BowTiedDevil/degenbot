@@ -1,4 +1,4 @@
-//! Generate the wave-2 EVM-oracle golden captures (the wave-2 capture program, ADR-068
+//! Generate the EVM-oracle golden captures (the capture program, ADR-068
 //! approach C) — node-free, deterministic, through the recorder's own
 //! artifact writers.
 //!
@@ -32,14 +32,14 @@
 //!     cargo run --locked --manifest-path rust/Cargo.toml \\
 //!         -p degenbot-fixture-tools --features sql-ledger \\
 //!         --bin generate_evm_oracle_captures -- \\
-//!         --check tests/fixtures/cassettes/wave2 tests/fixtures/sql_goldens/wave2
+//!         --check tests/fixtures/cassettes/evm_oracle tests/fixtures/sql_goldens/evm_oracle
 //!
 //! `just check-evm-captures` is this exact invocation as a recipe. The `sql-ledger`
 //! lane feature is REQUIRED (the `[[bin]]` entry's required-features — without the
 //! feature the `degenbot_db::sql_ledger` import fails E0432).
 //!
-//! Default mode (re)writes `tests/fixtures/cassettes/wave2/` +
-//! `tests/fixtures/sql_goldens/wave2/`. `--check` regenerates into a temp
+//! Default mode (re)writes `tests/fixtures/cassettes/evm_oracle/` +
+//! `tests/fixtures/sql_goldens/evm_oracle/`. `--check` regenerates into a temp
 //! home and exits 1 on any byte drift against the committed artifacts.
 //!
 //! The two positional homes the recipe passes are accepted and ignored, exactly as they
@@ -103,7 +103,7 @@ const DEPLOY_GAS: u64 = 16_700_000;
 /// same pinned address for the pool-less scenario (whose creation fetch must
 /// replay against the identical seeded exchange). An independent literal: it
 /// changes only if the harness artifact is rebuilt.
-const WAVE2_FACTORY: &str = "0xbd770416a3345f91e4b34576cb804a576fa48eb1";
+const PINNED_ORACLE_FACTORY: &str = "0xbd770416a3345f91e4b34576cb804a576fa48eb1";
 
 /// `sqrtPriceX96` for tick 0 (independent literal: 2^96).
 const SQRT_RATIO_AT_TICK_0: U256 = U256::from_limbs([
@@ -144,7 +144,7 @@ struct Emitter {
     data: Vec<u8>,
 }
 
-/// A wave-2 scenario.
+/// An oracle-capture scenario.
 struct Scenario {
     name: &'static str,
     /// The pool the harness deploys: (fee, tickSpacing). `None` = no pool
@@ -223,7 +223,7 @@ fn zero_mint_log_emitter(
     }
 }
 
-/// The five wave-2 scenarios (the wave-2 capture program body + the manager's deliverables).
+/// The five oracle scenarios (the capture program's deliverables).
 fn scenarios() -> Vec<Scenario> {
     vec![
         // (a) cross-chunk reorg window over the flip-flip-then-swap motif on a
@@ -419,7 +419,9 @@ fn drive_prologue(
     let mut driver = ScratchDriver::new(CHAIN_ID, DEPLOY_BLOCK, TS_BASE);
     let mut steps: Vec<Step> = Vec::new();
     let mut facts = ChainFacts {
-        harness: WAVE2_FACTORY.parse().expect("pinned factory literal"),
+        harness: PINNED_ORACLE_FACTORY
+            .parse()
+            .expect("pinned factory literal"),
     };
 
     if let Some((fee, spacing)) = scenario.pool {
@@ -801,19 +803,19 @@ fn generate_scenario(
     Ok((cassette_bytes, ledger_json, dump_json))
 }
 
-/// The artifact homes: the recorder corpus layout's per-kind homes with a wave-2
-/// scenario subdirectory.
+/// The artifact homes: the recorder corpus layout's per-kind homes with an
+/// oracle-scenario subdirectory.
 ///
 /// The corpus ROOT is not derived here — `--fixtures-home` or the shared repository-root
 /// resolver names it (`degenbot_fixture_tools::paths`), because `CARGO_MANIFEST_DIR`
 /// relative `..` arithmetic is only correct for one package location and this program
 /// moved (task 03).
 fn cassette_home(home: &Path) -> PathBuf {
-    home.join("cassettes/wave2")
+    home.join("cassettes/evm_oracle")
 }
 
 fn golden_home(home: &Path) -> PathBuf {
-    home.join("sql_goldens/wave2")
+    home.join("sql_goldens/evm_oracle")
 }
 
 /// Generate EVERY scenario and return `(name, cassette_bytes, ledger, dump)`.
@@ -866,7 +868,7 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    println!("wave-2 EVM-oracle capture generator ");
+    println!("EVM-oracle capture generator ");
 
     // ── the determinism gate: generate TWICE, require byte-identical ──
     println!("pass 1 ...");
@@ -928,7 +930,7 @@ fn main() -> std::process::ExitCode {
             drifted += paths::report_drift(&checks);
         }
         if drifted == 0 {
-            println!("--check: all committed wave-2 artifacts byte-identical to regeneration");
+            println!("--check: all committed oracle artifacts byte-identical to regeneration");
             std::process::ExitCode::SUCCESS
         } else {
             eprintln!("--check: {drifted} artifact(s) drifted");

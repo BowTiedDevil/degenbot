@@ -23,7 +23,7 @@
 //! both the standalone Rust path (`cargo add degenbot-pools`) and the
 //! `PyO3` driver shell.
 //!
-//! # The door (ADR-084 D2/W2)
+//! # The door (ADR-084 D2)
 //!
 //! `pub` at this module's root is the curated surface: the mixed-path intake
 //! contract promoted from the former `solve::mixed` tree, the profit-envelope

@@ -5,8 +5,8 @@
 //! has no LP fee for a hook to override: the hook IS the fee, carried as a
 //! `beforeSwap`/`afterSwap` swap delta (every address in this population carries
 //! the amount-modifying flag bits, `hooks & 0xCC != 0`). The search tier cannot
-//! model that, so phase 2's one open decision — the search-time fee policy (F2)
-//! — is a measurement question, and this is the measurement.
+//! model that, so the search-time fee policy (F2) is one open decision — a
+//! measurement question, and this is the measurement.
 //!
 //! # What this rig answers
 //!

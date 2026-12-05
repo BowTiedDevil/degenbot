@@ -135,7 +135,7 @@ soak = [
     "dep:tokio",
 ]
 
-# The wave-2 EVM-oracle and wave-3 aave-side adversarial capture generators used
+# The EVM-oracle and aave-side adversarial capture generators used
 # to live here as `sql-ledger` examples. They are fixture tooling, not consumer
 # starting points, so the fixture-tools migration moved them into
 # `rust/tools/fixture-tools/src/bin/<name>/main.rs` as `[[bin]]` targets of
@@ -143,8 +143,8 @@ soak = [
 # ["sql-ledger"]`, now on the tool package's lane). `just check-evm-captures` /
 # `just check-aave-captures` run those binaries and are unchanged as recipes.
 
-# The two live Aave span recorders (`generate_aave_upgrade_windows` for the wave-4
-# upgrade spans, `generate_aave_config_windows` for the wave-5 config-dispatch spans)
+# The two live Aave span recorders (`generate_aave_upgrade_windows` for the
+# upgrade spans, `generate_aave_config_windows` for the config-dispatch spans)
 # are fixture tooling, not consumer
 # starting points: the fixture-tools migration moved them out of the
 # `sql-ledger` examples into

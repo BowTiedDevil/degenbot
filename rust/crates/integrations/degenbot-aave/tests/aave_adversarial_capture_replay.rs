@@ -1,4 +1,4 @@
-//! The wave-3 generated-capture replay gate: every aave-side capture the
+//! The aave-side adversarial capture replay gate: every capture the
 //! node-free generator manufactured
 //! (`generate_aave_adversarial_captures` — a `degenbot-fixture-tools` binary at
 //! `rust/tools/fixture-tools/src/bin/generate_aave_adversarial_captures/main.rs`
@@ -7,7 +7,7 @@
 //! either way) replays through the REAL `run_aave_sync` forward
 //! driver over the committed cassette BYTES and must reproduce BOTH committed
 //! SQL goldens byte-for-byte — the same drift gate the live-recorded corpus and
-//! the wave-2 captures run under.
+//! the EVM-oracle captures run under.
 //!
 //! The captures are execution products of the scripted actor contracts
 //! (`degenbot_simulation::capture::actor` — real `LOG` opcodes, real call
@@ -83,12 +83,12 @@ use tempfile::TempDir;
 mod common;
 use common::forward::{self, ForwardRun};
 
-/// The committed wave-3 captures (machine-emitted, drift-gated).
+/// The committed adversarial captures (machine-emitted, drift-gated).
 fn cassette_path(name: &str) -> String {
     format!(
         concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../../tests/fixtures/cassettes/wave3/{name}.json"
+            "/../../../../tests/fixtures/cassettes/aave_adversarial/{name}.json"
         ),
         name = name
     )
@@ -98,7 +98,7 @@ fn ledger_golden_path(name: &str) -> String {
     format!(
         concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../../tests/fixtures/sql_goldens/wave3/{name}.statement-ledger.json"
+            "/../../../../tests/fixtures/sql_goldens/aave_adversarial/{name}.statement-ledger.json"
         ),
         name = name
     )
@@ -108,7 +108,7 @@ fn dump_golden_path(name: &str) -> String {
     format!(
         concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../../tests/fixtures/sql_goldens/wave3/{name}.db-dump.json"
+            "/../../../../tests/fixtures/sql_goldens/aave_adversarial/{name}.db-dump.json"
         ),
         name = name
     )
@@ -450,7 +450,7 @@ fn seeded_db(
 
 /// One replay's products: the serving snapshot (the rt gate reads it) and
 /// the KEPT replayed DB path (the end-state pins read it; the temp dir is
-/// `keep()`ed — the wave-2 suite's persistence shape for post-run reads).
+/// `keep()`ed — the EVM-oracle suite's persistence shape for post-run reads).
 struct ReplayRun {
     served: ServedSnapshot,
     db_path: std::path::PathBuf,
@@ -790,7 +790,7 @@ fn expected_eth_calls() -> Vec<(String, Vec<(String, String)>)> {
 /// probes in one ordered pass.
 #[test]
 #[expect(clippy::too_many_lines)]
-fn wave3_generated_captures_replay_to_the_committed_goldens() {
+fn aave_adversarial_captures_replay_to_the_committed_goldens() {
     // ── the committed recorded-RPC shapes (pinned before any replay) ─────
     let expected = expected_eth_calls();
     for (name, calls) in &expected {

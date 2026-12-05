@@ -1802,7 +1802,7 @@ mod tests {
     // Committed corpus: the drift gate runs over the real fixtures.
     // ------------------------------------------------------------------
 
-    /// The seed-key retirement guard (the wave-3 seed-key adjudication): the
+    /// The seed-key retirement guard (the adversarial-corpus seed-key adjudication): the
     /// two legacy aave seed cassettes' `eth_getLogs` ledger keys were
     /// regenerated through the deterministic writer (`entry_key`), so the
     /// replay transport's OR-set semantic-key fallback is no longer
@@ -1847,8 +1847,8 @@ mod tests {
     #[test]
     fn committed_cassette_corpus_is_byte_identical() {
         // The corpus home carries the seed recordings at the top level and
-        // per-generator scenario subdirectories beneath it (the wave-2
-        // EVM-oracle captures live in `wave2/`) — the guard walks the whole
+        // per-generator scenario subdirectories beneath it (the
+        // EVM-oracle captures live in `evm_oracle/`) — the guard walks the whole
         // home so a subdirectory can never hide a drifted cassette.
         fn collect(dir: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir)

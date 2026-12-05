@@ -1,4 +1,4 @@
-//! The durable AOT artifact store (ADR-089 phase 6).
+//! The durable AOT artifact store (ADR-089).
 //!
 //! Upstream's
 //! [`RuntimeArtifactStore`](::evm2_jit::runtime::RuntimeArtifactStore) is

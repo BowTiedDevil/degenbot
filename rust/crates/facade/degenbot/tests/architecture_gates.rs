@@ -2655,7 +2655,7 @@ struct DoorRule {
     scan: fn(&str) -> BTreeSet<String>,
 }
 
-/// The solve door: the curated `degenbot_pools::solve` surface (ADR-084 W2).
+/// The solve door: the curated `degenbot_pools::solve` surface (ADR-084).
 const SOLVE_DOOR: DoorRule = DoorRule {
     door: "degenbot_pools::solve",
     owner: "crates/foundation/degenbot-pools",
@@ -2665,7 +2665,7 @@ const SOLVE_DOOR: DoorRule = DoorRule {
 };
 
 /// The pools root door's four capability modules: `families`, `sim`, `solve`
-/// and `state` (ADR-084 W5).
+/// and `state` (ADR-084).
 const POOLS_DOOR: DoorRule = DoorRule {
     door: "degenbot_pools (families, sim, solve, state)",
     owner: "crates/foundation/degenbot-pools",
@@ -2960,7 +2960,7 @@ fn pools_root_surface_is_pinned() {
     assert_eq!(
         pinned.len(),
         4,
-        "the pools root surface moved off 4 capability modules; review the W5 snapshot"
+        "the pools root surface moved off 4 capability modules; review the root-surface snapshot"
     );
 
     // Live root modules.
@@ -2983,7 +2983,7 @@ fn pools_root_surface_is_pinned() {
     for module in &live {
         assert!(
             pinned.contains_key(module),
-            "pools root module {module:?} is not in the W5a snapshot; review the census"
+            "pools root module {module:?} is not in the root-surface snapshot; review the census"
         );
     }
 

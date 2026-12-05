@@ -187,7 +187,7 @@ members = [
     "crates/integrations/degenbot-fork",
     "crates/integrations/degenbot-price",
     # ADR-084 D4: transport/IO the stack depends on is foundation — ingestion,
-    # runs, and pool-updater moved out of integrations (W4).
+    # runs, and pool-updater are foundation-resident.
     "crates/foundation/degenbot-ingestion",
     "crates/foundation/degenbot-pool-updater",
     "crates/foundation/degenbot-runs",

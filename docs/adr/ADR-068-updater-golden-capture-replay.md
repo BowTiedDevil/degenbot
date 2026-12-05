@@ -64,7 +64,7 @@ through the same seam instead of choosing its own packaging. The package is
 transport, not format: the gate compares the DECODED canonical bytes, so a zstd
 library that frames the same content differently is not drift, and D4's negative
 probes stay red through the package. Recorded receipt and trace payloads are highly
-redundant — the wave-4 capture measured 107 MB canonical, past a git host's
+redundant — the upgrade-span capture measured 107 MB canonical, past a git host's
 per-file limit, 19.0 MB packed.
 
 ## Considered options
@@ -74,19 +74,19 @@ per-file limit, 19.0 MB packed.
   or the verification gate.
 - **Forked-node replay in CI**: rejected for determinism and the anvil `eth_callMany`
   failure (`/skill:node-identity`); retained as the capture-generation environment.
-- **EVM-oracle generation** (ScratchEvm/frame-replay): a strong wave-2 source of
+- **EVM-oracle generation** (ScratchEvm/frame-replay): a strong source of
   adversarial captures and gate negative probes; too large for the first cut.
 - **Differential testing vs the legacy Python updater**: rejected — against the
   two-consumer architecture and the hard-cutover policy.
 
 ## Consequences
 
-- Wave-2 catalog notes (from the generator's own findings): a zero-amount `Mint`
+- EVM-oracle catalog notes (from the generator's own findings): a zero-amount `Mint`
   cannot originate from a real pool (`require(amount > 0)`) — the skipped-write
   branch's capture is manufactured through a real `LOG4`; and negative tick
   spacing is unsound in the real pool (the pool constructor accepts it, only
   the factory validates, and compressed-tick invariants invert on a plain
-  down-swap). Both are recorded in wave-3 task `HGOV5W` with their capture plans.
+  down-swap). Both are recorded in the adversarial-capture corpus with their capture plans.
 
 - The coherence gate becomes testable in CI: a mutated recorded slot must roll the
   chunk back (and leave `last_update_block` unadvanced) in a test, not first in prod.
@@ -96,7 +96,7 @@ per-file limit, 19.0 MB packed.
   before/after from the same workload, and the ledger counter gates keep the N+1
   shapes from returning.
 
-## Close-out: capture-credibility sweep (wave 3 + KLGWR7 follow-up)
+## Close-out: capture-credibility sweep
 
 Two capture formats, deliberately: `degenbot.cassette/v1` wire ledgers for
 the Rust updater replay transports, and the per-block chain-data JSON

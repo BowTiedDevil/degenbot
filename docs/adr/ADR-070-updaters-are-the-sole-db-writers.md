@@ -182,7 +182,7 @@ guards only the swap.
 
   so their offline verification is the compile lane
 
-  (`just check-dev-tools fixture-sql-ledger`) plus the wave-4/wave-5 replay
+  (`just check-dev-tools fixture-sql-ledger`) plus the upgrade-span/config-span replay
 
   suites over the committed cassettes, and a live re-recording is reported as
 

@@ -1,4 +1,4 @@
-//! Record the wave-5 Aave config-dispatch span cassettes against the live
+//! Record the Aave config-dispatch span cassettes against the live
 //! chain, or run the drift gate.
 //!
 //! These spans pin the six formerly-fenced config-dispatch events
@@ -51,7 +51,7 @@
 //!
 //! The `sql-ledger` lane feature is REQUIRED (the `[[bin]]` entry's required-features —
 //! without it the `degenbot_db::sql_ledger` import fails E0432). Default mode (re)writes
-//! `tests/fixtures/cassettes/wave5/` + `tests/fixtures/sql_goldens/wave5/`.
+//! `tests/fixtures/cassettes/aave_config_spans/` + `tests/fixtures/sql_goldens/aave_config_spans/`.
 //!
 //! `--check <cassette_home> <golden_home>` regenerates and exits 1 on drift, writing
 //! nothing. The two positional homes are accepted and ignored exactly as they were before
@@ -149,7 +149,7 @@ struct Window {
     substrate_at: Option<u64>,
 }
 
-/// The three wave-5 config-dispatch windows.
+/// The three config-dispatch windows.
 const WINDOWS: &[Window] = &[
     // The `PoolDataProviderUpdated` shape: the transaction at block 20,398,674
     // rotates the Pool implementation, the configurator implementation, and
@@ -473,7 +473,7 @@ fn main() -> std::process::ExitCode {
         || std::env::var("DEGENBOT_RPC_CHAINID_1").unwrap_or_else(|_| DEFAULT_NODE.to_string()),
         |i| args[i + 1].clone(),
     );
-    println!("wave-5 aave config-dispatch span recorder (node {node_uri})");
+    println!("aave config-dispatch span recorder (node {node_uri})");
 
     println!("pass 1 ...");
     let pass1 = generate_all(&node_uri);
@@ -505,8 +505,8 @@ fn main() -> std::process::ExitCode {
         );
     }
 
-    let cassette_home = home.join("cassettes/wave5");
-    let golden_home = home.join("sql_goldens/wave5");
+    let cassette_home = home.join("cassettes/aave_config_spans");
+    let golden_home = home.join("sql_goldens/aave_config_spans");
     if check {
         let mut drifted = 0usize;
         for a in &pass1 {
@@ -532,7 +532,7 @@ fn main() -> std::process::ExitCode {
             drifted += paths::report_drift(&checks);
         }
         if drifted == 0 {
-            println!("--check: all committed wave-5 artifacts byte-identical");
+            println!("--check: all committed config-span artifacts byte-identical");
             std::process::ExitCode::SUCCESS
         } else {
             eprintln!("--check: {drifted} artifact(s) drifted");

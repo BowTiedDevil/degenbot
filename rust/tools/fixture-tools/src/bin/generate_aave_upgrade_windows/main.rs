@@ -1,4 +1,4 @@
-//! Record the wave-4 Aave upgrade-span cassettes against the live chain, or
+//! Record the Aave upgrade-span cassettes against the live chain, or
 //! run the drift gate.
 //!
 //! Each window drives the REAL multi-chunk forward backfill
@@ -47,7 +47,7 @@
 //!
 //! The `sql-ledger` lane feature is REQUIRED (the `[[bin]]` entry's required-features —
 //! without it the `degenbot_db::sql_ledger` import fails E0432). Default mode (re)writes
-//! `tests/fixtures/cassettes/wave4/` + `tests/fixtures/sql_goldens/wave4/`.
+//! `tests/fixtures/cassettes/aave_upgrade_spans/` + `tests/fixtures/sql_goldens/aave_upgrade_spans/`.
 //!
 //! `--check <cassette_home> <golden_home>` regenerates and exits 1 on drift, writing
 //! nothing. The two positional homes are accepted and ignored exactly as they were before
@@ -140,7 +140,7 @@ struct Window {
     to_block: u64,
 }
 
-/// The six wave-4 windows, in the recording order (cheapest first).
+/// The six upgrade-span windows, in the recording order (cheapest first).
 const WINDOWS: &[Window] = &[
     Window {
         name: "w4_aave_pre_upgrade_control",
@@ -481,7 +481,7 @@ fn main() -> std::process::ExitCode {
         || std::env::var("DEGENBOT_RPC_CHAINID_1").unwrap_or_else(|_| DEFAULT_NODE.to_string()),
         |i| args[i + 1].clone(),
     );
-    println!("wave-4 aave upgrade-span recorder (node {node_uri})");
+    println!("aave upgrade-span recorder (node {node_uri})");
 
     println!("pass 1 ...");
     let pass1 = generate_all(&node_uri);
@@ -513,8 +513,8 @@ fn main() -> std::process::ExitCode {
         );
     }
 
-    let cassette_home = home.join("cassettes/wave4");
-    let golden_home = home.join("sql_goldens/wave4");
+    let cassette_home = home.join("cassettes/aave_upgrade_spans");
+    let golden_home = home.join("sql_goldens/aave_upgrade_spans");
     if check {
         let mut drifted = 0usize;
         for a in &pass1 {
@@ -540,7 +540,7 @@ fn main() -> std::process::ExitCode {
             drifted += paths::report_drift(&checks);
         }
         if drifted == 0 {
-            println!("--check: all committed wave-4 artifacts byte-identical");
+            println!("--check: all committed upgrade-span artifacts byte-identical");
             std::process::ExitCode::SUCCESS
         } else {
             eprintln!("--check: {drifted} artifact(s) drifted");

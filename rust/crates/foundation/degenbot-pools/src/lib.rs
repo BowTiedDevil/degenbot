@@ -64,7 +64,7 @@
 //! `degenbot-bot` and re-exported by the `degenbot` umbrella for standalone
 //! Rust consumers.
 //!
-//! ## Contents (ADR-084 W5: four capability modules at the root)
+//! ## Contents (ADR-084: four capability modules at the root)
 //!
 //! - [`state`] - per-family value structs + storage slots, the tick
 //!   map/bitmap machinery, spec-bound validators, the reorg-journal data, and

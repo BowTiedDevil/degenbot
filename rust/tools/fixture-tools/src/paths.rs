@@ -347,8 +347,8 @@ mod tests {
     fn fixtures_home_without_override_is_the_committed_corpus() {
         let recipe_args = vec![
             "--check".to_string(),
-            "tests/fixtures/cassettes/wave2".to_string(),
-            "tests/fixtures/sql_goldens/wave2".to_string(),
+            "tests/fixtures/cassettes/evm_oracle".to_string(),
+            "tests/fixtures/sql_goldens/evm_oracle".to_string(),
         ];
         let home = fixtures_home_from_args(&recipe_args).expect("committed corpus home");
         assert!(home.ends_with(FIXTURES_HOME), "{}", home.display());

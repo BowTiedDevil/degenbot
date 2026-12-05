@@ -71,7 +71,7 @@ workspace = true
 # recorders drive), `degenbot-pool-updater` (the pool-update recorder and its
 # fetch half), `degenbot-config` (the typed-config node resolution),
 # `degenbot-core` (the shared runtime + `ProviderError`), and
-# `degenbot-simulation` (the wave-2/wave-3 capture seam plus the
+# `degenbot-simulation` (the capture seam plus the
 # `investigation` fixture schema and recapture library the path-fixture
 # recapture reads).
 # `fixture-seed` is the cassette recorder's harness-market capability

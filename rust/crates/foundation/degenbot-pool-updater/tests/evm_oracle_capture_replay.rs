@@ -1,4 +1,4 @@
-//! The wave-2 generated-capture replay gate : every capture the
+//! The EVM-oracle generated-capture replay gate: every capture the
 //! node-free EVM-oracle generator manufactured
 //! (`generate_evm_oracle_captures` — a `degenbot-fixture-tools` binary at
 //! `rust/tools/fixture-tools/src/bin/generate_evm_oracle_captures/main.rs` in
@@ -42,9 +42,9 @@ use tempfile::TempDir;
 /// (it deploys the real pool and announces it through the real `PoolCreated`
 /// event), so the seeded exchange row's factory is this address. A pinned
 /// independent literal: it changes only if the harness artifact is rebuilt.
-const WAVE2_FACTORY: &str = "0xbd770416a3345f91e4b34576cb804a576fa48eb1";
+const PINNED_ORACLE_FACTORY: &str = "0xbd770416a3345f91e4b34576cb804a576fa48eb1";
 
-/// One wave-2 scenario's replay shape (mirrors the generator's chunking).
+/// One oracle scenario's replay shape (mirrors the generator's chunking).
 struct Scenario {
     name: &'static str,
     chunks: &'static [(u64, u64)],
@@ -77,7 +77,7 @@ fn cassette_path(name: &str) -> String {
     format!(
         concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../../tests/fixtures/cassettes/wave2/{name}.json"
+            "/../../../../tests/fixtures/cassettes/evm_oracle/{name}.json"
         ),
         name = name
     )
@@ -87,7 +87,7 @@ fn ledger_golden_path(name: &str) -> String {
     format!(
         concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../../tests/fixtures/sql_goldens/wave2/{name}.statement-ledger.json"
+            "/../../../../tests/fixtures/sql_goldens/evm_oracle/{name}.statement-ledger.json"
         ),
         name = name
     )
@@ -97,7 +97,7 @@ fn dump_golden_path(name: &str) -> String {
     format!(
         concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../../../tests/fixtures/sql_goldens/wave2/{name}.db-dump.json"
+            "/../../../../tests/fixtures/sql_goldens/evm_oracle/{name}.db-dump.json"
         ),
         name = name
     )
@@ -141,7 +141,7 @@ const DUMP_TABLES: &[&str] = &[
 fn seeded_db(dir: &Path, chain_id: i64, file_name: &str) -> std::path::PathBuf {
     let path = dir.join(file_name);
     let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
-    let factory: alloy::primitives::Address = WAVE2_FACTORY.parse().unwrap();
+    let factory: alloy::primitives::Address = PINNED_ORACLE_FACTORY.parse().unwrap();
     let exchange = db
         .upsert_exchange(chain_id, "uniswap_v3", factory, None)
         .unwrap();
@@ -238,7 +238,7 @@ fn row_count(db_path: &Path, table: &str) -> i64 {
 /// slot (only one `LedgerDb` may be armed at a time), so the scenario
 /// replays — and the per-scenario outcome pins — run in sequence here.
 #[test]
-fn wave2_generated_captures_replay_to_the_committed_goldens() {
+fn evm_oracle_captures_replay_to_the_committed_goldens() {
     for scenario in SCENARIOS {
         let kept = replay_and_gate(scenario, 1);
 

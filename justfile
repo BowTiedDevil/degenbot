@@ -1161,8 +1161,8 @@ bench-continuous-evidence *args:
     node="${TEST_ETHEREUM_HISTORY_NODE_URIS:-http://host.containers.internal:8545/}"
     cargo bench --locked --manifest-path rust/Cargo.toml -p degenbot-aave --features measurement --bench continuous_evidence_bench -- --database {{ evidence_db }} --node "$node" "$@"
 
-# The wave-2 EVM-oracle capture generator's gate: regenerate the
-# wave-2 cassettes + SQL goldens into a temp home and exit 1 on any byte
+# The EVM-oracle capture generator's gate: regenerate the
+# pool-update cassettes + SQL goldens into a temp home and exit 1 on any byte
 # drift against the committed artifacts. The generator is a
 # `degenbot-fixture-tools` binary; its `[[bin]]` required-features name the SQL
 # ledger, carried by the tool package's `sql-ledger` lane forward —
@@ -1170,13 +1170,13 @@ bench-continuous-evidence *args:
 # homes are accepted and ignored (the program resolves them from the repository
 # root); pass `--fixtures-home <dir>` to run the same gate against a copy.
 check-evm-captures:
-    cargo run --locked --manifest-path rust/Cargo.toml -p degenbot-fixture-tools --features sql-ledger --bin generate_evm_oracle_captures -- --check tests/fixtures/cassettes/wave2 tests/fixtures/sql_goldens/wave2
+    cargo run --locked --manifest-path rust/Cargo.toml -p degenbot-fixture-tools --features sql-ledger --bin generate_evm_oracle_captures -- --check tests/fixtures/cassettes/evm_oracle tests/fixtures/sql_goldens/evm_oracle
 
-# The wave-3 aave-side adversarial capture generator's gate: the
-# same drift gate as check-evm-captures over the wave-3 fixture homes, run from
+# The aave-side adversarial capture generator's gate: the
+# same drift gate as check-evm-captures over the adversarial fixture homes, run from
 # the same `degenbot-fixture-tools` sql-ledger lane.
 check-aave-captures:
-    cargo run --locked --manifest-path rust/Cargo.toml -p degenbot-fixture-tools --features sql-ledger --bin generate_aave_adversarial_captures -- --check tests/fixtures/cassettes/wave3 tests/fixtures/sql_goldens/wave3
+    cargo run --locked --manifest-path rust/Cargo.toml -p degenbot-fixture-tools --features sql-ledger --bin generate_aave_adversarial_captures -- --check tests/fixtures/cassettes/aave_adversarial tests/fixtures/sql_goldens/aave_adversarial
 
 # Record one Aave updater cassette (the full chunk loop) against a reachable
 # archive node. This wrapper is the ONE recording entry point — it supplies

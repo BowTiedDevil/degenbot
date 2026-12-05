@@ -93,7 +93,7 @@ pub use degenbot_substrate as substrate;
 pub use degenbot_pools as pools;
 
 /// Stateless solver math (Möbius composition, V3/V4 tick solving, the
-/// `QuantAMM` Balancer basket solver) — the solve door (ADR-084 W2).
+/// `QuantAMM` Balancer basket solver) — the solve door (ADR-084).
 pub use degenbot_pools::solve as solvers;
 
 /// Pathfinding graph (`PathGraph`) + edge graph.

@@ -1,12 +1,12 @@
-//! Generate the wave-3 aave-side adversarial golden captures for the aave
+//! Generate the aave-side adversarial golden captures for the aave
 //! updater: node-free, deterministic, through the recorder's own artifact
-//! writers; the replay suite (`wave3_capture_replay`) consumes the committed
+//! writers; the replay suite (`aave_adversarial_capture_replay`) consumes the committed
 //! cassette bytes and SQL goldens.
 //!
 //! Five scenarios on the ScratchEvm/frame-replay seam
 //! ([`ScratchDriver`](degenbot_simulation::capture::ScratchDriver)) with the
 //! scripted actor contracts (`degenbot_simulation::capture::actor` — the aave
-//! sibling of the wave-2 `V3CaptureHarness` precedent). Each drives the REAL
+//! sibling of the `V3CaptureHarness` precedent). Each drives the REAL
 //! forward backfill (`run_aave_sync`, the supported entry point the
 //! console and the `PyO3` seam call) over a recording transport — the flushed
 //! cassette is the recorder's canonical writer's bytes, exactly what a live
@@ -79,7 +79,7 @@
 //! (asserted here; the corpus `--check` + the replay suite re-prove it from
 //! disk). Block hashes are `keccak256(block_number)`, tx hashes
 //! `keccak256(block || tx_index)`; the actor frames' logs ride the same
-//! deterministic coordinate scheme as wave 2.
+//! deterministic coordinate scheme as the oracle corpus.
 //!
 //! # Home
 //!
@@ -97,7 +97,7 @@
 //!     cargo run --locked --manifest-path rust/Cargo.toml \
 //!         -p degenbot-fixture-tools --features sql-ledger \
 //!         --bin generate_aave_adversarial_captures -- \
-//!         --check tests/fixtures/cassettes/wave3 tests/fixtures/sql_goldens/wave3
+//!         --check tests/fixtures/cassettes/aave_adversarial tests/fixtures/sql_goldens/aave_adversarial
 //!
 //! `just check-aave-captures` is this exact invocation as a recipe. The `sql-ledger`
 //! lane feature is REQUIRED (the `[[bin]]` entry's required-features — without the
@@ -158,7 +158,7 @@ use degenbot_simulation::capture::{
 };
 use tempfile::TempDir;
 
-/// The chain every scenario serves (mainnet-shaped; the wave-2 convention).
+/// The chain every scenario serves (mainnet-shaped; the oracle-corpus convention).
 const CHAIN_ID: u64 = 1;
 /// Deterministic block-timestamp base: block `b` serves `TS_BASE + b`.
 const TS_BASE: u64 = 1_700_000_000;
@@ -768,7 +768,7 @@ fn fixture_address(literal: &str) -> Address {
 
 /// The contract rows one scenario's seed states: the roles the fetch plan
 /// filters its log passes by, and the role the reserve arm reads a price source
-/// from. The oracle is the wave-3 fixture literal unless a scenario deploys its
+/// from. The oracle is the adversarial-corpus fixture literal unless a scenario deploys its
 /// own; the pool and configurator are per scenario because a scenario's log
 /// emitter must be an account its code actually runs on.
 #[derive(Clone, Copy)]
@@ -866,7 +866,7 @@ const DUMP_TABLES: &[&str] = &[
     "erc20_tokens",
 ];
 
-// ── the recording run + the SQL golden pass (the wave-2 shape) ───────────
+// ── the recording run + the SQL golden pass (the shared generator shape) ──
 
 /// One scenario's generation products.
 struct ScenarioArtifacts {
@@ -965,7 +965,7 @@ fn golden_pass(
     )
     .expect("the golden replay of the scenario chunk must commit cleanly");
     // The two goldens come from the shared ledger pattern
-    // (`degenbot_fixture_tools::ledger::goldens`), so the wave-3 and wave-2 generators
+    // (`degenbot_fixture_tools::ledger::goldens`), so the adversarial and oracle generators
     // (and every later one) dump the same shape from the same armed session.
     ledger::goldens(&ledger, DUMP_TABLES).expect("the SQL goldens")
 }
@@ -1513,7 +1513,7 @@ fn main() -> std::process::ExitCode {
         }
     };
 
-    println!("wave-3 aave adversarial capture generator ");
+    println!("aave adversarial capture generator ");
 
     println!("pass 1 ...");
     let pass1 = generate_all();
@@ -1556,8 +1556,8 @@ fn main() -> std::process::ExitCode {
         );
     }
 
-    let cassette_home = home.join("cassettes/wave3");
-    let golden_home = home.join("sql_goldens/wave3");
+    let cassette_home = home.join("cassettes/aave_adversarial");
+    let golden_home = home.join("sql_goldens/aave_adversarial");
 
     if check {
         let mut drifted = 0usize;
@@ -1580,7 +1580,7 @@ fn main() -> std::process::ExitCode {
             drifted += paths::report_drift(&checks);
         }
         if drifted == 0 {
-            println!("--check: all committed wave-3 artifacts byte-identical to regeneration");
+            println!("--check: all committed adversarial artifacts byte-identical to regeneration");
             std::process::ExitCode::SUCCESS
         } else {
             eprintln!("--check: {drifted} artifact(s) drifted");

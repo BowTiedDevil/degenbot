@@ -13,7 +13,7 @@
 //! from the Pool at the event block, never trusted from the event fields).
 //! The metadata burst rides the shared `degenbot_rpc::erc20` read.
 //!
-//! Surface table: `tests/fixtures/cassettes/wave4/UPGRADE-MAP.md` §(A)
+//! Surface table: `tests/fixtures/cassettes/aave_upgrade_spans/UPGRADE-MAP.md` §(A)
 //! row 9 (the per-`ReserveInitialized` EIP-1967 pair + the two impl revision
 //! reads, NOT memoized away) — and the row-6 ordering this feeds: the loop
 //! applies each emitted `ReserveInitialized` before a later config event in

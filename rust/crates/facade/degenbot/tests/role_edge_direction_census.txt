@@ -10,6 +10,6 @@
 # allowlisted here. The census can only shrink: every row needs a rationale,
 # and removing a row is the celebrate-able direction.
 #
-# At the W4 landing (ingestion/runs/pool-updater moved to foundation) the
-# allowlist is EMPTY: zero upward edges exist. Add a row only with a rationale
+# With ingestion/runs/pool-updater foundation-resident, the allowlist is
+# EMPTY: zero upward edges exist. Add a row only with a rationale
 # in the same commit that introduces the edge.

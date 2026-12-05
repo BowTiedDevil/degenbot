@@ -374,7 +374,7 @@ fn fast_model_optimal_input(c: &FastShiftedCoeffs) -> Option<U256> {
     not(test),
     expect(
         dead_code,
-        reason = "kernel surface read by the in-crate labs (cfg(test)); unreached in the lib build (ADR-084 W2 demotion)"
+        reason = "kernel surface read by the in-crate labs (cfg(test)); unreached in the lib build (ADR-084 demotion)"
     )
 )]
 fn fast_slope_exceeds_unity_at(c: &FastShiftedCoeffs, x: U256) -> bool {
@@ -406,7 +406,7 @@ fn bigint_from_u256(v: U256) -> BigInt {
     not(test),
     expect(
         dead_code,
-        reason = "kernel surface read by the in-crate labs (cfg(test)); unreached in the lib build (ADR-084 W2 demotion)"
+        reason = "kernel surface read by the in-crate labs (cfg(test)); unreached in the lib build (ADR-084 demotion)"
     )
 )]
 fn bigint_from_u1024_signed(v: I1024) -> BigInt {
@@ -521,7 +521,7 @@ fn big_model_optimal_input(c: &BigShiftedCoeffs) -> Option<U256> {
     not(test),
     expect(
         dead_code,
-        reason = "shifted-piece kernel surface; unreached in the default feature set (ADR-084 W2 demotion)"
+        reason = "shifted-piece kernel surface; unreached in the default feature set (ADR-084 demotion)"
     )
 )]
 pub fn compute_shifted_piece_mobius_coefficients(
@@ -713,7 +713,7 @@ impl ShiftedPieceComposer {
     not(test),
     expect(
         dead_code,
-        reason = "kernel surface read by the in-crate labs (cfg(test)); unreached in the lib build (ADR-084 W2 demotion)"
+        reason = "kernel surface read by the in-crate labs (cfg(test)); unreached in the lib build (ADR-084 demotion)"
     )
 )]
 fn try_compute_fast(hops: &[ShiftedPieceHop]) -> Option<FastShiftedCoeffs> {
@@ -733,7 +733,7 @@ fn try_compute_fast(hops: &[ShiftedPieceHop]) -> Option<FastShiftedCoeffs> {
     not(test),
     expect(
         dead_code,
-        reason = "kernel surface read by the in-crate labs (cfg(test)); unreached in the lib build (ADR-084 W2 demotion)"
+        reason = "kernel surface read by the in-crate labs (cfg(test)); unreached in the lib build (ADR-084 demotion)"
     )
 )]
 fn compute_big(hops: &[ShiftedPieceHop]) -> BigShiftedCoeffs {
@@ -778,7 +778,7 @@ pub fn shifted_piece_model_optimal_input(coeffs: &ShiftedMobiusPieceCoefficients
     not(test),
     expect(
         dead_code,
-        reason = "shifted-piece kernel surface; unreached in the default feature set (ADR-084 W2 demotion)"
+        reason = "shifted-piece kernel surface; unreached in the default feature set (ADR-084 demotion)"
     )
 )]
 pub fn shifted_piece_slope_exceeds_unity_at(

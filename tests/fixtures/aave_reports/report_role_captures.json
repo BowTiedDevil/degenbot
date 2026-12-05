@@ -1,7 +1,7 @@
 {
   "schema": "degenbot.aave.report-role-captures/v1",
   "provenance": {
-    "source": "live reth archive node eth_getTransactionReceipt logs; the rev1/rev5/rev9/rev11 captures the committed wave-3/T0A work recorded",
+    "source": "live reth archive node eth_getTransactionReceipt logs; the rev1/rev5/rev9/rev11 captures the committed adversarial-capture work recorded",
     "note": "One entry per captured report: the contract role that emitted it, the revision the capture reports, the exact block/transaction/log identity, the complete topics and payload, the neutral decoder's report name, and the ownership role the Aave market gives it."
   },
   "market": {
