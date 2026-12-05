@@ -12,8 +12,8 @@ use degenbot_db::sync::{
 };
 use degenbot_db::{
     render_completed_market_manifest, AaveMarketPurgeCount, BackupReport, CompletedMarketManifest,
-    ContinuousEvidence, CursorOrigin, FenceProbe, SchemaState, UpdaterStatus,
-    UpdaterStatusSnapshot,
+    ContinuousEvidence, CursorOrigin, FenceProbe, PoolResetClearOutcome, SchemaState,
+    UpdaterStatus, UpdaterStatusSnapshot,
 };
 
 use crate::error::{CliError, ExitCode};
@@ -43,7 +43,7 @@ impl CommandReport {
                 .iter()
                 .map(|entry| entry.outcome.disposition())
                 .max(),
-            Self::Aave(AaveReport::Synced { outcome, .. }) => Some(outcome.disposition()),
+            Self::Pool(PoolReport::Synced { outcome, .. }) => Some(outcome.disposition()),
             Self::Database(DatabaseReport::Status { snapshot, .. }) => snapshot.disposition(),
             _ => None,
         }
@@ -522,12 +522,37 @@ impl ExchangeReport {
     }
 }
 
+/// The facts `pool reset` renders: what the exchange-lifecycle capability read
+/// back from the reset transaction — the cold-boot substrate it left and the
+/// acknowledgement it wrote for the exchange's run record. They are read, never
+/// assumed, and the command runs no update: the next run cold-boots from the
+/// cursor this states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolReinit {
+    /// The exchange row's `active` flag after the reset.
+    pub exchange_activated: bool,
+    /// The `pool_managers` rows the exchange holds after the reset: the V4 cold
+    /// boot's fetch anchor reads pool ids through them.
+    pub managers_retained: i64,
+    /// The cursor origin the reset left — the bootstrap claim, read back.
+    pub cursor_origin: CursorOrigin,
+    /// The numeric marker the reset left: absent, because a cold boot claims no
+    /// position.
+    pub last_update_block: Option<i64>,
+    /// What the same transaction did about the exchange's run record.
+    pub clear: PoolResetClearOutcome,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolReport {
     Updated {
         chain_id: i64,
         from_block: u64,
         to_block: u64,
+        /// The blocks the run's own request named above the observed finalized
+        /// watermark: follow-phase work, never advanced journal-free
+        /// (ADR-111 D2). `None` when the request sat at or below it.
+        deferred_above: Option<u64>,
         chunks_committed: usize,
         total_pools_written: usize,
         total_liquidity_applies: usize,
@@ -546,6 +571,39 @@ pub enum PoolReport {
         chunks_committed: usize,
         total_pools_written: usize,
         total_liquidity_applies: usize,
+    },
+    /// `pool sync`: the branch the follower advanced and why it stopped. The run
+    /// recorded the same reason, so the report and the record cannot disagree.
+    Synced {
+        chain_id: i64,
+        /// The lowest block the run had to process.
+        from_block: u64,
+        /// The block the run's last committed chunk reached.
+        to_block: u64,
+        /// The blocks the run's own request named above the observed finalized
+        /// watermark, which are follow-phase work rather than a journal-free
+        /// advance. Always `None` for the unbounded policy.
+        deferred_above: Option<u64>,
+        /// The common terminal height of the last committed chunk.
+        committed_through: Option<u64>,
+        chunks_committed: usize,
+        total_pools_written: usize,
+        total_liquidity_applies: usize,
+        /// Why the follow loop stopped.
+        outcome: StopReason,
+    },
+    /// `pool reset`: ONE exchange's purge and cold-boot re-seed.
+    Reset {
+        chain_id: i64,
+        exchange_id: i64,
+        name: String,
+        /// The per-relation row counts the purge removed, or would remove on a
+        /// preview.
+        counts: Vec<degenbot_db::PoolExchangePurgeCount>,
+        /// `true` when the arm previewed the purge and touched nothing.
+        dry_run: bool,
+        /// The facts the reset transaction verified; `None` on a preview.
+        reinit: Option<PoolReinit>,
     },
     Verified {
         pool: String,
@@ -566,6 +624,7 @@ impl PoolReport {
                 chain_id,
                 from_block,
                 to_block,
+                deferred_above,
                 chunks_committed,
                 total_pools_written,
                 total_liquidity_applies,
@@ -576,6 +635,13 @@ impl PoolReport {
                      chunks ({total_pools_written} pools written, {total_liquidity_applies} \
                      liquidity applies)."
                 )];
+                if let Some(requested) = deferred_above {
+                    lines.push(format!(
+                        "  the request named blocks through {requested}, above the observed \
+                         finalized watermark; those blocks are follow-phase work and were not \
+                         advanced journal-free."
+                    ));
+                }
                 if let Some(pass) = verified {
                     lines.push(format!(
                         "Liquidity map verified against chain truth: {} at block {} over {} \
@@ -606,6 +672,44 @@ impl PoolReport {
                     )
                 }
             )],
+            Self::Synced {
+                chain_id,
+                from_block,
+                to_block,
+                deferred_above,
+                committed_through,
+                chunks_committed,
+                total_pools_written,
+                total_liquidity_applies,
+                outcome,
+            } => {
+                let mut lines = vec![format!(
+                    "Chain {chain_id}: followed {from_block}->{to_block} in {chunks_committed}                      chunks ({total_pools_written} pools written, {total_liquidity_applies}                      liquidity applies), committed through {}: {outcome} ({}); committed blocks                      stay durable.",
+                    render_block(*committed_through),
+                    outcome.disposition().as_str()
+                )];
+                if let Some(requested) = deferred_above {
+                    lines.push(format!(
+                        "  blocks above the observed finalized watermark, through {requested},                          are follow-phase work and were not advanced journal-free."
+                    ));
+                }
+                lines
+            }
+            Self::Reset {
+                chain_id,
+                exchange_id,
+                name,
+                counts,
+                dry_run,
+                reinit,
+            } => pool_reset_lines(
+                *chain_id,
+                *exchange_id,
+                name,
+                counts,
+                *dry_run,
+                reinit.as_ref(),
+            ),
             Self::Verified {
                 pool,
                 family,
@@ -613,6 +717,68 @@ impl PoolReport {
                 divergences,
             } => verification_lines(pool, *family, *block_number, divergences),
         }
+    }
+}
+
+/// The lines for a `pool reset`: the purge plan the operator sees BEFORE anything
+/// is written, then the facts the reset transaction read back.
+fn pool_reset_lines(
+    chain_id: i64,
+    exchange_id: i64,
+    name: &str,
+    counts: &[degenbot_db::PoolExchangePurgeCount],
+    dry_run: bool,
+    reinit: Option<&PoolReinit>,
+) -> Vec<String> {
+    let mut lines = Vec::with_capacity(counts.len() + 3);
+    if dry_run {
+        lines.push(format!(
+            "Dry run: would reset chain {chain_id} exchange {exchange_id} ({name}); nothing              deleted."
+        ));
+    } else {
+        lines.push(format!(
+            "Reset chain {chain_id} exchange {exchange_id} ({name})."
+        ));
+    }
+    for count in counts {
+        lines.push(format!("  {}: {} row(s)", count.table, count.rows));
+    }
+    match reinit {
+        Some(reinit) => {
+            lines.push(format!(
+                "  re-seeded via the cold-boot substrate: exchange row active = {},                  pool_managers rows retained = {}, cursor_origin = {}, last_update_block = {}",
+                reinit.exchange_activated,
+                reinit.managers_retained,
+                reinit.cursor_origin.as_str(),
+                render_opt_block(reinit.last_update_block.map(|b| u64::try_from(b).unwrap_or(0)))
+            ));
+            lines.push(format!("  {}", pool_reset_clear_line(&reinit.clear)));
+        }
+        None if dry_run => lines.push(
+            "  re-seed skipped: the purge was previewed, so the exchange's state is unchanged."
+                .to_string(),
+        ),
+        None => {}
+    }
+    lines
+}
+
+/// The `pool reset` line for the record the same transaction cleared.
+fn pool_reset_clear_line(clear: &PoolResetClearOutcome) -> String {
+    match clear {
+        PoolResetClearOutcome::Acknowledged { record_version } => {
+            format!("cleared the updater run record: acknowledged record version {record_version}.")
+        }
+        PoolResetClearOutcome::NoRecord => {
+            "no updater run record to clear: the exchange carries no blocked outcome.".to_string()
+        }
+        PoolResetClearOutcome::NotBlocked { disposition } => {
+            format!("no clear owed: the updater run record's disposition is {disposition}.")
+        }
+        PoolResetClearOutcome::OtherClear { declared } => format!(
+            "no acknowledgement written: the updater run record declares the {} clear.",
+            declared.as_str()
+        ),
     }
 }
 
@@ -830,19 +996,34 @@ fn verification_lines(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AaveUpdateOutcome {
     Advanced {
-        from_block: u64,
-        to_block: u64,
+        /// The branch position the run started from; `None` when it held none
+        /// (a cold-boot catch-up's first commits).
+        from_block: Option<u64>,
+        /// The branch position it stopped at.
+        to_block: Option<u64>,
         chunks_committed: usize,
         total_events_applied: usize,
+        /// The checkpoint heights the follow phase captured, in order.
+        checkpoints: Vec<u64>,
     },
-    Cancelled,
+    /// A cooperative cancel: the caller's interrupt ended the run at a block
+    /// boundary. The figures are the progress it reached; the committed blocks
+    /// stay durable.
+    Cancelled {
+        from_block: Option<u64>,
+        to_block: Option<u64>,
+        chunks_committed: usize,
+        total_events_applied: usize,
+        checkpoints: Vec<u64>,
+    },
     /// The market has no `last_update_block`; it is skipped (must be bootstrapped).
     NeedsBootstrap,
     /// `--dry-run`: the would-be advance, with nothing committed.
     DryRun {
         last_update_block: i64,
-        /// The resolved target block.
-        to_block: u64,
+        /// The block the run would stop at; `None` when the request names the head
+        /// the run would observe at its own start.
+        to_block: Option<u64>,
     },
     /// The run stopped short of its target on a disposition a supervisor acts
     /// on. The committed chunks stay durable and the record carries the
@@ -851,9 +1032,9 @@ pub enum AaveUpdateOutcome {
     Stopped {
         /// Why the run stopped; its disposition is this reason's own.
         reason: StopReason,
-        from_block: u64,
-        /// The concrete target the run was reaching for.
-        to_block: u64,
+        from_block: Option<u64>,
+        /// The branch position the run reached.
+        to_block: Option<u64>,
         chunks_committed: usize,
         total_events_applied: usize,
     },
@@ -865,7 +1046,7 @@ impl AaveUpdateOutcome {
     pub const fn disposition(&self) -> TerminalDisposition {
         match self {
             Self::Advanced { .. }
-            | Self::Cancelled
+            | Self::Cancelled { .. }
             | Self::NeedsBootstrap
             | Self::DryRun { .. } => TerminalDisposition::Clean,
             Self::Stopped { reason, .. } => reason.disposition(),
@@ -934,28 +1115,6 @@ pub enum AaveReport {
     },
     Updated {
         entries: Vec<AaveUpdateEntry>,
-    },
-    /// One foreground continuous sync: the branch it followed and why it
-    /// stopped. The run records the same reason, so the report and the record
-    /// never disagree.
-    Synced {
-        chain_id: i64,
-        market_id: i64,
-        market_name: String,
-        /// The branch position the run started from; `None` when it held none (a
-        /// cold-boot catch-up's first commits).
-        from_block: Option<u64>,
-        /// The branch position it stopped at.
-        to_block: Option<u64>,
-        /// The commits the run made: one per followed block, or one per
-        /// committed catch-up chunk before a cancel.
-        chunks_committed: usize,
-        /// The canonical deltas those commits applied.
-        total_events_applied: usize,
-        /// The heights the checkpoint cadence selected, in order.
-        checkpoints: Vec<u64>,
-        /// Why the foreground loop stopped.
-        outcome: StopReason,
     },
     Reset {
         chain_id: u64,
@@ -1091,25 +1250,6 @@ impl AaveReport {
             // pins it by redirecting stdout).
             Self::Digest { manifest } => vec![render_completed_market_manifest(manifest)],
             Self::Updated { entries } => entries.iter().flat_map(entry_lines).collect(),
-            Self::Synced {
-                chain_id,
-                market_id,
-                market_name,
-                from_block,
-                to_block,
-                chunks_committed,
-                total_events_applied,
-                checkpoints,
-                outcome,
-            } => vec![format!(
-                "Chain {chain_id} market {market_id} ({market_name}): continuous sync from {} to \
-                 {} in {chunks_committed} chunks ({total_events_applied} events applied, {} \
-                 checkpoints): {outcome} ({}); committed blocks stay durable.",
-                render_block(*from_block),
-                render_block(*to_block),
-                checkpoints.len(),
-                outcome.disposition().as_str()
-            )],
             Self::Reset {
                 chain_id,
                 market_id,
@@ -1173,12 +1313,27 @@ fn entry_lines(entry: &AaveUpdateEntry) -> Vec<String> {
             to_block,
             chunks_committed,
             total_events_applied,
+            checkpoints,
         } => vec![format!(
-            "Chain {chain_id} market {market_id} ({market_name}): advanced {from_block}-> \
-             {to_block} in {chunks_committed} chunks ({total_events_applied} events applied)."
+            "Chain {chain_id} market {market_id} ({market_name}): advanced {}-> {} in \
+             {chunks_committed} chunks ({total_events_applied} events applied, {} \
+             checkpoints); committed blocks stay durable.",
+            render_block(*from_block),
+            render_block(*to_block),
+            checkpoints.len()
         )],
-        AaveUpdateOutcome::Cancelled => vec![format!(
-            "Chain {chain_id} market {market_id}: cancelled (committed chunks stay durable)."
+        AaveUpdateOutcome::Cancelled {
+            from_block,
+            to_block,
+            chunks_committed,
+            total_events_applied,
+            ..
+        } => vec![format!(
+            "Chain {chain_id} market {market_id} ({market_name}): cancelled after {}->{} in \
+             {chunks_committed} chunks ({total_events_applied} events applied), committed blocks \
+             stay durable.",
+            render_block(*from_block),
+            render_block(*to_block)
         )],
         AaveUpdateOutcome::NeedsBootstrap => vec![format!(
             "Chain {chain_id} market {market_id} ({market_name}): needs bootstrapping \
@@ -1189,7 +1344,11 @@ fn entry_lines(entry: &AaveUpdateEntry) -> Vec<String> {
             to_block,
         } => vec![format!(
             "Dry run: would advance chain {chain_id} market {market_id} ({market_name}) from \
-             block {last_update_block} to {to_block} (no changes committed)."
+             block {last_update_block} to {} (no changes committed).",
+            to_block.map_or_else(
+                || "the head observed at run start".to_string(),
+                |block| block.to_string()
+            )
         )],
         AaveUpdateOutcome::Stopped {
             reason,
@@ -1198,9 +1357,11 @@ fn entry_lines(entry: &AaveUpdateEntry) -> Vec<String> {
             chunks_committed,
             total_events_applied,
         } => vec![format!(
-            "Chain {chain_id} market {market_id} ({market_name}): stopped {from_block}->{to_block} \
-             in {chunks_committed} chunks ({total_events_applied} events applied): {reason} \
-             ({}); committed chunks stay durable.",
+            "Chain {chain_id} market {market_id} ({market_name}): stopped {}->{} in \
+             {chunks_committed} chunks ({total_events_applied} events applied): {reason} ({}); \
+             committed chunks stay durable.",
+            render_block(*from_block),
+            render_block(*to_block),
             reason.disposition().as_str()
         )],
     }

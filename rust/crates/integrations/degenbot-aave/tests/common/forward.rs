@@ -4,7 +4,7 @@
 //! against.
 //!
 //! Nothing here is a harness hook: every helper states a fact the SUPPORTED entry
-//! point (`run_aave_backfill`) reads, exactly as the console and the `PyO3`
+//! point (`run_aave_sync`) reads, exactly as the console and the `PyO3`
 //! seam do. A capture recorded by the numeric-cursor pipeline never read its own
 //! cursor's block, so a converted arm states that height's identity itself — the
 //! same deliberate synthesis the fixture's own span states — and the
@@ -26,17 +26,20 @@ use alloy::network::Ethereum;
 use alloy::primitives::keccak256;
 use alloy::providers::Provider;
 use degenbot_aave::updater::{
-    run_aave_backfill, AaveBackfillReport, BackfillSpec, NoProgress, ProgressSink, RunError,
-    VerifyPolicy,
+    run_aave_sync, AaveSyncSpec, CheckpointCadence, ContinuousSyncError, ContinuousSyncReport,
+    NoProgress, PollPolicy, ProgressSink, VerifyPolicy,
 };
-use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_db::aave_updater::AaveUpdaterDb;
 use degenbot_db::fixture::FixtureDb;
+pub use degenbot_db::sync::CursorOrigin;
 use degenbot_db::sync::{
-    CursorOrigin, Lifecycle, ProjectionId, RunRegistry, StopReason, TerminalDisposition,
+    EvidenceLimits, Lifecycle, ProjectionId, RunRegistry, StopReason, StoppingPolicy,
+    TerminalDisposition,
 };
-use degenbot_rpc::block_target::{BlockTargetRequest, DEFAULT_REORG_HORIZON};
+use degenbot_rpc::block_target::DEFAULT_REORG_HORIZON;
 use degenbot_rpc::cassette::{entry_digest, entry_key, Cassette, CassetteEntry, CassetteResponse};
+use degenbot_rpc::observation::AlloyObservationProvider;
+use degenbot_rpc::provider::AlloyProvider;
 use serde_json::{json, Value};
 
 /// The clock every forward run states its registry writes against: a run's own
@@ -112,21 +115,29 @@ impl ForwardRun {
     /// preview reads no tag) with its own text so a repeated request is
     /// recognized, the injected ERASED provider, and the suites' fixed clock.
     #[must_use]
-    pub fn spec(&self, provider: Arc<dyn Provider<Ethereum>>) -> BackfillSpec {
-        let target_text = self.target.map(|target| target.to_string());
-        BackfillSpec {
+    pub fn spec(&self, provider: Arc<dyn Provider<Ethereum>>) -> AaveSyncSpec {
+        let provider = AlloyProvider::from_provider(provider);
+        AaveSyncSpec {
             chain_id: self.chain_id,
             market_id: self.market_id,
-            target: BlockTargetRequest::parse(target_text.as_deref())
-                .expect("a numeric target parses"),
-            target_text,
+            stopping: self
+                .target
+                .map_or_else(StoppingPolicy::update_now, StoppingPolicy::update_at),
+            observe: Arc::new(AlloyObservationProvider::with_clock(
+                provider.clone(),
+                RUN_NOW_MS,
+            )),
+            provider,
+            cancel: Arc::new(AtomicBool::new(false)),
+            poll: PollPolicy::production(),
             chunk_size: self.chunk_size,
             max_block_range: self.max_block_range,
             max_chunks: self.max_chunks,
+            cadence: CheckpointCadence::every(32)
+                .unwrap_or_else(|_| unreachable!("32 is non-zero")),
+            limits: EvidenceLimits::DEFAULT,
             verify: self.verify,
-            cancel: Arc::new(AtomicBool::new(false)),
             progress: Arc::clone(&self.progress),
-            provider,
             now_ms: RUN_NOW_MS,
         }
     }
@@ -138,12 +149,13 @@ impl ForwardRun {
     ///
     /// Every refusal the driver's epilogue reports: the typed target refusals, the
     /// stored-state refusals, the coordination refusals, and the stage refusals.
+    #[expect(clippy::result_large_err)]
     pub fn run(
         &self,
         db: &FixtureDb,
         provider: Arc<dyn Provider<Ethereum>>,
-    ) -> Result<AaveBackfillReport, RunError> {
-        run_aave_backfill(&AaveUpdaterDb::borrow_fixture(db), self.spec(provider))
+    ) -> Result<ContinuousSyncReport, ContinuousSyncError> {
+        run_aave_sync(&AaveUpdaterDb::borrow_fixture(db), self.spec(provider))
     }
 }
 
@@ -264,6 +276,7 @@ fn with_ceiling_pair(cassette: &Cassette, domain: &str, finalized: u64, latest: 
                 response,
             },
         );
+        out = with_request_header(&out, domain, number);
     }
     out
 }
@@ -336,6 +349,32 @@ pub fn recorded_header_hash(cassette: &Cassette, number: u64) -> String {
 /// names gets the deterministic identity a numeric-cursor pipeline states for its
 /// unread pre-span block.
 #[must_use]
+pub fn with_request_header(cassette: &Cassette, domain: &str, number: u64) -> Cassette {
+    let synthesized = |height: u64| {
+        format!(
+            "0x{}",
+            alloy::hex::encode(keccak256(format!("{domain}:cursor:{height}")))
+        )
+    };
+    if has_header(cassette, number) {
+        return cassette.clone();
+    }
+    let hash = if has_header(cassette, number.saturating_add(1)) {
+        recorded_parent_hash(cassette, number.saturating_add(1))
+    } else if let Some(parent) = recorded_child_parent(cassette, number) {
+        parent
+    } else {
+        synthesized(number)
+    };
+    let parent = number.saturating_sub(1);
+    let parent_hash = if has_header(cassette, parent) {
+        recorded_header_hash(cassette, parent)
+    } else {
+        synthesized(parent)
+    };
+    with_tagged_header_entry(cassette, number, &hash, &parent_hash)
+}
+
 pub fn with_cursor_header(cassette: &Cassette, domain: &str, number: u64) -> Cassette {
     let synthesized = |height: u64| {
         format!(
@@ -407,14 +446,9 @@ pub fn assert_forward_evidence(
     path: &Path,
     market_id: i64,
     target: u64,
-    terminal: &ChainAnchor,
     reason: StopReason,
+    origin: CursorOrigin,
 ) {
-    assert_eq!(
-        terminal.number(),
-        target,
-        "the committed terminal anchor is the run's target block"
-    );
     {
         let conn = db.lock();
         let triple: (Option<i64>, Option<String>, String) = conn
@@ -426,13 +460,19 @@ pub fn assert_forward_evidence(
             )
             .expect("the market row is readable");
         assert_eq!(
-            triple,
-            (
-                Some(i64::try_from(target).expect("a test height fits i64")),
-                Some(terminal.hash().to_string()),
-                CursorOrigin::Forward.as_str().to_string(),
-            ),
-            "the forward chunk commits the numeric/hash/Forward triple atomically"
+            triple.0,
+            Some(i64::try_from(target).expect("a test height fits i64")),
+            "the run's cursor stops at its policy's target block"
+        );
+        assert!(
+            triple.1.is_some(),
+            "a continuous cursor carries its hash-bearing baseline anchor"
+        );
+        assert_eq!(
+            triple.2,
+            origin.as_str().to_string(),
+            "the row still states the claim its mode is: a bounded catch-up advances a forward claim\
+             and mints no baseline, so only the baseline commit converts the origin (ADR-111 D3)"
         );
     }
     let record = run_record(db, path, market_id);
@@ -440,11 +480,11 @@ pub fn assert_forward_evidence(
         record.cursor,
         Some(i64::try_from(target).expect("a test height fits i64"))
     );
-    assert_eq!(
-        record.cursor_hash.as_deref(),
-        Some(terminal.hash().to_string().as_str())
+    assert!(
+        record.cursor_hash.is_some(),
+        "the registry mirror carries the cursor's anchor"
     );
-    assert_eq!(record.cursor_origin, Some(CursorOrigin::Forward));
+    assert_eq!(record.cursor_origin, Some(origin));
     assert_eq!(record.stop_reason, Some(reason));
     assert_eq!(record.lifecycle, Lifecycle::Stopped);
     assert_eq!(record.disposition, TerminalDisposition::Clean);
@@ -492,6 +532,44 @@ fn recorded_parent_hash(cassette: &Cassette, number: u64) -> String {
         .as_str()
         .expect("a stated header names its parent")
         .to_string()
+}
+
+fn with_tagged_header_entry(
+    cassette: &Cassette,
+    number: u64,
+    hash: &str,
+    parent_hash: &str,
+) -> Cassette {
+    let mut out = with_header_entry(cassette, number, hash, parent_hash);
+    let response = CassetteResponse::Success {
+        result: json!({
+            "number": format!("0x{number:x}"),
+            "hash": hash,
+            "parentHash": parent_hash,
+        }),
+    };
+    out.entries.insert(
+        entry_key("eth_getBlockByNumber", &json!([number.to_string(), false])),
+        CassetteEntry {
+            digest: entry_digest(&response),
+            response,
+        },
+    );
+    out
+}
+
+/// The hash `number` must carry because a RECORDED child names it as its parent:
+/// a synthesized header may never contradict a linkage the corpus already states.
+fn recorded_child_parent(cassette: &Cassette, number: u64) -> Option<String> {
+    cassette.entries.values().find_map(|entry| {
+        let CassetteResponse::Success { result } = &entry.response else {
+            return None;
+        };
+        let child = result.get("number")?.as_str()?;
+        let parent = result.get("parentHash")?.as_str()?;
+        let child_height = u64::from_str_radix(child.trim_start_matches("0x"), 16).ok()?;
+        (child_height == number.saturating_add(1)).then(|| parent.to_string())
+    })
 }
 
 fn with_header_entry(cassette: &Cassette, number: u64, hash: &str, parent_hash: &str) -> Cassette {

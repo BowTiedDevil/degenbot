@@ -45,8 +45,8 @@
 //!
 //! # Not this capability's work
 //!
-//! A genuine backfill runs on the typed runners
-//! ([`run_aave_backfill`](crate::updater::run_aave_backfill)) and the
+//! A genuine run runs on the typed runner
+//! ([`run_aave_sync`](crate::updater::run_aave_sync)) and the
 //! fixture seed only builds the state a recorded run starts from. The synthetic
 //! market shape the upgrade/config generators seed is
 //! [`degenbot_db::aave_seed::AaveSeedWriter`]'s, not this one's: that capability

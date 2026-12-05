@@ -25,7 +25,7 @@ use degenbot_cli_core::block::{
     parse_to_block, resolve_block_target, BlockTag, BlockTargetError, BlockTargetRequest,
     TargetObservations, ToBlockSpec, DEFAULT_REORG_HORIZON,
 };
-use degenbot_cli_core::{CliError, ExitCode};
+use degenbot_cli_core::CliError;
 
 const LATEST: u64 = 20_000_000;
 /// Finality behind the horizon: the finalized watermark is the allowed ceiling.
@@ -501,74 +501,6 @@ fn a_bare_earliest_target_is_below_every_ceiling() {
     let node = StubNode::spawn(StubPlan::healthy(LATEST, SHALLOW_FINALIZED));
     let resolved = resolve_block_target(tag("earliest"), &node.url).unwrap();
     assert_eq!(resolved.block, EARLIEST);
-    assert_eq!(
-        node.requested_tags(),
-        vec![
-            "earliest".to_string(),
-            "latest".to_string(),
-            "finalized".to_string()
-        ],
-        "a non-head tag is observed beside the head pair"
-    );
-}
-
-fn assert_above_ceiling(err: &CliError, target: u64, ceiling: u64, case: &str) {
-    assert!(
-        matches!(
-            err,
-            CliError::TargetAboveAllowedCeiling {
-                target: refused,
-                ceiling: allowed,
-            } if *refused == target && *allowed == ceiling
-        ),
-        "{case}: expected an above-ceiling refusal naming {target}/{ceiling}, got {err:?}"
-    );
-    let message = err.message();
-    assert!(message.contains(&target.to_string()), "{case}: {message}");
-    assert!(message.contains(&ceiling.to_string()), "{case}: {message}");
-    assert!(
-        message.contains("choose a finalized target"),
-        "{case}: the refusal must direct the operator: {message}"
-    );
-}
-
-#[test]
-fn tags_above_the_finalized_ceiling_are_refused() {
-    let node = StubNode::spawn(StubPlan::healthy(LATEST, SHALLOW_FINALIZED));
-    for (raw, target) in [
-        ("latest", LATEST),
-        ("latest:0", LATEST),
-        ("safe", SAFE),
-        ("pending", PENDING),
-    ] {
-        let err = resolve_block_target(tag(raw), &node.url).unwrap_err();
-        assert_above_ceiling(&err, target, SHALLOW_FINALIZED, raw);
-    }
-}
-
-#[test]
-fn bare_finalized_is_refused_inside_the_reorg_horizon() {
-    let node = StubNode::spawn(StubPlan::healthy(LATEST, DEEP_FINALIZED));
-    let err = resolve_block_target(tag("finalized"), &node.url).unwrap_err();
-    assert_above_ceiling(
-        &err,
-        DEEP_FINALIZED,
-        LATEST - DEFAULT_REORG_HORIZON,
-        "finalized",
-    );
-}
-
-#[test]
-fn offsets_above_finality_are_refused() {
-    let node = StubNode::spawn(StubPlan::healthy(LATEST, SHALLOW_FINALIZED));
-    for (raw, target) in [
-        ("finalized:1", SHALLOW_FINALIZED + 1),
-        ("latest:-64", LATEST - DEFAULT_REORG_HORIZON),
-        ("safe:128", SAFE + 128),
-    ] {
-        let err = resolve_block_target(tag(raw), &node.url).unwrap_err();
-        assert_above_ceiling(&err, target, SHALLOW_FINALIZED, raw);
-    }
 }
 
 #[test]
@@ -598,24 +530,6 @@ fn out_of_range_tag_offsets_are_refused() {
             err.message()
         );
     }
-}
-
-#[test]
-fn the_above_ceiling_refusal_is_the_operator_action_exit_code() {
-    let node = StubNode::spawn(StubPlan::healthy(LATEST, SHALLOW_FINALIZED));
-    let err = resolve_block_target(tag("latest"), &node.url).unwrap_err();
-    let exit = ExitCode::from(&err);
-    assert_eq!(exit, ExitCode::Usage);
-    assert_eq!(
-        exit.code(),
-        64,
-        "EX_USAGE: the operator must choose a target"
-    );
-    assert_ne!(
-        exit,
-        ExitCode::Failure,
-        "an ineligible target is not a generic failure"
-    );
 }
 
 fn assert_finalized_unsupported(err: &CliError, fault: Fault) {

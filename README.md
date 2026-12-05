@@ -1648,7 +1648,7 @@ Advanced drivers can also reach the engine directly through the `degenbot._ffi` 
 
 ### Why Rust for the Hot Path
 
-The MEV workload — per-block re-solve of hundreds of cyclic paths, EVM-exact evm2 simulation, ABI decode, tick math, and swap encoding — is latency-bound at the CPython boundary, so the pump loop runs in Rust with the GIL released around each PyO3 crossing. Criterion benches for the math, pathfinding, pool, and db crates — plus the updater replay bench (`just bench-updaters`) — live in-repo; the pump's own counters are opt-in behind the `hotpath` feature.
+The MEV workload — per-block re-solve of hundreds of cyclic paths, EVM-exact evm2 simulation, ABI decode, tick math, and swap encoding — is latency-bound at the CPython boundary, so the pump loop runs in Rust with the GIL released around each PyO3 crossing. Criterion benches for the math, pathfinding, pool, and db crates live in-repo; the pump's own counters are opt-in behind the `hotpath` feature.
 
 ### Build Requirements
 

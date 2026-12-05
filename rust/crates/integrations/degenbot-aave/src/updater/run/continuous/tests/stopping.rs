@@ -27,8 +27,41 @@ use super::super::{
 };
 use super::{erased, hash_at, registered, rendered, Collector, Fixture, BASE, CHAIN, MARKET_ID};
 use crate::updater::run::forward::{ForwardLoop, ForwardTarget};
-use crate::updater::run::{FinalizedWatermark, JournalFreeTarget, ProgressSink, StoppingPolicy};
+use crate::updater::run::{
+    catch_up_request, FinalizedWatermark, JournalFreeTarget, ProgressSink, StoppingPolicy,
+};
 use crate::updater::test_chain::replacement_hash;
+
+/// The policy names where the run stops; the watermark only bounds how far it may
+/// reach. A bounded ("update") catch-up therefore plans to its policy's block —
+/// the discount fixture's `[100, 109]` window against a 119 watermark plans
+/// exactly to 109 — while a `sync`'s catch-up reaches the watermark (ADR-111
+/// D1/D2).
+#[test]
+fn a_bounded_catch_up_stops_at_the_policys_target_and_not_the_watermark() {
+    let watermark = FinalizedWatermark::observed(119);
+    let stop = StoppingPolicy::update_at(109)
+        .stop_at(watermark.number())
+        .expect("an update names a stop");
+    assert_eq!(
+        catch_up_request(watermark.number(), Some(stop)),
+        109,
+        "the request is the policy's block, never the watermark"
+    );
+    let bounded =
+        JournalFreeTarget::resolve(catch_up_request(watermark.number(), Some(stop)), watermark);
+    assert_eq!(bounded.stop(), 109, "the catch-up plans to its target");
+    assert!(
+        bounded.defers(watermark.number()),
+        "the blocks above the target are the follow phase's, not the catch-up's"
+    );
+    let synced = JournalFreeTarget::resolve(catch_up_request(watermark.number(), None), watermark);
+    assert_eq!(
+        synced.stop(),
+        119,
+        "a sync names no target, so its catch-up reaches the watermark"
+    );
+}
 
 /// The admission request one run records: the family and the target spec the run
 /// serves, stated exactly as the console would.
@@ -250,7 +283,7 @@ fn an_update_stopped_at_its_target_leaves_the_interrupt_s_record_shape() {
 }
 
 #[test]
-fn the_journal_free_phase_stops_at_the_watermark_and_the_follow_phase_owns_the_rest() {
+fn a_bounded_update_whose_target_is_above_the_watermark_stops_at_the_watermark() {
     let watermark = BASE + 2;
     let target = BASE + 6;
     let fixture = Fixture::with_head(BASE + 8, watermark);
@@ -276,32 +309,28 @@ fn the_journal_free_phase_stops_at_the_watermark_and_the_follow_phase_owns_the_r
         vec![watermark],
         "the journal-free advance reaches the watermark and no further"
     );
-    assert_eq!(
-        follow
-            .iter()
-            .map(|chunk| chunk.chunk_end)
-            .collect::<Vec<_>>(),
-        (watermark + 1..=target).collect::<Vec<_>>(),
-        "every block above the watermark is a follow-phase commit"
-    );
     assert!(
-        follow.iter().all(|chunk| chunk.chunk_start > watermark),
-        "no follow chunk starts at or below the watermark"
+        follow.is_empty(),
+        "an update's target above the watermark is deferred work: nothing above the \
+         watermark is fetched, and a later observation owns it (ADR-111 D1/D2)"
     );
     assert_eq!(report.outcome, StopReason::TargetComplete);
-    assert_eq!(report.to_block, Some(target));
+    assert_eq!(
+        report.to_block,
+        Some(watermark),
+        "the run's terminal anchor is the block it advanced to, not the target above it"
+    );
 
     assert_eq!(
         fixture.checkpoint_heights(),
         vec![height(watermark)],
         "the baseline is minted at the watermark"
     );
-    assert_eq!(
-        fixture.frame_heights(),
-        (watermark + 1..=target).map(height).collect::<Vec<_>>(),
-        "the frames begin above the watermark"
+    assert!(
+        fixture.frame_heights().is_empty(),
+        "no frame is written above the watermark for a bounded update"
     );
-    assert_eq!(fixture.stamp(), Some(height(target)));
+    assert_eq!(fixture.stamp(), Some(height(watermark)));
     assert_eq!(
         registered(&fixture).stop_reason,
         Some(StopReason::TargetComplete)
@@ -315,13 +344,12 @@ fn the_journal_free_loop_refuses_to_advance_above_the_watermark() {
     let handle = AaveUpdaterDb::borrow_fixture(&fixture.db);
     let (mut writer, _run) = super::catching_up(&handle, &fixture);
     let sink: Arc<dyn ProgressSink> = Arc::new(Collector::default());
-    let target_provider = erased(&fixture.chain);
+    let _target_provider = erased(&fixture.chain);
     let provider = Arc::new(fixture.provider.clone());
     let fetcher = LogFetcher::new(Arc::clone(&provider), 10_000);
     let cancel = AtomicBool::new(false);
     let forward = ForwardLoop {
         db: &handle,
-        target_provider: &target_provider,
         provider: &provider,
         fetcher: &fetcher,
         chain: u64::try_from(CHAIN).unwrap(),
@@ -452,23 +480,22 @@ fn a_target_between_the_starting_cursor_and_the_watermark_is_work_the_run_did() 
     );
     assert_eq!(
         sink.take().len(),
-        2,
-        "the journal-free phase commits its chunks to the watermark"
+        1,
+        "the journal-free phase commits its chunks to the policy's stop, not the watermark"
     );
     assert_eq!(
         report.to_block,
-        Some(watermark),
-        "the run stops on the branch its journal-free advance installed"
+        Some(target),
+        "the run stops at the block its policy names"
     );
-    assert_eq!(
-        fixture.checkpoint_heights(),
-        vec![height(watermark)],
-        "the baseline lands on the watermark, above the target"
+    assert!(
+        fixture.checkpoint_heights().is_empty(),
+        "a catch-up that ends at its policy's stop mints no baseline: the watermark's anchor is not its own"
     );
     assert_eq!(
         fixture.stamp(),
-        Some(height(watermark)),
-        "the run advanced through the baseline to the watermark"
+        Some(height(target)),
+        "the advance reaches the target and no further"
     );
     assert!(
         fixture.frame_heights().is_empty(),

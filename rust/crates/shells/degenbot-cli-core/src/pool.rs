@@ -7,6 +7,12 @@
 //!   verified before its persist commits. Progress stays a no-op sink here
 //!   (ADR-051 D9: the bin paints it); a cooperative cancel returns a friendly
 //!   cancelled report (exit 0).
+//! - `pool sync` — the same unified engine under its unbounded stopping
+//!   policy: catch up to the finalized baseline, then follow the observed head
+//!   one block at a time until interrupted (ADR-111 D1/D4).
+//! - `pool reset` — the disaster door (ADR-111 D15): ONE exchange named
+//!   explicitly by `--chain`/`--name`, purged and re-seeded in one transaction
+//!   under the exclusive maintenance fence, with a `--dry-run` purge plan.
 //! - `pool verify` — the read-only, ad-hoc sibling: fetch the COMMITTED
 //!   liquidity map, compare against on-chain truth at `--block`, and render
 //!   GREEN / the named divergence list.
@@ -19,20 +25,24 @@ use std::sync::Arc;
 
 use alloy::primitives::{Address, B256};
 use degenbot_core::runtime::get_runtime;
-use degenbot_db::sync::StopReason;
-use degenbot_db::{ComputedLiquidityUpdate, PoolUpdaterDb};
+use degenbot_db::read_session::{PoolChainScope, ReadError};
+use degenbot_db::sync::{StopReason, StoppingPolicy};
+use degenbot_db::{
+    ComputedLiquidityUpdate, DegenbotDb, PoolExchangeReset, PoolLifecycleWriter, PoolResetError,
+    PoolUpdaterDb,
+};
 use degenbot_pool_updater::{
-    run_pool_backfill, verify_liquidity_map_on_chain, NoProgress, PoolBackfillError,
-    PoolBackfillReport, PoolBackfillSpec, RunError,
+    run_pool_sync, verify_liquidity_map_on_chain, NoProgress, PoolBackfillError,
+    PoolBackfillReport, PoolSyncSpec, RunError,
 };
 use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
 
-use crate::block::{resolve_block_target, BlockTargetRequest};
+use crate::block::{resolve_block_target, BlockTag, BlockTargetRequest, ToBlockSpec};
 use crate::cancel::CancelHandle;
 use crate::context::CliContext;
 use crate::error::{CliError, ExchangeResumeState, PoolUpdateFailure};
 use crate::prompt::{PromptPlan, Prompter};
-use crate::report::PoolReport;
+use crate::report::{PoolReinit, PoolReport};
 
 /// The RPC retry budget the verify arm's spot reads use.
 const RPC_MAX_RETRIES: u32 = 5;
@@ -75,6 +85,28 @@ pub enum PoolCommand {
         verify_all: bool,
         /// The block interval for the `--verify-all` gate.
         verify_all_interval: u64,
+    },
+    /// Follow the activated exchanges' liquidity state until interrupted.
+    Sync {
+        /// Max blocks per chunk before committing.
+        chunk_size: u64,
+        /// The widest block range a single `eth_getLogs` request may span.
+        max_block_range: u64,
+        /// Capture a checkpoint every this many followed blocks.
+        checkpoint_cadence: u64,
+        /// Run the pre-commit market-wide verification at the interval + completion.
+        verify_all: bool,
+        /// The block interval for the `--verify-all` gate.
+        verify_all_interval: u64,
+    },
+    /// Reset ONE exchange: purge it and re-seed its cold-boot substrate.
+    Reset {
+        /// The chain selector (a chain slug or a numeric chain id).
+        chain: String,
+        /// The DEX name slug stored in the database.
+        name: String,
+        /// Preview the purge's per-relation counts without deleting anything.
+        dry_run: bool,
     },
     /// Verify a committed pool's liquidity map against on-chain truth.
     Verify {
@@ -127,6 +159,26 @@ pub(crate) fn execute(
             *verify_all,
             *verify_all_interval,
         ),
+        PoolCommand::Sync {
+            chunk_size,
+            max_block_range,
+            checkpoint_cadence,
+            verify_all,
+            verify_all_interval,
+        } => sync(
+            ctx,
+            cancel,
+            *chunk_size,
+            *max_block_range,
+            *checkpoint_cadence,
+            *verify_all,
+            *verify_all_interval,
+        ),
+        PoolCommand::Reset {
+            chain,
+            name,
+            dry_run,
+        } => reset(ctx, chain, name, *dry_run),
         PoolCommand::Verify {
             rpc_url,
             chain_id,
@@ -156,28 +208,32 @@ fn update(
     verify_all: bool,
     verify_all_interval: u64,
 ) -> Result<PoolReport, CliError> {
+    for (flag, width) in [
+        ("--chunk", chunk_size),
+        ("--max-block-range", max_block_range),
+    ] {
+        if width == 0 {
+            return Err(CliError::InvalidArgument(format!(
+                "{flag} must be at least one block"
+            )));
+        }
+    }
     let database_path = ctx.database_path()?.value;
     let chain_id = ctx.chain_id()?.value;
     let rpc_url = ctx.node_request_uri()?.value;
     // Self-serve registration: every supported exchange pair not found in the
     // DB registers inactive, so the update never depends on prior CREATEs.
     crate::registrations::ensure_supported_registrations(&database_path)?;
-    let target = resolve_block_target(BlockTargetRequest::parse(to_block)?, &rpc_url)?;
-    let target_block = target.block;
+    let requested = requested_stop(to_block, &rpc_url)?;
     let chain = i64::try_from(chain_id)
         .map_err(|_| CliError::InvalidArgument(format!("chain id {chain_id} is out of range")))?;
-    let interval = if verify_all {
-        Some(verify_all_interval)
-    } else {
-        None
-    };
     // The pre-run resume snapshot, for the failure line's requested-range
     // bound: it mirrors the core's own `initial_start_block` (the minimum
     // `last_update_block + 1` across the active exchanges). Read-only, so a
     // failed diagnostic read must not fail the run — it degrades to the
-    // requested target.
+    // requested stop.
     let cursors = read_exchange_cursors(database_path.as_path(), chain).unwrap_or_default();
-    let from_block = initial_run_start_block(&cursors, target_block);
+    let from_block = initial_run_start_block(&cursors, requested.unwrap_or_default());
     // The thin live-provider wrapper (ADR-068 D5): the CLI owns the transport
     // construction — ONE build per run on the shared runtime — and the driver
     // only injects it. A build failure flows through the SAME
@@ -193,44 +249,42 @@ fn update(
                 &rpc_url,
                 chain,
                 from_block,
-                target_block,
+                requested,
                 &database_path,
             ))
         }
         Err(cli_err) => return Err(cli_err),
     };
-    // The console's advisory preview resolved `--to-block` above; the driver
-    // re-reads the run's ceiling after it acquires its writer and that fresh
-    // observation wins (ADR-111 D2), so the exact block travels as a numeric
-    // request and states its own text as the request's registry identity.
-    let target_text = target_block.to_string();
-    let spec = PoolBackfillSpec {
+    // The policy is DATA on the one engine: `update` stops at the block it names
+    // and `sync` follows, and the run resolves that stop ONCE against the head it
+    // observes at its start (ADR-111 D1/D4).
+    let spec = PoolSyncSpec {
         chain_id: chain,
-        target: BlockTargetRequest::parse(Some(target_text.as_str()))?,
-        target_text: Some(target_text),
+        stopping: requested.map_or_else(StoppingPolicy::update_now, StoppingPolicy::update_at),
         chunk_size,
         max_block_range,
         max_chunks: None,
-        verify_all_interval: interval,
+        verify_all_interval: if verify_all {
+            Some(verify_all_interval)
+        } else {
+            None
+        },
         verify_all_at_completion: verify_all,
         cancel: cancel.flag(),
         progress: Arc::new(NoProgress),
         provider: provider.provider_arc(),
         now_ms: crate::database::now_ms()?,
+        poll_ms: 0,
+        checkpoint_cadence: 0,
     };
     let (database, _schema_state) = PoolUpdaterDb::open(&database_path)?;
-    match run_pool_backfill(&database, spec) {
+    match run_pool_sync(&database, spec) {
         Ok(report) => {
             // The durable trust mark the run left behind (ADR-111 D13/Q16): the
             // first pass over an inherited map is what makes a previously
             // backfilled database trustworthy, and the operator sees it here.
             let verified = database.trust_mark(chain)?;
-            Ok(pool_update_report(
-                report,
-                cancel.is_cancelled(),
-                target_block,
-                verified,
-            ))
+            Ok(pool_update_report(report, cancel.is_cancelled(), verified))
         }
         Err(error) => Err(match error {
             PoolBackfillError::Target(error) => CliError::from(error),
@@ -239,10 +293,24 @@ fn update(
                 &rpc_url,
                 chain,
                 from_block,
-                target_block,
+                requested,
                 &database_path,
             ),
         }),
+    }
+}
+
+/// The block an `update` stops at. `--to-block` is absent or names a bare
+/// `latest` — both are the head THIS run observes at its start, which needs no
+/// read at all; every other form is exact and is resolved here, before the run,
+/// so the request's own text still names the run's registry identity.
+fn requested_stop(to_block: Option<&str>, rpc_url: &str) -> Result<Option<u64>, CliError> {
+    match BlockTargetRequest::parse(to_block)? {
+        BlockTargetRequest::Default
+        | BlockTargetRequest::Explicit(ToBlockSpec::Tag(BlockTag::Latest)) => Ok(None),
+        request @ BlockTargetRequest::Explicit(_) => {
+            Ok(Some(resolve_block_target(request, rpc_url)?.block))
+        }
     }
 }
 
@@ -255,7 +323,7 @@ fn pool_failure(
     rpc_url: &str,
     chain_id: i64,
     from_block: u64,
-    to_block: u64,
+    to_block: Option<u64>,
     database_path: &Path,
 ) -> CliError {
     CliError::PoolUpdate(Box::new(PoolUpdateFailure {
@@ -276,7 +344,6 @@ fn pool_failure(
 fn pool_update_report(
     report: PoolBackfillReport,
     cancelled: bool,
-    target_block: u64,
     verified: Option<degenbot_db::VerificationPass>,
 ) -> PoolReport {
     if report.outcome == StopReason::AdministrativeStop && cancelled {
@@ -291,11 +358,244 @@ fn pool_update_report(
     PoolReport::Updated {
         chain_id: report.chain_id,
         from_block: report.from_block,
-        to_block: report.committed_through.unwrap_or(target_block),
+        to_block: report.committed_through.unwrap_or(report.to_block),
+        deferred_above: report.deferred_above,
         chunks_committed: report.chunks_committed,
         total_pools_written: report.total_pools_written,
         total_liquidity_applies: report.total_liquidity_applies,
         verified,
+    }
+}
+
+/// The idle poll a `pool sync` follower waits between head observations: one
+/// second, the cadence the Aave runner's production poll policy states.
+const POOL_SYNC_POLL_MS: u64 = 1_000;
+
+/// `pool sync`.
+///
+/// The same unified engine `pool update` drives, under its unbounded stopping
+/// policy (ADR-111 D1): the observed head bounds each pass and the run ends only
+/// on the caller's interrupt. Every width is a block count, so zero selects no
+/// block at all and is refused before anything is acquired.
+fn sync(
+    ctx: &CliContext<'_>,
+    cancel: &CancelHandle,
+    chunk_size: u64,
+    max_block_range: u64,
+    checkpoint_cadence: u64,
+    verify_all: bool,
+    verify_all_interval: u64,
+) -> Result<PoolReport, CliError> {
+    for (flag, width) in [
+        ("--chunk", chunk_size),
+        ("--max-block-range", max_block_range),
+        ("--checkpoint-cadence", checkpoint_cadence),
+    ] {
+        if width == 0 {
+            return Err(CliError::InvalidArgument(format!(
+                "{flag} must be at least one block"
+            )));
+        }
+    }
+    let database_path = ctx.database_path()?.value;
+    let chain_id = ctx.chain_id()?.value;
+    let rpc_url = ctx.node_request_uri()?.value;
+    crate::registrations::ensure_supported_registrations(&database_path)?;
+    let chain = i64::try_from(chain_id)
+        .map_err(|_| CliError::InvalidArgument(format!("chain id {chain_id} is out of range")))?;
+    let provider = match shared_runtime_block_on(async {
+        degenbot_rpc::provider::AlloyProvider::new(&rpc_url, RPC_MAX_RETRIES).await
+    }) {
+        Ok(Ok(provider)) => provider,
+        Ok(Err(err)) => {
+            return Err(CliError::PoolSync {
+                chain_id: chain,
+                rpc_url,
+                message: PoolBackfillError::from(RunError::from(err)).to_string(),
+                resume: read_exchange_cursors(&database_path, chain).ok(),
+            })
+        }
+        Err(cli_err) => return Err(cli_err),
+    };
+    let spec = PoolSyncSpec {
+        chain_id: chain,
+        stopping: StoppingPolicy::sync(),
+        chunk_size,
+        max_block_range,
+        max_chunks: None,
+        verify_all_interval: if verify_all {
+            Some(verify_all_interval)
+        } else {
+            None
+        },
+        verify_all_at_completion: verify_all,
+        cancel: cancel.flag(),
+        progress: Arc::new(NoProgress),
+        provider: provider.provider_arc(),
+        now_ms: crate::database::now_ms()?,
+        poll_ms: POOL_SYNC_POLL_MS,
+        checkpoint_cadence,
+    };
+    let (database, _schema_state) = PoolUpdaterDb::open(&database_path)?;
+    match run_pool_sync(&database, spec) {
+        Ok(report) => Ok(pool_sync_report(report, cancel.is_cancelled())),
+        Err(error) => Err(sync_failure(error, &rpc_url, chain, &database_path)),
+    }
+}
+
+/// The report one finished follow run renders: a cancel is its own terminal
+/// outcome, not a failure, and the committed chunks stay durable.
+fn pool_sync_report(report: PoolBackfillReport, cancelled: bool) -> PoolReport {
+    let PoolBackfillReport {
+        chain_id,
+        from_block,
+        to_block,
+        deferred_above,
+        committed_through,
+        chunks_committed,
+        total_pools_written,
+        total_liquidity_applies,
+        outcome,
+    } = report;
+    PoolReport::Synced {
+        chain_id,
+        from_block,
+        to_block,
+        deferred_above,
+        committed_through,
+        chunks_committed,
+        total_pools_written,
+        total_liquidity_applies,
+        outcome: if cancelled {
+            StopReason::AdministrativeStop
+        } else {
+            outcome
+        },
+    }
+}
+
+/// The console failure one follow run states: a target refusal keeps its typed
+/// arm, a coordination refusal keeps its own class, and every pipeline failure
+/// carries the endpoint, the chain, and the per-exchange resume state — the
+/// same diagnostic `pool update` renders, without a requested range to name.
+fn sync_failure(
+    error: PoolBackfillError,
+    rpc_url: &str,
+    chain_id: i64,
+    database_path: &Path,
+) -> CliError {
+    match error {
+        PoolBackfillError::Target(error) => CliError::from(error),
+        PoolBackfillError::Sync(error) => CliError::from(error),
+        other => CliError::PoolSync {
+            chain_id,
+            rpc_url: rpc_url.to_string(),
+            message: other.to_string(),
+            resume: read_exchange_cursors(database_path, chain_id).ok(),
+        },
+    }
+}
+
+/// `pool reset`.
+///
+/// The disaster door (ADR-111 D15) for a state no evidence can restore: ONE
+/// exchange, named explicitly by its `(chain, name)` pair — the arm has no
+/// batch form and no all-exchanges selection. The purge of that exchange's
+/// pools, liquidity maps, managed pools, and continuous evidence and the
+/// re-seed of the cold-boot substrate a fresh activation writes commit in ONE
+/// transaction under the database's exclusive maintenance fence
+/// ([`PoolLifecycleWriter`]), which reads back the facts this report renders. A
+/// dry run states the per-relation counts and touches nothing.
+fn reset(
+    ctx: &CliContext<'_>,
+    chain_selector: &str,
+    name: &str,
+    dry_run: bool,
+) -> Result<PoolReport, CliError> {
+    let database_path = ctx.database_path()?.value;
+    let resolved = crate::block::resolve_chain_selector(chain_selector)?;
+    let chain = i64::try_from(resolved)
+        .map_err(|_| CliError::InvalidArgument(format!("chain id {resolved} is out of range")))?;
+    let target = {
+        let (database, _schema_state) = DegenbotDb::open(&database_path)?;
+        let scope = PoolChainScope::chain(&database_path, chain)?;
+        database
+            .read_pool_chain(&scope, |session| session.exchange_by_name(name))
+            .map_err(session_failure)?
+    };
+    let Some(target) = target else {
+        return Err(CliError::UnknownExchange {
+            chain_id: chain,
+            name: name.to_string(),
+        });
+    };
+    let writer = PoolLifecycleWriter::open(&database_path)?;
+    let held = writer.exchange_target(target.id)?;
+    if held.chain_id != chain || held.name != name {
+        return Err(CliError::UnknownExchange {
+            chain_id: chain,
+            name: name.to_string(),
+        });
+    }
+    if dry_run {
+        let plan = writer.plan(target.id)?;
+        return Ok(PoolReport::Reset {
+            chain_id: chain,
+            exchange_id: target.id,
+            name: held.name,
+            counts: plan.counts().to_vec(),
+            dry_run: true,
+            reinit: None,
+        });
+    }
+    let PoolExchangeReset {
+        removed,
+        facts,
+        clear,
+    } = writer
+        .reset_exchange(target.id, "degenbot pool reset", crate::database::now_ms()?)
+        .map_err(reset_failure)?;
+    tracing::info!(
+        chain_id = chain,
+        exchange_id = target.id,
+        cursor = facts.last_update_block.unwrap_or_default(),
+        clear = ?clear,
+        "reset pool exchange and re-seeded its cold-boot substrate"
+    );
+    Ok(PoolReport::Reset {
+        chain_id: chain,
+        exchange_id: target.id,
+        name: held.name,
+        counts: removed,
+        dry_run: false,
+        reinit: Some(PoolReinit {
+            exchange_activated: facts.exchange_activated,
+            managers_retained: facts.managers_retained,
+            cursor_origin: facts.cursor_origin,
+            last_update_block: facts
+                .last_update_block
+                .map(|block| i64::try_from(block).unwrap_or(i64::MAX)),
+            clear,
+        }),
+    })
+}
+
+/// The console mapping for a chain-scoped read session's refusal: the database's
+/// own failure keeps its class, and any other refusal is the read surface's.
+fn session_failure(error: ReadError) -> CliError {
+    match error {
+        ReadError::Db(error) => CliError::from(error),
+        other => CliError::from(degenbot_db::DbError::Decode(other.to_string())),
+    }
+}
+
+/// The console mapping for the lifecycle capability's refusal: the database's
+/// own failure keeps its class, and the coordination refusal keeps the
+/// substrate's typed answer.
+fn reset_failure(error: PoolResetError) -> CliError {
+    match error {
+        PoolResetError::Database(error) => CliError::from(error),
+        PoolResetError::Coordination(error) => CliError::from(error),
     }
 }
 
@@ -373,7 +673,7 @@ fn verify(
                     rpc_url: rpc_url.to_string(),
                     chain_id,
                     from_block: block_number,
-                    to_block: block_number,
+                    to_block: Some(block_number),
                     resume: None,
                 }))
             })

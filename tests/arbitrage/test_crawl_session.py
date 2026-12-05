@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from degenbot.exceptions import DegenbotValueError
 from degenbot.runner.build_paths import ConstructionContext, _consume
 from tests.helpers.session import session_for_test
 
@@ -122,6 +123,22 @@ def _anchor_lines(lines: list[str]) -> list[str]:
     return [line for line in lines if line.endswith("duplicates")]
 
 
+def _kinded(kind: str, *, path_id: int | None = None, tag: str | None = None) -> dict[str, Any]:
+    return {"seq": 0, "kind": kind, "tag": tag, "path_id": path_id}
+
+
+#: The frozen fold the receipt-kind cases read: one created registration, so a
+#: created registration's receipt crosses exactly one 1000-boundary.
+_ONE_REGISTRATION: dict[str, Any] = {
+    "path_count": 1000,
+    "skip_count": 1,
+    "token_filter_count": 0,
+    "engine_reject_count": 1,
+    "dup_count": 0,
+    "register_fail_count": 0,
+}
+
+
 @pytest.fixture
 def render_lines(caplog: pytest.LogCaptureFixture):
     """Return the rendered ``build_paths`` lines once a test has finished.
@@ -204,6 +221,52 @@ async def test_a_live_crawl_prints_one_anchor_per_thousand(render_lines) -> None
     lines = render_lines()
 
     assert len(_anchor_lines(lines)) == 2, "2500 created registrations cross two boundaries"
+
+
+@pytest.mark.asyncio
+async def test_an_unknown_receipt_kind_refuses_loudly(render_lines) -> None:
+    """A receipt kind the driver does not know is loud, never a silent drop.
+
+    The core mints every receipt's kind from a closed vocabulary, so a kind that
+    is not that vocabulary is wire drift: the cadence consumer must refuse it by
+    name instead of falling through as if the receipt carried no kind at all.
+    """
+    session = _ScriptedCrawl([_kinded("skipped")], _ONE_REGISTRATION)
+
+    with pytest.raises(DegenbotValueError, match="skipped"):
+        await _consume(session, progress_interval_s=30.0)
+
+
+@pytest.mark.asyncio
+async def test_every_core_emitted_receipt_kind_is_decoded(render_lines) -> None:
+    """Each of the core's five kinds has an arm, and the cap still latches.
+
+    The stream carries one of each: `skip` and `reject` announce nothing (their
+    counts are the fold's), `register-fail` announces once, a created
+    registration crosses the anchor, and the cap stops the drain — the receipt
+    behind the cap is never read.
+    """
+    session = _ScriptedCrawl(
+        [
+            _kinded("skip"),
+            _kinded("reject"),
+            _kinded("registered", path_id=1000),
+            _kinded("register-fail", tag="build-v3:ConnectionError"),
+            _kinded("cap", tag="path-cap"),
+            _kinded("register-fail", tag="after-the-cap"),
+        ],
+        _ONE_REGISTRATION,
+    )
+
+    await _consume(session, progress_interval_s=30.0)
+
+    lines = render_lines()
+
+    assert [line for line in lines if "Path registration failed" in line] == [
+        "Path registration failed: build-v3:ConnectionError"
+    ], "one bounded warning per register-fail, and none from behind the cap"
+    assert any("Path cap reached" in line for line in lines)
+    assert len(_anchor_lines(lines)) == 1, "the created registration crosses one boundary"
 
 
 @pytest.mark.asyncio

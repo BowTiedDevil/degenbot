@@ -226,13 +226,13 @@ impl PreparationWindow<'_, '_> {
 
 /// One backfill preparation phase: the window over the resumable cursor the
 /// writer's stored claim proved.
-pub(super) fn backfill_phase<T, E>(
-    writer: &mut super::BackfillWriter<'_>,
+pub(crate) fn backfill_phase<T, E>(
+    writer: &mut crate::sync::backfill::BackfillWriter<'_>,
     prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
 ) -> Result<T, BackfillPreparationError<E>> {
     let projection = writer.holder.projection.clone();
     let market_id = writer.holder.market_id;
-    let expected = super::resumable_cursor(&projection, &writer.holder.cursor)
+    let expected = crate::sync::backfill::resumable_cursor(&projection, &writer.holder.cursor)
         .map_err(BackfillPreparationError::Sync)?;
     let holder = &writer.holder;
     PreparationWindow {
@@ -243,11 +243,16 @@ pub(super) fn backfill_phase<T, E>(
     }
     .run(
         |transaction| {
-            let current = super::read_market_cursor(transaction, &projection, market_id)?;
+            let current =
+                crate::sync::backfill::read_market_cursor(transaction, &projection, market_id)?;
             if current.continues(expected) {
                 return Ok(());
             }
-            Err(super::cursor_moved(&projection, expected.claim(), &current))
+            Err(crate::sync::backfill::cursor_moved(
+                &projection,
+                expected.claim(),
+                &current,
+            ))
         },
         prepare,
     )

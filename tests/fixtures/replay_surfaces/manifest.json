@@ -10,11 +10,11 @@
         "to_block": 26102626
       },
       "rpc": {
-        "round_trips": 10,
-        "response_bytes": 39887
+        "round_trips": 11,
+        "response_bytes": 54416
       },
       "sql": {
-        "statements": 41
+        "statements": 54
       },
       "applied": {
         "pools_written": 1,
@@ -30,11 +30,11 @@
         "to_block": 17699253
       },
       "rpc": {
-        "round_trips": 17,
-        "response_bytes": 70004
+        "round_trips": 22,
+        "response_bytes": 121513
       },
       "sql": {
-        "statements": 57
+        "statements": 140
       },
       "applied": {
         "events_applied": 5
@@ -49,11 +49,11 @@
         "to_block": 26130445
       },
       "rpc": {
-        "round_trips": 23,
-        "response_bytes": 287920
+        "round_trips": 28,
+        "response_bytes": 391403
       },
       "sql": {
-        "statements": 138
+        "statements": 221
       },
       "applied": {
         "events_applied": 20
@@ -68,11 +68,11 @@
         "to_block": 19091059
       },
       "rpc": {
-        "round_trips": 25,
-        "response_bytes": 317230
+        "round_trips": 30,
+        "response_bytes": 393192
       },
       "sql": {
-        "statements": 113
+        "statements": 196
       },
       "applied": {
         "events_applied": 32
@@ -87,11 +87,11 @@
         "to_block": 19859211
       },
       "rpc": {
-        "round_trips": 42,
+        "round_trips": 47,
         "response_bytes": 135137
       },
       "sql": {
-        "statements": 144
+        "statements": 227
       },
       "applied": {
         "events_applied": 16

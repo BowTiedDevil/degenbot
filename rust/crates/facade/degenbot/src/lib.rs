@@ -183,15 +183,15 @@ pub use degenbot_uniswap::{dex_identity, v2_encoding};
 /// ABI encode/decode (`decoder`, `encoder`).
 pub use degenbot_abi as abi;
 
-/// A `cargo add degenbot` consumer drives the forward backfill itself:
-/// `aave::run_aave_backfill` over a `db::AaveUpdaterDb` handle with an
-/// `aave::BackfillSpec` — the supported update surface. The spec carries the
-/// market, the parsed `BlockTargetRequest` plus its raw text, the chunking and
-/// verification policy, the cancel flag, the progress sink, and the erased
-/// provider the shell builds; the driver takes the market's projection fence
-/// and reports an `aave::AaveBackfillReport`. No outer fence wraps it: that
-/// advisory path IS the run's exclusion, so a nested acquisition refuses
-/// itself. The market lifecycle is the maintenance arm:
+/// A `cargo add degenbot` consumer drives a market's synchronization itself:
+/// `aave::run_aave_sync` over a `db::AaveUpdaterDb` handle with an
+/// `aave::ContinuousSyncSpec` — the one update surface, whose stopping policy
+/// states whether the run is bounded or follows the chain. The spec carries the
+/// market, the chunking and verification policy, the cancel flag, the progress
+/// sink, and the erased provider the shell builds; the driver takes the
+/// market's projection fence and reports an `aave::ContinuousSyncReport`. No
+/// outer fence wraps it: that advisory path IS the run's exclusion, so a nested
+/// acquisition refuses itself. The market lifecycle is the maintenance arm:
 /// `aave::activate_aave_market`, `aave::deactivate_aave_market`, and
 /// `aave::reset_aave_market` write through
 /// `db::aave_lifecycle::AaveLifecycleWriter`, which owns the database's

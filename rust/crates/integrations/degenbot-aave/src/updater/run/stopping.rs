@@ -18,6 +18,17 @@ use degenbot_db::sync::{BranchCursor, FollowCandidate as SharedFollowCandidate};
 
 use super::RunError;
 
+/// The block a catch-up may aim at: the stop the run's policy named, or the
+/// observed finalized watermark when it named none. The watermark caps the reach,
+/// it never names the target (ADR-111 D1/D2).
+#[must_use]
+pub const fn catch_up_request(observed_finalized: u64, stop: Option<ResolvedStop>) -> u64 {
+    match stop {
+        Some(stop) => stop.block(),
+        None => observed_finalized,
+    }
+}
+
 /// The one block a follow pass may advance: exactly the block above the run's
 /// branch cursor, whose commit always writes the frame, deltas, and checkpoint a
 /// branch change there would need (ADR-111 D2, D5).

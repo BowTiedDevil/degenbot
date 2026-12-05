@@ -1,6 +1,6 @@
 //! The wave-5 config-dispatch span replay gate: the three spans the recorder
 //! captured (`generate_aave_config_windows`, a `degenbot-fixture-tools` `[[bin]]` under
-//! the `sql-ledger` lane) replay through the REAL `run_aave_backfill`
+//! the `sql-ledger` lane) replay through the REAL `run_aave_sync`
 //! forward driver over the committed cassette BYTES and must reproduce BOTH
 //! committed SQL goldens byte-for-byte, with the chunk-committed count and the
 //! served round-trip count pinned as independent literals.
@@ -177,14 +177,14 @@ const SPANS: &[SpanExpectations] = &[
     SpanExpectations {
         name: "w5_aave_pool_data_provider_updated",
         chunks: 1,
-        served: 25,
+        served: 30,
         get_logs: 6,
         eth_calls: 2,
     },
     SpanExpectations {
         name: "w5_aave_address_set_registration",
         chunks: 1,
-        served: 21,
+        served: 26,
         get_logs: 6,
         eth_calls: 2,
     },
@@ -195,7 +195,7 @@ const SPANS: &[SpanExpectations] = &[
         // issues no `getLogs` (the empty token set short-circuits); five
         // `getLogs` passes, the two proxy-creation revision reads, and the
         // terminal anchor's chain-id + header reads.
-        served: 18,
+        served: 23,
         get_logs: 5,
         eth_calls: 2,
     },
@@ -416,10 +416,8 @@ fn replay_and_gate(name: &str, expect: &SpanExpectations) -> ReplayRun {
         &db_path,
         market_id,
         seed.to_block,
-        &report
-            .terminal
-            .expect("a run that committed a chunk reports the anchor it committed"),
         StopReason::TargetComplete,
+        forward::CursorOrigin::Continuous,
     );
 
     let db_path = dir.keep().join("golden.db");
@@ -544,10 +542,6 @@ fn wave5_config_spans_replay_to_the_committed_goldens() {
     // ── the drift-gated replays ─────────────────────────────────────────
     for expect in SPANS {
         let run = replay_and_gate(expect.name, expect);
-        eprintln!(
-            "DEBUG {}: served={} bytes={} per_method={:?}",
-            expect.name, run.served.served, run.served.response_bytes, run.served.per_method
-        );
         assert_eq!(
             run.served.served, expect.served,
             "{}: the served round-trip count is the pinned surface",

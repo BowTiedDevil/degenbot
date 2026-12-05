@@ -112,8 +112,9 @@ pub struct PoolUpdateFailure {
     /// The first block the run intended to process (the earliest committed
     /// cursor + 1; mirrors the core's own `initial_start_block`).
     pub from_block: u64,
-    /// The resolved target block the run was advancing to.
-    pub to_block: u64,
+    /// The resolved target block the run was advancing to; `None` when the
+    /// request named no block (the head the run observed at its start).
+    pub to_block: Option<u64>,
     /// The post-failure per-exchange resume snapshot; `None` when the
     /// read-only cursor read itself failed (or a non-run failure carried no
     /// snapshot).
@@ -146,9 +147,13 @@ impl PoolUpdateFailure {
         lines.join("\n")
     }
 
-    /// The range half of the failure line: `A-B`.
+    /// The range half of the failure line: `A-B`, or the run's own observed
+    /// start head when the request named no block.
     fn range_text(&self) -> String {
-        format!("{}-{}", self.from_block, self.to_block)
+        match self.to_block {
+            Some(to) => format!("{}-{}", self.from_block, to),
+            None => format!("{} to the head observed at run start", self.from_block),
+        }
     }
 
     /// Whether the driver error is the RPC-connection class — a dropped or
@@ -185,7 +190,9 @@ impl PoolUpdateFailure {
         let mut current = Vec::new();
         let mut behind = Vec::new();
         let mut never_updated = Vec::new();
-        let to = i64::try_from(self.to_block).unwrap_or(i64::MAX);
+        let to = self
+            .to_block
+            .map_or(i64::MAX, |to| i64::try_from(to).unwrap_or(i64::MAX));
         for row in rows {
             match row.last_update_block {
                 None => never_updated.push(row.name.clone()),
@@ -256,6 +263,29 @@ pub enum CliError {
         chain_id: u64,
         /// The DEX name slug (the `--name` value).
         name: String,
+    },
+    /// A `pool reset` target that no `exchanges` row matches on the resolved
+    /// chain. The reset refuses rather than registering one: a mistyped DEX name
+    /// must not silently create an exchange to then wipe.
+    UnknownExchange {
+        /// The chain the selector resolved to.
+        chain_id: i64,
+        /// The DEX name slug the operator named.
+        name: String,
+    },
+    /// A `pool sync` pipeline failure: the endpoint the follower was bound to,
+    /// the chain it advances, and the per-exchange resume state — the same
+    /// diagnostic `pool update` renders, with no requested range to name.
+    PoolSync {
+        /// The chain the run advances.
+        chain_id: i64,
+        /// The RPC endpoint the run was bound to.
+        rpc_url: String,
+        /// The underlying driver failure.
+        message: String,
+        /// The post-failure per-exchange resume snapshot; `None` when the
+        /// read-only cursor read itself failed.
+        resume: Option<Vec<ExchangeResumeState>>,
     },
     /// A malformed block identifier — the exact `Invalid block tag: {tag}`
     /// refusal.
@@ -396,6 +426,23 @@ impl CliError {
             Self::UnknownDeployment { chain_id, name } => {
                 format!("The deployments registry has no record for {name:?} on chain {chain_id}.")
             }
+            Self::UnknownExchange { chain_id, name } => {
+                format!("No exchange named {name:?} on chain {chain_id}.")
+            }
+            Self::PoolSync {
+                chain_id,
+                rpc_url,
+                message,
+                resume,
+            } => format!(
+                "Chain {chain_id}: pool sync against {rpc_url} stopped: {message}{}",
+                if resume.is_some() {
+                    " Committed chunks stay durable; rerunning resumes from the recorded \
+                     per-exchange cursors."
+                } else {
+                    ""
+                }
+            ),
             Self::InvalidBlockTag(tag) => format!("Invalid block tag: {tag}"),
             Self::InvalidAddress(address) => format!("Invalid address: {address}"),
             Self::NoActiveAaveMarkets => "No active Aave markets found.".to_string(),
@@ -597,6 +644,8 @@ impl CliError {
             | Self::Config(_)
             | Self::UnknownChain { .. }
             | Self::UnknownDeployment { .. }
+            | Self::UnknownExchange { .. }
+            | Self::PoolSync { .. }
             | Self::InvalidBlockTag(_)
             | Self::BlockResolution(_)
             | Self::InvalidAddress(_)
@@ -643,7 +692,7 @@ mod tests {
             rpc_url: "http://reth.local:8545".to_string(),
             chain_id: 8453,
             from_block: 26_055_206,
-            to_block: 26_059_263,
+            to_block: Some(26_059_263),
             resume: None,
         };
         let message = failure.message();
@@ -664,7 +713,7 @@ mod tests {
             rpc_url: "http://reth.local:8545".to_string(),
             chain_id: 8453,
             from_block: 1,
-            to_block: 100,
+            to_block: Some(100),
             resume: Some(vec![
                 ExchangeResumeState {
                     name: "uniswap_v2".to_string(),
@@ -723,7 +772,7 @@ mod tests {
             rpc_url: "http://reth.local:8545".to_string(),
             chain_id: 8453,
             from_block: 1,
-            to_block: 100,
+            to_block: Some(100),
             resume: None,
         };
         let err = CliError::PoolUpdate(Box::new(failure));
@@ -910,7 +959,7 @@ mod tests {
             rpc_url: "http://reth.local:8545".to_string(),
             chain_id: 8453,
             from_block: 1,
-            to_block: 100,
+            to_block: Some(100),
             resume: None,
         };
         assert!(failure

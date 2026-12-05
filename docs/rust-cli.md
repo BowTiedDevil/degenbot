@@ -97,6 +97,8 @@ one data-driven pair.
 | Command | Flags | Behaviour |
 |---|---|---|
 | `pool update` | `--chunk <BLOCKS>` (default `10000`), `--max-block-range <BLOCKS>` (default `10000`), `--to-block <BLOCK>` (default: the finalized-bounded target below), `--verify-all` / `--no-verify-all` (default: off), `--verify-all-interval <BLOCKS>` (default `1000000`) | Advance liquidity-pool state for every activated exchange, committing per chunk. Every chunk is verified against on-chain truth before its persist commits (no flag disables it). |
+| `pool sync` | `--chunk <BLOCKS>` (default `10000`), `--max-block-range <BLOCKS>` (default `10000`), `--checkpoint-cadence <BLOCKS>` (default `32`), `--verify-all` / `--no-verify-all` (default: off), `--verify-all-interval <BLOCKS>` (default `1000000`) | The same engine under its unbounded stopping policy: catch up to the finalized baseline, then follow the observed head one block at a time until interrupted. It takes no target. |
+| `pool reset` | `--chain <CHAIN>` and `--name <NAME>` (both required), `--dry-run` | Reset exactly ONE exchange: purge its pools, liquidity maps, and continuous evidence, then re-seed the cold-boot substrate a fresh activation writes, in one transaction under the exclusive maintenance fence. There is no all-exchanges form. |
 | `pool verify` | `--rpc-url <URL>`, `--chain <CHAIN_ID>`, `--block <BLOCK>`, `--pool <POOL>`, `--family <v3\|v4>` (all required), `--pool-manager <ADDRESS>` (V4 only) | Compare a pool's committed liquidity map against on-chain truth at `--block`; prints GREEN/RED with named divergences. |
 
 `BLOCK` is a block tag (`earliest`, `finalized`, `safe`, `latest`, `pending`,

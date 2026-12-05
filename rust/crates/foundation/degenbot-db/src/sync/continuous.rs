@@ -57,10 +57,12 @@ use crate::sync::identity::RunId;
 use crate::sync::lifecycle::{Lifecycle, Machine, StopReason, TerminalDisposition};
 use crate::sync::registry::LAG_THRESHOLD_BLOCKS;
 
+pub mod aave_apply;
 mod checkpoint;
 mod coverage;
 mod evidence;
 mod limits;
+pub(crate) mod prepare;
 mod pressure;
 mod prune;
 mod recovery;
@@ -70,6 +72,7 @@ pub(crate) mod span;
 mod tests;
 mod writer;
 
+pub use aave_apply::AaveChunkApply;
 pub(crate) use checkpoint::capture_market_checkpoint_over;
 pub use checkpoint::{CheckpointError, CheckpointTable, AAVE_MARKET_CHECKPOINT_VERSION};
 pub use coverage::CoverageError;
@@ -81,6 +84,12 @@ pub use limits::{
     EvidenceLimitRefusal, EvidenceLimits, DEFAULT_MAX_EVIDENCE_BYTES,
     DEFAULT_MAX_UNFINALIZED_BLOCKS,
 };
+#[cfg(any(test, feature = "writer"))]
+pub use prepare::{
+    AaveCollateralConfigRow, AaveContractRoleRow, AavePreparation, AaveSeedPositionRow,
+    AaveSeedUserRow, ReserveIdentity,
+};
+pub use prepare::{AavePreparationTx, BackfillPreparationError};
 pub use pressure::{CapPressure, EvidenceCap, EvidencePressure};
 pub use prune::PruneError;
 pub use recovery::{
@@ -211,11 +220,41 @@ pub enum ObservationRound {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StopOutcome {
     reason: StopReason,
+    refusal: Option<StopRefusal>,
+}
+
+/// The typed refusal behind a startup stop, when the writer has one to hand back:
+/// the run's taxonomy names it instead of re-deriving it from the reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopRefusal {
+    /// The stored claim trades on another chain than the observed finalized target.
+    ChainMismatch {
+        /// The market's chain.
+        market: u64,
+        /// The finalized target's chain.
+        observed: u64,
+    },
 }
 
 impl StopOutcome {
     const fn new(reason: StopReason) -> Self {
-        Self { reason }
+        Self {
+            reason,
+            refusal: None,
+        }
+    }
+
+    pub(crate) const fn refusing(reason: StopReason, refusal: StopRefusal) -> Self {
+        Self {
+            reason,
+            refusal: Some(refusal),
+        }
+    }
+
+    /// The typed refusal behind this stop, when the writer had one.
+    #[must_use]
+    pub const fn refusal(self) -> Option<StopRefusal> {
+        self.refusal
     }
 
     /// Why the run stopped.

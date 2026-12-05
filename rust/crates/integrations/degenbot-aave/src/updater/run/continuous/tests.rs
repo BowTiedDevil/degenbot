@@ -27,7 +27,6 @@ use degenbot_db::sync::{
     RunStart, StartingWriter, StartupObservation, StartupOutcome,
 };
 use degenbot_db::AaveUpdaterDb;
-use degenbot_rpc::block_target::{BlockTargetRequest, DEFAULT_REORG_HORIZON};
 use degenbot_rpc::chain_evidence::resolve_anchor_at;
 use degenbot_rpc::observation::AlloyObservationProvider;
 use degenbot_rpc::provider::AlloyProvider;
@@ -36,7 +35,6 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::updater::test_chain::ScriptedChain;
-use crate::updater::BackfillSpec;
 
 mod cap;
 mod recovery;
@@ -305,6 +303,7 @@ fn catch_up_spec(fixture: &Fixture, chunk_size: u64, sink: Arc<dyn ProgressSink>
         progress: sink,
         provider: erased(&fixture.chain),
         now_ms: 1_000,
+        stop: None,
     }
 }
 
@@ -366,7 +365,9 @@ fn baselined<'a>(
     let (writer, run_id) = catching_up(handle, fixture);
     let sink = Arc::new(Collector::default());
     let established = run_aave_catch_up(handle, writer, catch_up_spec(fixture, 1, sink))
-        .unwrap_or_else(|refusal| panic!("the catch-up reaches its baseline: {}", refusal.error()));
+        .unwrap_or_else(|refusal| panic!("the catch-up reaches its baseline: {}", refusal.error()))
+        .baseline()
+        .expect("the catch-up reaches its baseline");
     (established.writer, run_id)
 }
 
@@ -404,7 +405,9 @@ fn a_catch_up_reaches_its_baseline_and_preserves_the_run_identity() {
         reports: Mutex::new(Vec::new()),
     });
     let established = run_aave_catch_up(&handle, writer, catch_up_spec(&fixture, 2, sink.clone()))
-        .unwrap_or_else(|refusal| panic!("the catch-up reaches its baseline: {}", refusal.error()));
+        .unwrap_or_else(|refusal| panic!("the catch-up reaches its baseline: {}", refusal.error()))
+        .baseline()
+        .expect("the catch-up reaches its baseline");
 
     assert_eq!(established.report.from_block, BASE + 1);
     assert_eq!(established.report.to_block, BASE + 6);
@@ -780,58 +783,6 @@ fn a_refused_engine_construction_hands_back_its_writer() {
         !record.is_active(),
         "a refused engine construction leaves no active record behind"
     );
-}
-
-#[test]
-fn the_catch_up_and_the_backfill_drive_the_same_forward_chunks() {
-    let target = BASE + 4;
-    let catch_up_fixture = Fixture::new(target);
-    let catch_up_handle = AaveUpdaterDb::borrow_fixture(&catch_up_fixture.db);
-    let (writer, _run) = catching_up(&catch_up_handle, &catch_up_fixture);
-    let catch_up_sink = Arc::new(Collector::default());
-    let established = run_aave_catch_up(
-        &catch_up_handle,
-        writer,
-        catch_up_spec(&catch_up_fixture, 2, catch_up_sink.clone()),
-    )
-    .unwrap_or_else(|refusal| panic!("the catch-up reaches its baseline: {}", refusal.error()));
-    drop(established);
-
-    let backfill_fixture = Fixture::with_head(target + DEFAULT_REORG_HORIZON + 10, target);
-    let backfill_sink = Arc::new(Collector::default());
-    let report = crate::updater::run_aave_backfill(
-        &AaveUpdaterDb::borrow_fixture(&backfill_fixture.db),
-        BackfillSpec {
-            chain_id: CHAIN,
-            market_id: MARKET_ID,
-            target: BlockTargetRequest::parse(Some(&target.to_string()))
-                .expect("a numeric target parses"),
-            target_text: Some(target.to_string()),
-            chunk_size: 2,
-            max_block_range: 10_000,
-            max_chunks: None,
-            verify: VerifyPolicy::default(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: backfill_sink.clone(),
-            provider: erased(&backfill_fixture.chain),
-            now_ms: 1_000,
-        },
-    )
-    .unwrap_or_else(|error| panic!("the backfill commits the same span: {error}"));
-
-    let span = |reports: &[AaveChunkProgress]| {
-        reports
-            .iter()
-            .map(|report| (report.chunk_start, report.chunk_end, report.events_applied))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(report.to_block, target);
-    assert_eq!(
-        span(&catch_up_sink.take()),
-        span(&backfill_sink.take()),
-        "the catch-up and the backfill commit the same forward chunks"
-    );
-    assert_eq!(catch_up_fixture.stamp(), backfill_fixture.stamp());
 }
 
 /// The run record the market's registry holds, read on a fresh connection.

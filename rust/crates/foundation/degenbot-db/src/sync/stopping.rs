@@ -142,6 +142,18 @@ impl StoppingPolicy {
     pub const fn is_bounded(self) -> bool {
         matches!(self, Self::Update(_))
     }
+
+    /// The block this policy names WITHOUT reading the chain: a bounded update's
+    /// explicit target. `Now` and `Sync` resolve against the chain, so they name
+    /// none, and a scope set cannot be filtered against them before the run's own
+    /// observation.
+    #[must_use]
+    pub const fn named_block(self) -> Option<u64> {
+        match self {
+            Self::Update(TargetSpec::At(block)) => Some(block),
+            Self::Update(TargetSpec::Now) | Self::Sync => None,
+        }
+    }
 }
 
 /// The stop one journal-free phase may walk to: the run's request capped at the
@@ -205,22 +217,6 @@ impl JournalFreeChunk {
     #[must_use]
     pub const fn new(start: u64, end: u64, watermark: FinalizedWatermark) -> Option<Self> {
         if end < start || end > watermark.ceiling() {
-            return None;
-        }
-        Some(Self { start, end })
-    }
-
-    /// The span a caller already judged: the retiring forward-only arm's own
-    /// selection, which names no watermark because it is the arm the watermark's
-    /// rule retires (ADR-111 D1).
-    ///
-    /// Hidden from the documented surface: the arm and this door retire together
-    /// at the cutover, and no journal-free phase of the unified engine selects a
-    /// span here.
-    #[doc(hidden)]
-    #[must_use]
-    pub const fn spanning(start: u64, end: u64) -> Option<Self> {
-        if end < start {
             return None;
         }
         Some(Self { start, end })

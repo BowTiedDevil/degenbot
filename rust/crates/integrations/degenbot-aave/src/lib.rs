@@ -62,8 +62,8 @@
 //! resolution begins — so a rolled-back chunk leaves only inert rows behind, and
 //! no transaction of either kind spans a chain read (ADR-105 D4, ADR-112 D2).
 //! This crate owns nothing about the connection lifecycle — the caller opens ONE
-//! `degenbot_db::AaveUpdaterDb` handle and [`updater::run_aave_backfill`] takes
-//! it, so the backfill writer borrows the handle's connection and commits the
+//! `degenbot_db::AaveUpdaterDb` handle and [`updater::run_aave_sync`] takes it,
+//! so the run's writer borrows the handle's connection and commits the
 //! relational state and the cursor in one transaction.
 //!
 //! # The TWO roles the [`updater`] module plays
@@ -71,7 +71,7 @@
 //! - **Transactional apply core**
 //!   ([`updater::apply_canonical_deltas`]): the pure apply loop over a chunk's
 //!   typed apply value, fixture-tested with atomicity round-trip tests.
-//! - **The forward backfill driver** ([`updater::run_aave_backfill`]):
+//! - **The continuous run driver** ([`updater::run_aave_sync`]):
 //!   RPC fetch + decode into canonical deltas (configuration and operation
 //!   effects alike) + the chunk loop over the market's committed cursor.
 //!
@@ -111,7 +111,7 @@ pub use wad_ray_math::{
 };
 
 // Re-export the updater surface at the crate root so the PyO3 seam +
-// standalone consumers resolve `degenbot_aave::run_aave_backfill` etc.
+// standalone consumers resolve `degenbot_aave::run_aave_sync` etc.
 // without the `updater::` prefix. The analysis surface is likewise
 // re-exported.
 pub use observation::AlloyObservationProvider;

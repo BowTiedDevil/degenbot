@@ -65,14 +65,13 @@ pub mod registry;
 pub mod stopping;
 pub(crate) mod tx;
 
-pub use backfill::{
-    AaveChunkApply, AavePreparationTx, BackfillChunkTx, BackfillPreparationError, BackfillWriter,
-    ChunkCommitError, ChunkEvidence, CommittedChunk, MarketCursor,
-};
 #[cfg(any(test, feature = "writer"))]
 pub use backfill::{
     AaveCollateralConfigRow, AaveContractRoleRow, AavePreparation, AaveSeedPositionRow,
     AaveSeedUserRow, ReserveIdentity,
+};
+pub use backfill::{
+    BackfillChunkTx, BackfillWriter, ChunkCommitError, ChunkEvidence, CommittedChunk, MarketCursor,
 };
 pub use continuous::{
     retained_anchors_between, AbandonedError, AbandonedReport, BaselineError, BaselineRefusal,
@@ -85,11 +84,12 @@ pub use continuous::{
     PlanFailure, PruneError, RecoveryError, RecoveryInput, RecoveryInputError, RecoveryOutcome,
     RecoveryPlan, RecoveryPlanError, RecoveryRefusal, ResetRequired, ResumeVerdict, RetainedAnchor,
     RetainedEvidence, RetainedFrame, RoundOutcome, RoundRefusal, SegmentError, StartingWriter,
-    StartupError, StartupObservation, StartupOutcome, StartupRefusal, StopOutcome, WriterError,
-    WriterRefusal, AAVE_MARKET_CHECKPOINT_VERSION, DEFAULT_MAX_EVIDENCE_BYTES,
+    StartupError, StartupObservation, StartupOutcome, StartupRefusal, StopOutcome, StopRefusal,
+    WriterError, WriterRefusal, AAVE_MARKET_CHECKPOINT_VERSION, DEFAULT_MAX_EVIDENCE_BYTES,
     DEFAULT_MAX_UNFINALIZED_BLOCKS, FINALIZED_UNSUPPORTED_STRIKES, OBSERVATION_UNAVAILABLE_STRIKES,
     RETRY_DELAY_MS,
 };
+pub use continuous::{AaveChunkApply, AavePreparationTx, BackfillPreparationError};
 pub use error::{ChunkRefusal, CursorMove, SyncError};
 pub use fence::{
     hold_shared, probe, FenceIdentity, FenceProbe, PreviewGuard, ProjectionScope,

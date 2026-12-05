@@ -40,10 +40,8 @@ use super::proof::{prove_branch, CursorProof};
 use super::StartingWriter;
 use crate::error::DbError;
 use crate::read_session::Observation;
-use crate::sync::backfill::{
-    display_column, write_market_claim, AaveChunkApply, AavePreparationTx,
-    BackfillPreparationError, ChunkCommitError, MarketCursor, PreparationWindow,
-};
+use crate::sync::backfill::{display_column, write_market_claim, ChunkCommitError, MarketCursor};
+use crate::sync::continuous::prepare::PreparationWindow;
 use crate::sync::continuous::pressure::{CapPressure, EvidencePressure};
 use crate::sync::continuous::prune::prune_recovery_evidence;
 use crate::sync::continuous::retained::retained_evidence;
@@ -54,6 +52,7 @@ use crate::sync::continuous::{
     ContinuousDriver, DeltaSequence, EvidenceError, EvidenceLimits, IdleReapReport,
     ObservationRound, RetainedEvidence, RoundOutcome, StopOutcome, WriterError,
 };
+use crate::sync::continuous::{AaveChunkApply, AavePreparationTx, BackfillPreparationError};
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
 use crate::sync::fence::FenceIdentity;
 use crate::sync::identity::ProjectionId;

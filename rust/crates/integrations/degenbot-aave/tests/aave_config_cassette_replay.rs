@@ -84,8 +84,8 @@ const FORWARD_SURFACE: [(&str, u64); 5] = [
     ("eth_getLogs", 6),
     ("eth_call", 1),
     ("eth_getTransactionReceipt", 4),
-    ("eth_getBlockByNumber", 12),
-    ("eth_chainId", 2),
+    ("eth_getBlockByNumber", 16),
+    ("eth_chainId", 3),
 ];
 
 /// The committed canonical DB-dump golden (post-run DB state).
@@ -508,8 +508,16 @@ fn aave_config_chunk_replay_commits_the_recorded_span_offline_and_restarts_clean
 
     assert_eq!(report.chain_id, chain_id);
     assert_eq!(report.market_id, market_id);
-    assert_eq!(report.from_block, SPAN_FROM, "the run starts at the pin");
-    assert_eq!(report.to_block, SPAN_TO, "the run advances to the pin");
+    assert_eq!(
+        report.from_block,
+        Some(SPAN_FROM),
+        "the run starts at the pin"
+    );
+    assert_eq!(
+        report.to_block,
+        Some(SPAN_TO),
+        "the run advances to the pin"
+    );
     assert_eq!(
         report.chunks_committed, 1,
         "the whole recorded span is one chunk"
@@ -603,7 +611,7 @@ fn assert_restart_no_op(
         .run(&db, provider.provider_arc())
         .expect("the restarted run must be a clean no-op");
     assert_eq!(restart.outcome, StopReason::AlreadyAdvanced);
-    assert!(restart.terminal.is_none(), "a no-op commits no anchor");
+    assert_eq!(restart.chunks_committed, 0, "a no-op commits nothing");
     assert_eq!(restart.chunks_committed, 0, "nothing left to commit");
     assert_eq!(restart.total_events_applied, 0);
     assert_eq!(
@@ -620,7 +628,7 @@ fn assert_restart_no_op(
     let after_restart = transport.served_snapshot();
     assert_eq!(
         after_restart.served - served_before,
-        5,
+        9,
         "the restart serves the claim's proof, the run-scoped chain binding, and the \
          ceiling pair, and no chunk evidence"
     );

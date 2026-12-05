@@ -2,7 +2,7 @@
 //! forward-only backfill (ADR-105 D7, D8; ADR-111 D1-D4).
 //!
 //! Each captured fixture is driven through the supported forward entry
-//! ([`run_aave_backfill`]) and must land what the retired journaled
+//! ([`run_aave_sync`]) and must land what the retired journaled
 //! pipeline landed, fact for fact:
 //!
 //! - **the canonical delta stream** — every reduced delta, encoded, byte for
@@ -28,20 +28,21 @@ use std::sync::{Arc, Mutex};
 
 use alloy::primitives::{keccak256, I256};
 use degenbot_aave::updater::{
-    run_aave_backfill, AaveBackfillReport, AaveChunkProgress, BackfillSpec, CanonicalDelta,
-    DeltaEffect, ProgressSink, RunError, VerifyPolicy,
+    run_aave_sync, AaveChunkProgress, AaveSyncSpec, CanonicalDelta, ContinuousSyncError,
+    ContinuousSyncReport, DeltaEffect, PollPolicy, ProgressSink, RunError, VerifyPolicy,
 };
 use degenbot_core::canonical_head::{ChainAnchor, LogRef};
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sql_ledger::restore_aave_seed_json;
 use degenbot_db::sync::{
-    CursorOrigin, Lifecycle, ProjectionId, RunRecord, RunRegistry, StopReason, TerminalDisposition,
+    CursorOrigin, Lifecycle, ProjectionId, RunRecord, RunRegistry, StopReason, StoppingPolicy,
+    TerminalDisposition,
 };
 use degenbot_db::{
     digest_encoded_rows, encode_field, AaveUpdaterDb, DbError, TableDigest,
     NATURAL_KEY_SERIALIZATION,
 };
-use degenbot_rpc::block_target::{BlockTargetRequest, DEFAULT_REORG_HORIZON};
+use degenbot_rpc::block_target::DEFAULT_REORG_HORIZON;
 use degenbot_rpc::cassette::{
     entry_digest, entry_key, read_artifact, verify_cassette_bytes, Cassette, CassetteEntry,
     CassetteResponse,
@@ -1332,8 +1333,29 @@ fn with_tagged_ceiling(fixture: Fixture, cassette: &Cassette, target: u64) -> Ca
                 response,
             },
         );
+        // The acquisition resolves a tag answer into an anchor BY NUMBER, so the
+        // fixture states that height's own header beside the tag it answered.
+        let identity = CassetteResponse::Success {
+            result: json!({
+                "number": format!("0x{:x}", number),
+                "hash": hash_at_or_synthesized(fixture, number),
+                "parentHash": hash_at_or_synthesized(fixture, number.saturating_sub(1)),
+            }),
+        };
+        out.entries.insert(
+            entry_key("eth_getBlockByNumber", &json!([number.to_string(), false])),
+            CassetteEntry {
+                digest: entry_digest(&identity),
+                response: identity,
+            },
+        );
     }
     out
+}
+
+/// The hash a fixture's own tagged-block domain states for `number`.
+fn hash_at_or_synthesized(fixture: Fixture, number: u64) -> String {
+    hex_of(keccak256(format!("{}:tag-block:{number}", fixture.id())))
 }
 
 /// A complete block body for a tag's height: alloy's RPC block deserialization
@@ -1374,27 +1396,33 @@ fn run_forward_span(
     chunk_size: u64,
     max_chunks: Option<usize>,
 ) -> (
-    Result<AaveBackfillReport, RunError>,
+    Result<ContinuousSyncReport, ContinuousSyncError>,
     Vec<AaveChunkProgress>,
     CassetteReplayTransport,
 ) {
     let transport = CassetteReplayTransport::new(cassette.clone());
     let sink = Arc::new(Collector::default());
-    let result = run_aave_backfill(
+    let provider = transport.as_alloy_provider();
+    let result = run_aave_sync(
         &AaveUpdaterDb::borrow_fixture(db),
-        BackfillSpec {
+        AaveSyncSpec {
             chain_id: CHAIN_ID,
             market_id: MARKET_ID,
-            target: BlockTargetRequest::parse(Some(&target.to_string()))
-                .expect("a numeric arm target parses"),
-            target_text: Some(target.to_string()),
+            stopping: StoppingPolicy::update_at(target),
+            observe: Arc::new(degenbot_rpc::observation::AlloyObservationProvider::new(
+                provider.clone(),
+            )),
+            provider,
+            poll: PollPolicy::production(),
+            cadence: degenbot_aave::updater::CheckpointCadence::every(32)
+                .unwrap_or_else(|_| unreachable!("32 is non-zero")),
+            limits: degenbot_db::sync::EvidenceLimits::DEFAULT,
             chunk_size,
             max_block_range: 10_000,
             max_chunks,
             verify: VerifyPolicy::default(),
             cancel: Arc::new(AtomicBool::new(false)),
             progress: sink.clone(),
-            provider: transport.as_alloy_provider().provider_arc(),
             now_ms: 1_000,
         },
     );
@@ -1459,7 +1487,7 @@ struct ForwardOneChunk {
     path: PathBuf,
     /// The stored cursor's terminal hash, which the run proves canonical first.
     claimed: String,
-    report: AaveBackfillReport,
+    report: ContinuousSyncReport,
     terminal: ChainAnchor,
     landing: Landing,
 }
@@ -1482,12 +1510,7 @@ fn forward_one_chunk(dir: &Path, fixture: Fixture) -> ForwardOneChunk {
             fixture.id()
         )
     });
-    let terminal = report.terminal.unwrap_or_else(|| {
-        panic!(
-            "{}: a forward run that committed a chunk reports the anchor it committed",
-            fixture.id()
-        )
-    });
+    let terminal = committed_anchor(&cassette, to);
     let landing = landing_of(&db, &chunks, fixture, terminal);
     ForwardOneChunk {
         db,
@@ -1509,11 +1532,11 @@ fn assert_forward_driver_matches_the_committed_oracle(fixture: Fixture) {
 
     assert_eq!(
         arm.report.from_block,
-        from,
+        Some(from),
         "{}: the arm opens on the span's first block",
         fixture.id()
     );
-    assert_eq!(arm.report.to_block, to);
+    assert_eq!(arm.report.to_block, Some(to));
     assert_eq!(
         arm.report.chunks_committed,
         1,
@@ -2202,10 +2225,19 @@ fn with_head_pair(fixture: Fixture, cassette: &Cassette, finalized: u64, latest:
     out
 }
 
+/// The anchor the arm's own ledger states for `number`: the fixture's fact, never a
+/// synthesized value.
+fn committed_anchor(cassette: &Cassette, number: u64) -> ChainAnchor {
+    let provider = CassetteReplayTransport::new(cassette.clone()).as_alloy_provider();
+    get_runtime()
+        .block_on(resolve_anchor_at(&provider, number))
+        .unwrap_or_else(|error| panic!("the arm's ledger serves block {number}: {error}"))
+}
+
 /// One fixture span driven through the forward capability in ranges of
 /// `chunk_size` blocks.
 struct ForwardSpan {
-    report: AaveBackfillReport,
+    report: ContinuousSyncReport,
     landing: Landing,
 }
 
@@ -2227,9 +2259,7 @@ fn forward_several_chunks(dir: &Path, fixture: Fixture, chunk_size: u64) -> Forw
     let (result, chunks, _transport) = run_forward_span(&db, &cassette, to, chunk_size, None);
     let report = result
         .unwrap_or_else(|error| panic!("{}: the forward span commits: {error}", fixture.id()));
-    let terminal = report
-        .terminal
-        .unwrap_or_else(|| panic!("{}: a committed span names its anchor", fixture.id()));
+    let terminal = committed_anchor(&cassette, to);
     let landing = landing_of(&db, &chunks, fixture, terminal);
     drop(db);
     let _ = path;
@@ -2485,6 +2515,7 @@ fn continuous_session_over(
                     progress: Arc::new(NoProgress),
                     provider: Arc::clone(&provider),
                     now_ms: RUN_NOW_MS,
+                    stop: None,
                 },
             )
             .unwrap_or_else(|refusal| {
@@ -2494,6 +2525,8 @@ fn continuous_session_over(
                     refusal.error()
                 )
             })
+            .baseline()
+            .expect("the arm reaches its baseline")
             .writer
         }
         StartupOutcome::Continuous(writer) => writer,

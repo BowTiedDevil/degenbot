@@ -1,5 +1,5 @@
 //! Integration tests for the `pool` command arms.
-#![expect(clippy::unwrap_used, clippy::panic)]
+#![expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -77,10 +77,11 @@ fn pool_update_rejects_a_malformed_to_block_before_any_rpc() {
 }
 
 #[test]
-fn pool_update_resolves_its_target_through_the_chain_before_the_run() {
-    // Neither a bare tag nor an absent `--to-block` is handed to the core as
-    // "the chain tip": the arm resolves both itself, so an unusable endpoint
-    // fails at target resolution, before a run starts.
+fn pool_update_default_and_latest_take_no_target_read() {
+    // The default target and a bare `latest` are the head the run observes at
+    // its OWN start (ADR-111 D4), so neither is resolved before the run: an
+    // unusable endpoint fails at the run's transport build, never at a
+    // pre-run target resolution.
     for to_block in [None, Some("latest".to_string())] {
         let dir = TempDir::new().unwrap();
         let db = write_db(dir.path());
@@ -107,12 +108,16 @@ fn pool_update_resolves_its_target_through_the_chain_before_the_run() {
         assert_eq!(
             outcome.exit_code,
             ExitCode::Failure,
-            "{to_block:?} must fail at resolution"
+            "{to_block:?} must reach the run"
         );
         assert!(
-            matches!(outcome.error(), Some(CliError::BlockResolution(_))),
-            "{to_block:?}: expected a block-resolution failure, got {:?}",
+            matches!(outcome.error(), Some(CliError::PoolUpdate(_))),
+            "{to_block:?}: expected the run's own transport failure, got {:?}",
             outcome.error()
+        );
+        assert!(
+            !matches!(outcome.error(), Some(CliError::BlockResolution(_))),
+            "{to_block:?}: the arm resolves no target before the run"
         );
     }
 }
@@ -350,6 +355,192 @@ const DROP_ENDPOINT: &str = "http://[::1";
 /// cursors so all three resume groups exist: the first row is already at the
 /// requested target (current), most sit at block 50 (behind), and every third
 /// remaining row was never updated. Returns the staged `(name, cursor)` pairs.
+fn exchange_state(
+    db_path: &Path,
+    chain_id: i64,
+    name: &str,
+) -> (bool, Option<i64>, Option<String>) {
+    let conn = rusqlite::Connection::open(db_path).unwrap();
+    conn.query_row(
+        "SELECT active, last_update_block, cursor_origin FROM exchanges WHERE chain_id = ?1 AND name = ?2",
+        rusqlite::params![chain_id, name],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )
+    .unwrap()
+}
+
+fn bare_env() -> MapEnv {
+    MapEnv::new(BTreeMap::new())
+}
+
+#[test]
+fn pool_reset_dry_run_states_the_plan_and_writes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    ensure_supported_registrations(&db).unwrap();
+    let before = exchange_state(&db, 8453, "uniswap_v3");
+    let e = bare_env();
+    let ctx = CliContext::new(&e).with_database(db.display().to_string());
+    let outcome = run(
+        &Command::Pool(PoolCommand::Reset {
+            chain: "8453".to_string(),
+            name: "uniswap_v3".to_string(),
+            dry_run: true,
+        }),
+        &ctx,
+        &NoPrompt::new(),
+    );
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    match outcome.report() {
+        Some(CommandReport::Pool(PoolReport::Reset {
+            name,
+            counts,
+            dry_run,
+            reinit,
+            ..
+        })) => {
+            assert_eq!(name, "uniswap_v3");
+            assert!(dry_run, "the plan is a preview");
+            assert!(reinit.is_none(), "a preview re-seeds nothing");
+            assert!(
+                !counts.is_empty(),
+                "the plan states the per-relation counts"
+            );
+        }
+        other => panic!("expected a reset plan, got {other:?}"),
+    }
+    assert_eq!(
+        exchange_state(&db, 8453, "uniswap_v3"),
+        before,
+        "a dry run writes nothing"
+    );
+}
+
+#[test]
+fn pool_reset_purges_one_exchange_and_re_seeds_its_cold_boot_substrate() {
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    let staged = seed_active_exchanges(&db, 8453);
+    let target = staged
+        .iter()
+        .find(|(name, _)| name == "uniswap_v3")
+        .expect("the supported registrations include uniswap_v3");
+    let sibling = staged
+        .iter()
+        .find(|(name, _)| name != "uniswap_v3")
+        .expect("the chain registers more than one exchange");
+    let sibling_before = exchange_state(&db, 8453, &sibling.0);
+    let e = bare_env();
+    let ctx = CliContext::new(&e).with_database(db.display().to_string());
+    let outcome = run(
+        &Command::Pool(PoolCommand::Reset {
+            chain: "8453".to_string(),
+            name: target.0.clone(),
+            dry_run: false,
+        }),
+        &ctx,
+        &NoPrompt::new(),
+    );
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::Success,
+        "{:?}",
+        outcome.error()
+    );
+    match outcome.report() {
+        Some(CommandReport::Pool(PoolReport::Reset {
+            dry_run, reinit, ..
+        })) => {
+            assert!(!dry_run);
+            let reinit = reinit.as_ref().expect("a reset reads its facts back");
+            assert!(reinit.exchange_activated);
+            assert_eq!(
+                reinit.last_update_block, None,
+                "a cold boot claims no position"
+            );
+            assert_eq!(
+                reinit.cursor_origin,
+                degenbot_db::sync::CursorOrigin::ColdBoot,
+                "the reset leaves the bootstrap origin"
+            );
+        }
+        other => panic!("expected a reset report, got {other:?}"),
+    }
+    assert_eq!(
+        exchange_state(&db, 8453, &target.0),
+        (true, None, Some("cold_boot".to_string())),
+        "the reset exchange is re-seeded cold-boot and activated"
+    );
+    assert_eq!(
+        exchange_state(&db, 8453, &sibling.0),
+        sibling_before,
+        "a reset names ONE exchange and never every exchange"
+    );
+}
+
+#[test]
+fn pool_reset_of_an_unknown_exchange_is_refused_before_any_write() {
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    ensure_supported_registrations(&db).unwrap();
+    let e = bare_env();
+    let ctx = CliContext::new(&e).with_database(db.display().to_string());
+    let outcome = run(
+        &Command::Pool(PoolCommand::Reset {
+            chain: "8453".to_string(),
+            name: "not_a_dex".to_string(),
+            dry_run: false,
+        }),
+        &ctx,
+        &NoPrompt::new(),
+    );
+    assert_eq!(outcome.exit_code, ExitCode::Failure);
+    assert!(matches!(
+        outcome.error(),
+        Some(CliError::UnknownExchange { chain_id: 8453, name }) if name == "not_a_dex"
+    ));
+}
+
+#[test]
+fn pool_sync_refuses_a_zero_width_before_any_rpc() {
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    let e = env_with_rpc();
+    let ctx = CliContext::new(&e).with_database(db.display().to_string());
+    for (command, flag) in [
+        (
+            PoolCommand::Sync {
+                chunk_size: 0,
+                max_block_range: 10_000,
+                checkpoint_cadence: 32,
+                verify_all: false,
+                verify_all_interval: 1_000_000,
+            },
+            "--chunk",
+        ),
+        (
+            PoolCommand::Sync {
+                chunk_size: 10_000,
+                max_block_range: 10_000,
+                checkpoint_cadence: 0,
+                verify_all: false,
+                verify_all_interval: 1_000_000,
+            },
+            "--checkpoint-cadence",
+        ),
+    ] {
+        let outcome = run(&Command::Pool(command), &ctx, &NoPrompt::new());
+        assert_eq!(outcome.exit_code, ExitCode::Failure);
+        match outcome.error() {
+            Some(CliError::InvalidArgument(message)) => assert!(
+                message.contains(flag) && message.contains("at least one block"),
+                "{message}"
+            ),
+            other => panic!("{flag} must refuse zero: {other:?}"),
+        }
+    }
+}
+
 fn seed_active_exchanges(db_path: &Path, chain_id: i64) -> Vec<(String, Option<i64>)> {
     ensure_supported_registrations(db_path).unwrap(); // already registered; idempotent
     let conn = rusqlite::Connection::open(db_path).unwrap();
@@ -696,7 +887,7 @@ fn run_pool_update_against(
 }
 
 #[test]
-fn pool_update_default_target_is_the_finalized_ceiling_not_the_tip() {
+fn pool_update_default_target_is_the_observed_head_capped_at_the_watermark() {
     let node = StubNode::spawn(false);
     let outcome = run_pool_update_against(&node.url, None);
 
@@ -704,6 +895,7 @@ fn pool_update_default_target_is_the_finalized_ceiling_not_the_tip() {
     let Some(CommandReport::Pool(PoolReport::Updated {
         from_block,
         to_block,
+        deferred_above,
         chunks_committed,
         ..
     })) = outcome.report()
@@ -713,28 +905,38 @@ fn pool_update_default_target_is_the_finalized_ceiling_not_the_tip() {
     assert_eq!(*from_block, 1, "a cold-boot exchange begins at block 1");
     assert_eq!(
         *to_block, STUB_FINALIZED,
-        "the default target is min(finalized, latest - 64), never the tip {STUB_LATEST}"
+        "the journal-free advance stops at the observed finalized watermark"
+    );
+    assert_eq!(
+        *deferred_above,
+        Some(STUB_LATEST),
+        "the default target is the head observed at run start, and the blocks above the \
+         watermark are follow-phase work rather than a refused target"
     );
     assert_eq!(*chunks_committed, 1);
 }
 
 #[test]
-fn pool_update_tag_above_the_ceiling_exits_usage() {
+fn pool_update_latest_is_the_observed_head_and_is_never_refused_for_its_height() {
     let node = StubNode::spawn(false);
     let outcome = run_pool_update_against(&node.url, Some("latest".to_string()));
 
     assert_eq!(
         outcome.exit_code,
-        ExitCode::Usage,
-        "an above-ceiling target is the operator's choice to correct"
+        ExitCode::Success,
+        "any target is safe: {:?}",
+        outcome.error()
     );
-    match outcome.error() {
-        Some(CliError::TargetAboveAllowedCeiling { target, ceiling }) => {
-            assert_eq!(*target, STUB_LATEST);
-            assert_eq!(*ceiling, STUB_FINALIZED);
-        }
-        other => panic!("expected the typed ceiling refusal, got {other:?}"),
-    }
+    let Some(CommandReport::Pool(PoolReport::Updated {
+        to_block,
+        deferred_above,
+        ..
+    })) = outcome.report()
+    else {
+        panic!("expected Updated, got {:?}", outcome.report());
+    };
+    assert_eq!(*to_block, STUB_FINALIZED);
+    assert_eq!(*deferred_above, Some(STUB_LATEST));
 }
 
 #[test]

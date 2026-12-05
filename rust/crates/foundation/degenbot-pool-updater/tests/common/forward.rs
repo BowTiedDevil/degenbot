@@ -24,13 +24,12 @@ use alloy::network::Ethereum;
 use alloy::primitives::{keccak256, Address};
 use alloy::providers::Provider;
 use degenbot_db::fixture::FixtureDb;
-use degenbot_db::sync::{ProjectionId, RunRecord, RunRegistry};
+use degenbot_db::sync::{ProjectionId, RunRecord, RunRegistry, StoppingPolicy};
 use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{
-    run_pool_backfill, NoProgress, PoolBackfillError, PoolBackfillReport, PoolBackfillSpec,
-    ProgressSink,
+    run_pool_sync, NoProgress, PoolBackfillError, PoolBackfillReport, PoolSyncSpec, ProgressSink,
 };
-use degenbot_rpc::block_target::{BlockTargetRequest, TargetObservations};
+use degenbot_rpc::block_target::TargetObservations;
 use degenbot_rpc::cassette::{
     entry_digest, entry_key, read_artifact, verify_cassette_bytes, Cassette, CassetteEntry,
     CassetteResponse,
@@ -176,13 +175,12 @@ impl ForwardRun {
     /// preview reads no tag) with its own text, the injected ERASED provider, and
     /// the suites' fixed clock.
     #[must_use]
-    pub fn spec(&self, provider: Arc<dyn Provider<Ethereum>>) -> PoolBackfillSpec {
-        let target_text = self.target.map(|target| target.to_string());
-        PoolBackfillSpec {
+    pub fn spec(&self, provider: Arc<dyn Provider<Ethereum>>) -> PoolSyncSpec {
+        PoolSyncSpec {
             chain_id: self.chain_id,
-            target: BlockTargetRequest::parse(target_text.as_deref())
-                .expect("a numeric target parses"),
-            target_text,
+            stopping: self
+                .target
+                .map_or_else(StoppingPolicy::update_now, StoppingPolicy::update_at),
             chunk_size: self.chunk_size,
             max_block_range: self.max_block_range,
             max_chunks: self.max_chunks,
@@ -192,6 +190,8 @@ impl ForwardRun {
             progress: Arc::clone(&self.progress),
             provider,
             now_ms: RUN_NOW_MS,
+            poll_ms: 0,
+            checkpoint_cadence: 0,
         }
     }
 
@@ -208,7 +208,7 @@ impl ForwardRun {
         db: &PoolUpdaterDb<'_>,
         provider: Arc<dyn Provider<Ethereum>>,
     ) -> Result<PoolBackfillReport, PoolBackfillError> {
-        run_pool_backfill(db, self.spec(provider))
+        run_pool_sync(db, self.spec(provider))
     }
 
     /// Drive the run over a seeded write-capable handle: the fixture lane's own
@@ -222,7 +222,7 @@ impl ForwardRun {
         db: &FixtureDb,
         provider: Arc<dyn Provider<Ethereum>>,
     ) -> Result<PoolBackfillReport, PoolBackfillError> {
-        run_pool_backfill(&PoolUpdaterDb::borrow_fixture(db), self.spec(provider))
+        run_pool_sync(&PoolUpdaterDb::borrow_fixture(db), self.spec(provider))
     }
 }
 

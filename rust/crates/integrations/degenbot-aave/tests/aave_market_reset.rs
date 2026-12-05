@@ -8,9 +8,9 @@
 //! address-provider fetch + revision calls, then the chunk loop's fetch passes —
 //! and lands a normal sync from the stamped cursor, while a warm market issues
 //! none of the bootstrap's requests.
-#![expect(clippy::unwrap_used, clippy::panic)]
+#![expect(clippy::unwrap_used)]
 
-use degenbot_aave::updater::{AaveBackfillReport, RunError};
+use degenbot_aave::updater::{ContinuousSyncError, ContinuousSyncReport, RunError};
 use degenbot_aave::ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK;
 use degenbot_db::aave_lifecycle::AaveActivationSeed;
 use degenbot_db::fixture::FixtureDb;
@@ -692,7 +692,7 @@ fn run_once(
     db: &FixtureDatabase,
     transport: &CassetteReplayTransport,
     to_block: u64,
-) -> (Result<AaveBackfillReport, RunError>, u64, u64) {
+) -> (Result<ContinuousSyncReport, ContinuousSyncError>, u64, u64) {
     let result = ForwardRun::to(CHAIN_ID, 1, to_block, BOOTSTRAP_WINDOW + 1)
         .with_max_chunks(1)
         .run(db, transport.as_alloy_provider().provider_arc());
@@ -715,7 +715,7 @@ fn a_reset_market_syncs_normally_over_the_fixture_window() {
         report.total_events_applied, 2,
         "the two ProxyCreated inserts"
     );
-    assert_eq!(report.to_block, FIXTURE_END_BLOCK);
+    assert_eq!(report.to_block, Some(FIXTURE_END_BLOCK));
 
     // The run's whole request set is served: the ledger IS the cold-boot
     // request surface a reset state issues (the replay drift gate). Two
@@ -729,17 +729,15 @@ fn a_reset_market_syncs_normally_over_the_fixture_window() {
     // block's identity is a request), and the forward driver's own resolution (the
     // run-scoped chain binding, the authoritative latest/finalized ceiling pair, and
     // one exact header per chunk boundary).
-    assert_eq!(requests, 23);
-    assert_eq!(served, 23);
+    assert_eq!(requests, 25);
+    assert_eq!(served, 25);
     forward::assert_forward_evidence(
         &db,
         db.path(),
         market_id,
         FIXTURE_END_BLOCK,
-        &report.terminal.unwrap_or_else(|| {
-            panic!("a run that committed a chunk reports the anchor it committed")
-        }),
         StopReason::TargetComplete,
+        forward::CursorOrigin::Forward,
     );
 
     let conn = db.lock();
@@ -795,7 +793,7 @@ fn a_cold_boot_interns_the_bootstrap_roles_exactly_once() {
     let transport = CassetteReplayTransport::new(cassette);
     let (result, requests, served) = run_once(&db, &transport, FIXTURE_END_BLOCK);
     assert!(result.is_ok(), "the cold boot must complete: {result:?}");
-    let report = result.unwrap();
+    let _report = result.unwrap();
 
     assert_eq!(
         contract_rows(&db),
@@ -820,14 +818,12 @@ fn a_cold_boot_interns_the_bootstrap_roles_exactly_once() {
         db.path(),
         market_id,
         FIXTURE_END_BLOCK,
-        &report.terminal.unwrap_or_else(|| {
-            panic!("a run that committed a chunk reports the anchor it committed")
-        }),
         StopReason::TargetComplete,
+        forward::CursorOrigin::Forward,
     );
     assert_eq!(
         (requests, served),
-        (23, 23),
+        (25, 25),
         "the bootstrap's write boundary added no chain read: the surface is the one the \
          reset cold boot issues"
     );
@@ -848,7 +844,13 @@ fn a_cold_boot_that_resolves_no_proxy_reports_the_miss_and_interns_nothing() {
     let (result, _requests, _served) = run_once(&db, &transport, FIXTURE_END_BLOCK);
 
     assert!(
-        matches!(&result, Err(RunError::BootstrapFailed(id)) if *id == market_id),
+        matches!(
+            &result,
+            Err(ContinuousSyncError::Run {
+                error: RunError::BootstrapFailed(id),
+                ..
+            }) if *id == market_id
+        ),
         "an unresolvable bootstrap window reports its miss, got {result:?}"
     );
     assert_eq!(
@@ -893,12 +895,18 @@ fn a_warm_market_skips_the_bootstrap_and_reaches_the_chunk_fetch() {
     let transport = CassetteReplayTransport::new(cassette);
     let (result, requests, served) = run_once(&db, &transport, terminal);
     assert!(
-        !matches!(result, Err(RunError::BootstrapFailed(_))),
+        !matches!(
+            result,
+            Err(ContinuousSyncError::Run {
+                error: RunError::BootstrapFailed(_),
+                ..
+            })
+        ),
         "a warm market's bootstrap is a no-op, so the run reaches the chunk fetch \
          instead of reporting the bootstrap failed; got {result:?}"
     );
     assert_eq!(
-        served, 6,
+        served, 7,
         "the cursor claim's chain binding and header proof, the authoritative ceiling pair, \
          and the chunk's own first-block and terminal anchors are served: the ledger's \
          single getLogs entry is the bootstrap filter, which a warm market never issues"

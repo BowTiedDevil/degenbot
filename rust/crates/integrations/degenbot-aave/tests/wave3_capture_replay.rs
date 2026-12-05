@@ -4,7 +4,7 @@
 //! `rust/tools/fixture-tools/src/bin/generate_aave_adversarial_captures/main.rs`
 //! by the fixture-tools migration, run by `just check-aave-captures`; it was the
 //! facade's `--example` before that, and this suite's fixtures are the same bytes
-//! either way) replays through the REAL `run_aave_backfill` forward
+//! either way) replays through the REAL `run_aave_sync` forward
 //! driver over the committed cassette BYTES and must reproduce BOTH committed
 //! SQL goldens byte-for-byte — the same drift gate the live-recorded corpus and
 //! the wave-2 captures run under.
@@ -70,6 +70,7 @@ use std::path::Path;
 
 use degenbot_aave::updater::config_dispatch::ConfigDispatchError;
 use degenbot_aave::updater::run::RunError;
+use degenbot_aave::updater::ContinuousSyncError;
 use degenbot_aave::updater::RevisionChange;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sql_ledger::{dump_tables_golden_json, ledger_golden_json, LedgerDb};
@@ -133,22 +134,22 @@ const SPAN_TO: u64 = 1002;
 /// The totals are per scenario because each scenario's recorded log set resolves
 /// its own evidence heights. The scenarios carry no `LiquidationCall`, so none
 /// asks for a call trace.
-const S1_EXPECTED_RPC_ROUND_TRIPS: u64 = 19;
+const S1_EXPECTED_RPC_ROUND_TRIPS: u64 = 24;
 /// Scenario 4's whole surface: FIVE getLogs passes (address-provider,
 /// configurator, pool, oracle, discount-config — no scaled-token pass, the
 /// market seeds no reserve), the forward driver's own facts (the `Forward`
 /// claim's header proof, one exact anchor per chunk boundary, the run-scoped
 /// chain binding, the latest/finalized pair), and ONE transaction receipt for
 /// the configurator frame. No `eth_call`: the dispatch is sync.
-const S4_EXPECTED_RPC_ROUND_TRIPS: u64 = 14;
+const S4_EXPECTED_RPC_ROUND_TRIPS: u64 = 19;
 /// Scenario 5's whole surface: six getLogs passes, the forward driver's own
 /// facts, one receipt per candidate transaction, FIVE `eth_call` answers (one
 /// `getSourceOfAsset` per reserve plus the metadata burst per reserve and the
 /// memo-hit revision batch, both through Multicall3), and FOUR
 /// `eth_getStorageAt` reads (both proxies of both reserves).
-const S5_EXPECTED_RPC_ROUND_TRIPS: u64 = 25;
-const S2_EXPECTED_RPC_ROUND_TRIPS: u64 = 18;
-const S3_EXPECTED_RPC_ROUND_TRIPS: u64 = 19;
+const S5_EXPECTED_RPC_ROUND_TRIPS: u64 = 30;
+const S2_EXPECTED_RPC_ROUND_TRIPS: u64 = 23;
+const S3_EXPECTED_RPC_ROUND_TRIPS: u64 = 24;
 
 /// The pinned chain literals (the generator's `ACTOR_PINS` + free literals;
 /// a frame-sequence change fails these loudly at generation time). Each
@@ -514,10 +515,8 @@ fn replay_and_gate(name: &str, seed: &ScenarioSeed) -> ReplayRun {
         &db_path,
         market_id,
         SPAN_TO,
-        &report
-            .terminal
-            .expect("a run that committed a chunk reports the anchor it committed"),
         StopReason::TargetComplete,
+        forward::CursorOrigin::Continuous,
     );
 
     let db_path = dir.keep().join("golden.db");
@@ -585,7 +584,11 @@ fn replay_probe(
 /// recorded answer the probe mutated. A refused chunk produces no goldens, so a
 /// dispatch refusal cannot be a committed artifact — this is where its shape is
 /// proven.
-fn replay_expecting_refusal(name: &str, seed: &ScenarioSeed, replace: &Cassette) -> RunError {
+fn replay_expecting_refusal(
+    name: &str,
+    seed: &ScenarioSeed,
+    replace: &Cassette,
+) -> ContinuousSyncError {
     let dir = TempDir::new().unwrap();
     let (db_path, market_id) = seeded_db(
         dir.path(),
@@ -1002,7 +1005,10 @@ fn wave3_generated_captures_replay_to_the_committed_goldens() {
         "exactly reserve A's getSourceOfAsset answer was mutated"
     );
     match replay_expecting_refusal(s5_name, &ScenarioSeed::S5, &mutated) {
-        RunError::ConfigDispatch(ConfigDispatchError::AddressDecode { read, target, .. }) => {
+        ContinuousSyncError::Run {
+            error: RunError::ConfigDispatch(ConfigDispatchError::AddressDecode { read, target, .. }),
+            ..
+        } => {
             assert_eq!(
                 read, "getSourceOfAsset(address)",
                 "the refusal names the read it decoded"

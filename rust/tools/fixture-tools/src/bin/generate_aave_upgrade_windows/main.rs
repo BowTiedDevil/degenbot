@@ -2,7 +2,7 @@
 //! run the drift gate.
 //!
 //! Each window drives the REAL multi-chunk forward backfill
-//! (`run_aave_backfill`, the supported entry point the console and the
+//! (`run_aave_sync`, the supported entry point the console and the
 //! `PyO3` seam call) over the recording transport
 //! (`degenbot_rpc::cassette::RecordingTransport`), so the cassette carries
 //! exactly the RPC surface an offline replay re-issues: every getLogs pass and
@@ -31,7 +31,7 @@
 //! This program lives in `degenbot-fixture-tools` (`src/bin/<name>/main.rs`), not in the
 //! facade's `examples/`: it is fixture tooling, not a consumer starting point (the epic's
 //! taxonomy). Nothing about the recording is changed by that move — the windows, the real
-//! forward backfill runs (`run_aave_backfill`), the recorder writer, the
+//! forward backfill runs (`run_aave_sync`), the recorder writer, the
 //! statement-ledger replay, the two-pass
 //! determinism gate, the chain id / block pins / addresses / provenance string, and the
 //! argv surface all travel with the source. What changed is the invocation and the *path
@@ -69,19 +69,22 @@ use std::sync::Arc;
 
 use alloy::primitives::Address;
 use degenbot_aave::updater::aave_fetch::resolve_aave_substrate;
-use degenbot_aave::updater::{run_aave_backfill, BackfillSpec, NoProgress, VerifyPolicy};
+use degenbot_aave::updater::{
+    run_aave_sync, AaveSyncSpec, CheckpointCadence, NoProgress, PollPolicy, VerifyPolicy,
+};
 use degenbot_db::aave_seed::{
     AaveContractSeed, AaveForwardCursor, AaveMarketSeed, AaveReserveSeed, AaveSeedWriter,
 };
 use degenbot_db::aave_updater::AaveUpdaterDb;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sql_ledger::LedgerDb;
+use degenbot_db::sync::{EvidenceLimits, StoppingPolicy};
 use degenbot_fixture_tools::{forward, ledger, paths};
-use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::cassette::{
     rfc3339_utc, write_artifact, Cassette, CassetteProvenance, CassetteSpan, RecordingTransport,
 };
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
+use degenbot_rpc::observation::AlloyObservationProvider;
 use degenbot_rpc::provider::AlloyProvider;
 use tempfile::TempDir;
 
@@ -294,21 +297,26 @@ fn backfill_spec(
     market_id: i64,
     window: &Window,
     provider: Arc<dyn alloy::providers::Provider<alloy::network::Ethereum>>,
-) -> BackfillSpec {
-    let target_text = window.to_block.to_string();
-    BackfillSpec {
+) -> AaveSyncSpec {
+    let provider = AlloyProvider::from_provider(provider);
+    AaveSyncSpec {
         chain_id: CHAIN_ID,
         market_id,
-        target: BlockTargetRequest::parse(Some(target_text.as_str()))
-            .expect("a numeric target parses exactly"),
-        target_text: Some(target_text),
+        stopping: StoppingPolicy::update_at(window.to_block),
+        observe: Arc::new(AlloyObservationProvider::with_clock(
+            provider.clone(),
+            RUN_NOW_MS,
+        )),
+        provider,
+        cancel: Arc::new(AtomicBool::new(false)),
+        poll: PollPolicy::production(),
         chunk_size: window.chunk_size,
         max_block_range: 10_000,
         max_chunks: None,
+        cadence: CheckpointCadence::every(32).unwrap_or_else(|_| unreachable!("32 is non-zero")),
+        limits: EvidenceLimits::DEFAULT,
         verify: VerifyPolicy::default(),
-        cancel: Arc::new(AtomicBool::new(false)),
         progress: Arc::new(NoProgress),
-        provider,
         now_ms: RUN_NOW_MS,
     }
 }
@@ -364,7 +372,7 @@ fn record_window(node_uri: &str, window: &Window) -> WindowArtifacts {
     let (db_path, market_id) = seed_db(dir.path(), "record.db", &substrate, cursor);
     let report = {
         let (db, _state) = FixtureDb::open_for_writes(&db_path).expect("record db opens");
-        run_aave_backfill(
+        run_aave_sync(
             &AaveUpdaterDb::borrow_fixture(&db),
             backfill_spec(
                 market_id,
@@ -400,7 +408,7 @@ fn record_window(node_uri: &str, window: &Window) -> WindowArtifacts {
     let dir2 = TempDir::new().expect("golden temp dir");
     let (db2, market_id2) = seed_db(dir2.path(), "golden.db", &substrate, cursor);
     let (ledger, _state) = LedgerDb::open_for_writes(&db2).expect("ledger opens");
-    run_aave_backfill(
+    run_aave_sync(
         &AaveUpdaterDb::borrow_fixture(ledger.db()),
         backfill_spec(market_id2, window, replay.provider_arc()),
     )

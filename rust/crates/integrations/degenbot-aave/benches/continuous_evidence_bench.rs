@@ -595,6 +595,7 @@ fn run_catch_up_arm(
             progress: sink.clone(),
             provider: provider.provider_arc(),
             now_ms: now,
+            stop: None,
         },
     )
     .map_err(|refusal| format!("the catch-up refused: {}", refusal.error()))?;

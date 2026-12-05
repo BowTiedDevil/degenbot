@@ -43,8 +43,8 @@
 //!     ... --kind aave --pool 0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2 \
 //!         --from 26130440 --to 26130445 --out tests/fixtures/cassettes/…
 //!
-//! The `--kind pool` capture is the REAL forward backfill
-//! (`run_pool_backfill`) over a freshly seeded temp DB whose exchange
+//! The `--kind pool` capture is the REAL continuous run
+//! (`run_pool_sync`) over a freshly seeded temp DB whose exchange
 //! states a `Forward` cursor at `from - 1`, so the cassette holds everything the
 //! run asks: the fetch surface, the pre-commit gate's tick/bitmap reads at the
 //! chunk end (the gate runs on every chunk), the run-scoped chain binding, and
@@ -66,7 +66,7 @@
 //!   (`degenbot_aave::fixture_seed::AaveCassetteSeed`) that the capability seeds
 //!   in ONE transaction: production's own activation substrate plus the warm boot
 //!   plus the exact `Forward` claim, so no harness state is ever half-built. The
-//!   REAL forward backfill (`run_aave_backfill`, the supported entry point
+//!   REAL forward backfill (`run_aave_sync`, the supported entry point
 //!   the console and the `PyO3` seam call) then runs over the
 //!   recording transport — every
 //!   getLogs pass and per-tx config-dispatch call it issues is recorded, plus the
@@ -120,9 +120,9 @@ use degenbot_aave::fixture_seed::{
 };
 use degenbot_aave::updater::aave_fetch::fetch_pool_logs;
 use degenbot_aave::updater::{
-    fetch_activation_metadata_at, run_aave_backfill, AaveChunkProgress, ActivationMetadata,
-    BackfillSpec, CanonicalDelta, NoProgress, ProgressSink, RevisionChange, VerifyPolicy,
-    ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
+    fetch_activation_metadata_at, run_aave_sync, AaveChunkProgress, AaveSyncSpec,
+    ActivationMetadata, CanonicalDelta, CheckpointCadence, NoProgress, PollPolicy, ProgressSink,
+    RevisionChange, VerifyPolicy, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
 };
 use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_db::aave_seed::{
@@ -130,18 +130,19 @@ use degenbot_db::aave_seed::{
 };
 use degenbot_db::aave_updater::AaveUpdaterDb;
 use degenbot_db::exchange_config::{ExchangeConfigWriter, PoolForwardFixture};
+use degenbot_db::sync::{EvidenceLimits, StoppingPolicy};
 use degenbot_db::{DegenbotDb, PoolUpdaterDb};
 use degenbot_fixture_tools::forward;
 use degenbot_pool_updater::{
-    run_pool_backfill, NoProgress as PoolNoProgress, PoolBackfillReport, PoolBackfillSpec,
+    run_pool_sync, NoProgress as PoolNoProgress, PoolBackfillReport, PoolSyncSpec,
 };
-use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::cassette::{
     read_artifact, rfc3339_utc, verify_cassette_bytes, write_artifact, Cassette,
     CassetteProvenance, CassetteSpan, RecordingTransport,
 };
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
 use degenbot_rpc::chain_evidence::resolve_terminal_anchor;
+use degenbot_rpc::observation::AlloyObservationProvider;
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 
 /// The clock every recorded run's registry writes are stated against: a capture
@@ -157,24 +158,28 @@ fn run_spec(
     to_block: u64,
     chunk_size: u64,
     provider: Arc<dyn alloy::providers::Provider<alloy::network::Ethereum>>,
-) -> Result<BackfillSpec, String> {
-    let target_text = to_block.to_string();
-    let target = BlockTargetRequest::parse(Some(target_text.as_str()))
-        .map_err(|e| format!("numeric target {target_text}: {e}"))?;
-    Ok(BackfillSpec {
+) -> AaveSyncSpec {
+    let provider = AlloyProvider::from_provider(provider);
+    AaveSyncSpec {
         chain_id,
         market_id,
-        target,
-        target_text: Some(target_text),
+        stopping: StoppingPolicy::update_at(to_block),
+        observe: Arc::new(AlloyObservationProvider::with_clock(
+            provider.clone(),
+            RUN_NOW_MS,
+        )),
+        provider,
+        cancel: Arc::new(AtomicBool::new(false)),
+        poll: PollPolicy::production(),
         chunk_size,
         max_block_range: 10_000,
         max_chunks: None,
+        cadence: CheckpointCadence::every(32).unwrap_or_else(|_| unreachable!("32 is non-zero")),
+        limits: EvidenceLimits::DEFAULT,
         verify: VerifyPolicy::default(),
-        cancel: Arc::new(AtomicBool::new(false)),
         progress: Arc::new(NoProgress),
-        provider,
         now_ms: RUN_NOW_MS,
-    })
+    }
 }
 
 /// Raw CLI flags for record mode, validated into a [`RecordSpec`].
@@ -218,7 +223,7 @@ enum Kind {
         pool: alloy::primitives::Address,
     },
     /// `--kind aave-run`: the full Aave forward-backfill capture (the real
-    /// `run_aave_backfill` over the recording transport).
+    /// `run_aave_sync` over the recording transport).
     AaveRun {
         address_provider: alloy::primitives::Address,
         gho: alloy::primitives::Address,
@@ -536,9 +541,9 @@ fn check_seed_replay(path: &Path, replay: &SeedReplay) -> Result<String, String>
             span.to_block,
             span.to_block - span.from_block + 1,
             transport.as_alloy_provider().provider_arc(),
-        )?;
+        );
         spec.progress = collector;
-        run_aave_backfill(&AaveUpdaterDb::borrow_fixture(&db), spec)
+        run_aave_sync(&AaveUpdaterDb::borrow_fixture(&db), spec)
             .map(|_report| ())
             .map_err(|e| format!("replay: {e}"))?;
         Ok(())
@@ -640,21 +645,17 @@ fn seed_pool_update_db(
     Ok(())
 }
 
-/// One pool forward run's spec: the RAW NUMERIC target (exact, so the advisory
-/// preview reads no tag) with its own text, the recorder's fixed clock, and a
-/// sink that reports nothing.
+/// One pool run's spec: the bounded stopping policy every recording states, the
+/// recorder's fixed clock, and a sink that reports nothing.
 fn pool_spec(
     chain_id: i64,
     to_block: u64,
     chunk_size: u64,
     provider: Arc<dyn alloy::providers::Provider<alloy::network::Ethereum>>,
-) -> Result<PoolBackfillSpec, String> {
-    let target_text = to_block.to_string();
-    Ok(PoolBackfillSpec {
+) -> PoolSyncSpec {
+    PoolSyncSpec {
         chain_id,
-        target: BlockTargetRequest::parse(Some(target_text.as_str()))
-            .map_err(|e| format!("numeric target {target_text}: {e}"))?,
-        target_text: Some(target_text),
+        stopping: StoppingPolicy::update_at(to_block),
         chunk_size,
         max_block_range: 10_000,
         max_chunks: None,
@@ -664,14 +665,16 @@ fn pool_spec(
         progress: Arc::new(PoolNoProgress),
         provider,
         now_ms: RUN_NOW_MS,
-    })
+        poll_ms: 0,
+        checkpoint_cadence: 0,
+    }
 }
 
-/// `run_pool_backfill` on a plain OS thread - the driver blocks on the
-/// shared runtime for its RPC phases and MUST NOT run inside any tokio context
-/// (this example's `#[tokio::main]` is one), so the blocking call hops to a bare
+/// `run_pool_sync` on a plain OS thread - the engine blocks on the shared
+/// runtime for its RPC phases and MUST NOT run inside any tokio context (this
+/// example's `#[tokio::main]` is one), so the blocking call hops to a bare
 /// thread.
-fn run_pool_backfill_off_runtime(
+fn run_pool_sync_off_runtime(
     database_path: PathBuf,
     chain_id: i64,
     to_block: u64,
@@ -681,11 +684,11 @@ fn run_pool_backfill_off_runtime(
     std::thread::spawn(move || {
         let (db, _state) =
             PoolUpdaterDb::open(&database_path).map_err(|e| format!("db open: {e}"))?;
-        let spec = pool_spec(chain_id, to_block, chunk_size, provider)?;
-        run_pool_backfill(&db, spec).map_err(|e| format!("run_pool_backfill: {e}"))
+        let spec = pool_spec(chain_id, to_block, chunk_size, provider);
+        run_pool_sync(&db, spec).map_err(|e| format!("run_pool_sync: {e}"))
     })
     .join()
-    .map_err(|_| "run_pool_backfill worker thread panicked".to_string())?
+    .map_err(|_| "run_pool_sync worker thread panicked".to_string())?
 }
 
 /// The capture parent every seeded substrate read is pinned to: the block
@@ -1069,7 +1072,7 @@ fn write_aave_seed(database_path: &Path, seed_out: &Path) -> Result<(), String> 
 /// warm-boot substrate at the capture parent, seed the whole harness market
 /// through ONE typed transaction, dump the seed, then run the REAL forward
 /// backfill
-/// (`run_aave_backfill`) over the recording transport - all on ONE plain OS
+/// (`run_aave_sync`) over the recording transport - all on ONE plain OS
 /// thread (the run entries block on the shared runtime and MUST NOT run inside
 /// this tool's `#[tokio::main]` context).
 /// Returns `(market_id, events applied)`.
@@ -1166,9 +1169,9 @@ async fn record_aave_run_chunk(
             to_block,
             to_block - from_block + 1,
             recorder.as_alloy_provider().provider_arc(),
-        )?;
-        let report = run_aave_backfill(&AaveUpdaterDb::borrow_fixture(&db), spec)
-            .map_err(|e| format!("run_aave_backfill: {e}"))?;
+        );
+        let report = run_aave_sync(&AaveUpdaterDb::borrow_fixture(&db), spec)
+            .map_err(|e| format!("run_aave_sync: {e}"))?;
         Ok((market_id, report.total_events_applied))
     });
     handle
@@ -1243,8 +1246,8 @@ async fn record(args: RecordSpec) -> Result<usize, String> {
         Kind::Pool { factory } => {
             // The pool capture: seed the pool-update harness DB (one ACTIVE
             // uniswap_v3 exchange stating a Forward cursor at from-1 - the same
-            // rows the replay suites seed) and run the REAL forward backfill
-            // (`run_pool_backfill`, the supported entry point). Everything
+            // rows the replay suites seed) and run the REAL continuous engine
+            // (`run_pool_sync`, the supported entry point). Everything
             // the run asks lands in the recording ledger: the fetch passes, the
             // pre-commit verification gate's per-pool tick/bitmap reads (the gate
             // runs on every chunk - it is not an option), the ONE run-scoped
@@ -1253,7 +1256,7 @@ async fn record(args: RecordSpec) -> Result<usize, String> {
             let dir = tempfile::TempDir::new().map_err(|e| format!("tempdir: {e}"))?;
             let db_path = dir.path().join("pool-update.db");
             seed_pool_update_db(&db_path, chain_id_i64, *factory, args.from_block)?;
-            let report = run_pool_backfill_off_runtime(
+            let report = run_pool_sync_off_runtime(
                 db_path,
                 chain_id_i64,
                 args.to_block,
@@ -1274,7 +1277,7 @@ async fn record(args: RecordSpec) -> Result<usize, String> {
         } => {
             // The full Aave forward-backfill capture: activate + seed the market
             // from facts read at the capture parent, dump the seed when asked, then
-            // run the REAL `run_aave_backfill` over the recording transport.
+            // run the REAL `run_aave_sync` over the recording transport.
             // Everything the run asks - the chunk fetch passes, any per-tx
             // config-dispatch RPC, and its cursor/ceiling/binding chain reads -
             // lands in the recording ledger.
@@ -1507,19 +1510,19 @@ mod tests {
         assert_eq!(exchange.factory, POOL);
     }
 
-    /// The pool lane's run is the numeric-target forward run the replay suites
-    /// drive: an exact target (so the preview reads no tag), the span as one
-    /// chunk, and the per-chunk gate policy the legacy loop also ran.
+    /// The pool lane's run is the bounded catch-up the replay suites drive: an
+    /// `update` stopping policy at the span end, the span as one chunk, and the
+    /// per-chunk gate policy the loop also ran.
     #[test]
-    fn the_pool_lane_states_a_numeric_forward_run() {
-        let spec = pool_spec(1, 12, 5, seed_provider().provider_arc()).unwrap();
+    fn the_pool_lane_states_a_bounded_update_run() {
+        let spec = pool_spec(1, 12, 5, seed_provider().provider_arc());
 
-        assert_eq!(
-            spec.target.exact_without_chain(),
-            Some(12),
-            "a numeric target resolves exactly and reads nothing"
+        assert!(spec.stopping.is_bounded());
+        assert!(
+            spec.stopping.stop_at(11).is_some(),
+            "an explicit target is the stop whatever head the run observed"
         );
-        assert_eq!(spec.target_text.as_deref(), Some("12"));
+        assert!(spec.stopping.stop_at(12).is_some());
         assert_eq!(spec.chunk_size, 5);
         assert_eq!(spec.max_block_range, 10_000);
         assert!(spec.max_chunks.is_none());

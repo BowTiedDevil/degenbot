@@ -223,6 +223,93 @@ fn pool_update_defaults_and_gates() {
 }
 
 #[test]
+fn pool_sync_takes_no_target_and_states_its_own_widths() {
+    assert_eq!(
+        resolve(&["degenbot", "pool", "sync"]),
+        Command::Pool(PoolCommand::Sync {
+            chunk_size: DEFAULT_CHUNK_SIZE,
+            max_block_range: DEFAULT_MAX_BLOCK_RANGE,
+            checkpoint_cadence: DEFAULT_CHECKPOINT_CADENCE,
+            verify_all: false,
+            verify_all_interval: DEFAULT_VERIFY_ALL_INTERVAL,
+        })
+    );
+    assert_eq!(
+        resolve(&[
+            "degenbot",
+            "pool",
+            "sync",
+            "--chunk",
+            "5",
+            "--checkpoint-cadence",
+            "9",
+            "--verify-all",
+            "--verify-all-interval",
+            "7"
+        ]),
+        Command::Pool(PoolCommand::Sync {
+            chunk_size: 5,
+            max_block_range: DEFAULT_MAX_BLOCK_RANGE,
+            checkpoint_cadence: 9,
+            verify_all: true,
+            verify_all_interval: 7,
+        })
+    );
+    // A follow run takes no target: a target selector is not a follow input.
+    assert!(
+        Cli::try_parse_from(["degenbot", "pool", "sync", "--to-block", "1000"]).is_err(),
+        "pool sync must refuse a target"
+    );
+}
+
+#[test]
+fn pool_reset_names_exactly_one_exchange() {
+    assert_eq!(
+        resolve(&[
+            "degenbot",
+            "pool",
+            "reset",
+            "--chain",
+            "base",
+            "--name",
+            "uniswap_v3"
+        ]),
+        Command::Pool(PoolCommand::Reset {
+            chain: "base".to_string(),
+            name: "uniswap_v3".to_string(),
+            dry_run: false,
+        })
+    );
+    assert_eq!(
+        resolve(&[
+            "degenbot",
+            "pool",
+            "reset",
+            "--chain",
+            "8453",
+            "--name",
+            "uniswap_v3",
+            "--dry-run"
+        ]),
+        Command::Pool(PoolCommand::Reset {
+            chain: "8453".to_string(),
+            name: "uniswap_v3".to_string(),
+            dry_run: true,
+        })
+    );
+    // There is no all-exchanges form and no defaulted selector: both halves of
+    // the exchange identity are required at the boundary.
+    assert!(
+        Cli::try_parse_from(["degenbot", "pool", "reset", "--name", "uniswap_v3"]).is_err(),
+        "the chain selector is required"
+    );
+    assert!(
+        Cli::try_parse_from(["degenbot", "pool", "reset", "--chain", "base"]).is_err(),
+        "the exchange name is required"
+    );
+}
+
+#[test]
 #[expect(
     clippy::expect_used,
     reason = "test fixture: the refusal must fail the test loudly"
@@ -361,6 +448,8 @@ fn aave_arms_round_trip() {
             "--no-verify-chunk"
         ]),
         Command::Aave(AaveCommand::Update {
+            chain_id: 1,
+            market_name: None,
             chunk_size: DEFAULT_CHUNK_SIZE,
             max_block_range: DEFAULT_MAX_BLOCK_RANGE,
             to_block: None,
@@ -377,6 +466,8 @@ fn aave_arms_round_trip() {
     assert_eq!(
         resolve(&["degenbot", "aave", "update", "--max-block-range", "500"]),
         Command::Aave(AaveCommand::Update {
+            chain_id: 1,
+            market_name: None,
             chunk_size: DEFAULT_CHUNK_SIZE,
             max_block_range: 500,
             to_block: None,
@@ -436,7 +527,7 @@ fn aave_sync_round_trips() {
         resolve(&["degenbot", "aave", "sync"]),
         Command::Aave(AaveCommand::Sync {
             chain_id: 1,
-            market_name: "Aave Ethereum Market".to_string(),
+            market_name: None,
             chunk_size: DEFAULT_CHUNK_SIZE,
             max_block_range: DEFAULT_MAX_BLOCK_RANGE,
             checkpoint_cadence: DEFAULT_CHECKPOINT_CADENCE,
@@ -473,7 +564,7 @@ fn aave_sync_round_trips() {
         ]),
         Command::Aave(AaveCommand::Sync {
             chain_id: 8453,
-            market_name: "Other Market".to_string(),
+            market_name: Some("Other Market".to_string()),
             chunk_size: 5,
             max_block_range: 100,
             checkpoint_cadence: 3,
@@ -498,12 +589,12 @@ fn aave_sync_silent_detaches_the_console_surfaces() {
     );
     assert_eq!(
         console_surfaces(&parse(&["degenbot", "aave", "update"])),
-        Surfaces::Status,
-        "only the foreground follow loop declares the switch"
+        Surfaces::Status
     );
-    assert!(
-        Cli::try_parse_from(["degenbot", "aave", "update", "--silent"]).is_err(),
-        "the switch is `aave sync`'s own, never a global"
+    assert_eq!(
+        console_surfaces(&parse(&["degenbot", "aave", "update", "--silent"])),
+        Surfaces::Silent,
+        "both policies of the one engine render the same way"
     );
 }
 
@@ -727,7 +818,7 @@ fn group_help_renders_the_leaf_commands() {
             ],
         ),
         ("exchange", vec!["activate", "deactivate"]),
-        ("pool", vec!["update", "verify"]),
+        ("pool", vec!["update", "sync", "reset", "verify"]),
         (
             "aave",
             vec!["activate", "deactivate", "update", "sync", "position"],

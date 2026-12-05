@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use alloy::primitives::{Address, B256, U256};
 use degenbot_cli_core::{
-    run_with_cancel, AaveCommand, AaveReport, CancelHandle, CliContext, CliError, Command,
-    CommandOutcome, ExitCode, Prompter,
+    run_with_cancel, AaveCommand, AaveReport, AaveUpdateOutcome, CancelHandle, CliContext,
+    CliError, Command, CommandOutcome, ExitCode, Prompter,
 };
 use degenbot_config::MapEnv;
 use degenbot_db::ops;
@@ -428,10 +428,91 @@ impl Fixture {
     }
 }
 
+/// The figures one single-market run reports, in the shape the assertions read:
+/// the run's bounds, its counts, and its stop. `update` and `sync` are ONE
+/// report — one entry per selected market — so a single-market run is an
+/// `Updated` whose one entry states these.
+struct Synced {
+    chain_id: i64,
+    market_id: i64,
+    market_name: String,
+    from_block: Option<u64>,
+    to_block: Option<u64>,
+    chunks_committed: usize,
+    total_events_applied: usize,
+    checkpoints: Vec<u64>,
+    outcome: StopReason,
+}
+
+fn synced(report: &AaveReport) -> Synced {
+    let AaveReport::Updated { entries } = report else {
+        panic!("expected the run report, got {report:?}");
+    };
+    assert_eq!(entries.len(), 1, "a named run covers one market");
+    let entry = &entries[0];
+    let (from_block, to_block, chunks_committed, total_events_applied, checkpoints, outcome) =
+        match &entry.outcome {
+            AaveUpdateOutcome::Advanced {
+                from_block,
+                to_block,
+                chunks_committed,
+                total_events_applied,
+                checkpoints,
+            } => (
+                *from_block,
+                *to_block,
+                *chunks_committed,
+                *total_events_applied,
+                checkpoints.clone(),
+                StopReason::TargetComplete,
+            ),
+            AaveUpdateOutcome::Cancelled {
+                from_block,
+                to_block,
+                chunks_committed,
+                total_events_applied,
+                checkpoints,
+            } => (
+                *from_block,
+                *to_block,
+                *chunks_committed,
+                *total_events_applied,
+                checkpoints.clone(),
+                StopReason::AdministrativeStop,
+            ),
+            AaveUpdateOutcome::Stopped {
+                reason,
+                from_block,
+                to_block,
+                chunks_committed,
+                total_events_applied,
+            } => (
+                *from_block,
+                *to_block,
+                *chunks_committed,
+                *total_events_applied,
+                Vec::new(),
+                *reason,
+            ),
+            other => panic!("unexpected outcome {other:?}"),
+        };
+    Synced {
+        chain_id: entry.chain_id,
+        market_id: entry.market_id,
+        market_name: entry.market_name.clone(),
+        from_block,
+        to_block,
+        chunks_committed,
+        total_events_applied,
+        checkpoints,
+        outcome,
+    }
+}
+
 fn sync_widths(chunk_size: u64, max_block_range: u64, checkpoint_cadence: u64) -> AaveCommand {
     AaveCommand::Sync {
         chain_id: u64::try_from(CHAIN).unwrap(),
-        market_name: MARKET.to_string(),
+        market_name: Some(MARKET.to_string()),
         chunk_size,
         max_block_range,
         checkpoint_cadence,
@@ -448,7 +529,7 @@ fn sync_widths(chunk_size: u64, max_block_range: u64, checkpoint_cadence: u64) -
 fn sync_caps(max_unfinalized_blocks: u64, max_evidence_bytes: u64) -> AaveCommand {
     AaveCommand::Sync {
         chain_id: u64::try_from(CHAIN).unwrap(),
-        market_name: MARKET.to_string(),
+        market_name: Some(MARKET.to_string()),
         chunk_size: 2,
         max_block_range: 10_000,
         checkpoint_cadence: 32,
@@ -553,7 +634,7 @@ fn sync_follows_an_already_baselined_cursor_block_by_block() {
         "{:?}",
         outcome.error()
     );
-    let AaveReport::Synced {
+    let Synced {
         chain_id,
         market_id,
         market_name,
@@ -563,14 +644,15 @@ fn sync_follows_an_already_baselined_cursor_block_by_block() {
         total_events_applied,
         checkpoints,
         outcome: reason,
-    } = report(&outcome)
-    else {
-        panic!("expected Synced, got {:?}", report(&outcome));
-    };
+    } = &synced(report(&outcome));
     assert_eq!(*chain_id, CHAIN);
     assert_eq!(*market_id, MARKET_ID);
     assert_eq!(*market_name, MARKET);
-    assert_eq!(*from_block, Some(BASE));
+    assert_eq!(
+        *from_block,
+        Some(BASE + 1),
+        "the report opens on the first block the run fetched"
+    );
     assert_eq!(*to_block, Some(BASE + 3));
     assert_eq!(*chunks_committed, 3);
     assert_eq!(*total_events_applied, 0, "the scripted blocks are empty");
@@ -638,23 +720,23 @@ fn sync_catches_up_to_its_finalized_baseline_without_journal_rows() {
         "{:?}",
         outcome.error()
     );
-    let AaveReport::Synced {
+    let Synced {
         from_block,
         to_block,
         chunks_committed,
         outcome: reason,
         ..
-    } = report(&outcome)
-    else {
-        panic!("expected Synced, got {:?}", report(&outcome));
-    };
+    } = &synced(report(&outcome));
     assert_eq!(
         *from_block,
-        Some(BASE + 3),
-        "the catch-up reached its baseline"
+        Some(BASE + 1),
+        "the report opens on the first block the catch-up fetched"
     );
     assert_eq!(*to_block, Some(BASE + 3));
-    assert_eq!(*chunks_committed, 0, "the following loop had no block left");
+    assert_eq!(
+        *chunks_committed, 2,
+        "the catch-up covers the three blocks in its two chunks and the following loop has none left"
+    );
     assert_eq!(*reason, StopReason::AdministrativeStop);
 
     assert!(
@@ -826,16 +908,13 @@ fn sync_recovers_a_restarted_run_from_a_noncanonical_continuous_cursor() {
         "{:?}",
         outcome.error()
     );
-    let AaveReport::Synced {
+    let Synced {
         from_block,
         to_block,
         chunks_committed,
         outcome: reason,
         ..
-    } = report(&outcome)
-    else {
-        panic!("expected Synced, got {:?}", report(&outcome));
-    };
+    } = &synced(report(&outcome));
     assert_eq!(*from_block, Some(BASE + 3), "the resumed branch it found");
     assert_eq!(*to_block, Some(BASE + 3));
     assert_eq!(
@@ -1373,15 +1452,12 @@ fn a_block_cap_pause_waits_for_a_fresh_observation_and_cancels_clean() {
         "a cap pause is not a failure: {:?}",
         outcome.error()
     );
-    let AaveReport::Synced {
+    let Synced {
         to_block,
         chunks_committed,
         outcome: reason,
         ..
-    } = report(&outcome)
-    else {
-        panic!("expected Synced, got {:?}", report(&outcome));
-    };
+    } = &synced(report(&outcome));
     assert_eq!(
         *to_block,
         Some(BASE + 1),
@@ -1436,14 +1512,11 @@ fn a_byte_cap_pause_records_the_observation_and_cancels_clean() {
         "a byte-cap pause is not a failure: {:?}",
         outcome.error()
     );
-    let AaveReport::Synced {
+    let Synced {
         chunks_committed,
         outcome: reason,
         ..
-    } = report(&outcome)
-    else {
-        panic!("expected Synced, got {:?}", report(&outcome));
-    };
+    } = &synced(report(&outcome));
     assert_eq!(
         *chunks_committed, 0,
         "no candidate commits under a one-byte cap"

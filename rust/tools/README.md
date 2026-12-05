@@ -121,7 +121,7 @@ runs `default` and prints the menu; a leading `--` is ignored):
 `solver-cache-telemetry`, `solver-hotpath`, `solver-envelope`, `engine-jit`,
 `engine-prometheus`. There is no combined lane and no `--all-features` form. CI's
 `rust-lint` job runs `fixture-sql-ledger` as a compile-only check, so the four gated
-`[[bin]]` targets cannot rot; the ledger bench itself (`just bench-updaters`) stays an
+`[[bin]]` targets cannot rot; the ledger bench itself stays an
 on-demand measurement.
 
 Four feature families must never be unified across tool packages:

@@ -9,19 +9,16 @@
 //! transaction, and the per-chunk progress report are written once here — and
 //! nothing in this loop can write continuous evidence.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use alloy::network::Ethereum;
-use alloy::providers::Provider;
 use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_db::sync::{
-    BackfillChunkTx, BackfillWriter, CatchUpWriter, ChunkCommitError, ChunkEvidence, MarketCursor,
-    StopReason, SyncError,
+    BackfillChunkTx, BackfillWriter, CatchUpWriter, ChunkCommitError, ChunkEvidence, StopReason,
+    SyncError,
 };
 use degenbot_db::AaveUpdaterDb;
-use degenbot_rpc::block_target::{observe_target_ceiling, ResolvedTarget, TargetObservations};
 use degenbot_rpc::chain_evidence::{resolve_anchor_at, ChainEvidenceError};
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 
@@ -83,18 +80,11 @@ pub(super) struct ForwardProgress {
 pub(super) enum ForwardTarget {
     /// The retiring forward-only arm's selection: the chunk width capped at the
     /// resolved target. It retires with the arm at the cutover card.
-    Resolved(u64),
     /// The unified engine's journal-free selection, bounded by the watermark.
     JournalFree(JournalFreeTarget),
 }
 
 impl ForwardTarget {
-    /// The retiring arm's target: the chunk width capped at `stop` and nothing
-    /// else.
-    pub(super) const fn target(stop: u64) -> Self {
-        Self::Resolved(stop)
-    }
-
     /// The journal-free phase's target, whose stop the type already capped at the
     /// observed watermark.
     pub(super) const fn journal_free(target: JournalFreeTarget) -> Self {
@@ -104,7 +94,6 @@ impl ForwardTarget {
     /// The last block this loop may commit.
     pub(super) const fn stop(self) -> u64 {
         match self {
-            Self::Resolved(stop) => stop,
             Self::JournalFree(target) => target.stop(),
         }
     }
@@ -113,14 +102,6 @@ impl ForwardTarget {
     /// nothing left it may advance.
     fn next_chunk(self, start: u64, width: u64) -> Option<JournalFreeChunk> {
         match self {
-            Self::Resolved(stop) => {
-                if start > stop {
-                    return None;
-                }
-                let last = start.saturating_add(width.saturating_sub(1));
-                let end = if last < stop { last } else { stop };
-                JournalFreeChunk::spanning(start, end)
-            }
             Self::JournalFree(target) => journal_free_chunk(start, width, target),
         }
     }
@@ -136,7 +117,6 @@ pub(super) struct ForwardLoop<'a> {
     pub(super) db: &'a AaveUpdaterDb<'a>,
     /// The provider the target API resolves over: the ERASED provider the console
     /// and cassette replay build.
-    pub(super) target_provider: &'a Arc<dyn Provider<Ethereum>>,
     pub(super) provider: &'a Arc<AlloyProvider>,
     pub(super) fetcher: &'a LogFetcher,
     pub(super) chain: u64,
@@ -152,81 +132,16 @@ pub(super) struct ForwardLoop<'a> {
 }
 
 impl ForwardLoop<'_> {
+    /// Whether the run's cooperative cancel flag is set.
+    pub(super) fn cancelled(&self) -> bool {
+        self.cancel.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// The run's clock: the acquisition time advanced by the run's own elapsed
     /// time, so every registry write states a monotonic wall time.
     pub(super) fn now_ms(&self) -> i64 {
         let elapsed = i64::try_from(self.started.elapsed().as_millis()).unwrap_or(i64::MAX);
         self.now_ms.saturating_add(elapsed)
-    }
-
-    /// Origin-first startup (ADR-111 D2/D4/D7): the stored completeness claim
-    /// selects the mode, and a `Forward` claim proves its anchor is still
-    /// canonical — both BEFORE any target or ceiling comparison.
-    ///
-    /// The returned pair is the first block this run may process, and the stored
-    /// numeric cursor when the claim carries one.
-    ///
-    /// # Errors
-    ///
-    /// The stored-state refusals ([`RunError::ResetRequired`],
-    /// [`RunError::ModeMismatch`]), a claim stating another chain, and the exact
-    /// read that proves a `Forward` anchor canonical.
-    pub(super) async fn startup(
-        &self,
-        cursor: &MarketCursor,
-    ) -> Result<(u64, Option<u64>), RunError> {
-        if cursor.chain_id() != self.chain {
-            return Err(RunError::Db(degenbot_db::DbError::Decode(format!(
-                "market {} stores chain {} but the run is chain {}",
-                self.market_id,
-                cursor.chain_id(),
-                self.chain
-            ))));
-        }
-        match cursor.origin() {
-            degenbot_db::sync::CursorOrigin::Unknown => Err(RunError::ResetRequired),
-            degenbot_db::sync::CursorOrigin::Continuous => Err(RunError::ModeMismatch),
-            degenbot_db::sync::CursorOrigin::ColdBoot => Ok((deployment_start(), None)),
-            degenbot_db::sync::CursorOrigin::Forward => {
-                let height = cursor.height().ok_or(RunError::ResetRequired)?;
-                let hash = cursor.hash().ok_or(RunError::ResetRequired)?;
-                let anchor = resolve_anchor_at(self.provider, height).await?;
-                if anchor.hash() != hash {
-                    return Err(RunError::ResetRequired);
-                }
-                Ok((height.saturating_add(1), Some(height)))
-            }
-        }
-    }
-
-    /// The concrete block a run must reach, plus the authoritative observation it
-    /// is judged against.
-    ///
-    /// The fresh latest/finalized observation wins any disagreement with an
-    /// advisory preview taken before acquisition (ADR-111 D2). A default request
-    /// IS the ceiling, so it is recomputed from the fresh pair; every other form
-    /// keeps its previewed block and is validated against the fresh ceiling by
-    /// the caller.
-    ///
-    /// # Errors
-    ///
-    /// The fresh observation's typed refusal.
-    pub(super) async fn concrete_target(
-        &self,
-        target: degenbot_rpc::block_target::BlockTargetRequest,
-        preview: ResolvedTarget,
-    ) -> Result<(u64, TargetObservations), RunError> {
-        let observations = observe_target_ceiling(self.target_provider).await?;
-        let target = match target {
-            degenbot_rpc::block_target::BlockTargetRequest::Default => observations.ceiling(),
-            degenbot_rpc::block_target::BlockTargetRequest::Explicit(_) => preview.block,
-        };
-        Ok((target, observations))
-    }
-
-    /// Whether the run's cooperative cancel flag is set.
-    pub(super) fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Acquire)
     }
 
     /// Commit every chunk from `start` through `target`.

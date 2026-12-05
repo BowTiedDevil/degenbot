@@ -72,18 +72,18 @@ use std::time::{Duration, Instant};
 
 use alloy::primitives::{Address, B256};
 use degenbot_core::errors::ProviderError;
-use degenbot_db::sync::{PoolChunkApply, StopReason, SyncError};
+use degenbot_db::sync::{PoolChunkApply, StopReason, StoppingPolicy, SyncError};
 use degenbot_db::{
     derive_liquidity_delta_from_computed, ComputedLiquidityUpdate, DegenbotDb, LiquidityDelta,
     LiquidityWriteSet, PoolUpdaterDb, V2PoolRowInput, V3PoolRowInput, V4PoolRowInput,
 };
 use degenbot_rpc::abi::ContractRead;
-use degenbot_rpc::block_target::{BlockTargetError, BlockTargetRequest};
+use degenbot_rpc::block_target::BlockTargetError;
 use degenbot_rpc::chain_evidence::ChainEvidenceError;
 use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
 use degenbot_rpc::provider::AlloyProvider;
 
-use crate::backfill::{PoolBackfillReport, PoolBackfillSpec};
+use crate::backfill::PoolBackfillReport;
 use crate::verify::{gate_liquidity_map_on_chain, LiquidityDivergence, PoolMapDivergence};
 
 use crate::fetch::{resolve_aerodrome_fee, DecodedPoolCreated};
@@ -1148,11 +1148,9 @@ pub fn run_pool_update(
     verify_all_interval: Option<u64>,
     verify_all_at_completion: bool,
 ) -> Result<UpdateReport, RunError> {
-    let target_text = to_block.map(|block| block.to_string());
-    let spec = PoolBackfillSpec {
+    let spec = crate::backfill::PoolSyncSpec {
         chain_id,
-        target: BlockTargetRequest::parse(target_text.as_deref())?,
-        target_text,
+        stopping: to_block.map_or_else(StoppingPolicy::update_now, StoppingPolicy::update_at),
         chunk_size,
         max_block_range,
         max_chunks: None,
@@ -1162,8 +1160,10 @@ pub fn run_pool_update(
         progress,
         provider: provider.provider_arc(),
         now_ms: acquisition_ms(),
+        poll_ms: 0,
+        checkpoint_cadence: 0,
     };
-    let report = crate::backfill::run_pool_backfill(db, spec)?;
+    let report = crate::backfill::run_pool_sync(db, spec)?;
     Ok(update_report(report))
 }
 
@@ -1691,16 +1691,10 @@ mod tests {
                 let height = match request["params"][0].as_str().unwrap_or_default() {
                     "latest" => STUB_LATEST,
                     "finalized" => STUB_FINALIZED,
-                    _ => {
-                        return write_json_rpc(
-                            stream,
-                            &serde_json::json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "error": {"code": -32602, "message": "unexpected block id"},
-                            }),
-                        );
-                    }
+                    raw => raw
+                        .strip_prefix("0x")
+                        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                        .unwrap_or(STUB_LATEST),
                 };
                 serde_json::json!({"jsonrpc": "2.0", "id": id, "result": stub_block(height)})
             }

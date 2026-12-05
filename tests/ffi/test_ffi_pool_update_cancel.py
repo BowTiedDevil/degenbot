@@ -50,7 +50,10 @@ def test_cancelled_run_returns_a_cancelled_status_dict(tmp_path: pathlib.Path) -
 
     The cancel flag is raised before the first chunk boundary, so the run
     commits nothing and reaches the boundary check before any RPC fetch — the
-    unroutable endpoint is never dialed (the HTTP transport is lazy).
+    unroutable endpoint is never dialed (the HTTP transport is lazy). A run
+    cancelled before its own observation never resolves a stop, so the report
+    states the one position it read (the cursor it would continue from) rather
+    than the requested target: the unified engine has no preview to name.
     """
     db = _db_with_pending_work(tmp_path / "cancelled.db")
     cancel = CancelHandle()
@@ -64,7 +67,10 @@ def test_cancelled_run_returns_a_cancelled_status_dict(tmp_path: pathlib.Path) -
     assert report["total_pools_written"] == 0
     assert report["total_liquidity_applies"] == 0
     assert report["chain_id"] == CHAIN_ID
-    assert report["to_block"] == TARGET_BLOCK
+    assert report["to_block"] == report["from_block"], (
+        "a cancelled run resolved no stop: the report states the position it read, "
+        "never the target it never observed"
+    )
 
 
 def test_cancelled_run_reports_no_completion_signal(tmp_path: pathlib.Path) -> None:

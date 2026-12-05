@@ -226,18 +226,19 @@ fn entry(market_id: i64, outcome: AaveUpdateOutcome) -> AaveUpdateEntry {
 
 fn advanced() -> AaveUpdateOutcome {
     AaveUpdateOutcome::Advanced {
-        from_block: 1,
-        to_block: 10,
+        from_block: Some(1),
+        to_block: Some(10),
         chunks_committed: 1,
         total_events_applied: 2,
+        checkpoints: Vec::new(),
     }
 }
 
 fn stopped(reason: StopReason) -> AaveUpdateOutcome {
     AaveUpdateOutcome::Stopped {
         reason,
-        from_block: 1,
-        to_block: 10,
+        from_block: Some(1),
+        to_block: Some(10),
         chunks_committed: 1,
         total_events_applied: 2,
     }
@@ -269,7 +270,16 @@ fn a_clean_report_is_success_and_a_mixed_report_is_its_most_severe_entry() {
     let clean = CommandReport::Aave(AaveReport::Updated {
         entries: vec![
             entry(1, advanced()),
-            entry(2, AaveUpdateOutcome::Cancelled),
+            entry(
+                2,
+                AaveUpdateOutcome::Cancelled {
+                    from_block: Some(1),
+                    to_block: Some(5),
+                    chunks_committed: 1,
+                    total_events_applied: 0,
+                    checkpoints: Vec::new(),
+                },
+            ),
             entry(3, AaveUpdateOutcome::NeedsBootstrap),
         ],
     });

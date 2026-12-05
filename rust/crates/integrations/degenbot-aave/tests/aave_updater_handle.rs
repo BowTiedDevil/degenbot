@@ -13,13 +13,15 @@ use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use degenbot_aave::updater::{run_aave_backfill, BackfillSpec, NoProgress, RunError, VerifyPolicy};
+use degenbot_aave::updater::{run_aave_sync, AaveSyncSpec, NoProgress, RunError, VerifyPolicy};
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sql_ledger::LedgerDb;
+use degenbot_db::sync::{EvidenceLimits, StoppingPolicy};
 use degenbot_db::AaveUpdaterDb;
-use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::cassette::{Cassette, CassetteProvenance, CassetteSpan};
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
+use degenbot_rpc::observation::AlloyObservationProvider;
+use degenbot_rpc::provider::AlloyProvider;
 use tempfile::TempDir;
 
 const CHAIN_ID: i64 = 1;
@@ -59,12 +61,17 @@ fn empty_cassette() -> Cassette {
 fn spec(
     market_id: i64,
     provider: Arc<dyn alloy::providers::Provider<alloy::network::Ethereum>>,
-) -> BackfillSpec {
-    BackfillSpec {
+) -> AaveSyncSpec {
+    let provider = AlloyProvider::from_provider(provider);
+    AaveSyncSpec {
         chain_id: CHAIN_ID,
         market_id,
-        target: BlockTargetRequest::parse(Some("1")).expect("a numeric target parses"),
-        target_text: Some("1".to_string()),
+        stopping: StoppingPolicy::update_at(1),
+        observe: Arc::new(AlloyObservationProvider::new(provider.clone())),
+        poll: degenbot_aave::updater::PollPolicy::production(),
+        cadence: degenbot_aave::updater::CheckpointCadence::every(32)
+            .unwrap_or_else(|_| unreachable!("32 is non-zero")),
+        limits: EvidenceLimits::DEFAULT,
         chunk_size: 1,
         max_block_range: 10_000,
         max_chunks: None,
@@ -98,10 +105,16 @@ fn the_runner_reads_its_market_through_the_handle_it_is_given() {
         MARKET_ID
     );
 
-    let error = run_aave_backfill(&handle, spec(MARKET_ID + 1, offline_provider()))
+    let error = run_aave_sync(&handle, spec(MARKET_ID + 1, offline_provider()))
         .expect_err("a market the file does not carry is refused");
     assert!(
-        matches!(error, RunError::MarketNotFound(missing) if missing == MARKET_ID + 1),
+        matches!(
+            error,
+            degenbot_aave::updater::ContinuousSyncError::Run {
+                error: RunError::MarketNotFound(missing),
+                ..
+            } if missing == MARKET_ID + 1
+        ),
         "the run's market read is the handle's, got {error:?}"
     );
 }
@@ -140,10 +153,16 @@ fn a_fixture_borrow_reads_through_the_armed_statement_ledger() {
         "the handle's read is the ledger's record: {recorded:?}"
     );
 
-    let error = run_aave_backfill(&handle, spec(MARKET_ID + 1, offline_provider()))
+    let error = run_aave_sync(&handle, spec(MARKET_ID + 1, offline_provider()))
         .expect_err("a market the file does not carry is refused");
     assert!(
-        matches!(error, RunError::MarketNotFound(_)),
+        matches!(
+            error,
+            degenbot_aave::updater::ContinuousSyncError::Run {
+                error: RunError::MarketNotFound(_),
+                ..
+            }
+        ),
         "got {error:?}"
     );
 }

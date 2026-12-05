@@ -68,13 +68,11 @@ use std::sync::Arc;
 use alloy::primitives::{keccak256, Address, Bytes, U256};
 use degenbot_db::exchange_config::{ExchangeConfigWriter, PoolForwardFixture};
 use degenbot_db::sql_ledger::LedgerDb;
+use degenbot_db::sync::StoppingPolicy;
 use degenbot_db::PoolUpdaterDb;
 use degenbot_fixture_tools::forward::PriorTipState;
 use degenbot_fixture_tools::{ledger, paths};
-use degenbot_pool_updater::{
-    run_pool_backfill, NoProgress, PoolBackfillError, PoolBackfillSpec, RunError,
-};
-use degenbot_rpc::block_target::BlockTargetRequest;
+use degenbot_pool_updater::{run_pool_sync, NoProgress, PoolBackfillError, PoolSyncSpec, RunError};
 use degenbot_rpc::cassette::{
     rfc3339_utc, write_artifact, Cassette, CassetteProvenance, CassetteSpan, RecordingTransport,
 };
@@ -607,13 +605,10 @@ fn chunk_spec(
     to_block: u64,
     chunk_size: u64,
     provider: Arc<dyn alloy::providers::Provider<alloy::network::Ethereum>>,
-) -> PoolBackfillSpec {
-    let target_text = to_block.to_string();
-    PoolBackfillSpec {
+) -> PoolSyncSpec {
+    PoolSyncSpec {
         chain_id: i64::try_from(CHAIN_ID).unwrap(),
-        target: BlockTargetRequest::parse(Some(target_text.as_str()))
-            .expect("a numeric chunk target parses exactly"),
-        target_text: Some(target_text),
+        stopping: StoppingPolicy::update_at(to_block),
         chunk_size,
         max_block_range: 10_000,
         max_chunks: None,
@@ -623,6 +618,8 @@ fn chunk_spec(
         progress: Arc::new(NoProgress),
         provider,
         now_ms: 1_000,
+        poll_ms: 0,
+        checkpoint_cadence: 0,
     }
 }
 
@@ -635,7 +632,7 @@ fn run_chunk(
     provider: degenbot_rpc::provider::AlloyProvider,
     scenario: &str,
 ) -> Result<(), String> {
-    run_pool_backfill(db, chunk_spec(to, to - from + 1, provider.provider_arc()))
+    run_pool_sync(db, chunk_spec(to, to - from + 1, provider.provider_arc()))
         .map(|_report| ())
         .map_err(|e| match &e {
             PoolBackfillError::Run(RunError::InheritedMapSuspect {

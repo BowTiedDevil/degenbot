@@ -38,6 +38,7 @@ use crate::sync::continuous::checkpoint::{
 };
 use crate::sync::continuous::coverage::{validate_recovery_chain, CoverageError};
 use crate::sync::continuous::span::read_branch_cursor;
+use crate::sync::continuous::StopRefusal;
 use crate::sync::continuous::{
     BranchCursor, CheckpointMetadata, CheckpointRecord, ContinuousDriver, ContinuousWriter,
     StopOutcome,
@@ -226,8 +227,10 @@ impl<'db> StartingWriter<'db> {
         startup: StartupObservation,
         now_ms: i64,
     ) -> Result<StartupOutcome<'db>, StartupRefusal<'db>> {
-        if startup.finalized().chain_id() != self.cursor().chain_id() {
-            return self.refuse(StopReason::InternalFailure, now_ms);
+        let observed = startup.finalized().chain_id();
+        let market = self.cursor().chain_id();
+        if observed != market {
+            return self.refuse_chain(observed, market, now_ms);
         }
         match self.cursor().origin() {
             CursorOrigin::Continuous => self.start_continuous(&startup, now_ms),
@@ -366,22 +369,50 @@ impl<'db> StartingWriter<'db> {
     /// A failed stopping or terminal write hands the writer back instead of
     /// dropping it, so a refusal's own failure cannot strand a live run.
     fn refuse(
-        mut self,
+        self,
         reason: StopReason,
         now_ms: i64,
     ) -> Result<StartupOutcome<'db>, StartupRefusal<'db>> {
+        self.refuse_typed(reason, None, now_ms)
+    }
+
+    fn refuse_typed(
+        mut self,
+        reason: StopReason,
+        refusal: Option<StopRefusal>,
+        now_ms: i64,
+    ) -> Result<StartupOutcome<'db>, StartupRefusal<'db>> {
+        let carry = |stop: StopOutcome| match refusal {
+            Some(refusal) => StopOutcome::refusing(stop.reason(), refusal),
+            None => stop,
+        };
         match self.request_stop(reason, None, now_ms) {
             Ok(outcome) => {
                 if let Some(stop) = outcome.stop() {
-                    return Ok(StartupOutcome::Stopped(stop));
+                    return Ok(StartupOutcome::Stopped(carry(stop)));
                 }
             }
             Err(error) => return Err(self.refusal(error)),
         }
         match self.try_finish(now_ms) {
-            Ok(stop) => Ok(StartupOutcome::Stopped(stop)),
+            Ok(stop) => Ok(StartupOutcome::Stopped(carry(stop))),
             Err(refusal) => Err(refusal),
         }
+    }
+
+    /// The cross-chain refusal, carrying the two chains so the run's taxonomy
+    /// names the mismatch instead of re-deriving it (ADR-111 D1).
+    fn refuse_chain(
+        self,
+        observed: u64,
+        market: u64,
+        now_ms: i64,
+    ) -> Result<StartupOutcome<'db>, StartupRefusal<'db>> {
+        self.refuse_typed(
+            StopReason::InternalFailure,
+            Some(StopRefusal::ChainMismatch { market, observed }),
+            now_ms,
+        )
     }
 
     fn refusal(self, error: WriterError) -> StartupRefusal<'db> {

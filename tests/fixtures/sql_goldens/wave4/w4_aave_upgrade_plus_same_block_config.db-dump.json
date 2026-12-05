@@ -1007,10 +1007,10 @@
           1,
           23088589,
           "0xe3716bcc9195b77789cdb2e73b678ba05e5aa41ddfe41d691090eb72cf89d42d",
-          "forward",
-          "not_evaluated",
-          null,
-          null
+          "continuous",
+          "eligible",
+          23088589,
+          1000
         ]
       ],
       "table": "aave_v3_markets"

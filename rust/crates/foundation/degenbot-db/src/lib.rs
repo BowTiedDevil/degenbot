@@ -264,7 +264,7 @@ pub use registration::{
     SupportedRegistrationWriter, SupportedRegistrations,
 };
 pub use rows::{
-    LfjPoolRow, LiquidityPoolRow, LiquidityPositionRow, ManagedLiquidityPoolRow,
+    AaveV3MarketRow, LfjPoolRow, LiquidityPoolRow, LiquidityPositionRow, ManagedLiquidityPoolRow,
     ManagedPoolLiquidityPositionRow, PoolKindRow, PoolManagerRow, V2PoolRow, V3PoolRow, V4PoolRow,
 };
 pub use schema::ScaledTokenPosition;

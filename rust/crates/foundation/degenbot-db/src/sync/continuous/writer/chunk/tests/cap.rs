@@ -15,8 +15,8 @@ use super::{
     apply_user, at, checkpoint, continuous, delta, digest, evidence, fixture, follow, frame,
     observed, record, updater, users, CURSOR, MARKET, NOW_MS,
 };
-use crate::sync::backfill::AaveChunkApply;
 use crate::sync::continuous::retained::retained_evidence;
+use crate::sync::continuous::AaveChunkApply;
 use crate::sync::continuous::{
     ContinuousChunkEvidence, ContinuousWriter, EvidenceCap, EvidenceLimits, EvidencePressure,
     RetainedEvidence,

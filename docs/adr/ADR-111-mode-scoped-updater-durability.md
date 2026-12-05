@@ -463,6 +463,23 @@ The rule bounds what a run may CLAIM, not what an observation may have missed: a
 above the observed watermark still re-refuses as `ContinuousResetRequired` until finality passes
 it (D5, D8), and no exit moves its starting point upward to dodge that (D4).
 
+The origin records WHICH CLAIM the row holds, not which capability advanced it: a catch-up is a
+forward-mode phase, so its chunks advance the `forward` claim they were admitted under, and only the
+baseline commit converts that claim to `continuous`. A bounded (`update`) catch-up whose stop falls
+below the watermark therefore advances a `forward` claim and mints no baseline — which is why the
+origin must not be rewritten mid-phase: an admission that read `continuous` there would see a
+continuous claim with no baseline and refuse the resume (D4/D8).
+
+The rule bounds the REACH, it does not name the target: a bounded (`update`) run's catch-up stops at
+the block its policy names, the lower of that block and the watermark, and a run whose stop falls
+below the watermark completes there instead of minting a baseline (`CatchUpDone::Completed`). When a
+baseline IS minted it anchors at the startup observation's finalized block, which is the open
+question this record leaves to its follow-up: whether that anchor should instead name the block the
+catch-up committed, and what `require_target`, the checkpoint metadata, and the deferred-above
+classification would then say. The user-visible semantics are settled and pinned — `update_at(T)`
+from a stored cursor `C < T` advances the cursor to `T` and reports the chunks it committed — and
+that metadata question changes none of them.
+
 ### D3 — A commit names the height, the origin, and the anchor its evidence supports
 
 - `aave_v3_markets.last_update_block` remains the sole authoritative Aave range-end cursor, persisted
@@ -578,6 +595,12 @@ unified run:
 Origin is read before anchor validation and before any target comparison, so a run's trust decision
 is never inferred from a numeric cursor alone, and the canonical check that decides adoption runs in
 exactly one place — the run's startup classification.
+
+Cutover-found defect, fixed under this decision: the observation adapter stamped
+`continuous_observed_at_ms` from the wall clock rather than from the run's injected instant, so two
+recordings of the same chain facts differed by the milliseconds between them and no Aave corpus could
+be reproduced. The stamp is now injected ([ADR-068](ADR-068-injected-provider.md) D5's idiom):
+`AlloyObservationProvider::with_clock` pins it for a recorder, and production keeps the wall clock.
 
 ### D8 — Lifecycle and terminal dispositions belong to the one engine
 

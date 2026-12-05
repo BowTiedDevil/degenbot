@@ -31,9 +31,9 @@ use alloy::network::Ethereum;
 use alloy::providers::Provider;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sql_ledger::{dump_tables_golden_json, ledger_golden_json, LedgerDb};
+use degenbot_db::sync::StoppingPolicy;
 use degenbot_db::PoolUpdaterDb;
-use degenbot_pool_updater::{run_pool_backfill, NoProgress, PoolBackfillSpec, ProgressSink};
-use degenbot_rpc::block_target::BlockTargetRequest;
+use degenbot_pool_updater::{run_pool_sync, NoProgress, PoolSyncSpec, ProgressSink};
 use degenbot_rpc::cassette::{verify_cassette_bytes, Cassette};
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
 use tempfile::TempDir;
@@ -163,13 +163,10 @@ fn chunk_spec(
     from: u64,
     to: u64,
     provider: Arc<dyn Provider<Ethereum>>,
-) -> PoolBackfillSpec {
-    let target_text = to.to_string();
-    PoolBackfillSpec {
+) -> PoolSyncSpec {
+    PoolSyncSpec {
         chain_id,
-        target: BlockTargetRequest::parse(Some(target_text.as_str()))
-            .expect("a numeric chunk target parses exactly"),
-        target_text: Some(target_text),
+        stopping: StoppingPolicy::update_at(to),
         chunk_size: to - from + 1,
         max_block_range: 10_000,
         max_chunks: None,
@@ -179,6 +176,8 @@ fn chunk_spec(
         progress: Arc::new(NoProgress) as Arc<dyn ProgressSink>,
         provider,
         now_ms: 1_000,
+        poll_ms: 0,
+        checkpoint_cadence: 0,
     }
 }
 
@@ -196,7 +195,7 @@ fn replay_and_gate(scenario: &Scenario, chain_id: i64) -> std::path::PathBuf {
     let db = seeded_db(dir.path(), chain_id, "golden.db");
     let (ledger, _state) = LedgerDb::open_for_writes(&db).unwrap();
     for (from, to) in scenario.chunks {
-        run_pool_backfill(
+        run_pool_sync(
             &PoolUpdaterDb::borrow_fixture(ledger.db()),
             chunk_spec(chain_id, *from, *to, provider.provider_arc()),
         )

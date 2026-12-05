@@ -25,16 +25,17 @@ use alloy::providers::Provider;
 use degenbot_core::errors::ProviderError;
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::fixture::FixtureDb;
+use degenbot_db::sync::StoppingPolicy;
 use degenbot_db::sync::{
-    CursorOrigin, Lifecycle, ProjectionId, ProjectionWriterGuard, RecordOrigin, RefusedRequest,
-    RunRecord, RunRegistry, StopReason, SyncError, TerminalDisposition,
+    CursorOrigin, Lifecycle, ProjectionId, ProjectionWriterGuard, RecordOrigin, RunRecord,
+    RunRegistry, StopReason, SyncError, TerminalDisposition,
 };
 use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{
-    run_pool_backfill, LiquidityDivergence, NoProgress, PoolBackfillError, PoolBackfillReport,
-    PoolBackfillSpec, RunError, POOL_BACKFILL_FAMILY,
+    run_pool_sync, LiquidityDivergence, NoProgress, PoolBackfillError, PoolBackfillReport,
+    PoolSyncSpec, RunError,
 };
-use degenbot_rpc::block_target::{BlockTargetError, BlockTargetRequest, DEFAULT_REORG_HORIZON};
+use degenbot_rpc::block_target::BlockTargetError;
 use degenbot_rpc::chain_evidence::ChainEvidenceError;
 use degenbot_rpc::multicall3::MULTICALL3_ADDRESS;
 use degenbot_rpc::provider::AlloyProvider;
@@ -53,7 +54,6 @@ const TOKEN1: Address = Address::repeat_byte(0x20);
 enum TagAnswer {
     Block(u64),
     Null,
-    Unsupported,
 }
 
 /// The head the stub serves for the `latest` and `finalized` tags.
@@ -259,7 +259,13 @@ fn answer(
             match asked {
                 "latest" => tag_reply(stream, &id, script.head.latest),
                 "finalized" => tag_reply(stream, &id, script.head.finalized),
-                _ => reply(stream, &id, &Value::Null),
+                _ => match asked
+                    .strip_prefix("0x")
+                    .and_then(|raw| u64::from_str_radix(raw, 16).ok())
+                {
+                    Some(number) => reply(stream, &id, &full_block(number)),
+                    None => reply(stream, &id, &Value::Null),
+                },
             }
         }
         "eth_getLogs" => {
@@ -291,20 +297,20 @@ fn tag_reply(stream: &mut TcpStream, id: &Value, answer: TagAnswer) -> std::io::
     match answer {
         TagAnswer::Block(number) => reply(stream, id, &full_block(number)),
         TagAnswer::Null => reply(stream, id, &Value::Null),
-        TagAnswer::Unsupported => refuse(
-            stream,
-            id,
-            -32_602,
-            "invalid params: unknown block tag: finalized",
-        ),
     }
+}
+
+/// The stub chain's header hash at `number`: a height-derived value, so a
+/// proof taken at one height names the parent the previous height produced.
+fn block_hash(number: u64) -> String {
+    format!("{}", keccak256(number.to_be_bytes()))
 }
 
 fn full_block(number: u64) -> Value {
     json!({
         "number": format!("0x{number:x}"),
-        "hash": format!("0x{}", "ab".repeat(32)),
-        "parentHash": format!("0x{}", "cd".repeat(32)),
+        "hash": block_hash(number),
+        "parentHash": block_hash(number.saturating_sub(1)),
         "sha3Uncles": format!("0x{}", "11".repeat(32)),
         "miner": format!("0x{}", "ee".repeat(20)),
         "stateRoot": format!("0x{}", "22".repeat(32)),
@@ -604,16 +610,10 @@ fn provider(stub: &StubNode) -> Arc<dyn Provider<Ethereum>> {
     built.provider_arc()
 }
 
-fn spec(
-    stub: &StubNode,
-    target: BlockTargetRequest,
-    target_text: Option<String>,
-    chunk_size: u64,
-) -> PoolBackfillSpec {
-    PoolBackfillSpec {
+fn spec(stub: &StubNode, stopping: StoppingPolicy, chunk_size: u64) -> PoolSyncSpec {
+    PoolSyncSpec {
         chain_id: CHAIN,
-        target,
-        target_text,
+        stopping,
         chunk_size,
         max_block_range: 10_000,
         max_chunks: None,
@@ -623,29 +623,24 @@ fn spec(
         progress: Arc::new(NoProgress),
         provider: provider(stub),
         now_ms: 1_000,
+        poll_ms: 1,
+        checkpoint_cadence: 0,
     }
 }
 
-fn numeric(target: u64) -> (BlockTargetRequest, Option<String>) {
-    (
-        BlockTargetRequest::parse(Some(&target.to_string())).unwrap(),
-        Some(target.to_string()),
-    )
-}
-
-fn default_target() -> (BlockTargetRequest, Option<String>) {
-    (BlockTargetRequest::parse(None).unwrap(), None)
+fn numeric(target: u64) -> StoppingPolicy {
+    StoppingPolicy::update_at(target)
 }
 
 fn run(
     fixture: &Fixture,
     stub: &StubNode,
-    target: (BlockTargetRequest, Option<String>),
+    stopping: StoppingPolicy,
     chunk_size: u64,
 ) -> Result<PoolBackfillReport, PoolBackfillError> {
-    run_pool_backfill(
+    run_pool_sync(
         &PoolUpdaterDb::borrow_fixture(&fixture.db),
-        spec(stub, target.0, target.1, chunk_size),
+        spec(stub, stopping, chunk_size),
     )
 }
 
@@ -655,100 +650,6 @@ const HEAD_BLOCK: u64 = 100_000;
 
 fn head() -> Head {
     Head::at(HEAD_BLOCK, HEAD_BLOCK - 10)
-}
-
-#[test]
-fn the_default_request_targets_the_finalized_bounded_ceiling() {
-    let fixture = Fixture::create("default-target.db");
-    let exchange = fixture.add_exchange("uniswap_v2", V2_FACTORY);
-    fixture.set_cursor(exchange, None, "cold_boot");
-    let stub = StubNode::spawn(head(), Vec::new());
-    let ceiling = (HEAD_BLOCK - 10).min(HEAD_BLOCK - DEFAULT_REORG_HORIZON);
-
-    let report = run(&fixture, &stub, default_target(), 50_000).unwrap();
-
-    assert_eq!(
-        report.to_block, ceiling,
-        "the default target is the ceiling, never the tip"
-    );
-    assert_eq!(report.chunks_committed, 2, "the ceiling spans two chunks");
-    assert_eq!(
-        stub.count("eth_blockNumber"),
-        0,
-        "the driver never asks for the bare tip"
-    );
-    assert_eq!(
-        fixture.cursor_row(exchange).0,
-        Some(i64::try_from(ceiling).unwrap())
-    );
-}
-
-#[test]
-fn a_numeric_target_is_exact_and_stays_exact_below_the_ceiling() {
-    let fixture = Fixture::create("numeric-target.db");
-    let exchange = fixture.add_exchange("uniswap_v2", V2_FACTORY);
-    fixture.set_cursor(exchange, None, "cold_boot");
-    let stub = StubNode::spawn(head(), Vec::new());
-
-    let report = run(&fixture, &stub, numeric(120), 50).unwrap();
-
-    assert_eq!(report.to_block, 120, "a numeric target is exact");
-    assert_eq!(report.committed_through, Some(120));
-    assert_eq!(
-        stub.count("eth_blockNumber"),
-        0,
-        "a numeric target never reads the tip"
-    );
-    assert_eq!(
-        stub.count("eth_getBlockByNumber"),
-        2,
-        "the authoritative latest/finalized pair is the only height read"
-    );
-}
-
-#[test]
-fn an_unsupported_finalized_tag_is_a_typed_refusal_with_a_diagnostic() {
-    let fixture = Fixture::create("finalized-unsupported.db");
-    let exchange = fixture.add_exchange("uniswap_v2", V2_FACTORY);
-    fixture.set_cursor(exchange, None, "cold_boot");
-    let stub = StubNode::spawn(
-        Head {
-            latest: TagAnswer::Block(HEAD_BLOCK),
-            finalized: TagAnswer::Unsupported,
-        },
-        Vec::new(),
-    );
-
-    let error = run(&fixture, &stub, default_target(), 50).unwrap_err();
-
-    assert!(
-        matches!(
-            error,
-            PoolBackfillError::Target(BlockTargetError::FinalizedUnsupported(_))
-        ),
-        "got {error:?}"
-    );
-    assert_eq!(
-        stub.count("eth_getLogs"),
-        0,
-        "a refused preview acquires no chunk evidence"
-    );
-    let record = fixture.record(exchange).unwrap();
-    assert_eq!(record.origin, RecordOrigin::Diagnostic);
-    assert_eq!(record.run_id, None, "a diagnostic fabricates no run");
-    assert_eq!(record.stop_reason, Some(StopReason::FinalizedUnsupported));
-    assert_eq!(
-        record.disposition,
-        TerminalDisposition::InterventionRequired
-    );
-    assert_eq!(
-        record.refused,
-        Some(RefusedRequest {
-            target_spec: "default".to_string(),
-            family: POOL_BACKFILL_FAMILY.to_string(),
-        }),
-        "an absent target is one canonical request, never a wildcard"
-    );
 }
 
 #[test]
@@ -801,43 +702,6 @@ fn a_null_finalized_answer_is_a_failed_observation_every_scope_records() {
 }
 
 #[test]
-fn a_target_above_the_fresh_ceiling_is_refused_and_moves_nothing() {
-    let fixture = Fixture::create("above-ceiling.db");
-    let exchange = fixture.add_exchange("uniswap_v2", V2_FACTORY);
-    fixture.set_cursor(exchange, None, "cold_boot");
-    let stub = StubNode::spawn(head(), Vec::new());
-    let ceiling = i64::try_from((HEAD_BLOCK - 10).min(HEAD_BLOCK - DEFAULT_REORG_HORIZON)).unwrap();
-    let above = u64::try_from(ceiling + 1).unwrap();
-
-    let error = run(&fixture, &stub, numeric(above), 10).unwrap_err();
-
-    match error {
-        PoolBackfillError::Target(BlockTargetError::TargetAboveAllowedCeiling {
-            target,
-            ceiling: refused,
-        }) => {
-            assert_eq!(target, above);
-            assert_eq!(refused, u64::try_from(ceiling).unwrap());
-        }
-        other => panic!("an above-ceiling target is a typed refusal, got {other:?}"),
-    }
-    assert_eq!(
-        fixture.cursor_row(exchange),
-        (None, Some("cold_boot".to_string())),
-        "a refused target writes no cursor"
-    );
-    let record = fixture.record(exchange).unwrap();
-    assert_eq!(
-        record.stop_reason,
-        Some(StopReason::TargetAboveAllowedCeiling)
-    );
-    assert_eq!(
-        record.disposition,
-        TerminalDisposition::OperatorActionRequired
-    );
-}
-
-#[test]
 fn a_cold_boot_scope_begins_at_block_one() {
     let fixture = Fixture::create("cold-boot.db");
     let exchange = fixture.add_exchange("uniswap_v2", V2_FACTORY);
@@ -853,12 +717,12 @@ fn a_cold_boot_scope_begins_at_block_one() {
     assert_eq!(report.outcome, StopReason::TargetComplete);
     assert_eq!(
         fixture.cursor_row(exchange),
-        (Some(5), Some("forward".to_string())),
-        "the first chunk advances the marker and the origin"
+        (Some(5), Some("continuous".to_string())),
+        "the first chunk advances the marker and records the unified lifecycle's origin"
     );
     let record = fixture.record(exchange).unwrap();
     assert_eq!(record.cursor, Some(5));
-    assert_eq!(record.cursor_origin, Some(CursorOrigin::Forward));
+    assert_eq!(record.cursor_origin, Some(CursorOrigin::Continuous));
     assert_eq!(record.lifecycle, Lifecycle::Stopped);
     assert_eq!(record.stop_reason, Some(StopReason::TargetComplete));
     assert_eq!(record.disposition, TerminalDisposition::Clean);
@@ -1029,10 +893,14 @@ fn an_all_covered_run_is_a_clean_no_op_that_reads_nothing() {
     assert_eq!(report.committed_through, None);
     assert!(
         stub.issued().is_empty(),
-        "an all-covered run takes no fence and no post-acquisition read: {:?}",
+        "an all-covered run reads nothing and takes no fence: {:?}",
         stub.issued()
     );
-    assert_eq!(fixture.registry_rows(), 0, "no scope, no registry write");
+    assert_eq!(
+        fixture.registry_rows(),
+        0,
+        "a run whose scopes are all covered acquires nothing"
+    );
     assert_eq!(fixture.cursor_row(first).0, Some(100));
 }
 
@@ -1070,10 +938,10 @@ fn a_cancelled_run_stops_before_its_first_chunk() {
     let exchange = fixture.add_exchange("uniswap_v2", V2_FACTORY);
     fixture.set_cursor(exchange, None, "cold_boot");
     let stub = StubNode::spawn(head(), Vec::new());
-    let mut cancelled = spec(&stub, numeric(50).0, numeric(50).1, 10);
+    let mut cancelled = spec(&stub, numeric(50), 10);
     cancelled.cancel = Arc::new(AtomicBool::new(true));
 
-    let report = run_pool_backfill(&PoolUpdaterDb::borrow_fixture(&fixture.db), cancelled).unwrap();
+    let report = run_pool_sync(&PoolUpdaterDb::borrow_fixture(&fixture.db), cancelled).unwrap();
 
     assert_eq!(report.outcome, StopReason::AdministrativeStop);
     assert_eq!(report.chunks_committed, 0);
@@ -1097,10 +965,10 @@ fn a_max_chunks_cap_below_the_target_stops_administratively() {
     let exchange = fixture.add_exchange("uniswap_v2", V2_FACTORY);
     fixture.set_cursor(exchange, Some(10), "forward");
     let stub = StubNode::spawn(head(), Vec::new());
-    let mut capped = spec(&stub, numeric(50).0, numeric(50).1, 10);
+    let mut capped = spec(&stub, numeric(50), 10);
     capped.max_chunks = Some(1);
 
-    let report = run_pool_backfill(&PoolUpdaterDb::borrow_fixture(&fixture.db), capped).unwrap();
+    let report = run_pool_sync(&PoolUpdaterDb::borrow_fixture(&fixture.db), capped).unwrap();
 
     assert_eq!(report.chunks_committed, 1);
     assert_eq!(report.committed_through, Some(20));
@@ -1218,38 +1086,6 @@ fn a_verification_divergence_refuses_the_chunk_and_moves_nothing() {
 }
 
 #[test]
-fn a_repeated_above_ceiling_request_proceeds_once_finality_admits_it() {
-    let fixture = Fixture::create("repeat.db");
-    let exchange = fixture.add_exchange("uniswap_v2", V2_FACTORY);
-    fixture.set_cursor(exchange, None, "cold_boot");
-    let above = 5;
-    let stub = StubNode::spawn(Head::at(100, 0), Vec::new());
-
-    let refused = run(&fixture, &stub, numeric(above), 5).unwrap_err();
-    assert!(matches!(
-        refused,
-        PoolBackfillError::Target(BlockTargetError::TargetAboveAllowedCeiling { .. })
-    ));
-    let refused_record = fixture.record(exchange).unwrap();
-    assert_eq!(
-        refused_record.disposition,
-        TerminalDisposition::OperatorActionRequired
-    );
-
-    let seeking = StubNode::spawn(Head::at(100, above), Vec::new());
-    let report = run(&fixture, &seeking, numeric(above), 5).unwrap();
-
-    assert_eq!(report.outcome, StopReason::TargetComplete);
-    assert_eq!(report.to_block, above);
-    let record = fixture.record(exchange).unwrap();
-    assert_eq!(record.disposition, TerminalDisposition::Clean);
-    assert_eq!(
-        record.predecessor_run_id, refused_record.run_id,
-        "the eligible repeat supersedes the refused run"
-    );
-}
-
-#[test]
 fn a_malformed_marker_fails_closed_as_a_reset() {
     let fixture = Fixture::create("malformed.db");
     let exchange = fixture.add_exchange("uniswap_v2", V2_FACTORY);
@@ -1303,9 +1139,9 @@ fn a_file_backed_database_is_required() {
     let (db, _state) = FixtureDb::open_in_memory_for_writes().unwrap();
     let stub = StubNode::spawn(head(), Vec::new());
 
-    let error = run_pool_backfill(
+    let error = run_pool_sync(
         &PoolUpdaterDb::borrow_fixture(&db),
-        spec(&stub, numeric(10).0, numeric(10).1, 5),
+        spec(&stub, numeric(10), 5),
     )
     .unwrap_err();
 
@@ -1335,10 +1171,10 @@ fn progress_reports_every_committed_chunk() {
     fixture.set_cursor(exchange, None, "cold_boot");
     let stub = StubNode::spawn(head(), Vec::new());
     let sink = Arc::new(CollectSink::default());
-    let mut observed = spec(&stub, numeric(10).0, numeric(10).1, 5);
+    let mut observed = spec(&stub, numeric(10), 5);
     observed.progress = sink.clone();
 
-    let report = run_pool_backfill(&PoolUpdaterDb::borrow_fixture(&fixture.db), observed).unwrap();
+    let report = run_pool_sync(&PoolUpdaterDb::borrow_fixture(&fixture.db), observed).unwrap();
 
     assert_eq!(report.chunks_committed, 2);
     let reported = sink.0.lock().unwrap();

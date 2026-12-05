@@ -31,20 +31,21 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use degenbot_core::errors::ProviderError;
 use degenbot_db::read_session::{Observation, ObservationError, ObservationProvider};
 use degenbot_db::sync::{
     CanonicalRound, CatchUpWriter, ContinuousWriter, Lifecycle, ObservationRound, ResetRequired,
     RoundOutcome, RunOutcome, StartingWriter, StartupError, StartupObservation, StartupOutcome,
-    StopReason, WriterError, RETRY_DELAY_MS,
+    StopReason, StopRefusal, WriterError, RETRY_DELAY_MS,
 };
 use degenbot_db::AaveUpdaterDb;
 use degenbot_rpc::chain_evidence::resolve_anchor_at;
 use degenbot_rpc::provider::AlloyProvider;
 
 use super::{
-    run_aave_catch_up_async, BranchVerdict, CatchUpSpec, CheckpointCadence, CheckpointIdentity,
-    ContinuousBlockEngine, ContinuousBlockOutcome, ContinuousBlockReport, ContinuousEngineSpec,
-    ContinuousRecovery, EvidenceLimits,
+    run_aave_catch_up_async, BranchVerdict, CatchUpDone, CatchUpReport, CatchUpSpec,
+    CheckpointCadence, CheckpointIdentity, ContinuousBlockEngine, ContinuousBlockOutcome,
+    ContinuousBlockReport, ContinuousEngineSpec, ContinuousRecovery, EvidenceLimits,
 };
 use crate::updater::run::{
     AaveChunkProgress, ContinuousTransition, FollowCandidate, ProgressSink, ResolvedStop, RunError,
@@ -296,6 +297,16 @@ impl<'a, 'db: 'a> ContinuousSyncRunner<'a, 'db> {
             Ok(stop) => stop,
             Err(error) => return Err(record_starting_failure(starting, error, now_ms)),
         };
+        // A bounded policy never stops above the finalized watermark: the blocks
+        // above it are deferred work a later observation owns, so the block the run's
+        // last commit may name is the lower of the two (ADR-111 D1/D2). A cursor that
+        // already sits above the watermark is the recovery case, not this one.
+        let finalized = startup.finalized().number();
+        let stop = if ran_from.is_none_or(|height| height < finalized) {
+            stop.map(|resolved| ResolvedStop::at(resolved.block().min(finalized)))
+        } else {
+            stop
+        };
         let outcome = match starting.start(startup, now_ms) {
             Ok(outcome) => outcome,
             Err(refusal) => {
@@ -308,10 +319,22 @@ impl<'a, 'db: 'a> ContinuousSyncRunner<'a, 'db> {
             }
         };
         match outcome {
-            StartupOutcome::Stopped(stop) => Err(ContinuousSyncError::Refused {
-                reason: stop.reason(),
-                message: "continuous startup refused".to_string(),
-            }),
+            StartupOutcome::Stopped(stop) => match stop.refusal() {
+                Some(StopRefusal::ChainMismatch { market, observed }) => {
+                    Err(ContinuousSyncError::Run {
+                        reason: stop.reason(),
+                        error: RunError::Provider(ProviderError::ChainMismatch {
+                            expected: market,
+                            actual: observed,
+                            endpoint: "the run-scoped binding".to_string(),
+                        }),
+                    })
+                }
+                None => Err(ContinuousSyncError::Refused {
+                    reason: stop.reason(),
+                    message: "continuous startup refused".to_string(),
+                }),
+            },
             StartupOutcome::Continuous(writer) => {
                 let chain_id = chain_id_of(writer.cursor().chain_id(), market_id)?;
                 let engine = match build_engine(db, &spec, writer).await {
@@ -322,8 +345,20 @@ impl<'a, 'db: 'a> ContinuousSyncRunner<'a, 'db> {
                         return Err(record_continuous_stop(writer, error, now_ms));
                     }
                 };
-                follow_and_finish(engine, chain_id, market_id, &spec, &started, stop, ran_from)
-                    .await
+                follow_and_finish(
+                    engine,
+                    chain_id,
+                    market_id,
+                    &spec,
+                    &started,
+                    stop,
+                    CatchUpCommit {
+                        started_at: ran_from,
+                        from: ran_from,
+                        ..CatchUpCommit::default()
+                    },
+                )
+                .await
             }
             StartupOutcome::CatchUp(writer) => {
                 let chain_id = chain_id_of(writer.cursor().chain_id(), market_id)?;
@@ -353,6 +388,48 @@ fn resolved_stop(
         message: format!("the observed head {observed} is not a chain height"),
     })?;
     Ok(stopping.stop_at(head))
+}
+
+/// The end of a run whose own policy stop closed its catch-up below the
+/// watermark: the advance is the work, so the run records its clean stop and no
+/// follow phase follows it.
+///
+/// # Errors
+///
+/// The terminal record's own coordination refusal.
+fn finish_bounded(
+    writer: CatchUpWriter<'_>,
+    report: CatchUpReport,
+    chain_id: i64,
+    market_id: i64,
+    spec: &ContinuousSyncSpec,
+    started: &Instant,
+    start: Option<u64>,
+) -> Result<ContinuousSyncReport, ContinuousSyncError> {
+    let committed = writer.cursor().height();
+    let stopped_ms = wall_ms(started, spec.now_ms);
+    if let Err(refusal) = writer.stop(
+        RunOutcome {
+            reason: StopReason::TargetComplete,
+            last_error: None,
+        },
+        stopped_ms,
+    ) {
+        return Err(ContinuousSyncError::Run {
+            reason: StopReason::InternalFailure,
+            error: RunError::Sync(refusal),
+        });
+    }
+    Ok(ContinuousSyncReport {
+        chain_id,
+        market_id,
+        from_block: Some(report.from_block).or(start),
+        to_block: committed.or(Some(report.to_block)),
+        chunks_committed: report.chunks_committed,
+        total_events_applied: report.total_events_applied,
+        checkpoints: Vec::new(),
+        outcome: StopReason::TargetComplete,
+    })
 }
 
 /// The chain identity as the report states it, or the same decode refusal the
@@ -572,6 +649,7 @@ async fn catch_up_to_baseline<'db>(
         progress: tally.clone(),
         provider: spec.provider.provider_arc(),
         now_ms: spec.now_ms,
+        stop,
     };
     let baseline = match run_aave_catch_up_async(db, writer, catch_up_spec).await {
         Ok(baseline) => baseline,
@@ -608,6 +686,12 @@ async fn catch_up_to_baseline<'db>(
             return Err(ContinuousSyncError::Run { reason, error });
         }
     };
+    let baseline = match baseline {
+        CatchUpDone::Baselined(baseline) => baseline,
+        CatchUpDone::Completed { writer, report } => {
+            return finish_bounded(writer, report, chain_id, market_id, spec, started, start);
+        }
+    };
     let engine = match build_engine(db, spec, baseline.writer).await {
         Ok(engine) => engine,
         Err((writer, error)) => {
@@ -620,7 +704,39 @@ async fn catch_up_to_baseline<'db>(
             ));
         }
     };
-    follow_and_finish(engine, chain_id, market_id, spec, started, stop, start).await
+    follow_and_finish(
+        engine,
+        chain_id,
+        market_id,
+        spec,
+        started,
+        stop,
+        CatchUpCommit {
+            started_at: start,
+            from: Some(baseline.report.from_block).or(start),
+            chunks: tally.blocks(),
+            events: tally.events(),
+        },
+    )
+    .await
+}
+
+/// What the bounded catch-up committed before the follow loop took over: the
+/// cursor it started from, and the chunks and events its commits applied.
+///
+/// A run's report is ONE surface (ADR-111 D8), so a catch-up's commits are
+/// carried into it rather than living only in the catch-up's own tally.
+#[derive(Default)]
+struct CatchUpCommit {
+    /// The cursor the run STARTED from: the no-op classification reads this and
+    /// nothing else (IMFA7P), so a catch-up's own progress never turns a
+    /// completed target into `AlreadyAdvanced`.
+    started_at: Option<u64>,
+    /// What the report states as the run's first block: the first block the
+    /// catch-up fetched, so a cold boot names its work instead of `None`.
+    from: Option<u64>,
+    chunks: usize,
+    events: usize,
 }
 
 /// What one catch-up committed, as its progress sink reported it, forwarded to
@@ -746,12 +862,12 @@ async fn follow_and_finish(
     spec: &ContinuousSyncSpec,
     started: &Instant,
     stop: Option<ResolvedStop>,
-    ran_from: Option<u64>,
+    catch_up: CatchUpCommit,
 ) -> Result<ContinuousSyncReport, ContinuousSyncError> {
     let start = engine.branch().height();
     announce_run(chain_id, market_id, start);
     let mut state = LoopState::default();
-    let end = drive_follow(&mut engine, spec, &mut state, stop, ran_from).await;
+    let end = drive_follow(&mut engine, spec, &mut state, stop, catch_up.started_at).await;
     let now_ms = wall_ms(started, spec.now_ms);
     match end {
         FollowEnd::Reached(reason) => {
@@ -762,10 +878,10 @@ async fn follow_and_finish(
             Ok(ContinuousSyncReport {
                 chain_id,
                 market_id,
-                from_block: Some(start),
+                from_block: catch_up.from.or(Some(start)),
                 to_block: state.tally.end.or(Some(start)),
-                chunks_committed: state.tally.blocks,
-                total_events_applied: state.tally.events,
+                chunks_committed: catch_up.chunks + state.tally.blocks,
+                total_events_applied: catch_up.events + state.tally.events,
                 checkpoints: state.tally.checkpoints,
                 outcome: stopped.reason(),
             })

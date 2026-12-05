@@ -47,7 +47,7 @@ use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 use super::fetch::build_fetch_spec;
 use super::forward::{commit_error, deployment_start, ForwardLoop, ForwardProgress, ForwardTarget};
 use super::process::{self, ChunkScope, ChunkStage, PreparedChunk};
-use super::stopping::{FinalizedWatermark, JournalFreeTarget};
+use super::stopping::{FinalizedWatermark, JournalFreeTarget, ResolvedStop};
 use super::{AaveChunkProgress, ProgressSink, RunError, VerifyPolicy};
 use crate::projection::{CanonicalDelta, DELTA_ENCODING_VERSION};
 use degenbot_db::sync::RoundOutcome;
@@ -761,6 +761,9 @@ pub struct CatchUpSpec {
     pub provider: Arc<dyn Provider<Ethereum>>,
     /// When the run's acquisition happened, in Unix milliseconds.
     pub now_ms: i64,
+    /// The stop the run's policy named, when it named one: the catch-up's target
+    /// is the lower of this and the observed finalized watermark.
+    pub stop: Option<ResolvedStop>,
 }
 
 /// What one catch-up run committed on its way to the baseline.
@@ -784,6 +787,33 @@ pub struct CatchUpReport {
 pub struct CatchUpBaseline<'db> {
     pub writer: ContinuousWriter<'db>,
     pub report: CatchUpReport,
+}
+
+/// What one catch-up run left behind: a baseline to follow from, or a run whose
+/// own policy stop ended it below the watermark.
+#[derive(Debug)]
+pub enum CatchUpDone<'db> {
+    /// The catch-up reached the finalized anchor and minted the writer the follow
+    /// phase continues from.
+    Baselined(CatchUpBaseline<'db>),
+    /// The run's policy named a stop below the watermark, so the catch-up ended
+    /// there and no follow phase follows it.
+    Completed {
+        writer: CatchUpWriter<'db>,
+        report: CatchUpReport,
+    },
+}
+
+impl<'db> CatchUpDone<'db> {
+    /// The baseline this catch-up minted, or [`None`] when the run's policy stop
+    /// ended it below the watermark and no follow phase follows.
+    #[must_use]
+    pub fn baseline(self) -> Option<CatchUpBaseline<'db>> {
+        match self {
+            Self::Baselined(baseline) => Some(baseline),
+            Self::Completed { .. } => None,
+        }
+    }
 }
 
 /// A catch-up that did not reach its baseline: the refusal, and the catch-up
@@ -829,7 +859,7 @@ pub fn run_aave_catch_up<'db>(
     db: &'db AaveUpdaterDb<'db>,
     writer: CatchUpWriter<'db>,
     spec: CatchUpSpec,
-) -> Result<CatchUpBaseline<'db>, CatchUpRefusal<'db>> {
+) -> Result<CatchUpDone<'db>, CatchUpRefusal<'db>> {
     if spec.chunk_size == 0 || spec.max_block_range == 0 {
         return Err(CatchUpRefusal::new(
             writer,
@@ -853,7 +883,7 @@ pub async fn run_aave_catch_up_async<'db>(
     db: &'db AaveUpdaterDb<'db>,
     writer: CatchUpWriter<'db>,
     spec: CatchUpSpec,
-) -> Result<CatchUpBaseline<'db>, CatchUpRefusal<'db>> {
+) -> Result<CatchUpDone<'db>, CatchUpRefusal<'db>> {
     if spec.chunk_size == 0 || spec.max_block_range == 0 {
         return Err(CatchUpRefusal::new(
             writer,
@@ -875,7 +905,7 @@ async fn run_aave_catch_up_driver<'db>(
     db: &'db AaveUpdaterDb<'db>,
     mut writer: CatchUpWriter<'db>,
     spec: CatchUpSpec,
-) -> Result<CatchUpBaseline<'db>, CatchUpRefusal<'db>> {
+) -> Result<CatchUpDone<'db>, CatchUpRefusal<'db>> {
     let CatchUpSpec {
         chunk_size,
         max_block_range,
@@ -885,6 +915,7 @@ async fn run_aave_catch_up_driver<'db>(
         progress,
         provider,
         now_ms,
+        stop,
     } = spec;
     let market_id = writer.market_id();
     let chain = writer.cursor().chain_id();
@@ -897,11 +928,11 @@ async fn run_aave_catch_up_driver<'db>(
         ));
     };
     let target = writer.target();
-    // The catch-up's target IS the startup observation's finalized anchor, so the
-    // journal-free phase names its own ceiling and cannot advance past it
-    // (ADR-111 D2).
+    // The policy names where the run stops and the watermark bounds how far it may
+    // reach; the catch-up's target answers only the first question, capped by the
+    // second (ADR-111 D1/D2).
     let journal_free = ForwardTarget::journal_free(JournalFreeTarget::resolve(
-        target.number(),
+        stop.map_or_else(|| target.number(), ResolvedStop::block),
         FinalizedWatermark::observed(target.number()),
     ));
     let start = writer
@@ -912,7 +943,6 @@ async fn run_aave_catch_up_driver<'db>(
     let fetcher = LogFetcher::new(Arc::clone(&alloy_provider), max_block_range);
     let forward = ForwardLoop {
         db,
-        target_provider: &provider,
         provider: &alloy_provider,
         fetcher: &fetcher,
         chain,
@@ -953,13 +983,16 @@ async fn run_aave_catch_up_driver<'db>(
         chain_id,
         market_id,
         from_block: start,
-        to_block: target.number(),
+        to_block: journal_free.stop(),
         chunks_committed: progress.chunks_committed,
         total_events_applied: progress.total_events_applied,
     };
+    if journal_free.stop() < target.number() {
+        return Ok(CatchUpDone::Completed { writer, report });
+    }
     let baseline_ms = forward.now_ms();
     match writer.finish_baseline(baseline_ms) {
-        Ok(writer) => Ok(CatchUpBaseline { writer, report }),
+        Ok(writer) => Ok(CatchUpDone::Baselined(CatchUpBaseline { writer, report })),
         Err(refusal) => {
             let (writer, error) = refusal.into_parts();
             Err(CatchUpRefusal::new(writer, RunError::Baseline(error)))

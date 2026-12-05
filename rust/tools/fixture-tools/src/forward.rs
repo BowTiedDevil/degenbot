@@ -2,7 +2,7 @@
 //! D2/D4/D7).
 //!
 //! A converted recorder runs the SUPPORTED entry point
-//! ([`degenbot_aave::updater::run_aave_backfill`]) over the recording
+//! ([`degenbot_aave::updater::run_aave_sync`]) over the recording
 //! transport, exactly as the console's `aave update` arm does, so a committed
 //! capture carries every chain fact that run reads:
 //!

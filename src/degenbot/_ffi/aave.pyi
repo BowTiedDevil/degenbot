@@ -100,7 +100,7 @@ def run_aave_update(
     Drive the Rust-owned forward-only Aave V3 backfill driver for `market_id`,
     advancing `aave_v3_markets.last_update_block` to `to_block` (or to the
     finalized-bounded ceiling if `to_block is None`). See
-    [`degenbot_aave::run_aave_backfill`] for the chunk-atomicity
+    [`degenbot_aave::run_aave_sync`] for the chunk-atomicity
     invariant (`docs/architecture/chunk-atomicity.md`; one `Transaction` per
     chunk; failure mid-chunk → rollback → `last_update_block` unchanged →
     restart re-processes clean).

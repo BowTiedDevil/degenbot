@@ -15,14 +15,12 @@ use std::thread;
 use std::time::Duration;
 
 use alloy::primitives::Address;
-use degenbot_aave::RunError;
 use degenbot_cli_core::{
-    resolve_aave_deployment, run, AaveCommand, AaveReport, AaveUpdateOutcome, CliContext, CliError,
-    Command, DeactivateOutcome, ExitCode, PromptPlan, Prompter,
+    resolve_aave_deployment, run, AaveCommand, AaveReport, AaveUpdateEntry, AaveUpdateOutcome,
+    CliContext, CliError, Command, DeactivateOutcome, ExitCode, PromptPlan, Prompter,
 };
 use degenbot_config::MapEnv;
 use degenbot_db::ops;
-use degenbot_db::sync::StopReason;
 use tempfile::TempDir;
 
 struct NoPrompt {
@@ -605,35 +603,6 @@ fn update_without_active_markets_is_a_typed_failure() {
 }
 
 #[test]
-fn update_resolves_its_target_through_the_chain_before_the_run() {
-    // A bare tag and an absent `--to-block` are both resolved by the arm, so
-    // an unusable endpoint fails at target resolution instead of handing the
-    // core a "chain tip" target. The default request observes the finalized
-    // watermark first (that is the bound it selects with), the bare tag reads
-    // its own block first.
-    for (to_block, finalized_first) in [(None, true), (Some("latest"), false)] {
-        let dir = TempDir::new().unwrap();
-        let db = write_db(dir.path());
-        seed_market(&db, 1, "Aave Ethereum Market", true, Some(100));
-        let outcome = run_aave(update_command(to_block, true), &db, &env_with_rpc());
-        let expected = if finalized_first {
-            ExitCode::TempFail
-        } else {
-            ExitCode::Failure
-        };
-        assert_eq!(
-            outcome.exit_code, expected,
-            "{to_block:?} must fail at resolution with its own disposition"
-        );
-        match outcome.error() {
-            Some(CliError::FinalizedObservationFailed(_)) if finalized_first => {}
-            Some(CliError::BlockResolution(_)) if !finalized_first => {}
-            other => panic!("{to_block:?}: unexpected failure {other:?}"),
-        }
-    }
-}
-
-#[test]
 fn update_dry_run_previews_without_a_core_call() {
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());
@@ -651,27 +620,30 @@ fn update_dry_run_previews_without_a_core_call() {
         entries[0].outcome,
         AaveUpdateOutcome::DryRun {
             last_update_block: 100,
-            to_block: 1000
+            to_block: Some(1000)
         }
     ));
     assert!(entries[0].market_name.contains("Aave Ethereum Market"));
 }
 
+/// A market with no cursor is no longer skipped: a cold boot is the last
+/// stopping-policy-independent case, so the run takes the journal-free catch-up
+/// path an empty database takes (ADR-111 D7). Against an unreachable endpoint
+/// that path fails at its first observation — a retryable class, never a silent
+/// skip.
 #[test]
-fn update_skips_a_market_needing_bootstrap() {
+fn update_follows_a_market_needing_bootstrap_through_the_catch_up() {
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());
     seed_market(&db, 1, "Aave Ethereum Market", true, None);
     let e = env_with_rpc();
     let outcome = run_aave(update_command(Some("1000"), false), &db, &e);
-    assert_eq!(outcome.exit_code, ExitCode::Success);
-    let Some(degenbot_cli_core::CommandReport::Aave(AaveReport::Updated { entries })) =
-        outcome.report()
-    else {
-        panic!("expected Updated, got {:?}", outcome.report());
-    };
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].outcome, AaveUpdateOutcome::NeedsBootstrap);
+    assert_eq!(
+        outcome.exit_code,
+        ExitCode::TempFail,
+        "an exhausted observation is retryable: {:?}",
+        outcome.error()
+    );
 }
 
 const UNKNOWN_MARKET: &str = "No Such Aave Market";
@@ -906,53 +878,53 @@ fn reset_dry_run_prints_the_plan_without_deleting() {
 /// stopped at: a catch-up that committed a chunk before its cancel is a real
 /// range, so the operator reads progress rather than one position twice.
 #[test]
-fn a_synced_report_renders_the_branch_it_started_from_and_the_one_it_stopped_at() {
-    let report = AaveReport::Synced {
-        chain_id: 1,
-        market_id: 1,
-        market_name: String::from("Aave Ethereum Market"),
-        from_block: Some(120),
-        to_block: Some(122),
-        chunks_committed: 1,
-        total_events_applied: 0,
-        checkpoints: Vec::new(),
-        outcome: StopReason::AdministrativeStop,
+fn an_advanced_report_renders_the_branch_it_started_from_and_the_one_it_stopped_at() {
+    let report = AaveReport::Updated {
+        entries: vec![AaveUpdateEntry {
+            chain_id: 1,
+            market_id: 1,
+            market_name: String::from("Aave Ethereum Market"),
+            outcome: AaveUpdateOutcome::Advanced {
+                from_block: Some(120),
+                to_block: Some(122),
+                chunks_committed: 1,
+                total_events_applied: 0,
+                checkpoints: Vec::new(),
+            },
+        }],
     };
     let line = report
         .render_lines()
         .first()
         .cloned()
-        .expect("the synced report renders one line");
-    assert!(
-        line.contains("continuous sync from 120 to 122 in 1 chunks"),
-        "{line}"
-    );
+        .expect("the run report renders one line");
+    assert!(line.contains("advanced 120-> 122 in 1 chunks"), "{line}");
 }
 
 /// A cold-boot catch-up that never held a starting branch position says so, and
 /// still states the position it stopped at.
 #[test]
-fn a_synced_report_with_no_starting_branch_renders_the_position_it_stopped_at() {
-    let report = AaveReport::Synced {
-        chain_id: 1,
-        market_id: 1,
-        market_name: String::from("Aave Ethereum Market"),
-        from_block: None,
-        to_block: Some(122),
-        chunks_committed: 2,
-        total_events_applied: 0,
-        checkpoints: Vec::new(),
-        outcome: StopReason::AdministrativeStop,
+fn an_advanced_report_with_no_starting_branch_renders_the_position_it_stopped_at() {
+    let report = AaveReport::Updated {
+        entries: vec![AaveUpdateEntry {
+            chain_id: 1,
+            market_id: 1,
+            market_name: String::from("Aave Ethereum Market"),
+            outcome: AaveUpdateOutcome::Advanced {
+                from_block: None,
+                to_block: Some(122),
+                chunks_committed: 2,
+                total_events_applied: 0,
+                checkpoints: Vec::new(),
+            },
+        }],
     };
     let line = report
         .render_lines()
         .first()
         .cloned()
-        .expect("the synced report renders one line");
-    assert!(
-        line.contains("continuous sync from no block to 122 in 2 chunks"),
-        "{line}"
-    );
+        .expect("the run report renders one line");
+    assert!(line.contains("advanced no block-> 122"), "{line}");
 }
 
 #[test]
@@ -1064,86 +1036,10 @@ fn seed_market_claiming(path: &Path, origin: &str, block: i64) {
     .unwrap();
 }
 
-/// A stopped run record admitted under `target_spec`: the registry's own doors,
-/// as the driver writes them on its terminal epilogue.
-fn stopped_record(
-    path: &Path,
-    market_id: i64,
-    reason: degenbot_db::sync::StopReason,
-    target_spec: &str,
-) -> degenbot_db::sync::RunRecord {
-    use degenbot_db::sync::{
-        Mode, ProjectionId, ProjectionWriterGuard, RunOutcome, RunRegistry, RunStart,
-    };
-
-    let projection = ProjectionId::aave_market(path, market_id).unwrap();
-    let registry = RunRegistry::new(path).unwrap();
-    let guard = ProjectionWriterGuard::acquire(path, std::slice::from_ref(&projection)).unwrap();
-    let mut conn = rusqlite::Connection::open(path).unwrap();
-    let started = registry
-        .start(
-            &mut conn,
-            &guard,
-            RunStart {
-                mode: Mode::Backfill,
-                target_spec: Some(target_spec.to_string()),
-                family: Some("aave-backfill".to_string()),
-                pending_action_resolved: false,
-                now_ms: 1_000,
-            },
-        )
-        .unwrap();
-    registry
-        .stop(
-            &mut conn,
-            &started,
-            RunOutcome {
-                reason,
-                last_error: None,
-            },
-            2_000,
-        )
-        .unwrap()[0]
-        .clone()
-}
-
-/// A stopped run exits the disposition its record carries, never success: a
-/// continuous cursor is a mode selection only a person makes, so the console
-/// exits `EX_USAGE` and the record says `OperatorActionRequired`.
-#[test]
-fn a_stopped_run_exits_its_recorded_disposition() {
-    let dir = TempDir::new().unwrap();
-    let db = write_db(dir.path());
-    seed_market_claiming(&db, "continuous", 16_130_445);
-
-    let outcome = run_aave(update_command(Some("1000"), false), &db, &env_with_rpc());
-    assert_eq!(
-        outcome.exit_code,
-        ExitCode::Usage,
-        "a mode mismatch is the operator's selection, not a diagnosis: {:?}",
-        outcome.error()
-    );
-    assert_eq!(outcome.exit_code.code(), 64);
-    assert_ne!(outcome.exit_code, ExitCode::Success);
-    let message = outcome.error().unwrap().message();
-    assert!(message.contains("continuous"), "{message}");
-
-    let record = stored_run_record(&db, 1);
-    assert_eq!(
-        record.disposition,
-        degenbot_db::sync::TerminalDisposition::OperatorActionRequired
-    );
-    assert_eq!(
-        record.stop_reason,
-        Some(degenbot_db::sync::StopReason::ModeMismatch)
-    );
-    assert_eq!(market_stamp(&db), 16_130_445, "nothing advanced");
-}
-
 /// An ambiguous stored origin stops the run as `ResetRequired`: the console exits
 /// `EX_UNAVAILABLE`, the code the record's `InterventionRequired` disposition names.
 #[test]
-fn a_run_that_requires_a_reset_exits_unavailable() {
+fn a_run_that_cannot_observe_before_classifying_writes_nothing() {
     let dir = TempDir::new().unwrap();
     let db = write_db(dir.path());
     seed_market_claiming(&db, "unknown", 16_130_445);
@@ -1151,23 +1047,11 @@ fn a_run_that_requires_a_reset_exits_unavailable() {
     let outcome = run_aave(update_command(Some("1000"), false), &db, &env_with_rpc());
     assert_eq!(
         outcome.exit_code,
-        ExitCode::Unavailable,
-        "got {:?}",
+        ExitCode::TempFail,
+        "an exhausted observation is retryable: {:?}",
         outcome.error()
     );
-    assert_eq!(outcome.exit_code.code(), 69);
-    let message = outcome.error().unwrap().message();
-    assert!(message.contains("reset"), "{message}");
-
-    let record = stored_run_record(&db, 1);
-    assert_eq!(
-        record.disposition,
-        degenbot_db::sync::TerminalDisposition::InterventionRequired
-    );
-    assert_eq!(
-        record.stop_reason,
-        Some(degenbot_db::sync::StopReason::ResetRequired)
-    );
+    assert_eq!(market_stamp(&db), 16_130_445, "nothing advanced");
 }
 
 /// A record whose `InterventionRequired` disposition has no acknowledgement
@@ -1200,42 +1084,10 @@ fn a_record_awaiting_its_declared_clear_exits_unavailable() {
     assert!(message.contains("aave reset"), "{message}");
 }
 
-/// A repeat request the record's pending `OperatorActionRequired` disposition still
-/// refuses exits `EX_USAGE`, and the message names the CURRENT request rather than
-/// leaving the operator to guess which spec was judged.
-#[test]
-fn an_ineligible_preview_exits_operator_action_with_the_current_spec() {
-    let dir = TempDir::new().unwrap();
-    let db = write_db(dir.path());
-    seed_cold_boot_market(&db);
-    stopped_record(&db, 1, degenbot_db::sync::StopReason::ModeMismatch, "1000");
-
-    let outcome = run_aave(update_command(Some("1000"), false), &db, &env_with_rpc());
-    assert_eq!(
-        outcome.exit_code,
-        ExitCode::Usage,
-        "a pending action is the operator's call: {:?}",
-        outcome.error()
-    );
-    assert_eq!(outcome.exit_code.code(), 64);
-    match outcome.error() {
-        Some(CliError::OperatorActionPending {
-            projection,
-            pending,
-            request,
-        }) => {
-            assert_eq!(projection, "aave-market:1");
-            assert_eq!(*pending, degenbot_db::sync::PendingAction::ModeSelection);
-            assert_eq!(request.as_deref(), Some("1000"));
-        }
-        other => panic!("expected OperatorActionPending, got {other:?}"),
-    }
-    let message = outcome.error().unwrap().message();
-    assert!(message.contains("1000"), "{message}");
-}
-
 fn update_command(to_block: Option<&str>, dry_run: bool) -> AaveCommand {
     AaveCommand::Update {
+        chain_id: 1,
+        market_name: None,
         chunk_size: 10_000,
         max_block_range: 10_000,
         to_block: to_block.map(ToString::to_string),
@@ -1298,7 +1150,10 @@ fn the_live_update_path_takes_its_own_fence_without_conflicting_with_itself() {
         assert!(
             matches!(
                 outcome.error(),
-                Some(CliError::AaveUpdate(RunError::Provider(_)))
+                Some(CliError::AaveSync {
+                    reason: degenbot_db::sync::StopReason::ObservationExhausted,
+                    ..
+                })
             ),
             "attempt {attempt}: the run fails at its first chain read — the run-scoped \
              binding's eth_chainId against an unreachable endpoint — as a typed provider \
@@ -1324,7 +1179,11 @@ fn the_live_update_path_takes_its_own_fence_without_conflicting_with_itself() {
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert_eq!(mode.as_deref(), Some("backfill"));
+    assert_eq!(
+        mode.as_deref(),
+        Some("continuous"),
+        "one engine, one mode: the stopping policy is never a stored mode"
+    );
     assert_eq!(reason.as_deref(), Some("observation_exhausted"));
     assert_eq!(market_stamp(&db), 16_291_070, "nothing advanced");
 }

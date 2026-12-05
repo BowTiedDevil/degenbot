@@ -3,10 +3,9 @@
 //! stage reports, and the stage modules the driver orchestrates (`fetch`,
 //! `seed`, `resolver`, `process`, `apply`).
 //!
-//! One run is one market's forward-only backfill (ADR-111 D1-D4): the supported
-//! entry point is [`backfill::run_aave_backfill`] over a
-//! [`BackfillSpec`], and the market's own projection fence is the only
-//! exclusion a run takes. A chunk's read phase
+//! One run is one market's synchronization (ADR-111 D1-D4): the supported entry
+//! point is [`run_aave_sync`] over a [`ContinuousSyncSpec`], and the market's
+//! own projection fence is the only exclusion a run takes. A chunk's read phase
 //! ([`process::ChunkStage`] → [`process::PreparedChunk`]) acquires every RPC and
 //! relational fact with no transaction open — its seed's reads and interning and
 //! its verification rows come from the writer's own short preparation
@@ -20,8 +19,8 @@
 
 mod activate;
 mod apply;
-pub mod backfill;
 pub mod continuous;
+mod engine;
 mod evidence;
 mod fetch;
 mod forward;
@@ -39,7 +38,6 @@ pub use activate::{
     ActivationMetadata, ActivationMetadataError, ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK,
 };
 pub use apply::{apply_canonical_deltas, CanonicalDeltaWriteReport};
-pub use backfill::{run_aave_backfill, AaveBackfillReport, BackfillSpec};
 pub use continuous::{
     run_aave_catch_up, run_aave_catch_up_async, BranchDiscontinuity, BranchVerdict,
     CatchUpBaseline, CatchUpRefusal, CatchUpReport, CatchUpSpec, CheckpointCadence,
@@ -47,22 +45,26 @@ pub use continuous::{
     ContinuousEngineSpec, ContinuousRecovery, ContinuousSyncError, ContinuousSyncReport,
     ContinuousSyncRunner, ContinuousSyncSpec, ObservationSource, PollPolicy,
 };
+pub use engine::{run_aave_sync, AaveSyncSpec};
 pub use evidence::EvidenceAcquisitionError;
 pub use recovery::{apply_continuous_recovery, RecoveryApplyError, RecoveryApplyReport};
 pub use reset::{reset_aave_market, MarketReset, MarketResetClear, MarketResetFacts};
 pub use seed::{IncompleteChunkSeed, SeedEntity};
 pub use stopping::{
-    journal_free_chunk, FinalizedWatermark, FollowCandidate, JournalFreeChunk, JournalFreeTarget,
-    ResolvedStop, StoppingPolicy, TargetSpec,
+    catch_up_request, journal_free_chunk, FinalizedWatermark, FollowCandidate, JournalFreeChunk,
+    JournalFreeTarget, ResolvedStop, StoppingPolicy, TargetSpec,
 };
 
 use std::time::Duration;
 
 use alloy::primitives::Address;
 use degenbot_core::errors::ProviderError;
-use degenbot_db::sync::{RecoveryError, RecoveryInputError, RecoveryPlanError, SegmentError};
+use degenbot_db::sync::{
+    BaselineError, ChunkRefusal, RecoveryError, RecoveryInputError, RecoveryPlanError,
+    RoundRefusal, SegmentError, StopReason,
+};
 use degenbot_db::DbError;
-use degenbot_rpc::chain_evidence::{ChainEvidenceError, ProjectionRefusal};
+use degenbot_rpc::chain_evidence::{ChainEvidenceError, ExactReadError, ProjectionRefusal};
 
 use crate::config_dispatch::ConfigDispatchError;
 use crate::transaction_processor::ProcessTxError;
@@ -342,11 +344,6 @@ pub enum RunError {
     /// rolls back and no cursor moves.
     #[error("verification evidence: {0}")]
     VerificationEvidence(Box<crate::verify::VerificationEvidenceError>),
-    /// A typed block-target refusal (ADR-111 D2): an unparseable target, a tag
-    /// the node cannot answer, a failed finalized observation, or a target above
-    /// the chain state's allowed ceiling.
-    #[error("block target: {0}")]
-    Target(#[from] degenbot_rpc::block_target::BlockTargetError),
     /// A coordination refusal from the run registry or the backfill writer: the
     /// held fence, the authoritative cursor, or the run identity moved under this
     /// run (ADR-112 D5). The chunk's own transaction rolled back, so nothing
@@ -464,6 +461,89 @@ pub struct VerifyPolicy {
     /// Run the FULL verification on the run's final chunk (`chunk_end >=
     /// last_block` or the chunk cap hit).
     pub verify_all_at_completion: bool,
+}
+
+impl RunError {
+    /// The terminal stop reason a refused run records (ADR-111 D8): the
+    /// classification the registry's disposition derives from, published so a
+    /// console reports the run's own disposition instead of re-deriving it.
+    ///
+    /// Total over every variant, and transparent over the refusals that own a
+    /// class: a coordination, database, writer, recovery, or baseline refusal
+    /// states its own stop reason at whatever depth this run wrapped it, so a
+    /// class never degrades to a structural failure at this seam.
+    #[must_use]
+    pub fn stop_reason(&self) -> StopReason {
+        match self {
+            Self::TerminalAnchor(error) => match error {
+                ChainEvidenceError::Provider(_) => StopReason::ObservationExhausted,
+                ChainEvidenceError::Header(_)
+                | ChainEvidenceError::Projection(_)
+                | ChainEvidenceError::UnboundedFilter
+                | ChainEvidenceError::CrossChainTerminal { .. } => StopReason::AnchorUnavailable,
+            },
+            Self::ExactRead(error) => match error {
+                ExactReadError::Failed { .. } => StopReason::ObservationExhausted,
+                ExactReadError::Unsupported { .. } => StopReason::ObservationUnavailable,
+            },
+            Self::Round(error) => match error {
+                RoundRefusal::NotFinalized => StopReason::FinalizedUnsupported,
+                RoundRefusal::CursorNotHeight { .. } => StopReason::InternalFailure,
+            },
+            Self::Baseline(error) => match error {
+                BaselineError::Sync(error) => error.stop_reason(),
+                BaselineError::NotAtTarget { .. }
+                | BaselineError::ChainMismatch { .. }
+                | BaselineError::BranchPresent
+                | BaselineError::Checkpoint(_)
+                | BaselineError::Evidence(_) => StopReason::InternalFailure,
+            },
+            Self::Provider(_) => StopReason::ObservationExhausted,
+            Self::Db(error) => error.stop_reason(),
+            Self::Sync(error) => error.stop_reason(),
+            Self::ContinuousWriter(error) => error.stop_reason(),
+            Self::Recovery(error) => error.stop_reason(),
+            Self::Segment(_) => StopReason::AnchorUnavailable,
+            Self::ResetRequired => StopReason::ResetRequired,
+            Self::ModeMismatch => StopReason::ModeMismatch,
+            Self::Cancelled => StopReason::AdministrativeStop,
+            Self::ConfigDispatch(_)
+            | Self::ProcessTx(_)
+            | Self::Evidence(_)
+            | Self::Runtime(_)
+            | Self::LogIdentity(_)
+            | Self::MarketNotFound(_)
+            | Self::NotBootstrapped(_)
+            | Self::BootstrapFailed(_)
+            | Self::Verification { .. }
+            | Self::FullVerification { .. }
+            | Self::TerminalEvidence(_)
+            | Self::ActivationMetadata(_)
+            | Self::IncompleteChunkSeed(_)
+            | Self::VerificationEvidence(_)
+            | Self::ContinuousEvidence(_)
+            | Self::ContinuousCheckpoint(_)
+            | Self::Dormant { .. }
+            | Self::RecoveryInput(_)
+            | Self::Retained(_)
+            | Self::UnsequencedFollow { .. } => StopReason::InternalFailure,
+        }
+    }
+
+    /// Whether this refusal is the run's own lifecycle admitting no unit yet:
+    /// the routine non-fatal answer a bidirectional caller keeps, not a failure.
+    ///
+    /// The decision is the chunk capability's typed [`ChunkRefusal::Dormant`],
+    /// read through the writer and coordination wrappers rather than
+    /// destructured here.
+    #[must_use]
+    pub fn admits_no_reap(&self) -> bool {
+        matches!(
+            self,
+            Self::ContinuousWriter(error)
+                if matches!(error.chunk_refusal(), Some(ChunkRefusal::Dormant { .. }))
+        )
+    }
 }
 
 #[cfg(test)]

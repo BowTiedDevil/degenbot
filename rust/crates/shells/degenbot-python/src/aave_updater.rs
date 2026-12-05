@@ -1,6 +1,6 @@
 //! `PyO3` seam for the `degenbot-aave` forward backfill driver.
 //!
-//! Thin `#[pyfunction]` wrapper over [`degenbot_aave::run_aave_backfill`]:
+//! Thin `#[pyfunction]` wrapper over [`degenbot_aave::run_aave_sync`]:
 //! open the write handle, then run the driver, which takes the market's own
 //! projection fence. Arg extraction → GIL release (`py.detach`) → driver call →
 //! result wrap. No business logic (three-layer architecture, ADR-005). The
@@ -11,7 +11,7 @@
 //!
 //! # GIL discipline
 //!
-//! `py.detach(|| run_aave_backfill(...))` releases the GIL across the
+//! `py.detach(|| run_aave_sync(...))` releases the GIL across the
 //! WHOLE run (long RPC polls hold NO GIL); the core
 //! never re-acquires it. A Python-side `KeyboardInterrupt` won't
 //! pre-empt mid-chunk (the GIL is released); the CLI signal handler calls
@@ -20,7 +20,7 @@
 //!
 //! # Owned-runtime constraint
 //!
-//! [`degenbot_aave::run_aave_backfill`] runs the driver on the
+//! [`degenbot_aave::run_aave_sync`] runs the driver on the
 //! process-wide shared runtime (`get_runtime().block_on`). Calling it from
 //! within an existing tokio runtime panics ("Cannot start a runtime from within
 //! a runtime"). The CLI driver runs the update from a worker thread with NO
@@ -36,16 +36,20 @@ use pyo3::types::PyDict;
 
 use degenbot_aave::{
     activate_aave_market as core_activate_aave_market,
-    deactivate_aave_market as core_deactivate_aave_market, run_aave_backfill,
+    deactivate_aave_market as core_deactivate_aave_market, run_aave_sync,
     verify::{
         acquire_position_truth_at, acquire_verification_truth_at, compare_position_truth,
         compare_verification_truth, load_verification_positions, load_verification_truth_rows,
     },
-    AaveBackfillReport, BackfillSpec, NoProgress, ProgressSink, RunError, VerifyPolicy,
+    AaveSyncSpec, CheckpointCadence, ContinuousSyncError, ContinuousSyncReport, NoProgress,
+    PollPolicy, ProgressSink, RunError, VerifyPolicy,
 };
-use degenbot_db::sync::StopReason;
+use degenbot_db::sync::{
+    EvidenceLimits, StopReason, StoppingPolicy, DEFAULT_MAX_EVIDENCE_BYTES,
+    DEFAULT_MAX_UNFINALIZED_BLOCKS,
+};
 use degenbot_db::AaveUpdaterDb;
-use degenbot_rpc::block_target::{BlockTargetRequest, ToBlockSpec};
+use degenbot_rpc::observation::AlloyObservationProvider;
 
 use crate::cancel::CancelHandle;
 
@@ -54,7 +58,7 @@ use crate::cancel::CancelHandle;
 ///
 /// Shape: `{"chain_id": int, "market_id": int, "from_block": int,
 /// "to_block": int, "chunks_committed": int, "total_events_applied": int}`.
-fn aave_report_to_dict(py: Python<'_>, r: &AaveBackfillReport) -> PyResult<Py<PyDict>> {
+fn aave_report_to_dict(py: Python<'_>, r: &ContinuousSyncReport) -> PyResult<Py<PyDict>> {
     let dict = PyDict::new(py);
     dict.set_item("chain_id", r.chain_id)?;
     dict.set_item("market_id", r.market_id)?;
@@ -62,6 +66,7 @@ fn aave_report_to_dict(py: Python<'_>, r: &AaveBackfillReport) -> PyResult<Py<Py
     dict.set_item("to_block", r.to_block)?;
     dict.set_item("chunks_committed", r.chunks_committed)?;
     dict.set_item("total_events_applied", r.total_events_applied)?;
+    dict.set_item("checkpoints", r.checkpoints.clone())?;
     Ok(dict.unbind())
 }
 
@@ -72,7 +77,7 @@ fn aave_report_to_dict(py: Python<'_>, r: &AaveBackfillReport) -> PyResult<Py<Py
 /// Drive the Rust-owned forward-only Aave V3 backfill driver for `market_id`,
 /// advancing `aave_v3_markets.last_update_block` to `to_block` (or to the
 /// finalized-bounded ceiling if `to_block is None`). See
-/// [`degenbot_aave::run_aave_backfill`] for the chunk-atomicity
+/// [`degenbot_aave::run_aave_sync`] for the chunk-atomicity
 /// invariant (`docs/architecture/chunk-atomicity.md`; one `Transaction` per
 /// chunk; failure mid-chunk → rollback → `last_update_block` unchanged →
 /// restart re-processes clean).
@@ -189,33 +194,40 @@ fn run_aave_update(
             ))
             .map_err(RunError::from)?;
             let (db, _state) = AaveUpdaterDb::open(&path)?;
-            let report = run_aave_backfill(
+            let cadence = CheckpointCadence::every(DEFAULT_CHECKPOINT_CADENCE)?;
+            let limits =
+                EvidenceLimits::new(DEFAULT_MAX_UNFINALIZED_BLOCKS, DEFAULT_MAX_EVIDENCE_BYTES)
+                    .map_err(|refusal| {
+                        RunError::Db(degenbot_db::DbError::Decode(refusal.to_string()))
+                    })?;
+            let report = run_aave_sync(
                 &db,
-                BackfillSpec {
+                AaveSyncSpec {
                     chain_id,
                     market_id,
-                    target: match to_block {
-                        Some(block) => BlockTargetRequest::Explicit(ToBlockSpec::Number(block)),
-                        None => BlockTargetRequest::Default,
-                    },
-                    target_text: to_block.map(|block| block.to_string()),
+                    stopping: to_block
+                        .map_or_else(StoppingPolicy::update_now, StoppingPolicy::update_at),
+                    observe: Arc::new(AlloyObservationProvider::new(provider.clone())),
+                    provider,
+                    cancel: Arc::clone(&cancel),
+                    poll: PollPolicy::production(),
                     chunk_size,
                     max_block_range,
                     max_chunks,
+                    cadence,
+                    limits,
                     verify: VerifyPolicy {
                         verify_chunk,
                         verify_all_interval,
                         verify_all_at_completion,
                     },
-                    cancel: Arc::clone(&cancel),
                     progress,
-                    provider: provider.provider_arc(),
                     now_ms: acquisition_ms(),
                 },
-            )?;
-            // A cooperative cancel and a `max_chunks` cap both stop the driver
-            // administratively; only the cancel flag turns it into the
-            // cancellation this seam raises.
+            )
+            .map_err(sync_err_to_run)?;
+            // A cooperative cancel is the only administrative stop this entry
+            // point states, so the cancel flag decides the exception it raises.
             if report.outcome == StopReason::AdministrativeStop && cancel.load(Ordering::Acquire) {
                 return Err(RunError::Cancelled);
             }
@@ -224,6 +236,21 @@ fn run_aave_update(
         .map_err(run_err_to_py)?;
 
     aave_report_to_dict(py, &report)
+}
+
+/// The block cadence a checkpoint is captured at: the engine's documented default,
+/// stated once for the seam that configures no cadence of its own.
+const DEFAULT_CHECKPOINT_CADENCE: u64 = 32;
+
+/// The run refusal as the seam's own error vocabulary: a run-unit refusal keeps
+/// the engine's typed `RunError` (so the seam's exception taxonomy is unchanged),
+/// and every startup/observation/structural refusal becomes a diagnosed
+/// database decode failure carrying the refusal's own text.
+fn sync_err_to_run(error: ContinuousSyncError) -> RunError {
+    match error {
+        ContinuousSyncError::Run { error, .. } => error,
+        other => RunError::Db(degenbot_db::DbError::Decode(other.to_string())),
+    }
 }
 
 /// The `verify_all_interval` kwarg as the non-zero block count the run's policy
@@ -718,14 +745,14 @@ mod tests {
     #[test]
     fn aave_report_dict_shape() {
         Python::attach(|py| {
-            let r = AaveBackfillReport {
+            let r = ContinuousSyncReport {
                 chain_id: 1,
                 market_id: 42,
-                from_block: 10,
-                to_block: 99,
-                terminal: None,
+                from_block: Some(10),
+                to_block: Some(99),
                 chunks_committed: 3,
                 total_events_applied: 17,
+                checkpoints: Vec::new(),
                 outcome: StopReason::TargetComplete,
             };
             let d = aave_report_to_dict(py, &r).unwrap();

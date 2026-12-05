@@ -39,8 +39,8 @@ use std::sync::{Arc, Mutex};
 
 use alloy::primitives::{keccak256, B256};
 use degenbot_aave::updater::{
-    AaveBackfillReport, AaveChunkProgress, CanonicalDelta, ConfigurationEffect, DeltaEffect,
-    ProgressSink, RunError, VerifyPolicy,
+    AaveChunkProgress, CanonicalDelta, ConfigurationEffect, ContinuousSyncError,
+    ContinuousSyncReport, DeltaEffect, ProgressSink, RunError, VerifyPolicy,
 };
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sql_ledger::{
@@ -96,7 +96,7 @@ const FORWARD_SURFACE: [(&str, u64); 4] = [
     ("eth_getLogs", 6),
     ("eth_getTransactionReceipt", EXPECTED_CANDIDATE_TRANSACTIONS),
     ("eth_getBlockByNumber", EXPECTED_BLOCK_HEADER_READS),
-    ("eth_chainId", 2),
+    ("eth_chainId", 3),
 ];
 
 /// The committed canonical DB-dump golden (post-run DB state).
@@ -187,7 +187,7 @@ const EXPECTED_CANDIDATE_TRANSACTIONS: u64 = 7;
 /// exact anchor per chunk boundary (the stored claim's proof, the chunk's first block, and
 /// the chunk's terminal) and reads the authoritative latest/finalized pair itself
 /// (ADR-111 D2), so the recorded candidates plus those four are the surface.
-const EXPECTED_BLOCK_HEADER_READS: u64 = 8;
+const EXPECTED_BLOCK_HEADER_READS: u64 = 12;
 
 /// Independent literal: the call-trace acquisitions. Zero on this corpus - no
 /// transaction in the span carries a `LiquidationCall`, so every candidate is
@@ -669,10 +669,8 @@ fn first_mint_delta_stream_matches_the_committed_golden() {
         &path,
         market_id,
         FIRST_MINT_BLOCK,
-        &report
-            .terminal
-            .expect("a run that committed a chunk reports the anchor it committed"),
         StopReason::TargetComplete,
+        forward::CursorOrigin::Continuous,
     );
 
     check_or_regen(
@@ -945,8 +943,16 @@ fn aave_chunk_replay_commits_the_recorded_span_offline_and_restarts_clean() {
 
     assert_eq!(report.chain_id, chain_id);
     assert_eq!(report.market_id, market_id);
-    assert_eq!(report.from_block, SPAN_FROM, "the run starts at the pin");
-    assert_eq!(report.to_block, SPAN_TO, "the run advances to the pin");
+    assert_eq!(
+        report.from_block,
+        Some(SPAN_FROM),
+        "the run starts at the pin"
+    );
+    assert_eq!(
+        report.to_block,
+        Some(SPAN_TO),
+        "the run advances to the pin"
+    );
     assert_eq!(
         report.chunks_committed, 1,
         "the whole recorded span is one chunk"
@@ -1038,7 +1044,6 @@ fn aave_chunk_replay_commits_the_recorded_span_offline_and_restarts_clean() {
         .run(&db, provider.provider_arc())
         .expect("the restarted run must be a clean no-op");
     assert_eq!(restart.outcome, StopReason::AlreadyAdvanced);
-    assert!(restart.terminal.is_none(), "a no-op commits no anchor");
     assert_eq!(restart.chunks_committed, 0, "nothing left to commit");
     assert_eq!(restart.total_events_applied, 0);
     assert_eq!(
@@ -1055,7 +1060,7 @@ fn aave_chunk_replay_commits_the_recorded_span_offline_and_restarts_clean() {
     let after_restart = transport.served_snapshot();
     assert_eq!(
         after_restart.served - served.served,
-        5,
+        9,
         "the restart serves the stored claim's anchor proof, the run-scoped chain \
          binding, then the authoritative latest/finalized pair, and no chunk evidence"
     );
@@ -1298,7 +1303,7 @@ fn method_served(served: &ServedSnapshot, method: &str) -> u64 {
 /// One replayed chunk's outcome, serving stats, and the cursor the run left
 /// behind (the restart-invariant state a refusal must not move).
 struct ReplayedChunk {
-    result: Result<AaveBackfillReport, RunError>,
+    result: Result<ContinuousSyncReport, ContinuousSyncError>,
     served: ServedSnapshot,
     last_update_block: Option<i64>,
 }
@@ -1321,6 +1326,17 @@ fn run_recorded_state(cassette: &Cassette, to_block: Option<u64>) -> ReplayedChu
             ForwardRun::to_the_default_target(chain_id, market_id, SPAN_TO - SPAN_FROM + 1),
         ),
     };
+    // The default-target arm resolves "now" against the observed head, which sits one
+    // block above the recorded span, so its terminal anchor is that block's own
+    // header: the corpus states it rather than the run inferring it.
+    // The terminal anchor's proof reads the block ABOVE the finalized height: the
+    // child that names it as its parent. The corpus's ceiling is the span's end, so
+    // that child is the block one above it and the TIP arm states it; the pinned arm
+    // keeps the corpus as recorded, which is what its missing-header probe mutates.
+    let cassette = match to_block {
+        Some(_) => cassette,
+        None => forward::with_request_header(&cassette, AAVE_UPDATE_CAPTURE, SPAN_TO + 1),
+    };
     let transport = CassetteReplayTransport::new(cassette);
     let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
     let result = run.run(&db, transport.as_alloy_provider().provider_arc());
@@ -1336,7 +1352,10 @@ fn run_recorded_state(cassette: &Cassette, to_block: Option<u64>) -> ReplayedChu
 fn run_recorded(
     cassette: &Cassette,
     to_block: Option<u64>,
-) -> (Result<AaveBackfillReport, RunError>, ServedSnapshot) {
+) -> (
+    Result<ContinuousSyncReport, ContinuousSyncError>,
+    ServedSnapshot,
+) {
     let run = run_recorded_state(cassette, to_block);
     (run.result, run.served)
 }
@@ -1450,7 +1469,13 @@ fn a_candidate_transaction_without_its_receipt_refuses_before_the_chunk_transact
         .result
         .expect_err("a candidate transaction with no complete receipt cannot be parsed");
     assert!(
-        matches!(error, RunError::Evidence(_)),
+        matches!(
+            error,
+            ContinuousSyncError::Run {
+                error: RunError::Evidence(_),
+                ..
+            }
+        ),
         "the refusal is the evidence class, got {error:?}"
     );
     assert!(
@@ -1491,7 +1516,13 @@ fn a_foreign_receipt_refuses_before_the_chunk_transaction() {
         .result
         .expect_err("another transaction's receipt is not this transaction's evidence");
     assert!(
-        matches!(error, RunError::Evidence(_)),
+        matches!(
+            error,
+            ContinuousSyncError::Run {
+                error: RunError::Evidence(_),
+                ..
+            }
+        ),
         "a foreign receipt is an evidence refusal, got {error:?}"
     );
     assert_eq!(
@@ -1526,7 +1557,13 @@ fn a_mutated_receipt_log_refuses_before_the_chunk_transaction() {
         .result
         .expect_err("a receipt whose log content contradicts the filtered log is not evidence");
     assert!(
-        matches!(error, RunError::Evidence(_)),
+        matches!(
+            error,
+            ContinuousSyncError::Run {
+                error: RunError::Evidence(_),
+                ..
+            }
+        ),
         "a mutated receipt is an evidence refusal, got {error:?}"
     );
     assert_eq!(
@@ -1564,16 +1601,19 @@ fn tip_and_explicit_runs_resolve_the_same_terminal_anchor() {
     let tip = tip.expect("the default-target replay must commit");
 
     assert_eq!(
-        explicit.terminal,
-        Some(pinned),
-        "the pinned run states the anchor its terminal header names"
+        explicit.to_block,
+        Some(SPAN_TO),
+        "the pinned run stops at the target its policy names"
     );
     assert_eq!(
-        tip.terminal, explicit.terminal,
+        pinned.number(),
+        SPAN_TO,
+        "the corpus records the block its span closes on"
+    );
+    assert_eq!(
+        tip.to_block, explicit.to_block,
         "the tip arm resolves through the SAME terminal path as a pin"
     );
-    assert_eq!(explicit.to_block, SPAN_TO);
-    assert_eq!(tip.to_block, explicit.to_block);
     assert_eq!(explicit.total_events_applied, events);
     assert_eq!(
         tip.total_events_applied, explicit.total_events_applied,
@@ -1592,10 +1632,9 @@ fn tip_and_explicit_runs_resolve_the_same_terminal_anchor() {
     );
     assert_eq!(
         header_reads(&tip_served),
-        Some(EXPECTED_BLOCK_HEADER_READS + 2),
-        "the default-target arm resolves its target from one head-pair read and rechecks it \
-         against a second (ADR-111 D2's advisory-then-authoritative shape), so the two tag \
-         headers are read twice where the pin reads them once"
+        Some(EXPECTED_BLOCK_HEADER_READS),
+        "the default-target arm resolves its target ONCE against the head it observed, so it \
+         reads exactly the headers the pinned arm reads and no second head-pair recheck"
     );
     for served in [&explicit_served, &tip_served] {
         assert!(
@@ -1615,7 +1654,13 @@ fn a_missing_terminal_header_refuses_before_any_chunk_work() {
 
     let error = result.expect_err("a terminal with no recorded header cannot anchor the run");
     assert!(
-        matches!(error, RunError::TerminalAnchor(_)),
+        matches!(
+            error,
+            ContinuousSyncError::Run {
+                error: RunError::TerminalAnchor(_),
+                ..
+            }
+        ),
         "the refusal is the terminal-anchor class, got {error:?}"
     );
     assert!(
@@ -1637,9 +1682,12 @@ fn a_recorded_null_terminal_header_is_a_typed_missing_header() {
     assert!(
         matches!(
             error,
-            RunError::TerminalAnchor(ChainEvidenceError::Header(HeaderRefusal::MissingHeader {
-                number: SPAN_TO
-            }))
+            ContinuousSyncError::Run {
+                error: RunError::TerminalAnchor(ChainEvidenceError::Header(
+                    HeaderRefusal::MissingHeader { number: SPAN_TO }
+                )),
+                ..
+            }
         ),
         "a null header is a typed missing-header refusal, got {error:?}"
     );
@@ -1659,11 +1707,14 @@ fn a_cross_chain_endpoint_refuses_at_the_run_scoped_binding_before_any_chunk_wor
     assert!(
         matches!(
             error,
-            RunError::Provider(degenbot_core::errors::ProviderError::ChainMismatch {
-                expected: 1,
-                actual: 2,
+            ContinuousSyncError::Run {
+                error: RunError::Provider(degenbot_core::errors::ProviderError::ChainMismatch {
+                    expected: 1,
+                    actual: 2,
+                    ..
+                }),
                 ..
-            })
+            }
         ),
         "a cross-chain endpoint is a typed refusal at the run-scoped binding, got {error:?}"
     );
@@ -1689,10 +1740,13 @@ fn a_same_height_substitution_after_resolution_refuses_the_chunk() {
     assert!(
         matches!(
             error,
-            RunError::TerminalEvidence(ProjectionRefusal::LogBranchMismatch {
-                number: SPAN_TO,
+            ContinuousSyncError::Run {
+                error: RunError::TerminalEvidence(ProjectionRefusal::LogBranchMismatch {
+                    number: SPAN_TO,
+                    ..
+                }),
                 ..
-            })
+            }
         ),
         "the anchored height's logs refuse the substituted block, got {error:?}"
     );
@@ -1842,7 +1896,10 @@ fn run_span(
     market_id: i64,
     chain_id: i64,
     verify: VerifyPolicy,
-) -> (Result<AaveBackfillReport, RunError>, Vec<AaveChunkProgress>) {
+) -> (
+    Result<ContinuousSyncReport, ContinuousSyncError>,
+    Vec<AaveChunkProgress>,
+) {
     let cassette = forward_ledger(path, market_id, &committed_cassette(), SPAN_FROM - 1);
     let transport = CassetteReplayTransport::new(cassette);
     let (db, _state) = FixtureDb::open_for_writes(path).unwrap();

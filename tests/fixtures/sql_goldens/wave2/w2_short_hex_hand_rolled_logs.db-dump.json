@@ -34,8 +34,8 @@
           1004,
           "0xbd770416a3345f91e4b34576cb804a576fa48eb1",
           null,
-          "forward",
-          null
+          "continuous",
+          "0x1147bf8bb08ef568c27436399027d0b84a8f742247d29c66484bec3aa141438b"
         ]
       ],
       "table": "exchanges"

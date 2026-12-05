@@ -170,6 +170,65 @@ authoritative outstanding-work record; there is no automatic transport retry
 (retrying a dropped transport has partial-chunk correctness implications and
 needs its own decision).
 
+### `degenbot pool sync`
+
+Follow the activated exchanges' liquidity state in the foreground.
+
+```bash
+degenbot pool sync [--chunk SIZE] [--max-block-range BLOCKS] [--checkpoint-cadence BLOCKS] [--verify-all|--no-verify-all] [--verify-all-interval BLOCKS]
+```
+
+`pool update` and `pool sync` are ONE engine under two stopping policies
+(ADR-111 D1). `update` stops at a target it names, and `sync` stops only on the
+caller's interrupt (SIGINT records an administrative stop and keeps every
+committed chunk). Both fetch, resolve, verify, reduce, apply, and commit through
+the same pipeline and the same durability contract, so either can continue what
+the other left behind — the stopping policy is never a mode of the run.
+
+`sync` takes no `--to-block`: the observed head bounds each pass, never the run.
+It catches up journal-free to the observed finalized watermark, mints each
+exchange's first hash-bearing baseline there, and then commits one block at a
+time — frame, canonical deltas, hash-bearing anchor, and relational apply in one
+transaction — so a branch change above the watermark is recoverable rather than a
+reset. `--checkpoint-cadence` states how often a checkpoint is captured for that
+recovery.
+
+```bash
+degenbot pool sync
+degenbot pool sync --chunk 500 --checkpoint-cadence 16
+```
+
+### `degenbot pool reset`
+
+Reset ONE exchange: the pool family's disaster door (ADR-111 D15).
+
+```bash
+degenbot pool reset --chain CHAIN --name NAME [--dry-run]
+```
+
+`--chain` and `--name` are both required and together name exactly one
+exchange: there is no batch form and no all-exchanges selection. Reset exists
+for a state no evidence can restore — the operator decides, the projection
+returns to `ColdBoot`, and a new run starts from there. It is not a phase of
+ordinary operation and it is not a repair tool for a refused chunk.
+
+The purge of that exchange's pools, tick maps, V4 managed pools, and continuous
+evidence, and the re-seed of the cold-boot substrate a fresh activation writes
+(the exchange row's identity, its `pool_managers` anchor, and the cold-boot
+cursor triple), commit in ONE transaction under the database's exclusive
+maintenance fence. `--dry-run` prints the per-relation row counts and touches
+nothing. The run record a blocked exchange carries is acknowledged in the same
+transaction when it declares this clear, so a supervisor's retry sees the
+resolution.
+
+```bash
+degenbot pool reset --chain base --name uniswap_v3 --dry-run
+degenbot pool reset --chain base --name uniswap_v3
+```
+
+The capability behind the arm is
+[`PoolLifecycleWriter::reset_exchange`](../../rust/crates/foundation/degenbot-db/src/pool_lifecycle.rs).
+
 ### `degenbot exchange activate`
 
 Activate an exchange for pool tracking. Creates the database entry if it does

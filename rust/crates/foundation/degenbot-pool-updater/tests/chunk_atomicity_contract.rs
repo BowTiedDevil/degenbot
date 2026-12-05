@@ -200,7 +200,7 @@ fn a_divergent_chunk_rolls_back_every_cursor_and_a_clean_retry_matches_the_golde
         forward::cursor_row(&path, exchange_id),
         (
             Some(i64::try_from(span.to_block).unwrap()),
-            Some(CursorOrigin::Forward.as_str().to_string())
+            Some(CursorOrigin::Continuous.as_str().to_string())
         ),
         "the retry advanced the cursor to the span end"
     );

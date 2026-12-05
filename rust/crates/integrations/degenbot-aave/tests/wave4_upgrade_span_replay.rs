@@ -1,6 +1,6 @@
 //! The wave-4 upgrade-span replay gate: every window the recorder captured
 //! (`generate_aave_upgrade_windows`, a `degenbot-fixture-tools` `[[bin]]` under the
-//! `sql-ledger` lane) replays through the REAL `run_aave_backfill`
+//! `sql-ledger` lane) replays through the REAL `run_aave_sync`
 //! forward driver over the committed cassette BYTES and must reproduce BOTH
 //! committed SQL goldens byte-for-byte, with the chunk-committed count and the
 //! served round-trip count pinned as independent literals.
@@ -188,55 +188,55 @@ const WINDOWS: &[WindowExpectations] = &[
     WindowExpectations {
         name: "w4_aave_pre_upgrade_control",
         chunks: 2,
-        served: 27,
+        served: 32,
         get_logs: 12,
         eth_calls: 0,
-        chain_ids: 2,
+        chain_ids: 3,
         traces: 0,
     },
     WindowExpectations {
         name: "w4_aave_atoken_upgrade_in_chunk",
         chunks: 2,
-        served: 24,
+        served: 29,
         get_logs: 12,
         eth_calls: 1,
-        chain_ids: 2,
+        chain_ids: 3,
         traces: 0,
     },
     WindowExpectations {
         name: "w4_aave_upgrade_plus_same_block_config",
         chunks: 2,
-        served: 42,
+        served: 47,
         get_logs: 12,
         eth_calls: 5,
-        chain_ids: 2,
+        chain_ids: 3,
         traces: 0,
     },
     WindowExpectations {
         name: "w4_aave_multi_upgrade_one_chunk",
         chunks: 2,
-        served: 37,
+        served: 42,
         get_logs: 12,
         eth_calls: 6,
-        chain_ids: 2,
+        chain_ids: 3,
         traces: 0,
     },
     WindowExpectations {
         name: "w4_aave_gho_deprecation_at_chunk_boundary",
         chunks: 2,
-        served: 35,
+        served: 40,
         get_logs: 12,
         eth_calls: 7,
-        chain_ids: 2,
+        chain_ids: 3,
         traces: 0,
     },
     WindowExpectations {
         name: "w4_aave_gho_deprecation_then_discount_read_in_chunk",
         chunks: 2,
-        served: 5116,
+        served: 5121,
         get_logs: 12,
         eth_calls: 7,
-        chain_ids: 2,
+        chain_ids: 3,
         traces: 3,
     },
 ];
@@ -456,10 +456,8 @@ fn replay_and_gate(name: &str, expect: &WindowExpectations) -> ReplayRun {
         &db_path,
         market_id,
         seed.to_block,
-        &report
-            .terminal
-            .expect("a run that committed a chunk reports the anchor it committed"),
         StopReason::TargetComplete,
+        forward::CursorOrigin::Continuous,
     );
 
     let db_path = dir.keep().join("golden.db");

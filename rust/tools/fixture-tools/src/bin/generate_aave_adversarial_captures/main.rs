@@ -7,7 +7,7 @@
 //! ([`ScratchDriver`](degenbot_simulation::capture::ScratchDriver)) with the
 //! scripted actor contracts (`degenbot_simulation::capture::actor` — the aave
 //! sibling of the wave-2 `V3CaptureHarness` precedent). Each drives the REAL
-//! forward backfill (`run_aave_backfill`, the supported entry point the
+//! forward backfill (`run_aave_sync`, the supported entry point the
 //! console and the `PyO3` seam call) over a recording transport — the flushed
 //! cassette is the recorder's canonical writer's bytes, exactly what a live
 //! recording produces, and it carries every chain fact that run reads: the
@@ -133,7 +133,8 @@ use std::sync::Arc;
 use alloy::primitives::{keccak256, Address, Bytes, B256, U256};
 use alloy::transports::Transport as _;
 use degenbot_aave::updater::{
-    run_aave_backfill, AaveBackfillReport, BackfillSpec, NoProgress, RevisionChange, VerifyPolicy,
+    run_aave_sync, AaveSyncSpec, CheckpointCadence, ContinuousSyncReport, NoProgress, PollPolicy,
+    RevisionChange, VerifyPolicy,
 };
 use degenbot_db::aave_seed::{
     AaveContractSeed, AaveForwardCursor, AaveMarketSeed, AaveReserveSeed, AaveSeedWriter,
@@ -142,12 +143,14 @@ use degenbot_db::aave_seed::{
 use degenbot_db::aave_updater::AaveUpdaterDb;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sql_ledger::LedgerDb;
+use degenbot_db::sync::{EvidenceLimits, StoppingPolicy};
 use degenbot_fixture_tools::{forward, ledger, paths};
-use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::cassette::{
     rfc3339_utc, write_artifact, Cassette, CassetteProvenance, CassetteSpan, RecordingTransport,
 };
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
+use degenbot_rpc::observation::AlloyObservationProvider;
+use degenbot_rpc::provider::AlloyProvider;
 use degenbot_simulation::capture::{
     scripted_actor_creation_code, scripted_argument_actor_creation_code,
     scripted_coordinator_creation_code, ActorBranch, ScratchDriver, ScriptedAnswer, ScriptedLog,
@@ -879,21 +882,26 @@ struct ScenarioArtifacts {
 fn scenario_spec(
     market_id: i64,
     provider: Arc<dyn alloy::providers::Provider<alloy::network::Ethereum>>,
-) -> BackfillSpec {
-    let target_text = SPAN_TO.to_string();
-    BackfillSpec {
+) -> AaveSyncSpec {
+    let provider = AlloyProvider::from_provider(provider);
+    AaveSyncSpec {
         chain_id: 1,
         market_id,
-        target: BlockTargetRequest::parse(Some(target_text.as_str()))
-            .expect("a numeric target parses exactly"),
-        target_text: Some(target_text),
+        stopping: StoppingPolicy::update_at(SPAN_TO),
+        observe: Arc::new(AlloyObservationProvider::with_clock(
+            provider.clone(),
+            RUN_NOW_MS,
+        )),
+        provider,
+        cancel: Arc::new(AtomicBool::new(false)),
+        poll: PollPolicy::production(),
         chunk_size: SPAN_TO - DEPLOY_BLOCK + 1,
         max_block_range: 10_000,
         max_chunks: None,
+        cadence: CheckpointCadence::every(32).unwrap_or_else(|_| unreachable!("32 is non-zero")),
+        limits: EvidenceLimits::DEFAULT,
         verify: VerifyPolicy::default(),
-        cancel: Arc::new(AtomicBool::new(false)),
         progress: Arc::new(NoProgress),
-        provider,
         now_ms: RUN_NOW_MS,
     }
 }
@@ -931,9 +939,9 @@ fn run_recorded_chunk(
     db_path: &Path,
     market_id: i64,
     provider: degenbot_rpc::provider::AlloyProvider,
-) -> AaveBackfillReport {
+) -> ContinuousSyncReport {
     let (db, _state) = FixtureDb::open_for_writes(db_path).expect("record db opens");
-    run_aave_backfill(
+    run_aave_sync(
         &AaveUpdaterDb::borrow_fixture(&db),
         scenario_spec(market_id, provider.provider_arc()),
     )
@@ -951,7 +959,7 @@ fn golden_pass(
     let dir = TempDir::new().expect("golden temp dir");
     let (db2, market_id) = seed(dir.path(), "golden.db");
     let (ledger, _state) = LedgerDb::open_for_writes(&db2).expect("ledger opens");
-    run_aave_backfill(
+    run_aave_sync(
         &AaveUpdaterDb::borrow_fixture(ledger.db()),
         scenario_spec(market_id, replay_provider.provider_arc()),
     )

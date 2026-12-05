@@ -413,6 +413,45 @@ pub fn run_pool_sync(
     };
     let registry = RunRegistry::new(database)?;
     let specs = load_active_exchange_specs(db, chain_id).map_err(RunError::from)?;
+    if specs.is_empty() {
+        return Ok(PoolBackfillReport {
+            chain_id,
+            from_block: 1,
+            to_block: 1,
+            deferred_above: None,
+            committed_through: None,
+            chunks_committed: 0,
+            total_pools_written: 0,
+            total_liquidity_applies: 0,
+            outcome: StopReason::AlreadyAdvanced,
+        });
+    }
+    // A policy that names its block filters the scope set before the fence is
+    // taken, so a scope at or past that block is already advanced for this run: it
+    // takes no fence, no registry record, and no chunk (ADR-111 D2/D4). A policy
+    // that resolves its stop from the chain cannot filter without a chain read,
+    // and a refused acquisition reads nothing, so it keeps the full set until the
+    // observation below.
+    let named = stopping.named_block();
+    let specs: Vec<ExchangeSpec> = specs
+        .into_iter()
+        .filter(|exchange| {
+            named.is_none_or(|stop| unprocessed_at(exchange.last_update_block, stop))
+        })
+        .collect();
+    if specs.is_empty() {
+        return Ok(PoolBackfillReport {
+            chain_id,
+            from_block: 1,
+            to_block: 1,
+            deferred_above: None,
+            committed_through: None,
+            chunks_committed: 0,
+            total_pools_written: 0,
+            total_liquidity_applies: 0,
+            outcome: StopReason::AlreadyAdvanced,
+        });
+    }
     let projections = specs
         .iter()
         .map(|exchange| ProjectionId::pool_exchange(database, chain_id, exchange.id))

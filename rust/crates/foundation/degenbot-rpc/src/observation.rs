@@ -40,13 +40,30 @@ use crate::provider::AlloyProvider;
 #[derive(Clone)]
 pub struct AlloyObservationProvider {
     provider: AlloyProvider,
+    frozen_at_ms: Option<i64>,
 }
 
 impl AlloyObservationProvider {
     /// The adapter over `provider`, an already-built endpoint handle.
     #[must_use]
     pub fn new(provider: AlloyProvider) -> Self {
-        Self { provider }
+        Self {
+            provider,
+            frozen_at_ms: None,
+        }
+    }
+
+    /// The adapter over `provider` stamped with an injected acquisition instant.
+    ///
+    /// A recorder pins this so its corpus is a function of the chain facts alone:
+    /// the wall clock would otherwise make every recorded dump differ by the
+    /// milliseconds between two passes.
+    #[must_use]
+    pub fn with_clock(provider: AlloyProvider, frozen_at_ms: i64) -> Self {
+        Self {
+            provider,
+            frozen_at_ms: Some(frozen_at_ms),
+        }
     }
 }
 
@@ -66,11 +83,11 @@ impl ObservationProvider for AlloyObservationProvider {
         Self: 'a;
 
     fn observe(&self) -> Self::Observe<'_> {
-        Box::pin(head_facts(self.provider.provider_arc()))
+        Box::pin(head_facts(self.provider.provider_arc(), self.frozen_at_ms))
     }
 
     fn finalize(&self, peek: CursorPeek) -> Self::Finalize<'_> {
-        Box::pin(finalized_facts(&self.provider, peek))
+        Box::pin(finalized_facts(&self.provider, peek, self.frozen_at_ms))
     }
 }
 
@@ -82,6 +99,7 @@ impl ObservationProvider for AlloyObservationProvider {
 /// `MissingFinalized` refusal decides what a proof may do without one.
 async fn head_facts(
     provider: Arc<dyn Provider<Ethereum>>,
+    frozen_at_ms: Option<i64>,
 ) -> Result<ObservationFacts, ObservationError> {
     let head = observe_head(&provider)
         .await
@@ -89,7 +107,7 @@ async fn head_facts(
             fault: error.to_string(),
         })?;
     Ok(ObservationFacts {
-        observed_at_ms: observed_at_ms(),
+        observed_at_ms: frozen_at_ms.unwrap_or_else(observed_at_ms),
         chain_head: i64::try_from(head.latest).map_err(|_| ObservationError::InvalidFact {
             field: "chain_head",
             value: head.latest.to_string(),
@@ -103,6 +121,7 @@ async fn head_facts(
 async fn finalized_facts(
     provider: &AlloyProvider,
     peek: CursorPeek,
+    frozen_at_ms: Option<i64>,
 ) -> Result<FinalityFacts, ObservationError> {
     let canonical_cursor_hash: Option<B256> = provider
         .get_block_hash_at(peek.height())
@@ -111,7 +130,7 @@ async fn finalized_facts(
             fault: error.to_string(),
         })?;
     Ok(FinalityFacts {
-        observation: head_facts(provider.provider_arc()).await?,
+        observation: head_facts(provider.provider_arc(), frozen_at_ms).await?,
         cursor_height: peek.height(),
         canonical_cursor_hash,
     })

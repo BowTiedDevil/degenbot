@@ -375,25 +375,22 @@ fn address_set_pool_rotation_fetches_new_pool_logs_next_chunk() {
             )
         });
     assert_eq!(report.chunks_committed, 2);
-    assert_eq!(report.to_block, CHUNK_END);
+    assert_eq!(report.to_block, Some(CHUNK_END));
     assert_eq!(report.outcome, StopReason::TargetComplete);
-    let terminal = report
-        .terminal
-        .unwrap_or_else(|| panic!("a run that committed a chunk reports the anchor it committed"));
     forward::assert_forward_evidence(
         &db,
         db.path(),
         1,
         CHUNK_END,
-        &terminal,
         StopReason::TargetComplete,
+        forward::CursorOrigin::Forward,
     );
 
     // Every ledger entry served exactly once: the request set IS the tracked
     // wire surface, including chunk 2's new-address Pool pass.
     let snapshot = transport.served_snapshot();
     assert_eq!(
-        snapshot.requests, 22,
+        snapshot.requests, 23,
         "eleven filters issued, none repeated, plus the forward driver's own resolution: \
          the stored Forward claim's anchor proof, the run-scoped chain binding, the \
          authoritative latest/finalized ceiling pair, one exact anchor per chunk \
@@ -402,7 +399,7 @@ fn address_set_pool_rotation_fetches_new_pool_logs_next_chunk() {
     );
     for (method, served) in [
         ("eth_getLogs", 11),
-        ("eth_getBlockByNumber", 8),
+        ("eth_getBlockByNumber", 9),
         ("eth_getTransactionReceipt", 1),
         ("eth_chainId", 2),
     ] {
@@ -633,9 +630,12 @@ fn a_continuous_block_repoints_the_pool_for_the_block_that_follows() {
             progress: Arc::new(NoProgress),
             provider: transport.as_alloy_provider().provider_arc(),
             now_ms: 1_000,
+            stop: None,
         },
     )
-    .unwrap_or_else(|refusal| panic!("the baseline commits: {}", refusal.error()));
+    .unwrap_or_else(|refusal| panic!("the baseline commits: {}", refusal.error()))
+    .baseline()
+    .expect("the baseline commits");
     let mut engine = get_runtime()
         .block_on(ContinuousBlockEngine::new(
             &handle,

@@ -34,9 +34,9 @@ use std::time::Duration;
 use alloy::primitives::Address;
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::fixture::FixtureDb;
+use degenbot_db::sync::StoppingPolicy;
 use degenbot_db::PoolUpdaterDb;
-use degenbot_pool_updater::{run_pool_backfill, NoProgress, PoolBackfillSpec, ProgressSink};
-use degenbot_rpc::block_target::BlockTargetRequest;
+use degenbot_pool_updater::{run_pool_sync, NoProgress, PoolSyncSpec, ProgressSink};
 use degenbot_rpc::provider::AlloyProvider;
 use tempfile::TempDir;
 
@@ -230,12 +230,10 @@ fn spec(
     to_block: u64,
     chunk_size: u64,
     provider: Arc<dyn alloy::providers::Provider<alloy::network::Ethereum>>,
-) -> PoolBackfillSpec {
-    let target_text = to_block.to_string();
-    PoolBackfillSpec {
+) -> PoolSyncSpec {
+    PoolSyncSpec {
         chain_id: CHAIN,
-        target: BlockTargetRequest::parse(Some(target_text.as_str())).unwrap(),
-        target_text: Some(target_text),
+        stopping: StoppingPolicy::update_at(to_block),
         chunk_size,
         max_block_range: 10_000,
         max_chunks: None,
@@ -245,6 +243,8 @@ fn spec(
         progress: Arc::new(NoProgress) as Arc<dyn ProgressSink>,
         provider,
         now_ms: 1_000,
+        poll_ms: 1,
+        checkpoint_cadence: 0,
     }
 }
 
@@ -263,7 +263,7 @@ fn injected_provider_serves_a_multi_chunk_run_and_a_no_work_run() {
     let dir = TempDir::new().unwrap();
     let path = seeded_db(dir.path(), "multi_chunk.db");
     let (db, _state) = FixtureDb::open_for_writes(&path).unwrap();
-    let report = run_pool_backfill(
+    let report = run_pool_sync(
         &PoolUpdaterDb::borrow_fixture(&db),
         spec(50, 10, Arc::clone(&provider)),
     )
@@ -285,7 +285,7 @@ fn injected_provider_serves_a_multi_chunk_run_and_a_no_work_run() {
     let empty = TempDir::new().unwrap();
     let empty_path = empty.path().join("empty.db");
     let (empty_db, _state) = FixtureDb::open_for_writes(&empty_path).unwrap();
-    let report = run_pool_backfill(
+    let report = run_pool_sync(
         &PoolUpdaterDb::borrow_fixture(&empty_db),
         spec(50, 10, provider),
     )
@@ -359,7 +359,8 @@ fn the_legacy_entry_point_maps_a_forward_run_onto_its_report() {
     assert_eq!(report.chunks_committed, 0);
     assert_eq!(report.committed_through, 0, "nothing committed");
     assert_eq!(
-        report.to_block, 50,
-        "the target stands as the requested bound"
+        report.to_block, 1,
+        "a run cancelled before it resolves its stop states the one position it read: the \
+         journal-free advance is resolved after acquisition, so no target was ever judged"
     );
 }

@@ -33,6 +33,11 @@ from degenbot.arbitrage.policy import NoOpPathPredicate, PathPolicy
 from degenbot.builders.request import ConstructionRoute
 from degenbot.logging import logger as bot_logger
 from degenbot.pathfinding import POOL_KIND_BY_LABEL, PoolKind
+from degenbot.runner.crawl_receipts import (
+    ReceiptDisposition,
+    decode_receipt_kind,
+    receipt_disposition,
+)
 from degenbot.runner.identity import (
     PANCAKESWAP_V3_MAINNET_FACTORY,
     SUSHISWAP_V3_MAINNET_FACTORY,
@@ -335,7 +340,10 @@ async def _consume(
 
     The counters, the stage profile and the cap latch are the ENGINE's fold; this
     coroutine only decides WHEN a line is printed. The render itself is
-    ``session.progress_line()`` / ``session.stage_profile_lines()``.
+    ``session.progress_line()`` / ``session.stage_profile_lines()``. Every
+    receipt's kind is decoded through
+    :func:`~degenbot.runner.crawl_receipts.decode_receipt_kind`, so a kind
+    outside the core's vocabulary aborts the drain instead of passing unseen.
 
     Raises:
         RuntimeError: the crawl's run aborted or failed loudly; the run's own
@@ -350,40 +358,45 @@ async def _consume(
             last_progress = now
             bot_logger.info(session.progress_line())
 
-        kind = receipt["kind"]
-        tag = receipt["tag"]
-        if kind == "register-fail":
-            if session.summary()["register_fail_count"] <= 5:
-                bot_logger.warning(f"Path registration failed: {tag}")
-        elif kind == "cap":
-            # The cap is the crawl's terminal latch: after it the stream quiets
-            # but does not close until the cap drain finishes, so the
-            # time-throttled cadence would repeat the terminal line every
-            # interval. Announce it once, print the terminal line once, then
-            # leave the loop for the completion render.
-            bot_logger.info("[build_paths] Path cap reached — stopping discovery crawl")
-            bot_logger.info(session.progress_line())
-            break
-        elif kind == "registered":
-            if receipt["path_id"] is None:
-                # The engine's own signature dedup answered: no counter moved,
-                # so the anchor must not fire.
+        match receipt_disposition(decode_receipt_kind(receipt)):
+            case ReceiptDisposition.ANNOUNCE_REGISTER_FAIL:
+                if session.summary()["register_fail_count"] <= 5:
+                    bot_logger.warning(f"Path registration failed: {receipt['tag']}")
+            case ReceiptDisposition.STOP:
+                # The cap is the crawl's terminal latch: after it the stream
+                # quiets but does not close until the cap drain finishes, so the
+                # time-throttled cadence would repeat the terminal line every
+                # interval. Announce it once, print the terminal line once, then
+                # leave the loop for the completion render.
+                bot_logger.info("[build_paths] Path cap reached — stopping discovery crawl")
+                bot_logger.info(session.progress_line())
+                break
+            case ReceiptDisposition.ANCHOR:
+                if receipt["path_id"] is None:
+                    # The engine's own signature dedup answered: no counter
+                    # moved, so the anchor must not fire.
+                    continue
+                # The anchor fires ONCE per 1000-boundary the engine's fold
+                # reaches, never once per receipt: the fold has already absorbed
+                # every receipt it sent, so a burst this consumer is still
+                # draining reads a single (unchanged) count for the whole burst —
+                # the same line, over and over.
+                path_count = session.summary()["path_count"]
+                if path_count % 1000 == 0 and path_count != last_anchor:
+                    last_anchor = path_count
+                    summary = session.summary()
+                    bot_logger.info(
+                        f"[build_paths] Progress: {summary['path_count']} paths registered, "
+                        f"{summary['skip_count']} skipped, "
+                        f"{summary['token_filter_count']} token-filtered, "
+                        f"{summary['engine_reject_count']} engine-rejected, "
+                        f"{summary['dup_count']} duplicates",
+                    )
+            case ReceiptDisposition.FOLD_ONLY:
+                # A skip or a rejection is the fold's business alone: its counts
+                # ride the progress line above, so a per-unit line here would
+                # repeat one unchanged count for every unit of a burst.
                 continue
-            # The anchor fires ONCE per 1000-boundary the engine's fold reaches,
-            # never once per receipt: the fold has already absorbed every receipt
-            # it sent, so a burst this consumer is still draining reads a single
-            # (unchanged) count for the whole burst — the same line, over and over.
-            path_count = session.summary()["path_count"]
-            if path_count % 1000 == 0 and path_count != last_anchor:
-                last_anchor = path_count
-                summary = session.summary()
-                bot_logger.info(
-                    f"[build_paths] Progress: {summary['path_count']} paths registered, "
-                    f"{summary['skip_count']} skipped, "
-                    f"{summary['token_filter_count']} token-filtered, "
-                    f"{summary['engine_reject_count']} engine-rejected, "
-                    f"{summary['dup_count']} duplicates",
-                )
 
     outcome = session.run_outcome()
     if outcome is None:

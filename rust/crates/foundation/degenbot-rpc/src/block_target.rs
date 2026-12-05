@@ -325,10 +325,10 @@ pub fn parse_to_block(raw: &str) -> Result<ToBlockSpec, BlockTargetError> {
 /// # Errors
 ///
 /// [`BlockTargetError::BlockResolution`] when a non-finalized tag read fails or an
-/// offset lands outside `u64`, [`BlockTargetError::FinalizedUnsupported`] and
+/// offset lands outside `u64`, and [`BlockTargetError::FinalizedUnsupported`] and
 /// [`BlockTargetError::FinalizedObservationFailed`] for the typed `finalized`
-/// failure classes, and [`BlockTargetError::TargetAboveAllowedCeiling`] when a
-/// tag-based target is above the observed ceiling.
+/// failure classes. A height is never refused: the journal-free advance is capped
+/// at the watermark, so every explicit target is safe (ADR-111 D2).
 pub async fn resolve_target(
     provider: &Arc<dyn Provider<Ethereum>>,
     request: BlockTargetRequest,
@@ -346,11 +346,15 @@ pub async fn resolve_target(
         }
         BlockTargetRequest::Explicit(spec) => spec,
     };
+    // An explicit request is resolved to its exact block and is NEVER refused
+    // for its height: the journal-free advance is capped at the observed
+    // finalized watermark and everything above it is follow-phase work, so every
+    // target is safe (ADR-111 D2). Only the DEFAULT request still names a
+    // ceiling, and that ceiling is the retiring forward-only arm's own default.
     match spec {
         ToBlockSpec::Number(block) => Ok(ResolvedTarget::numeric(block)),
         ToBlockSpec::Tag(tag) => {
             let (base, observations) = observe_beside(provider, tag).await?;
-            observations.validate(base)?;
             Ok(ResolvedTarget {
                 block: base,
                 observations: Some(observations),
@@ -359,7 +363,6 @@ pub async fn resolve_target(
         ToBlockSpec::TagOffset { tag, offset } => {
             let (base, observations) = observe_beside(provider, tag).await?;
             let block = apply_offset(base, tag, offset)?;
-            observations.validate(block)?;
             Ok(ResolvedTarget {
                 block,
                 observations: Some(observations),
@@ -597,7 +600,6 @@ mod tests {
     const DEEP_FINALIZED: u64 = LATEST - 10;
     /// Finality behind the horizon: the finalized watermark wins.
     const SHALLOW_FINALIZED: u64 = LATEST - 100;
-    const SAFE: u64 = LATEST - 10;
 
     fn mock_provider(asserter: &Asserter) -> Arc<dyn Provider<Ethereum>> {
         let client = ClientBuilder::default().transport(MockTransport::new(asserter.clone()), true);
@@ -973,7 +975,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bare_finalized_is_the_watermark_and_may_be_refused_inside_the_horizon() {
+    async fn bare_finalized_is_the_watermark_and_is_never_refused_for_its_height() {
         let asserter = Asserter::new();
         push_block(&asserter, SHALLOW_FINALIZED);
         push_block(&asserter, LATEST);
@@ -994,144 +996,6 @@ mod tests {
             vec!["finalized".to_string(), "latest".to_string()],
             "the requested tag is observed first, then the tip"
         );
-
-        let deep = Asserter::new();
-        push_block(&deep, DEEP_FINALIZED);
-        push_block(&deep, LATEST);
-        let provider = mock_provider(&deep);
-        assert_eq!(
-            resolve_target(&provider, tag("finalized")).await,
-            Err(BlockTargetError::TargetAboveAllowedCeiling {
-                target: DEEP_FINALIZED,
-                ceiling: LATEST - DEFAULT_REORG_HORIZON,
-            }),
-            "finality inside the horizon is not itself an eligible target"
-        );
-    }
-
-    #[tokio::test]
-    async fn bare_latest_is_refused_and_bare_earliest_is_allowed() {
-        let above = Asserter::new();
-        push_block(&above, LATEST);
-        push_block(&above, SHALLOW_FINALIZED);
-        let provider = mock_provider(&above);
-        assert_eq!(
-            resolve_target(&provider, tag("latest")).await,
-            Err(BlockTargetError::TargetAboveAllowedCeiling {
-                target: LATEST,
-                ceiling: SHALLOW_FINALIZED,
-            }),
-            "bare latest cannot silently select an unfinalized range"
-        );
-
-        let allowed = Asserter::new();
-        push_block(&allowed, 1);
-        push_block(&allowed, LATEST);
-        push_block(&allowed, SHALLOW_FINALIZED);
-        let provider = mock_provider(&allowed);
-        let resolved = resolve_target(&provider, tag("earliest"))
-            .await
-            .expect("earliest is below every ceiling");
-        assert_eq!(resolved.block, 1);
-        assert_eq!(
-            requested_tags(&allowed),
-            vec![
-                "earliest".to_string(),
-                "latest".to_string(),
-                "finalized".to_string()
-            ],
-            "a non-head tag is observed beside the head pair"
-        );
-    }
-
-    #[tokio::test]
-    async fn an_allowed_offset_keeps_its_own_arithmetic() {
-        let asserter = Asserter::new();
-        push_block(&asserter, LATEST);
-        push_block(&asserter, LATEST);
-        let provider = mock_provider(&asserter);
-        let resolved = resolve_target(&provider, tag("latest:-64"))
-            .await
-            .expect("latest:-64 is exactly the horizon-bounded ceiling");
-        assert_eq!(resolved.block, LATEST - DEFAULT_REORG_HORIZON);
-        assert_eq!(
-            resolved.observations,
-            Some(TargetObservations {
-                latest: LATEST,
-                finalized: LATEST,
-            })
-        );
-
-        let earliest = Asserter::new();
-        push_block(&earliest, 1);
-        push_block(&earliest, LATEST);
-        push_block(&earliest, LATEST);
-        let provider = mock_provider(&earliest);
-        let resolved = resolve_target(&provider, tag("earliest:5"))
-            .await
-            .expect("an offset against earliest stays below the ceiling");
-        assert_eq!(resolved.block, 6);
-    }
-
-    #[tokio::test]
-    async fn offsets_above_finality_are_refused() {
-        let forward = Asserter::new();
-        push_block(&forward, SHALLOW_FINALIZED);
-        push_block(&forward, LATEST);
-        let provider = mock_provider(&forward);
-        assert_eq!(
-            resolve_target(&provider, tag("finalized:1")).await,
-            Err(BlockTargetError::TargetAboveAllowedCeiling {
-                target: SHALLOW_FINALIZED + 1,
-                ceiling: SHALLOW_FINALIZED,
-            }),
-            "an explicit offset above finality is refused"
-        );
-
-        let horizon = Asserter::new();
-        push_block(&horizon, LATEST);
-        push_block(&horizon, SHALLOW_FINALIZED);
-        let provider = mock_provider(&horizon);
-        assert_eq!(
-            resolve_target(&provider, tag("latest:-64")).await,
-            Err(BlockTargetError::TargetAboveAllowedCeiling {
-                target: LATEST - DEFAULT_REORG_HORIZON,
-                ceiling: SHALLOW_FINALIZED,
-            }),
-            "latest:-64 is above a finality watermark deeper than the horizon"
-        );
-
-        let safe = Asserter::new();
-        push_block(&safe, SAFE);
-        push_block(&safe, LATEST);
-        push_block(&safe, SHALLOW_FINALIZED);
-        let provider = mock_provider(&safe);
-        assert_eq!(
-            resolve_target(&provider, tag("safe:128")).await,
-            Err(BlockTargetError::TargetAboveAllowedCeiling {
-                target: SAFE + 128,
-                ceiling: SHALLOW_FINALIZED,
-            }),
-            "an offset against a non-head tag is checked too"
-        );
-    }
-
-    #[tokio::test]
-    async fn out_of_range_tag_offsets_are_refused() {
-        let asserter = Asserter::new();
-        for _ in 0..2 {
-            push_block(&asserter, LATEST);
-            push_block(&asserter, SHALLOW_FINALIZED);
-        }
-        let provider = mock_provider(&asserter);
-        let err = resolve_target(&provider, tag("latest:-999999999"))
-            .await
-            .expect_err("an offset below zero is refused");
-        assert!(
-            matches!(err, BlockTargetError::BlockResolution(_)),
-            "out-of-range offsets are a resolution failure, got {err:?}"
-        );
-        assert!(err.to_string().contains("out of range"), "{err}");
     }
 
     #[tokio::test]

@@ -168,10 +168,10 @@
           1,
           1002,
           "0x8d6c98e59b99b453ad086d229fff0a76b26bd736d913256971f1f7e5df0efd77",
-          "forward",
-          "not_evaluated",
-          null,
-          null
+          "continuous",
+          "eligible",
+          1002,
+          1000
         ]
       ],
       "table": "aave_v3_markets"

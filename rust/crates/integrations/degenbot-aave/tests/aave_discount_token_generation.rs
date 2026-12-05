@@ -23,7 +23,7 @@
 use std::sync::Arc;
 
 use degenbot_aave::updater::{
-    AaveBackfillReport, AaveChunkProgress, CanonicalDelta, NoProgress, ProgressSink,
+    AaveChunkProgress, CanonicalDelta, ContinuousSyncReport, NoProgress, ProgressSink,
 };
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::StopReason;
@@ -563,12 +563,13 @@ fn forward_ready(
     target: u64,
 ) -> CassetteReplayTransport {
     let cassette = forward::with_cursor_header(cassette, FIXTURE, cursor);
+    let cassette = forward::with_request_header(&cassette, FIXTURE, target);
     let cassette = forward::with_target_ceiling(&cassette, target, FIXTURE);
     forward::point_market_forward(db, 1, &cassette, cursor);
     CassetteReplayTransport::new(cassette)
 }
 
-fn run_update(db: &FixtureDatabase, transport: &CassetteReplayTransport) -> AaveBackfillReport {
+fn run_update(db: &FixtureDatabase, transport: &CassetteReplayTransport) -> ContinuousSyncReport {
     run_update_to(db, transport, CHUNK_END, 10)
 }
 
@@ -577,7 +578,7 @@ fn run_update_to(
     transport: &CassetteReplayTransport,
     to_block: u64,
     chunk_size: u64,
-) -> AaveBackfillReport {
+) -> ContinuousSyncReport {
     run_update_with_progress(db, transport, to_block, chunk_size, Arc::new(NoProgress))
 }
 
@@ -587,7 +588,7 @@ fn run_update_with_progress(
     to_block: u64,
     chunk_size: u64,
     progress: Arc<dyn ProgressSink>,
-) -> AaveBackfillReport {
+) -> ContinuousSyncReport {
     ForwardRun::to(CHAIN_ID, 1, to_block, chunk_size)
         .with_progress(progress)
         .run(db, transport.as_alloy_provider().provider_arc())
@@ -635,10 +636,10 @@ fn discount_token_replacement_fetches_old_and_new_token_streams() {
     let report = run_update(&db, &transport);
 
     assert_eq!(report.chunks_committed, 1);
-    assert_eq!(report.to_block, CHUNK_END);
+    assert_eq!(report.to_block, Some(CHUNK_END));
     let snapshot = transport.served_snapshot();
     assert_eq!(
-        snapshot.requests, 16,
+        snapshot.requests, 17,
         "five main passes + the committed T0 pass + the ONE uncovered \
          generation (T1) + the candidate acquisition (block header, complete receipt) \
          + the forward driver's own resolution (the stored claim's anchor proof, the \
@@ -659,10 +660,8 @@ fn discount_token_replacement_fetches_old_and_new_token_streams() {
         db.path(),
         1,
         CHUNK_END,
-        &report
-            .terminal
-            .expect("a run that committed a chunk reports the anchor it committed"),
         StopReason::TargetComplete,
+        forward::CursorOrigin::Forward,
     );
 }
 
@@ -693,7 +692,7 @@ fn multiple_discount_token_updates_fetch_every_generation() {
     assert_eq!(report.chunks_committed, 1);
     let snapshot = transport.served_snapshot();
     assert_eq!(
-        snapshot.requests, 19,
+        snapshot.requests, 20,
         "five main passes + the committed T0 pass + the TWO uncovered \
          generations (T1, T2) + the candidate acquisition (block headers, complete \
          receipts) + the forward driver's own resolution (the stored claim's anchor \
@@ -746,7 +745,7 @@ fn initial_set_none_to_some_matches_current_behavior() {
     );
     let snapshot = transport.served_snapshot();
     assert_eq!(
-        snapshot.requests, 15,
+        snapshot.requests, 16,
         "five main passes + the introduced T1 pass + the candidate acquisition \
          (block header, complete receipt) + the forward driver's own resolution (the \
          stored claim's anchor proof, the run-scoped chain binding, the authoritative \
@@ -795,7 +794,7 @@ fn discount_token_replacement_reseeds_balances_from_the_new_ledger() {
     );
     let snapshot = transport.served_snapshot();
     assert_eq!(
-        snapshot.requests, 20,
+        snapshot.requests, 21,
         "five main passes + committed T0 + the uncovered T1 pass + the T1 \
          balanceOf backfill call + the PARENT header read that anchors it + the \
          candidate acquisition (block headers, complete receipts) + the forward \
@@ -842,7 +841,7 @@ fn same_tx_rotation_refresh_uses_new_contract() {
     );
     let snapshot = transport.served_snapshot();
     assert_eq!(
-        snapshot.requests, 19,
+        snapshot.requests, 20,
         "the five main passes + the committed T0 and uncovered T1 passes + the \
          refresh's T1 balanceOf call and the PARENT header that anchors it + the \
          candidate acquisition + the forward driver's own resolution (the stored \
@@ -1113,7 +1112,7 @@ fn unchanged_discount_token_preserves_cached_balances_and_wire_shape() {
     );
     let snapshot = transport.served_snapshot();
     assert_eq!(
-        snapshot.requests, 15,
+        snapshot.requests, 16,
         "five main passes + the committed T0 pass + the candidate acquisition \
          (block header, complete receipt) + the forward driver's own resolution (the \
          stored claim's anchor proof, the run-scoped chain binding, the authoritative \

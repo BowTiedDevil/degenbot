@@ -113,15 +113,14 @@ otel = ["degenbot-bot/otel"]
 # variants (`hotpath-cpu`/`hotpath-alloc`/`hotpath-prometheus`) stay
 # unforwarded — they tune profiling posture, not consumer reachability.
 hotpath = ["degenbot-bot/hotpath"]
-# The replay bench's statement-ledger passthrough (ADR-068 D6 measurement):
-# forwards to degenbot-db's test/bench-only SQL ledger feature. Default OFF,
-# mirroring degenbot-db (the ledger never compiles into production paths).
+# The statement-ledger passthrough: forwards to degenbot-db's test/bench-only SQL
+# ledger feature. Default OFF, mirroring degenbot-db (the ledger never compiles
+# into production paths).
 sql-ledger = ["degenbot-db/sql-ledger"]
-# The replay bench's fixture-seed passthrough: forwards to degenbot-aave's
-# default-OFF `fixture-seed` capability, the one typed transaction that builds
-# the harness market a recorded Aave capture replays against. The bench is the
-# only consumer — no production build carries a synthetic-market door — and the
-# passthrough implies `degenbot-db/sql-ledger`, which the bench needs anyway.
+# The fixture-seed passthrough: forwards to degenbot-aave's default-OFF
+# `fixture-seed` capability, the one typed transaction that builds the harness
+# market a recorded Aave capture replays against. No production build carries a
+# synthetic-market door; the passthrough implies `degenbot-db/sql-ledger`.
 fixture-seed = ["degenbot-aave/fixture-seed"]
 # The concurrent continuous-sync acceptance soak: the composition-root
 # driver beside the REAL continuous engine and the strategy plane's own soak
@@ -135,15 +134,6 @@ soak = [
     "dep:clap",
     "dep:tokio",
 ]
-
-# The replay bench (GLOSSARY "replay bench", ADR-068 D6) measures the
-# statement ledger over harness markets seeded through the fixture capabilities,
-# so it only builds under the `sql-ledger` + `fixture-seed` passthroughs —
-# `just bench-updaters` is the one command that sets them.
-[[bench]]
-name = "updater_replay_bench"
-harness = false
-required-features = ["sql-ledger", "fixture-seed"]
 
 # The wave-2 EVM-oracle and wave-3 aave-side adversarial capture generators used
 # to live here as `sql-ledger` examples. They are fixture tooling, not consumer
@@ -175,7 +165,7 @@ required-features = ["sql-ledger", "fixture-seed"]
 # secret `sql-ledger` requirement). Its pool / Aave / `--verify` / `aave-run` kinds,
 # the configured-node resolution, the canonical cassette writer, and the argv surface
 # are unchanged; its usage block carries the current invocation. The example file is
-# gone with the move, so the two dev-dependency edges below are the replay bench's
+# gone with the move, so the two dev-dependency edges below are the fixture tools'
 # alone.
 #
 # The Python oracle corpus recorder (`record_py_oracle_corpus`) reads no
@@ -215,16 +205,14 @@ required-features = ["sql-ledger", "fixture-seed"]
 
 [dev-dependencies]
 
-# The replay bench owns throwaway harness DBs (temp dirs) and seeds them through
-# the typed fixture capabilities (the `sql-ledger` / `fixture-seed` features
-# above), so it needs no raw SQLite edge of its own. The umbrella's own tests
-# name that same capability's `FixtureDb`, so the dev edge enables the
-# `sql-ledger` lane package-feature-independently.
+# The umbrella's own tests build throwaway harness DBs and name the typed fixture
+# capability's `FixtureDb`, so this dev edge enables the `sql-ledger` lane
+# package-feature-independently; nothing here opens a raw SQLite connection.
 degenbot-db = { workspace = true, features = ["sql-ledger"] }
 tempfile = { version = "^3.27" }
-# The replay bench reads the committed cassettes through the cassette module's
-# artifact codec (`.json.zst` packages). Dev-only: the product tree compiles no
-# zstd (ADR-084 D3).
+# The umbrella's tests read the committed cassettes through the cassette
+# module's artifact codec (`.json.zst` packages). Dev-only: the product tree
+# compiles no zstd (ADR-084 D3).
 degenbot-rpc = { workspace = true, features = ["cassette-artifacts"] }
 async-trait = "0.1"
 alloy = { version = "^2.7", features = ["full"] }

@@ -268,6 +268,56 @@ pub enum PoolSub {
         )]
         verify_all_interval: u64,
     },
+    /// Follow the activated exchanges' liquidity state in the foreground: catch
+    /// up to the finalized baseline, then commit every block up to the observed
+    /// head until interrupted.
+    Sync {
+        /// The maximum number of blocks to process before committing changes to
+        /// the database.
+        #[arg(long = "chunk", value_name = "BLOCKS", default_value_t = DEFAULT_CHUNK_SIZE)]
+        chunk_size: u64,
+        /// The maximum number of blocks a single `eth_getLogs` request may
+        /// span, independent of `--chunk`.
+        #[arg(long = "max-block-range", value_name = "BLOCKS", default_value_t = DEFAULT_MAX_BLOCK_RANGE)]
+        max_block_range: u64,
+        /// Capture a checkpoint every this many blocks.
+        #[arg(
+            long = "checkpoint-cadence",
+            value_name = "BLOCKS",
+            default_value_t = DEFAULT_CHECKPOINT_CADENCE
+        )]
+        checkpoint_cadence: u64,
+        /// The pre-commit market-wide verification policy. (The per-chunk
+        /// on-chain-truth gate has no flag: every chunk is verified.)
+        #[command(flatten)]
+        verify: MarketVerifyFlags,
+        /// Block interval for the `--verify-all` full-verification gate. Ignored
+        /// unless `--verify-all` is set.
+        #[arg(
+            long = "verify-all-interval",
+            value_name = "BLOCKS",
+            default_value_t = DEFAULT_VERIFY_ALL_INTERVAL,
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        verify_all_interval: u64,
+    },
+    /// Reset ONE exchange: purge its pools, liquidity maps, and continuous
+    /// evidence, then re-seed the cold-boot substrate a fresh activation writes.
+    /// The disaster door for a pool exchange whose progress no evidence can
+    /// restore — one exchange per invocation, never every exchange.
+    Reset {
+        /// The chain selector: a chain slug (`base`, `ethereum`) or a numeric
+        /// chain id.
+        #[arg(long = "chain", value_name = "CHAIN", required = true)]
+        chain: String,
+        /// The DEX name slug stored in the database (`aerodrome_v2`,
+        /// `uniswap_v3`, …). Required: a reset never names a set of exchanges.
+        #[arg(long = "name", value_name = "NAME", required = true)]
+        name: String,
+        /// Preview the purge's per-relation counts without deleting anything.
+        #[arg(long = "dry-run", action = ArgAction::SetTrue)]
+        dry_run: bool,
+    },
     /// Verify a pool's committed liquidity map against on-chain truth.
     Verify {
         /// The HTTP RPC endpoint to read on-chain truth from.
@@ -408,17 +458,15 @@ pub enum AaveSub {
         #[arg(long = "drive-manifest", value_name = "PATH")]
         drive_manifest: Option<std::path::PathBuf>,
     },
-    /// Follow one market's continuous branch in the foreground: classify the
-    /// stored state, catch up to the finalized baseline when required, then
-    /// process every block up to the observed head until interrupted.
+    /// Follow every active market's continuous branch in the foreground:
+    /// classify the stored state, catch up to the finalized baseline when
+    /// required, then process every block up to the observed head until
+    /// interrupted. `--name` narrows the scope to one market.
     Sync {
-        /// Market name to follow (default: Aave Ethereum Market).
-        #[arg(
-            long = "name",
-            value_name = "MARKET",
-            default_value = "Aave Ethereum Market"
-        )]
-        market_name: String,
+        /// Market name to follow; omitted, every active market on the chain
+        /// follows.
+        #[arg(long = "name", value_name = "MARKET")]
+        market_name: Option<String>,
         /// The catch-up chunk width, in blocks.
         #[arg(long = "chunk", value_name = "BLOCKS", default_value_t = DEFAULT_CHUNK_SIZE)]
         chunk_size: u64,
@@ -468,8 +516,13 @@ pub enum AaveSub {
         #[arg(long = "silent", action = ArgAction::SetTrue)]
         silent: bool,
     },
-    /// Update positions for active Aave markets.
+    /// Update positions for active Aave markets: a bounded catch-up to the
+    /// target (default: the head observed at run start), then a clean stop.
     Update {
+        /// Market name to update; omitted, every active market on the chain
+        /// updates.
+        #[arg(long = "name", value_name = "MARKET")]
+        market_name: Option<String>,
         /// The maximum number of blocks to process before committing changes to
         /// the database.
         #[arg(long = "chunk", value_name = "BLOCKS", default_value_t = DEFAULT_CHUNK_SIZE)]
@@ -513,6 +566,10 @@ pub enum AaveSub {
         /// Disable the completion backup.
         #[arg(long = "no-backup", action = ArgAction::SetTrue, overrides_with = "backup")]
         no_backup: bool,
+        /// Keep the console quiet for the whole run: no per-market status lines
+        /// and no progress bar. The run's final report still renders.
+        #[arg(long = "silent", action = ArgAction::SetTrue)]
+        silent: bool,
     },
     /// Reset one market: purge its populated state, then re-run the cold-boot
     /// update a fresh empty database takes for it.
@@ -848,7 +905,7 @@ pub fn context<'a>(cli: &Cli, env: &'a dyn EnvVars) -> CliContext<'a> {
 pub fn console_surfaces(cli: &Cli) -> Surfaces {
     match &cli.command {
         Some(Commands::Aave {
-            command: AaveSub::Sync { silent: true, .. },
+            command: AaveSub::Sync { silent: true, .. } | AaveSub::Update { silent: true, .. },
         }) => Surfaces::Silent,
         _ => Surfaces::Status,
     }
@@ -958,6 +1015,28 @@ fn pool(command: &PoolSub) -> PoolCommand {
             verify_all: verify.all_gate(),
             verify_all_interval: *verify_all_interval,
         },
+        PoolSub::Sync {
+            chunk_size,
+            max_block_range,
+            checkpoint_cadence,
+            verify,
+            verify_all_interval,
+        } => PoolCommand::Sync {
+            chunk_size: *chunk_size,
+            max_block_range: *max_block_range,
+            checkpoint_cadence: *checkpoint_cadence,
+            verify_all: verify.all_gate(),
+            verify_all_interval: *verify_all_interval,
+        },
+        PoolSub::Reset {
+            chain,
+            name,
+            dry_run,
+        } => PoolCommand::Reset {
+            chain: chain.clone(),
+            name: name.clone(),
+            dry_run: *dry_run,
+        },
         PoolSub::Verify {
             rpc_url,
             pool_chain_id,
@@ -1019,6 +1098,7 @@ fn aave(command: &AaveSub, cli: &Cli, ctx: &CliContext<'_>) -> Result<AaveComman
             verify_all_interval: *verify_all_interval,
         }),
         AaveSub::Update {
+            market_name,
             chunk_size,
             max_block_range,
             to_block,
@@ -1028,7 +1108,10 @@ fn aave(command: &AaveSub, cli: &Cli, ctx: &CliContext<'_>) -> Result<AaveComman
             dry_run,
             backup,
             no_backup,
+            ..
         } => Ok(AaveCommand::Update {
+            chain_id: chain_or_default(cli, ctx, 1)?,
+            market_name: market_name.clone(),
             chunk_size: *chunk_size,
             max_block_range: *max_block_range,
             to_block: to_block.clone(),

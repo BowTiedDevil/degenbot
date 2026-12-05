@@ -1108,19 +1108,6 @@ test-timing top='30':
         print(f"  {d:8.3f}s  {name}")
     EOF
 
-# The replay bench (GLOSSARY “replay bench”, ADR-068 D6): the ONE
-# command reproducing the updater per-chunk baseline — the real chunk loops
-# over the committed seed cassettes through the replay transport (zero
-# network), reporting RPC round trips + response bytes, SQL statement count,
-# stage wall times, the write-lock hold, and chunks/sec. The table this
-# prints is the survey doc's Baseline section (docs/updater-rpc-sql-survey.md);
-# the Perf A–E tasks re-rank against it. Uses the bench profile (release-like).
-# The two features are the bench's declared `required-features`: `sql-ledger`
-# carries the statement ledger and `fixture-seed` the typed fixture capability
-# the harness markets are seeded through. Both are default OFF.
-bench-updaters:
-    cargo bench --locked --manifest-path rust/Cargo.toml -p degenbot --features degenbot/sql-ledger,degenbot/fixture-seed --bench updater_replay_bench
-
 # The recovery-evidence measurement lane (ADR-111 D6, plan sections 9.4 and 11.2): two on-demand
 # recipes over REAL production-market-scale Aave state, never a synthetic
 # fixture. The capture recipe backfills the mainnet Aave Ethereum Market to a
