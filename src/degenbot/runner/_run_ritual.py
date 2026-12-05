@@ -1,23 +1,37 @@
-"""The run ritual: one owner of a running session's startup ordering.
+"""The run ritual: the driver's startup policy over the core's startup ritual.
 
-GLOSSARY.md *Run ritual*: the cockpit's one owner of a running session's
-startup ordering — consumer-attach, watch-attach, resume, registration, main
-loop — as a state machine; the registration mode and the task scheduler are
-data it consumes, never branches tests select. It sits strictly behind the
-``run()`` phase gate and re-legislates no legality the Rust ``SessionPhase``
-table already owns.
+GLOSSARY.md *Run ritual*: the cockpit's thin startup adapter over the driver
+seam and the session consumer. It sits strictly behind the ``run()`` phase gate
+and owns no engine ordering, because the core already owns all of it:
+
+- the session consumer takes the engine's ONE event hand-off
+  (``EngineDriver::claim_consumer``), and its ``resume`` is that claim's one
+  use (``EngineDriver::run``), so production cannot start without an attached
+  consumer — attachment is a type fact, not an ordering convention;
+- the pump-session table (``arb_engine/pump_session.rs``) refuses every move
+  from a pose it does not admit: a second ``run``, a move in flight, a move
+  after teardown;
+- the engine session's start boundary orders its own launches (each arm's feed
+  pump and the head edge before any driver loop), and the host's driver FSM owns
+  per-facet enable/start legality.
+
+What remains here is driver policy, which no engine can own:
+:class:`StartupPlan` (the facet set one boot enables and whether registration
+runs at all), the Python task lifetime (the drain task's spawn and the
+registration hand-off's scheduling), the registration-owned construction
+context, the session-end watch, and the Python-state trim. The ritual's states
+are the live handles of that policy — never a phase table of its own.
 
 The host is the :class:`~degenbot.runner.session.Session` that owns the run's
 state: the ritual reads its collaborators, hands the consumer and registration
 tasks straight to the session watch (task membership has one home), and writes
 the registration-owned construction context through the session's mutator.
-Ritual states are private; diagnostics read facts, never states.
 """
 
 from __future__ import annotations
 
 import asyncio
-from enum import Enum
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from degenbot.logging import logger as bot_logger
@@ -36,49 +50,58 @@ if TYPE_CHECKING:
     from degenbot.runner.session import Session
 
 
-class RunRitualError(RuntimeError):
-    """A run-ritual sequencing invariant was violated.
+@dataclass(frozen=True)
+class StartupPlan:
+    """The driver policy one startup consumes: the engine work a boot selects.
 
-    Distinct from the operator-facing :class:`~degenbot.runner.session.PhaseError`:
-    the phase gate (the Rust host's ``SessionPhase`` table) owns lifecycle
-    legality, while this error fires only when the ritual's own transitions
-    are driven out of order — an internal invariant, unreachable through any
-    operator action.
+    Two values, both resolved from the session's own boot facts before any move
+    runs: the facet set this boot enables through the host admission gate, and
+    whether path registration runs at all.
+
+    - A settlement-active boot hosts the settlement facet and registers paths:
+      the settlement pipeline (discovery -> registration -> sims -> submit arm)
+      is that facet's seam.
+    - A backrun-only boot hosts the active backrun arms and registers nothing:
+      nothing under that disposition consumes registered paths, so the
+      registration hand-off is skipped and the python-state trim never fires.
+      The pump stays live — the hosted drivers it feeds read the head lanes and
+      the reconcile guard, not registered paths.
     """
 
+    facets: tuple[str, ...]
+    register_paths: bool
 
-class _RitualState(Enum):
-    """The ritual's private states; the order below is the transition table."""
+    @classmethod
+    def resolve(cls, session: Session) -> StartupPlan:
+        """Resolve the plan from the session's resolved boot facts.
 
-    ATTACH_CONSUMER = "attach_consumer"
-    RESUME = "resume"
-    ATTACH_WATCH = "attach_watch"
-    REGISTRATION = "registration"
-    MAIN_LOOP = "main_loop"
-    ENDED = "ended"
+        The enabled-facet set is a data read over the same readiness view the
+        boot gate consumed; the ceremony that enables it and boots its drivers
+        is the engine's.
+
+        Args:
+            session: The started session whose run phase the plan governs.
+
+        Returns:
+            The plan this startup consumes.
+
+        """
+        if session.settlement_active:
+            return cls(facets=("settlement",), register_paths=True)
+        view = session.readiness
+        assert view is not None, "start() resolved the readiness before run()"
+        return cls(facets=tuple(view.active_backrun_facets), register_paths=False)
 
 
 class RunRitual:
-    """The startup-ordering state machine behind ``Session.run()``.
+    """The driver's startup policy behind ``Session.run()``.
 
-    One legal drive: ``attach_consumer -> resume -> attach_watch ->
-    registration -> main_loop``. Each named transition admits only its own
-    state and refuses every other (:class:`RunRitualError`), so the ordering
-    the engine requires lives in the machine rather than in call-site prose:
-
-    - the consumer is BUILT first: it takes the engine's one event hand-off, so
-      the session's stream has an owner before production can start;
-    - ``resume`` is the engine's start flow in its core-owned order — enable the
-      facets, then the consumer's ``resume`` (the claim's one use: the driver's
-      ``run``), then the hosted-I/O boundary — fed the facet list the ritual
-      resolves (a settlement-active boot hosts no backrun lane; a backrun-only
-      boot hosts the active arms and no registration);
-    - the consumer task and the session watch attach the moment the pump is
-      armed, so a later failure (an inline ``build_paths`` raise, Ctrl-C during
-      registration) still reaches the consumer;
-    - registration is ONE scheduled hand-off — the scheduler is data (the
-      production default is ``asyncio.create_task``) — and a backrun-only
-      boot schedules nothing and never trims.
+    :meth:`run` is the one entry: it takes the session's hand-off into the
+    consumer, arms the engine through that consumer's claim, hands the drain task
+    to the session watch, schedules the registration hand-off, and watches the
+    session's task set to its end. Each move reads the previous one's product, so
+    the sequence is the policy; the engine's own ordering inside it is the
+    core's, and no move here can admit a pose the core would refuse.
     """
 
     def __init__(self, session: Session) -> None:
@@ -90,80 +113,67 @@ class RunRitual:
 
         """
         self._session = session
-        self._state = _RitualState.ATTACH_CONSUMER
 
-    # ── The transition table ──────────────────────────────────────────
+    async def run(self) -> SessionEndVerdict:
+        """Drive one startup to its session end.
 
-    def _expect(self, expected: _RitualState) -> None:
-        """Admit only the transition whose state is current.
-
-        Args:
-            expected: The state the caller's transition requires.
-
-        Raises:
-            RunRitualError: If the ritual is in any other state.
+        Returns:
+            The session-end verdict from the main loop.
 
         """
-        if self._state is not expected:
-            msg = f"run ritual move {expected.value} refused: the ritual is in {self._state.value}"
-            raise RunRitualError(msg)
+        plan = StartupPlan.resolve(self._session)
+        await self._attach_consumer()
+        await self._arm_engine(plan)
+        self._attach_drain()
+        self._schedule_registration(plan)
+        return await self._await_session_end()
 
-    async def attach_consumer(self) -> None:
+    # ── The startup moves ─────────────────────────────────────────────
+
+    async def _attach_consumer(self) -> None:
         """Build the sim/submit pipeline and the session's core event consumer.
 
         The pipeline comes first (a refusal — no sim context, non-Alloy provider
         — aborts the run before the pump resumes), then the consumer takes the
-        engine's one event hand-off. Nothing is spawned yet: the consumer task
+        engine's one event hand-off. Nothing is spawned yet: the drain task
         starts once the pump is armed, so the stream's first event cannot race a
         loop that production has not started under.
 
         """
-        self._expect(_RitualState.ATTACH_CONSUMER)
         session = self._session
         await session.build_pipeline()
         await session.build_consumer()
-        self._state = _RitualState.RESUME
 
-    async def resume(self) -> None:
-        """Resolve the hosted-arm facet set and start the session's production.
+    async def _arm_engine(self, plan: StartupPlan) -> None:
+        """Enable the plan's facets, then arm the pump, then boot the hosted I/O.
 
-        The enabled-facet set is a data read over the same readiness view the
-        boot gate consumed. Three calls in the core's order: the facets enable
-        through the host admission gate, the consumer's ``resume`` consumes the
-        session's one consumer claim (the driver's ``run`` — production cannot
-        start without an attached consumer), and the deferred hosted I/O
-        launches once the pump is armed. A settlement-active boot is this
-        session's settlement arm: it hosts no backrun lane, and the settlement
-        facet it enables is a hosted driver whose loop is the pump session's
-        lifetime, so the arm's start, stop, and failure are the host FSM's.
+        Three engine moves in the engine's order: the facets enable through the
+        host admission gate (a hosted driver's loop starts only for an ENABLED
+        facet), the consumer's ``resume`` consumes the session's one consumer
+        claim — the driver's ``run``, which owns the auto-backfill and refuses
+        every pose the pump-session table does not admit — and the deferred
+        hosted I/O launches once the pump is armed, so each driver's loop finds a
+        live head source.
+
+        Args:
+            plan: The resolved startup policy this boot consumes.
 
         """
-        self._expect(_RitualState.RESUME)
         session = self._session
-        facets: list[str] = []
-        if session.settlement_active:
-            # The settlement facet is a hosted driver like any other: its loop
-            # is the pump session's lifetime, so enabling it is what lets the
-            # host boot that loop and fold the session's end through its FSM.
-            facets = ["settlement"]
-        else:
-            view = session.readiness
-            assert view is not None, "start() resolved the readiness before run()"
-            facets = list(view.active_backrun_facets)
+        facets = list(plan.facets)
         bot_logger.info(
             f"[host-arms] hosted facets enabled: {', '.join(facets) if facets else 'NONE'}"
         )
         actors = session.actors
         assert actors is not None, "the run ritual drives a started session"
         consumer = session.consumer
-        assert consumer is not None, "attach_consumer built the session consumer"
+        assert consumer is not None, "the consumer is built before the engine arms"
         engine = actors.engine_registry.engine
         engine.enable_facets(facets)
         await consumer.resume()
         engine.start_hosted_session()
-        self._state = _RitualState.ATTACH_WATCH
 
-    def attach_watch(self) -> None:
+    def _attach_drain(self) -> None:
         """Start the consumer task and attach it to the session watch.
 
         The task's lifetime is the session's: the watch holds it for the whole
@@ -171,12 +181,11 @@ class RunRitual:
         pump ends outside ``stop()``.
 
         """
-        self._expect(_RitualState.ATTACH_WATCH)
         session = self._session
         actors = session.actors
         assert actors is not None, "the run ritual drives a started session"
         consumer = session.consumer
-        assert consumer is not None, "attach_consumer built the session consumer"
+        assert consumer is not None, "the consumer is built before the engine arms"
         adapter = actors.consumer or consume_result_batches
         consumer_task = asyncio.create_task(
             adapter(session.block_loop(), consumer),
@@ -187,25 +196,24 @@ class RunRitual:
             consumer_task=consumer_task,
             watchdog_factory=session.pump_finished_watchdog,
         )
-        self._state = _RitualState.REGISTRATION
 
-    def registration(self) -> None:
+    def _schedule_registration(self, plan: StartupPlan) -> None:
         """Schedule the registration hand-off — or skip it entirely.
 
-        A backrun-only boot: the settlement pipeline (discovery ->
-        registration -> sims -> submit arm) is the settlement facet's seam,
-        and nothing else consumes registered paths, so registration does not
-        run and the python-state trim never fires. The pump stays live: the
-        hosted drivers it feeds read the head lanes and the reconcile guard,
-        not registered paths.
+        The scheduler is data (the production default is
+        ``asyncio.create_task``), so the hand-off's coroutine runs as its own
+        task and the main loop starts before discovery completes.
+
+        Args:
+            plan: The resolved startup policy; a backrun-only boot schedules
+                nothing and never trims.
+
         """
-        self._expect(_RitualState.REGISTRATION)
+        if not plan.register_paths:
+            return
         session = self._session
         actors = session.actors
         assert actors is not None, "the run ritual drives a started session"
-        if not session.settlement_active:
-            self._state = _RitualState.MAIN_LOOP
-            return
         registration_context = self._build_registration_surface()
         task = actors.scheduler(
             self._run_registration_background(
@@ -222,9 +230,8 @@ class RunRitual:
         # The optional registration member joins the watch-set — the task goes
         # straight to the watch (task membership has one home).
         session.session_watch.attach_registration(task)
-        self._state = _RitualState.MAIN_LOOP
 
-    async def main_loop(self) -> SessionEndVerdict:
+    async def _await_session_end(self) -> SessionEndVerdict:
         """Watch the session's task set until it ends; re-raise a fatal registration.
 
         No startup batch verify precedes this loop — redundant with the
@@ -241,7 +248,6 @@ class RunRitual:
             caller's frame.
 
         """
-        self._expect(_RitualState.MAIN_LOOP)
         session = self._session
         try:
             verdict = await session.session_watch.wait()
@@ -249,25 +255,11 @@ class RunRitual:
             # Main loop ended while registration still climbs (shutdown):
             # the watch stops the dangling background task.
             await session.session_watch.teardown_registration()
-        self._state = _RitualState.ENDED
         if verdict is SessionEndVerdict.RegistrationFailed:
             error = session.session_watch.registration_error
             assert error is not None
             raise error
         return verdict
-
-    async def run(self) -> SessionEndVerdict:
-        """Drive the five transitions in order — the ritual's only legal driver.
-
-        Returns:
-            The session-end verdict from the main loop.
-
-        """
-        await self.attach_consumer()
-        await self.resume()
-        self.attach_watch()
-        self.registration()
-        return await self.main_loop()
 
     # ── The registration hand-off ─────────────────────────────────────
 

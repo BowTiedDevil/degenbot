@@ -440,12 +440,15 @@ _Avoid_: "await loop", "fail-fast wrapper", "detection owner", "end-ranking owne
 
 **Run ritual**:
 The cockpit's thin startup adapter over the **Driver seam** and **Session consumer**:
-it resolves policy values and attaches the watch and renderers, then delegates claim,
-connect/run, and registration to the core behind the ``run()`` phase gate. It owns no
-independent consume choreography and re-legislates no legality the Rust ``SessionPhase``
-table already owns.
+it resolves its one policy value (the startup plan — the facet set a boot enables and
+whether registration runs at all), attaches the watch and renderers, and delegates
+claim, connect/run, and registration to the core behind the ``run()`` phase gate. It
+keeps no transition table: a move is admitted or refused by the pump-session table, the
+hand-off's claim, and the host's driver FSM, and the ritual never restates that legality
+in Python.
 _Avoid_: "run loop" (the main loop is the **Session consumer**'s), "startup sequence"
-(prose, not a module), exposing ritual states as a public lifecycle vocabulary.
+(prose, not a module), a ritual-side state enum or ordering refusals, exposing ritual
+states as a public lifecycle vocabulary.
 
 ## Provider surface
 

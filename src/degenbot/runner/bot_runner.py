@@ -11,7 +11,8 @@ the CLI) drives.
                           subscribed, pre-resume)
     run():                the run ritual (:mod:`~degenbot.runner._run_ritual`)
                           drives consumer-attach -> ``resume()`` -> watch-attach
-                          -> registration -> main loop
+                          -> registration -> main loop; the engine ordering
+                          inside those moves is the Rust driver's
     enqueue_path():       add ONE specific path to a running session
     trigger_discovery():  bounded one-shot discovery over a running session
     shutdown():           stop the Rust pump (any phase, idempotent)
@@ -19,8 +20,9 @@ the CLI) drives.
 The driver is ``stays-python`` (asyncio loop, SIGINT, deployment policy): it
 controls the Rust engine but owns no pool state (ADR-003: ``Bot`` is the
 single state owner; ADR-006: ``Bot`` is the per-chain orchestrator). The
-startup ordering above is the run ritual's, and the Rust host's
-``SessionPhase`` table owns the lifecycle legality behind it; this facade
+startup policy above is the run ritual's, the Rust driver owns the engine
+ordering inside it, and the Rust host's ``SessionPhase`` table owns the
+lifecycle legality behind both; this facade
 delegates path registration to :mod:`~degenbot.runner.build_paths` and the
 main loop to :mod:`~degenbot.runner._consume`. The Python/Rust split is
 documented in ``docs/architecture/rust-settlement-bot-parity.md``.

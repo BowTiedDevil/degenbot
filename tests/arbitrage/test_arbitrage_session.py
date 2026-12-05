@@ -3,9 +3,9 @@
 The session a boot builds owns the coordination state (the actors, the
 dispatcher, the block clock, the pipelines, the lifecycle FSM); ``BotRunner``
 exposes the operator verbs — ``start / run / enqueue_path /
-trigger_discovery / shutdown`` — over it. The startup ordering itself
-(consumer-attach -> watch-attach -> ``resume()`` -> registration -> main loop)
-is the run ritual's single legal drive.
+trigger_discovery / shutdown`` — over it. The startup policy itself
+(consumer-attach -> ``resume()`` -> watch-attach -> registration -> main loop)
+is the run ritual's, and the engine ordering inside it is the Rust driver's.
 
 Two seams, each with one job:
 

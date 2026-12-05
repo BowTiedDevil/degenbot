@@ -1,19 +1,19 @@
-"""The run ritual's transition table, pinned against a real session.
+"""The run ritual's startup policy, driven through its one entry point.
 
-``_run_ritual`` is the cockpit's ONE owner of a running session's startup
-ordering (GLOSSARY.md *Run ritual*): consumer-attach, resume, watch-attach,
-registration, main loop — an enum state machine whose transitions refuse to
-run out of order (:class:`RunRitualError`, an internal-sequencing error
-distinct from the operator-facing ``PhaseError``).
+``_run_ritual`` is the cockpit's thin startup adapter over the driver seam
+(GLOSSARY.md *Run ritual*). The ordering authority is the CORE's: the session
+consumer takes the engine's ONE event hand-off and its ``resume`` is that
+claim's one use, and the pump-session table refuses every pose it does not
+admit. What the ritual owns is driver policy — the facet set one boot enables
+(``StartupPlan``), the Python task lifetime (the drain task's spawn and the
+registration hand-off's scheduling), the registration-owned construction
+context, and the session-end watch.
 
-The host is a :class:`~degenbot.runner.session.Session` built through the
-cockpit's one construction seam, so the ritual drives the SAME record and
-mutators a boot does. These tests pin: every legal transition; the
-``RunRitualError`` refusals; scheduler-as-data (exactly one task scheduled when
-registration runs, zero when the arm skips it — and no trim); the consumer
-built before ``resume()`` and its task spawned only once the pump is armed; the
-registration failure surfacing through the session watch's
-``RegistrationFailed`` verdict and re-raising in the caller's frame.
+Every probe here drives the shipped entry (``RunRitual(session).run()``) or
+reads ``StartupPlan.resolve``; none names an internal phase. The ordering
+probes pin which move may start before which: the consumer takes the hand-off
+before the engine arms, the drain task attaches only once the pump is armed,
+and the registration hand-off is scheduled before the main loop.
 """
 
 from __future__ import annotations
@@ -23,13 +23,15 @@ from typing import Any
 
 import pytest
 
-from degenbot.runner._run_ritual import RunRitual, RunRitualError, _RitualState
+from degenbot.runner._consume import consume_result_batches
+from degenbot.runner._run_ritual import RunRitual, StartupPlan
 from degenbot.runner._session_watch import SessionEndVerdict, SessionWatch
-from degenbot.runner.session import InjectedActors
+from degenbot.runner.session import InjectedActors, PhaseError
 from tests.deadlock_guard import DEADLOCK_GUARD_S
 from tests.fakes.bot import FakeBot, RecordingPyBot
 from tests.fakes.engine import FakeEngineRegistry
-from tests.helpers.boot_actors import inline_registration_scheduler, quiet_report_coro
+from tests.fakes.runner_pipelines import FakeSessionConsumer
+from tests.helpers.boot_actors import inline_registration_scheduler
 from tests.helpers.session import OFFLINE_RELAY, FakeReadiness, session_for_test
 
 
@@ -39,6 +41,7 @@ class _RecordingWatch(SessionWatch):
     def __init__(self, events: list[str]) -> None:
         super().__init__()
         self.events = events
+        self.attached_registration: asyncio.Task[Any] | None = None
 
     def attach(self, *, consumer_task: Any, watchdog_factory: Any) -> None:
         super().attach(consumer_task=consumer_task, watchdog_factory=watchdog_factory)
@@ -46,6 +49,7 @@ class _RecordingWatch(SessionWatch):
 
     def attach_registration(self, registration_task: Any) -> None:
         super().attach_registration(registration_task)
+        self.attached_registration = registration_task
         self.events.append("watch-attach-registration")
 
     async def wait(self) -> SessionEndVerdict:
@@ -55,6 +59,47 @@ class _RecordingWatch(SessionWatch):
     async def teardown_registration(self) -> None:
         self.events.append("teardown-registration")
         await super().teardown_registration()
+
+
+class _RecordingConsumer(FakeSessionConsumer):
+    """The consumer double, recording its start flow into the shared log."""
+
+    def __init__(self, session: Any, executor: Any, events: list[str]) -> None:
+        super().__init__(session, executor)
+        self._events = events
+
+    def attach(self, engine: Any) -> None:
+        super().attach(engine)
+        self._events.append("consumer-attach")
+
+    async def resume(self) -> None:
+        await super().resume()
+        self._events.append("consumer-resume")
+
+    async def run(self) -> dict[str, Any]:
+        self._events.append("consumer-run")
+        return await super().run()
+
+
+class _RecordingConsumerFactory:
+    """The production consumer factory's shape: take the hand-off, hand back the consumer.
+
+    The core consumer attaches the engine's ONE event hand-off at construction, so
+    the factory double does the same and records it — the attach IS the claim that
+    makes production impossible before it.
+    """
+
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+        self.instances: list[_RecordingConsumer] = []
+
+    def __call__(self, session: Any, executor: Any = None) -> _RecordingConsumer:
+        consumer = _RecordingConsumer(session, executor, self.events)
+        actors = session.actors
+        assert actors is not None
+        consumer.attach(actors.engine_registry.engine)
+        self.instances.append(consumer)
+        return consumer
 
 
 class _StubScheduler:
@@ -77,18 +122,6 @@ class _StubScheduler:
         return task
 
 
-class _RecordingConsumer:
-    """A consumer double that records its attach and returns the typed quiet-end
-    report."""
-
-    def __init__(self, events: list[str]) -> None:
-        self._events = events
-
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        self._events.append("consumer")
-        return quiet_report_coro()
-
-
 class _RecordingBuilder:
     """A fake path builder: records its kwargs, completes without suspending."""
 
@@ -106,39 +139,28 @@ def _session(
     *,
     bot: Any = None,
     registry: Any = None,
-    consumer: Any = None,
     builder: Any = None,
     scheduler: Any = None,
     settlement_active: bool = True,
     readiness: Any = None,
     watch: SessionWatch | None = None,
+    consumer_factory: Any = None,
+    consumer: Any = None,
 ) -> Any:
     event_log = events if events is not None else []
+    record_consumer = consumer_factory or _RecordingConsumerFactory(event_log)
     return session_for_test(
         bot=bot if bot is not None else FakeBot(events=event_log),
         engine_registry=registry if registry is not None else FakeEngineRegistry(events=event_log),
-        consumer=consumer if consumer is not None else _RecordingConsumer(event_log),
         path_builder=builder if builder is not None else _RecordingBuilder(event_log),
+        consumer_factory=record_consumer,
+        consumer=consumer if consumer is not None else consume_result_batches,
         scheduler=scheduler if scheduler is not None else inline_registration_scheduler,
         settlement_active=settlement_active,
         readiness=readiness if readiness is not None else FakeReadiness(),
         session_watch=watch,
         relay_posture=OFFLINE_RELAY,
     )
-
-
-async def _arm(session: Any) -> RunRitual:
-    """Drive the startup moves that precede registration, in the shipped order.
-
-    The engine's start flow is the consumer's (facets enable, then the pump
-    arms, then the hosted I/O), so the drain task attaches only after it — a
-    task spawned earlier would iterate a stream production has not opened yet.
-    """
-    ritual = RunRitual(session)
-    await ritual.attach_consumer()
-    await ritual.resume()
-    ritual.attach_watch()
-    return ritual
 
 
 def _hanging_consumer(events: list[str]) -> Any:
@@ -149,28 +171,26 @@ def _hanging_consumer(events: list[str]) -> Any:
     return _c
 
 
-class TestTransitionTable:
-    async def test_legal_transitions_advance_the_state_machine(self) -> None:
-        session = _session()
-        ritual = RunRitual(session)
-        assert ritual._state is _RitualState.ATTACH_CONSUMER
+class TestStartupPlan:
+    """The one driver policy input: the facet set and the registration mode."""
 
-        await ritual.attach_consumer()
-        assert ritual._state is _RitualState.RESUME
-        assert session.consumer is not None, "attach_consumer builds the consumer"
-        await ritual.resume()
-        assert ritual._state is _RitualState.ATTACH_WATCH
-        ritual.attach_watch()
-        assert ritual._state is _RitualState.REGISTRATION
-        assert session.session_watch.consumer_task is not None
-        ritual.registration()
-        assert ritual._state is _RitualState.MAIN_LOOP
-        verdict = await ritual.main_loop()
+    def test_a_settlement_active_boot_hosts_the_settlement_facet(self) -> None:
+        plan = StartupPlan.resolve(_session(settlement_active=True))
 
-        assert verdict is SessionEndVerdict.PumpEnded
-        assert ritual._state is _RitualState.ENDED
+        assert plan.facets == ("settlement",)
+        assert plan.register_paths is True
 
-    async def test_run_drives_every_transition_in_order(self) -> None:
+    def test_a_backrun_only_boot_hosts_the_active_arms_and_registers_nothing(self) -> None:
+        readiness = FakeReadiness(active_backrun_facets=["txpool_backrun"], settlement_active=False)
+
+        plan = StartupPlan.resolve(_session(settlement_active=False, readiness=readiness))
+
+        assert plan.facets == ("txpool_backrun",)
+        assert plan.register_paths is False
+
+
+class TestStartupOrder:
+    async def test_the_engine_moves_land_between_the_hand_off_and_the_drain(self) -> None:
         events: list[str] = []
         watch = _RecordingWatch(events)
         session = _session(events, watch=watch)
@@ -183,86 +203,52 @@ class TestTransitionTable:
         # registration task; the startup ordering around them is what the
         # sequence pins.
         assert events == [
+            "consumer-attach",
             "enable_facets",
+            "consumer-resume",
             "start_hosted_session",
-            "consumer",
             "watch-attach",
             "path-builder",
             "release",
             "watch-attach-registration",
             "main-loop",
+            "consumer-run",
             "teardown-registration",
         ]
 
-    async def test_the_consumer_precedes_the_pump_and_its_task_follows(self) -> None:
-        """The consumer is built before the pump arms; its task attaches after.
+    async def test_the_consumer_holds_the_hand_off_before_the_engine_arms(self) -> None:
+        """The consumer owns the engine's one hand-off, so it exists first.
 
-        The consumer holds the engine's one event hand-off, so it must exist
-        before ``resume`` consumes the claim — and the drain task must not be
-        spawned ahead of the arm, because the stream it iterates is opened by
-        the arm itself.
+        ``resume`` is the claim's one use, and the hosted launch follows it:
+        the drain task attaches only once the pump is armed, because the stream
+        it iterates is opened by the arm itself.
         """
         events: list[str] = []
         watch = _RecordingWatch(events)
         session = _session(events, watch=watch)
-        ritual = RunRitual(session)
 
-        await ritual.attach_consumer()
+        await RunRitual(session).run()
+
         consumer = session.consumer
-        assert consumer is not None, "the consumer exists before the pump arms"
-        assert session.session_watch.consumer_task is None, "nothing is spawned before the arm"
-        assert session.actors is not None
-        assert session.actors.engine_registry.engine.resumed is False
+        assert isinstance(consumer, _RecordingConsumer)
+        assert consumer.calls == ["attach", "resume", "run"], "the start flow is the core's"
+        assert events.index("consumer-attach") < events.index("enable_facets")
+        assert events.index("consumer-resume") < events.index("start_hosted_session")
+        assert events.index("start_hosted_session") < events.index("watch-attach")
+        assert consumer.attached_to is session.actors.engine_registry.engine
 
-        await ritual.resume()
-        assert consumer.calls == ["resume"], "the arm is the claim's one use"
-        assert session.actors.engine_registry.engine.resumed is True
+    async def test_a_second_run_is_refused_by_the_core_phase_gate(self) -> None:
+        """Startup is over once the run phase is Running: the core table refuses.
 
-        ritual.attach_watch()
-        assert session.session_watch.consumer_task is not None, "the watch owns the spawned task"
-        assert events.index("consumer") < events.index("watch-attach")
+        The refusal is the Rust host's ``SessionPhase`` verdict (translated by
+        ``PhaseError``), never a startup-machine state of the driver's own.
+        """
+        session = _session()
 
+        await session.run()
 
-class TestRefusals:
-    async def test_transitions_refused_before_the_ritual_started(self) -> None:
-        # The RITUAL's transition names (`resume` is the move that arms the
-        # engine through the consumer's claim).
-        for name in ("attach_watch", "registration"):
-            ritual = RunRitual(_session())
-            with pytest.raises(RunRitualError, match="refused"):
-                getattr(ritual, name)()
-        ritual = RunRitual(_session())
-        with pytest.raises(RunRitualError, match="refused"):
-            await ritual.resume()
-        ritual = RunRitual(_session())
-        with pytest.raises(RunRitualError, match="refused"):
-            await ritual.main_loop()
-
-    async def test_transitions_refused_mid_sequence(self) -> None:
-        ritual = RunRitual(_session())
-        await ritual.attach_consumer()
-        with pytest.raises(RunRitualError, match="refused"):
-            await ritual.attach_consumer()  # no re-entry
-        with pytest.raises(RunRitualError, match="refused"):
-            ritual.registration()
-        with pytest.raises(RunRitualError, match="refused"):
-            await ritual.main_loop()
-
-    async def test_an_ended_ritual_refuses_every_move(self) -> None:
-        ritual = RunRitual(_session())
-        await ritual.run()
-        for name in ("attach_watch", "registration"):
-            with pytest.raises(RunRitualError, match="refused"):
-                getattr(ritual, name)()
-        with pytest.raises(RunRitualError, match="refused"):
-            await ritual.resume()
-        with pytest.raises(RunRitualError, match="refused"):
-            await ritual.attach_consumer()
-        with pytest.raises(RunRitualError, match="refused"):
-            await ritual.main_loop()
-
-    def test_run_ritual_error_is_a_runtime_error(self) -> None:
-        assert issubclass(RunRitualError, RuntimeError)
+        with pytest.raises(PhaseError, match="run\\(\\) requires phase 'started'"):
+            await session.run()
 
 
 class TestSchedulerAsData:
@@ -274,28 +260,28 @@ class TestSchedulerAsData:
         events: list[str] = []
         watch = _RecordingWatch(events)
         session = _session(events, scheduler=scheduler, watch=watch)
-        ritual = await _arm(session)
 
-        ritual.registration()
+        await RunRitual(session).run()
 
         assert len(scheduler.scheduled) == 1
-        assert session.session_watch.registration_task is scheduler.tasks[0]
+        assert watch.attached_registration is scheduler.tasks[0]
 
     async def test_production_scheduler_names_the_registration_task(self) -> None:
         """The production default scheduler cannot carry a task name through
         the seam, so the ritual restores the observable name the registration
         background task carries."""
-        session = _session(scheduler=asyncio.create_task)
-        ritual = await _arm(session)
+        events: list[str] = []
+        watch = _RecordingWatch(events)
+        session = _session(events, scheduler=asyncio.create_task, watch=watch)
 
-        ritual.registration()
+        await RunRitual(session).run()
 
-        task = session.session_watch.registration_task
+        task = watch.attached_registration
         assert isinstance(task, asyncio.Task)
         assert task.get_name() == "registration-background"
         await task  # the fake builder completes without suspending: reap it
 
-    async def test_skipped_registration_schedules_nothing_and_never_trims(self) -> None:
+    async def test_a_backrun_only_boot_schedules_nothing_and_never_trims(self) -> None:
         scheduler = _StubScheduler()
         events: list[str] = []
         watch = _RecordingWatch(events)
@@ -307,12 +293,11 @@ class TestSchedulerAsData:
             settlement_active=False,
             watch=watch,
         )
-        ritual = await _arm(session)
 
-        ritual.registration()
+        await RunRitual(session).run()
 
         assert scheduler.scheduled == []
-        assert session.session_watch.registration_task is None
+        assert watch.attached_registration is None
         assert session.registration_context is None
         assert "watch-attach-registration" not in events
         assert bot.released is False
@@ -320,14 +305,14 @@ class TestSchedulerAsData:
 
 class TestRegistrationHandoff:
     async def test_registration_hands_the_session_data_to_the_builder(self) -> None:
-        builder = _RecordingBuilder([])
-        session = _session(builder=builder)
+        events: list[str] = []
+        builder = _RecordingBuilder(events)
+        session = _session(events, builder=builder)
         assert session.actors is not None
         bot = session.actors.bot
         engine_registry = session.actors.engine_registry
-        ritual = await _arm(session)
 
-        ritual.registration()
+        await RunRitual(session).run()
 
         assert session.actors is not None
         # The hand-off ran inline (the deterministic scheduler), so read the
@@ -341,9 +326,8 @@ class TestRegistrationHandoff:
     async def test_trim_runs_inside_the_registration_handoff(self) -> None:
         bot = FakeBot()
         session = _session(bot=bot)
-        ritual = await _arm(session)
 
-        ritual.registration()
+        await RunRitual(session).run()
 
         assert bot.released is True
         assert session.actors is not None
@@ -352,13 +336,17 @@ class TestRegistrationHandoff:
     async def test_backrun_only_boot_enables_the_active_hosted_arms(self) -> None:
         readiness = FakeReadiness(active_backrun_facets=["txpool_backrun"], settlement_active=False)
         session = _session(settlement_active=False, readiness=readiness)
+
         await RunRitual(session).run()
+
         assert session.actors is not None
         assert session.actors.engine_registry.engine.resume_facets == ["txpool_backrun"]
 
     async def test_settlement_active_boot_hosts_no_backrun_lane(self) -> None:
         session = _session(settlement_active=True)
+
         await RunRitual(session).run()
+
         assert session.actors is not None
         # The settlement facet is the only enabled facet under that disposition:
         # its driver loop is the pump session's lifetime, so the host boots and
@@ -388,16 +376,15 @@ class TestRegistrationHandoff:
 
         bot = FakeBot(py_bot=py_bot)
         session = _session(bot=bot)
-        ritual = RunRitual(session)
         task = asyncio.create_task(
-            ritual._run_registration_background(
+            RunRitual(session)._run_registration_background(
                 path_builder=hanging_builder,
                 registration_context=None,
                 retry_policy=None,
             )
         )
         # Deadlock guard only — not an ordering assertion: the hanging builder
-        # sets `started` before parking, so the edge is the gate. The budget only
+        # sets ``started`` before parking, so the edge is the gate. The budget only
         # turns "registration never started" into a named failure.
         await asyncio.wait_for(started.wait(), timeout=DEADLOCK_GUARD_S)
         task.cancel()
@@ -417,8 +404,10 @@ class TestRegistrationHandoff:
         def raising_builder(**kwargs: Any) -> None:
             raise boom
 
+        events: list[str] = []
         session = _session(
-            consumer=_hanging_consumer([]),
+            events,
+            consumer=_hanging_consumer(events),
             builder=raising_builder,
             scheduler=inline_registration_scheduler,
             watch=SessionWatch(),

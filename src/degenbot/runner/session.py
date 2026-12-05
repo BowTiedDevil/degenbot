@@ -14,9 +14,11 @@ read through ``degenbot._ffi.session_phase_next``; :class:`SessionPhase`
 translates that verdict and never authors the transition matrix, and
 :class:`PhaseError` is its Python refusal surface.
 
-The startup ordering itself is the run ritual (:mod:`~degenbot.runner._run_ritual`),
-which takes a session — not a runner — and drives consumer-attach → watch-attach
-→ ``resume()`` → registration → main loop over it.
+The startup policy is the run ritual (:mod:`~degenbot.runner._run_ritual`),
+which takes a session — not a runner — and drives consumer-attach → ``resume()``
+→ watch-attach → registration → main loop over it; the engine ordering inside
+those moves is the Rust driver's (the consumer's claim and the pump-session
+table), not the ritual's.
 
 :class:`~degenbot.runner.bot_runner.BotRunner` is the operator shell over one
 session: ``start / run / enqueue_path / trigger_discovery / shutdown``.
@@ -567,9 +569,10 @@ class Session:
 
         Requires the ``Started`` phase — the session phase machine
         (:class:`PhaseError`, delegating to the Rust host's ``SessionPhase``
-        table) owns the lifecycle gate. The startup ordering itself is the run
-        ritual's (:mod:`~degenbot.runner._run_ritual`): this method is the thin
-        phase-gated drive over that machine.
+        table) owns the lifecycle gate. The startup policy is the run ritual's
+        (:mod:`~degenbot.runner._run_ritual`): this method is the thin phase-gated
+        drive over it, and the engine ordering inside that policy is the Rust
+        driver's.
 
         Returns:
             The session's end verdict (the session watch's ranking over how the

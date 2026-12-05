@@ -18,6 +18,20 @@ The crate sources remain the last word on what the code does today.
 > **As-built amendment (2026-11-02), teardown.** D5's terminal `stopped: AtomicBool` latch is retired (ADR-087): `Stop` is a total event and `Stopped` an absorbing pose, so the machine answers "has teardown begun?" itself. `EngineDriver::is_stopped()` derives from the projection's `Stopping`/`Stopped` poses, and `stop()` publishes `Stop` (then `StopCompleted` when teardown had something to join).
 >
 > **As-built amendment (2026-11-02), `Abandoned` is terminal.** Operator decision: a cancelled or backfill-failed resume ends the session. `(Abandoned, SubscribeRequested)` therefore **declines** — `PumpDecline::SubscribeAfterAbandonment` — and the re-subscribe recovery edge the D2 bullets below name is retired. `Abandoned`'s one exit is `stop`, and recovery is a **new session**. The reason is the backfill buffer: it stages events without dedup, so a re-subscribe after a partially staged attempt would double-apply liquidity events at registration, while a session restart re-derives cleanly from the verified snapshot. `subscribe` is legal only from `Detached`, and `PhaseError::required` now reports `Some(Detached)` for it (`None` is reserved for `stop`, which admits every pose).
+>
+> **As-built amendment (2026-12-04), the Python ritual keeps no table.** ADR-093
+> replaced D2's `start`/`subscribe`/`resume` ordering with `claim_consumer` ->
+> `connect` -> `run(claim)`, and with it the last reason for a second startup
+> FSM. `runner/_run_ritual.py` no longer carries a transition table: its
+> `RunRitual.run()` drives the driver POLICY one boot selects (`StartupPlan` —
+> the facet set to enable and whether registration runs at all) around engine
+> moves whose order and legality are the core's. `EngineDriver::claim_consumer`
+> mints the one stream and its claim, `EngineDriver::run(claim)` consumes it
+> from `Subscribed` alone (the pump-session table), and `EngineSession::start`
+> orders the hosted launches. The Python-side `RunRitualError`, its
+> `_RitualState` enum, and their out-of-order refusals are deleted outright
+> (ADR-087): a startup refusal is the core's typed value, never a second
+> machine's verdict.
 
 ## Context
 
