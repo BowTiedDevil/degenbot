@@ -5,12 +5,12 @@ use super::{
 };
 
 impl BlockPump {
-    /// Subscribe phase: open WS connections and observe until first complete block.
+    /// Open the WS subscriptions and observe until the first complete block.
     ///
-    /// Returns a `SubscribeState` containing the first observed block number
-    /// and the live WS stream. Python should:
-    /// 1. Run backfill up to `subscribe_state.first_block`
-    /// 2. Call `resume(subscribe_state)` to begin normal processing
+    /// Answers the [`SubscribeState`](super::SubscribeState) boundary token — the
+    /// first observed block W and the live stream — which is the argument
+    /// [`start_from_snapshot`](Self::start_from_snapshot) consumes, so no caller
+    /// can begin processing without a subscribe boundary.
     ///
     /// `head_source` is the session hub's ONE head source when the driver's hub
     /// named this pump its owner; the pump then publishes every accepted header
@@ -85,8 +85,8 @@ impl BlockPump {
         ))
     }
 
-    /// Resume the pump from a subscribe state — auto-backfilling the
-    /// snapshot→WS gap before the live loop begins.
+    /// Start the pump from the subscribe boundary — the snapshot→WS gap closes
+    /// first, then the live loop begins.
     ///
     /// When the core `BotState` carries a snapshot seed `S` (set by
     /// `Bot::load_snapshot_from_db` or `load_*_from_py`) strictly less than
@@ -118,7 +118,7 @@ impl BlockPump {
     /// landing, which is terminal: the caller stops the session and starts a
     /// new one rather than re-subscribing.
     #[cfg_attr(not(test), expect(dead_code))]
-    pub async fn resume_from_subscribe(
+    pub async fn start_from_snapshot(
         &mut self,
         subscribe_state: SubscribeState,
     ) -> Result<(), String> {
@@ -152,7 +152,7 @@ impl BlockPump {
     /// and immediately trips the WS-completeness abort (observed live:
     /// `eth_getLogs=44 logs, WS delivered=0` at block 25800995). Both
     /// consumers of the synchronous backfill — the core
-    /// [`resume_from_subscribe`](Self::resume_from_subscribe) AND the pyo3
+    /// [`start_from_snapshot`](Self::start_from_snapshot) AND the pyo3
     /// `PumpState::resume` (which must `block_on` the backfill before
     /// returning so Python's `build_paths` cannot race the per-pool buffer —
     /// MUST go through this helper so the drain discipline has a
@@ -209,7 +209,7 @@ impl BlockPump {
     /// Rationale/member-fn boundary: isolating the `&self`-borrowing backfill
     /// future inside this method lets its borrow end on return, so the caller
     /// can then re-borrow `&mut self` for the live loop (see caller). See
-    /// [`resume_from_subscribe`](Self::resume_from_subscribe) for the
+    /// [`start_from_snapshot`](Self::start_from_snapshot) for the
     /// broadcast-overflow root cause this drains around.
     async fn drain_stream_during_backfill(
         &self,
@@ -240,11 +240,11 @@ impl BlockPump {
     /// into the
     /// core `BotState`'s per-pool backfill buffer (no solve, no `on_send`).
     ///
-    /// This is the SYNCHRONOUSLY-awaitable half of `resume_from_subscribe` —
+    /// This is the SYNCHRONOUSLY-awaitable half of `start_from_snapshot` —
     /// `PumpState::resume` `block_on`s it BEFORE spawning the live loop so
     /// Python's `build_paths` (which drains the per-pool backfill buffer via
     /// `apply_backfill_buffer_v3`) cannot race the backfill. Running the
-    /// backfill inside the spawned `resume_from_subscribe` task lets `resume`
+    /// backfill inside the spawned `start_from_snapshot` task lets `resume`
     /// return immediately, so an active pool's burn is not yet buffered when
     /// `build_paths` drains → `VerificationMismatchError` at post-drain
     /// verify.

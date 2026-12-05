@@ -111,6 +111,18 @@ pub trait VerifyRpc {
     ) -> Result<(), RefusalKind>;
 }
 
+/// The two phase bodies one verification drives, named so a call site cannot
+/// transpose them.
+///
+/// Field names are the only thing distinguishing the phases at construction:
+/// both bodies have the same `FnOnce(&R, u64)` shape.
+pub struct VerificationPhases<Snapshot, Backfill> {
+    /// The pre-buffer phase: verify the snapshot block's raw tick data.
+    pub snapshot: Snapshot,
+    /// The post-buffer phase: verify the backfill block's pool state.
+    pub backfill: Backfill,
+}
+
 /// Run the two-phase concentrated liquidity verification (snapshot block + backfill block) if
 /// configured, in order.
 ///
@@ -124,10 +136,12 @@ pub trait VerifyRpc {
 /// closures that shrink to delegate to the trait — so the orchestrator stays
 /// family-agnostic (one fn serves both the V3 and V4 register paths).
 ///
-/// **Order is load-bearing**: the snapshot phase must run before the backfill
-/// phase (a snapshot mismatch short-circuits before touching the post-buffer
-/// state). Preserves the legacy `RuntimeError`-on-mismatch contract: a
-/// mismatch refusal from either phase propagates immediately.
+/// The two phase bodies arrive as [`VerificationPhases`], so which one is the
+/// snapshot and which the backfill is a field name rather than an argument
+/// position; this body owns the order they run in. A snapshot mismatch
+/// short-circuits before the post-buffer state is touched. Preserves the legacy
+/// `RuntimeError`-on-mismatch contract: a mismatch refusal from either phase
+/// propagates immediately.
 ///
 /// # Errors
 ///
@@ -137,17 +151,16 @@ pub trait VerifyRpc {
 /// [`RefusalKind::VerifyNotConfigured`] when verification is opted into but
 /// never configured.
 #[cfg_attr(not(test), expect(dead_code))]
-pub fn run_concentrated_liquidity_verification<R, F1, F2>(
+pub fn run_concentrated_liquidity_verification<R, Snapshot, Backfill>(
     rpc: &R,
     snapshot_block: Option<u64>,
     backfill_block: Option<u64>,
-    verify_snapshot: F1,
-    verify_backfill: F2,
+    phases: VerificationPhases<Snapshot, Backfill>,
 ) -> Result<(), RefusalKind>
 where
     R: VerifyRpc,
-    F1: FnOnce(&R, u64) -> Result<(), RefusalKind>,
-    F2: FnOnce(&R, u64) -> Result<(), RefusalKind>,
+    Snapshot: FnOnce(&R, u64) -> Result<(), RefusalKind>,
+    Backfill: FnOnce(&R, u64) -> Result<(), RefusalKind>,
 {
     if !rpc.enabled() {
         return Err(RefusalKind::verify_not_configured(
@@ -159,10 +172,10 @@ where
         ));
     }
     if let Some(block) = snapshot_block {
-        verify_snapshot(rpc, block)?;
+        (phases.snapshot)(rpc, block)?;
     }
     if let Some(block) = backfill_block {
-        verify_backfill(rpc, block)?;
+        (phases.backfill)(rpc, block)?;
     }
     Ok(())
 }
@@ -295,7 +308,15 @@ mod tests {
         let back = |_: &FakeVerifyRpc, b: u64| {
             panic!("backfill phase must not run when not configured (block {b})")
         };
-        let res = run_concentrated_liquidity_verification(&rpc, Some(10), Some(20), snap, back);
+        let res = run_concentrated_liquidity_verification(
+            &rpc,
+            Some(10),
+            Some(20),
+            VerificationPhases {
+                snapshot: snap,
+                backfill: back,
+            },
+        );
         assert!(
             matches!(res, Err(RefusalKind::VerifyNotConfigured { .. })),
             "opted-in-but-no-url must raise NotConfigured, not return Ok"
@@ -332,7 +353,15 @@ mod tests {
             Ok(())
         };
 
-        let res = run_concentrated_liquidity_verification(&rpc, Some(10), Some(20), snap, back);
+        let res = run_concentrated_liquidity_verification(
+            &rpc,
+            Some(10),
+            Some(20),
+            VerificationPhases {
+                snapshot: snap,
+                backfill: back,
+            },
+        );
         assert!(res.is_ok());
         assert_eq!(
             order.load(Ordering::SeqCst),
@@ -357,7 +386,15 @@ mod tests {
             panic!("backfill must not run after a snapshot mismatch (block {b})")
         };
 
-        let res = run_concentrated_liquidity_verification(&rpc, Some(10), Some(20), snap, back);
+        let res = run_concentrated_liquidity_verification(
+            &rpc,
+            Some(10),
+            Some(20),
+            VerificationPhases {
+                snapshot: snap,
+                backfill: back,
+            },
+        );
         let Err(RefusalKind::VerifyFailed { origin, detail, .. }) = res else {
             panic!("a snapshot mismatch propagates: {res:?}");
         };
@@ -379,7 +416,15 @@ mod tests {
             |r: &FakeVerifyRpc, b: u64| r.verify_v3_snapshot(Address::ZERO, &HashMap::new(), b);
         let back = |r: &FakeVerifyRpc, b: u64| r.verify_v3_backfill(&HashMap::new(), b);
 
-        let res = run_concentrated_liquidity_verification(&rpc, Some(10), Some(20), snap, back);
+        let res = run_concentrated_liquidity_verification(
+            &rpc,
+            Some(10),
+            Some(20),
+            VerificationPhases {
+                snapshot: snap,
+                backfill: back,
+            },
+        );
         let Err(RefusalKind::VerifyFailed { origin, detail, .. }) = res else {
             panic!("a backfill mismatch propagates: {res:?}");
         };
@@ -406,7 +451,15 @@ mod tests {
             panic!("backfill must not run after provider failure (block {b})")
         };
 
-        let res = run_concentrated_liquidity_verification(&rpc, Some(10), Some(20), snap, back);
+        let res = run_concentrated_liquidity_verification(
+            &rpc,
+            Some(10),
+            Some(20),
+            VerificationPhases {
+                snapshot: snap,
+                backfill: back,
+            },
+        );
         assert!(matches!(
             res,
             Err(RefusalKind::VerifyFailed {
@@ -438,7 +491,15 @@ mod tests {
             panic!("backfill must not run after a snapshot RPC failure (block {b})")
         };
 
-        let res = run_concentrated_liquidity_verification(&rpc, Some(10), Some(20), snap, back);
+        let res = run_concentrated_liquidity_verification(
+            &rpc,
+            Some(10),
+            Some(20),
+            VerificationPhases {
+                snapshot: snap,
+                backfill: back,
+            },
+        );
         let Err(RefusalKind::VerifyFailed { origin, detail, .. }) = res else {
             panic!("a per-call RPC transport failure propagates: {res:?}");
         };
@@ -469,7 +530,15 @@ mod tests {
             |r: &FakeVerifyRpc, b: u64| r.verify_v3_snapshot(Address::ZERO, &HashMap::new(), b);
         let back = |r: &FakeVerifyRpc, b: u64| r.verify_v3_backfill(&HashMap::new(), b);
 
-        let res = run_concentrated_liquidity_verification(&rpc, Some(10), Some(20), snap, back);
+        let res = run_concentrated_liquidity_verification(
+            &rpc,
+            Some(10),
+            Some(20),
+            VerificationPhases {
+                snapshot: snap,
+                backfill: back,
+            },
+        );
         let Err(RefusalKind::VerifyFailed { origin, detail, .. }) = res else {
             panic!("a backfill RPC transport failure propagates: {res:?}");
         };
@@ -489,7 +558,15 @@ mod tests {
         };
         let back = |r: &FakeVerifyRpc, b: u64| r.verify_v3_backfill(&HashMap::new(), b);
 
-        let res = run_concentrated_liquidity_verification(&rpc, None, Some(20), snap, back);
+        let res = run_concentrated_liquidity_verification(
+            &rpc,
+            None,
+            Some(20),
+            VerificationPhases {
+                snapshot: snap,
+                backfill: back,
+            },
+        );
         assert!(res.is_ok());
         assert!(rpc.snapshot_calls.lock().is_empty());
         assert_eq!(*rpc.backfill_calls.lock(), vec![20]);
@@ -513,7 +590,15 @@ mod tests {
             panic!("backfill must not run after a NotConfigured (block {b})")
         };
 
-        let res = run_concentrated_liquidity_verification(&rpc, Some(10), Some(20), snap, back);
+        let res = run_concentrated_liquidity_verification(
+            &rpc,
+            Some(10),
+            Some(20),
+            VerificationPhases {
+                snapshot: snap,
+                backfill: back,
+            },
+        );
         let Err(RefusalKind::VerifyNotConfigured { detail, .. }) = res else {
             panic!("NotConfigured from a phase must propagate: {res:?}");
         };

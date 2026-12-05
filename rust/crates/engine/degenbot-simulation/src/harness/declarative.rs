@@ -428,6 +428,31 @@ fn capital_opts(posture: ProbeCapital, opts: EncodeOptions) -> EncodeOptions {
     }
 }
 
+/// The intake a posture drives with: the two capital axes moved onto the
+/// posture's mode, every non-capital axis the caller declared left alone.
+///
+/// The touched expiry + the request travel together because the same
+/// `EncodeRequest` the requirements are read from is the one the payload is
+/// encoded through.
+fn capital_adjusted_request(
+    path: &PathInfo,
+    optimal_input: u128,
+    hop_outputs: &[u128],
+    consumed_inputs: &[u128],
+    capital: &FixtureCapital,
+    opts: EncodeOptions,
+) -> (EncodeRequest, EncodeOptions) {
+    let capital_opts = capital_opts(capital.posture(), opts);
+    let request = EncodeRequest::new(
+        path.clone(),
+        optimal_input,
+        hop_outputs.to_vec(),
+        consumed_inputs.to_vec(),
+        capital_opts,
+    );
+    (request, capital_opts)
+}
+
 /// Forward-traverse `hops` into the per-hop outputs plus the full-consumption
 /// `consumed_inputs` (`[optimal_input, hop_outputs[0], …]`).
 fn chain_amounts(hops: &[Hop], optimal_input: u128) -> (Vec<u128>, Vec<u128>) {
@@ -654,70 +679,20 @@ impl Harness {
                 .collect(),
         );
 
-        // 1. The capital-adjusted intake: the posture moves the two capital
-        //    axes and leaves every non-capital axis the caller declared alone.
-        let capital_opts = capital_opts(capital.posture(), opts);
-        let request = EncodeRequest::new(
-            path.clone(),
+        let (request, capital_opts) = capital_adjusted_request(
+            &path,
             optimal_input,
-            hop_outputs.to_vec(),
-            consumed_inputs.to_vec(),
-            capital_opts,
+            hop_outputs,
+            consumed_inputs,
+            capital,
+            opts,
         );
-
-        // 2. The entry capital a self-funded posture installs. A raw payload has
-        //    no Plan behind it, so its requirements must be declared — the
-        //    fixture never guesses an amount from bytes or hop count.
-        let requirements: Vec<CapitalRequirement> = match capital.requirements() {
-            RequirementSource::Declared(declared) => declared.clone(),
-            RequirementSource::Plan => match capital.posture() {
-                ProbeCapital::SelfFund if matches!(execution, Execution::Raw { .. }) => {
-                    return Err(ChainError::Setup(
-                        "a raw payload's SelfFund requirements must be declared \
-                         (FixtureCapital::self_fund_declared): its bytes carry no Plan \
-                         to read an amount from"
-                            .to_string(),
-                    ));
-                }
-                ProbeCapital::SelfFund => {
-                    encode_cmd_stream_capital(&self.encode_context(), &request)
-                }
-                ProbeCapital::Production | ProbeCapital::ZeroBalance => Vec::new(),
-            },
-        };
-
-        // 3. The ONE path-aware plan for this posture.
+        let requirements = self.entry_capital_requirements(capital, execution, &request)?;
         let plan = self.compose_plan(capital.posture(), &requirements, &path)?;
         let holder = plan.holder().unwrap_or(self.executor);
-
-        // 4. The assets the run snapshots: the path's touched set plus any
-        //    requirement-only asset the plan names.
-        let mut assets = self.touched_assets(&path)?;
-        for asset in plan.assets() {
-            if !assets.contains(&asset) {
-                assets.push(asset);
-            }
-        }
-
-        // 5. The payload, resolved BEFORE any state change: a typed capital
-        //    refusal leaves the fixture exactly as its setup left it.
-        let (payload, config) = match execution {
-            Execution::Encoded => (
-                self.encode_request(&request)?,
-                super::production_config(capital_opts).map_err(ChainError::Setup)?,
-            ),
-            Execution::Raw { payload, config } => (payload.to_vec(), config),
-        };
-
-        // 6. Operational fixture setup (approvals, not capital), then the plan —
-        //    authoritative last — then the run.
-        for hop in hops {
-            if let HopPool::V2(pool) = &hop.pool {
-                self.executor_approve_pair(*pool)
-                    .map_err(ChainError::Setup)?;
-            }
-        }
-        self.apply_capital_plan(&plan)?;
+        let assets = self.snapshot_assets(&path, &plan)?;
+        let (payload, config) = self.resolve_payload(execution, &request, capital_opts)?;
+        self.apply_fixture_setup(hops, &plan)?;
 
         let initial_capital = self.capital_snapshot(holder, &assets)?;
         let weth_before = self
@@ -753,6 +728,89 @@ impl Harness {
             initial_capital,
             final_capital,
         })
+    }
+
+    /// The entry capital a self-funded posture installs, as one requirement set.
+    ///
+    /// A raw payload has no Plan behind it, so its requirements must be declared —
+    /// the fixture never guesses an amount from bytes or hop count, and a
+    /// SelfFund raw payload without a declaration is a setup error.
+    fn entry_capital_requirements(
+        &self,
+        capital: &FixtureCapital,
+        execution: Execution<'_>,
+        request: &EncodeRequest,
+    ) -> Result<Vec<CapitalRequirement>, ChainError> {
+        match capital.requirements() {
+            RequirementSource::Declared(declared) => Ok(declared.clone()),
+            RequirementSource::Plan => match capital.posture() {
+                ProbeCapital::SelfFund if matches!(execution, Execution::Raw { .. }) => {
+                    Err(ChainError::Setup(
+                        "a raw payload's SelfFund requirements must be declared \
+                         (FixtureCapital::self_fund_declared): its bytes carry no Plan \
+                         to read an amount from"
+                            .to_string(),
+                    ))
+                }
+                ProbeCapital::SelfFund => {
+                    Ok(encode_cmd_stream_capital(&self.encode_context(), request))
+                }
+                ProbeCapital::Production | ProbeCapital::ZeroBalance => Ok(Vec::new()),
+            },
+        }
+    }
+
+    /// The assets the run snapshots: the path's touched set plus any
+    /// requirement-only asset the plan names.
+    fn snapshot_assets(
+        &self,
+        path: &PathInfo,
+        plan: &CapitalOverridePlan,
+    ) -> Result<Vec<CapitalAsset>, ChainError> {
+        let mut assets = self.touched_assets(path)?;
+        for asset in plan.assets() {
+            if !assets.contains(&asset) {
+                assets.push(asset);
+            }
+        }
+        Ok(assets)
+    }
+
+    /// The payload this drive executes, resolved BEFORE any state change.
+    ///
+    /// A typed capital refusal therefore leaves the fixture exactly as its setup
+    /// left it.
+    fn resolve_payload(
+        &self,
+        execution: Execution<'_>,
+        request: &EncodeRequest,
+        capital_opts: EncodeOptions,
+    ) -> Result<(Vec<u8>, U256), ChainError> {
+        match execution {
+            Execution::Encoded => Ok((
+                self.encode_request(request)?,
+                super::production_config(capital_opts).map_err(ChainError::Setup)?,
+            )),
+            Execution::Raw { payload, config } => Ok((payload.to_vec(), config)),
+        }
+    }
+
+    /// Operational fixture setup (approvals — never capital), then the plan.
+    ///
+    /// The plan is authoritative last: an approval cannot be read as a capital
+    /// posture, and the run starts only under the composed plan.
+    fn apply_fixture_setup(
+        &mut self,
+        hops: &[Hop],
+        plan: &CapitalOverridePlan,
+    ) -> Result<(), ChainError> {
+        for hop in hops {
+            if let HopPool::V2(pool) = &hop.pool {
+                self.executor_approve_pair(*pool)
+                    .map_err(ChainError::Setup)?;
+            }
+        }
+        self.apply_capital_plan(plan)
     }
 
     /// Declaratively drive an ordered hop chain: derive amounts, build the

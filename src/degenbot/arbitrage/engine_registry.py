@@ -146,7 +146,7 @@ class EngineRegistry:
         ``BotState``; the per-pool two-step verify (step-1) reads the stashed
         ``_verify_snapshot_block`` (set below from the same source), and the
         snapshot→WS backfill runs automatically inside ``resume()``
-        (``BlockPump::resume_from_subscribe``) using the pump's own HTTP provider.
+        (``BlockPump::start_from_snapshot``) using the pump's own HTTP provider.
 
         There is no injected-snapshot kwargs seam: a bot is born with the DB
         snapshot (core ``SnapshotStore``, ``config.database.path``) or

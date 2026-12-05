@@ -1461,7 +1461,7 @@ impl ConcentratedLiquidityOrchestration {
     /// - Tests: inject `S` directly to drive the `S≥W` / `S=0` no-op branches
     ///   of `BlockPump::backfill_from_snapshot` without a DB.
     ///
-    /// `None` clears the seed (cold-start resume — `BlockPump::resume_from_subscribe`
+    /// `None` clears the seed (cold-start resume — `BlockPump::start_from_snapshot`
     /// skips the auto-backfill).
     pub fn set_snapshot_seed_block(&mut self, s: Option<u64>) {
         self.snapshot_seed_block = s;
@@ -2204,7 +2204,7 @@ impl ConcentratedLiquidityOrchestration {
     /// across the loaded snapshots. `None` when no snapshot was loaded (the
     /// cold-start path pumps directly from `first_observed_block`). Set by
     /// `Bot::load_snapshot_from_db` / `load_snapshot_from_py`; consumed by the
-    /// auto-backfill (`resume_from_subscribe`) that closes `S+1..W-1`.
+    /// auto-backfill (`start_from_snapshot`) that closes `S+1..W-1`.
     #[must_use]
     pub const fn snapshot_seed_block(&self) -> Option<u64> {
         self.snapshot_seed_block

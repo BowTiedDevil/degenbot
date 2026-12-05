@@ -118,6 +118,9 @@ use degenbot_simulation::sim::ReadAnchor;
 /// The capital posture a deployment carries — read here to skip composing a path
 /// list for a `Production` fan-out, whose plan writes nothing.
 use degenbot_simulation::ProbeCapital;
+/// The override plan the capital phase answers: the deployment's owner, code,
+/// settlement, and the capital write its posture resolves.
+use degenbot_simulation::SimulationOverrideParams;
 
 // The pre-simulation leaf helpers live in the crate-internal `admission` module
 // but keep their published `degenbot_arbitrage::dispatch::*` paths (and, through
@@ -224,9 +227,9 @@ fn v2_calc_trace_body<S: V2ReservesReader>(session: &mut S, sim_path: &SimulateP
 pub const MIN_PROFIT_NET: u128 = 1;
 
 /// The gas-profitability predicate — the dispatch-floor half of the submit
-/// decision, and the one home for it: the FFI batch fan-out (step 8 below) and
-/// the inline-payload join both route through it. Keeping the comparison here
-/// keeps it out of either adapter.
+/// decision, and the one home for it: the FFI batch fan-out and the
+/// inline-payload join both route through it. Keeping the comparison here keeps
+/// it out of either adapter.
 ///
 /// The floor alone does not make a result submittable: the deployment's own
 /// assessment verdict must have passed too ([`SimResult::is_submittable`]).
@@ -327,32 +330,19 @@ impl DispatchOutcome {
 /// pre-admitted entry ([`crate::dispatch_admitted_across_deployments`]) instead,
 /// whose leaf finalizes them and reaches this same simulation body.
 ///
-/// Pipeline:
-/// 1. **Admission** — `admission::admit` runs the whole
-///    pre-simulation policy in one pass: the stamping suppression read (the
-///    retry-interval logic is owned by [`PathSuppression`]), pool divergence,
-///    fee-on-transfer, the thin-margin floor, and candidate staleness, then the
-///    optional order-index reorder and the cap. Its typed outcome carries the
-///    per-stage drop counters this outcome mirrors.
-/// 2. **Fan-out** — the in-process evm2 path: build ONE per-block
-///    `Evm2BlockSimHandle` + simulate each candidate SERIALLY on the shared
-///    `&mut evm` (Tier 1). `bot_state` is `Option` so that
-///    empty / pre-filtered-to-empty input (which short-circuits after
-///    admission) need not construct an engine; the `None` arm is the
-///    unreachable anti-pattern guard for non-empty input without a `BotState`
-///    (ADR-019 D1 makes the in-process evm2 path the sole executor).
-/// 3. **Gather** — collect the stream; a failed candidate is counted and
-///    skipped, never propagated: one broken path must not sink a batch.
-/// 4. **Feedback — pool divergence** — for each `SolverCalc`
-///    failure, record divergence for the diverging hop's pool key (derived
-///    from `path_info.hops[i]`); the NEXT block's admission drops paths
-///    through it pre-sim.
-/// 5. **Categorize** — gas-profitable (the deployment's assessment passed and
-///    `net ≥ MIN_PROFIT_NET`) / gas-unprofitable (returned, gross > 0, but
-///    below the floor or declined by the deployment's verdict) / exception.
-///    Sort both categories by net profit descending.
-/// 6. **Record suppression outcomes** — `record_success(pid)` for paths that
-///    returned a result, `record_failure(pid)` for paths that didn't.
+/// Pipeline: [`admission::admit`] runs the whole pre-simulation policy in one
+/// pass — the stamping suppression read (the retry-interval logic is owned by
+/// [`PathSuppression`]), pool divergence, fee-on-transfer, the thin-margin
+/// floor, and candidate staleness, then the optional order-index reorder and
+/// the cap; its typed outcome carries the per-stage drop counters this outcome
+/// mirrors. The survivors go to `simulate_leaf`, which owns every phase after
+/// admission. A failed candidate is counted and skipped, never propagated: one
+/// broken path must not sink a batch.
+///
+/// `bot_state` is `Option` so that empty / pre-filtered-to-empty input (which
+/// short-circuits after admission) need not construct an engine; the `None`
+/// arm is the unreachable anti-pattern guard for non-empty input without a
+/// [`BotState`] (ADR-019 D1 makes the in-process evm2 path the sole executor).
 ///
 /// `ctx` is the shared [`SimulateContext`] (provider, addresses, warmup,
 /// block context — see [`simulate_path_on_evm`]). `path_suppression` is
@@ -404,7 +394,7 @@ pub fn dispatch_profitable_results(
     // The per-pool solver-divergence memo. Parallels
     // `path_suppression` — a standalone `Arc<Mutex<PoolDivergence>>` (NOT
     // composed into the `Dispatcher`) so the sim seam locks it directly at
-    // the skip bookend (step 2) + the feedback (step 7), never across the
+    // the admission skip and the divergence feedback, never across the
     // fan-out `.await`s. The skip drops candidates routing through a pool
     // flagged `SolverCalc` within the decay window; the feedback records
     // divergence for `SolverCalc` failures' diverging hops so the NEXT
@@ -413,8 +403,8 @@ pub fn dispatch_profitable_results(
     // The per-token fee-on-transfer registry. Parallels
     // `pool_divergence` — a standalone `Arc<Mutex<FeeOnTransferRegistry>>`
     // (NOT composed into the `Dispatcher`) so the sim seam locks it directly
-    // at the skip bookend (step 2) + the feedback (step 7) + the success
-    // recording (step 8), never across the fan-out `.await`s. The skip drops
+    // at the admission skip, the suspicion feedback, and the success
+    // recording, never across the fan-out `.await`s. The skip drops
     // candidates whose any hop's input token is FoT-confirmed; the feedback
     // records suspicions for FoT-suspected failures; the success recording
     // feeds the 0-success disambiguator (a token that ever succeeds is not
@@ -429,7 +419,7 @@ pub fn dispatch_profitable_results(
     // in-process sim's blocking RPC cold-miss path does not deadlock against
     // the pump's worker pool. `Option` (not required) so that empty /
     // pre-filtered-to-empty input — which never reaches this param at all
-    // (step 4's `is_empty()` short-circuit above) — need not wire an engine;
+    // (the leaf's `is_empty()` short-circuit) — need not wire an engine;
     // the `None` arm below is the unreachable guard for non-empty input
     // without a `BotState`.
     bot_state: Option<Arc<StateLock<BotState>>>,
@@ -447,7 +437,6 @@ pub fn dispatch_profitable_results(
         Arc<RwLock<degenbot_simulation::sim::evm2::warm_code_cache::WarmCodeCacheInner>>,
     >,
 ) -> Result<DispatchOutcome, DispatchRefusal> {
-    // 0. Identity — one row per `CandidateId`, refused before any other stage.
     refuse_duplicate_candidate_ids(&candidates)?;
 
     let pre_filter_count = candidates.len();
@@ -551,8 +540,6 @@ pub(crate) fn dispatch_admitted_profitable_results(
         Arc<RwLock<degenbot_simulation::sim::evm2::warm_code_cache::WarmCodeCacheInner>>,
     >,
 ) -> Result<DispatchOutcome, DispatchRefusal> {
-    // 0. Identity — one row per `CandidateId`, before finalization reads or
-    //    stamps any registry.
     refuse_duplicate_candidate_ids(admitted.iter().map(AdmittedCandidate::candidate))?;
 
     let entering = admitted.len();
@@ -709,11 +696,9 @@ fn solve_read_anchor(block: &crate::SimulationBlock<'_>, solved_block: u64) -> R
 
 /// Simulate `candidates` with `inputs`, then categorize, feed back, record, and
 /// sort them into `outcome`.
-#[expect(
-    clippy::too_many_lines,
-    clippy::expect_used,
-    reason = "the fan-out, feedback, and recording read best as one ordered pass"
-)]
+///
+/// Every phase below consumes the one before it, so their order is a signature,
+/// not a convention.
 fn simulate_leaf(
     candidates: Vec<DispatchCandidate>,
     mut outcome: DispatchOutcome,
@@ -750,17 +735,83 @@ fn simulate_leaf(
         return Ok(outcome);
     }
 
-    // 1.5. Probe capital — composed HERE, once per fan-out, from the candidates
-    //      this fan-out can still hand to the EVM, and BEFORE any EVM state
-    //      exists. One path-aware plan travels from this point through the
-    //      engine's override application, so the assets installed (self-funded)
-    //      or stripped (zero-balance) are the ones those candidates name. A
-    //      production fan-out composes nothing — and clones no path for a plan
-    //      that would write nothing. A refusal — an asset whose storage layout
-    //      this build cannot verify — stops the batch here, naming the asset:
-    //      simulating it anyway would leave that balance in place and report the
-    //      resulting revert as if the path had run.
-    let override_params = match ctx.deployment.capital() {
+    let override_params = compose_capital_plan(&candidates, ctx)?;
+
+    // One id per simulated row: the entry check refused a repeated identity, so
+    // the outcome recording moves each candidate's ledger state at most once per
+    // pass — a duplicated id could otherwise record both a success and a failure
+    // against it, or count one failure twice toward suppression.
+    let candidate_ids: Vec<CandidateId> = candidates.iter().map(|c| c.candidate_id).collect();
+    let sim_results = simulate_fanout(
+        candidates,
+        ctx,
+        &override_params,
+        bot_state,
+        warm_cache,
+        current_block,
+    );
+
+    let succeeded_candidate_ids = categorize_sim_results(sim_results, &mut outcome);
+
+    record_divergence_feedback(
+        &outcome.failures,
+        &path_info_by_id,
+        pool_divergence,
+        current_block,
+    );
+
+    record_fot_suspicions(
+        &outcome.failures,
+        &path_info_by_id,
+        fot_registry,
+        current_block,
+    );
+
+    record_suppression_outcomes(&candidate_ids, &succeeded_candidate_ids, path_suppression);
+
+    record_fot_successes(
+        &candidate_ids,
+        &succeeded_candidate_ids,
+        &path_info_by_id,
+        fot_registry,
+        current_block,
+    );
+
+    sort_by_net_profit(&mut outcome);
+
+    // Emit the env-gated `[sim-divergence] summary` for this block's dispatch
+    // fan-out — the tally of engine-vs-RPC
+    // tracked-slot comparisons run inside `BotStateDb::storage_ref` during
+    // the sim fan-out above. No-op when the probe is off; when on, logs
+    // `slots_compared/divergent_slots/divergent_pairs/divergent_pools`
+    // alongside the driver's `[sim]` per-block line. The divergence lines
+    // themselves (`[sim-divergence] pool=..`) emit per-mismatch during the
+    // fan-out; this is the per-block tally rollup.
+    degenbot_simulation::divergence_probe::dump_divergence_summary();
+
+    Ok(outcome)
+}
+
+/// The capital phase: ONE path-aware override plan per fan-out, composed from
+/// the candidates this batch can still hand to the EVM, and BEFORE any EVM
+/// state exists.
+///
+/// One plan travels from here through the engine's override application, so the
+/// assets installed (self-funded) or stripped (zero-balance) are the ones those
+/// candidates name. A production fan-out composes nothing, and clones no path
+/// for a plan that would write nothing.
+///
+/// # Errors
+///
+/// [`DispatchRefusal::CapitalPlan`] for an asset whose storage layout this build
+/// cannot verify: the batch stops here, naming the asset, because simulating it
+/// anyway would leave that balance in place and report the resulting revert as
+/// if the path had run.
+fn compose_capital_plan(
+    candidates: &[DispatchCandidate],
+    ctx: &SimulateContext<'_>,
+) -> Result<SimulationOverrideParams, DispatchRefusal> {
+    match ctx.deployment.capital() {
         // Production installs and clears nothing, and its plan resolves no
         // asset, so it composes no path list: no candidate is cloned into a
         // `SimulatePath` for a plan that would write nothing.
@@ -770,7 +821,7 @@ fn simulate_leaf(
         // the EVM, so its assets need no override — an unverifiable token on
         // such a path must not refuse a fan-out that does not run it. An
         // `Accepted` encoding runs as-is and an unencoded (`None`) candidate is
-        // composed by this leaf, so both are included; nothing is re-encoded
+        // composed by the leaf, so both are included; nothing is re-encoded
         // here.
         //
         // A fan-out of NOTHING but prepared declines therefore hands over an
@@ -786,20 +837,36 @@ fn simulate_leaf(
             ctx.deployment.override_params(&capital_paths)
         }
     }
-    .map_err(|error| DispatchRefusal::CapitalPlan { error })?;
+    .map_err(|error| DispatchRefusal::CapitalPlan { error })
+}
 
-    // 2. Fan-out — build ONE per-block `Evm2BlockSimHandle` + simulate each
-    //    candidate SERIALLY on the shared `&mut evm` (Tier 1). The cap was
-    //    applied by the admission pass; the in-process serial path uses a
-    //    plain `.map().collect()` over the borrowed `&mut evm`. Unlike
-    //    `tokio::spawn`, neither borrows `'static` — the closure borrows
-    //    `ctx` for its lifetime, and we collect within this fn (no task
-    //    outlives the call).
-    // One id per simulated row: the entry check refused a repeated identity, so
-    // the outcome recording below moves each candidate's ledger state at most
-    // once per pass — a duplicated id could otherwise record both a success and
-    // a failure against it, or count one failure twice toward suppression.
-    let candidate_ids: Vec<CandidateId> = candidates.iter().map(|c| c.candidate_id).collect();
+/// One candidate's simulated row: its identity, the failure tallies its own sim
+/// recorded, and the sim leaf's answer — `Err` for an unrecoverable RPC
+/// failure, which the categorization counts as an exception.
+type SimulatedCandidate = (CandidateId, FailBuckets, Result<Option<SimResult>, String>);
+
+/// Build ONE per-block `Evm2BlockSimHandle` and simulate each candidate
+/// SERIALLY on the shared `&mut evm` (Tier 1), answering one row per
+/// candidate in the order it was handed one.
+///
+/// The cap was applied by the admission pass. The in-process serial path uses a
+/// plain `.map().collect()` over the borrowed `&mut evm`: unlike
+/// `tokio::spawn`, neither borrows `'static`, so the closure borrows `ctx`
+/// for its lifetime and the rows are collected within this call. The
+/// `None` arm is the unreachable anti-pattern guard — a non-empty batch
+/// without a `BotState` can only be a wiring bug (ADR-019 D1 makes the
+/// in-process evm2 path the sole executor).
+#[expect(clippy::too_many_lines)] // one ordered fan-out pass, read top to bottom
+fn simulate_fanout(
+    candidates: Vec<DispatchCandidate>,
+    ctx: &SimulateContext<'_>,
+    override_params: &SimulationOverrideParams,
+    bot_state: Option<Arc<StateLock<BotState>>>,
+    warm_cache: Option<
+        Arc<RwLock<degenbot_simulation::sim::evm2::warm_code_cache::WarmCodeCacheInner>>,
+    >,
+    current_block: u64,
+) -> Vec<SimulatedCandidate> {
     // Snapshot BEFORE the fan-out so the exit log carries this fan-out's
     // cold-fetch/build/sim deltas.
     let lab_before = degenbot_simulation::sim::sim_metrics::snapshot();
@@ -812,111 +879,110 @@ fn simulate_leaf(
     // keeps the inline hook re-quote arm's equally shaped trace rows
     // unattributed instead of borrowing this fan-out's id.
     let fanout_id = degenbot_simulation::sim::sim_metrics::next_fanout_id();
-    let sim_results: Vec<(CandidateId, FailBuckets, Result<Option<SimResult>, String>)> =
-        match bot_state {
-            // In-process evm2 path (Tier 1): build ONE per-block EVM
-            // (`Evm2BlockSimHandle`) and simulate each candidate SERIALLY on the
-            // shared `&mut evm`. The shared `CacheDB` captures the ~50× latency
-            // win (benchmark `examples/rpc_cache_fanout.rs` config B vs A): the
-            // trigger path pays the cold RPCs, the fan-out hits the warmed cache
-            // at ~1 µs p50. Serial (not `buffer_unordered`) because a shared
-            // `&mut evm` can't be held across `'static`+`Send` futures — the
-            // per-path RPC cold-miss dwarfs the per-path EVM execution, so
-            // serial-warm beats parallel-cold. Per-path isolation is the engine's
-            // `finalize()` (execute() SSTOREs live in the per-path `State`, never
-            // committed to the shared `CacheDB`). `parking_lot`'s read guard is
-            // held for the serial loop's duration.
-            Some(arc) => {
-                // Snapshot the sim anchor under a SHORT read and drop the guard
-                // BEFORE any provider I/O: this read guard must never be held
-                // across `Evm2BlockSimHandle::build` or the serial sim loop, or
-                // every cold-miss fetch parks a `BotState` writer behind it for
-                // the whole transport delay. The snapshot is O(pools) scalar
-                // words; see `bot_core::SimAnchorState` for the audited surface.
-                //
-                // ADR-039: the snapshot is an ENUMERATED per-family projection
-                // (`project_sim_anchor_scalars`), never an arbitrary-key probe —
-                // the arbitrary-key probe paid a ~2.7s guard hold per block
-                // through the V3 tick-descent + V4 O(V^2) keccak paths.
-                // DO NOT re-point the projection at the arbitrary-key probe, and
-                // do not extend this guard across anything below it.
-                let anchor = {
-                    let guard = arc.read_at(degenbot_substrate::state_lock::LockSite::Sim);
-                    degenbot_substrate::SimAnchorState::snapshot(&guard)
-                };
-                // The engine `Evm2BlockSimHandle` build takes the block-env primitives
-                // + the override params projected from this strategy's
-                // `SimulateContext` (ADR-019 D7, decision R — the engine stays
-                // generic over strategy config; it never names `SimulateContext`).
-                // The shared-EVM sim anchor is the work item's SOLVE anchor
-                // (ADR-105 D10): the exact block identity the solver's state view
-                // named, carried as a value. Every chain-state read (the RPC tag,
-                // the memo, the prefetch batch, the BAL generation) is pinned to
-                // it — never to the consumer's execution clock, which can be one
-                // block ahead and would fetch pre-update state the solver never
-                // saw. An item that resolved no exact anchor (a cold-start or
-                // registration sweep, a probe) reads at the promoted block its
-                // rows name; the pump threads that one block as every candidate's
-                // `solve_block`, so the `max` is the invariant assertion, not a
-                // re-anchor.
-                let solved_block = candidates
-                    .iter()
-                    .map(|c| c.solve_block)
-                    .max()
-                    .unwrap_or(ctx.block.current_block);
-                let read_anchor = solve_read_anchor(&ctx.block, solved_block);
-                let sim_block = read_anchor.number();
-                // The engine fan-out (ADR-089): `Evm2BlockSimHandle` + the
-                // seam drive every candidate.
-                // The warm-code cache arc; degrade to a fresh per-call cache if
-                // the caller wired `bot_state` without one (safe — no
-                // cross-block persistence, no panic).
-                let fanout = {
-                    // Bound before the match: a scrutinee temporary would
-                    // otherwise extend the anchor borrow past the arm.
-                    let evm2_warm_cache = warm_cache.unwrap_or_else(
+    let sim_results: Vec<SimulatedCandidate> = match bot_state {
+        // In-process evm2 path (Tier 1): build ONE per-block EVM
+        // (`Evm2BlockSimHandle`) and simulate each candidate SERIALLY on the
+        // shared `&mut evm`. The shared `CacheDB` captures the ~50× latency
+        // win (benchmark `examples/rpc_cache_fanout.rs` config B vs A): the
+        // trigger path pays the cold RPCs, the fan-out hits the warmed cache
+        // at ~1 µs p50. Serial (not `buffer_unordered`) because a shared
+        // `&mut evm` can't be held across `'static`+`Send` futures — the
+        // per-path RPC cold-miss dwarfs the per-path EVM execution, so
+        // serial-warm beats parallel-cold. Per-path isolation is the engine's
+        // `finalize()` (execute() SSTOREs live in the per-path `State`, never
+        // committed to the shared `CacheDB`). `parking_lot`'s read guard is
+        // held for the serial loop's duration.
+        Some(arc) => {
+            // Snapshot the sim anchor under a SHORT read and drop the guard
+            // BEFORE any provider I/O: this read guard must never be held
+            // across `Evm2BlockSimHandle::build` or the serial sim loop, or
+            // every cold-miss fetch parks a `BotState` writer behind it for
+            // the whole transport delay. The snapshot is O(pools) scalar
+            // words; see `bot_core::SimAnchorState` for the audited surface.
+            //
+            // ADR-039: the snapshot is an ENUMERATED per-family projection
+            // (`project_sim_anchor_scalars`), never an arbitrary-key probe —
+            // the arbitrary-key probe paid a ~2.7s guard hold per block
+            // through the V3 tick-descent + V4 O(V^2) keccak paths.
+            // DO NOT re-point the projection at the arbitrary-key probe, and
+            // do not extend this guard across anything below it.
+            let anchor = {
+                let guard = arc.read_at(degenbot_substrate::state_lock::LockSite::Sim);
+                degenbot_substrate::SimAnchorState::snapshot(&guard)
+            };
+            // The engine `Evm2BlockSimHandle` build takes the block-env primitives
+            // + the override params projected from this strategy's
+            // `SimulateContext` (ADR-019 D7, decision R — the engine stays
+            // generic over strategy config; it never names `SimulateContext`).
+            // The shared-EVM sim anchor is the work item's SOLVE anchor
+            // (ADR-105 D10): the exact block identity the solver's state view
+            // named, carried as a value. Every chain-state read (the RPC tag,
+            // the memo, the prefetch batch, the BAL generation) is pinned to
+            // it — never to the consumer's execution clock, which can be one
+            // block ahead and would fetch pre-update state the solver never
+            // saw. An item that resolved no exact anchor (a cold-start or
+            // registration sweep, a probe) reads at the promoted block its
+            // rows name; the pump threads that one block as every candidate's
+            // `solve_block`, so the `max` is the invariant assertion, not a
+            // re-anchor.
+            let solved_block = candidates
+                .iter()
+                .map(|c| c.solve_block)
+                .max()
+                .unwrap_or(ctx.block.current_block);
+            let read_anchor = solve_read_anchor(&ctx.block, solved_block);
+            let sim_block = read_anchor.number();
+            // The engine fan-out (ADR-089): `Evm2BlockSimHandle` + the
+            // seam drive every candidate.
+            // The warm-code cache arc; degrade to a fresh per-call cache if
+            // the caller wired `bot_state` without one (safe — no
+            // cross-block persistence, no panic).
+            let fanout = {
+                // Bound before the match: a scrutinee temporary would
+                // otherwise extend the anchor borrow past the arm.
+                let evm2_warm_cache = warm_cache.unwrap_or_else(
                     degenbot_simulation::sim::evm2::warm_code_cache::WarmCodeCacheInner::shared_default,
                 );
-                    // Cross-fan-out: the storage memo is scoped to the
-                    // read anchor (`read_anchor` — the block the fallback tags every
-                    // RPC read with), not to this fan-out. Every dispatch at this
-                    // anchor shares one memo, so a block's fan-outs pay the cold
-                    // chain once; the session-owned slot retires it (and every
-                    // value it cached) the moment the anchor moves, incl. a reorg
-                    // rewind. The degrade path above mints a per-call cache, hence
-                    // a fresh slot with the per-call scope.
-                    //
-                    // The anchor is the work item's SOLVE identity (ADR-105 D10),
-                    // never the consumer's execution clock: it is a BLOCK, not a
-                    // height, and its hash rides the key (`ReadAnchor`), so a
-                    // same-height reorg — the anchor number unchanged, the block
-                    // replaced — mints a fresh memo instead of serving the
-                    // abandoned branch's words. The identity is NOT re-read here:
-                    // the solver's state view already resolved it, and re-reading
-                    // the canonical block would let the fan-out read at an
-                    // identity that contradicts the rows it is simulating. An item
-                    // with no exact anchor falls back to the number-only anchor at
-                    // its promoted block — a cold, unfenced memo, never a wrong
-                    // one.
-                    // The storage representation this fan-out reads through:
-                    // the legacy per-anchor memo (the default) or a ready BAL
-                    // delta generation. ON only ASKS what this exact anchor
-                    // answers: the session's canonical-head pipeline delivered,
-                    // prepared and applied every accepted head off this path, so a
-                    // fan-out generates no BAL work. A fan-out at the exact head
-                    // whose preparation is in flight JOINS that preparation and
-                    // waits for its terminal result; every real terminal cold
-                    // outcome — an abandoned or unclaimed preparation included —
-                    // reports Legacy with its reason, so the fallback is the
-                    // existing memo + prefetch lane and no parent value is served
-                    // on it.
-                    // The selection is driven to completion here — the ONE
-                    // future this fan-out awaits before the storage view is
-                    // constructed. Only the exact current head with a live
-                    // preparation waits inside it, on that head's own terminal
-                    // completion; every other case resolves on the synchronous
-                    // view.
-                    let selection = degenbot_simulation::sim::prefetch::block_on_ambient(
+                // Cross-fan-out: the storage memo is scoped to the
+                // read anchor (`read_anchor` — the block the fallback tags every
+                // RPC read with), not to this fan-out. Every dispatch at this
+                // anchor shares one memo, so a block's fan-outs pay the cold
+                // chain once; the session-owned slot retires it (and every
+                // value it cached) the moment the anchor moves, incl. a reorg
+                // rewind. The degrade path above mints a per-call cache, hence
+                // a fresh slot with the per-call scope.
+                //
+                // The anchor is the work item's SOLVE identity (ADR-105 D10),
+                // never the consumer's execution clock: it is a BLOCK, not a
+                // height, and its hash rides the key (`ReadAnchor`), so a
+                // same-height reorg — the anchor number unchanged, the block
+                // replaced — mints a fresh memo instead of serving the
+                // abandoned branch's words. The identity is NOT re-read here:
+                // the solver's state view already resolved it, and re-reading
+                // the canonical block would let the fan-out read at an
+                // identity that contradicts the rows it is simulating. An item
+                // with no exact anchor falls back to the number-only anchor at
+                // its promoted block — a cold, unfenced memo, never a wrong
+                // one.
+                // The storage representation this fan-out reads through:
+                // the legacy per-anchor memo (the default) or a ready BAL
+                // delta generation. ON only ASKS what this exact anchor
+                // answers: the session's canonical-head pipeline delivered,
+                // prepared and applied every accepted head off this path, so a
+                // fan-out generates no BAL work. A fan-out at the exact head
+                // whose preparation is in flight JOINS that preparation and
+                // waits for its terminal result; every real terminal cold
+                // outcome — an abandoned or unclaimed preparation included —
+                // reports Legacy with its reason, so the fallback is the
+                // existing memo + prefetch lane and no parent value is served
+                // on it.
+                // The selection is driven to completion here — the ONE
+                // future this fan-out awaits before the storage view is
+                // constructed. Only the exact current head with a live
+                // preparation waits inside it, on that head's own terminal
+                // completion; every other case resolves on the synchronous
+                // view.
+                let selection = degenbot_simulation::sim::prefetch::block_on_ambient(
                         degenbot_simulation::sim::evm2::warm_code_cache::select_dispatch_storage(
                             ctx.block.provider,
                             &evm2_warm_cache,
@@ -931,208 +997,209 @@ fn simulate_leaf(
                             read_anchor,
                         )
                     });
+                diag!(
+                    domain = sim,
+                    current_block,
+                    anchor = sim_block,
+                    anchor_hash = ?read_anchor.hash(),
+                    parent_hash = ?ctx.block.based_on.map(|anchor| anchor.parent_hash()),
+                    storage = selection.outcome.mode(),
+                    reason = ?selection.outcome.reason(),
+                    wait_us = u64::try_from(selection.wait.as_micros()).unwrap_or(u64::MAX),
+                    fanout = fanout_id,
+                    "fan-out storage selection"
+                );
+                degenbot_bot::instruments::record(
+                    degenbot_bot::instruments::CensusEvent::DispatchStorage {
+                        mode: selection.outcome.mode(),
+                        reason: selection.outcome.reason(),
+                    },
+                );
+                let read_anchor = selection.anchor;
+                // The per-anchor memo, the session's cross-block hot-slot
+                // store, and the durable per-hook slot-set store are all owned
+                // by the warm-cache owner; taken together under one short read
+                // guard so none of them rides it across provider I/O.
+                let (storage_memo, hot_slots, hook_slots) = {
+                    let cache = evm2_warm_cache.read();
+                    (
+                        cache.storage_memo_for(read_anchor),
+                        cache.hot_slots(),
+                        cache.hook_slots(),
+                    )
+                };
+                // Path-derived prefetch: the candidates name their pools before
+                // the sim runs, so the slots the frame is guaranteed to read
+                // (V2 token identities + reserves, V3 slot0/liquidity, V4 pool
+                // state words, the executor's fixed slots) are computable HERE
+                // and readable in ONE batch round trip at the fallback's own
+                // anchor. Seeded into the anchor's memo BEFORE the first
+                // candidate, the frame's serial cold chain finds the entries
+                // memoized instead of paying one round trip per slot.
+                //
+                // The lane never fails the fan-out: no ambient runtime or a
+                // failed batch leaves the memo as it was, and the frame runs the
+                // un-prefetched path (see `sim::prefetch`'s degrade contract).
+                // A warm memo — every derived entry already known — dispatches
+                // nothing, so the anchor's second fan-out pays no batch.
+                //
+                // The batch is the DERIVATION PLUS the capture-learned
+                // complement (`prewarm_plan`): the slots this session's earlier
+                // captures touched under the batch's own named addresses
+                // (arbitrary ERC20 `balanceOf` bases, per-pool drift words) ride
+                // the SAME batch — never a second round trip — and their values
+                // are read from the node at this anchor like every other member.
+                // The learning side is the handle's own: `session()` hands each
+                // candidate the store, so a completed capture's access list
+                // teaches the next anchor's prewarm.
+                //
+                // The learned HOOK sets ride the same batch: a hooked V4 pool's
+                // hook storage has no derivation (arbitrary bytecode owns it),
+                // so the black-box quoter learns each hook's touched-slot set
+                // once (`sim::evm2::hook_slots`) and the plan joins it at the
+                // hook's own address. A session without the store — or a hook no
+                // quote has learned yet — joins nothing, which is the cold start
+                // this lane pays down.
+                // A ready delta generation answers candidate storage through
+                // its own generation, so this fan-out pays NO memo prefetch.
+                let prefetch = if selection.is_delta() {
+                    None
+                } else {
+                    Some(
+                        degenbot_simulation::sim::prefetch::prefetch_paths_into_memo(
+                            ctx.block.provider,
+                            read_anchor,
+                            candidates.iter().map(|c| &c.path_info),
+                            &degenbot_simulation::sim::prefetch::FamilySlotLayout::PRODUCTION,
+                            // The deployment declares its own settlement identities (the
+                            // built-in executor's WETH + PoolManager); a foreign
+                            // deployment declares none and derives only path words.
+                            &degenbot_simulation::sim::prefetch::PrefetchFacts {
+                                settlement: ctx.deployment.settlement(),
+                            },
+                            degenbot_simulation::sim::LearnedSets {
+                                hot: &hot_slots,
+                                hooks: hook_slots.as_deref(),
+                            },
+                            &storage_memo,
+                        ),
+                    )
+                };
+                if let Some(prefetch) = prefetch.as_ref() {
                     diag!(
                         domain = sim,
                         current_block,
                         anchor = sim_block,
                         anchor_hash = ?read_anchor.hash(),
-                        parent_hash = ?ctx.block.based_on.map(|anchor| anchor.parent_hash()),
-                        storage = selection.outcome.mode(),
-                        reason = ?selection.outcome.reason(),
-                        wait_us = u64::try_from(selection.wait.as_micros()).unwrap_or(u64::MAX),
+                        derived = prefetch.derived,
+                        learned = prefetch.learned,
+                        hook = prefetch.hook,
+                        requested = prefetch.requested,
+                        seeded = prefetch.seeded,
+                        skipped = ?prefetch.skipped,
                         fanout = fanout_id,
-                        "fan-out storage selection"
+                        "storage prefetch"
                     );
+                    // The diag above is debug-level and invisible at the default
+                    // log level; the same report lands on the metrics surface so a
+                    // cold lane, a warm lane and a degraded lane are distinguishable
+                    // from a scrape.
                     degenbot_bot::instruments::record(
-                        degenbot_bot::instruments::CensusEvent::DispatchStorage {
-                            mode: selection.outcome.mode(),
-                            reason: selection.outcome.reason(),
+                        degenbot_bot::instruments::CensusEvent::StoragePrefetch {
+                            derived: u64::try_from(prefetch.derived).unwrap_or(u64::MAX),
+                            learned: u64::try_from(prefetch.learned).unwrap_or(u64::MAX),
+                            requested: u64::try_from(prefetch.requested).unwrap_or(u64::MAX),
+                            seeded: u64::try_from(prefetch.seeded).unwrap_or(u64::MAX),
+                            skipped: prefetch
+                                .skipped
+                                .map(degenbot_simulation::sim::prefetch::PrefetchSkip::label),
                         },
                     );
-                    let read_anchor = selection.anchor;
-                    // The per-anchor memo, the session's cross-block hot-slot
-                    // store, and the durable per-hook slot-set store are all owned
-                    // by the warm-cache owner; taken together under one short read
-                    // guard so none of them rides it across provider I/O.
-                    let (storage_memo, hot_slots, hook_slots) = {
-                        let cache = evm2_warm_cache.read();
-                        (
-                            cache.storage_memo_for(read_anchor),
-                            cache.hot_slots(),
-                            cache.hook_slots(),
-                        )
-                    };
-                    // Path-derived prefetch: the candidates name their pools before
-                    // the sim runs, so the slots the frame is guaranteed to read
-                    // (V2 token identities + reserves, V3 slot0/liquidity, V4 pool
-                    // state words, the executor's fixed slots) are computable HERE
-                    // and readable in ONE batch round trip at the fallback's own
-                    // anchor. Seeded into the anchor's memo BEFORE the first
-                    // candidate, the frame's serial cold chain finds the entries
-                    // memoized instead of paying one round trip per slot.
-                    //
-                    // The lane never fails the fan-out: no ambient runtime or a
-                    // failed batch leaves the memo as it was, and the frame runs the
-                    // un-prefetched path (see `sim::prefetch`'s degrade contract).
-                    // A warm memo — every derived entry already known — dispatches
-                    // nothing, so the anchor's second fan-out pays no batch.
-                    //
-                    // The batch is the DERIVATION PLUS the capture-learned
-                    // complement (`prewarm_plan`): the slots this session's earlier
-                    // captures touched under the batch's own named addresses
-                    // (arbitrary ERC20 `balanceOf` bases, per-pool drift words) ride
-                    // the SAME batch — never a second round trip — and their values
-                    // are read from the node at this anchor like every other member.
-                    // The learning side is the handle's own: `session()` hands each
-                    // candidate the store, so a completed capture's access list
-                    // teaches the next anchor's prewarm.
-                    //
-                    // The learned HOOK sets ride the same batch: a hooked V4 pool's
-                    // hook storage has no derivation (arbitrary bytecode owns it),
-                    // so the black-box quoter learns each hook's touched-slot set
-                    // once (`sim::evm2::hook_slots`) and the plan joins it at the
-                    // hook's own address. A session without the store — or a hook no
-                    // quote has learned yet — joins nothing, which is the cold start
-                    // this lane pays down.
-                    // A ready delta generation answers candidate storage through
-                    // its own generation, so this fan-out pays NO memo prefetch.
-                    let prefetch =
-                        if selection.is_delta() {
-                            None
-                        } else {
-                            Some(degenbot_simulation::sim::prefetch::prefetch_paths_into_memo(
-                        ctx.block.provider,
-                        read_anchor,
-                        candidates.iter().map(|c| &c.path_info),
-                        &degenbot_simulation::sim::prefetch::FamilySlotLayout::PRODUCTION,
-                        // The deployment declares its own settlement identities (the
-                        // built-in executor's WETH + PoolManager); a foreign
-                        // deployment declares none and derives only path words.
-                        &degenbot_simulation::sim::prefetch::PrefetchFacts {
-                            settlement: ctx.deployment.settlement(),
-                        },
-                        degenbot_simulation::sim::LearnedSets {
-                            hot: &hot_slots,
-                            hooks: hook_slots.as_deref(),
-                        },
-                        &storage_memo,
-                        ))
-                        };
-                    if let Some(prefetch) = prefetch.as_ref() {
-                        diag!(
-                            domain = sim,
-                            current_block,
-                            anchor = sim_block,
-                            anchor_hash = ?read_anchor.hash(),
-                            derived = prefetch.derived,
-                            learned = prefetch.learned,
-                            hook = prefetch.hook,
-                            requested = prefetch.requested,
-                            seeded = prefetch.seeded,
-                            skipped = ?prefetch.skipped,
-                            fanout = fanout_id,
-                            "storage prefetch"
-                        );
-                        // The diag above is debug-level and invisible at the default
-                        // log level; the same report lands on the metrics surface so a
-                        // cold lane, a warm lane and a degraded lane are distinguishable
-                        // from a scrape.
-                        degenbot_bot::instruments::record(
-                            degenbot_bot::instruments::CensusEvent::StoragePrefetch {
-                                derived: u64::try_from(prefetch.derived).unwrap_or(u64::MAX),
-                                learned: u64::try_from(prefetch.learned).unwrap_or(u64::MAX),
-                                requested: u64::try_from(prefetch.requested).unwrap_or(u64::MAX),
-                                seeded: u64::try_from(prefetch.seeded).unwrap_or(u64::MAX),
-                                skipped: prefetch
-                                    .skipped
-                                    .map(degenbot_simulation::sim::prefetch::PrefetchSkip::label),
-                            },
-                        );
+                }
+                // The view the handle reads candidates through: the ready
+                // delta generation, or the per-anchor memo this lane seeded.
+                let storage_view: Option<
+                    Arc<dyn degenbot_simulation::sim::evm2::storage_view::StorageView + '_>,
+                > = match selection.storage {
+                    degenbot_simulation::sim::evm2::warm_code_cache::FanOutStorage::Delta(hub) => {
+                        Some(hub)
                     }
-                    // The view the handle reads candidates through: the ready
-                    // delta generation, or the per-anchor memo this lane seeded.
-                    let storage_view: Option<
-                        Arc<dyn degenbot_simulation::sim::evm2::storage_view::StorageView + '_>,
-                    > = match selection.storage {
-                        degenbot_simulation::sim::evm2::warm_code_cache::FanOutStorage::Delta(
-                            hub,
-                        ) => Some(hub),
-                        degenbot_simulation::sim::evm2::warm_code_cache::FanOutStorage::Legacy => {
-                            let view: Arc<
-                                dyn degenbot_simulation::sim::evm2::storage_view::StorageView + '_,
-                            > = storage_memo;
-                            Some(view)
-                        }
-                    };
-                    match degenbot_simulation::sim::evm2::handle::Evm2BlockSimHandle::build_with_view(
-                        ctx.block.provider,
-                        ctx.block.base_fee_next,
-                        read_anchor,
-                        ctx.block.block_timestamp,
-                        &override_params,
-                        &anchor,
-                        &evm2_warm_cache,
-                        storage_view,
-                        false,
-                        None,
-                        degenbot_simulation::sim::evm2::jit::shared_runner(),
-                    ) {
-                        Some(mut handle) => candidates
-                            .into_iter()
-                            .map(|c| {
-                                let cid = c.candidate_id;
-                                let sim_path = c.to_simulate_path();
-                                v2_calc_trace(&mut handle, &sim_path);
-                                let mut buckets = FailBuckets::new();
-                                let mut session = handle.session();
-                                // A target the selection walk already composed
-                                // hands its accepted transaction down, so the
-                                // adapter's callback never runs twice.
-                                let prepared = c.prepared.as_ref();
-                                let result = simulate_path_on_evm_prepared(
-                                    &mut session,
-                                    ctx,
-                                    &sim_path,
-                                    prepared,
-                                    &mut buckets,
-                                    Some(fanout_id),
-                                )
-                                .map_err(|e| format!("{e}"));
-                                (cid, buckets, result)
-                            })
-                            .collect(),
-                        None => candidates
-                            .into_iter()
-                            .map(|c| {
-                                let mut buckets = FailBuckets::new();
-                                buckets.record(
-                                    c.candidate_id,
-                                    "rpc-failed",
-                                    None,
-                                    alloy::primitives::Bytes::new(),
-                                    c.optimal_input,
-                                    c.expected_outputs_vec(),
-                                );
-                                (c.candidate_id, buckets, Ok(None))
-                            })
-                            .collect(),
+                    degenbot_simulation::sim::evm2::warm_code_cache::FanOutStorage::Legacy => {
+                        let view: Arc<
+                            dyn degenbot_simulation::sim::evm2::storage_view::StorageView + '_,
+                        > = storage_memo;
+                        Some(view)
                     }
                 };
-                fanout
-            }
-            // ADR-019 D1 — the in-process evm2 path (the `Some` arm above) is
-            // the sole executor. This arm is unreachable in production: the FFI
-            // seam always sources a `BotState` from the engine, and empty /
-            // pre-filtered-to-empty input short-circuits at step 4 above before
-            // the `match` is reached. The `Option` (rather than a required arg)
-            // is preserved so that empty-input callers (the seam's offline
-            // empty-candidate tests) need not construct an engine.
-            None => {
-                unreachable!(
+                match degenbot_simulation::sim::evm2::handle::Evm2BlockSimHandle::build_with_view(
+                    ctx.block.provider,
+                    ctx.block.base_fee_next,
+                    read_anchor,
+                    ctx.block.block_timestamp,
+                    override_params,
+                    &anchor,
+                    &evm2_warm_cache,
+                    storage_view,
+                    false,
+                    None,
+                    degenbot_simulation::sim::evm2::jit::shared_runner(),
+                ) {
+                    Some(mut handle) => candidates
+                        .into_iter()
+                        .map(|c| {
+                            let cid = c.candidate_id;
+                            let sim_path = c.to_simulate_path();
+                            v2_calc_trace(&mut handle, &sim_path);
+                            let mut buckets = FailBuckets::new();
+                            let mut session = handle.session();
+                            // A target the selection walk already composed
+                            // hands its accepted transaction down, so the
+                            // adapter's callback never runs twice.
+                            let prepared = c.prepared.as_ref();
+                            let result = simulate_path_on_evm_prepared(
+                                &mut session,
+                                ctx,
+                                &sim_path,
+                                prepared,
+                                &mut buckets,
+                                Some(fanout_id),
+                            )
+                            .map_err(|e| format!("{e}"));
+                            (cid, buckets, result)
+                        })
+                        .collect(),
+                    None => candidates
+                        .into_iter()
+                        .map(|c| {
+                            let mut buckets = FailBuckets::new();
+                            buckets.record(
+                                c.candidate_id,
+                                "rpc-failed",
+                                None,
+                                alloy::primitives::Bytes::new(),
+                                c.optimal_input,
+                                c.expected_outputs_vec(),
+                            );
+                            (c.candidate_id, buckets, Ok(None))
+                        })
+                        .collect(),
+                }
+            };
+            fanout
+        }
+        // ADR-019 D1 — the in-process evm2 path (the `Some` arm above) is
+        // the sole executor. This arm is unreachable in production: the FFI
+        // seam always sources a `BotState` from the engine, and empty /
+        // pre-filtered-to-empty input short-circuits in the leaf before the
+        // `match` is reached. The `Option` (rather than a required arg)
+        // is preserved so that empty-input callers (the seam's offline
+        // empty-candidate tests) need not construct an engine.
+        None => {
+            unreachable!(
                 "dispatch_profitable_results: non-empty input requires a BotState (ADR-019 D1 makes the in-process evm2 path the sole executor)"
             )
-            }
-        };
+        }
+    };
     // This fan-out's delta — the per-dispatch cold-fetch and handle-build
     // profile that decides the handle-pool default.
     {
@@ -1152,12 +1219,20 @@ fn simulate_leaf(
             )
         );
     }
+    sim_results
+}
 
-    // 3. Categorize — gas-profitable / gas-unprofitable / exception.
-    //    `simulate_path_on_evm` returns `Ok(Some(result))` for gross-profitable
-    //    paths; `Ok(None)` for revert/no-profit/overflow (tallied into
-    //    `buckets`); `Err(_)` for an unrecoverable RPC failure (counted as an
-    //    exception — one broken path must not sink a batch).
+/// The categorization phase: merge each row's failure tally, bucket its result,
+/// and answer the identities whose sim returned one.
+///
+/// Simulation answers `Ok(Some(result))` for a path it executed, `Ok(None)`
+/// for a failure it already tallied into the row's buckets, and `Err(_)` for an
+/// unrecoverable RPC failure — counted as an exception, because one broken path
+/// must not sink a batch.
+fn categorize_sim_results(
+    sim_results: Vec<SimulatedCandidate>,
+    outcome: &mut DispatchOutcome,
+) -> HashSet<CandidateId> {
     let mut succeeded_candidate_ids: HashSet<CandidateId> = HashSet::new();
     for (cid, buckets, result) in sim_results {
         // Merge the per-path buckets into the outcome tally first.
@@ -1202,118 +1277,130 @@ fn simulate_leaf(
 
     // `fail_count = len(candidates) - sim_ok_count - exception_count`.
     outcome.fail_count = outcome.candidate_count - outcome.sim_ok_count() - outcome.exception_count;
+    succeeded_candidate_ids
+}
 
-    // 4. Feedback — record divergence for `SolverCalc` failures' diverging
-    //    hops. A pool flagged this block stays divergent for
-    //    `POOL_DIVERGENCE_DECAY_BLOCKS`; the NEXT block's skip drops paths
-    //    routing through it pre-sim. The diverging hop's key is derived from
-    //    `path_info_by_id[pid].hops[i]` (index correspondence is the
-    //    `is_solver_calc_failure` count-guard contract — a count mismatch
-    //    short-circuits to non-`SolverCalc`); the V4 `poolId` comes from the
-    //    hop, NOT the captured swap's emitter (which is the shared
-    //    PoolManager). Scope-locked once for the whole feedback loop.
-    {
-        let mut pd = pool_divergence
-            .lock()
-            .expect("pool_divergence mutex poisoned");
-        for f in &outcome.failures {
-            if !is_solver_calc_failure(f) {
-                continue;
+/// The divergence feedback phase: record every diverging hop's pool key for a
+/// `SolverCalc`-classified failure, so the NEXT block's admission drops paths
+/// routing through it.
+///
+/// A pool flagged this block stays divergent for
+/// [`degenbot_simulation::POOL_DIVERGENCE_DECAY_BLOCKS`]. The diverging hop's
+/// key is derived from the path's own hops (index correspondence is
+/// [`is_solver_calc_failure`]'s count-guard contract): the V4 `poolId` comes
+/// from the hop, NOT the captured swap's emitter, which is the shared
+/// PoolManager. The memo's guard is held for this whole loop and never across an
+/// `.await`.
+#[expect(clippy::expect_used)] // a poisoned shared memo is a sibling task's bug and must fail loudly
+fn record_divergence_feedback(
+    failures: &[SimFailure],
+    path_info_by_id: &HashMap<u64, PathInfo>,
+    pool_divergence: &Arc<Mutex<PoolDivergence>>,
+    current_block: u64,
+) {
+    let mut pd = pool_divergence
+        .lock()
+        .expect("pool_divergence mutex poisoned");
+    for f in failures {
+        if !is_solver_calc_failure(f) {
+            continue;
+        }
+        // A path dropped by a PRE-sim filter never reaches sim, so it has no
+        // failure row here; the lookup hits for every SolverCalc-classified
+        // failure (it was simulated).
+        if let Some(path_info) = path_info_by_id.get(&f.candidate_id.path_id()) {
+            for key in diverging_pool_keys(f, &path_info.hops) {
+                pd.record_divergence(key, current_block);
             }
-            // A path dropped by a PRE-sim filter never reaches sim, so its
-            // failures aren't in `outcome.failures`; the lookup always hits
-            // for a SolverCalc-classified failure (it was simulated).
-            if let Some(path_info) = path_info_by_id.get(&f.candidate_id.path_id()) {
-                for key in diverging_pool_keys(f, &path_info.hops) {
-                    pd.record_divergence(key, current_block);
+        }
+    }
+}
+
+/// The FoT feedback phase: record a suspicion for every FoT-suspected failure.
+///
+/// [`fot_suspected_token`] answers `(token, pool_key)` for a failure whose
+/// reverting frame carries a FoT signature label; the registry tracks the
+/// distinct failing pool identities per token plus the 0-success flag, and the
+/// admission skip drops paths whose any hop's input token is FoT-confirmed.
+#[expect(clippy::expect_used)] // a poisoned shared registry is a sibling task's bug and must fail loudly
+fn record_fot_suspicions(
+    failures: &[SimFailure],
+    path_info_by_id: &HashMap<u64, PathInfo>,
+    fot_registry: &Arc<Mutex<FeeOnTransferRegistry>>,
+    current_block: u64,
+) {
+    let mut fr = fot_registry.lock().expect("fot_registry mutex poisoned");
+    for f in failures {
+        if let Some(path_info) = path_info_by_id.get(&f.candidate_id.path_id()) {
+            if let Some((token, pool_key)) = fot_suspected_token(f, &path_info.hops) {
+                fr.record_suspicion(token, pool_key, current_block);
+            }
+        }
+    }
+}
+
+/// The suppression-outcome phase: `record_success` for the rows whose sim
+/// returned a result, `record_failure` for every other row
+/// (revert/no-profit/overflow/exception).
+#[expect(clippy::expect_used)] // a poisoned shared ledger is a sibling task's bug and must fail loudly
+fn record_suppression_outcomes(
+    candidate_ids: &[CandidateId],
+    succeeded: &HashSet<CandidateId>,
+    path_suppression: &Arc<Mutex<PathSuppression>>,
+) {
+    let mut s = path_suppression.lock().expect("suppression mutex poisoned");
+    for &cid in candidate_ids {
+        if succeeded.contains(&cid) {
+            s.record_success(cid);
+        } else {
+            s.record_failure(cid);
+        }
+    }
+}
+
+/// The FoT success phase: record a success for EVERY token a committed path
+/// crossed — each hop's input AND output — the 0-success disambiguator.
+///
+/// A true FoT token can never succeed (the fee always shorts the input), so one
+/// success clears the token. Recording both sides matters: a committed swap
+/// proves every token that crossed a leg transferred without shorting the fee,
+/// because any short would have reverted, so a token appearing only as a hop
+/// OUTPUT is cleared too. Both categories are "execute() succeeded" — the
+/// question is whether the swap committed, not whether it was profitable. A
+/// failed path is not recorded here: its FoT evidence is a suspicion, and a
+/// stale-state failure is neither.
+#[expect(clippy::expect_used)] // a poisoned shared registry is a sibling task's bug and must fail loudly
+fn record_fot_successes(
+    candidate_ids: &[CandidateId],
+    succeeded: &HashSet<CandidateId>,
+    path_info_by_id: &HashMap<u64, PathInfo>,
+    fot_registry: &Arc<Mutex<FeeOnTransferRegistry>>,
+    current_block: u64,
+) {
+    if succeeded.is_empty() {
+        return;
+    }
+    let mut fr = fot_registry.lock().expect("fot_registry mutex poisoned");
+    for &cid in candidate_ids {
+        if succeeded.contains(&cid) {
+            if let Some(path_info) = path_info_by_id.get(&cid.path_id()) {
+                for hop in &path_info.hops {
+                    fr.record_success(hop_input_token(hop), current_block);
+                    fr.record_success(hop_output_token(hop), current_block);
                 }
             }
         }
     }
+}
 
-    // 4.5. FoT feedback — record suspicions for FoT-suspected failures.
-    //      The `fot_suspected_token` leaf returns `(token, pool_key)` for
-    //      failures whose `reverting_frame.label` is in
-    //      `FOT_REVERT_LABELS` (`IIA`, `CurrencyNotSettled`, `UniswapV2: K`).
-    //      The pool_key is the hop's `PoolDivergenceKey` (V2/V3 address, V4
-    //      `poolId`); the registry tracks the distinct
-    //      failing pool identities per token + the 0-success flag; the skip
-    //      (step 2.5) drops paths whose any hop's input token is FoT-confirmed.
-    //      Same standalone-arc discipline.
-    {
-        let mut fr = fot_registry.lock().expect("fot_registry mutex poisoned");
-        for f in &outcome.failures {
-            if let Some(path_info) = path_info_by_id.get(&f.candidate_id.path_id()) {
-                if let Some((token, pool_key)) = fot_suspected_token(f, &path_info.hops) {
-                    fr.record_suspicion(token, pool_key, current_block);
-                }
-            }
-        }
-    }
-
-    // 5. Record suppression outcomes:
-    //    `record_success(pid)` for succeeded, `record_failure(pid)` for the
-    //    rest (revert/no-profit/overflow/exception). Scope-locked (same
-    //    bookend-only discipline as step 1 — the guard drops before any
-    //    `.await`; there is no `.await` in this synchronous loop anyway).
-    {
-        let mut s = path_suppression.lock().expect("suppression mutex poisoned");
-        for &cid in &candidate_ids {
-            if succeeded_candidate_ids.contains(&cid) {
-                s.record_success(cid);
-            } else {
-                s.record_failure(cid);
-            }
-        }
-    }
-
-    // 5.5. FoT success recording. For every SUCCEEDED path,
-    //      record `record_success(token)` for EVERY token on the path — each
-    //      hop's input AND output (via `hop_input_token` + `hop_output_token`)
-    //      the 0-success disambiguator. A true FoT token can never succeed
-    //      (the fee always shorts the input), so a single success clears the
-    //      token. Recording BOTH sides (not just hop inputs) is important: a
-    //      committed swap proves EVERY token that crossed a leg transferred
-    //      without shorting the fee (any short would have reverted), so a
-    //      token appearing only as a hop OUTPUT (e.g. WBTC on the final leg)
-    //      is also cleared. Both `gas_profitable` + `gas_unprofitable` are
-    //      "execute() succeeded" — the FoT check is "did the swap commit",
-    //      not "was it profitable". Failed paths are NOT recorded here (a FoT
-    //      token's failures are recorded as suspicions in step 7.5; a
-    //      stale-state failure is neither a success nor a FoT suspicion).
-    if !succeeded_candidate_ids.is_empty() {
-        let mut fr = fot_registry.lock().expect("fot_registry mutex poisoned");
-        for &cid in &candidate_ids {
-            if succeeded_candidate_ids.contains(&cid) {
-                if let Some(path_info) = path_info_by_id.get(&cid.path_id()) {
-                    for hop in &path_info.hops {
-                        fr.record_success(hop_input_token(hop), current_block);
-                        fr.record_success(hop_output_token(hop), current_block);
-                    }
-                }
-            }
-        }
-    }
-
-    // 6. Sort both categories by net profit descending.
+/// Order both categories by net profit descending.
+fn sort_by_net_profit(outcome: &mut DispatchOutcome) {
     outcome
         .gas_profitable
         .sort_by_key(|r| std::cmp::Reverse(r.net_profit));
     outcome
         .gas_unprofitable
         .sort_by_key(|r| std::cmp::Reverse(r.net_profit));
-
-    // Emit the env-gated `[sim-divergence] summary` for this block's dispatch
-    // fan-out — the tally of engine-vs-RPC
-    // tracked-slot comparisons run inside `BotStateDb::storage_ref` during
-    // the sim fan-out above. No-op when the probe is off; when on, logs
-    // `slots_compared/divergent_slots/divergent_pairs/divergent_pools`
-    // alongside the driver's `[sim]` per-block line. The divergence lines
-    // themselves (`[sim-divergence] pool=..`) emit per-mismatch during the
-    // fan-out; this is the per-block tally rollup.
-    degenbot_simulation::divergence_probe::dump_divergence_summary();
-
-    Ok(outcome)
 }
 
 #[expect(clippy::unwrap_used)]
@@ -2363,7 +2450,7 @@ mod tests {
 
     // ── Pool divergence skip + feedback ────────────────
 
-    /// The skip (step 2) drops a candidate routing through a pool flagged
+    /// The admission skip drops a candidate routing through a pool flagged
     /// `SolverCalc` within the decay window, while a candidate through a
     /// clean pool survives to sim. `divergent_dropped` counts the drop +
     /// `PoolDivergence::total_divergent_dropped` bumps the lifetime tally.
@@ -2432,7 +2519,7 @@ mod tests {
         );
     }
 
-    /// The feedback (step 7) does NOT record divergence for non-`SolverCalc`
+    /// [`record_divergence_feedback`] does NOT record divergence for non-`SolverCalc`
     /// failures. The build-fails path tallies `rpc-failed` (empty
     /// `captured_swaps` → `is_solver_calc_failure` is false), so the memo stays
     /// empty after the fan-out — the next block's skip is unaffected.
@@ -2474,6 +2561,370 @@ mod tests {
                 .divergent_pools(100)
                 .is_empty(),
             "non-SolverCalc failures must not record divergence"
+        );
+    }
+
+    // ── the fan-out phases: one pin per phase-visible output ──────────────
+
+    fn simulated_result(path_id: u64, net: u128, passed: bool) -> SimResult {
+        SimResult {
+            candidate_id: CandidateId::new(path_id, deployment_id()),
+            gross_profit: U256::from(net),
+            net_profit: U256::from(net),
+            gas_used: 0,
+            priority_fee: 0,
+            base_fee_next: 0,
+            passed,
+            execute_calldata: Bytes::new(),
+            value: U256::ZERO,
+            access_list: None,
+            captured_swaps: Vec::new(),
+            hop_count: 1,
+        }
+    }
+
+    fn captured_swap(amount0: i128, amount1: i128) -> crate::CapturedSwap {
+        crate::CapturedSwap {
+            emitter: Address::repeat_byte(0x42),
+            family: degenbot_simulation::SwapFamily::V2,
+            amount0: alloy::primitives::I256::try_from(amount0).unwrap(),
+            amount1: alloy::primitives::I256::try_from(amount1).unwrap(),
+            sqrt_price_x96: U256::ZERO,
+            liquidity: U256::ZERO,
+            tick: 0,
+        }
+    }
+
+    fn solver_calc_failure(
+        path_id: u64,
+        captured_swaps: Vec<crate::CapturedSwap>,
+        hop_outputs: Vec<u128>,
+    ) -> SimFailure {
+        SimFailure {
+            candidate_id: CandidateId::new(path_id, deployment_id()),
+            bucket: "0x SolverCalc".to_string(),
+            fail_index: Some(0),
+            revert_data: Bytes::new(),
+            reverting_frame: None,
+            captured_swaps,
+            log_full_count: 0,
+            reverted_swaps: Vec::new(),
+            optimal_input: 1_000,
+            hop_outputs,
+            call_trace: Vec::new(),
+            zero_capital: None,
+        }
+    }
+
+    /// The capital phase composes the REACHING candidates' assets: a
+    /// `Production` posture writes nothing, a probe posture answers a layout
+    /// this build cannot verify with a typed refusal, and a prepared decline
+    /// never enters the plan.
+    #[test]
+    fn the_capital_phase_composes_only_the_reaching_candidates_assets() {
+        let provider = mock_provider(&Asserter::new());
+        let production = deployment(Bytes::from_static(&[0xfe]));
+        let from_production =
+            compose_capital_plan(&[candidate(70, 1_000, 100)], &ctx(&provider, &production))
+                .unwrap();
+        assert_eq!(from_production.capital.mode(), ProbeCapital::Production);
+        assert!(
+            from_production.capital.is_empty(),
+            "a production posture writes nothing"
+        );
+
+        let probe = deployment(Bytes::from_static(&[0xfe])).with_capital(ProbeCapital::ZeroBalance);
+        let probe_ctx = ctx(&provider, &probe);
+        let refusal = compose_capital_plan(&[candidate(70, 1_000, 100)], &probe_ctx).unwrap_err();
+        assert!(
+            matches!(refusal, crate::DispatchRefusal::CapitalPlan { .. }),
+            "the lab token has no verified layout: {refusal:?}"
+        );
+
+        let declined = DispatchCandidate {
+            prepared: Some(crate::PreparedEncoding::Declined(
+                "no representation for the shape".to_string(),
+            )),
+            ..candidate(71, 1_000, 100)
+        };
+        let from_declines = compose_capital_plan(&[declined], &probe_ctx).unwrap();
+        assert_eq!(from_declines.capital.mode(), ProbeCapital::ZeroBalance);
+        assert!(
+            from_declines.capital.is_empty(),
+            "a prepared decline reaches no EVM, so its assets need no override"
+        );
+    }
+
+    /// The fan-out phase answers exactly one row per candidate, in the
+    /// candidate order it was handed.
+    #[test]
+    fn the_fan_out_phase_answers_one_row_per_candidate() {
+        let provider = mock_provider(&Asserter::new());
+        let deployment = deployment(Bytes::from_static(&[0xfe]));
+        let override_params = deployment.override_params(&[]).unwrap();
+        let rows = simulate_fanout(
+            vec![
+                candidate(40, 1_000_000_000_000_000_000u128, 1_000),
+                candidate(41, 1_000_000_000_000_000_000u128, 1_000),
+            ],
+            &ctx(&provider, &deployment),
+            &override_params,
+            Some(Arc::new(StateLock::new(BotState::new()))),
+            Some(degenbot_simulation::WarmCodeCacheInner::shared_default()),
+            100,
+        );
+        let ids: Vec<CandidateId> = rows.iter().map(|(cid, _, _)| *cid).collect();
+        assert_eq!(
+            ids,
+            vec![
+                CandidateId::new(40, deployment_id()),
+                CandidateId::new(41, deployment_id())
+            ],
+            "one row per candidate, in order"
+        );
+    }
+
+    /// The categorize phase maps each row to its bucket, tallies the remainder
+    /// as failures, and reports the identities that returned a result.
+    #[test]
+    fn the_categorize_phase_maps_each_row_to_its_bucket() {
+        let failed = CandidateId::new(3, deployment_id());
+        let mut buckets = FailBuckets::new();
+        buckets.record(failed, "no-profit", None, Bytes::new(), 1_000, vec![900]);
+        let rows: Vec<SimulatedCandidate> = vec![
+            (
+                CandidateId::new(1, deployment_id()),
+                FailBuckets::new(),
+                Ok(Some(simulated_result(1, MIN_PROFIT_NET + 10, true))),
+            ),
+            (
+                CandidateId::new(2, deployment_id()),
+                FailBuckets::new(),
+                Ok(Some(simulated_result(2, MIN_PROFIT_NET + 10, false))),
+            ),
+            (failed, buckets, Ok(None)),
+            (
+                CandidateId::new(4, deployment_id()),
+                FailBuckets::new(),
+                Err("the provider died mid-sim".to_string()),
+            ),
+        ];
+        let mut outcome = DispatchOutcome {
+            candidate_count: 4,
+            ..DispatchOutcome::default()
+        };
+        let succeeded = categorize_sim_results(rows, &mut outcome);
+
+        assert_eq!(
+            outcome.gas_profitable.len(),
+            1,
+            "a submittable result is gas-profitable"
+        );
+        assert_eq!(
+            outcome.gas_unprofitable.len(),
+            1,
+            "a declined assessment is returned, never profitable"
+        );
+        assert_eq!(
+            outcome.exception_count, 1,
+            "an Err is an exception, never a failure"
+        );
+        assert_eq!(
+            outcome.fail_count, 1,
+            "the failure count is the remainder after the successes and exceptions"
+        );
+        assert_eq!(outcome.fail_buckets.get("no-profit"), 1);
+        assert_eq!(
+            outcome.failures.len(),
+            1,
+            "the per-candidate record survives the merge"
+        );
+        assert_eq!(succeeded.len(), 2, "both returned results are successes");
+        assert!(!succeeded.contains(&failed), "a failed row is no success");
+    }
+
+    /// The divergence feedback records EVERY diverging hop's pool key against
+    /// the block, so the next block's admission drops paths through it.
+    #[test]
+    fn the_divergence_feedback_records_every_diverging_hop_key() {
+        const MATCHED: Address = address!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        const DIVERGED: Address = address!("cccccccccccccccccccccccccccccccccccccccc");
+        let failures = vec![solver_calc_failure(
+            7,
+            vec![captured_swap(-1_000, 3_000), captured_swap(-500, 1_500)],
+            vec![3_000, 1_450],
+        )];
+        let path_info_by_id = HashMap::from([(7, two_v2_hops())]);
+        let pool_divergence = Arc::new(Mutex::new(crate::PoolDivergence::new()));
+
+        record_divergence_feedback(&failures, &path_info_by_id, &pool_divergence, 100);
+
+        let memo = pool_divergence.lock().unwrap();
+        assert!(
+            memo.is_divergent(crate::PoolDivergenceKey::V2(DIVERGED), 100),
+            "the hop whose captured output mismatched flags its pool"
+        );
+        assert!(
+            !memo.is_divergent(crate::PoolDivergenceKey::V2(MATCHED), 100),
+            "a hop whose captured output matched flags nothing"
+        );
+    }
+
+    /// The FoT feedback records a suspicion for the failing hop's INPUT token
+    /// under that hop's own pool key.
+    #[test]
+    fn the_fot_feedback_records_the_failing_hops_token_and_pool() {
+        const FAILING_POOL: Address = address!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let mut failure = solver_calc_failure(8, Vec::new(), Vec::new());
+        failure.bucket = "UniswapV2: K".to_string();
+        failure.reverting_frame = Some(crate::RevertingFrame {
+            depth: 1,
+            target: FAILING_POOL,
+            selector: [0, 0, 0, 0],
+            pool_id: None,
+            revert_data: Bytes::new(),
+            label: "UniswapV2: K".to_string(),
+            outcome_kind: "revert",
+            gas_used: 0,
+        });
+        let path_info_by_id = HashMap::from([(8, two_v2_hops())]);
+        let fot_registry = Arc::new(Mutex::new(crate::FeeOnTransferRegistry::new()));
+
+        record_fot_suspicions(&[failure], &path_info_by_id, &fot_registry, 100);
+
+        let registry = fot_registry.lock().unwrap();
+        let record = registry.record_for(WETH).unwrap();
+        assert!(
+            record
+                .failing_pools
+                .contains(&crate::PoolDivergenceKey::V2(FAILING_POOL)),
+            "the suspicion names the failing hop's pool key"
+        );
+        assert!(
+            !record.has_any_success,
+            "a failed row is no success for the token"
+        );
+        assert!(
+            !registry.is_fot(WETH, 100),
+            "one failing pool is a suspicion, not a confirmation"
+        );
+    }
+
+    /// The suppression phase moves each identity on its OWN outcome: a
+    /// returned result clears the ledger, a failed row counts toward the
+    /// suppress threshold.
+    #[test]
+    fn the_suppression_phase_moves_each_identity_on_its_own_outcome() {
+        let succeeded_id = CandidateId::new(1, deployment_id());
+        let failed_id = CandidateId::new(2, deployment_id());
+        let threshold = degenbot_submission::PATH_SUPPRESS_THRESHOLD;
+        let ledger = Arc::new(Mutex::new(PathSuppression::new()));
+        {
+            let mut ledger = ledger.lock().unwrap();
+            for _ in 0..(threshold - 1) {
+                ledger.record_failure(failed_id);
+            }
+            for _ in 0..threshold {
+                ledger.record_failure(succeeded_id);
+            }
+            assert!(!ledger.is_in_suppressed_set(failed_id));
+            assert!(
+                ledger.is_in_suppressed_set(succeeded_id),
+                "the seeded successes-threshold row is suppressed before the phase"
+            );
+        }
+
+        record_suppression_outcomes(
+            &[succeeded_id, failed_id],
+            &HashSet::from([succeeded_id]),
+            &ledger,
+        );
+
+        let ledger = ledger.lock().unwrap();
+        assert!(
+            ledger.is_in_suppressed_set(failed_id),
+            "the threshold failure suppresses the path"
+        );
+        assert!(
+            !ledger.is_in_suppressed_set(succeeded_id),
+            "a returned result un-suppresses the path"
+        );
+        assert_eq!(ledger.total_suppressed(), 2, "both rows counted once each");
+    }
+
+    /// The FoT success phase clears every token a committed path crossed —
+    /// BOTH sides of each hop, so a token that appears only as an output is
+    /// cleared too.
+    #[test]
+    fn the_fot_success_phase_clears_both_sides_of_every_hop() {
+        const POOL: Address = address!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        const OTHER_POOL: Address = address!("dddddddddddddddddddddddddddddddddddddddd");
+        const OUTPUT_TOKEN: Address = address!("1111111111111111111111111111111111111111");
+        let succeeded_id = CandidateId::new(1, deployment_id());
+        let path_info_by_id = HashMap::from([(
+            1,
+            PathInfo::new(vec![HopInfo::V2(V2HopInfo {
+                pool_address: POOL,
+                token0_address: WETH,
+                token1_address: OUTPUT_TOKEN,
+                fee: 30,
+                zfo: true,
+            })]),
+        )]);
+        let fot_registry = Arc::new(Mutex::new(crate::FeeOnTransferRegistry::new()));
+        {
+            let mut registry = fot_registry.lock().unwrap();
+            for token in [WETH, OUTPUT_TOKEN] {
+                for pool in [POOL, OTHER_POOL] {
+                    registry.record_suspicion(token, crate::PoolDivergenceKey::V2(pool), 100);
+                }
+            }
+            assert!(
+                registry.is_fot(WETH, 100) && registry.is_fot(OUTPUT_TOKEN, 100),
+                "two distinct failing pools confirm the suspicion"
+            );
+        }
+
+        record_fot_successes(
+            &[succeeded_id],
+            &HashSet::from([succeeded_id]),
+            &path_info_by_id,
+            &fot_registry,
+            100,
+        );
+
+        let registry = fot_registry.lock().unwrap();
+        assert!(
+            !registry.is_fot(WETH, 100),
+            "the hop's input token is cleared"
+        );
+        assert!(
+            !registry.is_fot(OUTPUT_TOKEN, 100),
+            "the hop's output token is cleared too"
+        );
+    }
+
+    /// The sort phase orders both categories by net profit descending.
+    #[test]
+    fn the_sort_phase_orders_both_categories_by_net_profit() {
+        let mut outcome = DispatchOutcome {
+            gas_profitable: vec![simulated_result(1, 5, true), simulated_result(2, 9, true)],
+            gas_unprofitable: vec![simulated_result(3, 1, false), simulated_result(4, 7, false)],
+            ..DispatchOutcome::default()
+        };
+
+        sort_by_net_profit(&mut outcome);
+
+        let nets = |rows: &[SimResult]| rows.iter().map(|r| r.net_profit).collect::<Vec<_>>();
+        assert_eq!(
+            nets(&outcome.gas_profitable),
+            vec![U256::from(9), U256::from(5)],
+            "the profitable category sorts descending"
+        );
+        assert_eq!(
+            nets(&outcome.gas_unprofitable),
+            vec![U256::from(7), U256::from(1)],
+            "the unprofitable category sorts descending"
         );
     }
 }

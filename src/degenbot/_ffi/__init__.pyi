@@ -661,7 +661,7 @@ class ArbitrageEngine:
         `Bot::load_snapshot_from_db` for the DB path, OR via
         [`set_snapshot_seed_block`](Self::set_snapshot_seed_block) for the
         non-DB (file/memory) path (the core auto-backfill inside
-        `BlockPump::resume_from_subscribe` reads `S` from the shared
+        `BlockPump::start_from_snapshot` reads `S` from the shared
         `BotState`). `None` = cold-start (no snapshot loaded).
         """
     @snapshot_seed_block.setter

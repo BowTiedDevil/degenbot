@@ -15,7 +15,8 @@
 //! (the failing hop's input token, selected by `zfo` direction — `token0` if
 //! `zfo`, else `token1`)? The attribution is a pure lookup off the hop list,
 //! no engine accessor required — the dispatch path already builds
-//! `path_info_by_id: HashMap<u64, PathInfo>` in `dispatch.rs` step 7.
+//! `path_info_by_id: HashMap<u64, PathInfo>` in `dispatch.rs`'s
+//! `record_fot_suspicions`.
 //!
 //! # Classification source
 //!
@@ -34,7 +35,7 @@
 //! — out of scope for FoT attribution. Only genuine execution-level failures
 //! feed this classifier: `reverting_frame`-bearing failures (V3/V4 IIA /
 //! CurrencyNotSettled) + captured-swap-mismatch failures (the V2 non-reverting
-//! case). The dispatch feedback (step 7) iterates `outcome.failures` only.
+//! case). The dispatch feedback iterates the batch's failure rows only.
 
 use std::collections::{HashMap, HashSet};
 
@@ -231,8 +232,8 @@ pub fn hop_input_token(hop: &HopInfo) -> Address {
 
 /// The output token for a hop — the OTHER side of the `token0`/`token1`
 /// pair selected by `zfo` (the mirror of [`hop_input_token`]: `token1` if
-/// `zfo`, else `token0`). Used by the dispatch success-recording (step 8.5)
-/// so a committed swap clears EVERY token on the path, not only the hop
+/// `zfo`, else `token0`). Used by the dispatch FoT-success recording so a
+/// committed swap clears EVERY token on the path, not only the hop
 /// inputs — a token at any position that transferred without shorting a leg
 /// demonstrably is not a fee-on-transfer token.
 #[must_use]

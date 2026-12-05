@@ -261,9 +261,7 @@ logger.addHandler(_QUEUED_HANDLER)
 #: the Python logger ``degenbot_<crate>.<...>``; the dotted crate root is the
 #: top ancestor
 #: whose level and handlers gate every descendant record, so configuring only
-#: the root is sufficient — and ordering matters: this must run before the
-#: first Rust log call (it does, since ``log::`` only fires at pump/verify/
-#: register time, never at import).
+#: the root is sufficient (:func:`configure_rust_bridge_loggers`).
 RUST_BRIDGE_LOGGER_NAMES = (
     "degenbot_bot",
     "degenbot_core",
@@ -315,29 +313,41 @@ RUST_BRIDGE_LOGGER_NAMES = (
 #: visible.
 PY_PACKAGE_ROOT_LOGGER_NAMES = ("degenbot",)
 
-# Attach the same stdout handler + level to each Rust crate-root logger so
-# Rust records are visible through the package's stdout stream/format.
-# ``propagate = False`` mirrors the package-logger convention above: the
-# crate-root handler already guarantees visibility, so we never also fan records
-# out to the root logger (which would either duplicate against a caller's root
-# handler, or else limp through stdlib ``lastResort`` on stderr without the
-# degenbot format).
-for _name in RUST_BRIDGE_LOGGER_NAMES:
-    _rust_logger = logging.getLogger(_name)
-    _rust_logger.addHandler(_QUEUED_HANDLER)
-    _rust_logger.propagate = False
 
-# Configure the Python package root so the ``degenbot.arbitrage.*`` subtree
-# (and any other ``degenbot.<module>`` logger created via
-# ``logging.getLogger("degenbot...")``) is visible at INFO. ``propagate = False``
-# stops records at the ``degenbot`` root so they don't also limp through the
-# stdlib root ``lastResort`` on stderr. ``degenbot.logging`` itself (a child of
-# ``degenbot``) already has ``propagate = False`` + its own handler above, so
-# configuring the shared parent does NOT duplicate its records.
-for _name in PY_PACKAGE_ROOT_LOGGER_NAMES:
-    _pkg_logger = logging.getLogger(_name)
-    _pkg_logger.addHandler(_QUEUED_HANDLER)
-    _pkg_logger.propagate = False
+def configure_rust_bridge_loggers() -> None:
+    """Attach the console handler + the no-propagate stance to every bridged logger.
+
+    The Rust crate roots get the same stdout handler and format every other
+    record takes, so a ``tracing`` event is visible through the package's
+    stream. ``propagate = False`` mirrors the package-logger convention: the
+    crate-root handler already guarantees visibility, so records never also fan
+    out to the root logger (which would either duplicate against a caller's root
+    handler or limp through stdlib ``lastResort`` on stderr without the degenbot
+    format).
+
+    The ``degenbot`` package root is configured the same way so the
+    ``degenbot.<area>.<module>`` loggers created via
+    ``logging.getLogger(__name__)`` are visible at INFO: they inherit from this
+    package logger, a SIBLING of ``degenbot.logging``, so without it their
+    records fall through to the stdlib root (WARNING, no handler). A
+    recurring-verify driver that logged under this package lost its whole INFO
+    stream this way: the run detected drift, emitted nothing, and 0 hits appeared
+    across all 27 permutation runs.
+
+    Idempotent: a logger that already carries the queued handler is left alone, so
+    a second call never double-emits a record.
+    """
+    for name in (*RUST_BRIDGE_LOGGER_NAMES, *PY_PACKAGE_ROOT_LOGGER_NAMES):
+        bridged = logging.getLogger(name)
+        if _QUEUED_HANDLER not in bridged.handlers:
+            bridged.addHandler(_QUEUED_HANDLER)
+        bridged.propagate = False
+
+
+# Import time is early enough by construction: no Rust path logs before
+# pump/verify/register time, and ``log::`` never fires at import, so no bridged
+# record can precede this call.
+configure_rust_bridge_loggers()
 
 
 def flush_console_log() -> None:

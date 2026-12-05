@@ -1038,12 +1038,25 @@ impl FleetHost {
         self.shed_if_cordoned();
         let mut grants = Vec::new();
 
-        // 1. Pinned continuations (T6): cycle-critical, keyed to their pin.
-        //    Iterate the DERIVED pin table (slot-index order): no
-        //    mirror and no per-pass allocation — the old `self.pins.clone()`
-        //    heap copy is gone; the renderer reads the cells the FSM wrote,
-        //    and nothing below mutates slot states (queue-only mutation,
-        //    hence the disjoint field borrows).
+        // One grant step per precedence lane: the order below IS the
+        // precedence (worker-fleet.md §4).
+        self.grant_pin_continuations(&mut grants);
+        self.grant_sim_intake(&mut grants);
+        self.grant_new_pin_claims(&mut grants);
+        self.grant_resolve_chunks(&mut grants);
+        self.dispatch_pool_state_updates(&mut grants);
+
+        self.export_gauges();
+        grants
+    }
+
+    /// Grant the pinned continuations (T6): cycle-critical units, keyed to their pin.
+    ///
+    /// Iterates the DERIVED pin table in slot-index order — no mirror and no
+    /// per-pass allocation, since the renderer reads the cells the FSM wrote and
+    /// nothing here mutates slot states (the mutations are queue-only, hence the
+    /// disjoint field borrows).
+    fn grant_pin_continuations(&mut self, grants: &mut Vec<(Grant, Unit)>) {
         let solver_queue = WorkerRole::Solver.index_in_all_roles().map(usize::from);
         for (key, slot) in pinned_slots(&self.slots) {
             let is_solver_pin = matches!(
@@ -1071,9 +1084,11 @@ impl FleetHost {
                 unit,
             ));
         }
+    }
 
-        // 2. sim-before-solve: queued sims drain before ANY new Solver
-        //    queue intake, pooled slots permitting, cordon intake-cap aware.
+    /// Drain queued sims before ANY new Solver intake (sim-before-solve), pooled
+    /// slots permitting and cordon intake-cap aware.
+    fn grant_sim_intake(&mut self, grants: &mut Vec<(Grant, Unit)>) {
         let sim_intake_cap = self.posture.sim_intake_cap(self.budget.sim_slot_cap);
         let mut sim_busy = self.count_leased_or_running(WorkerRole::SimDriver);
         while sim_busy < sim_intake_cap {
@@ -1097,14 +1112,17 @@ impl FleetHost {
             ));
             sim_busy += 1;
         }
+    }
 
-        // 3. Solver queue intake: new pin claims, admission-capped by the
-        //    Solver CPU share (a gated bin parks — worker-fleet.md §5 note). Only reached
-        //    after the sim queue drained: sim-before-solve at lease time.
-        //    A unit whose key is HOT (pinned or in flight on its seat) is
-        //    skipped here — it is granted only via T6 onto its OWN seat by
-        //    the continuation lane; granting a hot key cold would seat one
-        //    bin on two workers (the pin IS the key, worker-fleet.md §3.4).
+    /// Grant new Solver pin claims, admission-capped by the Solver CPU share (a
+    /// gated bin parks — worker-fleet.md §5).
+    ///
+    /// Only reached after the sim queue drained: sim-before-solve at lease time.
+    /// A unit whose key is HOT (pinned or in flight on its seat) is skipped here —
+    /// it is granted only via T6 onto its OWN seat by the continuation lane, and
+    /// seating a hot key cold would put one bin on two workers (the pin IS the
+    /// key, worker-fleet.md §3.4).
+    fn grant_new_pin_claims(&mut self, grants: &mut Vec<(Grant, Unit)>) {
         let admission_cap = usize::try_from(self.budget.solver_cpus).unwrap_or(1);
         while self.count_leased_or_running(WorkerRole::Solver) < admission_cap {
             let Some(idle) = self.first_idle_slot() else {
@@ -1133,8 +1151,10 @@ impl FleetHost {
                 unit,
             ));
         }
+    }
 
-        // 4. Resolve chunks fill the remaining pooled capacity.
+    /// Fill the remaining pooled capacity with Resolve chunks.
+    fn grant_resolve_chunks(&mut self, grants: &mut Vec<(Grant, Unit)>) {
         while let Some(idle) = self.first_idle_slot() {
             let Some(unit) = self.take_from_role(WorkerRole::Resolve) else {
                 break;
@@ -1152,13 +1172,6 @@ impl FleetHost {
                 unit,
             ));
         }
-
-        // 5. The registration intake station (PRG-3): strictly BEHIND
-        //    solve/sim/resolve precedence.
-        self.dispatch_pool_state_updates(&mut grants);
-
-        self.export_gauges();
-        grants
     }
 
     /// The registration intake station's grant step (PRG-3): `PoolStateUpdater`

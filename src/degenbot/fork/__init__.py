@@ -420,27 +420,33 @@ class AnvilFork:
     # ------------------------------------------------------------------
 
     def close(self) -> None:
-        """Drop the rust-owned subprocess + IPC handle.
+        """Tear the fork down: the provider first, the core handle second.
+
+        The order is what keeps a borrowed endpoint from outliving the node it
+        talks to; each half states its own contract.
+        """
+        self._release_provider()
+        self._release_core_handle()
+
+    def _release_provider(self) -> None:
+        """Drop the Python-side provider while the anvil subprocess is still alive.
+
+        A consumer that borrowed this provider can then never reach a dead
+        endpoint. The companion provider is HTTP (no alloy pubsub) and the rust
+        core's dev-RPC `DynProvider` closes in its own `Drop`, so no reconnect
+        loop is possible.
+        """
+        self._provider = None
+
+    def _release_core_handle(self) -> None:
+        """Clear the core handle so the rust-side `Drop` kills the subprocess.
 
         The rust core (`degenbot_fork::AnvilFork`) owns the subprocess via
         alloy's `AnvilInstance`; dropping the `_FFIAnvilFork` pyclass handle
-        terminates the anvil process + closes the IPC transport. This
-        method just clears the Python-side reference so the GC finalizes
-        the rust handle — there is no separate IPC-socket cleanup needed
-        (alloy's `AnvilInstance` `Drop` impl handles it).
+        terminates the anvil process + closes the IPC transport, so no separate
+        IPC-socket cleanup is needed. Any later call surfaces a clear
+        `AnvilError` through the `ipc_path` getter / dev-method calls.
         """
-        # Teardown ORDER matters: shut down our own `AlloyProvider` FIRST, while
-        # the anvil subprocess is still alive, so no consumer that borrowed it
-        # can touch a dead endpoint. The companion provider is HTTP (no alloy
-        # pubsub) and the rust core's dev-RPC `DynProvider` is cleanly closed
-        # in its own `Drop` -- so no reconnect loop is possible. Drop the
-        # provider reference, then the rust-core handle, which kills the
-        # subprocess.
-        self._provider = None
-        # Clearing the Python-side reference forces the rust-side `Drop`
-        # (the `AnvilInstance` `Drop` kills the spawned anvil subprocess +
-        # closes the IPC transport). Any subsequent call surfaces a clear
-        # `AnvilError` via the `ipc_path` getter / dev-method calls.
         self._fork = None
 
     def __enter__(self) -> Self:

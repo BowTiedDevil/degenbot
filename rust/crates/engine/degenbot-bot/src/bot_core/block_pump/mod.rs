@@ -32,23 +32,23 @@
 //! driving + log application + debounce. The `PyO3` layer is just another sink
 //! at the Published edge.
 //!
-//! # Two-Phase Lifecycle
+//! # Lifecycle
 //!
-//! 1. **Subscribe phase** (`subscribe()`): Opens WS subscriptions (newHeads +
-//!    unfiltered logs) and observes until the first *complete* block — both the
-//!    header and a log for block N. N is returned as the backfill boundary W.
-//!    No events are buffered during subscribe — backfill is the sole authority
-//!    for blocks S+1..W (inclusive); the pump (resume) is sole authority for
-//!    W+1 onward (it drops any WS log for block ≤ W — the boundary backfill
-//!    already applied W's logs).
+//! [`BlockPump::subscribe`] answers a [`SubscribeState`]: the first *complete*
+//! block W (header and log) plus the live stream. Holding that token is what
+//! admits the hand-over, so the sequence is a type fact rather than a
+//! convention.
 //!
-//! 2. **Resume phase** (`resume_from_subscribe()`): Begins normal processing —
-//!    logs applied eagerly, solved + sent on block boundaries / debounce.
+//! Nothing is buffered during subscribe. The gap backfill is the sole authority
+//! for blocks S+1..W inclusive — the pump drops any WS log at or below W,
+//! because the boundary backfill already applied W's logs — and the live loop is
+//! sole authority from W+1 onward.
 //!
-//! **Critical ordering**: backfill must run AFTER `subscribe()` returns but
-//! BEFORE `resume_from_subscribe()`. The engine's
-//! `last_processed_block()` is the backfill-start boundary. The core runs
-//! backfill itself, driven automatically by `resume`.
+//! [`BlockPump::start_from_snapshot`] owns that hand-over: it closes the
+//! snapshot→WS gap from the engine's snapshot seed S (the backfill-start
+//! boundary the shared state owns) and then drives the live loop, which applies
+//! logs eagerly and solves + sends on block boundaries / debounce.
+//! `EngineDriver::run` owns the same hand-over on the session path.
 
 use degenbot_core::{op_error, op_info, op_warn};
 use std::collections::{HashMap, HashSet};
@@ -206,10 +206,10 @@ impl HeaderReceipts {
 
 /// The unified pump that drives `Bot`'s drain sink.
 ///
-/// Supports a two-phase lifecycle:
-/// 1. `subscribe()` — opens WS connections, observes until first complete
-///    block (header + log for same block), returns that block number
-/// 2. `resume()` — begins normal processing on block boundaries
+/// [`Self::subscribe`] opens the WS connections and observes until the first
+/// complete block (header + log for the same block); [`Self::start_from_snapshot`]
+/// consumes the [`SubscribeState`] it answers and begins normal processing on
+/// block boundaries.
 pub struct BlockPump {
     /// The per-chain orchestrator — owns `BotState` + the `LogDispatcher`. Per
     /// WS log, the pump calls `bot.dispatch_log(log)` (forward) or

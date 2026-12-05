@@ -176,8 +176,8 @@ fn fixture_db_path() -> PathBuf {
 ///      by `degenbot-db`/`degenbot-bot`).
 ///
 /// The remaining two steps — (d) `BlockPump::subscribe(...)` and
-/// (e) `pump.resume_from_subscribe(state)` — close the S→W snapshot→WS
-/// backfill *internally*: `resume_from_subscribe` calls
+/// (e) `pump.start_from_snapshot(state)` — close the S→W snapshot→WS
+/// backfill *internally*: `start_from_snapshot` calls
 /// `BlockPump::backfill_from_snapshot(W)` which fetches `eth_getLogs` for
 /// `S+1..W-1` and applies them via `BotState::process_backfill_logs`
 /// (state-only — no solve, no `on_send`), then enters the live loop with
@@ -490,15 +490,15 @@ fn main() {
     // 7. Standalone-Rust consumer: full DB-snapshot → auto-backfill → resume flow.
     //    See `fixture_snapshot_seed_block` for the end-state contract of
     //    the S→W backfill that happens inside
-    //    `BlockPump::resume_from_subscribe`, and the SMOKE_RPC_URL
+    //    `BlockPump::start_from_snapshot`, and the SMOKE_RPC_URL
     //    gate for driving `subscribe`+`resume`.
     let seed_block = fixture_snapshot_seed_block();
 
     let rpc_url = std::env::var("SMOKE_RPC_URL").ok();
     if let Some(rpc) = rpc_url.as_deref() {
-        println!("standalone degenbot consumer OK: fixture DB at chain 8453 loaded with S={seed_block:?}; SMOKE_RPC_URL={rpc} set — wire `BlockPump::subscribe({rpc}, bot_arc, sink, reorg, shutdown)` then `pump.resume_from_subscribe(state)` and the pump auto-backfills S+1..W-1 internally (state-only `eth_getLogs` via `BotState::process_backfill_logs`) before entering the live loop with current_block = W.");
+        println!("standalone degenbot consumer OK: fixture DB at chain 8453 loaded with S={seed_block:?}; SMOKE_RPC_URL={rpc} set — wire `BlockPump::subscribe({rpc}, bot_arc, sink, reorg, shutdown)` then `pump.start_from_snapshot(state)` and the pump auto-backfills S+1..W-1 internally (state-only `eth_getLogs` via `BotState::process_backfill_logs`) before entering the live loop with current_block = W.");
     } else {
-        println!("standalone degenbot consumer OK: fixture DB at chain 8453 loaded with S={seed_block:?} (set SMOKE_RPC_URL='ws://...' to drive `BlockPump::subscribe()`+`resume_from_subscribe()` — gated so the example stays CI-runnable without a node; the auto-backfill path is covered by `block_pump::tests::resume_anchors_to_subscribe_block`).");
+        println!("standalone degenbot consumer OK: fixture DB at chain 8453 loaded with S={seed_block:?} (set SMOKE_RPC_URL='ws://...' to drive `BlockPump::subscribe()`+`start_from_snapshot()` — gated so the example stays CI-runnable without a node; the auto-backfill path is covered by `block_pump::tests::resume_anchors_to_subscribe_block`).");
     }
 
     // 8. Standalone-Rust consumer reaches the in-process evm2 EVM sim

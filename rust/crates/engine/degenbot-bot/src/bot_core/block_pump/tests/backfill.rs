@@ -152,7 +152,7 @@ async fn backfill_from_snapshot_s_zero_is_noop() {
     assert_eq!(n, 0, "S = 0 → skip (degenerate)");
 }
 
-/// `resume_from_subscribe` auto-backfills the snapshot→WS gap
+/// `start_from_snapshot` auto-backfills the snapshot→WS gap
 /// (S < W) before the live loop begins — proving the core path closes the
 /// gap with zero Python orchestration. The Asserter queue drains by exactly
 /// one `eth_getLogs` response (S+1..W fits in a single default-size chunk).
@@ -174,7 +174,7 @@ async fn auto_backfill_runs_inside_resume_when_s_lt_w() {
         first_timestamp: 0,
         combined_stream: Some(combined),
     };
-    pump.resume_from_subscribe(state)
+    pump.start_from_snapshot(state)
         .await
         .expect("a successful backfill resumes into the live loop");
 
@@ -186,7 +186,7 @@ async fn auto_backfill_runs_inside_resume_when_s_lt_w() {
 }
 
 /// A failed backfill must NEVER admit a pool over the unclosed `S+1..W` gap:
-/// `resume_from_subscribe` returns the `eth_getLogs` error and does NOT start
+/// `start_from_snapshot` returns the `eth_getLogs` error and does NOT start
 /// the live loop. The stream here never yields, so a started loop would park
 /// forever — the prompt `Err` is the evidence that none was started.
 #[tokio::test]
@@ -209,7 +209,7 @@ async fn a_failed_backfill_aborts_resume_and_starts_no_live_loop() {
     };
     let err = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        pump.resume_from_subscribe(state),
+        pump.start_from_snapshot(state),
     )
     .await
     .expect("a failed backfill aborts promptly instead of parking in a live loop")
@@ -223,7 +223,7 @@ async fn a_failed_backfill_aborts_resume_and_starts_no_live_loop() {
 /// Race regression: `backfill_to_ws_block` is the
 /// synchronously-awaitable backfill that `PumpState::resume` `block_on`s
 /// BEFORE spawning the live loop. The backfill running INSIDE the
-/// spawned `resume_from_subscribe` task is the race this pins —
+/// spawned `start_from_snapshot` task is the race this pins —
 /// `PumpState::resume` returns immediately, Python's `build_paths` drains
 /// an EMPTY backfill buffer (the burn for an active pool is not yet
 /// buffered), the post-drain verify mismatches on-chain and the
@@ -347,7 +347,7 @@ async fn backfill_with_drain_reinjects_events_present_during_backfill() {
     }
 }
 
-/// `resume_from_subscribe` skips the auto-backfill entirely when no
+/// `start_from_snapshot` skips the auto-backfill entirely when no
 /// snapshot seed is present (`S = None`, cold start). The Asserter queue is
 /// left untouched (the pump never calls `eth_getLogs`) and the live loop
 /// anchors on `first_observed_block` directly. An empty queue under a live
@@ -365,7 +365,7 @@ async fn auto_backfill_skipped_when_s_none_in_resume() {
         first_timestamp: 0,
         combined_stream: Some(combined),
     };
-    pump.resume_from_subscribe(state)
+    pump.start_from_snapshot(state)
         .await
         .expect("a skipped backfill is a success, not an error");
 
@@ -376,7 +376,7 @@ async fn auto_backfill_skipped_when_s_none_in_resume() {
     );
 }
 
-/// `resume_from_subscribe` skips the auto-backfill when the
+/// `start_from_snapshot` skips the auto-backfill when the
 /// snapshot is already at/after the WS block (`S >= W` — catch-up snapshot
 /// with no gap to backfill).
 #[tokio::test]
@@ -393,7 +393,7 @@ async fn auto_backfill_skipped_when_s_ge_w_in_resume() {
         first_timestamp: 0,
         combined_stream: Some(combined),
     };
-    pump.resume_from_subscribe(state)
+    pump.start_from_snapshot(state)
         .await
         .expect("a skipped backfill is a success, not an error");
 

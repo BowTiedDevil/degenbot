@@ -97,6 +97,26 @@ def test_rust_bridge_loggers_have_a_handler() -> None:
         assert logger.handlers, f"{name} has no handler — Rust records would never emit"
 
 
+def test_configure_rust_bridge_loggers_is_idempotent() -> None:
+    """A second configure call never double-emits a bridged record.
+
+    The configuration is a named setup step, so it can be invoked again (a reload,
+    a test that wants the shipped stance); each logger must keep exactly one
+    queued handler and one no-propagate stance.
+    """
+    from degenbot.logging import configure_rust_bridge_loggers
+
+    names = (*RUST_BRIDGE_LOGGER_NAMES, "degenbot")
+    before = {name: list(logging.getLogger(name).handlers) for name in names}
+
+    configure_rust_bridge_loggers()
+
+    for name in names:
+        logger = logging.getLogger(name)
+        assert logger.handlers == before[name], f"{name} gained a handler on reconfigure"
+        assert logger.propagate is False, f"{name} stopped carrying the no-propagate stance"
+
+
 def test_rust_info_record_is_visible() -> None:
     """An INFO record on a deep Rust target reaches a handler on its crate root."""
     for target in _SAMPLE_RUST_TARGETS:
