@@ -9,7 +9,9 @@
 //! as it paces the Python companion.
 
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 /// The minimum interval between two construction tick RPCs.
 ///
@@ -19,7 +21,8 @@ use std::time::{Duration, Instant};
 #[derive(Debug)]
 pub struct TickFetchPace {
     min_interval: Duration,
-    /// The instant the next fetch is allowed to start.
+    /// The instant the next fetch is allowed to start: the Tokio clock, the one
+    /// `wait` sleeps on, so a paused-clock test reads the gate's own arithmetic.
     next_slot: Mutex<Option<Instant>>,
 }
 

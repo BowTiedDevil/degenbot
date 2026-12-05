@@ -2049,8 +2049,10 @@ async fn a_number_only_head_falls_back_to_the_fee_reader() {
 }
 
 /// A closed clock paces without advancing: the loop's head step returns no
-/// head after one wait, so no dispatcher, cursor, or gate moves.
-#[tokio::test]
+/// head after one wait, so no dispatcher, cursor, or gate moves. Paused clock:
+/// the pacing wait is virtual, so the assertion is the loop's own arithmetic —
+/// exactly one `HEAD_WATCH_WAIT`, which is neither a spin nor a second wait.
+#[tokio::test(start_paused = true)]
 async fn a_closed_backrun_clock_paces_without_advancing() {
     use degenbot_eventhub::Hub;
 
@@ -2061,12 +2063,13 @@ async fn a_closed_backrun_clock_paces_without_advancing() {
     drop(publisher);
     let mut head = hub.subscribe_head();
 
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let observed = super::driver_loop::await_head_advance(&mut head).await;
 
     assert!(observed.is_none(), "a closed clock advances nothing");
-    assert!(
-        started.elapsed() >= std::time::Duration::from_secs(2),
+    assert_eq!(
+        started.elapsed(),
+        super::driver_loop::HEAD_WATCH_WAIT,
         "the closed clock paces one wait instead of spinning"
     );
 }

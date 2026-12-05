@@ -705,30 +705,33 @@ async fn fetch_tick_bitmap_decodes() {
 
 /// The tick-RPC pace is a property of the construction transport, not of a
 /// fetcher's discipline: every tick read crosses `PacedRead`, and a non-tick
-/// read does not inherit the interval.
-#[tokio::test]
+/// read does not inherit the interval. Paused clock: the gate reads the same
+/// clock it sleeps, so both claims are the gate's own arithmetic — an unpaced
+/// read spends nothing, and two tick reads sit exactly one interval apart.
+#[tokio::test(start_paused = true)]
 async fn the_tick_pace_bounds_tick_reads_only() {
+    const TICK_PACE_MS: u64 = 40;
     let mut f = FakeRpc::new();
     let selector: [u8; 4] = abi::selector(b"tickBitmap(int16)");
     f.set(selector, enc(DynSolValue::Uint(U256::ZERO, 256)));
-    let io = io_with(f).with_tick_fetch_pace(TickFetchPace::from_millis(40));
+    let io = io_with(f).with_tick_fetch_pace(TickFetchPace::from_millis(TICK_PACE_MS));
 
     // Generic construction reads claim no tick-fetch slot.
-    let unpaced = std::time::Instant::now();
+    let unpaced = tokio::time::Instant::now();
     abi::ContractRead::call(&io, TO, Bytes::from(selector.to_vec()), None)
         .await
         .unwrap();
     abi::ContractRead::call(&io, TO, Bytes::from(selector.to_vec()), None)
         .await
         .unwrap();
-    assert!(
-        unpaced.elapsed() < std::time::Duration::from_millis(30),
-        "a non-tick read must not wait for the tick-RPC pace, got {:?}",
-        unpaced.elapsed()
+    assert_eq!(
+        unpaced.elapsed(),
+        std::time::Duration::ZERO,
+        "a non-tick read must not claim a tick-fetch slot"
     );
 
     // Two tick reads are one interval apart.
-    let paced = std::time::Instant::now();
+    let paced = tokio::time::Instant::now();
     PacedRead::new(&io)
         .read(
             TO,
@@ -745,10 +748,10 @@ async fn the_tick_pace_bounds_tick_reads_only() {
         )
         .await
         .unwrap();
-    assert!(
-        paced.elapsed() >= std::time::Duration::from_millis(30),
-        "the second tick read waited for its paced slot, got {:?}",
-        paced.elapsed()
+    assert_eq!(
+        paced.elapsed(),
+        std::time::Duration::from_millis(TICK_PACE_MS),
+        "the second tick read waits exactly one paced interval for its reserved slot"
     );
 }
 

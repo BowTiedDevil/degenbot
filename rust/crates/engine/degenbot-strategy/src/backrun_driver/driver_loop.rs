@@ -51,7 +51,7 @@ use super::node_capability::NodeCapability;
 /// feed. The watch resolves the instant a header arrives (~12s apart), so a
 /// healthy watch leaves this to time out most iterations; the bound is loop
 /// latency, not head latency.
-const HEAD_WATCH_WAIT: Duration = Duration::from_secs(2);
+pub(super) const HEAD_WATCH_WAIT: Duration = Duration::from_secs(2);
 
 /// The terminal class of one funnel pass, as the rescue router consumes it.
 ///

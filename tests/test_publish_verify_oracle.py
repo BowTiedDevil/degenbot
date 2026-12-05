@@ -801,22 +801,25 @@ def test_the_index_fetch_fails_fast_on_a_definitive_answer(tmp_path: Path) -> No
 
 
 def test_the_index_fetch_is_bounded_and_names_the_url(tmp_path: Path) -> None:
-    """A dead endpoint fails inside its own budget, naming the URL and attempts."""
+    """A dead endpoint fails inside its own budget, naming the URL and attempts.
+
+    The upstream counts the requests that reached it: exactly ``attempts`` hits
+    is the policy exhaustion, and each attempt carries its own ``timeout``. No
+    elapsed comparison arbitrates the outcome -- a fetch that hung fails the
+    project's pytest timeout instead of passing a looser wall-clock threshold.
+    """
     module = _oracle_module()
     upstream = _Upstream(tmp_path / "hanging", hang=True)
     try:
         url = f"{upstream.url}/pu/bf/pubfix-leaf"
-        start = time.monotonic()
         with pytest.raises(RuntimeError) as raised:
             module.fetch_bytes(url, timeout=0.3, attempts=2, backoff=0.05)
-        elapsed = time.monotonic() - start
     finally:
         upstream.stop()
     message = str(raised.value)
     assert url in message
     assert "after 2 attempts" in message
     assert len(upstream.hits) == 2
-    assert elapsed < 10
 
 
 def test_a_dead_registry_fails_the_mirror_with_a_useful_error(tmp_path: Path) -> None:
@@ -1078,16 +1081,13 @@ def test_a_failed_download_fails_the_request_loudly(
         cksum=hashlib.sha256(b"never served").hexdigest(),
     )
     try:
-        start = time.monotonic()
         status, body = _loopback_get(_registry_port(registry), "/dl/pubfix-leaf/0.1.0/download")
-        elapsed = time.monotonic() - start
     finally:
         registry.close()
         upstream.stop()
     assert status == 500
     assert b"pubfix-leaf" in body
     assert b"after 2 attempts" in body
-    assert elapsed < 10
     assert not (dl_cache / "pubfix-leaf-0.1.0.crate").exists()
 
 

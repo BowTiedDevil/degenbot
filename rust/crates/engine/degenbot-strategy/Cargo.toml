@@ -50,6 +50,10 @@ proptest = "^1.12"
 # shipped dependency set.
 evm2 = { workspace = true, features = ["asm-keccak", "blst", "secp256k1", "serde"] }
 tempfile = { version = "^3.27" }
+# Virtual time: the backrun loop's head-watch pacing is asserted against the
+# loop's own arithmetic (`#[tokio::test(start_paused = true)]`), never a real
+# 2 s sleep. Version pinned to the normal dep's spec above.
+tokio = { version = "^1.54", features = ["test-util"] }
 
 [features]
 default = []

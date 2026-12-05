@@ -500,19 +500,94 @@ fn a_panicking_merge_becomes_a_typed_record_and_a_sticky_cordon() {
         );
     }
 }
+/// Deadlock guard only — not an ordering assertion: a solve that never enters
+/// its park, or a straggler that never merges, becomes a named failure instead
+/// of a parked test.
+const DEADLOCK_GUARD: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// A solve hook the test parks: the injected slow path announces its entry and
+/// then blocks until the test releases it, so what had landed while it was
+/// parked is a fact about ordering rather than about how long a sleep lasted.
+#[derive(Default)]
+struct ParkedSolve {
+    state: std::sync::Mutex<ParkedSolveState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct ParkedSolveState {
+    entered: bool,
+    released: bool,
+}
+
+impl ParkedSolve {
+    fn park(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.entered = true;
+        self.changed.notify_all();
+        while !state.released {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    fn await_entered(&self, guard: std::time::Duration) {
+        let deadline = std::time::Instant::now() + guard;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while !state.entered {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "the injected slow solve never entered"
+            );
+            state = self
+                .changed
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    fn release(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.released = true;
+        self.changed.notify_all();
+    }
+}
+
 /// With detached
 /// cycles ON through the PRODUCTION stage surface (`EngineStages` — the
 /// shipped `solve_dirty` cadence the driver executes INLINE at the machine's
-/// decision points), each solve call RETURNS at enqueue-end (µs) while the
-/// 400ms straggler still merges on the sidecar — consecutive stage cycles
-/// interleave with the merges, and the dissolved B3 frozen-drainer
-/// detector has no queue left to stall across detached cycles (the
-/// no-progress obligation lives on the machine's `WatchdogPhase`). The
-/// four-call cadence must complete inside the single slow-solve window
-/// (enqueue-end, not apply-end), and the stragglers must still land.
+/// decision points), each solve call RETURNS at enqueue-end while the
+/// straggler still merges on the sidecar — consecutive stage cycles interleave
+/// with the merges, and the dissolved B3 frozen-drainer detector has no queue
+/// left to stall across detached cycles (the no-progress obligation lives on
+/// the machine's `WatchdogPhase`). The injected slow path PARKS until this
+/// test releases it, so the four-call cadence provably completes while that
+/// straggler's apply is still in flight (enqueue-end, not apply-end), and the
+/// stragglers must still land.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn detached_stragglers_do_not_block_inline_stage_work() {
-    let (engine, pool_ids, path_ids) = detached_fixture(400);
+    let (mut engine, pool_ids, path_ids) = detached_fixture(0);
+    let slow_pid = path_ids[0];
+    let parked = std::sync::Arc::new(ParkedSolve::default());
+    let hook = std::sync::Arc::clone(&parked);
+    engine.cycle.test_solve_delay = Some(std::sync::Arc::new(move |pid: u64| {
+        if pid == slow_pid {
+            hook.park();
+        }
+    }));
     let engine = std::sync::Arc::new(parking_lot::Mutex::new(engine));
     let delta = std::sync::Arc::new(degenbot_substrate::EpochDelta::new(0u64));
     for &p in &pool_ids {
@@ -526,14 +601,19 @@ async fn detached_stragglers_do_not_block_inline_stage_work() {
         .iter()
         .map(|&p| degenbot_pools::AffectedKey::new(HopType::V2, p))
         .collect();
-    let t0 = std::time::Instant::now();
-    // The detached cycle: the solve call RETURNS (enqueue-end) while the
-    // 400ms slow solve still runs — no in-cycle multi-second hold.
+    // The detached cycle: the solve call RETURNS at enqueue-end.
     stages.run_solve_cycle(
         crate::arb_engine::test_harness::cycle_ticket(&affected_keys_v2),
         100,
         &meta,
     );
+    // The slow solve is now IN FLIGHT and parked, which is the ordering the
+    // cadence below is asserted against: an apply that has not finished cannot
+    // have been waited for.
+    let witness = std::sync::Arc::clone(&parked);
+    tokio::task::spawn_blocking(move || witness.await_entered(DEADLOCK_GUARD))
+        .await
+        .expect("the parked-solve witness runs");
     // The shipped cadence continues UNCHANGED mid-merge: a debounce publish
     // + further block cycles interleave with the sidecar's merges.
     compute_diff_and_send(&mut engine.lock(), &meta);
@@ -548,12 +628,13 @@ async fn detached_stragglers_do_not_block_inline_stage_work() {
         &meta,
     );
     assert!(
-            t0.elapsed() < std::time::Duration::from_millis(250),
-            "the whole cadence must complete inside the 400ms slow-solve window (enqueue-end, not apply-end)"
-        );
+        !engine.lock().cycle.results.contains_key(&slow_pid),
+        "the four-call cadence must finish at enqueue-end, while the straggler's apply is still in flight"
+    );
+    parked.release();
     // The stragglers DID land via the sidecar (cross-cycle merge),
     // without ever blocking the inline stage work along the way.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let deadline = std::time::Instant::now() + DEADLOCK_GUARD;
     while engine.lock().cycle.results.len() < 3 {
         assert!(
             std::time::Instant::now() < deadline,

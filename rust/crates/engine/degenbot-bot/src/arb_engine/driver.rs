@@ -2535,22 +2535,48 @@ mod tests {
         }
     }
 
+    /// Deadlock guard only — not an ordering assertion: the park arrival is the
+    /// signal, and this budget only turns "the loop never arrived" into a named
+    /// failure instead of a parked test thread.
+    const DEADLOCK_GUARD: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Deadlock guard only — not an ordering assertion: a teardown that never
+    /// returns would park the test thread, so the grace is the bound that turns
+    /// it into a failure. WHAT the exit did is read from the report, never from
+    /// how long it took.
+    fn assert_close_returned_within_the_grace_watchdog(started: std::time::Instant) {
+        let budget = PUMP_STOP_GRACE + std::time::Duration::from_secs(1);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < budget,
+            "watchdog: close did not return inside {budget:?}; took {elapsed:?}"
+        );
+    }
+
     /// A driver whose pump is resumed on a stream that NEVER yields, so the live
     /// loop parks in its select and only the 500 ms `timed_exit_tick` arm can end
-    /// it — the exact shape the cooperative path serves.
-    fn driver_with_parked_pump() -> EngineDriver {
+    /// it — the exact shape the cooperative path serves. The returned notify
+    /// fires on the stream's FIRST poll, which is the loop's own arrival at
+    /// that park.
+    fn driver_with_parked_pump() -> (EngineDriver, Arc<Notify>) {
         let driver = driver_for_test();
         let (_stream, claim) = driver.claim_consumer().expect("the hand-off").split();
+        let reached_park = Arc::new(Notify::new());
+        let signal = Arc::clone(&reached_park);
         driver.seed_session_for_test(SessionSeed::Connected {
             pump: driver.local_pump_for_test(),
             first_block: 100,
-            stream: futures_util::stream::pending::<WsEvent>().boxed(),
+            stream: futures_util::stream::poll_fn(move |_cx| {
+                signal.notify_one();
+                std::task::Poll::<Option<WsEvent>>::Pending
+            })
+            .boxed(),
         });
         runtime()
             .block_on(driver.run(claim))
             .expect("run with a pending subscribe state");
         assert!(driver.current_phase().live_loop_armed());
-        driver
+        (driver, reached_park)
     }
 
     #[test]
@@ -2559,22 +2585,25 @@ mod tests {
         let capture = StopLogCapture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
         tracing::subscriber::with_default(subscriber, || {
-            let driver = driver_with_parked_pump();
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            let (driver, reached_park) = driver_with_parked_pump();
+            // The loop's arrival at its select IS the precondition: close below
+            // always has a loop parked where only its own machinery can reach
+            // the flag.
+            runtime().block_on(async {
+                tokio::time::timeout(DEADLOCK_GUARD, reached_park.notified())
+                    .await
+                    .expect("the parked pump reaches its select");
+            });
 
             let started = std::time::Instant::now();
             let report = runtime().block_on(driver.close());
-            let elapsed = started.elapsed();
+            assert_close_returned_within_the_grace_watchdog(started);
 
-            assert!(
-                elapsed >= std::time::Duration::from_millis(400),
-                "the cooperative exit is reached via the 500ms tick, not instantly; took {elapsed:?}"
+            assert_eq!(
+                report.pump,
+                PumpExit::Cooperative,
+                "the parked loop observed the shutdown flag and returned through its own machinery, so the join resolved inside the grace instead of escalating to an abort"
             );
-            assert!(
-                elapsed < std::time::Duration::from_millis(2500),
-                "close must return inside the grace window; took {elapsed:?}"
-            );
-            assert_eq!(report.pump, PumpExit::Cooperative);
             assert!(!driver.current_phase().live_loop_armed());
             assert_eq!(driver.current_phase(), PumpPhase::Stopped);
             assert!(

@@ -3888,40 +3888,50 @@ mod tests {
         );
     }
 
-    /// a stuck call (operation sleeps longer than the per-call
-    /// timeout) is bounded — the loop does NOT hang forever, it classifies
-    /// the elapsed attempt as `ProviderError::Timeout`, retries, and after
-    /// exhausting attempts returns `Timeout`. Wall-clock is bounded by
-    /// `(attempts × call_timeout) + backoff`, not by the hung transport.
-    #[tokio::test]
-    async fn retry_with_backoff_loop_times_out_hung_call_within_bounded_wall_clock() {
-        // A timeout so short a real network call could never complete, but long
-        // enough to be measurable. The operation sleeps far longer than the
-        // timeout, so it can never win the race — simulating a stuck WS/IPC read.
+    /// A stuck call (operation sleeps longer than the per-call timeout) is
+    /// bounded — the loop does NOT hang forever, it classifies the elapsed
+    /// attempt as `ProviderError::Timeout`, retries, and after exhausting
+    /// attempts returns `Timeout`. Paused clock: the elapsed bound is the
+    /// policy's own arithmetic (`attempts × call_timeout` plus the earned
+    /// backoff), and the attempt count says every attempt was cut.
+    #[tokio::test(start_paused = true)]
+    async fn retry_with_backoff_loop_times_out_hung_call_within_its_own_budget() {
+        // A timeout so short a real network call could never complete. The
+        // operation sleeps far longer than the timeout, so it can never win the
+        // race — simulating a stuck WS/IPC read.
         let call_timeout = Duration::from_millis(20);
         let hung_sleep = Duration::from_millis(500);
         // max_attempts = 2 so we get exactly: 1st attempt times out → backoff
         // (INITIAL_RETRY_DELAY_MS=100ms + 0..MAX_JITTER_MS) → 2nd attempt times
         // out → exhausted → return `Timeout`.
         let max_attempts: u32 = 2;
+        let attempts = Arc::new(AtomicU32::new(0));
+        let counter = Arc::clone(&attempts);
 
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let result: ProviderResult<u64> =
-            retry_with_backoff_loop(max_attempts, call_timeout, None, || async {
-                tokio::time::sleep(hung_sleep).await;
-                Ok(7_u64)
+            retry_with_backoff_loop(max_attempts, call_timeout, None, move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(hung_sleep).await;
+                    Ok(7_u64)
+                }
             })
             .await;
         let elapsed = started.elapsed();
 
-        // Does not hang forever: elapsed is dominated by the backoff
-        // (INITIAL_RETRY_DELAY_MS=100ms + jitter up to MAX_JITTER_MS=100ms)
-        // plus the two cut-off attempts (2 × 20ms), NOT by the hung
-        // transport's 500ms sleep. Worst case ≈ 20 + 200 + 20 = 240ms; the
-        // key property is that we never waited for even ONE full hung sleep.
+        // The backoff (INITIAL_RETRY_DELAY_MS=100ms + jitter up to
+        // MAX_JITTER_MS=100ms) plus the two cut-off attempts (2 × 20ms) is the
+        // whole spending, so the loop never awaited even ONE full hung sleep.
         assert!(
             elapsed < hung_sleep,
-            "hung call should have been cut off by the per-call timeout, not blocked on tokio::sleep for {hung_sleep:?}; elapsed {elapsed:?}"
+            "hung call should have been cut off by the per-call timeout, not blocked on tokio::sleep for {hung_sleep:?}; virtual elapsed {elapsed:?}"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            max_attempts,
+            "every attempt reached the operation and was cut by its per-call timeout"
         );
         assert!(
             matches!(result, Err(ProviderError::Timeout { .. })),
@@ -4134,18 +4144,22 @@ mod tests {
     /// A node that answers its FIRST request after `delay` and every later one
     /// immediately: the transport-level slow read the ceiling must cut, retry,
     /// and recover from. One thread per connection, so the retry is not queued
-    /// behind the first (still sleeping) answer. The delay is generous against
-    /// the assertion so a loaded scheduler cannot flake it.
-    fn spawn_slow_first_node(delay: Duration) -> String {
+    /// behind the first (still sleeping) answer. The returned counter is the
+    /// node's own record of HOW MANY requests arrived — the fact a client that
+    /// waited the slow answer out cannot produce.
+    fn spawn_slow_first_node(delay: Duration) -> (String, Arc<std::sync::atomic::AtomicU32>) {
         use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
         let port = listener.local_addr().expect("listener address").port();
         let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let requests = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = Arc::clone(&requests);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
                 let first = Arc::clone(&first);
+                let counted = Arc::clone(&counted);
                 std::thread::spawn(move || {
                     let mut writer = stream.try_clone().expect("clone the stream");
                     let mut reader = BufReader::new(stream);
@@ -4172,6 +4186,7 @@ mod tests {
                         .ok()
                         .and_then(|json| json.get("id").cloned())
                         .unwrap_or_else(|| serde_json::Value::from(1));
+                    counted.fetch_add(1, Ordering::SeqCst);
                     if first.swap(false, Ordering::SeqCst) {
                         std::thread::sleep(delay);
                     }
@@ -4186,7 +4201,7 @@ mod tests {
                 });
             }
         });
-        format!("http://127.0.0.1:{port}")
+        (format!("http://127.0.0.1:{port}"), requests)
     }
 
     /// End to end through the real transport: a slow first answer is cut at the
@@ -4194,7 +4209,7 @@ mod tests {
     /// slow-but-healthy endpoint recovers instead of tallying `rpc-failed`.
     #[tokio::test]
     async fn sim_handle_cuts_a_slow_first_answer_and_recovers_through_the_transport() {
-        let url = spawn_slow_first_node(Duration::from_secs(1));
+        let (url, requests) = spawn_slow_first_node(Duration::from_secs(1));
         let provider = AlloyProvider::new(&url, DEFAULT_MAX_RETRIES)
             .await
             .expect("a provider builds against a listening endpoint");
@@ -4204,17 +4219,16 @@ mod tests {
         sim.call_timeout = Duration::from_millis(50);
         sim.max_attempts = 2;
 
-        let started = std::time::Instant::now();
         let block = sim.get_block_number().await;
-        let elapsed = started.elapsed();
 
         assert_eq!(block.expect("the retry lands the answer"), 42);
-        // Wide against the 1s first answer: the retry's backoff is 100-200ms, so
-        // 750ms still proves the first attempt was cut rather than waited out
-        // while leaving a loaded scheduler room to land the retry.
-        assert!(
-            elapsed < Duration::from_millis(750),
-            "the unanswered first attempt was cut, not waited out: elapsed {elapsed:?}"
+        // The node's own request log is the ordering: a client that had waited
+        // the slow answer out would have succeeded on its FIRST request, so a
+        // second request is the cut attempt's retry.
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2,
+            "the unanswered first attempt was cut, not waited out"
         );
     }
 
