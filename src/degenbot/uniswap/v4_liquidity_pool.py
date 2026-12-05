@@ -15,11 +15,11 @@ discard/restore).
 
 V4-specific identity (pool_id, pool_manager_address, pool_key, hook_address)
 stays Python-side — matches V3 keeping tokens/factory/fee Python-side; the
-fee/state-view values read off the handle (self-describing, ADR-085 D4). The
-hook admission floor (reject
-amount-modifying hooks + dynamic fees) lives in Rust
-(`BotState::register_v4_pool`), surfaced at `Bot.register_v4_pool`, so the
-companion never holds a hooked pool.
+fee/state-view values read off the handle (self-describing, ADR-085 D4). The hook
+permission table and the amount-modifying classification live in Rust
+(`degenbot_pools`), surfaced through the handle
+(`Pool.active_hook_permissions` / `Pool.amount_modifying_hook_permissions`),
+and the admission verdicts come from `Bot.register_v4_pool`.
 
 Checked words (a tick-data fetcher probed `tickBitmap(word)` and the on-chain
 bitmap was zero) are tracked in Rust `known_bitmap_words` (Sparse only — see
@@ -31,7 +31,7 @@ shadow.
 from __future__ import annotations
 
 import dataclasses
-from enum import Enum
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Self, cast
 
 from degenbot.abi import encode
@@ -119,35 +119,32 @@ class Slot0:
 NATIVE_CURRENCY_ADDRESS = ZERO_ADDRESS
 
 
-class Hooks(Enum):
-    """Hooks class."""
+class Hooks(StrEnum):
+    """The v4-core hook permissions, by name.
+
+    The members are a vocabulary, not a bitmask: the Rust core owns the one
+    interpretation of a hook address's low 16 bits (which bit names which
+    permission, and which permissions can change a swap's amounts), and this
+    companion reads the active set off the handle
+    (``Pool.active_hook_permissions`` / ``Pool.amount_modifying_hook_permissions``).
+    A member's value is therefore its own name.
+    """
 
     # ref: https://github.com/Uniswap/v4-core/blob/main/src/libraries/Hooks.sol
-    BEFORE_INITIALIZE = 1 << 13
-    AFTER_INITIALIZE = 1 << 12
-    BEFORE_ADD_LIQUIDITY = 1 << 11
-    AFTER_ADD_LIQUIDITY = 1 << 10
-    BEFORE_REMOVE_LIQUIDITY = 1 << 9
-    AFTER_REMOVE_LIQUIDITY = 1 << 8
-    BEFORE_SWAP = 1 << 7
-    AFTER_SWAP = 1 << 6
-    BEFORE_DONATE = 1 << 5
-    AFTER_DONATE = 1 << 4
-    BEFORE_SWAP_RETURNS_DELTA = 1 << 3
-    AFTER_SWAP_RETURNS_DELTA = 1 << 2
-    AFTER_ADD_LIQUIDITY_RETURNS_DELTA = 1 << 1
-    AFTER_REMOVE_LIQUIDITY_RETURNS_DELTA = 1 << 0
-
-
-# The hooks that run around a swap — the ones whose effect a hypothetical read
-# cannot model, so a pool carrying any of them never presents an override read
-# as an answer.
-_SWAP_MODIFYING_HOOKS = frozenset({
-    Hooks.AFTER_SWAP,
-    Hooks.AFTER_SWAP_RETURNS_DELTA,
-    Hooks.BEFORE_SWAP,
-    Hooks.BEFORE_SWAP_RETURNS_DELTA,
-})
+    BEFORE_INITIALIZE = "BEFORE_INITIALIZE"
+    AFTER_INITIALIZE = "AFTER_INITIALIZE"
+    BEFORE_ADD_LIQUIDITY = "BEFORE_ADD_LIQUIDITY"
+    AFTER_ADD_LIQUIDITY = "AFTER_ADD_LIQUIDITY"
+    BEFORE_REMOVE_LIQUIDITY = "BEFORE_REMOVE_LIQUIDITY"
+    AFTER_REMOVE_LIQUIDITY = "AFTER_REMOVE_LIQUIDITY"
+    BEFORE_SWAP = "BEFORE_SWAP"
+    AFTER_SWAP = "AFTER_SWAP"
+    BEFORE_DONATE = "BEFORE_DONATE"
+    AFTER_DONATE = "AFTER_DONATE"
+    BEFORE_SWAP_RETURNS_DELTA = "BEFORE_SWAP_RETURNS_DELTA"
+    AFTER_SWAP_RETURNS_DELTA = "AFTER_SWAP_RETURNS_DELTA"
+    AFTER_ADD_LIQUIDITY_RETURNS_DELTA = "AFTER_ADD_LIQUIDITY_RETURNS_DELTA"
+    AFTER_REMOVE_LIQUIDITY_RETURNS_DELTA = "AFTER_REMOVE_LIQUIDITY_RETURNS_DELTA"
 
 
 class UniswapV4Pool(
@@ -168,9 +165,14 @@ class UniswapV4Pool(
     Construct via the V4 builder (which registers in Rust and hands the handle
     here); tests use ``make_v4_pool``.
 
-    Hook admission: pools with amount-modifying hooks (`hook_flags & 0xCC != 0`)
-    and pools keyed at the dynamic-fee sentinel (`fee == 0x800000`, the exact
-    v4-core `LPFeeLibrary.DYNAMIC_FEE_FLAG`) are ADMITTED in Rust
+    Hook permissions: a hook address's low 16 bits are its permission bitmask,
+    and the core owns the one reading of them. ``active_hooks`` and the
+    swap-modifying set the quoter verdicts on are both the core's answers, read
+    off the handle; the companion holds no bit arithmetic of its own.
+
+    Hook admission: pools with amount-modifying hooks and pools keyed at the
+    dynamic-fee sentinel (`fee == 0x800000`, the exact v4-core
+    `LPFeeLibrary.DYNAMIC_FEE_FLAG`) are ADMITTED in Rust
     (`BotState::register_v4_pool`) since ADR-037 / F1 — their simulations carry
     `Caveats::HOOKED_POOL` and their search-time charge is the last measured hook
     charge per direction. This companion therefore holds them like any other V4
@@ -186,6 +188,7 @@ class UniswapV4Pool(
     hook_address: ChecksummedAddress
     _state_view_address: ChecksummedAddress
     active_hooks: frozenset[Hooks]
+    _swap_hooks: frozenset[Hooks]
     _token0: Erc20Token | NativeToken
     _token1: Erc20Token | NativeToken
     _pool_key: UniswapV4PoolKey
@@ -265,8 +268,9 @@ class UniswapV4Pool(
         raw_hook = py_pool.hook_address
         self.hook_address = get_checksum_address(raw_hook) if raw_hook else ZERO_ADDRESS
         self._state_view_address = ZERO_ADDRESS
-        self.active_hooks = frozenset(
-            hook for hook in Hooks if int(self.hook_address, 16) & hook.value != 0
+        self.active_hooks = frozenset(Hooks[name] for name in py_pool.active_hook_permissions)
+        self._swap_hooks = frozenset(
+            Hooks[name] for name in py_pool.amount_modifying_hook_permissions
         )
 
         py_token0 = py_pool.get_token0()
@@ -378,7 +382,7 @@ class UniswapV4Pool(
         return UniswapV4SwapQuoter(
             self,
             self._py_pool,
-            swap_hooks=self.active_hooks & _SWAP_MODIFYING_HOOKS,
+            swap_hooks=self._swap_hooks,
         )
 
     def calculate_tokens_in_from_tokens_out(

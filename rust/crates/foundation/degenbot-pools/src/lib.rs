@@ -234,9 +234,11 @@ pub use state::v4_hook_fee::{
 };
 
 pub use state::v4_state::{
-    has_amount_modifying_hook, v4_simulate_swap, BufferedV4LiquidityUpdate, BufferedV4PoolEvent,
-    BufferedV4SwapEvent, RegisterV4PoolError, RegisterV4PoolParams, V4PoolIdentity, V4PoolKey,
-    V4PoolState, V4StateSync, V4SwapUpdate, AMOUNT_MODIFYING_HOOK_MASK, V4_DYNAMIC_FEE_FLAG,
+    amount_modifying_hook_permissions, derive_hook_flags, has_amount_modifying_hook,
+    hook_permissions, v4_simulate_swap, BufferedV4LiquidityUpdate, BufferedV4PoolEvent,
+    BufferedV4SwapEvent, HookPermission, RegisterV4PoolError, RegisterV4PoolParams, V4PoolIdentity,
+    V4PoolKey, V4PoolState, V4StateSync, V4SwapUpdate, ALL_HOOK_MASK, AMOUNT_MODIFYING_HOOK_MASK,
+    V4_DYNAMIC_FEE_FLAG,
 };
 
 /// The reorg-journal data and its per-family delta traits: the journal itself,

@@ -3527,6 +3527,14 @@ class Pool:
     Does not own any state — all data lives in Rust inside `BotState`.
     """
     @property
+    def active_hook_permissions(self, /) -> list[str]:
+        """
+        Names of the V4 hook permissions the pool's hook address grant, ascending
+        by bit — the core's reading of the address's low 16 bits, which is the
+        only interpretation of that bitmask (Uniswap v4-core `Hooks.sol`).
+        `[]` if not a V4 pool.
+        """
+    @property
     def address(self, /) -> str:
         """
         Pool contract address (EIP-55 checksummed hex), read off the registered
@@ -3555,6 +3563,13 @@ class Pool:
     def aerodrome_token1_decimals(self, /) -> int:
         """
         Aerodrome V2 token1 ERC-20 decimal count. `0` for non-Aerodrome pools.
+        """
+    @property
+    def amount_modifying_hook_permissions(self, /) -> list[str]:
+        """
+        The amount-modifying subset of `active_hook_permissions` — the grants
+        whose hook can change a swap's amounts, so a hypothetical read over the
+        pool is an approximation rather than an answer. `[]` if not a V4 pool.
         """
     def apply_balances(self, /, balances: list, block_number: SupportsIndex) -> bool: ...
     def balance_vector(self, /) -> BalanceVectorView:

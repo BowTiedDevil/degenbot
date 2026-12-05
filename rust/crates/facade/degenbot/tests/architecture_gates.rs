@@ -2939,7 +2939,7 @@ fn pools_root_surface_is_pinned() {
     // existing `pub use a::b::{X, Y}` block moves the pin exactly as a new
     // `pub fn` does. ONE const: the pin and the total it is compared against
     // both derive from it, so a snapshot bump is one edit.
-    const POOLS_ROOT_PUB_ITEMS: usize = 1108;
+    const POOLS_ROOT_PUB_ITEMS: usize = 1122;
     let census = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pools_root_surface_census.txt"),
     )

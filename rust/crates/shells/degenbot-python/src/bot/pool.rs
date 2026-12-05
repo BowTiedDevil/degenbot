@@ -1564,6 +1564,45 @@ impl PyLiquidityPool {
         }))
     }
 
+    /// Names of the V4 hook permissions the pool's hook address grant, ascending
+    /// by bit — the core's reading of the address's low 16 bits, which is the
+    /// only interpretation of that bitmask (Uniswap v4-core `Hooks.sol`).
+    /// `[]` if not a V4 pool.
+    #[getter]
+    fn active_hook_permissions(&self, py: Python<'_>) -> PyResult<Vec<&'static str>> {
+        self.require_registered(py)?;
+        Ok(self.with_state(py, |core| {
+            core.pool_slice::<degenbot_pools::V4PoolIdentity>(self.pool_id)
+                .map_or_else(Vec::new, |identity| {
+                    degenbot_pools::hook_permissions(degenbot_pools::derive_hook_flags(
+                        identity.pool_key.hooks,
+                    ))
+                    .into_iter()
+                    .map(degenbot_pools::HookPermission::name)
+                    .collect()
+                })
+        }))
+    }
+
+    /// The amount-modifying subset of `active_hook_permissions` — the grants
+    /// whose hook can change a swap's amounts, so a hypothetical read over the
+    /// pool is an approximation rather than an answer. `[]` if not a V4 pool.
+    #[getter]
+    fn amount_modifying_hook_permissions(&self, py: Python<'_>) -> PyResult<Vec<&'static str>> {
+        self.require_registered(py)?;
+        Ok(self.with_state(py, |core| {
+            core.pool_slice::<degenbot_pools::V4PoolIdentity>(self.pool_id)
+                .map_or_else(Vec::new, |identity| {
+                    degenbot_pools::amount_modifying_hook_permissions(
+                        degenbot_pools::derive_hook_flags(identity.pool_key.hooks),
+                    )
+                    .into_iter()
+                    .map(degenbot_pools::HookPermission::name)
+                    .collect()
+                })
+        }))
+    }
+
     /// The `StateView` contract this pool's manager registered (EIP-55
     /// checksummed hex). Empty string if not a V4 pool or no state view was
     /// registered for its manager — the companion's `from_handle` reads it
@@ -2869,6 +2908,8 @@ mod tests {
                 unknown.dex(py).map(|_| ()),
                 unknown.pool_manager_address(py).map(|_| ()),
                 unknown.hook_address(py).map(|_| ()),
+                unknown.active_hook_permissions(py).map(|_| ()),
+                unknown.amount_modifying_hook_permissions(py).map(|_| ()),
                 unknown.state_view_address(py).map(|_| ()),
                 unknown.protocol_fee(py).map(|_| ()),
                 unknown.lp_fee(py).map(|_| ()),
@@ -2909,6 +2950,57 @@ mod tests {
             })
             .expect("v4 registration");
         handle_for(state, pool_id)
+    }
+
+    /// The hook-permission getters answer the TABLE's reading of the stored
+    /// hook address — the seam carries permission names, never a mask for the
+    /// driver to decode.
+    #[test]
+    fn hook_permissions_cross_the_seam_as_table_names() {
+        Python::attach(|py| {
+            let mut state = BotState::new();
+            let hooks: Address = "0x64f4861c0A45C0Ab9Ec7E4B076dCFA05898f4888"
+                .parse()
+                .expect("the pinned mainnet hook address parses");
+            let pool_id = state
+                .register_v4_pool(&degenbot_pools::RegisterV4PoolParams {
+                    pool_manager: Address::repeat_byte(0x44),
+                    pool_id: [0x5bu8; 32],
+                    pool_key: degenbot_pools::V4PoolKey {
+                        currency0: Address::repeat_byte(0x01),
+                        currency1: Address::repeat_byte(0x02),
+                        fee: 0,
+                        tick_spacing: 10,
+                        hooks,
+                    },
+                    hook_flags: degenbot_pools::derive_hook_flags(hooks),
+                    protocol_fee: 0,
+                    sqrt_price_x96: U256::from(2u64).pow(U256::from(96u64)),
+                    liquidity: 1_000_000,
+                    tick: 0,
+                    update_block: 9,
+                    ..Default::default()
+                })
+                .expect("v4 registration");
+            let handle = handle_for(state, pool_id);
+
+            assert_eq!(
+                handle
+                    .active_hook_permissions(py)
+                    .expect("the pool is registered"),
+                vec![
+                    "BEFORE_SWAP_RETURNS_DELTA",
+                    "BEFORE_SWAP",
+                    "BEFORE_ADD_LIQUIDITY",
+                ]
+            );
+            assert_eq!(
+                handle
+                    .amount_modifying_hook_permissions(py)
+                    .expect("the pool is registered"),
+                vec!["BEFORE_SWAP_RETURNS_DELTA", "BEFORE_SWAP"]
+            );
+        });
     }
 
     /// The pool-ID getters answer the exact registered 32 bytes — the byte

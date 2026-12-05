@@ -1107,13 +1107,9 @@ fn apply_ticks_to_db(ticks: HashMap<i32, ApplyLiquidityAtTick>) -> HashMap<i32, 
         .collect()
 }
 
-/// The V4 hook-capability flags derived from the hook address's bytes
-/// `[18..20]` (per-byte big-endian). Relocated from `pool_builder::builder`
-/// with its consumer; the builder re-exports it at its historical path.
-#[must_use]
-pub fn derive_hook_flags(hook_address: alloy::primitives::Address) -> u16 {
-    u16::from_be_bytes([hook_address[18], hook_address[19]])
-}
+/// The V4 hook-capability flags derive from the address's bytes `[18..20]`,
+/// decoded by the permission table's home (`degenbot_pools::derive_hook_flags`).
+pub use degenbot_pools::derive_hook_flags;
 
 #[cfg(test)]
 #[expect(clippy::unwrap_used, clippy::expect_used)]

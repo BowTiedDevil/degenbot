@@ -5,7 +5,7 @@
 #
 # The pin is review-required: `architecture_gates.rs::pools_root_surface_is_pinned`
 # fails when a module is added, removed, or re-homed without a review of this
-# file, and the root `pub` name count (1108) is asserted so untracked surface
+# file, and the root `pub` name count (1122) is asserted so untracked surface
 # growth fails loudly. The tick-word merge policy (the `sim::tick_fetch`
 # capability's `policy` half) is the review that moved 966 -> 1012: every new
 # door name has a named consumer outside the capability crate (substrate, bot,
@@ -179,6 +179,21 @@
 # one tick row (`LiquidityAtTick`), which the gate counts as one name either
 # way, so the surface shrinks by exactly the three retired names. No new pool
 # capability or door is exported.
+#
+# The 1108 -> 1122 review is the V4 hook permission table's single home: the
+# `state::v4_state` table (`HookPermission` with `ALL` / `bit` / `name` /
+# `is_amount_modifying`, `ALL_HOOK_MASK`, `derive_hook_flags`,
+# `hook_permissions`, `amount_modifying_hook_permissions`) plus its five root
+# door names, because the seam (the Python driver's
+# `Pool.active_hook_permissions` / `Pool.amount_modifying_hook_permissions`) and
+# the out-of-crate guards (the bot's pool builder and registration path, the
+# substrate resolve loop, the recorded hook-charge plan) must read the ONE
+# interpretation of a hook address's low 16 bits instead of a second copy of the
+# mask. `has_amount_modifying_hook` and `AMOUNT_MODIFYING_HOOK_MASK` were
+# already door names and stay counted once; the mask now derives from the
+# table's four named swap bits, and the derivation itself moved here from the
+# bot's builder and the substrate ingress (both re-export it, so no pools-side
+# call site changed).
 #
 # Regenerate: rg -n '^pub mod' rust/crates/foundation/degenbot-pools/src/lib.rs
 # plus the name count from `count_pub_items` in the gate.

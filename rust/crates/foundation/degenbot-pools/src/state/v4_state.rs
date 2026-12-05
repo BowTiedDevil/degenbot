@@ -35,34 +35,137 @@ use degenbot_math::concentrated_liquidity::tick_math::{
 };
 
 // ---------------------------------------------------------------------------
-// Hook filtering constants
+// Hook permissions — the ONE interpretation of a hook address's low 16 bits
 // ---------------------------------------------------------------------------
 
-/// Bitmask of V4 hook flags that can modify swap amounts.
+/// A V4 hook permission: one bit of a hook contract address's low 16 bits
+/// (Uniswap v4-core `Hooks.sol`).
 ///
-/// Pools with any of these bits set are excluded from SOLVING because the
-/// solver assumes standard V3 math — hooked pools can produce arbitrary deltas
-/// that violate this assumption. Since ADR-037 they are admitted at
-/// registration (simulations carry `Caveats::HOOKED_POOL`) rather than
-/// refused outright; only the solve path excludes them.
-/// - `BEFORE_SWAP` (1<<7 = 0x80)
-/// - `AFTER_SWAP` (1<<6 = 0x40)
-/// - `BEFORE_SWAP_RETURNS_DELTA` (1<<3 = 0x08)
-/// - `AFTER_SWAP_RETURNS_DELTA` (1<<2 = 0x04)
-pub const AMOUNT_MODIFYING_HOOK_MASK: u16 = 0x80 | 0x40 | 0x08 | 0x04; // = 0xCC
+/// This table is the workspace's single interpretation of the bitmask — which
+/// bit names which permission, and which of them can change a swap's amounts.
+/// The registration gate's grant, the simulation caveat, and the Python driver
+/// (through the `PyO3` seam's `Pool.active_hook_permissions` /
+/// `Pool.amount_modifying_hook_permissions`) all read their answers here, so no
+/// consumer keeps a second copy of the mask to drift from.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum HookPermission {
+    AfterRemoveLiquidityReturnsDelta = 0,
+    AfterAddLiquidityReturnsDelta = 1,
+    AfterSwapReturnsDelta = 2,
+    BeforeSwapReturnsDelta = 3,
+    AfterDonate = 4,
+    BeforeDonate = 5,
+    AfterSwap = 6,
+    BeforeSwap = 7,
+    AfterRemoveLiquidity = 8,
+    BeforeRemoveLiquidity = 9,
+    AfterAddLiquidity = 10,
+    BeforeAddLiquidity = 11,
+    AfterInitialize = 12,
+    BeforeInitialize = 13,
+}
+
+impl HookPermission {
+    /// The table, ascending by bit.
+    pub const ALL: [Self; 14] = [
+        Self::AfterRemoveLiquidityReturnsDelta,
+        Self::AfterAddLiquidityReturnsDelta,
+        Self::AfterSwapReturnsDelta,
+        Self::BeforeSwapReturnsDelta,
+        Self::AfterDonate,
+        Self::BeforeDonate,
+        Self::AfterSwap,
+        Self::BeforeSwap,
+        Self::AfterRemoveLiquidity,
+        Self::BeforeRemoveLiquidity,
+        Self::AfterAddLiquidity,
+        Self::BeforeAddLiquidity,
+        Self::AfterInitialize,
+        Self::BeforeInitialize,
+    ];
+
+    /// The permission's flag bit (`1 << 0` .. `1 << 13`).
+    #[must_use]
+    pub const fn bit(self) -> u16 {
+        1 << self as u8
+    }
+
+    /// The v4-core flag name, which is also the seam's spelling of it.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::AfterRemoveLiquidityReturnsDelta => "AFTER_REMOVE_LIQUIDITY_RETURNS_DELTA",
+            Self::AfterAddLiquidityReturnsDelta => "AFTER_ADD_LIQUIDITY_RETURNS_DELTA",
+            Self::AfterSwapReturnsDelta => "AFTER_SWAP_RETURNS_DELTA",
+            Self::BeforeSwapReturnsDelta => "BEFORE_SWAP_RETURNS_DELTA",
+            Self::AfterDonate => "AFTER_DONATE",
+            Self::BeforeDonate => "BEFORE_DONATE",
+            Self::AfterSwap => "AFTER_SWAP",
+            Self::BeforeSwap => "BEFORE_SWAP",
+            Self::AfterRemoveLiquidity => "AFTER_REMOVE_LIQUIDITY",
+            Self::BeforeRemoveLiquidity => "BEFORE_REMOVE_LIQUIDITY",
+            Self::AfterAddLiquidity => "AFTER_ADD_LIQUIDITY",
+            Self::BeforeAddLiquidity => "BEFORE_ADD_LIQUIDITY",
+            Self::AfterInitialize => "AFTER_INITIALIZE",
+            Self::BeforeInitialize => "BEFORE_INITIALIZE",
+        }
+    }
+
+    /// Whether a hook holding this permission can change a swap's AMOUNTS.
+    ///
+    /// The four swap-position bits can return a delta the caller would have to
+    /// settle, so standard concentrated-liquidity math cannot model such a
+    /// pool: it is excluded from SOLVING (ADR-037), its simulations carry
+    /// `Caveats::HOOKED_POOL`, and a hypothetical read over it is refused.
+    #[must_use]
+    pub const fn is_amount_modifying(self) -> bool {
+        self.bit() & AMOUNT_MODIFYING_HOOK_MASK != 0
+    }
+}
+
+/// `Hooks.sol`'s `ALL_HOOK_MASK`: bits 0..=13 are permissions, bits 14 and 15
+/// are not part of any permission set.
+pub const ALL_HOOK_MASK: u16 = (1 << 14) - 1;
+
+/// Bitmask of the permissions that can change a swap's amounts — the four
+/// swap-position bits. Every "amount-modifying" answer derives from this one
+/// constant.
+pub const AMOUNT_MODIFYING_HOOK_MASK: u16 = HookPermission::BeforeSwap.bit()
+    | HookPermission::AfterSwap.bit()
+    | HookPermission::BeforeSwapReturnsDelta.bit()
+    | HookPermission::AfterSwapReturnsDelta.bit();
+
+/// The permission bitmask a hook address carries: its bytes `[18..20]`, read
+/// big-endian. The address is the truth; the mask is always derived from it,
+/// never carried beside it.
+#[must_use]
+pub fn derive_hook_flags(hook_address: Address) -> u16 {
+    u16::from_be_bytes([hook_address[18], hook_address[19]])
+}
+
+/// The permissions a 16-bit flag word sets, ascending by bit.
+#[must_use]
+pub fn hook_permissions(flags: u16) -> Vec<HookPermission> {
+    HookPermission::ALL
+        .into_iter()
+        .filter(|permission| flags & permission.bit() != 0)
+        .collect()
+}
+
+/// The amount-modifying permissions a 16-bit flag word sets.
+#[must_use]
+pub fn amount_modifying_hook_permissions(flags: u16) -> Vec<HookPermission> {
+    hook_permissions(flags)
+        .into_iter()
+        .filter(|permission| permission.is_amount_modifying())
+        .collect()
+}
 
 /// Whether a hook address carries any amount-modifying permission bit.
-///
-/// A hook address's LOW 16 BITS are its permission bitmask (Uniswap
-/// v4-core `Hooks.sol`; see the archived Python `Hooks` enum on the
-/// `archive/main-20260721` branch). The swap-relevant bits are
-/// `0x80 | 0x40 | 0x08 | 0x04` (`BEFORE`/`AFTER_SWAP` plus the two
-/// return-delta twins) — they can
-/// alter swap deltas, so standard concentrated liquidity math may mis-price such pools.
 #[must_use]
 pub fn has_amount_modifying_hook(hooks: Address) -> bool {
-    let flags = u16::from_be_bytes([hooks.as_slice()[18], hooks.as_slice()[19]]);
-    flags & AMOUNT_MODIFYING_HOOK_MASK != 0
+    derive_hook_flags(hooks) & AMOUNT_MODIFYING_HOOK_MASK != 0
 }
 
 /// V4 dynamic-fee flag. A pool whose `fee` is EXACTLY `0x0080_0000` charges
@@ -1185,3 +1288,157 @@ mod dynamic_fee_flag_tests {
 /// (ADR-080 D4).
 #[cfg(test)]
 mod fixture_impl;
+
+/// The v4-core `Hooks.sol` permission table, ascending by bit: its name, its
+/// bit, and whether an active bit can change a swap's amounts. This ORACLE is
+/// what the crate's single interpretation is checked against — a bit that moves
+/// here must move in the table, or the corpus says so.
+#[cfg(test)]
+mod hook_permission_oracle {
+    #![expect(clippy::expect_used, reason = "test assertions fail loudly")]
+
+    use super::*;
+
+    const ORACLE: [(u16, &str, bool); 14] = [
+        (1 << 0, "AFTER_REMOVE_LIQUIDITY_RETURNS_DELTA", false),
+        (1 << 1, "AFTER_ADD_LIQUIDITY_RETURNS_DELTA", false),
+        (1 << 2, "AFTER_SWAP_RETURNS_DELTA", true),
+        (1 << 3, "BEFORE_SWAP_RETURNS_DELTA", true),
+        (1 << 4, "AFTER_DONATE", false),
+        (1 << 5, "BEFORE_DONATE", false),
+        (1 << 6, "AFTER_SWAP", true),
+        (1 << 7, "BEFORE_SWAP", true),
+        (1 << 8, "AFTER_REMOVE_LIQUIDITY", false),
+        (1 << 9, "BEFORE_REMOVE_LIQUIDITY", false),
+        (1 << 10, "AFTER_ADD_LIQUIDITY", false),
+        (1 << 11, "BEFORE_ADD_LIQUIDITY", false),
+        (1 << 12, "AFTER_INITIALIZE", false),
+        (1 << 13, "BEFORE_INITIALIZE", false),
+    ];
+
+    /// An address whose low 16 bits are `flags`.
+    fn address_carrying(flags: u16) -> Address {
+        let [high, low] = flags.to_be_bytes();
+        let mut bytes = [0u8; 20];
+        bytes[18] = high;
+        bytes[19] = low;
+        Address::from(bytes)
+    }
+
+    fn oracle_for(flags: u16) -> Option<&'static (u16, &'static str, bool)> {
+        ORACLE.iter().find(|(bit, _, _)| *bit == flags)
+    }
+
+    #[test]
+    fn the_table_is_the_oracle_bit_for_bit() {
+        assert_eq!(HookPermission::ALL.len(), ORACLE.len());
+        for (permission, (bit, name, modifies)) in HookPermission::ALL.iter().zip(ORACLE) {
+            assert_eq!(permission.bit(), bit, "{name} bit");
+            assert_eq!(permission.name(), name);
+            assert_eq!(
+                permission.is_amount_modifying(),
+                modifies,
+                "{name} classification"
+            );
+        }
+    }
+
+    #[test]
+    fn every_permission_owns_one_distinct_bit_inside_the_mask() {
+        let mut union = 0;
+        for permission in HookPermission::ALL {
+            assert!(
+                permission.bit() & ALL_HOOK_MASK != 0,
+                "bit outside ALL_HOOK_MASK"
+            );
+            assert_eq!(
+                union & permission.bit(),
+                0,
+                "duplicate bit for {}",
+                permission.name()
+            );
+            union |= permission.bit();
+        }
+        assert_eq!(union, ALL_HOOK_MASK);
+        let names = HookPermission::ALL.map(HookPermission::name);
+        for (index, name) in names.iter().enumerate() {
+            assert_eq!(
+                names.iter().filter(|other| *other == name).count(),
+                1,
+                "duplicate name at {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn all_sixteen_low_bits_are_classified_and_the_top_two_are_not_permissions() {
+        for bit in 0..16u16 {
+            let flags = 1 << bit;
+            let permissions = hook_permissions(flags);
+            match oracle_for(flags) {
+                Some((_, name, _)) => {
+                    assert_eq!(permissions.len(), 1, "bit {bit}");
+                    assert_eq!(
+                        permissions.first().map(|permission| permission.name()),
+                        Some(*name),
+                        "bit {bit}"
+                    );
+                }
+                None => assert!(permissions.is_empty(), "bit {bit} is not a permission"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_amount_modifying_mask_is_the_named_classification() {
+        assert_eq!(AMOUNT_MODIFYING_HOOK_MASK, 0x00CC);
+        let named = HookPermission::ALL
+            .iter()
+            .filter(|permission| permission.is_amount_modifying())
+            .fold(0, |mask, permission| mask | permission.bit());
+        assert_eq!(named, AMOUNT_MODIFYING_HOOK_MASK);
+        for (bit, name, modifies) in ORACLE {
+            assert_eq!((bit & AMOUNT_MODIFYING_HOOK_MASK) != 0, modifies, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_hook_address_carries_its_low_bytes_big_endian() {
+        assert_eq!(derive_hook_flags(address_carrying(0x4888)), 0x4888);
+        assert_eq!(derive_hook_flags(Address::ZERO), 0);
+        let incident: Address = "0x64f4861c0A45C0Ab9Ec7E4B076dCFA05898f4888"
+            .parse()
+            .expect("the pinned mainnet hook address parses");
+        assert_eq!(derive_hook_flags(incident), 0x4888);
+        assert_eq!(
+            hook_permissions(derive_hook_flags(incident))
+                .iter()
+                .map(|permission| permission.name())
+                .collect::<Vec<_>>(),
+            vec![
+                "BEFORE_SWAP_RETURNS_DELTA",
+                "BEFORE_SWAP",
+                "BEFORE_ADD_LIQUIDITY",
+            ],
+        );
+    }
+
+    #[test]
+    fn has_amount_modifying_hook_matches_the_mask_over_all_sixteen_bits() {
+        for bit in 0..16u16 {
+            let flags = 1 << bit;
+            let modifies = oracle_for(flags).is_some_and(|(_, _, modifies)| *modifies);
+            assert_eq!(
+                has_amount_modifying_hook(address_carrying(flags)),
+                modifies,
+                "bit {bit}"
+            );
+            assert_eq!(
+                amount_modifying_hook_permissions(flags).is_empty(),
+                !modifies,
+                "bit {bit}"
+            );
+        }
+        assert!(!has_amount_modifying_hook(Address::ZERO));
+    }
+}
