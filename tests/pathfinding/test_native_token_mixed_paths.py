@@ -439,7 +439,6 @@ def test_empty_token_input_resolves_without_database_or_rpc(
 def test_a_mixed_boundary_resolves_both_arms_from_one_catalog(
     reserve_db: pathlib.Path,
     native: NativeToken,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """One reader and one catalog supply the ids and the sentinel rows.
 
@@ -449,7 +448,6 @@ def test_a_mixed_boundary_resolves_both_arms_from_one_catalog(
     """
 
     catalogs: list[dict] = []
-    owned_reader = DatabaseChainReader
 
     class _CatalogSpy:
         constructions = 0
@@ -458,19 +456,18 @@ def test_a_mixed_boundary_resolves_both_arms_from_one_catalog(
             type(self).constructions += 1
 
         def get_token_catalog(self) -> dict:
-            catalog = owned_reader(
+            catalog = DatabaseChainReader(
                 str(reserve_db), int(CHAIN_ID), resolve_http_rpc_uri(CHAIN_ID)
             ).get_token_catalog()
             catalogs.append(catalog)
             return catalog
-
-    monkeypatch.setattr(_pathfinding, "DatabaseChainReader", _CatalogSpy)
 
     ids = _pathfinding._resolve_boundary_token_ids(  # ruff: ignore[private-member-access]
         CHAIN_ID,
         [native, WETH_ADDRESS, WETH_ADDRESS.lower(), native],
         reserve_db,
         "Start",
+        open_reader=_CatalogSpy,
     )
 
     assert _CatalogSpy.constructions == 1, "one reader answers the whole boundary input"

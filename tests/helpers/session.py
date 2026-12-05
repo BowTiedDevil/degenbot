@@ -165,7 +165,7 @@ def injected_test_actors(**overrides: Any) -> InjectedActors:
     return InjectedActors(**injected)
 
 
-def test_actors(cfg: ArbitrageConfig, **overrides: Any) -> ResolvedSessionActors:
+def resolved_test_actors(cfg: ArbitrageConfig, **overrides: Any) -> ResolvedSessionActors:
     """Build the standard resolved actor record (a for_test session's collaborators).
 
     The record comes through the production conversion, so a test exercises the
@@ -222,7 +222,7 @@ def session_for_test(
     resolved_dispatcher = dispatcher if dispatcher is not None else FakeDispatcher()
     return Session.for_test(
         resolved_cfg,
-        actors=test_actors(resolved_cfg, **actor_overrides),
+        actors=resolved_test_actors(resolved_cfg, **actor_overrides),
         dispatcher=resolved_dispatcher,
         sim_ctx=sim_ctx,
         settlement_active=settlement_active,

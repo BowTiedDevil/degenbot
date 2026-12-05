@@ -50,22 +50,7 @@ from tests.helpers.session import (
     session_for_test,
 )
 from tests.helpers.session_drive import offline_executor
-
-
-@pytest.fixture(autouse=True)
-def _restore_sigint() -> None:
-    """Restore the default SIGINT handler after each test.
-
-    ``start()`` binds a SIGINT->``engine.close()`` handler on the production path
-    (``install_sigint=True``). Tests that call ``start()`` then ``run()``
-    directly (without ``async with``) never reach the exit teardown, so the
-    handler would leak across tests and pollute ``signal.getsignal``
-    assertions. This fixture restores ``SIG_DFL`` after each test
-    unconditionally.
-    """
-    yield
-
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
+from tests.helpers.sigint import restore_sigint_autouse  # ruff: ignore[unused-import] — registers the autouse fixture
 
 
 def _runner(**overrides: Any) -> BotRunner:

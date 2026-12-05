@@ -16,6 +16,20 @@ from degenbot.uniswap.v2_types import (
     UniswapV2PoolState,
 )
 from tests.helpers.erc20_factory import make_erc20
+from tests.uniswap.v2.conftest import py_bot as engine_fixture
+
+
+def test_the_engine_fixture_is_one_test_wide() -> None:
+    """The subdirectory's engine is one test's own, never a session-shared one.
+
+    ``py_bot`` owns mutable Rust registrations (tokens, pools, cached balances),
+    so a session-scoped engine carried one module's registrations into the next:
+    a fixture-visible address could exist only because an earlier test put it
+    there, which made the outcome depend on order. One engine per test is the
+    contract this pins.
+    """
+    marker = engine_fixture._fixture_function_marker  # ruff: ignore[private-member-access]
+    assert marker.scope == "function"
 
 
 class TestV2PoolCalculations:

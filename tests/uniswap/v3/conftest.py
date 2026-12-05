@@ -13,13 +13,8 @@ from degenbot.provider import AlloyProvider, OfflineProvider
 from degenbot.provider.call_helpers import encode_function_calldata, raw_call
 from degenbot.uniswap.concentrated.types import LiquidityAtTick
 from degenbot.uniswap.v3_liquidity_pool import UniswapV3Pool
-from tests.constants import (
-    UNISWAP_V3_FACTORY_ETH,
-    UNISWAP_V3_WBTC_WETH_POOL,
-    WBTC_ETH,
-    WETH_ETH,
-)
-from tests.helpers.erc20_factory import make_erc20
+from tests.constants import UNISWAP_V3_FACTORY_ETH, UNISWAP_V3_WBTC_WETH_POOL
+from tests.helpers.erc20_factory import offline_wbtc_token, offline_weth_token
 from tests.helpers.v3_pool_factory import make_v3_pool
 
 # Path to recorded chain data
@@ -97,23 +92,8 @@ def offline_wbtc_weth_v3_pool(offline_adapter: AlloyProvider, py_bot) -> Uniswap
         for k, v in tick_data_int.items()
     }
 
-    # Construct I/O-free tokens
-    wbtc = make_erc20(
-        py_bot,
-        WBTC_ETH,
-        name="Wrapped BTC",
-        symbol="WBTC",
-        decimals=8,
-        chain_id=1,
-    )
-    weth = make_erc20(
-        py_bot,
-        WETH_ETH,
-        name="Wrapped Ether",
-        symbol="WETH",
-        decimals=18,
-        chain_id=1,
-    )
+    wbtc = offline_wbtc_token(py_bot)
+    weth = offline_weth_token(py_bot)
 
     # Fetch pool state from offline provider
     slot0_result = raw_call(

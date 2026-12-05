@@ -9,7 +9,6 @@ python state. An all-inactive fleet refuses at the posture gate.
 
 from __future__ import annotations
 
-import signal
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -20,15 +19,10 @@ from degenbot.strategy import validate_strategy_readiness
 from tests.helpers import verdict_probe as probe
 from tests.helpers.boot_actors import FakeBootReadiness, boot_runner, noop_coro
 from tests.helpers.rpc_env import rpc_env_autouse  # ruff: ignore[unused-import] — registers the autouse fixture
+from tests.helpers.sigint import restore_sigint_autouse  # ruff: ignore[unused-import] — registers the autouse fixture
 
 if TYPE_CHECKING:
     from degenbot.runner import BotRunner
-
-
-@pytest.fixture(autouse=True)
-def _restore_sigint() -> None:
-    yield
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
 
 
 def _runner(

@@ -437,11 +437,49 @@ def test_a_report_with_no_outcome_is_refused() -> None:
         execution_probe_response(7, report, current_block=1)
 
 
-def test_the_wire_carries_every_key_the_projection_states() -> None:
-    """The wrapper forwards only the keys it names, so the projection is pinned.
+def test_the_wire_projections_fixture_provides_both_arms(
+    probe_wire_projections: list[dict[str, object]],
+) -> None:
+    """The fixture's provision, pinned: one profitable arm and one refusal arm.
 
-    A key the projection states but the wrapper drops is evidence a client cannot
-    audit, which is why the two are checked against each other rather than trusted.
+    The profitable projection states its receipt; the refusal states the raw
+    bucket, the raw revert bytes, and the deficit's typed ``zero_capital`` object.
+    Both carry the shared evidence skeleton — the keys the wrapper must forward.
+    """
+    profitable, refusal = probe_wire_projections
+
+    shared = {
+        "path_id",
+        "permutation",
+        "capital",
+        "current_block",
+        "assembly",
+        "outcome",
+        "submission",
+    }
+    assert shared <= set(profitable), "the profitable arm states the shared evidence"
+    assert shared <= set(refusal), "the refusal arm states the same evidence"
+    assert profitable["receipt"] == {
+        "gross_profit": 10**15,
+        "net_profit": 10**13,
+        "gas_used": 120_000,
+    }
+    assert "receipt" not in refusal, "a refusal carries no receipt"
+    assert refusal["bucket"] == "insolvent-zero-capital"
+    assert refusal["zero_capital"] == {
+        "asset": "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2",
+        "required": 9,
+        "available": 1,
+    }
+
+
+@pytest.fixture
+def probe_wire_projections() -> list[dict[str, object]]:
+    """The two probe projections the wire must carry every key of.
+
+    One profitable projection (a receipt-bearing success under the production
+    capital posture) and one refusal projection (the typed zero-capital deficit
+    under the zero-balance posture), both over the same encoded planning row.
     """
     deficit_detail = SimpleNamespace(
         bucket="insolvent-zero-capital",
@@ -457,7 +495,7 @@ def test_the_wire_carries_every_key_the_projection_states() -> None:
         execute_calldata=b"\xde\xad",
     )
     receipt = SimpleNamespace(gross_profit=10**15, net_profit=10**13, gas_used=120_000)
-    projections = [
+    return [
         execution_probe_response(
             7,
             SimpleNamespace(
@@ -489,6 +527,17 @@ def test_the_wire_carries_every_key_the_projection_states() -> None:
         ),
     ]
 
+
+def test_the_wire_carries_every_key_the_projection_states(
+    probe_wire_projections: list[dict[str, object]],
+) -> None:
+    """The wrapper forwards only the keys it names, so the projection is pinned.
+
+    A key the projection states but the wrapper drops is evidence a client cannot
+    audit, which is why the two are checked against each other rather than trusted.
+    """
+
+    projections = probe_wire_projections
     stated = [set(projection) for projection in projections]
 
     async def handler(_op: str, _payload: dict[str, object]) -> dict[str, object]:

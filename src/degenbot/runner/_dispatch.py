@@ -26,12 +26,9 @@ from degenbot.dispatch import SkippedRecord, SubmitSkipReason, SubmittedRecord
 from degenbot.logging import logger as bot_logger
 
 if TYPE_CHECKING:
-    from degenbot.runner._render import DisplayPolicy, MergedOutcome
+    from collections.abc import Awaitable, Callable
 
-# Cached relay submit providers (broadcast fan-out). Built lazily on the
-# first gate-clearing candidate; reused so streaming batches never re-dial
-# the builder endpoints per batch.
-_RELAY_SUBMIT_PROVIDERS: list[tuple[str, Any]] | None = None
+    from degenbot.runner._render import DisplayPolicy, MergedOutcome
 
 
 #: Silent-veto smoke detector: a live-armed session whose candidates clear
@@ -95,43 +92,50 @@ class SubmissionSmoke:
         return SubmissionSmokeVerdict.STREAK
 
 
-async def _resolve_relay_providers(
-    relay_urls: list[str],
-    relay_providers: Any,
-) -> list[Any]:
-    """Resolve this batch's relay broadcast providers.
+async def _dial_relay_provider(relay_url: str) -> Any:
+    """Dial one relay broadcast endpoint.
 
     Args:
-        relay_urls: The posture's relay endpoints.
-        relay_providers: Pre-built relay providers (``None`` = dial the URLs).
+        relay_url: The relay endpoint to open.
 
     Returns:
-        One Alloy-backed broadcast provider per relay URL (the cached fan-out
-        rebuilt when the URL list changes).
+        The provider the endpoint answered with.
 
     """
-    if relay_providers is not None:
-        broadcast_providers = [
-            relay_provider.as_async_alloy() for relay_provider in relay_providers
-        ]
-    else:
-        global _RELAY_SUBMIT_PROVIDERS
-        if _RELAY_SUBMIT_PROVIDERS is None or [u for u, _ in _RELAY_SUBMIT_PROVIDERS] != relay_urls:
-            from degenbot.provider import AsyncAlloyProvider as _AsyncAlloyProvider
+    from degenbot.provider import AsyncAlloyProvider as _AsyncAlloyProvider
 
-            _RELAY_SUBMIT_PROVIDERS = [
-                (relay_url, await _AsyncAlloyProvider.create(rpc_url=relay_url))
-                for relay_url in relay_urls
-            ]
-            endpoints = ",".join(
-                relay_url.split("//", 1)[1].split("/", 1)[0]
-                for relay_url, _ in _RELAY_SUBMIT_PROVIDERS
-            )
+    return await _AsyncAlloyProvider.create(rpc_url=relay_url)
+
+
+class RelayFanOut:
+    """One owner's relay broadcast providers: one dial per URL, cached here.
+
+    The cache belongs to the session that broadcasts (its ``relay_fan_out``
+    field), never to the process: a second session in the same interpreter
+    inherits no connection from the first, and a URL set that changes mid-run
+    re-dials instead of reusing a stale fan-out. The dial is the injected part,
+    so a test observes the fan-out without opening a socket.
+    """
+
+    def __init__(self, dial: Callable[[str], Awaitable[Any]] | None = None) -> None:
+        self._dial = dial if dial is not None else _dial_relay_provider
+        self._providers: list[tuple[str, Any]] = []
+
+    async def resolve(self, relay_urls: list[str]) -> list[Any]:
+        """Resolve this owner's broadcast providers for one URL set.
+
+        Args:
+            relay_urls: The posture's relay endpoints, in broadcast order.
+
+        Returns:
+            One Alloy-backed broadcast provider per relay URL.
+
+        """
+        if [url for url, _ in self._providers] != list(relay_urls):
+            self._providers = [(url, await self._dial(url)) for url in relay_urls]
+            endpoints = ",".join(url.split("//", 1)[1].split("/", 1)[0] for url in relay_urls)
             bot_logger.info(f"[submit] relay fan-out: {endpoints}")
-        broadcast_providers = [
-            relay_provider.as_async_alloy() for _, relay_provider in _RELAY_SUBMIT_PROVIDERS
-        ]
-    return broadcast_providers
+        return [provider.as_async_alloy() for _, provider in self._providers]
 
 
 def render_submit_records(

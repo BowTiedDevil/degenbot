@@ -12,13 +12,8 @@ from degenbot.erc20.erc20 import Erc20Token
 from degenbot.provider import AlloyProvider, OfflineProvider
 from degenbot.provider.call_helpers import encode_function_calldata, raw_call
 from degenbot.uniswap.v2_liquidity_pool import UniswapV2Pool
-from tests.constants import (
-    UNISWAP_V2_FACTORY_ETH,
-    UNISWAP_V2_WBTC_WETH_POOL,
-    WBTC_ETH,
-    WETH_ETH,
-)
-from tests.helpers.erc20_factory import make_erc20
+from tests.constants import UNISWAP_V2_FACTORY_ETH, UNISWAP_V2_WBTC_WETH_POOL
+from tests.helpers.erc20_factory import offline_wbtc_token, offline_weth_token
 from tests.helpers.seam import Bot
 from tests.helpers.v2_pool_factory import make_v2_pool
 
@@ -32,13 +27,15 @@ UNISWAP_V2_FACTORY_POOL_INIT_HASH = (
 V2_BLOCK_NUMBER = 24945920
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture
 def py_bot() -> Bot:
-    """Provide the session's Python ``Bot``, constructed lazily on first use.
+    """Provide this test's Python ``Bot``, constructed lazily on first use.
 
     Built on first request instead of at import/collection time: a module-level
     ``Bot()`` minted a live, I/O-owning engine in every xdist worker before any
-    test ran. Session-scoped, so the whole subdirectory shares one engine.
+    test ran. One engine per TEST, because the engine owns mutable Rust
+    registrations (tokens, pools, cached balances) and a shared one would carry
+    one test's registrations into the next.
     """
     return Bot()
 
@@ -72,23 +69,8 @@ def offline_weth(offline_wbtc_weth_v2_pool: UniswapV2Pool) -> Erc20Token:
 @pytest.fixture
 def offline_wbtc_weth_v2_pool(offline_adapter: AlloyProvider, py_bot: Bot) -> UniswapV2Pool:
     """Provide WBTC-WETH V2 pool using offline provider."""
-    # Construct I/O-free tokens
-    wbtc = make_erc20(
-        py_bot,
-        WBTC_ETH,
-        name="Wrapped BTC",
-        symbol="WBTC",
-        decimals=8,
-        chain_id=1,
-    )
-    weth = make_erc20(
-        py_bot,
-        WETH_ETH,
-        name="Wrapped Ether",
-        symbol="WETH",
-        decimals=18,
-        chain_id=1,
-    )
+    wbtc = offline_wbtc_token(py_bot)
+    weth = offline_weth_token(py_bot)
 
     # Fetch reserves from offline provider
     (reserves0, reserves1, *_) = raw_call(

@@ -12,18 +12,11 @@ no anvil, no live RPC.
 
 from __future__ import annotations
 
-import signal
-
 import pytest
 
 from degenbot.runner.session import PhaseError
 from tests.helpers.session import session_for_test
-
-
-@pytest.fixture(autouse=True)
-def _restore_sigint() -> None:
-    yield
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
+from tests.helpers.sigint import restore_sigint_autouse  # ruff: ignore[unused-import] — registers the autouse fixture
 
 
 class TestPhaseMachine:

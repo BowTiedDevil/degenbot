@@ -20,21 +20,12 @@ RPC.
 
 from __future__ import annotations
 
-import signal
-
-import pytest
-
 from tests.fakes.engine import FakeEngineRegistry
 from tests.fakes.runner_pipelines import stub_pipeline_capture
 from tests.helpers.boot_actors import quiet_report_coro
 from tests.helpers.session import session_for_test
 from tests.helpers.session_drive import block_event, drive_session, session_with_real_clock
-
-
-@pytest.fixture(autouse=True)
-def _restore_sigint() -> None:
-    yield
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
+from tests.helpers.sigint import restore_sigint_autouse  # ruff: ignore[unused-import] — registers the autouse fixture
 
 
 class TestSessionOwner:

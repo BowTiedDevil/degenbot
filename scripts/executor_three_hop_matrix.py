@@ -1181,8 +1181,13 @@ def build_report(lines: Iterable[str], registrations: list[dict[str, Any]]) -> d
     }
 
 
-def main() -> int:
+def main(*, send: Callable[[Path, dict[str, Any]], dict[str, Any]] | None = None) -> int:
     """Run the requested injection, probing, or log-reporting command.
+
+    Args:
+        send: The request/response function the probe command drives; the
+            default opens the operator socket itself. A caller injects a stub to
+            drive the command over a scripted operator.
 
     Returns:
         :data:`PROBE_EXIT_COMPLETE` only for ``print-requests``, successful
@@ -1233,7 +1238,7 @@ def main() -> int:
                 registrations,
                 args.output,
                 expect=args.expect,
-                send=partial(send_command, args.socket),
+                send=partial(send if send is not None else send_command, args.socket),
                 capital=args.capital,
                 fixed_input=args.fixed_input,
                 metadata=metadata,

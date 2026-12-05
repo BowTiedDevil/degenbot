@@ -892,11 +892,10 @@ def test_the_probe_command_exits_with_the_matrix(
     def handler(_socket: Path, request: dict[str, Any]) -> dict[str, Any]:
         return respond(path_id=request["payload"]["path_id"])
 
-    monkeypatch.setattr(matrix, "send_command", handler)
     registrations = _registrations(bidirectional=bidirectional)
     monkeypatch.setattr(sys, "argv", _probe_argv(tmp_path, registrations, expect, capital=capital))
 
-    assert matrix.main() == expected_code
+    assert matrix.main(send=handler) == expected_code
 
 
 def test_the_probe_command_refuses_an_invalid_matrix_without_writing(
@@ -1127,7 +1126,6 @@ def test_the_probe_command_threads_the_fixed_input_and_metadata(
         requests.append(request)
         return _response(path_id=request["payload"]["path_id"])
 
-    monkeypatch.setattr(matrix, "send_command", handler)
     argv = [
         *_probe_argv(tmp_path, _registrations(), matrix.EXPECT_EXECUTED),
         "--fixed-input",
@@ -1137,7 +1135,7 @@ def test_the_probe_command_threads_the_fixed_input_and_metadata(
     ]
     monkeypatch.setattr(sys, "argv", argv)
 
-    assert matrix.main() == matrix.PROBE_EXIT_COMPLETE
+    assert matrix.main(send=handler) == matrix.PROBE_EXIT_COMPLETE
     report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
     assert report["metadata"] == metadata
     assert report["fixed_input"] == 10**16

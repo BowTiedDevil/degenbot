@@ -7,34 +7,17 @@ import pytest
 
 from degenbot.checksum_cache import get_checksum_address
 from degenbot.utils.bytes import to_bytes
-from tests.helpers.erc20_factory import make_erc20
-
-WETH_ADDRESS = get_checksum_address("0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2")
-WBTC_ADDRESS = get_checksum_address("0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599")
+from tests.helpers.erc20_factory import offline_wbtc_token, offline_weth_token
 
 
 @pytest.fixture
 def offline_wbtc(py_bot):
-    return make_erc20(
-        py_bot,
-        WBTC_ADDRESS,
-        name="Wrapped BTC",
-        symbol="WBTC",
-        decimals=8,
-        chain_id=1,
-    )
+    return offline_wbtc_token(py_bot)
 
 
 @pytest.fixture
 def offline_weth(py_bot):
-    return make_erc20(
-        py_bot,
-        WETH_ADDRESS,
-        name="Wrapped Ether",
-        symbol="WETH",
-        decimals=18,
-        chain_id=1,
-    )
+    return offline_weth_token(py_bot)
 
 
 class TestErc20TokenComparisons:

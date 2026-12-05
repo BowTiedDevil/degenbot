@@ -13,7 +13,9 @@ Rust engine / BotState is needed.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from fractions import Fraction
+from typing import Any
 
 import pytest
 
@@ -152,11 +154,23 @@ def test_pool_identity_is_derived_from_the_real_shared_bot_state() -> None:
     assert not any(name.endswith(("_keys", "_inflight", "_claims")) for name in vars(registry))
 
 
-def test_register_path_refuses_a_route_without_a_command_producer() -> None:
-    """A supported-family route the encoder has no producer for raises the typed
-    capability refusal (ADR-107 D7): a four-hop V2/V3 mix is outside the shape
-    key, so admission refuses it before the registry, and the classification
-    crosses as data (`kind` / `family` / `hop`), never as message text.
+@dataclass(frozen=True)
+class FourHopV2V3Route:
+    """The V2/V3 four-hop mix that sits outside the encoder's shape key."""
+
+    engine: ArbitrageEngine
+    hops: list[tuple[int, bool]]
+    v2_pools: tuple[Any, ...]
+    v3_pools: tuple[Any, ...]
+
+
+@pytest.fixture
+def four_hop_v2_v3_route() -> FourHopV2V3Route:
+    """Build the refused route: two V2 hops then two V3 hops, one engine.
+
+    The pools are read back for their shared-core ids only, so the construction
+    needs no live RPC: every pool is an I/O-free companion over the test's own
+    engine.
     """
     py_bot = Bot()
     weth = make_erc20(
@@ -226,8 +240,40 @@ def test_register_path_refuses_a_route_without_a_command_producer() -> None:
         (v3_a._py_pool.engine_pool_id, False),
         (v3_b._py_pool.engine_pool_id, False),
     ]
+    return FourHopV2V3Route(engine=engine, hops=hops, v2_pools=(v2_a, v2_b), v3_pools=(v3_a, v3_b))
+
+
+def test_the_four_hop_route_fixture_provides_the_v2_v3_mix(
+    four_hop_v2_v3_route: FourHopV2V3Route,
+) -> None:
+    """The fixture's provision, pinned: the mix the shape key cannot encode.
+
+    Two V2 hops then two V3 hops, each naming ITS own engine pool, and no path
+    registered by the construction — the inputs the refusal below reads.
+    """
+    route = four_hop_v2_v3_route
+    pool_ids = [pool_id for pool_id, _ in route.hops]
+
+    assert [zero_for_one for _, zero_for_one in route.hops] == [True, True, False, False]
+    assert len(set(pool_ids)) == 4, "four distinct pools, two per family"
+    assert [
+        pool._py_pool.engine_pool_id for pool in (*route.v2_pools, *route.v3_pools)
+    ] == pool_ids, "the hops are exactly the four pools the fixture built"
+    assert route.engine.path_count() == 0, "the construction registers no path"
+
+
+def test_register_path_refuses_a_route_without_a_command_producer(
+    four_hop_v2_v3_route: FourHopV2V3Route,
+) -> None:
+    """A supported-family route the encoder has no producer for raises the typed
+    capability refusal (ADR-107 D7): a four-hop V2/V3 mix is outside the shape
+    key, so admission refuses it before the registry, and the classification
+    crosses as data (`kind` / `family` / `hop`), never as message text.
+    """
+    route = four_hop_v2_v3_route
+
     with pytest.raises(UnsupportedPathCapabilityError) as refusal_info:
-        engine.register_path(hops)
+        route.engine.register_path(route.hops)
 
     refusal = refusal_info.value
     assert isinstance(refusal, ValueError), "the legacy catch keeps working"
@@ -235,7 +281,7 @@ def test_register_path_refuses_a_route_without_a_command_producer() -> None:
     assert refusal.family is None, "a route-level refusal names no single family"
     assert refusal.hop is None
     assert "4-hop" in str(refusal)
-    assert engine.path_count() == 0, "a refused route creates no registry entry"
+    assert route.engine.path_count() == 0, "a refused route creates no registry entry"
 
 
 def test_bot_none_without_engine_raises() -> None:

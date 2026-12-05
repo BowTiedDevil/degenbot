@@ -55,7 +55,7 @@ from degenbot.runner._actors import (
     resolve_readiness,
 )
 from degenbot.runner._consume import BlockLoop, consume_result_batches
-from degenbot.runner._dispatch import SubmissionSmoke
+from degenbot.runner._dispatch import RelayFanOut, SubmissionSmoke
 from degenbot.runner._render import DisplayPolicy
 from degenbot.runner._run_ritual import RunRitual
 from degenbot.runner._session_watch import SessionWatch
@@ -195,6 +195,8 @@ class SessionPhase(Enum):
         return next_phase
 
 
+type _ProbeQuote = Callable[..., Awaitable[Any]]
+type _ProbeExecutorFactory = Callable[[Session, ProbeCapital], ProbeExecutor]
 type _PathBuilder = Callable[..., Awaitable[None]]
 type _Consumer = Callable[..., Coroutine[Any, Any, None]]
 type _ConsumerFactory = Callable[..., Any]
@@ -214,6 +216,24 @@ def _pick(injected: Any, production: Any) -> Any:
 
     """
     return production if injected is None else injected
+
+
+def build_session_probe_executor(session: Session, capital: ProbeCapital) -> ProbeExecutor:
+    """Construct the session's probe executor for ONE capital posture.
+
+    The probe construction's production default: the sim half of the session
+    executor's, over the inputs the session resolves, with the posture stated in
+    ONE place (:data:`ProbeCapital`).
+
+    Args:
+        session: The session whose handles the probe is built over.
+        capital: The ONE capital posture this executor assumes.
+
+    Returns:
+        The constructed probe executor.
+
+    """
+    return build_probe_executor(replace(ExecutorInputs.from_session(session), capital=capital))
 
 
 @dataclass(frozen=True)
@@ -269,6 +289,14 @@ class InjectedActors:
     #: ``asyncio.create_task``). There is no second registration mode to select:
     #: a deterministic test double drives the same hand-off inline.
     scheduler: _Scheduler = asyncio.create_task
+    #: The probe's quote seam (None = the core's ``quote_execution_probe`` FFI
+    #: leaf): the adapter names the engine, the provider, the path, the fixed
+    #: input, and the block, and the seam answers the typed request.
+    probe_quote: _ProbeQuote | None = None
+    #: Factory for ONE probe executor per capital posture (None = the production
+    #: sim-half construction). It takes the session and the posture, so a double
+    #: observes the posture without a sim context to resolve inputs from.
+    probe_executor_factory: _ProbeExecutorFactory | None = None
 
 
 @dataclass(frozen=True)
@@ -332,6 +360,8 @@ class ResolvedSessionActors:
     readiness: Callable[[], StrategyReadinessView]
     settlement_endpoints: Callable[[], list[str]]
     stop_engine: Callable[[], None] | None
+    probe_quote: _ProbeQuote
+    probe_executor_factory: _ProbeExecutorFactory
 
     @classmethod
     def build(
@@ -400,6 +430,10 @@ class ResolvedSessionActors:
             readiness=gate.readiness,
             settlement_endpoints=gate.settlement_endpoints,
             stop_engine=injected.stop_engine,
+            probe_quote=_pick(injected.probe_quote, quote_execution_probe),
+            probe_executor_factory=_pick(
+                injected.probe_executor_factory, build_session_probe_executor
+            ),
         )
 
     def release_python_bot(self) -> Self:
@@ -481,6 +515,10 @@ class Session:
     #: abandoned row to reap. A concurrent call keeps its own reference while it
     #: runs, so replacing a cache entry cannot strand it.
     probe_executors: dict[ProbeCapital, ProbeExecutor] = field(default_factory=dict)
+    #: The session's relay broadcast providers (one dial per URL, cached for the
+    #: session's life). Owned here so two sessions in one interpreter never share
+    #: a fan-out.
+    relay_fan_out: RelayFanOut = field(default_factory=RelayFanOut)
     #: The session's core event consumer (the ONE consume loop), attached by
     #: :meth:`build_consumer`; ``None`` before the run ritual builds it.
     consumer: Any | None = None
@@ -574,7 +612,7 @@ class Session:
 
         # ── Engine pre-resume ritual (subscribe -> verify) ──
         # The snapshot->WS gap is closed automatically inside
-        # `BlockPump::resume_from_subscribe` at resume. `start()` only
+        # `BlockPump::start_from_snapshot` at resume. `start()` only
         # subscribes + sets up verify config; resume drives both the backfill
         # and the live loop. The DB snapshot is loaded eagerly at Bot
         # construction via `Bot::load_snapshot_from_db`; `start()` reads the
@@ -757,7 +795,7 @@ class Session:
         if actors is None:
             msg = "probe_path requires a started sim/submit pipeline"
             raise RuntimeError(msg)
-        executor = self._probe_executor(capital)
+        executor = self._probe_executor(actors, capital)
         request = await self._probe_request(
             actors,
             path_id,
@@ -765,7 +803,9 @@ class Session:
         )
         return cast("ProbeReport", await executor.probe(request))
 
-    def _probe_executor(self, capital: ProbeCapital) -> ProbeExecutor:
+    def _probe_executor(
+        self, actors: ResolvedSessionActors, capital: ProbeCapital
+    ) -> ProbeExecutor:
         """Return the probe executor for ONE capital posture, building it once.
 
         The construction is the sim half of the session executor's: no signer, no
@@ -775,6 +815,7 @@ class Session:
         cache's last write never disturbs an in-flight call.
 
         Args:
+            actors: The session's resolved actors (the construction seam's owner).
             capital: The capital posture the probe assumes.
 
         Returns:
@@ -787,9 +828,7 @@ class Session:
         """
         executor = self.probe_executors.get(capital)
         if executor is None:
-            executor = build_probe_executor(
-                replace(ExecutorInputs.from_session(self), capital=capital)
-            )
+            executor = actors.probe_executor_factory(self, capital)
             self.probe_executors[capital] = executor
         return executor
 
@@ -830,7 +869,7 @@ class Session:
         """
         return cast(
             "ExecutionProbeRequest",
-            await quote_execution_probe(
+            await actors.probe_quote(
                 actors.engine_registry.engine,
                 actors.async_w3.as_async_alloy(),
                 path_id=path_id,

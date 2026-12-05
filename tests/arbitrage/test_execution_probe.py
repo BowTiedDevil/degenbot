@@ -32,6 +32,7 @@ from typing import Any
 import pytest
 
 from degenbot.dispatch import ExecutionProbeRequest, quote_execution_probe
+from degenbot.runner._dispatch import RelayFanOut
 from degenbot.runner._sim_submit import (
     ExecutorInputs,
     ProbeCapital,
@@ -41,7 +42,12 @@ from degenbot.runner._sim_submit import (
 from degenbot.runner.session import Session, SessionPhase
 from tests.deadlock_guard import DEADLOCK_GUARD_S
 from tests.helpers.seam import quote_execution_probe_py
-from tests.helpers.session import OFFLINE_RELAY, offline_cfg, session_for_test
+from tests.helpers.session import (
+    OFFLINE_RELAY,
+    offline_cfg,
+    resolved_test_actors,
+    session_for_test,
+)
 
 #: The block the standard fake dispatcher clocks the session at.
 SESSION_BLOCK = 12_345
@@ -175,8 +181,9 @@ async def _guarded(awaitable: Any) -> Any:
     return await asyncio.wait_for(awaitable, DEADLOCK_GUARD_S)
 
 
-def _session() -> Session:
-    session = session_for_test()
+def _session(**actors: Any) -> Session:
+    """The standard started session in the running phase, over this test's seams."""
+    session = session_for_test(**actors)
     session.phase = SessionPhase.RUNNING
     return session
 
@@ -188,21 +195,37 @@ def _install(
     session.probe_executors[capital] = executor
 
 
-def _install_quote_seam(monkeypatch: pytest.MonkeyPatch, seam: _QuoteSeam) -> _QuoteSeam:
-    """Point the session's quote seam at this test's double."""
-    monkeypatch.setattr("degenbot.runner.session.quote_execution_probe", seam)
-    return seam
+class _RelayProvider:
+    """The broadcast provider double the fan-out hands back."""
+
+    def as_async_alloy(self) -> str:
+        return "relay-provider"
+
+
+class _RelayDial:
+    """The relay fan-out's dial: record each endpoint instead of opening one."""
+
+    def __init__(self) -> None:
+        self.urls: list[str] = []
+
+    async def __call__(self, relay_url: str) -> _RelayProvider:
+        self.urls.append(relay_url)
+        return _RelayProvider()
+
+
+def _fan_out() -> tuple[_RelayDial, RelayFanOut]:
+    """The session's relay fan-out over this test's recording dial."""
+    dial = _RelayDial()
+    return dial, RelayFanOut(dial=dial)
 
 
 @pytest.mark.asyncio
-async def test_probe_path_quotes_exact_inputs_into_one_typed_request(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_probe_path_quotes_exact_inputs_into_one_typed_request() -> None:
     """The adapter asks the core ONCE, at the session's block, and hands on its vector."""
     executor = _ProbeExecutor()
-    session = _session()
+    seam = _QuoteSeam()
+    session = _session(probe_quote=seam)
     _install(session, executor)
-    seam = _install_quote_seam(monkeypatch, _QuoteSeam())
 
     report = await session.probe_path(7, optimal_input=100)
 
@@ -228,14 +251,12 @@ async def test_probe_path_quotes_exact_inputs_into_one_typed_request(
 
 
 @pytest.mark.asyncio
-async def test_probe_path_refuses_invalid_inputs_before_any_call(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_probe_path_refuses_invalid_inputs_before_any_call() -> None:
     """Input validation is the probe surface's, and it fires before the quote seam."""
     executor = _ProbeExecutor()
-    session = _session()
+    seam = _QuoteSeam()
+    session = _session(probe_quote=seam)
     _install(session, executor)
-    seam = _install_quote_seam(monkeypatch, _QuoteSeam())
 
     with pytest.raises(ValueError, match="optimal_input must be positive"):
         await session.probe_path(7, optimal_input=0)
@@ -248,9 +269,7 @@ async def test_probe_path_refuses_invalid_inputs_before_any_call(
 
 
 @pytest.mark.asyncio
-async def test_a_core_quote_refusal_reaches_the_caller_and_dispatches_no_probe(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_a_core_quote_refusal_reaches_the_caller_and_dispatches_no_probe() -> None:
     """A quote the core refuses (a missing pool, a quoter revert) stops the call."""
 
     class _RefusingSeam(_QuoteSeam):
@@ -260,9 +279,8 @@ async def test_a_core_quote_refusal_reaches_the_caller_and_dispatches_no_probe(
             raise RuntimeError(msg)
 
     executor = _ProbeExecutor()
-    session = _session()
+    session = _session(probe_quote=_RefusingSeam())
     _install(session, executor)
-    _install_quote_seam(monkeypatch, _RefusingSeam())
 
     with pytest.raises(RuntimeError, match="is not registered"):
         await session.probe_path(7, optimal_input=100)
@@ -291,11 +309,17 @@ class _ConstructionProvider:
         return object()
 
 
-def _inputs(*, live: bool = True, relay_posture: Any = None) -> ExecutorInputs:
+def _inputs(
+    *,
+    live: bool = True,
+    relay_posture: Any = None,
+    relay_fan_out: RelayFanOut | None = None,
+) -> ExecutorInputs:
     """The construction inputs one boundary is built over.
 
     ``live=True`` is the LIVE configuration (``cfg.dry_run is False``) that a
-    probe has to be safe under.
+    probe has to be safe under. The relay fan-out is the boundary's own unless a
+    test hands in the one its dial is attached to.
     """
     cfg = offline_cfg(live=live)
     assert cfg.dry_run is not live
@@ -306,6 +330,7 @@ def _inputs(*, live: bool = True, relay_posture: Any = None) -> ExecutorInputs:
         provider=_ConstructionProvider(),
         cfg=cfg,
         relay_posture=relay_posture,
+        relay_fan_out=relay_fan_out if relay_fan_out is not None else RelayFanOut(),
     )
 
 
@@ -321,9 +346,7 @@ def _recorder() -> tuple[list[dict[str, Any]], Any]:
 
 
 @pytest.mark.asyncio
-async def test_the_probe_construction_is_non_submitting_and_reads_no_nonce(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_the_probe_construction_is_non_submitting_and_reads_no_nonce() -> None:
     """No signer, nonce read, submit provider, relay dial, or run-mode stance.
 
     Non-submission here is a MISSING FIELD set, not a flag: the probe boundary
@@ -331,20 +354,17 @@ async def test_the_probe_construction_is_non_submitting_and_reads_no_nonce(
     broadcast fan-out, so there is no dry-run stance to honor and nothing to
     refuse later.
     """
-    dialed: list[Any] = []
-
-    def dial(*args: Any, **kwargs: Any) -> list[str]:
-        dialed.append((args, kwargs))
-        return ["relay-provider"]
-
-    monkeypatch.setattr("degenbot.runner._sim_submit._resolve_relay_providers", dial)
+    dialed, fan_out = _fan_out()
     calls, build = _recorder()
-    inputs = replace(_inputs(relay_posture=OFFLINE_RELAY), capital=ProbeCapital.ZERO_BALANCE)
+    inputs = replace(
+        _inputs(relay_posture=OFFLINE_RELAY, relay_fan_out=fan_out),
+        capital=ProbeCapital.ZERO_BALANCE,
+    )
 
     executor = build_probe_executor(inputs, probe_builder=build)
 
     assert executor == "executor"
-    assert dialed == [], "a probe construction dials no relay"
+    assert dialed.urls == [], "a probe construction dials no relay"
     assert inputs.provider.nonce_reads == [], "a probe construction reads no nonce"
     (kwargs,) = calls
     assert set(kwargs) == {
@@ -368,25 +388,17 @@ async def test_the_probe_construction_is_non_submitting_and_reads_no_nonce(
 
 
 @pytest.mark.asyncio
-async def test_a_live_production_pipeline_keeps_the_run_mode_and_the_relay_fan_out(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_a_live_production_pipeline_keeps_the_run_mode_and_the_relay_fan_out() -> None:
     """The submitting construction is unchanged: the run mode and the posture decide."""
-    resolved: list[list[str]] = []
-
-    async def resolve(urls: list[str], providers: Any) -> list[str]:
-        resolved.append(list(urls))
-        return ["relay-provider"]
-
-    monkeypatch.setattr("degenbot.runner._sim_submit._resolve_relay_providers", resolve)
+    dialed, fan_out = _fan_out()
     calls, build = _recorder()
 
     await build_batch_executor(
-        _inputs(relay_posture=OFFLINE_RELAY),
+        _inputs(relay_posture=OFFLINE_RELAY, relay_fan_out=fan_out),
         engine_builder=build,
     )
 
-    assert resolved == [list(OFFLINE_RELAY.relay_urls)]
+    assert dialed.urls == list(OFFLINE_RELAY.relay_urls)
     (kwargs,) = calls
     assert kwargs["dry_run"] is False, "a live production executor still submits"
     assert kwargs["broadcast_providers"] == ["relay-provider"]
@@ -396,46 +408,32 @@ async def test_a_live_production_pipeline_keeps_the_run_mode_and_the_relay_fan_o
 
 
 @pytest.mark.asyncio
-async def test_a_dry_run_session_keeps_its_production_relay_fan_out(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_a_dry_run_session_keeps_its_production_relay_fan_out() -> None:
     """A dry-run production session is unchanged: the fan-out is still resolved."""
-    resolves: list[list[str]] = []
-
-    async def resolve(urls: list[str], providers: Any) -> list[str]:
-        resolves.append(list(urls))
-        return ["relay-provider"]
-
-    monkeypatch.setattr("degenbot.runner._sim_submit._resolve_relay_providers", resolve)
+    dialed, fan_out = _fan_out()
     calls, build = _recorder()
 
     await build_batch_executor(
-        _inputs(live=False, relay_posture=OFFLINE_RELAY), engine_builder=build
+        _inputs(live=False, relay_posture=OFFLINE_RELAY, relay_fan_out=fan_out),
+        engine_builder=build,
     )
 
-    assert resolves == [list(OFFLINE_RELAY.relay_urls)]
+    assert dialed.urls == list(OFFLINE_RELAY.relay_urls)
     (kwargs,) = calls
     assert kwargs["dry_run"] is True
     assert kwargs["broadcast_providers"] == ["relay-provider"]
 
 
 @pytest.mark.asyncio
-async def test_the_session_builds_one_probe_executor_per_capital_posture(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_the_session_builds_one_probe_executor_per_capital_posture() -> None:
     """All three modes are representable, each built once, and a repeat reuses it."""
-    session = _session()
-    _install_quote_seam(monkeypatch, _QuoteSeam())
     builds: list[ProbeCapital] = []
 
-    def build(inputs: Any, **kwargs: Any) -> _ProbeExecutor:
-        builds.append(inputs.capital)
+    def factory(_owner: Session, capital: ProbeCapital) -> _ProbeExecutor:
+        builds.append(capital)
         return _ProbeExecutor()
 
-    monkeypatch.setattr("degenbot.runner.session.build_probe_executor", build)
-    monkeypatch.setattr(
-        "degenbot.runner.session.ExecutorInputs.from_session", lambda _session: _inputs()
-    )
+    session = _session(probe_quote=_QuoteSeam(), probe_executor_factory=factory)
 
     for capital in (
         ProbeCapital.SELF_FUND,
@@ -462,9 +460,7 @@ async def test_the_session_builds_one_probe_executor_per_capital_posture(
 
 
 @pytest.mark.asyncio
-async def test_concurrent_probes_overlap_and_each_owns_its_report(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_concurrent_probes_overlap_and_each_owns_its_report() -> None:
     """No lock: two probes are in flight TOGETHER and each gets its own report.
 
     The retired serialization existed only because the shared drain could hand a
@@ -472,10 +468,9 @@ async def test_concurrent_probes_overlap_and_each_owns_its_report(
     so the session lets the calls overlap — and each caller still receives the
     path and amount it asked for.
     """
-    _install_quote_seam(monkeypatch, _QuoteSeam())
     hold = asyncio.Event()
     executor = _ProbeExecutor(hold=hold)
-    session = _session()
+    session = _session(probe_quote=_QuoteSeam())
     _install(session, executor)
 
     first = asyncio.create_task(_guarded(session.probe_path(7, optimal_input=100)))
@@ -497,19 +492,16 @@ async def test_concurrent_probes_overlap_and_each_owns_its_report(
 
 
 @pytest.mark.asyncio
-async def test_a_cancelled_probe_aborts_its_own_call_and_leaves_nothing_behind(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_a_cancelled_probe_aborts_its_own_call_and_leaves_nothing_behind() -> None:
     """A cancelled caller cancels ITS call; the next probe still gets its own report.
 
     Nothing is queued and no task is retained: the call's await is the whole
     operation, so cancelling it aborts the stage instead of abandoning a result
     for a successor — the reason the session reaper is gone.
     """
-    _install_quote_seam(monkeypatch, _QuoteSeam())
     hold = asyncio.Event()
     executor = _ProbeExecutor(hold=hold)
-    session = _session()
+    session = _session(probe_quote=_QuoteSeam())
     _install(session, executor)
 
     first = asyncio.create_task(_guarded(session.probe_path(7, optimal_input=100)))
@@ -530,31 +522,24 @@ async def test_a_cancelled_probe_aborts_its_own_call_and_leaves_nothing_behind(
 
 
 @pytest.mark.asyncio
-async def test_a_capital_swap_during_an_in_flight_probe_strands_nothing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_a_capital_swap_during_an_in_flight_probe_strands_nothing() -> None:
     """A second posture builds its own executor; the in-flight call keeps its own.
 
     The retired lock also protected the executor SWAP. It is unnecessary now: the
     in-flight call holds its own executor reference (and its own channel), so a
     new posture's construction cannot disturb it.
     """
-    _install_quote_seam(monkeypatch, _QuoteSeam())
     hold = asyncio.Event()
     self_funded = _ProbeExecutor(hold=hold)
     flash_funded = _ProbeExecutor()
-    session = _session()
-    _install(session, self_funded)
     builds: list[ProbeCapital] = []
 
-    def build(inputs: Any, **kwargs: Any) -> _ProbeExecutor:
-        builds.append(inputs.capital)
+    def factory(_owner: Session, capital: ProbeCapital) -> _ProbeExecutor:
+        builds.append(capital)
         return flash_funded
 
-    monkeypatch.setattr("degenbot.runner.session.build_probe_executor", build)
-    monkeypatch.setattr(
-        "degenbot.runner.session.ExecutorInputs.from_session", lambda _session: _inputs()
-    )
+    session = _session(probe_quote=_QuoteSeam(), probe_executor_factory=factory)
+    _install(session, self_funded)
 
     funded = asyncio.create_task(_guarded(session.probe_path(7, optimal_input=100)))
     await _guarded(self_funded.entered.wait())
@@ -575,14 +560,12 @@ async def test_a_capital_swap_during_an_in_flight_probe_strands_nothing(
 
 
 @pytest.mark.asyncio
-async def test_a_cancel_while_quoting_never_reaches_the_executor(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_a_cancel_while_quoting_never_reaches_the_executor() -> None:
     """A cancel during quoting dispatches no probe, so there is nothing to abort."""
     gate = asyncio.Event()
-    seam = _install_quote_seam(monkeypatch, _QuoteSeam(gate=gate))
+    seam = _QuoteSeam(gate=gate)
     executor = _ProbeExecutor()
-    session = _session()
+    session = _session(probe_quote=seam)
     _install(session, executor)
 
     quoting = asyncio.create_task(_guarded(session.probe_path(7, optimal_input=100)))
@@ -599,11 +582,37 @@ async def test_a_cancel_while_quoting_never_reaches_the_executor(
     assert [request.path_id for request in executor.requests] == [8]
 
 
+def test_each_session_owns_its_relay_fan_out() -> None:
+    """The broadcast fan-out is the session's, never the process's.
+
+    A process-global cache let the second session in an interpreter inherit the
+    first one's connections, and a relay URL set that changed mid-run reused a
+    stale fan-out. One owner per session is the shape this pins.
+    """
+    assert _session().relay_fan_out is not _session().relay_fan_out
+
+
+@pytest.mark.asyncio
+async def test_the_relay_fan_out_dials_once_per_url_for_its_owner() -> None:
+    dialed, fan_out = _fan_out()
+    urls = list(OFFLINE_RELAY.relay_urls)
+
+    await fan_out.resolve(urls)
+    await fan_out.resolve(urls)
+    assert dialed.urls == urls, "one dial per URL: the owner's cache answers the repeat"
+
+    other_dialed, other = _fan_out()
+    await other.resolve(urls)
+    assert other_dialed.urls == urls, "a second owner dials its own fan-out"
+
+
 def test_the_adapter_names_the_core_quote_seam_it_forwards_to() -> None:
     """The session's quote seam IS the core's exact-input quote interface.
 
-    Nothing in the operator layer may re-derive an amount: the name the session
-    imports is the FFI function the dispatch package exports, so a driver-side
-    re-derivation would have to replace the import (and fail this pin).
+    Nothing in the operator layer may re-derive an amount: the actor record's
+    default quote seam is the FFI function the dispatch package exports, so a
+    driver-side re-derivation would have to replace the record's default (and
+    fail this pin).
     """
     assert quote_execution_probe is quote_execution_probe_py
+    assert resolved_test_actors(offline_cfg()).probe_quote is quote_execution_probe_py

@@ -173,13 +173,17 @@ class PathfindingRequest:
     allowed_intermediate_tokens: Iterable[NativeToken | ChecksummedAddress | str] | None = None
 
 
-def _boundary_catalog(
+type _ChainReaderOpener = Callable[[str, int, str], DatabaseChainReader]
+
+
+def _boundary_catalog(  # ruff: ignore[too-many-arguments] - the boundary's own inputs plus the reader seam, each named once
     *,
     chain_id: int,
     database_path: pathlib.Path,
     address_spellings: Sequence[ChecksummedAddress],
     needs_native_sentinel: bool,
     label: str,
+    open_reader: _ChainReaderOpener = DatabaseChainReader,
 ) -> tuple[dict[str, TokenId], list[TokenId]]:
     """Read the one catalog cut the boundary arms resolve from.
 
@@ -189,6 +193,8 @@ def _boundary_catalog(
         address_spellings: The ERC-20 address spellings in the input.
         needs_native_sentinel: Whether the input names the native token.
         label: The boundary's name, for the refusal message.
+        open_reader: The reader construction, one per boundary resolution (a
+            test observes the single open).
 
     Returns:
         The address index and the native sentinel ids (empty when the input
@@ -201,7 +207,7 @@ def _boundary_catalog(
     if not address_spellings and not needs_native_sentinel:
         return {}, []
 
-    catalog = DatabaseChainReader(
+    catalog = open_reader(
         str(database_path),
         chain_id,
         resolve_http_rpc_uri(chain_id),
@@ -225,6 +231,8 @@ def _resolve_boundary_token_ids(
     tokens: Iterable[NativeToken | ChecksummedAddress | str],
     database_path: pathlib.Path,
     label: str,
+    *,
+    open_reader: _ChainReaderOpener = DatabaseChainReader,
 ) -> list[TokenId]:
     """Resolve every boundary token to its token id(s), preserving order.
 
@@ -241,6 +249,15 @@ def _resolve_boundary_token_ids(
     resolve one arm and miss the other. The reader is constructed only when a
     token actually needs the database — an empty input opens no database and
     dials no endpoint.
+
+    Args:
+        chain_id: The chain the ids resolve in.
+        tokens: The boundary tokens, spelled as addresses, strings, or
+            :class:`NativeToken`.
+        database_path: File-backed SQLite database the reader opens.
+        label: The boundary's name, for the refusal message.
+        open_reader: The reader construction, one per boundary resolution (a
+            test observes the single open).
 
     Returns:
         The token ids in first-seen order, deduplicated.
@@ -280,6 +297,7 @@ def _resolve_boundary_token_ids(
         address_spellings=address_spellings,
         needs_native_sentinel=any(isinstance(token, NativeToken) for token in materialized),
         label=label,
+        open_reader=open_reader,
     )
 
     ordered: list[TokenId] = []

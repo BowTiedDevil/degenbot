@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import json
 import pathlib
+from dataclasses import dataclass
+from typing import Any
 
 import pytest
 
@@ -141,16 +143,33 @@ def _unsigned_swap(handle, *, zero_for_one: bool, amount_in: int, block: int = 0
     )
 
 
-def test_sparse_mainline_v4_swap_fetch_merge_matches_dense_oracle():
-    """Sparse V4 pool's mainline swap → fetch+merge == dense oracle.
+@dataclass(frozen=True)
+class V4SparseTwin:
+    """A dense V4 oracle beside its sparse twin, over one engine.
 
-    A sparse V4 pool (empty tick_data) misses on the starting word; the
-    return-data fetcher supplies the word's ticks; the Python sparse loop's
-    ``_apply_fetched_tick_word`` merges them and retries; the result matches a
-    dense pool (same position) computed via the dense Rust seam (full tick_data →
-    no miss). (The Rust mainline routing awaits fork-validated crossing-swap
-    parity — see `test_cached_calculations`; the fetch-callback return-data
-    contract + V4 sparse-loop helper are wired + validated here.)
+    The pair's sparse side is registered SPARSE, so the sparse-fetch contract
+    (its coverage, its fetcher, its miss on the starting word) travels WITH the
+    pools a test drives instead of being rebuilt at each call site.
+    """
+
+    dense: Any
+    sparse: Any
+    fetcher: Any
+    fetched_words: list[int]
+    amount_in: int
+    oracle: int | None = None
+
+
+@pytest.fixture
+def sparse_mainline_twin() -> V4SparseTwin:
+    """Build the dense oracle and its sparse twin for the fetch+merge gate.
+
+    The sparse side is registered with NO tick_data seeded: the contract is
+    established at registration, and clearing tick_data after a dense
+    registration does NOT flip the Rust coverage flag, so the miss-detection in
+    v4_simulate_swap would never fire and the fetcher would never run. Its
+    starting word (0) is unknown, so the first swap raises MissingTickWord(0)
+    and the fetch+retry loop backfills the bounds' words on demand.
     """
     py_bot = Bot()
 
@@ -221,16 +240,72 @@ def test_sparse_mainline_v4_swap_fetch_merge_matches_dense_oracle():
         coverage="sparse",
         tick_data_fetcher=fetcher,
     )
-    assert sparse.sparse_liquidity_map, "sparse-registered companion is sparse (Rust coverage)"
+    return V4SparseTwin(
+        dense=dense,
+        sparse=sparse,
+        fetcher=fetcher,
+        fetched_words=fetched_words,
+        amount_in=1_000,
+        oracle=oracle,
+    )
 
-    result = sparse.calculate_tokens_out_from_tokens_in(
-        token_in=sparse.token0,
-        token_in_quantity=1_000,
+
+def test_the_sparse_mainline_twin_fixture_provides_the_dense_pair(
+    sparse_mainline_twin: V4SparseTwin,
+) -> None:
+    """The fixture's provision, pinned: a dense oracle beside its sparse twin.
+
+    Both sides carry the same scalars and position; the twin is registered
+    SPARSE with no tick map, so only the fetcher can answer the starting word.
+    Its answers are the joined position's two bounds, and the oracle it reports
+    is the dense seam's answer for the twin's own fixed input.
+    """
+    twin = sparse_mainline_twin
+    dense, sparse = twin.dense, twin.sparse
+
+    assert (sparse.fee, sparse.tick_spacing) == (dense.fee, dense.tick_spacing)
+    assert (sparse.sqrt_price_x96, sparse.liquidity, sparse.tick) == (
+        dense.sqrt_price_x96,
+        dense.liquidity,
+        dense.tick,
+    )
+    assert sparse.sparse_liquidity_map, "the twin is the sparse half of the pair"
+    assert not sparse.tick_data, "a sparse registration seeds no tick map"
+    assert twin.fetcher(0, 0) == {60: (_LIQUIDITY, -_LIQUIDITY, 0)}
+    assert twin.fetcher(-1, 0) == {-60: (_LIQUIDITY, _LIQUIDITY, 0)}
+    assert twin.fetcher(7, 0) == {}, "a word outside the position answers empty"
+    assert twin.oracle == dense.calculate_tokens_out_from_tokens_in(
+        token_in=dense.token0,
+        token_in_quantity=twin.amount_in,
+    ), "the oracle is the dense seam's answer for the twin's fixed input"
+
+
+def test_sparse_mainline_v4_swap_fetch_merge_matches_dense_oracle(
+    sparse_mainline_twin: V4SparseTwin,
+):
+    """Sparse V4 pool's mainline swap → fetch+merge == dense oracle.
+
+    A sparse V4 pool (empty tick_data) misses on the starting word; the
+    return-data fetcher supplies the word's ticks; the Python sparse loop's
+    ``_apply_fetched_tick_word`` merges them and retries; the result matches a
+    dense pool (same position) computed via the dense Rust seam (full tick_data →
+    no miss). (The Rust mainline routing awaits fork-validated crossing-swap
+    parity — see `test_cached_calculations`; the fetch-callback return-data
+    contract + V4 sparse-loop helper are wired + validated here.)
+    """
+    twin = sparse_mainline_twin
+    assert twin.sparse.sparse_liquidity_map, "sparse-registered companion is sparse (Rust coverage)"
+
+    result = twin.sparse.calculate_tokens_out_from_tokens_in(
+        token_in=twin.sparse.token0,
+        token_in_quantity=twin.amount_in,
     )
 
     # The fetch+merge path fetched the starting word (0).
-    assert 0 in fetched_words, "the sparse swap must fetch the missing starting word"
-    assert result == oracle, f"sparse fetch+merge result={result} != dense oracle={oracle}"
+    assert 0 in twin.fetched_words, "the sparse swap must fetch the missing starting word"
+    assert result == twin.oracle, (
+        f"sparse fetch+merge result={result} != dense oracle={twin.oracle}"
+    )
 
 
 _CORPUS_PATH = (
@@ -410,14 +485,14 @@ def test_rust_v4_sparse_fetch_corpus_matches_dense():
     )
 
 
-def test_sparse_fetch_reaches_min_tick_via_empty_words_v4():
-    """Sparse V4 zfo swap with no initialized ticks must reach MIN_TICK, not strand.
+@pytest.fixture
+def min_tick_twin() -> V4SparseTwin:
+    """Build the dense oracle and its sparse twin for the MIN_TICK walk gate.
 
-    V4 mirror of ``test_sparse_fetch_reaches_min_tick_via_empty_words`` (V3).
-    The V4 sim shares the same ``gen_ticks`` whose 2nd-phase boundary walk
-    previously BROKE past MIN/MAX_TICK — stranding the swap loop short of the
-    price limit. After the clamp fix, the V4 sparse+fetch path must match the
-    dense-Rust oracle (full tick_data → no miss) down to MIN_TICK.
+    The dense side's one initialized tick sits ABOVE the start (opposite the zfo
+    walk), so its zfo path has no initialized ticks and its liquidity holds to
+    MIN; the sparse twin has no map at all and a fetcher that answers empty for
+    every word.
     """
     py_bot = Bot()
     # Dense oracle: a dummy init tick ABOVE the start (opposite the zfo walk)
@@ -450,23 +525,6 @@ def test_sparse_fetch_reaches_min_tick_via_empty_words_v4():
         state_block=0,
         py_bot=py_bot,
     )
-    amount_in = 10**34
-    # Dense-Rust oracle: the dense pool (full tick_data → no miss) computed
-    # via the Rust seam (the seam is the subject under test for the sparse
-    # path; the dense path never misses, so it is a valid reference). gen_ticks
-    # (now clamped at MIN_TICK) drives the walk to the price limit.
-    oracle_outcome = _unsigned_swap(
-        dense._py_pool,
-        zero_for_one=True,  # zfo (token0 in → token1 out, descending → MIN)
-        amount_in=amount_in,
-        block=0,
-    )
-    assert oracle_outcome is not None, "dense oracle must not miss"
-    c0, c1, py_sp, py_liq, py_tick = (int(x) for x in oracle_outcome)
-    assert py_sp == MIN_SQRT_PRICE + 1, (
-        f"dense oracle did not reach the MIN price limit (got sqrt={py_sp}); bump amount_in"
-    )
-
     # Sparse pool — identical scalars, NO tick_data seeded. Distinct tokens so
     # the pool_id differs (same Bot). The fetcher returns {} for every word
     # (no initialized ticks anywhere); Rust marks each fetched-empty word known
@@ -507,10 +565,69 @@ def test_sparse_fetch_reaches_min_tick_via_empty_words_v4():
     )
     # No tick_data at registration → Rust coverage is Sparse (the regime under
     # test); the registered state needs no further write.
-    assert sparse.sparse_liquidity_map, "sparse-registered companion is sparse (Rust coverage)"
+    return V4SparseTwin(
+        dense=dense,
+        sparse=sparse,
+        fetcher=fetcher,
+        fetched_words=fetched_words,
+        amount_in=10**34,
+    )
+
+
+def test_the_min_tick_twin_fixture_provides_an_empty_zfo_walk(
+    min_tick_twin: V4SparseTwin,
+) -> None:
+    """The fixture's provision, pinned: a dense oracle whose zfo walk is empty.
+
+    The dense side's only initialized tick sits above the start, so a zfo walk
+    keeps its liquidity to MIN; the sparse twin has no map and a fetcher that
+    answers empty for every word — the regime that used to strand short of
+    MIN_TICK.
+    """
+    twin = min_tick_twin
+    dense, sparse = twin.dense, twin.sparse
+
+    assert list(dense.tick_data) == [60], "the dense position sits above the start"
+    assert sparse.sparse_liquidity_map, "the twin is the sparse half of the pair"
+    assert not sparse.tick_data, "a sparse registration seeds no tick map"
+    assert twin.fetcher(0, 0) == {}, "no initialized ticks anywhere"
+    assert twin.fetcher(-58_000, 0) == {}
+    assert twin.amount_in == 10**34, "the input large enough to reach the price limit"
+
+
+def test_sparse_fetch_reaches_min_tick_via_empty_words_v4(
+    min_tick_twin: V4SparseTwin,
+):
+    """Sparse V4 zfo swap with no initialized ticks must reach MIN_TICK, not strand.
+
+    V4 mirror of ``test_sparse_fetch_reaches_min_tick_via_empty_words`` (V3).
+    The V4 sim shares the same ``gen_ticks`` whose 2nd-phase boundary walk
+    previously BROKE past MIN/MAX_TICK — stranding the swap loop short of the
+    price limit. After the clamp fix, the V4 sparse+fetch path must match the
+    dense-Rust oracle (full tick_data → no miss) down to MIN_TICK.
+    """
+    twin = min_tick_twin
+    amount_in = 10**34
+    # Dense-Rust oracle: the dense pool (full tick_data → no miss) computed
+    # via the Rust seam (the seam is the subject under test for the sparse
+    # path; the dense path never misses, so it is a valid reference). gen_ticks
+    # (now clamped at MIN_TICK) drives the walk to the price limit.
+    oracle_outcome = _unsigned_swap(
+        twin.dense._py_pool,
+        zero_for_one=True,  # zfo (token0 in → token1 out, descending → MIN)
+        amount_in=amount_in,
+        block=0,
+    )
+    assert oracle_outcome is not None, "dense oracle must not miss"
+    c0, c1, py_sp, py_liq, py_tick = (int(x) for x in oracle_outcome)
+    assert py_sp == MIN_SQRT_PRICE + 1, (
+        f"dense oracle did not reach the MIN price limit (got sqrt={py_sp}); bump amount_in"
+    )
+
+    assert twin.sparse.sparse_liquidity_map, "sparse-registered companion is sparse (Rust coverage)"
 
     rust_outcome = _unsigned_swap(
-        sparse._py_pool,
+        twin.sparse._py_pool,
         zero_for_one=True,
         amount_in=amount_in,
         block=0,

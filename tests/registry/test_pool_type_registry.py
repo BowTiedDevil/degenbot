@@ -399,6 +399,108 @@ class TestDescriptorShape:
 # --- Reverse lookup by kind ---
 
 
+@pytest.fixture
+def all_kinds_registry() -> PoolTypeRegistry:
+    """One registry holding a deployment for EVERY built-in kind.
+
+    The deployments are the canonical factory addresses: a V2/V3 pair for
+    Uniswap, Sushiswap, and Pancakeswap, plus Camelot on Arbitrum and Aerodrome
+    on Base, so the reverse index has one entry per kind string.
+    """
+    registry = PoolTypeRegistry()
+    registry.set_default_v2_class(UniswapV2Pool)
+    registry.set_default_v3_class(UniswapV3Pool)
+    registry.register(
+        PoolRegistration(
+            pool_class=UniswapV2Pool,
+            chain_id=1,
+            factory_address=UNI_V2_MAINNET,
+            pool_init_hash=UNI_V2_INIT_HASH,
+        )
+    )
+    registry.register(
+        PoolRegistration(
+            pool_class=UniswapV3Pool,
+            chain_id=1,
+            factory_address=UNI_V3_MAINNET,
+        )
+    )
+    registry.register(
+        PoolRegistration(
+            pool_class=UniswapV2Pool,
+            chain_id=1,
+            factory_address=SUSHI_V2_MAINNET,
+            pool_init_hash=SUSHI_V2_INIT_HASH,
+            variant="sushiswap",
+        )
+    )
+    registry.register(
+        PoolRegistration(
+            pool_class=UniswapV3Pool,
+            chain_id=1,
+            factory_address=SUSHI_V3_MAINNET,
+            variant="sushiswap",
+        )
+    )
+    registry.register(
+        PoolRegistration(
+            pool_class=UniswapV2Pool,
+            chain_id=1,
+            factory_address=PANCAKE_V2_MAINNET,
+            variant="pancakeswap",
+        )
+    )
+    registry.register(
+        PoolRegistration(
+            pool_class=PancakeswapV3Pool,
+            chain_id=1,
+            factory_address=PANCAKE_V3_MAINNET,
+        )
+    )
+    registry.register(
+        PoolRegistration(
+            pool_class=UniswapV2Pool,
+            chain_id=42161,
+            factory_address=CAMELOT_ARB,
+            pool_init_hash=CAMELOT_INIT_HASH,
+            variant="camelot",
+        )
+    )
+    registry.register(
+        PoolRegistration(
+            pool_class=AerodromeV3Pool,
+            chain_id=8453,
+            factory_address=AERO_V3_BASE,
+        )
+    )
+    return registry
+
+
+def test_the_all_kinds_registry_fixture_provides_every_built_in_kind(
+    all_kinds_registry: PoolTypeRegistry,
+) -> None:
+    """The fixture's provision, pinned: one registration per built-in kind.
+
+    The reverse index is only worth a lookup loop if the registry under it holds
+    every kind the loop names, with each deployment's own family and factory.
+    """
+    expected = {
+        "uniswap_v2": (UNI_V2_MAINNET, PoolFamily.CONSTANT_PRODUCT),
+        "uniswap_v3": (UNI_V3_MAINNET, PoolFamily.CONCENTRATED_LIQUIDITY),
+        "sushiswap_v2": (SUSHI_V2_MAINNET, PoolFamily.CONSTANT_PRODUCT),
+        "sushiswap_v3": (SUSHI_V3_MAINNET, PoolFamily.CONCENTRATED_LIQUIDITY),
+        "pancakeswap_v2": (PANCAKE_V2_MAINNET, PoolFamily.CONSTANT_PRODUCT),
+        "pancakeswap_v3": (PANCAKE_V3_MAINNET, PoolFamily.CONCENTRATED_LIQUIDITY),
+        "camelot_v2": (CAMELOT_ARB, PoolFamily.CONSTANT_PRODUCT),
+        "aerodrome_v3": (AERO_V3_BASE, PoolFamily.CONCENTRATED_LIQUIDITY),
+    }
+
+    for kind, (factory, family) in expected.items():
+        desc = all_kinds_registry.get_descriptor_by_kind(kind)
+        assert desc is not None, f"no descriptor for kind={kind}"
+        assert (desc.family, desc.factory) == (family, factory)
+
+
 class TestKindReverseLookup:
     """Test get_descriptor_by_kind() reverse index."""
 
@@ -451,74 +553,9 @@ class TestKindReverseLookup:
         # The descriptor's factory matches the last-registered deployment
         assert desc.factory == sushi_base
 
-    def test_lookup_all_kinds(self) -> None:
+    def test_lookup_all_kinds(self, all_kinds_registry: PoolTypeRegistry) -> None:
         """Every built-in kind string should be resolvable via reverse lookup."""
-        registry = PoolTypeRegistry()
-        registry.set_default_v2_class(UniswapV2Pool)
-        registry.set_default_v3_class(UniswapV3Pool)
-        registry.register(
-            PoolRegistration(
-                pool_class=UniswapV2Pool,
-                chain_id=1,
-                factory_address=UNI_V2_MAINNET,
-                pool_init_hash=UNI_V2_INIT_HASH,
-            )
-        )
-        registry.register(
-            PoolRegistration(
-                pool_class=UniswapV3Pool,
-                chain_id=1,
-                factory_address=UNI_V3_MAINNET,
-            )
-        )
-        registry.register(
-            PoolRegistration(
-                pool_class=UniswapV2Pool,
-                chain_id=1,
-                factory_address=SUSHI_V2_MAINNET,
-                pool_init_hash=SUSHI_V2_INIT_HASH,
-                variant="sushiswap",
-            )
-        )
-        registry.register(
-            PoolRegistration(
-                pool_class=UniswapV3Pool,
-                chain_id=1,
-                factory_address=SUSHI_V3_MAINNET,
-                variant="sushiswap",
-            )
-        )
-        registry.register(
-            PoolRegistration(
-                pool_class=UniswapV2Pool,
-                chain_id=1,
-                factory_address=PANCAKE_V2_MAINNET,
-                variant="pancakeswap",
-            )
-        )
-        registry.register(
-            PoolRegistration(
-                pool_class=PancakeswapV3Pool,
-                chain_id=1,
-                factory_address=PANCAKE_V3_MAINNET,
-            )
-        )
-        registry.register(
-            PoolRegistration(
-                pool_class=UniswapV2Pool,
-                chain_id=42161,
-                factory_address=CAMELOT_ARB,
-                pool_init_hash=CAMELOT_INIT_HASH,
-                variant="camelot",
-            )
-        )
-        registry.register(
-            PoolRegistration(
-                pool_class=AerodromeV3Pool,
-                chain_id=8453,
-                factory_address=AERO_V3_BASE,
-            )
-        )
+        registry = all_kinds_registry
 
         for kind in [
             "uniswap_v2",

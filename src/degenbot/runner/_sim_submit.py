@@ -33,7 +33,7 @@ reads the same answer the executor was built from.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING
 
@@ -42,7 +42,7 @@ from degenbot.dispatch import (
     build_batch_executor as build_batch_executor_py,
 )
 from degenbot.dispatch import build_probe_executor as build_probe_executor_py
-from degenbot.runner._dispatch import _resolve_relay_providers
+from degenbot.runner._dispatch import RelayFanOut
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -92,6 +92,10 @@ class ExecutorInputs:
     provider: AsyncAlloyProvider
     cfg: ArbitrageConfig
     relay_posture: RelayPosture | None = None
+    #: The relay broadcast fan-out this construction dials through: the session's
+    #: OWN cache when :meth:`from_session` resolved these inputs, this record's
+    #: own when a caller built it directly. The cache is never process-global.
+    relay_fan_out: RelayFanOut = field(default_factory=RelayFanOut)
     #: The session's ADDITIONAL execution deployments (foreign contracts),
     #: registered after the built-in settlement deployment in this order. Empty
     #: is the one-entry built-in session (:meth:`from_session` leaves it empty:
@@ -146,6 +150,7 @@ class ExecutorInputs:
             provider=actors.async_w3,
             cfg=session.cfg,
             relay_posture=session.relay_posture,
+            relay_fan_out=session.relay_fan_out,
         )
 
 
@@ -195,7 +200,7 @@ async def build_batch_executor(
     # _relay_posture): its endpoints are this construction's broadcast fan-out.
     relay_posture = inputs.relay_posture
     relay_urls = list(relay_posture.relay_urls) if relay_posture is not None else []
-    broadcast_providers = await _resolve_relay_providers(relay_urls, None) if relay_urls else None
+    broadcast_providers = await inputs.relay_fan_out.resolve(relay_urls) if relay_urls else None
 
     operator_nonce = int(await inputs.provider.get_transaction_count(inputs.cfg.operator_address))
     signer = TxSigner(key=inputs.cfg.operator_private_key, chain_id=inputs.cfg.chain_id)

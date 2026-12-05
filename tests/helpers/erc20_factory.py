@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from degenbot.erc20 import Erc20Token, NativeToken
+from tests.constants import WBTC_ETH, WETH_ETH
 
 if TYPE_CHECKING:
     from tests.helpers.seam import Bot
@@ -41,6 +42,16 @@ def make_erc20(
         py_token,
         oracle_address=oracle_address,
     )
+
+
+def offline_wbtc_token(py_bot: Bot) -> Erc20Token:
+    """The offline suites' one WBTC companion: chain 1, 8 decimals, no I/O."""
+    return make_erc20(py_bot, WBTC_ETH, name="Wrapped BTC", symbol="WBTC", decimals=8)
+
+
+def offline_weth_token(py_bot: Bot) -> Erc20Token:
+    """The offline suites' one WETH companion: chain 1, 18 decimals, no I/O."""
+    return make_erc20(py_bot, WETH_ETH, name="Wrapped Ether", symbol="WETH", decimals=18)
 
 
 def make_native_token(
