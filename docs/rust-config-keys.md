@@ -106,6 +106,12 @@ Env names that are not `DEGENBOT_*`: `VERIFICATION_RETRY_MAX_ATTEMPTS`, `VERIFIC
 | `DEGENBOT_PUMP_QUIESCE_MARGIN_MS` | `pump.quiesce_margin_ms` | `f64` | `3.0` | `core` | Adaptive mode: safety multiplier over the silence-gap EWMA (W = EWMA × margin, then floor/ceiling clamp). Must be a finite number greater than 0; anything else is refused when the configuration loads. |
 | `DEGENBOT_PUMP_QUIESCE_EWMA_ALPHA` | `pump.quiesce_ewma_alpha` | `f64` | `0.1` | `core` | Adaptive mode: EWMA smoothing constant over per-block max silence gaps (≈10-block memory). Must be a finite fraction in (0, 1]; anything else is refused when the configuration loads. |
 | `DEGENBOT_PUMP_QUIESCE_LATE_BUDGET` | `pump.quiesce_late_budget` | `u64` | `120` | `core` | Adaptive-mode runtime backstop: more than this many benign late-admit events in a sliding hour holds the window at quiesce_ceil_ms until the ledger drains. |
+## `boot`
+
+| Env var | TOML key | Type | Default | Owner | Description |
+| --- | --- | --- | --- | --- | --- |
+| `DEGENBOT_MAX_BOOT_GAP` | `boot.max_boot_gap` | `u64` | `8` | `core` | Widest resume span, in blocks, a boot accepts as a warm start: the measured warm-start span (two blocks) at four-times headroom. A resume whose span W - S exceeds it is REFUSED at the seed/backfill seam before any block range is fetched, and the refusal names the span, S, W, and the family whose clock chose S. 0 is the loudest stance (only a zero span warms); a cold start (no committed seed) states no span and is never checked. |
+| `DEGENBOT_BOOT_GAP_OVERRIDE` | `boot.gap_override` | `BootGapOverride(Off|Flag|Env)` | `off` | `core` | The operator's explicit declaration that a resume span beyond boot.max_boot_gap is recovery work, never silence: `off` (the default) keeps the bound, `flag` records the `--boot-gap-override` command-line argument (the loader's CLI layer outranks every other layer), and `env` records this environment variable. Either declaration accepts the span and classifies it as DECLARED recovery in the boot record, naming the argument that declared it. |
 ## `trace`
 
 | Env var | TOML key | Type | Default | Owner | Description |

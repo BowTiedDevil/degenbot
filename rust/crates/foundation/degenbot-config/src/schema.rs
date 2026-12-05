@@ -513,6 +513,20 @@ crate::config_schema! {
             doc = "Adaptive-mode runtime backstop: more than this many benign late-admit events in a sliding hour holds the window at quiesce_ceil_ms until the ledger drains.";
     }
 
+    // The boot-gap contract: the small-gap promise a warm start makes, as
+    // typed data. A boot that resumes from a continuous pool updater's freshest
+    // committed state closes only the blocks the tip advanced; a resume whose
+    // span W - S is NOT small is recovery work wearing a warm start's face, and
+    // the seed/backfill seam refuses it before any block range is fetched. The
+    // bound is declared here; the operator's override is an explicit
+    // declaration (the command line or the environment), never silence.
+    boot BootConfig {
+        max_boot_gap [u64] = 8, env = "DEGENBOT_MAX_BOOT_GAP", def = "8",
+            doc = "Widest resume span, in blocks, a boot accepts as a warm start: the measured warm-start span (two blocks) at four-times headroom. A resume whose span W - S exceeds it is REFUSED at the seed/backfill seam before any block range is fetched, and the refusal names the span, S, W, and the family whose clock chose S. 0 is the loudest stance (only a zero span warms); a cold start (no committed seed) states no span and is never checked.";
+        gap_override [enum BootGapOverride Off Flag Env] = BootGapOverride::Off, env = "DEGENBOT_BOOT_GAP_OVERRIDE", def = "off",
+            doc = "The operator's explicit declaration that a resume span beyond boot.max_boot_gap is recovery work, never silence: `off` (the default) keeps the bound, `flag` records the `--boot-gap-override` command-line argument (the loader's CLI layer outranks every other layer), and `env` records this environment variable. Either declaration accepts the span and classifies it as DECLARED recovery in the boot record, naming the argument that declared it.";
+    }
+
     trace TraceConfig {
         hotpath [bool] = false, env = "DEGENBOT_HOTPATH", def = "false",
             doc = "Construct the hotpath profiling guard (default OFF; build must enable the profiling feature too).";

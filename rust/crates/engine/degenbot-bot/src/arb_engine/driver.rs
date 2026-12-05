@@ -58,6 +58,7 @@ use std::time::Duration;
 
 use degenbot_core::{diag, op_error, op_info, op_warn};
 use degenbot_eventhub::{HeadSender, Hub};
+use degenbot_pool_updater::boot_gap::{BootClocks, BootGapPolicy, BootGapRefusal, OverrideSource};
 use degenbot_substrate::session_registry::PoolIdentity;
 use degenbot_substrate::state_lock::{LockSite, StateLock};
 use degenbot_substrate::BotState;
@@ -258,6 +259,11 @@ pub enum DriverError {
     Phase(PhaseError),
     /// The `S+1..W` resume backfill failed; the gap is unapplied.
     Backfill(BackfillGap),
+    /// The `S..W` span the seed implies is beyond the declared boot-gap bound:
+    /// no block range was fetched and no live loop was started. The refusal
+    /// names the span, `S`, `W`, the family whose clock chose `S`, and the
+    /// inflation path.
+    BootGap(BootGapRefusal),
 }
 
 impl std::fmt::Display for DriverError {
@@ -265,6 +271,7 @@ impl std::fmt::Display for DriverError {
         match self {
             Self::Phase(e) => write!(f, "{e}"),
             Self::Backfill(gap) => write!(f, "{gap}"),
+            Self::BootGap(refusal) => write!(f, "{refusal}"),
         }
     }
 }
@@ -562,6 +569,11 @@ pub struct EngineDriver {
     /// lands, then write-once. Every end reader asks this instead of folding the
     /// pose with the pump's own facts ([`Self::session_end`]).
     session_end: Arc<SessionEndSlot>,
+    /// The policy this boot states for the span its seed implies, derived once
+    /// at assembly from the typed config (`boot.max_boot_gap` and
+    /// `boot.gap_override`). One enum, so the load-unarmed and loud-recovery
+    /// policies are one match arm away.
+    boot_gap: BootGapPolicy,
     /// The pump's independent liveness observation — the ONE input the loop's
     /// landing fold consumes. `run` installs the live pump's channel and the
     /// landing takes it, so no stall fact is read after the session ends.
@@ -600,6 +612,29 @@ fn install_session_path_owner(bot: &Bot, stages: &EngineStages) {
     }
 }
 
+/// The boot-gap policy the typed config declares: `boot.max_boot_gap` is the
+/// span a resume accepts as a warm start, and `boot.gap_override` is the
+/// operator's explicit recovery declaration — spelled on the command line
+/// (`--boot-gap-override` -> `flag`) or in the environment (`env`) — which
+/// accepts a wider span and records the argument that did.
+///
+/// One derivation: the configuration loader is the only reader of those keys,
+/// so a boot's policy cannot drift from what the operator declared.
+#[must_use]
+pub(crate) fn boot_gap_policy(cfg: &degenbot_config::BotConfig) -> BootGapPolicy {
+    match cfg.boot.gap_override {
+        degenbot_config::schema::BootGapOverride::Off => BootGapPolicy::Declared {
+            max_gap: cfg.boot.max_boot_gap,
+        },
+        degenbot_config::schema::BootGapOverride::Flag => BootGapPolicy::RecoveryOverride {
+            declared_by: OverrideSource::Flag,
+        },
+        degenbot_config::schema::BootGapOverride::Env => BootGapPolicy::RecoveryOverride {
+            declared_by: OverrideSource::Env,
+        },
+    }
+}
+
 /// The driver's `PhaseError` for one refused move.
 fn phase_error(
     method: &'static str,
@@ -624,7 +659,7 @@ impl EngineDriver {
             cfg,
             bot.active_delta(),
         ));
-        Self::from_stages(bot, stages)
+        Self::from_stages_cfg(bot, stages, cfg)
     }
 
     /// Adapter adoption: the caller already built the stage seam (the `PyO3`
@@ -640,6 +675,17 @@ impl EngineDriver {
     /// violated, not a recoverable construction failure.
     #[must_use]
     pub fn from_stages(bot: Arc<Bot>, stages: Arc<EngineStages>) -> Self {
+        Self::from_stages_cfg(bot, stages, degenbot_config::holder::config())
+    }
+
+    /// Adapter adoption over a caller's own typed config: the boot-gap policy
+    /// is derived from THAT config rather than the installed holder, so an
+    /// embedding host's declaration is the one its boot judges spans against.
+    fn from_stages_cfg(
+        bot: Arc<Bot>,
+        stages: Arc<EngineStages>,
+        cfg: &degenbot_config::BotConfig,
+    ) -> Self {
         let channels = EngineChannelHandles::new();
         let hub = Arc::new(Hub::new());
         #[expect(
@@ -650,7 +696,7 @@ impl EngineDriver {
             hub.claim_head_source()
                 .expect("a fresh private hub's head source is unclaimed"),
         );
-        Self::assemble(bot, stages, hub, channels, head_source)
+        Self::assemble(bot, stages, cfg, hub, channels, head_source)
     }
 
     /// Adapter adoption against a host-minted hub.
@@ -672,7 +718,14 @@ impl EngineDriver {
         head_source: Option<HeadSender>,
     ) -> Self {
         let (hub, channels) = attached.into_parts();
-        Self::assemble(bot, stages, hub, channels, head_source)
+        Self::assemble(
+            bot,
+            stages,
+            degenbot_config::holder::config(),
+            hub,
+            channels,
+            head_source,
+        )
     }
 
     /// Compose a driver over an already-bound hub, its session-event ends, and
@@ -680,6 +733,7 @@ impl EngineDriver {
     fn assemble(
         bot: Arc<Bot>,
         stages: Arc<EngineStages>,
+        cfg: &degenbot_config::BotConfig,
         hub: Arc<Hub>,
         channels: EngineChannelHandles,
         head_source: Option<HeadSender>,
@@ -722,6 +776,7 @@ impl EngineDriver {
             )),
             hub,
             head_source,
+            boot_gap: boot_gap_policy(cfg),
             close: tokio::sync::Mutex::new(None),
             session_end: Arc::new(SessionEndSlot::new()),
             stall_observation: Arc::new(Mutex::new(None)),
@@ -734,6 +789,17 @@ impl EngineDriver {
             #[cfg(test)]
             backfill_fault: AtomicBool::new(false),
         }
+    }
+
+    /// State the boot-gap policy this driver's resume judges its `S..W` span
+    /// against, explicitly. Assembly already derives it from the typed config
+    /// ([`boot_gap_policy`]); this is the seam for a caller that holds a policy
+    /// the config cannot express — the load-unarmed arm, and a test stating the
+    /// exact policy it asserts against.
+    #[must_use]
+    pub fn with_boot_gap(mut self, policy: BootGapPolicy) -> Self {
+        self.boot_gap = policy;
+        self
     }
 
     /// The hub's claimed head publisher, when this driver's pump owns the
@@ -1047,7 +1113,10 @@ impl EngineDriver {
             }
         }
 
-        let gap = self.backfill_gap(first_block);
+        // A refused boot gap lands on the move guard's own abandonment edge — the
+        // same `Resuming -> Abandoned` a failed backfill lands, because nothing was
+        // applied and no live loop starts.
+        let gap = self.backfill_gap(first_block)?;
 
         // the backfill is SYNCHRONOUS with respect to `run` so the consumer's
         // registration draining the per-pool backfill buffer cannot race it.
@@ -1152,15 +1221,43 @@ impl EngineDriver {
 
     /// The `S+1..W` range a resume must close, when the snapshot seed is behind
     /// the WS link block.
-    fn backfill_gap(&self, link_block: u64) -> Option<BackfillGap> {
-        let seed = self.snapshot_seed_block()?;
-        if seed == 0 || link_block == 0 || seed >= link_block {
-            return None;
+    ///
+    /// The seed/backfill seam: both numbers the boot-gap contract is stated in
+    /// are in hand here, so the policy is judged BEFORE any block range is
+    /// fetched. A span beyond the declared bound is the recovery path wearing a
+    /// warm start's face, and it refuses loudly instead of spending the span.
+    fn backfill_gap(&self, link_block: u64) -> Result<Option<BackfillGap>, DriverError> {
+        let seed = self.snapshot_seed_block().filter(|seed| *seed != 0);
+        let clocks = BootClocks::folded(seed);
+        let reading = match self.boot_gap.admit(&clocks, link_block) {
+            Ok(reading) => reading,
+            Err(refusal) => {
+                op_error!(
+                    domain = pump,
+                    link_block,
+                    error = %refusal,
+                    "EngineDriver: boot gap refused — no block range fetched, live loop NOT started"
+                );
+                return Err(DriverError::BootGap(refusal));
+            }
+        };
+        if !reading.is_warm() {
+            op_warn!(
+                domain = pump,
+                gap = %reading,
+                "EngineDriver: the resume span is not a warm start"
+            );
         }
-        Some(BackfillGap {
+        let Some(seed) = seed else {
+            return Ok(None);
+        };
+        if link_block == 0 || seed >= link_block {
+            return Ok(None);
+        }
+        Ok(Some(BackfillGap {
             from: seed + 1,
             to: link_block,
-        })
+        }))
     }
 
     /// Tear the session down: asynchronous, total from every pose, idempotent,
@@ -1671,6 +1768,165 @@ mod tests {
         assert!(
             end.is_none(),
             "the host-minted stream closes with its driver"
+        );
+    }
+
+    /// A boot-gap declaration loaded through the same layered loader a boot
+    /// uses: `cli` is the layer the `--boot-gap-override` argument lands on,
+    /// `env` is the environment seam (never the process environment), and the
+    /// schema supplies every key neither layer names.
+    fn boot_gap_config(cli: &[(&str, &str)], env: &[(&str, &str)]) -> degenbot_config::BotConfig {
+        let mut loader = degenbot_config::BotConfigLoader::new().with_env(Box::new(
+            degenbot_config::MapEnv::new(
+                env.iter()
+                    .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+                    .collect(),
+            ),
+        ));
+        for (key, value) in cli {
+            loader = loader.with_cli(*key, *value);
+        }
+        loader
+            .load()
+            .expect("the boot-gap keys are declared schema keys")
+            .config
+    }
+
+    /// The schema-default declaration: the small-gap bound, no override.
+    fn declared_small_gap() -> BootGapPolicy {
+        boot_gap_policy(&boot_gap_config(&[], &[]))
+    }
+
+    /// The 27_781-block span the RVGIA4 measurement recorded: recovery work no
+    /// declared small-gap bound covers.
+    fn rvgia4_span() -> BootClocks {
+        BootClocks::folded(Some(26_537_712))
+    }
+
+    #[test]
+    fn the_measured_two_block_boot_gap_backfills_and_warms() {
+        let driver = driver_for_test().with_boot_gap(declared_small_gap());
+        driver.set_snapshot_seed_block(Some(26_565_498));
+        let gap = driver
+            .backfill_gap(26_565_500)
+            .expect("a two-block tip advance is the measured warm start")
+            .expect("the tip advanced, so the resume closes the gap");
+        assert_eq!(gap.from, 26_565_499);
+        assert_eq!(gap.to, 26_565_500);
+    }
+
+    #[test]
+    fn a_boot_gap_beyond_the_bound_refuses_before_fetching() {
+        let driver = driver_for_test().with_boot_gap(declared_small_gap());
+        driver.set_snapshot_seed_block(Some(26_537_712));
+        let Err(DriverError::BootGap(refusal)) = driver.backfill_gap(26_565_493) else {
+            unreachable!("a 27_781-block resume span is not a warm start")
+        };
+        assert_eq!(refusal.reading.span, 27_781);
+        let text = refusal.to_string();
+        for named in [
+            "27781",
+            "S=26537712",
+            "W=26565493",
+            "boot gap contract",
+            degenbot_pool_updater::boot_gap::BOOT_GAP_OVERRIDE_FLAG,
+        ] {
+            assert!(text.contains(named), "{named} missing from {text}");
+        }
+    }
+
+    #[test]
+    fn an_env_declared_override_loads_the_wide_span_as_recovery() {
+        let declared = boot_gap_config(
+            &[],
+            &[(
+                degenbot_pool_updater::boot_gap::BOOT_GAP_OVERRIDE_ENV,
+                "env",
+            )],
+        );
+        let driver = driver_for_test().with_boot_gap(boot_gap_policy(&declared));
+        driver.set_snapshot_seed_block(Some(26_537_712));
+        let gap = driver
+            .backfill_gap(26_565_493)
+            .expect("the operator declared the recovery")
+            .expect("the declared span is still closed");
+        assert_eq!(gap.from, 26_537_713);
+        assert_eq!(gap.to, 26_565_493);
+    }
+
+    #[test]
+    fn the_declared_bound_is_the_typed_key() {
+        assert_eq!(
+            boot_gap_policy(&degenbot_config::BotConfig::default()),
+            BootGapPolicy::Declared {
+                max_gap: degenbot_pool_updater::boot_gap::DEFAULT_MAX_BOOT_GAP,
+            },
+            "the schema default is the declared small-gap bound"
+        );
+        let wide = boot_gap_policy(&boot_gap_config(&[("boot.max_boot_gap", "27781")], &[]));
+        let reading = wide
+            .admit(&rvgia4_span(), 26_565_493)
+            .expect("a bound the operator widened covers the span it names");
+        assert_eq!(reading.span, 27_781);
+        assert!(reading.is_warm());
+        assert!(
+            boot_gap_policy(&boot_gap_config(&[], &[]))
+                .admit(&rvgia4_span(), 26_565_493)
+                .is_err(),
+            "the declared default still refuses that span"
+        );
+    }
+
+    #[test]
+    fn each_override_spelling_records_the_argument_that_declared_it() {
+        let flag = boot_gap_policy(&boot_gap_config(&[("boot.gap_override", "flag")], &[]));
+        assert_eq!(
+            flag,
+            BootGapPolicy::RecoveryOverride {
+                declared_by: OverrideSource::Flag,
+            },
+            "the command-line spelling maps onto the typed value"
+        );
+        let env = boot_gap_policy(&boot_gap_config(
+            &[],
+            &[(
+                degenbot_pool_updater::boot_gap::BOOT_GAP_OVERRIDE_ENV,
+                "env",
+            )],
+        ));
+        assert_eq!(
+            env,
+            BootGapPolicy::RecoveryOverride {
+                declared_by: OverrideSource::Env,
+            }
+        );
+        for (policy, argument) in [
+            (
+                flag,
+                degenbot_pool_updater::boot_gap::BOOT_GAP_OVERRIDE_FLAG,
+            ),
+            (env, degenbot_pool_updater::boot_gap::BOOT_GAP_OVERRIDE_ENV),
+        ] {
+            let reading = policy
+                .admit(&rvgia4_span(), 26_565_493)
+                .expect("a declared recovery accepts the span");
+            let text = reading.to_string();
+            assert!(
+                text.contains("DECLARED recovery") && text.contains(argument),
+                "{argument} missing from {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cold_start_resume_states_no_gap() {
+        let driver = driver_for_test().with_boot_gap(declared_small_gap());
+        assert_eq!(driver.snapshot_seed_block(), None);
+        assert_eq!(
+            driver
+                .backfill_gap(26_565_500)
+                .expect("no seed, no promise"),
+            None
         );
     }
 

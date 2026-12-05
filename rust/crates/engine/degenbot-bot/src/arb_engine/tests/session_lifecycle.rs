@@ -15,6 +15,7 @@ use futures_util::StreamExt;
 
 use crate::arb_engine::crawl::controller::CrawlConfig;
 use crate::arb_engine::crawl::policy::CrawlPathPolicy;
+use crate::arb_engine::driver::boot_gap_policy;
 use crate::arb_engine::driver::{ConnectFault, SessionSeed};
 use crate::arb_engine::pump_session::PumpDecline;
 use crate::arb_engine::session_events::{ClaimRefusal, SessionEvent};
@@ -32,10 +33,35 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     degenbot_core::runtime::get_runtime()
 }
 
+/// The typed config a boot declares its boot-gap policy in, loaded through the
+/// same layered loader a boot uses: the CLI layer the `--boot-gap-override`
+/// argument lands on over the schema-default bound.
+fn boot_gap_config(declared: &[(&str, &str)]) -> degenbot_config::BotConfig {
+    let mut loader = degenbot_config::BotConfigLoader::new().without_env();
+    for (key, value) in declared {
+        loader = loader.with_cli(*key, *value);
+    }
+    loader
+        .load()
+        .expect("the boot-gap keys are declared schema keys")
+        .config
+}
+
+/// The default declaration: the schema's small-gap bound, read through the
+/// loader at assembly.
 fn driver() -> Arc<EngineDriver> {
     let bot = Arc::new(Bot::new(1));
     let stages = Arc::new(EngineStages::with_core(bot.state_arc(), bot.active_delta()));
     Arc::new(EngineDriver::from_stages(bot, stages))
+}
+
+/// A driver whose boot declares the wide span it seeds: the recovery path is
+/// explicit, so the boot-gap contract admits it instead of refusing.
+fn recovery_driver() -> Arc<EngineDriver> {
+    let bot = Arc::new(Bot::new(1));
+    let stages = Arc::new(EngineStages::with_core(bot.state_arc(), bot.active_delta()));
+    let declared = boot_gap_config(&[("boot.gap_override", "flag")]);
+    Arc::new(EngineDriver::from_stages(bot, stages).with_boot_gap(boot_gap_policy(&declared)))
 }
 
 /// Seed the session in `Subscribed` over a local pump and a scripted stream —
@@ -486,8 +512,30 @@ fn a_shutdown_return_lands_ended() {
 // ── backfill and cancellation: Detached versus terminal Abandoned ──────────
 
 #[test]
-fn a_failed_backfill_lands_abandoned_and_reports_the_unapplied_gap_as_data() {
+fn a_boot_gap_beyond_the_declared_bound_refuses_the_resume_before_any_fetch() {
     let driver = driver();
+    let (_stream, claim) = driver.claim_consumer().expect("the hand-off").split();
+    // S = 85 < W = 100 is a 15-block span: the recovery path, not a warm start.
+    driver.set_snapshot_seed_block(Some(85));
+    seed_connected(&driver, parked_stream());
+
+    let err = runtime().block_on(driver.run(claim)).unwrap_err();
+    let DriverError::BootGap(refusal) = err else {
+        panic!("a span beyond the declared bound must refuse loudly, got {err:?}")
+    };
+    assert_eq!(refusal.reading.span, 15, "the refusal states the span");
+    assert_eq!(
+        driver.current_phase(),
+        PumpPhase::Abandoned,
+        "nothing was applied, so the resume lands the abandon edge"
+    );
+    assert!(!driver.current_phase().live_loop_armed());
+    runtime().block_on(driver.close());
+}
+
+#[test]
+fn a_failed_backfill_lands_abandoned_and_reports_the_unapplied_gap_as_data() {
+    let driver = recovery_driver();
     let (_stream, claim) = driver.claim_consumer().expect("the hand-off").split();
     // S = 85 < W = 100: a real gap, and the injected failure makes it unclosed.
     driver.set_snapshot_seed_block(Some(85));
@@ -499,7 +547,7 @@ fn a_failed_backfill_lands_abandoned_and_reports_the_unapplied_gap_as_data() {
         DriverError::Backfill(gap) => {
             assert_eq!((gap.from, gap.to), (86, 100), "the unapplied range is data");
         }
-        other @ DriverError::Phase(_) => {
+        other @ (DriverError::Phase(_) | DriverError::BootGap(_)) => {
             panic!("a failed backfill must be the typed gap, got {other:?}")
         }
     }

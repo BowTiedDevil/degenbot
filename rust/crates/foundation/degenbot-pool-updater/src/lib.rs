@@ -27,12 +27,18 @@
 //! live in `degenbot-python` (a later task).
 
 pub mod backfill;
+pub mod boot_gap;
 pub mod fetch;
 pub mod run;
 pub mod spec;
 pub mod verify;
 
 pub use backfill::{run_pool_sync, PoolSyncError, PoolSyncReport, PoolSyncSpec, POOL_SYNC_FAMILY};
+pub use boot_gap::{
+    BootClocks, BootGapDisposition, BootGapInflation, BootGapPolicy, BootGapReading,
+    BootGapRefusal, FamilyClock, OverrideSource, BOOT_GAP_OVERRIDE_ENV, BOOT_GAP_OVERRIDE_FLAG,
+    DEFAULT_MAX_BOOT_GAP,
+};
 pub use fetch::{
     decode_pool_created_log, decode_v3_liquidity_log, decode_v3_liquidity_log_with_pool,
     decode_v4_liquidity_log, decode_v4_liquidity_log_with_identity,

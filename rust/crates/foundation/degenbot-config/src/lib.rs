@@ -97,8 +97,9 @@ pub use resolvers::{
     XDG_CONFIG_HOME_ENV, XDG_STATE_HOME_ENV,
 };
 pub use schema::{
-    AnchorSweep, FleetConfig, FleetProfile, LogLevel, QuiesceMode, StrategyMevblockerBackrunConfig,
-    StrategySettlementConfig, StrategyTxpoolBackrunConfig, VerifyTicks,
+    AnchorSweep, BootGapOverride, FleetConfig, FleetProfile, LogLevel, QuiesceMode,
+    StrategyMevblockerBackrunConfig, StrategySettlementConfig, StrategyTxpoolBackrunConfig,
+    VerifyTicks,
 };
 pub use schema::{
     BaseKind, BotConfig, ConfigValue, KeyDecl, NodeTransport, ValueKind, READABLE_KEYS, SCHEMA,
