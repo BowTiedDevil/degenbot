@@ -17,11 +17,12 @@
 //! common terminal height — the height every selected exchange advances to — and
 //! each scope's own first height, so a mixed-height run still lands on one end.
 //!
-//! A pool cursor is origin-first and hash-free. `ColdBoot` claims no position and
-//! begins at block 1 at the driver layer; `Forward` resumes at the stored marker
-//! plus one. There is no terminal hash, no continuous observation, and no
-//! hash-adoption protocol anywhere in this capability: an `exchanges` row has a
-//! numeric marker and an origin, and that pair is the whole claim.
+//! A pool cursor is origin-first. `ColdBoot` claims no position and begins at block 1
+//! at the driver layer; a stored `Forward` — the pre-unification vocabulary — resumes
+//! at the stored marker plus one, and every write this capability lands states
+//! `Continuous`, the origin a run that advanced under the unified engine holds. The
+//! row's anchor hash belongs to the follow phase alone: a journal-free chunk clears it
+//! because it proves no branch, and a followed block states its own.
 //!
 //! The relational apply is a parameter of the commit, never a method of its own,
 //! so the driver's delta semantics reach the database only through a chunk that
@@ -135,15 +136,20 @@ mod tests;
 const EXCHANGE_ROW_READ: &str =
     "SELECT chain_id, last_update_block, cursor_origin FROM exchanges WHERE id = ?1";
 
+/// The journal-free arm: the marker a catch-up chunk reached, the origin a run that
+/// has advanced under the unified engine states (ADR-111 D7: `Forward` adopts, so the
+/// write states the adoption the run crossed), and no anchor — a journal-free chunk
+/// proves no branch, so an anchor an earlier writer left beside an older marker is
+/// cleared rather than carried onto a height it does not name.
 const EXCHANGE_CURSOR_WRITE: &str = "\
-UPDATE exchanges SET last_update_block = :height, cursor_origin = 'forward' \
+UPDATE exchanges SET last_update_block = :height, last_update_block_hash = NULL, \
+    cursor_origin = 'continuous' \
 WHERE id = :exchange AND chain_id = :expected_chain \
   AND last_update_block IS :expected_height \
   AND cursor_origin IS :expected_origin";
 
-/// The journal-free arm's forward write above is untouched on purpose: a shared pool
-/// chunk's statements are the committed goldens'. A FOLLOW chunk states its anchor
-/// instead, so the two writes are two statements rather than one branching one.
+/// The follow arm: the same origin, and the followed block's own anchor hash beside it,
+/// because a followed block is a proven branch position (ADR-111 D2/D5).
 const EXCHANGE_ANCHOR_WRITE: &str = "\
 UPDATE exchanges SET last_update_block = :height, last_update_block_hash = :hash, \
     cursor_origin = 'continuous' \
@@ -154,9 +160,10 @@ WHERE id = :exchange AND chain_id = :expected_chain \
 /// One exchange's authoritative resume state: its marker, its completeness
 /// claim, and the chain both belong to.
 ///
-/// The pair is the whole cursor. A pool row has no terminal hash, so nothing here
-/// can assert a branch: `ColdBoot` names no position, and `Forward` names the
-/// exact height the row last reached.
+/// This cursor is the marker and the origin; the row's anchor hash belongs to the
+/// follow phase's own recovery, which is the only reader that needs a branch.
+/// `ColdBoot` names no position, and a stored `Forward` names the exact height the row
+/// last reached — a claim the run adopts at startup and restates as `Continuous`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolCursor {
     exchange_id: i64,
@@ -505,10 +512,9 @@ impl<'db> PoolChunkWriter<'db> {
     /// [`SyncError::ScopeShape`] when the evidence does not name each held scope
     /// exactly once — its starts, and its follow evidence when it carries any — and
     /// [`SyncError::Refused`] carrying the typed
-    /// [`ChunkRefusal`]: an `Unknown` origin refuses toward a reset, a
-    /// `Continuous` origin reports a mode mismatch, a malformed marker/origin
-    /// pair names the origin that contradicts it, a whole chunk at or below the
-    /// stored marker is [`ChunkRefusal::AlreadyAdvanced`], a partial overlap is
+    /// [`ChunkRefusal`]: an `Unknown` origin refuses toward a reset, a malformed
+    /// marker/origin pair names the origin that contradicts it, a whole chunk at or
+    /// below the stored marker is [`ChunkRefusal::AlreadyAdvanced`], a partial overlap is
     /// [`ChunkRefusal::NotForward`], a height gap is [`ChunkRefusal::Gap`], and a
     /// scope whose first block sits above the common terminal is
     /// [`ChunkRefusal::TerminalBelowFirst`].
@@ -1148,9 +1154,10 @@ impl PoolChunkTx<'_, '_> {
     /// validate every scope's expected exchange row, preflight every scope's
     /// registry identity/epoch and mirror **without writing**, run the driver's
     /// relational apply, reconcile every fence again, write every exchange's
-    /// marker/`forward` origin through its own expected-marker
-    /// compare-and-swap, then write every registry mirror (cursor, origin,
-    /// lifecycle, heartbeat) as the last statements before the commit.
+    /// marker/`continuous` origin (and, for a followed block, its anchor hash)
+    /// through its own expected-marker compare-and-swap, then write every registry
+    /// mirror (cursor, origin, lifecycle, heartbeat) as the last statements before the
+    /// commit.
     ///
     /// The registry writes come last on purpose: a closure that moves a mirror or
     /// a run identity during the apply would otherwise be overwritten by a status
@@ -1217,10 +1224,9 @@ impl PoolChunkTx<'_, '_> {
                 .map(|index| &evidence.follows()[*index])
                 .collect()
         });
-        let origin = match &follows {
-            Some(_) => CursorOrigin::Continuous,
-            None => CursorOrigin::Forward,
-        };
+        // One run, one origin: a chunk that advanced under the unified engine has crossed
+        // the adoption, whether or not it also states a followed block's anchor.
+        let origin = CursorOrigin::Continuous;
         let mut conn = writer.db.lock();
         let transaction =
             tx::write(&mut conn).map_err(|error| ChunkCommitError::Sync(SyncError::from(error)))?;

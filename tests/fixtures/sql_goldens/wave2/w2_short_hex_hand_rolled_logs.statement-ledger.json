@@ -84,7 +84,7 @@
     {
       "arg_count": 0,
       "rows_changed": 1,
-      "sql": "UPDATE exchanges SET last_update_block = :height, cursor_origin = ? WHERE id = :exchange AND chain_id = :expected_chain AND last_update_block IS :expected_height AND cursor_origin IS :expected_origin"
+      "sql": "UPDATE exchanges SET last_update_block = :height, last_update_block_hash = NULL, cursor_origin = ? WHERE id = :exchange AND chain_id = :expected_chain AND last_update_block IS :expected_height AND cursor_origin IS :expected_origin"
     },
     {
       "arg_count": 1,

@@ -46,8 +46,11 @@ impl SurvivingAnchor {
 /// Why an exchange's retained evidence cannot restore a common ancestor.
 #[derive(Debug, Error)]
 pub enum PoolRecoveryRefusal {
-    /// The exchange holds no hash-bearing continuous anchor: a hash-less marker can
-    /// prove nothing about lineage, so this state belongs to the reset door.
+    /// The exchange holds no hash-bearing continuous anchor. Nothing here can prove
+    /// lineage from a numeric marker alone, so the rewind refuses before any write; the
+    /// stop reason such an origin records is decided by
+    /// [`Self::stop_reason`], because a `Forward` claim is adopted at startup and never
+    /// by a reset.
     #[error("the exchange holds no continuous anchor (origin {origin:?})")]
     NoAnchor {
         /// The origin the exchange row holds.
@@ -95,14 +98,21 @@ pub enum PoolRecoveryRefusal {
 
 impl PoolRecoveryRefusal {
     /// The stop reason the run records for this refusal: a state no evidence can
-    /// restore belongs to the reset door, and an ordinary database failure is the
-    /// violated invariant it is.
+    /// restore belongs to the reset door, an ordinary database failure is the violated
+    /// invariant it is, and a `Forward` claim that reaches a rewind is a startup
+    /// classification the run skipped — that origin is adopted, never reset (ADR-111
+    /// D7), so the reset door stays reserved for the origins no check can adopt.
     #[must_use]
     pub const fn stop_reason(&self) -> StopReason {
         match self {
             Self::Decode(_) | Self::Db(_) => StopReason::InternalFailure,
-            Self::NoAnchor { .. }
-            | Self::AboveCursor { .. }
+            Self::NoAnchor { origin } => match origin {
+                CursorOrigin::Forward => StopReason::InternalFailure,
+                CursorOrigin::ColdBoot | CursorOrigin::Continuous | CursorOrigin::Unknown => {
+                    StopReason::ResetRequired
+                }
+            },
+            Self::AboveCursor { .. }
             | Self::WrongChain { .. }
             | Self::BelowWatermark { .. }
             | Self::NoCheckpoint { .. } => StopReason::ResetRequired,

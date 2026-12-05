@@ -29,8 +29,9 @@
 //! | `(NULL, NULL)` — a legacy unwritten row | stamps `cold_boot` |
 //! | `(NULL, cold_boot)` — a bootstrap start | accepted unchanged |
 //! | `(marker, forward)` — exact forward progress | accepted unchanged |
-//! | `(marker, NULL)`, `(NULL, forward)`, `(marker, cold_boot)` | [`DbError::CursorResetRequired`] |
-//! | `continuous`, `unknown`, any other origin | [`DbError::CursorResetRequired`] |
+//! | `(marker, continuous)` — the resume state every unified run writes | accepted unchanged |
+//! | `(marker, NULL)`, `(NULL, forward)`, `(NULL, continuous)`, `(marker, cold_boot)` | [`DbError::CursorResetRequired`] |
+//! | `unknown`, any other origin | [`DbError::CursorResetRequired`] |
 //!
 //! The refusal is the point. A stamped marker with no completeness claim, or a
 //! claim that contradicts its marker, is ambiguous progress: repairing it in
@@ -521,7 +522,8 @@ fn activation(marker: Option<i64>, origin: Option<&str>) -> Result<Activation, R
     let parsed =
         CursorOrigin::parse(stored).map_err(|_| ResetRequired::of(marker, Some(stored)))?;
     match (parsed, marker) {
-        (CursorOrigin::ColdBoot, None) | (CursorOrigin::Forward, Some(_)) => Ok(Activation::Keep),
+        (CursorOrigin::ColdBoot, None)
+        | (CursorOrigin::Forward | CursorOrigin::Continuous, Some(_)) => Ok(Activation::Keep),
         _ => Err(ResetRequired::of(marker, Some(stored))),
     }
 }
@@ -882,6 +884,22 @@ mod tests {
     }
 
     #[test]
+    fn activation_keeps_the_continuous_resume_state_a_unified_run_writes() {
+        let db = write_db();
+        let row = db.upsert_exchange(1, "uniswap_v3", FACTORY, None).unwrap();
+        store_cursor(&db, row.id, Some(19_000_000), Some("continuous"));
+
+        db.set_exchange_active(row.id, true).unwrap();
+
+        assert!(active(&db, row.id));
+        assert_eq!(
+            stored_cursor(&db, row.id),
+            (Some(19_000_000), Some("continuous".to_string())),
+            "the origin the run's own chunk wrote is a claim activation can resume",
+        );
+    }
+
+    #[test]
     fn activation_makes_a_never_written_row_resumable() {
         let db = write_db();
         let row = db.upsert_exchange(1, "uniswap_v3", FACTORY, None).unwrap();
@@ -962,12 +980,15 @@ mod tests {
             activation(Some(1_000), Some("forward")),
             Ok(Activation::Keep),
         );
+        assert_eq!(
+            activation(Some(1_000), Some("continuous")),
+            Ok(Activation::Keep),
+        );
         for (marker, origin) in [
             (Some(1_000), None),
             (None, Some("forward")),
             (Some(1_000), Some("cold_boot")),
             (None, Some("continuous")),
-            (Some(1_000), Some("continuous")),
             (None, Some("unknown")),
             (Some(1_000), Some("unknown")),
             (Some(1_000), Some("forwardish")),

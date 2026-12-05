@@ -104,15 +104,17 @@ handle, which owns the ONE connection the run's reads and chunk commits use):
    its `--to-block`, and the default is the observed finalized watermark), and
    the driver resolves it once against the latest/finalized pair it observes,
    capping it at that watermark.
-2. **Classify every active exchange's cursor before any chain read**: a
-   `Forward` cursor resumes at its stored marker plus one, a `ColdBoot` cursor
-   begins at block 1, and a claim the driver cannot continue (unknown origin, a
-   marker without its origin) is refused without touching the chain.
+2. **Classify every active exchange's cursor before any chain read**: a stored
+   `Forward` cursor is adopted and resumes at its stored marker plus one, a
+   `ColdBoot` cursor begins at block 1, and a claim the driver cannot continue
+   (unknown origin, a marker without its origin) is refused without touching the
+   chain. The run's first baseline states `continuous` beside the anchor it mints.
 3. **Bind the endpoint to the chain once**: an endpoint serving another chain is
    refused before any chain-local evidence is fetched.
 4. **Process in chunks**: each chunk commits one transaction carrying the pool
    upserts, the liquidity applies, every selected exchange's marker and
-   `forward` cursor origin, every run-registry mirror, and every held fence.
+   `continuous` cursor origin (plus a followed block's anchor hash), every
+   run-registry mirror, and every held fence.
    The shared verification gates run before that transaction opens.
 5. **Skip covered exchanges**: exchanges already at or beyond a bounded
    policy's named block are excluded before any fence is taken, so a restart of
@@ -348,7 +350,7 @@ row mirrors from `degenbot.db`; the updater writes through Rust-owned seams:
 
 | Table | Fields Updated | Notes |
 |-------|----------------|-------|
-| `exchanges` | `last_update_block`, `cursor_origin` | Every chunk commits the marker and the `forward` origin together |
+| `exchanges` | `last_update_block`, `last_update_block_hash`, `cursor_origin` | Every chunk commits the marker and the `continuous` origin together: a journal-free chunk clears the anchor hash (it proves no branch), and a followed block states its own |
 | `erc20_tokens` | New rows created | For token0/token1/currency0/currency1 |
 | `pools` | New rows created | V2/V3 pool metadata from factory events |
 | `uniswap_v4_pools` | New rows created | V4 pool metadata from manager events |

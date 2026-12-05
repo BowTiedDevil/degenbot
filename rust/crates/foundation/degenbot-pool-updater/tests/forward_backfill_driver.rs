@@ -992,7 +992,7 @@ fn an_apply_failure_rolls_back_every_exchange_and_registry_mirror() {
     );
     assert_eq!(
         fixture.cursor_row(exchange),
-        (Some(5), Some("forward".to_string())),
+        (Some(5), Some("continuous".to_string())),
         "the refused chunk rolled its cursor back to the committed end"
     );
     let record = fixture.record(exchange).unwrap();

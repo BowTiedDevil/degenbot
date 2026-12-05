@@ -510,7 +510,7 @@ def test_an_empty_event_batch_still_advances_the_request_range(
         )
     )
 
-    assert _cursor(seeded_db, exchange.id) == (199, "forward")
+    assert _cursor(seeded_db, exchange.id) == (199, "continuous")
     with sqlite_connection(seeded_db) as connection:
         assert connection.execute("SELECT COUNT(*) FROM pools").fetchone()[0] == 0
 
@@ -527,7 +527,7 @@ def test_an_empty_chunk_advances_the_exchange_cursor(seeded_db: pathlib.Path) ->
         terminal_block=600,
     )
 
-    assert _cursor(seeded_db, exchange.id) == (600, "forward")
+    assert _cursor(seeded_db, exchange.id) == (600, "continuous")
     with sqlite_connection(seeded_db) as connection:
         assert connection.execute("SELECT COUNT(*) FROM pools").fetchone()[0] == 0
     lifecycle, stop_reason, disposition, last_error = _run_state(seeded_db, exchange.id)
@@ -579,7 +579,7 @@ def test_a_refused_apply_leaves_neither_rows_nor_cursor(seeded_db: pathlib.Path)
     with pytest.raises(ValueError, match="UNIQUE constraint failed"):
         _apply_v2_chunk(seeded_db, exchange.id, first_block=11, terminal_block=20)
 
-    assert _cursor(seeded_db, exchange.id) == (10, "forward")
+    assert _cursor(seeded_db, exchange.id) == (10, "continuous")
     with sqlite_connection(seeded_db) as connection:
         assert connection.execute("SELECT COUNT(*) FROM pools").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM erc20_tokens").fetchone()[0] == 2
@@ -610,7 +610,7 @@ def test_an_overlapping_chunk_is_refused_without_a_dangling_run(
             terminal_block=20,
         )
 
-    assert _cursor(seeded_db, exchange.id) == (10, "forward")
+    assert _cursor(seeded_db, exchange.id) == (10, "continuous")
     lifecycle, stop_reason, disposition, last_error = _run_state(seeded_db, exchange.id)
     assert (lifecycle, stop_reason, disposition) == (
         "failed",
@@ -628,7 +628,7 @@ def test_rows_and_range_end_land_together(seeded_db: pathlib.Path) -> None:
 
     _apply_v2_chunk(seeded_db, exchange.id, first_block=1, terminal_block=10)
 
-    assert _cursor(seeded_db, exchange.id) == (10, "forward")
+    assert _cursor(seeded_db, exchange.id) == (10, "continuous")
     with sqlite_connection(seeded_db) as connection:
         assert connection.execute("SELECT address FROM pools").fetchone()[0] == V2_POOL_ADDRESS
     assert _run_state(seeded_db, exchange.id) == (
@@ -808,7 +808,7 @@ def test_activation_makes_a_never_written_row_resumable(tmp_path: pathlib.Path) 
         first_block=1,
         terminal_block=10,
     )
-    assert _cursor(db_path, row.id) == (10, "forward")
+    assert _cursor(db_path, row.id) == (10, "continuous")
 
 
 def test_activation_refuses_an_ambiguous_legacy_cursor(tmp_path: pathlib.Path) -> None:

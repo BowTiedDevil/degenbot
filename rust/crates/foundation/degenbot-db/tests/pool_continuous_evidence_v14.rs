@@ -6,8 +6,10 @@
 //! the state that anchor's frames fold to, deletes what the abandoned branch created,
 //! and states the anchor's hash on its own row — with NO reset and no manual step.
 //! A firewall of the discipline is the typed refusal: an exchange holding only a
-//! hash-less marker can prove nothing about lineage, so that state belongs to the
-//! reset door.
+//! hash-less marker can prove nothing about lineage, so the rewind refuses before any
+//! write. The recovered origin is read before the refusal is classified: a stored
+//! `Forward` claim is the one a unified run adopts at startup (ADR-111 D7), so it never
+//! reaches for the reset door — only an origin no check can adopt does.
 
 #![expect(clippy::unwrap_used)]
 
@@ -15,8 +17,9 @@ use alloy::primitives::{Address, B256, U256};
 use degenbot_core::canonical_head::ChainAnchor;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{
-    apply_pool_recovery, plan_pool_recovery, reap_pool_evidence, write_pool_baseline,
-    FinalizedWatermark, PoolRecoveryRefusal, PoolSubject, StopReason, SurvivingAnchor,
+    apply_pool_recovery, plan_pool_recovery, reap_pool_evidence, write_pool_baseline, CursorOrigin,
+    DeclaredClear, FinalizedWatermark, PoolRecoveryRefusal, PoolSubject, ProjectionFamily,
+    StopReason, SurvivingAnchor,
 };
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
@@ -271,7 +274,7 @@ fn a_severed_tail_rewinds_to_the_surviving_anchor_without_a_reset() {
 }
 
 #[test]
-fn a_hashless_marker_cannot_rewind_and_refuses_toward_the_reset_door() {
+fn a_hashless_marker_cannot_rewind_and_a_rewind_never_resets_an_adoptable_origin() {
     let dir = TempDir::new().unwrap();
     let db = seeded(&dir);
     let conn = db.lock();
@@ -290,9 +293,30 @@ fn a_hashless_marker_cannot_rewind_and_refuses_toward_the_reset_door() {
     );
     assert_eq!(
         refusal.stop_reason(),
-        StopReason::ResetRequired,
-        "the reset door is the answer, not a guess"
+        StopReason::InternalFailure,
+        "a stored Forward claim is adopted at startup (ADR-111 D7), so a rewind \
+         that meets one is a skipped classification, never the reset door"
     );
+    assert_eq!(
+        refusal
+            .stop_reason()
+            .declared_clear(ProjectionFamily::PoolExchange {
+                chain_id: CHAIN,
+                exchange_id: EXCHANGE,
+            }),
+        DeclaredClear::ClearUpdater,
+        "a forward-origin record never declares the pool reset"
+    );
+    for unadoptable in [CursorOrigin::ColdBoot, CursorOrigin::Unknown] {
+        assert_eq!(
+            PoolRecoveryRefusal::NoAnchor {
+                origin: unadoptable
+            }
+            .stop_reason(),
+            StopReason::ResetRequired,
+            "the reset door is the answer for an origin no check can adopt"
+        );
+    }
     assert_eq!(
         anchor_row(&conn),
         (Some(99), None, Some("forward".to_string())),

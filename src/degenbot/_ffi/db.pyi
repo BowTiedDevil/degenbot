@@ -443,11 +443,12 @@ class ExchangeConfigWriter:
 
         Get-or-create the exchange `seed` names, activate it, and register its V4
         `pool_managers` row — ONE transaction over all three. Activation leaves the
-        stored cursor resumable — accepting a `cold_boot` start or exact `forward`
-        progress, stamping `cold_boot` on a row that never claimed anything — and
-        raises `ValueError` for ambiguous or inconsistent progress instead of
-        resetting it. A refused activation or an unregisterable manager row writes
-        NOTHING: no exchange row, no activation, no manager row.
+        stored cursor resumable — accepting a `cold_boot` start, exact `forward`
+        progress, or the `continuous` resume state a unified run writes, stamping
+        `cold_boot` on a row that never claimed anything — and raises `ValueError`
+        for ambiguous or inconsistent progress instead of resetting it. A refused
+        activation or an unregisterable manager row writes NOTHING: no exchange row,
+        no activation, no manager row.
 
         An already-active row writes nothing at all and reports
         `already_active=True`, the supplied manager row included: a re-stated

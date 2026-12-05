@@ -527,7 +527,7 @@ impl SyncFlow<'_> {
             report.outcome = exhausted_outcome(target, requested, false);
             return Ok(report);
         }
-        self.mint_baseline(writer, target)?;
+        self.adopt_baseline(writer, target)?;
         match policy {
             StoppingPolicy::Update(_) => Ok(report),
             StoppingPolicy::Sync => {
@@ -705,13 +705,22 @@ impl SyncFlow<'_> {
         !self.cancel.load(Ordering::Acquire)
     }
 
-    /// Mint every held exchange's first hash-bearing baseline: the checkpoint its
-    /// rewind would restore, and the anchor hash its cursor states from here on
-    /// (ADR-111 D7, Q12).
+    /// Adopt every held exchange's stored claim and mint the hash-bearing baseline it
+    /// resumes from: the checkpoint a rewind restores, the anchor hash the row states
+    /// from here on, and the `Continuous` origin the adoption makes true (ADR-111 D7,
+    /// Q5/Q12).
     ///
-    /// A scope that already holds an anchor — or that has no committed height to
-    /// anchor — is left alone.
-    fn mint_baseline(
+    /// A scope whose stored origin is already `Continuous` beside an anchor hash has
+    /// nothing to adopt and is left alone, and a scope set with no committed height — or
+    /// with scopes at different heights — states nothing this run may anchor.
+    ///
+    /// A stored `Forward` claim adopts here, and its marker is the whole claim: a
+    /// journal-free chunk states no anchor, so a hash a previous writer left beside an
+    /// older marker names no height this row states. The baseline is minted at the
+    /// marker from the canonical header the chain serves at it, which is the check the
+    /// adoption requires; a marker no header answers refuses through the run's chain
+    /// class before anything is written.
+    fn adopt_baseline(
         &self,
         writer: &mut PoolChunkWriter,
         target: JournalFreeTarget,
@@ -727,14 +736,24 @@ impl SyncFlow<'_> {
         if heights.iter().any(|other| *other != Some(height)) {
             return Ok(());
         }
-        for projection in held_projections(writer) {
-            if writer.anchor_hash(&projection)?.is_some() {
+        let claims: Vec<(ProjectionId, CursorOrigin)> = writer
+            .scopes()
+            .iter()
+            .map(|scope| (scope.projection().clone(), scope.cursor().origin()))
+            .collect();
+        let mut adopting = false;
+        for (projection, origin) in claims {
+            if origin == CursorOrigin::Continuous && writer.anchor_hash(&projection)?.is_some() {
                 continue;
             }
-            let anchor = self.baseline_anchor(height, target, writer.chain_id())?;
-            writer.baseline(anchor, self.now_ms())?;
+            adopting = true;
+            break;
+        }
+        if !adopting {
             return Ok(());
         }
+        let anchor = self.baseline_anchor(height, target, writer.chain_id())?;
+        writer.baseline(anchor, self.now_ms())?;
         Ok(())
     }
 

@@ -242,16 +242,16 @@ fn mixed_initial_heights_commit_to_one_common_end() {
 
     assert_eq!(
         exchange_row(&conn, 1),
-        (chain_column(), Some(5_010), Some("forward".to_string())),
+        (chain_column(), Some(5_010), Some("continuous".to_string())),
         "a cold-boot exchange joins the run at the common end"
     );
     assert_eq!(
         exchange_row(&conn, 2),
-        (chain_column(), Some(5_010), Some("forward".to_string()))
+        (chain_column(), Some(5_010), Some("continuous".to_string()))
     );
     for scope in committed.scopes() {
         assert_eq!(scope.cursor().height(), Some(5_010));
-        assert_eq!(scope.cursor().origin(), CursorOrigin::Forward);
+        assert_eq!(scope.cursor().origin(), CursorOrigin::Continuous);
     }
     assert_eq!(
         committed.cursor(&exchange(&db, 1)).unwrap().height(),
@@ -265,7 +265,7 @@ fn mixed_initial_heights_commit_to_one_common_end() {
     for mirrored in [&first, &second] {
         assert_eq!(mirrored.cursor, Some(5_010));
         assert_eq!(mirrored.cursor_hash, None, "a pool cursor has no hash");
-        assert_eq!(mirrored.cursor_origin, Some(CursorOrigin::Forward));
+        assert_eq!(mirrored.cursor_origin, Some(CursorOrigin::Continuous));
         assert_eq!(mirrored.lifecycle, Lifecycle::CatchingUp);
         assert_eq!(mirrored.heartbeat_at_ms, Some(1_500));
         assert_eq!(
@@ -302,12 +302,49 @@ fn a_cold_boot_exchange_starts_at_block_one_and_commits_forward() {
 
     assert_eq!(
         exchange_row(&conn, 1),
-        (chain_column(), Some(10), Some("forward".to_string()))
+        (chain_column(), Some(10), Some("continuous".to_string()))
     );
     let mirrored = record(&registry, &conn, &db, &exchange(&db, 1));
     assert_eq!(mirrored.cursor, Some(10));
-    assert_eq!(mirrored.cursor_origin, Some(CursorOrigin::Forward));
+    assert_eq!(mirrored.cursor_origin, Some(CursorOrigin::Continuous));
     assert_eq!(mirrored.cursor_hash, None);
+}
+
+#[test]
+fn a_journal_free_chunk_states_continuous_and_clears_the_anchor_it_cannot_prove() {
+    let dir = TempDir::new().unwrap();
+    let (db, handle, conn) = fresh(dir.path());
+    forward(&conn, 1, 900);
+    conn.execute(
+        "UPDATE exchanges SET last_update_block_hash = ?1 WHERE id = 1",
+        params!["0x2222222222222222222222222222222222222222222222222222222222222222"],
+    )
+    .unwrap();
+    let registry = registry(&db);
+    let mut writer = acquire(&handle, &registry, &db, &[exchange(&db, 1)], 1_000);
+
+    writer
+        .chunk(PoolChunkEvidence::new(950).starting(exchange(&db, 1), 901))
+        .unwrap()
+        .commit(|_apply| Ok(()), 1_100)
+        .unwrap();
+
+    let stored: (Option<i64>, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT last_update_block, last_update_block_hash, cursor_origin FROM exchanges \
+             WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        stored,
+        (Some(950), None, Some("continuous".to_string())),
+        "a journal-free chunk states the adoption it crossed and no anchor it cannot prove"
+    );
+    let mirrored = record(&registry, &conn, &db, &exchange(&db, 1));
+    assert_eq!(mirrored.cursor_origin, Some(CursorOrigin::Continuous));
+    assert_eq!(mirrored.cursor, Some(950));
 }
 
 #[test]
@@ -739,7 +776,7 @@ fn a_multi_scope_stop_finishes_every_record_and_releases_every_fence() {
         assert_eq!(stopped.disposition, TerminalDisposition::Clean);
         assert_eq!(stopped.stopped_at_ms, Some(3_000));
         assert_eq!(stopped.cursor, Some(110));
-        assert_eq!(stopped.cursor_origin, Some(CursorOrigin::Forward));
+        assert_eq!(stopped.cursor_origin, Some(CursorOrigin::Continuous));
     }
     assert_eq!(records[0].run_id, records[1].run_id);
     assert_eq!(
@@ -1179,7 +1216,7 @@ fn a_second_chunk_resumes_every_scope_from_the_committed_marker() {
     for scope in [1, 2] {
         let mirrored = record(&registry, &conn, &db, &exchange(&db, scope));
         assert_eq!(mirrored.cursor, Some(70));
-        assert_eq!(mirrored.cursor_origin, Some(CursorOrigin::Forward));
+        assert_eq!(mirrored.cursor_origin, Some(CursorOrigin::Continuous));
     }
 }
 
@@ -1499,7 +1536,7 @@ fn one_scope_chunk_commits_its_rows_and_cursor_together() {
 
     assert_eq!(
         exchange_row(&conn, ONE_SCOPE),
-        (chain_column(), Some(900), Some("forward".to_string())),
+        (chain_column(), Some(900), Some("continuous".to_string())),
         "the rows and the range end land in one chunk"
     );
     assert!(!token_rows(&conn).is_empty(), "the apply's rows committed");
@@ -1535,7 +1572,7 @@ fn an_empty_chunk_advances_the_cursor_alone() {
 
     assert_eq!(
         exchange_row(&conn, ONE_SCOPE),
-        (chain_column(), Some(900), Some("forward".to_string()))
+        (chain_column(), Some(900), Some("continuous".to_string()))
     );
     assert_eq!(token_rows(&conn), "", "an empty chunk writes no rows");
 }
@@ -1664,7 +1701,7 @@ fn a_second_forward_chunk_runs_after_a_clean_one() {
 
     assert_eq!(
         exchange_row(&conn, ONE_SCOPE),
-        (chain_column(), Some(20), Some("forward".to_string()))
+        (chain_column(), Some(20), Some("continuous".to_string()))
     );
     assert_eq!(
         second.records()[0].stop_reason,
@@ -1800,7 +1837,7 @@ fn a_stop_that_finds_a_successor_reports_it_and_leaves_the_chunk_committed() {
     }
     assert_eq!(
         exchange_row(&conn, ONE_SCOPE),
-        (chain_column(), Some(900), Some("forward".to_string())),
+        (chain_column(), Some(900), Some("continuous".to_string())),
         "the chunk committed before the terminal write was attempted"
     );
     assert!(!token_rows(&conn).is_empty(), "the apply's rows committed");

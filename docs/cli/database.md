@@ -660,7 +660,9 @@ silent retry loop.
 
 Chunk evidence is validated forward from the exchange's own claim before any
 write. A fresh exchange that has processed nothing claims no position and starts
-at block 1; a row whose `cursor_origin` is `unknown` — an ambiguous or
+at block 1; a stored `forward` marker — the pre-unification vocabulary — is
+adopted at the stored marker plus one, and the run states `continuous` from then
+on (ADR-111 D7); a row whose `cursor_origin` is `unknown` — an ambiguous or
 pre-cutover row — is refused with `an administrative reset is required` rather
 than guessed at. Ranges must continue at the stored marker plus one, so a
 replayed or overlapping range is refused as `does not advance past the stored
@@ -736,8 +738,9 @@ claim the next chunk is validated against:
 | `(NULL, NULL)` — a row that never claimed anything | stamps `cold_boot` beside the flag |
 | `(NULL, cold_boot)` — a bootstrap start | accepted unchanged |
 | `(marker, forward)` — exact forward progress | accepted unchanged |
-| `(marker, NULL)`, `(NULL, forward)`, `(marker, cold_boot)` | `ValueError`: an administrative reset is required |
-| `continuous`, `unknown`, any other origin | `ValueError`: an administrative reset is required |
+| `(marker, continuous)` — the resume state a unified run writes | accepted unchanged |
+| `(marker, NULL)`, `(NULL, forward)`, `(NULL, continuous)`, `(marker, cold_boot)` | `ValueError`: an administrative reset is required |
+| `unknown`, any other origin | `ValueError`: an administrative reset is required |
 
 An absent `cursor_origin` is the schema's spelling of `unknown` — the chunk
 validation reads it that way — so a marker without an origin is ambiguous

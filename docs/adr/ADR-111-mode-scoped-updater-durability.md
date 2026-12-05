@@ -617,6 +617,26 @@ Origin is read before anchor validation and before any target comparison, so a r
 is never inferred from a numeric cursor alone, and the canonical check that decides adoption runs in
 exactly one place — the run's startup classification.
 
+**The pool family's arm of that rule (2026-12-05, task `WTYNK6`).** The `RVGIA4` measurement found
+both halves of the pool clause answering wrongly on one field: a unified run's own catch-up chunk
+persisted `forward` on the marker it advanced, and the next run then classified that marker as an
+unadoptable state and declared `pool reset` (map drop plus full re-backfill) as its only clear. A
+pool exchange's claim is its numeric marker, so:
+
+- **A run's own cursor write states `continuous`.** Every pool chunk — journal-free or follow —
+  writes the origin a run that has advanced under the unified engine holds, whatever its stored
+  origin was at acquisition. A journal-free chunk proves no branch, so it states no anchor: the
+  row's `last_update_block_hash` is cleared rather than carried onto a height it does not name. The
+  run's first baseline states the anchor the chain serves at its marker.
+- **A stored `Forward` marker adopts at its own height.** The marker is the whole numeric claim, so
+  adoption mints the baseline from the canonical header at the marker and restates `continuous`,
+  whether or not a previous writer left an anchor hash beside an older height. A marker no header
+  answers refuses through the run's chain class before anything is written.
+- **Only an origin no check can adopt reaches the reset door.** `Unknown` (and a `cold_boot` row
+  claiming a position) still stops with `ResetRequired` and declares the family's reset;
+  `forward` is a kept historical rendering that a live write never produces, so a record carrying it
+  never declares `pool reset`.
+
 Cutover-found defect, fixed under this decision: the observation adapter stamped
 `continuous_observed_at_ms` from the wall clock rather than from the run's injected instant, so two
 recordings of the same chain facts differed by the milliseconds between them and no Aave corpus could

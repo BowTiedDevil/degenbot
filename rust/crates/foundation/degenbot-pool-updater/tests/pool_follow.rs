@@ -16,7 +16,11 @@ use std::sync::{Arc, Mutex};
 
 use alloy::primitives::{keccak256, Address, B256};
 use degenbot_db::fixture::FixtureDb;
-use degenbot_db::sync::{CursorOrigin, Lifecycle, StopReason, StoppingPolicy, TerminalDisposition};
+use degenbot_db::sync::{
+    CursorOrigin, DeclaredClear, Lifecycle, Mode, PoolChunkEvidence, PoolChunkWriter, ProjectionId,
+    ProjectionWriterGuard, RunOutcome, RunRegistry, RunStart, StopReason, StoppingPolicy,
+    TerminalDisposition,
+};
 use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{
     run_pool_sync, ChunkProgress, PoolSyncReport, PoolSyncSpec, ProgressSink,
@@ -280,6 +284,146 @@ fn follow(
         &PoolUpdaterDb::borrow_fixture(&fixture.db),
         spec(cassette, cancel, progress),
     )
+}
+
+/// The `RunStart` one supervisor restart states.
+fn run_start(target: &str) -> RunStart {
+    RunStart {
+        mode: Mode::Continuous,
+        target_spec: Some(target.to_string()),
+        family: Some(degenbot_pool_updater::POOL_SYNC_FAMILY.to_string()),
+        pending_action_resolved: false,
+        now_ms: forward::RUN_NOW_MS,
+    }
+}
+
+#[test]
+fn a_restart_adopts_the_stored_marker_and_never_declares_the_pool_reset() {
+    let dir = TempDir::new().unwrap();
+    let fixture = fixture(&dir, "restart.db");
+    let projection = ProjectionId::pool_exchange(&fixture.path, CHAIN, fixture.exchange_id)
+        .expect("the scope's identity");
+    {
+        // The restored image's marker, and an anchor a pre-adoption writer stated at a
+        // height the marker does not name.
+        let conn = rusqlite::Connection::open(&fixture.path).unwrap();
+        conn.execute(
+            "UPDATE exchanges SET last_update_block_hash = ?1 WHERE id = ?2",
+            rusqlite::params![rendered(hash_at(0, WATERMARK - 5)), fixture.exchange_id],
+        )
+        .expect("the restored image states an anchor");
+    }
+
+    // ── the supervision's first run: one catch-up chunk, then the run stops ──
+    let handle = PoolUpdaterDb::borrow_fixture(&fixture.db);
+    let registry = RunRegistry::new(&fixture.path).expect("the registry opens beside the database");
+    let guard = ProjectionWriterGuard::acquire(&fixture.path, std::slice::from_ref(&projection))
+        .expect("the scope is free");
+    let mut writer = PoolChunkWriter::acquire(
+        &handle,
+        &registry,
+        guard,
+        &run_start(&WATERMARK.to_string()),
+    )
+    .expect("the restored marker is adopted at acquisition");
+    writer
+        .chunk(PoolChunkEvidence::new(WATERMARK + 1).starting(projection.clone(), WATERMARK + 1))
+        .expect("the chunk continues the stored marker")
+        .commit(|_apply| Ok(()), forward::RUN_NOW_MS)
+        .expect("the catch-up chunk commits");
+    writer
+        .stop(
+            RunOutcome {
+                reason: StopReason::AnchorUnavailable,
+                last_error: None,
+            },
+            forward::RUN_NOW_MS,
+        )
+        .expect("the run records its own stop");
+
+    assert_eq!(
+        anchor(&fixture),
+        (
+            Some(i64::try_from(WATERMARK + 1).unwrap()),
+            None,
+            Some(CursorOrigin::Continuous.as_str().to_string())
+        ),
+        "a unified run's own chunk states the origin it crossed, and no unproven anchor"
+    );
+
+    // ── the supervised restart ──
+    let report = follow(&fixture, scripted(WATERMARK, HEAD, None), 2)
+        .expect("the restart adopts the stored claim instead of refusing it");
+
+    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(report.committed_through, Some(HEAD));
+    assert_eq!(
+        anchor(&fixture),
+        (
+            Some(i64::try_from(HEAD).unwrap()),
+            Some(rendered(hash_at(0, HEAD))),
+            Some(CursorOrigin::Continuous.as_str().to_string())
+        ),
+        "the restart states the followed branch's own anchor"
+    );
+    let record = record(&fixture);
+    assert_ne!(
+        record.stop_reason,
+        Some(StopReason::ResetRequired),
+        "an adopted marker never demands a reset"
+    );
+    assert_eq!(
+        record
+            .declared_clear()
+            .expect("the record declares its clear"),
+        DeclaredClear::ClearUpdater,
+        "the pool reset is the clear for an unknown origin, never for a stored marker"
+    );
+    assert_eq!(record.disposition, TerminalDisposition::Clean);
+}
+
+#[test]
+fn a_stored_forward_marker_beside_a_stale_anchor_adopts_at_its_marker() {
+    let dir = TempDir::new().unwrap();
+    let fixture = fixture(&dir, "adopt.db");
+    {
+        // The state a pre-adoption catch-up chunk left on the live image: the marker a
+        // journal-free chunk advanced, and an anchor an earlier baseline stated below it.
+        let conn = rusqlite::Connection::open(&fixture.path).unwrap();
+        conn.execute(
+            "UPDATE exchanges SET last_update_block_hash = ?1 WHERE id = ?2",
+            rusqlite::params![rendered(hash_at(0, WATERMARK - 5)), fixture.exchange_id],
+        )
+        .expect("the stored claim carries a stale anchor");
+    }
+
+    let report = follow(&fixture, scripted(WATERMARK, HEAD, None), 3)
+        .expect("the stored marker adopts through the canonical check at its own height");
+
+    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(report.committed_through, Some(HEAD));
+    assert_eq!(
+        anchor(&fixture),
+        (
+            Some(i64::try_from(HEAD).unwrap()),
+            Some(rendered(hash_at(0, HEAD))),
+            Some(CursorOrigin::Continuous.as_str().to_string())
+        ),
+        "the adoption restates the marker's canonical anchor and the followed branch's own"
+    );
+    let record = record(&fixture);
+    assert_ne!(
+        record.stop_reason,
+        Some(StopReason::ResetRequired),
+        "a stored marker is adopted, never reset"
+    );
+    assert_eq!(
+        record
+            .declared_clear()
+            .expect("the record declares its clear"),
+        DeclaredClear::ClearUpdater,
+        "the pool reset is the clear for an unadoptable origin, never for a stored marker"
+    );
 }
 
 #[test]
