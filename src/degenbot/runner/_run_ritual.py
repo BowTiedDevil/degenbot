@@ -35,7 +35,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from degenbot.logging import logger as bot_logger
-from degenbot.runner._consume import consume_result_batches
 from degenbot.runner._session_watch import SessionEndVerdict
 from degenbot.runner.build_paths import (
     BuildPathsOptions,
@@ -186,9 +185,8 @@ class RunRitual:
         assert actors is not None, "the run ritual drives a started session"
         consumer = session.consumer
         assert consumer is not None, "the consumer is built before the engine arms"
-        adapter = actors.consumer or consume_result_batches
         consumer_task = asyncio.create_task(
-            adapter(session.block_loop(), consumer),
+            actors.consumer(session.block_loop(), consumer),
             name="result-consumer",
         )
         # The task goes straight to the watch: task membership has one home.
@@ -217,7 +215,7 @@ class RunRitual:
         registration_context = self._build_registration_surface()
         task = actors.scheduler(
             self._run_registration_background(
-                path_builder=actors.path_builder or build_paths,
+                path_builder=actors.path_builder,
                 registration_context=registration_context,
                 retry_policy=session.cfg.verification_retry_policy,
             )

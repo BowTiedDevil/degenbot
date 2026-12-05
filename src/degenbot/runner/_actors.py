@@ -1,8 +1,9 @@
 """The cockpit session's collaborator builders — config or injected.
 
-One :class:`~degenbot.runner.session.Actors` record per session, assembled from
-the frozen :class:`~degenbot.runner.session.InjectedActors` DI value: a seam
-carries the injected value when one is set, else the production default below.
+One :class:`~degenbot.runner.session.ResolvedSessionActors` record per session,
+assembled by its one conversion from the frozen
+:class:`~degenbot.runner.session.InjectedActors` inputs: a seam carries the
+injected value when one is set, else the production default below.
 The builders here are construction mechanics only — they read the typed config
 and the actor handles, answer a value, and keep no state; the state they feed
 lives on the session.

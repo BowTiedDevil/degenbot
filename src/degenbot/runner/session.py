@@ -218,12 +218,14 @@ def _pick(injected: Any, production: Any) -> Any:
 
 @dataclass(frozen=True)
 class InjectedActors:
-    """The frozen DI value a session resolves its actors from (``None`` = from cfg).
+    """The session's optional construction inputs (``None`` = resolved from cfg).
 
-    This is the only injection surface: a seam left ``None`` is built from the
-    typed config, a seam set is adopted verbatim. :meth:`Actors.resolve` turns
-    it into the one :class:`Actors` record the session carries, so there is no
-    parallel set of injected fields anywhere.
+    This is the ONLY record whose seams may be ``None``: a seam left unset is
+    built from the typed config, a seam set is adopted verbatim. Its one
+    conversion is :meth:`ResolvedSessionActors.build`, which answers the one
+    :class:`ResolvedSessionActors` record the session carries; the two records
+    are deliberately distinct (optional inputs, required runtime shape) and
+    nothing else holds either of them.
     """
 
     bot: Bot | None = None
@@ -270,26 +272,53 @@ class InjectedActors:
 
 
 @dataclass(frozen=True)
-class Gate:
-    """The activation gate's resolvers — resolved before any actor exists.
+class SessionConstructionGate:
+    """The activation gate's resolved resolvers — settled before any actor exists.
 
     The boot resolves the gate FIRST, because building the actor record builds
     the engine and the engine's construction IS facet registration. Holding the
     resolvers apart from the record lets the gate refuse a fleet that no engine
     has registered yet.
+
+    This is the gate's stage of the session's one construction, not a
+    collaborator record: :meth:`from_injected` is the one home of the
+    readiness/endpoint resolution, and :meth:`ResolvedSessionActors.build`
+    adopts THIS instance's resolvers as the record's own, so the gate the boot
+    walks and the record it later builds can never read different resolvers.
     """
 
     readiness: Callable[[], StrategyReadinessView]
     settlement_endpoints: Callable[[], list[str]]
 
+    @classmethod
+    def from_injected(cls, injected: InjectedActors) -> SessionConstructionGate:
+        """Resolve the gate's two factories from the construction inputs.
+
+        Args:
+            injected: The session's construction inputs.
+
+        Returns:
+            The resolved activation gate.
+
+        """
+        return cls(
+            readiness=_pick(injected.readiness, validate_strategy_readiness),
+            settlement_endpoints=_pick(
+                injected.settlement_endpoints, settlement_broadcast_endpoints
+            ),
+        )
+
 
 @dataclass(frozen=True)
-class Actors:
+class ResolvedSessionActors:
     """A session's resolved collaborators — production or injected, one shape.
 
-    ``bot`` becomes ``None`` once the post-registration trim releases the
-    Python-companion actor (the Rust engine keeps its own ``Bot`` ref); every
-    other seam is fixed for the session's life.
+    THE one collaborator record a session carries: :meth:`build` is its only
+    conversion from :class:`InjectedActors`, and no seam is re-resolved
+    downstream. Every field is total except two genuine optionals: ``bot``
+    becomes ``None`` once the post-registration trim releases the
+    Python-companion actor (the Rust engine keeps its own ``Bot`` ref), and
+    ``stop_engine`` is ``None`` when ``shutdown()`` closes the real engine.
     """
 
     bot: Bot | None
@@ -305,74 +334,60 @@ class Actors:
     stop_engine: Callable[[], None] | None
 
     @classmethod
-    def gate(cls, injected: InjectedActors) -> Gate:
-        """Resolve the activation gate's factory pair — no actor, no engine.
-
-        The same resolution :meth:`from_injected` carries, so the gate the boot
-        walks and the record it later builds can never read different resolvers.
-
-        Args:
-            injected: The session's DI value.
-
-        Returns:
-            The readiness and settlement-endpoint factories.
-
-        """
-        return Gate(
-            readiness=_pick(injected.readiness, validate_strategy_readiness),
-            settlement_endpoints=_pick(
-                injected.settlement_endpoints, settlement_broadcast_endpoints
-            ),
-        )
-
-    @classmethod
-    async def resolve(cls, cfg: ArbitrageConfig, injected: InjectedActors) -> Actors:
+    def build(
+        cls,
+        cfg: ArbitrageConfig,
+        injected: InjectedActors,
+        gate: SessionConstructionGate,
+    ) -> Self | Awaitable[Self]:
         """Resolve a session's collaborators: injected values win, production fills.
 
-        The actor trio is built from the config when not injected (the one
-        asynchronous step); every other seam resolves through
-        :meth:`from_injected`.
+        The ONE conversion from the optional construction inputs to the runtime
+        record. The live trio (``bot`` / ``async_w3`` / ``engine_registry``) is
+        built from ``cfg`` where the inputs leave it unset — opening the provider
+        is the construction's one asynchronous step, so an injected provider
+        makes the whole answer synchronous — and every other seam is adopted
+        verbatim or answered by its production default. The gate's two resolvers
+        are carried as the record's own, never re-derived.
 
         Args:
-            cfg: The session's typed config.
-            injected: The DI value naming the seams to adopt verbatim.
+            cfg: The session's typed config (the fallback for an unset seam).
+            injected: The session's construction inputs.
+            gate: The resolved activation gate this boot walked.
 
         Returns:
-            The resolved actor record.
+            The resolved collaborator record, or the awaitable answering it when
+            the provider must be built.
 
         """
-        trio = injected
-        if trio.bot is None or trio.async_w3 is None:
-            trio = replace(
-                trio,
-                bot=trio.bot if trio.bot is not None else build_bot(cfg),
-                async_w3=(
-                    trio.async_w3 if trio.async_w3 is not None else await build_async_w3(cfg)
-                ),
-            )
-        if trio.engine_registry is None:
-            assert trio.bot is not None, "resolve built the bot before the registry"
-            trio = replace(trio, engine_registry=EngineRegistry(bot=trio.bot))
-        return cls.from_injected(trio)
+        if injected.async_w3 is None:
+            return cls._build_with_provider(cfg, injected, gate)
+        return cls._assemble(cfg, injected, gate, async_w3=injected.async_w3)
 
     @classmethod
-    def from_injected(cls, injected: InjectedActors) -> Actors:
-        """Assemble the one actor record over an injected trio (no production I/O).
+    async def _build_with_provider(
+        cls,
+        cfg: ArbitrageConfig,
+        injected: InjectedActors,
+        gate: SessionConstructionGate,
+    ) -> Self:
+        return cls._assemble(cfg, injected, gate, async_w3=await build_async_w3(cfg))
 
-        Args:
-            injected: The DI value; its actor trio must be present.
-
-        Returns:
-            The resolved actor record.
-
-        """
-        bot = injected.bot
-        engine_registry = injected.engine_registry
-        async_w3 = injected.async_w3
-        assert bot is not None, "the bot is built (or injected) before the record"
-        assert engine_registry is not None, "the registry is built before the record"
-        assert async_w3 is not None, "the provider is built (or injected) before the record"
-        gate = cls.gate(injected)
+    @classmethod
+    def _assemble(
+        cls,
+        cfg: ArbitrageConfig,
+        injected: InjectedActors,
+        gate: SessionConstructionGate,
+        *,
+        async_w3: AsyncAlloyProvider,
+    ) -> Self:
+        bot = injected.bot if injected.bot is not None else build_bot(cfg)
+        engine_registry = (
+            injected.engine_registry
+            if injected.engine_registry is not None
+            else EngineRegistry(bot=bot)
+        )
         return cls(
             bot=bot,
             engine_registry=engine_registry,
@@ -386,6 +401,20 @@ class Actors:
             settlement_endpoints=gate.settlement_endpoints,
             stop_engine=injected.stop_engine,
         )
+
+    def release_python_bot(self) -> Self:
+        """Answer this record with its Python-companion bot ref released.
+
+        The trim's one transition, and the record's only field move: every other
+        seam is fixed for the session's life. The Rust engine keeps its own
+        ``Bot`` ref, so dropping the Python handle is what lets the pool/token
+        objects the trim released be collected.
+
+        Returns:
+            The record with ``bot`` released.
+
+        """
+        return replace(self, bot=None)
 
 
 @dataclass
@@ -416,13 +445,16 @@ class Session:
     """
 
     cfg: ArbitrageConfig
+    #: The construction inputs. :meth:`start` consumes them at its one
+    #: resolution, so a started session carries the resolved record as its only
+    #: holder of a collaborator.
     injected: InjectedActors = field(default_factory=InjectedActors)
     install_sigint: bool = True
     phase: SessionPhase = SessionPhase.NEW
     #: The resolved collaborators (``None`` until ``start()`` resolves them; a
     #: boot refused after that leaves them resolved on a still-``New`` session,
     #: which is what lets ``shutdown()`` stop a half-started engine).
-    actors: Actors | None = None
+    actors: ResolvedSessionActors | None = None
     #: The dispatch state (``None`` until ``start()``).
     dispatcher: Dispatcher | None = None
     #: The sim context; ``None`` for non-Alloy (test) providers, or unbuilt.
@@ -502,7 +534,7 @@ class Session:
         # facet, and no posture behind — the session reports exactly the nothing
         # it runs. An endpointless active settlement arm refuses here, before a
         # host, a session, or the process-global settlement lane exists.
-        gate = Actors.gate(self.injected)
+        gate = SessionConstructionGate.from_injected(self.injected)
         # The gate resolves ONCE and the session caches the value; the run ritual
         # consumes that data rather than re-reading the verdict, while the
         # refusal rule stays with the Rust config validation.
@@ -521,8 +553,9 @@ class Session:
             )
         )
 
-        # ── The actor trio (injected or from cfg) ──
-        actors = await Actors.resolve(cfg, self.injected)
+        # ── The one conversion: construction inputs -> the runtime record ──
+        built = ResolvedSessionActors.build(cfg, self.injected, gate)
+        actors = cast("ResolvedSessionActors", await built) if inspect.isawaitable(built) else built
         # The resolved record lands on the session once the gate admitted the
         # boot: a later refusal still reaches its engine, so shutdown() can stop
         # a subscribed pump.
@@ -562,6 +595,10 @@ class Session:
         self.relay_posture = relay_posture
         self._install_sigint_handler()
         self.phase = next_phase
+        # The inputs are consumed by the resolution they fed: from here the
+        # resolved record is the session's only holder of a collaborator, which
+        # is what makes the post-registration trim's bot release the real one.
+        self.injected = InjectedActors()
         return self
 
     async def run(self) -> SessionEndVerdict:
@@ -758,7 +795,7 @@ class Session:
 
     async def _probe_request(
         self,
-        actors: Actors,
+        actors: ResolvedSessionActors,
         path_id: int,
         *,
         optimal_input: int,
@@ -1082,11 +1119,13 @@ class Session:
         """Release the Python-companion bot ref (the post-registration trim).
 
         The Rust engine keeps its own ``Bot`` ref; dropping the Python handle
-        lets the pool/token objects the trim released be collected.
+        lets the pool/token objects the trim released be collected. The record
+        owns the transition (:meth:`ResolvedSessionActors.release_python_bot`),
+        so no caller re-assembles the record to move one field.
         """
         actors = self.actors
         assert actors is not None, "the trim runs on a started session"
-        self.actors = replace(actors, bot=None)
+        self.actors = actors.release_python_bot()
 
     # ── Test seam ───────────────────────────────────────────────────
     @classmethod
@@ -1094,7 +1133,7 @@ class Session:
         cls,
         cfg: ArbitrageConfig,
         *,
-        actors: Actors,
+        actors: ResolvedSessionActors,
         dispatcher: Dispatcher,
         sim_ctx: SimulateContext | None = None,
         settlement_active: bool = True,

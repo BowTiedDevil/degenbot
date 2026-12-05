@@ -15,8 +15,10 @@ module re-exports):
   its lifecycle FSM (:class:`SessionPhase`, and :class:`PhaseError` as the
   operator-facing refusal) and the test construction seam
   (:meth:`Session.for_test`).
-- :class:`InjectedActors` / :class:`Actors` — the frozen DI value and the
-  resolved collaborator record a session carries.
+- :class:`InjectedActors` / :class:`ResolvedSessionActors` — the optional
+  construction inputs and the one resolved collaborator record a session
+  carries (the gate they are converted through, :class:`SessionConstructionGate`,
+  is imported by its own module path).
 - :class:`ActivationGateRefused` — the activation gate's boot refusal.
 - :class:`ArbitrageConfig` — the unified frozen config (``build``).
 - The build family (``build_paths`` / ``ConstructionContext`` /
@@ -38,17 +40,23 @@ from degenbot.runner.build_paths import (
     build_paths,
 )
 from degenbot.runner.config import ArbitrageConfig
-from degenbot.runner.session import Actors, InjectedActors, PhaseError, Session, SessionPhase
+from degenbot.runner.session import (
+    InjectedActors,
+    PhaseError,
+    ResolvedSessionActors,
+    Session,
+    SessionPhase,
+)
 
 __all__ = [
     "ActivationGateRefused",
-    "Actors",
     "ArbitrageConfig",
     "BotRunner",
     "BuildPathsOptions",
     "ConstructionContext",
     "InjectedActors",
     "PhaseError",
+    "ResolvedSessionActors",
     "Session",
     "SessionPhase",
     "build_paths",

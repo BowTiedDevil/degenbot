@@ -4,8 +4,8 @@
 directly over injected collaborators; this module supplies the standard fake
 posture every cockpit test shares, so a test names only the facet it exercises
 instead of repeating a thirteen-seam actor list. The record it hands the seam
-is the production :class:`~degenbot.runner.session.Actors`, so a test exercises
-the same record shape a boot resolves.
+is the production :class:`~degenbot.runner.session.ResolvedSessionActors`, so a
+test exercises the same record shape a boot resolves.
 
 The doubles here are the FIXTURE (bot / engine registry / provider / dispatch
 state / consumer / builder / scheduler); the subject of a test stays its own
@@ -14,12 +14,18 @@ fake, passed as an override.
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from degenbot.runner._relay_posture import RelayPosture
 from degenbot.runner.config import ArbitrageConfig, RpcCascadeOverrides
-from degenbot.runner.session import Actors, InjectedActors, Session
+from degenbot.runner.session import (
+    InjectedActors,
+    ResolvedSessionActors,
+    Session,
+    SessionConstructionGate,
+)
 from tests.fakes.bot import FakeBot
 from tests.fakes.engine import FakeEngineRegistry
 from tests.fakes.runner_pipelines import StubPipeline, fake_session_consumer
@@ -159,17 +165,27 @@ def injected_test_actors(**overrides: Any) -> InjectedActors:
     return InjectedActors(**injected)
 
 
-def test_actors(**overrides: Any) -> Actors:
+def test_actors(cfg: ArbitrageConfig, **overrides: Any) -> ResolvedSessionActors:
     """Build the standard resolved actor record (a for_test session's collaborators).
 
+    The record comes through the production conversion, so a test exercises the
+    one shape a boot resolves; the injected trio makes that conversion
+    synchronous (opening the production provider is its only asynchronous step).
+
     Args:
+        cfg: The typed config the conversion falls back to for an unset seam.
         **overrides: The seams the test replaces (the subject fakes).
 
     Returns:
         The resolved actor record.
 
     """
-    return Actors.from_injected(injected_test_actors(**overrides))
+    injected = injected_test_actors(**overrides)
+    built = ResolvedSessionActors.build(
+        cfg, injected, SessionConstructionGate.from_injected(injected)
+    )
+    assert not inspect.isawaitable(built), "the injected trio makes the conversion synchronous"
+    return cast("ResolvedSessionActors", built)
 
 
 def session_for_test(
@@ -206,7 +222,7 @@ def session_for_test(
     resolved_dispatcher = dispatcher if dispatcher is not None else FakeDispatcher()
     return Session.for_test(
         resolved_cfg,
-        actors=test_actors(**actor_overrides),
+        actors=test_actors(resolved_cfg, **actor_overrides),
         dispatcher=resolved_dispatcher,
         sim_ctx=sim_ctx,
         settlement_active=settlement_active,
