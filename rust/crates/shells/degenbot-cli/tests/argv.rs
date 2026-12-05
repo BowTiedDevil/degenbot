@@ -308,6 +308,36 @@ fn pool_verify_round_trips() {
     );
 }
 
+/// The `aave verify` arm's clap face: the shipped market default, and the
+/// operator's own block when they name one (ADR-111 D13/Q31).
+#[test]
+fn aave_verify_round_trips() {
+    assert_eq!(
+        resolve(&["degenbot", "aave", "verify"]),
+        Command::Aave(AaveCommand::Verify {
+            chain_id: 1,
+            market_name: "Aave Ethereum Market".to_string(),
+            block_number: None,
+        })
+    );
+    assert_eq!(
+        resolve(&[
+            "degenbot",
+            "aave",
+            "verify",
+            "--block",
+            "21000000",
+            "--chain-id",
+            "1"
+        ]),
+        Command::Aave(AaveCommand::Verify {
+            chain_id: 1,
+            market_name: "Aave Ethereum Market".to_string(),
+            block_number: Some(21_000_000),
+        })
+    );
+}
+
 #[test]
 fn aave_arms_round_trip() {
     assert_eq!(

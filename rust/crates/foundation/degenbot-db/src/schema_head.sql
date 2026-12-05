@@ -407,3 +407,19 @@ CREATE TABLE IF NOT EXISTS updater_run_registry (
 	CHECK ((clear_ack_at_ms IS NULL) = (clear_ack_record_version IS NULL)),
 	CHECK (clear_ack_record_origin IS NULL OR clear_ack_record_origin IN ('run_owned', 'diagnostic'))
 );
+CREATE TABLE IF NOT EXISTS liquidity_verification_passes (
+	id INTEGER NOT NULL,
+	chain_id INTEGER NOT NULL,
+	kind VARCHAR(32) NOT NULL,
+	scope VARCHAR(128) NOT NULL,
+	block_number INTEGER NOT NULL,
+	verified_at_ms INTEGER NOT NULL,
+	outcome VARCHAR(16) NOT NULL,
+	divergence_count INTEGER NOT NULL,
+	report TEXT,
+	PRIMARY KEY (id),
+	CHECK (kind IN ('first_run_inherited', 'periodic_full')),
+	CHECK (outcome IN ('green', 'divergent')),
+	CHECK (divergence_count >= 0)
+);
+CREATE INDEX IF NOT EXISTS ix_liquidity_verification_passes_scope ON liquidity_verification_passes (chain_id, kind, id);

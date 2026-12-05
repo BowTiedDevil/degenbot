@@ -47,7 +47,10 @@ pub use fetch::{
 pub use run::{
     apply_chunk_relations, map_pool_creation, run_pool_update, ChunkInputs, ChunkProgress,
     ChunkWriteReport, MapError, NoProgress, PlannedLiquidityMap, PoolCreationToWrite,
-    PreVerifiedLiquidity, ProgressSink, RunError, RunTerminal, UpdateReport,
+    PreVerifiedLiquidity, ProgressSink, ResetDoor, RunError, RunTerminal, UpdateReport,
 };
 pub use spec::{load_active_exchange_specs, ExchangeSpec, RpcFeeCall};
-pub use verify::{verify_liquidity_map_on_chain, LiquidityDivergence};
+pub use verify::{
+    inherited_map_present, inherited_pass_due, verify_inherited_map, verify_liquidity_map_on_chain,
+    LiquidityDivergence, PoolMapDivergence,
+};

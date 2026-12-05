@@ -57,6 +57,7 @@ const HEAD_TABLES: &[&str] = &[
     "exchanges",
     "lfj_pools",
     "liquidity_positions",
+    "liquidity_verification_passes",
     "managed_pool_liquidity_positions",
     "managed_pools",
     "pancakeswap_v2_pools",

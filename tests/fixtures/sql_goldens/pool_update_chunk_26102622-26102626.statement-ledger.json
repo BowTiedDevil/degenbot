@@ -47,6 +47,31 @@
       "sql": "COMMIT"
     },
     {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "BEGIN DEFERRED"
+    },
+    {
+      "arg_count": 3,
+      "rows_changed": 0,
+      "sql": "SELECT chain_id, kind, scope, block_number, verified_at_ms, outcome, divergence_count, report FROM liquidity_verification_passes WHERE chain_id = ? AND kind = ? AND outcome = ? ORDER BY id DESC LIMIT ?"
+    },
+    {
+      "arg_count": 0,
+      "rows_changed": 0,
+      "sql": "ROLLBACK"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT address FROM pools WHERE chain = ? AND kind IN (?, ?, ?, ?)"
+    },
+    {
+      "arg_count": 1,
+      "rows_changed": 0,
+      "sql": "SELECT v4.pool_hash, pm.address FROM uniswap_v4_pools v4 JOIN managed_pools mp ON mp.id = v4.managed_pool_id JOIN pool_managers pm ON pm.id = mp.manager_id WHERE pm.chain = ?"
+    },
+    {
       "arg_count": 2,
       "rows_changed": 0,
       "sql": "SELECT id, address, chain, kind, token0_id, token1_id, exchange_id FROM pools WHERE address = ? AND chain = ?"

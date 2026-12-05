@@ -528,6 +528,20 @@ pub enum AaveSub {
         #[arg(long = "dry-run", action = ArgAction::SetTrue)]
         dry_run: bool,
     },
+    /// Verify a market's committed positions against on-chain truth (read-only).
+    Verify {
+        /// Market name to verify (default: Aave Ethereum Market).
+        #[arg(
+            long = "market-name",
+            value_name = "NAME",
+            default_value = "Aave Ethereum Market"
+        )]
+        market_name: String,
+        /// The block number to read on-chain truth at (default: the market's
+        /// committed cursor).
+        #[arg(long = "block", value_name = "BLOCK")]
+        block: Option<u64>,
+    },
     /// Position commands.
     Position {
         /// The position command.
@@ -1032,6 +1046,11 @@ fn aave(command: &AaveSub, cli: &Cli, ctx: &CliContext<'_>) -> Result<AaveComman
             chain_id: chain_or_default(cli, ctx, 1)?,
             market_name: Some(market_name.clone()),
             dry_run: *dry_run,
+        }),
+        AaveSub::Verify { market_name, block } => Ok(AaveCommand::Verify {
+            chain_id: chain_or_default(cli, ctx, 1)?,
+            market_name: market_name.clone(),
+            block_number: *block,
         }),
         AaveSub::Position { command } => match command {
             AavePositionSub::Show { address, market } => Ok(AaveCommand::PositionShow {

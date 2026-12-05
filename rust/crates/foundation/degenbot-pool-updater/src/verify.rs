@@ -227,6 +227,68 @@ pub(crate) fn gate_liquidity_map_on_chain(
     })
 }
 
+/// One pool's named differences from chain truth.
+///
+/// The inherited-map pass reports EVERY diverging pool rather than the first:
+/// a mismatch over rows this run did not write is suspect state, and the person
+/// who decides what happens to it needs the whole report (ADR-111 D14/Q18).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolMapDivergence {
+    /// The diverging pool's identifier — V3 checksummed address, V4 `pool_hash`
+    /// hex.
+    pub pool: String,
+    /// The named, bisect-able differences.
+    pub divergences: Vec<LiquidityDivergence>,
+}
+
+/// Whether a run owes the one full pass over the map it inherited: the trust
+/// mark is absent, the run actually inherited rows (`inherited_block` is above
+/// the cold boot), and the chain holds committed maps to read.
+///
+/// This is the whole re-run rule (Q16): the mark's presence is what stops a
+/// second run from paying the pass again, so no run can re-take it by
+/// coincidence and none can skip it while it is unearned.
+#[must_use]
+pub fn inherited_pass_due(
+    trust_mark_recorded: bool,
+    inherited_block: u64,
+    map_present: bool,
+) -> bool {
+    !trust_mark_recorded && inherited_block > 0 && map_present
+}
+
+/// Whether the chain holds committed liquidity maps a run would inherit: a V3
+/// pool row or a managed V4 pool. An empty map owes no pass — there is nothing
+/// to compare, so nothing is recorded.
+///
+/// # Errors
+///
+/// [`RunError::Db`] when the committed pool lists cannot be read.
+pub fn inherited_map_present(db: &PoolUpdaterDb<'_>, chain_id: i64) -> Result<bool, RunError> {
+    Ok(!db.v3_pool_addresses(chain_id)?.is_empty() || !db.v4_pool_hashes(chain_id)?.is_empty())
+}
+
+/// Everything the inherited-map pass needs, and NOTHING the read pass plans:
+/// the pass judges rows a previous run wrote, so a planned map has no place in
+/// its context (ADR-111 D13/Q16).
+pub struct InheritedMapCtx<'a> {
+    /// The run's write handle: the inherited maps are read through the same
+    /// connection the run commits on, in short synchronous read windows.
+    pub db: &'a PoolUpdaterDb<'a>,
+    /// The chain whose inherited map is compared.
+    pub chain_id: i64,
+    /// Chain key used to resolve V4 manager rows.
+    pub pool_manager_chain: i64,
+    /// The inherited tip: the last block a previous run committed.
+    pub block_number: u64,
+    /// HTTP provider used for on-chain reads.
+    pub provider: &'a AlloyProvider,
+    /// Runtime used by the synchronous updater boundary.
+    pub rt: &'static tokio::runtime::Runtime,
+    /// V4 `pool_hash` hex -> the `PoolManager` address.
+    pub v4_manager_addresses: &'a std::collections::HashMap<String, Address>,
+}
+
 /// Context for the pre-transaction market-wide gate (Perf A): everything the
 /// hoisted full verify needs, bundled so the hoist adds no new wide fn
 /// signatures.
@@ -346,6 +408,88 @@ fn collect_pre_commit_checks(
     Ok((v3_checks, v4_checks))
 }
 
+/// The first-run full pass over the map a run INHERITED (ADR-111 D13/Q16).
+///
+/// The committed maps are read through the run handle's typed doors and compared
+/// through the SAME shared verifier the per-commit gate reads
+/// ([`verify_liquidity_map_on_chain`]), so the pass and the gate cannot disagree
+/// about what chain truth is. `ctx.block_number` must be the INHERITED tip — the
+/// last block a previous run committed — not the chunk this run is about to
+/// write: the whole point is to judge rows this run did not write.
+///
+/// Unlike [`verify_all_pools_pre_commit`], this pass collects every diverging
+/// pool instead of stopping at the first, because its failure is suspect state
+/// and its report is what an operator acts on.
+///
+/// [`ctx.preverified`](PreCommitFullVerifyCtx::preverified) must be empty: the
+/// read pass plans THIS chunk's maps, and those are not inherited.
+///
+/// # Errors
+///
+/// [`RunError::Db`] when a committed map read fails, and [`RunError::Provider`]
+/// when an on-chain read or decode fails. A non-empty fact list is returned to
+/// the caller for its suspect-state policy.
+pub fn verify_inherited_map(ctx: &InheritedMapCtx<'_>) -> Result<Vec<PoolMapDivergence>, RunError> {
+    let planned = crate::run::PreVerifiedLiquidity::default();
+    let full = PreCommitFullVerifyCtx {
+        db: ctx.db,
+        chain_id: ctx.chain_id,
+        pool_manager_chain: ctx.pool_manager_chain,
+        block_number: ctx.block_number,
+        provider: ctx.provider,
+        rt: ctx.rt,
+        preverified: &planned,
+        v4_manager_addresses: ctx.v4_manager_addresses,
+    };
+    let (v3_checks, v4_checks) = collect_pre_commit_checks(&full)?;
+    let mut report: Vec<PoolMapDivergence> = Vec::new();
+    for (identifier, address, computed) in &v3_checks {
+        let divergences = full.rt.block_on(verify_liquidity_map_on_chain(
+            ctx.provider,
+            LiquidityMapTarget::V3(*address),
+            computed,
+            ctx.block_number,
+        ))?;
+        if !divergences.is_empty() {
+            report.push(PoolMapDivergence {
+                pool: identifier.clone(),
+                divergences,
+            });
+        }
+    }
+    for (identifier, manager, computed) in &v4_checks {
+        let target = v4_target(identifier, *manager)?;
+        let divergences = full.rt.block_on(verify_liquidity_map_on_chain(
+            ctx.provider,
+            target,
+            computed,
+            ctx.block_number,
+        ))?;
+        if !divergences.is_empty() {
+            report.push(PoolMapDivergence {
+                pool: identifier.clone(),
+                divergences,
+            });
+        }
+    }
+    Ok(report)
+}
+
+/// The V4 verifier target a `pool_hash` names: the managed pool's `PoolId` at
+/// its `PoolManager`.
+fn v4_target(pool_hash: &str, manager: Address) -> Result<LiquidityMapTarget, RunError> {
+    let pool_id =
+        B256::from_str(pool_hash.strip_prefix("0x").unwrap_or(pool_hash)).map_err(|e| {
+            RunError::Provider(ProviderError::DecodingError {
+                message: format!("v4 verify: bad pool_hash {pool_hash:?}: {e}"),
+            })
+        })?;
+    Ok(LiquidityMapTarget::V4 {
+        pool_manager: manager,
+        pool_id,
+    })
+}
+
 /// The market-wide full-verify gate (Perf A): it runs before the chunk's
 /// transaction opens, so its RPC runs with NO lock held. The verified
 /// state is the committed DB maps (read through the run handle's typed doors, one
@@ -378,20 +522,11 @@ pub fn verify_all_pools_pre_commit(ctx: &PreCommitFullVerifyCtx<'_>) -> Result<(
         )?;
     }
     for (pool_hash, manager, computed) in &v4_checks {
-        let pool_id =
-            B256::from_str(pool_hash.strip_prefix("0x").unwrap_or(pool_hash)).map_err(|e| {
-                RunError::Provider(ProviderError::DecodingError {
-                    message: format!("v4 full-verify: bad pool_hash {pool_hash:?}: {e}"),
-                })
-            })?;
         gate_liquidity_map_on_chain(
             ctx.rt,
             ctx.provider,
             pool_hash,
-            LiquidityMapTarget::V4 {
-                pool_manager: *manager,
-                pool_id,
-            },
+            v4_target(pool_hash, *manager)?,
             computed,
             ctx.block_number,
         )?;

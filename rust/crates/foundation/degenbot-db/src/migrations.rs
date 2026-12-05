@@ -222,6 +222,11 @@ pub const RUST_MIGRATIONS: &[MigrationStep] = &[
         name: "pool_continuous_evidence",
         body: MigrationBody::PoolContinuous,
     },
+    MigrationStep {
+        version: 15,
+        name: "liquidity_verification_passes",
+        body: MigrationBody::Sql(crate::verification::VERIFICATION_PASSES_DDL),
+    },
 ];
 
 /// The v4 → v5 step: the per-market relational Projection checkpoint — the exact

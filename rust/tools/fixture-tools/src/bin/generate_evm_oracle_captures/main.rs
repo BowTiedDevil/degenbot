@@ -69,8 +69,11 @@ use alloy::primitives::{keccak256, Address, Bytes, U256};
 use degenbot_db::exchange_config::{ExchangeConfigWriter, PoolForwardFixture};
 use degenbot_db::sql_ledger::LedgerDb;
 use degenbot_db::PoolUpdaterDb;
+use degenbot_fixture_tools::forward::PriorTipState;
 use degenbot_fixture_tools::{ledger, paths};
-use degenbot_pool_updater::{run_pool_backfill, NoProgress, PoolBackfillSpec};
+use degenbot_pool_updater::{
+    run_pool_backfill, NoProgress, PoolBackfillError, PoolBackfillSpec, RunError,
+};
 use degenbot_rpc::block_target::BlockTargetRequest;
 use degenbot_rpc::cassette::{
     rfc3339_utc, write_artifact, Cassette, CassetteProvenance, CassetteSpan, RecordingTransport,
@@ -634,11 +637,16 @@ fn run_chunk(
 ) -> Result<(), String> {
     run_pool_backfill(db, chunk_spec(to, to - from + 1, provider.provider_arc()))
         .map(|_report| ())
-        .map_err(|e| {
-            format!(
-                "{}: the chunk [{from}..{to}] must commit cleanly: {e}",
-                scenario
-            )
+        .map_err(|e| match &e {
+            PoolBackfillError::Run(RunError::InheritedMapSuspect {
+                block_number,
+                divergences,
+                reset,
+            }) => format!(
+                "{scenario}: the chunk [{from}..{to}] must commit cleanly: inherited map \
+                 suspect at block {block_number} — route: {reset}\n{divergences:#?}"
+            ),
+            other => format!("{scenario}: the chunk [{from}..{to}] must commit cleanly: {other}"),
         })
 }
 
@@ -678,6 +686,13 @@ fn generate_scenario(
     use alloy::transports::Transport as _;
 
     let (mut driver, facts, mut pending) = drive_prologue(scenario, artifacts_dir)?;
+    // The inherited-map oracle: its own deterministic replay of the same prologue
+    // and frames, advanced only to the tip a chunk inherits. A chunked scenario
+    // runs one backfill per chunk, so every chunk after the first inherits the
+    // map the previous chunks committed and reads it back at `from - 1` — the
+    // state this replay holds when the live chain has already moved on.
+    let (mut history, history_facts, mut history_pending) =
+        drive_prologue(scenario, artifacts_dir)?;
 
     // The scenario's ceiling, pinned on its chain: the last chunk's end is
     // finalized and the tip sits one reorg horizon above it, so every chunk run
@@ -692,7 +707,11 @@ fn generate_scenario(
 
     // The recording run: the REAL forward driver over the scratch chain through
     // the recorder — the cassette is the recorder's canonical writer's bytes.
-    let recorder = RecordingTransport::new(driver.chain().clone().boxed());
+    let (oracle, stage) = PriorTipState::new(
+        driver.chain().clone().boxed(),
+        history.chain().clone().boxed(),
+    );
+    let recorder = RecordingTransport::new(oracle.boxed());
     let provider = recorder.as_alloy_provider();
 
     // The run-scoped chain binding the cassette states, probed through the same
@@ -715,6 +734,17 @@ fn generate_scenario(
     for (from, to) in &scenario.chunks {
         execute_until(&mut driver, &facts, &mut pending, *to)?;
         driver.advance_to(*to)?;
+        let inherited = from.saturating_sub(1);
+        if inherited > history.chain().head() {
+            execute_until(
+                &mut history,
+                &history_facts,
+                &mut history_pending,
+                inherited,
+            )?;
+            history.advance_to(inherited)?;
+        }
+        stage.stage(Some(inherited).filter(|tip| *tip <= history.chain().head()))?;
         run_chunk(&record_db, *from, *to, provider.clone(), scenario.name)?;
     }
     drop(record_db);

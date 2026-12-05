@@ -14,7 +14,7 @@
         "response_bytes": 39887
       },
       "sql": {
-        "statements": 36
+        "statements": 41
       },
       "applied": {
         "pools_written": 1,

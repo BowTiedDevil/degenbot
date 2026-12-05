@@ -367,8 +367,11 @@ fn a_thirteen_shaped_file_upgrades_to_the_pool_evidence_head() {
 
     assert_eq!(
         outcome,
-        degenbot_db::ops::UpgradeOutcome::Migrated { from: 13, to: 14 },
-        "the pre-bump file proves the 13 -> 14 chain"
+        degenbot_db::ops::UpgradeOutcome::Migrated {
+            from: 13,
+            to: degenbot_db::schema::RUST_SCHEMA_VERSION
+        },
+        "the pre-bump file proves the 13 -> head chain"
     );
     let conn = Connection::open(&path).unwrap();
     let stamp: i64 = conn
@@ -378,7 +381,11 @@ fn a_thirteen_shaped_file_upgrades_to_the_pool_evidence_head() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(stamp, 14);
+    assert_eq!(
+        stamp,
+        i64::from(degenbot_db::schema::RUST_SCHEMA_VERSION),
+        "the upgrade lands on the head the binary states"
+    );
     assert_eq!(
         anchor_row(&conn),
         (Some(99), None, Some("forward".to_string())),

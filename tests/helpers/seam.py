@@ -103,6 +103,7 @@ from degenbot._ffi.aave import (
     activate_aave_market,
     deactivate_aave_market,
     run_aave_update,
+    verify_all_positions_on_chain,
     verify_touched_positions_on_chain,
 )
 
@@ -303,5 +304,6 @@ __all__ = [
     "simulate_in_process_success_probe",
     "solve_balancer_weighted_basket",
     "to_checksum_address",
+    "verify_all_positions_on_chain",
     "verify_touched_positions_on_chain",
 ]

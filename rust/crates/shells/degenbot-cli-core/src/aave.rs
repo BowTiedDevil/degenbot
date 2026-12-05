@@ -27,6 +27,9 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use alloy::primitives::{address, Address};
+use degenbot_aave::verify::{
+    acquire_verification_truth_at, compare_verification_truth, load_verification_truth_rows,
+};
 use degenbot_aave::{
     activate_aave_market, deactivate_aave_market, reset_aave_market, run_aave_backfill,
     AaveBackfillReport, BackfillSpec, MarketReset, NoProgress, RunError, VerifyPolicy,
@@ -152,6 +155,16 @@ pub enum AaveCommand {
         market: String,
         chain_id: u64,
     },
+    /// Verify the market's committed positions against on-chain truth
+    /// (read-only; the sibling of `pool verify`, ADR-111 D13/Q31).
+    Verify {
+        chain_id: u64,
+        /// The `aave_v3_markets.name` to verify.
+        market_name: String,
+        /// The block to read chain truth at; `None` verifies at the market's
+        /// committed cursor.
+        block_number: Option<u64>,
+    },
 }
 
 impl AaveCommand {
@@ -270,6 +283,11 @@ pub(crate) fn execute(
             market,
             chain_id,
         } => position_show(ctx, address, market, *chain_id),
+        AaveCommand::Verify {
+            chain_id,
+            market_name,
+            block_number,
+        } => verify(ctx, *chain_id, market_name, *block_number),
     }
 }
 
@@ -617,6 +635,82 @@ fn run_outcome(report: &AaveBackfillReport, cancelled: bool) -> AaveUpdateOutcom
             total_events_applied,
         },
     }
+}
+
+/// `aave verify` — the read-only, ad-hoc sibling of `pool verify` (ADR-111
+/// D13/Q31): the market's committed positions compared against chain truth at
+/// `--block` (default: the market's committed cursor).
+///
+/// The arm opens the database read-only, writes nothing, and reports GREEN or
+/// the named divergences; the acquisition phase issues the chain reads AFTER the
+/// diagnostic handle has released its one read transaction, so no snapshot and
+/// no connection is pinned across an RPC.
+///
+/// # Errors
+///
+/// [`CliError::InvalidArgument`] for an unresolved chain id or a market with no
+/// committed block and no `--block`, [`CliError::BlockResolution`] when the
+/// endpoint serves another chain (the run-scoped binding refuses before any
+/// comparison could report phantom divergences), and [`CliError::AaveUpdate`]
+/// for a chain-read or evidence failure.
+fn verify(
+    ctx: &CliContext<'_>,
+    chain_id: u64,
+    market_name: &str,
+    block_number: Option<u64>,
+) -> Result<AaveReport, CliError> {
+    let database_path = ctx.database_path()?.value;
+    let chain = i64::try_from(chain_id)
+        .map_err(|_| CliError::InvalidArgument(format!("chain id {chain_id} is out of range")))?;
+    let (market_id, committed_block) = {
+        let (handle, _state) = AaveUpdaterDb::open_read_only(&database_path)?;
+        let Some(market) = handle.market(chain, market_name)? else {
+            return Ok(AaveReport::VerifyNoMarket {
+                market: market_name.to_string(),
+                chain_id,
+            });
+        };
+        (market.id, market.last_update_block)
+    };
+    let block_number = match (block_number, committed_block) {
+        (Some(block), _) => block,
+        (None, Some(cursor)) => u64::try_from(cursor).map_err(|_| {
+            CliError::InvalidArgument(format!(
+                "market {market_name} on chain {chain_id} states block {cursor}, which is not a \
+                 valid height"
+            ))
+        })?,
+        (None, None) => {
+            return Err(CliError::InvalidArgument(format!(
+                "market {market_name} on chain {chain_id} has never committed a block: pass \
+                 --block to name the block to verify against"
+            )))
+        }
+    };
+    let rows = {
+        let (handle, _state) = AaveUpdaterDb::open_read_only(&database_path)?;
+        handle.verification(|tx| load_verification_truth_rows(tx, market_id, chain, None))?
+    };
+    let rpc_url = ctx.node_request_uri_for(chain_id)?.value;
+    let divergences = crate::pool::shared_runtime_block_on(async {
+        let provider = AlloyProvider::for_chain(&rpc_url, chain_id, RPC_MAX_RETRIES)
+            .await
+            .map_err(|err| CliError::BlockResolution(err.to_string()))?;
+        let truth = acquire_verification_truth_at(&provider, block_number, &rows)
+            .await
+            .map_err(CliError::AaveUpdate)?;
+        Ok::<_, CliError>(compare_verification_truth(&rows, &truth, block_number))
+    })??;
+    Ok(AaveReport::Verified {
+        chain_id,
+        market_id,
+        market_name: market_name.to_string(),
+        block_number,
+        positions: rows.position_count(),
+        stk_aave: rows.stk_aave_count(),
+        gho_discount: rows.gho_discount_count(),
+        divergences,
+    })
 }
 
 /// `aave reset`.

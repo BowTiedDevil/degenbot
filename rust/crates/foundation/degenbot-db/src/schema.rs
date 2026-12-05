@@ -43,7 +43,7 @@ pub const SCHEMA_HEAD: &str = concat!(
 /// this constant refuses [`crate::error::DbError::MigrationRequired`], and a
 /// binary older than the DB refuses
 /// [`crate::error::DbError::SchemaAhead`], each writing nothing.
-pub const RUST_SCHEMA_VERSION: u32 = 14;
+pub const RUST_SCHEMA_VERSION: u32 = 15;
 
 /// Name of the private Rust-owned schema stamp table.
 pub const SCHEMA_VERSION_TABLE: &str = "_degenbot_db_schema_version";
@@ -140,6 +140,10 @@ pub mod table {
 
     /// One current run record per projection scope (ADR-112 D6).
     pub const UPDATER_RUN_REGISTRY: &str = "updater_run_registry";
+
+    /// The durable verification passes: which pass ran, at which block, over
+    /// which scope, and when (ADR-111 D13/D14).
+    pub const LIQUIDITY_VERIFICATION_PASSES: &str = "liquidity_verification_passes";
 
     /// The Aave market projection rows: one per registered market, carrying the
     /// cursor triple and the continuous-eligibility columns the status read

@@ -570,7 +570,7 @@ crate::config_schema! {
         quota_cpus [opt f64] = None, env = "DEGENBOT_FLEET_QUOTA_CPUS", def = "(unset; detected from the cgroup)",
             doc = "Terminal override of the fractional cgroup CPU quota (cores) feeding the fleet budget sum check; unset detects from the cgroup (ADR-042 §5).";
         reserve_cpus [opt usize] = None, env = "DEGENBOT_FLEET_RESERVE_CPUS", def = "(unset; default 1)",
-            doc = "Fleet-budget reserve share H (Python bridge, pump, OTel, async GC) in cores; overrides the fixed default 1 (design doc §5).";
+            doc = "Fleet-budget reserve share H (Python bridge, pump, OTel, async GC) in cores; overrides the fixed default 1 (`docs/architecture/worker-fleet.md` §5).";
         solver_cpus [opt usize] = None, env = "DEGENBOT_FLEET_SOLVER_CPUS", def = "(unset; derived floor(Q)-H-A-R-M)",
             doc = "Fleet Solver CPU share S in cores; terminal when set and it participates in the same startup sum check (default: floor(quota) − H − A − R − M; S < 2 fails the boot).";
         sim_slot_cap [opt usize] = None, env = "DEGENBOT_FLEET_SIM_SLOT_CAP", def = "(unset; default 4)",
@@ -586,7 +586,7 @@ crate::config_schema! {
         cordon_duty_window_ms [ms] = 5000, env = "DEGENBOT_FLEET_CORDON_DUTY_WINDOW_MS", def = "5000",
             doc = "Trailing window (ms) over which throttled-time duty is evaluated.";
         cordon_exit_clean_ms [ms] = 10000, env = "DEGENBOT_FLEET_CORDON_EXIT_CLEAN_MS", def = "10000",
-            doc = "Clean-window hysteresis (ms) required before cordon exits (design doc §6: 10 s of clean windows).";
+            doc = "Clean-window hysteresis (ms) required before cordon exits (`docs/architecture/worker-fleet.md` §6: 10 s of clean windows).";
         cordon_sim_intake_floor [opt usize] = None, env = "DEGENBOT_FLEET_CORDON_SIM_INTAKE_FLOOR", def = "(unset; half the slot cap)",
             doc = "SimDriver new-lease cap while cordoned; in-flight sims are never cancelled (default: half the slot cap).";
         intake_backstop_ms [ms] = 250, env = "DEGENBOT_FLEET_INTAKE_BACKSTOP_MS", def = "250",

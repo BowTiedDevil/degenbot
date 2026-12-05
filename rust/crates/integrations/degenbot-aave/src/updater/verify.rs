@@ -64,7 +64,7 @@ pub enum DivergenceField {
 /// One named mismatch between the DB position state + the on-chain truth at
 /// `block_number` (one divergence per row/column; can have up to two per
 /// position if BOTH balance + index mismatch).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PositionDivergence {
     /// Collateral (aToken) or debt (vToken).
     pub kind: PositionKind,
@@ -727,7 +727,7 @@ pub fn compare_position_truth(
 const GET_DISCOUNT_PERCENT_SELECTOR: [u8; 4] = [0x6c, 0x53, 0x27, 0x2b];
 
 /// A unified divergence from any of the 4 verification checks.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerificationDivergence {
     /// Scaled-token position (collateral or debt) balance/index mismatch
     /// (checks 1 + 2 — the `compare_position_truth` output).
@@ -870,6 +870,28 @@ pub fn load_verification_truth_rows(
         gho_target,
         gho_rows,
     })
+}
+
+impl VerificationTruthRows {
+    /// The scaled-token rows (collateral + debt) this pass compares.
+    #[must_use]
+    pub fn position_count(&self) -> usize {
+        self.positions.len()
+    }
+
+    /// The stkAAVE holders this pass compares (`0` when the market carries no
+    /// discount token).
+    #[must_use]
+    pub fn stk_aave_count(&self) -> usize {
+        self.stk_aave_rows.len()
+    }
+
+    /// The GHO discount holders this pass compares (`0` when the market carries
+    /// no GHO target).
+    #[must_use]
+    pub fn gho_discount_count(&self) -> usize {
+        self.gho_rows.len()
+    }
 }
 
 /// The stkAAVE token the balance check reads, when the market carries one.

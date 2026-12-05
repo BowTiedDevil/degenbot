@@ -22,6 +22,8 @@
 //! passes, self-consistent, and admits every target at or below the window end —
 //! the exact ceiling a resumable numeric run needs.
 
+use std::sync::Arc;
+
 use alloy::rpc::json_rpc::{Request, RequestPacket, ResponsePacket, SerializedRequest};
 use alloy::transports::{BoxTransport, TransportError, TransportFut};
 use degenbot_core::canonical_head::ChainAnchor;
@@ -137,6 +139,156 @@ impl tower::Service<RequestPacket> for PinnedBlockTags {
     }
 }
 
+/// The staged historical tip a [`PriorTipState`] serves `eth_call` reads from,
+/// or `None` while the live chain is the only state the run may consult.
+#[derive(Clone, Debug)]
+pub struct PriorTipStage(Arc<std::sync::Mutex<Option<u64>>>);
+
+impl PriorTipStage {
+    /// Stage the inherited tip: `eth_call` reads at or below it are answered
+    /// from the history transport, and every later read from the live chain.
+    ///
+    /// A caller sets this before a run and never mid-run: the staging names the
+    /// tip that run INHERITED (ADR-111 D13/Q16), which is a fact of the run, not
+    /// of an individual request.
+    ///
+    /// # Errors
+    ///
+    /// The staging lock's poison, when a prior stager panicked while holding it.
+    pub fn stage(&self, through: Option<u64>) -> Result<(), String> {
+        let mut slot = self
+            .0
+            .lock()
+            .map_err(|_| "the prior-tip staging lock is poisoned".to_string())?;
+        *slot = through;
+        Ok(())
+    }
+
+    fn through(&self) -> Option<u64> {
+        self.0.lock().ok().and_then(|slot| *slot)
+    }
+}
+
+/// A transport decorator that answers the `eth_call` reads a run issues at a
+/// block it INHERITED from a second transport holding the state as of that
+/// block, forwarding every other request to the live chain (ADR-111 D13/Q16).
+///
+/// The first-run pass over inherited data reads committed maps at the inherited
+/// tip — the last block a previous run committed — while the same run's
+/// per-commit gate reads at the chunk end it is about to write. A real archive
+/// node answers both from history; a fixture chain that serves only its CURRENT
+/// frame state cannot, so the history is staged beside it as a second
+/// deterministic replay of the same frames. The decorator sits INSIDE the
+/// recording transport, so the ledger records the answer the run received —
+/// exactly what a real chain would have said at that tip.
+#[derive(Clone, Debug)]
+pub struct PriorTipState {
+    live: BoxTransport,
+    history: BoxTransport,
+    stage: PriorTipStage,
+}
+
+impl PriorTipState {
+    /// Decorate `live` with `history`, returning the transport for the recorder
+    /// and the [stage](PriorTipStage) the generator sets before each run.
+    #[must_use]
+    pub fn new(live: BoxTransport, history: BoxTransport) -> (Self, PriorTipStage) {
+        let stage = PriorTipStage(Arc::new(std::sync::Mutex::new(None)));
+        (
+            Self {
+                live,
+                history,
+                stage: stage.clone(),
+            },
+            stage,
+        )
+    }
+
+    /// Box the decorator for a [`degenbot_rpc::cassette::RecordingTransport`].
+    #[must_use]
+    pub fn boxed(self) -> BoxTransport {
+        BoxTransport::new(self)
+    }
+
+    fn forward(&self, req: RequestPacket) -> TransportFut<'static> {
+        let mut live = self.live.clone();
+        let mut history = self.history.clone();
+        let through = self.stage.through();
+        Box::pin(async move {
+            match req {
+                RequestPacket::Single(single) => {
+                    let target = if historical_eth_call(&single, through) {
+                        &mut history
+                    } else {
+                        &mut live
+                    };
+                    tower::Service::call(target, RequestPacket::Single(single)).await
+                }
+                RequestPacket::Batch(batch) => {
+                    let mut out = Vec::with_capacity(batch.len());
+                    for single in batch {
+                        let target = if historical_eth_call(&single, through) {
+                            &mut history
+                        } else {
+                            &mut live
+                        };
+                        match tower::Service::call(target, RequestPacket::Single(single)).await? {
+                            ResponsePacket::Single(response) => out.push(response),
+                            ResponsePacket::Batch(mut answered) => out.append(&mut answered),
+                        }
+                    }
+                    Ok(ResponsePacket::Batch(out))
+                }
+            }
+        })
+    }
+}
+
+impl tower::Service<RequestPacket> for PriorTipState {
+    type Response = ResponsePacket;
+    type Error = TransportError;
+    type Future = TransportFut<'static>;
+
+    fn poll_ready(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: RequestPacket) -> Self::Future {
+        self.forward(req)
+    }
+}
+
+/// Whether `req` is an `eth_call` naming a block at or below the staged
+/// inherited tip.
+///
+/// A request whose block id is absent, tagged, or not a quantity is NOT
+/// historical: it rides the live chain, which is the answer it would get today.
+fn historical_eth_call(req: &SerializedRequest, through: Option<u64>) -> bool {
+    let Some(through) = through else {
+        return false;
+    };
+    if req.method() != "eth_call" {
+        return false;
+    }
+    let Some(params) = req
+        .params()
+        .and_then(|raw| serde_json::from_str::<Vec<Value>>(raw.get()).ok())
+    else {
+        return false;
+    };
+    let Some(hex) = params.get(1).and_then(Value::as_str).and_then(|id| {
+        id.strip_prefix("0x")
+            .filter(|hex| !hex.is_empty())
+            .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+    }) else {
+        return false;
+    };
+    hex <= through
+}
+
 /// The exact anchor at `height` on the recording node — the identity a seeded
 /// `Forward` cursor claim states, and the one the recorded run proves.
 ///
@@ -193,4 +345,64 @@ pub async fn connect_transport(rpc_url: &str) -> Result<BoxTransport, String> {
     Err(format!(
         "unsupported transport scheme {scheme:?} for recording: {rpc_url:?}"
     ))
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use alloy::rpc::json_rpc::Id;
+
+    fn request(method: &'static str, block: Option<&str>) -> SerializedRequest {
+        let call: Value = serde_json::json!({
+            "to": "0x0000000000000000000000000000000000000001",
+            "data": "0x"
+        });
+        let params = match block {
+            Some(block) => serde_json::json!([call, block]),
+            None => serde_json::json!([call]),
+        };
+        SerializedRequest::try_from(Request::new(method, Id::Number(1), params)).unwrap()
+    }
+
+    /// Only a call at or below the staged tip is answered from the history
+    /// transport; everything later rides the live chain.
+    #[test]
+    fn only_calls_at_or_below_the_staged_tip_are_historical() {
+        let staged = Some(1_001);
+        assert!(historical_eth_call(
+            &request("eth_call", Some("0x3e9")),
+            staged
+        ));
+        assert!(historical_eth_call(
+            &request("eth_call", Some("0x0")),
+            staged
+        ));
+        assert!(
+            !historical_eth_call(&request("eth_call", Some("0x3ea")), staged),
+            "a call past the staged tip is the live chain's"
+        );
+    }
+
+    /// Nothing is historical while no tip is staged, and no other method is
+    /// ever redirected — the decorator can only ever answer for the pass.
+    #[test]
+    fn an_unstaged_tip_or_a_non_call_rides_the_live_chain() {
+        assert!(!historical_eth_call(
+            &request("eth_call", Some("0x1")),
+            None
+        ));
+        assert!(!historical_eth_call(
+            &request("eth_getLogs", Some("0x1")),
+            Some(10)
+        ));
+        assert!(
+            !historical_eth_call(&request("eth_call", Some("latest")), Some(10)),
+            "a tag is not a height: it keeps its live meaning"
+        );
+        assert!(
+            !historical_eth_call(&request("eth_call", None), Some(10)),
+            "a call naming no block rides the live chain"
+        );
+    }
 }

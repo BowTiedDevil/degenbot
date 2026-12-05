@@ -89,6 +89,7 @@ use crate::sync::error::SyncError;
 use crate::sync::fence::PreviewGuard;
 use crate::sync::identity::ProjectionId;
 use crate::sync::registry::{DiagnosticWrite, RunRecord, RunRegistry};
+use crate::verification::{self, VerificationPass, VerificationPassKind};
 use crate::{ComputedLiquidityUpdate, LiquidityDelta, PoolUpdateState};
 
 /// Where the handle's connection comes from.
@@ -372,6 +373,55 @@ impl<'db> PoolUpdaterDb<'db> {
         self.verification(|tx| tx.exchange_resume_cursors(chain_id))
     }
 
+    /// Record one verification pass in its OWN transaction, returning the rowid
+    /// it was written at (ADR-111 D13/D14).
+    ///
+    /// The pass's evidence is written before the run whose commit it protects
+    /// and before the refusal a suspect map produces, so it is never rolled back
+    /// with the chunk transaction it justified.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] when the transaction cannot be taken, the insert
+    /// fails, or the commit fails; [`DbError::Decode`] when the pass states a
+    /// block number the column cannot hold.
+    pub fn record_verification_pass(&self, pass: &VerificationPass) -> Result<i64, DbError> {
+        let mut connection = self.lock();
+        let transaction = connection.transaction()?;
+        let id = verification::record_on(&transaction, pass)?;
+        transaction.commit()?;
+        Ok(id)
+    }
+
+    /// The latest pass of `kind` this chain recorded, read through this handle in
+    /// ONE read transaction.
+    ///
+    /// # Errors
+    ///
+    /// See [`PoolDiagnosticTx::latest_verification_pass`].
+    pub fn latest_verification_pass(
+        &self,
+        chain_id: i64,
+        kind: VerificationPassKind,
+    ) -> Result<Option<VerificationPass>, DbError> {
+        self.verification(|tx| tx.latest_verification_pass(chain_id, kind))
+    }
+
+    /// The trust mark this chain earned, read through this handle in ONE read
+    /// transaction: the latest GREEN first-run pass over its inherited map, or
+    /// `None` while that map has never read back (ADR-111 D13/Q16).
+    ///
+    /// This is the durable answer an operator checks: a previously backfilled
+    /// database is trustworthy from the pass this returns.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] when the read transaction cannot be taken, the read
+    /// fails, or the rollback fails.
+    pub fn trust_mark(&self, chain_id: i64) -> Result<Option<VerificationPass>, DbError> {
+        self.verification(|tx| tx.trust_mark(chain_id))
+    }
+
     /// Run one diagnostic read over `read`: one `SQLite` read transaction on
     /// this handle's connection, minted only for that closure.
     ///
@@ -520,6 +570,30 @@ pub struct PoolDiagnosticTx<'tx> {
 }
 
 impl PoolDiagnosticTx<'_> {
+    /// The latest pass of `kind` recorded for `chain_id`, or `None` when the
+    /// chain has none.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] when the query fails.
+    pub fn latest_verification_pass(
+        &self,
+        chain_id: i64,
+        kind: VerificationPassKind,
+    ) -> Result<Option<VerificationPass>, DbError> {
+        verification::latest_on(self.transaction, chain_id, kind)
+    }
+
+    /// The chain's trust mark: its latest GREEN first-run pass, or `None` while
+    /// the inherited map has never read back.
+    ///
+    /// # Errors
+    ///
+    /// [`DbError::Sqlite`] when the query fails.
+    pub fn trust_mark(&self, chain_id: i64) -> Result<Option<VerificationPass>, DbError> {
+        verification::trust_mark_on(self.transaction, chain_id)
+    }
+
     /// The committed V3 pool's updater state and its full tick map, or `None`
     /// when `chain_id` holds no pool at `pool_address`.
     ///

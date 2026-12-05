@@ -70,7 +70,9 @@ use degenbot_db::sync::{
     RunRegistry, RunStart, StopReason, StoppingPolicy, SurvivingAnchor, SyncError, TargetSpec,
     TouchedPool,
 };
-use degenbot_db::{DbError, PoolUpdaterDb};
+use degenbot_db::{
+    DbError, PoolUpdaterDb, VerificationPass, VerificationPassKind, VerificationPassOutcome,
+};
 use degenbot_rpc::block_target::{
     observe_target_ceiling, resolve_target, BlockTargetError, BlockTargetRequest, ResolvedTarget,
     TargetObservations,
@@ -85,11 +87,12 @@ use crate::fetch::{
 use crate::run::{
     apply_chunk_relations, compute_preverified_liquidity, map_pool_creations,
     verify_precomputed_maps, ChunkInputs, ChunkProgress, PoolCreationToWrite, ProgressSink,
-    RunError,
+    ResetDoor, RunError,
 };
 use crate::spec::{load_active_exchange_specs, ExchangeSpec};
 use crate::verify::{
-    should_run_full_verify_at_interval, verify_all_pools_pre_commit, PreCommitFullVerifyCtx,
+    inherited_map_present, inherited_pass_due, should_run_full_verify_at_interval,
+    verify_all_pools_pre_commit, verify_inherited_map, PoolMapDivergence, PreCommitFullVerifyCtx,
 };
 
 /// The command family a pool backfill run's admission records: the registry
@@ -1054,6 +1057,7 @@ impl BackfillFlow<'_> {
         requested: u64,
         mut report: PoolBackfillReport,
     ) -> Result<PoolBackfillReport, PoolBackfillError> {
+        self.verify_inherited_map_once(report.from_block, specs)?;
         let mut last_progress_log = Instant::now();
         loop {
             if self.cancel.load(Ordering::Acquire) {
@@ -1110,6 +1114,78 @@ impl BackfillFlow<'_> {
                 return Ok(report);
             }
         }
+    }
+
+    /// The ONE full pass a run takes over the map it INHERITED, before its first
+    /// commit (ADR-111 D13/Q16): the deltas that built those maps were written
+    /// before the gate existed, so no chunk of this run ever compared them.
+    ///
+    /// A GREEN pass records the trust mark that makes an adopted database
+    /// trustworthy and the run continues to its own chunks. A difference is
+    /// suspect state (D14): the exact differences are recorded durably and the
+    /// run stops with the typed reset-door route — the old rows are never
+    /// rewritten to make this run's own gate pass.
+    ///
+    /// The pass is taken once per chain: the mark's presence is what skips it on
+    /// every later run, so a second run pays it again only when the first never
+    /// earned one (Q16).
+    fn verify_inherited_map_once(
+        &self,
+        from_block: u64,
+        specs: &[ExchangeSpec],
+    ) -> Result<(), PoolBackfillError> {
+        let inherited_block = from_block.saturating_sub(1);
+        let trust_mark_recorded = self.db.trust_mark(self.chain_id)?.is_some();
+        if trust_mark_recorded {
+            return Ok(());
+        }
+        let ctx = crate::verify::InheritedMapCtx {
+            db: self.db,
+            chain_id: self.chain_id,
+            pool_manager_chain: self.chain_id,
+            block_number: inherited_block,
+            provider: self.alloy_provider,
+            rt: get_runtime(),
+            v4_manager_addresses: &std::collections::HashMap::new(),
+        };
+        let map_present = inherited_map_present(self.db, self.chain_id)?;
+        if !inherited_pass_due(false, inherited_block, map_present) {
+            return Ok(());
+        }
+        let divergences = verify_inherited_map(&ctx)?;
+        let pass = VerificationPass {
+            chain_id: self.chain_id,
+            kind: VerificationPassKind::FirstRunInherited,
+            scope: VerificationPass::chain_scope(self.chain_id),
+            block_number: inherited_block,
+            verified_at_ms: self.now_ms(),
+            outcome: if divergences.is_empty() {
+                VerificationPassOutcome::Green
+            } else {
+                VerificationPassOutcome::Divergent
+            },
+            divergence_count: u32::try_from(
+                divergences
+                    .iter()
+                    .map(|pool| pool.divergences.len())
+                    .sum::<usize>(),
+            )
+            .unwrap_or(u32::MAX),
+            report: (!divergences.is_empty()).then(|| render_pool_divergences(&divergences)),
+        };
+        self.db.record_verification_pass(&pass)?;
+        if divergences.is_empty() {
+            return Ok(());
+        }
+        Err(RunError::InheritedMapSuspect {
+            block_number: inherited_block,
+            reset: ResetDoor::Pool {
+                chain_id: self.chain_id,
+                exchange_ids: specs.iter().map(|spec| spec.id).collect(),
+            },
+            divergences,
+        }
+        .into())
     }
 
     /// Commit ONE chunk: the shared fetch phase, the read pass, both verification
@@ -1317,6 +1393,19 @@ struct ScopeStart {
     spec: ExchangeSpec,
     projection: ProjectionId,
     start: u64,
+}
+
+/// The divergence report a suspect pass stores: every diverging pool and every
+/// named fact, so the operator who decides reads the differences the pass found
+/// rather than a summary of them.
+fn render_pool_divergences(divergences: &[PoolMapDivergence]) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for pool in divergences {
+        for fact in &pool.divergences {
+            lines.push(format!("{}: {fact:?}", pool.pool));
+        }
+    }
+    lines.join("\n")
 }
 
 /// What one committed chunk contributed to the run's totals.
@@ -1643,6 +1732,10 @@ fn stop_reason(error: &PoolBackfillError) -> StopReason {
         },
         PoolBackfillError::Run(error) => match error {
             RunError::Provider(_) => StopReason::ObservationExhausted,
+            // A difference over rows this run did not write is suspect state: its
+            // typed terminal is the reset route a person decides on (ADR-111
+            // D14/D15), never a retry and never a repair.
+            RunError::InheritedMapSuspect { .. } => StopReason::ResetRequired,
             // The driver's own pipeline never nests a refusal inside itself; the
             // nested classes are the entry points' own wrappers.
             RunError::Db(_)
@@ -1811,6 +1904,39 @@ mod tests {
         assert_eq!(
             reason(BlockTargetError::BlockResolution("x".to_string())),
             StopReason::ObservationUnavailable
+        );
+    }
+
+    /// A difference over INHERITED rows is suspect state, and its typed terminal
+    /// is the reset route a person decides on (ADR-111 D14/D15): not a retry, not
+    /// a repair, and not the per-commit refusal's own class.
+    #[test]
+    fn an_inherited_map_divergence_is_a_reset_required_outcome() {
+        let error = PoolBackfillError::Run(RunError::InheritedMapSuspect {
+            block_number: 99,
+            divergences: vec![PoolMapDivergence {
+                pool: "0xpool".to_string(),
+                divergences: vec![crate::verify::LiquidityDivergence::TickPresence {
+                    tick: -120,
+                    stored: true,
+                    observed: false,
+                }],
+            }],
+            reset: ResetDoor::Pool {
+                chain_id: CHAIN,
+                exchange_ids: vec![EXCHANGE],
+            },
+        });
+        assert_eq!(stop_reason(&error), StopReason::ResetRequired);
+        let rendered = error.to_string();
+        assert!(rendered.contains("inherited map suspect"), "{rendered}");
+        assert!(
+            rendered.contains("99"),
+            "the inherited tip is named: {rendered}"
+        );
+        assert!(
+            rendered.contains("pool reset door") && rendered.contains("one exchange at a time"),
+            "the route is the reset door: {rendered}"
         );
     }
 

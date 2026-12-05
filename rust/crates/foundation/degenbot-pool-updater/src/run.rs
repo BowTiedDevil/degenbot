@@ -84,7 +84,7 @@ use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
 use degenbot_rpc::provider::AlloyProvider;
 
 use crate::backfill::{PoolBackfillReport, PoolBackfillSpec};
-use crate::verify::{gate_liquidity_map_on_chain, LiquidityDivergence};
+use crate::verify::{gate_liquidity_map_on_chain, LiquidityDivergence, PoolMapDivergence};
 
 use crate::fetch::{resolve_aerodrome_fee, DecodedPoolCreated};
 use crate::spec::ExchangeSpec;
@@ -975,6 +975,44 @@ pub struct UpdateReport {
     pub total_liquidity_applies: usize,
 }
 
+/// Which disaster door suspect state routes to (ADR-111 D15).
+///
+/// The gate ROUTES to the door; it never repairs, rebases, or rewrites the rows
+/// it found, and the reset itself is the operator's decision, not the run's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResetDoor {
+    /// The pool family's door: ONE exchange at a time, never every exchange.
+    Pool {
+        /// The chain whose committed map is suspect.
+        chain_id: i64,
+        /// The exchanges whose committed map the pass read.
+        exchange_ids: Vec<i64>,
+    },
+}
+
+impl std::fmt::Display for ResetDoor {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pool {
+                chain_id,
+                exchange_ids,
+            } => {
+                let named: Vec<String> = exchange_ids
+                    .iter()
+                    .map(std::string::ToString::to_string)
+                    .collect();
+                write!(
+                    formatter,
+                    "the pool reset door for chain {chain_id} — one exchange at a time \
+                     (exchanges [{}]); it purges that exchange's committed map and the next run \
+                     takes the cold-boot path",
+                    named.join(", ")
+                )
+            }
+        }
+    }
+}
+
 /// An error from [`run_pool_update`].
 #[derive(Debug, thiserror::Error)]
 pub enum RunError {
@@ -1003,6 +1041,22 @@ pub enum RunError {
         block_number: u64,
         /// The named, bisect-able divergences (empty = GREEN).
         divergences: Vec<LiquidityDivergence>,
+    },
+    /// The first-run pass over INHERITED data found a difference (ADR-111
+    /// D13/D14, Q18): every row it read was written before the gate existed, so
+    /// the difference is suspect state, not this run's writes. The run stops
+    /// with the exact differences recorded and the typed reset-door route — it
+    /// never rewrites the old rows to make its own gate pass.
+    #[error(
+        "inherited map suspect at block {block_number} — route: {reset}; see divergences field"
+    )]
+    InheritedMapSuspect {
+        /// The inherited tip the maps were read at.
+        block_number: u64,
+        /// The exact differences, per diverging pool (empty would be GREEN).
+        divergences: Vec<PoolMapDivergence>,
+        /// The disaster door that owns the decision.
+        reset: ResetDoor,
     },
     /// The run's target was refused (ADR-111 D2): a target above the observed
     /// ceiling, an endpoint that cannot answer `finalized`, a failed
@@ -1645,7 +1699,7 @@ mod tests {
                                 "id": id,
                                 "error": {"code": -32602, "message": "unexpected block id"},
                             }),
-                        )
+                        );
                     }
                 };
                 serde_json::json!({"jsonrpc": "2.0", "id": id, "result": stub_block(height)})

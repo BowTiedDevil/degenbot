@@ -220,11 +220,18 @@ fn update(
     };
     let (database, _schema_state) = PoolUpdaterDb::open(&database_path)?;
     match run_pool_backfill(&database, spec) {
-        Ok(report) => Ok(pool_update_report(
-            report,
-            cancel.is_cancelled(),
-            target_block,
-        )),
+        Ok(report) => {
+            // The durable trust mark the run left behind (ADR-111 D13/Q16): the
+            // first pass over an inherited map is what makes a previously
+            // backfilled database trustworthy, and the operator sees it here.
+            let verified = database.trust_mark(chain)?;
+            Ok(pool_update_report(
+                report,
+                cancel.is_cancelled(),
+                target_block,
+                verified,
+            ))
+        }
         Err(error) => Err(match error {
             PoolBackfillError::Target(error) => CliError::from(error),
             other => pool_failure(
@@ -270,6 +277,7 @@ fn pool_update_report(
     report: PoolBackfillReport,
     cancelled: bool,
     target_block: u64,
+    verified: Option<degenbot_db::VerificationPass>,
 ) -> PoolReport {
     if report.outcome == StopReason::AdministrativeStop && cancelled {
         return PoolReport::UpdateCancelled {
@@ -287,6 +295,7 @@ fn pool_update_report(
         chunks_committed: report.chunks_committed,
         total_pools_written: report.total_pools_written,
         total_liquidity_applies: report.total_liquidity_applies,
+        verified,
     }
 }
 

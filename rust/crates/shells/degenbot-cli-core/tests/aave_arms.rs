@@ -1386,3 +1386,159 @@ fn prompt_plans_are_none_and_exit_codes_are_ported() {
         ExitCode::Failure
     );
 }
+
+// ── `aave verify`: the read-only ad-hoc check (ADR-111 D13/Q31) ──────────
+
+#[test]
+fn verify_without_a_registered_market_reports_no_market() {
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    let outcome = run_aave(
+        AaveCommand::Verify {
+            chain_id: 1,
+            market_name: "Aave Ethereum Market".to_string(),
+            block_number: Some(100),
+        },
+        &db,
+        &MapEnv::new(BTreeMap::new()),
+    );
+    assert_eq!(outcome.exit_code, ExitCode::Success);
+    assert!(matches!(
+        outcome.report(),
+        Some(degenbot_cli_core::CommandReport::Aave(
+            AaveReport::VerifyNoMarket { .. }
+        ))
+    ));
+    let lines = outcome.report().unwrap().render_lines();
+    assert!(
+        lines.join("\n").contains("No Aave market"),
+        "the operator sees the pair the database does not name: {lines:?}"
+    );
+}
+
+#[test]
+fn verify_on_a_never_committed_market_requires_a_block() {
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    seed_market(&db, 1, "Aave Ethereum Market", true, None);
+    let outcome = run_aave(
+        AaveCommand::Verify {
+            chain_id: 1,
+            market_name: "Aave Ethereum Market".to_string(),
+            block_number: None,
+        },
+        &db,
+        &MapEnv::new(BTreeMap::new()),
+    );
+    assert_eq!(outcome.exit_code, ExitCode::Failure);
+    assert!(outcome.report().is_none());
+    let expected = ExitCode::from(&CliError::InvalidArgument(
+        "market Aave Ethereum Market on chain 1 has never committed a block: pass --block to name \
+         the block to verify against"
+            .to_string(),
+    ));
+    assert_eq!(outcome.exit_code, expected);
+}
+
+#[test]
+fn verify_render_names_the_green_scope_itself() {
+    let report = AaveReport::Verified {
+        chain_id: 1,
+        market_id: 7,
+        market_name: "Aave Ethereum Market".to_string(),
+        block_number: 21_000_000,
+        positions: 12,
+        stk_aave: 3,
+        gho_discount: 2,
+        divergences: Vec::new(),
+    };
+    let lines = report.render_lines();
+    assert_eq!(lines.len(), 1, "GREEN is one line: {lines:?}");
+    let line = &lines[0];
+    for expected in [
+        "Aave Ethereum Market",
+        "chain 1",
+        "id 7",
+        "12 scaled-token position(s)",
+        "3 stkAAVE balance(s)",
+        "2 GHO discount(s)",
+        "match chain truth at block 21000000",
+    ] {
+        assert!(
+            line.contains(expected),
+            "{expected:?} missing from {line:?}"
+        );
+    }
+}
+
+#[test]
+fn verify_render_names_each_divergence() {
+    let divergence = degenbot_aave::verify::VerificationDivergence::GhoDiscount {
+        user_id: 4,
+        user_address: Address::repeat_byte(0x11),
+        token_address: Address::repeat_byte(0x22),
+        block_number: 100,
+        expected: 1,
+        actual: 2,
+    };
+    let report = AaveReport::Verified {
+        chain_id: 1,
+        market_id: 7,
+        market_name: "Aave Ethereum Market".to_string(),
+        block_number: 100,
+        positions: 1,
+        stk_aave: 0,
+        gho_discount: 1,
+        divergences: vec![divergence],
+    };
+    let lines = report.render_lines();
+    assert_eq!(lines.len(), 2, "the header plus one fact: {lines:?}");
+    assert!(lines[0].contains("1 divergence(s)"), "{lines:?}");
+    assert!(
+        lines[1].contains("gho discount") && lines[1].contains("expected=1 actual=2"),
+        "the fact is named exactly: {lines:?}"
+    );
+}
+
+/// The arm is READ-ONLY: a seeded market plus an unreachable endpoint fails at
+/// the chain binding, and the database it opened read-only keeps every row and
+/// every committed cursor it held.
+#[test]
+fn verify_writes_nothing_even_when_the_chain_read_fails() {
+    let dir = TempDir::new().unwrap();
+    let db = write_db(dir.path());
+    seed_market(&db, 1, "Aave Ethereum Market", true, Some(100));
+    let before = market_rows_and_cursor(&db);
+    let outcome = run_aave(
+        AaveCommand::Verify {
+            chain_id: 1,
+            market_name: "Aave Ethereum Market".to_string(),
+            block_number: Some(100),
+        },
+        &db,
+        &env_with_rpc(),
+    );
+    assert_ne!(outcome.exit_code, ExitCode::Success);
+    assert!(outcome.report().is_none());
+    assert_eq!(
+        market_rows_and_cursor(&db),
+        before,
+        "the verify arm never writes: the market row and its cursor survive the failed read"
+    );
+}
+
+/// The market rows and the committed cursors a verify arm must leave untouched.
+fn market_rows_and_cursor(path: &Path) -> (i64, Option<i64>) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM aave_v3_markets", [], |r| r.get(0))
+        .unwrap();
+    let cursor: Option<i64> = conn
+        .query_row(
+            "SELECT last_update_block FROM aave_v3_markets WHERE id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    (rows, cursor)
+}

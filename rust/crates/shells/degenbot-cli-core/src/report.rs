@@ -531,6 +531,10 @@ pub enum PoolReport {
         chunks_committed: usize,
         total_pools_written: usize,
         total_liquidity_applies: usize,
+        /// The chain's durable trust mark, when the run's first pass over
+        /// inherited data recorded one (ADR-111 D13/Q16). `None` means no pass
+        /// was owed: a cold boot, or a map that was already verified.
+        verified: Option<degenbot_db::VerificationPass>,
     },
     /// `pool update` stopped at a chunk boundary on a cooperative cancel —
     /// a terminal outcome, not a failure. The committed chunks stay durable and
@@ -565,11 +569,25 @@ impl PoolReport {
                 chunks_committed,
                 total_pools_written,
                 total_liquidity_applies,
-            } => vec![format!(
-                "Chain {chain_id}: advanced {from_block}->{to_block} in {chunks_committed} \
-                 chunks ({total_pools_written} pools written, {total_liquidity_applies} \
-                 liquidity applies)."
-            )],
+                verified,
+            } => {
+                let mut lines = vec![format!(
+                    "Chain {chain_id}: advanced {from_block}->{to_block} in {chunks_committed} \
+                     chunks ({total_pools_written} pools written, {total_liquidity_applies} \
+                     liquidity applies)."
+                )];
+                if let Some(pass) = verified {
+                    lines.push(format!(
+                        "Liquidity map verified against chain truth: {} at block {} over {} \
+                         (recorded {} ms after the epoch) — the inherited map is trustworthy.",
+                        pass.kind.as_str(),
+                        pass.block_number,
+                        pass.scope,
+                        pass.verified_at_ms
+                    ));
+                }
+                lines
+            }
             Self::UpdateCancelled {
                 chain_id,
                 committed_through,
@@ -959,6 +977,31 @@ pub enum AaveReport {
         collateral: Vec<AavePositionLine>,
         debt: Vec<AavePositionLine>,
     },
+    /// `aave verify`: the market's committed positions compared against chain
+    /// truth at `block_number`, read-only (ADR-111 D13/Q31 — the sibling of
+    /// `pool verify`).
+    Verified {
+        chain_id: u64,
+        market_id: i64,
+        market_name: String,
+        /// The block the truth was read at.
+        block_number: u64,
+        /// The scaled-token positions (collateral + debt) the pass compared.
+        positions: usize,
+        /// The stkAAVE holders it compared (`0` when the market carries no
+        /// discount token).
+        stk_aave: usize,
+        /// The GHO discount holders it compared (`0` when the market carries no
+        /// GHO target).
+        gho_discount: usize,
+        /// The named divergences (empty = GREEN).
+        divergences: Vec<degenbot_aave::verify::VerificationDivergence>,
+    },
+    /// `aave verify` found no market for the pair.
+    VerifyNoMarket {
+        market: String,
+        chain_id: u64,
+    },
     /// `aave position show` found no market.
     PositionNoMarket {
         market: String,
@@ -971,6 +1014,46 @@ pub enum AaveReport {
         market: String,
         chain_id: u64,
     },
+}
+
+/// `aave verify`'s operator lines: GREEN (one line naming what matched) or the
+/// named divergences, one per fact.
+fn aave_verification_lines(report: &AaveReport) -> Vec<String> {
+    let AaveReport::Verified {
+        chain_id,
+        market_id,
+        market_name,
+        block_number,
+        positions,
+        stk_aave,
+        gho_discount,
+        divergences,
+    } = report
+    else {
+        let AaveReport::VerifyNoMarket { market, chain_id } = report else {
+            return Vec::new();
+        };
+        return vec![format!(
+            "No Aave market {market} is registered on chain {chain_id}."
+        )];
+    };
+    let scope = format!(
+        "{positions} scaled-token position(s), {stk_aave} stkAAVE balance(s), {gho_discount} \
+         GHO discount(s)"
+    );
+    if divergences.is_empty() {
+        return vec![format!(
+            "Market {market_name} (chain {chain_id}, id {market_id}): {scope} match chain truth at \
+             block {block_number}."
+        )];
+    }
+    let mut lines = vec![format!(
+        "Market {market_name} (chain {chain_id}, id {market_id}): {} divergence(s) from chain \
+         truth at block {block_number} over {scope}:",
+        divergences.len()
+    )];
+    lines.extend(divergences.iter().map(|d| format!("  {d}")));
+    lines
 }
 
 impl AaveReport {
@@ -1042,6 +1125,7 @@ impl AaveReport {
                 *dry_run,
                 reinit.as_ref(),
             ),
+            Self::Verified { .. } | Self::VerifyNoMarket { .. } => aave_verification_lines(self),
             Self::Position {
                 user_address,
                 market,
