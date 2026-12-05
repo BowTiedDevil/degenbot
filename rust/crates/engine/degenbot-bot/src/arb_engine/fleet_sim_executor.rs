@@ -5,7 +5,7 @@
 //! mostly-parked threads per cycle) retires onto a warm pooled seat set;
 //! the legacy stance keeps the incumbent runtime byte-for-byte.
 //!
-//! The seat pool is the budget's `SimDriver` slot cap (design doc §5 —
+//! The seat pool is the budget's `SimDriver` slot cap (worker-fleet.md §5 —
 //! today's `SimSlots` cap, `fleet.sim_slot_cap` terminal override), and the
 //! host FSM's dispatch lane 2 gives queued sims precedence over new Solver
 //! intake while cordoning floors sim intake (in-flight sims are never
@@ -44,7 +44,7 @@
 //! `degenbot_python::simulation::inline_hook` imports no `pyo3` symbol
 //! and never attaches the GIL on its hot path, so hosting the closure on
 //! fleet seats crosses the FFI only at the existing install/delivery
-//! seams (design doc §8: simulation never round-trips Python).
+//! seams (worker-fleet.md §8: simulation never round-trips Python).
 use crate::arb_engine::seat_host::{self, SeatHost};
 use degenbot_workers::dispatcher::{BootError, FleetBoot};
 /// The fleet-hosted inline-sim executor. Shared by all engine cycles (the
@@ -244,7 +244,7 @@ mod tests {
         assert_eq!(got.iter().filter(|s| **s == "boom").count(), 1);
         assert_eq!(got.iter().filter(|s| **s == "ok").count(), 4);
     }
-    /// The seat pool is the budget's `SimDriver` slot cap (design doc §5
+    /// The seat pool is the budget's `SimDriver` slot cap (worker-fleet.md §5
     /// `SimDriver` slots = today's `SimSlots` cap; `fleet.sim_slot_cap` is the
     /// terminal override).
     #[test]

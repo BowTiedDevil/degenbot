@@ -1,7 +1,7 @@
 //! Seat context (LW-T2, Seam B): a lane unit takes ALL external capability
 //! through a passed `LaneCtx` — never through ambient state, and seats run
 //! with NO ambient tokio runtime (the `Handle::try_current() == Err` wedge
-//! test pins this structurally). Pyo3-free by construction (design doc §8).
+//! test pins this structurally). Pyo3-free by construction (worker-fleet.md §8).
 //!
 //! Seam C (LW-T3): escalation is an injected, typed, BOUNDED port — the
 //! cold-miss budget is the capacity ceiling and is visible at the port's
@@ -167,8 +167,8 @@ impl EscalationGate {
 /// The injected escalation port (Seam C): typed, bounded, SELF-CONTAINED —
 /// escalated work drives on the port's own capability lane (the default
 /// impl: the degenbot-inline-sim runtime, registered at hook install where
-/// pyo3 is fine) and NEVER occupies the caller's CPU seat (reth research
-/// design doc §7: CPU cannot starve I/O).
+/// pyo3 is fine) and NEVER occupies the caller's CPU seat (the rule that CPU
+/// cannot starve I/O: `docs/architecture/worker-fleet.md` §7).
 pub trait EscalationPort: Send + Sync + 'static {
     /// Submit ONE escalated work item. Fail-fast beyond the cold-miss
     /// budget: [`EscalationError::ColdMissBudgetExceeded`] returns
@@ -199,7 +199,7 @@ impl EscalationPort for NoEscalationPort {
 
 /// The installed DEFAULT escalation port (the degenbot-inline-sim runtime,
 /// registered at `install_inline_simulator` where pyo3 is fine — ADR-042
-/// design doc §8: no worker crate ever depends on pyo3).
+/// worker-fleet.md §8: no worker crate ever depends on pyo3).
 static DEFAULT_ESCALATION_PORT: Mutex<Option<Arc<dyn EscalationPort>>> = Mutex::new(None);
 
 /// Register the default escalation port. Replacing an installed port is
@@ -241,7 +241,7 @@ pub struct QuitSig;
 /// The per-seat unit context, handed to the unit body by the seat — never
 /// constructed ambiently. The `arena` identity is warm across cycles while
 /// the pin lives and freshly minted after a T9 role switch (an arena is
-/// never live across a role switch, design doc §3.4).
+/// never live across a role switch, worker-fleet.md §3.4).
 #[derive(Clone)]
 pub struct LaneCtx {
     // Debug is manual (the dyn port is not Debug)

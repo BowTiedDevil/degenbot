@@ -352,7 +352,7 @@ impl HostPump<'_> {
             "lane-death latch held — {resolved} queued/backlogged unit(s) resolved terminally (never executed), {total} resolved on this host; in-flight units complete naturally"
         );
     }
-    /// The ONE dispatch loop (design doc §4): recv → apply → pump. Exits
+    /// The ONE dispatch loop (worker-fleet.md §4): recv → apply → pump. Exits
     /// when the submission channel closes (all executor handles dropped —
     /// process teardown).
     ///
@@ -461,7 +461,7 @@ impl HostPump<'_> {
             HostMsg::PostureEdge => {}
         }
     }
-    /// The one precedence grant loop pass (design doc §4): backlog first,
+    /// The one precedence grant loop pass (worker-fleet.md §4): backlog first,
     /// then dispatch grants onto the seats. Grants apply T2 (start) at
     /// grant time — the seat-model delivery IS the claim — and completion
     /// arrives via [`HostMsg::SeatDone`].

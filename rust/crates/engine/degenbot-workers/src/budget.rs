@@ -1,4 +1,4 @@
-//! `FleetBudget` — the ONE budget authority bounding the SUM (design doc §5;
+//! `FleetBudget` — the ONE budget authority bounding the SUM (worker-fleet.md §5;
 //! ADR-042 §3).
 //!
 //! Every consumer declares a peak-CPU share and a thread/slot count; the
@@ -16,7 +16,8 @@
 //!
 //! # Discrepancy note (recorded, not redesigned)
 //!
-//! The design doc's worked 8-core table lists ambient `A = 2` while the
+//! The worked 8-core table in `docs/architecture/worker-fleet.md` §5 lists
+//! ambient `A = 2` while the
 //! rule column reads `max(1, floor((Q−H)/4))`, which evaluates to 1 at
 //! `Q = 8, H = 1` (leaving `S = 4`). This implementation follows the RULE
 //! literally; a deployed operator recovers the table's `A = 2, S = 3` split
@@ -32,7 +33,7 @@
 //! Q = 8 that is 6 pins, exactly the bin count every dispatch arm binds at
 //! (the ad-hoc `shares x 2` pin derivation — 8 seats at Q = 8 against
 //! 6 bins — retires with the hard cutover). Walk ADMISSION stays the
-//! share `S`: a gated bin parks, per design doc §5.
+//! share `S`: a gated bin parks, per worker-fleet.md §5.
 //!
 //! # Cross-authority contract: floor, both sides
 //!
@@ -56,7 +57,7 @@ use degenbot_config::FleetConfig;
 pub const DEFAULT_RESERVE_CPUS: u64 = 1;
 /// Minimum Solver share the fleet will host.
 pub const MIN_SOLVER_CPUS: u64 = 2;
-/// Today's `SimSlots` cap, preserved as the `SimDriver` slot cap (design doc §5).
+/// Today's `SimSlots` cap, preserved as the `SimDriver` slot cap (worker-fleet.md §5).
 pub const DEFAULT_SIM_SLOT_CAP: usize = 4;
 /// The registration intake station's `PoolStateUpdater` slot cap (PRG-3,
 /// ADR-042 F2: the registration crawl's pool-build consumers hosted as
@@ -66,7 +67,7 @@ pub const DEFAULT_POOL_STATE_UPDATER_SLOTS: usize = 4;
 
 /// Terminal, typed overrides (config/env) consumed by [`FleetBudget::derive`]
 /// a configured value wins, is logged, and participates in the same sum
-/// check (design doc §5: "overrides are terminal").
+/// check (worker-fleet.md §5: "overrides are terminal").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BudgetOverrides {
     /// `fleet.reserve_cpus` — reserve share `H`.
@@ -188,7 +189,7 @@ impl BudgetError {
     }
 }
 
-/// One consumer row of the boot allocation table (design doc §5) — declared
+/// One consumer row of the boot allocation table (worker-fleet.md §5) — declared
 /// `(peak_cpus, thread_count)` per the ADR's sum-bounding contract.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ConsumerShare {
@@ -204,7 +205,7 @@ pub struct ConsumerShare {
 }
 
 /// The derived fleet allocation — every consumer's declared share, the sum
-/// check, and the fractional remainder policy (design doc §5).
+/// check, and the fractional remainder policy (worker-fleet.md §5).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FleetBudget {
     /// The fractional quota `Q` this budget was derived from (cores).
@@ -325,8 +326,8 @@ impl FleetBudget {
         // cpu_budget's solve-bin POLICY — the floored quota minus the solve
         // headroom, floored at 1. cpu_budget floors that same fractional quota
         // for worker-existence sizing, so the counts cannot diverge into more
-        // bins than seats (design doc §5). Walk admission stays the share S —
-        // a gated bin parks (design doc §5).
+        // bins than seats (worker-fleet.md §5). Walk admission stays the share S —
+        // a gated bin parks (worker-fleet.md §5).
         let pinned_pin_count = usize::try_from(quota_floor)
             .unwrap_or(usize::MAX)
             .saturating_sub(solve_headroom)
@@ -482,7 +483,7 @@ impl FleetBudget {
 }
 
 /// Fractional quota detection seam: the typed `fleet.quota_cpus` override
-/// wins (terminal, per the design doc §5 override rule); unset detects the real cgroup
+/// wins (terminal, per the worker-fleet.md §5 override rule); unset detects the real cgroup
 /// via [`crate::quota::fractional_cpu_budget`]. Tests inject values
 /// directly into [`FleetBudget::derive`].
 #[must_use]
@@ -505,7 +506,7 @@ mod tests {
     fn the_8_core_quota_table_sums_exactly_against_the_floor() {
         let b = FleetBudget::derive(8.0, &overrides()).expect("8-core quota hostable");
         assert_eq!(b.quota_floor, 8);
-        // SUM invariant: H + A + R + M + S = Q (design doc §5).
+        // SUM invariant: H + A + R + M + S = Q (worker-fleet.md §5).
         assert_eq!(b.declared_sum(), b.quota_floor);
         assert_eq!(b.reserve_cpus, 1);
         assert_eq!(b.resolve_cpus, 1);

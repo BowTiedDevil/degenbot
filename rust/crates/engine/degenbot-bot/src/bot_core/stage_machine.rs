@@ -48,8 +48,8 @@
 //!
 //! This module holds NO provider, NO timers, NO `Instant`, and NO locks —
 //! all time enters as a `now_ms` argument and all I/O is returned for the
-//! driver to run. Invariants I1-I7 (design doc `block-epoch-pipeline.md`)
-//! bind every transition: the epoch is the only coordinate (I1), `seq`
+//! driver to run. Invariants I1-I7 (ADR-041,
+//! `docs/adr/ADR-041-block-epoch-pipeline.md`) bind every transition: the epoch is the only coordinate (I1), `seq`
 //! bumps exactly once per rewind (I2), stale contexts fail fast (I3),
 //! writers are Streaming-confined (I4), one publish per quiesce cycle (I5),
 //! one rewind in flight (I6), cutoff monotone (I7).

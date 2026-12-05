@@ -1,7 +1,7 @@
 //! The dispatcher: per-role bounded queues, one precedence grant loop, and
-//! the slot host that grants leases ONLY along the T-table (design doc §3–§4).
+//! the slot host that grants leases ONLY along the T-table (worker-fleet.md §3–§4).
 //!
-//! Precedence at lease time (design doc §4, reconciled):
+//! Precedence at lease time (worker-fleet.md §4, reconciled):
 //!
 //! 1. pinned continuations (T6) — cycle-critical; the pin IS the key;
 //! 2. sim-before-solve — queued `SimDriver` units drain before ANY new
@@ -12,7 +12,7 @@
 //!
 //! `Merge` is pinned at boot and NEVER queued. Queues are bounded and
 //! overflow LOUDLY (ADR-021 posture: classify, stop loudly, never silently
-//! drop). The deadlock ledger carries over (design doc §10): a unit whose results feed
+//! drop). The deadlock ledger carries over (worker-fleet.md §10): a unit whose results feed
 //! a pipe is never abandoned silently — abandoning one mid-flight trips the
 //! loud-abort tripwire (log at error + `std::process::abort`), mirroring the
 //! executor discipline.
@@ -40,7 +40,7 @@ pub type SlotId = u64;
 
 /// Warm allocator/L1/L2 arena token. Minted when a slot FIRST pins; reused
 /// (warm identity) across every cycle while that pin lives; released only at
-/// T9 — an arena is never live across a role switch (design doc §3.4).
+/// T9 — an arena is never live across a role switch (worker-fleet.md §3.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArenaToken(u64);
 
@@ -53,7 +53,7 @@ impl ArenaToken {
 
 /// A unit of role work. The payload is a `'static + Send` RUST closure — the
 /// fleet crate has no pyo3 in it and simulation never round-trips Python
-/// (design doc §8), so no worker ever holds a GIL across role work by
+/// (worker-fleet.md §8), so no worker ever holds a GIL across role work by
 /// construction.
 pub struct Unit {
     /// Unit id (dispatch bookkeeping).
@@ -261,7 +261,7 @@ pub enum EnqueueError {
     )]
     RoleNotActive(WorkerRole),
     /// Merge is pinned at boot and never queued.
-    #[error("merge is pinned at boot and never queued (design doc §4)")]
+    #[error("merge is pinned at boot and never queued (worker-fleet.md §4)")]
     MergeNeverQueued,
     /// Bounded queue at capacity.
     #[error("queue full: role {role:?} holds {len}/{cap} — loud overflow, never silent drop")]
@@ -301,7 +301,7 @@ pub enum SubmitError {
 }
 
 /// The submit-seam receipt (LW-T5, Seam E): a unit is NEVER dropped — the
-/// unbounded host backlog absorbs overflow (design doc §10 ledger); the receipt TELLS
+/// unbounded host backlog absorbs overflow (worker-fleet.md §10 ledger); the receipt TELLS
 /// the caller which path its unit took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SubmitReceipt {
@@ -409,7 +409,7 @@ fn take_solver_unit_for(queue: &mut VecDeque<Unit>, key: PinKey) -> Option<Unit>
 }
 
 /// The fleet host: slots, queues, posture, budget, telemetry — harness-
-/// driven core with no production callers yet (design doc §11; hosting of
+/// driven core with no production callers yet (worker-fleet.md §11; hosting of
 /// the real engines is F3–F5).
 pub struct FleetHost {
     budget: FleetBudget,
@@ -504,7 +504,7 @@ impl FleetHost {
     /// pinned to the LAST index, solver seats == LPT bins), then build the
     /// slot table / per-role queues / census rows FROM that layout, pin
     /// the merge sidecar (T1→T2→T4, exactly one), and self-register every
-    /// hosted role into the worker census (design doc §7).
+    /// hosted role into the worker census (worker-fleet.md §7).
     ///
     /// # Errors
     /// [`BudgetError`] fail-fasts on over-subscription / pinned-role floor;
@@ -702,7 +702,7 @@ impl FleetHost {
     }
 
     /// The sim intake cap in the current posture (read through the shared
-    /// owner — cordon floors it per design doc §6 effect (b)).
+    /// owner — cordon floors it per worker-fleet.md §6 effect (b)).
     #[must_use]
     pub fn sim_intake_cap(&self, slot_cap: usize) -> usize {
         self.posture.sim_intake_cap(slot_cap)
@@ -726,7 +726,7 @@ impl FleetHost {
     }
 
     /// The slot's warm arena token: identity is STABLE across cycles while
-    /// the pin lives; `None` once released via T9 (design doc §3.4).
+    /// the pin lives; `None` once released via T9 (worker-fleet.md §3.4).
     #[must_use]
     pub fn arena(&self, slot: SlotId) -> Option<ArenaToken> {
         let idx = usize::try_from(slot).ok()?;
@@ -840,7 +840,7 @@ impl FleetHost {
 
     /// Begin an epoch boundary: pin release (T9) is ONLY legal between this
     /// and [`FleetHost::end_epoch`] — quota re-detection and config
-    /// overrides drive it, never a mid-cycle event (design doc §3.3 T9).
+    /// overrides drive it, never a mid-cycle event (worker-fleet.md §3.3 T9).
     pub fn begin_epoch(&mut self) {
         self.epoch_boundary = true;
     }
@@ -851,7 +851,7 @@ impl FleetHost {
     }
 
     /// Release the pin on `key` (T9, epoch boundary only) and drop its warm
-    /// arena — an arena is never live across a role switch (design doc §3.4).
+    /// arena — an arena is never live across a role switch (worker-fleet.md §3.4).
     ///
     /// # Errors
     /// [`HostError::Transition`] (the FSM's `MidCyclePin`) off-boundary.
@@ -914,7 +914,7 @@ impl FleetHost {
         self.try_enqueue(unit).map_err(|(err, _)| err)
     }
 
-    /// The lossless refusal seam (design doc §10 never-drop): like [`FleetHost::
+    /// The lossless refusal seam (worker-fleet.md §10 never-drop): like [`FleetHost::
     /// enqueue`], but a refusal returns the unit BACK next to the typed
     /// error. The pooled-intake hosts need this under the SHARED posture
     /// owner: the owner is fed from the throttle-poller
@@ -1024,7 +1024,7 @@ impl FleetHost {
         queue_cap_for(role, seats)
     }
 
-    /// The one precedence grant loop (design doc §4). Returns granted
+    /// The one precedence grant loop (worker-fleet.md §4). Returns granted
     /// (grant, unit) pairs; the caller executes the unit's Rust closure on
     /// its own worker, then reports via [`FleetHost::start`] / [`FleetHost::complete`]
     /// / [`FleetHost::shed`]. A pinned continuation's `start` applies T6.
@@ -1099,12 +1099,12 @@ impl FleetHost {
         }
 
         // 3. Solver queue intake: new pin claims, admission-capped by the
-        //    Solver CPU share (a gated bin parks — design doc §5 note). Only reached
+        //    Solver CPU share (a gated bin parks — worker-fleet.md §5 note). Only reached
         //    after the sim queue drained: sim-before-solve at lease time.
         //    A unit whose key is HOT (pinned or in flight on its seat) is
         //    skipped here — it is granted only via T6 onto its OWN seat by
         //    the continuation lane; granting a hot key cold would seat one
-        //    bin on two workers (the pin IS the key, design doc §3.4).
+        //    bin on two workers (the pin IS the key, worker-fleet.md §3.4).
         let admission_cap = usize::try_from(self.budget.solver_cpus).unwrap_or(1);
         while self.count_leased_or_running(WorkerRole::Solver) < admission_cap {
             let Some(idle) = self.first_idle_slot() else {
@@ -1165,7 +1165,7 @@ impl FleetHost {
     /// grants run strictly BEHIND solve/sim/resolve precedence (the deferrable
     /// role drains the leftovers). Cordon is enforced at ENQUEUE time —
     /// Deferrable intake is held while cordoned, so this loop sees no queued
-    /// units then; in-flight units finish normally (never cancelled, design doc §6).
+    /// units then; in-flight units finish normally (never cancelled, worker-fleet.md §6).
     fn dispatch_pool_state_updates(&mut self, grants: &mut Vec<(Grant, Unit)>) {
         let poolupd_cap = self.budget.pool_state_updater_slots;
         let mut poolupd_busy = self.count_leased_or_running(WorkerRole::PoolStateUpdater);
@@ -1408,7 +1408,7 @@ impl FleetHost {
     /// The stranded-pipe tripwire: abandoning a unit whose results feed a
     /// pipe WITHOUT draining it first hits the loud-abort path (log at
     /// error + `std::process::abort`) — the executor discipline carried
-    /// over verbatim (design doc §10, ledger item 3). The harness injects an observing
+    /// over verbatim (worker-fleet.md §10, ledger item 3). The harness injects an observing
     /// tripwire via [`FleetHost::with_tripwire_observer`].
     ///
     /// # Errors
@@ -1416,7 +1416,7 @@ impl FleetHost {
     /// before returning).
     pub fn strand_unit(&mut self, slot: SlotId) -> Result<(), HostError> {
         op_error!(domain = pump, slot,
-            "stranded result pipe: a dead host abandons a unit with in-flight result sends — loud abort (design doc §10, ledger item 3)"
+            "stranded result pipe: a dead host abandons a unit with in-flight result sends — loud abort (worker-fleet.md §10, ledger item 3)"
         );
         (self.tripwire)("stranded result pipe: unit abandoned mid-drain");
         Err(HostError::StrandedPipe(slot))
@@ -1453,7 +1453,7 @@ impl FleetHost {
     }
 }
 
-/// The default loud-abort tripwire (executor discipline, design doc §10 ledger item 3): the error
+/// The default loud-abort tripwire (executor discipline, worker-fleet.md §10 ledger item 3): the error
 /// is logged by [`FleetHost::strand_unit`], then the process aborts —
 /// swallowing the error is never an option.
 fn loud_abort(_reason: &str) {
@@ -1483,7 +1483,7 @@ pub enum PanicAction {
 
 /// Policy object consulted when a submitted unit panics with
 /// `result_pipe: true` (abandoning its results would strand the pipe,
-/// design doc §10).
+/// worker-fleet.md §10).
 pub trait PanicVerdict: Send + Sync + 'static {
     /// Prescribe the action for a panicking unit. The payload names the
     /// unit and the seat that was executing it.

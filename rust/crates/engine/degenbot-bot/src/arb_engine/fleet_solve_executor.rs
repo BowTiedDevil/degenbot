@@ -8,7 +8,7 @@
 //! warm L1/L2 + allocator arenas, carried
 //! over); per-path result streaming is the callers' existing per-path
 //! mpsc sends (not per-bin) and is unchanged. The deadlock ledger carries
-//! over verbatim (design doc §10): a submitted unit whose results feed a
+//! over verbatim (worker-fleet.md §10): a submitted unit whose results feed a
 //! pipe is never dropped — the per-role queue's loud ADR-021 overflow is
 //! backed by an unbounded host-side backlog (the legacy mpsc was
 //! unbounded), and every seat/host failure is a loud abort.
@@ -122,7 +122,7 @@ impl FleetSolveExecutor {
     /// Solver pin, and run the dispatch loop on the host thread. Fail-loud
     /// (the typed `BootError`) when the declared shares cannot host the
     /// quota — oversubscription is a configuration bug surfaced at boot,
-    /// never a runtime throttle storm (design doc §5).
+    /// never a runtime throttle storm (worker-fleet.md §5).
     ///
     /// # Errors
     /// [`BootError`] — the fleet budget sum check or a boot invariant.
@@ -163,7 +163,7 @@ impl FleetSolveExecutor {
         let solver_seats = host.budget().solver_pin_count;
         let (tx, rx) = mpsc::channel::<HostMsg>();
         // Per-seat mailboxes: a seat is a persistent keyed pin — one unit
-        // at a time, warm arenas across cycles (design doc §3.4).
+        // at a time, warm arenas across cycles (worker-fleet.md §3.4).
         let mut seat_senders = Vec::with_capacity(solver_seats);
         let mut seat_mailboxes = Vec::with_capacity(solver_seats);
         for _seat in 0..solver_seats {
@@ -915,7 +915,7 @@ mod tests {
         );
     }
     // ---- Posture & precedence at the submit seam ---------------------------
-    /// Solver admission is posture-INVARIANT — design doc §6's cordon effects
+    /// Solver admission is posture-INVARIANT — worker-fleet.md §6's cordon effects
     /// hold only the Deferrable classes + the sim intake floor, and
     /// `workers::role` declares `Solver` `CordonClass::Never`; a cordon never
     /// refuses a Solver bin at the submit seam, because a refusal strands the

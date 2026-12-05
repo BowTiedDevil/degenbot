@@ -1,4 +1,4 @@
-//! The `NoopStubFleetHost` conformance harness (design doc §11) — a
+//! The `NoopStubFleetHost` conformance harness (worker-fleet.md §11) — a
 //! `NoopStubEngine`-style executable spec at fleet scope, `#[cfg(test)]`-
 //! declared only, NEVER runtime-selectable.
 //!
@@ -162,7 +162,7 @@ fn every_v1_active_role_walks_its_legal_transition_path() {
 // (the deleted first_idle_home_slot budget re-derivation: every
 // scripted-seat read now goes through the boot-frozen SlotLayout.)
 
-/// design doc §3.3's illegal table, asserted on the pure FSM for EVERY role in
+/// worker-fleet.md §3.3's illegal table, asserted on the pure FSM for EVERY role in
 /// `ALL_ROLES` (declared roles included — the table is role-complete).
 #[test]
 fn every_illegal_transition_is_rejected_for_every_role() {
@@ -187,7 +187,7 @@ fn every_illegal_transition_is_rejected_for_every_role() {
                 Transition::DrainComplete,
                 Transition::ReleasePin,
             ] {
-                // Sweep the FULL cross product; anything not in design doc §3.3's rows
+                // Sweep the FULL cross product; anything not in worker-fleet.md §3.3's rows
                 // must reject. The legal pairs (superset below) are excluded
                 // by matching the exact from/t combinations the table allows.
                 if legal_in_table(from, t) {
@@ -213,7 +213,7 @@ fn every_illegal_transition_is_rejected_for_every_role() {
     }
 }
 
-/// The legal (from, transition) pairs of design doc §3.3, table-encoded exactly once —
+/// The legal (from, transition) pairs of worker-fleet.md §3.3, table-encoded exactly once —
 /// the harness's independent restatement of the table.
 fn legal_in_table(from: SlotState, t: Transition) -> bool {
     matches!(
@@ -237,7 +237,7 @@ fn legal_in_table(from: SlotState, t: Transition) -> bool {
     )
 }
 
-/// design doc §3.3's named illegal rows, asserted by exact class.
+/// worker-fleet.md §3.3's named illegal rows, asserted by exact class.
 #[test]
 fn the_named_illegal_rows_reject_by_class() {
     const ADMITS: TransitionContext = TransitionContext {
@@ -426,7 +426,7 @@ fn the_stranded_pipe_tripwire_fires_on_host_death_mid_drain() {
 /// A worker never holds a GIL across role work: the fleet graph carries NO
 /// pyo3 (the crate-level dependency assertion) and role units are 'static
 /// Send Rust closures executed host-side — simulation never round-trips
-/// Python (design doc §8).
+/// Python (worker-fleet.md §8).
 ///
 /// live-invariant gate (ADR-087 D2): watches the live `degenbot-workers` manifest and its host-side `Unit` dispatch; not tripwire precedent.
 #[test]
@@ -435,7 +435,7 @@ fn role_work_never_crosses_python_the_fleet_graph_is_pyo3_free() {
     let text = std::fs::read_to_string(manifest).expect("crate manifest readable");
     assert!(
         !text.contains("pyo3"),
-        "degenbot-workers must not pull pyo3 (the FFI boundary rule, docs/architecture/worker-fleet.md design doc §8: FFI crossed only for runtime/startup concerns)"
+        "degenbot-workers must not pull pyo3 (the FFI boundary rule, docs/architecture/worker-fleet.md §8: FFI crossed only for runtime/startup concerns)"
     );
     // Units dispatch as plain Rust closures: a real thread runs the unit
     // body to completion host-side without any interpreter round-trip.
@@ -806,7 +806,7 @@ mod pin_derive {
 /// LW-T2 (Seam B): the lane ctx's warm arena is minted at the GRANT seam —
 /// the FIRST cycle's ctx already carries the warm token; the identity
 /// survives cycles within a pin, and a T9 role switch yields a DIFFERENT
-/// token on re-claim (an arena never lives across a role switch, design doc §3.4).
+/// token on re-claim (an arena never lives across a role switch, worker-fleet.md §3.4).
 #[test]
 fn lane_ctx_arena_is_minted_at_grant_time_warm_across_cycles_and_fresh_after_t9() {
     let mut host = stub_host();

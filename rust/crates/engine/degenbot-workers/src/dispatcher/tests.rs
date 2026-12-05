@@ -457,7 +457,7 @@ fn submitting_sims_and_solves_together_grants_all_sims_before_any_solve() {
         .expect("solver grants present");
     assert!(
         last_sim < first_solve,
-        "ALL sims must grant before ANY solve (design doc §4 rule 2): {grants:?}"
+        "ALL sims must grant before ANY solve (worker-fleet.md §4 rule 2): {grants:?}"
     );
 }
 

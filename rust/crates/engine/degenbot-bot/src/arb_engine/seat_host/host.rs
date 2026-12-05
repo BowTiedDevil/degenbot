@@ -568,7 +568,7 @@ pub(crate) fn abort_unrecoverable(
 /// The pooled pair's abort funnel: the descriptor's tag + noun into the ONE
 /// emission. Loud, unrecoverable executor failure: a dead host would strand
 /// in-flight receipts — an awaiting caller parks forever (stranded pipe,
-/// design doc §10) — so swallowing the error is never an option.
+/// worker-fleet.md §10) — so swallowing the error is never an option.
 fn abort_executor(desc: &SeatRoleDesc, context: &str, err: &str) -> ! {
     abort_unrecoverable(desc.abort_tag, desc.noun, context, err)
 }

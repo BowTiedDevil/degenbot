@@ -1,5 +1,5 @@
 //! `WorkerRole` — the sized role enum and its policy attributes (ADR-042
-//! design doc §3.1).
+//! worker-fleet.md §3.1).
 //!
 //! Mirrors `degenbot-bot`'s `stage_handlers::ALL_STAGES` idiom: a sized
 //! `const` table plus a u8 index used by the conformance stub. Adding a
@@ -9,7 +9,7 @@
 //!
 //! Design: docs/architecture/worker-fleet.md
 
-/// Class deciding what cordon does to a role's lease intake (design doc §6).
+/// Class deciding what cordon does to a role's lease intake (worker-fleet.md §6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CordonClass {
     /// Never cordoned: pinned latency-critical work (`Solver`, `Merge`,
@@ -23,7 +23,7 @@ pub enum CordonClass {
     Deferrable,
 }
 
-/// Work a fleet worker slot can be leased for (design doc §3.1). The first
+/// Work a fleet worker slot can be leased for (worker-fleet.md §3.1). The first
 /// four variants are v1-active; the remainder are **declared now, hosted
 /// later** — adding them later must be an entry here plus a posture/census
 /// row, not a redesign.
@@ -81,7 +81,7 @@ pub const V1_ACTIVE_ROLES: [WorkerRole; 5] = [
 ];
 
 impl WorkerRole {
-    /// What cordon does to this role's lease intake (design doc §6):
+    /// What cordon does to this role's lease intake (worker-fleet.md §6):
     /// `Never` roles lease freely, `SimPool` intake is floored, and
     /// `Deferrable` intake is held entirely while cordoned.
     #[must_use]
@@ -252,7 +252,7 @@ mod tests {
 
     #[test]
     fn cordon_classes_match_the_sign_off_table() {
-        // design doc §6: (b) sim-slot intake throttled; (c) declared
+        // worker-fleet.md §6: (b) sim-slot intake throttled; (c) declared
         // background roles held; merge pin + ambient I/O never cordoned;
         // Submitter never deferrable; Solver/Resolve unregulaged v1 roles.
         let class = |r: WorkerRole| match r.cordon_class() {

@@ -1,4 +1,4 @@
-//! The `Nominal ⇄ Cordoned` posture FSM (design doc §6) — the first
+//! The `Nominal ⇄ Cordoned` posture FSM (worker-fleet.md §6) — the first
 //! consumer of `degenbot.cgroup.throttled` (`cpu_budget::cgroup_throttle_delta`).
 //!
 //! Thresholds are typed, runtime-tunable config keys (the sign-off
@@ -24,7 +24,7 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::role::CordonClass;
 
-/// Process-level fleet posture. NOT a slot state (design doc §3.2): it
+/// Process-level fleet posture. NOT a slot state (worker-fleet.md §3.2): it
 /// gates lease transitions, it never sheds a running unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FleetPosture {
@@ -67,7 +67,7 @@ pub enum PostureCause {
     /// (the lane is still dead) — the cordon is STICKY until a fresh
     /// process. In-flight paths get terminal receipts; the process
     /// stays alive (the cordoned posture holds deferrable intake and
-    /// floors sim intake — the design doc §6 cordon effects).
+    /// floors sim intake — the worker-fleet.md §6 cordon effects).
     LaneDeath,
 }
 
@@ -96,7 +96,7 @@ pub struct PosturePolicy {
     /// Enter trigger (b) window.
     pub duty_window_ms: u64,
     /// Exit: this much continuous clean time required after the last dirty
-    /// sample (hysteresis prevents flapping; design doc §6: 10 s).
+    /// sample (hysteresis prevents flapping; worker-fleet.md §6: 10 s).
     pub exit_clean_ms: u64,
     /// Cordon effect (b): sim intake cap while cordoned; `None` = half the
     /// slot cap (in-flight sims are never cancelled).
@@ -104,7 +104,7 @@ pub struct PosturePolicy {
 }
 
 impl PosturePolicy {
-    /// The design-doc §6 defaults (2 events / 1 s, >2% / 5 s, 10 s clean),
+    /// The worker-fleet.md §6 defaults (2 events / 1 s, >2% / 5 s, 10 s clean),
     /// used when a host boots without a typed config (hermetic runs).
     #[must_use]
     pub const fn doc_defaults() -> Self {
@@ -132,7 +132,7 @@ impl PosturePolicy {
     }
 
     /// The cordon sim-intake cap: override or half the slot cap, floored
-    /// at 1, never above the cap (design doc §6 effect (b)).
+    /// at 1, never above the cap (worker-fleet.md §6 effect (b)).
     #[must_use]
     pub fn sim_intake_cap(&self, slot_cap: usize) -> usize {
         self.sim_intake_floor_override
@@ -299,7 +299,7 @@ impl ThrottleSample {
 }
 
 /// Loud-transition counters (exported with the posture metrics so
-/// thresholds are tuned against measurements, design doc §6).
+/// thresholds are tuned against measurements, worker-fleet.md §6).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PostureCounters {
     /// Cordons entered.
@@ -333,7 +333,7 @@ pub struct PostureStateMachine {
     /// exit refuses to lift the cordon — the lane is still dead. Only
     /// a fresh process clears it (the operator restart path); there is
     /// deliberately no in-process clear API (a sticky cordon that
-    /// silently un-sticks is exactly the silent-narrow class design doc §10
+    /// silently un-sticks is exactly the silent-narrow class worker-fleet.md §10
     /// forbids).
     lane_death_hold: bool,
 }
@@ -407,7 +407,7 @@ impl PostureStateMachine {
     /// cordon from ANY state with its OWN exit discipline: the cordon
     /// is sticky (the clean window never lifts it — see
     /// [`Self::maybe_exit`]), in-flight paths get terminal receipts at
-    /// the detection site, and the process stays alive under the design doc §6
+    /// the detection site, and the process stays alive under the worker-fleet.md §6
     /// cordon effects. Idempotent while the hold is already set (the
     /// counter still counts every cause).
     pub fn observe_cause(&mut self, cause: PostureCause) -> PostureChange {
@@ -439,7 +439,7 @@ impl PostureStateMachine {
     }
 
     /// Whether the posture admits new lease intake for `class` right now
-    /// (design doc §6: `Never` and `SimPool` lease freely — sim is only intake-FLOORED;
+    /// (worker-fleet.md §6: `Never` and `SimPool` lease freely — sim is only intake-FLOORED;
     /// `Deferrable` is held while cordoned).
     #[must_use]
     pub const fn admits_lease(&self, class: CordonClass) -> bool {
@@ -449,7 +449,7 @@ impl PostureStateMachine {
         )
     }
 
-    /// The sim intake cap in the current posture (design doc §6 effect (b)).
+    /// The sim intake cap in the current posture (worker-fleet.md §6 effect (b)).
     #[must_use]
     pub fn sim_intake_cap(&self, slot_cap: usize) -> usize {
         match self.state {
@@ -527,7 +527,7 @@ impl PostureStateMachine {
             return PostureChange::Held;
         }
         // Exit: `exit_clean_ms` of clean time since the last dirty sample
-        // (hysteresis; design doc §6: 10 s of clean windows).
+        // (hysteresis; worker-fleet.md §6: 10 s of clean windows).
         let dirty_recently = self
             .last_unclean_ms
             .is_some_and(|last| now_ms.saturating_sub(last) < self.policy.exit_clean_ms);
@@ -908,7 +908,7 @@ mod tests {
     }
 
     /// The cordon effects hold under a lane-death cause exactly as under
-    /// a throttle cause (the design doc §6 vocabulary: deferrable intake held,
+    /// a throttle cause (the worker-fleet.md §6 vocabulary: deferrable intake held,
     /// sim intake floored, in-flight units complete).
     #[test]
     fn lane_death_cordon_effects_match_the_throttle_vocabulary() {
@@ -1002,7 +1002,7 @@ mod tests {
     #[test]
     fn sub_threshold_duty_never_cordons() {
         let mut m = sm();
-        // 1% duty (design doc: steady state 0.18%) for ten windows.
+        // 1% duty (worker-fleet.md §6: steady state 0.18%) for ten windows.
         for t in 0..10_u64 {
             m.observe((t + 1) * 1_000, sample(0, 10_000, 1_000_000));
         }
@@ -1099,7 +1099,7 @@ mod tests {
     fn typed_config_projects_all_the_q5_amendment_thresholds() {
         let cfg = degenbot_config::BotConfig::default();
         let p = PosturePolicy::from_config(&cfg.fleet);
-        // Defaults mirror design doc §6: 2 events / 1 s, >2% / 5 s, 10 s.
+        // Defaults mirror worker-fleet.md §6: 2 events / 1 s, >2% / 5 s, 10 s.
         assert_eq!(p.enter_events, 2);
         assert_eq!(p.enter_window_ms, 1_000);
         assert!((p.duty_percent - 2.0).abs() < 1e-9, "duty default is 2%");

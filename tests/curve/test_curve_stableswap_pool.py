@@ -12,8 +12,8 @@ Role split after the golden conversion (survey T8):
 - This module keeps what legitimately needs a live fork (marked
   ``online_rpc``): pool construction over a live node, pinned-block state
   reads, ``bot.update`` across a fork advance, and the live registry
-  discovery sweeps (the design doc's exclusion rule — discovery, not
-  regression).
+  discovery sweeps (the exclusion rule in
+  ``docs/architecture/golden-onchain-parity.md``: discovery, not regression).
 - The A-ramp and metapool base-cache regressions replay the recorded on-chain
   state from cassettes (no fork, no RPC). Re-record a cassette against a live
   fork with ``scripts/record_curve_tripool_cassette.py --block <N>`` when the

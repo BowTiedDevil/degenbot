@@ -12,7 +12,7 @@
 //! # The admission model (design gate — decided BEFORE any code moved)
 //!
 //! All three fleet roles reconcile under ONE invariant — the never-drop
-//! ledger (design doc §10): no admission path drops or refuses a unit. A
+//! ledger (worker-fleet.md §10): no admission path drops or refuses a unit. A
 //! full per-role queue and a cordon hold BOTH convert to a wait (spill
 //! into the unbounded host backlog, drain FIFO); the only failure shape is
 //! a closed host channel, and that is a loud abort (a lost unit strands

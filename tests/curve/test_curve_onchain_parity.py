@@ -9,7 +9,8 @@ signature). One representative pool per Curve variant — plain stableswap
 (3pool DAI/USDC/USDT) and crypto (Tricrypto WETH/WBTC/USDT) — with the full
 ``_test_calculations`` permutation x multiplier loop. The broad live discovery
 loops (``test_factory_stableswap_pools`` / ``test_base_registry_pools``) stay
-as live gates (excluded from CI per the design doc's exclusion rule).
+as live gates (excluded from CI per the exclusion rule in
+``docs/architecture/golden-onchain-parity.md``).
 
 Pool construction: built I/O-free (ADR-005) via :func:`make_curve_pool` +
 :class:`FakeCurveDataProvider` from a **cassette** recorded at the pinned block
