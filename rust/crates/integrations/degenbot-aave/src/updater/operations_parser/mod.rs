@@ -73,6 +73,9 @@ mod validation;
 mod tests;
 
 #[cfg(test)]
+mod liquidation_debt_legs;
+
+#[cfg(test)]
 mod receipt_repro;
 
 use ownership::DecodedReceiptLog;

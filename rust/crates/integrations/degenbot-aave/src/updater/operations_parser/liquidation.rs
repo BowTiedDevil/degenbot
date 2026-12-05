@@ -330,26 +330,34 @@ impl<'a> TransactionOperationsParser<'a, '_> {
     }
 
     /// the parity-critical
-    /// `SINGLE/COMBINED_BURN/SEPARATE_BURNS` pattern-detection debt-burn
+    /// `SINGLE/COMBINED_BURN/SEPARATE_BURNS` pattern-detection debt-movement
     /// collector.
+    ///
+    /// A movement is a `Burn`, or the interest-exceeds `Mint` whose net effect
+    /// is a burn ([`ScaledTokenEvent::is_debt_movement`]): one report per
+    /// liquidation leg, whichever shape that leg's `_burnScaled` emitted.
     ///
     /// Collection strategy (port-EXACT):
     /// - Single liquidation per user: collect ALL debt burns (no asset filter)
     ///   → handles bad-debt liquidations where `_burnBadDebt()` burns all debt positions.
+    ///   The interest-exceeds Mint is collected only for this liquidation's own
+    ///   debt vToken, because a borrow elsewhere in the transaction is not a
+    ///   movement.
     /// - Multiple liquidations per user: use asset filter + sequential matching
-    ///   to disambiguate which burns belong to which liquidation.
-    ///   - **`SEPARATE_BURNS`** (`liquidation_count_for_asset == total_burn_count`):
-    ///     burn `i` belongs to liquidation `i`; return the burn at
+    ///   to disambiguate which movements belong to which liquidation.
+    ///   - **`SEPARATE_BURNS`** (`liquidation_count_for_asset == movement_count`):
+    ///     movement `i` belongs to liquidation `i`; return the movement at
     ///     `liquidation_position`.
-    ///   - **`COMBINED_BURN`** (`liquidation_count_for_asset > total_burn_count` +
-    ///     `liquidation_position == 0`): all burns go to the first liquidation.
+    ///   - **`COMBINED_BURN`** (`liquidation_count_for_asset > movement_count` +
+    ///     `liquidation_position == 0`): every movement goes to the first
+    ///     liquidation.
     ///
     /// # The ray-scale `index` lane
     ///
-    /// The Burn event's `index` (a ray-scale u256 liquidity-index value) is
+    /// A movement's `index` (a ray-scale u256 liquidity-index value) is
     /// deliberately NOT stored in `assigned_indices` — every membership query
     /// is against the small-int logIndex, and a u64 set can't hold ray
-    /// values. The index's own contract is enforced here instead: a burn that
+    /// values. The index's own contract is enforced here instead: a movement that
     /// states no `index`, or a zero one, is a
     /// [`ParseError::IllFormedEvent`] refusal, in every build. The parse is the
     /// only check on the field, so the refusal belongs at the event's own
@@ -358,12 +366,12 @@ impl<'a> TransactionOperationsParser<'a, '_> {
     ///
     /// # Errors
     ///
-    /// [`ParseError::IllFormedEvent`] for a burn whose `index` is absent or
-    /// zero, for a burn count above its liquidation count (the
+    /// [`ParseError::IllFormedEvent`] for a movement whose `index` is absent or
+    /// zero, for a movement count above its liquidation count (the
     /// `SEPARATE_BURNS`/`COMBINED_BURN` classification has no answer), and for
     /// a `SEPARATE_BURNS` target an earlier operation already claimed. A
-    /// refused burn is never entered in `assigned_indices`.
-    pub(super) fn collect_debt_burns<'b>(
+    /// refused movement is never entered in `assigned_indices`.
+    pub(super) fn collect_debt_movements<'b>(
         user: Address,
         debt_v_token_address: Option<Address>,
         scaled_events: &'b [ScaledTokenEvent<'a>],
@@ -375,22 +383,30 @@ impl<'a> TransactionOperationsParser<'a, '_> {
     where
         'a: 'b,
     {
-        let mut burns: Vec<&ScaledTokenEvent<'a>> = Vec::new();
+        let mut movements: Vec<&ScaledTokenEvent<'a>> = Vec::new();
         if user_liquidation_count == 1 {
-            // Single liquidation per user: collect ALL debt burns (no asset filter).
-            let mut candidate_burns: Vec<&ScaledTokenEvent<'a>> = scaled_events
+            // Single liquidation per user: collect ALL debt movements (no asset
+            // filter on the burns). The interest-exceeds Mint IS the liquidation
+            // group's own report, so it is filtered to this liquidation's debt
+            // vToken — a borrow elsewhere in the transaction is not a movement.
+            let mut candidates: Vec<&ScaledTokenEvent<'a>> = scaled_events
                 .iter()
                 .filter(|ev| {
+                    let is_burn = matches!(
+                        ev.event_type,
+                        ScaledTokenEventType::DebtBurn | ScaledTokenEventType::GhoDebtBurn
+                    );
                     !assigned_indices.contains(&ev.log_index)
                         && ev.user_address == user
-                        && (ev.event_type == ScaledTokenEventType::DebtBurn
-                            || ev.event_type == ScaledTokenEventType::GhoDebtBurn)
+                        && (is_burn
+                            || (ev.is_debt_movement()
+                                && Some(ev.token_address) == debt_v_token_address))
                 })
                 .collect();
-            candidate_burns.sort_by_key(|e| e.log_index);
-            for ev in candidate_burns {
-                require_debt_burn_index(ev)?;
-                burns.push(ev);
+            candidates.sort_by_key(|e| e.log_index);
+            for ev in candidates {
+                require_debt_movement_index(ev)?;
+                movements.push(ev);
                 assigned_indices.insert(ev.log_index);
             }
         } else {
@@ -402,63 +418,56 @@ impl<'a> TransactionOperationsParser<'a, '_> {
                 .copied()
                 .unwrap_or(1);
             let is_multi_liquidation = liquidation_count_for_asset > 1;
-            // Get ALL burns for this (user, debt_asset) to determine pattern.
-            // Don't filter by assigned_indices yet — we need total count for
-            // pattern detection.
-            let mut all_burns_for_asset: Vec<&ScaledTokenEvent<'a>> = scaled_events
+            // Every movement of this (user, debt_asset) group states the group's
+            // shape, so the count is read before the claim filter.
+            let mut group_movements: Vec<&ScaledTokenEvent<'a>> = scaled_events
                 .iter()
                 .filter(|ev| {
-                    ev.user_address == user
-                        && (ev.event_type == ScaledTokenEventType::DebtBurn
-                            || ev.event_type == ScaledTokenEventType::GhoDebtBurn)
-                        && ev.token_address == debt_v
+                    ev.user_address == user && ev.token_address == debt_v && ev.is_debt_movement()
                 })
                 .collect();
-            all_burns_for_asset.sort_by_key(|e| e.log_index);
-            // Now get only unassigned burns for assignment.
-            let candidate_burns: Vec<&ScaledTokenEvent<'a>> = all_burns_for_asset
+            group_movements.sort_by_key(|e| e.log_index);
+            let candidates: Vec<&ScaledTokenEvent<'a>> = group_movements
                 .iter()
                 .copied()
                 .filter(|ev| !assigned_indices.contains(&ev.log_index))
                 .collect();
-            // Determine pattern: COMBINED_BURN vs SEPARATE_BURNS.
-            let total_burn_count = all_burns_for_asset.len();
-            if is_multi_liquidation && !candidate_burns.is_empty() {
-                if liquidation_count_for_asset < total_burn_count {
-                    return Err(unplaceable_burn_set(
-                        candidate_burns[0],
-                        total_burn_count,
+            let movement_count = group_movements.len();
+            if is_multi_liquidation && !candidates.is_empty() {
+                if liquidation_count_for_asset < movement_count {
+                    return Err(unplaceable_movement_set(
+                        candidates[0],
+                        movement_count,
                         liquidation_count_for_asset,
                     ));
                 }
-                if liquidation_count_for_asset == total_burn_count {
-                    // SEPARATE_BURNS pattern: each liquidation gets exactly one burn.
-                    let target_burn = all_burns_for_asset[liquidation_position];
-                    if assigned_indices.contains(&target_burn.log_index) {
-                        return Err(already_claimed_burn(target_burn, liquidation_position));
+                if liquidation_count_for_asset == movement_count {
+                    // One movement per leg: this leg's own movement is its report.
+                    let own = group_movements[liquidation_position];
+                    if assigned_indices.contains(&own.log_index) {
+                        return Err(already_claimed_movement(own, liquidation_position));
                     }
-                    require_debt_burn_index(target_burn)?;
-                    burns.push(target_burn);
-                    assigned_indices.insert(target_burn.log_index);
+                    require_debt_movement_index(own)?;
+                    movements.push(own);
+                    assigned_indices.insert(own.log_index);
                 } else if liquidation_position == 0 {
-                    // COMBINED_BURN pattern: more liquidations than burns.
-                    // All burns go to the first liquidation.
-                    for ev in candidate_burns {
-                        require_debt_burn_index(ev)?;
-                        burns.push(ev);
+                    // Fewer movements than legs: the movements report the whole
+                    // group, so every one of them belongs to the first leg's op.
+                    for ev in candidates {
+                        require_debt_movement_index(ev)?;
+                        movements.push(ev);
                         assigned_indices.insert(ev.log_index);
                     }
                 }
             } else {
-                // Single liquidation or no burns: collect all available burns.
-                for ev in candidate_burns {
-                    require_debt_burn_index(ev)?;
-                    burns.push(ev);
+                for ev in candidates {
+                    require_debt_movement_index(ev)?;
+                    movements.push(ev);
                     assigned_indices.insert(ev.log_index);
                 }
             }
         }
-        Ok(burns)
+        Ok(movements)
     }
 
     /// Collect the collateral events this liquidation owns: the semantic
@@ -604,9 +613,8 @@ impl<'a> TransactionOperationsParser<'a, '_> {
     /// `GhoLiquidation` if the debt asset is GHO). Coordinates:
     /// - `analyze_liquidation_scenarios` + `analyze_user_liquidation_count` (the
     ///   pre-analysis dicts over `all_events`).
-    /// - `collect_debt_burns` (the `SINGLE/COMBINED_BURN/SEPARATE_BURNS` detection).
+    /// - `collect_debt_movements` (the `SINGLE/COMBINED_BURN/SEPARATE_BURNS` detection).
     /// - `collect_collateral_events` (the `collateral_burn` vs `collateral_transfers` split).
-    /// - the `debt_mint` net-debt-increase branch (accrued interest > repayment).
     ///
     /// # Errors
     ///
@@ -619,7 +627,7 @@ impl<'a> TransactionOperationsParser<'a, '_> {
     /// own cause.
     ///
     /// Returns [`ParseError::IllFormedEvent`] when
-    /// [`Self::collect_debt_burns`] refuses one of the transaction's debt burns.
+    /// [`Self::collect_debt_movements`] refuses one of the transaction's debt burns.
     #[expect(clippy::too_many_lines, clippy::too_many_arguments)] // 5-nested-branch fn — intrinsic; one arg per parse coordinate
     pub(super) fn create_liquidation_operation(
         &mut self,
@@ -680,8 +688,9 @@ impl<'a> TransactionOperationsParser<'a, '_> {
                 liquidation_position += 1;
             }
         }
-        // Collect debt burns (SINGLE/COMBINED_BURN/SEPARATE_BURNS detection).
-        let debt_burns = Self::collect_debt_burns(
+        // Collect the group's debt movements (SINGLE/COMBINED_BURN/SEPARATE_BURNS
+        // detection).
+        let debt_movements = Self::collect_debt_movements(
             user,
             Some(debt_v_token_address),
             scaled_events,
@@ -722,51 +731,17 @@ impl<'a> TransactionOperationsParser<'a, '_> {
             transfers: collateral_transfers,
             ..
         } = scan;
-        // Find debt mint events that represent net debt increase during
-        // liquidation (when accrued interest > debt repayment:
-        // balance_increase > amount).
-        let mut debt_mint: Option<&ScaledTokenEvent<'a>> = None;
-        for scaled_event in scaled_events {
-            if assigned_indices.contains(&scaled_event.log_index) {
-                continue;
-            }
-            if scaled_event.user_address != user {
-                continue;
-            }
-            if is_gho && scaled_event.event_type != ScaledTokenEventType::GhoDebtMint {
-                continue;
-            }
-            if !is_gho && scaled_event.event_type != ScaledTokenEventType::DebtMint {
-                continue;
-            }
-            // Match debt mint events only if they belong to this liquidation's
-            // debt asset (parity: assert event_token_address == debt_v_token_address).
-            if scaled_event.token_address != debt_v_token_address {
-                continue;
-            }
-            let bal_inc = scaled_event.balance_increase.unwrap_or(U256::ZERO);
-            debug_assert!(
-                bal_inc > scaled_event.amount,
-                "parity: balance_increase > amount for net-debt-increase mint"
-            );
-            debt_mint = Some(scaled_event);
-            break;
-        }
-        // Assemble scaled_token_events + balance_transfer_events.
+        // Assemble scaled_token_events + balance_transfer_events. The debt
+        // movements may be empty (a flash-loan liquidation, or a leg whose whole
+        // repay was consumed by interest); a collateral burn may be absent when
+        // the seized collateral is an interest-exceeds Mint or a transfer.
         let mut scaled_token_events: Vec<ScaledTokenEvent<'a>> = Vec::new();
         let mut balance_transfer_events: Vec<&'a Log> = Vec::new();
-        // Note: debt_burns may be empty for flash loan liquidations or when
-        // interest > repayment; debt_mint is set when interest > repayment;
-        // collateral_burn may be None when collateral is transferred to treasury.
         if let Some(burn) = collateral_burn {
             scaled_token_events.push(clone_scaled_event(burn));
         }
-        // Add all debt burns (primary and secondary).
-        for burn in &debt_burns {
-            scaled_token_events.push(clone_scaled_event(burn));
-        }
-        if let Some(mint) = debt_mint {
-            scaled_token_events.push(clone_scaled_event(mint));
+        for movement in &debt_movements {
+            scaled_token_events.push(clone_scaled_event(movement));
         }
         if !collateral_transfers.is_empty() {
             // Add all collateral transfers to scaled_token_events. Both
@@ -802,58 +777,60 @@ impl<'a> TransactionOperationsParser<'a, '_> {
     }
 }
 
-/// The event kind a debt-burn refusal names.
-fn debt_burn_kind(ev: &ScaledTokenEvent<'_>) -> &'static str {
+/// The event kind a debt-movement refusal names.
+fn debt_movement_kind(ev: &ScaledTokenEvent<'_>) -> &'static str {
     match ev.event_type {
         ScaledTokenEventType::GhoDebtBurn => "GhoDebtBurn",
+        ScaledTokenEventType::GhoDebtMint => "GhoDebtMint",
+        ScaledTokenEventType::DebtMint => "DebtMint",
         _ => "DebtBurn",
     }
 }
 
-/// More debt burns than liquidations for one user and one debt asset: the
-/// `SEPARATE_BURNS`/`COMBINED_BURN` classification has no answer, and the burns
-/// past the liquidation count would be attributed to no liquidation.
-fn unplaceable_burn_set(
-    burn: &ScaledTokenEvent<'_>,
-    burns: usize,
+/// More debt movements than liquidation legs for one user and one debt asset:
+/// the `SEPARATE_BURNS`/`COMBINED_BURN` classification has no answer, and the
+/// movements past the leg count would be attributed to no liquidation.
+fn unplaceable_movement_set(
+    movement: &ScaledTokenEvent<'_>,
+    movements: usize,
     liquidations: usize,
 ) -> ParseError {
     ParseError::IllFormedEvent {
-        log_index: burn.log_index,
-        event: debt_burn_kind(burn),
+        log_index: movement.log_index,
+        event: debt_movement_kind(movement),
         detail: format!(
-            "{burns} debt burns for {liquidations} liquidations of one user and one debt asset: \
-             the SEPARATE_BURNS/COMBINED_BURN classification has no answer, and the burns past \
-             the liquidation count would be collected for no liquidation"
+            "{movements} debt movements for {liquidations} liquidations of one user and one debt \
+             asset: the SEPARATE_BURNS/COMBINED_BURN classification has no answer, and the \
+             movements past the liquidation count would be collected for no liquidation"
         ),
     }
 }
 
 /// A `SEPARATE_BURNS` target an earlier operation already claimed: the
-/// burn/liquidation pairing would attribute one log to two operations.
-fn already_claimed_burn(burn: &ScaledTokenEvent<'_>, position: usize) -> ParseError {
+/// movement/liquidation pairing would attribute one log to two operations.
+fn already_claimed_movement(movement: &ScaledTokenEvent<'_>, position: usize) -> ParseError {
     ParseError::IllFormedEvent {
-        log_index: burn.log_index,
-        event: debt_burn_kind(burn),
+        log_index: movement.log_index,
+        event: debt_movement_kind(movement),
         detail: format!(
             "the SEPARATE_BURNS target of liquidation {position} is already claimed: the \
-             burn/liquidation pairing would attribute one log to two operations"
+             movement/liquidation pairing would attribute one log to two operations"
         ),
     }
 }
 
-/// A debt burn states the ray-scale index it was emitted at; the protocol never
-/// emits one without it, and zero is no index. The field feeds the position math
-/// downstream, where a zero would surface as a position mismatch long after this
-/// event, so the refusal is here, in every build.
-fn require_debt_burn_index(ev: &ScaledTokenEvent<'_>) -> Result<(), ParseError> {
+/// A debt movement states the ray-scale index it was emitted at; the protocol
+/// never emits one without it, and zero is no index. The field feeds the
+/// position math downstream, where a zero would surface as a position mismatch
+/// long after this event, so the refusal is here, in every build.
+fn require_debt_movement_index(ev: &ScaledTokenEvent<'_>) -> Result<(), ParseError> {
     match ev.index {
         Some(index) if !index.is_zero() => Ok(()),
         stated => Err(ParseError::IllFormedEvent {
             log_index: ev.log_index,
-            event: debt_burn_kind(ev),
+            event: debt_movement_kind(ev),
             detail: format!(
-                "index is {}, and a debt burn always states the ray-scale index it was emitted at",
+                "index is {}, and a debt movement always states the ray-scale index it was emitted at",
                 stated.map_or_else(|| "absent".to_string(), |index| index.to_string())
             ),
         }),

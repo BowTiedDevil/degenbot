@@ -235,6 +235,30 @@ pub struct ScaledTokenEvent<'a> {
     pub log_index: u64,
 }
 
+impl ScaledTokenEvent<'_> {
+    /// Whether this event is one of the debt movements a liquidation group's
+    /// `(user, debt_v_token)` emitted: a `Burn`, or — on a non-GHO vToken — the
+    /// interest-exceeds `Mint` Aave's `_burnScaled` emits when a leg's accrued
+    /// interest exceeds the amount being repaid (`value < balance_increase`),
+    /// whose net effect on the scaled balance is also a burn.
+    ///
+    /// A `Mint` with `value >= balance_increase` is a borrow, never a movement.
+    /// The GHO vToken's interest-exceeds mint is its own dispatch's shape
+    /// ([`crate::gho_processor::UnifiedGhoProcessor`] states it as a debt burn
+    /// from the event's own fields), so a GHO group's movement set stays its
+    /// burns.
+    #[must_use]
+    pub fn is_debt_movement(&self) -> bool {
+        match self.event_type {
+            ScaledTokenEventType::DebtBurn | ScaledTokenEventType::GhoDebtBurn => true,
+            ScaledTokenEventType::DebtMint => {
+                self.balance_increase.unwrap_or(U256::ZERO) > self.amount
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Field-by-field decoded scaled-token event data (the discriminator for the
 /// 4 emission shapes — Mint/Burn/BalanceTransfer/Transfer — re-extracted from
 /// the upstream `DecodedAaveEvent` variants). Owned data (no lifetime).
@@ -351,19 +375,19 @@ fn log_idx(log: &Log) -> u64 {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LiquidationPattern {
-    /// 1 liquidation, 1 burn (standard).
+    /// One liquidation leg: its movement is that leg's report.
     Single,
-    /// N liquidations, 1 combined burn.
+    /// Fewer debt movements than legs: the movements report the group's whole
+    /// debt reduction, so the apply states one delta per leg.
     CombinedBurn,
-    /// N liquidations, N burns.
+    /// One debt movement per leg: each movement is its own leg's report.
     SeparateBurns,
 }
 
 ///
 /// Built per-tx by `crate::transaction_processor::build_liquidation_patterns`;
-/// consumed by the liquidation
-/// dispatch (`dispatch_liquidation`) to apply the `COMBINED_BURN`
-/// aggregated-burn + Mint-skip behavior.
+/// consumed by the liquidation dispatch (`dispatch_liquidation`) to size a
+/// group's debt reduction either per movement or per leg.
 #[derive(Clone, Debug, Default)]
 pub struct LiquidationPatternContext {
     /// `(user, debt_v_token)` → detected pattern.
@@ -406,8 +430,11 @@ impl LiquidationPatternContext {
 pub struct LiquidationGroup {
     /// `(operation_id, debt_to_cover, pool_event_log_index)` tuples.
     pub liquidations: Vec<(u32, U256, u64)>,
-    /// `(burn_event_log_index, burn_amount)` tuples.
-    pub burn_events: Vec<(u64, U256)>,
+    /// `(movement_log_index, movement_amount)` tuples: every debt movement the
+    /// group's `(user, debt_v_token)` emitted — the `Burn`s and the
+    /// interest-exceeds `Mint`s whose net effect is a burn
+    /// ([`ScaledTokenEvent::is_debt_movement`]).
+    pub debt_movements: Vec<(u64, U256)>,
 }
 
 impl LiquidationGroup {
@@ -416,8 +443,8 @@ impl LiquidationGroup {
         self.liquidations.len()
     }
     #[must_use]
-    pub fn burn_event_count(&self) -> usize {
-        self.burn_events.len()
+    pub fn debt_movement_count(&self) -> usize {
+        self.debt_movements.len()
     }
     #[must_use]
     pub fn total_debt_to_cover(&self) -> U256 {
@@ -425,14 +452,23 @@ impl LiquidationGroup {
             .iter()
             .fold(U256::ZERO, |acc, &(_, debt, _)| acc + debt)
     }
+    /// The group's shape, stated as the one fact the apply turns on: whether the
+    /// group emitted one debt movement per liquidation leg.
+    ///
+    /// One movement per leg means each movement is its own leg's report, so it
+    /// is sized by its own `LiquidationCall`'s `debtToCover`
+    /// (`SeparateBurns`). Fewer movements than legs means the movement events
+    /// are reports of an aggregate: the group's debt reduction is then one delta
+    /// per leg, and no movement event may be sized by another leg's word
+    /// (`CombinedBurn`).
     #[must_use]
     pub fn detect_pattern(&self) -> LiquidationPattern {
         if self.liquidation_count() == 1 {
             LiquidationPattern::Single
-        } else if self.burn_event_count() == 1 {
-            LiquidationPattern::CombinedBurn
-        } else {
+        } else if self.liquidation_count() == self.debt_movement_count() {
             LiquidationPattern::SeparateBurns
+        } else {
+            LiquidationPattern::CombinedBurn
         }
     }
 }

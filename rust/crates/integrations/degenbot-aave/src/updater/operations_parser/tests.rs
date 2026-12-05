@@ -280,7 +280,7 @@ fn parse_aborts_when_classification_is_outside_the_seed() {
 // ── liquidation engine tests (parity-gate zero-drift surface) ──────────────
 //
 // The static pattern-detection fns (`analyze_user_liquidation_count`,
-// `collect_debt_burns`, `collect_collateral_events`) are the parity-drift
+// `collect_debt_movements`, `collect_collateral_events`) are the parity-drift
 // critical bit — covered here. The full `create_liquidation_operation`
 // builder needs an in-memory DB substrate (the `get_a_token_for_asset` /
 // `get_v_token_for_asset` sibling lookups); an integration-test fixture
@@ -336,7 +336,7 @@ fn scaled_event(
     amount: U256,
     index: Option<U256>,
 ) -> ScaledTokenEvent<'static> {
-    // The Log field isn't read by the static collectors (`collect_debt_burns`/
+    // The Log field isn't read by the static collectors (`collect_debt_movements`/
     // `collect_collateral_events`); pass a synthetic placeholder for the lifetime.
     let log = Box::leak(Box::new(test_log(
         log_idx,
@@ -1185,11 +1185,11 @@ fn standalone_discount_transfer_builds_stk_aave_operation() {
 }
 
 /// `SINGLE` pattern: one `LiquidationCall` → one debt Burn for the same user.
-/// `collect_debt_burns` with `user_liquidation_count == 1` collects ALL
+/// `collect_debt_movements` with `user_liquidation_count == 1` collects ALL
 /// debt burns for the user (no asset filter) — handles bad-debt
 /// multi-asset burns from `_burnBadDebt()`.
 #[test]
-fn collect_debt_burns_single_user_one_burn() {
+fn collect_debt_movements_single_user_one_burn() {
     let user = Address::from([0xA0; 20]);
     let v_token = Address::from([0xB0; 20]);
     let burn = scaled_event(
@@ -1203,7 +1203,7 @@ fn collect_debt_burns_single_user_one_burn() {
     let events = vec![burn];
     let mut assigned = HashSet::new();
     let analysis = HashMap::new();
-    let burns = TransactionOperationsParser::collect_debt_burns(
+    let burns = TransactionOperationsParser::collect_debt_movements(
         user,
         Some(v_token),
         &events,
@@ -1222,7 +1222,7 @@ fn collect_debt_burns_single_user_one_burn() {
 /// `liquidation_count_for_asset > total_burn_count` + `liquidation_position == 0`,
 /// all burns go to the first liquidation.
 #[test]
-fn collect_debt_burns_combined_burn_pattern() {
+fn collect_debt_movements_combined_burn_pattern() {
     let user = Address::from([0xA0; 20]);
     let v_token = Address::from([0xB0; 20]);
     // 1 burn covering 2 liquidations (the COMBINED_BURN case).
@@ -1250,7 +1250,7 @@ fn collect_debt_burns_combined_burn_pattern() {
     let mut analysis = HashMap::new();
     analysis.insert((user, v_token), 2usize); // 2 liquidations for this asset
                                               // First liquidation (position 0): collects the single burn.
-    let burns0 = TransactionOperationsParser::collect_debt_burns(
+    let burns0 = TransactionOperationsParser::collect_debt_movements(
         user,
         Some(v_token),
         &events,
@@ -1267,7 +1267,7 @@ fn collect_debt_burns_combined_burn_pattern() {
     );
     assert_eq!(burns0[0].log_index, 100);
     // Second liquidation (position 1): no burns left (combined burn goes to position 0).
-    let burns1 = TransactionOperationsParser::collect_debt_burns(
+    let burns1 = TransactionOperationsParser::collect_debt_movements(
         user,
         Some(v_token),
         &events,
@@ -1289,7 +1289,7 @@ fn collect_debt_burns_combined_burn_pattern() {
 /// `liquidation_count_for_asset == total_burn_count`; burn[i] belongs to
 /// liquidation[i] (sequential matching via `liquidation_position`).
 #[test]
-fn collect_debt_burns_separate_burns_pattern() {
+fn collect_debt_movements_separate_burns_pattern() {
     let user = Address::from([0xA0; 20]);
     let v_token = Address::from([0xB0; 20]);
     let b0 = scaled_event(
@@ -1313,7 +1313,7 @@ fn collect_debt_burns_separate_burns_pattern() {
     let mut analysis = HashMap::new();
     analysis.insert((user, v_token), 2usize);
     // Position 0 → first burn (log_index 10).
-    let burns0 = TransactionOperationsParser::collect_debt_burns(
+    let burns0 = TransactionOperationsParser::collect_debt_movements(
         user,
         Some(v_token),
         &events,
@@ -1326,7 +1326,7 @@ fn collect_debt_burns_separate_burns_pattern() {
     assert_eq!(burns0.len(), 1);
     assert_eq!(burns0[0].log_index, 10);
     // Position 1 → second burn (log_index 20).
-    let burns1 = TransactionOperationsParser::collect_debt_burns(
+    let burns1 = TransactionOperationsParser::collect_debt_movements(
         user,
         Some(v_token),
         &events,
@@ -1345,7 +1345,7 @@ fn collect_debt_burns_separate_burns_pattern() {
 /// check, so a zero must never survive into a later position mismatch. The
 /// refusal leaves the claim set untouched — a refused burn is never claimed.
 #[test]
-fn collect_debt_burns_refuses_a_zero_index_debt_burn() {
+fn collect_debt_movements_refuses_a_zero_index_debt_burn() {
     let user = Address::from([0xA0; 20]);
     let v_token = Address::from([0xB0; 20]);
     let burn = scaled_event(
@@ -1360,7 +1360,7 @@ fn collect_debt_burns_refuses_a_zero_index_debt_burn() {
     let mut assigned = HashSet::new();
     let analysis = HashMap::new();
 
-    let err = TransactionOperationsParser::collect_debt_burns(
+    let err = TransactionOperationsParser::collect_debt_movements(
         user,
         Some(v_token),
         &events,
@@ -1392,7 +1392,7 @@ fn collect_debt_burns_refuses_a_zero_index_debt_burn() {
 /// The `SEPARATE_BURNS` branch carries its own assignment; a zero index there
 /// is the same typed refusal, and the refusal precedes the claim.
 #[test]
-fn collect_debt_burns_separate_burns_refuses_a_zero_index_burn() {
+fn collect_debt_movements_separate_burns_refuses_a_zero_index_burn() {
     let user = Address::from([0xA0; 20]);
     let v_token = Address::from([0xB0; 20]);
     let first = scaled_event(
@@ -1416,7 +1416,7 @@ fn collect_debt_burns_separate_burns_refuses_a_zero_index_burn() {
     let mut analysis = HashMap::new();
     analysis.insert((user, v_token), 2usize);
 
-    let err = TransactionOperationsParser::collect_debt_burns(
+    let err = TransactionOperationsParser::collect_debt_movements(
         user,
         Some(v_token),
         &events,
@@ -2331,29 +2331,39 @@ fn liquidation_whose_collateral_leg_lives_in_another_call_refuses_with_diagnosti
 /// the parity-critical pattern classifier.
 #[test]
 fn liquidation_group_detect_pattern() {
-    // SINGLE: 1 liquidation, 1 burn.
     let mut single = LiquidationGroup::default();
     single.liquidations.push((0, U256::from(100), 0));
-    single.burn_events.push((1, U256::from(100)));
+    single.debt_movements.push((1, U256::from(100)));
     assert_eq!(single.detect_pattern(), LiquidationPattern::Single);
 
-    // COMBINED_BURN: 3 liquidations, 1 burn.
     let combined = LiquidationGroup {
         liquidations: vec![
             (0, U256::from(100), 0),
             (1, U256::from(200), 10),
             (2, U256::from(300), 20),
         ],
-        burn_events: vec![(5, U256::from(600))],
+        debt_movements: vec![(5, U256::from(600))],
     };
     assert_eq!(combined.detect_pattern(), LiquidationPattern::CombinedBurn);
 
-    // SEPARATE_BURNS: 3 liquidations, 3 burns.
     let separate = LiquidationGroup {
         liquidations: vec![(0, U256::from(100), 0), (1, U256::from(200), 10)],
-        burn_events: vec![(5, U256::from(100)), (6, U256::from(200))],
+        debt_movements: vec![(5, U256::from(100)), (6, U256::from(200))],
     };
     assert_eq!(separate.detect_pattern(), LiquidationPattern::SeparateBurns);
+
+    // Fewer movements than legs is the aggregate shape: a leg whose report is an
+    // interest-exceeds Mint still counts as one movement, so a group of 3 legs
+    // with 2 movements is combined, never separate.
+    let short = LiquidationGroup {
+        liquidations: vec![
+            (0, U256::from(100), 0),
+            (1, U256::from(200), 10),
+            (2, U256::from(300), 20),
+        ],
+        debt_movements: vec![(5, U256::from(100)), (6, U256::from(200))],
+    };
+    assert_eq!(short.detect_pattern(), LiquidationPattern::CombinedBurn);
 }
 
 // ── MintToTreasury must NOT pre-scale ─────────────────────

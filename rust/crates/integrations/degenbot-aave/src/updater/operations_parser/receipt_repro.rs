@@ -31,20 +31,21 @@ const FIXTURE: &str = concat!(
 /// The `LiquidationCall` log indices this tx carries, in log order.
 const LIQUIDATION_LOG_INDICES: [u64; 6] = [78, 96, 160, 172, 184, 196];
 
-/// The captured tx's market rows, as the fixture stores them.
-struct CapturedMarket {
-    chain_id: i64,
-    pool: Address,
-    pool_revision: u32,
-    configurator: Address,
-    configurator_revision: u32,
-    price_oracle: Address,
-    gho_token: Address,
-    gho_vtoken: Address,
-    reserves: Vec<CapturedReserve>,
+/// One captured receipt's market rows: the identities the parse resolves an
+/// emitter, a debt asset, or a collateral asset through.
+pub(super) struct CapturedMarket {
+    pub(super) chain_id: i64,
+    pub(super) pool: Address,
+    pub(super) pool_revision: u32,
+    pub(super) configurator: Address,
+    pub(super) configurator_revision: u32,
+    pub(super) price_oracle: Address,
+    pub(super) gho_token: Address,
+    pub(super) gho_vtoken: Address,
+    pub(super) reserves: Vec<CapturedReserve>,
 }
 
-struct CapturedReserve {
+pub(super) struct CapturedReserve {
     underlying: Address,
     a_token: Address,
     a_token_revision: u32,
@@ -53,7 +54,13 @@ struct CapturedReserve {
 }
 
 fn captured() -> (serde_json::Value, CapturedMarket, Vec<Log>) {
-    let bytes = std::fs::read(FIXTURE).expect("the committed receipt capture must exist");
+    load_capture(FIXTURE)
+}
+
+/// Load one committed receipt capture: its document, the market rows the parse
+/// reads, and the receipt's logs in log order.
+pub(super) fn load_capture(fixture: &str) -> (serde_json::Value, CapturedMarket, Vec<Log>) {
+    let bytes = std::fs::read(fixture).expect("the committed receipt capture must exist");
     let document: serde_json::Value = serde_json::from_slice(&bytes).expect("fixture is JSON");
     let market = &document["market"];
     let parse_address = |value: &serde_json::Value| -> Address {
@@ -108,7 +115,7 @@ fn captured() -> (serde_json::Value, CapturedMarket, Vec<Log>) {
 /// Seed the rows the parse reads: the market, the contract revisions the
 /// parser's tolerance gate needs (`POOL`), the GHO pair, and every reserve's
 /// underlying to aToken/vToken triple the sibling lookups resolve.
-fn seeded_market(market: &CapturedMarket) -> degenbot_db::fixture::FixtureDb {
+pub(super) fn seeded_market(market: &CapturedMarket) -> degenbot_db::fixture::FixtureDb {
     use degenbot_db::fixture::FixtureDb;
     let (db, _state) = FixtureDb::open_in_memory_for_writes().expect("in-memory DB");
     {
@@ -313,16 +320,25 @@ const TRACE_FIXTURE: &str = concat!(
 /// The captured transaction's bound evidence: its complete receipt joined to its
 /// call trace, exactly as `bind_chunk_evidence` hands it to the parse.
 fn captured_evidence() -> crate::updater::evidence::TransactionEvidence {
+    bound_evidence(FIXTURE, TRACE_FIXTURE)
+}
+
+/// Bind one committed receipt capture to its paired call trace, exactly as
+/// `bind_chunk_evidence` hands the pair to the parse.
+pub(super) fn bound_evidence(
+    fixture: &str,
+    trace_fixture: &str,
+) -> crate::updater::evidence::TransactionEvidence {
     use crate::updater::evidence::bind_transaction_evidence;
     use degenbot_core::canonical_head::ChainAnchor;
     use degenbot_rpc::tx_evidence::{ReceiptTransaction, TracedTransaction};
 
     let trace_document: serde_json::Value = serde_json::from_slice(
-        &std::fs::read(TRACE_FIXTURE).expect("the committed trace capture must exist"),
+        &std::fs::read(trace_fixture).expect("the committed trace capture must exist"),
     )
     .expect("fixture is JSON");
     let document: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(FIXTURE).expect("fixture is JSON"))
+        serde_json::from_slice(&std::fs::read(fixture).expect("fixture is JSON"))
             .expect("fixture is JSON");
     let header = &trace_document["header"];
     let anchor = ChainAnchor::new(
@@ -566,6 +582,14 @@ fn every_collateral_leg_is_bound_to_its_own_call() {
 
 /// The capture's operation outputs are the oracle: this is what the parse produced
 /// before the ownership ledger and call-backed legs landed.
+///
+/// The debts of liquidations 78 and 96 are one group — the same user, the same
+/// `variableDebtEthDAI` — whose two legs emitted two debt movements: the
+/// interest-exceeds `Mint` at 69 (leg 78's accrued interest exceeded its own
+/// repay, so its report is a net burn) and the `Burn` at 85 (leg 96). One
+/// movement per leg, so each movement is its own leg's report and belongs to the
+/// `LiquidationCall` that carried it; a shared movement set would size both by
+/// one leg's `debtToCover`.
 #[test]
 fn the_capture_keeps_its_parsed_operations() {
     with_parsed_capture(|parsed, _evidence, _logs| {
@@ -583,8 +607,8 @@ fn the_capture_keeps_its_parsed_operations() {
         assert_eq!(
             produced,
             vec![
-                (OperationType::Liquidation, Some(78), vec![73, 85, 69, 76]),
-                (OperationType::Liquidation, Some(96), vec![89, 94]),
+                (OperationType::Liquidation, Some(78), vec![73, 69, 76]),
+                (OperationType::Liquidation, Some(96), vec![89, 85, 94]),
                 (OperationType::Withdraw, Some(120), vec![118]),
                 (OperationType::Liquidation, Some(160), vec![153, 149, 158]),
                 (OperationType::Liquidation, Some(172), vec![167, 163, 170]),
