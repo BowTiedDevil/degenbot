@@ -15,9 +15,7 @@
 //! failure.
 #![expect(clippy::expect_used, clippy::unwrap_used)]
 
-use degenbot_cli_core::block::{
-    resolve_block_target, BlockTargetRequest, TargetObservations, DEFAULT_REORG_HORIZON,
-};
+use degenbot_cli_core::block::{resolve_block_target, BlockTargetRequest, TargetObservations};
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -197,9 +195,8 @@ fn the_default_target_reads_both_tags_over_one_websocket() {
     let node = StubWsNode::spawn();
     let resolved = resolve_block_target(BlockTargetRequest::Default, &node.url).expect("resolve");
     assert_eq!(
-        resolved.block,
-        TAG_BLOCK - DEFAULT_REORG_HORIZON,
-        "the default target is the horizon-bounded tip when finality is at the tip"
+        resolved.block, TAG_BLOCK,
+        "the default target is the observed finalized watermark"
     );
     assert_eq!(resolved.observations, Some(STUB_HEAD));
 }

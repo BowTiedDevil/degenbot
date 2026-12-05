@@ -19,7 +19,7 @@ use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{CursorOrigin, Lifecycle, StopReason, StoppingPolicy, TerminalDisposition};
 use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{
-    run_pool_sync, ChunkProgress, PoolBackfillReport, PoolSyncSpec, ProgressSink,
+    run_pool_sync, ChunkProgress, PoolSyncReport, PoolSyncSpec, ProgressSink,
 };
 use degenbot_rpc::cassette::{entry_digest, entry_key, Cassette, CassetteEntry, CassetteResponse};
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
@@ -266,7 +266,7 @@ fn follow(
     fixture: &Fixture,
     cassette: Cassette,
     blocks: usize,
-) -> Result<PoolBackfillReport, degenbot_pool_updater::PoolBackfillError> {
+) -> Result<PoolSyncReport, degenbot_pool_updater::PoolSyncError> {
     let cancel = Arc::new(AtomicBool::new(false));
     let progress: Arc<dyn ProgressSink> = Arc::new(StopAfter {
         cancel: Arc::clone(&cancel),

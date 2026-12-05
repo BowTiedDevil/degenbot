@@ -7,7 +7,7 @@
 //! that actually own it:
 //!
 //! - **The scope fence.** `ProjectionWriterGuard` takes every held projection's
-//!   exclusive sibling-`flock` fence, and `PoolBackfillWriter::acquire` refuses
+//!   exclusive sibling-`flock` fence, and `PoolChunkWriter::acquire` refuses
 //!   (`SyncError::MarketHeld`) when a competitor already holds one. A refused
 //!   acquisition rolls its own transaction back, so a second writer creates no
 //!   partial run record and no exchange-row change.
@@ -28,11 +28,11 @@ mod common;
 use common::forward;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{
-    CursorOrigin, Mode, PoolBackfillWriter, PoolCursor, ProjectionId, ProjectionWriterGuard,
+    CursorOrigin, Mode, PoolChunkWriter, PoolCursor, ProjectionId, ProjectionWriterGuard,
     RunOutcome, RunRegistry, RunStart, StopReason, SyncError,
 };
 use degenbot_db::{DbError, PoolUpdaterDb};
-use degenbot_pool_updater::{PoolBackfillError, POOL_BACKFILL_FAMILY};
+use degenbot_pool_updater::{PoolSyncError, POOL_SYNC_FAMILY};
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
 use tempfile::TempDir;
 
@@ -48,9 +48,9 @@ fn seeded_claim(span_from: u64) -> (Option<i64>, Option<String>) {
 
 fn run_start(target: &str) -> RunStart {
     RunStart {
-        mode: Mode::Backfill,
+        mode: Mode::Continuous,
         target_spec: Some(target.to_string()),
-        family: Some(POOL_BACKFILL_FAMILY.to_string()),
+        family: Some(POOL_SYNC_FAMILY.to_string()),
         pending_action_resolved: false,
         now_ms: forward::RUN_NOW_MS,
     }
@@ -79,7 +79,7 @@ fn a_held_scope_fence_refuses_a_second_writer_and_admits_it_when_released() {
     let holder = {
         let guard = ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection))
             .expect("the scope is free");
-        PoolBackfillWriter::acquire(
+        PoolChunkWriter::acquire(
             &handle,
             &registry,
             guard,
@@ -99,7 +99,7 @@ fn a_held_scope_fence_refuses_a_second_writer_and_admits_it_when_released() {
         .run_on_fixture(&db, transport.as_alloy_provider().provider_arc())
         .expect_err("a held scope refuses the second writer");
     match refused {
-        PoolBackfillError::Sync(SyncError::MarketHeld {
+        PoolSyncError::Sync(SyncError::MarketHeld {
             projection: named, ..
         }) => assert!(
             named.contains(&held_key),
@@ -165,7 +165,7 @@ fn a_held_chunk_transaction_serializes_a_second_writer_via_the_file_level_lock()
     let registry = RunRegistry::new(&path).expect("the registry opens beside the database");
 
     // The chunk-tx state: one connection holds the database's write transaction
-    // (the shape `PoolBackfillChunkTx::commit_with` opens).
+    // (the shape `PoolChunkTx::commit_with` opens).
     let mut holder = db.lock();
     let held_tx = holder.transaction().expect("the chunk transaction opens");
     held_tx
@@ -183,7 +183,7 @@ fn a_held_chunk_transaction_serializes_a_second_writer_via_the_file_level_lock()
     let refused = {
         let guard = ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection))
             .expect("the fence file itself is free");
-        PoolBackfillWriter::acquire(&second_handle, &registry, guard, &run_start("20"))
+        PoolChunkWriter::acquire(&second_handle, &registry, guard, &run_start("20"))
     };
     match refused {
         Err(SyncError::Db(DbError::Sqlite(rusqlite::Error::SqliteFailure(error, _))))
@@ -204,9 +204,8 @@ fn a_held_chunk_transaction_serializes_a_second_writer_via_the_file_level_lock()
     {
         let guard = ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection))
             .expect("the fence file is free");
-        let writer =
-            PoolBackfillWriter::acquire(&second_handle, &registry, guard, &run_start("20"))
-                .expect("the released database admits the writer");
+        let writer = PoolChunkWriter::acquire(&second_handle, &registry, guard, &run_start("20"))
+            .expect("the released database admits the writer");
         assert_eq!(
             writer.cursor(&projection).and_then(PoolCursor::height),
             Some(10),

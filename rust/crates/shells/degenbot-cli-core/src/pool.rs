@@ -32,8 +32,8 @@ use degenbot_db::{
     PoolUpdaterDb,
 };
 use degenbot_pool_updater::{
-    run_pool_sync, verify_liquidity_map_on_chain, NoProgress, PoolBackfillError,
-    PoolBackfillReport, PoolSyncSpec, RunError,
+    run_pool_sync, verify_liquidity_map_on_chain, NoProgress, PoolSyncError, PoolSyncReport,
+    PoolSyncSpec, RunError,
 };
 use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
 
@@ -245,7 +245,7 @@ fn update(
         Ok(Ok(provider)) => provider,
         Ok(Err(err)) => {
             return Err(pool_failure(
-                PoolBackfillError::from(RunError::from(err)),
+                PoolSyncError::from(RunError::from(err)),
                 &rpc_url,
                 chain,
                 from_block,
@@ -287,7 +287,7 @@ fn update(
             Ok(pool_update_report(report, cancel.is_cancelled(), verified))
         }
         Err(error) => Err(match error {
-            PoolBackfillError::Target(error) => CliError::from(error),
+            PoolSyncError::Target(error) => CliError::from(error),
             other => pool_failure(
                 other,
                 &rpc_url,
@@ -319,7 +319,7 @@ fn requested_stop(to_block: Option<&str>, rpc_url: &str) -> Result<Option<u64>, 
 /// exchange's committed cursor (read-only — the committed chunks stay durable
 /// and a rerun resumes from exactly these).
 fn pool_failure(
-    error: PoolBackfillError,
+    error: PoolSyncError,
     rpc_url: &str,
     chain_id: i64,
     from_block: u64,
@@ -342,7 +342,7 @@ fn pool_failure(
 /// rather than as a failure. Every other stop is the completion of the run's
 /// target.
 fn pool_update_report(
-    report: PoolBackfillReport,
+    report: PoolSyncReport,
     cancelled: bool,
     verified: Option<degenbot_db::VerificationPass>,
 ) -> PoolReport {
@@ -411,7 +411,7 @@ fn sync(
             return Err(CliError::PoolSync {
                 chain_id: chain,
                 rpc_url,
-                message: PoolBackfillError::from(RunError::from(err)).to_string(),
+                message: PoolSyncError::from(RunError::from(err)).to_string(),
                 resume: read_exchange_cursors(&database_path, chain).ok(),
             })
         }
@@ -445,8 +445,8 @@ fn sync(
 
 /// The report one finished follow run renders: a cancel is its own terminal
 /// outcome, not a failure, and the committed chunks stay durable.
-fn pool_sync_report(report: PoolBackfillReport, cancelled: bool) -> PoolReport {
-    let PoolBackfillReport {
+fn pool_sync_report(report: PoolSyncReport, cancelled: bool) -> PoolReport {
+    let PoolSyncReport {
         chain_id,
         from_block,
         to_block,
@@ -479,14 +479,14 @@ fn pool_sync_report(report: PoolBackfillReport, cancelled: bool) -> PoolReport {
 /// carries the endpoint, the chain, and the per-exchange resume state — the
 /// same diagnostic `pool update` renders, without a requested range to name.
 fn sync_failure(
-    error: PoolBackfillError,
+    error: PoolSyncError,
     rpc_url: &str,
     chain_id: i64,
     database_path: &Path,
 ) -> CliError {
     match error {
-        PoolBackfillError::Target(error) => CliError::from(error),
-        PoolBackfillError::Sync(error) => CliError::from(error),
+        PoolSyncError::Target(error) => CliError::from(error),
+        PoolSyncError::Sync(error) => CliError::from(error),
         other => CliError::PoolSync {
             chain_id,
             rpc_url: rpc_url.to_string(),
@@ -669,7 +669,7 @@ fn verify(
             .await
             .map_err(|err| {
                 CliError::PoolUpdate(Box::new(PoolUpdateFailure {
-                    error: PoolBackfillError::Run(err),
+                    error: PoolSyncError::Run(err),
                     rpc_url: rpc_url.to_string(),
                     chain_id,
                     from_block: block_number,

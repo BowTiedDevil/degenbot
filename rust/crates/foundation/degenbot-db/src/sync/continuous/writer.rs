@@ -28,7 +28,7 @@ use std::path::Path;
 
 use crate::aave_updater::AaveUpdaterDb;
 use crate::read_session::Observation;
-use crate::sync::backfill::{MarketCursor, RunHolder};
+use crate::sync::continuous::catch_up::{MarketCursor, RunHolder};
 use crate::sync::continuous::pressure::{CapPressure, EvidencePressure};
 use crate::sync::continuous::prune::{prune_recovery_evidence, PruneOutcome};
 use crate::sync::continuous::retained::{retained_evidence, RetainedEvidence};
@@ -38,7 +38,7 @@ use crate::sync::continuous::{
 use crate::sync::error::{ChunkRefusal, SyncError};
 use crate::sync::fence::{FenceIdentity, ProjectionWriterGuard};
 use crate::sync::identity::ProjectionId;
-use crate::sync::lifecycle::{Lifecycle, Mode, StopReason};
+use crate::sync::lifecycle::{Lifecycle, StopReason};
 use crate::sync::registry::{RunOutcome, RunRegistry, RunStart, StartedRun, StatusUpdate};
 
 mod chunk;
@@ -56,7 +56,7 @@ pub use chunk::{
 };
 pub use recovery::{ContinuousRecoveryApply, RecoveryError, RecoveryOutcome, RecoveryRefusal};
 pub use startup::{
-    BaselineError, BaselineRefusal, CatchUpWriter, ResumeVerdict, StartupError, StartupObservation,
+    BaselineError, BaselineRefusal, ResumeVerdict, StartupError, StartupObservation,
     StartupOutcome, StartupRefusal,
 };
 
@@ -287,20 +287,19 @@ pub struct StartingWriter<'db> {
 
 impl<'db> StartingWriter<'db> {
     /// Acquire one market's continuous run: a run admitted by one transaction
-    /// over the guard's single Aave market scope, under the continuous mode, with
-    /// a driver whose run identity is that record's.
+    /// over the guard's single Aave market scope, with a driver whose run
+    /// identity is that record's.
     ///
     /// # Errors
     ///
-    /// [`RunHolder::admit`]'s refusals, with [`ChunkRefusal::ModeMismatch`] for a
-    /// request that is not continuous.
+    /// [`RunHolder::admit`]'s refusals.
     pub fn acquire(
         db: &'db AaveUpdaterDb<'db>,
         registry: &RunRegistry,
         guard: ProjectionWriterGuard,
         request: &RunStart,
     ) -> Result<Self, SyncError> {
-        let holder = RunHolder::admit(db, registry, guard, request, Mode::Continuous)?;
+        let holder = RunHolder::admit(db, registry, guard, request)?;
         let driver = ContinuousDriver::new(holder.run.run_id());
         Ok(Self {
             holder,

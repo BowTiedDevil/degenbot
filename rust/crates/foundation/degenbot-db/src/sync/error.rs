@@ -18,11 +18,6 @@ pub enum ChunkRefusal {
     #[error("the stored cursor origin is unknown: an administrative reset is required")]
     ResetRequired,
 
-    /// A continuous claim — the stored origin, or the mode the caller asked for —
-    /// cannot advance through a backfill chunk.
-    #[error("the claim is continuous: a backfill chunk cannot advance it")]
-    ModeMismatch,
-
     /// `ColdBoot` claims no position, so a terminal hash beside it contradicts the
     /// origin. The numeric column is not a completeness claim here: activation stamps
     /// the deployment block into it as the "activated here" marker, and the first
@@ -135,14 +130,6 @@ pub enum ChunkRefusal {
         terminal: u64,
     },
 
-    /// The stored origin is not continuous, so no continuous chunk can advance
-    /// it: a continuous run resumes only the claim its own origin states.
-    #[error("the stored cursor origin is {origin:?}: a continuous chunk cannot advance it")]
-    NotContinuous {
-        /// The stored origin the caller offered.
-        origin: CursorOrigin,
-    },
-
     /// The market claims a continuous cursor but stores no branch cursor row.
     /// The evidence that names the exact unfinalized position is the one a
     /// continuous run cannot reconstruct, so the claim needs a reset.
@@ -188,7 +175,6 @@ impl ChunkRefusal {
             Self::ResetRequired | Self::BranchMissing | Self::ParentMismatch { .. } => {
                 StopReason::ResetRequired
             }
-            Self::ModeMismatch | Self::NotContinuous { .. } => StopReason::ModeMismatch,
             Self::AlreadyAdvanced { .. } => StopReason::AlreadyAdvanced,
             Self::ColdBootClaim { .. }
             | Self::ForwardClaim { .. }
@@ -604,7 +590,7 @@ mod tests {
     use super::*;
     use crate::sync::continuous::EvidenceError;
     use crate::sync::lifecycle::Lifecycle;
-    use crate::sync::lifecycle::{CursorOrigin, TerminalDisposition};
+    use crate::sync::lifecycle::TerminalDisposition;
 
     /// Every current chunk claim refusal and the stop reason it records.
     fn every_chunk_refusal() -> Vec<(ChunkRefusal, StopReason)> {
@@ -617,13 +603,6 @@ mod tests {
                     expected: B256::repeat_byte(1),
                 },
                 StopReason::ResetRequired,
-            ),
-            (ChunkRefusal::ModeMismatch, StopReason::ModeMismatch),
-            (
-                ChunkRefusal::NotContinuous {
-                    origin: CursorOrigin::Forward,
-                },
-                StopReason::ModeMismatch,
             ),
             (
                 ChunkRefusal::AlreadyAdvanced {
@@ -724,16 +703,6 @@ mod tests {
         assert_eq!(
             reset.stop_reason().disposition(),
             TerminalDisposition::InterventionRequired
-        );
-
-        let mode = SyncError::Refused {
-            projection: String::from("aave-market:1"),
-            refusal: ChunkRefusal::ModeMismatch,
-        };
-        assert_eq!(mode.stop_reason(), StopReason::ModeMismatch);
-        assert_eq!(
-            mode.stop_reason().disposition(),
-            TerminalDisposition::OperatorActionRequired
         );
 
         let held = SyncError::MarketHeld {

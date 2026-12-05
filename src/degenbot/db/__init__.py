@@ -17,10 +17,10 @@ core crate; the ``db_`` prefix is retained on the submodule names (unlike
 the math submodules which dropped their prefix) because ``db_`` is a clear
 functional namespace marker for the ~45 database operations.
 
-Pool creation and cursor advancement reach the database as ONE atomic backfill
+Pool creation and cursor advancement reach the database as ONE atomic pool
 chunk per request (``db_apply_v*_pool_chunk`` / ``db_advance_pool_cursor``):
 the rows a ``PoolCreated`` batch decoded and the range end it reached commit or
-roll back together, through the same ``PoolBackfillWriter`` capability the
+roll back together, through the same ``PoolChunkWriter`` capability the
 native pool updater uses (ADR-111 D3/D4, ADR-112 D5/D6).
 
 Exchange and pool-manager configuration goes through ``ExchangeConfigWriter``,

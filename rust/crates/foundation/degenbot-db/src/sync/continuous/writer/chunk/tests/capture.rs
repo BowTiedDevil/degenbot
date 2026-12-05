@@ -14,7 +14,7 @@ use super::{
     follow, frame, hash_at, inject, observed, record, rendered, row, updater, users, CURSOR,
     MARKET, NOW_MS,
 };
-use crate::sync::backfill::ChunkCommitError;
+use crate::sync::continuous::catch_up::ChunkCommitError;
 use crate::sync::continuous::{
     BranchCursor, CheckpointError, CheckpointMetadata, CheckpointRecord, ContinuousChunkApply,
     ContinuousChunkEvidence, EvidenceError, AAVE_MARKET_CHECKPOINT_VERSION,

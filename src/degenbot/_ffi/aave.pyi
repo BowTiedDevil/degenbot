@@ -97,9 +97,9 @@ def run_aave_update(
     chunk_size, rpc_url, cancel_handle, verify_chunk,
     max_chunks) -> dict`
 
-    Drive the Rust-owned forward-only Aave V3 backfill driver for `market_id`,
-    advancing `aave_v3_markets.last_update_block` to `to_block` (or to the
-    finalized-bounded ceiling if `to_block is None`). See
+    Drive the Rust-owned Aave V3 updater for `market_id`, advancing
+    `aave_v3_markets.last_update_block` to `to_block` (or to the observed
+    finalized watermark if `to_block is None`). See
     [`degenbot_aave::run_aave_sync`] for the chunk-atomicity
     invariant (`docs/architecture/chunk-atomicity.md`; one `Transaction` per
     chunk; failure mid-chunk → rollback → `last_update_block` unchanged →
@@ -120,7 +120,7 @@ def run_aave_update(
     - `chain_id` — the chain.
     - `market_id` — the `aave_v3_markets.id` to advance.
     - `to_block` — `int` to advance to a specific block; `None` for the
-      finalized-bounded default target (`min(finalized, latest - 64)`).
+      observed finalized watermark.
     - `chunk_size` — blocks per chunk.
     - `max_block_range` — the widest block range a single `eth_getLogs`
       request may span (independent of `chunk_size`); the Python updater's

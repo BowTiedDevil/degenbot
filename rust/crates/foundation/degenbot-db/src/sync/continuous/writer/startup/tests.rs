@@ -20,7 +20,7 @@ use tempfile::TempDir;
 
 use crate::aave_updater::AaveUpdaterDb;
 use crate::read_session::Observation;
-use crate::sync::backfill::ChunkEvidence;
+use crate::sync::continuous::catch_up::ChunkEvidence;
 use crate::sync::continuous::checkpoint::MarketCheckpointSnapshot;
 use crate::sync::continuous::writer::test_support::{
     anchor, chain_column, hash_at, height, market, record, rendered, request, row, seed_children,

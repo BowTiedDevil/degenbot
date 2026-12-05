@@ -41,7 +41,7 @@ fn market(db: &Path, market_id: i64) -> ProjectionId {
 
 fn request(now_ms: i64) -> RunStart {
     RunStart {
-        mode: Mode::Backfill,
+        mode: Mode::Continuous,
         target_spec: Some("finalized".to_string()),
         family: Some("aave".to_string()),
         pending_action_resolved: false,
@@ -180,7 +180,7 @@ fn a_run_start_records_one_row_per_scope_sharing_run_identity() {
         assert_eq!(record.run_id, Some(run.run_id()));
         assert_eq!(record.writer_epoch, Some(run.writer_epoch()));
         assert_eq!(record.process_id, Some(std::process::id()));
-        assert_eq!(record.mode, Some(Mode::Backfill));
+        assert_eq!(record.mode, Some(Mode::Continuous));
         assert_eq!(record.fence, Some(scope.fence));
         assert_eq!(record.lifecycle, Lifecycle::Starting);
         assert_eq!(record.disposition, TerminalDisposition::Clean);
@@ -622,7 +622,7 @@ fn an_operator_action_refuses_only_the_repeated_request() {
             &mut conn,
             &guard,
             RunStart {
-                mode: Mode::Backfill,
+                mode: Mode::Continuous,
                 target_spec: Some("latest:-64".to_string()),
                 family: Some("aave".to_string()),
                 pending_action_resolved: false,
@@ -652,7 +652,7 @@ fn an_operator_action_refuses_only_the_repeated_request() {
         &mut conn,
         &guard,
         RunStart {
-            mode: Mode::Backfill,
+            mode: Mode::Continuous,
             target_spec: Some("latest:-64".to_string()),
             family: Some("aave".to_string()),
             pending_action_resolved: false,
@@ -674,7 +674,7 @@ fn an_operator_action_refuses_only_the_repeated_request() {
             &mut conn,
             &guard,
             RunStart {
-                mode: Mode::Backfill,
+                mode: Mode::Continuous,
                 target_spec: Some("finalized".to_string()),
                 family: Some("aave".to_string()),
                 pending_action_resolved: false,
@@ -905,54 +905,6 @@ fn projection_identity_keys_one_canonical_database() {
         CursorOrigin::parse("cold_boot").unwrap(),
         CursorOrigin::ColdBoot
     );
-}
-
-#[test]
-fn a_backfill_run_refuses_the_continuous_lifecycle() {
-    let dir = TempDir::new().unwrap();
-    let db = database(dir.path());
-    let mut conn = open(&db);
-    let registry = RunRegistry::new(&db).unwrap();
-    let guard = ProjectionWriterGuard::acquire(&db, &[market(&db, 1)]).unwrap();
-    let run = registry.start(&mut conn, &guard, request(1_000)).unwrap();
-    let before = load(&registry, &conn, &db, 1);
-
-    match registry.record_status(
-        &mut conn,
-        &run,
-        StatusUpdate {
-            lifecycle: Some(Lifecycle::Following),
-            cursor: Some(100),
-            ..StatusUpdate::default()
-        },
-        2_000,
-    ) {
-        Err(SyncError::Transition {
-            from: Lifecycle::Starting,
-            to: Lifecycle::Following,
-        }) => {}
-        other => panic!("a backfill run must refuse Following, got {other:?}"),
-    }
-
-    let after = load(&registry, &conn, &db, 1);
-    assert_eq!(after.lifecycle, before.lifecycle);
-    assert_eq!(after.cursor, None, "the refused write rolled back whole");
-    assert_eq!(after.heartbeat_at_ms, before.heartbeat_at_ms);
-    assert_eq!(after.record_version, before.record_version);
-
-    let advanced = registry
-        .record_status(
-            &mut conn,
-            &run,
-            StatusUpdate {
-                lifecycle: Some(Lifecycle::CatchingUp),
-                cursor: Some(100),
-                ..StatusUpdate::default()
-            },
-            2_500,
-        )
-        .unwrap();
-    assert_eq!(advanced[0].lifecycle, Lifecycle::CatchingUp);
 }
 
 #[test]
@@ -1591,7 +1543,7 @@ fn a_proven_eligible_repeat_clears_only_an_above_ceiling_action() {
             &mut conn,
             &guard,
             RunStart {
-                mode: Mode::Backfill,
+                mode: Mode::Continuous,
                 target_spec: Some("300".to_string()),
                 family: Some("aave".to_string()),
                 pending_action_resolved: false,
@@ -1618,7 +1570,7 @@ fn a_proven_eligible_repeat_clears_only_an_above_ceiling_action() {
             &mut conn,
             &guard,
             RunStart {
-                mode: Mode::Backfill,
+                mode: Mode::Continuous,
                 target_spec: Some("300".to_string()),
                 family: Some("aave".to_string()),
                 pending_action_resolved: true,
@@ -1652,7 +1604,7 @@ fn a_proven_eligible_repeat_clears_only_an_above_ceiling_action() {
         &mut conn,
         &guard,
         RunStart {
-            mode: Mode::Backfill,
+            mode: Mode::Continuous,
             target_spec: Some("300".to_string()),
             family: Some("aave".to_string()),
             pending_action_resolved: true,

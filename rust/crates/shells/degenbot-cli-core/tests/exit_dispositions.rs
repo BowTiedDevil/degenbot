@@ -139,14 +139,6 @@ fn a_pending_action_carries_the_current_request_it_refused() {
 #[test]
 fn target_and_database_refusals_keep_their_typed_codes() {
     assert_eq!(
-        code(&CliError::TargetAboveAllowedCeiling {
-            target: 500,
-            ceiling: 400,
-        }),
-        64,
-        "an ineligible target is the operator's choice"
-    );
-    assert_eq!(
         code(&CliError::FinalizedUnsupported("no tag".to_string())),
         69,
         "an unsupported finalized tag is the node's permanent refusal"
@@ -190,11 +182,6 @@ fn a_run_stop_exits_its_recorded_disposition() {
         code(&CliError::AaveUpdate(RunError::ResetRequired)),
         69,
         "a reset-required run needs the operator's reset"
-    );
-    assert_eq!(
-        code(&CliError::AaveUpdate(RunError::ModeMismatch)),
-        64,
-        "a mode mismatch is the operator's selection"
     );
     assert_eq!(
         code(&CliError::AaveUpdate(RunError::Provider(

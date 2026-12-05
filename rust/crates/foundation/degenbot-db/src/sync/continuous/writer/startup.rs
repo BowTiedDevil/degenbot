@@ -11,15 +11,13 @@
 //! comparison runs.
 //!
 //! [`CatchUpWriter`] is the only startup phase that can mint the ordinary
-//! [`BackfillChunkTx`]: catch-up moves relational state and the forward numeric
+//! [`CatchUpChunkTx`](crate::sync::CatchUpChunkTx): catch-up moves relational state and the forward numeric
 //! cursor only, so it can never write a continuous frame, delta, checkpoint, or
 //! branch row. [`CatchUpWriter::finish_baseline`] is the single door that turns
 //! caught-up forward progress into a baseline, and it hands the run to
 //! [`ContinuousWriter`] only after that transaction commits. A refused baseline
 //! writes nothing and gives the writer back, so no live run is ever left holding
 //! a free fence.
-
-use std::path::Path;
 
 use alloy::primitives::B256;
 use degenbot_core::canonical_head::ChainAnchor;
@@ -29,9 +27,8 @@ use thiserror::Error;
 use super::chunk::{append_checkpoint, insert_branch_cursor};
 use super::{StartingWriter, WriterError, WriterRefusal};
 use crate::read_session::Observation;
-use crate::sync::backfill::{
-    read_market_cursor, write_market_claim, AavePreparationTx, BackfillChunkTx,
-    BackfillPreparationError, BackfillWriter, ChunkEvidence, MarketCursor, RunHolder,
+use crate::sync::continuous::catch_up::{
+    read_market_cursor, write_market_claim, CatchUpWriter, MarketCursor, RunHolder,
 };
 use crate::sync::continuous::checkpoint::{
     capture_market_checkpoint, AAVE_MARKET_CHECKPOINT_VERSION,
@@ -40,17 +37,11 @@ use crate::sync::continuous::coverage::{validate_recovery_chain, CoverageError};
 use crate::sync::continuous::span::read_branch_cursor;
 use crate::sync::continuous::StopRefusal;
 use crate::sync::continuous::{
-    BranchCursor, CheckpointMetadata, CheckpointRecord, ContinuousDriver, ContinuousWriter,
-    StopOutcome,
+    BranchCursor, CheckpointMetadata, CheckpointRecord, ContinuousWriter, StopOutcome,
 };
 use crate::sync::error::SyncError;
-use crate::sync::fence::FenceIdentity;
-use crate::sync::identity::ProjectionId;
 use crate::sync::lifecycle::{ContinuousEligibility, CursorOrigin, StopReason};
-use crate::sync::registry::{
-    ContinuousObservation, EvidenceUsage, RunOutcome, RunRecord, RunRegistry, StartedRun,
-    StatusUpdate,
-};
+use crate::sync::registry::{ContinuousObservation, EvidenceUsage, RunRegistry, StatusUpdate};
 use crate::sync::tx;
 
 #[cfg(test)]
@@ -421,128 +412,11 @@ impl<'db> StartingWriter<'db> {
 
     fn catch_up(self, startup: StartupObservation) -> CatchUpWriter<'db> {
         let StartingWriter { holder, driver, .. } = self;
-        CatchUpWriter {
-            inner: BackfillWriter::over(holder),
-            driver,
-            startup,
-        }
+        CatchUpWriter::over(holder, driver, startup)
     }
-}
-
-/// One market's journal-free catch-up toward its finalized baseline.
-///
-/// The value is the continuous run's fence and identity in the backfill
-/// capability's shape, so [`Self::chunk`] is the ordinary [`BackfillChunkTx`]
-/// over the same run, epoch, and fence. Catch-up therefore moves relational state
-/// and the forward numeric cursor only: no frame, delta, checkpoint, or branch
-/// row is reachable from this phase.
-#[derive(Debug)]
-pub struct CatchUpWriter<'db> {
-    inner: BackfillWriter<'db>,
-    driver: ContinuousDriver,
-    startup: StartupObservation,
 }
 
 impl<'db> CatchUpWriter<'db> {
-    /// The scope this writer holds.
-    #[must_use]
-    pub const fn projection(&self) -> &ProjectionId {
-        self.inner.projection()
-    }
-
-    /// The `aave_v3_markets.id` this writer projects.
-    #[must_use]
-    pub const fn market_id(&self) -> i64 {
-        self.inner.market_id()
-    }
-
-    /// The canonical database this writer holds a fence on.
-    #[must_use]
-    pub fn database(&self) -> &Path {
-        self.inner.database()
-    }
-
-    /// The fence identity this writer holds for its scope.
-    #[must_use]
-    pub fn fence(&self) -> Option<FenceIdentity> {
-        self.inner.fence()
-    }
-
-    /// The admitted run this writer's records belong to.
-    #[must_use]
-    pub const fn run(&self) -> &StartedRun {
-        self.inner.run()
-    }
-
-    /// The authoritative market cursor the writer last committed or refreshed.
-    #[must_use]
-    pub const fn cursor(&self) -> &MarketCursor {
-        self.inner.cursor()
-    }
-
-    /// The lifecycle driver this writer moves.
-    #[must_use]
-    pub const fn driver(&self) -> &ContinuousDriver {
-        &self.driver
-    }
-
-    /// The startup observation the baseline records.
-    #[must_use]
-    pub const fn startup(&self) -> &StartupObservation {
-        &self.startup
-    }
-
-    /// The finalized block the catch-up must reach before the baseline.
-    #[must_use]
-    pub const fn target(&self) -> ChainAnchor {
-        self.startup.finalized()
-    }
-
-    /// Name the next catch-up chunk's chain evidence.
-    ///
-    /// # Errors
-    ///
-    /// Every refusal [`BackfillWriter::chunk`] reports: an unresumable stored
-    /// claim, a chunk that does not continue the authoritative cursor, or one on
-    /// another chain.
-    pub fn chunk(
-        &mut self,
-        evidence: ChunkEvidence,
-    ) -> Result<BackfillChunkTx<'_, 'db>, SyncError> {
-        self.inner.chunk(evidence)
-    }
-
-    /// Run one SYNCHRONOUS preparation phase in its own short transaction over
-    /// this writer's own forward claim: the window a catch-up chunk's relational
-    /// seed and verification rows are acquired in, before its chain reads begin.
-    ///
-    /// Catch-up is the backfill capability over a continuous run's fence, so the
-    /// window is that capability's own and a catch-up chunk writes no continuous
-    /// evidence from it.
-    ///
-    /// # Errors
-    ///
-    /// As [`BackfillWriter::prepare`].
-    pub fn prepare<T, E>(
-        &mut self,
-        prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
-    ) -> Result<T, BackfillPreparationError<E>> {
-        self.inner.prepare(prepare)
-    }
-
-    /// Record the run's terminal outcome through the registry and release the
-    /// fence: the coherent exit for a catch-up that will not reach its baseline,
-    /// so an abandoned catch-up never leaves an active record behind a free
-    /// fence.
-    ///
-    /// # Errors
-    ///
-    /// [`SyncError::StaleWriter`] when a successor superseded the run, and
-    /// [`SyncError::Db`] when the outcome cannot be written.
-    pub fn stop(self, outcome: RunOutcome, now_ms: i64) -> Result<Vec<RunRecord>, SyncError> {
-        self.inner.stop(outcome, now_ms)
-    }
-
     /// Commit the baseline at [`Self::target`] and consume into the continuous
     /// writer, only after that transaction commits.
     ///
@@ -556,20 +430,15 @@ impl<'db> CatchUpWriter<'db> {
         now_ms: i64,
     ) -> Result<ContinuousWriter<'db>, BaselineRefusal<'db>> {
         let CatchUpWriter {
-            inner,
+            mut holder,
             driver,
             startup,
         } = self;
-        let mut holder = inner.into_holder();
         let baseline = match commit_baseline(&holder, &startup, now_ms) {
             Ok(baseline) => baseline,
             Err(error) => {
                 return Err(BaselineRefusal::new(
-                    Box::new(CatchUpWriter {
-                        inner: BackfillWriter::over(holder),
-                        driver,
-                        startup,
-                    }),
+                    Box::new(CatchUpWriter::over(holder, driver, startup)),
                     error,
                 ));
             }

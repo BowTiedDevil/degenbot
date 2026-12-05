@@ -32,10 +32,7 @@ pub mod run;
 pub mod spec;
 pub mod verify;
 
-pub use backfill::{
-    run_pool_backfill, run_pool_sync, PoolBackfillError, PoolBackfillReport, PoolBackfillSpec,
-    PoolSyncSpec, POOL_BACKFILL_FAMILY, POOL_SYNC_FAMILY,
-};
+pub use backfill::{run_pool_sync, PoolSyncError, PoolSyncReport, PoolSyncSpec, POOL_SYNC_FAMILY};
 pub use fetch::{
     decode_pool_created_log, decode_v3_liquidity_log, decode_v3_liquidity_log_with_pool,
     decode_v4_liquidity_log, decode_v4_liquidity_log_with_identity,

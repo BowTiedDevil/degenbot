@@ -66,9 +66,8 @@ const RPC_MAX_RETRIES: u32 = 5;
 /// [`CliError::BlockResolution`] when the transport cannot be built; every
 /// resolution failure maps through [`CliError::from`]:
 /// [`CliError::InvalidBlockTag`], [`CliError::BlockResolution`],
-/// [`CliError::FinalizedUnsupported`],
-/// [`CliError::FinalizedObservationFailed`], and the typed
-/// [`CliError::TargetAboveAllowedCeiling`] refusal.
+/// [`CliError::FinalizedUnsupported`], and
+/// [`CliError::FinalizedObservationFailed`].
 pub fn resolve_block_target(
     request: BlockTargetRequest,
     rpc_url: &str,

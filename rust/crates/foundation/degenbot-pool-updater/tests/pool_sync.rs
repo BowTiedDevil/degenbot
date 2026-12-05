@@ -24,7 +24,7 @@ use common::forward;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{CursorOrigin, Lifecycle, StopReason, StoppingPolicy, TerminalDisposition};
 use degenbot_db::PoolUpdaterDb;
-use degenbot_pool_updater::{run_pool_sync, NoProgress, PoolBackfillError, PoolSyncSpec};
+use degenbot_pool_updater::{run_pool_sync, NoProgress, PoolSyncError, PoolSyncSpec};
 use degenbot_rpc::block_target::DEFAULT_REORG_HORIZON;
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
 use degenbot_rpc::replay_surface::ReplayCapture;
@@ -73,7 +73,7 @@ impl Replay {
         &self,
         stopping: StoppingPolicy,
         chunk_size: u64,
-    ) -> Result<degenbot_pool_updater::PoolBackfillReport, PoolBackfillError> {
+    ) -> Result<degenbot_pool_updater::PoolSyncReport, PoolSyncError> {
         run_pool_sync(
             &PoolUpdaterDb::borrow_fixture(&self.db),
             PoolSyncSpec {

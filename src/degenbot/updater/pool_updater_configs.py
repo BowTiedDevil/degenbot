@@ -1,6 +1,6 @@
 """Parameterized pool creation event updaters.
 
-Each request IS one forward backfill chunk: the rows its `PoolCreated` batch
+Each request IS one forward pool chunk: the rows its `PoolCreated` batch
 decoded and the range end the request names are written in one transaction, so a
 request either lands rows AND its cursor or lands neither. An empty batch still
 advances the exchange through an empty chunk, because the request's range has

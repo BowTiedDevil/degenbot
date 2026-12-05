@@ -603,9 +603,9 @@ family, and a build without `rpc` raises instead of fabricating a head.
 
 ### Pool creation writes one atomic chunk per request
 
-A pool-creation request IS one forward backfill chunk: the rows its
+A pool-creation request IS one pool chunk: the rows its
 `PoolCreated` batch decoded and the range end the request names are written in
-ONE transaction, through the same `PoolBackfillWriter` capability the native
+ONE transaction, through the same `PoolChunkWriter` capability the native
 pool updater drives (ADR-111 D3/D4, ADR-112 D5/D6). The rows and the exchange's
 `last_update_block` therefore commit or roll back together — a refused batch
 leaves neither a partial topology nor an advanced cursor for the next run to

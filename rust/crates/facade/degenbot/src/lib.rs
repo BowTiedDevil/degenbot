@@ -209,8 +209,8 @@ pub use degenbot_aave as aave;
 pub use degenbot_fork as fork;
 
 /// The standalone-Rust pool updater. A `cargo add degenbot` consumer opens
-/// `db::PoolUpdaterDb` and drives `pool_updater::run_pool_backfill` over a
-/// `pool_updater::PoolBackfillSpec` — the same shape the Aave updater states:
+/// `db::PoolUpdaterDb` and drives `pool_updater::run_pool_sync` over a
+/// `pool_updater::PoolSyncSpec` — the same shape the Aave updater states:
 /// the handle owns the ONE write connection, and the chunk capability takes its
 /// lock inside each commit, so the consumer never spells a lock or a
 /// transaction.

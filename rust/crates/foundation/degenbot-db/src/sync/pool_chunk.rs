@@ -1,7 +1,7 @@
-//! The typed atomic multi-exchange pool backfill chunk writer (ADR-111 D3/D4,
+//! The typed atomic multi-exchange pool chunk writer (ADR-111 D2/D3/D4,
 //! ADR-112 D5/D6).
 //!
-//! [`PoolBackfillWriter::acquire`] is one transaction over one chain's exchange
+//! [`PoolChunkWriter::acquire`] is one transaction over one chain's exchange
 //! scopes on one database: it admits ONE run — one [`crate::sync::RunId`] and
 //! writer epoch shared by every scope — reads every `exchanges` row the sorted
 //! guard holds, and refreshes each scope's registry mirror from its own row, so
@@ -10,7 +10,7 @@
 //! its own mirror, and nothing here assumes the exchanges were ever processed
 //! together.
 //!
-//! Every chunk then commits through one [`PoolBackfillChunkTx::commit`]: the pool
+//! Every chunk then commits through one [`PoolChunkTx::commit`]: the pool
 //! driver's relational apply, every exchange row's marker/origin pair, every
 //! registry mirror's cursor compare-and-swap, and every held fence
 //! reconciliation, all in ONE caller-visible transaction. The chunk names one
@@ -57,7 +57,7 @@
 //! ```compile_fail
 //! # use degenbot_db::pool_updater::PoolUpdaterDb;
 //! # use degenbot_db::sync::{ProjectionWriterGuard, RunRegistry, RunStart};
-//! # use degenbot_db::sync::PoolBackfillWriter;
+//! # use degenbot_db::sync::PoolChunkWriter;
 //! # use rusqlite::Connection;
 //! // The writer acquires the handle, never a caller-held connection.
 //! fn acquire(
@@ -67,25 +67,25 @@
 //!     guard: ProjectionWriterGuard,
 //!     request: &RunStart,
 //! ) {
-//!     let _writer = PoolBackfillWriter::acquire(conn, registry, guard, request);
+//!     let _writer = PoolChunkWriter::acquire(conn, registry, guard, request);
 //! }
 //! ```
 //!
 //! ```compile_fail
-//! # use degenbot_db::sync::PoolBackfillWriter;
+//! # use degenbot_db::sync::PoolChunkWriter;
 //! // The handle owns the connection; the writer cannot hand it back out.
-//! fn connection<'a>(writer: &'a PoolBackfillWriter<'_>) -> &'a rusqlite::Connection {
+//! fn connection<'a>(writer: &'a PoolChunkWriter<'_>) -> &'a rusqlite::Connection {
 //!     writer.connection()
 //! }
 //! ```
 //!
 //! ```compile_fail
-//! # use degenbot_db::sync::PoolBackfillWriter;
+//! # use degenbot_db::sync::PoolChunkWriter;
 //! # use degenbot_db::sync::PoolChunkEvidence;
 //! # use rusqlite::Connection;
 //! // A chunk commit takes the lock itself; a caller cannot hand it a transaction.
 //! fn commit(
-//!     writer: &mut PoolBackfillWriter<'_>,
+//!     writer: &mut PoolChunkWriter<'_>,
 //!     conn: &mut Connection,
 //! ) {
 //!     let _ = writer
@@ -110,7 +110,7 @@ use crate::connection::DegenbotDb;
 use crate::error::DbError;
 use crate::pool_updater::PoolUpdaterDb;
 use crate::rows::LiquidityPoolRow;
-use crate::sync::backfill::ChunkCommitError;
+use crate::sync::continuous::catch_up::ChunkCommitError;
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
 use crate::sync::fence::ProjectionWriterGuard;
 use crate::sync::identity::{ProjectionFamily, ProjectionId};
@@ -363,7 +363,7 @@ impl<T> PoolCommittedChunk<T> {
     }
 }
 
-/// One chain's pool backfill capability: the run's write handle, the held
+/// One chain's pool chunk capability: the run's write handle, the held
 /// fences, the admitted run, and the per-scope authoritative cursors every chunk
 /// is validated against.
 ///
@@ -372,7 +372,7 @@ impl<T> PoolCommittedChunk<T> {
 /// never a caller's; the lock is taken inside each of those synchronous windows
 /// and dropped before the writer returns.
 #[derive(Debug)]
-pub struct PoolBackfillWriter<'db> {
+pub struct PoolChunkWriter<'db> {
     db: &'db PoolUpdaterDb<'db>,
     registry: RunRegistry,
     guard: ProjectionWriterGuard,
@@ -381,7 +381,7 @@ pub struct PoolBackfillWriter<'db> {
     run: StartedRun,
 }
 
-impl<'db> PoolBackfillWriter<'db> {
+impl<'db> PoolChunkWriter<'db> {
     /// Acquire one chain's exchange scopes in one transaction: admit a single
     /// run over every scope the guard holds, read each exchange's row, and
     /// refresh that scope's mirror from it.
@@ -493,7 +493,7 @@ impl<'db> PoolBackfillWriter<'db> {
     pub fn chunk(
         &mut self,
         evidence: PoolChunkEvidence,
-    ) -> Result<PoolBackfillChunkTx<'_, 'db>, SyncError> {
+    ) -> Result<PoolChunkTx<'_, 'db>, SyncError> {
         let expected: Vec<PoolResume> = self
             .scopes
             .iter()
@@ -503,7 +503,7 @@ impl<'db> PoolBackfillWriter<'db> {
         for ((scope, expected), first) in self.scopes.iter().zip(&expected).zip(&starts) {
             validate_start(scope, *expected, *first, evidence.terminal())?;
         }
-        Ok(PoolBackfillChunkTx {
+        Ok(PoolChunkTx {
             writer: self,
             evidence,
             expected,
@@ -850,7 +850,7 @@ impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for PoolChunkErro
 ///
 /// This is the door a shell uses when its own request IS one forward chunk: the
 /// rows it decoded and the range end it reached cannot land separately. The
-/// multi-scope [`PoolBackfillWriter`] form stays the native driver's loop;
+/// multi-scope [`PoolChunkWriter`] form stays the native driver's loop;
 /// nothing here changes what acquire, chunk, and commit mean. The apply receives
 /// the chunk's [`PoolChunkApply`] and never a connection.
 ///
@@ -888,7 +888,7 @@ where
     let registry = RunRegistry::new(projection.database())?;
     let guard =
         ProjectionWriterGuard::acquire(projection.database(), std::slice::from_ref(projection))?;
-    let mut writer = PoolBackfillWriter::acquire(db, &registry, guard, request)?;
+    let mut writer = PoolChunkWriter::acquire(db, &registry, guard, request)?;
     let attempt = match writer.chunk(evidence) {
         Ok(chunk) => chunk.commit_with(apply, request.now_ms),
         Err(error) => Err(ChunkCommitError::Sync(error)),
@@ -921,7 +921,7 @@ where
 /// One uncommitted pool chunk's relational surface: the typed half of the chunk
 /// its apply closure may write through.
 ///
-/// [`PoolBackfillChunkTx::commit`] mints this value after the fence
+/// [`PoolChunkTx::commit`] mints this value after the fence
 /// reconciliation, the per-scope row and cursor validation, and the registry
 /// mirror preflight have passed, over the same transaction the capability is
 /// about to commit. It has no constructor, no connection or transaction
@@ -1109,13 +1109,13 @@ impl PoolChunkApply<'_> {
 /// The type has no other constructor and no other operation, so the driver's
 /// relational apply is only reachable through [`Self::commit`].
 #[derive(Debug)]
-pub struct PoolBackfillChunkTx<'writer, 'db> {
-    writer: &'writer mut PoolBackfillWriter<'db>,
+pub struct PoolChunkTx<'writer, 'db> {
+    writer: &'writer mut PoolChunkWriter<'db>,
     evidence: PoolChunkEvidence,
     expected: Vec<PoolResume>,
 }
 
-impl PoolBackfillChunkTx<'_, '_> {
+impl PoolChunkTx<'_, '_> {
     /// Commit the chunk in one transaction, in this order: reconcile every fence,
     /// validate every scope's expected exchange row, preflight every scope's
     /// registry identity/epoch and mirror **without writing**, run the driver's

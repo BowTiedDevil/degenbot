@@ -1294,12 +1294,12 @@ mod tests {
             ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection)).unwrap();
         let (handle, _state) = PoolUpdaterDb::open(&path).unwrap();
         let registry = RunRegistry::new(&path).unwrap();
-        let run = crate::sync::PoolBackfillWriter::acquire(
+        let run = crate::sync::PoolChunkWriter::acquire(
             &handle,
             &registry,
             guard,
             &RunStart {
-                mode: Mode::Backfill,
+                mode: Mode::Continuous,
                 target_spec: Some("21000000".to_string()),
                 family: Some("pool".to_string()),
                 pending_action_resolved: false,
@@ -1334,7 +1334,7 @@ mod tests {
                 &mut conn,
                 &guard,
                 RunStart {
-                    mode: Mode::Backfill,
+                    mode: Mode::Continuous,
                     target_spec: Some("21000000".to_string()),
                     family: Some("pool".to_string()),
                     pending_action_resolved: false,
@@ -1403,7 +1403,7 @@ mod tests {
                     &mut conn,
                     &guard,
                     RunStart {
-                        mode: Mode::Backfill,
+                        mode: Mode::Continuous,
                         target_spec: Some("21000000".to_string()),
                         family: Some("pool".to_string()),
                         pending_action_resolved: false,

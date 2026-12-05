@@ -11,8 +11,7 @@ use alloy::rpc::types::Log;
 use degenbot_core::canonical_head::{ChainAnchor, TxRef};
 use degenbot_core::updater_telemetry::{UpdaterKind, UpdaterStage};
 use degenbot_db::sync::{
-    AaveChunkApply, AavePreparationTx, BackfillPreparationError, BackfillWriter, CatchUpWriter,
-    ContinuousWriter,
+    AaveChunkApply, AavePreparationTx, CatchUpWriter, ChunkPreparationError, ContinuousWriter,
 };
 use degenbot_db::{AaveUpdaterDb, DbError};
 use degenbot_rpc::chain_evidence::BlockReads;
@@ -288,23 +287,14 @@ pub(super) trait ChunkPreparation {
     fn prepare<T, E>(
         &mut self,
         prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
-    ) -> Result<T, BackfillPreparationError<E>>;
-}
-
-impl ChunkPreparation for BackfillWriter<'_> {
-    fn prepare<T, E>(
-        &mut self,
-        prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
-    ) -> Result<T, BackfillPreparationError<E>> {
-        BackfillWriter::prepare(self, prepare)
-    }
+    ) -> Result<T, ChunkPreparationError<E>>;
 }
 
 impl ChunkPreparation for CatchUpWriter<'_> {
     fn prepare<T, E>(
         &mut self,
         prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
-    ) -> Result<T, BackfillPreparationError<E>> {
+    ) -> Result<T, ChunkPreparationError<E>> {
         CatchUpWriter::prepare(self, prepare)
     }
 }
@@ -313,7 +303,7 @@ impl ChunkPreparation for ContinuousWriter<'_> {
     fn prepare<T, E>(
         &mut self,
         prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
-    ) -> Result<T, BackfillPreparationError<E>> {
+    ) -> Result<T, ChunkPreparationError<E>> {
         ContinuousWriter::prepare(self, prepare)
     }
 }
@@ -706,10 +696,10 @@ impl ChunkStage<'_> {
 /// capability's own coordination verdict stays the coordination error it is, and
 /// the seed's or verification loader's own failure stays the database error it
 /// is, so a refused preparation is never reported as a divergence.
-pub(super) fn preparation_error(error: BackfillPreparationError<DbError>) -> RunError {
+pub(super) fn preparation_error(error: ChunkPreparationError<DbError>) -> RunError {
     match error {
-        BackfillPreparationError::Sync(error) => RunError::Sync(error),
-        BackfillPreparationError::Prepare(error) => RunError::Db(error),
+        ChunkPreparationError::Sync(error) => RunError::Sync(error),
+        ChunkPreparationError::Prepare(error) => RunError::Db(error),
     }
 }
 

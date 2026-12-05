@@ -185,7 +185,7 @@ fn reset(db: &FixtureDatabase, market_id: i64, provider: &AlloyProvider) -> Mark
 /// target the operator asked for.
 fn run_start(now_ms: i64) -> RunStart {
     RunStart {
-        mode: Mode::Backfill,
+        mode: Mode::Continuous,
         target_spec: Some("16291071".to_string()),
         family: Some("aave".to_string()),
         pending_action_resolved: false,

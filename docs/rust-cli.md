@@ -105,27 +105,17 @@ one data-driven pair.
 `<number>`) with an optional `:offset`, e.g. `latest:-64` or `safe:128`.
 `aave update` accepts the same vocabulary.
 
-Omitting `--to-block` resolves the default target: the lower of the chain's
-actual finalized block and 64 blocks behind its tip (the operator reorg horizon),
-so routine backfill is both finalized-bounded and behind the reorg horizon. An
-explicit `latest:-64` is exactly 64 blocks behind the tip — it is neither the
-default nor a finality guarantee — and a bare tag resolves to that tag's actual
-block.
+Omitting `--to-block` resolves the default target to the chain's actual
+finalized block. An explicit `latest:-64` is exactly 64 blocks behind the tip —
+it is neither the default nor a finality guarantee — and a bare tag resolves to
+that tag's actual block.
 
-Every tag-based target — the default, a bare tag, or a tag with an offset — must
-land at or below `min(finalized, latest - 64)`, and a target above that ceiling is
-refused before the run starts (ADR-111 D2). A bare `latest` is therefore never an
-eligible backfill target, a bare `finalized` resolves to the real finalized block
-and is refused when finality sits inside the horizon, and an explicit
-`latest:-64` is refused whenever the finalized watermark is deeper than 64
-blocks: the offset is measured from the tip, not from finality. The refusal names
-the refused target and the ceiling and exits `64`, directing the operator to choose
-a finalized target.
-
-A numeric `--to-block` is exact and takes no chain read, so its ceiling check is
-the writer's authoritative recheck after acquisition, not a resolution-time one.
-A provider that cannot answer `finalized` refuses the run instead of falling back
-to a tip-relative target.
+No target is refused for its height (ADR-111 D2). A run advances journal-free only
+up to the observed finalized watermark and reports the blocks between that
+watermark and its own target as deferred follow-phase work, so a bare `latest`, a
+bare `finalized`, and an explicit `latest:-64` are all safe targets. A numeric
+`--to-block` is exact and takes no chain read. A provider that cannot answer
+`finalized` refuses the run instead of falling back to a tip-relative target.
 
 ### `degenbot aave`
 
@@ -288,7 +278,7 @@ façade returns the code (`exit = "deny"` — a library never aborts the host).
 | `0` | Success — the command completed (including a `--dry-run`, which writes nothing, and a cooperatively cancelled updater run, whose committed chunks stay durable), or every entry of a multi-market report carried the `Clean` disposition. `--help`/`--version` also exit 0. |
 | `1` | A diagnosed failure: a declined confirmation prompt, a schema state refusal (foreign/nothing-to-do), an unclassified database/op failure, or the invocation verdicts `InvalidBlockTag`, `InvalidArgument`, and `OperatorRefused` (ADR-112 D11). |
 | `2` | argv/usage error: unknown or missing subcommand (clap's usage exit), or a refused typed config at boot. |
-| `64` | `EX_USAGE` (sysexits): the `OperatorActionRequired` disposition — the request is coherent but not eligible, so nothing is retried automatically and a person must choose a different value: an above-ceiling `--to-block` target (choose one at or below `min(finalized, latest - 64)`), a `ModeMismatch` run stop, or an `OperatorActionPending` record whose pending action the current request does not resolve (the message names the CURRENT request — ADR-111 D2, ADR-112 D11). |
+| `64` | `EX_USAGE` (sysexits): the `OperatorActionRequired` disposition — the request is coherent but not eligible, so nothing is retried automatically and a person must choose a different value: a `ModeMismatch` run stop, or an `OperatorActionPending` record whose pending action the current request does not resolve (the message names the CURRENT request — ADR-111 D2, ADR-112 D11). |
 | `69` | `EX_UNAVAILABLE` (sysexits): the `InterventionRequired` disposition — the database or the run's record needs an explicit operator action: `MigrationRequired` (run `degenbot database upgrade`), a `ClearRequired` record and the declared administrative clear, an acquisition `FenceCompromised`, a node that cannot answer `FinalizedUnsupported`, or a `ResetRequired` run stop (ADR-112 D11). |
 | `75` | `EX_TEMPFAIL` (sysexits): the `Retryable` disposition — a supervisor re-reads and retries instead of escalating: a moved record (`RecordChanged`), a fence another writer holds (`MarketHeld`, rendered as the Aave mid-update refusal), a superseded writer (`StaleWriter`), a failed `FinalizedObservationFailed`, or a run stop whose transport/observation class was exhausted (ADR-112 D11). |
 | `78` | `EX_CONFIG` (sysexits): the typed fleet boot refusal — the host cannot host the fleet configuration (FF-T1). |

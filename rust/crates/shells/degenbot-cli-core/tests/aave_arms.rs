@@ -131,7 +131,7 @@ fn reset_required_record(path: &Path, market_id: i64) -> degenbot_db::sync::RunR
             &mut conn,
             &guard,
             RunStart {
-                mode: Mode::Backfill,
+                mode: Mode::Continuous,
                 target_spec: Some("16291071".to_string()),
                 family: Some("aave".to_string()),
                 pending_action_resolved: false,

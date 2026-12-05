@@ -15,19 +15,14 @@
 //!   heartbeat compare-and-swap on the run identity and epoch, terminal
 //!   outcomes, guarded clear acknowledgements pinned to a record version, and
 //!   run-less diagnostics that carry a predecessor instead of an epoch.
-//! - [`backfill`] is the typed atomic chunk capability over that substrate: one
-//!   market's fence and run, and one transaction per chunk combining the
-//!   protocol's relational apply with the authoritative cursor, the registry
-//!   mirror, and the fence reconciliation (ADR-111 D3/D4). The apply is the
-//!   chunk's own [`AaveChunkApply`] — typed asset, configuration, GHO and
-//!   position doors over that transaction and nothing else.
-//! - [`pool_backfill`] is the same capability across one chain's exchanges: one
-//!   sorted multi-scope guard, one run admitting every scope, and one
-//!   transaction per chunk combining the driver's relational apply with every
+//! - [`pool_chunk`] is the typed atomic chunk capability across one chain's
+//!   exchanges: one sorted multi-scope guard, one run admitting every scope, and
+//!   one transaction per chunk combining the driver's relational apply with every
 //!   exchange row's marker/origin compare-and-swap, every per-scope registry
-//!   mirror, and every held fence reconciliation. A pool cursor is origin-first
-//!   and hash-free: `ColdBoot` claims no position, `Forward` resumes at the
-//!   stored marker plus one (ADR-111 D3/D4, ADR-112 D5/D6).
+//!   mirror, and every held fence reconciliation. A pool cursor states one claim
+//!   per phase: `ColdBoot` claims no position, the journal-free catch-up advances
+//!   a `forward` marker, and the baseline converts it to `continuous` with its
+//!   hash-bearing anchor (ADR-111 D2/D3/D4, ADR-112 D5/D6).
 //! - [`continuous`] is the continuous run and its atomic chunk: the lifecycle
 //!   driver over one observation round at a time, the typed recovery-evidence
 //!   identities, and one transaction per block combining the protocol's
@@ -35,7 +30,7 @@
 //!   static from the evidence, or captured by the apply over the rows it just
 //!   wrote — the exact branch cursor, the numeric mirror, and the run status
 //!   (ADR-111 D5/D6, ADR-112 D5/D7). The same run mints the typed preparation
-//!   window the backfill does, over its own exact branch claim.
+//!   window its journal-free catch-up does, over its own exact branch claim.
 //!
 //! [`lifecycle`] holds the vocabulary those layers share: modes, the two
 //! lifecycle machines, stop reasons and their dispositions, cursor origins,
@@ -46,7 +41,6 @@
 //! types — the journal-free target, chunk, and selector, and the follow
 //! candidate (ADR-111 D1/D2/D4).
 
-pub mod backfill;
 pub mod continuous;
 /// Deterministic v9→v10 cursor migration evidence (ADR-111 D3/D4/D7); the
 /// M1.4b writer and M1.4c apply consume this one evaluator.
@@ -59,37 +53,35 @@ pub mod error;
 pub mod fence;
 pub mod identity;
 pub mod lifecycle;
-pub mod pool_backfill;
+pub mod pool_chunk;
 pub mod pool_continuous;
 pub mod registry;
 pub mod stopping;
 pub(crate) mod tx;
 
-#[cfg(any(test, feature = "writer"))]
-pub use backfill::{
-    AaveCollateralConfigRow, AaveContractRoleRow, AavePreparation, AaveSeedPositionRow,
-    AaveSeedUserRow, ReserveIdentity,
-};
-pub use backfill::{
-    BackfillChunkTx, BackfillWriter, ChunkCommitError, ChunkEvidence, CommittedChunk, MarketCursor,
-};
 pub use continuous::{
     retained_anchors_between, AbandonedError, AbandonedReport, BaselineError, BaselineRefusal,
     BlockFrame, BranchCursor, CanonicalDeltaEncoding, CanonicalRound, CanonicalSegment,
-    CapPressure, CatchUpWriter, CheckpointError, CheckpointMetadata, CheckpointRecord,
-    CheckpointTable, ContinuousChunkApply, ContinuousChunkEvidence, ContinuousChunkOutcome,
-    ContinuousChunkTx, ContinuousCommittedChunk, ContinuousDriver, ContinuousRecoveryApply,
-    ContinuousWriter, CoverageError, DeltaSequence, DriverError, EvidenceCap, EvidenceError,
-    EvidenceLimitRefusal, EvidenceLimits, EvidencePressure, IdleReapReport, ObservationRound,
-    PlanFailure, PruneError, RecoveryError, RecoveryInput, RecoveryInputError, RecoveryOutcome,
-    RecoveryPlan, RecoveryPlanError, RecoveryRefusal, ResetRequired, ResumeVerdict, RetainedAnchor,
-    RetainedEvidence, RetainedFrame, RoundOutcome, RoundRefusal, SegmentError, StartingWriter,
-    StartupError, StartupObservation, StartupOutcome, StartupRefusal, StopOutcome, StopRefusal,
-    WriterError, WriterRefusal, AAVE_MARKET_CHECKPOINT_VERSION, DEFAULT_MAX_EVIDENCE_BYTES,
-    DEFAULT_MAX_UNFINALIZED_BLOCKS, FINALIZED_UNSUPPORTED_STRIKES, OBSERVATION_UNAVAILABLE_STRIKES,
-    RETRY_DELAY_MS,
+    CapPressure, CatchUpChunkTx, CatchUpWriter, CheckpointError, CheckpointMetadata,
+    CheckpointRecord, CheckpointTable, ChunkCommitError, ChunkEvidence, ContinuousChunkApply,
+    ContinuousChunkEvidence, ContinuousChunkOutcome, ContinuousChunkTx, ContinuousCommittedChunk,
+    ContinuousDriver, ContinuousRecoveryApply, ContinuousWriter, CoverageError, DeltaSequence,
+    DriverError, EvidenceCap, EvidenceError, EvidenceLimitRefusal, EvidenceLimits,
+    EvidencePressure, IdleReapReport, ObservationRound, PlanFailure, PruneError, RecoveryError,
+    RecoveryInput, RecoveryInputError, RecoveryOutcome, RecoveryPlan, RecoveryPlanError,
+    RecoveryRefusal, ResetRequired, ResumeVerdict, RetainedAnchor, RetainedEvidence, RetainedFrame,
+    RoundOutcome, RoundRefusal, SegmentError, StartingWriter, StartupError, StartupObservation,
+    StartupOutcome, StartupRefusal, StopOutcome, StopRefusal, WriterError, WriterRefusal,
+    AAVE_MARKET_CHECKPOINT_VERSION, DEFAULT_MAX_EVIDENCE_BYTES, DEFAULT_MAX_UNFINALIZED_BLOCKS,
+    FINALIZED_UNSUPPORTED_STRIKES, OBSERVATION_UNAVAILABLE_STRIKES, RETRY_DELAY_MS,
 };
-pub use continuous::{AaveChunkApply, AavePreparationTx, BackfillPreparationError};
+pub use continuous::{AaveChunkApply, AavePreparationTx, ChunkPreparationError};
+#[cfg(any(test, feature = "writer"))]
+pub use continuous::{
+    AaveCollateralConfigRow, AaveContractRoleRow, AavePreparation, AaveSeedPositionRow,
+    AaveSeedUserRow, ReserveIdentity,
+};
+pub use continuous::{CommittedChunk, MarketCursor};
 pub use error::{ChunkRefusal, CursorMove, SyncError};
 pub use fence::{
     hold_shared, probe, FenceIdentity, FenceProbe, PreviewGuard, ProjectionScope,
@@ -100,9 +92,9 @@ pub use lifecycle::{
     require_current_admits, ContinuousEligibility, CursorOrigin, DeclaredClear, Health, Lifecycle,
     Machine, Mode, PendingAction, RecordOrigin, StopReason, TerminalDisposition,
 };
-pub use pool_backfill::{
-    run_pool_chunk, PoolBackfillChunkTx, PoolBackfillWriter, PoolChunkApply, PoolChunkCompletion,
-    PoolChunkError, PoolChunkEvidence, PoolCommittedChunk, PoolCursor, PoolScope,
+pub use pool_chunk::{
+    run_pool_chunk, PoolChunkApply, PoolChunkCompletion, PoolChunkError, PoolChunkEvidence,
+    PoolChunkTx, PoolChunkWriter, PoolCommittedChunk, PoolCursor, PoolScope,
 };
 pub use pool_continuous::{
     apply_pool_recovery, decode_checkpoint, decode_snapshot, encode_checkpoint, encode_snapshot,

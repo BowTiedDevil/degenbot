@@ -1,6 +1,6 @@
 //! `PyO3` seam for the Python pool-creation and cursor chunk doors.
 //!
-//! Each door is ONE forward backfill chunk: it builds the pool-exchange scope,
+//! Each door is ONE pool chunk: it builds the pool-exchange scope,
 //! the chunk evidence, and the run request, then hands the whole thing to
 //! [`degenbot_db::sync::run_pool_chunk`], which acquires the exchange's fence and
 //! run and commits the caller's rows with the exchange cursor in ONE transaction.
@@ -245,7 +245,7 @@ impl Chunk {
             evidence: PoolChunkEvidence::new(terminal).starting(projection.clone(), first),
             projection,
             request: RunStart {
-                mode: Mode::Backfill,
+                mode: Mode::Continuous,
                 target_spec: Some(format!("{first}..{terminal}")),
                 family: Some(POOL_CHUNK_FAMILY.to_string()),
                 pending_action_resolved: false,

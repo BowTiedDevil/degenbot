@@ -1,5 +1,5 @@
-//! Red-first acceptance for the typed atomic backfill chunk writer (ADR-111
-//! D3/D4/D7, ADR-112 D5) against real post-cutover SQLite files: the exact
+//! Red-first acceptance for the typed atomic catch-up chunk writer (ADR-111
+//! D2/D5/D7, ADR-112 D5) against real post-cutover SQLite files: the exact
 //! cursor triple, the refreshed and compare-and-swapped registry mirror, the
 //! typed evidence refusals, and the rollback every failure owes.
 
@@ -16,9 +16,12 @@ use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
 use crate::aave_updater::AaveUpdaterDb;
-use crate::sync::backfill::{
-    AavePreparation, AavePreparationTx, BackfillPreparationError, BackfillWriter, ChunkCommitError,
-    ChunkEvidence,
+use crate::sync::continuous::catch_up::{
+    CatchUpWriter, ChunkCommitError, ChunkEvidence, RunHolder,
+};
+use crate::sync::continuous::{
+    AavePreparation, AavePreparationTx, ChunkPreparationError, ContinuousDriver, ResumeVerdict,
+    StartupObservation,
 };
 use crate::sync::error::{ChunkRefusal, SyncError};
 use crate::sync::registry::{ContinuousObservation, RunOutcome, RunRecord, RunRegistry, RunStart};
@@ -63,7 +66,7 @@ fn updater(db: &Path) -> AaveUpdaterDb<'static> {
 
 fn request(now_ms: i64) -> RunStart {
     RunStart {
-        mode: Mode::Backfill,
+        mode: Mode::Continuous,
         target_spec: Some("finalized".to_string()),
         family: Some("aave".to_string()),
         pending_action_resolved: false,
@@ -109,9 +112,29 @@ fn acquire<'db>(
     db: &Path,
     market_id: i64,
     now_ms: i64,
-) -> BackfillWriter<'db> {
+) -> CatchUpWriter<'db> {
     let guard = ProjectionWriterGuard::acquire(db, &[market(db, market_id)]).unwrap();
-    BackfillWriter::acquire(handle, registry, guard, &request(now_ms)).unwrap()
+    let holder = RunHolder::admit(handle, registry, guard, &request(now_ms)).unwrap();
+    catch_up(holder)
+}
+
+/// The catch-up capability over one admitted holder, with the startup evidence a
+/// baseline states: the cases below drive the chunk, its preparation, and the
+/// terminal stop, none of which read that evidence.
+fn catch_up(holder: RunHolder<'_>) -> CatchUpWriter<'_> {
+    let finalized = holder.cursor.height().unwrap_or(0) + 2;
+    let startup = StartupObservation::new(
+        crate::read_session::Observation::finalized_at(
+            1_000,
+            i64::try_from(finalized).unwrap(),
+            finalized,
+        ),
+        linked(finalized),
+        ResumeVerdict::Canonical,
+    )
+    .unwrap();
+    let driver = ContinuousDriver::new(holder.run.run_id());
+    CatchUpWriter::over(holder, driver, startup)
 }
 
 fn cursor_row(conn: &Connection, market_id: i64) -> (Option<i64>, Option<String>, String) {
@@ -405,7 +428,7 @@ fn an_unknown_origin_refuses_toward_reset() {
 }
 
 #[test]
-fn a_continuous_origin_returns_a_mode_mismatch() {
+fn a_continuous_origin_is_not_a_catch_up_claim() {
     let dir = TempDir::new().unwrap();
     let (db, conn) = post_cutover(dir.path(), 1, None);
     set_forward(&conn, 1, 100, hash_at(100));
@@ -422,16 +445,12 @@ fn a_continuous_origin_returns_a_mode_mismatch() {
         .chunk(ChunkEvidence::new(linked(101), linked(110)))
         .unwrap_err();
 
-    assert!(matches!(
-        error,
-        SyncError::Refused {
-            refusal: ChunkRefusal::ModeMismatch,
-            ..
-        }
-    ));
-    assert_eq!(
-        ChunkRefusal::ModeMismatch.stop_reason(),
-        StopReason::ModeMismatch
+    assert!(
+        matches!(
+            error,
+            SyncError::Unknown { field, .. } if field == "aave_v3_markets.cursor_origin"
+        ),
+        "a continuous claim is not a catch-up claim, got {error:?}"
     );
     assert_eq!(cursor_row(&conn, 1).0, Some(100), "nothing moved");
 }
@@ -856,13 +875,11 @@ fn a_guard_that_is_not_one_aave_market_is_refused() {
 
     let pool = ProjectionId::pool_exchange(&db, 1, 1).unwrap();
     let guard = ProjectionWriterGuard::acquire(&db, &[pool]).unwrap();
-    let error =
-        BackfillWriter::acquire(&updater(&db), &registry, guard, &request(1_000)).unwrap_err();
+    let error = RunHolder::admit(&updater(&db), &registry, guard, &request(1_000)).unwrap_err();
     assert!(matches!(error, SyncError::ScopeShape { .. }));
 
     let guard = ProjectionWriterGuard::acquire(&db, &[market(&db, 1), market(&db, 2)]).unwrap();
-    let error =
-        BackfillWriter::acquire(&updater(&db), &registry, guard, &request(1_000)).unwrap_err();
+    let error = RunHolder::admit(&updater(&db), &registry, guard, &request(1_000)).unwrap_err();
     assert!(matches!(error, SyncError::ScopeShape { .. }));
 
     let rows: i64 = conn
@@ -871,26 +888,6 @@ fn a_guard_that_is_not_one_aave_market_is_refused() {
         })
         .unwrap();
     assert_eq!(rows, 0, "a refused acquisition writes no run record");
-}
-
-#[test]
-fn a_continuous_request_is_refused_by_the_backfill_capability() {
-    let dir = TempDir::new().unwrap();
-    let (db, _conn) = post_cutover(dir.path(), 1, None);
-    let registry = RunRegistry::new(&db).unwrap();
-    let guard = ProjectionWriterGuard::acquire(&db, &[market(&db, 1)]).unwrap();
-    let mut continuous = request(1_000);
-    continuous.mode = Mode::Continuous;
-
-    let error = BackfillWriter::acquire(&updater(&db), &registry, guard, &continuous).unwrap_err();
-
-    assert!(matches!(
-        error,
-        SyncError::Refused {
-            refusal: ChunkRefusal::ModeMismatch,
-            ..
-        }
-    ));
 }
 
 #[test]
@@ -996,8 +993,7 @@ fn a_zero_stored_forward_hash_is_malformed() {
     let registry = RunRegistry::new(&db).unwrap();
     let guard = ProjectionWriterGuard::acquire(&db, &[market(&db, 1)]).unwrap();
 
-    let error =
-        BackfillWriter::acquire(&updater(&db), &registry, guard, &request(1_000)).unwrap_err();
+    let error = RunHolder::admit(&updater(&db), &registry, guard, &request(1_000)).unwrap_err();
 
     assert!(
         matches!(error, SyncError::Unknown { field, .. } if field == "aave_v3_markets.last_update_block_hash"),
@@ -1299,8 +1295,7 @@ fn a_mirror_refresh_failure_rolls_back_the_new_run_row() {
     let registry = RunRegistry::new(&db).unwrap();
     let guard = ProjectionWriterGuard::acquire(&db, &[market(&db, 1)]).unwrap();
 
-    let error =
-        BackfillWriter::acquire(&updater(&db), &registry, guard, &request(1_000)).unwrap_err();
+    let error = RunHolder::admit(&updater(&db), &registry, guard, &request(1_000)).unwrap_err();
 
     assert!(matches!(error, SyncError::Db(_)), "got {error:?}");
     let rows: i64 = conn
@@ -1797,7 +1792,7 @@ fn a_refused_bootstrap_preparation_rolls_back_every_resolved_role() {
         .unwrap_err();
 
     assert!(
-        matches!(error, BackfillPreparationError::Prepare(DbError::Decode(_))),
+        matches!(error, ChunkPreparationError::Prepare(DbError::Decode(_))),
         "the bootstrap's own failure is the body's, got {error:?}"
     );
     assert!(
@@ -1870,7 +1865,7 @@ fn a_refused_preparation_rolls_back_every_identity_it_interned() {
         .unwrap_err();
 
     assert!(
-        matches!(error, BackfillPreparationError::Prepare(DbError::Decode(_))),
+        matches!(error, ChunkPreparationError::Prepare(DbError::Decode(_))),
         "the seed's own failure is the body's, got {error:?}"
     );
     assert_eq!(token_count(&conn), 0, "the interned tokens roll back");
@@ -1907,7 +1902,7 @@ fn a_fence_replaced_during_a_preparation_rolls_back_its_interning() {
     assert!(
         matches!(
             error,
-            BackfillPreparationError::Sync(SyncError::FenceCompromised { .. })
+            ChunkPreparationError::Sync(SyncError::FenceCompromised { .. })
         ),
         "a recreated fence is compromised, got {error:?}"
     );
@@ -1941,7 +1936,7 @@ fn a_moved_cursor_refuses_the_preparation_before_its_body_runs() {
     assert!(
         matches!(
             error,
-            BackfillPreparationError::Sync(SyncError::CursorMoved(_))
+            ChunkPreparationError::Sync(SyncError::CursorMoved(_))
         ),
         "a moved authoritative cursor refuses the phase, got {error:?}"
     );
@@ -1975,7 +1970,7 @@ fn a_moved_registry_mirror_refuses_the_preparation_before_its_body_runs() {
     assert!(
         matches!(
             error,
-            BackfillPreparationError::Sync(SyncError::CursorMoved(_))
+            ChunkPreparationError::Sync(SyncError::CursorMoved(_))
         ),
         "a moved mirror is a moved cursor, got {error:?}"
     );
@@ -2009,7 +2004,7 @@ fn a_superseded_run_refuses_the_preparation_before_its_body_runs() {
     assert!(
         matches!(
             error,
-            BackfillPreparationError::Sync(SyncError::StaleWriter { .. })
+            ChunkPreparationError::Sync(SyncError::StaleWriter { .. })
         ),
         "a superseded run is a stale writer, got {error:?}"
     );
@@ -2060,14 +2055,13 @@ fn prepared_identities_survive_a_later_refused_chunk() {
 /// states its own message, and a coordination refusal states the capability's.
 #[test]
 fn the_typed_preparation_error_states_the_half_that_failed() {
-    let body: BackfillPreparationError<&str> =
-        BackfillPreparationError::Prepare("the seed refused");
+    let body: ChunkPreparationError<&str> = ChunkPreparationError::Prepare("the seed refused");
     assert_eq!(body.to_string(), "the seed refused");
-    let sync: BackfillPreparationError<&str> = BackfillPreparationError::Sync(SyncError::NoScopes);
+    let sync: ChunkPreparationError<&str> = ChunkPreparationError::Sync(SyncError::NoScopes);
     assert_eq!(sync.to_string(), SyncError::NoScopes.to_string());
     assert!(std::error::Error::source(&body).is_none());
     assert!(matches!(
-        BackfillPreparationError::Prepare(DbError::Decode("boom".to_string())).into_sync(),
+        ChunkPreparationError::Prepare(DbError::Decode("boom".to_string())).into_sync(),
         SyncError::Db(_)
     ));
 }

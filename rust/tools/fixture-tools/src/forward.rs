@@ -1,4 +1,4 @@
-//! The forward-backfill seam the Aave fixture recorders drive (ADR-111
+//! The forward-catch-up seam the Aave fixture recorders drive (ADR-111
 //! D2/D4/D7).
 //!
 //! A converted recorder runs the SUPPORTED entry point

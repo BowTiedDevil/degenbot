@@ -6,7 +6,7 @@
 //! `pool_managers` row — none of them moves a cursor position, starts a run, or
 //! records lifecycle. They are not casual either: an exchange row's
 //! `(last_update_block, cursor_origin)` pair IS the resume claim
-//! [`crate::sync::pool_backfill`] validates every chunk against, so the writer
+//! [`crate::sync::pool_chunk`] validates every chunk against, so the writer
 //! that creates and activates an exchange decides whether its projection can
 //! resume at all.
 //!
@@ -41,7 +41,7 @@
 //!
 //! An absent `cursor_origin` is the schema's own spelling of `unknown`: the pool
 //! backfill reads a `NULL` origin as `CursorOrigin::Unknown`
-//! ([`crate::sync::pool_backfill`]), so a row carrying a marker with no origin is
+//! ([`crate::sync::pool_chunk`]), so a row carrying a marker with no origin is
 //! ambiguous rather than bootstrappable, and only a row that claimed nothing at
 //! all is repairable.
 //!
@@ -448,7 +448,7 @@ impl ExchangeConfigWriter {
 /// `exchanges` carries the height and the completeness origin but no terminal
 /// hash (see [`crate::schema::SCHEMA_HEAD`]), so the claim this value states is
 /// the `(height, forward)` pair on `chain_id` — the same pair
-/// [`crate::sync::pool_backfill`] resumes from.
+/// [`crate::sync::pool_chunk`] resumes from.
 #[cfg(feature = "sql-ledger")]
 #[derive(Clone, Copy, Debug)]
 pub struct PoolForwardFixture<'a> {

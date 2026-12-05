@@ -1,9 +1,9 @@
 //! The pool updater's shared chunk machinery: the relational apply, the read
 //! pass, the pre-commit gate, and the public `run_pool_update` entry points.
 //!
-//! The chunk loop itself is the forward-only backfill driver
-//! ([`crate::backfill::run_pool_backfill`], ADR-111): it owns the
-//! exchange fences, the stored cursor classification, the target's
+//! The chunk loop itself is the unified pool engine
+//! ([`crate::backfill::run_pool_sync`], ADR-111): it owns the
+//! exchange fences, the stored cursor classification, the stopping policy's
 //! authoritative observation, and the ONE transaction per chunk that carries
 //! the relational apply, every exchange marker/origin, every registry mirror,
 //! and every held fence. This module owns what that driver composes:
@@ -16,8 +16,8 @@
 //! - [`compute_preverified_liquidity`] and [`verify_precomputed_maps`], the
 //!   read pass and the on-chain-truth gate that runs with no lock held,
 //! - [`run_pool_update`], the provider-injected entry point that states one
-//!   [`PoolBackfillSpec`](crate::PoolBackfillSpec) over the run's own write
-//!   handle and maps the driver's report onto [`UpdateReport`].
+//!   [`PoolSyncSpec`](crate::PoolSyncSpec) over the run's own write handle and
+//!   maps the driver's report onto [`UpdateReport`].
 //!
 //! # The chunk-atomicity invariants (`docs/architecture/chunk-atomicity.md`)
 //!
@@ -47,7 +47,7 @@
 //!    pool, so the gated artifact IS the persisted artifact. A chunk-new pool's
 //!    plan carries the sentinel `pool_id` 0 (no row existed at plan time) and
 //!    the apply keys it to the id its own upsert assigned inside the tx.
-//!    [`degenbot_db::sync::PoolBackfillChunkTx`] carries the caller's cursor
+//!    [`degenbot_db::sync::PoolChunkTx`] carries the caller's cursor
 //!    compare-and-swap in the same transaction, so a cursor that moved under
 //!    the chunk refuses the whole commit instead of stamping a stale range.
 //! 2. A verification RED never opens the transaction. The observable contract
@@ -83,7 +83,7 @@ use degenbot_rpc::chain_evidence::ChainEvidenceError;
 use degenbot_rpc::liquidity_verifier::LiquidityMapTarget;
 use degenbot_rpc::provider::AlloyProvider;
 
-use crate::backfill::PoolBackfillReport;
+use crate::backfill::PoolSyncReport;
 use crate::verify::{gate_liquidity_map_on_chain, LiquidityDivergence, PoolMapDivergence};
 
 use crate::fetch::{resolve_aerodrome_fee, DecodedPoolCreated};
@@ -412,7 +412,7 @@ pub fn map_pool_creation(
 ///
 /// The cursor is the caller's: every scope's cursor, registry mirror, and fence
 /// reconciliation are written through
-/// [`degenbot_db::sync::PoolBackfillChunkTx`] after the same relational work,
+/// [`degenbot_db::sync::PoolChunkTx`] after the same relational work,
 /// in the same transaction.
 ///
 /// # The RPC and the map compute live OUTSIDE this fn
@@ -1077,14 +1077,14 @@ pub enum RunError {
 /// The driver's refusal as this crate's error type: the target, coordination,
 /// and chain classes keep their own variants, and a shared-pipeline failure
 /// stays the failure it already was.
-impl From<crate::backfill::PoolBackfillError> for RunError {
-    fn from(error: crate::backfill::PoolBackfillError) -> Self {
-        use crate::backfill::PoolBackfillError;
+impl From<crate::backfill::PoolSyncError> for RunError {
+    fn from(error: crate::backfill::PoolSyncError) -> Self {
+        use crate::backfill::PoolSyncError;
         match error {
-            PoolBackfillError::Target(error) => Self::Target(error),
-            PoolBackfillError::Sync(error) => Self::Sync(error),
-            PoolBackfillError::Chain(error) => Self::Chain(error),
-            PoolBackfillError::Run(error) => error,
+            PoolSyncError::Target(error) => Self::Target(error),
+            PoolSyncError::Sync(error) => Self::Sync(error),
+            PoolSyncError::Chain(error) => Self::Chain(error),
+            PoolSyncError::Run(error) => error,
         }
     }
 }
@@ -1169,7 +1169,7 @@ pub fn run_pool_update(
 
 /// The report shape the provider-injected entry points carry, stated from one
 /// forward run.
-fn update_report(report: PoolBackfillReport) -> UpdateReport {
+fn update_report(report: PoolSyncReport) -> UpdateReport {
     UpdateReport {
         chain_id: report.chain_id,
         from_block: report.from_block,
@@ -1236,6 +1236,8 @@ mod tests {
     use degenbot_db::fixture::FixtureDb;
     use degenbot_db::sql_ledger::LedgerDb;
     use degenbot_db::sync::{run_pool_chunk, Mode, PoolChunkEvidence, ProjectionId, RunStart};
+
+    use crate::POOL_SYNC_FAMILY;
     use degenbot_decoders::pool_created_decoder::AERODROME_V3_POOL_CREATED_TOPIC;
     use std::sync::atomic::Ordering;
     use tempfile::TempDir;
@@ -1311,9 +1313,9 @@ mod tests {
     {
         let projection = ProjectionId::pool_exchange(path, chain_id, exchange_id).unwrap();
         let request = RunStart {
-            mode: Mode::Backfill,
+            mode: Mode::Continuous,
             target_spec: Some("1..=200".to_string()),
-            family: Some("pool-backfill".to_string()),
+            family: Some(POOL_SYNC_FAMILY.to_string()),
             pending_action_resolved: false,
             now_ms: 1_000,
         };

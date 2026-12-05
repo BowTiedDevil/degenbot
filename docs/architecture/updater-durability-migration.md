@@ -167,7 +167,7 @@ The run registry mirrors these fields for status and is never their authority. T
 post-migration startup check is the ordinary one: a `Forward` cursor whose height/hash is not
 canonical raises `ResetRequired`; `Unknown` raises `ResetRequired` before any catch-up; a
 `Continuous` origin (impossible from this migration, possible from a later interrupted attempt)
-raises `ModeMismatch` toward continuous sync; `ColdBoot` proceeds with the ordinary bootstrap.
+resumes through its own branch proof; `ColdBoot` proceeds with the ordinary bootstrap.
 
 Migration never writes `Continuous`. It cannot prove branch-exact continuous state, and claiming
 eligibility it does not have would let a later continuous start resume from unproved progress. An

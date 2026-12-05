@@ -1,11 +1,13 @@
-//! The typed atomic backfill chunk writer (ADR-111 D3/D4/D7, ADR-112 D5).
+//! The journal-free catch-up capability: one market's forward numeric advance,
+//! and the one atomic chunk it commits through (ADR-111 D2/D5/D7, ADR-112 D5).
 //!
-//! [`BackfillWriter::acquire`] is one transaction over one Aave market: admit the
-//! run through the registry, read the authoritative `aave_v3_markets` row, and
-//! refresh the run's mirrored cursor and continuous observation from it, so no
-//! active record is ever left behind by a half-finished acquisition.
+//! [`CatchUpWriter`] is the continuous run's fence, identity, and startup
+//! observation in the forward capability's shape. Catch-up moves relational state
+//! and the forward numeric cursor only: no frame, delta, checkpoint, or branch row
+//! is reachable from this phase, and [`CatchUpWriter::finish_baseline`] is the one
+//! door that turns caught-up progress into a continuous baseline.
 //!
-//! Every chunk then commits through one [`BackfillChunkTx::commit`]: the protocol's
+//! Every chunk commits through one [`CatchUpChunkTx::commit`]: the protocol's
 //! relational apply, the market row's height/hash/origin triple, the registry's
 //! cursor compare-and-swap and mirror, and the fence reconciliation, all in one
 //! caller-visible transaction.
@@ -14,7 +16,7 @@
 //! so the protocol drives its delta semantics through this capability without ever
 //! writing a cursor the registry did not compare-and-swap. The apply receives an
 //! [`AaveChunkApply`], the chunk's own typed relational surface, and never the
-//! connection behind it. Backfill has no recovery evidence to write: no journal,
+//! connection behind it. Catch-up has no recovery evidence to write: no journal,
 //! checkpoint, frame, or global anchor exists here at all.
 //!
 //! The writer borrows the run's [`AaveUpdaterDb`] handle for its whole lifetime
@@ -26,26 +28,9 @@
 //!
 //! ```compile_fail
 //! # use degenbot_db::aave_updater::AaveUpdaterDb;
-//! # use degenbot_db::sync::backfill::BackfillWriter;
-//! # use degenbot_db::sync::{ProjectionWriterGuard, RunRegistry, RunStart};
-//! # use rusqlite::Connection;
-//! // The writer acquires the handle, never a caller-held connection.
-//! fn acquire(
-//!     conn: &mut Connection,
-//!     handle: &AaveUpdaterDb<'_>,
-//!     registry: &RunRegistry,
-//!     guard: ProjectionWriterGuard,
-//!     request: &RunStart,
-//! ) {
-//!     let _writer = BackfillWriter::acquire(conn, registry, guard, request);
-//! }
-//! ```
-//!
-//! ```compile_fail
-//! # use degenbot_db::aave_updater::AaveUpdaterDb;
-//! # use degenbot_db::sync::backfill::BackfillWriter;
+//! # use degenbot_db::sync::continuous::CatchUpWriter;
 //! // The handle owns the connection; the writer cannot hand it back out.
-//! fn connection<'a>(writer: &'a BackfillWriter<'_>) -> &'a rusqlite::Connection {
+//! fn connection<'a>(writer: &'a CatchUpWriter<'_>) -> &'a rusqlite::Connection {
 //!     writer.connection()
 //! }
 //! ```
@@ -59,22 +44,22 @@
 //! ```
 //!
 //! ```compile_fail
-//! # use degenbot_db::sync::backfill::BackfillWriter;
-//! // Backfill carries no recovery-evidence surface.
-//! fn journal(writer: &mut BackfillWriter<'_>) { writer.journal(); }
+//! # use degenbot_db::sync::continuous::CatchUpWriter;
+//! // Catch-up carries no recovery-evidence surface.
+//! fn journal(writer: &mut CatchUpWriter<'_>) { writer.journal(); }
 //! ```
 //!
 //! ```compile_fail
-//! # use degenbot_db::sync::backfill::BackfillWriter;
-//! // Backfill cannot mint a checkpoint or a continuous transaction.
-//! fn checkpoint(writer: &mut BackfillWriter<'_>) { writer.checkpoint(); }
+//! # use degenbot_db::sync::continuous::CatchUpWriter;
+//! // Catch-up cannot mint a checkpoint or a continuous transaction.
+//! fn checkpoint(writer: &mut CatchUpWriter<'_>) { writer.checkpoint(); }
 //! ```
 //!
 //! ```compile_fail
-//! # use degenbot_db::sync::backfill::BackfillChunkTx;
+//! # use degenbot_db::sync::continuous::CatchUpChunkTx;
 //! // The relational apply is reachable only through the commit that also writes
 //! // the cursor, the registry mirror, and the fence reconciliation.
-//! fn apply_alone(chunk: &BackfillChunkTx<'_, '_>) { chunk.apply(); }
+//! fn apply_alone(chunk: &CatchUpChunkTx<'_, '_>) { chunk.apply(); }
 //! ```
 //!
 //! ```compile_fail
@@ -98,7 +83,7 @@
 //! ```compile_fail
 //! # use degenbot_db::sync::AaveChunkApply;
 //! # use degenbot_db::sync::continuous::{BranchCursor, CheckpointMetadata};
-//! // Backfill writes no recovery evidence at all, so its chunk apply has no
+//! // Catch-up writes no recovery evidence at all, so its chunk apply has no
 //! // capture: that door belongs to the continuous chunk's apply.
 //! fn capture(apply: &AaveChunkApply<'_>, metadata: &CheckpointMetadata, parent: BranchCursor) {
 //!     apply.capture_checkpoint(metadata, parent);
@@ -110,13 +95,13 @@
 //!
 //! ```no_run
 //! use degenbot_core::canonical_head::ChainAnchor;
-//! use degenbot_db::sync::backfill::{BackfillChunkTx, BackfillWriter, ChunkEvidence};
+//! use degenbot_db::sync::continuous::{CatchUpChunkTx, CatchUpWriter, ChunkEvidence};
 //!
 //! fn evidence(first: ChainAnchor, terminal: ChainAnchor) -> ChunkEvidence {
 //!     ChunkEvidence::new(first, terminal)
 //! }
 //!
-//! fn pending(_writer: &BackfillWriter<'_>, _chunk: &BackfillChunkTx<'_, '_>) {}
+//! fn pending(_writer: &CatchUpWriter<'_>, _chunk: &CatchUpChunkTx<'_, '_>) {}
 //! ```
 
 use alloy::primitives::B256;
@@ -125,11 +110,12 @@ use rusqlite::{named_params, params, Connection, OptionalExtension};
 
 use crate::aave_updater::AaveUpdaterDb;
 use crate::error::DbError;
-use crate::sync::continuous::AaveChunkApply;
+use crate::sync::continuous::prepare::{run_preparation, AavePreparationTx, ChunkPreparationError};
+use crate::sync::continuous::{AaveChunkApply, ContinuousDriver, StartupObservation};
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
 use crate::sync::fence::{FenceIdentity, ProjectionWriterGuard};
 use crate::sync::identity::{ProjectionFamily, ProjectionId};
-use crate::sync::lifecycle::{ContinuousEligibility, CursorOrigin, Lifecycle, Mode};
+use crate::sync::lifecycle::{ContinuousEligibility, CursorOrigin, Lifecycle};
 use crate::sync::registry::{
     ContinuousObservation, RunOutcome, RunRecord, RunRegistry, RunStart, StartedRun, StatusUpdate,
 };
@@ -137,13 +123,6 @@ use crate::sync::tx;
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(any(test, feature = "writer"))]
-pub use super::continuous::prepare::{
-    AaveCollateralConfigRow, AaveContractRoleRow, AavePreparation, AaveSeedPositionRow,
-    AaveSeedUserRow, ReserveIdentity,
-};
-pub use super::continuous::prepare::{AavePreparationTx, BackfillPreparationError};
 
 const MARKET_ROW_READ: &str = "SELECT chain_id, last_update_block, last_update_block_hash, \
      cursor_origin, continuous_eligibility, continuous_observed_finalized, \
@@ -485,21 +464,16 @@ impl<'db> RunHolder<'db> {
     /// # Errors
     ///
     /// [`SyncError::ScopeShape`] when the guard does not hold exactly one Aave
-    /// market scope, [`SyncError::Refused`] with [`ChunkRefusal::ModeMismatch`]
-    /// for a request whose mode is not `mode`, any admission refusal the registry
-    /// raises, or [`SyncError::Db`]/[`SyncError::Unknown`] when the market row
-    /// cannot be read or its claim does not decode.
+    /// market scope, any admission refusal the registry raises, or
+    /// [`SyncError::Db`]/[`SyncError::Unknown`] when the market row cannot be
+    /// read or its claim does not decode.
     pub(crate) fn admit(
         db: &'db AaveUpdaterDb<'db>,
         registry: &RunRegistry,
         guard: ProjectionWriterGuard,
         request: &RunStart,
-        mode: Mode,
     ) -> Result<Self, SyncError> {
         let (projection, market_id) = market_scope(&guard)?;
-        if request.mode != mode {
-            return Err(refused(&projection, ChunkRefusal::ModeMismatch));
-        }
         let now_ms = request.now_ms;
         let mut conn = db.lock();
         let transaction = tx::write(&mut conn)?;
@@ -520,62 +494,35 @@ impl<'db> RunHolder<'db> {
     }
 }
 
-/// One Aave market's backfill capability: one run's holder, and the refreshed
-/// authoritative cursor every chunk is validated against.
+/// One market's journal-free catch-up: the run's holder, the lifecycle driver it
+/// moves, and the startup observation its baseline states.
 ///
 /// The handle is borrowed for the writer's whole lifetime, so the connection a
 /// chunk commit or a preparation phase writes through is this capability's and
 /// never a caller's; the lock is taken inside each of those synchronous
 /// windows and dropped before the writer returns.
 #[derive(Debug)]
-pub struct BackfillWriter<'db> {
+pub struct CatchUpWriter<'db> {
     pub(crate) holder: RunHolder<'db>,
+    pub(crate) driver: ContinuousDriver,
+    pub(crate) startup: StartupObservation,
 }
 
-impl<'db> BackfillWriter<'db> {
-    /// Acquire one market's backfill capability: a run admitted by one
-    /// transaction over the guard's single Aave market scope, under the backfill
-    /// mode.
-    ///
-    /// # Errors
-    ///
-    /// [`RunHolder::admit`]'s refusals, with [`ChunkRefusal::ModeMismatch`] for a
-    /// continuous request.
-    pub fn acquire(
-        db: &'db AaveUpdaterDb<'db>,
-        registry: &RunRegistry,
-        guard: ProjectionWriterGuard,
-        request: &RunStart,
-    ) -> Result<Self, SyncError> {
-        Ok(Self::over(RunHolder::admit(
-            db,
-            registry,
-            guard,
-            request,
-            Mode::Backfill,
-        )?))
-    }
-
-    /// The capability over one run's already-admitted holder.
-    ///
-    /// This is the internal mint a startup phase uses: a continuous run's
-    /// journal-free catch-up is the ordinary chunk over the continuous run's own
-    /// identity and fence, so the holder conversion is what keeps one capability
-    /// rather than two implementations of the same commit.
-    pub(crate) const fn over(holder: RunHolder<'db>) -> Self {
-        Self { holder }
-    }
-
-    /// The run this capability holds, so a caller that composes a window outside
-    /// the chunk can hand the run back after it.
-    pub(crate) fn into_holder(self) -> RunHolder<'db> {
-        self.holder
-    }
-
-    /// The fence identity this writer holds for its scope.
-    #[must_use]
-    pub(crate) fn fence(&self) -> Option<FenceIdentity> {
-        self.holder.guard.fence(&self.holder.projection)
+impl<'db> CatchUpWriter<'db> {
+    /// The capability over one run's already-admitted holder: the internal mint
+    /// the startup classification uses, so a continuous run's journal-free
+    /// catch-up is the ordinary chunk over that run's own identity and fence
+    /// rather than a second implementation of the same commit.
+    pub(crate) const fn over(
+        holder: RunHolder<'db>,
+        driver: ContinuousDriver,
+        startup: StartupObservation,
+    ) -> Self {
+        Self {
+            holder,
+            driver,
+            startup,
+        }
     }
 
     /// The scope this writer holds.
@@ -608,22 +555,43 @@ impl<'db> BackfillWriter<'db> {
         &self.holder.cursor
     }
 
-    /// Name the next chunk's chain evidence, validating it against the
+    /// The fence identity this writer holds for its scope.
+    #[must_use]
+    pub fn fence(&self) -> Option<FenceIdentity> {
+        self.holder.guard.fence(&self.holder.projection)
+    }
+
+    /// The lifecycle driver this writer moves.
+    #[must_use]
+    pub const fn driver(&self) -> &ContinuousDriver {
+        &self.driver
+    }
+
+    /// The startup observation the baseline records.
+    #[must_use]
+    pub const fn startup(&self) -> &StartupObservation {
+        &self.startup
+    }
+
+    /// The finalized block the catch-up must reach before the baseline.
+    #[must_use]
+    pub const fn target(&self) -> ChainAnchor {
+        self.startup.finalized()
+    }
+
+    /// Name the next catch-up chunk's chain evidence, validating it against the
     /// authoritative cursor and the market's chain.
     ///
     /// # Errors
     ///
     /// [`SyncError::Refused`] carrying the typed [`ChunkRefusal`]: an `Unknown`
-    /// origin refuses toward a reset, a `Continuous` origin reports a mode
-    /// mismatch, a whole chunk at or below the stored cursor is
+    /// origin refuses toward a reset, a malformed marker/origin pair names the
+    /// origin that contradicts it, a whole chunk at or below the stored cursor is
     /// [`ChunkRefusal::AlreadyAdvanced`], a partial overlap is
     /// [`ChunkRefusal::NotForward`], a height gap is [`ChunkRefusal::Gap`], and a
     /// chunk that leaves the market's chain or does not build on the stored
     /// terminal hash is refused before anything is written.
-    pub fn chunk(
-        &mut self,
-        evidence: ChunkEvidence,
-    ) -> Result<BackfillChunkTx<'_, 'db>, SyncError> {
+    pub fn chunk(&mut self, evidence: ChunkEvidence) -> Result<CatchUpChunkTx<'_, 'db>, SyncError> {
         let expected = resumable_cursor(&self.holder.projection, &self.holder.cursor)?;
         validate_evidence(
             &self.holder.projection,
@@ -631,7 +599,7 @@ impl<'db> BackfillWriter<'db> {
             expected,
             &evidence,
         )?;
-        Ok(BackfillChunkTx {
+        Ok(CatchUpChunkTx {
             writer: self,
             evidence,
             expected,
@@ -659,16 +627,34 @@ impl<'db> BackfillWriter<'db> {
     ///
     /// # Errors
     ///
-    /// [`BackfillPreparationError::Sync`] when the held fence was replaced or
+    /// [`ChunkPreparationError::Sync`] when the held fence was replaced or
     /// removed, the authoritative row or the registry mirror no longer carries
     /// the cursor this writer expects, a successor superseded the run, or a
-    /// transaction fails; [`BackfillPreparationError::Prepare`] when the body
+    /// transaction fails; [`ChunkPreparationError::Prepare`] when the body
     /// refuses.
     pub fn prepare<T, E>(
         &mut self,
         prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
-    ) -> Result<T, BackfillPreparationError<E>> {
-        super::continuous::prepare::backfill_phase(self, prepare)
+    ) -> Result<T, ChunkPreparationError<E>> {
+        let projection = self.holder.projection.clone();
+        let market_id = self.holder.market_id;
+        let expected = resumable_cursor(&projection, &self.holder.cursor)
+            .map_err(ChunkPreparationError::Sync)?;
+        let holder = &self.holder;
+        run_preparation(
+            holder.db,
+            &holder.guard,
+            &holder.run,
+            &expected.mirror_claim(),
+            |transaction| {
+                let current = read_market_cursor(transaction, &projection, market_id)?;
+                if current.continues(expected) {
+                    return Ok(());
+                }
+                Err(cursor_moved(&projection, expected.claim(), &current))
+            },
+            prepare,
+        )
     }
 
     /// Record the run's terminal outcome through the registry. Consuming the
@@ -745,13 +731,13 @@ impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for ChunkCommitEr
 /// The type has no other constructor and no other operation, so the protocol's
 /// relational apply is only reachable through [`Self::commit`].
 #[derive(Debug)]
-pub struct BackfillChunkTx<'writer, 'db> {
-    writer: &'writer mut BackfillWriter<'db>,
+pub struct CatchUpChunkTx<'writer, 'db> {
+    writer: &'writer mut CatchUpWriter<'db>,
     evidence: ChunkEvidence,
     expected: ResumableCursor,
 }
 
-impl BackfillChunkTx<'_, '_> {
+impl CatchUpChunkTx<'_, '_> {
     /// Commit the chunk in one transaction, in this order: reconcile the fence,
     /// validate the expected authoritative cursor, preflight the run registry's
     /// identity/epoch and cursor mirror **without writing**, run the protocol's
@@ -1036,7 +1022,14 @@ pub(crate) fn resumable_cursor(
             hash,
         }),
         (CursorOrigin::Unknown, _, _) => Err(refused(projection, ChunkRefusal::ResetRequired)),
-        (CursorOrigin::Continuous, _, _) => Err(refused(projection, ChunkRefusal::ModeMismatch)),
+        (CursorOrigin::Continuous, height, hash) => Err(SyncError::Unknown {
+            field: "aave_v3_markets.cursor_origin",
+            value: format!(
+                "continuous: a catch-up chunk advances a forward claim, and the row holds \
+                 height {height:?} and hash {hash:?}, for {}",
+                projection.key()
+            ),
+        }),
         (CursorOrigin::ColdBoot, height, hash) => Err(refused(
             projection,
             ChunkRefusal::ColdBootClaim { height, hash },
@@ -1124,7 +1117,7 @@ fn validate_evidence(
     Ok(())
 }
 
-fn check_fence(writer: &BackfillWriter<'_>) -> Result<(), SyncError> {
+fn check_fence(writer: &CatchUpWriter<'_>) -> Result<(), SyncError> {
     writer.holder.guard.reconcile()
 }
 

@@ -2159,7 +2159,7 @@ fn a_forward_arm_relational_mutation_moves_its_natural_digest() {
 // ── the continuous block engine's parity with the forward chunk ───────────
 //
 // The continuous engine commits one block at a time through `ContinuousChunkTx`,
-// where the backfill commits a RANGE at a time through `BackfillChunkTx`. Both
+// where the catch-up commits a RANGE at a time through `CatchUpChunkTx`. Both
 // resolve the same chain facts through the same chunk pipeline, so both must
 // produce the same canonical delta encodings and settle the same relational
 // rows. These arms prove exactly that, byte for byte: the forward arm commits

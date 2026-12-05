@@ -642,7 +642,7 @@ fn upgrading_a_genuine_v8_file_replays_every_step_and_admits_its_first_run() {
             &mut conn,
             &guard,
             RunStart {
-                mode: Mode::Backfill,
+                mode: Mode::Continuous,
                 target_spec: Some("finalized".to_string()),
                 family: Some("aave".to_string()),
                 pending_action_resolved: false,
@@ -652,7 +652,7 @@ fn upgrading_a_genuine_v8_file_replays_every_step_and_admits_its_first_run() {
         .unwrap();
     assert_eq!(started.records().len(), 1);
     let record = &started.records()[0];
-    assert_eq!(record.mode, Some(Mode::Backfill));
+    assert_eq!(record.mode, Some(Mode::Continuous));
     assert_eq!(record.lifecycle, Lifecycle::Starting);
     let after: (Option<i64>, Option<String>, String) = conn
         .query_row(

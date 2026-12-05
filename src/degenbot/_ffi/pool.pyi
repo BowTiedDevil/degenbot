@@ -31,9 +31,9 @@ def run_pool_update(
     `degenbot._ffi.pool.run_pool_update(database_path, chain_id, to_block,
     chunk_size, rpc_url, cancel_handle) -> dict`
 
-    Drive the Rust-owned pool backfill for `chain_id`, advancing every active
-    exchange's cursor to `to_block` (or to the finalized-bounded default
-    ceiling `min(finalized, latest - reorg horizon)` when `to_block is None`).
+    Drive the Rust-owned pool updater for `chain_id`, advancing every active
+    exchange's cursor to `to_block` (or to the observed finalized watermark when
+    `to_block is None`).
     See [`degenbot_pool_updater::run::run_pool_update`] for the chunk-atomicity
     invariants (`docs/architecture/chunk-atomicity.md`; atomicity /
     restart-invariance / idempotent re-run) +
@@ -55,7 +55,7 @@ def run_pool_update(
       migrated to the Rust-owned schema; the chunk loop does NOT migrate).
     - `chain_id` — the chain to advance.
     - `to_block` — `int` to advance to exactly that block; `None` for the
-      finalized-bounded default target, never the bare chain tip.
+      observed finalized watermark, never the bare chain tip.
     - `chunk_size` — blocks per chunk (the batch the chunk's single
       transaction covers).
     - `max_block_range` — the widest block range a single `eth_getLogs`
@@ -81,9 +81,8 @@ def run_pool_update(
 
     `ValueError` on a target/finality/coordination refusal or a DB or RPC
     failure (the in-flight chunk is rolled back before returning; committed
-    chunks stay durable). A target above the observed finalized ceiling is
-    refused with the target and the ceiling named, and no fallback target is
-    selected.
+    chunks stay durable). Everything above the observed finalized watermark is
+    follow-phase work rather than a refusal, so no target is ineligible.
 
     # Runtime nesting
 

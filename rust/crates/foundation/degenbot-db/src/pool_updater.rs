@@ -1,13 +1,13 @@
 //! The pool updater's write handle: [`PoolUpdaterDb`].
 //!
-//! One handle owns the ONE write connection a pool backfill run writes through,
+//! One handle owns the ONE write connection a pool run writes through,
 //! and exposes nothing else. Its production constructor (`open`) opens the file
 //! for writes; its fixture constructor (`borrow_fixture`, the `sql-ledger` lane)
 //! borrows the write-capable handle a capture suite armed with the statement
 //! ledger (`LedgerDb::db`), so a replayed cassette records exactly the
 //! statements the run itself issues.
 //!
-//! The write capability is the borrowed one: [`crate::sync::PoolBackfillWriter`]
+//! The write capability is the borrowed one: [`crate::sync::PoolChunkWriter`]
 //! holds this handle for its whole lifetime and takes the connection's lock only
 //! inside its own synchronous windows — acquisition, each chunk commit, and the
 //! terminal stop. A caller therefore never spells a lock, a connection, or a
@@ -411,7 +411,7 @@ impl<'db> PoolUpdaterDb<'db> {
     /// transaction: the latest GREEN first-run pass over its inherited map, or
     /// `None` while that map has never read back (ADR-111 D13/Q16).
     ///
-    /// This is the durable answer an operator checks: a previously backfilled
+    /// This is the durable answer an operator checks: a previously advanced
     /// database is trustworthy from the pass this returns.
     ///
     /// # Errors
@@ -483,7 +483,7 @@ impl<'db> PoolUpdaterDb<'db> {
     }
 
     /// The handle's write connection, for this crate's own capabilities only:
-    /// [`crate::sync::PoolBackfillWriter`] takes it inside each of its
+    /// [`crate::sync::PoolChunkWriter`] takes it inside each of its
     /// synchronous windows, and nothing outside this crate can name it.
     pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
         self.connection.lock()

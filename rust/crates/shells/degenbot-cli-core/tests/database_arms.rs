@@ -836,7 +836,7 @@ fn market(db: &Path) -> ProjectionId {
 
 fn run_start() -> RunStart {
     RunStart {
-        mode: Mode::Backfill,
+        mode: Mode::Continuous,
         target_spec: Some("finalized".to_string()),
         family: Some("aave".to_string()),
         pending_action_resolved: false,

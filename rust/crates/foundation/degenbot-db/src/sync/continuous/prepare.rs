@@ -8,10 +8,10 @@
 //! inside a database transaction, so the window that carries this work cannot be
 //! the chunk's commit: it is a SHORT, SYNCHRONOUS transaction beside it.
 //!
-//! [`AavePreparationTx`] is that window. `BackfillWriter::prepare` and
-//! `ContinuousWriter::prepare` mint it through one [`PreparationWindow`]: the
+//! [`AavePreparationTx`] is that window. `CatchUpWriter::prepare` and
+//! `ContinuousWriter::prepare` mint it through one [`run_preparation`] window: the
 //! shared window proves the held fence and the registry mirror, the caller proves
-//! its own capability's cursor claim — backfill's resumable cursor, or the
+//! its own capability's cursor claim — the catch-up's resumable cursor, or the
 //! continuous run's exact branch position with the numeric mirror beside it — runs
 //! the caller's synchronous body over the transaction, reconciles the fence a
 //! second time, and commits before it returns, so no transaction, connection
@@ -60,14 +60,14 @@
 //! methods rather than absent types:
 //!
 //! ```no_run
-//! use degenbot_db::sync::backfill::{AavePreparationTx, BackfillPreparationError, BackfillWriter};
+//! use degenbot_db::sync::continuous::{AavePreparationTx, ChunkPreparationError, CatchUpWriter};
 //!
-//! fn pending(_writer: &BackfillWriter<'_>, _prepare: &AavePreparationTx<'_>) {}
+//! fn pending(_writer: &CatchUpWriter<'_>, _prepare: &AavePreparationTx<'_>) {}
 //!
-//! fn body(error: BackfillPreparationError<degenbot_db::DbError>) -> Option<degenbot_db::DbError> {
+//! fn body(error: ChunkPreparationError<degenbot_db::DbError>) -> Option<degenbot_db::DbError> {
 //!     match error {
-//!         BackfillPreparationError::Sync(_) => None,
-//!         BackfillPreparationError::Prepare(error) => Some(error),
+//!         ChunkPreparationError::Sync(_) => None,
+//!         ChunkPreparationError::Prepare(error) => Some(error),
 //!     }
 //! }
 //! ```
@@ -95,7 +95,7 @@ use crate::sync::tx;
 /// the driver returns to its asynchronous acquisition.
 ///
 /// The type is minted only by
-/// [`BackfillWriter::prepare`](crate::sync::backfill::BackfillWriter::prepare) and
+/// [`CatchUpWriter::prepare`](crate::sync::continuous::CatchUpWriter::prepare) and
 /// [`ContinuousWriter::prepare`](crate::sync::continuous::ContinuousWriter::prepare),
 /// over the transaction the minting capability has already checked against the
 /// held fence, its own cursor claim, and the registry mirror, and that it commits
@@ -114,9 +114,9 @@ pub struct AavePreparationTx<'tx> {
 /// returns is that body's own typed refusal — a seed decode, a malformed stored
 /// column, an interning write — and reaches the driver unchanged.
 ///
-/// [`ChunkCommitError`]: crate::sync::backfill::ChunkCommitError
+/// [`ChunkCommitError`]: crate::sync::continuous::catch_up::ChunkCommitError
 #[derive(Debug)]
-pub enum BackfillPreparationError<E> {
+pub enum ChunkPreparationError<E> {
     /// The capability refused the preparation: a replaced or missing fence, a
     /// moved authoritative cursor or registry mirror, a superseded run, or a
     /// failed transaction.
@@ -125,7 +125,7 @@ pub enum BackfillPreparationError<E> {
     Prepare(E),
 }
 
-impl<E> BackfillPreparationError<E> {
+impl<E> ChunkPreparationError<E> {
     /// The capability's refusal, or the body's own failure, as the
     /// [`SyncError`] form when the body's failures have one.
     ///
@@ -143,13 +143,13 @@ impl<E> BackfillPreparationError<E> {
     }
 }
 
-impl<E> From<SyncError> for BackfillPreparationError<E> {
+impl<E> From<SyncError> for ChunkPreparationError<E> {
     fn from(error: SyncError) -> Self {
         Self::Sync(error)
     }
 }
 
-impl<E: std::fmt::Display> std::fmt::Display for BackfillPreparationError<E> {
+impl<E: std::fmt::Display> std::fmt::Display for ChunkPreparationError<E> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Sync(error) => error.fmt(formatter),
@@ -158,104 +158,51 @@ impl<E: std::fmt::Display> std::fmt::Display for BackfillPreparationError<E> {
     }
 }
 
-impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for BackfillPreparationError<E> {}
+impl<E: std::fmt::Debug + std::fmt::Display> std::error::Error for ChunkPreparationError<E> {}
 
-/// One preparation window's coordination facts: the run's write handle, the held
-/// fence, the admitted run, and the cursor claim the registry must still mirror.
+/// One preparation phase: reconcile the held fence, prove the caller's own
+/// cursor claim, preflight the registry mirror, run `prepare` over the minted
+/// [`AavePreparationTx`], reconcile the fence again, and commit.
 ///
-/// The window is shared by both capabilities that own a preparation phase. What
-/// differs between them is which claim the authoritative row must hold, so each
-/// caller hands its own `check` and this value runs it inside the transaction the
+/// The phase is synchronous end to end, so no transaction, connection guard,
+/// or statement of it can cross an `.await`: a synchronous `fn` cannot await,
+/// and the body it runs is a synchronous `FnOnce`. What differs between the two
+/// chunk kinds is which claim the authoritative row must hold, so each caller
+/// hands its own `check` and the window runs it inside the transaction the
 /// fence, the mirror, and the body all share.
-pub(crate) struct PreparationWindow<'a, 'db> {
-    /// The run's write handle.
-    pub(crate) db: &'a AaveUpdaterDb<'db>,
-    /// The held projection fence.
-    pub(crate) guard: &'a ProjectionWriterGuard,
-    /// The admitted run this window's transaction belongs to.
-    pub(crate) run: &'a StartedRun,
-    /// The cursor claim the registry mirror must still state.
-    pub(crate) mirror: CursorClaim,
-}
-
-impl PreparationWindow<'_, '_> {
-    /// Run one preparation phase: reconcile the held fence, prove the caller's
-    /// cursor claim, preflight the registry mirror, run `prepare` over the minted
-    /// [`AavePreparationTx`], reconcile the fence again, and commit.
-    ///
-    /// The phase is synchronous end to end, so no transaction, connection guard,
-    /// or statement of it can cross an `.await`: a synchronous `fn` cannot await,
-    /// and the body it runs is a synchronous `FnOnce`.
-    ///
-    /// # Errors
-    ///
-    /// [`BackfillPreparationError::Sync`] for a replaced or missing fence, an
-    /// authoritative cursor or registry mirror that moved, a superseded run, or a
-    /// failed transaction (every one of them examined before or after the body,
-    /// so nothing the body wrote survives a refusal), and
-    /// [`BackfillPreparationError::Prepare`] for the body's own refusal, whose
-    /// transaction is dropped and rolled back.
-    pub(crate) fn run<T, E>(
-        self,
-        check: impl FnOnce(&Connection) -> Result<(), SyncError>,
-        prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
-    ) -> Result<T, BackfillPreparationError<E>> {
-        let mut conn = self.db.lock();
-        let transaction = tx::write(&mut conn)
-            .map_err(|error| BackfillPreparationError::Sync(SyncError::from(error)))?;
-        self.guard
-            .reconcile()
-            .map_err(BackfillPreparationError::Sync)?;
-        check(&transaction).map_err(BackfillPreparationError::Sync)?;
-        RunRegistry::preflight_on(&transaction, self.run, &self.mirror)
-            .map_err(BackfillPreparationError::Sync)?;
-        let prepared = prepare(&AavePreparationTx {
-            transaction: &transaction,
-        })
-        .map_err(BackfillPreparationError::Prepare)?;
-        self.guard
-            .reconcile()
-            .map_err(BackfillPreparationError::Sync)?;
-        transaction
-            .commit()
-            .map_err(|error| BackfillPreparationError::Sync(SyncError::from(error)))?;
-        drop(conn);
-        Ok(prepared)
-    }
-}
-
-/// One backfill preparation phase: the window over the resumable cursor the
-/// writer's stored claim proved.
-pub(crate) fn backfill_phase<T, E>(
-    writer: &mut crate::sync::backfill::BackfillWriter<'_>,
+///
+/// # Errors
+///
+/// [`ChunkPreparationError::Sync`] for a replaced or missing fence, an
+/// authoritative cursor or registry mirror that moved, a superseded run, or a
+/// failed transaction (every one of them examined before or after the body,
+/// so nothing the body wrote survives a refusal), and
+/// [`ChunkPreparationError::Prepare`] for the body's own refusal, whose
+/// transaction is dropped and rolled back.
+pub(crate) fn run_preparation<T, E>(
+    db: &AaveUpdaterDb<'_>,
+    guard: &ProjectionWriterGuard,
+    run: &StartedRun,
+    mirror: &CursorClaim,
+    check: impl FnOnce(&Connection) -> Result<(), SyncError>,
     prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
-) -> Result<T, BackfillPreparationError<E>> {
-    let projection = writer.holder.projection.clone();
-    let market_id = writer.holder.market_id;
-    let expected = crate::sync::backfill::resumable_cursor(&projection, &writer.holder.cursor)
-        .map_err(BackfillPreparationError::Sync)?;
-    let holder = &writer.holder;
-    PreparationWindow {
-        db: holder.db,
-        guard: &holder.guard,
-        run: &holder.run,
-        mirror: expected.mirror_claim(),
-    }
-    .run(
-        |transaction| {
-            let current =
-                crate::sync::backfill::read_market_cursor(transaction, &projection, market_id)?;
-            if current.continues(expected) {
-                return Ok(());
-            }
-            Err(crate::sync::backfill::cursor_moved(
-                &projection,
-                expected.claim(),
-                &current,
-            ))
-        },
-        prepare,
-    )
+) -> Result<T, ChunkPreparationError<E>> {
+    let mut conn = db.lock();
+    let transaction = tx::write(&mut conn)
+        .map_err(|error| ChunkPreparationError::Sync(SyncError::from(error)))?;
+    guard.reconcile().map_err(ChunkPreparationError::Sync)?;
+    check(&transaction).map_err(ChunkPreparationError::Sync)?;
+    RunRegistry::preflight_on(&transaction, run, mirror).map_err(ChunkPreparationError::Sync)?;
+    let prepared = prepare(&AavePreparationTx {
+        transaction: &transaction,
+    })
+    .map_err(ChunkPreparationError::Prepare)?;
+    guard.reconcile().map_err(ChunkPreparationError::Sync)?;
+    transaction
+        .commit()
+        .map_err(|error| ChunkPreparationError::Sync(SyncError::from(error)))?;
+    drop(conn);
+    Ok(prepared)
 }
 
 use crate::aave::AaveGhoAsset;

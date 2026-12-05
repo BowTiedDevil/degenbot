@@ -37,7 +37,7 @@ ADR-070 binding #2: every READ connection opened by `degenbot-db` sets `query_on
 The per-pool `O(map)` compute and the pre-commit verify RPC run BEFORE the chunk transaction opens. Zero RPC round trips — and none of the planned pools' map `SELECT`s — sit between `transaction()` open and commit/drop:
 
 1. The read pass computes each in-scope pool's map from the COMMITTED database state, and the apply persists that plan's delta. One derivation per pool, so the gated artifact IS the persisted artifact. A chunk-new pool's plan carries the sentinel `pool_id` 0 (no row existed at plan time) and the apply keys it to the id its own upsert assigned inside the transaction.
-2. The caller's cursor compare-and-swap rides the same transaction (`degenbot_db::sync::PoolBackfillChunkTx`), so a cursor that moved under the chunk refuses the whole commit instead of stamping a stale range.
+2. The caller's cursor compare-and-swap rides the same transaction (`degenbot_db::sync::PoolChunkTx`), so a cursor that moved under the chunk refuses the whole commit instead of stamping a stale range.
 
 ### The pre-commit gate is unconditional
 
@@ -47,9 +47,9 @@ A verification RED never opens the transaction. The observable contract is a tri
 
 ## Per-family notes
 
-**Pool updater.** The chunk loop itself is the forward-only backfill driver (`crate::backfill::run_pool_backfill`), which owns the exchange fences, the stored-cursor classification, the target's authoritative observation, and the one transaction per chunk. The shared chunk machinery owns what that driver composes: the decoded chunk inputs, the per-pool planned maps, the relational apply, the read pass, and the pre-commit verify. The provider-injected entry point (`run_pool_update`) states one backfill spec over the run's own write handle and maps the driver's report onto the update report.
+**Pool updater.** The chunk loop itself is the unified pool engine (`crate::backfill::run_pool_sync`), which owns the exchange fences, the stored-cursor classification, the stopping policy's authoritative observation, and the one transaction per chunk. The shared chunk machinery owns what that driver composes: the decoded chunk inputs, the per-pool planned maps, the relational apply, the read pass, and the pre-commit verify. The provider-injected entry point (`run_pool_update`) states one `PoolSyncSpec` over the run's own write handle and maps the driver's report onto the update report.
 
-**Aave.** The chunk's projection writes travel through `updater::apply_canonical_deltas` over the chunk's `degenbot_db::sync::AaveChunkApply` — a typed surface over the one transaction the backfill capability opened. Identity rows the projections need are interned synchronously by the chunk seed inside that same transaction, so a rollback removes them with the rest of the chunk.
+**Aave.** The chunk's projection writes travel through `updater::apply_canonical_deltas` over the chunk's `degenbot_db::sync::AaveChunkApply` — a typed surface over the one transaction the catch-up or continuous chunk opened. Identity rows the projections need are interned synchronously by the chunk seed inside that same transaction, so a rollback removes them with the rest of the chunk.
 
 ## Executable evidence
 
@@ -62,6 +62,6 @@ A verification RED never opens the transaction. The observable contract is a tri
 
 ## Owner
 
-- **Maintainer:** the `degenbot-pool-updater` owner for the shared chunk machinery and the backfill driver; the `degenbot-aave` owner for the Aave chunk's apply surface; the `degenbot-db` owner for the connection/transaction substrate and the `_on_conn` seam.
-- **Truth of the decisions:** ADR-111 (the forward-only backfill driver and its fences), ADR-070 binding #2 (read connections are `query_only`), ADR-105 (block-anchored, event-sourced chain state).
+- **Maintainer:** the `degenbot-pool-updater` owner for the shared chunk machinery and the pool engine; the `degenbot-aave` owner for the Aave chunk's apply surface; the `degenbot-db` owner for the connection/transaction substrate and the `_on_conn` seam.
+- **Truth of the decisions:** ADR-111 (the one engine per family and its fences), ADR-070 binding #2 (read connections are `query_only`), ADR-105 (block-anchored, event-sourced chain state).
 - **Provenance of the claims:** every claim above was verified against the cited modules and tests when this page was written; re-verify against those, not against this prose.

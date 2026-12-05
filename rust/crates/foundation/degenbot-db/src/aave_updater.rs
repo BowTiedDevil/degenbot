@@ -9,11 +9,11 @@
 //! (`LedgerDb::db`), so a replayed cassette records exactly the statements the
 //! run itself issues.
 //!
-//! The write capability is the borrowed one: [`crate::sync::BackfillWriter`]
+//! The write capability is the borrowed one: [`crate::sync::CatchUpWriter`]
 //! holds this handle for its whole lifetime and takes the connection's lock only
 //! inside its own synchronous windows — acquisition, each preparation phase,
 //! each chunk commit, and the terminal stop. A caller therefore never spells a
-//! lock, a connection, or a transaction to drive a backfill.
+//! lock, a connection, or a transaction to drive a run.
 //!
 //! # What the handle deliberately has no door to
 //!
@@ -395,7 +395,7 @@ impl<'db> AaveUpdaterDb<'db> {
     }
 
     /// The handle's write connection, for this crate's own capabilities only:
-    /// [`crate::sync::BackfillWriter`] takes it inside each of its synchronous
+    /// [`crate::sync::CatchUpWriter`] takes it inside each of its synchronous
     /// windows, and nothing outside this crate can name it.
     pub(crate) fn lock(&self) -> MutexGuard<'_, Connection> {
         self.connection.lock()

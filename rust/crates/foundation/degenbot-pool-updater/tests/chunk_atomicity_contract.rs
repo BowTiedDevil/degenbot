@@ -3,7 +3,7 @@
 //! ADR-111 D3/D4, ADR-112 D5/D6).
 //!
 //! Three invariants, each stated over the SUPPORTED forward path
-//! (`run_pool_backfill` and the typed `PoolBackfillWriter` /
+//! (`run_pool_sync` and the typed `PoolChunkWriter` /
 //! `ProjectionWriterGuard` capability it drives):
 //!
 //! 1. **A divergent chunk rolls back completely.** The pre-commit on-chain-truth
@@ -29,12 +29,12 @@ mod common;
 use common::forward;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{
-    ChunkCommitError, CursorOrigin, Lifecycle, Mode, PoolBackfillWriter, PoolChunkEvidence,
+    ChunkCommitError, CursorOrigin, Lifecycle, Mode, PoolChunkEvidence, PoolChunkWriter,
     PoolCursor, ProjectionId, ProjectionWriterGuard, RunRecord, RunRegistry, RunStart, StopReason,
     SyncError, TerminalDisposition,
 };
 use degenbot_db::PoolUpdaterDb;
-use degenbot_pool_updater::{PoolBackfillError, RunError, POOL_BACKFILL_FAMILY};
+use degenbot_pool_updater::{PoolSyncError, RunError, POOL_SYNC_FAMILY};
 use degenbot_rpc::cassette::{Cassette, CassetteResponse};
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
 use serde_json::Value;
@@ -171,7 +171,7 @@ fn a_divergent_chunk_rolls_back_every_cursor_and_a_clean_retry_matches_the_golde
     let error = forward::ForwardRun::to(chain_id, span.to_block, chunk_size)
         .run_on_fixture(&db, liar.provider_arc())
         .expect_err("a lying chain answer MUST fail the gated chunk");
-    let PoolBackfillError::Run(RunError::Verification {
+    let PoolSyncError::Run(RunError::Verification {
         pool, divergences, ..
     }) = &error
     else {
@@ -241,7 +241,7 @@ fn a_competing_scope_fence_refuses_before_any_chain_read_and_records_no_partial_
         .expect_err("a held scope refuses the run");
 
     match error {
-        PoolBackfillError::Sync(SyncError::MarketHeld {
+        PoolSyncError::Sync(SyncError::MarketHeld {
             projection: refused,
             ..
         }) => {
@@ -329,9 +329,9 @@ fn v2_exchange(path: &std::path::Path, marker: i64) -> (FixtureDb, i64, Projecti
 
 fn run_start(target: &str) -> RunStart {
     RunStart {
-        mode: Mode::Backfill,
+        mode: Mode::Continuous,
         target_spec: Some(target.to_string()),
-        family: Some(POOL_BACKFILL_FAMILY.to_string()),
+        family: Some(POOL_SYNC_FAMILY.to_string()),
         pending_action_resolved: false,
         now_ms: forward::RUN_NOW_MS,
     }
@@ -347,7 +347,7 @@ fn the_chunk_commit_refuses_a_moved_marker_and_preserves_the_apply_refusal() {
     let handle = PoolUpdaterDb::borrow_fixture(&db);
     let guard = ProjectionWriterGuard::acquire(&path, std::slice::from_ref(&projection))
         .expect("the scope is free");
-    let mut writer = PoolBackfillWriter::acquire(&handle, &registry, guard, &run_start("20"))
+    let mut writer = PoolChunkWriter::acquire(&handle, &registry, guard, &run_start("20"))
         .expect("the run is admitted");
     assert_eq!(
         writer.cursor(&projection).and_then(PoolCursor::height),

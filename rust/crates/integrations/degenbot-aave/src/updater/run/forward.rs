@@ -1,30 +1,25 @@
 //! The acquired forward chunk loop: one market's cursor walked forward one chunk
 //! at a time through the writer's own atomic chunk capability.
 //!
-//! Two drivers reach it. The forward-only backfill drives it to its resolved
-//! target through a [`BackfillWriter`]; the continuous run's journal-free
-//! catch-up drives the same loop to its finalized baseline through a
-//! [`CatchUpWriter`]. Both writers are one capability over one cursor, so the
-//! chunk's exact first-block and terminal anchors, the shared read phase, the one
-//! transaction, and the per-chunk progress report are written once here — and
-//! nothing in this loop can write continuous evidence.
+//! The continuous run's journal-free catch-up drives it to its finalized baseline
+//! through a [`CatchUpWriter`]: the chunk's exact first-block and terminal
+//! anchors, the shared read phase, the one transaction, and the per-chunk progress
+//! report are written once here, and nothing in this loop can write continuous
+//! evidence.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use degenbot_core::canonical_head::ChainAnchor;
-use degenbot_db::sync::{
-    BackfillChunkTx, BackfillWriter, CatchUpWriter, ChunkCommitError, ChunkEvidence, StopReason,
-    SyncError,
-};
+use degenbot_db::sync::{CatchUpWriter, ChunkCommitError, ChunkEvidence, StopReason};
 use degenbot_db::AaveUpdaterDb;
 use degenbot_rpc::chain_evidence::{resolve_anchor_at, ChainEvidenceError};
 use degenbot_rpc::provider::{AlloyProvider, LogFetcher};
 
 use super::activate::ETHEREUM_AAVE_V3_BOOTSTRAP_BLOCK;
 use super::fetch::{bootstrap_pool_contracts, build_fetch_spec};
-use super::process::{self, ChunkPreparation, ChunkScope, ChunkStage, PreparedChunk};
+use super::process::{self, ChunkScope, ChunkStage, PreparedChunk};
 use super::stopping::{journal_free_chunk, JournalFreeChunk, JournalFreeTarget};
 use super::{AaveChunkProgress, ProgressSink, RunError, VerifyPolicy};
 use crate::aave_fetch::AaveFetchSpec;
@@ -37,22 +32,6 @@ use crate::aave_fetch::AaveFetchSpec;
 /// implementations. Both advance the same forward numeric cursor and neither
 /// writes a frame, a delta, a checkpoint, or a branch row, which is why one loop
 /// serves them.
-pub(super) trait ForwardChunkWriter<'db>: ChunkPreparation {
-    fn chunk(&mut self, evidence: ChunkEvidence) -> Result<BackfillChunkTx<'_, 'db>, SyncError>;
-}
-
-impl<'db> ForwardChunkWriter<'db> for BackfillWriter<'db> {
-    fn chunk(&mut self, evidence: ChunkEvidence) -> Result<BackfillChunkTx<'_, 'db>, SyncError> {
-        BackfillWriter::chunk(self, evidence)
-    }
-}
-
-impl<'db> ForwardChunkWriter<'db> for CatchUpWriter<'db> {
-    fn chunk(&mut self, evidence: ChunkEvidence) -> Result<BackfillChunkTx<'_, 'db>, SyncError> {
-        CatchUpWriter::chunk(self, evidence)
-    }
-}
-
 /// One acquired run's forward progress: the chunks it committed, the canonical
 /// deltas they applied, the anchor its last commit names, and the disposition it
 /// reached.
@@ -153,9 +132,9 @@ impl ForwardLoop<'_> {
     /// # Errors
     ///
     /// Every stage refusal the chunk's read phase and commit report.
-    pub(super) async fn drive_chunks<'db, W: ForwardChunkWriter<'db>>(
+    pub(super) async fn drive_chunks(
         &self,
-        writer: &mut W,
+        writer: &mut CatchUpWriter<'_>,
         from_block: u64,
         start: u64,
         target: ForwardTarget,
@@ -239,9 +218,9 @@ impl ForwardLoop<'_> {
 
     /// Commit ONE chunk: its exact first-block and terminal anchors, its shared
     /// read phase, and its single transaction through the writer's capability.
-    async fn drive_chunk<'db, W: ForwardChunkWriter<'db>>(
+    async fn drive_chunk(
         &self,
-        writer: &mut W,
+        writer: &mut CatchUpWriter<'_>,
         spec: &mut AaveFetchSpec,
         endpoints_dirty: bool,
         chunk: JournalFreeChunk,

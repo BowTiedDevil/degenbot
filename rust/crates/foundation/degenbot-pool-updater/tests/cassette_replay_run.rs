@@ -5,7 +5,7 @@
 //! (`tests/fixtures/cassettes/pool_update_chunk_26102622-26102626.json.zst` —
 //! machine-emitted by `record_updater_cassette --kind pool` against the live
 //! node, drift-gated) serves the SUPPORTED entry point
-//! (`run_pool_backfill`) its whole surface for the pinned span through the
+//! (`run_pool_sync`) its whole surface for the pinned span through the
 //! real provider seam: the fetch passes, the pre-commit gate's tick/bitmap
 //! reads, the ONE run-scoped `eth_chainId` binding, and the numeric target's
 //! authoritative latest/finalized pair. Zero network.
@@ -30,7 +30,7 @@ mod common;
 use common::forward;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{CursorOrigin, Lifecycle, RecordOrigin, StopReason, TerminalDisposition};
-use degenbot_pool_updater::{PoolBackfillError, PoolBackfillReport};
+use degenbot_pool_updater::{PoolSyncError, PoolSyncReport};
 use degenbot_rpc::block_target::DEFAULT_REORG_HORIZON;
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
 use degenbot_rpc::replay_surface::ReplayCapture;
@@ -82,7 +82,7 @@ impl Replay {
     }
 
     /// The span's own numeric target, in one chunk.
-    fn run(&self) -> Result<PoolBackfillReport, PoolBackfillError> {
+    fn run(&self) -> Result<PoolSyncReport, PoolSyncError> {
         let span = self.capture.span;
         forward::ForwardRun::to(
             self.chain_id,
@@ -110,18 +110,17 @@ fn the_forward_driver_commits_the_recorded_span_offline() {
     );
     assert_eq!(cassette.provenance.span.to_block, span.to_block);
 
-    // The recorded pair states this window's own ceiling: the span end is
-    // finalized and the tip sits one reorg horizon above it.
-    let ceiling = forward::recorded_ceiling(&cassette);
+    // The recorded pair states this window's own observation: the span end is
+    // the finalized watermark and the tip sits one reorg horizon above it.
+    let observed = forward::recorded_ceiling(&cassette);
     assert_eq!(
-        ceiling.latest,
+        observed.latest,
         span.to_block + DEFAULT_REORG_HORIZON,
         "the capture states the tip one reorg horizon above its end"
     );
     assert_eq!(
-        ceiling.ceiling(),
-        span.to_block,
-        "the recorded ceiling is the window end, so the span's own numeric target is admissible"
+        observed.finalized, span.to_block,
+        "the recorded watermark is the window end"
     );
 
     let report = replay.run().expect("the replayed run must commit cleanly");

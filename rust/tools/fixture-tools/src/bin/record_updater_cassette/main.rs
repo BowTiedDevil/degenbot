@@ -134,7 +134,7 @@ use degenbot_db::sync::{EvidenceLimits, StoppingPolicy};
 use degenbot_db::{DegenbotDb, PoolUpdaterDb};
 use degenbot_fixture_tools::forward;
 use degenbot_pool_updater::{
-    run_pool_sync, NoProgress as PoolNoProgress, PoolBackfillReport, PoolSyncSpec,
+    run_pool_sync, NoProgress as PoolNoProgress, PoolSyncReport, PoolSyncSpec,
 };
 use degenbot_rpc::cassette::{
     read_artifact, rfc3339_utc, verify_cassette_bytes, write_artifact, Cassette,
@@ -680,7 +680,7 @@ fn run_pool_sync_off_runtime(
     to_block: u64,
     chunk_size: u64,
     provider: Arc<dyn alloy::providers::Provider<alloy::network::Ethereum>>,
-) -> Result<PoolBackfillReport, String> {
+) -> Result<PoolSyncReport, String> {
     std::thread::spawn(move || {
         let (db, _state) =
             PoolUpdaterDb::open(&database_path).map_err(|e| format!("db open: {e}"))?;

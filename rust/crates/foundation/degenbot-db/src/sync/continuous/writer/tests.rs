@@ -18,8 +18,8 @@ use crate::sync::continuous::{
     CanonicalRound, DriverError, ObservationRound, RoundOutcome, StartingWriter, WriterError,
     RETRY_DELAY_MS,
 };
-use crate::sync::error::{ChunkRefusal, SyncError};
-use crate::sync::registry::{RunRegistry, RunStart};
+use crate::sync::error::SyncError;
+use crate::sync::registry::RunRegistry;
 use crate::sync::{
     ContinuousEligibility, CursorOrigin, Lifecycle, Mode, ProjectionId, ProjectionWriterGuard,
     StopOutcome, StopReason, TerminalDisposition,
@@ -132,34 +132,11 @@ fn acquisition_admits_one_continuous_market_and_mirrors_its_cursor() {
 }
 
 #[test]
-fn acquisition_refuses_a_backfill_request_and_a_pool_scope_without_a_record() {
+fn acquisition_refuses_a_pool_scope_without_a_record() {
     let dir = TempDir::new().unwrap();
     let (db, _conn) = fixture(dir.path());
     let registry = RunRegistry::new(&db).unwrap();
     let handle = updater(&db);
-
-    let guard = ProjectionWriterGuard::acquire(&db, &[market(&db)]).unwrap();
-    let error = StartingWriter::acquire(
-        &handle,
-        &registry,
-        guard,
-        &RunStart {
-            mode: Mode::Backfill,
-            ..request(NOW_MS)
-        },
-    )
-    .unwrap_err();
-    assert!(
-        matches!(
-            error,
-            SyncError::Refused {
-                refusal: ChunkRefusal::ModeMismatch,
-                ..
-            }
-        ),
-        "a backfill request cannot admit a continuous run, got {error:?}"
-    );
-    assert!(no_record(&db), "a refused mode writes no record");
 
     let pool = ProjectionId::pool_exchange(&db, 1, 1).unwrap();
     let guard = ProjectionWriterGuard::acquire(&db, &[pool]).unwrap();

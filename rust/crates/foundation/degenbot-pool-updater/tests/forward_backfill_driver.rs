@@ -32,8 +32,8 @@ use degenbot_db::sync::{
 };
 use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{
-    run_pool_sync, LiquidityDivergence, NoProgress, PoolBackfillError, PoolBackfillReport,
-    PoolSyncSpec, RunError,
+    run_pool_sync, LiquidityDivergence, NoProgress, PoolSyncError, PoolSyncReport, PoolSyncSpec,
+    RunError,
 };
 use degenbot_rpc::block_target::BlockTargetError;
 use degenbot_rpc::chain_evidence::ChainEvidenceError;
@@ -637,7 +637,7 @@ fn run(
     stub: &StubNode,
     stopping: StoppingPolicy,
     chunk_size: u64,
-) -> Result<PoolBackfillReport, PoolBackfillError> {
+) -> Result<PoolSyncReport, PoolSyncError> {
     run_pool_sync(
         &PoolUpdaterDb::borrow_fixture(&fixture.db),
         spec(stub, stopping, chunk_size),
@@ -672,7 +672,7 @@ fn a_null_finalized_answer_is_a_failed_observation_every_scope_records() {
     assert!(
         matches!(
             error,
-            PoolBackfillError::Target(BlockTargetError::FinalizedObservationFailed(_))
+            PoolSyncError::Target(BlockTargetError::FinalizedObservationFailed(_))
         ),
         "a null finalized answer has no fallback target, got {error:?}"
     );
@@ -782,7 +782,7 @@ fn an_endpoint_on_another_chain_is_refused_before_any_chunk_evidence() {
     let error = run(&fixture, &stub, numeric(10), 5).unwrap_err();
 
     match error {
-        PoolBackfillError::Chain(ChainEvidenceError::Provider(ProviderError::ChainMismatch {
+        PoolSyncError::Chain(ChainEvidenceError::Provider(ProviderError::ChainMismatch {
             expected,
             actual,
             ..
@@ -918,7 +918,7 @@ fn a_scope_held_by_another_writer_refuses_the_run_before_any_write() {
     let error = run(&fixture, &stub, numeric(30), 10).unwrap_err();
 
     match error {
-        PoolBackfillError::Sync(SyncError::MarketHeld { projection, .. }) => {
+        PoolSyncError::Sync(SyncError::MarketHeld { projection, .. }) => {
             assert!(
                 projection.contains(&fixture.projection(held).key()),
                 "the refusal names the held scope: {projection}"
@@ -987,7 +987,7 @@ fn an_apply_failure_rolls_back_every_exchange_and_registry_mirror() {
     let error = run(&fixture, &stub, numeric(10), 5).unwrap_err();
 
     assert!(
-        matches!(error, PoolBackfillError::Run(RunError::Db(_))),
+        matches!(error, PoolSyncError::Run(RunError::Db(_))),
         "the duplicate pool insert is the apply's own refusal, got {error:?}"
     );
     assert_eq!(
@@ -1024,7 +1024,7 @@ fn a_verification_divergence_refuses_the_chunk_and_moves_nothing() {
     let error = run(&fixture, &stub, numeric(5), 5).unwrap_err();
 
     match error {
-        PoolBackfillError::Run(RunError::Verification {
+        PoolSyncError::Run(RunError::Verification {
             pool,
             block_number,
             divergences,
@@ -1097,7 +1097,7 @@ fn a_malformed_marker_fails_closed_as_a_reset() {
     assert!(
         matches!(
             error,
-            PoolBackfillError::Sync(SyncError::Unknown {
+            PoolSyncError::Sync(SyncError::Unknown {
                 field: "exchanges.last_update_block",
                 ..
             })
@@ -1120,7 +1120,7 @@ fn an_unknown_origin_fails_closed_before_any_chain_observation() {
     assert!(
         matches!(
             error,
-            PoolBackfillError::Sync(SyncError::Refused {
+            PoolSyncError::Sync(SyncError::Refused {
                 refusal: degenbot_db::sync::ChunkRefusal::ResetRequired,
                 ..
             })
@@ -1146,7 +1146,7 @@ fn a_file_backed_database_is_required() {
     .unwrap_err();
 
     assert!(
-        matches!(error, PoolBackfillError::Run(RunError::Db(_))),
+        matches!(error, PoolSyncError::Run(RunError::Db(_))),
         "an in-memory database cannot carry a fence, got {error:?}"
     );
 }
@@ -1159,7 +1159,7 @@ fn a_zero_chunk_size_is_refused() {
     let error = run(&fixture, &stub, numeric(10), 0).unwrap_err();
 
     assert!(
-        matches!(error, PoolBackfillError::Run(RunError::Provider(_))),
+        matches!(error, PoolSyncError::Run(RunError::Provider(_))),
         "a zero-width chunk is an invalid range, got {error:?}"
     );
 }

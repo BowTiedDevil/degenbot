@@ -14,7 +14,7 @@ use tempfile::TempDir;
 
 use crate::aave_updater::AaveUpdaterDb;
 use crate::read_session::Observation;
-use crate::sync::backfill::{write_market_claim, ChunkCommitError};
+use crate::sync::continuous::catch_up::{write_market_claim, ChunkCommitError};
 use crate::sync::continuous::retained::retained_evidence;
 use crate::sync::continuous::writer::test_support::{
     anchor, chain_column, hash_at, market, record, rendered, request, row, updater, MARKET, NOW_MS,
@@ -1472,9 +1472,7 @@ fn a_non_continuous_market_cannot_be_converted() {
         matches!(
             error,
             SyncError::Refused {
-                refusal: ChunkRefusal::NotContinuous {
-                    origin: CursorOrigin::Forward
-                },
+                refusal: ChunkRefusal::BranchMissing,
                 ..
             }
         ),

@@ -13,7 +13,7 @@
 //!   manifest instead of failing on a `cfg`'d-out module.
 //!
 //! The library target is the shared support the programs build on: the forward
-//! backfill recording seam ([`forward`] — the pinned latest/finalized
+//! catch-up recording seam ([`forward`] — the pinned latest/finalized
 //! observation a committed capture states and the tag-pinning transport decorator
 //! that makes a live capture deterministic; a recorder STATES the `Forward` claim
 //! its run resumes from through the typed capabilities, never here), fixture path

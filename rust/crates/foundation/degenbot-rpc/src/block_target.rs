@@ -2,29 +2,26 @@
 //! so every driver -- the console and a pure-Rust Aave/pool driver alike --
 //! resolves a target the same way.
 //!
-//! Parsing, observation, ceiling validation, and resolution are separate so each
-//! is testable offline:
+//! Parsing, observation, and resolution are separate so each is testable
+//! offline:
 //!
 //! - [`ToBlockSpec`] keeps every parsed form distinct: a bare tag is its own
 //!   tag (never "the chain tip"), and an explicit zero offset is still an
 //!   offset;
 //! - [`BlockTargetRequest`] keeps "no `--to-block` supplied" distinct from an
-//!   operator-supplied value, because the default target is the
-//!   finalized-bounded ceiling while an explicit `latest:-64` is exactly latest
-//!   minus 64;
-//! - [`TargetObservations`] owns the allowed ceiling
-//!   `min(finalized, latest - DEFAULT_REORG_HORIZON)` and validates a concrete
-//!   target against it, so a tag-based target above finality is refused instead
-//!   of silently selecting an unfinalized range;
+//!   operator-supplied value, because the default target is the observed
+//!   finalized watermark while an explicit `latest:-64` is exactly latest minus
+//!   64;
+//! - [`TargetObservations`] is the latest/finalized pair a resolution was read
+//!   beside: the run caps its journal-free advance at that watermark, so no
+//!   target is refused for its height (ADR-111 D2);
 //! - [`resolve_target`] reads the chain over an already-built provider and
 //!   returns the concrete block plus the observation it was derived from.
 //!
-//! Tag-based and default resolution validate against the ceiling before any
-//! writer is acquired: an advisory preview with no guard held. A numeric target
-//! is exact and takes no chain read, so its ceiling check is the writer's
-//! authoritative recheck *after* acquisition (ADR-111 D2), which
-//! [`observe_target_ceiling`] supplies and [`TargetObservations::validate`]
-//! decides.
+//! A numeric target is exact and takes no chain read. A tag-based or default
+//! target is its own exact block — the default is the observed finalized
+//! watermark — and every height above that watermark is follow-phase work rather
+//! than a refusal.
 //!
 //! The `finalized` tag's failures stay typed: a provider that cannot answer the
 //! tag is [`BlockTargetError::FinalizedUnsupported`], a failed observation is
@@ -205,37 +202,17 @@ impl BlockTargetRequest {
     }
 }
 
-/// The chain state a tag-based target is resolved beside: the tip and the
-/// chain-reported finalized watermark, the two heights the ceiling is built
-/// from.
+/// The chain state a target is resolved beside: the tip and the chain-reported
+/// finalized watermark.
+///
+/// The watermark is the highest block a journal-free advance may name (ADR-111
+/// D2), so this pair bounds what a run may CLAIM rather than what it may ask
+/// for: every request is safe, and the blocks above the watermark are follow-phase
+/// work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TargetObservations {
     pub latest: u64,
     pub finalized: u64,
-}
-
-impl TargetObservations {
-    /// The highest target this chain state allows (ADR-111 D2):
-    /// `min(finalized, latest - DEFAULT_REORG_HORIZON)`.
-    #[must_use]
-    pub fn ceiling(self) -> u64 {
-        self.finalized
-            .min(self.latest.saturating_sub(DEFAULT_REORG_HORIZON))
-    }
-
-    /// Validate a concrete target against [`Self::ceiling`].
-    ///
-    /// # Errors
-    ///
-    /// [`BlockTargetError::TargetAboveAllowedCeiling`] naming both the refused
-    /// target and the ceiling it exceeded.
-    pub fn validate(self, target: u64) -> Result<(), BlockTargetError> {
-        let ceiling = self.ceiling();
-        if target > ceiling {
-            return Err(BlockTargetError::TargetAboveAllowedCeiling { target, ceiling });
-        }
-        Ok(())
-    }
 }
 
 /// A resolved block target: the concrete block plus the observation it was
@@ -279,14 +256,6 @@ pub enum BlockTargetError {
     /// timeout, decode, or null-result failure.
     #[error("{0}")]
     FinalizedObservationFailed(String),
-    /// The requested target is above the chain state's allowed ceiling.
-    #[error("target block {target} is above the allowed finalized ceiling {ceiling}")]
-    TargetAboveAllowedCeiling {
-        /// The refused target.
-        target: u64,
-        /// The ceiling the target exceeded.
-        ceiling: u64,
-    },
 }
 
 /// Parse a `--to-block` string into a [`ToBlockSpec`].
@@ -340,17 +309,16 @@ pub async fn resolve_target(
         BlockTargetRequest::Default => {
             let observations = read_head(provider).await?;
             return Ok(ResolvedTarget {
-                block: observations.ceiling(),
+                block: observations.finalized,
                 observations: Some(observations),
             });
         }
         BlockTargetRequest::Explicit(spec) => spec,
     };
-    // An explicit request is resolved to its exact block and is NEVER refused
-    // for its height: the journal-free advance is capped at the observed
-    // finalized watermark and everything above it is follow-phase work, so every
-    // target is safe (ADR-111 D2). Only the DEFAULT request still names a
-    // ceiling, and that ceiling is the retiring forward-only arm's own default.
+    // A request is resolved to its exact block and is NEVER refused for its
+    // height: the journal-free advance is capped at the observed finalized
+    // watermark and everything above it is follow-phase work, so every target is
+    // safe (ADR-111 D2).
     match spec {
         ToBlockSpec::Number(block) => Ok(ResolvedTarget::numeric(block)),
         ToBlockSpec::Tag(tag) => {
@@ -791,75 +759,6 @@ mod tests {
     }
 
     #[test]
-    fn the_ceiling_is_the_lower_of_the_finalized_watermark_and_the_horizon_bound_tip() {
-        assert_eq!(
-            TargetObservations {
-                latest: LATEST,
-                finalized: SHALLOW_FINALIZED,
-            }
-            .ceiling(),
-            SHALLOW_FINALIZED,
-            "the finalized watermark wins when it is behind the horizon"
-        );
-        assert_eq!(
-            TargetObservations {
-                latest: LATEST,
-                finalized: DEEP_FINALIZED,
-            }
-            .ceiling(),
-            LATEST - DEFAULT_REORG_HORIZON,
-            "the horizon-bounded tip wins when finality is nearer the tip"
-        );
-        assert_eq!(
-            TargetObservations {
-                latest: 10,
-                finalized: 10,
-            }
-            .ceiling(),
-            0,
-            "a chain shorter than the horizon bounds at genesis"
-        );
-    }
-
-    #[test]
-    fn a_target_above_the_ceiling_is_refused_with_both_heights() {
-        let shallow = TargetObservations {
-            latest: LATEST,
-            finalized: SHALLOW_FINALIZED,
-        };
-        assert_eq!(shallow.validate(SHALLOW_FINALIZED), Ok(()));
-        assert_eq!(shallow.validate(0), Ok(()));
-        assert_eq!(
-            shallow.validate(SHALLOW_FINALIZED + 1),
-            Err(BlockTargetError::TargetAboveAllowedCeiling {
-                target: SHALLOW_FINALIZED + 1,
-                ceiling: SHALLOW_FINALIZED,
-            })
-        );
-        assert!(
-            shallow.validate(LATEST).is_err(),
-            "bare latest is above finality"
-        );
-        assert!(
-            shallow.validate(LATEST - DEFAULT_REORG_HORIZON).is_err(),
-            "an offset inside the horizon but above finality is still above the ceiling"
-        );
-        let deep = TargetObservations {
-            latest: LATEST,
-            finalized: DEEP_FINALIZED,
-        };
-        assert_eq!(deep.validate(LATEST - DEFAULT_REORG_HORIZON), Ok(()));
-        assert_eq!(
-            deep.validate(DEEP_FINALIZED),
-            Err(BlockTargetError::TargetAboveAllowedCeiling {
-                target: DEEP_FINALIZED,
-                ceiling: LATEST - DEFAULT_REORG_HORIZON,
-            }),
-            "finality inside the horizon is itself above the horizon-bounded tip"
-        );
-    }
-
-    #[test]
     fn an_offset_outside_the_u64_range_is_refused() {
         assert_eq!(
             apply_offset(100, BlockTag::Latest, -100).expect("in range"),
@@ -907,7 +806,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_numeric_target_defers_the_ceiling_check_to_the_writer() {
+    async fn a_numeric_target_above_the_watermark_is_used_as_is() {
         let asserter = Asserter::new();
         let provider = mock_provider(&asserter);
         let above = LATEST + 5;
@@ -916,26 +815,17 @@ mod tests {
             BlockTargetRequest::Explicit(ToBlockSpec::Number(above)),
         )
         .await
-        .expect("a numeric target is used as-is");
+        .expect("every height is a safe target");
         assert_eq!(resolved.block, above);
         assert_eq!(resolved.observations, None);
-        assert_eq!(
-            TargetObservations {
-                latest: LATEST,
-                finalized: SHALLOW_FINALIZED,
-            }
-            .validate(resolved.block),
-            Err(BlockTargetError::TargetAboveAllowedCeiling {
-                target: above,
-                ceiling: SHALLOW_FINALIZED,
-            }),
-            "the writer's acquisition-time recheck is the authoritative one"
+        assert!(
+            asserter.requests().is_empty(),
+            "a numeric target reads nothing and is never refused for its height"
         );
     }
 
     #[tokio::test]
-    async fn the_default_target_is_the_lower_of_the_finalized_watermark_and_the_horizon_bound_tip()
-    {
+    async fn the_default_target_is_the_observed_finalized_watermark() {
         let asserter = Asserter::new();
         push_block(&asserter, SHALLOW_FINALIZED);
         push_block(&asserter, LATEST);
@@ -960,17 +850,16 @@ mod tests {
             "the default target observes the finalized watermark and then the tip"
         );
 
-        let deep = Asserter::new();
-        push_block(&deep, DEEP_FINALIZED);
-        push_block(&deep, LATEST);
-        let provider = mock_provider(&deep);
+        let near_tip = Asserter::new();
+        push_block(&near_tip, DEEP_FINALIZED);
+        push_block(&near_tip, LATEST);
+        let provider = mock_provider(&near_tip);
         let resolved = resolve_target(&provider, BlockTargetRequest::Default)
             .await
             .expect("the default target resolves");
         assert_eq!(
-            resolved.block,
-            LATEST - DEFAULT_REORG_HORIZON,
-            "the horizon-bounded tip wins when finality is nearer the tip"
+            resolved.block, DEEP_FINALIZED,
+            "finality nearer the tip is still the default target"
         );
     }
 
@@ -1014,7 +903,6 @@ mod tests {
                 finalized: SHALLOW_FINALIZED,
             }
         );
-        assert_eq!(observed.ceiling(), SHALLOW_FINALIZED);
         assert_eq!(
             requested_tags(&asserter),
             vec!["finalized".to_string(), "latest".to_string()]

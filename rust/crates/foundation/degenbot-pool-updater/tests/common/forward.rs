@@ -1,10 +1,10 @@
 //! The forward backfill seam every converted pool replay suite drives
-//! (ADR-111 D1-D4): one `PoolBackfillSpec` per run, the committed cassette's OWN
+//! (ADR-111 D1-D4): one `PoolSyncSpec` per run, the committed cassette's OWN
 //! recorded target evidence, and the in-memory mutations each negative arm
 //! states.
 //!
 //! Nothing here is a harness hook: every helper states a fact the SUPPORTED entry
-//! point (`run_pool_backfill`) reads. A pool cursor is origin-first and
+//! point (`run_pool_sync`) reads. A pool cursor is origin-first and
 //! hash-free, so a seed states only the numeric marker and the `Forward` origin
 //! it resumes from, and the target evidence a numeric run is judged against is
 //! the committed capture's own recorded `latest`/`finalized` pair.
@@ -27,7 +27,7 @@ use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{ProjectionId, RunRecord, RunRegistry, StoppingPolicy};
 use degenbot_db::PoolUpdaterDb;
 use degenbot_pool_updater::{
-    run_pool_sync, NoProgress, PoolBackfillError, PoolBackfillReport, PoolSyncSpec, ProgressSink,
+    run_pool_sync, NoProgress, PoolSyncError, PoolSyncReport, PoolSyncSpec, ProgressSink,
 };
 use degenbot_rpc::block_target::TargetObservations;
 use degenbot_rpc::cassette::{
@@ -207,7 +207,7 @@ impl ForwardRun {
         &self,
         db: &PoolUpdaterDb<'_>,
         provider: Arc<dyn Provider<Ethereum>>,
-    ) -> Result<PoolBackfillReport, PoolBackfillError> {
+    ) -> Result<PoolSyncReport, PoolSyncError> {
         run_pool_sync(db, self.spec(provider))
     }
 
@@ -221,7 +221,7 @@ impl ForwardRun {
         &self,
         db: &FixtureDb,
         provider: Arc<dyn Provider<Ethereum>>,
-    ) -> Result<PoolBackfillReport, PoolBackfillError> {
+    ) -> Result<PoolSyncReport, PoolSyncError> {
         run_pool_sync(&PoolUpdaterDb::borrow_fixture(db), self.spec(provider))
     }
 }

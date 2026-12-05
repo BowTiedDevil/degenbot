@@ -356,11 +356,6 @@ pub enum RunError {
     /// before any forward work (ADR-111 D4/D7).
     #[error("the stored cursor requires a reset before a forward-only run")]
     ResetRequired,
-    /// The stored cursor belongs to continuous sync: a forward-only backfill
-    /// never adopts continuous progress, and never resets it implicitly
-    /// (ADR-111 D2/D7).
-    #[error("the stored cursor belongs to continuous sync, not a forward-only backfill")]
-    ModeMismatch,
     /// The continuous run's own writer refused: a fence, cursor, registry,
     /// lifecycle, or database condition (ADR-112 D5). The block's transaction
     /// rolled back whole, so no evidence row moved.
@@ -505,7 +500,6 @@ impl RunError {
             Self::Recovery(error) => error.stop_reason(),
             Self::Segment(_) => StopReason::AnchorUnavailable,
             Self::ResetRequired => StopReason::ResetRequired,
-            Self::ModeMismatch => StopReason::ModeMismatch,
             Self::Cancelled => StopReason::AdministrativeStop,
             Self::ConfigDispatch(_)
             | Self::ProcessTx(_)

@@ -2,7 +2,7 @@
 //! (ADR-068 D3/D4; GLOSSARY "statement ledger").
 //!
 //! The workload is the SAME forward-backfilled run as `cassette_replay_run.rs`:
-//! the supported entry point (`run_pool_backfill`) over the committed
+//! the supported entry point (`run_pool_sync`) over the committed
 //! cassette through the cassette replay provider — zero network. Here the run's
 //! DB handle is the statement-ledger wrapper (`LedgerDb`), so the goldens are
 //! its SQL trace and post-run DB state:
@@ -10,7 +10,7 @@
 //! - **Ledger golden** — every statement one chunk apply runs, in order,
 //!   normalized (whitespace collapsed, literals → `?`), with arg count and
 //!   rows changed. The forward chunk commits through
-//!   `degenbot_db::sync::PoolBackfillChunkTx`, so the trace carries the typed
+//!   `degenbot_db::sync::PoolChunkTx`, so the trace carries the typed
 //!   capability's exchange cursor compare-and-swap and registry mirror writes
 //!   inside ONE transaction — the SQL face of the atomic commit.
 //! - **DB-dump golden** — the touched tables (pools + the v2/v3/v4 subclass

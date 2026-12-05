@@ -72,20 +72,20 @@
 //! all-exchanges form (see [`pool_lifecycle`], ADR-111 D15).
 //!
 //! [`aave_updater::AaveUpdaterDb`] is the run's write handle: the connection an
-//! Aave forward-backfill run writes through, opened by `AaveUpdaterDb::open`
+//! Aave run writes through, opened by `AaveUpdaterDb::open`
 //! and — in the `sql-ledger` lane only — borrowed from the capture suite's
 //! instrumented handle. It exposes typed read doors and the registry doors the
-//! run needs, never a lock, connection, or transaction: [`sync::BackfillWriter`]
+//! run needs, never a lock, connection, or transaction: [`sync::CatchUpWriter`]
 //! borrows the handle for its lifetime and takes the lock inside its own
 //! synchronous windows (see [`aave_updater`]).
 //!
 //! [`pool_updater::PoolUpdaterDb`] is the pool updater's twin of that handle:
-//! the connection a forward-only pool backfill run writes through, opened by
+//! the connection a pool run writes through, opened by
 //! `PoolUpdaterDb::open` and — in the `sql-ledger` lane only — borrowed from the
 //! capture suite's instrumented handle. Its typed read doors are the run's own
 //! reads on that one connection (the read pass's planned maps and the pre-commit
 //! gate's committed maps), and it exposes no lock, connection, or transaction:
-//! [`sync::PoolBackfillWriter`] borrows it and takes the lock inside each of its
+//! [`sync::PoolChunkWriter`] borrows it and takes the lock inside each of its
 //! synchronous windows (see [`pool_updater`]).
 //!
 //! [`aave_diagnostics`] is the operational read boundary over that handle: the

@@ -30,7 +30,7 @@ use rusqlite::Transaction;
 use super::chunk::install_recovered_branch;
 use super::proof::{prove_branch, CursorProof};
 use super::ContinuousWriter;
-use crate::sync::backfill::{write_market_claim, MarketCursor};
+use crate::sync::continuous::catch_up::{write_market_claim, MarketCursor};
 use crate::sync::continuous::checkpoint::MarketCheckpointSnapshot;
 use crate::sync::continuous::prune::prune_recovery_evidence;
 use crate::sync::continuous::recovery::{

@@ -13,11 +13,9 @@ use std::time::Duration;
 use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
-use super::{
-    run_pool_chunk, PoolBackfillWriter, PoolChunkApply, PoolChunkError, PoolChunkEvidence,
-};
+use super::{run_pool_chunk, PoolChunkApply, PoolChunkError, PoolChunkEvidence, PoolChunkWriter};
 use crate::pool_updater::PoolUpdaterDb;
-use crate::sync::backfill::ChunkCommitError;
+use crate::sync::continuous::catch_up::ChunkCommitError;
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
 use crate::sync::lifecycle::{CursorOrigin, Lifecycle, Mode, StopReason};
 use crate::sync::registry::{RunOutcome, RunRecord, RunRegistry, RunStart, StatusUpdate};
@@ -32,7 +30,7 @@ fn chain_column() -> i64 {
 
 fn request(now_ms: i64) -> RunStart {
     RunStart {
-        mode: Mode::Backfill,
+        mode: Mode::Continuous,
         target_spec: Some("finalized".to_string()),
         family: Some("pool".to_string()),
         pending_action_resolved: false,
@@ -117,9 +115,9 @@ fn acquire<'db>(
     database: &Path,
     scopes: &[ProjectionId],
     now_ms: i64,
-) -> PoolBackfillWriter<'db> {
+) -> PoolChunkWriter<'db> {
     let guard = ProjectionWriterGuard::acquire(database, scopes).unwrap();
-    PoolBackfillWriter::acquire(handle, registry, guard, &request(now_ms)).unwrap()
+    PoolChunkWriter::acquire(handle, registry, guard, &request(now_ms)).unwrap()
 }
 
 fn exchange_row(conn: &Connection, exchange_id: i64) -> (i64, Option<i64>, Option<String>) {
@@ -776,7 +774,7 @@ fn a_sorted_guard_dedups_the_scopes_it_holds() {
     )
     .unwrap();
 
-    let writer = PoolBackfillWriter::acquire(&handle, &registry, guard, &request(1_000)).unwrap();
+    let writer = PoolChunkWriter::acquire(&handle, &registry, guard, &request(1_000)).unwrap();
 
     assert_eq!(
         keys(writer.scopes()),
@@ -864,8 +862,7 @@ fn a_guard_with_foreign_or_mixed_chain_scopes_is_refused() {
     let registry = registry(&db);
 
     let guard = ProjectionWriterGuard::acquire(&db, &[market(&db, 1)]).unwrap();
-    let foreign =
-        PoolBackfillWriter::acquire(&handle, &registry, guard, &request(1_000)).unwrap_err();
+    let foreign = PoolChunkWriter::acquire(&handle, &registry, guard, &request(1_000)).unwrap_err();
     assert!(
         matches!(foreign, SyncError::ScopeShape { .. }),
         "got {foreign:?}"
@@ -874,8 +871,7 @@ fn a_guard_with_foreign_or_mixed_chain_scopes_is_refused() {
     let one = ProjectionId::pool_exchange(&db, 1, 1).unwrap();
     let five = ProjectionId::pool_exchange(&db, 5, 2).unwrap();
     let guard = ProjectionWriterGuard::acquire(&db, &[one, five]).unwrap();
-    let mixed =
-        PoolBackfillWriter::acquire(&handle, &registry, guard, &request(1_000)).unwrap_err();
+    let mixed = PoolChunkWriter::acquire(&handle, &registry, guard, &request(1_000)).unwrap_err();
     assert!(
         matches!(mixed, SyncError::ScopeShape { .. }),
         "one run drives one chain, got {mixed:?}"
@@ -895,8 +891,7 @@ fn an_exchange_row_on_another_chain_refuses_acquisition() {
     let registry = registry(&db);
     let guard = ProjectionWriterGuard::acquire(&db, &[exchange(&db, 1)]).unwrap();
 
-    let error =
-        PoolBackfillWriter::acquire(&handle, &registry, guard, &request(1_000)).unwrap_err();
+    let error = PoolChunkWriter::acquire(&handle, &registry, guard, &request(1_000)).unwrap_err();
 
     assert!(
         matches!(
@@ -916,8 +911,7 @@ fn a_missing_exchange_row_rolls_back_the_admission() {
     let registry = registry(&db);
     let guard = ProjectionWriterGuard::acquire(&db, &[exchange(&db, 9)]).unwrap();
 
-    let error =
-        PoolBackfillWriter::acquire(&handle, &registry, guard, &request(1_000)).unwrap_err();
+    let error = PoolChunkWriter::acquire(&handle, &registry, guard, &request(1_000)).unwrap_err();
 
     assert!(
         matches!(error, SyncError::Db(DbError::MissingRow(_))),
@@ -979,11 +973,6 @@ fn a_continuous_origin_resumes_where_its_anchor_states() {
 
     assert_eq!(resume.origin(), CursorOrigin::Continuous);
     assert_eq!(resume.height(), Some(100));
-    assert_eq!(
-        ChunkRefusal::ModeMismatch.stop_reason(),
-        StopReason::ModeMismatch,
-        "the mode refusal keeps its own taxonomy reading"
-    );
 }
 
 #[test]
@@ -1052,8 +1041,7 @@ fn a_negative_marker_is_malformed_instead_of_clamped() {
     let registry = registry(&db);
     let guard = ProjectionWriterGuard::acquire(&db, &[exchange(&db, 1)]).unwrap();
 
-    let error =
-        PoolBackfillWriter::acquire(&handle, &registry, guard, &request(1_000)).unwrap_err();
+    let error = PoolChunkWriter::acquire(&handle, &registry, guard, &request(1_000)).unwrap_err();
 
     assert!(
         matches!(
@@ -1076,7 +1064,7 @@ fn a_continuous_request_acquires_the_same_pool_capability() {
     let mut continuous = request(1_000);
     continuous.mode = Mode::Continuous;
 
-    let writer = PoolBackfillWriter::acquire(&handle, &registry, guard, &continuous)
+    let writer = PoolChunkWriter::acquire(&handle, &registry, guard, &continuous)
         .expect("the unified engine's mode is data on one capability, not a second pipeline");
 
     assert_eq!(writer.scopes().len(), 1);

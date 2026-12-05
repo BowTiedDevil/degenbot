@@ -40,8 +40,10 @@ use super::proof::{prove_branch, CursorProof};
 use super::StartingWriter;
 use crate::error::DbError;
 use crate::read_session::Observation;
-use crate::sync::backfill::{display_column, write_market_claim, ChunkCommitError, MarketCursor};
-use crate::sync::continuous::prepare::PreparationWindow;
+use crate::sync::continuous::catch_up::{
+    display_column, write_market_claim, ChunkCommitError, MarketCursor,
+};
+use crate::sync::continuous::prepare::run_preparation;
 use crate::sync::continuous::pressure::{CapPressure, EvidencePressure};
 use crate::sync::continuous::prune::prune_recovery_evidence;
 use crate::sync::continuous::retained::retained_evidence;
@@ -52,7 +54,7 @@ use crate::sync::continuous::{
     ContinuousDriver, DeltaSequence, EvidenceError, EvidenceLimits, IdleReapReport,
     ObservationRound, RetainedEvidence, RoundOutcome, StopOutcome, WriterError,
 };
-use crate::sync::continuous::{AaveChunkApply, AavePreparationTx, BackfillPreparationError};
+use crate::sync::continuous::{AaveChunkApply, AavePreparationTx, ChunkPreparationError};
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
 use crate::sync::fence::FenceIdentity;
 use crate::sync::identity::ProjectionId;
@@ -115,16 +117,15 @@ impl<'db> ContinuousWriter<'db> {
     ///
     /// # Errors
     ///
-    /// [`SyncError::Refused`] with [`ChunkRefusal::NotContinuous`] for a market
-    /// whose origin is not continuous and [`ChunkRefusal::BranchMissing`] when a
-    /// continuous market stores no branch cursor, [`SyncError::CursorMoved`] when
+    /// [`SyncError::Refused`] with [`ChunkRefusal::BranchMissing`] for a market
+    /// that stores no continuous branch cursor, [`SyncError::CursorMoved`] when
     /// the branch cursor is not the numeric mirror's exact anchor, and
     /// [`SyncError::Db`] when the read fails.
     pub(super) fn proven_branch(starting: &StartingWriter<'_>) -> Result<BranchCursor, SyncError> {
         let projection = starting.projection();
         let origin = starting.cursor().origin();
         if origin != CursorOrigin::Continuous {
-            return Err(refused(projection, ChunkRefusal::NotContinuous { origin }));
+            return Err(refused(projection, ChunkRefusal::BranchMissing));
         }
         let branch = {
             let conn = starting.holder.db.lock();
@@ -301,11 +302,10 @@ impl<'db> ContinuousWriter<'db> {
     /// typed [`AavePreparationTx`], prove the fence again, and commit before
     /// returning.
     ///
-    /// The phase exists for the same reason the backfill's does: a chunk's read
-    /// side needs a relational starting point (the seed, which also interns the
-    /// identities resolution may name) and the verification rows its comparisons
-    /// judge, while ADR-112 D2 scopes that work to the writer's transaction and the
-    /// plan forbids RPC inside one. So the window is short and synchronous: nothing
+    /// The phase exists because a chunk's read side needs a relational starting
+    /// point (the seed, which also interns the identities resolution may name) and
+    /// the verification rows its comparisons judge, while ADR-112 D2 scopes that
+    /// work to the writer's transaction and the plan forbids RPC inside one. So the window is short and synchronous: nothing
     /// it holds can cross an `.await`, and it advances neither cursor and writes no
     /// frame, delta, or checkpoint — the run's progress stays the chunk commit's to
     /// state.
@@ -316,14 +316,14 @@ impl<'db> ContinuousWriter<'db> {
     ///
     /// # Errors
     ///
-    /// [`BackfillPreparationError::Sync`] when the held fence was replaced or
+    /// [`ChunkPreparationError::Sync`] when the held fence was replaced or
     /// removed, the branch cursor and its numeric mirror are not exactly the
     /// position this writer holds, a successor superseded the run, or a transaction
-    /// fails; [`BackfillPreparationError::Prepare`] when the body refuses.
+    /// fails; [`ChunkPreparationError::Prepare`] when the body refuses.
     pub fn prepare<T, E>(
         &mut self,
         prepare: impl FnOnce(&AavePreparationTx<'_>) -> Result<T, E>,
-    ) -> Result<T, BackfillPreparationError<E>> {
+    ) -> Result<T, ChunkPreparationError<E>> {
         let projection = self.projection().clone();
         let market_id = self.market_id();
         let expected = self.branch;
@@ -334,13 +334,11 @@ impl<'db> ContinuousWriter<'db> {
             mirror: &mirror,
         };
         let inner = &self.inner;
-        PreparationWindow {
-            db: inner.holder.db,
-            guard: &inner.holder.guard,
-            run: &inner.holder.run,
-            mirror: mirror.clone(),
-        }
-        .run(
+        run_preparation(
+            inner.holder.db,
+            &inner.holder.guard,
+            &inner.holder.run,
+            &mirror,
             |transaction| prove_branch(transaction, &projection, market_id, expected, &claims),
             prepare,
         )

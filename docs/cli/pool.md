@@ -69,7 +69,7 @@ degenbot pool update [--chunk SIZE] [--max-block-range BLOCKS] [--to-block BLOCK
 |-----------|---------|-------------|
 | `--chunk` | 10,000 | Maximum number of blocks to process per database commit |
 | `--max-block-range` | 10,000 | Maximum block range a single `eth_getLogs` request may span, independent of `--chunk`. Lower it for RPC providers that cap the `eth_getLogs` block range |
-| `--to-block` | the finalized-bounded target (see below) | Last block in update range. Format: `TAG[:OFFSET]`. Omitted, the target is the lower of the chain's actual finalized block and 64 blocks behind its tip |
+| `--to-block` | the observed finalized watermark (see below) | Last block in update range. Format: `TAG[:OFFSET]`. Omitted, the target is the chain's actual finalized block |
 
 #### Block Identifiers
 
@@ -81,40 +81,42 @@ Examples:
 - `safe:128` - 128 blocks after last safe block
 - `12345678` - Specific block number
 
-Omitting `--to-block` resolves the default target: the lower of the chain's
-actual finalized block and 64 blocks behind its tip (the operator reorg horizon).
-A bare tag resolves to that tag's actual block. A provider that cannot answer
-`finalized` refuses the run (`FinalizedUnsupported` when the tag is not
-supported, `FinalizedObservationFailed` when the observation itself fails)
-rather than falling back to a tip-relative target.
+Omitting `--to-block` resolves the default target to the chain's actual
+finalized block. A bare tag resolves to that tag's actual block. A provider that
+cannot answer `finalized` refuses the run (`FinalizedUnsupported` when the tag
+is not supported, `FinalizedObservationFailed` when the observation itself
+fails) rather than falling back to a tip-relative target.
+
+No target is refused for its height: the run advances journal-free only up to the
+observed finalized watermark, and the blocks between that watermark and the target
+are follow-phase work (ADR-111 D2).
 
 #### Behavior
 
-The arm drives the forward-only pool backfill driver
-([`run_pool_backfill`](../../rust/crates/foundation/degenbot-pool-updater/src/backfill.rs)
-over one [`PoolBackfillSpec`](../../rust/crates/foundation/degenbot-pool-updater/src/backfill.rs)
+The arm drives the unified pool engine
+([`run_pool_sync`](../../rust/crates/foundation/degenbot-pool-updater/src/backfill.rs)
+over one [`PoolSyncSpec`](../../rust/crates/foundation/degenbot-pool-updater/src/backfill.rs)
 and the run's own
 [`PoolUpdaterDb`](../../rust/crates/foundation/degenbot-db/src/pool_updater.rs) write
 handle, which owns the ONE connection the run's reads and chunk commits use):
 
-1. **Resolve the target**: the console resolves `--to-block` (the default is the
-   finalized-bounded ceiling) before the run, and the driver re-reads the
-   latest/finalized pair after it acquires its writer — that fresh observation
-   wins any disagreement.
+1. **Resolve the stop**: the console states the stopping policy (`update` names
+   its `--to-block`, and the default is the observed finalized watermark), and
+   the driver resolves it once against the latest/finalized pair it observes,
+   capping it at that watermark.
 2. **Classify every active exchange's cursor before any chain read**: a
    `Forward` cursor resumes at its stored marker plus one, a `ColdBoot` cursor
-   begins at block 1, and a claim the driver cannot continue forward from
-   (unknown origin, a marker without its origin, a continuous-cursor row) is
-   refused without touching the chain.
+   begins at block 1, and a claim the driver cannot continue (unknown origin, a
+   marker without its origin) is refused without touching the chain.
 3. **Bind the endpoint to the chain once**: an endpoint serving another chain is
    refused before any chain-local evidence is fetched.
 4. **Process in chunks**: each chunk commits one transaction carrying the pool
    upserts, the liquidity applies, every selected exchange's marker and
    `forward` cursor origin, every run-registry mirror, and every held fence.
    The shared verification gates run before that transaction opens.
-5. **Skip covered exchanges**: exchanges already at or beyond the target are
-   excluded before any fence is taken, so a restart of an already-covered
-   numeric target fetches nothing, reads no ceiling, and commits no chunk.
+5. **Skip covered exchanges**: exchanges already at or beyond a bounded
+   policy's named block are excluded before any fence is taken, so a restart of
+   an already-covered numeric target fetches nothing and commits no chunk.
 6. **Record a terminal outcome**: completion, a clean no-op, a cooperative
    cancel, and every refusal leave the run registry's terminal disposition.
 
@@ -124,7 +126,6 @@ Every refusal is typed and there is no fallback target:
 
 | Refusal | Meaning | Exit |
 |---|---|---|
-| `TargetAboveAllowedCeiling` | The target is above `min(finalized, latest - 64)`; the message names both heights | `64` |
 | `FinalizedUnsupported` | The endpoint cannot answer the `finalized` tag at all | `1` |
 | `FinalizedObservationFailed` | The `finalized` observation itself failed (transport, timeout, decode, null block) | `1` |
 | Coordination refusal | A stored cursor state, a held fence, or a competing scope owner refused the run; nothing was written | `1` |
@@ -136,14 +137,14 @@ recorded cursors.
 
 #### Entry points
 
-- **Rust**: `degenbot_pool_updater::run_pool_backfill(&handle, spec)` is the
+- **Rust**: `degenbot_pool_updater::run_pool_sync(&handle, spec)` is the one
   driver, over a `degenbot_db::PoolUpdaterDb` the caller opens
   (`PoolUpdaterDb::open`, or the `sql-ledger`-only `borrow_fixture` for a
   ledger-armed replay).
   `run_pool_update(&handle, ...)` is the provider-injected form: it states one
-  `PoolBackfillSpec` internally and returns the same report.
+  `PoolSyncSpec` internally and returns the same report.
 - **Python**: `degenbot._ffi.pool.run_pool_update(...)` is the seam; `to_block=None`
-  selects the finalized-bounded default target, never the bare chain tip.
+  selects the observed finalized watermark, never the bare chain tip.
 
 #### Example Usage
 

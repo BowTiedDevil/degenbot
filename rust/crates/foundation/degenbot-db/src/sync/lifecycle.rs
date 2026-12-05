@@ -3,24 +3,25 @@ use std::fmt;
 use crate::sync::error::SyncError;
 use crate::sync::identity::ProjectionFamily;
 
-/// Which write mode a run record belongs to (ADR-112 D6).
+/// Which write mode a run record belongs to (ADR-112 D6, ADR-111 D1).
+///
+/// One mode remains: every run the unified engine admits is a continuous run,
+/// whatever its stopping policy. The column stays because the registry's
+/// run-owned records state it and the schema admits its historical value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Mode {
-    /// Forward-only backfill toward a resolved target.
-    Backfill,
-    /// Continuous sync at the chain tip (milestone two).
+    /// The unified engine's continuous run (ADR-111 D1).
     Continuous,
 }
 
 impl Mode {
-    /// Every mode, in the plan's order.
-    pub const ALL: &'static [Self] = &[Self::Backfill, Self::Continuous];
+    /// Every mode.
+    pub const ALL: &'static [Self] = &[Self::Continuous];
 
     /// The stored discriminator.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Backfill => "backfill",
             Self::Continuous => "continuous",
         }
     }
@@ -122,8 +123,8 @@ impl fmt::Display for Lifecycle {
     }
 }
 
-/// Which lifecycle machine governs a mode: the manual backfill subset this
-/// card activates, or the full continuous machine milestone two activates.
+/// Which lifecycle machine governs a run record: the manual subset a
+/// mode-less historical record was written under, or the full continuous table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Machine {
     /// `Starting | CatchingUp | Stopping | Stopped | Failed` only.
@@ -133,16 +134,6 @@ pub enum Machine {
 }
 
 impl Machine {
-    /// The machine a stored mode is governed by: backfill runs the manual
-    /// subset this card activates, continuous runs the full table.
-    #[must_use]
-    pub const fn for_mode(mode: Mode) -> Self {
-        match mode {
-            Mode::Backfill => Self::Manual,
-            Mode::Continuous => Self::Continuous,
-        }
-    }
-
     /// Whether `from -> to` is an edge of this machine.
     #[must_use]
     pub const fn admits(self, from: Lifecycle, to: Lifecycle) -> bool {

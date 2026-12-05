@@ -14,7 +14,7 @@ use rusqlite::{params, Connection};
 use tempfile::TempDir;
 
 use crate::aave_updater::AaveUpdaterDb;
-use crate::sync::backfill::{read_market_cursor, RunHolder};
+use crate::sync::continuous::catch_up::{read_market_cursor, RunHolder};
 use crate::sync::fence::ProjectionWriterGuard;
 use crate::sync::identity::ProjectionId;
 use crate::sync::lifecycle::{Lifecycle, Mode};
@@ -160,7 +160,6 @@ fn independent_market_writer_child() {
             pending_action_resolved: false,
             now_ms: NOW_MS,
         },
-        Mode::Continuous,
     )
     .unwrap();
     holder

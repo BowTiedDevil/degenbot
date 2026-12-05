@@ -14,7 +14,7 @@ use super::{
     CURSOR, MARKET, NOW_MS,
 };
 use crate::schema::ScaledTokenPosition;
-use crate::sync::backfill::{AavePreparation, AavePreparationTx, BackfillPreparationError};
+use crate::sync::continuous::{AavePreparation, AavePreparationTx, ChunkPreparationError};
 use crate::sync::error::SyncError;
 use crate::sync::registry::RunRegistry;
 use crate::sync::ReserveIdentity;
@@ -173,7 +173,7 @@ fn a_refused_continuous_preparation_rolls_back_every_identity_it_interned() {
         .unwrap_err();
 
     assert!(
-        matches!(error, BackfillPreparationError::Prepare(DbError::Decode(_))),
+        matches!(error, ChunkPreparationError::Prepare(DbError::Decode(_))),
         "the seed's own failure is the body's, got {error:?}"
     );
     assert_eq!(
@@ -225,7 +225,7 @@ fn a_fence_replaced_during_a_continuous_preparation_rolls_back_its_interning() {
     assert!(
         matches!(
             error,
-            BackfillPreparationError::Sync(SyncError::FenceCompromised { .. })
+            ChunkPreparationError::Sync(SyncError::FenceCompromised { .. })
         ),
         "a recreated fence is compromised, got {error:?}"
     );
@@ -269,7 +269,7 @@ fn a_superseded_run_refuses_the_continuous_preparation_before_its_body_runs() {
     assert!(
         matches!(
             error,
-            BackfillPreparationError::Sync(SyncError::StaleWriter { .. })
+            ChunkPreparationError::Sync(SyncError::StaleWriter { .. })
         ),
         "a superseded run is a stale writer, got {error:?}"
     );
@@ -308,7 +308,7 @@ fn a_moved_branch_cursor_refuses_the_continuous_preparation_before_its_body_runs
     assert!(
         matches!(
             error,
-            BackfillPreparationError::Sync(SyncError::CursorMoved(ref moved))
+            ChunkPreparationError::Sync(SyncError::CursorMoved(ref moved))
                 if moved.expected.height == Some(1_000) && moved.current.height == Some(1_200)
         ),
         "the branch cursor beside the mirror is proved too, got {error:?}"
@@ -348,7 +348,7 @@ fn a_moved_numeric_mirror_refuses_the_continuous_preparation_before_its_body_run
     assert!(
         matches!(
             error,
-            BackfillPreparationError::Sync(SyncError::CursorMoved(ref moved))
+            ChunkPreparationError::Sync(SyncError::CursorMoved(ref moved))
                 if moved.expected.height == Some(1_000) && moved.current.height == Some(1_200)
         ),
         "a numeric mirror the branch no longer describes refuses the window, got {error:?}"
@@ -373,7 +373,7 @@ fn a_refused_preparation_leaves_the_writer_ready_to_commit_its_chunk() {
         .unwrap_err();
     assert!(matches!(
         error,
-        BackfillPreparationError::Prepare(DbError::Decode(_))
+        ChunkPreparationError::Prepare(DbError::Decode(_))
     ));
 
     let (committed, ()) = writer

@@ -45,7 +45,7 @@ implementor · **(v)** console operator (`degenbot`).
 | **Persistence** | `degenbot_db` | `degenbot._ffi.db` | crate root | production: updaters; Aave update in pure Rust | no pyo3 |
 | **Run artifacts** | `degenbot_runs` | Rust-only | crate root | production: session logging | std-only |
 | **Aave updater** | `degenbot_aave` | `degenbot.aave` | `run_aave_sync` over a `degenbot_db::AaveUpdaterDb` handle + a `ContinuousSyncSpec`; `ContinuousSyncRunner` over the same spec (the reusable full-lifecycle continuous run: startup classification, catch-up handoff, branch proof and recovery, bounded observation rounds, reap watermark, one terminal epilogue), with `ObservationSource` and `PollPolicy` as its observation/fault seam and wall-clock policy | (i) a `cargo add degenbot` consumer opens `degenbot::db::AaveUpdaterDb` and runs `run_aave_sync` over a `ContinuousSyncSpec`, updating with no Python; the console's `aave sync` drives one foreground continuous run through `ContinuousSyncRunner`, and the on-demand concurrent soak plus the continuous-evidence lane's canonical reference pass drive the SAME runner over their own adapters | no pyo3; the handle owns the write connection, the writer locks it internally |
-| **Standalone pool updater** | `degenbot_pool_updater` | Rust-only | `run_pool_backfill` over a `degenbot_db::PoolUpdaterDb` handle + a `PoolBackfillSpec` | (i) a `cargo add degenbot` consumer opens `degenbot::db::PoolUpdaterDb` and runs `run_pool_backfill` over a `PoolBackfillSpec`, advancing every active exchange with no Python | foundation-resident (W4); the handle owns the write connection, the writer locks it internally |
+| **Standalone pool updater** | `degenbot_pool_updater` | Rust-only | `run_pool_sync` over a `degenbot_db::PoolUpdaterDb` handle + a `PoolSyncSpec` (the update/sync stopping policies on one engine, ADR-111 D1) | (i) a `cargo add degenbot` consumer opens `degenbot::db::PoolUpdaterDb` and runs `run_pool_sync` over a `PoolSyncSpec`, advancing every active exchange with no Python | foundation-resident (W4); the handle owns the write connection, the writer locks it internally |
 | **Fork management** | `degenbot_fork` | `degenbot._ffi.fork` | crate root | production: fork lanes | no pyo3 |
 | **External command executor** | `degenbot_executor` | `degenbot._ffi.executor` | crate root | production: strategy `CmdExecutorAdapter` | no pyo3 |
 | **Price feeds** | `degenbot_price` | `degenbot._ffi.price` | crate root | production: engine pricing | no pyo3 |
@@ -77,7 +77,7 @@ implementor · **(v)** console operator (`degenbot`).
   repair doors), and a fixture — in-memory or `sql-ledger` — seeds through
   `FixtureDb`.
 - **Milestones one and two are accepted:** the updater-durability and updater-aware-database
-  scope of ADR-111/ADR-112 is complete — forward-only backfill and finality-bounded continuous Aave
+  scope of ADR-111/ADR-112 is complete — the unified `update`/`sync` engine and finality-bounded continuous Aave
   sync (`aave sync` over the reusable `ContinuousSyncRunner`, the typed startup classification and
   its `StartingWriter::catch_up` transition, and the continuous recovery-evidence schema) — every
   acceptance clause maps to named executable evidence in

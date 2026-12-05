@@ -10,7 +10,7 @@
 
 use rusqlite::Connection;
 
-use crate::sync::backfill::read_market_cursor;
+use crate::sync::continuous::catch_up::read_market_cursor;
 use crate::sync::continuous::span::read_branch_cursor;
 use crate::sync::continuous::BranchCursor;
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};

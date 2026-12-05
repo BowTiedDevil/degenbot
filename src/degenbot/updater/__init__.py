@@ -2,7 +2,7 @@
 
 Everything a driver needs from the Rust pool-updater machinery:
 
-- :func:`run_pool_update` — drives the forward per-pool backfill (Rust core)
+- :func:`run_pool_update` — drives the forward per-pool catch-up (Rust core)
 - :func:`verify_liquidity_map` — verify a pool's committed decoded liquidity
   against on-chain truth (keyed by ``family`` + the pool's address / hub id)
 - :class:`V2PoolRowInput` / :class:`V3PoolRowInput` / :class:`V4PoolRowInput`

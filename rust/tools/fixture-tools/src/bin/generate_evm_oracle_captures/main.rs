@@ -72,7 +72,7 @@ use degenbot_db::sync::StoppingPolicy;
 use degenbot_db::PoolUpdaterDb;
 use degenbot_fixture_tools::forward::PriorTipState;
 use degenbot_fixture_tools::{ledger, paths};
-use degenbot_pool_updater::{run_pool_sync, NoProgress, PoolBackfillError, PoolSyncSpec, RunError};
+use degenbot_pool_updater::{run_pool_sync, NoProgress, PoolSyncError, PoolSyncSpec, RunError};
 use degenbot_rpc::cassette::{
     rfc3339_utc, write_artifact, Cassette, CassetteProvenance, CassetteSpan, RecordingTransport,
 };
@@ -635,7 +635,7 @@ fn run_chunk(
     run_pool_sync(db, chunk_spec(to, to - from + 1, provider.provider_arc()))
         .map(|_report| ())
         .map_err(|e| match &e {
-            PoolBackfillError::Run(RunError::InheritedMapSuspect {
+            PoolSyncError::Run(RunError::InheritedMapSuspect {
                 block_number,
                 divergences,
                 reset,

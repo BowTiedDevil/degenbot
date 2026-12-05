@@ -424,7 +424,7 @@ fn a_numeric_target_never_builds_a_transport() {
 }
 
 #[test]
-fn the_default_target_is_the_lower_of_the_finalized_watermark_and_the_horizon_bound_tip() {
+fn the_default_target_is_the_observed_finalized_watermark() {
     let shallow_finality = StubNode::spawn(StubPlan::healthy(LATEST, SHALLOW_FINALIZED));
     let resolved =
         resolve_block_target(BlockTargetRequest::Default, &shallow_finality.url).unwrap();
@@ -448,9 +448,8 @@ fn the_default_target_is_the_lower_of_the_finalized_watermark_and_the_horizon_bo
     let deep_finality = StubNode::spawn(StubPlan::healthy(LATEST, DEEP_FINALIZED));
     let resolved = resolve_block_target(BlockTargetRequest::Default, &deep_finality.url).unwrap();
     assert_eq!(
-        resolved.block,
-        LATEST - DEFAULT_REORG_HORIZON,
-        "the horizon-bounded tip wins when finality is nearer the tip"
+        resolved.block, DEEP_FINALIZED,
+        "finality nearer the tip is still the default target"
     );
 }
 
@@ -474,7 +473,10 @@ fn an_allowed_explicit_offset_is_never_rewritten_into_the_default() {
         LATEST - DEFAULT_REORG_HORIZON,
         "latest:-64 is allowed when finality is at the tip"
     );
-    assert_eq!(explicit.block, default.block);
+    assert_eq!(
+        default.block, LATEST,
+        "the default target is the observed watermark, never a tip-relative offset"
+    );
 }
 
 #[test]

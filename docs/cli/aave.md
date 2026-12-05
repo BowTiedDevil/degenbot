@@ -18,7 +18,7 @@ complexity: complex
 The Aave CLI provides commands for managing Aave V3 markets and updating position data. The main command `degenbot aave update` fetches blockchain events, processes them, and synchronizes the database with current user positions (collateral and debt). The argv vocabulary is Rust-owned (ADR-051) — see the [Rust CLI page](../rust-cli.md).
 
 Milestones one and two of updater durability are **accepted** (ADR-111/ADR-112): `aave update` runs the
-forward-only backfill, a run that needs a reset exits `69` naming it, and `degenbot aave reset` is
+one engine under its bounded stopping policy, a run that needs a reset exits `69` naming it, and `degenbot aave reset` is
 that run's declared clear — it writes the acknowledgement with the purge and the next `aave update`
 is admitted. Continuous Aave sync (`degenbot aave sync`) is the foreground console over the reusable
 `ContinuousSyncRunner` (ADR-111 D5-D8): its observation rounds are bounded — a provider that stops
@@ -360,7 +360,7 @@ Emitted when the discount rate strategy for GHO vToken changes. The strategy cal
 ### Pre-update Checks
 
 1. **Invalid block tag**: Raises `ValueError` if `to_block` tag not in valid set
-2. **Above the allowed ceiling**: refuses with the typed `TargetAboveAllowedCeiling` (exit 64) when the target is above `min(finalized, latest - 64)`; a provider that cannot answer the `finalized` tag refuses with `FinalizedUnsupported` / `FinalizedObservationFailed` instead of falling back
+2. **Unobservable finality**: a provider that cannot answer the `finalized` tag refuses with `FinalizedUnsupported` / `FinalizedObservationFailed` instead of falling back; no target is refused for its height, because the journal-free advance stops at the observed finalized watermark (ADR-111 D2)
 3. **Another writer mid-run**: refuses with `AaveMarketMidUpdate`, naming the market and the held projection fence
 4. **No new blocks**: Logs message and skips chain if `start_block >= end_block`
 

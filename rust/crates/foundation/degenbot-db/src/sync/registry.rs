@@ -1359,7 +1359,11 @@ fn apply_status_update(
     now_ms: i64,
 ) -> Result<(), SyncError> {
     if let Some(next) = update.lifecycle {
-        let machine = record.mode.map_or(Machine::Manual, Machine::for_mode);
+        let machine = if record.mode.is_some() {
+            Machine::Continuous
+        } else {
+            Machine::Manual
+        };
         machine.transition(record.lifecycle, next)?;
     }
     record.apply_status(update);
@@ -1837,7 +1841,7 @@ mod tests {
 
     fn request(now_ms: i64) -> RunStart {
         RunStart {
-            mode: Mode::Backfill,
+            mode: Mode::Continuous,
             target_spec: Some("finalized".to_string()),
             family: Some("aave".to_string()),
             pending_action_resolved: false,

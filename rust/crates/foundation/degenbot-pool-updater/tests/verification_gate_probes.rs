@@ -1,6 +1,6 @@
 //! Verification-gate negative probes (ADR-068 D4; GLOSSARY "negative probe").
 //!
-//! The pre-commit on-chain-truth gate (`run_pool_backfill`'s per-chunk
+//! The pre-commit on-chain-truth gate (`run_pool_sync`'s per-chunk
 //! gate, which runs on every chunk) is the production coherence mechanism - and
 //! each probe here deliberately faults a COMMITTED golden capture IN MEMORY (the
 //! committed files stay untouched) and asserts the exact red the gate must
@@ -38,7 +38,7 @@ mod common;
 use common::forward;
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::sync::{CursorOrigin, Lifecycle, StopReason, TerminalDisposition};
-use degenbot_pool_updater::{PoolBackfillError, RunError};
+use degenbot_pool_updater::{PoolSyncError, RunError};
 use degenbot_rpc::cassette::CassetteResponse;
 use degenbot_rpc::cassette_replay::CassetteReplayTransport;
 use serde_json::Value;
@@ -152,7 +152,7 @@ fn probe_a_mutated_verification_answer_rolls_the_chunk_back() {
 
     // (1) The exact red: RunError::Verification carrying the diverging pool,
     //     the verify-at block, and the named divergence.
-    let PoolBackfillError::Run(RunError::Verification {
+    let PoolSyncError::Run(RunError::Verification {
         pool,
         block_number,
         divergences,

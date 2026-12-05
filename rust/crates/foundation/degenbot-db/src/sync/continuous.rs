@@ -58,6 +58,7 @@ use crate::sync::lifecycle::{Lifecycle, Machine, StopReason, TerminalDisposition
 use crate::sync::registry::LAG_THRESHOLD_BLOCKS;
 
 pub mod aave_apply;
+pub(crate) mod catch_up;
 mod checkpoint;
 mod coverage;
 mod evidence;
@@ -73,6 +74,9 @@ mod tests;
 mod writer;
 
 pub use aave_apply::AaveChunkApply;
+pub use catch_up::{
+    CatchUpChunkTx, CatchUpWriter, ChunkCommitError, ChunkEvidence, CommittedChunk, MarketCursor,
+};
 pub(crate) use checkpoint::capture_market_checkpoint_over;
 pub use checkpoint::{CheckpointError, CheckpointTable, AAVE_MARKET_CHECKPOINT_VERSION};
 pub use coverage::CoverageError;
@@ -89,7 +93,7 @@ pub use prepare::{
     AaveCollateralConfigRow, AaveContractRoleRow, AavePreparation, AaveSeedPositionRow,
     AaveSeedUserRow, ReserveIdentity,
 };
-pub use prepare::{AavePreparationTx, BackfillPreparationError};
+pub use prepare::{AavePreparationTx, ChunkPreparationError};
 pub use pressure::{CapPressure, EvidenceCap, EvidencePressure};
 pub use prune::PruneError;
 pub use recovery::{
@@ -99,7 +103,7 @@ pub use recovery::{
 };
 pub use retained::RetainedEvidence;
 pub use writer::{
-    BaselineError, BaselineRefusal, CatchUpWriter, ContinuousChunkApply, ContinuousChunkOutcome,
+    BaselineError, BaselineRefusal, ContinuousChunkApply, ContinuousChunkOutcome,
     ContinuousChunkTx, ContinuousCommittedChunk, ContinuousRecoveryApply, ContinuousWriter,
     IdleReapReport, RecoveryError, RecoveryOutcome, RecoveryRefusal, ResumeVerdict, StartingWriter,
     StartupError, StartupObservation, StartupOutcome, StartupRefusal, WriterError, WriterRefusal,

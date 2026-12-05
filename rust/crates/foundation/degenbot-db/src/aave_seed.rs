@@ -46,11 +46,11 @@
 //!
 //! # Not this capability's work
 //!
-//! A genuine backfill runs on the typed runners — [`BackfillWriter`]
-//! ([`crate::sync::backfill`]) and the `run_aave_sync` driver above
+//! A genuine run advances through the typed runners — [`CatchUpWriter`]
+//! ([`crate::sync::continuous::catch_up`]) and the `run_aave_sync` driver above
 //! it — and the fixture seed only builds the state a recorded run starts from.
 //!
-//! [`BackfillWriter`]: crate::sync::backfill::BackfillWriter
+//! [`CatchUpWriter`]: crate::sync::continuous::CatchUpWriter
 
 use std::path::{Path, PathBuf};
 
@@ -70,7 +70,7 @@ const SYNTHETIC_MARKET_INSERT: &str =
      VALUES (?1, ?2, 1, ?3)";
 
 /// State a market's `Forward` resume claim — the numeric range end, its terminal
-/// hash, and the origin — in one statement, the triple shape the backfill
+/// hash, and the origin — in one statement, the triple shape the catch-up
 /// writer's own cursor write names.
 const FORWARD_CURSOR_CLAIM: &str =
     "UPDATE aave_v3_markets SET last_update_block = ?1, last_update_block_hash = ?2, \

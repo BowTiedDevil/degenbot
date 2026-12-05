@@ -9,10 +9,10 @@ use crate::error::DbError;
 /// One uncommitted Aave chunk's relational surface: the typed half of the chunk
 /// its apply closure may write through.
 ///
-/// [`BackfillChunkTx::commit`] and the continuous chunk commit mint this value
-/// after the fence reconciliation, the authoritative-cursor validation, and the
-/// registry mirror preflight have passed, over the same transaction the
-/// capability is about to commit. It has
+/// [`CatchUpChunkTx::commit`](crate::sync::CatchUpChunkTx) and the continuous
+/// chunk commit mint this value after the fence reconciliation, the
+/// authoritative-cursor validation, and the registry mirror preflight have
+/// passed, over the same transaction the capability is about to commit. It has
 /// no constructor, no connection or transaction accessor, and no SQL door, so a
 /// protocol's apply can write the chunk's asset, configuration, GHO and position
 /// rows, read the state those rows key, and look up the identities they name —
@@ -695,9 +695,9 @@ impl<'tx> AaveChunkApply<'tx> {
 ///
 /// Compiled only for this crate's own tests and the `sql-ledger` fixture build,
 /// so no production build carries a way to mint the apply outside
-/// [`BackfillChunkTx::commit`]. A fixture that drives the chunk apply without a
-/// committed chunk (the per-effect atomicity fixtures) uses this door; the
-/// production boundary is the chunk commit.
+/// [`CatchUpChunkTx::commit`](crate::sync::CatchUpChunkTx). A fixture that
+/// drives the chunk apply without a committed chunk (the per-effect atomicity
+/// fixtures) uses this door; the production boundary is the chunk commit.
 #[cfg(any(test, feature = "sql-ledger"))]
 impl<'tx> AaveChunkApply<'tx> {
     /// Mint the apply over `transaction` for a fixture.

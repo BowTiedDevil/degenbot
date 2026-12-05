@@ -18,7 +18,7 @@ use degenbot_db::DbError;
 /// operator database's `exchanges.last_update_block` cursor column by the pool
 /// updater's diagnostic handle.
 pub use degenbot_db::read::ExchangeResumeState;
-use degenbot_pool_updater::{PoolBackfillError as PoolRunError, RunError as PoolDriverError};
+use degenbot_pool_updater::{PoolSyncError as PoolRunError, RunError as PoolDriverError};
 use degenbot_rpc::block_target::BlockTargetError;
 
 /// The process exit code a command run maps to.
@@ -300,15 +300,6 @@ pub enum CliError {
     /// timeout, decode, or null-result failure. There is no fallback target
     /// (ADR-111 D2).
     FinalizedObservationFailed(String),
-    /// The requested target is above the chain state's allowed ceiling
-    /// `min(finalized, latest - reorg horizon)`: the operator must choose an
-    /// eligible finalized target (ADR-111 D2). Exits `EX_USAGE` 64.
-    TargetAboveAllowedCeiling {
-        /// The refused target block.
-        target: u64,
-        /// The ceiling the target exceeded.
-        ceiling: u64,
-    },
     /// The supplied address does not parse (`aave position show`).
     InvalidAddress(String),
     /// A required command argument is missing or malformed (`--pool-manager`
@@ -395,10 +386,6 @@ impl CliError {
             Self::FinalizedObservationFailed(message) => {
                 format!("The finalized block watermark could not be observed: {message}")
             }
-            Self::TargetAboveAllowedCeiling { target, ceiling } => format!(
-                "Target block {target} is above the finalized ceiling {ceiling}: choose a \
-                 finalized target at or below block {ceiling}."
-            ),
             Self::BootRefused(message)
             | Self::BlockResolution(message)
             | Self::InvalidArgument(message)
@@ -549,9 +536,6 @@ impl From<BlockTargetError> for CliError {
             BlockTargetError::FinalizedObservationFailed(message) => {
                 Self::FinalizedObservationFailed(message)
             }
-            BlockTargetError::TargetAboveAllowedCeiling { target, ceiling } => {
-                Self::TargetAboveAllowedCeiling { target, ceiling }
-            }
         }
     }
 }
@@ -628,9 +612,7 @@ impl CliError {
             Self::FinalizedObservationFailed(_) | Self::AaveMarketMidUpdate { .. } => {
                 Some(TerminalDisposition::Retryable)
             }
-            Self::TargetAboveAllowedCeiling { .. } | Self::OperatorActionPending { .. } => {
-                Some(TerminalDisposition::OperatorActionRequired)
-            }
+            Self::OperatorActionPending { .. } => Some(TerminalDisposition::OperatorActionRequired),
             Self::Sync(err) => sync_disposition(err),
             Self::PoolUpdate(failure) => pool_failure_disposition(&failure.error),
             Self::AaveUpdate(err) => Some(err.stop_reason().disposition()),

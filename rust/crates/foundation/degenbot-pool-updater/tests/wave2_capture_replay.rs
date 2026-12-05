@@ -5,7 +5,7 @@
 //! the fixture-tools migration, run by `just check-evm-captures`; it was the facade's
 //! `--example` before that, and this suite's fixtures are the same bytes either way)
 //! replays through the REAL forward pool backfill driver
-//! (`run_pool_backfill`) and must reproduce BOTH committed SQL goldens
+//! (`run_pool_sync`) and must reproduce BOTH committed SQL goldens
 //! byte-for-byte — the same drift gate the live-recorded corpus runs under.
 //!
 //! The captures are execution products of the real canonical `UniswapV3Pool`
