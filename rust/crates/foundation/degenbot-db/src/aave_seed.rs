@@ -63,35 +63,19 @@ use crate::error::DbError;
 use crate::maintenance::{MaintenanceGuard, ParticipantGuard};
 use crate::ops::canonical_database_path;
 
+pub mod steps;
+
+use self::steps::{claim_forward_cursor, seed_contracts, seed_reserve, unstatable_seed};
+
 /// The one `aave_v3_markets` row a synthetic seed creates: an ACTIVE market
 /// carrying its bootstrap stamp, so activation and the stamp land together.
 const SYNTHETIC_MARKET_INSERT: &str =
     "INSERT INTO aave_v3_markets (chain_id, name, active, last_update_block) \
      VALUES (?1, ?2, 1, ?3)";
 
-/// State a market's `Forward` resume claim — the numeric range end, its terminal
-/// hash, and the origin — in one statement, the triple shape the catch-up
-/// writer's own cursor write names.
-const FORWARD_CURSOR_CLAIM: &str =
-    "UPDATE aave_v3_markets SET last_update_block = ?1, last_update_block_hash = ?2, \
-     cursor_origin = 'forward' WHERE id = ?3";
-
-/// The triple a claim wrote, read back so the seed proves what it stated.
-const FORWARD_CURSOR_READ: &str =
-    "SELECT last_update_block, last_update_block_hash, cursor_origin \
-     FROM aave_v3_markets WHERE id = ?1";
-
 /// The chain a claim must belong to: a restored market's own row decides it, so
 /// a claim can never anchor a block from another chain.
 const MARKET_CHAIN_READ: &str = "SELECT chain_id FROM aave_v3_markets WHERE id = ?1";
-
-/// A seed the capability cannot state: refused before any row is written.
-fn unstatable_seed(message: String) -> DbError {
-    DbError::Io(std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        message,
-    ))
-}
 
 /// The exact `Forward` resume claim a synthetic market starts from: the anchor
 /// of the block the recorded run resumes after, claimed as the `forward` origin.
@@ -315,7 +299,13 @@ impl AaveSeedWriter {
         seed_contracts(&transaction, market_id, &market.contracts)?;
         claim_forward_cursor(&transaction, market_id, claim)?;
         for reserve in &market.reserves {
-            seed_reserve(&transaction, market.chain_id, market_id, reserve)?;
+            seed_reserve(
+                &transaction,
+                market.chain_id,
+                market_id,
+                reserve.underlying,
+                reserve,
+            )?;
         }
         transaction.commit()?;
         Ok(market_id)
@@ -397,118 +387,6 @@ fn create_synthetic_market(conn: &Connection, market: &AaveMarketSeed<'_>) -> Re
         params![market.chain_id, market.name, market.bootstrap_block],
     )?;
     Ok(conn.last_insert_rowid())
-}
-
-/// The warm-boot contract rows, each stored EIP-55 checksummed.
-fn seed_contracts(
-    conn: &Connection,
-    market_id: i64,
-    contracts: &[AaveContractSeed<'_>],
-) -> Result<(), DbError> {
-    for contract in contracts {
-        DegenbotDb::apply_contract_inserted_if_absent_on_conn(
-            conn,
-            market_id,
-            contract.name,
-            &contract.address.to_checksum(None),
-            contract.revision.map(i64::from),
-        )?;
-    }
-    Ok(())
-}
-
-/// State the `Forward` claim and prove the stored triple is exactly the one the
-/// seed named: the height, the terminal hash at that height, and the `forward`
-/// origin.
-fn claim_forward_cursor(
-    conn: &Connection,
-    market_id: i64,
-    claim: AaveForwardClaim,
-) -> Result<(), DbError> {
-    let hash = claim.hash_hex();
-    let changed = conn.execute(
-        FORWARD_CURSOR_CLAIM,
-        params![claim.height(), hash, market_id],
-    )?;
-    if changed != 1 {
-        return Err(DbError::MissingRow(format!(
-            "market {market_id} took no Forward claim ({changed} rows)"
-        )));
-    }
-    let stored: Option<(Option<i64>, Option<String>, String)> = conn
-        .query_row(FORWARD_CURSOR_READ, params![market_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
-        .optional()?;
-    match stored {
-        Some((Some(height), Some(stored_hash), origin))
-            if height == claim.height() && stored_hash == hash && origin == "forward" =>
-        {
-            Ok(())
-        }
-        other => Err(DbError::Decode(format!(
-            "market {market_id} stores {other:?} instead of the claimed Forward triple \
-             ({}, {hash}, forward)",
-            claim.height()
-        ))),
-    }
-}
-
-/// One reserve: its three token rows, the optional GHO-vToken link, and the
-/// `aave_v3_assets` row tying them to the market.
-fn seed_reserve(
-    conn: &Connection,
-    chain_id: i64,
-    market_id: i64,
-    reserve: &AaveReserveSeed<'_>,
-) -> Result<(), DbError> {
-    let underlying = reserve.underlying.to_checksum(None);
-    let metadata = reserve.underlying_metadata;
-    let underlying_id = DegenbotDb::get_or_create_erc20_token_on_conn(
-        conn,
-        chain_id,
-        &underlying,
-        metadata.map(|meta| meta.name),
-        metadata.map(|meta| meta.symbol),
-        metadata.map(|meta| meta.decimals),
-    )?;
-    let a_token_id = DegenbotDb::get_or_create_erc20_token_on_conn(
-        conn,
-        chain_id,
-        &reserve.a_token.to_checksum(None),
-        None,
-        None,
-        None,
-    )?;
-    let v_token_id = DegenbotDb::get_or_create_erc20_token_on_conn(
-        conn,
-        chain_id,
-        &reserve.v_token.to_checksum(None),
-        None,
-        None,
-        None,
-    )?;
-    let gho_link = if reserve.gho_link {
-        Some(DegenbotDb::get_or_create_gho_token_on_conn(
-            conn,
-            chain_id,
-            &underlying,
-        )?)
-    } else {
-        None
-    };
-    DegenbotDb::apply_reserve_initialized_on_conn(
-        conn,
-        market_id,
-        underlying_id,
-        a_token_id,
-        i64::from(reserve.a_token_revision),
-        v_token_id,
-        i64::from(reserve.v_token_revision),
-        None,
-        gho_link,
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -742,6 +620,46 @@ mod tests {
         drop(writer);
         drop(MaintenanceGuard::acquire(&database).unwrap());
         drop(directory);
+    }
+
+    /// The shared step states the token its caller names, whatever the reserve's
+    /// own underlying is: the schemas own that fact, the step invents no rule.
+    #[test]
+    fn a_reserve_row_links_the_gho_token_its_caller_states() {
+        const OTHER_GHO: Address = address!("0x6B175474E89094C44Da98b954EedeAC495271d0F");
+        let (_directory, writer) = open_writer();
+        let mut connection = writer.handle.lock();
+        let transaction = connection.transaction().unwrap();
+        let market_id = create_synthetic_market(&transaction, &seed()).unwrap();
+        steps::seed_reserve(
+            &transaction,
+            CHAIN,
+            market_id,
+            OTHER_GHO,
+            &AaveReserveSeed {
+                underlying: GHO,
+                a_token: A_GHO,
+                v_token: GHO_VTOKEN,
+                a_token_revision: 1,
+                v_token_revision: 1,
+                gho_link: true,
+                underlying_metadata: None,
+            },
+        )
+        .unwrap();
+
+        let linked: String = transaction
+            .query_row(
+                "SELECT t.address FROM aave_gho_tokens g JOIN erc20_tokens t ON t.id = g.token_id",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            linked,
+            OTHER_GHO.to_checksum(None),
+            "a GHO link names the token its caller stated, not the reserve's underlying"
+        );
     }
 
     #[test]

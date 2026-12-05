@@ -57,33 +57,13 @@ use std::path::{Path, PathBuf};
 
 use alloy::primitives::Address;
 use degenbot_db::aave_lifecycle::AaveActivationSeed;
-use degenbot_db::aave_seed::{
-    AaveContractSeed, AaveForwardClaim, AaveForwardCursor, AaveReserveSeed,
+use degenbot_db::aave_seed::steps::{
+    claim_forward_cursor, seed_contracts, seed_reserve, unstatable_seed,
 };
+use degenbot_db::aave_seed::{AaveContractSeed, AaveForwardCursor, AaveReserveSeed};
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::maintenance::{MaintenanceGuard, ParticipantGuard};
 use degenbot_db::DbError;
-use rusqlite::{params, Connection, OptionalExtension};
-
-/// State the market's `Forward` resume claim — the numeric range end, its
-/// terminal hash, and the origin — in one statement, the triple shape the
-/// backfill writer's own cursor write names.
-const FORWARD_CURSOR_CLAIM: &str =
-    "UPDATE aave_v3_markets SET last_update_block = ?1, last_update_block_hash = ?2, \
-     cursor_origin = 'forward' WHERE id = ?3";
-
-/// The triple a claim wrote, read back so the seed proves what it stated.
-const FORWARD_CURSOR_READ: &str =
-    "SELECT last_update_block, last_update_block_hash, cursor_origin \
-     FROM aave_v3_markets WHERE id = ?1";
-
-/// A seed the capability cannot state: refused before any row is written.
-fn unstatable_seed(message: String) -> DbError {
-    DbError::Io(std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        message,
-    ))
-}
 
 /// The market identity a recorded Aave capture activates: the facts production
 /// activation fetches at the capture parent, stated by the fixture author.
@@ -230,15 +210,7 @@ impl AaveCassetteSeedWriter {
                 bootstrap_block: seed.market.bootstrap_block,
             },
         )?;
-        for contract in &seed.contracts {
-            FixtureDb::apply_contract_inserted_if_absent_on_conn(
-                &transaction,
-                market_id,
-                contract.name,
-                &contract.address.to_checksum(None),
-                contract.revision.map(i64::from),
-            )?;
-        }
+        seed_contracts(&transaction, market_id, &seed.contracts)?;
         claim_forward_cursor(&transaction, market_id, claim)?;
         for reserve in &seed.reserves {
             seed_reserve(
@@ -286,107 +258,14 @@ fn validate_gho_link(gho: Address, reserve: &AaveReserveSeed<'_>) -> Result<(), 
     )))
 }
 
-/// State the `Forward` claim and prove the stored triple is exactly the one the
-/// seed named: the height, the terminal hash at that height, and the `forward`
-/// origin.
-fn claim_forward_cursor(
-    conn: &Connection,
-    market_id: i64,
-    claim: AaveForwardClaim,
-) -> Result<(), DbError> {
-    let hash = claim.hash_hex();
-    let changed = conn.execute(
-        FORWARD_CURSOR_CLAIM,
-        params![claim.height(), hash, market_id],
-    )?;
-    if changed != 1 {
-        return Err(DbError::MissingRow(format!(
-            "market {market_id} took no Forward claim ({changed} rows)"
-        )));
-    }
-    let stored: Option<(Option<i64>, Option<String>, String)> = conn
-        .query_row(FORWARD_CURSOR_READ, params![market_id], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
-        .optional()?;
-    match stored {
-        Some((Some(height), Some(stored_hash), origin))
-            if height == claim.height() && stored_hash == hash && origin == "forward" =>
-        {
-            Ok(())
-        }
-        other => Err(DbError::Decode(format!(
-            "market {market_id} stores {other:?} instead of the claimed Forward triple \
-             ({}, {hash}, forward)",
-            claim.height()
-        ))),
-    }
-}
-
-/// One reserve: its three token rows, the optional GHO-vToken link, and the
-/// `aave_v3_assets` row tying them to the market.
-fn seed_reserve(
-    conn: &Connection,
-    chain_id: i64,
-    market_id: i64,
-    gho: Address,
-    reserve: &AaveReserveSeed<'_>,
-) -> Result<(), DbError> {
-    let underlying = reserve.underlying.to_checksum(None);
-    let metadata = reserve.underlying_metadata;
-    let underlying_id = FixtureDb::get_or_create_erc20_token_on_conn(
-        conn,
-        chain_id,
-        &underlying,
-        metadata.map(|meta| meta.name),
-        metadata.map(|meta| meta.symbol),
-        metadata.map(|meta| meta.decimals),
-    )?;
-    let a_token_id = FixtureDb::get_or_create_erc20_token_on_conn(
-        conn,
-        chain_id,
-        &reserve.a_token.to_checksum(None),
-        None,
-        None,
-        None,
-    )?;
-    let v_token_id = FixtureDb::get_or_create_erc20_token_on_conn(
-        conn,
-        chain_id,
-        &reserve.v_token.to_checksum(None),
-        None,
-        None,
-        None,
-    )?;
-    let gho_link = if reserve.gho_link {
-        Some(FixtureDb::get_or_create_gho_token_on_conn(
-            conn,
-            chain_id,
-            &gho.to_checksum(None),
-        )?)
-    } else {
-        None
-    };
-    FixtureDb::apply_reserve_initialized_on_conn(
-        conn,
-        market_id,
-        underlying_id,
-        a_token_id,
-        i64::from(reserve.a_token_revision),
-        v_token_id,
-        i64::from(reserve.v_token_revision),
-        None,
-        gho_link,
-    )?;
-    Ok(())
-}
-
 #[cfg(test)]
 #[expect(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use alloy::primitives::{address, b256, B256};
     use degenbot_core::canonical_head::ChainAnchor;
+    use degenbot_db::aave_seed::{AaveMarketSeed, AaveSeedWriter, Erc20SeedMetadata};
+    use rusqlite::{params, Connection};
 
     const CHAIN: i64 = 1;
     const MARKET: &str = "Aave Ethereum Market";
@@ -731,6 +610,232 @@ mod tests {
         assert!(
             matches!(error, DbError::Io(_)),
             "a cassette seed needs the file a recorded run is handed, got {error:?}"
+        );
+    }
+
+    /// A discount asset that is NOT the market's GHO token: the reserve the two
+    /// seed schemas read differently.
+    const NOT_GHO: Address = address!("0x6B175474E89094C44Da98b954EedeAC495271d0F");
+
+    fn gho_metadata() -> Erc20SeedMetadata<'static> {
+        Erc20SeedMetadata {
+            name: "Gho Token",
+            symbol: "GHO",
+            decimals: 18,
+        }
+    }
+
+    fn paired_reserve(
+        underlying: Address,
+        gho_link: bool,
+        metadata: Option<Erc20SeedMetadata<'static>>,
+    ) -> AaveReserveSeed<'static> {
+        AaveReserveSeed {
+            underlying,
+            a_token: A_GHO,
+            v_token: GHO_VTOKEN,
+            a_token_revision: 1,
+            v_token_revision: 2,
+            gho_link,
+            underlying_metadata: metadata,
+        }
+    }
+
+    fn cassette_seed_with(reserve: AaveReserveSeed<'static>) -> AaveCassetteSeed<'static> {
+        AaveCassetteSeed {
+            chain_id: CHAIN,
+            market: AaveCassetteMarket {
+                name: MARKET,
+                address_provider: ADDRESS_PROVIDER,
+                gho: GHO,
+                gho_name: Some("Gho Token"),
+                gho_symbol: Some("GHO"),
+                gho_decimals: Some(18),
+                bootstrap_block: BOOTSTRAP,
+            },
+            contracts: vec![AaveContractSeed {
+                name: "POOL_ADDRESS_PROVIDER",
+                address: ADDRESS_PROVIDER,
+                revision: None,
+            }],
+            cursor: cursor(),
+            reserves: vec![reserve],
+            discount: None,
+        }
+    }
+
+    fn synthetic_seed_with(reserve: AaveReserveSeed<'static>) -> AaveMarketSeed<'static> {
+        AaveMarketSeed {
+            chain_id: CHAIN,
+            name: MARKET,
+            bootstrap_block: BOOTSTRAP,
+            contracts: vec![AaveContractSeed {
+                name: "POOL_ADDRESS_PROVIDER",
+                address: ADDRESS_PROVIDER,
+                revision: None,
+            }],
+            cursor: cursor(),
+            reserves: vec![reserve],
+        }
+    }
+
+    type TokenRows = Vec<(String, Option<String>, Option<String>, Option<i64>)>;
+
+    fn token_rows(connection: &Connection) -> TokenRows {
+        connection
+            .prepare("SELECT address, name, symbol, decimals FROM erc20_tokens ORDER BY id")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    type AssetRows = Vec<(String, String, i64, String, i64)>;
+
+    fn asset_rows(connection: &Connection) -> AssetRows {
+        connection
+            .prepare(
+                "SELECT u.address, a_t.address, a.a_token_revision, v_t.address, \
+                 a.v_token_revision FROM aave_v3_assets a \
+                 JOIN erc20_tokens u ON u.id = a.underlying_asset_id \
+                 JOIN erc20_tokens a_t ON a_t.id = a.a_token_id \
+                 JOIN erc20_tokens v_t ON v_t.id = a.v_token_id ORDER BY a.id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    type GhoRows = Vec<(String, Option<String>)>;
+
+    fn gho_rows(connection: &Connection) -> GhoRows {
+        connection
+            .prepare(
+                "SELECT t.address, v.address FROM aave_gho_tokens g \
+                 JOIN erc20_tokens t ON t.id = g.token_id \
+                 LEFT JOIN erc20_tokens v ON v.id = g.v_token_id ORDER BY g.id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    type CursorTriple = (Option<i64>, Option<String>, String);
+
+    fn cursor_triple(connection: &Connection) -> CursorTriple {
+        connection
+            .query_row(
+                "SELECT last_update_block, last_update_block_hash, cursor_origin \
+                 FROM aave_v3_markets WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    }
+
+    /// The characterization pair: one reserve shape and one cursor stated
+    /// through BOTH seed schemas produce the same rows, because the steps that
+    /// write them are one implementation.
+    #[test]
+    fn the_two_seed_capabilities_write_the_same_reserve_and_cursor_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let cassette_path = directory.path().join("cassette.db");
+        let synthetic_path = directory.path().join("synthetic.db");
+        let reserve = || paired_reserve(GHO, true, Some(gho_metadata()));
+        AaveCassetteSeedWriter::open(&cassette_path)
+            .unwrap()
+            .seed(&cassette_seed_with(reserve()))
+            .unwrap();
+        AaveSeedWriter::open(&synthetic_path)
+            .unwrap()
+            .seed(&synthetic_seed_with(reserve()))
+            .unwrap();
+
+        let (cassette, _) = FixtureDb::open(&cassette_path).unwrap();
+        let (synthetic, _) = FixtureDb::open(&synthetic_path).unwrap();
+        let cassette = cassette.lock();
+        let synthetic = synthetic.lock();
+        assert_eq!(
+            token_rows(&cassette),
+            token_rows(&synthetic),
+            "the same reserve states the same token rows through either seed schema"
+        );
+        assert_eq!(
+            asset_rows(&cassette),
+            asset_rows(&synthetic),
+            "the same reserve states the same asset row through either seed schema"
+        );
+        assert_eq!(
+            gho_rows(&cassette),
+            gho_rows(&synthetic),
+            "the same reserve states the same GHO link through either seed schema"
+        );
+        assert_eq!(
+            cursor_triple(&cassette),
+            cursor_triple(&synthetic),
+            "the same claim states the same cursor triple through either seed schema"
+        );
+    }
+
+    /// The edge the two copies DISAGREED on, and its resolution: a reserve whose
+    /// GHO link names an asset that is not the market's discount token.
+    ///
+    /// The cassette schema's rule WINS: it states the market's own discount asset,
+    /// so a link to any other asset is unstatable and refused before a row is
+    /// written, and the link can never name an asset the market does not. The
+    /// synthetic schema states no market-level GHO token, so its GHO reserve's own
+    /// underlying IS the token the link names, and it seeds. The shared step takes
+    /// that token from its caller and states it verbatim, so neither schema's rule
+    /// hides inside the step.
+    #[test]
+    fn the_schemas_differ_only_about_which_token_the_gho_link_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let cassette_path = directory.path().join("cassette.db");
+        let synthetic_path = directory.path().join("synthetic.db");
+        let reserve = || paired_reserve(NOT_GHO, true, None);
+
+        let cassette_error = AaveCassetteSeedWriter::open(&cassette_path)
+            .unwrap()
+            .seed(&cassette_seed_with(reserve()))
+            .unwrap_err();
+        assert!(
+            matches!(cassette_error, DbError::Io(_)),
+            "the cassette schema states its market's discount asset, got {cassette_error:?}"
+        );
+        AaveSeedWriter::open(&synthetic_path)
+            .unwrap()
+            .seed(&synthetic_seed_with(reserve()))
+            .unwrap();
+
+        let (cassette, _) = FixtureDb::open(&cassette_path).unwrap();
+        assert_eq!(
+            gho_rows(&cassette.lock()),
+            Vec::new(),
+            "a refused cassette seed writes no GHO row"
+        );
+        let (synthetic, _) = FixtureDb::open(&synthetic_path).unwrap();
+        assert_eq!(
+            gho_rows(&synthetic.lock()),
+            vec![(
+                NOT_GHO.to_checksum(None),
+                Some(GHO_VTOKEN.to_checksum(None))
+            )],
+            "the synthetic schema's link names its own reserve's underlying"
         );
     }
 }
