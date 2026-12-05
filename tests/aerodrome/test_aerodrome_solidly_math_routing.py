@@ -110,10 +110,10 @@ class TestPoolCalcRouting:
         assert volatile_pool.swap_quoter._tokens_out_leaf is quoter_mod._leaf_tokens_out_volatile
 
     def test_calculate_out_dispatches_only_through_the_wired_calc(self, stable_pool) -> None:
-        calls: list[object] = []
+        calls: list[tuple[object, int]] = []
 
-        def recording_calc(*, ctx: object) -> int:
-            calls.append(ctx)
+        def recording_calc(*, ctx: object, amount_in: int) -> int:
+            calls.append((ctx, amount_in))
             return 123
 
         t0 = stable_pool._token0
@@ -127,9 +127,10 @@ class TestPoolCalcRouting:
         out = quoter.exact_in(t0, 100_000_000)
 
         # The read consults ONLY the bound seam: the fake's return value comes
-        # out, and exactly one request arrived.
+        # out, and exactly one request arrived, carrying the read's own amount.
         assert out == 123
         assert len(calls) == 1
+        assert calls[0][1] == 100_000_000
 
     def test_roundtrip_is_the_minimum_input(self, stable_pool) -> None:
         t0 = stable_pool._token0
