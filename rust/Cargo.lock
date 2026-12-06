@@ -2482,7 +2482,6 @@ dependencies = [
  "degenbot-math",
  "degenbot-pathfinding",
  "hashbrown 0.17.2",
- "hotpath",
  "libc",
  "parking_lot 0.13.0",
  "rusqlite",

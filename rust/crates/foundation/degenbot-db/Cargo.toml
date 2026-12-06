@@ -25,11 +25,6 @@ alloy = { version = "^2.7" }
 # graph (degenbot-config / degenbot-python), so this grows no new crate.
 serde = { version = "^1.0", features = ["derive"] }
 toml = "1.2.3"
-# hotpath: the projection-unit writer's statement-shape probes. Non-optional
-# with `default-features = false` so the attributes are no-ops in default
-# builds; they turn real when any crate in the graph enables
-# `hotpath/hotpath` (the bot's feature, or the console's `--features hotpath`).
-hotpath = { version = "^0.33.2", default-features = false }
 # `op_info!` / `op_warn!` telemetry — the ADR-052 D1 heal-at-open report.
 # Pyo3-free and already in this crate's graph via `degenbot-math` (which
 # depends on `degenbot-core`), so this direct edge only names the macros the
