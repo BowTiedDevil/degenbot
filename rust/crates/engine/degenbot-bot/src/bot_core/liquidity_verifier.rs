@@ -307,27 +307,21 @@ fn pool_label(key: PoolLookup) -> String {
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used)]
+#[expect(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
     use alloy::dyn_abi::DynSolValue;
-    use alloy::primitives::{address, keccak256, Address, Bytes, B256};
+    use alloy::primitives::{address, Address, Bytes, B256};
     use alloy::sol_types::SolCall;
     use degenbot_pools::TickInfo;
     use degenbot_rpc::abi::IUniswapV3Pool;
 
-    /// The `ticks(int24)` calldata for `tick`.
-    fn tick_calldata(tick: i32) -> Bytes {
-        Bytes::from(
-            IUniswapV3Pool::ticksCall {
-                tick: tick.try_into().unwrap(),
-            }
-            .abi_encode(),
-        )
-    }
     use degenbot_rpc::multicall3::{encode_aggregate3, MULTICALL3_ADDRESS};
     use degenbot_rpc::offline::OfflineProvider;
     use degenbot_rpc::provider::AlloyProvider;
+    use degenbot_rpc::verifier_support::{
+        aggregate_return, call_key, tick_calldata, v4_nested_slot, v4_state_base_slot,
+    };
     use std::sync::Arc;
 
     /// A pool whose map is empty and whose active tick sits in bitmap word 0,
@@ -370,29 +364,6 @@ mod tests {
         OfflineProvider::from_json_str(&recorded.to_string())
             .unwrap()
             .as_alloy_provider()
-    }
-
-    fn call_key(to: Address, calldata: &[u8]) -> String {
-        format!(
-            "{}:0x{}",
-            to.to_checksum(None).to_lowercase(),
-            alloy::hex::encode(calldata)
-        )
-    }
-
-    /// A Multicall3 aggregate return carrying one `(success, data)` tuple per
-    /// call.
-    fn aggregate_return(values: &[(bool, Vec<u8>)]) -> String {
-        let tuples = values
-            .iter()
-            .map(|(success, data)| {
-                DynSolValue::Tuple(vec![
-                    DynSolValue::Bool(*success),
-                    DynSolValue::Bytes(data.clone()),
-                ])
-            })
-            .collect();
-        alloy::hex::encode(DynSolValue::Array(tuples).abi_encode())
     }
 
     /// The `ticks(int24)` return: `liquidityGross`, then `liquidityNet`.
@@ -453,25 +424,7 @@ mod tests {
     /// `Pool.State` lives at a `keccak256(pool_id, 6)` base slot, with the tick
     /// and bitmap mappings `+4` and `+5` from it — the same derivation the
     /// shared verifier issues its `extsload` reads from.
-    const V4_POOLS_BASE_SLOT: u8 = 6;
     const EXTSLOAD_SELECTOR: [u8; 4] = [0xdb, 0xd0, 0x35, 0xff];
-
-    fn v4_state_base_slot(pool_id: B256) -> U256 {
-        let mut encoded = [0u8; 64];
-        encoded[..32].copy_from_slice(pool_id.as_slice());
-        encoded[63] = V4_POOLS_BASE_SLOT;
-        U256::from_be_bytes(keccak256(encoded).0)
-    }
-
-    fn v4_nested_slot(key: i32, base: U256) -> B256 {
-        let mut encoded = [0u8; 64];
-        if key < 0 {
-            encoded[..28].fill(0xff);
-        }
-        encoded[28..32].copy_from_slice(&key.to_be_bytes());
-        encoded[32..].copy_from_slice(&base.to_be_bytes::<32>());
-        keccak256(encoded)
-    }
 
     fn extsload_calldata(slots: &[B256]) -> Bytes {
         let values: Vec<DynSolValue> = slots
@@ -652,7 +605,10 @@ mod tests {
         }
         let pool = ActiveWindowPool { ticks };
         let address = ActiveWindowPool::ADDRESS;
-        let mut calls = vec![(address, tick_calldata(0)), (address, tick_calldata(1))];
+        let mut calls = vec![
+            (address, tick_calldata(0).expect("0 is an int24 tick")),
+            (address, tick_calldata(1).expect("1 is an int24 tick")),
+        ];
         calls.extend((-2..=2).map(|word| {
             (
                 address,

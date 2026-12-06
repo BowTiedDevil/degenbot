@@ -82,9 +82,14 @@ pub(crate) fn jittered_backoff(policy: &RetryPolicy, retry: u32) -> Duration {
 /// The decision includes the backoff about to be slept, so the loop never
 /// schedules a sleep that would land past the budget: the wait is bounded by
 /// the budget itself, not by the budget plus one attempt's duration.
+///
+/// The elapsed time is read from `tokio::time::Instant`, not `std`'s: on a real
+/// runtime the two are the same monotonic clock, while a paused test runtime
+/// advances only tokio's, so the budget's arithmetic — not the wall clock the
+/// test machine happened to hand the test — is what a test measures.
 pub(crate) fn retry_budget_exhausted(
     retry_budget: Option<Duration>,
-    started: std::time::Instant,
+    started: tokio::time::Instant,
     attempt: u32,
     next_backoff: Duration,
     last_error: &ProviderError,
@@ -113,7 +118,7 @@ pub(crate) fn retry_budget_exhausted(
 pub(crate) async fn broadcast_retry_step(
     policy: &RetryPolicy,
     retry_budget: Option<Duration>,
-    started: std::time::Instant,
+    started: tokio::time::Instant,
     attempt: &mut u32,
     max_attempts: u32,
     last_error: &ProviderError,
@@ -198,7 +203,7 @@ where
     T: Send,
 {
     let policy = rpc_retry_policy(max_attempts);
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let mut attempt = 0;
 
     loop {
@@ -307,7 +312,7 @@ where
     FutR: std::future::Future<Output = ProviderResult<bool>> + Send,
 {
     let policy = rpc_retry_policy(max_attempts);
-    let started = std::time::Instant::now();
+    let started = tokio::time::Instant::now();
     let mut attempt = 0;
 
     loop {
@@ -443,4 +448,87 @@ pub(crate) fn is_idempotent_rpc_method(method: &str) -> bool {
             | "eth_maxPriorityFeePerGas"
             | "eth_getProof"
     )
+}
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::test_config_holder::{govern_nodes, CONFIG_LOCK};
+    // ── Retry backoff logic ─────────────────────────────────────────────
+
+    #[test]
+    fn test_backoff_is_capped() {
+        // The shared policy caps at MAX_RETRY_DELAY_MS without overflow even
+        // at a saturating attempt ordinal.
+        let policy = rpc_retry_policy(100);
+        assert_eq!(
+            policy.capped_backoff(u32::MAX),
+            Duration::from_millis(MAX_RETRY_DELAY_MS)
+        );
+        assert_eq!(
+            policy.capped_backoff(100),
+            Duration::from_millis(MAX_RETRY_DELAY_MS)
+        );
+    }
+
+    #[test]
+    fn test_backoff_progression() {
+        // Verify the exponential backoff sequence up to the cap via the shared
+        // RetryPolicy curve.
+        let policy = rpc_retry_policy(20);
+        let delays: Vec<u128> = (1..=11)
+            .map(|attempt| policy.capped_backoff(attempt).as_millis())
+            .collect();
+
+        // Should double each step until hitting the 30s cap
+        assert_eq!(
+            delays,
+            vec![100, 200, 400, 800, 1600, 3200, 6400, 12800, 25600, 30000, 30000,]
+        );
+    }
+
+    /// The declared key is what a provider constructor snapshots.
+    #[test]
+    fn configured_retry_budget_reads_the_declared_key() {
+        let _guard = CONFIG_LOCK.lock().unwrap();
+        govern_nodes(None, None);
+        assert_eq!(
+            configured_retry_budget(),
+            None,
+            "unset is production's unbounded schedule"
+        );
+
+        let mut cfg = ::degenbot_config::BotConfig::default();
+        cfg.nodes.retry_budget_ms = Some(2_500);
+        let _ = ::degenbot_config::holder::reinstall_for_tests(std::sync::Arc::new(cfg));
+        assert_eq!(
+            configured_retry_budget(),
+            Some(Duration::from_millis(2_500))
+        );
+
+        govern_nodes(None, None);
+    }
+
+    #[test]
+    fn test_is_idempotent_rpc_method_allowlist() {
+        // Read-only eth_* methods are retry-safe.
+        assert!(is_idempotent_rpc_method("eth_call"));
+        assert!(is_idempotent_rpc_method("eth_getLogs"));
+        assert!(is_idempotent_rpc_method("eth_getBlockByNumber"));
+        assert!(is_idempotent_rpc_method("eth_getTransactionReceipt"));
+        assert!(is_idempotent_rpc_method("eth_chainId"));
+        assert!(is_idempotent_rpc_method("eth_feeHistory"));
+    }
+
+    #[test]
+    fn test_is_idempotent_rpc_method_rejects_non_idempotent() {
+        // Mutating + stateful methods must NOT be retried blindly.
+        assert!(!is_idempotent_rpc_method("eth_sendRawTransaction"));
+        assert!(!is_idempotent_rpc_method("eth_sendTransaction"));
+        assert!(!is_idempotent_rpc_method("debug_traceCallByBlockhash"));
+        assert!(!is_idempotent_rpc_method("trace_call"));
+        assert!(!is_idempotent_rpc_method("trace_block"));
+        assert!(!is_idempotent_rpc_method("custom_method"));
+    }
 }

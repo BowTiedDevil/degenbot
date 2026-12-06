@@ -61,9 +61,16 @@ pub mod read_evidence;
 pub mod replay_surface;
 mod retry_policy;
 pub mod subscription;
+#[cfg(test)]
+mod test_config_holder;
 pub mod tick_bootstrap;
 pub mod tx_evidence;
 pub mod txpool_feed;
+/// The verifier suites' shared support (see the module docs): the crate's own
+/// verifier tests and its consumers' tests reach the same helpers through the
+/// `test-utils` feature, because `#[cfg(test)]` is invisible across crates.
+#[cfg(any(test, feature = "test-utils"))]
+pub mod verifier_support;
 
 pub use block_target::{
     observe_head, observe_target_ceiling, parse_to_block, resolve_target, BlockTag,

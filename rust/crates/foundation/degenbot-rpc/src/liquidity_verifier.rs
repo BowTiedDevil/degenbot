@@ -489,7 +489,13 @@ fn decode_v3_bitmap_result(
 }
 
 /// The `ticks(int24)` calldata for `tick`.
-fn tick_calldata(tick: i32) -> Result<Bytes, LiquidityMapVerifyError> {
+///
+/// # Errors
+///
+/// [`LiquidityMapVerifyError::Decode`] when `tick` does not fit `int24`: the
+/// refusal names the tick instead of truncating it or panicking, which is what
+/// makes the shared support arm the authority over the copies this replaced.
+pub fn tick_calldata(tick: i32) -> Result<Bytes, LiquidityMapVerifyError> {
     let call = IUniswapV3Pool::ticksCall {
         tick: tick
             .try_into()
@@ -508,14 +514,16 @@ fn bitmap_calldata(word: i16) -> Bytes {
 const V4_POOLS_BASE_SLOT: u8 = 6;
 const EXTSLOAD_SELECTOR: [u8; 4] = [0xdb, 0xd0, 0x35, 0xff];
 
-fn v4_state_base_slot(pool_id: B256) -> U256 {
+#[must_use]
+pub fn v4_state_base_slot(pool_id: B256) -> U256 {
     let mut encoded = [0u8; 64];
     encoded[..32].copy_from_slice(pool_id.as_slice());
     encoded[63] = V4_POOLS_BASE_SLOT;
     U256::from_be_bytes(keccak256(encoded).0)
 }
 
-fn v4_nested_slot(key: i32, base: U256) -> B256 {
+#[must_use]
+pub fn v4_nested_slot(key: i32, base: U256) -> B256 {
     let mut encoded = [0u8; 64];
     if key < 0 {
         encoded[..28].fill(0xff);

@@ -69,3 +69,93 @@ pub(crate) fn configured_rate_limit(rpc_url: &str) -> Option<(u32, NonZeroU32)> 
         .unwrap_or(rps);
     Some((rps.get(), burst))
 }
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::test_config_holder::{govern_nodes, CONFIG_LOCK};
+    #[test]
+    fn configured_rate_limit_off_when_unset() {
+        let _guard = CONFIG_LOCK.lock().unwrap();
+        govern_nodes(None, None);
+        assert_eq!(configured_rate_limit("https://rpc.example.com"), None);
+    }
+
+    #[test]
+    fn configured_rate_limit_applies_with_burst_defaulting_to_rps() {
+        let _guard = CONFIG_LOCK.lock().unwrap();
+        govern_nodes(Some(25), None);
+        let (rps, burst) = configured_rate_limit("https://rpc.example.com").unwrap();
+        assert_eq!(rps, 25);
+        assert_eq!(burst.get(), 25);
+        govern_nodes(Some(25), Some(5));
+        let (_, burst) = configured_rate_limit("https://rpc.example.com").unwrap();
+        assert_eq!(burst.get(), 5);
+        govern_nodes(None, None);
+    }
+
+    #[test]
+    fn configured_rate_limit_skips_local_endpoints() {
+        let _guard = CONFIG_LOCK.lock().unwrap();
+        govern_nodes(Some(25), None);
+        for url in [
+            "http://localhost:8545/",
+            "http://127.0.0.1:8545/",
+            "http://[::1]:8545/",
+            "http://host.containers.internal:8545/",
+            "http://host.docker.internal:8545/",
+        ] {
+            assert_eq!(
+                configured_rate_limit(url),
+                None,
+                "local url throttled: {url}"
+            );
+        }
+        govern_nodes(None, None);
+    }
+
+    /// The exemption compares the URL's parsed host, so every input a substring
+    /// scan (`"://localhost"` anywhere in the string) would classify differently
+    /// resolves on the host:
+    ///
+    /// - `http://localhost.example.com:8545` / `http://127.0.0.1.nip.io:8545` —
+    ///   a substring scan calls these local; here they are remote, because a
+    ///   remote name that merely starts with (or nests) a local one still has an
+    ///   upstream per-IP budget to protect.
+    /// - `https://user:pw@localhost:8545` / `http://LOCALHOST:8545` — a substring
+    ///   scan calls these remote (userinfo sits between the scheme and the host,
+    ///   and the scan was case-sensitive); here they are local, because the HOST
+    ///   is local whatever the userinfo or the hostname's case.
+    /// - `http://localhost:not-a-port` — a substring scan calls it local; here it
+    ///   is remote, since a URL the parser rejects never reaches a transport
+    ///   whose throttle could matter.
+    #[test]
+    fn local_endpoint_classification_is_by_parsed_host() {
+        for url in [
+            "http://localhost:8545",
+            "http://localhost:8545/",
+            "ws://localhost:8546",
+            "http://127.0.0.1:8545/eth-mainnet",
+            "http://[::1]:8545",
+            "http://host.containers.internal:8545/",
+            "http://host.docker.internal:8545/",
+            "https://user:pw@localhost:8545",
+            "http://LOCALHOST:8545",
+            "HTTP://LocalHost:8545/",
+        ] {
+            assert!(is_local_rpc_url(url), "expected local: {url}");
+        }
+        for url in [
+            "https://rpc.example.com",
+            "http://localhost.example.com:8545",
+            "http://127.0.0.1.nip.io:8545",
+            "http://host.containers.internal.example.com:8545",
+            "https://evil.example/?next=http://localhost:8545",
+            "http://localhost:not-a-port",
+            "",
+        ] {
+            assert!(!is_local_rpc_url(url), "expected remote: {url}");
+        }
+    }
+}

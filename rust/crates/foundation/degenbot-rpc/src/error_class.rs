@@ -163,3 +163,173 @@ impl IntoProviderError for RpcError<TransportErrorKind> {
         ProviderError::RpcError { code: -1, message }
     }
 }
+
+#[cfg(test)]
+#[expect(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    // ── Unresolvable-host classification (WS connect fail-fast) ────────
+
+    /// Every name-lookup failure text is terminal for the WS connect loop:
+    /// the resolver's verdict is final, so no retry budget may be spent on
+    /// it. Covers glibc's spellings (`EAI_NONAME` and `EAI_AGAIN` both arrive
+    /// prefixed "failed to lookup address information") and the
+    /// macOS/Windows wordings.
+    #[test]
+    fn lookup_failure_texts_classify_as_unresolvable_hosts() {
+        for text in [
+            "failed to lookup address information: Name or service not known",
+            "failed to lookup address information: Temporary failure in name resolution",
+            "Name or service not known",
+            "no such host is known",
+            "nodename nor servname provided, or not known",
+        ] {
+            assert!(is_unresolvable_host(&text), "expected terminal: {text}");
+        }
+    }
+
+    /// A name that RESOLVED but refused or hung is a connection failure —
+    /// retryable by design — so it must not classify as unresolvable.
+    #[test]
+    fn connection_failure_texts_stay_retryable() {
+        for text in [
+            "IO error: Connection refused (os error 111)",
+            "connection timed out",
+            "tcp connect error: Network is unreachable (os error 101)",
+        ] {
+            assert!(!is_unresolvable_host(&text), "expected retryable: {text}");
+        }
+    }
+
+    // ── Revert classification ───────────────────────────────────────────
+
+    /// An EVM execution revert ("execution reverted" message, code -32000)
+    /// classifies as `ProviderError::ExecutionReverted`, not `RpcError`.
+    #[test]
+    fn execution_revert_classified_as_execution_reverted() {
+        let json = r#"{"code":-32000,"message":"execution reverted"}"#;
+        let payload: alloy::rpc::json_rpc::ErrorPayload = serde_json::from_str(json).unwrap();
+        let rpc_err: RpcError<TransportErrorKind> = RpcError::ErrorResp(payload);
+        let provider_err = rpc_err.into_provider_error("eth_call failed");
+        assert!(
+            matches!(
+                provider_err,
+                ProviderError::ExecutionReverted { code: -32000, .. }
+            ),
+            "expected ExecutionReverted, got {provider_err:?}"
+        );
+        assert!(!provider_err.is_retryable());
+    }
+
+    /// An Anvil-style revert ("error code 3: execution reverted") also
+    /// classifies as `ExecutionReverted` (case-insensitive marker match).
+    #[test]
+    fn anvil_revert_classified_as_execution_reverted() {
+        let json = r#"{"code":3,"message":"error code 3: execution reverted"}"#;
+        let payload: alloy::rpc::json_rpc::ErrorPayload = serde_json::from_str(json).unwrap();
+        let rpc_err: RpcError<TransportErrorKind> = RpcError::ErrorResp(payload);
+        let provider_err = rpc_err.into_provider_error("eth_call failed");
+        assert!(
+            matches!(
+                provider_err,
+                ProviderError::ExecutionReverted { code: 3, .. }
+            ),
+            "expected ExecutionReverted, got {provider_err:?}"
+        );
+    }
+
+    /// A non-revert JSON-RPC error stays `RpcError`.
+    #[test]
+    fn non_revert_error_stays_rpc_error() {
+        let json = r#"{"code":-32001,"message":"requested block not available"}"#;
+        let payload: alloy::rpc::json_rpc::ErrorPayload = serde_json::from_str(json).unwrap();
+        let rpc_err: RpcError<TransportErrorKind> = RpcError::ErrorResp(payload);
+        let provider_err = rpc_err.into_provider_error("eth_call failed");
+        assert!(
+            matches!(provider_err, ProviderError::RpcError { code: -32001, .. }),
+            "expected RpcError, got {provider_err:?}"
+        );
+    }
+
+    // ── JSON-RPC-level rate-limit error responses ───────────────
+    //
+    // HTTP 200 + a JSON-RPC error body is how providers (Alchemy, QuickNode,
+    // Infura) signal quota exhaustion over a transport that did NOT fail at
+    // the HTTP layer. `into_provider_error` must recognise these and map them
+    // to `ProviderError::RateLimited` so the retry loop's `is_retryable()`
+    // picks them up (instead of failing fast as `RpcError { code }`).
+
+    /// Alchemy/QuickNode `-32005` (request rate exceeded) maps to
+    /// `RateLimited` (retryable), not `RpcError`.
+    #[test]
+    fn json_rpc_rate_limit_code_32005_classified_as_rate_limited() {
+        let json = r#"{"code":-32005,"message":"your app has exceeded its compute unit capacity"}"#;
+        let payload: alloy::rpc::json_rpc::ErrorPayload = serde_json::from_str(json).unwrap();
+        let rpc_err: RpcError<TransportErrorKind> = RpcError::ErrorResp(payload);
+        let provider_err = rpc_err.into_provider_error("eth_getLogs failed");
+        assert!(
+            matches!(provider_err, ProviderError::RateLimited { .. }),
+            "-32005 should map to RateLimited, got {provider_err:?}"
+        );
+        assert!(
+            provider_err.is_retryable(),
+            "RateLimited must be retryable, got {provider_err:?}"
+        );
+        // The per-call context label is preserved in the message.
+        let ProviderError::RateLimited { message } = &provider_err else {
+            unreachable!()
+        };
+        assert!(
+            message.contains("eth_getLogs failed"),
+            "context label lost: {message}"
+        );
+    }
+
+    /// `QuickNode` `-32004` (rate limit) also maps to `RateLimited`.
+    #[test]
+    fn json_rpc_rate_limit_code_32004_classified_as_rate_limited() {
+        let json = r#"{"code":-32004,"message":"rate limit exceeded"}"#;
+        let payload: alloy::rpc::json_rpc::ErrorPayload = serde_json::from_str(json).unwrap();
+        let rpc_err: RpcError<TransportErrorKind> = RpcError::ErrorResp(payload);
+        let provider_err = rpc_err.into_provider_error("eth_call failed");
+        assert!(
+            matches!(provider_err, ProviderError::RateLimited { .. }),
+            "-32004 should map to RateLimited, got {provider_err:?}"
+        );
+        assert!(provider_err.is_retryable());
+    }
+
+    /// `Infura`-style `-32001` carrying a rate-limit *message* maps to
+    /// `RateLimited` (the message-marker fallback catches providers that reuse
+    /// a generic code for quota errors). The companion test
+    /// `non_revert_error_stays_rpc_error` pins that `-32001` WITHOUT a
+    /// rate-limit message stays `RpcError` — so the message-marker check is
+    /// exact, not a blanket code match.
+    #[test]
+    fn json_rpc_rate_limit_message_classified_as_rate_limited() {
+        let json = r#"{"code":-32001,"message":"rate limit exceeded, try again later"}"#;
+        let payload: alloy::rpc::json_rpc::ErrorPayload = serde_json::from_str(json).unwrap();
+        let rpc_err: RpcError<TransportErrorKind> = RpcError::ErrorResp(payload);
+        let provider_err = rpc_err.into_provider_error("eth_call failed");
+        assert!(
+            matches!(provider_err, ProviderError::RateLimited { .. }),
+            "-32001 with a rate-limit message should map to RateLimited, got {provider_err:?}"
+        );
+        assert!(provider_err.is_retryable());
+    }
+
+    /// `-32601` (method not found) is NOT a rate-limit code and must
+    /// stay `RpcError` (not retried). Guards against an over-broad code set.
+    #[test]
+    fn json_rpc_method_not_found_stays_rpc_error() {
+        let json = r#"{"code":-32601,"message":"the method eth_getLogs does not exist"}"#;
+        let payload: alloy::rpc::json_rpc::ErrorPayload = serde_json::from_str(json).unwrap();
+        let rpc_err: RpcError<TransportErrorKind> = RpcError::ErrorResp(payload);
+        let provider_err = rpc_err.into_provider_error("eth_getLogs failed");
+        assert!(
+            matches!(provider_err, ProviderError::RpcError { code: -32601, .. }),
+            "-32601 should stay RpcError, got {provider_err:?}"
+        );
+        assert!(!provider_err.is_retryable());
+    }
+}

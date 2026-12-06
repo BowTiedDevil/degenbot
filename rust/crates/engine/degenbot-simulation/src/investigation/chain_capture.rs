@@ -487,6 +487,7 @@ mod tests {
     use super::*;
     use alloy::primitives::I256;
     use degenbot_rpc::abi::{IUniswapV3Pool, IUniswapV4StateView};
+    use degenbot_rpc::verifier_support::{aggregate_return, call_key};
 
     const FIXTURE_73385: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -564,29 +565,6 @@ mod tests {
         alloy::hex::encode(data)
     }
 
-    fn call_key(to: Address, calldata: &[u8]) -> String {
-        format!(
-            "{}:0x{}",
-            to.to_checksum(None).to_lowercase(),
-            hex_str(calldata)
-        )
-    }
-
-    fn aggregate_return(results: &[(bool, Vec<u8>)]) -> serde_json::Value {
-        let values = results
-            .iter()
-            .map(|(success, data)| {
-                alloy::dyn_abi::DynSolValue::Tuple(vec![
-                    alloy::dyn_abi::DynSolValue::Bool(*success),
-                    alloy::dyn_abi::DynSolValue::Bytes(data.clone()),
-                ])
-            })
-            .collect();
-        serde_json::Value::String(hex_str(
-            &alloy::dyn_abi::DynSolValue::Array(values).abi_encode(),
-        ))
-    }
-
     /// Synthesize the recorded chain: scalars at `target_block` plus every word
     /// answer the harness will batch — chunked exactly like [`aggregate3`]
     /// (MULTICALL3_BATCH_SIZE sub-calls per `aggregate3` key).
@@ -609,7 +587,7 @@ mod tests {
                         MULTICALL3_ADDRESS,
                         &encode_aggregate3(batch).expect("encode"),
                     ),
-                    aggregate_return(items),
+                    serde_json::Value::String(aggregate_return(items)),
                 ));
             }
             by_batch
