@@ -1,8 +1,10 @@
 //! Swap-step parity census: a V2 constant-product hop projected as a
 //! degenerate single-range concentrated liquidity tick sequence (ADR-060).
 //!
-//! Durable owner of the decision-critical invariants recorded in
-//! `docs/architecture/v2-cl-parity-probe.md`. For every `(state, input)` on the
+//! Durable owner of ADR-060's decision-critical invariants (the probe write-up,
+//! `docs/architecture/v2-cl-parity-probe.md`, was removed in the stale-docs
+//! cleanup `9e8db621e` and is recoverable from git history). For every
+//! `(state, input)` on the
 //! pinned population — 30 real V2 hop states (27 unique from the heavy mixed
 //! capture corpus plus the three committed single-path pool fixtures) and 36
 //! synthetic grid states, each swept over the 8-point log-spaced input grid

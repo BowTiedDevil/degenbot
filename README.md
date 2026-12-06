@@ -1733,7 +1733,7 @@ Additional documentation is available in the [`docs/`](docs/) directory:
 - **[Architecture](docs/architecture/)**: High-level architectural patterns
   - [Rust-Owned Settlement-Arbitrage Bot](docs/architecture/rust-owned-bot.md) — the original `ArbitrageEngine` design (Plans 079–082); marked historical, kept as a design-history reference (the current state layer follows the ADR log)
   - [Operator Add-Path Surface](docs/architecture/operator-add-path-surface.md) — steering a live bot (mid-run add-path + bounded on-demand discovery) over the Unix-socket JSON-lines operator channel
-  - [Semantic Matching](docs/architecture/semantic-matching.md) — Event processing patterns for Aave
+  - [Typed event-hub intake](docs/adr/ADR-104-typed-eventhub-intake-and-engine-session-stream.md) — the event-processing seam; the older Aave semantic-matching note was removed in the stale-docs cleanup `9e8db621e`
 - **[Investigation harness](docs/architecture/investigation-harness.md)**: the simulation oracle driver, the per-contract scaffolder, and the path-fixture toolkit — for debugging a failing settlement-arbitrage path or building a custom simulation harness
 - **[Architecture Decision Records](docs/adr/)**: the ADR design log for the Python→Rust migration (three-layer architecture, per-chain Bot, schema retention/cutover, registration-verify lifecycle, executor grammar, …)
 - **[Execution Strategy](docs/execution-strategy.md)**: the user-owned `ExecutionStrategy` seam (ADR-025)

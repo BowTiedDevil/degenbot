@@ -14,8 +14,9 @@
 #
 # WHY THIS EXISTS
 # Chunk SERRGX made the config-holder test seam safe by auditing every
-# process-once static derived from the holder. That audit is a SNAPSHOT in
-# docs/ergo-results/serrgx-result.md; the next OnceLock initialized from the
+# process-once static derived from the holder. That audit is a SNAPSHOT in a
+# result doc removed in the docs/ergo-results/ cleanup (recoverable from git
+# history); the next OnceLock initialized from the
 # holder lands silently stale-able — the exact bug class the seam fixed. This
 # census makes the audit durable.
 #

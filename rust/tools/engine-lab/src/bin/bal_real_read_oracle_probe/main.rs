@@ -820,7 +820,7 @@ async fn run() -> Result<(), String> {
         "verdict: diverse REAL-CANDIDATE STORAGE-READ parity over {} rows at {} anchors. This is \
          NOT executable path/verdict parity — trace rows carry no calldata, amounts or deployment \
          state; exact executable parity remains the scripted value-sensitive matrix and \
-         docs/architecture/bal-matched-parity-result.md. Total wall {:.2?}",
+         the matrix pinned by `degenbot-arbitrage`'s `tests/bal_dispatch_scaling.rs`. Total wall {:.2?}",
         selection.rows(),
         selection.anchors.len(),
         total_started.elapsed()

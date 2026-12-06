@@ -27,9 +27,10 @@ exists: every anchor below is a `file:line` copied from the tree, relative to
 `rust/crates/foundation/degenbot-pools/src` (bare `<family>.rs` names live in
 `families/`, and `concentrated_liquidity/` is that family's tree). The *why* behind each obligation — the
 concavity derivations, the measured allowances, the counterexamples, the
-drift-net methodology — lives in
-[the stableswap gate-bounds and solve-method evaluation](stableswap-gate-bounds-and-solve-method-evaluation.md);
-this document is the *how*. The sibling runbook for the strategy plane is
+drift-net methodology — was recorded in the stableswap gate-bounds and
+solve-method evaluation, removed in the stale-docs cleanup `9e8db621e`
+(recoverable from git history); this document is the *how*, and the code and
+its tests are the contract. The sibling runbook for the strategy plane is
 [adding-a-strategy.md](adding-a-strategy.md).
 
 ## R. The read half — the family read module (ADR-073)
@@ -229,8 +230,8 @@ Every family decides two things, and both are load-bearing for the bound:
    would under-cut a real leaf and skip a profitable path. Curve stableswap is
    the measured counterexample: its out-curve was MEASURED non-concave
    (`curve_stableswap_lines`, `curve_stableswap.rs:970`). The derivations and
-   counterexamples are in
-   [the evaluation doc §1 and §4](stableswap-gate-bounds-and-solve-method-evaluation.md#1-solidly-stable-the-output-curve-is-concave-so-the-gate-carries-its-entry-tangent).
+   counterexamples were recorded in the removed evaluation doc's §1 and §4
+   (stale-docs cleanup `9e8db621e`, recoverable from git history).
 
 2. **Where does the leaf's integer arithmetic stop being faithful?** Every
    tangent bound carries the leaf's rounding slack, derived from the leaf's
@@ -238,8 +239,9 @@ Every family decides two things, and both are load-bearing for the bound:
    `None`, never looser than the plain cap) wherever the leaf's integer
    arithmetic could wrap across the whole `[0, reserve_out]` evaluation window: a
    wrapped Newton denominator returns a garbage root that can inflate the leaf
-   above the tangent, which would make the gate skip a profitable path. See
-   [the evaluation doc §1 the faithful-arithmetic window guard and §4](stableswap-gate-bounds-and-solve-method-evaluation.md#4-balancer-v2-stable-an-exact-curvature-test-and-a-zero-allowance-tangent).
+   above the tangent, which would make the gate skip a profitable path. The
+   removed evaluation doc's §1 faithful-arithmetic window guard and §4 hold the
+   derivations (stale-docs cleanup `9e8db621e`, recoverable from git history).
 
 A family also declares whether it is concentrated-liquidity (it drives
 `is_concentrated_liquidity` and the non-concentrated-liquidity accessor arms): concentrated liquidity and V2 are the only
@@ -267,8 +269,8 @@ families with accessors; the rest carry none.
   `tests/solidly_golden_parity.rs` and `tests/stable_golden_drift_net.rs`; the
   family's corpus builders live in `tests/common/mod.rs` (`path` `:30`,
   `solidly_hop` `:62`, `weighted_hop` `:89`, `stable_hop` `:114`, `curve_hop`
-  `:137`, `faithful_base` `:169`). Why:
-  [evaluation doc §5](stableswap-gate-bounds-and-solve-method-evaluation.md#5-the-drift-net-pinned-pre-refactor-snapshots-for-behavior-identical-refactors).
+  `:137`, `faithful_base` `:169`). Why: the removed evaluation doc's §5
+  (stale-docs cleanup `9e8db621e`, recoverable from git history).
 - **the family module's own `mod tests`** — ADR-071 D6 relocates a family's
   dominance cases into its module (the module's interface is their test surface);
   the shared corpus and the cross-family shrink harness stay shared pins.

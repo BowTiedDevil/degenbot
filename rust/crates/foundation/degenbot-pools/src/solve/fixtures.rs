@@ -47,7 +47,7 @@ fn read_fixture_inner(path: &Path) -> String {
     // 4. nothing found
     panic!(
         "capture fixture missing: neither {} nor {} present; decode with \
-         `zstd -d -f {} -o {}`, or regenerate the capture (docs/cache-lab-report.md)",
+         `zstd -d -f {} -o {}`, or regenerate the capture (the pools `concentrated_liquidity_cache_lab_goldens` suite owns the recipe)",
         path.display(),
         zst.display(),
         zst.display(),

@@ -2125,7 +2125,7 @@ fn simulate_v3_range_swap_dust_amount_zfo_consumes_full_input_onchain_only() {
 // `max_candidates = 10` per concentrated liquidity hop — a silent accuracy cap: when the
 // argmax piece sits beyond index 9 on any hop, the enumeration never
 // proposes a candidate there. The active-set piecewise Möbius walk
-// (docs/architecture/mobius_v3_ending_range_enumeration_evaluation.md)
+// (ADR-108; the enumeration study was removed in the stale-docs cleanup `9e8db621e`)
 // has no prefix cap. The reference implementations below re-create the
 // enumeration WITHOUT the cap; the tests assert the production solver
 // matches the uncapped reference exactly — an equality the capped

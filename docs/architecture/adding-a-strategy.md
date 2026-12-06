@@ -7,8 +7,10 @@ could dispute carries a `file:line` anchor.
 
 Cross-links: [ADR-054](../adr/ADR-054-strategy-plumbing-surface.md) (the frame
 evidence seams), [ADR-057](../adr/ADR-057-strategy-host.md) (the strategy host),
-and the substrate map in
-[strategy-seams.md](strategy-seams.md). The proof-gate mock that exercises this
+and [ADR-067](../adr/ADR-067-strategy-substrate-home.md) (the substrate home).
+The seam-map page (`docs/architecture/strategy-seams.md`) was removed in the
+stale-docs cleanup `9e8db621e` and is recoverable from git history. The
+proof-gate mock that exercises this
 runbook's host path lives at
 `rust/crates/engine/degenbot-submission/tests/mock_third_family.rs`.
 
@@ -25,7 +27,7 @@ A strategy picks exactly one reaction kind (ADR-055; `GLOSSARY.md`
 - **Settled-block**: react to sealed blocks through the block pump /
   `StageHandlers` seam. Settlement arbitrage is the only one, and its product
   types are deliberately settlement-shaped; the ADR-018 generalization is
-  on-demand (ADR-054, `strategy-seams.md` "Adding a settled-block strategy").
+  on-demand (ADR-054).
 
 The host is reaction-kind-agnostic: it registers a *driver* (a runnable loop), not
 a strategy trait object. `StrategyHost` never names a family
@@ -39,7 +41,8 @@ a strategy trait object. `StrategyHost` never names a family
 - Keeps: the two-kind split and the `admit → discover → evaluate → compose →
   decide` stage vocabulary.
 - Retires: describing the strategy unit as a "lane" or "sidecar"
-  (`strategy-seams.md:1-10`).
+  (the removed seam map — stale-docs cleanup `9e8db621e`, recoverable from git
+  history).
 
 ## 0.1 State provisioning — the boot-resolved `StrategyKit`
 

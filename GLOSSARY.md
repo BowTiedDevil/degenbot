@@ -157,7 +157,7 @@ silent skip; transient RPC/timing/fetch failures keep their skip semantics. ADR-
 
 The runbook for adding a family over these seams is
 [docs/architecture/adding-a-strategy.md](docs/architecture/adding-a-strategy.md)
-(the seam map is [docs/architecture/strategy-seams.md](docs/architecture/strategy-seams.md)).
+(the seam map page `docs/architecture/strategy-seams.md` was removed in the stale-docs cleanup `9e8db621e` and is recoverable from git history; [ADR-054](docs/adr/ADR-054-strategy-plumbing-surface.md) and [ADR-057](docs/adr/ADR-057-strategy-host.md) carry the live seams).
 
 **StrategyHost**:
 The per-process owner of the shared strategy services — the event hub, the boot-snapshot
@@ -1209,7 +1209,7 @@ its entry tangent wherever the closed-form curvature test holds (its output curv
 concave there) beside its reserve cap; the Curve stableswap family keeps the reserve cap
 alone, because its leaf's out-curve was measured non-concave (an entry tangent would
 under-cut a real leaf).
-Extending a single piece's validity window is not a sound bound. The stableswap-family bound derivations and the solve-method decision are recorded in [the stableswap gate-bounds evaluation](docs/architecture/stableswap-gate-bounds-and-solve-method-evaluation.md).
+Extending a single piece's validity window is not a sound bound. The stableswap-family bound derivations and the solve-method decision were recorded in the stableswap gate-bounds evaluation, removed in the stale-docs cleanup `9e8db621e` (recoverable from git history); [ADR-108](docs/adr/ADR-108-bound-certified-search-scope.md) scopes the bound-certified search.
 
 **Envelope gate**:
 The pre-solve skip test over the chained path bound: when the bound's best possible gain
@@ -1253,7 +1253,7 @@ _Avoid_: running the full scan when the skip floor is already decided.
 Seeding the active-set walk's first-piece right-edge bisection from the composed hull's
 first growth-rate takeover. Not a production mechanism: the walk's event solver
 supersedes the seeded bisection and the measured probe saving is negligible
-([evaluation](docs/architecture/hull-edge-seed-evaluation.md)).
+(the hull-edge seed evaluation was removed in the stale-docs cleanup `9e8db621e` and is recoverable from git history; [ADR-060](docs/adr/ADR-060-collapse-v2-walk-representation-vs-interface.md) records the shipped walk verdict).
 _Avoid_: seeding walk bisections from envelope geometry without measuring under the
 production event-solver stance.
 

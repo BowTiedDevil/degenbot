@@ -36,10 +36,10 @@
 //!
 //! Curve stableswap keeps the native reserve cap ALONE in the solve-side
 //! profit gate (no entry tangent — the leaf's out-curve was measured
-//! non-concave; see
-//! `docs/architecture/stableswap-gate-bounds-and-solve-method-evaluation.md`
-//! and this file's nested `solve` module curve lines). Nothing
-//! in this read module touches envelope lines.
+//! non-concave; the evaluation doc was removed in the stale-docs cleanup
+//! `9e8db621e` (recoverable from git history) and ADR-108 scopes the
+//! bound-certified search; this file's nested `solve` module curve lines are the
+//! contract). Nothing in this read module touches envelope lines.
 
 use alloy::primitives::U256;
 

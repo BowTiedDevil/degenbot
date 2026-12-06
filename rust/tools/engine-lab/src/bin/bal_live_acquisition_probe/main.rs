@@ -37,7 +37,9 @@
 //! live lane pair would therefore measure disjoint-coverage artifacts, not the
 //! lanes. The legacy-versus-delta comparison stays the MODELED one the matched
 //! matrix records (`logs/bal_matched_parity_matrix.md`), priced at the live
-//! packet costs below in `docs/architecture/bal-matched-parity-result.md` —
+//! packet costs below (the matrix's durable pin is `degenbot-arbitrage`'s
+//! `tests/bal_dispatch_scaling.rs`; the result doc was removed in the stale-docs
+//! cleanup `9e8db621e`) —
 //! never a paired live fan-out speedup.
 //!
 //! # Usage
@@ -652,7 +654,7 @@ fn report_packets(packets: &[PacketPrice]) {
          dynamic fallback. What is NOT measured here: any live fan-out comparison — the \
          matched corpus cannot be transplanted to a real hash without inventing state, so \
          the legacy-versus-delta comparison stays the modeled one in \
-         `docs/architecture/bal-matched-parity-result.md`, never a paired live speedup.\n"
+         the matrix pinned by `degenbot-arbitrage`'s `tests/bal_dispatch_scaling.rs`, never a paired live speedup.\n"
     );
 }
 

@@ -280,13 +280,10 @@ Bribe configuration is packed into the ABI `config` parameter (bits 8-23 = bribe
 
 | Document | Subject |
 |----------|---------|
-| `docs/pool-mechanics.md` | V2/V3/V4 timing constraints, sync/settle ordering, reverse-order execution |
-| `docs/pm-as-bank.md` | PoolManager as flash-loan source, MINT vs TAKE analysis |
-| `docs/erc6909-arbitrage.md` | ERC6909 internal balance arbitrage strategies |
-| `docs/transfer-count-investigation.md` | Minimum transfer analysis per path |
+| `tests/foundry_executor/test/` | The executor's direct-custody and minimum-transfer rules as executable ports; the pool-mechanics, PM-as-bank, ERC6909-arbitrage, and transfer-count write-ups those ports cite were never committed to this repository |
 | `README.md` | Comprehensive project documentation (gas benchmarks, architecture, command set) |
 | `SECURITY_REVIEW.md` | Security audit findings and fixes |
 | `FAKE_CONTRACT_AUDIT.md` (never committed; removed) | Fake vs real contract invariant comparison |
 | `OPTIMIZATION_ANALYSIS.md` (never committed; removed) | Callback invariant analysis and optimization proposals |
-| `docs/arithmetic-profit-tracking-plan.md` | Arithmetic profit tracking analysis (TSTORE overhead vs balanceOf savings) |
+| [ADR-034](../docs/adr/ADR-034-erc6909-vault-capture-wiring.md) | ERC6909-vault profit capture wiring — the MINT-vs-TAKE analysis and its verdict |
 | `.auto/ideas.md` (removed; content summarized in this file) | Exhaustive optimization log with proven patterns and dead ends |

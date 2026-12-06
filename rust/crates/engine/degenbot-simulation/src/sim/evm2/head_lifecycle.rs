@@ -112,8 +112,9 @@
 //! bound are the ones the cache already had, and the existing delta suites are
 //! the evidence. Dispatch integration, production relevance derivation, and any
 //! retention redesign remain separate workstreams — this seam ends at the view.
-//! The live measurement of the stages is `just bal-head-lifecycle-probe`, and its
-//! report is `docs/architecture/bal-head-lifecycle-result.md`.
+//! The live measurement of the stages is `just bal-head-lifecycle-probe`; its
+//! report was removed in the stale-docs cleanup `9e8db621e` (recoverable from
+//! git history).
 
 use std::sync::Arc;
 

@@ -16,7 +16,7 @@ Start with {doc}`getting-started` — or open {doc}`adr/README` if you want the 
 **Architecture** — how the system is built:
 
 - {doc}`architecture/io-free-pools` — the foundation: on-chain state injected at construction, pure math after
-- {doc}`architecture/block-state-machine` — the pump's block clock as a finite state machine
+- {doc}`adr/ADR-041-block-epoch-pipeline` — the per-block stage machine over a cheap-read data plane
 - {doc}`architecture/executor-command-grammar` — the execution layer's command language
 - {doc}`architecture/rust-owned-bot` — what moved into the Rust core and why
 …plus 14 more in the sidebar: executor grammar usage, concentrated-liquidity tickmaps, Curve stableswap, inspector-captured sim diagnostics, storage layouts.
@@ -29,14 +29,13 @@ Start with {doc}`getting-started` — or open {doc}`adr/README` if you want the 
 
 **Reference** — the catalogs and rules the repo runs on: {doc}`capabilities` (every capability’s Rust home, Python name, door items, and consumer probe), {doc}`rust-config-keys` (the generated operator key table), {doc}`comments` (comment hygiene and the first-home test), {doc}`gates` (the gate registry, section by section), {doc}`rust-cli` (the one `degenbot` console), {doc}`config-migration` (schema cutover history), {doc}`updater-durability-acceptance` (every milestone-one acceptance clause and its executable evidence).
 
-**Working notes & benchmarks** — lab reports and perf decisions: {doc}`cache-lab-report`, {doc}`rayon-parallelism-lab`, {doc}`mimalloc-purge-delay-decision`, {doc}`detached-solve-cycle-decision`, {doc}`gas-estimation` (the measured per-op gas decomposition behind the pre-sim admission floor).
+**Working notes & benchmarks** — lab reports and perf decisions: {doc}`gas-estimation` (the measured per-op gas decomposition behind the pre-sim admission floor).
 
 ```{toctree}
 :caption: Getting started
 :hidden:
 
 getting-started
-api
 autoapi/degenbot/index
 ```
 
@@ -74,8 +73,6 @@ execution-strategy
 execution-adapters
 telemetry-latency-playbook
 llvm-release-ci
-backrun-driver-runbook
-backrun-endpoint-policy
 ```
 
 ```{toctree}
@@ -95,13 +92,8 @@ updater-durability-acceptance
 :caption: Working notes
 :hidden:
 
-cache-lab-report
-hotpath-crossing-cache-verification
-cow-protocol-survey
 updater-rpc-sql-survey
-rayon-parallelism-lab
-mimalloc-purge-delay-decision
-detached-solve-cycle-decision
+updater-durability-measurements
+updater-durability-concurrent-soak
 gas-estimation
-test-global-state-audit
 ```

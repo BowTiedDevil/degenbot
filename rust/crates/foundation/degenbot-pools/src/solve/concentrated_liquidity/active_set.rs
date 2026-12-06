@@ -36,8 +36,8 @@ use crate::state::int_v3_hop::SwapWalkCensus;
 // second derivative), and piecewise Möbius in the path input `x`. The piece
 // containing the argmax is therefore found by a MONOTONE walk over pieces —
 // no combinatorial enumeration of ending-range tuples and no `max_candidates`
-// prefix cap. See
-// `docs/architecture/mobius_v3_ending_range_enumeration_evaluation.md`.
+// prefix cap (ADR-108 scopes the bound-certified search; the enumeration study
+// was removed in the stale-docs cleanup `9e8db621e`, recoverable from git history).
 
 /// A hop in the active-set walk, projected at construction into exactly the
 /// capabilities the walk consumes. The walk never branches on the family:

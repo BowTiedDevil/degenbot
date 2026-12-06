@@ -14,7 +14,8 @@ import {PoolKey} from "../src/generated/Types.sol";
 /// Port of `tests/executor/test_cmd_executor_three_hop_optimized.py`.
 ///
 /// Optimized (minimum-transfer) routing for all 27 V2/V3/V4 three-hop
-/// permutations, applying the direct-custody rules from docs/pool-mechanics.md:
+/// permutations, applying the direct-custody rules that `contracts/AGENTS.md`
+/// states (the pool-mechanics write-up was never committed to this repository):
 ///
 /// 1. V2→V2: executor pre-funds V2a, then V2_SWAP_DIRECT chains through excess
 ///    balance (4 transfers)

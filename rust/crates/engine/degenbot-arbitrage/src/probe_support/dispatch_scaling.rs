@@ -2071,7 +2071,8 @@ pub fn render_cost_attribution(bench: &Bench, shapes: &[WaitShape]) -> String {
          In this harness the settled list scales with the corpus (it carries the derived\n\
          prefetch identities), so a head's prepare/apply grow with the count; a real\n\
          head's list is the block's own content, priced live at one fixed historical\n\
-         anchor in `docs/architecture/bal-matched-parity-result.md`. `wait_us` is 0 on\n\
+         anchor in the matrix the sibling `tests/bal_dispatch_scaling.rs` pins (the result\n\
+         doc was removed in the stale-docs cleanup `9e8db621e`). `wait_us` is 0 on\n\
          every matrix leg by construction — the generation settles before the fan-out,\n\
          so the wait path is untaken — and the nonzero waits are the shapes' own rows.\n\n"
     );

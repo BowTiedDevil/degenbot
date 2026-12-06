@@ -23,8 +23,10 @@
 //!
 //! The derivations and the measured evaluations behind these bounds — the
 //! Solidly/Balancer-stable concavity proofs, the Curve non-concavity
-//! counterexamples, and the rejected simulation-free `t`-search — are recorded
-//! in `docs/architecture/stableswap-gate-bounds-and-solve-method-evaluation.md`.
+//! counterexamples, and the rejected simulation-free `t`-search — were recorded
+//! in `docs/architecture/stableswap-gate-bounds-and-solve-method-evaluation.md`,
+//! removed in the stale-docs cleanup `9e8db621e` (recoverable from git history);
+//! ADR-108 scopes the bound-certified search.
 //!
 //! **Not** a valid bound: extending the FIRST piece's Möbius map beyond its
 //! validity window (deeper later ranges can beat it). Only the entry-slope

@@ -25,7 +25,8 @@ pub(crate) fn solve_bin_count() -> usize {
 /// descending cost and greedily assigns each to the least-loaded bin. Returns
 /// indices into the original items slice, one Vec per bin.
 ///
-/// The lab (docs/rayon-parallelism-lab.md) showed rayon work-stealing
+/// The rayon lab (removed in the stale-docs cleanup `9e8db621e`; recoverable
+/// from git history) showed rayon work-stealing
 /// par_iter achieves only 4.91/8 efficiency on the heavy-concentrated-liquidity capture corpus
 /// because the workload has extreme cost skew (top 8 of 80 paths = 60% of CPU).
 /// LPT pre-balances so no thread gets stuck with an unsplittable giant while

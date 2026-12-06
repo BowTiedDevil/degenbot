@@ -811,7 +811,9 @@ major or tag that build does not dispatch is refused at binding rather than
 guessed at. The manifest schema, the capability catalog, the artifact
 verification, the ordered `cmd_executor/2` migration and verification workflow,
 and the migration policy for getterless deployments live in
-[the executor release reference](executor/releases.md).
+[ADR-101](../adr/ADR-101-immutable-typed-executor-release-packages.md) (the
+removed `docs/executor/releases.md` reference recorded the release lifecycle in
+long form — stale-docs cleanup `7071bfa6e`, recoverable from git history).
 
 ## Reference
 
@@ -820,13 +822,19 @@ Detailed material behind this guide:
 - [Your execution strategy, not degenbot's](execution-strategy.md) — the full
   interface: observation semantics, assessment rules, the production simulation
   leaf, and the complete consumer-visible signature table
-- [Production simulation composition](architecture/production-simulation-composition.md)
-  — block facts beside deployment facts, the registry fan-out, fee sizing, and
-  the assessment verdict's route to submission
-- [The executor's user guide](executor/user-guide.md) — the bundled contract
-  itself: command grammar, balance semantics, entrypoints
-- [Executor releases](executor/releases.md) — declared release identity, the
-  manifest, capability IDs, and migration policy
+- [ADR-098](adr/ADR-098-executor-agnostic-production-execution.md) — block facts
+  beside deployment facts, the registry fan-out, fee sizing, and the assessment
+  verdict's route to submission (the removed
+  `docs/architecture/production-simulation-composition.md` carried the longer
+  assembly — stale-docs cleanup `9e8db621e`, recoverable from git history)
+- [The executor command grammar](architecture/executor-command-grammar.md) and
+  `contracts/AGENTS.md` — the bundled contract itself: command grammar, balance
+  semantics, entrypoints (the removed `docs/executor/user-guide.md` —
+  stale-docs cleanup `7071bfa6e`, recoverable from git history)
+- [ADR-101](adr/ADR-101-immutable-typed-executor-release-packages.md) — declared
+  release identity, the manifest, capability IDs, and migration policy (the
+  removed `docs/executor/releases.md` — stale-docs cleanup `7071bfa6e`,
+  recoverable from git history)
 - Rust sample: `rust/examples/degenbot-execution-sample` (a foreign
   `SimpleExecutor` strategy, with its own recorded payload corpus)
 - Python sample: `examples/execution_strategy_foreign.py` — the same foreign
