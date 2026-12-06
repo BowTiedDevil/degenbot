@@ -71,5 +71,5 @@ deleted. The two downstream async-read files did not become a residual fork:
 `degenbot-simulation::sim::evm2::async_account_db::AsyncAccountDb` composes
 upstream's public `AsyncDb`, accepted-cache, BAL, and account-read APIs instead.
 The workspace MSRV and development toolchain moved to Rust 1.100 and 1.100.1
-respectively, as upstream now requires (the development toolchain later
-consolidated on the floor itself, 1.100.0 — ADR-116).
+respectively, as upstream now requires (the devcontainer later swapped its
+rustup-managed toolchain for the distro's 1.100.0 — ADR-116).

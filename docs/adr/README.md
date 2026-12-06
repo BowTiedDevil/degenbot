@@ -146,7 +146,7 @@ The load-bearing decisions behind the two-consumer architecture:
 | [113](ADR-113-fact-named-atomic-settlement.md) | Registration standings settle by named facts — a private store, one acquisition per fact | accepted (implemented) |
 | [114](ADR-114-base-node-tier-routing.md) | Base node tiers are a routing distinction — head endpoints fall back, history endpoints do not | accepted (implemented) |
 | [115](ADR-115-ordered-endpoint-list-per-chain.md) | One ordered endpoint list per chain — the order is the priority; the transport-split tables and their env families are retired | accepted (implemented) |
-| [116](ADR-116-one-rust-version-the-msrv-floor.md) | One Rust version runs the repo — the MSRV floor, from the distro stack | accepted (implemented) |
+| [116](ADR-116-devcontainer-runs-the-distro-rust.md) | The devcontainer runs the distro's Rust at the MSRV floor instead of a rustup-managed stream | accepted (implemented) |
 
 ## Historical — provenance only
 

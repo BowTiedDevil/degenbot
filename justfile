@@ -94,14 +94,13 @@ bump-version version:
 # than release. Release builds keep thin LTO and stripping, with the ADR-088
 # codegen shape: member default 16 units, the degenbot_rs cdylib pinned to 1.
 
-# Print the active Rust toolchain and the repository policy. One Rust version
-# runs the repo (ADR-116): 1.100.0, the workspace MSRV floor
-# (rust/Cargo.toml's rust-version) -- Fedora 45's dnf stack in the
-# devcontainer, the same upstream version in CI and release. The root
-# rust-toolchain.toml records that reference channel for rustup hosts; the
-# floor is checked by `just check-msrv` (CI's msrv job).
+# Print the active Rust toolchain and the repository policy. The root
+# rust-toolchain.toml pins development and release builds to Rust 1.100.1;
+# the workspace MSRV is Rust 1.100, checked by `just check-msrv` (CI's msrv
+# job). The devcontainer runs the distro's Rust 1.100.0 -- the MSRV floor --
+# instead of a rustup-managed stream (ADR-116).
 toolchain:
-    @echo "Rust policy: 1.100.0 (workspace MSRV: 1.100)"
+    @echo "Pinned Rust policy: 1.100.1 (workspace MSRV: 1.100)"
     @rustc --version
     @cargo --version
 

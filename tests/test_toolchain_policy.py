@@ -1,9 +1,10 @@
-"""The one Rust version, cross-checked across every surface that names it.
+"""The Rust toolchain policy surfaces, cross-checked against their authorities.
 
-ADR-116 consolidates the repo on one toolchain version: the MSRV floor, Fedora
-45's distro Rust in the devcontainer and the same upstream version in CI and
-release. A version move is one reviewable diff everywhere, so each surface is
-proven here against the floor declared in `rust/Cargo.toml`.
+ADR-116 has the devcontainer run the distro's Rust at the workspace MSRV floor
+instead of a rustup-managed stream, while `rust-toolchain.toml` keeps pinning
+the reference channel that CI and release install. Each half is proven here
+against the declaration it must track: `rust/Cargo.toml`'s rust-version (the
+floor) and `rust-toolchain.toml`'s channel (the reference).
 """
 
 from __future__ import annotations
@@ -12,6 +13,20 @@ import pathlib
 import re
 
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+_DNF_RUST_STACK = ("rust", "cargo", "clippy", "rustfmt", "rust-src")
+
+
+def _version(value: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in value.split("."))
+
+
+def _at_or_above(candidate: str, floor: str) -> bool:
+    left, right = _version(candidate), _version(floor)
+    width = max(len(left), len(right))
+    left += (0,) * (width - len(left))
+    right += (0,) * (width - len(right))
+    return left >= right
 
 
 def _msrv_floor() -> str:
@@ -24,23 +39,34 @@ def _msrv_floor() -> str:
     return msrv if msrv.count(".") == 2 else f"{msrv}.0"
 
 
-def test_one_rust_version_across_every_toolchain_surface() -> None:
-    floor = _msrv_floor()
+def _channel() -> str:
+    declared = re.search(
+        r'^channel = "([^"]+)"$', (_ROOT / "rust-toolchain.toml").read_text(), re.MULTILINE
+    )
+    assert declared is not None
+    return declared.group(1)
 
-    channel = re.search(
-        r'^channel = "([^"]+)"$',
-        (_ROOT / "rust-toolchain.toml").read_text(),
+
+def test_the_devcontainer_rust_stack_satisfies_the_msrv() -> None:
+    """The devcontainer's dnf Rust is version-pinned and at or above the floor."""
+    dockerfile = (_ROOT / ".devcontainer" / "Dockerfile").read_text()
+    pinned = re.findall(
+        r"^\s+(rust|cargo|clippy|rustfmt|rust-src)-(\d+\.\d+\.\d+)\s*\\?$",
+        dockerfile,
         re.MULTILINE,
     )
-    assert channel is not None
-    assert channel.group(1) == floor
 
+    assert {package for package, _ in pinned} == set(_DNF_RUST_STACK)
+    versions = {version for _, version in pinned}
+    assert len(versions) == 1
+    assert _at_or_above(versions.pop(), _msrv_floor())
+
+
+def test_every_workflow_toolchain_pin_is_the_reference_channel_or_the_floor() -> None:
+    """A workflow pin names the reference channel or the MSRV floor; both appear."""
+    pins = set()
     for workflow in ("ci.yml", "release.yml"):
         text = (_ROOT / ".github" / "workflows" / workflow).read_text()
-        pins = re.findall(r"^\s+(?:rust-)?toolchain: (\S+)$", text, re.MULTILINE)
-        assert pins, workflow
-        assert set(pins) == {floor}, workflow
+        pins.update(re.findall(r"^\s+(?:rust-)?toolchain: (\S+)$", text, re.MULTILINE))
 
-    dockerfile = (_ROOT / ".devcontainer" / "Dockerfile").read_text()
-    for package in ("rust", "cargo", "clippy", "rustfmt", "rust-src"):
-        assert f"{package}-{floor}" in dockerfile, package
+    assert pins == {_channel(), _msrv_floor()}

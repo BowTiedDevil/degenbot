@@ -1,0 +1,73 @@
+# ADR-116: The devcontainer runs the distro's Rust instead of a rustup-managed stream
+
+**Status: accepted (implemented).** Scope: devcontainer toolchain
+provisioning. The devcontainer's rustup stream — a pinned 1.100.1 default plus
+a 1.100.0 MSRV toolchain — is replaced by Fedora 45's dnf stack at the MSRV
+floor. The reference channel (`rust-toolchain.toml` = 1.100.1) and the CI and
+release workflow pins are unchanged.
+
+## Context
+
+The 2026-10-14 move from dnf to rustup recorded three reasons (devcontainer
+README): distro cargo ignores `rust-toolchain.toml`, so the channel pin was
+inert and the toolchain drifted underneath it; a distro rebuild is not the
+binary CI installs, one more local/CI codegen divergence (the ADR-071 D3
+identity-gate failure of that day was a codegen-layout sensitivity); and
+rustup provided the MSRV toolchain behind `just check-msrv`.
+
+The drift that motivated it came from the base image of the day: **Fedora 44's
+dnf rust was 1.97-era** and moved to a 1.98.1 rebuild while the docs still
+carried an older pin — the distro toolchain differed from the pin and moved
+under it. That mismatch is the "differing path" the rustup stream exists to
+escape.
+
+Fedora 45 removes it. The base ships the whole rust stack — `rust`, `cargo`,
+`clippy`, `rustfmt`, `rust-src` — at **1.100.0**, exactly the workspace MSRV
+floor (`rust-version = "1.100"`). The stream has no remaining work here: its
+second toolchain (the MSRV one behind `just check-msrv`) is what the distro
+already is. What remains is its cost: a second toolchain manager in the image
+(a `curl | sh` install), two toolchains plus components kept in sync with the
+policy files by hand, and a local toolchain that is not the distro's the
+devcontainer's host-parity bullet promises.
+
+## Decision
+
+### D1 — The devcontainer's Rust is the dnf stack, version-pinned at the floor
+
+The Dockerfile installs `rust-1.100.0 cargo-1.100.0 clippy-1.100.0
+rustfmt-1.100.0 rust-src-1.100.0` from dnf. One toolchain locally, and it
+satisfies `rust/Cargo.toml`'s `rust-version` by construction —
+`tests/test_toolchain_policy.py` cross-checks the pins against the floor. The
+exact-version pins keep a distro version move a reviewable diff instead of a
+silent one: the failure mode this decision is about.
+
+### D2 — `just check-msrv` certifies the floor without rustup
+
+Where a rustup proxy can select the floor (`cargo +1.100.0`, CI) that is the
+check; a rustup-free host certifies the floor only when its active toolchain
+IS the floor — which this devcontainer's single toolchain does. Both branches
+refuse a newer toolchain: compiling above the floor and calling it the MSRV
+would report a false green.
+
+### D3 — The reference channel and CI/release are out of scope
+
+`rust-toolchain.toml` keeps pinning 1.100.1 for rustup hosts; CI and release
+keep installing it (the `msrv` job at the floor). The devcontainer therefore
+certifies the **portable** tier (`scripts/toolchain_tier.sh`) and the strict
+lint/format layer (clippy `--deny warnings`, exact fmt) stays the reference
+channel's verdict, run by CI — the tier model's existing division of labor.
+
+## Consequences
+
+- Local clippy and rustfmt are 1.100.0's, so the strict lint/format surfaces
+  can disagree with CI's 1.100.1 verdicts. Accepted and already accounted for:
+  gates never fail a compliant contributor on lint/format vintage, and
+  `just fmt-check`'s failure message names the pinned channel's rustfmt as
+  the reference formatter when the two disagree.
+- Every local build now compiles at the MSRV floor — the sharpest place to
+  catch a dependency that silently needs newer than `rust-version` declares.
+- A Fedora rust bump breaks the image build at the pin (a reviewable diff to
+  move it); a below-floor toolchain fails closed at `just check-toolchain`.
+- The devcontainer no longer shares CI's toolchain binary. Accepted: ADR-071
+  D3's `NamedFn` fix removed the known codegen sensitivity at its root, and
+  ADR-072 governs any CI-only failure that survives it.

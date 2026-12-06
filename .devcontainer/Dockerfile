@@ -178,16 +178,15 @@ RUN go install github.com/sandover/ergo/v6/cmd/ergo@latest
 # from pinning a throwaway .venv path; they fall back to `prek` on PATH.
 RUN uv tool install prek
 
-# The Rust toolchain is Fedora's dnf stack, version-pinned (ADR-116). The pin
-# makes a distro version move a reviewable diff instead of the silent drift
-# this surface failed on before (the docs said 1.96 while `rustc --version` had
-# moved to Fedora's 1.98.1 rebuild under a floating install). One version runs
-# the repo -- these pins, rust-toolchain.toml's channel, and the CI/release
-# workflow pins all carry rust/Cargo.toml's MSRV floor, cross-checked by
-# tests/test_toolchain_policy.py. clippy/rustfmt cover the lint/format gates,
-# rust-src serves rust-analyzer, and llvm-cov/llvm-profdata come from the
-# llvm-devel layer above (coverage.sh finds them on PATH). `just check-msrv`
-# compiles at exactly this floor.
+# The Rust toolchain is Fedora's dnf stack at the workspace MSRV floor,
+# version-pinned (ADR-116): a distro version move is a reviewable diff, not
+# the silent drift that put rustup here (the Fedora 44 base's 1.97-era rust
+# moved to a 1.98.1 rebuild under the docs). rust-toolchain.toml keeps pinning
+# the reference channel (1.100.1) for rustup hosts and CI/release; this host
+# certifies the portable tier (scripts/toolchain_tier.sh) and `just check-msrv`
+# compiles at exactly this floor. clippy/rustfmt cover the lint/format gates,
+# rust-src serves rust-analyzer; llvm-cov/llvm-profdata come from the
+# llvm-devel layer above (coverage.sh finds them on PATH).
 RUN dnf install -y \
         rust-1.100.0 \
         cargo-1.100.0 \

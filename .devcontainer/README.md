@@ -88,7 +88,7 @@ time):
 | Tool        | dnf package(s)                            | Notes                                            |
 |-------------|-------------------------------------------|--------------------------------------------------|
 | Python 3.14 | `python3`, `python3-devel`, `python3-pip` | `python3-devel` ships `libpython3.14.so` in `/usr/lib64` — required by PyO3. |
-| Rust 1.100.0 | `rust`, `cargo`, `clippy`, `rustfmt`, `rust-src` | Version-pinned to `rust/Cargo.toml`'s MSRV floor — one Rust version runs the repo (ADR-116). `rust-toolchain.toml` records the same reference channel for rustup hosts; `just check-msrv` compiles at exactly the floor. |
+| Rust 1.100.0 (MSRV floor) | `rust`, `cargo`, `clippy`, `rustfmt`, `rust-src` | Version-pinned dnf stack (ADR-116) replacing the rustup stream. `rust-toolchain.toml` keeps pinning the reference channel (1.100.1) for rustup hosts; CI/release install it. `just check-msrv` compiles at exactly the floor. |
 | Node 24 LTS | `nodejs24`                                | Active LTS (EOL 2028-04). Provides node + npm in one package; npm installs the global `agent-browser` in the Dockerfile. |
 | `just`      | `just`                                    |                                                  |
 | `direnv`    | `direnv`                                  | Hooked into `/etc/bashrc` at build time. The repo `.envrc` is a deliberate no-op inside the container (guarded on `/run/.containerenv`; `containerEnv` owns those vars) — it exists for the host side of the bind mount. |
@@ -176,20 +176,23 @@ tmux show -gv terminal-overrides         # expect *:Tc present
 ## Notes / caveats
 
 - **No devcontainer features**: python, node, just, uv, and tmux are all in
-  the Dockerfile via dnf (Foundry/pi via their installers). If you want to re-add the `python` feature, do NOT
+  the Dockerfile via dnf (Rust too; Foundry/pi via their installers). If you want to re-add the `python` feature, do NOT
   do so without also ensuring a shared `libpython.so` is on the link path —
   the feature installs a static-only build that breaks PyO3. dnf's
   `python3-devel` is the safe shared-lib variant.
-- **Rust is the dnf stack, version-pinned** (changed 2026-12-06, ADR-116;
-  the rustup era ran 2026-10-14 → 2026-12-06): one Rust version runs the repo —
-  1.100.0, `rust/Cargo.toml`'s MSRV floor — and the Dockerfile pins the dnf
-  packages to it, so a distro version move is a reviewable diff instead of the
-  silent drift that era existed to escape (this README documented 1.96 while
-  `rustc --version` had drifted to Fedora's 1.98.1 under a floating install).
-  `just check-toolchain` fails closed below the floor, and the strict
-  lint/format verdict is that one version's on the local and CI sides alike.
-  The accepted tradeoff: a distro rebuild is not the binary CI installs —
-  ADR-072 governs any CI-only codegen failure.
+- **Rust is the dnf stack at the MSRV floor, version-pinned** (changed
+  2026-12-06, ADR-116; the rustup era ran 2026-10-14 → 2026-12-06): the rustup
+  stream (a pinned 1.100.1 default plus a 1.100.0 MSRV toolchain) gives way to
+  Fedora 45's 1.100.0 — which IS the floor `just check-msrv` compiles at. The
+  pins make a distro version move a reviewable diff instead of the silent
+  drift the rustup era existed to escape: that drift came from the Fedora 44
+  base, whose dnf rust was 1.97-era and moved to a 1.98.1 rebuild while this
+  README still documented 1.96. The reference channel is untouched —
+  rust-toolchain.toml pins 1.100.1 and CI/release install it — so this
+  container certifies the portable tier (`scripts/toolchain_tier.sh`) and the
+  strict lint/format layer stays CI's verdict. The accepted tradeoff: a
+  distro rebuild is not the binary CI installs — ADR-072 governs any CI-only
+  codegen failure.
 - **lld is the one devcontainer linker** via the user-level
   `~/.cargo/config.toml` baked into the image (NOT a committed
   `rust/.cargo/config.toml`). This is deliberate: a repo-local config would
