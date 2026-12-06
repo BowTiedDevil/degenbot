@@ -1012,6 +1012,13 @@ impl PyBot {
 /// The variant vocabulary's entries, named once: the construction and echo arms
 /// below select on a name, and the exported table is assembled from the same
 /// names, so no arm re-spells a variant.
+///
+/// The first entry is the canonical identity's own spelling: the vocabulary's
+/// sentinel for the no-variant identity, naming the kind `derive_kind` renders
+/// from `None`. It is NOT a DEX override — listing it changes no kind — and its
+/// place in the table is what makes a case drift or a one-edit miss of it a
+/// REFUSED typo instead of an open-set spelling that mints a kind of its own.
+const VARIANT_UNISWAP: &str = "uniswap";
 const VARIANT_BALANCER_STABLE: &str = "balancer_stable";
 const VARIANT_BALANCER_WEIGHTED: &str = "balancer_weighted";
 const VARIANT_BALANCER_UNMODELED: &str = "balancer_unmodeled";
@@ -1021,7 +1028,8 @@ const VARIANT_PANCAKESWAP: &str = "pancakeswap";
 const VARIANT_SUSHISWAP: &str = "sushiswap";
 const VARIANT_SWAPBASED: &str = "swapbased";
 
-const KNOWN_POOL_VARIANTS: [&str; 8] = [
+const KNOWN_POOL_VARIANTS: [&str; 9] = [
+    VARIANT_UNISWAP,
     VARIANT_BALANCER_STABLE,
     VARIANT_BALANCER_WEIGHTED,
     VARIANT_BALANCER_UNMODELED,
@@ -1045,7 +1053,7 @@ fn classify_known_variant(raw: &str) -> Option<&'static str> {
 ///
 /// One owner: `KNOWN_POOL_VARIANTS`. The driver's `PoolVariant` and its
 /// `classify_pool_variant` conversion point derive from this export instead of
-/// re-declaring the eight spellings beside it.
+/// re-declaring the nine spellings beside it.
 #[must_use]
 #[pyfunction]
 #[pyo3(name = "pool_variant_spellings")]
@@ -1278,14 +1286,22 @@ impl PyPoolConstructionRequest {
 #[pymethods]
 impl PyPoolConstructionRequest {
     /// A Uniswap-style V2 constant-product pool (`factory` = the resolved
-    /// identity's factory, consumed instead of re-read).
+    /// identity's factory, consumed instead of re-read; `variant` = the
+    /// identity's RAW spelling, carried so the seam names the identity it built
+    /// instead of a null the driver could not fill).
     #[staticmethod]
-    #[pyo3(signature = (address, *, factory=None, block=None, db=true))]
-    fn v2(address: &str, factory: Option<String>, block: Option<u64>, db: bool) -> Self {
+    #[pyo3(signature = (address, *, factory=None, block=None, db=true, variant=None))]
+    fn v2(
+        address: &str,
+        factory: Option<String>,
+        block: Option<u64>,
+        db: bool,
+        variant: Option<&str>,
+    ) -> Self {
         let mut request = Self::make(
             address,
             "constant_product",
-            None,
+            variant,
             block,
             db,
             None,
@@ -2437,8 +2453,8 @@ impl PyBot {
         tick_spacing: i32,
         // The REAL hook contract address (None/empty = no hook). Registered
         // in the pool key in full so the identity round-trips
-        // keccak(abi.encode(pool_key)) (pool-ID mismatch regression);
-        // the derived 16-bit mask rides along in params.hook_flags.
+        // keccak(abi.encode(pool_key)) (pool-ID mismatch regression); the
+        // permission mask is derived from that address, never carried.
         hook_address: Option<&str>,
         sqrt_price_x96: &Bound<'_, PyAny>,
         liquidity: u128,
@@ -2513,7 +2529,6 @@ impl PyBot {
                 hooks: hook_addr,
             },
             state_view: state_view_addr,
-            hook_flags: degenbot_bot::bot_core::derive_hook_flags(hook_addr),
             protocol_fee,
             sqrt_price_x96: sp,
             liquidity,
@@ -3538,7 +3553,7 @@ mod tests {
             let outcome = bot
                 .construct_pool(
                     py,
-                    &PyPoolConstructionRequest::v2(addr, None, Some(5), true),
+                    &PyPoolConstructionRequest::v2(addr, None, Some(5), true, None),
                 )
                 .expect("registered address answers from the registry of record");
             assert_eq!(outcome.pool_id, pool_id);
@@ -3549,7 +3564,10 @@ mod tests {
             // And the single-flight twin: the peer path (claim window
             // closed) re-answers through the same pre-check.
             let outcome2 = bot
-                .construct_pool(py, &PyPoolConstructionRequest::v2(addr, None, None, true))
+                .construct_pool(
+                    py,
+                    &PyPoolConstructionRequest::v2(addr, None, None, true, None),
+                )
                 .expect("second build answers from the registry of record");
             assert_eq!(
                 outcome2.pool_id, pool_id,
@@ -3573,6 +3591,7 @@ mod tests {
                         None,
                         None,
                         true,
+                        None,
                     ),
                 )
                 .err()
@@ -3667,7 +3686,7 @@ mod tests {
         pyo3::Python::attach(|py| {
             let (_bot, pool) = registered_v2_handle(py);
             let echo = parity_echo(V2_TOKEN0, V2_TOKEN1, "uniswap-v2");
-            let request = PyPoolConstructionRequest::v2(V2_ADDRESS, None, None, true);
+            let request = PyPoolConstructionRequest::v2(V2_ADDRESS, None, None, true, None);
             PyBot::assert_identity_parity(py, &request, &echo, &pool)
                 .expect("matching identity is not a divergence");
         });
@@ -3684,7 +3703,7 @@ mod tests {
                 V2_TOKEN1,
                 "uniswap-v2",
             );
-            let request = PyPoolConstructionRequest::v2(V2_ADDRESS, None, None, true);
+            let request = PyPoolConstructionRequest::v2(V2_ADDRESS, None, None, true, None);
             let err = PyBot::assert_identity_parity(py, &request, &echo, &pool)
                 .expect_err("echoed token0 contradicts the handle");
             let msg = err.to_string();
@@ -3773,7 +3792,7 @@ mod tests {
         pyo3::Python::attach(|py| {
             let (_bot, pool) = registered_v2_handle(py);
             let echo = parity_echo("", "", "uniswap-v2");
-            let request = PyPoolConstructionRequest::v2(V2_ADDRESS, None, None, true);
+            let request = PyPoolConstructionRequest::v2(V2_ADDRESS, None, None, true, None);
             PyBot::assert_identity_parity(py, &request, &echo, &pool)
                 .expect("no echoed pair means no token cross-check");
         });
@@ -3788,7 +3807,7 @@ mod tests {
         pyo3::Python::attach(|py| {
             let (_bot, pool) = registered_v2_handle(py);
             let echo = parity_echo("", "", "uniswap-v2");
-            let request = PyPoolConstructionRequest::v2(V2_ADDRESS, None, None, true);
+            let request = PyPoolConstructionRequest::v2(V2_ADDRESS, None, None, true, None);
             PyBot::assert_identity_parity(py, &request, &echo, &pool)
                 .expect("an unclassified echo skips the variant guard");
         });

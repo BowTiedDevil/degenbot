@@ -1768,7 +1768,9 @@ async fn build_v4_assembles_sparse_register_params_from_onchain() {
     // carry the REAL hook address, not Address::ZERO — the Python companion
     // re-derives pool_id = keccak(pool_key) from this identity.
     assert_eq!(params.pool_key.hooks, hook_addr);
-    assert_eq!(params.hook_flags, builder::derive_hook_flags(hook_addr));
+    // The mask is not carried: the key's hook address holds it and the ONE
+    // derivation decodes it (low 16 bits, big-endian).
+    assert_eq!(builder::derive_hook_flags(params.pool_key.hooks), 0x8f48);
     assert_eq!(params.protocol_fee, 300);
     assert_eq!(params.tick, 5);
     assert_eq!(params.coverage, PoolTickCoverage::Sparse);
@@ -4262,7 +4264,6 @@ async fn construction_door_v4_answers_a_registered_dynamic_fee_hooked_pool() {
             pool_manager: pm,
             pool_id: pid,
             pool_key: v4_door_key(V4_DYNAMIC_FEE_FLAG, hook),
-            hook_flags: 0x00c0,
             ..RegisterV4PoolParams::default()
         })))
         .expect("a dynamic-fee hooked V4 pool registers (F1 / ADR-037)");

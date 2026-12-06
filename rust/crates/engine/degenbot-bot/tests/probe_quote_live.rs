@@ -218,15 +218,6 @@ fn v4_calldata(key: &V4PoolKey, zero_for_one: bool, amount_in: U256) -> Vec<u8> 
     out
 }
 
-/// The LOW 16 bits of a hook address — the `hook_flags` word a V4 key
-/// pre-decodes (the amount-modifying mask tests against them).
-fn hook_flags_of(hook: Address) -> u16 {
-    u16::from_be_bytes([
-        *hook.as_slice().get(18).expect("an address is 20 bytes"),
-        *hook.as_slice().get(19).expect("an address is 20 bytes"),
-    ])
-}
-
 /// The pinned pool's own on-chain state — every field read from `PoolManager`
 /// storage at [`LIVE_PIN`].
 struct PinnedPoolState {
@@ -384,7 +375,6 @@ fn register_pinned_pool(
             pool_manager: POOL_MANAGER,
             pool_id: pool_id.0,
             pool_key: key.clone(),
-            hook_flags: hook_flags_of(LIVE_HOOK),
             protocol_fee: pinned.protocol_fee,
             sqrt_price_x96: pinned.sqrt_price_x96,
             liquidity: pinned.liquidity.to::<u128>(),

@@ -101,7 +101,6 @@ fn build_sparse_v4_state(base_liquidity: u128, ticks: &[(i32, i128)]) -> V4PoolS
             hooks: alloy::primitives::Address::ZERO,
         },
         state_view: Address::ZERO,
-        hook_flags: 0,
         protocol_fee: 0,
         sqrt_price_x96: sp_0,
         liquidity: base_liquidity,

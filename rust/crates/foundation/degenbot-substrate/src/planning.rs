@@ -230,8 +230,8 @@ pub enum ExplicitPoolState {
     /// [`PlanningPoolParams`] carries the generic `address` + token pair,
     /// which map to the `PoolManager` and `currency0`/`currency1`; the bytes32
     /// `pool_id` and the key's fee/spacing/hooks are V4-only and ride here.
-    /// `pool_key.hooks` and `hook_flags` are the caller's verbatim values, not
-    /// re-derived.
+    /// `hooks` is the caller's verbatim key value; its low 16 bits ARE the
+    /// permission mask, derived on demand, never carried beside the address.
     V4 {
         pool_id: V4PoolId,
         fee: u32,
@@ -241,7 +241,6 @@ pub enum ExplicitPoolState {
         /// know one.
         state_view: Address,
         hooks: Address,
-        hook_flags: u16,
         protocol_fee: u32,
         sqrt_price_x96: U256,
         liquidity: u128,
@@ -448,7 +447,6 @@ impl Workspace {
                 tick_spacing,
                 state_view,
                 hooks,
-                hook_flags,
                 protocol_fee,
                 sqrt_price_x96,
                 liquidity,
@@ -467,7 +465,6 @@ impl Workspace {
                         hooks,
                     },
                     state_view,
-                    hook_flags,
                     protocol_fee,
                     sqrt_price_x96,
                     liquidity,
@@ -720,7 +717,6 @@ mod tests {
                 tick_spacing: 10,
                 state_view: Address::ZERO,
                 hooks: Address::ZERO,
-                hook_flags: 0,
                 protocol_fee,
                 sqrt_price_x96: U256::from(1u128) << 96,
                 liquidity,

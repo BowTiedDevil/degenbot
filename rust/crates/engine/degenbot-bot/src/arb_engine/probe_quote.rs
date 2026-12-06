@@ -836,7 +836,6 @@ mod tests {
                 pool_manager: POOL_MANAGER,
                 pool_id: [0xab; 32],
                 pool_key,
-                hook_flags: 0,
                 sqrt_price_x96: U256::from(SQRT_PRICE_1_1),
                 liquidity: 1_000_000,
                 tick: 0,

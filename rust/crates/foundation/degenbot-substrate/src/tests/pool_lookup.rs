@@ -18,7 +18,6 @@ fn register_v4(core: &mut BotState) -> u64 {
             tick_spacing: 10,
             hooks: Address::ZERO,
         },
-        hook_flags: 0,
         sqrt_price_x96: U256::from(1u128) << 96,
         liquidity: 0,
         tick: 0,

@@ -15,7 +15,7 @@ from degenbot.aerodrome.pools import AerodromeV2Pool, AerodromeV3Pool
 from degenbot.exceptions.base import DegenbotValueError
 from degenbot.pancakeswap.pools import PancakeswapV3Pool
 from degenbot.registry.pool_type import PoolRegistration, PoolTypeRegistry
-from degenbot.types.pool_type import PoolFamily
+from degenbot.types.pool_type import PoolFamily, PoolVariant, classify_pool_variant
 from degenbot.uniswap.v2_liquidity_pool import UniswapV2Pool
 from degenbot.uniswap.v3_liquidity_pool import UniswapV3Pool
 
@@ -680,6 +680,52 @@ class TestVariantSpellingIntake:
         desc = registry.get_descriptor(chain_id=8453, factory_address=AERO_V2_BASE)
         assert desc is not None
         assert (desc.variant, desc.kind) == ("aerodrome", "aerodrome_v2")
+
+    def test_the_canonical_spelling_registers_the_canonical_kind(self) -> None:
+        # The canonical identity has ONE kind. Spelling it out is not a second
+        # species: the descriptor keeps the stored override verbatim and the
+        # kind is the one `variant=None` derives.
+        registry = PoolTypeRegistry()
+        registry.register(
+            PoolRegistration(
+                pool_class=UniswapV2Pool,
+                chain_id=1,
+                factory_address=UNI_V2_MAINNET,
+                variant="uniswap",
+            )
+        )
+        desc = registry.get_descriptor(chain_id=1, factory_address=UNI_V2_MAINNET)
+        assert desc is not None
+        assert (desc.variant, desc.kind) == ("uniswap", "uniswap_v2")
+        # The stored spelling classifies as the sentinel, so no decision point
+        # can read the canonical identity as an unknown DEX.
+        assert classify_pool_variant(desc.variant) is PoolVariant.UNISWAP
+
+    @pytest.mark.parametrize(
+        ("spelling", "relation"),
+        [("Uniswap", "case"), ("uniswap_v2", "family-suffix"), ("uniswp", "one-edit")],
+    )
+    def test_a_miss_of_the_canonical_spelling_refuses_at_intake(
+        self, spelling: str, relation: str
+    ) -> None:
+        # Before the canonical spelling joined the vocabulary these spellings
+        # were open-set data and minted `Uniswap_v2` / `uniswap_v2`-adjacent
+        # kinds the engine would honour forever.
+        registry = PoolTypeRegistry()
+        with pytest.raises(DegenbotValueError) as excinfo:
+            registry.register(
+                PoolRegistration(
+                    pool_class=UniswapV2Pool,
+                    chain_id=1,
+                    factory_address=UNI_V2_MAINNET,
+                    variant=spelling,
+                )
+            )
+        message = excinfo.value.message or ""
+        assert repr(spelling) in message
+        assert repr("uniswap") in message
+        assert f"{relation} near-miss" in message
+        assert registry.get_descriptor(chain_id=1, factory_address=UNI_V2_MAINNET) is None
 
     def test_an_open_set_spelling_still_registers_under_its_own_kind(self) -> None:
         # The set stays OPEN: a third-party spelling no known variant is close

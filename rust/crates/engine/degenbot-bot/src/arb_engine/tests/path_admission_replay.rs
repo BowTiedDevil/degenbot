@@ -150,7 +150,6 @@ fn v4_pool(engine: &ArbitrageEngine, pool_id: [u8; 32]) -> u64 {
                 tick_spacing: 10,
                 hooks: Address::ZERO,
             },
-            hook_flags: 0,
             sqrt_price_x96: U256::from(1u64) << 96,
             liquidity: CL_LIQUIDITY,
             tick: 0,

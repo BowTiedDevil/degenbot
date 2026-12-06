@@ -711,7 +711,6 @@ async fn fetch_v4_hop(provider: &AlloyProvider, spec: &HopSpec, block: u64) -> F
             ..pool_key
         },
         state_view: Address::ZERO,
-        hook_flags: 0,
         protocol_fee: slot0.protocol_fee,
         sqrt_price_x96: slot0.sqrt_price_x96,
         liquidity,

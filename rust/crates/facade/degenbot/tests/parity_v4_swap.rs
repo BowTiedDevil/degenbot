@@ -12,7 +12,8 @@
 //! opposite to V3's positive — see `simulate_swap`'s `PoolEntry::V4` arm).
 //! So this test exercises a distinct FFI-seam path from the V3 seed: the
 //! Rust core's sign flip in `simulate_swap` + the V4 `register_v4_pool`
-//! admission (pool_manager + pool_id + pool_key + hook_flags). Divergence
+//! admission (pool_manager + pool_id + pool_key, whose hook address carries
+//! the permission mask). Divergence
 //! between the Rust and Python consumers = a lossy seam on the V4 path.
 //!
 //! Like the V3 seed, the concentrated liquidity swap has no simple closed form, so the shared
@@ -29,7 +30,7 @@
 //! AGENTS.md "Known gap — V3/V4 fixture drift".
 //!
 //! A 1:1-price V4 pool (sqrt_price_x96 = 2^96, tick 0), liquidity 1e12, fee
-//! 500 (0.05%), tick_spacing 10, no hooks (`hook_flags = 0`), with tick 0
+//! 500 (0.05%), tick_spacing 10, no hooks (zero hook address), with tick 0
 //! seeded + `Tracked` coverage. `amount_in = 1_000_000_000` → deterministic
 //! output `998_501_997` (symmetric for zfo/ofz at the 1:1 price).
 //!
@@ -123,7 +124,8 @@ fn standalone_rust_consumer_v4_swap_matches_recorded_constant() {
     // (V4 exact-input is negative — see `simulate_swap`'s `PoolEntry::V4`
     // arm's `-spec`). So this exercises a distinct FFI-seam path from the
     // V3 seed: the Rust core's sign flip + the V4 `register_v4_pool`
-    // admission (pool_manager + pool_id + pool_key + hook_flags).
+    // admission (pool_manager + pool_id + pool_key, whose hook address
+    // carries the permission mask).
     let fx = load_shared_v4_fixture();
 
     let pool_manager: alloy::primitives::Address = fx.fixture.pool_manager.parse().unwrap();
@@ -158,7 +160,6 @@ fn standalone_rust_consumer_v4_swap_matches_recorded_constant() {
             hooks,
         },
         state_view: Address::ZERO,
-        hook_flags: 0,
         protocol_fee: 0,
         sqrt_price_x96,
         liquidity,

@@ -193,6 +193,12 @@ pub struct V4PoolKey {
     pub currency1: Address,
     pub fee: u32,
     pub tick_spacing: i32,
+    /// The hook contract. Its low 16 bits ARE the permission mask:
+    /// [`derive_hook_flags`] decodes them on demand and no struct carries the
+    /// mask beside this address. Amount-modifying hooks (`& 0xCC != 0`,
+    /// ADR-037) still admit — such pools register with `Caveats::HOOKED_POOL`
+    /// on every simulation, are ranked by the standard-math walk at their
+    /// measured hook charge, and are re-quoted black-box at a finalist.
     pub hooks: Address,
 }
 
@@ -284,13 +290,6 @@ pub struct RegisterV4PoolParams {
     /// `PoolManager`). `Address::ZERO` when the registering path does not
     /// know one — such pools never build a chain read key.
     pub state_view: Address,
-    /// Pre-decoded hook flags bitmask (low 16 bits of the hook address).
-    /// Amount-modifying hooks (`& 0xCC != 0`, ADR-037) no longer block
-    /// admission — such pools register with `Caveats::HOOKED_POOL` on every
-    /// simulation, are ranked by the standard-math walk at their measured hook
-    /// charge, and are re-quoted black-box at a finalist. Dynamic fees (the
-    /// `0x800000` sentinel) are admitted too (F1).
-    pub hook_flags: u16,
     /// The V4 pool's packed `slot0.protocolFee` (`uint24` — two 12-bit
     /// direction fees, `getZeroForOneFee | (getOneForZeroFee << 12)`).
     /// `PoolManager` `computeSwapStep` charges the COMBINED
@@ -342,7 +341,6 @@ impl Default for RegisterV4PoolParams {
                 hooks: Address::ZERO,
             },
             state_view: Address::ZERO,
-            hook_flags: 0,
             protocol_fee: 0,
             sqrt_price_x96: U256::from(1u128) << 96,
             liquidity: 0,
@@ -1440,5 +1438,29 @@ mod hook_permission_oracle {
             );
         }
         assert!(!has_amount_modifying_hook(Address::ZERO));
+    }
+
+    /// Registration carries the mask through the KEY's hook address: a hooked
+    /// registration round-trips the address, and the one derivation answers the
+    /// mask.
+    #[test]
+    fn registration_carries_the_mask_through_the_key_address_only() {
+        let hooks = address_carrying(0x00C4);
+        let (identity, _state) = V4PoolState::from_params(
+            RegisterV4PoolParams {
+                pool_key: V4PoolKey {
+                    currency0: Address::ZERO,
+                    currency1: Address::repeat_byte(0x01),
+                    fee: 500,
+                    tick_spacing: 10,
+                    hooks,
+                },
+                ..RegisterV4PoolParams::default()
+            },
+            1,
+        );
+        assert_eq!(identity.pool_key.hooks, hooks);
+        assert_eq!(derive_hook_flags(identity.pool_key.hooks), 0x00C4);
+        assert!(has_amount_modifying_hook(identity.pool_key.hooks));
     }
 }

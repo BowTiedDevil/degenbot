@@ -68,6 +68,13 @@ class PoolVariant(StrEnum):
     :data:`KNOWN_VARIANT_SPELLINGS`).
     """
 
+    #: The canonical Uniswap identity, spelled. A SENTINEL, not a DEX override:
+    #: it names the identity ``variant = None`` already carries, so both render
+    #: one kind (``derive_kind``) and both take the one canonical construction
+    #: arm. Listing it in the vocabulary is what makes a case drift or a one-edit
+    #: miss of it a refused typo instead of an open-set spelling that mints a
+    #: kind of its own.
+    UNISWAP = "uniswap"
     BALANCER_STABLE = "balancer_stable"
     BALANCER_WEIGHTED = "balancer_weighted"
     BALANCER_UNMODELED = "balancer_unmodeled"
@@ -122,7 +129,8 @@ def classify_pool_variant(variant: VariantOverride) -> PoolVariant | None:
 
     Returns:
         ``None`` for ``None`` input, the matching :class:`PoolVariant` member
-        for a known spelling, or ``PoolVariant.UNRECOGNIZED`` for an open-set
+        for a known spelling (including ``PoolVariant.UNISWAP``, the canonical
+        identity's sentinel), or ``PoolVariant.UNRECOGNIZED`` for an open-set
         string this process does not know.
 
     """
@@ -255,11 +263,12 @@ def near_miss_variant_spelling(variant: str) -> VariantSpellingTypo | None:
 #: or ``deployments.json`` row.
 #:
 #: ``None`` is the **canonical Uniswap identity** — no DEX override to apply —
-#: and is deliberately not the string ``"uniswap"``: the field mirrors the
-#: stored override, and a null must not become a second spelling of a species
-#: that already has one (``derive_kind`` renders the null as ``uniswap_v2`` /
-#: ``uniswap_v3``). Read it through :func:`classify_pool_variant`, the one
-#: conversion point, instead of comparing raw strings.
+#: and ``derive_kind`` renders it as ``uniswap_v2`` / ``uniswap_v3``. The string
+#: ``"uniswap"`` is that identity's SPELLED form: a stored override a config may
+#: carry verbatim, classified as ``PoolVariant.UNISWAP`` (the sentinel), deriving
+#: the same kind and taking the same construction arm — one identity with two
+#: spellings, never two species. Read it through :func:`classify_pool_variant`,
+#: the one conversion point, instead of comparing raw strings.
 type VariantOverride = str | None
 
 

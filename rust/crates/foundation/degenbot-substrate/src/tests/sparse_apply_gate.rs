@@ -239,7 +239,6 @@ fn sparse_v4_state(fetcher: Option<Arc<dyn TickWordSource>>, strict: bool) -> St
             hooks: Address::ZERO,
         },
         state_view: Address::ZERO,
-        hook_flags: 0,
         protocol_fee: 0,
         sqrt_price_x96: U256::from(1u128) << 96,
         liquidity: 10_000_000_000_000,

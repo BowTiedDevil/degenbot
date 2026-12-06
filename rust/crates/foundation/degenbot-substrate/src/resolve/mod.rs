@@ -1024,7 +1024,6 @@ mod tests {
                 hooks: Address::ZERO,
             },
             state_view: Address::ZERO,
-            hook_flags: 0,
             protocol_fee: 0,
             sqrt_price_x96,
             liquidity: 10_000_000_000_000_000,

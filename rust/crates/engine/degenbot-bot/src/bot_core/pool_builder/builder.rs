@@ -2066,8 +2066,8 @@ pub struct V4BuildResult {
 /// V4 pool identity is **caller-supplied** — the core never reads
 /// `getToken0`/`getHooks`/`getHookFlags` on-chain (mirroring the existing
 /// `register_v4_pool`, which takes `currency0`/`currency1`/`fee`/`tick_spacing`/
-/// `hook_flags` as arguments; hook filtering is already applied via
-/// `hook_flags`). This reads only the live scalars (`getSlot0` +
+/// `hooks` as arguments; the permission mask is derived from the hook
+/// address). This reads only the live scalars (`getSlot0` +
 /// `getLiquidity` on the `pool_manager`) and seeds a Sparse tick map via the
 /// Chain-arm bootstrap — reusing the existing StateView-backed choreography
 /// with no new ABI.
@@ -2148,7 +2148,6 @@ pub async fn build_v4(
                 hooks: id.hook_address,
             },
             state_view: Address::ZERO,
-            hook_flags: derive_hook_flags(id.hook_address),
             protocol_fee,
             sqrt_price_x96,
             liquidity: liquidity_u.to::<u128>(),
@@ -2180,7 +2179,7 @@ pub struct V4PoolBuildOverrides {
     pub fee: Option<u32>,
     /// `pool_key.tick_spacing` (unused when the DB two-step resolves it).
     pub tick_spacing: Option<i32>,
-    /// The hook contract address used to derive `hook_flags` (low 16 bits; the
+    /// The hook contract address; its low 16 bits are the permission mask (the
     /// practical value is `ZERO` for the no-hook pools the solver admits).
     pub hook_address: Option<Address>,
     /// The `StateView` contract exposing the V4 getters for `pool_manager`

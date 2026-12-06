@@ -14,10 +14,12 @@ import pytest
 from degenbot.types.pool_type import (
     BALANCER_VARIANTS,
     KNOWN_VARIANT_SPELLINGS,
+    PoolFamily,
     PoolVariant,
     VariantTypoRelation,
     _verified_variant_members,
     classify_pool_variant,
+    derive_kind,
     near_miss_variant_spelling,
 )
 from tests.helpers.seam import pool_variant_spellings
@@ -70,6 +72,59 @@ def test_a_divergent_spelling_table_refuses_at_import() -> None:
         _verified_variant_members(("aerodrome", "a_spelling_no_member_declares"))
     with pytest.raises(RuntimeError, match="drifted"):
         _verified_variant_members(())
+
+
+def test_the_canonical_spelling_is_the_vocabularys_sentinel() -> None:
+    """``variant = "uniswap"`` names the canonical identity, not an unknown DEX.
+
+    The open set is for third-party spellings this build does not model; the
+    canonical Uniswap identity is modeled, so its spelled form classifies as
+    the sentinel instead of reading as an unknown kind source (which is how a
+    case drift of it could mint a kind of its own).
+    """
+    assert classify_pool_variant("uniswap") is PoolVariant.UNISWAP
+
+
+@pytest.mark.parametrize(
+    ("family", "kind"),
+    [
+        (PoolFamily.CONSTANT_PRODUCT, "uniswap_v2"),
+        (PoolFamily.CONCENTRATED_LIQUIDITY, "uniswap_v3"),
+    ],
+)
+def test_the_canonical_sentinel_derives_the_null_identitys_kind(
+    family: PoolFamily, kind: str
+) -> None:
+    """The sentinel and the null are ONE identity, so they derive ONE kind.
+
+    The spelling is a named form of ``variant = None``, never a second species:
+    only the canonical identity can render the canonical kind from two spellings
+    of itself, and the construction switchboard sends both to the same arm.
+    """
+    assert derive_kind(family, PoolVariant.UNISWAP) == derive_kind(family, None) == kind
+
+
+@pytest.mark.parametrize(
+    ("raw", "relation"),
+    [
+        ("Uniswap", "case"),
+        (" uniswap ", "case"),
+        ("uniswap_v2", "family-suffix"),
+        ("uniswap-v3", "family-suffix"),
+        ("uniswp", "one-edit"),
+    ],
+)
+def test_a_miss_of_the_canonical_spelling_names_it(raw: str, relation: str) -> None:
+    """A near-miss of the canonical spelling refuses like any other miss.
+
+    The vocabulary owning the canonical spelling is what lets intake catch a
+    case drift or a one-edit miss of it; before it was listed, those spellings
+    were open-set data and minted a kind of their own.
+    """
+    typo = near_miss_variant_spelling(raw)
+    assert typo is not None
+    assert typo.intended == "uniswap"
+    assert typo.relation is VariantTypoRelation(relation)
 
 
 def test_balancer_variants_are_exactly_the_vault_dependent_pair() -> None:
@@ -137,7 +192,7 @@ def test_a_known_spelling_is_never_a_near_miss(raw: str) -> None:
 
 @pytest.mark.parametrize(
     "raw",
-    ["mycustom", "unknown-dex", "my_dex_v2", "curve", "uniswap", "", "aerodromeswap"],
+    ["mycustom", "unknown-dex", "my_dex_v2", "curve", "", "aerodromeswap"],
 )
 def test_an_open_set_spelling_carries_no_suggestion(raw: str) -> None:
     # The variant set is OPEN (ADR-085's <variant>_v2 kind grammar): a

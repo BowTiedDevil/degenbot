@@ -357,8 +357,8 @@ mod tests {
         fee: u32,
         hook_flags: u16,
     ) -> u64 {
-        // The hook ADDRESS's low 16 bits carry the permission bitmask — the
-        // builder derives hook_flags from it, so craft the address to match.
+        // The hook ADDRESS's low 16 bits ARE the permission bitmask, so the
+        // fixture's flags are the address bytes.
         let mut hooks = [0u8; 20];
         hooks[18] = (hook_flags >> 8) as u8;
         hooks[19] = (hook_flags & 0xFF) as u8;
@@ -373,7 +373,6 @@ mod tests {
                 hooks: Address::new(hooks),
             },
             state_view: Address::ZERO,
-            hook_flags,
             protocol_fee: 0,
             sqrt_price_x96: U256::from(1u128) << 96,
             liquidity: 1_000_000,

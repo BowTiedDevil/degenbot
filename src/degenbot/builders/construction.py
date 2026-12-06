@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 
 from degenbot._ffi import PoolConstructionRequest
 from degenbot.exceptions import DegenbotValueError
-from degenbot.types.pool_type import PoolFamily, PoolVariant
+from degenbot.types.pool_type import PoolFamily, PoolVariant, near_miss_variant_spelling
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -44,6 +44,7 @@ def request_for(  # ruff: ignore[too-many-arguments, too-many-return-statements]
     vault: str | None = None,
     invariant_version: int | None = None,
     factory: str | None = None,
+    spelling: str | None = None,
 ) -> PoolConstructionRequest:
     """Build the family-tagged request for a resolved identity.
 
@@ -65,6 +66,10 @@ def request_for(  # ruff: ignore[too-many-arguments, too-many-return-statements]
         vault: The Balancer Vault address the Vault-settled families require.
         invariant_version: The Balancer stable invariant version, when pinned.
         factory: The resolved identity's factory.
+        spelling: The identity's RAW variant override, carried so a refusal can
+            name what reached the boundary (the classified variant's value
+            cannot: ``UNRECOGNIZED`` is the same value for every spelling this
+            process does not know). ``None`` when the caller has no override.
 
     Returns:
         The request the one construction verb consumes.
@@ -88,6 +93,7 @@ def request_for(  # ruff: ignore[too-many-arguments, too-many-return-statements]
                 )
             case (
                 None
+                | PoolVariant.UNISWAP
                 | PoolVariant.CAMELOT
                 | PoolVariant.PANCAKESWAP
                 | PoolVariant.SUSHISWAP
@@ -98,8 +104,22 @@ def request_for(  # ruff: ignore[too-many-arguments, too-many-return-statements]
                 # spelling refines the registered identity core-side, and the
                 # open-set case is the third-party `<variant>_v2` fork the kind
                 # grammar admits (ADR-085). Naming every member here is what
-                # keeps a new spelling from silently inheriting this arm.
-                return PoolConstructionRequest.v2(address, factory=factory, block=block, db=db)
+                # keeps a new spelling from silently inheriting this arm; the
+                # canonical sentinel sits beside `None` because it IS that
+                # identity, spelled. An unclassified identity carries its RAW
+                # spelling to the seam, and a spelling that is a miss of a KNOWN
+                # one is a typo: it refuses here instead of taking this arm.
+                return PoolConstructionRequest.v2(
+                    address,
+                    factory=factory,
+                    block=block,
+                    db=db,
+                    variant=(
+                        _unclassified_spelling(spelling, family)
+                        if variant is PoolVariant.UNRECOGNIZED
+                        else None
+                    ),
+                )
             case _:
                 return _refuse_variant(family, variant)
 
@@ -130,31 +150,73 @@ def request_for(  # ruff: ignore[too-many-arguments, too-many-return-statements]
                 # The family default is ONE protocol's math (Curve's), so an
                 # identity this process cannot classify must refuse rather than
                 # masquerade as generic Curve (ADR-021: classify or raise).
-                return _refuse_variant(family, variant)
+                return _refuse_variant(family, variant, spelling=spelling)
 
     msg = f"construct_pool: the {family.value!r} family has no construction arm"
     raise DegenbotValueError(message=msg)  # pragma: no cover - exhaustiveness guard
 
 
-def _refuse_variant(family: PoolFamily, variant: PoolVariant | None) -> NoReturn:
+def _refuse_variant(
+    family: PoolFamily,
+    variant: PoolVariant | None,
+    *,
+    spelling: str | None = None,
+) -> NoReturn:
     """Refuse a variant the family has no construction arm for.
+
+    Args:
+        family: The family the request would have built.
+        variant: The CLASSIFIED variant the resolver answered.
+        spelling: The identity's RAW variant override, when the caller has one.
 
     Raises:
         DegenbotValueError: Always. The spelling is named, so the caller can
             tell a typo from a spelling this build does not model.
 
     """
-    spelling = variant.value if isinstance(variant, PoolVariant) else variant
     if variant is PoolVariant.UNRECOGNIZED:
+        # The classified value discarded the input, so the RAW spelling is the
+        # only thing that can name what reached the boundary.
+        named = variant.value if spelling is None else spelling
         msg = (
             f"construct_pool: the {family.value!r} family cannot classify variant "
-            f"{spelling!r}; refusing the family's default construction arm"
+            f"{named!r}; refusing the family's default construction arm"
         )
-    else:
-        msg = (
-            f"construct_pool: the {family.value!r} family has no construction arm "
-            f"for variant {spelling!r}"
-        )
+        raise DegenbotValueError(message=msg)
+    named = variant.value if isinstance(variant, PoolVariant) else variant
+    msg = f"construct_pool: {family.value!r} has no construction arm for variant {named!r}"
+    raise DegenbotValueError(message=msg)
+
+
+def _unclassified_spelling(spelling: str | None, family: PoolFamily) -> str | None:
+    """Answer the raw spelling an unclassified identity carries to the seam.
+
+    A spelling no known variant is close to is data (the open set), so it rides
+    the request verbatim. One close enough to be a miss of a KNOWN variant is a
+    typo, and it refuses here — naming itself and the variant it was meant to be
+    — instead of taking the family's generic construction arm.
+
+    Args:
+        spelling: The identity's RAW variant override.
+        family: The family the request would have built.
+
+    Returns:
+        The spelling to carry, or ``None`` when the boundary was given none.
+
+    Raises:
+        DegenbotValueError: When the spelling is a near-miss of a known one.
+
+    """
+    if spelling is None:
+        return None
+    typo = near_miss_variant_spelling(spelling)
+    if typo is None:
+        return spelling
+    msg = (
+        f"construct_pool: the {family.value!r} family was handed the variant spelling "
+        f"{spelling!r}, a {typo.relation} near-miss of the known variant "
+        f"{typo.intended!r}; refusing the family's generic construction arm"
+    )
     raise DegenbotValueError(message=msg)
 
 

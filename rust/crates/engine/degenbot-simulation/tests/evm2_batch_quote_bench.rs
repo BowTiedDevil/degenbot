@@ -543,7 +543,6 @@ async fn fetch_white_box(provider: &AlloyProvider, source: &AlloyTickWordSource)
             ..pool_key
         },
         state_view: Address::ZERO,
-        hook_flags: 0,
         protocol_fee: v4_protocol_fee,
         sqrt_price_x96: v4_sqrt,
         liquidity: v4_liquidity,

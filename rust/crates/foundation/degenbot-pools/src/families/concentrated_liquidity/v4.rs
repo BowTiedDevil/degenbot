@@ -148,7 +148,7 @@ pub(super) fn observe(state: &V4PoolState, probe: Observe, hooks: Address) -> Ob
 /// Build the V4 discovery transient: it mirrors the REGISTERED pool's
 /// coverage AND its checked-word set (V4 twin of the V3 discovery discipline
 /// — a caller-CHECKED empty word must never become a fetch target). The
-/// transient zeroes `hook_flags`/`protocol_fee`: registered pools passed the
+/// transient zeroes `protocol_fee`: registered pools passed the
 /// hook/dynamic-fee admission gate, and the discovery walk stages the
 /// registered pool's own coverage.
 #[must_use]
@@ -163,7 +163,6 @@ pub(super) fn discovery_state(
             pool_id: identity.pool_id,
             pool_key: identity.pool_key.clone(),
             state_view: identity.state_view,
-            hook_flags: 0,
             sqrt_price_x96: state.sqrt_price_x96,
             liquidity: state.liquidity,
             tick: state.tick,
@@ -184,8 +183,8 @@ pub(super) fn discovery_state(
 /// Build the V4 override (hypothetical) transient from the registered
 /// identity + the caller's override scalars. Coverage is `Sparse` and the
 /// checked-word set is NOT mirrored (a hypothetical has no established
-/// words). `hook_flags`/`protocol_fee` zero on the transient copy — safe by
-/// construction for registered pools (admission gate).
+/// words). `protocol_fee` zeroes on the transient copy — safe by construction
+/// for registered pools (admission gate).
 #[must_use]
 pub(super) fn override_state(
     identity: &V4PoolIdentity,
@@ -199,7 +198,6 @@ pub(super) fn override_state(
             pool_id: identity.pool_id,
             pool_key: identity.pool_key.clone(),
             state_view: identity.state_view,
-            hook_flags: 0,
             protocol_fee: 0,
             sqrt_price_x96: over.sqrt_price_x96,
             liquidity: over.liquidity,

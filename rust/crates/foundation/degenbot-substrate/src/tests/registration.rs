@@ -309,7 +309,6 @@ fn pool_family_dispatches_every_registered_family() {
                 hooks: Address::ZERO,
             },
             state_view: Address::ZERO,
-            hook_flags: 0,
             protocol_fee: 0,
             sqrt_price_x96: U256::from(1u64) << 96,
             liquidity: 0,
@@ -455,14 +454,12 @@ fn register_v4_pool_admits_amount_modifying_hook_with_caveat() {
                 currency1: Address::from([1u8; 20]),
                 fee: 500,
                 tick_spacing: 10,
-                // BEFORE_SWAP (0x80) — amount-modifying. Note the flags
-                // are derived from the hook address's low 16 bits by
-                // pool_builder, not trusted from this field.
+                // BEFORE_SWAP (0x80) — amount-modifying: the address's low
+                // 16 bits ARE the permission mask.
                 hooks: Address::from([
                     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x80,
                 ]),
             },
-            hook_flags: 0x80,
             sqrt_price_x96: U256::from(1u128) << 96,
             liquidity: 1_000_000,
             tick: 0,
@@ -480,6 +477,15 @@ fn register_v4_pool_admits_amount_modifying_hook_with_caveat() {
             ..Default::default()
         })
         .expect("hooked pool must now be admitted");
+
+    let identity = core
+        .pool_slice::<degenbot_pools::V4PoolIdentity>(pid)
+        .expect("the admitted pool's identity resolves");
+    assert_eq!(
+        degenbot_pools::derive_hook_flags(identity.pool_key.hooks),
+        0x0080,
+        "the stored key's hook address is the ONLY carrier of the permission mask"
+    );
 
     // The sim computes but is caveated as potentially inaccurate.
     let read = core.swap_simulation(
@@ -526,7 +532,6 @@ fn register_v4_pool_admits_the_dynamic_fee_sentinel() {
                 tick_spacing: 10,
                 hooks: Address::ZERO,
             },
-            hook_flags: 0,
             sqrt_price_x96: U256::from(1u128) << 96,
             liquidity: 1_000_000,
             tick: 0,
@@ -568,7 +573,6 @@ fn register_v4_pool_rejects_duplicate_with_already_registered_variant() {
             hooks: Address::ZERO,
         },
         state_view: Address::ZERO,
-        hook_flags: 0,
         protocol_fee: 0,
         sqrt_price_x96: U256::from(1u128) << 96,
         liquidity: 1_000_000,
@@ -625,7 +629,6 @@ fn make_v4_params_in_spec() -> crate::RegisterV4PoolParams {
             hooks: Address::ZERO,
         },
         state_view: Address::ZERO,
-        hook_flags: 0,
         protocol_fee: 0,
         sqrt_price_x96: U256::from(1u128) << 96,
         liquidity: 1_000_000,
@@ -853,7 +856,6 @@ fn admission_refusal_records_a_consultable_gate_verdict() {
             tick_spacing: 10,
             hooks: Address::ZERO,
         },
-        hook_flags: 0,
         sqrt_price_x96: U256::from(1u128) << 96,
         liquidity: 1_000_000,
         tick: 0,
@@ -1520,7 +1522,6 @@ fn unregister_v4_pool_by_tuple_key_discards_buffered_modify_liquidity() {
                 hooks: Address::ZERO,
             },
             state_view: Address::ZERO,
-            hook_flags: 0,
             protocol_fee: 0,
             sqrt_price_x96: U256::from(1u128) << 96,
             liquidity: 1_000_000,
@@ -1556,7 +1557,6 @@ fn unregister_v4_pool_by_tuple_key_discards_buffered_modify_liquidity() {
                 hooks: Address::ZERO,
             },
             state_view: Address::ZERO,
-            hook_flags: 0,
             protocol_fee: 0,
             sqrt_price_x96: U256::from(1u128) << 96,
             liquidity: 1_000_000,

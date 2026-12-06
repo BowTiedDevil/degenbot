@@ -888,7 +888,6 @@ impl PoolIngress {
                 tick_spacing: identity.tick_spacing,
                 state_view: identity.state_view.unwrap_or(Address::ZERO),
                 hooks: identity.hooks,
-                hook_flags: derive_hook_flags(identity.hooks),
                 protocol_fee: 0,
                 sqrt_price_x96: state.sqrt_price_x96,
                 liquidity: state.liquidity,

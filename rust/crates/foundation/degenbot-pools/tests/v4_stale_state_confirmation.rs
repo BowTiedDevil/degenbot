@@ -97,7 +97,6 @@ fn onchain_v4_state_at_block_25635461(protocol_fee: u32) -> V4PoolState {
             hooks: alloy::primitives::Address::ZERO,
         },
         state_view: Address::ZERO,
-        hook_flags: 0,
         protocol_fee,
         sqrt_price_x96,
         liquidity,

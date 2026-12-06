@@ -4109,10 +4109,13 @@ class PoolConstructionRequest:
         factory: str | None = None,
         block: SupportsIndex | None = None,
         db: bool = True,
+        variant: str | None = None,
     ) -> PoolConstructionRequest:
         """
         A Uniswap-style V2 constant-product pool (`factory` = the resolved
-        identity's factory, consumed instead of re-read).
+        identity's factory, consumed instead of re-read; `variant` = the
+        identity's RAW spelling, carried so the seam names the identity it built
+        instead of a null the driver could not fill).
         """
     @property
     def variant(self, /) -> str | None:
@@ -5128,7 +5131,7 @@ def pool_variant_spellings() -> list[str]:
 
     One owner: `KNOWN_POOL_VARIANTS`. The driver's `PoolVariant` and its
     `classify_pool_variant` conversion point derive from this export instead of
-    re-declaring the eight spellings beside it.
+    re-declaring the nine spellings beside it.
     """
 
 def prepare_traversal_plan(
