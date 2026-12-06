@@ -2093,37 +2093,94 @@ fn raw_self_fund_payload_without_a_declared_requirement_fails() {
     );
 }
 
-/// A raw payload cannot read a Plan, so the SelfFund posture refuses a
-/// Plan-derived requirement source instead of guessing an amount from the bytes
-/// or the hop list.
+/// The undeclared-SelfFund RAW-payload arm, pinned by the exact message it
+/// raises.
+///
+/// A raw payload carries no Plan, so the Plan-derived `SelfFund` posture has
+/// nothing to read a requirement from: the drive refuses AT SETUP — before the
+/// plan is composed, the payload resolved, or any approval applied — rather than
+/// guessing an amount from the bytes or the hop list. This pin states the arm's
+/// message verbatim, its inputs, and the two neighbours it must not swallow: the
+/// same hops and the same bytes are a DRIVE under the declared self-fund posture
+/// and under the zero-balance posture, so the refusal is the missing
+/// declaration and nothing else.
 #[test]
-fn raw_payload_self_fund_requires_declared_requirements() {
+fn a_raw_payload_under_a_plan_derived_self_fund_posture_refuses_by_name() {
+    const OPTIMAL_INPUT: u128 = 100_000;
+    const GAS: u64 = 8_000_000;
+    const REFUSAL: &str = "a raw payload's SelfFund requirements must be declared \
+                           (FixtureCapital::self_fund_declared): its bytes carry no Plan \
+                           to read an amount from";
+
     let mut h = Harness::new().unwrap();
-    let hops = build_family(&mut h, &[Prot::V2, Prot::V2]);
-    let (path, outputs, consumed) = h.path_and_amounts(&hops, 100_000);
+    let hops = build_family(&mut h, &[Prot::V2, Prot::V3]);
+    let (path, outputs, consumed) = h.path_and_amounts(&hops, OPTIMAL_INPUT);
     let payload = h
         .encode_path_with_consumed(
             &path,
-            100_000,
+            OPTIMAL_INPUT,
             &outputs,
             &consumed,
             EncodeOptions::default(),
         )
         .unwrap_or_else(|e| panic!("raw encode: {e}"));
+    let weth_before = h.balance_of(h.weth, h.executor).unwrap();
+
     let refusal = h
         .run_raw_payload_capital(
             &hops,
             &payload,
-            100_000,
-            8_000_000,
+            OPTIMAL_INPUT,
+            GAS,
             U256::from(1u8),
             &FixtureCapital::self_fund(),
         )
-        .expect_err("a raw payload cannot declare a Plan");
-    assert!(matches!(refusal, ChainError::Setup(_)), "{refusal:?}");
+        .expect_err("a raw payload cannot read a Plan");
+
+    let ChainError::Setup(why) = &refusal else {
+        panic!("an undeclared raw SelfFund is a setup refusal, got {refusal:?}")
+    };
+    assert_eq!(why, REFUSAL, "the arm names the fix the caller must make");
+    assert_eq!(
+        refusal.to_string(),
+        format!("fixture setup: {REFUSAL}"),
+        "the setup class prefix is part of the arm's display"
+    );
+    assert_eq!(
+        h.balance_of(h.weth, h.executor).unwrap(),
+        weth_before,
+        "the refusal lands before any state change: the executor holding is untouched"
+    );
+
+    let zero = h
+        .run_raw_payload_capital(
+            &hops,
+            &payload,
+            OPTIMAL_INPUT,
+            GAS,
+            U256::from(1u8),
+            &FixtureCapital::zero_balance(),
+        )
+        .unwrap_or_else(|e| panic!("a zero-balance raw drive reads no requirement source: {e}"));
+    assert_zero_capital(&zero, "zero-balance raw drive");
+
+    let declared = h
+        .run_raw_payload_capital(
+            &hops,
+            &payload,
+            OPTIMAL_INPUT,
+            GAS,
+            U256::from(1u8),
+            &FixtureCapital::self_fund_declared([CapitalRequirement {
+                currency: h.weth,
+                amount: OPTIMAL_INPUT,
+            }]),
+        )
+        .unwrap_or_else(|e| panic!("a declared raw self-fund is a drive: {e}"));
     assert!(
-        refusal.to_string().contains("must be declared"),
-        "the refusal names the fix: {refusal}"
+        declared.outcome.executed(2),
+        "the declared entry funds the same bytes: {:?}",
+        declared.outcome
     );
 }
 
