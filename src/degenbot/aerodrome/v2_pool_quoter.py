@@ -7,6 +7,18 @@ read and both stable reads — is a Solidly leaf driven from the reserves,
 decimals, and fee this companion already holds. The exact-output read has no
 door arm at all: the family's design answers exact-input over the door, so
 exact-output resolves its reserves and stays on the leaf.
+
+:class:`ResolvedSwapContext` is the ONE leaf-context record of its shape, and
+that shape is why it exists: a reserve-pair leaf is handed ``(amount, direction
+index, reserves_0, reserves_1, decimals_0, decimals_1, fee)`` and both
+directions of one read derive from a single direction index, so the record
+carries views (:attr:`~ResolvedSwapContext.reserves_in` /
+:attr:`~ResolvedSwapContext.reserves_out`) its readers use. Camelot's
+``k_camelot`` leaf takes the identical payload from identical inputs, so the
+shape belongs to two families. A shared record is admissible only under that
+test — it must derive a fact its readers use — which is why the index-routing
+families (Balancer's pair leaves, Curve's balance-vector arm) have none: their
+payload is the Rust function's own positional contract.
 """
 
 from __future__ import annotations

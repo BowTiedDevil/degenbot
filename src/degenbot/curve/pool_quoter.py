@@ -7,6 +7,13 @@ travels with the quoter rather than being generalized. What the quoter does not
 add is swap math: the Rust ``curve().get_dy`` / ``get_dy_underlying`` leaves own
 it, and the ``ValueError`` they raise for a refused read is this family's one
 verdict (``EVMRevertError``).
+
+There is no leaf-context record here either: the arm's payload is the index
+pair, the amount, the resolved block, and the balance vector of an override
+read — the Rust entrypoint's own positional contract — plus the routing this
+module owns and no other family shares. The criterion that admits a shared
+record at all is stated once, with the one record that meets it, in
+:mod:`degenbot.aerodrome.v2_pool_quoter`.
 """
 
 from __future__ import annotations

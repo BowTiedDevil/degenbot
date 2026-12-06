@@ -12,6 +12,13 @@ exception. The stable species adds one fact of its own: a ComposableStablePool
 whose rates are construction-static may be quoting stale rates, so its verdict
 is not exact. :func:`answer` is the companions' boundary render, where such a
 verdict becomes ``StaleRateResult``.
+
+There is no leaf-context record here: the payload a pair leaf receives is
+``index_in / index_out / amount / override_balances / override_scaling_factors``
+— the Rust function's own positional contract, over an N-token balance vector —
+and it derives no view a reader could share. The criterion that admits a shared
+record at all is stated once, with the one record that meets it, in
+:mod:`degenbot.aerodrome.v2_pool_quoter`.
 """
 
 from __future__ import annotations
