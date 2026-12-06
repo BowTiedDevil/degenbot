@@ -540,6 +540,11 @@ class Bot(AccountQueryMixin):
                 # The resolved identity's factory rides the request: the
                 # route and the build consume it, never a second factory read.
                 factory=identity.factory,
+                # The descriptor's RAW override rides too: an identity this
+                # process cannot classify is named at the construction boundary
+                # (a typo refuses there) instead of taking a family's generic arm
+                # under the classified value, which cannot carry the spelling.
+                spelling=pool_type.variant,
             )
         )
 

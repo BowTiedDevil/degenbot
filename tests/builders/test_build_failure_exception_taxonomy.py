@@ -35,12 +35,17 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from types import SimpleNamespace
+
 import pytest
 
+import degenbot.bot._bot as bot_module
 import degenbot.exceptions
 from degenbot.bot import Bot
+from degenbot.types.pool_type import PoolFamily, PoolTypeDescriptor
 from degenbot.crypto import function_selector
 from degenbot.exceptions import (
+    DegenbotValueError,
     PoolBuildDecodeError,
     PoolBuildRpcError,
     PoolRegistrationError,
@@ -199,6 +204,42 @@ def test_transport_fault_raises_pool_build_rpc_error(tmp_path: pathlib.Path) -> 
     assert "getSwapFeePercentage" not in exc.detail  # the selector is what surfaces
     assert str(exc) == exc.detail  # the reason is the whole final message
     assert not isinstance(exc, PoolBuildDecodeError)
+
+
+def test_a_typo_variant_kind_refuses_at_the_construction_boundary(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pre-existing typo DB kind names itself instead of building a generic V2.
+
+    The classified variant collapses every unknown spelling into ONE value, so
+    the descriptor's raw override is the only fact that can name what reached
+    the boundary. The resolver and the descriptor are doubles here: what is
+    under test is the boundary's refusal, not the identity ladder it feeds.
+    """
+    descriptor = PoolTypeDescriptor(
+        family=PoolFamily.CONSTANT_PRODUCT,
+        variant="aerodrom",
+        kind="aerodrom_v2",
+        factory=None,
+    )
+    bot = _bot(tmp_path, _blocks())
+    monkeypatch.setattr(bot_module, "descriptor_for_identity", lambda _identity: descriptor)
+    monkeypatch.setattr(
+        bot,
+        "_io",
+        SimpleNamespace(
+            resolve_pool_identity=lambda **_kwargs: SimpleNamespace(factory=None),
+            get_block_number=lambda: BLOCK,
+        ),
+    )
+
+    with pytest.raises(DegenbotValueError) as exc_info:
+        bot.build_pool(POOL, state_block=BLOCK)
+
+    message = exc_info.value.message or ""
+    assert repr("aerodrom") in message
+    assert repr("aerodrome") in message
+    assert "near-miss" in message
 
 
 def test_decode_fault_raises_pool_build_decode_error(tmp_path: pathlib.Path) -> None:
