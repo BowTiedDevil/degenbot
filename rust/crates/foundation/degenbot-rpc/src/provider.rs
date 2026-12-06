@@ -1487,29 +1487,96 @@ const METHOD_ABSENCE_PHRASES: [&[&str]; 8] = [
 /// Absence words that can precede "method" ("unknown method").
 const METHOD_ABSENCE_WORDS: [&str; 4] = ["unknown", "unsupported", "unavailable", "missing"];
 
+/// EIP-1474's REQUEST dispositions: `-32700` parse error, `-32600` invalid
+/// request, `-32602` invalid params, `-32603` internal error.
+///
+/// A node answering one of these has assigned the refusal to the REQUEST, so
+/// its message is never read as a claim about the method: an `invalid params`
+/// refusal that names `debug_getRawBlockAccessList` as missing says THIS call
+/// was malformed, not that the endpoint lacks the method. Adding a code is one
+/// line here — not a match-arm edit.
+const REQUEST_DISPOSITION_CODES: [i64; 4] = [-32_700, -32_600, -32_602, -32_603];
+
+/// What a refusal says about the METHOD — the one question the BAL negotiation
+/// asks of every failed raw acquisition.
+///
+/// The arms are ordered by the trust the protocol earns the evidence. A JSON-RPC
+/// code EIP-1474 assigns is the node's whole disposition, so it decides alone;
+/// only a code EIP-1474 leaves to the implementation reaches
+/// [`free_form_names_a_missing_method`], the NAMED FALLBACK for nodes that
+/// answer an unknown method in prose with a generic or non-standard code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MethodAbsence {
+    /// The node's own code says it does not serve the method: `-32601`
+    /// (EIP-1474) or `-32004` where the endpoint answers it as a plain
+    /// JSON-RPC error. The code wins whatever its message is about.
+    Code,
+    /// A code carrying no disposition of its own, read by the text fallback.
+    FreeFormText,
+    /// The refusal is about this request or this answer, never about serving
+    /// the method.
+    PerRequest,
+}
+
 /// Whether this refusal says the node does not serve the method, as opposed to
 /// failing to serve ONE answer.
 ///
-/// The two EIP-1474 codes above mean exactly that. Some nodes tunnel the same
-/// fact through a generic server-error code, so a message that names the method
-/// itself as absent counts too — and only that: the absence phrase has to
-/// continue the word "method" (a method's own qualified name or a copula may
-/// sit in between), so "invalid method parameter: block not found" and
-/// "method handler failed: unknown block" stay per-answer failures. Widening it
-/// to those would turn every pruning/reorg outage into a second BAL request.
+/// The verdict is [`MethodAbsence`]'s, and this predicate only collapses it:
+/// the two method-absence codes mean exactly that, the four request
+/// dispositions mean exactly that is not the question being answered, and a
+/// code with no protocol disposition of its own is read by the fallback — which
+/// demands that the absence phrase continue the word "method" (a method's own
+/// qualified name or a copula may sit in between), so "invalid method
+/// parameter: block not found" and "method handler failed: unknown block" stay
+/// per-answer failures. Widening it to those would turn every pruning/reorg
+/// outage into a second BAL request.
 fn is_unsupported_method(error: &ProviderError) -> bool {
-    let ProviderError::RpcError { code, message } = error else {
-        return false;
-    };
-    if *code == METHOD_NOT_FOUND || *code == METHOD_NOT_SUPPORTED {
-        return true;
+    match classify_method_absence(error) {
+        MethodAbsence::Code | MethodAbsence::FreeFormText => true,
+        MethodAbsence::PerRequest => false,
     }
-    names_a_missing_method(message)
 }
 
-/// Whether `message` names the method as absent, never the block, slot or state
-/// it was asked about.
-fn names_a_missing_method(message: &str) -> bool {
+/// Classify a refusal: the JSON-RPC code first, the free-form text only where
+/// the code says nothing.
+///
+/// [# The code is the node's disposition]
+///
+/// `-32601` and `-32004` answer this question outright, so their message is
+/// never consulted — a `-32601` whose text is about a missing block is still a
+/// missing method. EIP-1474's request dispositions are equally final in the
+/// other direction: `-32602`, `-32603`, `-32600` and `-32700` assign the
+/// refusal to the request, so a message that happens to name a missing method
+/// is that request's own failure.
+///
+/// [# The fallback is only for codes with no disposition]
+///
+/// Every other code — the reserved `-32000`..`-32099` server-error band, a
+/// provider's own non-standard code — leaves the protocol's vocabulary
+/// silent, so the node's message is the only evidence there is.
+fn classify_method_absence(error: &ProviderError) -> MethodAbsence {
+    let ProviderError::RpcError { code, message } = error else {
+        return MethodAbsence::PerRequest;
+    };
+    match *code {
+        METHOD_NOT_FOUND | METHOD_NOT_SUPPORTED => MethodAbsence::Code,
+        code if REQUEST_DISPOSITION_CODES.contains(&code) => MethodAbsence::PerRequest,
+        _ => {
+            if free_form_names_a_missing_method(message) {
+                MethodAbsence::FreeFormText
+            } else {
+                MethodAbsence::PerRequest
+            }
+        }
+    }
+}
+
+/// THE NAMED FALLBACK: whether `message` names the method as absent, never the
+/// block, slot or state it was asked about.
+///
+/// Reached only from [`classify_method_absence`]'s code-with-no-disposition
+/// arm: a node that answers a code has already been read by that code.
+fn free_form_names_a_missing_method(message: &str) -> bool {
     let lowered = message.to_ascii_lowercase();
     let tokens: Vec<&str> = lowered
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -2878,11 +2945,14 @@ impl AlloyProvider {
     /// `debug_getRawBlockAccessList` is the cheaper representation — RLP bytes,
     /// no JSON tree — so it is tried first and its success issues NO
     /// `eth_getBlockAccessList` request. The JSON representation is tried only
-    /// when the raw request is classified as the node not serving the method
-    /// ([`is_unsupported_method`]): a `-32601` method-not-found refusal, a
+    /// when the raw refusal is classified as the node not serving the method
+    /// ([`is_unsupported_method`], whose verdict comes from
+    /// [`classify_method_absence`]): a `-32601` method-not-found code, a
     /// `-32004` method-not-supported code when the endpoint answers it as a plain
-    /// JSON-RPC error, or a refusal whose message names the method itself as
-    /// absent (never one about the block, slot, or state).
+    /// JSON-RPC error, or — only on a code EIP-1474 leaves to the
+    /// implementation, never on a `-32602`/`-32603`/`-32600`/`-32700`
+    /// request disposition — a message that names the method itself as absent
+    /// (never one about the block, slot, or state).
     ///
     /// That classification is STICKY on the provider: once an endpoint is known
     /// not to serve the raw method, every later acquisition on this provider —
@@ -5487,6 +5557,10 @@ mod block_access_list_tests {
         /// The same fact tunneled through the generic server-error code, which
         /// some nodes answer an unknown method with.
         UnsupportedTunneled,
+        /// A message naming a missing method under an EIP-1474 code that
+        /// assigns the refusal to the REQUEST: the code is the node's whole
+        /// disposition, so the method is served and this answer is the failure.
+        MethodNotFoundUnderInvalidParams,
         /// A generic server error about the BLOCK, never about the method.
         MissingBlock,
         /// A real per-block failure that names a method PARAMETER and a block
@@ -5602,6 +5676,16 @@ mod block_access_list_tests {
                     message: Cow::Owned(format!("method {} not found", req.method())),
                     data: None,
                 }),
+                Served::MethodNotFoundUnderInvalidParams => {
+                    ResponsePayload::Failure(ErrorPayload {
+                        code: -32_602,
+                        message: Cow::Owned(format!(
+                            "invalid params: method {} not found",
+                            req.method()
+                        )),
+                        data: None,
+                    })
+                }
                 Served::MissingBlock => ResponsePayload::Failure(ErrorPayload {
                     code: -32_000,
                     message: Cow::Borrowed("block not found"),
@@ -5900,6 +5984,124 @@ mod block_access_list_tests {
         }
     }
 
+    /// THE CODE IS THE NODE'S DISPOSITION: a `-32601`/`-32004` refusal says the
+    /// method is absent whatever its own message is about, because the code has
+    /// already answered the question the classifier asks.
+    #[test]
+    fn a_method_absence_code_wins_over_a_message_about_something_else() {
+        let refusal = |code: i64, message: &str| ProviderError::RpcError {
+            code,
+            message: message.to_string(),
+        };
+        for unsupported in [
+            refusal(-32_601, "block not found"),
+            refusal(-32_601, "invalid method parameter: block not found"),
+            refusal(-32_601, ""),
+            refusal(-32_004, "the requested block is unavailable"),
+        ] {
+            assert!(is_unsupported_method(&unsupported), "{unsupported:?}");
+        }
+    }
+
+    /// THE CODE WINS THE OTHER WAY TOO: EIP-1474 assigns `-32700`, `-32600`,
+    /// `-32602` and `-32603` to the REQUEST, so a message that happens to name a
+    /// missing method is that request's own failure — never evidence that the
+    /// node does not serve the method.
+    #[test]
+    fn a_request_disposition_code_wins_over_a_message_naming_a_missing_method() {
+        let refusal = |code: i64, message: &str| ProviderError::RpcError {
+            code,
+            message: message.to_string(),
+        };
+        for closed in [
+            refusal(
+                -32_602,
+                "invalid params: method debug_getRawBlockAccessList not found",
+            ),
+            refusal(
+                -32_603,
+                "internal error: method eth_getBlockAccessList does not exist",
+            ),
+            refusal(-32_600, "invalid request: unknown method"),
+            refusal(-32_700, "parse error: method not found"),
+        ] {
+            assert!(!is_unsupported_method(&closed), "{closed:?}");
+        }
+    }
+
+    /// The typed verdict per evidence: an EIP-1474 method code names its own arm,
+    /// a code with no disposition plus a message that names the method reaches
+    /// the fallback's arm, and every other refusal is per-request.
+    #[test]
+    fn the_classifier_names_the_evidence_behind_its_verdict() {
+        let refusal = |code: i64, message: &str| ProviderError::RpcError {
+            code,
+            message: message.to_string(),
+        };
+        assert_eq!(
+            classify_method_absence(&refusal(-32_601, "block not found")),
+            MethodAbsence::Code
+        );
+        assert_eq!(
+            classify_method_absence(&refusal(-32_004, "")),
+            MethodAbsence::Code
+        );
+        assert_eq!(
+            classify_method_absence(&refusal(-32_000, "method not found")),
+            MethodAbsence::FreeFormText
+        );
+        assert_eq!(
+            classify_method_absence(&refusal(-3, "unknown method")),
+            MethodAbsence::FreeFormText
+        );
+        assert_eq!(
+            classify_method_absence(&refusal(-32_602, "method not found")),
+            MethodAbsence::PerRequest
+        );
+        assert_eq!(
+            classify_method_absence(&refusal(-32_000, "block not found")),
+            MethodAbsence::PerRequest
+        );
+        assert_eq!(
+            classify_method_absence(&ProviderError::RateLimited {
+                message: "rate limit exceeded".to_string(),
+            }),
+            MethodAbsence::PerRequest
+        );
+    }
+
+    /// THE NAMED FALLBACK over its own population: the free-form shapes no code
+    /// distinguishes, and the per-answer shapes it must refuse to read that way.
+    #[test]
+    fn the_free_form_fallback_reads_only_a_message_that_names_the_method() {
+        for names_it in [
+            "method not found",
+            "Method not found.",
+            "method debug_getRawBlockAccessList not found",
+            "method eth_getBlockAccessList is not supported",
+            "the method debug_getRawBlockAccessList does not exist",
+            "unknown method: debug_getRawBlockAccessList",
+            "Unsupported method eth_getBlockAccessList",
+            "method unavailable",
+        ] {
+            assert!(free_form_names_a_missing_method(names_it), "{names_it}");
+        }
+        for per_answer in [
+            "block not found",
+            "invalid method parameter: block not found",
+            "method handler failed: unknown block",
+            "unknown method parameter: block not found",
+            "Method parameter: block not found.",
+            "missing trie node",
+            "method eth_getBlockAccessList returned no accounts",
+        ] {
+            assert!(
+                !free_form_names_a_missing_method(per_answer),
+                "{per_answer}"
+            );
+        }
+    }
+
     /// A real per-block refusal that mentions a method PARAMETER is the answer's
     /// own failure: NO eth request follows it, and it never becomes the sticky
     /// eth-only mode — the next acquisition still asks the raw method first.
@@ -5930,6 +6132,26 @@ mod block_access_list_tests {
             match provider.get_block_access_list(block_hash()).await {
                 Err(ProviderError::RpcError { code, .. }) => assert_eq!(code, -32_000),
                 other => panic!("the per-block refusal classifies as RpcError, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            stub.methods(),
+            vec![RAW.to_string(), RAW.to_string()],
+            "each acquisition fails on its own raw answer, never on a missing method"
+        );
+    }
+
+    /// A missing method NAMED in a `-32602` message is still the answer's own
+    /// failure: the code says the request was malformed, so no eth request
+    /// follows and the provider never turns sticky eth-only.
+    #[tokio::test]
+    async fn a_missing_method_named_under_an_invalid_params_code_is_not_a_fallback() {
+        let stub = BalStub::both().with_raw(Served::MethodNotFoundUnderInvalidParams);
+        let provider = stub.provider();
+        for _ in 0..2 {
+            match provider.get_block_access_list(block_hash()).await {
+                Err(ProviderError::RpcError { code, .. }) => assert_eq!(code, -32_602),
+                other => panic!("the request refusal classifies as RpcError, got {other:?}"),
             }
         }
         assert_eq!(
