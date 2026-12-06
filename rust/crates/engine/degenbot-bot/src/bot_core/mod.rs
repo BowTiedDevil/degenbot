@@ -117,7 +117,7 @@ pub use session_boot::{
 };
 
 pub use stage_handlers::{
-    AffectedPaths, CandidateId, Finalize, FinalizeOutcome, Gate, GateOutcome, Publish,
+    AffectedPaths, CandidateId, Finalize, FinalizeOutcome, GateOutcome, GateWork, Publish,
     PublishOutcome, QuiesceOutcome, QuiesceVerdict, Resolve, Rewind, RewindOutcome, Simulate,
     SimulateOutcome, Solve, SolveOutcome, Stage, StageError, StageHandlers,
 };

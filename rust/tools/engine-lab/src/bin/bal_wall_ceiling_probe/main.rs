@@ -162,7 +162,8 @@ use recorded_corpus::{
 };
 use session_drive::{drive_lanes, LanePlan, LaneTrace, LegFacts, ReadLane};
 use wall_ledger::{
-    completion_stats, reconcile, CompletionStats, Digests, Node, WallBucket, WallLedger, WallReport,
+    completion_stats, reconcile, CompletionStats, Digests, LatencyModel, WallBucket, WallLedger,
+    WallReport,
 };
 
 // ── Configuration ─────────────────────────────────────────────────────────
@@ -636,7 +637,7 @@ async fn drive_cold(
     mode: &ModeChain<'_>,
     fanouts: &[(u64, Vec<Recorded>)],
     provider: &AlloyProvider,
-    node: Node,
+    node: LatencyModel,
     map: &SegmentMap,
     segments: usize,
 ) -> Result<LegSummary, String> {
@@ -685,7 +686,7 @@ async fn drive_seed(
     mode: &ModeChain<'_>,
     fanouts: &[(u64, Vec<Recorded>)],
     provider: &AlloyProvider,
-    node: Node,
+    node: LatencyModel,
     map: &SegmentMap,
     segments: usize,
 ) -> Result<LegSummary, String> {
@@ -743,7 +744,7 @@ async fn drive_seed(
 /// leg's buckets and fold its write counters.
 fn fold_advance(
     ledger: &WallLedger,
-    node: Node,
+    node: LatencyModel,
     summary: &mut LegSummary,
     report: &CarryReport,
     advance_wall: Duration,
@@ -789,7 +790,7 @@ async fn drive_carry(
     mode: &ModeChain<'_>,
     fanouts: &[(u64, Vec<Recorded>)],
     provider: &AlloyProvider,
-    node: Node,
+    node: LatencyModel,
     map: &SegmentMap,
     segments: usize,
 ) -> Result<LegSummary, String> {
@@ -895,7 +896,7 @@ async fn run_point(
     segments: usize,
     observed: &mut Vec<(String, Digests)>,
 ) -> Result<PointRun, String> {
-    let node = Node::new(storage, account).with_plant(plant_storage);
+    let node = LatencyModel::new(storage, account).with_plant(plant_storage);
     let cold = drive_cold(config, mode, fanouts, provider, node, map, segments).await?;
     let seed = if config.legs.contains(&LegKind::Seed) {
         Some(drive_seed(config, mode, fanouts, provider, node, map, segments).await?)

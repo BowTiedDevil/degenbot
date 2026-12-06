@@ -38,15 +38,15 @@ pub(super) fn record_divergence_feedback(
     let mut pd = pool_divergence
         .lock()
         .expect("pool_divergence mutex poisoned");
-    for f in failures {
-        if !is_solver_calc_failure(f) {
+    for failure in failures {
+        if !is_solver_calc_failure(failure) {
             continue;
         }
         // A path dropped by a PRE-sim filter never reaches sim, so it has no
         // failure row here; the lookup hits for every SolverCalc-classified
         // failure (it was simulated).
-        if let Some(path_info) = path_info_by_id.get(&f.candidate_id.path_id()) {
-            for key in diverging_pool_keys(f, &path_info.hops) {
+        if let Some(path_info) = path_info_by_id.get(&failure.candidate_id.path_id()) {
+            for key in diverging_pool_keys(failure, &path_info.hops) {
                 pd.record_divergence(key, current_block);
             }
         }
@@ -66,11 +66,11 @@ pub(super) fn record_fot_suspicions(
     fot_registry: &Arc<Mutex<FeeOnTransferRegistry>>,
     current_block: u64,
 ) {
-    let mut fr = fot_registry.lock().expect("fot_registry mutex poisoned");
-    for f in failures {
-        if let Some(path_info) = path_info_by_id.get(&f.candidate_id.path_id()) {
-            if let Some((token, pool_key)) = fot_suspected_token(f, &path_info.hops) {
-                fr.record_suspicion(token, pool_key, current_block);
+    let mut registry = fot_registry.lock().expect("fot_registry mutex poisoned");
+    for failure in failures {
+        if let Some(path_info) = path_info_by_id.get(&failure.candidate_id.path_id()) {
+            if let Some((token, pool_key)) = fot_suspected_token(failure, &path_info.hops) {
+                registry.record_suspicion(token, pool_key, current_block);
             }
         }
     }
@@ -85,12 +85,12 @@ pub(super) fn record_suppression_outcomes(
     succeeded: &HashSet<CandidateId>,
     path_suppression: &Arc<Mutex<PathSuppression>>,
 ) {
-    let mut s = path_suppression.lock().expect("suppression mutex poisoned");
-    for &cid in candidate_ids {
-        if succeeded.contains(&cid) {
-            s.record_success(cid);
+    let mut suppression = path_suppression.lock().expect("suppression mutex poisoned");
+    for &candidate_id in candidate_ids {
+        if succeeded.contains(&candidate_id) {
+            suppression.record_success(candidate_id);
         } else {
-            s.record_failure(cid);
+            suppression.record_failure(candidate_id);
         }
     }
 }
@@ -117,13 +117,13 @@ pub(super) fn record_fot_successes(
     if succeeded.is_empty() {
         return;
     }
-    let mut fr = fot_registry.lock().expect("fot_registry mutex poisoned");
-    for &cid in candidate_ids {
-        if succeeded.contains(&cid) {
-            if let Some(path_info) = path_info_by_id.get(&cid.path_id()) {
+    let mut registry = fot_registry.lock().expect("fot_registry mutex poisoned");
+    for &candidate_id in candidate_ids {
+        if succeeded.contains(&candidate_id) {
+            if let Some(path_info) = path_info_by_id.get(&candidate_id.path_id()) {
                 for hop in &path_info.hops {
-                    fr.record_success(hop_input_token(hop), current_block);
-                    fr.record_success(hop_output_token(hop), current_block);
+                    registry.record_success(hop_input_token(hop), current_block);
+                    registry.record_success(hop_output_token(hop), current_block);
                 }
             }
         }

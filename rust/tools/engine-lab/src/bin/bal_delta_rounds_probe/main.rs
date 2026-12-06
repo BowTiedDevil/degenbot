@@ -81,7 +81,8 @@ use recorded_corpus::{
 };
 use session_drive::{drive_lanes, LanePlan, LaneTrace, LegFacts, ReadEvent, ReadLane};
 use wall_ledger::{
-    completion_stats, reconcile, CompletionStats, Digests, Node, WallBucket, WallLedger, WallReport,
+    completion_stats, reconcile, CompletionStats, Digests, LatencyModel, WallBucket, WallLedger,
+    WallReport,
 };
 
 /// The committed corpora: the recorded scheduler traces and the real
@@ -310,7 +311,12 @@ struct LegRecord {
 }
 
 /// Time one full-clone advance into the leg's buckets.
-fn charge_advance_full(ledger: &WallLedger, node: Node, report: &CarryReport, wall: Duration) {
+fn charge_advance_full(
+    ledger: &WallLedger,
+    node: LatencyModel,
+    report: &CarryReport,
+    wall: Duration,
+) {
     ledger.record_fixed(WallBucket::BalFetchDecode, node.bal());
     ledger.record_fixed(WallBucket::BalFetchDecode, report.bal_latency);
     ledger.record_fixed(WallBucket::SnapshotCloneUpdate, report.clone_time);
@@ -322,7 +328,12 @@ fn charge_advance_full(ledger: &WallLedger, node: Node, report: &CarryReport, wa
 
 /// Time one delta advance into the leg's buckets: the list fetch/decode, the
 /// link, and the compaction fold a threshold advance pays.
-fn charge_advance_delta(ledger: &WallLedger, node: Node, report: &DeltaReport, wall: Duration) {
+fn charge_advance_delta(
+    ledger: &WallLedger,
+    node: LatencyModel,
+    report: &DeltaReport,
+    wall: Duration,
+) {
     let compaction = report
         .compaction
         .map_or(Duration::ZERO, |fold| fold.elapsed);
@@ -353,7 +364,7 @@ async fn advance_full(
     number: u64,
     relevance: &[Address],
     ledger: &WallLedger,
-    node: Node,
+    node: LatencyModel,
 ) -> Result<(Arc<ReadHub>, u64), String> {
     let (anchor, parent) = anchors(real, number)?;
     let started = Instant::now();
@@ -369,7 +380,7 @@ async fn advance_delta(
     number: u64,
     relevance: &[Address],
     ledger: &WallLedger,
-    node: Node,
+    node: LatencyModel,
 ) -> Result<
     (
         Arc<degenbot_simulation::sim::evm2::delta_snapshot::DeltaHub>,
@@ -394,7 +405,7 @@ async fn drive_leg(
     fanouts: &[(u64, Vec<Recorded>)],
     real: &RealCoverage,
     provider: &AlloyProvider,
-    node: Node,
+    node: LatencyModel,
     plant: &Arc<AtomicBool>,
 ) -> Result<LegRecord, String> {
     let by_anchor: BTreeMap<u64, &[Recorded]> = fanouts
@@ -808,7 +819,7 @@ async fn run_point(
     storage: Duration,
     account: Duration,
 ) -> Vec<String> {
-    let node = Node::new(storage, account);
+    let node = LatencyModel::new(storage, account);
     let mut record = Vec::new();
     for kind in [LegKind::Full, LegKind::Delta, LegKind::DeltaIdle] {
         record.push(

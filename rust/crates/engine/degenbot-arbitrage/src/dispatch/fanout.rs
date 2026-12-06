@@ -402,7 +402,7 @@ pub(super) fn simulate_fanout(
                     Some(mut handle) => candidates
                         .into_iter()
                         .map(|c| {
-                            let cid = c.candidate_id;
+                            let candidate_id = c.candidate_id;
                             let sim_path = c.to_simulate_path();
                             v2_calc_trace(&mut handle, &sim_path);
                             let mut buckets = FailBuckets::new();
@@ -420,7 +420,7 @@ pub(super) fn simulate_fanout(
                                 Some(fanout_id),
                             )
                             .map_err(|e| format!("{e}"));
-                            (cid, buckets, result)
+                            (candidate_id, buckets, result)
                         })
                         .collect(),
                     None => candidates
@@ -544,7 +544,10 @@ mod tests {
             Some(degenbot_simulation::WarmCodeCacheInner::shared_default()),
             100,
         );
-        let ids: Vec<CandidateId> = rows.iter().map(|(cid, _, _)| *cid).collect();
+        let ids: Vec<CandidateId> = rows
+            .iter()
+            .map(|(candidate_id, _, _)| *candidate_id)
+            .collect();
         assert_eq!(
             ids,
             vec![

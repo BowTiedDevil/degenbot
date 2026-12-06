@@ -39,7 +39,7 @@
 //! member sets, and single-flight joins counted here are the production
 //! adapter's own.
 //!
-//! The latency model ([`wall_ledger::Node`]) is one round trip per dispatched
+//! The latency model ([`wall_ledger::LatencyModel`]) is one round trip per dispatched
 //! packet:
 //!
 //! - a storage batch costs `storage_us`, a multi-account batch costs
@@ -123,7 +123,7 @@ use modeled_chain::{ChainState, StubChain};
 use probe_report::identity_gate;
 use recorded_corpus::{group_by_anchor, load_corpus, CorpusUse, Recorded, DEFAULT_TRACE};
 use session_drive::{drive_lanes, extend_account, LanePlan, LaneTrace, LegFacts};
-use wall_ledger::{Digests, Node, ReadKind, WallLedger};
+use wall_ledger::{Digests, LatencyModel, ReadKind, WallLedger};
 
 // ── Configuration ─────────────────────────────────────────────────────────
 
@@ -267,7 +267,7 @@ impl Totals {
 async fn drive_serial(
     rows: &[Recorded],
     provider: &AlloyProvider,
-    node: Node,
+    node: LatencyModel,
 ) -> Result<LegFacts, String> {
     let block = rows.first().map_or(0, |row| row.block);
     let mut memo: HashMap<(alloy::primitives::Address, U256), U256> = HashMap::new();
@@ -335,7 +335,7 @@ async fn drive_fanout(
     config: &Config,
     block: u64,
     rows: &[Recorded],
-    node: Node,
+    node: LatencyModel,
     provider: &AlloyProvider,
 ) -> Result<Vec<LegFacts>, String> {
     let debug = debug_enabled();
@@ -501,7 +501,7 @@ fn print_totals(totals: &[Totals]) {
 async fn drive_point(
     config: &Config,
     fanouts: &[(u64, Vec<Recorded>)],
-    node: Node,
+    node: LatencyModel,
     provider: &AlloyProvider,
     observed: &mut Vec<(String, Digests)>,
 ) -> Result<[Totals; 5], String> {
@@ -521,7 +521,7 @@ async fn drive_point(
 async fn sensitivity(
     config: &Config,
     anchor: &(u64, Vec<Recorded>),
-    node: Node,
+    node: LatencyModel,
     provider: &AlloyProvider,
     observed: &mut Vec<(String, Digests)>,
 ) -> Result<(), String> {
@@ -600,7 +600,7 @@ fn merge_legs(label: &'static str, facts: Vec<LegFacts>, lanes: usize, slots: us
 async fn multi_fan_out(
     config: &Config,
     anchor: &(u64, Vec<Recorded>),
-    node: Node,
+    node: LatencyModel,
     provider: &AlloyProvider,
     observed: &mut Vec<(String, Digests)>,
 ) -> Result<(), String> {
@@ -713,7 +713,7 @@ async fn drive_points(
         &config.points
     };
     for (storage, account) in points {
-        let node = Node::new(*storage, *account);
+        let node = LatencyModel::new(*storage, *account);
         println!(
             "\nlatency point: storage {}us / account {}us",
             storage.as_micros(),
@@ -799,7 +799,7 @@ async fn run() -> Result<(), String> {
             .iter()
             .max_by_key(|(_, rows)| rows.len())
             .expect("a non-empty trace has at least one anchor");
-        let node = Node::new(config.points[0].0, config.points[0].1);
+        let node = LatencyModel::new(config.points[0].0, config.points[0].1);
         sensitivity(&config, largest, node, &provider, &mut observed).await?;
         multi_fan_out(&config, largest, node, &provider, &mut observed).await?;
     }

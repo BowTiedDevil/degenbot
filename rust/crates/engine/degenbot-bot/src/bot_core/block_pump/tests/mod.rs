@@ -314,7 +314,7 @@ impl StageHandlers for FakeStageEngine {
     }
     fn on_gate(
         &self,
-        _work: &crate::bot_core::Gate,
+        _work: &crate::bot_core::GateWork,
     ) -> Result<crate::bot_core::GateOutcome, crate::bot_core::StageError> {
         Ok(crate::bot_core::GateOutcome::default())
     }

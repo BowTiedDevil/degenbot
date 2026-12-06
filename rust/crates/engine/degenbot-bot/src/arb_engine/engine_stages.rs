@@ -43,7 +43,7 @@ use super::PumpPhase;
 
 use crate::bot_core::stage_handlers::StageHandlers;
 use crate::bot_core::stage_handlers::{
-    AffectedPaths, Finalize, FinalizeOutcome, Gate, GateOutcome, Publish, PublishOutcome,
+    AffectedPaths, Finalize, FinalizeOutcome, GateOutcome, GateWork, Publish, PublishOutcome,
     QuiesceOutcome, Resolve, Simulate, SimulateOutcome, Solve, SolveOutcome, StageError,
 };
 use crate::bot_core::{PumpControl, Rewind, RewindOutcome};
@@ -883,7 +883,7 @@ impl StageHandlers for EngineStages {
     }
     /// Gated row: the deliver/reject verdicts are produced inside the
     /// Solved cycle's gate (ADR-040). No engine action.
-    fn on_gate(&self, _work: &Gate) -> Result<GateOutcome, StageError> {
+    fn on_gate(&self, _work: &GateWork) -> Result<GateOutcome, StageError> {
         Ok(GateOutcome::default())
     }
     /// Published row: the delivery-to-Python edge — flush the debounced

@@ -366,7 +366,7 @@ impl ReadKind {
 /// the point's prices, with the negative probe's planted storage delay folded
 /// into the storage wait it inflates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Node {
+pub struct LatencyModel {
     /// One storage batch's modeled round trip.
     pub storage: Duration,
     /// One multi-account batch's modeled round trip.
@@ -375,7 +375,7 @@ pub struct Node {
     pub plant_storage: Duration,
 }
 
-impl Node {
+impl LatencyModel {
     /// The price point's two prices, unplanted.
     #[must_use]
     pub const fn new(storage: Duration, account: Duration) -> Self {

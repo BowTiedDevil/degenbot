@@ -537,7 +537,7 @@ mod tests {
         }
     }
 
-    fn work(block: u64) -> BatchWork {
+    fn batch_work(block: u64) -> BatchWork {
         BatchWork {
             rows: Vec::new(),
             payloads: Vec::new(),
@@ -564,7 +564,10 @@ mod tests {
     async fn concurrent_probes_correlate_across_reverse_completion_order() {
         let finished = Arc::new(Mutex::new(Vec::new()));
         let executor = executor(vec![(100, 60), (101, 10)], &finished);
-        let (first, second) = tokio::join!(executor.probe(work(100)), executor.probe(work(101)));
+        let (first, second) = tokio::join!(
+            executor.probe(batch_work(100)),
+            executor.probe(batch_work(101))
+        );
         let first = first.expect("the first call has its own outcome");
         let second = second.expect("the second call has its own outcome");
         assert_eq!(
@@ -608,7 +611,7 @@ mod tests {
         // drops the losing future) — the cancellation a caller's timeout
         // performs.
         tokio::select! {
-            outcome = executor.probe(work(100)) => {
+            outcome = executor.probe(batch_work(100)) => {
                 panic!("the wedged stage cannot settle: {outcome:?}")
             }
             () = tokio::time::sleep(Duration::from_millis(5)) => {}
@@ -634,7 +637,10 @@ mod tests {
 
         // The next call owns ITS outcome, never the abandoned one: the aborted
         // call left nothing queued for a successor.
-        let next = executor.probe(work(200)).await.expect("its own outcome");
+        let next = executor
+            .probe(batch_work(200))
+            .await
+            .expect("its own outcome");
         assert_eq!(next.records[0].block, 200);
         assert_eq!(next.records[0].candidate_id.path_id(), 200);
         assert!(next.records[0].submit.is_none());
@@ -662,11 +668,14 @@ mod tests {
         }
         let executor = ProbeExecutor::from_stage(Arc::new(RefusingStage));
         assert_eq!(
-            executor.probe(work(100)).await.expect_err("the refusal"),
+            executor
+                .probe(batch_work(100))
+                .await
+                .expect_err("the refusal"),
             ProbeError::Stage("an unregistered payload deployment".to_string())
         );
         // Per call, so the executor answers the very next probe too.
-        assert!(executor.probe(work(101)).await.is_err());
+        assert!(executor.probe(batch_work(101)).await.is_err());
     }
 
     /// A stage that dies without a result is reported as `Abandoned` instead of
@@ -685,7 +694,7 @@ mod tests {
         // a test failure in the log.
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {}));
-        let outcome = executor.probe(work(100)).await;
+        let outcome = executor.probe(batch_work(100)).await;
         std::panic::set_hook(hook);
         assert_eq!(
             outcome.expect_err("no outcome survives the stage's death"),
@@ -704,7 +713,10 @@ mod tests {
             }
         }
         let executor = ProbeExecutor::from_stage(Arc::new(SilentStage));
-        let outcome = executor.probe(work(100)).await.expect("an empty outcome");
+        let outcome = executor
+            .probe(batch_work(100))
+            .await
+            .expect("an empty outcome");
         assert!(outcome.records.is_empty());
         assert!(outcome.encoded.is_empty());
     }

@@ -43,7 +43,7 @@ use recorded_corpus::{
     universe, Recorded, RowRelevance,
 };
 use wall_ledger::{
-    completion_stats, reconcile, Node, ReadKind, Span, WallBucket, WallLedger, WallReport,
+    completion_stats, reconcile, LatencyModel, ReadKind, Span, WallBucket, WallLedger, WallReport,
 };
 
 /// One synthetic span on the leg's timeline.
@@ -189,7 +189,7 @@ fn the_recorded_execution_span_is_the_candidates_sim_ns() {
 
 #[test]
 fn a_planted_extra_storage_delay_lands_only_in_the_storage_wait_span() {
-    let unplanted = Node::new(Duration::from_micros(200), Duration::from_micros(400));
+    let unplanted = LatencyModel::new(Duration::from_micros(200), Duration::from_micros(400));
     let planted = unplanted.with_plant(Duration::from_micros(500));
     let ledger = WallLedger::new();
     planted.charge_read(ReadKind::Storage, &ledger);
@@ -211,7 +211,7 @@ fn a_planted_extra_storage_delay_lands_only_in_the_storage_wait_span() {
 
 #[test]
 fn a_mixed_round_charges_each_kind_its_own_price_and_reports_the_shared_part_once() {
-    let node = Node::new(Duration::from_micros(200), Duration::from_micros(400));
+    let node = LatencyModel::new(Duration::from_micros(200), Duration::from_micros(400));
     let ledger = WallLedger::new();
     node.charge_round(true, true, &ledger);
     let spans = ledger.spans();

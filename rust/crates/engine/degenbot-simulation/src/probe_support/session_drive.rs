@@ -30,7 +30,7 @@ use crate::sim::ReadAnchor;
 use degenbot_rpc::provider::{AccountRead, AlloyProvider};
 
 use super::recorded_corpus::Recorded;
-use super::wall_ledger::{Digests, Node, WallLedger};
+use super::wall_ledger::{Digests, LatencyModel, WallLedger};
 
 /// The digest material of one account read.
 pub fn extend_account(material: &mut Vec<u8>, read: &AccountRead) {
@@ -239,7 +239,7 @@ pub fn walk_fiber<'h>(
 
 /// Drain one round of a leg-owned lane and charge its modeled round trip.
 /// `false` when nothing was queued.
-async fn settle(lane: ReadLane<'_>, node: Node, ledger: &WallLedger) -> bool {
+async fn settle(lane: ReadLane<'_>, node: LatencyModel, ledger: &WallLedger) -> bool {
     let report = lane.drain_round().await;
     if report.is_empty() {
         return false;
@@ -299,7 +299,7 @@ struct LaneRun<'r, 'p> {
     plan: LanePlan,
     base: usize,
     rows: &'r [Recorded],
-    node: Node,
+    node: LatencyModel,
     provider: &'p AlloyProvider,
     shared: Option<ReadLane<'r>>,
     drain: Option<&'r HubDrain<'r>>,
@@ -479,7 +479,7 @@ pub async fn drive_lanes(
     rows: &[Recorded],
     base: usize,
     provider: &AlloyProvider,
-    node: Node,
+    node: LatencyModel,
     external: Option<ReadLane<'_>>,
     ledger: &WallLedger,
 ) -> Result<LegFacts, String> {

@@ -109,7 +109,8 @@ use relevance_pairs::{
 };
 use session_drive::{drive_lanes, LanePlan, LaneTrace, ReadEvent, ReadLane};
 use wall_ledger::{
-    completion_stats, reconcile, CompletionStats, Digests, Node, WallBucket, WallLedger, WallReport,
+    completion_stats, reconcile, CompletionStats, Digests, LatencyModel, WallBucket, WallLedger,
+    WallReport,
 };
 
 /// The manager-assigned production-relevance corpus.
@@ -408,7 +409,12 @@ fn leg_plan(limits: FanoutLimits, trace: LaneTrace) -> LanePlan {
 }
 
 /// Time one full-clone advance into the leg's buckets.
-fn charge_advance_full(ledger: &WallLedger, node: Node, report: &CarryReport, wall: Duration) {
+fn charge_advance_full(
+    ledger: &WallLedger,
+    node: LatencyModel,
+    report: &CarryReport,
+    wall: Duration,
+) {
     ledger.record_fixed(WallBucket::BalFetchDecode, node.bal());
     ledger.record_fixed(WallBucket::BalFetchDecode, report.bal_latency);
     ledger.record_fixed(WallBucket::SnapshotCloneUpdate, report.clone_time);
@@ -420,7 +426,12 @@ fn charge_advance_full(ledger: &WallLedger, node: Node, report: &CarryReport, wa
 
 /// Time one delta advance into the leg's buckets: the list fetch/decode, the
 /// link, and the compaction fold a threshold advance pays.
-fn charge_advance_delta(ledger: &WallLedger, node: Node, report: &DeltaReport, wall: Duration) {
+fn charge_advance_delta(
+    ledger: &WallLedger,
+    node: LatencyModel,
+    report: &DeltaReport,
+    wall: Duration,
+) {
     let compaction = report
         .compaction
         .map_or(Duration::ZERO, |fold| fold.elapsed);
@@ -452,7 +463,7 @@ async fn advance(
     number: u64,
     relevance: &[Address],
     ledger: &WallLedger,
-    node: Node,
+    node: LatencyModel,
 ) -> Result<(AdvanceHub, AdvanceFacts), String> {
     let (anchor, parent) = anchors(real, number)?;
     let started = Instant::now();
@@ -494,7 +505,7 @@ struct LegContext<'a> {
     corpus: &'a Corpus,
     real: &'a RealCoverage,
     provider: &'a AlloyProvider,
-    node: Node,
+    node: LatencyModel,
     plant: &'a Arc<AtomicBool>,
 }
 
@@ -1269,7 +1280,7 @@ async fn run_point(
         corpus,
         real,
         provider,
-        node: Node::new(storage, account),
+        node: LatencyModel::new(storage, account),
         plant,
     };
     let mut legs = Vec::new();

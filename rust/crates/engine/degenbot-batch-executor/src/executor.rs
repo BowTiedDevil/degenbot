@@ -707,7 +707,7 @@ mod tests {
         degenbot_execution::DeploymentId::new(1)
     }
 
-    fn work(block: u64) -> BatchWork {
+    fn batch_work(block: u64) -> BatchWork {
         BatchWork {
             rows: Vec::new(),
             payloads: Vec::new(),
@@ -829,7 +829,7 @@ mod tests {
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
         let executor = executor_with(ReversedFinishSim { fail_block: None }, Arc::clone(&order));
         for batch in 0_u64..4 {
-            accepted(&executor, work(BASE_BLOCK + batch));
+            accepted(&executor, batch_work(BASE_BLOCK + batch));
         }
         let failure = executor.shutdown().await;
         assert!(failure.is_ok(), "no leaf failed: {failure:?}");
@@ -865,8 +865,8 @@ mod tests {
             },
             Arc::clone(&order),
         );
-        accepted(&executor, work(BASE_BLOCK));
-        accepted(&executor, work(BASE_BLOCK + 1));
+        accepted(&executor, batch_work(BASE_BLOCK));
+        accepted(&executor, batch_work(BASE_BLOCK + 1));
 
         let failure = executor.shutdown().await;
         let failure = failure.expect_err("the failing batch's detail is re-raised");
@@ -887,8 +887,8 @@ mod tests {
             },
             order,
         );
-        accepted(&executor, work(BASE_BLOCK));
-        accepted(&executor, work(BASE_BLOCK + 1));
+        accepted(&executor, batch_work(BASE_BLOCK));
+        accepted(&executor, batch_work(BASE_BLOCK + 1));
         // Batch 0 submits; batch 1's sim failure stops the lane.
         let _ = executor.try_next_outcome().await;
         while executor.submitted() < 1 {
@@ -902,7 +902,7 @@ mod tests {
         // failure stays readable, and the teardown keeps reporting it rather
         // than a fresh success contradicting the terminal state.
         assert_eq!(
-            executor.enqueue(work(BASE_BLOCK + 2)),
+            executor.enqueue(batch_work(BASE_BLOCK + 2)),
             EnqueueOutcome::Declined(degenbot_submission::EnqueueDecline::Failed)
         );
         assert_eq!(
@@ -927,7 +927,7 @@ mod tests {
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
         let executor = executor_with(ReversedFinishSim { fail_block: None }, order);
         for batch in 0_u64..3 {
-            accepted(&executor, work(BASE_BLOCK + batch));
+            accepted(&executor, batch_work(BASE_BLOCK + batch));
         }
         executor.shutdown().await.expect("no failure");
         let mut heartbeats = Vec::new();
@@ -1064,7 +1064,7 @@ mod tests {
             tx,
             rx,
         );
-        accepted(&executor, work(BASE_BLOCK));
+        accepted(&executor, batch_work(BASE_BLOCK));
         executor.shutdown().await.expect("no failure");
 
         // ── The renderer-shaped drain: every stage + path_info ──
@@ -1405,7 +1405,7 @@ mod tests {
         let order = Arc::new(std::sync::Mutex::new(Vec::new()));
         let executor = executor_with(ReversedFinishSim { fail_block: None }, order);
         for batch in 0_u64..2 {
-            accepted(&executor, work(BASE_BLOCK + batch));
+            accepted(&executor, batch_work(BASE_BLOCK + batch));
         }
         executor.shutdown().await.expect("no failure");
 

@@ -33,20 +33,20 @@ fn extract_u256(obj: &Bound<'_, PyAny>) -> PyResult<U256> {
     }
     // Fallback: PyInt → BigInt path via from_str_radix.
     if obj.is_instance_of::<PyInt>() {
-        let s_obj = obj.str()?;
-        let s = s_obj.to_str()?.trim();
-        if let Some(hex) = s.strip_prefix("0x") {
+        let rendered = obj.str()?;
+        let text = rendered.to_str()?.trim();
+        if let Some(hex) = text.strip_prefix("0x") {
             return U256::from_str_radix(hex, 16).map_err(|e| PyValueError::new_err(e.to_string()));
         }
-        return U256::from_str_radix(s, 10).map_err(|e| PyValueError::new_err(e.to_string()));
+        return U256::from_str_radix(text, 10).map_err(|e| PyValueError::new_err(e.to_string()));
     }
     // String: try hex (0x…) then decimal.
-    if let Ok(s) = obj.extract::<String>() {
-        let s = s.trim();
-        if let Some(hex) = s.strip_prefix("0x") {
+    if let Ok(raw) = obj.extract::<String>() {
+        let text = raw.trim();
+        if let Some(hex) = text.strip_prefix("0x") {
             return U256::from_str_radix(hex, 16).map_err(|e| PyValueError::new_err(e.to_string()));
         }
-        return U256::from_str_radix(s, 10).map_err(|e| PyValueError::new_err(e.to_string()));
+        return U256::from_str_radix(text, 10).map_err(|e| PyValueError::new_err(e.to_string()));
     }
     Err(PyTypeError::new_err("expected int/str for U256"))
 }

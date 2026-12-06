@@ -1,8 +1,7 @@
 //! `StageHandlers` — the ONE engine seam of the block-epoch pipeline.
 //!
-//! The stage table in `docs/architecture/block-epoch-pipeline.md` (canonical
-//! copy on branch `pi-fabric/adr-041`, signed off) fixes the per-stage hook
-//! set the runtime drives for every block epoch: streaming-complete
+//! The stage table in `docs/adr/ADR-041-block-epoch-pipeline.md` fixes the
+//! per-stage hook set the runtime drives for every block epoch: streaming-complete
 //! (Quiesced), resolve (Resolved), solve (Solved), simulate (Simulated),
 //! gate (Gated), publish (Published), finalize (Finalized), and rewind
 //! (`Rewind{to_epoch}`). This module encodes that table as a single trait.
@@ -394,8 +393,8 @@ pub struct Simulate {
     pub solved: SolveOutcome,
 }
 
-/// Gate (Gated) work item.
-pub struct Gate {
+/// The Gated row's work item.
+pub struct GateWork {
     /// The epoch being gated.
     pub ctx: BlockContext,
     /// The simulation facts.
@@ -590,7 +589,7 @@ pub trait StageHandlers: Send + Sync {
     /// # Errors
     /// [`StageError::RewindRequested`] on a mid-cycle rewind request;
     /// [`StageError::Failed`] on a hard hook failure.
-    fn on_gate(&self, work: &Gate) -> Result<GateOutcome, StageError>;
+    fn on_gate(&self, work: &GateWork) -> Result<GateOutcome, StageError>;
 
     /// Published row: deliver the winning bundle to execution; exactly one
     /// publish per quiesce cycle (I5). Sinks subscribe at this edge — the
@@ -961,7 +960,7 @@ mod conformance {
 
             self.advance(Stage::Gate, None)?;
             let gated = self.drive(Stage::Gate, epoch, |engine, _| {
-                engine.on_gate(&Gate { ctx, facts })
+                engine.on_gate(&GateWork { ctx, facts })
             })?;
 
             self.advance(Stage::Publish, None)?;
@@ -1309,7 +1308,7 @@ mod conformance {
             Ok(SimulateOutcome { facts: Vec::new() })
         }
 
-        fn on_gate(&self, work: &Gate) -> Result<GateOutcome, StageError> {
+        fn on_gate(&self, work: &GateWork) -> Result<GateOutcome, StageError> {
             if self.take_rewind(Stage::Gate) {
                 return Err(StageError::RewindRequested {
                     to_epoch: work.ctx.epoch().rewind(),
