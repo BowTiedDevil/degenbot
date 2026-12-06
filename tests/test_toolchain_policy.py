@@ -1,10 +1,11 @@
 """The Rust toolchain policy surfaces, cross-checked against their authorities.
 
-ADR-116 has the devcontainer run the distro's Rust at the workspace MSRV floor
-instead of a rustup-managed stream, while `rust-toolchain.toml` keeps pinning
-the reference channel that CI and release install. Each half is proven here
-against the declaration it must track: `rust/Cargo.toml`'s rust-version (the
-floor) and `rust-toolchain.toml`'s channel (the reference).
+ADR-116 has the devcontainer run Fedora's Rust from dnf instead of a
+rustup-managed stream — un-pinned, so it tracks the distro — while
+`rust-toolchain.toml` keeps pinning the reference channel that CI and release
+install. The workflow pins are proven here against the declarations they must
+track: `rust/Cargo.toml`'s rust-version (the MSRV floor) and
+`rust-toolchain.toml`'s channel (the reference).
 """
 
 from __future__ import annotations
@@ -15,18 +16,6 @@ import re
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 _DNF_RUST_STACK = ("rust", "cargo", "clippy", "rustfmt", "rust-src")
-
-
-def _version(value: str) -> tuple[int, ...]:
-    return tuple(int(part) for part in value.split("."))
-
-
-def _at_or_above(candidate: str, floor: str) -> bool:
-    left, right = _version(candidate), _version(floor)
-    width = max(len(left), len(right))
-    left += (0,) * (width - len(left))
-    right += (0,) * (width - len(right))
-    return left >= right
 
 
 def _msrv_floor() -> str:
@@ -47,19 +36,14 @@ def _channel() -> str:
     return declared.group(1)
 
 
-def test_the_devcontainer_rust_stack_satisfies_the_msrv() -> None:
-    """The devcontainer's dnf Rust is version-pinned and at or above the floor."""
+def test_the_devcontainer_installs_the_rust_stack_unpinned() -> None:
+    """The devcontainer's Rust comes from dnf with no version pins, so it bumps with the distro."""
     dockerfile = (_ROOT / ".devcontainer" / "Dockerfile").read_text()
-    pinned = re.findall(
-        r"^\s+(rust|cargo|clippy|rustfmt|rust-src)-(\d+\.\d+\.\d+)\s*\\?$",
-        dockerfile,
-        re.MULTILINE,
+    installed = set(
+        re.findall(r"^\s+(rust|cargo|clippy|rustfmt|rust-src)\s*\\?$", dockerfile, re.MULTILINE)
     )
 
-    assert {package for package, _ in pinned} == set(_DNF_RUST_STACK)
-    versions = {version for _, version in pinned}
-    assert len(versions) == 1
-    assert _at_or_above(versions.pop(), _msrv_floor())
+    assert installed == set(_DNF_RUST_STACK)
 
 
 def test_every_workflow_toolchain_pin_is_the_reference_channel_or_the_floor() -> None:

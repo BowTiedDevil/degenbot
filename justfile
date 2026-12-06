@@ -97,8 +97,8 @@ bump-version version:
 # Print the active Rust toolchain and the repository policy. The root
 # rust-toolchain.toml pins development and release builds to Rust 1.100.1;
 # the workspace MSRV is Rust 1.100, checked by `just check-msrv` (CI's msrv
-# job). The devcontainer runs the distro's Rust 1.100.0 -- the MSRV floor --
-# instead of a rustup-managed stream (ADR-116).
+# job). The devcontainer runs the distro's Rust -- un-pinned, at the MSRV
+# floor or newer -- instead of a rustup-managed stream (ADR-116).
 toolchain:
     @echo "Pinned Rust policy: 1.100.1 (workspace MSRV: 1.100)"
     @rustc --version

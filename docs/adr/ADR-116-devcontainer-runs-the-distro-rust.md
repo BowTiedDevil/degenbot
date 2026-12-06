@@ -32,14 +32,14 @@ devcontainer's host-parity bullet promises.
 
 ## Decision
 
-### D1 — The devcontainer's Rust is the dnf stack, version-pinned at the floor
+### D1 — The devcontainer's Rust is the dnf stack, un-pinned
 
-The Dockerfile installs `rust-1.100.0 cargo-1.100.0 clippy-1.100.0
-rustfmt-1.100.0 rust-src-1.100.0` from dnf. One toolchain locally, and it
-satisfies `rust/Cargo.toml`'s `rust-version` by construction —
-`tests/test_toolchain_policy.py` cross-checks the pins against the floor. The
-exact-version pins keep a distro version move a reviewable diff instead of a
-silent one: the failure mode this decision is about.
+The Dockerfile installs `rust cargo clippy rustfmt rust-src` from dnf with no
+version pins: the toolchain tracks Fedora 45's updates the way every other dnf
+tool in the image does, and a bump arrives with a routine rebuild instead of a
+build break. What is pinned is the contract, not the binary: the gates fail
+closed below `rust/Cargo.toml`'s `rust-version`, and `just check-msrv`
+compiles at exactly the floor.
 
 ### D2 — `just check-msrv` certifies the floor without rustup
 
@@ -66,8 +66,12 @@ channel's verdict, run by CI — the tier model's existing division of labor.
   the reference formatter when the two disagree.
 - Every local build now compiles at the MSRV floor — the sharpest place to
   catch a dependency that silently needs newer than `rust-version` declares.
-- A Fedora rust bump breaks the image build at the pin (a reviewable diff to
-  move it); a below-floor toolchain fails closed at `just check-toolchain`.
+- A Fedora rust bump moves the local toolchain with a routine rebuild —
+  accepted. Below the MSRV floor the gates fail closed (`just
+  check-toolchain`); once the distro toolchain rises above the floor, `just
+  check-msrv` stops being runnable here (no rustup to select the floor, and
+  compiling above it would be a false green) and CI's msrv job is the floor's
+  check.
 - The devcontainer no longer shares CI's toolchain binary. Accepted: ADR-071
   D3's `NamedFn` fix removed the known codegen sensitivity at its root, and
   ADR-072 governs any CI-only failure that survives it.

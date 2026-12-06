@@ -370,7 +370,7 @@ oracles have one shared source of truth.
 ## Build, feature, and verification matrix
 
 The repository root pins Rust 1.100.1 for local development and releases; the
-workspace MSRV is Rust 1.100. The devcontainer runs the distro's Rust 1.100.0,
+workspace MSRV is Rust 1.100. The devcontainer runs the distro's Rust, un-pinned and currently at
 the MSRV floor (ADR-116). `just toolchain` prints the policy. Local builds
 use `[profile.dev]` (`opt-level = 1`, line-tables-only debug information, no
 LTO/stripping). Release builds use thin LTO and stripping, with the ADR-088

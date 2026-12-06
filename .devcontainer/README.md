@@ -88,7 +88,7 @@ time):
 | Tool        | dnf package(s)                            | Notes                                            |
 |-------------|-------------------------------------------|--------------------------------------------------|
 | Python 3.14 | `python3`, `python3-devel`, `python3-pip` | `python3-devel` ships `libpython3.14.so` in `/usr/lib64` — required by PyO3. |
-| Rust 1.100.0 (MSRV floor) | `rust`, `cargo`, `clippy`, `rustfmt`, `rust-src` | Version-pinned dnf stack (ADR-116) replacing the rustup stream. `rust-toolchain.toml` keeps pinning the reference channel (1.100.1) for rustup hosts; CI/release install it. `just check-msrv` compiles at exactly the floor. |
+| Rust (Fedora 45's; 1.100.0 today) | `rust`, `cargo`, `clippy`, `rustfmt`, `rust-src` | Un-pinned dnf stack (ADR-116) replacing the rustup stream — it bumps with the distro. `rust-toolchain.toml` keeps pinning the reference channel (1.100.1) for rustup hosts; CI/release install it. The gates fail closed below the MSRV floor; `just check-msrv` compiles at exactly it. |
 | Node 24 LTS | `nodejs24`                                | Active LTS (EOL 2028-04). Provides node + npm in one package; npm installs the global `agent-browser` in the Dockerfile. |
 | `just`      | `just`                                    |                                                  |
 | `direnv`    | `direnv`                                  | Hooked into `/etc/bashrc` at build time. The repo `.envrc` is a deliberate no-op inside the container (guarded on `/run/.containerenv`; `containerEnv` owns those vars) — it exists for the host side of the bind mount. |
@@ -180,19 +180,19 @@ tmux show -gv terminal-overrides         # expect *:Tc present
   do so without also ensuring a shared `libpython.so` is on the link path —
   the feature installs a static-only build that breaks PyO3. dnf's
   `python3-devel` is the safe shared-lib variant.
-- **Rust is the dnf stack at the MSRV floor, version-pinned** (changed
-  2026-12-06, ADR-116; the rustup era ran 2026-10-14 → 2026-12-06): the rustup
-  stream (a pinned 1.100.1 default plus a 1.100.0 MSRV toolchain) gives way to
-  Fedora 45's 1.100.0 — which IS the floor `just check-msrv` compiles at. The
-  pins make a distro version move a reviewable diff instead of the silent
-  drift the rustup era existed to escape: that drift came from the Fedora 44
-  base, whose dnf rust was 1.97-era and moved to a 1.98.1 rebuild while this
-  README still documented 1.96. The reference channel is untouched —
-  rust-toolchain.toml pins 1.100.1 and CI/release install it — so this
-  container certifies the portable tier (`scripts/toolchain_tier.sh`) and the
-  strict lint/format layer stays CI's verdict. The accepted tradeoff: a
-  distro rebuild is not the binary CI installs — ADR-072 governs any CI-only
-  codegen failure.
+- **Rust is the dnf stack, un-pinned** (changed 2026-12-06, ADR-116; the
+  rustup era ran 2026-10-14 → 2026-12-06): the rustup stream (a pinned 1.100.1
+  default plus a 1.100.0 MSRV toolchain) gives way to Fedora's rust — 1.100.0
+  today, at the MSRV floor — installed without version pins so it bumps with
+  the distro like every other dnf tool here. The rustup era existed to escape
+  drift from the Fedora 44 base (1.97-era rust moving to a 1.98.1 rebuild
+  under the docs); what guards the toolchain now is the contract, not a pin:
+  `scripts/toolchain_tier.sh` fails closed below the MSRV floor and
+  `just check-msrv` compiles at exactly the floor. The reference channel is
+  untouched — rust-toolchain.toml pins 1.100.1 and CI/release install it — so
+  this container certifies the portable tier and the strict lint/format layer
+  stays CI's verdict. A distro rebuild is not the binary CI installs; ADR-072
+  governs any CI-only codegen failure.
 - **lld is the one devcontainer linker** via the user-level
   `~/.cargo/config.toml` baked into the image (NOT a committed
   `rust/.cargo/config.toml`). This is deliberate: a repo-local config would

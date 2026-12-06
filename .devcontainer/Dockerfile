@@ -178,21 +178,21 @@ RUN go install github.com/sandover/ergo/v6/cmd/ergo@latest
 # from pinning a throwaway .venv path; they fall back to `prek` on PATH.
 RUN uv tool install prek
 
-# The Rust toolchain is Fedora's dnf stack at the workspace MSRV floor,
-# version-pinned (ADR-116): a distro version move is a reviewable diff, not
-# the silent drift that put rustup here (the Fedora 44 base's 1.97-era rust
-# moved to a 1.98.1 rebuild under the docs). rust-toolchain.toml keeps pinning
-# the reference channel (1.100.1) for rustup hosts and CI/release; this host
-# certifies the portable tier (scripts/toolchain_tier.sh) and `just check-msrv`
-# compiles at exactly this floor. clippy/rustfmt cover the lint/format gates,
-# rust-src serves rust-analyzer; llvm-cov/llvm-profdata come from the
-# llvm-devel layer above (coverage.sh finds them on PATH).
+# The Rust toolchain is Fedora's dnf stack (ADR-116), un-pinned so the image
+# tracks Fedora 45's updates like every other dnf tool here. What is pinned is
+# the contract, not the binary: scripts/toolchain_tier.sh fails closed below
+# the workspace MSRV floor (rust/Cargo.toml's rust-version), `just check-msrv`
+# compiles at exactly that floor, and rust-toolchain.toml keeps pinning the
+# reference channel (1.100.1) for rustup hosts and CI/release. clippy/rustfmt
+# cover the lint/format gates, rust-src serves rust-analyzer;
+# llvm-cov/llvm-profdata come from the llvm-devel layer above (coverage.sh
+# finds them on PATH).
 RUN dnf install -y \
-        rust-1.100.0 \
-        cargo-1.100.0 \
-        clippy-1.100.0 \
-        rustfmt-1.100.0 \
-        rust-src-1.100.0 \
+        rust \
+        cargo \
+        clippy \
+        rustfmt \
+        rust-src \
     && dnf clean all
 
 # `cargo-edit` provides `cargo upgrade` (rewrites Cargo.toml version requirements
