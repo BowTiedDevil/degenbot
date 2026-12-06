@@ -299,10 +299,13 @@ test-golden-replay:
 # package that depends on them, so a foundation-crate edit re-runs the
 # dependents that consume it. An edit to a workspace-wide build input
 # (`rust/Cargo.toml`, the lockfile, nextest and toolchain config,
-# `.cargo/config.toml`, `pyproject.toml`) invalidates every member instead. The
-# whole workspace suite otherwise stays CI's job, where its legs run as
-# parallel jobs; repeating it serially before every push is what made a session
-# long without telling anyone anything a push could not already prove.
+# `.cargo/config.toml`, `pyproject.toml`) invalidates every member instead, as
+# does a deletion no member owns: the tree that owned it may have gone with it,
+# and its former consumers can only declare themselves through their own
+# changed files. The whole workspace suite otherwise stays CI's job, where its
+# legs run as parallel jobs; repeating it serially before every push is what
+# made a session long without telling anyone anything a push could not already
+# prove.
 # Loose-object housekeeping. Not a verdict about the tree, so it is not a gate:
 # it rewrites the object database, and a push hook that mutates the repository
 # is a side effect nobody asked for. Run it when the object DB grows.

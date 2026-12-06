@@ -864,7 +864,7 @@ deployments tables); a DEX type per fork.
 ## Verification idioms
 
 **Affected-test selection**:
-The pre-push mapping from the outgoing diff to the Rust packages whose tests it invalidates: directly touched members and reverse dependencies over every declared edge, with longest-prefix ownership for nested members and global Rust build/test inputs selecting the whole workspace. An unmapped path under `rust/` refuses selection rather than certifying an empty test set.
+The pre-push mapping from the outgoing diff to the Rust packages whose tests it invalidates: directly touched members and reverse dependencies over every declared edge, with longest-prefix ownership for nested members and global Rust build/test inputs selecting the whole workspace. An unmapped path under `rust/` refuses selection rather than certifying an empty test set; a path the diff deletes has no owner left to claim, since its tree may have gone with it, so a deleted unmapped path selects the whole workspace rather than nothing.
 _Avoid_: directory-containment-only selection; treating an empty selection as proof that no Rust tests are needed; confusing `default-members` with the whole workspace.
 
 **Publication plan**:

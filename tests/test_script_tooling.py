@@ -1,6 +1,6 @@
 """The scripts that turn cargo metadata and a diff into shell-consumable flags.
 
-The mapping is a pure function over a metadata payload and a path list, so it is
+The mapping is a pure function over a metadata payload and the diff's change rows, so it is
 proven here rather than through a shell pipeline: the pre-push tier's test
 selection is only as trustworthy as this mapping.
 """
@@ -36,7 +36,7 @@ _METADATA = {
 def test_a_crate_source_maps_to_its_package() -> None:
     selected = rap.affected_packages(
         _METADATA,
-        ["rust/crates/foundation/degenbot-pools/src/solve/runtime.rs"],
+        _modified("rust/crates/foundation/degenbot-pools/src/solve/runtime.rs"),
         pathlib.Path("/repo"),
     )
     assert selected == ["degenbot-pools"]
@@ -44,32 +44,36 @@ def test_a_crate_source_maps_to_its_package() -> None:
 
 def test_a_package_manifest_maps_to_its_package() -> None:
     selected = rap.affected_packages(
-        _METADATA, ["rust/tools/solver-lab/Cargo.toml"], pathlib.Path("/repo")
+        _METADATA, _modified("rust/tools/solver-lab/Cargo.toml"), pathlib.Path("/repo")
     )
     assert selected == ["degenbot-solver-lab"]
 
 
 def test_a_non_rust_path_selects_nothing() -> None:
-    assert (
-        rap.affected_packages(_METADATA, [".github/workflows/ci.yml"], pathlib.Path("/repo")) == []
+    selected = rap.affected_packages(
+        _METADATA, _modified(".github/workflows/ci.yml"), pathlib.Path("/repo")
     )
+    assert selected == []
 
 
 def test_selection_is_deduplicated_and_sorted() -> None:
     selected = rap.affected_packages(
         _METADATA,
-        [
+        _modified(
             "rust/tools/solver-lab/src/bin/x/main.rs",
             "rust/crates/foundation/degenbot-pools/src/lib.rs",
             "rust/crates/foundation/degenbot-pools/Cargo.toml",
-        ],
+        ),
         pathlib.Path("/repo"),
     )
     assert selected == ["degenbot-pools", "degenbot-solver-lab"]
 
 
 def test_a_package_outside_the_root_is_not_a_candidate() -> None:
-    assert rap.affected_packages(_METADATA, ["outside/src/lib.rs"], pathlib.Path("/repo")) == []
+    selected = rap.affected_packages(
+        _METADATA, _modified("outside/src/lib.rs"), pathlib.Path("/repo")
+    )
+    assert selected == []
 
 
 def _member(
@@ -139,16 +143,28 @@ def _completed(returncode: int, stdout: str = "", stderr: str = "") -> SimpleNam
     return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
 
 
+def _modified(*paths: str) -> list[rap.Change]:
+    """Build the change rows of a diff that keeps every `paths` entry in the tree.
+
+    Args:
+        paths: Repo-relative paths the diff modifies in place.
+
+    Returns:
+        One modified change row per path.
+    """
+    return [rap.Change("M", path) for path in paths]
+
+
 def test_a_nested_member_owns_its_own_directory() -> None:
     selected = rap.affected_packages(
-        _NESTED, ["rust/engine/backend/src/lib.rs"], pathlib.Path("/repo")
+        _NESTED, _modified("rust/engine/backend/src/lib.rs"), pathlib.Path("/repo")
     )
     assert selected == ["backend"]
 
 
 def test_a_directly_touched_package_selects_its_dependents() -> None:
     selected = rap.affected_packages(
-        _WORKSPACE, ["rust/engine/backend/src/lib.rs"], pathlib.Path("/repo")
+        _WORKSPACE, _modified("rust/engine/backend/src/lib.rs"), pathlib.Path("/repo")
     )
     assert selected == ["backend", "codegen"]
 
@@ -163,7 +179,7 @@ def test_selection_closes_over_multi_level_dependent_chains() -> None:
     }
     selected = rap.affected_packages(
         metadata,
-        ["rust/core/src/lib.rs", "rust/mid/Cargo.toml"],
+        _modified("rust/core/src/lib.rs", "rust/mid/Cargo.toml"),
         pathlib.Path("/repo"),
     )
     assert selected == ["core", "mid", "top"]
@@ -177,13 +193,15 @@ def test_every_declared_edge_kind_carries_selection(declared: dict[str, object])
             _member("dependent", "rust/dependent", declared, {"name": "serde", "kind": None}),
         ]
     }
-    selected = rap.affected_packages(metadata, ["rust/core/src/lib.rs"], pathlib.Path("/repo"))
+    selected = rap.affected_packages(
+        metadata, _modified("rust/core/src/lib.rs"), pathlib.Path("/repo")
+    )
     assert selected == ["core", "dependent"]
 
 
 @pytest.mark.parametrize("path", _GLOBAL_INPUTS)
 def test_a_global_build_input_selects_every_member(path: str) -> None:
-    selected = rap.affected_packages(_WORKSPACE, [path], pathlib.Path("/repo"))
+    selected = rap.affected_packages(_WORKSPACE, _modified(path), pathlib.Path("/repo"))
     assert selected == [
         "backend",
         "codegen",
@@ -209,7 +227,9 @@ def test_a_shared_test_surface_selects_the_member_that_runs_it() -> None:
         ]
     }
 
-    selected = rap.affected_packages(metadata, ["scripts/env_surface.py"], pathlib.Path("/repo"))
+    selected = rap.affected_packages(
+        metadata, _modified("scripts/env_surface.py"), pathlib.Path("/repo")
+    )
 
     assert selected == ["degenbot-config"]
 
@@ -218,8 +238,8 @@ def test_a_cross_package_rename_selects_both_ownerships() -> None:
     selected = rap.affected_packages(
         _WORKSPACE,
         [
-            "rust/engine/backend/src/moved.rs",
-            "rust/engine/codegen/src/moved.rs",
+            rap.Change("D", "rust/engine/backend/src/moved.rs"),
+            rap.Change("A", "rust/engine/codegen/src/moved.rs"),
         ],
         pathlib.Path("/repo"),
     )
@@ -232,12 +252,42 @@ def test_an_empty_diff_selects_nothing() -> None:
 
 @pytest.mark.parametrize("path", ["rust/README.md", "rust/tools/README.md"])
 def test_documentation_under_rust_selects_nothing(path: str) -> None:
-    assert rap.affected_packages(_WORKSPACE, [path], pathlib.Path("/repo")) == []
+    assert rap.affected_packages(_WORKSPACE, _modified(path), pathlib.Path("/repo")) == []
 
 
 def test_an_unmapped_rust_path_refuses_selection() -> None:
     with pytest.raises(rap.SelectionRefused, match="rust/tools/notes"):
-        rap.affected_packages(_WORKSPACE, ["rust/tools/notes.toml"], pathlib.Path("/repo"))
+        rap.affected_packages(_WORKSPACE, _modified("rust/tools/notes.toml"), pathlib.Path("/repo"))
+
+
+def test_a_deleted_unmapped_rust_path_selects_every_member() -> None:
+    """A deletion leaves no owner behind to declare itself.
+
+    The tree that owned the path may have gone with it, and the members that
+    consumed it can only show up through their own changed files. Incomplete
+    knowledge must not read as "no test needs to run", so the closure is every
+    member -- the same over-approximation a global build input earns.
+    """
+    selected = rap.affected_packages(
+        _WORKSPACE, [rap.Change("D", "rust/tools/notes.toml")], pathlib.Path("/repo")
+    )
+    assert selected == ["backend", "codegen", "engine"]
+
+
+def test_a_deleted_documentation_path_selects_nothing() -> None:
+    assert (
+        rap.affected_packages(
+            _WORKSPACE, [rap.Change("D", "rust/tools/README.md")], pathlib.Path("/repo")
+        )
+        == []
+    )
+
+
+def test_a_deleted_path_in_a_member_directory_selects_only_that_member() -> None:
+    selected = rap.affected_packages(
+        _NESTED, [rap.Change("D", "rust/engine/backend/src/gone.rs")], pathlib.Path("/repo")
+    )
+    assert selected == ["backend"]
 
 
 def test_the_outgoing_diff_reads_both_ends_of_a_rename(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -249,15 +299,16 @@ def test_the_outgoing_diff_reads_both_ends_of_a_rename(monkeypatch: pytest.Monke
             return _completed(0, "origin/main\n")
         return _completed(
             0,
-            "rust/engine/backend/src/moved.rs\nrust/engine/codegen/src/moved.rs\n",
+            "D\trust/engine/backend/src/moved.rs\nA\trust/engine/codegen/src/moved.rs\n",
         )
 
     monkeypatch.setattr(rap, "_run", fake_run)
-    assert rap.outgoing_paths() == [
-        "rust/engine/backend/src/moved.rs",
-        "rust/engine/codegen/src/moved.rs",
+    assert rap.outgoing_changes() == [
+        rap.Change("D", "rust/engine/backend/src/moved.rs"),
+        rap.Change("A", "rust/engine/codegen/src/moved.rs"),
     ]
     assert "--no-renames" in calls[-1]
+    assert "--name-status" in calls[-1]
     assert calls[-1][-1] == "origin/main...HEAD"
 
 
@@ -271,7 +322,7 @@ def test_a_failed_diff_refuses_selection(monkeypatch: pytest.MonkeyPatch) -> Non
 
     monkeypatch.setattr(rap, "_run", fake_run)
     with pytest.raises(rap.SelectionRefused, match="git diff"):
-        rap.outgoing_paths()
+        rap.outgoing_changes()
 
 
 def test_an_unresolvable_base_refuses_selection(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -279,7 +330,7 @@ def test_an_unresolvable_base_refuses_selection(monkeypatch: pytest.MonkeyPatch)
         rap, "_run", lambda argv, *, check=False: _completed(1, "", "fatal: no upstream")
     )
     with pytest.raises(rap.SelectionRefused, match="base"):
-        rap.outgoing_paths()
+        rap.outgoing_changes()
 
 
 def test_the_metadata_read_is_offline(monkeypatch: pytest.MonkeyPatch) -> None:

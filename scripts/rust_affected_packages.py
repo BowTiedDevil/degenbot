@@ -9,7 +9,10 @@ graph, unless the diff touches an input the whole workspace consumes, in which
 case every member is selected. A path under `rust/` that no member owns is a
 refusal rather than an empty selection, because incomplete knowledge must not
 read as "no test needs to run" — except documentation, which no build reads and
-which therefore invalidates nothing.
+which therefore invalidates nothing, and except a path the diff deletes: the
+outgoing state keeps no such file, the tree that owned it may have gone with
+it, and its former consumers can only declare themselves through their own
+changed files, so every member is selected rather than none.
 
 Prints nothing when the outgoing diff touches no Rust test subject, so the
 caller runs no test leg at all.
@@ -21,7 +24,7 @@ import json
 import pathlib
 import subprocess  # ruff: ignore[suspicious-subprocess-import] -- git and cargo plumbing
 import sys
-from typing import Any
+from typing import Any, NamedTuple
 
 MANIFEST = pathlib.Path("rust") / "Cargo.toml"
 
@@ -48,6 +51,18 @@ GLOBAL_INPUTS = frozenset({
 SHARED_TEST_INPUTS: dict[str, frozenset[str]] = {
     "scripts/env_surface.py": frozenset({"degenbot-config"}),
 }
+
+
+class Change(NamedTuple):
+    """One `git diff --name-status` row: the status letter and the path."""
+
+    status: str
+    path: str
+
+    @property
+    def deleted(self) -> bool:
+        """Whether the outgoing range removes the path."""
+        return self.status == "D"
 
 
 class SelectionRefused(Exception):
@@ -155,17 +170,20 @@ def _closure(seeds: set[str], dependents: dict[str, set[str]]) -> set[str]:
     return reached
 
 
-def affected_packages(metadata: dict[str, Any], paths: list[str], root: pathlib.Path) -> list[str]:
+def affected_packages(
+    metadata: dict[str, Any], changes: list[Change], root: pathlib.Path
+) -> list[str]:
     """Return the packages a diff invalidates, sorted and deduplicated.
 
     Args:
         metadata: A `cargo metadata --no-deps` payload.
-        paths: Repo-relative paths, usually the outgoing diff's file list.
+        changes: The outgoing diff's rows.
         root: The repository root.
 
     Raises:
-        SelectionRefused: A path under `rust/` belongs to no member and is not a
-            declared global input.
+        SelectionRefused: A path under `rust/` belongs to no member, the diff
+            keeps it in the outgoing state, and it is not a declared global
+            input.
 
     Returns:
         The directly touched packages plus their transitive dependents.
@@ -176,7 +194,8 @@ def affected_packages(metadata: dict[str, Any], paths: list[str], root: pathlib.
     dependents = _dependents(metadata, members)
     selected: set[str] = set()
     test_surface: set[str] = set()
-    for path in paths:
+    for change in changes:
+        path = change.path
         if path in GLOBAL_INPUTS:
             selected |= members
             continue
@@ -192,6 +211,9 @@ def affected_packages(metadata: dict[str, Any], paths: list[str], root: pathlib.
                 break
         else:
             if pathlib.Path(path).suffix in DOCUMENTATION_SUFFIXES:
+                continue
+            if change.deleted:
+                selected |= members
                 continue
             raise SelectionRefused(
                 f"no workspace package owns {path}; refusing an incomplete test selection"
@@ -234,8 +256,8 @@ def _diff_base() -> str:
     raise SelectionRefused(reason)
 
 
-def outgoing_paths() -> list[str]:
-    """Return the files in the commits about to be pushed.
+def outgoing_changes() -> list[Change]:
+    """Return the changes in the commits about to be pushed.
 
     Rename detection is disabled so a move across packages reports both its old
     and new path, letting each side keep its own owner.
@@ -244,15 +266,21 @@ def outgoing_paths() -> list[str]:
         SelectionRefused: The base cannot be resolved or `git diff` fails.
 
     Returns:
-        Repo-relative paths, one per changed side.
+        One change per diff row, status letter kept.
     """
     base = _diff_base()
-    diff = _run(["git", "diff", "--no-renames", "--name-only", f"{base}...HEAD"])
+    diff = _run(["git", "diff", "--no-renames", "--name-status", f"{base}...HEAD"])
     if diff.returncode != 0:
         raise SelectionRefused(
             f"git diff {base}...HEAD failed: {diff.stderr.strip() or 'no diagnostic'}"
         )
-    return [line for line in diff.stdout.splitlines() if line]
+    changes: list[Change] = []
+    for line in diff.stdout.splitlines():
+        if not line:
+            continue
+        status, _, path = line.partition("\t")
+        changes.append(Change(status, path))
+    return changes
 
 
 def _metadata() -> dict[str, Any]:
@@ -293,7 +321,7 @@ def main(argv: list[str]) -> int:
     """Print the `-p` flags for the outgoing diff, or an override path list.
 
     Args:
-        argv: Positional paths override the diff (a debugging and test seam).
+        argv: Positional paths override the diff as modified rows (a debugging and test seam).
 
     Returns:
         A process exit status; nonzero when selection is refused.
@@ -301,8 +329,8 @@ def main(argv: list[str]) -> int:
     root = pathlib.Path.cwd()
     try:
         metadata = _metadata()
-        paths = argv or outgoing_paths()
-        names = affected_packages(metadata, paths, root)
+        changes = [Change("M", path) for path in argv] or outgoing_changes()
+        names = affected_packages(metadata, changes, root)
     except SelectionRefused as refusal:
         sys.stderr.write(f"rust_affected_packages: {refusal}\n")
         return 1
