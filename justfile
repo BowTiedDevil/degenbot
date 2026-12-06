@@ -248,6 +248,15 @@ generate-walk-budgets:
 check-walk-budgets:
     cd rust && cargo run --locked -q -p degenbot-solver-lab --features capture-fixtures,telemetry --bin concentrated_liquidity_solve_replay -- --check-budgets crates/foundation/degenbot-pools/tests/fixtures/concentrated_liquidity_capture_offline.jsonl
 
+# Resolve every `test(...)` selector in the rust/.config/nextest.toml profile
+# against real test functions. A per-test override exists to grant ONE test a
+# budget the default bound would fail; when that test is renamed and the selector
+# is not, the override grants its budget to nothing, the test it was written for
+# is killed by the default bound again, and the gate reports as flaky in every
+# lane. Fast and static: no build, no test run, no node.
+check-nextest-filters:
+    python3 scripts/hooks/nextest_filter_resolution.py
+
 test-golden-replay:
     just test-rust-nextest -p degenbot-pools -E 'binary(concentrated_liquidity_golden_replay)'
     cd rust && cargo run --locked -q -p degenbot-solver-lab --features capture-fixtures --bin concentrated_liquidity_solve_replay -- crates/foundation/degenbot-pools/tests/fixtures/concentrated_liquidity_capture_offline.jsonl
@@ -821,7 +830,8 @@ bal-carry-probe *ARGS:
 # (nonzero exit is the expected result). Diverse real-candidate STORAGE-READ
 # parity, NOT executable path/verdict parity. Fails closed unless the machine
 # DECLARES an endpoint (the conftest layers, the same resolution `test-fork`
-# probes). Measurements: `docs/architecture/bal-real-read-oracle-result.md`.
+# probes). Measurements: the result doc was removed in the stale-docs cleanup
+# 9e8db621e (recoverable from git history).
 
 bal-real-read-oracle-probe *ARGS:
     #!/usr/bin/env bash
@@ -862,7 +872,8 @@ bal-real-read-oracle-probe *ARGS:
 # the negative probe: a one-wei skew armed on the settled value the comparison
 # reads, which it must catch. Fails closed unless the machine DECLARES an
 # endpoint (the conftest layers, the same resolution `test-fork` probes).
-# Measurements: `docs/architecture/bal-head-lifecycle-result.md`.
+# Measurements: the result doc was removed in the stale-docs cleanup 9e8db621e
+# (recoverable from git history).
 #
 # `BAL_HEAD_SUMMARY_OUT=<path>` writes the machine-readable summary the
 # comparison rule reads: one JSON object (`schema` `bal-head-lifecycle/1`) with
@@ -1169,14 +1180,30 @@ bench-continuous-evidence *args:
 # this recipe is the one command that carries the feature. The two positional
 # homes are accepted and ignored (the program resolves them from the repository
 # root); pass `--fixtures-home <dir>` to run the same gate against a copy.
-check-evm-captures:
-    cargo run --locked --manifest-path rust/Cargo.toml -p degenbot-fixture-tools --features sql-ledger --bin generate_evm_oracle_captures -- --check tests/fixtures/cassettes/evm_oracle tests/fixtures/sql_goldens/evm_oracle
+check-evm-captures *args:
+    cargo run --locked --manifest-path rust/Cargo.toml -p degenbot-fixture-tools --features sql-ledger --bin generate_evm_oracle_captures -- --check tests/fixtures/cassettes/evm_oracle tests/fixtures/sql_goldens/evm_oracle {{ args }}
+
+# The WRITE mode of the EVM-oracle generator: the one recording entry point for
+# the committed pool-update cassettes and their SQL goldens. Byte-identical to
+# `check-evm-captures` minus `--check`, so the writer and its gate cannot
+# spell the homes differently; pass `--fixtures-home <dir>` to record into a
+# copy. Its output is proven two ways: the write into a copy is byte-identical
+# to the committed tree, and the gate over a deliberately perturbed copy fails.
+write-evm-captures *args:
+    cargo run --locked --manifest-path rust/Cargo.toml -p degenbot-fixture-tools --features sql-ledger --bin generate_evm_oracle_captures -- tests/fixtures/cassettes/evm_oracle tests/fixtures/sql_goldens/evm_oracle {{ args }}
 
 # The aave-side adversarial capture generator's gate: the
 # same drift gate as check-evm-captures over the adversarial fixture homes, run from
 # the same `degenbot-fixture-tools` sql-ledger lane.
-check-aave-captures:
-    cargo run --locked --manifest-path rust/Cargo.toml -p degenbot-fixture-tools --features sql-ledger --bin generate_aave_adversarial_captures -- --check tests/fixtures/cassettes/aave_adversarial tests/fixtures/sql_goldens/aave_adversarial
+check-aave-captures *args:
+    cargo run --locked --manifest-path rust/Cargo.toml -p degenbot-fixture-tools --features sql-ledger --bin generate_aave_adversarial_captures -- --check tests/fixtures/cassettes/aave_adversarial tests/fixtures/sql_goldens/aave_adversarial {{ args }}
+
+# The WRITE mode of the adversarial generator — the recording entry point for the
+# Aave adversarial fixtures (the wave2/wave3 provenance bytes and the `w2_..w5_`
+# window labels among them). Same invocation as its gate minus `--check`; record
+# into a copy with `--fixtures-home <dir>`.
+write-aave-captures *args:
+    cargo run --locked --manifest-path rust/Cargo.toml -p degenbot-fixture-tools --features sql-ledger --bin generate_aave_adversarial_captures -- tests/fixtures/cassettes/aave_adversarial tests/fixtures/sql_goldens/aave_adversarial {{ args }}
 
 # Record one Aave updater cassette (the full chunk loop) against a reachable
 # archive node. This wrapper is the ONE recording entry point — it supplies
