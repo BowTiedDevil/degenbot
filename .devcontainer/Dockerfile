@@ -95,8 +95,8 @@ RUN mkdir -p /home/dev/.config/direnv && \
 USER ${USERNAME}
 ENV HOME=/home/${USERNAME}
 
-# Put foundry (~/.foundry/bin), pi (~/.local/bin), and rustup's proxies +
-# cargo subcommands (~/.cargo/bin) on PATH for EVERY
+# Put foundry (~/.foundry/bin), pi (~/.local/bin), and cargo-installed
+# subcommands (~/.cargo/bin) on PATH for EVERY
 # process spawned in the image — both curl-installed below — not
 # just interactive shells. devcontainer.json's remoteEnv only reaches
 # VSCode-launched shells; non-interactive subshells (e.g. `just`/`cargo`
@@ -178,23 +178,23 @@ RUN go install github.com/sandover/ergo/v6/cmd/ergo@latest
 # from pinning a throwaway .venv path; they fall back to `prek` on PATH.
 RUN uv tool install prek
 
-# rustup is the toolchain manager (replacing the dnf `rust`/`cargo` stack).
-# WHY: distro cargo ignores rust-toolchain.toml, so the channel pin was inert
-# here and the toolchain moved underneath it with a routine image rebuild (
-# this README documented 1.96 while `rustc --version` had drifted to Fedora's
-# 1.98.1 rebuild) -- and a distro rebuild is a different binary than CI's
-# upstream toolchain, one more local/CI codegen divergence (the 2026-10-14
-# ADR-071 D3 identity-gate failure was exactly a codegen-layout sensitivity).
-# rustup enforces the pin, provides the MSRV toolchain behind `just check-msrv`
-# and gives local builds the same upstream toolchain binary CI installs.
-# Versions track rust-toolchain.toml (channel) and rust/Cargo.toml's
-# `rust-version` (MSRV) -- bump them together. Components cover the lint/format
-# gates, rust-src (rust-analyzer), and llvm-tools-preview (cargo-llvm-cov finds
-# it by itself under a rustup toolchain; the coverage recipe says as much).
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-        | sh -s -- -y --no-modify-path --profile minimal --default-toolchain 1.100.1 \
-    && rustup component add --toolchain 1.100.1 clippy rustfmt rust-src llvm-tools-preview \
-    && rustup toolchain install 1.100.0 --profile minimal
+# The Rust toolchain is Fedora's dnf stack, version-pinned (ADR-116). The pin
+# makes a distro version move a reviewable diff instead of the silent drift
+# this surface failed on before (the docs said 1.96 while `rustc --version` had
+# moved to Fedora's 1.98.1 rebuild under a floating install). One version runs
+# the repo -- these pins, rust-toolchain.toml's channel, and the CI/release
+# workflow pins all carry rust/Cargo.toml's MSRV floor, cross-checked by
+# tests/test_toolchain_policy.py. clippy/rustfmt cover the lint/format gates,
+# rust-src serves rust-analyzer, and llvm-cov/llvm-profdata come from the
+# llvm-devel layer above (coverage.sh finds them on PATH). `just check-msrv`
+# compiles at exactly this floor.
+RUN dnf install -y \
+        rust-1.100.0 \
+        cargo-1.100.0 \
+        clippy-1.100.0 \
+        rustfmt-1.100.0 \
+        rust-src-1.100.0 \
+    && dnf clean all
 
 # `cargo-edit` provides `cargo upgrade` (rewrites Cargo.toml version requirements
 # to latest published, across semver majors — `cargo update` alone can't cross

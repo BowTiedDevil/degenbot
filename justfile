@@ -94,11 +94,14 @@ bump-version version:
 # than release. Release builds keep thin LTO and stripping, with the ADR-088
 # codegen shape: member default 16 units, the degenbot_rs cdylib pinned to 1.
 
-# Print the active Rust toolchain and the repository policy. The root
-# rust-toolchain.toml pins development and release builds to Rust 1.100.1;
-# the workspace MSRV is Rust 1.100, checked by `just check-msrv` (CI's msrv job).
+# Print the active Rust toolchain and the repository policy. One Rust version
+# runs the repo (ADR-116): 1.100.0, the workspace MSRV floor
+# (rust/Cargo.toml's rust-version) -- Fedora 45's dnf stack in the
+# devcontainer, the same upstream version in CI and release. The root
+# rust-toolchain.toml records that reference channel for rustup hosts; the
+# floor is checked by `just check-msrv` (CI's msrv job).
 toolchain:
-    @echo "Pinned Rust policy: 1.100.1 (workspace MSRV: 1.100)"
+    @echo "Rust policy: 1.100.0 (workspace MSRV: 1.100)"
     @rustc --version
     @cargo --version
 
@@ -1496,15 +1499,27 @@ test-hotpath *args:
 check-msrv:
     #!/usr/bin/env bash
     set -euo pipefail
-    # Fail CLOSED with a clear reason when `cargo +toolchain` cannot work
-    # (cargo not proxied by rustup). Never fall back to the active toolchain:
-    # compiling at 1.100.1 and calling it the MSRV would report a false green.
-    if ! cargo +1.100.0 --version >/dev/null 2>&1; then
-        echo "ERROR: the MSRV check needs rustup with the 1.100.0 toolchain (rustup toolchain install 1.100.0);" >&2
-        echo "this cargo does not accept +toolchain directives. CI's msrv job runs this check." >&2
-        exit 1
+    msrv="$(awk -F'"' '/^rust-version = /{print $2}' rust/Cargo.toml | head -n1)"
+    floor="$msrv"
+    case "$floor" in
+        *.*.*) ;;
+        *) floor="$floor.0" ;;
+    esac
+    # A rustup proxy can select the floor toolchain outright (CI). A
+    # rustup-free host (the devcontainer's dnf stack) certifies the floor only
+    # when the active toolchain IS the floor. Either way never a newer
+    # toolchain: compiling above the floor and calling it the MSRV would
+    # report a false green.
+    if cargo "+$floor" --version >/dev/null 2>&1; then
+        exec cargo "+$floor" check --manifest-path rust/Cargo.toml --workspace --all-targets --locked
     fi
-    cargo +1.100.0 check --manifest-path rust/Cargo.toml --workspace --all-targets --locked
+    if [ "$(rustc --version 2>/dev/null | awk '{print $2}')" = "$floor" ]; then
+        exec cargo check --manifest-path rust/Cargo.toml --workspace --all-targets --locked
+    fi
+    echo "ERROR: the MSRV check compiles at exactly Rust $floor (rust/Cargo.toml rust-version)," >&2
+    echo "and this host offers neither a rustup 'cargo +$floor' nor that exact toolchain active." >&2
+    echo "Install Rust $floor (Fedora: dnf install rust-$floor). CI's msrv job runs this check." >&2
+    exit 1
 
 
 # live-invariant gate (ADR-087 D2): watches the live `rust/crates` sources for inner `#![allow]` attributes; not tripwire precedent.

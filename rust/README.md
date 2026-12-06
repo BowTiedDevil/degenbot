@@ -369,8 +369,8 @@ oracles have one shared source of truth.
 
 ## Build, feature, and verification matrix
 
-The repository root pins Rust 1.100.1 for local development and releases; the
-workspace MSRV is Rust 1.100. `just toolchain` prints the policy. Local builds
+The repository runs one Rust version (ADR-116): 1.100.0, the workspace MSRV
+floor (`rust/Cargo.toml`'s `rust-version`). `just toolchain` prints the policy. Local builds
 use `[profile.dev]` (`opt-level = 1`, line-tables-only debug information, no
 LTO/stripping). Release builds use thin LTO and stripping, with the ADR-088
 codegen shape: every workspace member compiles at 16 codegen units, and the

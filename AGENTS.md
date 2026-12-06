@@ -84,7 +84,7 @@ commit's own staged content cannot escape the scan.
 
 ## Rust toolchain policy
 
-`rust-toolchain.toml` pins development and release builds (1.100.1 with `clippy` and `rustfmt`); the workspace MSRV is Rust 1.100, checked by CI's `MSRV (Rust 1.100)` job (`just check-msrv` locally). Do not raise the MSRV without an explicit dependency-compatibility decision and an update to this policy. Gates certify tiers, not a toolchain identity (`scripts/toolchain_tier.sh`): a compliant toolchain never fails a gate on lint/format vintage; the strict layer (clippy `--deny warnings`, exact fmt) is CI's verdict.
+One Rust version runs the repo (ADR-116): 1.100.0, the workspace MSRV floor (`rust/Cargo.toml` `rust-version = "1.100"`), compiled at exactly the floor by CI's `MSRV (Rust 1.100)` job (`just check-msrv` locally). Fedora 45's dnf stack provides it in the devcontainer (version-pinned there); `rust-toolchain.toml` records the same reference channel for rustup hosts; CI and release install the same upstream version. Do not raise the MSRV without an explicit dependency-compatibility decision and an update to this policy. Gates certify tiers, not a toolchain identity (`scripts/toolchain_tier.sh`): a compliant toolchain never fails a gate on lint/format vintage; the strict layer (clippy `--deny warnings`, exact fmt) is the reference channel's verdict.
 
 ## Rust workspace selection
 

@@ -1660,7 +1660,7 @@ does not compile them.
 
 The extension is pre-built in published packages. For source builds:
 
-- Rust 1.100.1 (the workspace MSRV is Rust 1.100)
+- Rust 1.100.0 (the workspace MSRV is Rust 1.100; one version runs the repo — ADR-116)
 - maturin (installed automatically with `uv sync`)
 
 Local Rust and maturin development builds intentionally use the workspace

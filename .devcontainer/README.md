@@ -18,7 +18,7 @@ three reasons:
 
 1. **More tools packaged, newer versions** — Fedora 44 ships uv directly
    (Ubuntu has no package) and nodejs24 Active LTS as a clean metapackage.
-   Rust is rustup-managed (see the tool table), not dnf.
+   The full Rust toolchain stack is dnf-packaged too (see the tool table).
 2. **Host parity** — the development host runs Fedora, so the container mirrors
    the host's toolchain versions and behavior.
 3. **No features needed** — on the prior Ubuntu base we relied on the `node`
@@ -88,7 +88,7 @@ time):
 | Tool        | dnf package(s)                            | Notes                                            |
 |-------------|-------------------------------------------|--------------------------------------------------|
 | Python 3.14 | `python3`, `python3-devel`, `python3-pip` | `python3-devel` ships `libpython3.14.so` in `/usr/lib64` — required by PyO3. |
-| Rust 1.100.1 (+ 1.100 MSRV) | rustup (`sh.rustup.rs`) | Pinned by `rust-toolchain.toml` (1.100.1, minimal + clippy/rustfmt/rust-src/llvm-tools-preview); the MSRV toolchain behind `just check-msrv` tracks `rust/Cargo.toml`'s `rust-version`. Same upstream toolchain binary CI installs. |
+| Rust 1.100.0 | `rust`, `cargo`, `clippy`, `rustfmt`, `rust-src` | Version-pinned to `rust/Cargo.toml`'s MSRV floor — one Rust version runs the repo (ADR-116). `rust-toolchain.toml` records the same reference channel for rustup hosts; `just check-msrv` compiles at exactly the floor. |
 | Node 24 LTS | `nodejs24`                                | Active LTS (EOL 2028-04). Provides node + npm in one package; npm installs the global `agent-browser` in the Dockerfile. |
 | `just`      | `just`                                    |                                                  |
 | `direnv`    | `direnv`                                  | Hooked into `/etc/bashrc` at build time. The repo `.envrc` is a deliberate no-op inside the container (guarded on `/run/.containerenv`; `containerEnv` owns those vars) — it exists for the host side of the bind mount. |
@@ -176,17 +176,20 @@ tmux show -gv terminal-overrides         # expect *:Tc present
 ## Notes / caveats
 
 - **No devcontainer features**: python, node, just, uv, and tmux are all in
-  the Dockerfile via dnf (Rust via rustup; Foundry/pi via their installers). If you want to re-add the `python` feature, do NOT
+  the Dockerfile via dnf (Foundry/pi via their installers). If you want to re-add the `python` feature, do NOT
   do so without also ensuring a shared `libpython.so` is on the link path —
   the feature installs a static-only build that breaks PyO3. dnf's
   `python3-devel` is the safe shared-lib variant.
-- **Rust is rustup-managed, not dnf** (changed 2026-10-14): the dnf
-  `rust`/`cargo` stack ignored `rust-toolchain.toml`, so the channel pin was
-  inert and the toolchain moved underneath it (this README documented 1.96
-  while `rustc --version` had drifted to Fedora's 1.98.1 rebuild) — and a
-  distro rebuild is not the binary CI installs, one more local/CI codegen
-  divergence. rustup enforces the pin, provides the MSRV toolchain behind
-  `just check-msrv`, and matches CI's toolchain.
+- **Rust is the dnf stack, version-pinned** (changed 2026-12-06, ADR-116;
+  the rustup era ran 2026-10-14 → 2026-12-06): one Rust version runs the repo —
+  1.100.0, `rust/Cargo.toml`'s MSRV floor — and the Dockerfile pins the dnf
+  packages to it, so a distro version move is a reviewable diff instead of the
+  silent drift that era existed to escape (this README documented 1.96 while
+  `rustc --version` had drifted to Fedora's 1.98.1 under a floating install).
+  `just check-toolchain` fails closed below the floor, and the strict
+  lint/format verdict is that one version's on the local and CI sides alike.
+  The accepted tradeoff: a distro rebuild is not the binary CI installs —
+  ADR-072 governs any CI-only codegen failure.
 - **lld is the one devcontainer linker** via the user-level
   `~/.cargo/config.toml` baked into the image (NOT a committed
   `rust/.cargo/config.toml`). This is deliberate: a repo-local config would
