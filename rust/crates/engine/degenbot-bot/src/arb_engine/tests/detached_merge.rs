@@ -3,19 +3,28 @@ use super::*;
 // -------------------------------------------------------------------
 // detached enqueue + sidecar merge
 // -------------------------------------------------------------------
-/// Structural acceptance (red/green): with the one (detached) arm and an
-/// injected 400ms slow path, `run_epoch` — driven via
+/// Structural acceptance: with the one (detached) arm and an injected slow
+/// path that PARKS until this test releases it, `run_epoch` — driven via
 /// the production `EngineStages` solve seam, which also spawns the
 /// merge sidecar — RETURNS before the merge lands, and the sidecar
-/// populates every result (slow + fast) shortly after enqueue.
+/// populates every result (slow + fast) shortly after enqueue. The parked
+/// solve makes enqueue-end a fact about ordering, not about how long a sleep
+/// lasted.
 #[test]
 fn detached_cycle_returns_at_enqueue_end_and_sidecar_merges() {
     if std::thread::available_parallelism().is_ok_and(|n| n.get() < 2) {
         eprintln!("skipping: detached-cycle structural test requires >=2 cores");
         return;
     }
-    let (engine, pool_ids, path_ids) = detached_fixture(400);
+    let (mut engine, pool_ids, path_ids) = detached_fixture(0);
     let slow_pid = path_ids[0];
+    let parked = std::sync::Arc::new(ParkedSolve::default());
+    let hook = std::sync::Arc::clone(&parked);
+    engine.cycle.test_solve_delay = Some(std::sync::Arc::new(move |pid: u64| {
+        if pid == slow_pid {
+            hook.park();
+        }
+    }));
     let engine = std::sync::Arc::new(parking_lot::Mutex::new(engine));
     let affected_keys_v2: Vec<degenbot_pools::AffectedKey> = pool_ids
         .iter()
@@ -25,44 +34,26 @@ fn detached_cycle_returns_at_enqueue_end_and_sidecar_merges() {
         std::sync::Arc::clone(&engine),
         std::sync::Arc::new(degenbot_substrate::EpochDelta::new(0u64)),
     );
-    let t0 = std::time::Instant::now();
     handle.run_solve_cycle(
         crate::arb_engine::test_harness::cycle_ticket(&affected_keys_v2),
         100,
         &BlockMetadata::default(),
     );
-    let returned = t0.elapsed();
-    // RETURNS before the merge lands: strictly inside the injected 400ms
-    // slow-solve window, and the slow path's result is NOT in the map yet.
+    parked.await_entered(DEADLOCK_GUARD);
     assert!(
-        returned < std::time::Duration::from_millis(250),
-        "detached cycle must return at enqueue end (before the 400ms slow \
-             solve can merge); took {returned:?}"
+        !engine.lock().cycle.results.contains_key(&slow_pid),
+        "the cycle returned at enqueue end while the slow solve was still parked, \
+         so its result cannot be applied yet"
     );
-    {
-        let engine_guard = engine.lock();
-        assert!(
-            !engine_guard.cycle.results.contains_key(&slow_pid),
-            "the slow path must NOT be merged at enqueue-end return"
-        );
-    }
-    // The sidecar populates every result (fast + slow) shortly after
-    // enqueue. Wait for the FULL set, not just the slow pid: the fast
-    // stragglers merge on the same sidecar pipe and their completion order
-    // relative to the slow pid is not guaranteed, so a slow-pid-only wait
-    // could read `results.len()` while a fast merge was still in flight and
-    // flaked at 2 != 3. Widened ~15s: the sidecar shares solve seats with
-    // concurrently running tests, so the old 5s valve could expire under load.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    parked.release();
+    let deadline = std::time::Instant::now() + DEADLOCK_GUARD;
     while engine.lock().cycle.results.len() < 3 {
         assert!(
             std::time::Instant::now() < deadline,
-            "the sidecar must merge all three detached stragglers within ~15s of enqueue"
+            "the sidecar must merge all three detached stragglers"
         );
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    // The slow (delayed) path is among them — proven applied by the sidecar,
-    // not the inline drain (it was absent at enqueue-end return above).
     assert!(
         engine.lock().cycle.results.contains_key(&slow_pid),
         "the slow path must be applied by the sidecar"
@@ -77,6 +68,7 @@ fn detached_cycle_returns_at_enqueue_end_and_sidecar_merges() {
         3
     );
 }
+
 /// Q1a stale policy (red/green): a straggler whose resolved-update stamp
 /// is stale (a pool ticked during the solve → its `update_block` moved)
 /// is DROPPED, not applied. A fresh-stamp straggler applies

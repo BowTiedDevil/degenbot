@@ -100,7 +100,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_zero_interval_never_blocks() {
         let pace = TickFetchPace::disabled();
         let started = Instant::now();
@@ -108,25 +108,26 @@ mod tests {
             pace.wait().await;
         }
         assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "a disabled gate stays off the fast path"
+            started.elapsed().is_zero(),
+            "a disabled gate reserves no slot, got {:?}",
+            started.elapsed()
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_gate_spaces_two_fetches() {
         let pace = TickFetchPace::from_millis(40);
         pace.wait().await;
         let second = Instant::now();
         pace.wait().await;
         assert!(
-            second.elapsed() >= Duration::from_millis(30),
+            second.elapsed() >= Duration::from_millis(40),
             "the second fetch waited for its reserved slot, got {:?}",
             second.elapsed()
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn concurrent_fetches_slot_behind_each_other() {
         let pace = std::sync::Arc::new(TickFetchPace::from_millis(30));
         let started = Instant::now();
@@ -139,7 +140,7 @@ mod tests {
             assert!(handle.await.is_ok(), "the fetch task panicked");
         }
         assert!(
-            started.elapsed() >= Duration::from_millis(55),
+            started.elapsed() >= Duration::from_millis(60),
             "three fetch slots are two intervals apart, got {:?}",
             started.elapsed()
         );

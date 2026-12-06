@@ -2050,7 +2050,7 @@ mod tests {
     }
 
     #[test]
-    fn close_aborts_an_armed_pump_handle() {
+    fn close_aborts_an_armed_pump_handle_within_the_grace_watchdog() {
         let driver = driver_for_test();
         let handle = runtime().spawn(std::future::pending::<()>());
         // A stand-in live loop, seeded through the session's own running pose.
@@ -2060,7 +2060,7 @@ mod tests {
         runtime().block_on(driver.close());
         assert!(
             started.elapsed() < PUMP_STOP_GRACE,
-            "a close with a finished loop resolves promptly; took {:?}",
+            "a close with a finished loop resolves inside the pump stop grace the driver itself joins on; took {:?}",
             started.elapsed()
         );
         assert!(!driver.current_phase().live_loop_armed());
@@ -2314,7 +2314,7 @@ mod tests {
     }
 
     #[test]
-    fn a_close_with_no_crawl_plans_an_empty_edge_and_tears_down_as_before() {
+    fn a_close_with_no_crawl_plans_an_empty_edge_and_tears_down_within_the_grace_watchdog() {
         let driver = driver_for_test();
         assert!(
             driver.crawl_handle().is_none(),
@@ -2324,7 +2324,7 @@ mod tests {
         let report = runtime().block_on(driver.close());
         assert!(
             started.elapsed() < PUMP_STOP_GRACE,
-            "an empty crawl edge owes no wait; took {:?}",
+            "an empty crawl edge owes no wait inside the pump stop grace; took {:?}",
             started.elapsed()
         );
         assert_eq!(report.crawl, CrawlExit::None);
@@ -2336,7 +2336,7 @@ mod tests {
     /// truncated) while the join is still unresolved, and only the run's own
     /// resolution reaches `Stopped`.
     #[test]
-    fn a_close_latches_the_crawl_before_the_pump_join() {
+    fn a_close_latches_the_crawl_before_the_pump_join_within_the_grace_watchdog() {
         let driver = Arc::new(driver_for_test());
         let fixture = live_crawl_for_test(&driver);
         assert_eq!(

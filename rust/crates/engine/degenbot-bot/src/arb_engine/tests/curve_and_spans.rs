@@ -4,6 +4,10 @@ use degenbot_pools::{
     YVariant,
 };
 
+/// The window the streaming-delivery test watches for a fast batch before it
+/// releases the parked slow path: a watchdog, never an ordering assertion.
+const FAST_BATCH_WATCHDOG: std::time::Duration = std::time::Duration::from_secs(2);
+
 // -----------------------------------------------------------------------
 // Curve stableswap solve branch
 // -----------------------------------------------------------------------
@@ -1266,22 +1270,22 @@ fn streaming_delivery_emits_fast_result_while_slow_path_solves() {
         );
     }
     // Structural interleave (mirror of the solve-orchestration test): the
-    // slow path's hook parks until the delivery side stamped a flag (set
-    // by the payer loop below when it sees any batch), then releases.
+    // slow path's hook parks until the payer loop below releases it (after a
+    // fast path's batch lands), so the interleave is an ordering fact.
     let slow_pid = path_ids[0];
     let fast_pids: Vec<u64> = path_ids[1..].to_vec();
-    let observed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let hook_observed = observed.clone();
+    let released = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let released_for_hook = std::sync::Arc::clone(&released);
     engine.cycle.test_solve_delay = Some(std::sync::Arc::new(move |pid: u64| {
         if pid == slow_pid {
-            // The park only needs to outlast the fast paths' solve; the
-            // window is scaled to that, not to a multi-second wall.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
-            while std::time::Instant::now() < deadline {
-                if hook_observed.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
+            let (flag, changed) = &*released_for_hook;
+            let mut flag = flag
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*flag {
+                flag = changed
+                    .wait(flag)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
         }
     }));
@@ -1302,15 +1306,15 @@ fn streaming_delivery_emits_fast_result_while_slow_path_solves() {
         );
         engine
     });
-    // Payer: drain the channel from THIS thread while the solve_THREAD
-    // holds the engine Mutex; declare success as soon as any batch carries
-    // a fast path.
+    // Payer: drain the channel from THIS thread while the solve THREAD holds the
+    // engine Mutex. The slow path is parked until this loop releases it, so what
+    // landed while it was parked is an ordering fact, not a duration.
     let mut saw_fast_batch = false;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
-    while std::time::Instant::now() < deadline {
-        if observed.load(std::sync::atomic::Ordering::Relaxed) {
-            break;
-        }
+    // A watchdog, not an ordering assertion: a fast batch that never arrives
+    // inside this window leaves the ordering unobserved (the post-join fallback
+    // below still decides the verdict) instead of parking the test.
+    let watchdog = std::time::Instant::now() + FAST_BATCH_WATCHDOG;
+    while std::time::Instant::now() < watchdog {
         while let Ok(batch) = crate::arb_engine::test_harness::expect_batch(result_rx.try_recv()) {
             let has_fast = batch
                 .fresh
@@ -1325,9 +1329,15 @@ fn streaming_delivery_emits_fast_result_while_slow_path_solves() {
         if saw_fast_batch {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    observed.store(true, std::sync::atomic::Ordering::Relaxed);
+    {
+        let (flag, changed) = &*released;
+        *flag
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        changed.notify_all();
+    }
     let engine = joiner.join().unwrap();
     // drained bookkeeping: every path above threshold is in `delivered`.
     assert_eq!(engine.delivery.delivered.len(), 3, "all paths in delivered");
