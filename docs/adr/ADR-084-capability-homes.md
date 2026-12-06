@@ -1,11 +1,12 @@
 # ADR-084: Capability homes — doors, charters, one home per capability
 
 **Status: accepted.** Drafted as the capability-surface plan
-(`docs/architecture/capability-restructure-plan.md`, v5) and adversarially
+(its v5 plan, `docs/architecture/capability-restructure-plan.md`, was removed in the
+stale-docs cleanup `9e8db621e` and is recoverable from git history) and adversarially
 reviewed over nine rounds by three independent reviewers; all three approved
 v5. Deepens ADR-005's layering and ADR-025's seam discipline without touching
 ADR-041's stage table, ADR-073's family read modules, or ADR-080's CL state
-extraction (sequenced behind it, see D5/W5).
+extraction (sequenced behind it, see D5).
 
 > **Header note.** The solve tree's census was deleted with its last row: no external reference names a module beneath the `solve` door, so the census had nothing to grandfather. The rule it carried survives in the facade crate's authored door table (`architecture_gates.rs::consumer_paths_cross_only_the_door`), whose solve row fails on any external `solve::<module>` reference and whose census rows are reconciled in both directions.
 
@@ -118,5 +119,5 @@ root-module moves). `0.6.0-alpha.*` permits hard cutover, not silence.
   the feature explicitly and assert on run counts.
 - Every breaking path cut lands with a migration table (D7); the umbrella
   facade remains a curated capability map (W6).
-- The 33-root-module `pools` surface is pinned by a snapshot (W5 phase 0) and
-  collapses to 4 capability modules only after ADR-080 lands (W5 phase 1).
+- The 33-root-module `pools` surface is pinned by a snapshot before the collapse,
+  and collapses to 4 capability modules only after ADR-080 lands.

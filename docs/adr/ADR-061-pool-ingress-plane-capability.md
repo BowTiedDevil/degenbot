@@ -273,9 +273,8 @@ interfaces.
 - **ADR-059** — the declared==wired pinning pattern D4 extends to state
   provisioning.
 - **ADR-018** — the on-demand dispatch generalization D6 defers to.
-- `docs/architecture/strategy-seams.md`,
-  `docs/architecture/adding-a-strategy.md` — the substrate map and runbook,
-  updated at the accepted cutover.
+- `docs/architecture/adding-a-strategy.md` — the runbook, updated at the accepted
+  cutover (the seam-map page was removed in the stale-docs cleanup `9e8db621e`).
 - `.scratch/backrun-v3-sequence-unavailable-handoff.md` — the production
   autopsy this ADR's Context rests on; its D1/D2 cutover is closed by the
   reviewed sequence recorded above.

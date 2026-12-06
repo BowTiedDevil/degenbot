@@ -179,5 +179,5 @@ What actually moved differed from the plan:
 - **ADR-025** — the execution seam the adapter renamed from; the adapter is one
   of the six slots.
 - **ADR-026** — settlement / backrun terminology.
-- `GLOSSARY.md`, `docs/architecture/strategy-seams.md`,
-  `docs/architecture/adding-a-strategy.md`.
+- `GLOSSARY.md`, `docs/architecture/adding-a-strategy.md` (the seam-map page was
+  removed in the stale-docs cleanup `9e8db621e`).

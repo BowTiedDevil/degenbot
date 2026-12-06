@@ -100,7 +100,7 @@ The `CurveStableswapPool.requires_io_at_calculation_time` property exposes this 
 | Approach | Pros | Cons | Decision |
 |----------|------|------|----------|
 | **Data provider protocol** (chosen) | Single seam, easy to mock with fakes, coarser-grained than individual callbacks | Slightly larger interface | ✅ Chosen — single point of injection, cleaner pickle, simpler builder code |
-| Fetcher callbacks (earlier version) | Simple, no inheritance needed, easy to mock with lambdas | 13 constructor parameters, 13 pickle drops+reconstructs, complex builder | ❌ Replaced by `CurveDataProvider` (Plan 040) |
+| Fetcher callbacks (earlier version) | Simple, no inheritance needed, easy to mock with lambdas | 13 constructor parameters, 13 pickle drops+reconstructs, complex builder | ❌ Replaced by `CurveDataProvider` |
 | Constructor-injected provider | Explicit dependency | Forces provider abstraction into pool signature | ❌ Rejected — pool shouldn't know about providers |
 | Abstract base class | Standard OOP | Requires subclassing, overkill for simple fetch | ❌ Rejected — not Pythonic for this use case |
 | Event stream | Decoupled, reactive | Complex state synchronization | ❌ Rejected — overkill for current needs |
@@ -152,25 +152,25 @@ The `BuilderContext` frozen dataclass (one object per Bot session, passed to all
 
 ### Phase 4: Cleanup ✅
 
-Subsequent plans refined the architecture in ways this ADR should record:
+The architecture has since been refined in ways this ADR records:
 
-- **Fetchers → Data Provider** (Plan 040): Individual fetcher callbacks collapsed
+- **Fetchers → Data Provider**: Individual fetcher callbacks collapsed
   into a single `CurveDataProvider` seam — see Alternatives table.
-- **Typed builders → `build_pool()`** (Plans 044, 059): Per-type builder methods
+- **Typed builders → `build_pool()`**: Per-type builder methods
   replaced by a single `build_pool()` dispatching through the builder registry.
-- **DyCalculator gets `DyCalculationInputs`** (Plans 045, 069): The calculator
+- **DyCalculator gets `DyCalculationInputs`**: The calculator
   protocol changed from accepting a `pool` reference to a frozen dataclass of
   pre-resolved values — eliminating all private-member access from calculators.
-- **Per-block cache gets mirror-free design** (Plans 054, 077): Getter methods
+- **Per-block cache gets mirror-free design**: Getter methods
   resolve their own dependencies inline instead of requiring a mirrored update call.
-- **Provider interface split** (Plans 042, 058, 061): `EthereumProvider` replaced by
+- **Provider interface split**: `EthereumProvider` replaced by
   `ProviderBackend` protocol; subscription stubs consolidated into
   `SyncSubscriptionSupport`/`AsyncSubscriptionSupport` mixins.
-- **Builder base classes** (Plans 043, 060): V2/Aerodrome/Camelot share
+- **Builder base classes**: V2/Aerodrome/Camelot share
   `V2BuilderBase`; V3/V4 get separate base classes with frozen dataclasses for
   immutable/slot0/DB data. Async builders call the same static methods without
   inheriting.
-- **Calculation-time I/O boundary** (Plan 057): `requires_io_at_calculation_time`
+- **Calculation-time I/O boundary**: `requires_io_at_calculation_time`
   property and `_resolve_calculation_inputs_via_io` method name make the I/O
   boundary explicit (see I/O boundary table below).
 

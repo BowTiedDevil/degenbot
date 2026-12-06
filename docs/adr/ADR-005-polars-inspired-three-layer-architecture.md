@@ -17,7 +17,7 @@ degenbot mixes Python and Rust via PyO3 across two distinct questions:
    per-block hot loop?* — previously unanswered. ADR-003 mentions "thin `PyO3` handles
    over `Arc<Mutex<BotCore>>`" in passing but never canonizes the lock type or the
    session-owns-wrapper topology. The "Polars model" was referenced scattered across
-   Plan 079 and ADR-003 implications (the former `rust/AGENTS.md`, dropped in `affebc8de`, covered the generic case), but never recorded as a
+   the Rust-Owned Bot Core plan and ADR-003 implications (the former `rust/AGENTS.md`, dropped in `affebc8de`, covered the generic case), but never recorded as a
    decision for the *stateful* middle-layer case.
 
 The former `rust/AGENTS.md` (dropped in `affebc8de`) documented the **generic** PyO3 module convention — Python
@@ -267,12 +267,12 @@ unconditionally, with no `name=` override. This is the template for future wrapp
   wrapper, read/write guard split).
 - **`docs/architecture/rust-owned-bot.md` §13** — topology description and code mapping.
   inline mentions in {Bot}/{PyBot}/{PyLiquidityPool}/{PyErc20Token} de-duplicated to point here.
-- **Plan 079** ("Rust-Owned Bot Core") — first articulated the "Polars model" goal
+- **The Rust-Owned Bot Core plan** — first articulated the "Polars model" goal
   ("Python is the cockpit, Rust is the engine"). This ADR records the FFI-topology
-  decision 079 implied but never specified, and **sharpens 079's framing**: the
+  decision that plan implied but never specified, and **sharpens its framing**: the
   standalone-Rust-core target means Rust isn't merely Python's engine — it's a
   consumable library in its own right. "Cockpit/engine" survives as the *Python-bound*
-  reading; the crate split (Deferred) is the standalone reading 079 didn't name.
+  reading; the crate split (Deferred) is the standalone reading the plan didn't name.
 
 ## Deferred
 
@@ -414,5 +414,6 @@ Rust foundation commits: `755d1c7b` (pool_family discriminator),
 The companion-to-handle migration is **complete for every pool family**. The
 follow-up epic (layer-3: pump-decode per-block Curve/Balancer state directly
 into `BotState` slots, eliminating the data_provider/rate_provider callables
-for on-chain feeds) was recorded in `docs/migration-guides/sealed-pool-seam.md`, a
-guide removed in the stale-docs cleanup `71ec78b2`.
+for on-chain feeds) was recorded in a migration guide removed in the stale-docs
+cleanup `71ec78b2` (`docs/migration-guides/sealed-pool-seam.md`, recoverable from
+git history).

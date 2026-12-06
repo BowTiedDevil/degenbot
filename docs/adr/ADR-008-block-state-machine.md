@@ -4,8 +4,9 @@
 Recorded during the block-state-machine review, June 2026.
 Resolves the verify-race class of bugs (V2-V2-V3 crash at block 25397049: a Mint at 25397047
 un-applied when 25397049's `newHeads` advanced the cursor while N's liquidity log was still
-in-flight). Full design note and rationale live in `docs/architecture/block-state-machine.md`;
-this ADR records the settled shape only.
+in-flight). The full design note and rationale that page carried were removed in the
+stale-docs cleanup `9e8db621e` (recoverable from git history); this ADR records the
+settled shape only, and ADR-041 supersedes its pump machinery.
 
 > **Superseded in part (epic `MROOY7`, [ADR-041](ADR-041-block-epoch-pipeline.md)):** the
 > standalone `BlockClock` machine was folded into the one `StageMachine` and the type
@@ -247,7 +248,8 @@ family-specific work — the SM is family-agnostic (it's about block completenes
 
 ## References
 
-- `docs/architecture/block-state-machine.md` — full design note and rationale.
+- the removed design note (`docs/architecture/block-state-machine.md`; stale-docs
+  cleanup `9e8db621e`, recoverable from git history) — full rationale for this shape.
 - `docs/adr/ADR-006-bot-as-per-chain-orchestrator.md` — `Bot` as state owner; the SM is the
   per-block clock layer above `SolveCoordinator`.
 - `rust/crates/engine/degenbot-bot/src/bot_core/block_pump.rs` (line refs in the design note) —

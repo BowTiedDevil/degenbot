@@ -640,7 +640,7 @@ pool exchange's claim is its numeric marker, so:
 Cutover-found defect, fixed under this decision: the observation adapter stamped
 `continuous_observed_at_ms` from the wall clock rather than from the run's injected instant, so two
 recordings of the same chain facts differed by the milliseconds between them and no Aave corpus could
-be reproduced. The stamp is now injected ([ADR-068](ADR-068-injected-provider.md) D5's idiom):
+be reproduced. The stamp is now injected ([ADR-068](ADR-068-updater-golden-capture-replay.md) D5's idiom):
 `AlloyObservationProvider::with_clock` pins it for a recorder, and production keeps the wall clock.
 
 ### D8 — Lifecycle and terminal dispositions belong to the one engine

@@ -241,9 +241,8 @@ home's own door — so the decision (no capability state on the seam) stands
 while the count moved from fourteen to twenty-two. The snapshot-seed pair's
 authority is the shared `BotState` (`Bot::snapshot_seed_block` is the same
 read), and the FFI's engine getter goes through the shared core rather than
-through the driver. A caller inventory of the five
-([driver-seam projection audit](../architecture/driver-seam-projection-audit.md))
-leaves them in place: `verify`'s callers hold only the driver because no other
+through the driver. A caller inventory of the five (the driver-seam projection audit, removed in the
+stale-docs cleanup `9e8db621e`; recoverable from git history) leaves them in place: `verify`'s callers hold only the driver because no other
 home carries a verify lifecycle (`EngineStages` has no such member), and the
 other four each carry a read/write discipline — a `LockSite` claim, and in the
 shell the guard-inside-`py.detach` rule — that a caller reaching through

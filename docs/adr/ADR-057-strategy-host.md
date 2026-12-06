@@ -454,5 +454,5 @@ mock possible; that absence is the gate.
   the vocabulary this host fixes.
 - **ADR-043** — the observability standard; the policy fold emits structured
   events on the `degenbot.strategy.head` target.
-- `docs/architecture/strategy-seams.md`,
-  `docs/architecture/phase-b-architecture.html`, `GLOSSARY.md`.
+- `docs/architecture/adding-a-strategy.md`, `GLOSSARY.md` (the seam-map page and
+  the phase-B architecture note were removed in the stale-docs cleanup `9e8db621e`).

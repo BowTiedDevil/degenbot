@@ -225,8 +225,9 @@ differs by hundreds of millions of wei at `x = 1` and multi-thousand-wei at
 production-scale inputs. The cause is structural - the CL step floors the
 post-fee net input before the invariant, and floors both the geometric-mean
 liquidity and the spot price - so it is not an accumulation a probe could
-erase. Evidence: `docs/architecture/v2-cl-parity-probe.md`; the probe's
-decision-critical invariants (exactly 1,236 comparisons, full-input
+erase. Evidence: the probe write-up (`docs/architecture/v2-cl-parity-probe.md`,
+removed in the stale-docs cleanup `9e8db621e`; recoverable from git history); the
+probe's decision-critical invariants (exactly 1,236 comparisons, full-input
 consumption everywhere, zero-for-one divergence strictly non-positive, zero
 divergence in the deep sub-`1e-3` regime) are pinned as a durable census by
 `degenbot-pools`' `tests/v2_degenerate_cl_parity.rs`, so a rounding change in
@@ -330,7 +331,8 @@ of the probe regardless of pass/fail.
   active-set walk intersects. Terminology: `GLOSSARY.md` profit envelope.
 - The hull-edge seed of the walk's first-piece right-edge bisection is a
   measured no-op under the production event solver and is not shipped.
-  Evaluation: `docs/architecture/hull-edge-seed-evaluation.md`.
+  Evaluation: the hull-edge evaluation, removed in the stale-docs cleanup
+  `9e8db621e` (recoverable from git history).
 
 ## Open questions
 

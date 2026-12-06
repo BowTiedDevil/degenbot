@@ -3,12 +3,14 @@
 **Status: implemented** (2026-09-07, ergo epic `MROOY7` / task `PLRGIN`).
 Settled in the originating architecture conversation, recorded here so every
 later task can execute without it; the user checkpoint on this ADR was
-sign-off of the stage table and seam retirement list (canonical form in
-[the design doc](../architecture/block-epoch-pipeline.md)). Implemented across
+sign-off of the stage table and seam retirement list (the design doc that carried
+the canonical form was removed in the stale-docs cleanup `9e8db621e`; this ADR is
+the record). Implemented across
 the epic's tasks and validated by the final-integration gate: capture-replay
 regression sweep (zero divergences; see PLRGIN result) and the live Jaeger
 soak A/B against the pre-epic operator baselines
-(../architecture/stateview-feasibility.md §3). The unified `StageMachine`
+(the stateview feasibility spike write-up, removed in the stale-docs cleanup
+`9e8db621e`; recoverable from git history). The unified `StageMachine`
 lives at `rust/crates/engine/degenbot-bot/src/bot_core/stage_machine.rs` (ergo
 `7NFYQW`); the retired `DrainSink`/`Engine`/`SolveCoordinator`/
 `DispatchOwner`/`DirtySets`/`EngineSubscriber` seams are gone (SZJUKL).
@@ -59,8 +61,8 @@ Finalized**, plus **`Rewind{to_epoch}`** on reorg.
 
 `Rewind` is a transition from any stage to a fresh epoch at an earlier block;
 the epoch's `seq` bumps and stale contexts fail fast. Full stage
-responsibilities, data-plane posture, and absorbed sub-state are specified in
-[the design doc](../architecture/block-epoch-pipeline.md).
+responsibilities, data-plane posture, and absorbed sub-state are specified in the
+stage table below.
 
 The six existing machines **fold in as sub-state** of the stage machine;
 their pinned tests are the behavioral contract and are ported verbatim.

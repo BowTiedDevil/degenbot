@@ -1,9 +1,10 @@
 # ADR-108: Bound-certified search is scoped to piecewise-Möbius classes
 
 **Status: proposed (research complete; no production cutover).** (2026-11-26;
-ergo task `J24WJQ`.) Extends the optimality-contract clarification in
-`docs/architecture/mobius_v3_ending_range_enumeration_evaluation.md` and the
-black-box hook boundary in [ADR-090](ADR-090-v4-hook-black-box-finalist-requote.md).
+ergo task `J24WJQ`.) Extends the optimality-contract clarification the removed
+enumeration study carried (`docs/architecture/mobius_v3_ending_range_enumeration_evaluation.md`,
+stale-docs cleanup `9e8db621e`; recoverable from git history) and the black-box hook
+boundary in [ADR-090](ADR-090-v4-hook-black-box-finalist-requote.md).
 This ADR records a class boundary and measured prototype results; it does not
 change a solver, add a runtime stance, or introduce a compatibility layer.
 
@@ -21,7 +22,8 @@ This is not the only unqualified search contract. Solidly, Balancer weighted,
 Balancer stable, and Curve stableswap use `solve_golden_section_path_int`,
 documented as a unimodal search on the real leaf
 (`solve/mixed/solve.rs`). Curve stableswap has measured non-concave
-counterexamples (`docs/architecture/stableswap-gate-bounds-and-solve-method-evaluation.md`).
+counterexamples (recorded in the removed gate-bounds evaluation, stale-docs cleanup
+`9e8db621e`; recoverable from git history).
 M8 does not silently change any of those arms.
 
 The impossibility is informational, not a tuning problem. Given only a finite

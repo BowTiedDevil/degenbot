@@ -28,7 +28,8 @@ heavy drains, walking 2,500+ affected paths), blocking:
 - `latest_results` (Python reads solved results)
 - `register_path` (Python registers new arb paths)
 
-The RAYPAR lab (`docs/rayon-parallelism-lab.md`) identified the solve
+The RAYPAR lab (its report, `docs/rayon-parallelism-lab.md`, was removed in the
+stale-docs cleanup `9e8db621e`; recoverable from git history) identified the solve
 parallelism problem (LPT partition, 4.91→7.80 efficiency). This ADR covers
 the complementary lock-contention work: sharding the engine's mutable fields
 so non-drain operations don't park behind a drain.
