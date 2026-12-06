@@ -39,7 +39,8 @@ from degenbot.runner._sim_submit import (
     build_batch_executor,
     build_probe_executor,
 )
-from degenbot.runner.session import Session, SessionPhase
+from degenbot.runner._session_phase import SessionPhase
+from degenbot.runner.session import Session
 from tests.deadlock_guard import DEADLOCK_GUARD_S
 from tests.helpers.seam import quote_execution_probe_py
 from tests.helpers.session import (

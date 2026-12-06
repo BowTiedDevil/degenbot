@@ -39,7 +39,8 @@ from degenbot.runner import BotRunner
 from degenbot.runner._relay_posture import RelayPosture
 from degenbot.runner._run_ritual import RunRitual
 from degenbot.runner.build_paths import ConstructionContext
-from degenbot.runner.session import PhaseError, Session, SessionPhase
+from degenbot.runner._session_phase import PhaseError, SessionPhase
+from degenbot.runner.session import Session
 from tests.deadlock_guard import DEADLOCK_GUARD_S
 from tests.fakes.bot import FakeBot, RecordingPyBot
 from tests.fakes.engine import FakeEngine, FakeEngineRegistry
@@ -554,6 +555,20 @@ class TestSigintHandler:
             "immediately, even while the main thread is blocked in find_paths"
         )
         await session.shutdown()
+
+    async def test_the_teardown_restores_the_handler_once(self) -> None:
+        baseline = signal.getsignal(signal.SIGINT)
+        runner = _runner(install_sigint=True)
+        await runner.start()
+        assert signal.getsignal(signal.SIGINT) is not baseline
+
+        await runner.session.close()
+        assert signal.getsignal(signal.SIGINT) is baseline
+
+        await runner.session.close()
+        assert signal.getsignal(signal.SIGINT) is baseline, (
+            "a second teardown restores nothing (the handler is already unbound)"
+        )
 
 
 class TestConstructionContext:

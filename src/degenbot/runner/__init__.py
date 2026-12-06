@@ -33,6 +33,8 @@ surface above.
 """
 
 from degenbot.runner._actors import ActivationGateRefused
+from degenbot.runner._session_construction import InjectedActors, ResolvedSessionActors
+from degenbot.runner._session_phase import PhaseError, SessionPhase
 from degenbot.runner.bot_runner import BotRunner
 from degenbot.runner.build_paths import (
     BuildPathsOptions,
@@ -40,13 +42,7 @@ from degenbot.runner.build_paths import (
     build_paths,
 )
 from degenbot.runner.config import ArbitrageConfig
-from degenbot.runner.session import (
-    InjectedActors,
-    PhaseError,
-    ResolvedSessionActors,
-    Session,
-    SessionPhase,
-)
+from degenbot.runner.session import Session
 
 __all__ = [
     "ActivationGateRefused",

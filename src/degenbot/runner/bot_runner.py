@@ -36,8 +36,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Self
 
+from degenbot.runner._session_construction import InjectedActors
 from degenbot.runner._sim_submit import ProbeCapital
-from degenbot.runner.session import InjectedActors, Session
+from degenbot.runner.session import Session
 
 if TYPE_CHECKING:
     from degenbot.dispatch import ProbeReport
@@ -62,7 +63,7 @@ class BotRunner:
     through the cross-task channel.
 
     Testability seams (mirrors ``EngineRegistry``'s ``engine=`` seam): the
-    ``actors`` record (:class:`~degenbot.runner.session.InjectedActors`)
+    ``actors`` record (:class:`~degenbot.runner._session_construction.InjectedActors`)
     injects the actor trio, the module functions, and the scheduler; a cockpit
     test that wants a ready session without the boot I/O builds one with
     :meth:`~degenbot.runner.session.Session.for_test` instead.

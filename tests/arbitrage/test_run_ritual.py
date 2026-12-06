@@ -26,7 +26,8 @@ import pytest
 from degenbot.runner._consume import consume_result_batches
 from degenbot.runner._run_ritual import RunRitual, StartupPlan
 from degenbot.runner._session_watch import SessionEndVerdict, SessionWatch
-from degenbot.runner.session import InjectedActors, PhaseError
+from degenbot.runner._session_construction import InjectedActors
+from degenbot.runner._session_phase import PhaseError
 from tests.deadlock_guard import DEADLOCK_GUARD_S
 from tests.fakes.bot import FakeBot, RecordingPyBot
 from tests.fakes.engine import FakeEngineRegistry

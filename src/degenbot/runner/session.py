@@ -6,13 +6,27 @@ the sim context, the run-phase handles (the registration context and the
 pipelines), the submission-smoke FSM, and the lifecycle FSM. Nothing is mirrored
 on a facade — readers consult the session, and mutations ride its mutators.
 
+The class stays whole. Its three self-contained neighbours are extracted
+instead: the lifecycle FSM (:mod:`~degenbot.runner._session_phase`), the
+construction records and their one conversion
+(:mod:`~degenbot.runner._session_construction`), and the process-signal guard
+(:mod:`~degenbot.runner._session_signals`) each answer a question that needs no
+session state, while every coordination verb here reads several of this class's
+fields at once. Decomposing those verbs would hand each collaborator the same
+five-to-eight-field bundle — an interface as wide as the code behind it — and
+would replace the one-mutator write discipline with several holders able to
+write the same field, which is the silent-staleness hazard this owner exists to
+kill.
+
 The run's tasks are not session state: the session watch owns their membership,
 cancellation, and reaping.
 
 The lifecycle is the Rust host's ``SessionPhase`` table (``strategy_host.rs``),
-read through ``degenbot._ffi.session_phase_next``; :class:`SessionPhase`
-translates that verdict and never authors the transition matrix, and
-:class:`PhaseError` is its Python refusal surface.
+read through ``degenbot._ffi.session_phase_next``;
+:class:`~degenbot.runner._session_phase.SessionPhase` translates that verdict
+and never authors the transition matrix, and
+:class:`~degenbot.runner._session_phase.PhaseError` is its Python refusal
+surface.
 
 The startup policy is the run ritual (:mod:`~degenbot.runner._run_ritual`),
 which takes a session — not a runner — and drives consumer-attach → ``resume()``
@@ -27,16 +41,11 @@ session: ``start / run / enqueue_path / trigger_discovery / shutdown``.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import gc
 import inspect
-import signal
-from dataclasses import dataclass, field, replace
-from enum import Enum
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Self, cast
 
-from degenbot.arbitrage import session_phase_next
-from degenbot.arbitrage.engine_registry import EngineRegistry
 from degenbot.dispatch import (
     BatchExecutor,
     Dispatcher,
@@ -44,411 +53,31 @@ from degenbot.dispatch import (
     ProbeExecutor,
     ProbeReport,
     SimulateContext,
-    quote_execution_probe,
 )
 from degenbot.logging import logger as bot_logger
-from degenbot.runner._actors import (
-    build_async_w3,
-    build_bot,
-    build_sim_ctx,
-    mint_relay_posture,
-    resolve_readiness,
-)
-from degenbot.runner._consume import BlockLoop, consume_result_batches
+from degenbot.runner._actors import build_sim_ctx, mint_relay_posture, resolve_readiness
+from degenbot.runner._consume import BlockLoop
 from degenbot.runner._dispatch import RelayFanOut, SubmissionSmoke
 from degenbot.runner._render import DisplayPolicy
 from degenbot.runner._run_ritual import RunRitual
-from degenbot.runner._session_watch import SessionWatch
-from degenbot.runner._sim_submit import (
-    ExecutorInputs,
-    ProbeCapital,
-    build_executor_for,
-    build_probe_executor,
-    build_session_consumer,
+from degenbot.runner._session_construction import (
+    InjectedActors,
+    ResolvedSessionActors,
+    SessionConstructionGate,
 )
-from degenbot.runner.build_paths import build_paths
+from degenbot.runner._session_phase import SessionPhase
+from degenbot.runner._session_signals import SignalGuard
+from degenbot.runner._session_watch import SessionWatch
+from degenbot.runner._sim_submit import ProbeCapital
 from degenbot.runner.diag import arm_diagnostics
-from degenbot.strategy import settlement_broadcast_endpoints, validate_strategy_readiness
 from degenbot.uniswap.deployments import EthereumMainnetUniswapV4
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Coroutine
-
-    from degenbot import Bot
-    from degenbot.provider import AsyncAlloyProvider
     from degenbot.runner._relay_posture import RelayPosture
     from degenbot.runner._session_watch import SessionEndVerdict
     from degenbot.runner.build_paths import ConstructionContext
     from degenbot.runner.config import ArbitrageConfig
     from degenbot.strategy import StrategyReadinessView
-
-
-class PhaseError(RuntimeError):
-    """Cockpit phase violation: a lifecycle method ran in the wrong phase.
-
-    The session phase machine is ``New -> Started -> Running -> Closed``:
-    ``start()`` builds once from ``New`` and is an idempotent no-op on
-    ``Started`` re-entry (Running/Closed re-entry raises); ``run()`` requires
-    ``Started``; ``enqueue_path`` / ``trigger_discovery`` require ``Running``;
-    ``shutdown()`` stays deliberately any-phase and idempotent (the SIGINT
-    teardown ordering depends on it).
-
-    The transition table itself is the Rust host's ``SessionPhase``
-    (``strategy_host.rs``), read through ``degenbot._ffi.session_phase_next``;
-    this exception is the Python surface of its refusals.
-    """
-
-
-class SessionPhase(Enum):
-    """Cockpit session phase (the public signal is :class:`PhaseError`).
-
-    Legality is the Rust host's ``SessionPhase`` table (``strategy_host.rs``),
-    read through ``degenbot._ffi.session_phase_next``; the enum translates that
-    verdict into :class:`PhaseError` and never authors the transition matrix.
-    """
-
-    NEW = "new"
-    STARTED = "started"
-    RUNNING = "running"
-    CLOSED = "closed"
-
-    def _next(self, operation: str) -> SessionPhase | None:
-        """Return the host's verdict for ``operation`` (``None`` = refused).
-
-        Args:
-            operation: The host-side operation name (``start`` / ``run`` /
-                ``query`` / ``shutdown``).
-
-        Returns:
-            The admitted next phase, or ``None`` when the host refuses the
-            operation in this phase.
-
-        """
-        next_name = session_phase_next(self.value, operation)
-        return None if next_name is None else SessionPhase(next_name)
-
-    def on_start(self) -> SessionPhase:
-        """Apply the operator startup move; the host admits it from New/Started.
-
-        Returns:
-            The admitted next phase.
-
-        Raises:
-            PhaseError: When the current phase refuses the start move.
-
-        """
-        next_phase = self._next("start")
-        if next_phase is None:
-            msg = f"start() in phase {self.value!r} - session can only start from New"
-            raise PhaseError(msg)
-        return next_phase
-
-    def on_run(self) -> SessionPhase:
-        """Apply the main-loop entry move; the host admits it from Started.
-
-        Returns:
-            The admitted next phase.
-
-        Raises:
-            PhaseError: When the current phase refuses the run move.
-
-        """
-        next_phase = self._next("run")
-        if next_phase is None:
-            msg = f"run() requires phase 'started' (session phase is {self.value!r})"
-            raise PhaseError(msg)
-        return next_phase
-
-    def on_query(self, method: str) -> SessionPhase:
-        """Apply the add-a-path/discovery gate; the host admits it while Running.
-
-        Args:
-            method: The operator method name (for the refusal message).
-
-        Returns:
-            The admitted next phase.
-
-        Raises:
-            PhaseError: When the current phase refuses the query.
-
-        """
-        next_phase = self._next("query")
-        if next_phase is None:
-            msg = f"{method}() needs 'running' (phase is {self.value!r})"
-            raise PhaseError(msg)
-        return next_phase
-
-    def on_shutdown(self) -> SessionPhase:
-        """Apply the teardown move; the host admits it from every phase.
-
-        Returns:
-            The admitted next phase.
-
-        Raises:
-            PhaseError: When the host table refuses the shutdown move.
-
-        """
-        next_phase = self._next("shutdown")
-        if next_phase is None:  # pragma: no cover - the host table is total
-            msg = f"shutdown() refused in phase {self.value!r}"
-            raise PhaseError(msg)
-        return next_phase
-
-
-type _ProbeQuote = Callable[..., Awaitable[Any]]
-type _ProbeExecutorFactory = Callable[[Session, ProbeCapital], ProbeExecutor]
-type _PathBuilder = Callable[..., Awaitable[None]]
-type _Consumer = Callable[..., Coroutine[Any, Any, None]]
-type _ConsumerFactory = Callable[..., Any]
-type _Scheduler = Callable[[Coroutine[Any, Any, None]], asyncio.Task[Any]]
-type _PipelineFactory = Callable[[Session], Any]
-
-
-def _pick(injected: Any, production: Any) -> Any:
-    """Answer the injected seam when one is set, else the production default.
-
-    Args:
-        injected: The injected value (``None`` = no injection).
-        production: The production default.
-
-    Returns:
-        The seam the actor record carries.
-
-    """
-    return production if injected is None else injected
-
-
-def build_session_probe_executor(session: Session, capital: ProbeCapital) -> ProbeExecutor:
-    """Construct the session's probe executor for ONE capital posture.
-
-    The probe construction's production default: the sim half of the session
-    executor's, over the inputs the session resolves, with the posture stated in
-    ONE place (:data:`ProbeCapital`).
-
-    Args:
-        session: The session whose handles the probe is built over.
-        capital: The ONE capital posture this executor assumes.
-
-    Returns:
-        The constructed probe executor.
-
-    """
-    return build_probe_executor(replace(ExecutorInputs.from_session(session), capital=capital))
-
-
-@dataclass(frozen=True)
-class InjectedActors:
-    """The session's optional construction inputs (``None`` = resolved from cfg).
-
-    This is the ONLY record whose seams may be ``None``: a seam left unset is
-    built from the typed config, a seam set is adopted verbatim. Its one
-    conversion is :meth:`ResolvedSessionActors.build`, which answers the one
-    :class:`ResolvedSessionActors` record the session carries; the two records
-    are deliberately distinct (optional inputs, required runtime shape) and
-    nothing else holds either of them.
-    """
-
-    bot: Bot | None = None
-    engine_registry: EngineRegistry | None = None
-    async_w3: AsyncAlloyProvider | None = None
-    path_builder: _PathBuilder | None = None
-    consumer: _Consumer | None = None
-    #: Factory for the session's sim/submit pipeline (``None`` = the production
-    #: :class:`~degenbot.dispatch.BatchExecutor`); tests inject a stub to
-    #: observe the pipeline seam without the Rust sim path.
-    pipeline_factory: _PipelineFactory | None = None
-    #: Factory for the session's core event consumer (``None`` = the production
-    #: :class:`~degenbot.dispatch.SessionConsumer` over the engine's hand-off);
-    #: tests inject a stub so a fake engine needs no live session.
-    consumer_factory: _ConsumerFactory | None = None
-    #: Offline seam for the live activation gate: when set, the session's relay
-    #: posture is this injected value (lifecycle tests pin a stub; production
-    #: leaves it unset so the Rust readiness resolution owns the posture and the
-    #: gate refuses an unsettled live boot).
-    relay_posture: RelayPosture | None = None
-    #: Forces the session's settlement-arm posture (None = derive from the
-    #: readiness resolution). The run ritual reads this once at start():
-    #: settlement off -> no path registration, no python-state trim, the active
-    #: hosted arms (backrun drivers) enable around resume().
-    settlement_arm: bool | None = None
-    #: Factory for the activation-gate readiness resolution (None = the real
-    #: ``validate_strategy_readiness``). A factory rather than a value so a test
-    #: can express both the resolving gate and a raising refusal.
-    readiness: Callable[[], StrategyReadinessView] | None = None
-    #: Factory for the settlement broadcast endpoints (None = the real
-    #: ``settlement_broadcast_endpoints``). The refusal rides the same
-    #: ``ActivationGateRefused`` routing as the readiness gate.
-    settlement_endpoints: Callable[[], list[str]] | None = None
-    #: Offline seam for the engine-stop funnel (``shutdown()`` and the SIGINT
-    #: handler both route through :meth:`Session._stop_engine`): when set, the
-    #: funnel's stop is this injected callback; ``None`` (production) stops the
-    #: real engine through the registry.
-    stop_engine: Callable[[], None] | None = None
-    #: The registration hand-off scheduler — the coroutine->task seam the run
-    #: ritual consumes as DATA (the production default is
-    #: ``asyncio.create_task``). There is no second registration mode to select:
-    #: a deterministic test double drives the same hand-off inline.
-    scheduler: _Scheduler = asyncio.create_task
-    #: The probe's quote seam (None = the core's ``quote_execution_probe`` FFI
-    #: leaf): the adapter names the engine, the provider, the path, the fixed
-    #: input, and the block, and the seam answers the typed request.
-    probe_quote: _ProbeQuote | None = None
-    #: Factory for ONE probe executor per capital posture (None = the production
-    #: sim-half construction). It takes the session and the posture, so a double
-    #: observes the posture without a sim context to resolve inputs from.
-    probe_executor_factory: _ProbeExecutorFactory | None = None
-
-
-@dataclass(frozen=True)
-class SessionConstructionGate:
-    """The activation gate's resolved resolvers — settled before any actor exists.
-
-    The boot resolves the gate FIRST, because building the actor record builds
-    the engine and the engine's construction IS facet registration. Holding the
-    resolvers apart from the record lets the gate refuse a fleet that no engine
-    has registered yet.
-
-    This is the gate's stage of the session's one construction, not a
-    collaborator record: :meth:`from_injected` is the one home of the
-    readiness/endpoint resolution, and :meth:`ResolvedSessionActors.build`
-    adopts THIS instance's resolvers as the record's own, so the gate the boot
-    walks and the record it later builds can never read different resolvers.
-    """
-
-    readiness: Callable[[], StrategyReadinessView]
-    settlement_endpoints: Callable[[], list[str]]
-
-    @classmethod
-    def from_injected(cls, injected: InjectedActors) -> SessionConstructionGate:
-        """Resolve the gate's two factories from the construction inputs.
-
-        Args:
-            injected: The session's construction inputs.
-
-        Returns:
-            The resolved activation gate.
-
-        """
-        return cls(
-            readiness=_pick(injected.readiness, validate_strategy_readiness),
-            settlement_endpoints=_pick(
-                injected.settlement_endpoints, settlement_broadcast_endpoints
-            ),
-        )
-
-
-@dataclass(frozen=True)
-class ResolvedSessionActors:
-    """A session's resolved collaborators — production or injected, one shape.
-
-    THE one collaborator record a session carries: :meth:`build` is its only
-    conversion from :class:`InjectedActors`, and no seam is re-resolved
-    downstream. Every field is total except two genuine optionals: ``bot``
-    becomes ``None`` once the post-registration trim releases the
-    Python-companion actor (the Rust engine keeps its own ``Bot`` ref), and
-    ``stop_engine`` is ``None`` when ``shutdown()`` closes the real engine.
-    """
-
-    bot: Bot | None
-    engine_registry: EngineRegistry
-    async_w3: AsyncAlloyProvider
-    path_builder: _PathBuilder
-    consumer: _Consumer
-    consumer_factory: _ConsumerFactory
-    scheduler: _Scheduler
-    pipeline_factory: _PipelineFactory
-    readiness: Callable[[], StrategyReadinessView]
-    settlement_endpoints: Callable[[], list[str]]
-    stop_engine: Callable[[], None] | None
-    probe_quote: _ProbeQuote
-    probe_executor_factory: _ProbeExecutorFactory
-
-    @classmethod
-    def build(
-        cls,
-        cfg: ArbitrageConfig,
-        injected: InjectedActors,
-        gate: SessionConstructionGate,
-    ) -> Self | Awaitable[Self]:
-        """Resolve a session's collaborators: injected values win, production fills.
-
-        The ONE conversion from the optional construction inputs to the runtime
-        record. The live trio (``bot`` / ``async_w3`` / ``engine_registry``) is
-        built from ``cfg`` where the inputs leave it unset — opening the provider
-        is the construction's one asynchronous step, so an injected provider
-        makes the whole answer synchronous — and every other seam is adopted
-        verbatim or answered by its production default. The gate's two resolvers
-        are carried as the record's own, never re-derived.
-
-        Args:
-            cfg: The session's typed config (the fallback for an unset seam).
-            injected: The session's construction inputs.
-            gate: The resolved activation gate this boot walked.
-
-        Returns:
-            The resolved collaborator record, or the awaitable answering it when
-            the provider must be built.
-
-        """
-        if injected.async_w3 is None:
-            return cls._build_with_provider(cfg, injected, gate)
-        return cls._assemble(cfg, injected, gate, async_w3=injected.async_w3)
-
-    @classmethod
-    async def _build_with_provider(
-        cls,
-        cfg: ArbitrageConfig,
-        injected: InjectedActors,
-        gate: SessionConstructionGate,
-    ) -> Self:
-        return cls._assemble(cfg, injected, gate, async_w3=await build_async_w3(cfg))
-
-    @classmethod
-    def _assemble(
-        cls,
-        cfg: ArbitrageConfig,
-        injected: InjectedActors,
-        gate: SessionConstructionGate,
-        *,
-        async_w3: AsyncAlloyProvider,
-    ) -> Self:
-        bot = injected.bot if injected.bot is not None else build_bot(cfg)
-        engine_registry = (
-            injected.engine_registry
-            if injected.engine_registry is not None
-            else EngineRegistry(bot=bot)
-        )
-        return cls(
-            bot=bot,
-            engine_registry=engine_registry,
-            async_w3=async_w3,
-            path_builder=_pick(injected.path_builder, build_paths),
-            consumer=_pick(injected.consumer, consume_result_batches),
-            consumer_factory=_pick(injected.consumer_factory, build_session_consumer),
-            scheduler=injected.scheduler,
-            pipeline_factory=_pick(injected.pipeline_factory, build_executor_for),
-            readiness=gate.readiness,
-            settlement_endpoints=gate.settlement_endpoints,
-            stop_engine=injected.stop_engine,
-            probe_quote=_pick(injected.probe_quote, quote_execution_probe),
-            probe_executor_factory=_pick(
-                injected.probe_executor_factory, build_session_probe_executor
-            ),
-        )
-
-    def release_python_bot(self) -> Self:
-        """Answer this record with its Python-companion bot ref released.
-
-        The trim's one transition, and the record's only field move: every other
-        seam is fixed for the session's life. The Rust engine keeps its own
-        ``Bot`` ref, so dropping the Python handle is what lets the pool/token
-        objects the trim released be collected.
-
-        Returns:
-            The record with ``bot`` released.
-
-        """
-        return replace(self, bot=None)
 
 
 @dataclass
@@ -527,8 +156,10 @@ class Session:
     #: engine's booted crawl session — the operator add-a-path surface — and the
     #: main-loop trim never severs it.
     registration_context: ConstructionContext | None = None
-    _sigint_installed: bool = field(default=False, repr=False)
-    _previous_sigint_handler: object = field(default=signal.SIG_DFL, repr=False)
+    #: The process SIGINT disposition this session's run owns. The guard binds the
+    #: stop funnel once the session holds actors to stop, and restores the
+    #: disposition it replaced on teardown.
+    signals: SignalGuard = field(default_factory=SignalGuard, repr=False)
 
     # ── Lifecycle ───────────────────────────────────────────────────
     async def start(self) -> Self:
@@ -1265,47 +896,16 @@ class Session:
             bot_logger.warning(f"[shutdown] engine.close() failed: {exc!r}")
 
     def _install_sigint_handler(self) -> None:
-        """Bind a SIGINT handler that stops the Rust pump *immediately*.
+        """Hand the session's stop funnel to the process-signal guard.
 
-        The ``close()`` -> ``shutdown()`` -> ``engine.close()`` path only fires
-        once the awaited coroutine unwinds — and during ``build_paths`` the main
-        thread is blocked inside the synchronous ``find_paths`` graph prep / the
-        Rust ``find_paths_rust`` DFS. Python's default SIGINT -> raise
-        ``KeyboardInterrupt`` mechanism is *deferred* until that section yields
-        control to the eval loop, so the first Ctrl-C appeared to be swallowed:
-        the pump (on the shared tokio runtime, a separate thread) kept running,
-        the operator pressed Ctrl-C again, and only when ``find_paths`` finally
-        returned did the deferred exception unwind to ``close()`` and stop the
-        pump.
-
-        Installing this handler closes the gap: the moment SIGINT arrives,
-        ``engine.close()`` runs (the one teardown: it ends the session and
-        closes the event stream, so the consumer's pending receive sees
-        end-of-stream — idempotent, and safe to join later) regardless of what
-        the main thread
-        is doing. The Rust ``find_paths_rust`` DFS releases the GIL via
-        ``py.detach()``, so the handler *can* run even mid-DFS. We then re-raise
-        so the normal ``KeyboardInterrupt`` unwind proceeds to ``close()``
-        (which runs ``shutdown()`` again — a no-op — for the consumer
-        cancellation).
-
-        Idempotent: if already installed (or if ``signal`` can't bind — e.g. a
-        non-main thread), it's a no-op so the call site in ``start()`` is safe
-        to re-enter.
+        The binding policy stays at this call site: only a session that installs
+        the handler, and only once it holds the actors whose engine it stops. The
+        disposition the handler replaces, its idempotence, and its restore are the
+        guard's (:class:`~degenbot.runner._session_signals.SignalGuard`).
         """
-        actors = self.actors
-        if self._sigint_installed or not self.install_sigint or actors is None:
+        if not self.install_sigint:
             return
-        try:
-            self._previous_sigint_handler = signal.getsignal(signal.SIGINT)
-        except ValueError:
-            # `signal.signal` only works on the main thread; if start() is ever
-            # driven off-thread there is nothing to bind — rely on close()'s
-            # shutdown() alone.
-            return
-
-        signal.signal(signal.SIGINT, self._handle_sigint)
-        self._sigint_installed = True
+        self.signals.install(self._stop_engine if self.actors is not None else None)
 
     def _handle_sigint(self, _signum: int, _frame: object) -> None:
         """Stop the pump through the one funnel the instant SIGINT arrives.
@@ -1319,18 +919,9 @@ class Session:
             _signum: The signal number (unused).
             _frame: The interrupted frame (unused).
 
-        Raises:
-            KeyboardInterrupt: Always — after the engine stop, so the awaiting
-                coroutine unwinds through the teardown.
-
         """
-        self._stop_engine()
-        raise KeyboardInterrupt
+        self.signals.handle(_signum, _frame)
 
     def _restore_sigint_handler(self) -> None:
         """Restore the SIGINT handler ``start()`` replaced (a no-op when unbound)."""
-        if not self._sigint_installed:
-            return
-        with contextlib.suppress(ValueError, TypeError):
-            signal.signal(signal.SIGINT, cast("Any", self._previous_sigint_handler))
-        self._sigint_installed = False
+        self.signals.restore()

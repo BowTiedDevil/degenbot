@@ -4,7 +4,7 @@
 directly over injected collaborators; this module supplies the standard fake
 posture every cockpit test shares, so a test names only the facet it exercises
 instead of repeating a thirteen-seam actor list. The record it hands the seam
-is the production :class:`~degenbot.runner.session.ResolvedSessionActors`, so a
+is the production :class:`~degenbot.runner._session_construction.ResolvedSessionActors`, so a
 test exercises the same record shape a boot resolves.
 
 The doubles here are the FIXTURE (bot / engine registry / provider / dispatch
@@ -20,12 +20,12 @@ from typing import TYPE_CHECKING, Any, cast
 
 from degenbot.runner._relay_posture import RelayPosture
 from degenbot.runner.config import ArbitrageConfig, RpcCascadeOverrides
-from degenbot.runner.session import (
+from degenbot.runner._session_construction import (
     InjectedActors,
     ResolvedSessionActors,
-    Session,
     SessionConstructionGate,
 )
+from degenbot.runner.session import Session
 from tests.fakes.bot import FakeBot
 from tests.fakes.engine import FakeEngineRegistry
 from tests.fakes.runner_pipelines import StubPipeline, fake_session_consumer

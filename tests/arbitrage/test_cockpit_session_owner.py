@@ -23,7 +23,7 @@ import signal
 import pytest
 
 from degenbot.runner import BotRunner
-from degenbot.runner.session import PhaseError, SessionPhase
+from degenbot.runner._session_phase import PhaseError, SessionPhase
 from tests.fakes.engine import FakeEngineRegistry
 from tests.helpers.seam import session_phase_next
 from tests.helpers.session import (

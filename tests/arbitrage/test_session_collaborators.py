@@ -24,15 +24,17 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from dataclasses import fields
+from dataclasses import FrozenInstanceError, fields
 from typing import Any
+
+import pytest
 
 from degenbot.runner import BotRunner
 from degenbot.runner._consume import consume_result_batches
 from degenbot.runner._sim_submit import build_executor_for, build_session_consumer
 from degenbot.runner.build_paths import build_paths
 from degenbot.runner.config import ArbitrageConfig
-from degenbot.runner.session import (
+from degenbot.runner._session_construction import (
     InjectedActors,
     ResolvedSessionActors,
     SessionConstructionGate,
@@ -276,3 +278,32 @@ def test_the_resolved_record_carries_no_optional_seam() -> None:
     optional = {field.name for field in fields(ResolvedSessionActors) if "None" in str(field.type)}
 
     assert optional == {"bot", "stop_engine"}
+
+
+def test_the_records_are_immutable_and_one_move_exists() -> None:
+    """Both records are frozen, and the release is a re-answer, not a mutation.
+
+    A frozen record is what makes the conversion the ONLY write into the
+    collaborators: no reader can rewrite a resolved seam in place, so the
+    record the boot adopted and the record the session runs on cannot drift.
+    The single permitted field move is the trim's bot release, which answers a
+    new record and leaves the caller's untouched.
+    """
+    injected = InjectedActors(
+        bot=FakeBot(),
+        engine_registry=FakeEngineRegistry(backfill_target=12_000),
+        async_w3=FakeAsyncW3(),
+    )
+    built = ResolvedSessionActors.build(
+        _cfg(), injected, SessionConstructionGate.from_injected(injected)
+    )
+
+    with pytest.raises(FrozenInstanceError):
+        built.bot = None  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        injected.bot = None  # type: ignore[misc]
+
+    released = built.release_python_bot()
+    assert released.bot is None
+    assert built.bot is not None, "the release answers a new record"
+    assert released.scheduler is built.scheduler

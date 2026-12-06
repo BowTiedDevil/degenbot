@@ -2,7 +2,7 @@
 
 The driver cockpit enforces its startup ordering through a ``SessionPhase``
 machine: New -> Started -> Running -> Closed. Illegal sequencing raises
-:class:`~degenbot.runner.session.PhaseError` instead of failing obscurely, and
+:class:`~degenbot.runner._session_phase.PhaseError` instead of failing obscurely, and
 ``shutdown()`` stays deliberately any-phase/idempotent (the SIGINT teardown
 ordering depends on it).
 
@@ -14,7 +14,8 @@ from __future__ import annotations
 
 import pytest
 
-from degenbot.runner.session import PhaseError
+from degenbot.runner._session_phase import PhaseError, SessionPhase
+from tests.helpers.seam import session_phase_next
 from tests.helpers.session import session_for_test
 from tests.helpers.sigint import restore_sigint_autouse  # ruff: ignore[unused-import] — registers the autouse fixture
 
@@ -65,3 +66,37 @@ class TestPhaseMachine:
             pass
         with pytest.raises(PhaseError):
             await session.enqueue_path([], directions=None)
+
+
+_MOVES = {
+    "start": lambda phase: phase.on_start,
+    "run": lambda phase: phase.on_run,
+    "query": lambda phase: lambda: phase.on_query("enqueue_path"),
+    "shutdown": lambda phase: phase.on_shutdown,
+}
+
+
+class TestPhaseTableTranslation:
+    """The phase unit translates the Rust host's table and never authors it.
+
+    Legality is the host's (``degenbot._ffi.session_phase_next``); the enum
+    answers that verdict — the admitted phase, or a :class:`PhaseError` naming
+    the phase it refused in. Pinned on the unit itself (the cockpit and owner
+    suites drive it through the session lifecycle) so the translation has a
+    characterization of its own, independent of who calls it.
+    """
+
+    @pytest.mark.parametrize("phase", list(SessionPhase))
+    @pytest.mark.parametrize("operation", list(_MOVES))
+    def test_every_move_answers_the_host_table(self, phase: SessionPhase, operation: str) -> None:
+        expected = session_phase_next(phase.value, operation)
+        move = _MOVES[operation](phase)
+        if expected is None:
+            with pytest.raises(PhaseError, match=phase.value):
+                move()
+            return
+        assert move() is SessionPhase(expected)
+
+    def test_the_query_refusal_names_the_operator_method(self) -> None:
+        with pytest.raises(PhaseError, match="trigger_discovery"):
+            SessionPhase.STARTED.on_query("trigger_discovery")
