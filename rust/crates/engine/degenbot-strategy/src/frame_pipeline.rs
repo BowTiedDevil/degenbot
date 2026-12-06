@@ -80,7 +80,7 @@ use degenbot_core::errors::ProviderError;
 use degenbot_eventhub::PendingTx;
 use degenbot_execution::{CandidateId, DeploymentId};
 use degenbot_pools::ConcentratedLiquiditySlotLayout;
-use degenbot_rpc::provider::{AlloyProvider, DEFAULT_MAX_RETRIES};
+use degenbot_rpc::provider::{is_unsupported_method, AlloyProvider, DEFAULT_MAX_RETRIES};
 use degenbot_simulation::sim::evm2::handle::Evm2BlockSimHandle;
 use degenbot_simulation::sim::evm2::warm_code_cache::WarmCodeCacheInner;
 use degenbot_simulation::sim::frame_replay::{ReplayFrameError, ReplayableTx, SequenceReplayError};
@@ -916,8 +916,10 @@ enum BundleSimAnswer {
     /// revert report, or the node reported the failure at method level. The
     /// SHAPE is proven, so it is memoized even though the candidate dies.
     Reverted,
-    /// The node refused the ENVELOPE (`-32601` method missing, `-32602` invalid
-    /// params). The only answer that licenses another shape.
+    /// The node refused the ENVELOPE: it does not serve the METHOD
+    /// ([`is_unsupported_method`], the rpc seam's typed verdict) or it parsed
+    /// the envelope and refused its PARAMS (`-32602`). The only answer that
+    /// licenses another shape.
     ShapeRefused,
     /// The endpoint could not answer: a transport failure, an unrelated RPC
     /// error, or a `result` that is no bundle verdict at all. NOT shape
@@ -925,8 +927,10 @@ enum BundleSimAnswer {
     Unusable,
 }
 
-/// The JSON-RPC codes that mean "this endpoint does not parse this envelope".
-const METHOD_NOT_FOUND_CODE: i64 = -32601;
+/// EIP-1474's invalid-params disposition: the endpoint parsed this envelope and
+/// refused the params it carried. Not a METHOD fact — the typed
+/// `MethodAbsence` classifier reads it as per-request — so the envelope
+/// question states it here, beside the method verdict it composes with.
 const INVALID_PARAMS_CODE: i64 = -32602;
 
 /// The failure keys the documented answers use: the mev-geth per-call `error`
@@ -1011,17 +1015,23 @@ fn classify_result(result: &serde_json::Value) -> BundleSimAnswer {
     }
 }
 
-/// Read a FAILED `eth_callMany` request: the two shape codes are the only
+/// Read a FAILED `eth_callMany` request: an envelope refusal is the only
 /// negotiation evidence, an EVM revert is the bundle's verdict (the envelope
 /// parsed far enough to execute it), and every other failure is the endpoint
 /// failing.
+///
+/// The method half is NOT a second classifier: it is the rpc seam's typed
+/// verdict ([`is_unsupported_method`] over `MethodAbsence`), so this crate
+/// cannot drift from the rest of the workspace about what a node means when it
+/// says it does not serve a method. The params half stays here because it is the
+/// envelope's own question: `-32602` says the params this shape carried were
+/// refused, which the typed method classifier deliberately reads as per-request.
 fn classify_error(error: &ProviderError) -> BundleSimAnswer {
     match error {
-        ProviderError::RpcError { code, .. }
-            if *code == METHOD_NOT_FOUND_CODE || *code == INVALID_PARAMS_CODE =>
-        {
+        ProviderError::RpcError { code, .. } if *code == INVALID_PARAMS_CODE => {
             BundleSimAnswer::ShapeRefused
         }
+        _ if is_unsupported_method(error) => BundleSimAnswer::ShapeRefused,
         ProviderError::ExecutionReverted { .. } => BundleSimAnswer::Reverted,
         _ => BundleSimAnswer::Unusable,
     }
@@ -2513,6 +2523,42 @@ mod tests {
                 message: "timed out".to_string(),
             }),
             BundleSimAnswer::Unusable
+        );
+    }
+
+    /// The cells the CONVERGENCE moved, pinned: the envelope question now reads
+    /// the rpc seam's typed verdict, so a refusal that says the method itself is
+    /// absent is shape evidence even when its code is not `-32601` — EIP-1474's
+    /// `-32004` method-not-supported, and a code with no protocol disposition
+    /// whose message names the method as missing. The request dispositions stay
+    /// closed: `-32603` naming a missing method is that REQUEST's failure, never
+    /// evidence about the envelope.
+    #[test]
+    fn the_envelope_question_reads_the_typed_method_verdict() {
+        use degenbot_core::errors::ProviderError;
+
+        let rpc = |code: i64, message: &str| ProviderError::RpcError {
+            code,
+            message: message.to_string(),
+        };
+
+        assert_eq!(
+            classify_error(&rpc(-32004, "method not supported")),
+            BundleSimAnswer::ShapeRefused,
+            "EIP-1474's method-not-supported is the same refusal as method-not-found"
+        );
+        assert_eq!(
+            classify_error(&rpc(-32000, "the method eth_callMany does not exist")),
+            BundleSimAnswer::ShapeRefused,
+            "a code with no disposition whose message names the method as missing              is the typed fallback's own reading, not a second classifier's"
+        );
+        assert_eq!(
+            classify_error(&rpc(
+                -32603,
+                "internal error: the method eth_callMany does not exist"
+            )),
+            BundleSimAnswer::Unusable,
+            "a request disposition is that request's failure, never envelope evidence"
         );
     }
 
