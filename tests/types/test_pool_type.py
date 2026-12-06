@@ -13,9 +13,12 @@ import pytest
 
 from degenbot.types.pool_type import (
     BALANCER_VARIANTS,
+    KNOWN_VARIANT_SPELLINGS,
     PoolVariant,
+    VariantTypoRelation,
     _verified_variant_members,
     classify_pool_variant,
+    near_miss_variant_spelling,
 )
 from tests.helpers.seam import pool_variant_spellings
 
@@ -92,3 +95,52 @@ def test_unrecognized_is_not_vault_dependent() -> None:
     # UNRECOGNIZED must fall into the loud unknown-variant arm at the decision
     # points, never the Balancer-registration arm.
     assert PoolVariant.UNRECOGNIZED not in BALANCER_VARIANTS
+
+
+# --- Near-miss spellings: the intake's suggestion source ---
+
+
+@pytest.mark.parametrize(
+    ("raw", "intended", "relation"),
+    [
+        # A known spelling with the wrong case or format.
+        ("Aerodrome", "aerodrome", "case"),
+        ("SushiSwap", "sushiswap", "case"),
+        ("  aerodrome  ", "aerodrome", "case"),
+        ("aerodrome-v2", "aerodrome", "family-suffix"),
+        ("Aerodrome_V3", "aerodrome", "family-suffix"),
+        ("Pancakeswap-v2", "pancakeswap", "family-suffix"),
+        # A near-miss one edit off a known spelling.
+        ("aerodrom", "aerodrome", "one-edit"),
+        ("camelto", "camelot", "one-edit"),
+        ("swapased", "swapbased", "one-edit"),
+        ("sushiswaps", "sushiswap", "one-edit"),
+        ("ballancer_stable", "balancer_stable", "one-edit"),
+    ],
+)
+def test_a_near_miss_spelling_names_the_intended_variant(
+    raw: str, intended: str, relation: str
+) -> None:
+    typo = near_miss_variant_spelling(raw)
+    assert typo is not None
+    assert typo.intended == intended
+    assert typo.relation is VariantTypoRelation(relation)
+
+
+@pytest.mark.parametrize("raw", list(KNOWN_VARIANT_SPELLINGS))
+def test_a_known_spelling_is_never_a_near_miss(raw: str) -> None:
+    # The suggestion source answers for typos only: the vocabulary's own
+    # spellings are their own answer, and the suggestion table IS that
+    # vocabulary (one owner, no second list).
+    assert near_miss_variant_spelling(raw) is None
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["mycustom", "unknown-dex", "my_dex_v2", "curve", "uniswap", "", "aerodromeswap"],
+)
+def test_an_open_set_spelling_carries_no_suggestion(raw: str) -> None:
+    # The variant set is OPEN (ADR-085's <variant>_v2 kind grammar): a
+    # third-party spelling no known variant is close to is data, and intake
+    # admits it. Only a near-miss of a KNOWN spelling is a typo.
+    assert near_miss_variant_spelling(raw) is None

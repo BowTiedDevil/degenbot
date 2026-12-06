@@ -57,7 +57,11 @@ class PoolVariant(StrEnum):
     overlays), so the set cannot be closed: unknown strings surface as
     ``UNRECOGNIZED`` at the conversion point
     (:func:`classify_pool_variant`) and raise loudly at the decision points
-    that must act on variant semantics — never silently guessed.
+    that must act on variant semantics — never silently guessed. A spelling
+    close enough to a KNOWN one to be a miss of it never gets that far: the
+    registration intake refuses it by name through
+    :func:`near_miss_variant_spelling`, so a typo cannot mint a DB kind of its
+    own.
 
     Members enumerate the variants shipped in this repository; the spelling
     table itself is owned by the core and checked against it at import (see
@@ -128,6 +132,123 @@ def classify_pool_variant(variant: VariantOverride) -> PoolVariant | None:
         return PoolVariant(variant)
     except ValueError:
         return PoolVariant.UNRECOGNIZED
+
+
+class VariantTypoRelation(StrEnum):
+    """How a rejected variant spelling is close to a known one.
+
+    The relation is part of the refusal, so an operator reads *why* the
+    spelling was read as a miss instead of as an open-set name.
+    """
+
+    CASE = "case"
+    FAMILY_SUFFIX = "family-suffix"
+    ONE_EDIT = "one-edit"
+
+
+@dataclass(frozen=True, slots=True)
+class VariantSpellingTypo:
+    """A raw spelling that is a near-miss of a KNOWN variant spelling."""
+
+    intended: str
+    relation: VariantTypoRelation
+
+
+#: The suffixes :func:`derive_kind` appends to a variant, so a spelling that
+#: carries one names the bare variant it was meant to be.
+_FAMILY_SUFFIXES: tuple[str, ...] = ("_v2", "-v2", "_v3", "-v3")
+
+
+def _strip_family_suffix(spelling: str) -> str:
+    for suffix in _FAMILY_SUFFIXES:
+        if spelling.endswith(suffix):
+            return spelling[: -len(suffix)]
+    return spelling
+
+
+#: A transposition is one adjacent pair swapped, i.e. two mismatched sites.
+_SWAPPED_PAIR = 2
+
+
+def _one_edit_apart(candidate: str, known: str) -> bool:
+    """Whether exactly one edit separates two spellings.
+
+    Returns:
+        True when a single insertion, deletion, substitution, or adjacent swap
+        separates them, False otherwise.
+
+    """
+    if abs(len(candidate) - len(known)) > 1:
+        return False
+    if len(candidate) == len(known):
+        differing = [
+            index
+            for index, (one, other) in enumerate(zip(candidate, known, strict=True))
+            if one != other
+        ]
+        if len(differing) == 1:
+            return True
+        if len(differing) != _SWAPPED_PAIR:
+            return False
+        first, second = differing
+        return (
+            second == first + 1
+            and candidate[first] == known[second]
+            and candidate[second] == known[first]
+        )
+    shorter, longer = sorted((candidate, known), key=len)
+    skipped = False
+    i = j = 0
+    while i < len(shorter) and j < len(longer):
+        if shorter[i] != longer[j]:
+            if skipped:
+                return False
+            skipped = True
+            j += 1
+            continue
+        i += 1
+        j += 1
+    return True
+
+
+def near_miss_variant_spelling(variant: str) -> VariantSpellingTypo | None:
+    """Name the known variant a raw spelling is a near-miss of — the ONE suggestion source.
+
+    The suggestion table IS :data:`KNOWN_VARIANT_SPELLINGS` (the core's export),
+    so a suggestion can never name a spelling this process does not model, and
+    the vocabulary has no second hand-kept list to drift from. Three relations
+    are close enough to be a miss of a known spelling, checked in this order:
+
+    - ``case`` — the spelling is a known one after trimming and lowercasing.
+    - ``family-suffix`` — … and after dropping the ``_v2`` / ``_v3`` suffix
+      :func:`derive_kind` appends anyway.
+    - ``one-edit`` — … and one insertion, deletion, substitution, or adjacent
+      swap away from a known one (the known spellings are pairwise two or more
+      edits apart, so the answer is unambiguous).
+
+    Args:
+        variant: The raw spelling as a human or config wrote it.
+
+    Returns:
+        The intended known spelling and the relation that exposed the miss, or
+        ``None`` for a known spelling and for an open-set spelling no known
+        variant is close to — those are structured data, not typos.
+
+    """
+    if variant in KNOWN_VARIANT_SPELLINGS:
+        return None
+    normalized = variant.strip().lower()
+    for known in KNOWN_VARIANT_SPELLINGS:
+        if normalized == known:
+            return VariantSpellingTypo(intended=known, relation=VariantTypoRelation.CASE)
+    bare = _strip_family_suffix(normalized)
+    for known in KNOWN_VARIANT_SPELLINGS:
+        if bare == known:
+            return VariantSpellingTypo(intended=known, relation=VariantTypoRelation.FAMILY_SUFFIX)
+    for known in KNOWN_VARIANT_SPELLINGS:
+        if _one_edit_apart(normalized, known):
+            return VariantSpellingTypo(intended=known, relation=VariantTypoRelation.ONE_EDIT)
+    return None
 
 
 #: A descriptor's DEX-identity override, carried verbatim from the registration

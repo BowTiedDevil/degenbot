@@ -467,6 +467,42 @@ class TestRegisterFromDeployments:
         assert identity is not None
         assert identity.variant == "uniswap-v2"
 
+    def test_an_overlay_variant_typo_refuses_through_the_registration_intake(
+        self, tmp_path
+    ) -> None:
+        """A typo'd overlay spelling is refused by name, never stored as a kind."""
+        import json
+
+        from degenbot.checksum_cache import get_checksum_address
+        from degenbot.registry.pool_type import PoolTypeRegistry
+
+        new_factory = get_checksum_address("0x" + "b" * 40)
+        overlay = {
+            "deployments": [
+                {
+                    "name": "Base DEX (misspelled variant)",
+                    "chain_id": 8453,
+                    "pool_type": "uniswap-v2",
+                    "variant": "aerodrom",
+                    "dex_variant": None,
+                    "family": None,
+                    "factory": new_factory,
+                    "deployer": None,
+                    "init_hash": "0x" + "ef" * 32,
+                }
+            ]
+        }
+        overlay_file = tmp_path / "overlay.json"
+        overlay_file.write_text(json.dumps(overlay), encoding="utf-8")
+
+        registry = PoolTypeRegistry()
+        with pytest.raises(DegenbotValueError) as excinfo:
+            register_from_deployments(load_deployments(overlay_path=overlay_file), registry)
+        message = excinfo.value.message or ""
+        assert "'aerodrom'" in message
+        assert "'aerodrome'" in message
+        assert registry.get_descriptor(chain_id=8453, factory_address=new_factory) is None
+
 
 def test_pool_type_map_keys_match_known_pool_types() -> None:
     """The loader's companion class map covers exactly the leaf's declared keys."""

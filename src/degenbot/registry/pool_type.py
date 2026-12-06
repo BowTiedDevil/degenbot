@@ -11,7 +11,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 from degenbot.checksum_cache import get_checksum_address
-from degenbot.types.pool_type import PoolFamily, PoolTypeDescriptor, derive_kind
+from degenbot.exceptions.base import DegenbotValueError
+from degenbot.types.pool_type import (
+    PoolFamily,
+    PoolTypeDescriptor,
+    derive_kind,
+    near_miss_variant_spelling,
+)
 
 if TYPE_CHECKING:
     from degenbot.types import DexIdentity
@@ -29,6 +35,52 @@ class PoolDeploymentData:
     deployer: str
     pool_init_hash: str | None
     implementation_address: str | None = None
+
+
+def _refuse_near_miss_variant(
+    variant: str | None,
+    *,
+    family: PoolFamily,
+    chain_id: ChainId,
+    factory_address: str,
+) -> None:
+    """Refuse a variant spelling that is a near-miss of a KNOWN one.
+
+    Registration is the ONE intake every naming path shares — the request
+    field, the pool class's ``variant`` ClassVar, and a deployments.json
+    overlay row — and it is the last place the raw spelling exists: by
+    construction time the descriptor carries ``UNRECOGNIZED``, whose value has
+    already discarded the input. A near-miss therefore refuses here, naming
+    the spelling and the known variant it was meant to be, instead of minting
+    a DB ``kind`` from it (a wrong-request class the engine would honour
+    forever). An open-set spelling no known variant is close to registers as
+    it always has.
+
+    Args:
+        variant: The resolved variant spelling (request field or class
+            attribute), or ``None`` for the canonical no-variant identity.
+        family: The family the registration resolved, used to render the kind
+            the refused spelling would have carried.
+        chain_id: The registration's chain.
+        factory_address: The registration's factory.
+
+    Raises:
+        DegenbotValueError: When the spelling is a near-miss of a known
+            variant spelling.
+
+    """
+    if variant is None:
+        return
+    typo = near_miss_variant_spelling(variant)
+    if typo is None:
+        return
+    msg = (
+        f"register: pool variant {variant!r} on chain {chain_id} for factory "
+        f"{factory_address} is a {typo.relation} near-miss of the known variant "
+        f"{typo.intended!r}; refusing the spelling at intake instead of minting the "
+        f"kind {derive_kind(family, variant)!r} the open set would carry"
+    )
+    raise DegenbotValueError(message=msg)
 
 
 def _derive_family(pool_class: type[AbstractLiquidityPool]) -> PoolFamily:
@@ -196,6 +248,9 @@ class PoolTypeRegistry:
             registration.variant
             if registration.variant is not None
             else getattr(pool_class, "variant", None)
+        )
+        _refuse_near_miss_variant(
+            variant, family=family, chain_id=chain_id, factory_address=factory_address
         )
         kind = derive_kind(family, variant)
 

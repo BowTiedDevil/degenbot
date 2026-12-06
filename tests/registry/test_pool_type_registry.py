@@ -11,7 +11,8 @@ attribute on a per-DEX subclass.
 
 import pytest
 
-from degenbot.aerodrome.pools import AerodromeV3Pool
+from degenbot.aerodrome.pools import AerodromeV2Pool, AerodromeV3Pool
+from degenbot.exceptions.base import DegenbotValueError
 from degenbot.pancakeswap.pools import PancakeswapV3Pool
 from degenbot.registry.pool_type import PoolRegistration, PoolTypeRegistry
 from degenbot.types.pool_type import PoolFamily
@@ -604,3 +605,94 @@ class TestV3Registration:
         deployment = registry.get_deployment(chain_id=1, factory_address=UNI_V3_MAINNET)
         assert deployment is not None
         assert deployment.pool_init_hash is None
+
+
+# --- Variant-spelling intake ---
+
+AERO_V2_BASE = "0x420DD381b31aEf6683db6B902084cB0FFECe40Da"
+
+
+class TestVariantSpellingIntake:
+    """A near-miss variant spelling refuses at intake, by name.
+
+    Registration is the one intake gate every naming path shares:
+    ``PoolRegistration.variant``, the pool class's ``variant`` ClassVar, and a
+    deployments.json overlay row (through ``register_from_deployments``). The
+    raw spelling is still visible there, so a typo can be named alongside the
+    known variant it was meant to be, and no DB kind is minted from it.
+    """
+
+    @pytest.mark.parametrize(
+        ("spelling", "intended", "relation"),
+        [
+            ("Aerodrome", "aerodrome", "case"),
+            ("aerodrome-v2", "aerodrome", "family-suffix"),
+            ("aerodrom", "aerodrome", "one-edit"),
+        ],
+    )
+    def test_a_near_miss_spelling_refuses_and_names_the_intended_variant(
+        self, spelling: str, intended: str, relation: str
+    ) -> None:
+        registry = PoolTypeRegistry()
+        with pytest.raises(DegenbotValueError) as excinfo:
+            registry.register(
+                PoolRegistration(
+                    pool_class=AerodromeV2Pool,
+                    chain_id=8453,
+                    factory_address=AERO_V2_BASE,
+                    variant=spelling,
+                )
+            )
+        message = excinfo.value.message or ""
+        assert repr(spelling) in message
+        assert repr(intended) in message
+        assert f"{relation} near-miss" in message
+        # Nothing is stored: the refused spelling never becomes a DB kind.
+        assert registry.get_descriptor(chain_id=8453, factory_address=AERO_V2_BASE) is None
+        assert registry.get_descriptor_by_kind(f"{spelling}_v2") is None
+
+    def test_a_typo_in_the_class_variant_refuses_at_intake(self) -> None:
+        # The class attribute is the same hole as the request field: a
+        # subclass declaring a misspelled variant must not reach a kind either.
+        class AerodromPool(AerodromeV2Pool):
+            variant = "aerodrom"
+
+        registry = PoolTypeRegistry()
+        with pytest.raises(DegenbotValueError, match="one-edit near-miss"):
+            registry.register(
+                PoolRegistration(
+                    pool_class=AerodromPool,
+                    chain_id=8453,
+                    factory_address=AERO_V2_BASE,
+                )
+            )
+
+    def test_a_known_spelling_still_mints_its_kind(self) -> None:
+        registry = PoolTypeRegistry()
+        registry.register(
+            PoolRegistration(
+                pool_class=AerodromeV2Pool,
+                chain_id=8453,
+                factory_address=AERO_V2_BASE,
+                variant="aerodrome",
+            )
+        )
+        desc = registry.get_descriptor(chain_id=8453, factory_address=AERO_V2_BASE)
+        assert desc is not None
+        assert (desc.variant, desc.kind) == ("aerodrome", "aerodrome_v2")
+
+    def test_an_open_set_spelling_still_registers_under_its_own_kind(self) -> None:
+        # The set stays OPEN: a third-party spelling no known variant is close
+        # to is carried verbatim into the documented <variant>_v2 kind.
+        registry = PoolTypeRegistry()
+        registry.register(
+            PoolRegistration(
+                pool_class=AerodromeV2Pool,
+                chain_id=8453,
+                factory_address=AERO_V2_BASE,
+                variant="mycustom",
+            )
+        )
+        desc = registry.get_descriptor(chain_id=8453, factory_address=AERO_V2_BASE)
+        assert desc is not None
+        assert (desc.variant, desc.kind) == ("mycustom", "mycustom_v2")
