@@ -1090,12 +1090,7 @@ fn apply_event_loop(
     let stamp = state
         .last_update
         .map(|last| ChainPosition::at_log(last.block, last.log_index));
-    let mut map = LiquidityMap::restored(
-        state.tick_spacing,
-        std::mem::take(tick_data),
-        stamp,
-        state.last_update.map(|last| last.block),
-    );
+    let mut map = LiquidityMap::restored(state.tick_spacing, std::mem::take(tick_data), stamp);
 
     for delta in events {
         if delta.liquidity_delta == I256::ZERO {

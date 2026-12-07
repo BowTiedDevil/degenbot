@@ -481,7 +481,7 @@ impl SyncFlow<'_> {
                 })
                 .min()
                 .unwrap_or(COLD_BOOT_START);
-            return Ok(self.report(from_block, from_block, StopReason::AdministrativeStop));
+            return Ok(self.report(from_block, from_block, StopReason::Cancelled));
         }
         let scopes = Self::scopes(writer, specs)?;
         let from_block = scopes
@@ -556,7 +556,7 @@ impl SyncFlow<'_> {
         let mut reaped: Option<u64> = None;
         loop {
             if self.cancel.load(Ordering::Acquire) {
-                report.outcome = StopReason::AdministrativeStop;
+                report.outcome = StopReason::Cancelled;
                 return Ok(report);
             }
             let observations = get_runtime().block_on(observe_target_ceiling(self.provider))?;
@@ -577,7 +577,7 @@ impl SyncFlow<'_> {
             };
             if height >= observations.latest {
                 if !self.idle_wait() {
-                    report.outcome = StopReason::AdministrativeStop;
+                    report.outcome = StopReason::Cancelled;
                     return Ok(report);
                 }
                 continue;
@@ -847,7 +847,7 @@ impl SyncFlow<'_> {
         let mut last_progress_log = Instant::now();
         loop {
             if self.cancel.load(Ordering::Acquire) {
-                report.outcome = StopReason::AdministrativeStop;
+                report.outcome = StopReason::Cancelled;
                 return Ok(report);
             }
             let scopes = Self::scopes(writer, specs)?;

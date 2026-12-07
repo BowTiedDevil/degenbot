@@ -4,10 +4,10 @@
 //! block epoch. The six cooperating machines fold in here as sub-state; their
 //! pinned tests are the behavioral contract and live in this file verbatim:
 //!
-//! - `BlockClock` (ADR-008) — the per-block state map, the tombstone/cursor
-//!   authority, and the reorg window. Folded: the `blocks`/`cursor`/
-//!   `latest_header` fields and the [`TrackingMode`] field below ARE that
-//!   machine (the standalone `BlockClock` type is gone — hard cutover, Q6).
+//! - `BlockClock` (ADR-008) — the per-block state map, the tombstone
+//!   authority, and the reorg window. Folded: the `blocks`/`latest_header`
+//!   fields and the [`TrackingMode`] field below ARE that machine (the
+//!   standalone `BlockClock` type is gone — hard cutover, Q6).
 //! - `PumpFSM` (ADR-028) — the per-event decision producer. Folded: the
 //!   remaining decision state below (recovery anchor, rewind generation,
 //!   watchdog anchors, WS-completeness tracker, metadata map); the publish
@@ -70,8 +70,6 @@ pub enum BlockState {
     },
     /// Tombstone — N proven closed by the first `removed: false` log for N+1.
     LogsApplied,
-    /// Verify sealed. The only state that satisfies `cursor()`.
-    Drained,
     /// A `removed: true` log arrived after the block was tombstoned → reorg.
     Tainted,
 }
@@ -323,8 +321,6 @@ pub struct StageMachine {
     /// Per-block state. Append-only: a block's entry is never removed (so
     /// reorgs can rewind to `Tainted`/`Observed` without losing history).
     blocks: std::collections::HashMap<u64, BlockState>,
-    /// The deepest `Drained` block — the ONLY value `cursor()` may return.
-    cursor: Option<u64>,
     /// The latest HEADER observed — for stale-header detection only. A header
     /// does NOT drive the tombstone (ADR-008 D1), so this is NOT the open
     /// block; it only suppresses duplicate/stale headers.
@@ -359,7 +355,6 @@ impl StageMachine {
             last_log_at_ms: now_ms,
             log_silence_alarm_latched: false,
             blocks: HashMap::new(),
-            cursor: None,
             latest_header: None,
             mode: TrackingMode::Forward { open: None },
             stage_in_cycle: None,
@@ -618,7 +613,6 @@ impl StageMachine {
         };
         if let Some(prev) = predecessor {
             self.tombstone(prev);
-            self.advance_to_drained(prev);
             self.stage_in_cycle = Some(Stage::Finalize); // tombstone finalize window (Finalized row)
         }
         self.enter_logs_arriving(block);
@@ -1607,8 +1601,11 @@ mod tracking_mode_contract {
         let mut fsm = StageMachine::new(200, 0);
         apply_forward(&mut fsm, 205);
         apply_forward(&mut fsm, 206);
-        let cursor_before = fsm.cursor();
-        assert_eq!(cursor_before, Some(205), "206's first log drained 205");
+        assert_eq!(
+            fsm.state_of(205),
+            Some(BlockState::LogsApplied),
+            "206's first log tombstones 205"
+        );
 
         assert!(matches!(
             fsm.on_log(206, true),
@@ -1648,10 +1645,6 @@ mod tracking_mode_contract {
                 pending: 205
             }
         );
-
-        // The cursor is orthogonal to the window: a close below the drained
-        // block never rolls the verify-sealed coordinate back.
-        assert_eq!(fsm.cursor(), cursor_before);
     }
 
     /// The close is ONE transition: the surviving segment below the new head is
@@ -1662,7 +1655,7 @@ mod tracking_mode_contract {
         let mut fsm = StageMachine::new(200, 0);
         apply_forward(&mut fsm, 204);
         apply_forward(&mut fsm, 205);
-        assert_eq!(fsm.state_of(204), Some(BlockState::Drained));
+        assert_eq!(fsm.state_of(204), Some(BlockState::LogsApplied));
 
         assert!(matches!(
             fsm.on_log(205, true),
@@ -1897,13 +1890,6 @@ mod tracking_mode_contract {
 }
 
 impl StageMachine {
-    /// The deepest `Drained` block, or `None` if no block has reached
-    /// `Drained` yet. A header alone can never advance this (ADR-008 D1).
-    #[must_use]
-    pub fn cursor(&self) -> Option<u64> {
-        self.cursor
-    }
-
     /// Observe a `newHeads` event. A header alone NEVER advances the cursor or
     /// opens a block for log-arrival — it only records the block's existence +
     /// metadata and feeds the stale-header + liveness-probe decisions. The
@@ -1992,7 +1978,6 @@ impl StageMachine {
                     in_flight: 0,
                     publish: PublishPhase::Armed
                 } | BlockState::LogsApplied
-                    | BlockState::Drained
             )
         )
     }
@@ -2006,7 +1991,7 @@ impl StageMachine {
     /// (`in_flight > 0`) is not quiesced, so a take that races an in-flight log
     /// publishes nothing — the driver never settles mid-dispatch, and that
     /// log's own apply arms the next cycle. Blocks at or past their tombstone
-    /// (`LogsApplied`/`Drained`) own no arm: the tombstone's finalize is their
+    /// (`LogsApplied`) own no arm: the tombstone's finalize is their
     /// terminal publish, never the quiesce gate.
     fn take_publish(&mut self, block: u64) -> bool {
         if let Some(BlockState::LogsArriving { in_flight, publish }) = self.blocks.get_mut(&block) {
@@ -2019,15 +2004,15 @@ impl StageMachine {
     }
 
     /// Transition `block` from `LogsArriving` to `LogsApplied` (the tombstone).
-    /// The pump driver mirrors this verdict into `BotState`'s delivery cutoff
-    /// — the clock holds no shared cutoff interior.
+    /// The pump driver's `execute_tombstone` closes the shared delivery cutoff
+    /// on this verdict — the clock holds no shared cutoff interior.
     fn tombstone(&mut self, block: u64) {
         if let Some(state) = self.blocks.get_mut(&block) {
             *state = BlockState::LogsApplied;
         }
     }
 
-    /// The deepest tombstoned (`LogsApplied`/`Drained`) block — the test-side
+    /// The deepest tombstoned (`LogsApplied`) block — the test-side
     /// read of the delivery cutoff (last complete block). Computed
     /// over the per-block map; `0` until the first tombstone. Production
     /// authority for the cutoff lives on `BotState`; this
@@ -2038,7 +2023,7 @@ impl StageMachine {
     fn highest_applied(&self) -> u64 {
         self.blocks
             .iter()
-            .filter(|(_, s)| matches!(s, BlockState::LogsApplied | BlockState::Drained))
+            .filter(|(_, s)| matches!(s, BlockState::LogsApplied))
             .map(|(b, _)| *b)
             .max()
             .unwrap_or(0)
@@ -2064,21 +2049,6 @@ impl StageMachine {
                 in_flight: 0,
                 publish: PublishPhase::Idle,
             };
-        }
-    }
-
-    /// Transition `block` from `LogsApplied` to `Drained` (verify sealed).
-    /// This is the ONLY mutator that lets [`cursor`](Self::cursor) return N.
-    /// Does nothing if the block is not `LogsApplied`.
-    pub fn advance_to_drained(&mut self, block: u64) {
-        if let Some(state) = self.blocks.get_mut(&block) {
-            if matches!(state, BlockState::LogsApplied) {
-                *state = BlockState::Drained;
-                self.cursor = match self.cursor {
-                    Some(c) if c >= block => self.cursor,
-                    _ => Some(block),
-                };
-            }
         }
     }
 
@@ -2396,38 +2366,6 @@ impl StageMachine {
 mod tests {
     use super::*;
 
-    /// **Tracer bullet (ADR-008 D1):** a header alone MUST NOT advance the
-    /// cursor. `cursor()` is `None` until a block reaches `Drained`, and the
-    /// only path to `Drained` is `advance_to_drained` after `LogsApplied`,
-    /// which requires the tombstone (a real successor log). This is the
-    /// invalid transition the current pump makes (`block_pump.rs:593-595`)
-    /// — the whole reason ADR-008 exists.
-    #[test]
-    fn header_alone_never_advances_cursor() {
-        let mut machine = StageMachine::new(0, 0);
-        // Observe a block header — opens the block but does NOT drain it.
-        assert_eq!(machine.observe_header(100), HeaderDecision::OpenNew(100));
-        assert_eq!(
-            machine.cursor(),
-            None,
-            "a header alone must not set the cursor"
-        );
-
-        // Even observing a later header does NOT help — still no log tombstoned 100.
-        assert_eq!(
-            machine.observe_header(101),
-            HeaderDecision::PendingSuccessor {
-                sealed: 100,
-                pending: 101
-            },
-        );
-        assert_eq!(
-            machine.cursor(),
-            None,
-            "headers alone can never reach Drained"
-        );
-    }
-
     /// The `highest_applied` cutoff — the registration drain's
     /// single source of truth — advances ONLY on the tombstone (the first
     /// `removed: false` log of N+1), exactly as the retired buffer
@@ -2462,12 +2400,12 @@ mod tests {
         assert_eq!(machine.highest_applied(), 101);
     }
 
-    /// The full happy path: `Observed → LogsArriving → Drained`, where the
+    /// The full happy path: `Observed → LogsArriving → LogsApplied`, where the
     /// tombstone is the first `removed: false` log for N+1 (D1) and the
     /// successor log — never a header, never the block's own logs — is what
-    /// seals the cursor.
+    /// marks the block complete.
     #[test]
-    fn full_lifecycle_tombstone_via_successor_log_then_drained() {
+    fn full_lifecycle_tombstone_via_successor_log() {
         let mut machine = StageMachine::new(0, 0);
         machine.observe_header(100); // Observed(100)
         assert_eq!(machine.state_of(100), Some(BlockState::Observed));
@@ -2486,49 +2424,27 @@ mod tests {
 
         machine.log_applied(100); // in_flight = 0 → quiesced
         assert!(machine.logs_quiesced(100), "all applied → quiesced");
-        assert_eq!(
-            machine.cursor(),
-            None,
-            "a fully delivered block is still unsealed"
-        );
 
-        // First forward log for 101 → tombstone 100, which seals it.
+        // First forward log for 101 → tombstone 100, which completes it.
         assert_eq!(
             machine.on_log(101, false),
             LogDecision::TombstonePrevious(100),
         );
-        assert_eq!(machine.state_of(100), Some(BlockState::Drained));
-        assert_eq!(
-            machine.cursor(),
-            Some(100),
-            "the successor log is the only cursor source"
-        );
+        assert_eq!(machine.state_of(100), Some(BlockState::LogsApplied));
     }
 
-    /// `advance_to_drained` on a block that is only `Observed` (no logs, no
-    /// tombstone) must be a no-op — the invalid `Observed → Drained` transition
-    /// has no API path (ADR-008). A header alone can never drain.
-    #[test]
-    fn advance_to_drained_on_non_applied_block_is_noop() {
-        let mut machine = StageMachine::new(0, 0);
-        machine.observe_header(100); // Observed only — no log ever tombstoned it
-        machine.advance_to_drained(100); // must not transition
-        assert_eq!(machine.cursor(), None);
-        assert_eq!(machine.state_of(100), Some(BlockState::Observed));
-    }
-
-    /// A late `removed: false` log on a `Drained` block, outside a reorg,
+    /// A late `removed: false` log on a tombstoned block, outside a reorg,
     /// takes the BENIGN late-admit class (no-landmine ruling):
-    /// `LateForward` — never a fatal signal. The pinned invariants: the
-    /// cursor never silently regresses (I7), the block's tombstoned state is
-    /// untouched (I4: no re-entry into a writable state), and the publish
-    /// arm is neither armed nor consumed by the late arrival (I5: exactly
-    /// one publish per quiesce cycle, the late log is not a new quiesce).
+    /// `LateForward` — never a fatal signal. The pinned invariants: the block's
+    /// tombstoned state is untouched (I4: no re-entry into a writable state),
+    /// and the publish arm is neither armed nor consumed by the late arrival
+    /// (I5: exactly one publish per quiesce cycle, the late log is not a new
+    /// quiesce).
     #[test]
-    fn late_forward_log_on_drained_block_is_benign_late_admit() {
+    fn late_forward_log_on_a_tombstoned_block_is_benign_late_admit() {
         let mut machine = StageMachine::new(0, 0);
-        // Drive 100 + 101 to Drained the honest way: each block is sealed by
-        // the next block's first log.
+        // Drive 100 + 101 to their tombstones the honest way: each block is
+        // completed by the next block's first log.
         machine.observe_header(100);
         machine.on_log(100, false);
         machine.log_received(100);
@@ -2537,20 +2453,18 @@ mod tests {
         machine.log_received(101);
         machine.log_applied(101);
         machine.on_log(102, false); // tombstone 101
-        assert_eq!(machine.cursor(), Some(101));
 
         // Arm a cycle on the open block so we can pin that the late log leaves
         // it untouched (I5).
         machine.log_received(102);
         machine.log_applied(102);
 
-        // A forward log for 100 now arrives — late forward on a Drained
+        // A forward log for 100 now arrives — late forward on a tombstoned
         // block: benign late admission, NOT a fatal signal.
         assert_eq!(machine.on_log(100, false), LogDecision::LateForward(100),);
-        assert_eq!(machine.cursor(), Some(101), "cursor holds — no regression");
         assert_eq!(
             machine.state_of(100),
-            Some(BlockState::Drained),
+            Some(BlockState::LogsApplied),
             "the tombstoned block stays tombstoned — late log cannot reopen it (I4)"
         );
         assert!(
@@ -2566,7 +2480,7 @@ mod tests {
     #[test]
     fn reorg_path_closes_on_first_forward_after_removed_chunk() {
         let mut machine = StageMachine::new(0, 0);
-        // Drive 100 + 101 to Drained the honest way. 102 tombstones 101.
+        // Drive 100 + 101 to their tombstones the honest way. 102 tombstones 101.
         machine.observe_header(100);
         machine.on_log(100, false);
         machine.log_received(100);
@@ -2575,8 +2489,7 @@ mod tests {
         machine.log_received(101);
         machine.log_applied(101);
         machine.on_log(102, false); // tombstone 101
-        assert_eq!(machine.state_of(101), Some(BlockState::Drained));
-        assert_eq!(machine.cursor(), Some(101));
+        assert_eq!(machine.state_of(101), Some(BlockState::LogsApplied));
 
         // Reorg: removed:true logs arrive (any order) — enter + continue.
         assert_eq!(machine.on_log(101, true), LogDecision::EnterReorg(101),);
@@ -2593,11 +2506,6 @@ mod tests {
         // Earlier tracked blocks tainted for replay; 103 now LogsArriving.
         assert_eq!(machine.state_of(101), Some(BlockState::Tainted));
         assert_eq!(machine.state_of(100), Some(BlockState::Tainted));
-        assert_eq!(
-            machine.cursor(),
-            Some(101),
-            "drained common ancestor survives"
-        );
         assert_eq!(machine.latest_observed(), Some(103));
     }
 

@@ -400,7 +400,7 @@ fn patch_from_json(obj: &serde_json::Map<String, Value>) -> Result<PosturePolicy
 fn posture_name(posture: FleetPosture) -> &'static str {
     match posture {
         FleetPosture::Nominal => "Nominal",
-        FleetPosture::Cordoned => "Cordoned",
+        FleetPosture::Cordoned(_) => "Cordoned",
     }
 }
 

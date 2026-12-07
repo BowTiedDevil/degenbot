@@ -28,7 +28,6 @@
 
 use std::num::NonZeroU64;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use pyo3::prelude::*;
@@ -45,7 +44,7 @@ use degenbot_aave::{
     PollPolicy, ProgressSink, RunError, VerifyPolicy,
 };
 use degenbot_db::sync::{
-    EvidenceLimits, StopReason, StoppingPolicy, DEFAULT_MAX_EVIDENCE_BYTES,
+    EvidenceLimits, RunStop, StoppingPolicy, DEFAULT_MAX_EVIDENCE_BYTES,
     DEFAULT_MAX_UNFINALIZED_BLOCKS,
 };
 use degenbot_db::AaveUpdaterDb;
@@ -226,9 +225,7 @@ fn run_aave_update(
                 },
             )
             .map_err(sync_err_to_run)?;
-            // A cooperative cancel is the only administrative stop this entry
-            // point states, so the cancel flag decides the exception it raises.
-            if report.outcome == StopReason::AdministrativeStop && cancel.load(Ordering::Acquire) {
+            if RunStop::of(report.outcome).is_cancelled() {
                 return Err(RunError::Cancelled);
             }
             Ok(report)
@@ -753,7 +750,7 @@ mod tests {
                 chunks_committed: 3,
                 total_events_applied: 17,
                 checkpoints: Vec::new(),
-                outcome: StopReason::TargetComplete,
+                outcome: degenbot_db::sync::StopReason::TargetComplete,
             };
             let d = aave_report_to_dict(py, &r).unwrap();
             let bound = d.bind(py);

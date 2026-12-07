@@ -111,15 +111,19 @@ use rusqlite::{named_params, params, Connection, OptionalExtension};
 use crate::aave_updater::AaveUpdaterDb;
 use crate::error::DbError;
 use crate::sync::continuous::prepare::{run_preparation, AavePreparationTx, ChunkPreparationError};
-use crate::sync::continuous::{AaveChunkApply, ContinuousDriver, StartupObservation};
+use crate::sync::continuous::writer::WriterError;
+use crate::sync::continuous::{
+    AaveChunkApply, ContinuousDriver, RoundOutcome, StartupObservation, StopOutcome,
+};
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
 use crate::sync::fence::{FenceIdentity, ProjectionWriterGuard};
 use crate::sync::identity::{ProjectionFamily, ProjectionId};
-use crate::sync::lifecycle::{ContinuousEligibility, CursorOrigin, Lifecycle};
+use crate::sync::lifecycle::{ContinuousEligibility, CursorOrigin, Lifecycle, StopReason};
 use crate::sync::registry::{
     ContinuousObservation, RunOutcome, RunRecord, RunRegistry, RunStart, StartedRun, StatusUpdate,
 };
 use crate::sync::tx;
+use crate::sync::ClosesRun;
 
 #[cfg(test)]
 mod tests;
@@ -402,8 +406,6 @@ impl<T> CommittedChunk<T> {
 pub(crate) struct RunHolder<'db> {
     /// The run's write handle.
     pub(crate) db: &'db AaveUpdaterDb<'db>,
-    /// The registry this run's records live in.
-    pub(crate) registry: RunRegistry,
     /// The held projection fence.
     pub(crate) guard: ProjectionWriterGuard,
     /// The scope the fence guards.
@@ -484,7 +486,6 @@ impl<'db> RunHolder<'db> {
         drop(conn);
         Ok(Self {
             db,
-            registry: registry.clone(),
             guard,
             projection,
             market_id,
@@ -506,6 +507,9 @@ pub struct CatchUpWriter<'db> {
     pub(crate) holder: RunHolder<'db>,
     pub(crate) driver: ContinuousDriver,
     pub(crate) startup: StartupObservation,
+    /// The failure text a requested stop records: handed to [`Self::request_stop`]
+    /// and written by whichever terminal door lands.
+    terminal_error: Option<String>,
 }
 
 impl<'db> CatchUpWriter<'db> {
@@ -522,6 +526,7 @@ impl<'db> CatchUpWriter<'db> {
             holder,
             driver,
             startup,
+            terminal_error: None,
         }
     }
 
@@ -657,18 +662,96 @@ impl<'db> CatchUpWriter<'db> {
         )
     }
 
-    /// Record the run's terminal outcome through the registry. Consuming the
-    /// writer releases its fence after the outcome lands.
+    /// The lifecycle the run holds right now.
+    #[must_use]
+    pub fn held_lifecycle(&self) -> Lifecycle {
+        self.driver.lifecycle()
+    }
+
+    /// Request a stop: an ordinary reason enters `Stopping`, where no chunk is
+    /// admitted until the finish; a failure-class reason lands terminal and is
+    /// persisted at once. The failure outcome is written without reconciling the
+    /// fence, because a fence that is already gone is what that reason reports.
     ///
     /// # Errors
     ///
-    /// [`SyncError::StaleWriter`] when a successor superseded the run, or
-    /// [`SyncError::Db`] when the outcome cannot be written.
-    pub fn stop(self, outcome: RunOutcome, now_ms: i64) -> Result<Vec<RunRecord>, SyncError> {
-        let mut conn = self.holder.db.lock();
-        self.holder
-            .registry
-            .stop_on(&mut conn, &self.holder.run, outcome, now_ms)
+    /// [`WriterError::Driver`] when the machine admits no stop edge from the
+    /// current lifecycle, and the fence, supersession, transition, and database
+    /// refusals the holder's own doors report.
+    pub fn request_stop(
+        &mut self,
+        reason: StopReason,
+        last_error: Option<String>,
+        now_ms: i64,
+    ) -> Result<RoundOutcome, WriterError> {
+        let mut driver = self.driver.clone();
+        let outcome = driver.request_stop(reason)?;
+        if outcome.is_terminal() {
+            self.holder.transaction(|transaction| {
+                RunRegistry::stop_with_status_on(
+                    transaction,
+                    &self.holder.run,
+                    &StatusUpdate::default(),
+                    &RunOutcome { reason, last_error },
+                    now_ms,
+                )
+            })?;
+        } else {
+            self.terminal_error = last_error;
+            self.holder.fenced_status(|transaction| {
+                let status = StatusUpdate {
+                    lifecycle: Some(Lifecycle::Stopping),
+                    ..StatusUpdate::default()
+                };
+                RunRegistry::status_on(transaction, &self.holder.run, &status, now_ms)
+            })?;
+        }
+        self.driver = driver;
+        Ok(outcome)
+    }
+
+    /// Finish a requested stop: persist the pending reason as the run's terminal
+    /// outcome, then release the fence by consuming the writer.
+    ///
+    /// # Errors
+    ///
+    /// [`WriterError::Driver`] when no stop was requested, and the fence,
+    /// supersession, transition, and database refusals the terminal write reports.
+    pub fn finish(mut self, now_ms: i64) -> Result<StopOutcome, WriterError> {
+        let stop = self.driver.finish()?;
+        let last_error = self.terminal_error.clone();
+        self.holder.fenced_status(|transaction| {
+            RunRegistry::stop_with_status_on(
+                transaction,
+                &self.holder.run,
+                &StatusUpdate::default(),
+                &RunOutcome {
+                    reason: stop.reason(),
+                    last_error,
+                },
+                now_ms,
+            )
+        })?;
+        Ok(stop)
+    }
+}
+
+impl ClosesRun for CatchUpWriter<'_> {
+    fn held_lifecycle(&self) -> Lifecycle {
+        Self::held_lifecycle(self)
+    }
+
+    fn stop_requested(
+        &mut self,
+        reason: StopReason,
+        last_error: Option<String>,
+        now_ms: i64,
+    ) -> Result<RoundOutcome, WriterError> {
+        Self::request_stop(self, reason, last_error, now_ms)
+    }
+
+    fn finished(self, now_ms: i64) -> Result<StopOutcome, WriterError> {
+        Self::finish(self, now_ms)
     }
 }
 

@@ -26,7 +26,7 @@ use std::sync::Arc;
 use alloy::primitives::{Address, B256};
 use degenbot_core::runtime::get_runtime;
 use degenbot_db::read_session::{PoolChainScope, ReadError};
-use degenbot_db::sync::{StopReason, StoppingPolicy};
+use degenbot_db::sync::{RunStop, StoppingPolicy};
 use degenbot_db::{
     ComputedLiquidityUpdate, DegenbotDb, PoolExchangeReset, PoolLifecycleWriter, PoolResetError,
     PoolUpdaterDb,
@@ -284,7 +284,8 @@ fn update(
             // first pass over an inherited map is what makes a previously
             // backfilled database trustworthy, and the operator sees it here.
             let verified = database.trust_mark(chain)?;
-            Ok(pool_update_report(report, cancel.is_cancelled(), verified))
+            let stop = RunStop::of(report.outcome);
+            Ok(pool_update_report(report, stop, verified))
         }
         Err(error) => Err(match error {
             PoolSyncError::Target(error) => CliError::from(error),
@@ -336,17 +337,16 @@ fn pool_failure(
     }))
 }
 
-/// The operator-facing report for a finished run: a run that stopped
-/// administratively on the operator's own cancel renders its committed progress
-/// as a SUCCESS (exit 0 — [`ExitCode::Success`](crate::ExitCode::Success))
-/// rather than as a failure. Every other stop is the completion of the run's
-/// target.
-fn pool_update_report(
+/// The operator-facing report for a finished run: a run the operator's own
+/// cancel stopped renders its committed progress as a SUCCESS (exit 0 —
+/// [`ExitCode::Success`](crate::ExitCode::Success)) rather than as a failure.
+/// Every other stop is the completion of the run's target.
+pub(crate) fn pool_update_report(
     report: PoolSyncReport,
-    cancelled: bool,
+    stop: RunStop,
     verified: Option<degenbot_db::VerificationPass>,
 ) -> PoolReport {
-    if report.outcome == StopReason::AdministrativeStop && cancelled {
+    if stop.is_cancelled() {
         return PoolReport::UpdateCancelled {
             chain_id: report.chain_id,
             committed_through: report.committed_through.unwrap_or(0),
@@ -438,14 +438,16 @@ fn sync(
     };
     let (database, _schema_state) = PoolUpdaterDb::open(&database_path)?;
     match run_pool_sync(&database, spec) {
-        Ok(report) => Ok(pool_sync_report(report, cancel.is_cancelled())),
+        Ok(report) => Ok(pool_sync_report(report)),
         Err(error) => Err(sync_failure(error, &rpc_url, chain, &database_path)),
     }
 }
 
 /// The report one finished follow run renders: a cancel is its own terminal
-/// outcome, not a failure, and the committed chunks stay durable.
-fn pool_sync_report(report: PoolSyncReport, cancelled: bool) -> PoolReport {
+/// outcome, not a failure, and the committed chunks stay durable. The reason the
+/// run recorded is the reason the report states, so a caller's stale cancel latch
+/// cannot relabel a run that ended on its own target.
+fn pool_sync_report(report: PoolSyncReport) -> PoolReport {
     let PoolSyncReport {
         chain_id,
         from_block,
@@ -466,11 +468,7 @@ fn pool_sync_report(report: PoolSyncReport, cancelled: bool) -> PoolReport {
         chunks_committed,
         total_pools_written,
         total_liquidity_applies,
-        outcome: if cancelled {
-            StopReason::AdministrativeStop
-        } else {
-            outcome
-        },
+        outcome,
     }
 }
 
@@ -781,5 +779,86 @@ fn resolve_verify_target(
                 },
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The finished run's verdict: one projection renders it, so a caller's
+    //! stale latch can never relabel a report the run itself already stated.
+
+    use degenbot_db::sync::StopReason;
+
+    use super::*;
+
+    fn sync_report(outcome: StopReason) -> PoolSyncReport {
+        PoolSyncReport {
+            chain_id: 1,
+            from_block: 100,
+            to_block: 200,
+            deferred_above: None,
+            committed_through: Some(200),
+            chunks_committed: 2,
+            total_pools_written: 4,
+            total_liquidity_applies: 8,
+            outcome,
+        }
+    }
+
+    #[test]
+    fn target_complete_is_completed_regardless_of_the_latch() {
+        let synced = pool_sync_report(sync_report(StopReason::TargetComplete));
+        assert!(
+            matches!(
+                &synced,
+                PoolReport::Synced {
+                    outcome: StopReason::TargetComplete,
+                    ..
+                }
+            ),
+            "the report states the reason the run recorded, whoever asked for the stop: {synced:?}"
+        );
+        let updated = pool_update_report(
+            sync_report(StopReason::TargetComplete),
+            RunStop::of(StopReason::TargetComplete),
+            None,
+        );
+        assert!(
+            matches!(&updated, PoolReport::Updated { .. }),
+            "a completion is never relabelled a cancel: {updated:?}"
+        );
+    }
+
+    #[test]
+    fn a_cancelled_run_reports_the_reason_the_run_recorded() {
+        let cancelled = StopReason::Cancelled;
+        let synced = pool_sync_report(sync_report(cancelled));
+        assert!(
+            matches!(
+                &synced,
+                PoolReport::Synced {
+                    outcome: StopReason::Cancelled,
+                    ..
+                }
+            ),
+            "the run's own terminal reason is the report's; the console never re-derives it: {synced:?}"
+        );
+        let stopped = pool_update_report(sync_report(cancelled), RunStop::of(cancelled), None);
+        assert!(
+            matches!(&stopped, PoolReport::UpdateCancelled { .. }),
+            "the recorded cancel is the cancel arm: {stopped:?}"
+        );
+    }
+
+    #[test]
+    fn a_capped_update_is_the_completed_verdict_not_a_cancel() {
+        let capped = StopReason::AdministrativeStop;
+        assert!(
+            matches!(
+                pool_update_report(sync_report(capped), RunStop::of(capped), None),
+                PoolReport::Updated { .. }
+            ),
+            "a cap that landed short is the run's completion, not a cancel"
+        );
     }
 }

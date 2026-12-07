@@ -15,7 +15,7 @@ of the inspector hooks (evm2's frame dispatch is inspector XOR JIT runner) — s
 | Layer | Home | Shape |
 | --- | --- | --- |
 | The inspector | `rust/crates/engine/degenbot-simulation/src/sim/evm2/inspectors.rs` | `Evm2SimInspector`, the composite `Inspector<BaseEvmTypes>` impl |
-| Capture vocabulary | `.../src/sim/capture/` | `CallFrame`/`CallTrace`/`FrameOutcome`, `CapturedSwap`/`SwapFamily`, `CollectedSlots`, `pair_lifo` |
+| Capture vocabulary | `.../src/sim/capture/` | `FrameCall`/`CallFrame`/`CallTrace`/`FrameOutcome`, `FrameStack`, `CaptureDrain`, `CapturedSwap`/`SwapFamily`, `CollectedSlots` |
 | Per-block handle | `.../src/sim/evm2/handle.rs` | `Evm2BlockSimHandle` bakes the inspector into the shared EVM at build |
 | Sequence capture | `.../src/sim/evm2/session.rs` | `Evm2SequenceCapture` (trace, swaps, reverted swaps, log count, access list) |
 | Strategy record | `rust/crates/engine/degenbot-arbitrage/src/simulator.rs` | `SimResult.captured_swaps`; `SimFailure.{reverting_frame, captured_swaps, reverted_swaps, log_full_count, call_trace}`; `RevertingFrame` |
@@ -26,35 +26,40 @@ of the inspector hooks (evm2's frame dispatch is inspector XOR JIT runner) — s
 
 ## The composite inspector
 
-One struct, three buffers:
+One struct, one frame stack, one slot set, one hook counter:
 
 ```rust
 pub struct Evm2SimInspector {
-    swaps: SwapEventBuffer,
-    trace: CallTraceBuffer,
+    frames: FrameStack,
     slots: CollectedSlots,
+    log_count: usize,
 }
 ```
 
-The buffers live in `sim::capture` and carry no engine types, so the capture
-vocabulary is the contract and the inspector is hook bindings over it. The
-`Inspector<BaseEvmTypes>` impl translates evm2 hooks into buffer operations:
+The capture vocabulary lives in `sim::capture` and carries no engine types, so
+it is the contract and the inspector is hook bindings over it. `FrameStack`
+owns the whole nesting protocol — the open brackets, the closed frames, both
+swap sinks — and the `Inspector<BaseEvmTypes>` impl translates evm2 hooks into
+its verbs:
 
 | evm2 hook | Fires | Drives |
 | --- | --- | --- |
 | `step` | every opcode | on `SLOAD`/`SSTORE`, records the stack-top slot for the running frame's destination into `CollectedSlots` |
-| `log` | at LOG emission | decodes the log into a `CapturedSwap` and pushes it into the top tentative frame of `SwapEventBuffer` |
-| `call` / `create` | at frame entry | pushes a `CallFrame` (depth, caller, target, calldata selector, full calldata, gas limit) and opens a tentative swap frame |
-| `call_end` / `create_end` | at frame exit, LIFO | pairs the `FrameOutcome` with the innermost unmatched frame via `pair_lifo`, then commits or reverts that frame's swaps |
+| `log` | at LOG emission | decodes the log into a `CapturedSwap` and `FrameStack::stage`s it — into the innermost open bracket, or straight into the committed sink when no frame is open — and counts the firing |
+| `call` / `create` | at frame entry | `FrameStack::open(FrameCall)` (caller, target, calldata selector, full calldata, gas limit) opens a bracket |
+| `call_end` / `create_end` | at frame exit, LIFO | `FrameStack::close(outcome)` closes the innermost open bracket: a `Success` merges its staged swaps into the parent (or into the committed sink at the root), a non-success moves them to the reverted sink, and the closed frame joins the trace. An end hook with no bracket to close is `Err(UnmatchedBracket)` — reported, not swallowed |
 
-Draining is a typed retrieval, not a handle collection: `inspector_mut()` on the
-EVM downcasts to `Evm2SimInspector` and the caller takes the `take_swaps`,
-`take_reverted_swaps`, `take_trace` and `take_access_list` verbs, each of which
-resets its buffer for the next run. `log_count()` reports every `log` hook
-firing (non-swap logs and reverted-frame logs included) — the "did the hook fire
-at all" diagnostic. Inside a journaled sequence the inspector instead rides the
-EVM by the slot (`transact_with_inspector`) and the drained capture comes back
-as `Evm2SequenceCapture`, so nothing needs a second borrow of the local EVM.
+Draining is one typed move, not a set of per-buffer getters: `inspector_mut()`
+on the EVM downcasts to `Evm2SimInspector` and `drain() -> CaptureDrain` takes
+the closed frames, both swap sinks, the frames still open and the log-hook count
+in ONE move, so the trace and the swaps can never describe different runs.
+`take_access_list()` stays separate because the slot collector is a different
+accumulation — the EIP-2930 list. `log_count()` reports every `log` hook firing
+(non-swap logs and reverted-frame logs included) — the "did the hook fire at
+all" diagnostic. Inside a journaled sequence the inspector rides the EVM by the
+slot (`transact_with_inspector`) and `settle_capture` performs the same single
+drain, so the capture comes back as `Evm2SequenceCapture` and nothing needs a
+second borrow of the local EVM.
 
 ## The captured vocabulary
 
@@ -65,17 +70,33 @@ pub enum FrameOutcome {
     Halt { gas_used: u64, reason: String },
 }
 
-pub struct CallFrame {
-    pub depth: usize,          // 1 = top-level execute()
+pub struct FrameCall {      // what the entry hook recorded
     pub caller: Address,
     pub target: Address,
     pub selector: [u8; 4],     // first 4 calldata bytes, zero-padded
     pub gas_limit: u64,
     pub data: Bytes,           // full calldata
-    pub outcome: Option<FrameOutcome>,
+}                              // ...and no outcome: only closing a bracket supplies it
+
+pub struct CallFrame {
+    pub depth: usize,          // 1 = top-level execute()
+    pub caller: Address,
+    pub target: Address,
+    pub selector: [u8; 4],
+    pub gas_limit: u64,
+    pub data: Bytes,
+    pub outcome: FrameOutcome, // never absent: an open frame is not in a trace
 }
 
 pub struct CallTrace { pub frames: Vec<CallFrame> }
+
+pub struct CaptureDrain {
+    pub trace: CallTrace,              // the CLOSED frames, in call order
+    pub committed: Vec<CapturedSwap>,  // success frames + logs outside any frame
+    pub reverted: Vec<CapturedSwap>,   // non-success frames' swaps (diagnostic)
+    pub open_frames: Vec<FrameCall>,   // still open at run end: reported, not rendered
+    pub log_full_count: usize,         // every log hook firing
+}
 
 pub struct CapturedSwap {
     pub emitter: Address,      // the emitting pool / PoolManager
@@ -94,6 +115,14 @@ deepest non-`Success` frame, covering `Revert` and `Halt`), `deepest_revert()`
 `classify_revert` label), and `render_debug()` (indented chronological listing
 of the whole call sequence — the debug aid for a deep multi-hop failure).
 
+A frame reaches a `CallTrace` only by closing its bracket, so every frame in
+a trace carries the outcome its own bracket closed with and a trace never holds
+an unpaired frame. What was still open when the run ended is
+`CaptureDrain::open_frames` — reported, so an unbalanced hook pair stays
+visible, and deliberately not rendered as a frame that has no outcome. An end
+hook with no bracket to close is `Err(UnmatchedBracket)` out of
+`FrameStack::close`, the other half of the same asymmetry.
+
 `CapturedSwap` stores decoded fields, never a raw `Log`. V4 emits from the
 PoolManager while the V4 decoder carries only `pool_id`, so the emitter is
 taken from the log's own address (`from_log_with_emitter`) rather than decoded.
@@ -108,12 +137,12 @@ the choice explicit per journaled sequence:
   runner engaged, and the capture is assembled post-hoc from the state layer:
   slots from the executed transaction's `account_changes()` (every slot loaded
   or written), swaps from the result's journal-scoped committed logs. The
-  journal already drops reverted-frame logs, which is the same set the swap
-  buffer's LIFO scoping reproduces incrementally. `CallTrace` and the
+  journal already drops reverted-frame logs, which is the same set the
+  `FrameStack` bracket scoping reproduces incrementally. `CallTrace` and the
   reverted-swap diagnostic have no state-layer source and come back empty.
 - **`Inspector` (diagnostic).** The composite inspector rides the step via
   `transact_with_inspector` on the interpreted path, giving the full call trace
-  and the reverted-frame swap buffer.
+  and the reverted-frame swaps behind the divergence diagnostic.
 
 `rust/tools/engine-lab/src/bin/capture_seam_probe/main.rs` is the equivalence gate
 between them: the seam's slot and swap sets must equal the inspector's, with the JIT
@@ -168,21 +197,22 @@ Two properties make the captured amount the hop output:
   swapper).
 - **Reverted frames are scoped out.** `log` fires at LOG emission, before the
   enclosing frame's revert resolves, so a swap emitted in a reverting sub-call
-  would over-capture against the on-chain receipt. The `SwapEventBuffer`
-  frame stack (`begin_frame` / `end_frame_committed` / `end_frame_reverted`)
-  keeps `take_swaps()` limited to committed frames and preserves
-  reverted-frame swaps separately in `take_reverted_swaps()` — the divergence
-  diagnostic that distinguishes "the hop never committed" from "the frame-stack
-  pairing misclassified a commit".
+  would over-capture against the on-chain receipt. `FrameStack::stage` only
+  ever puts a decoded swap inside a bracket (or the committed sink at the root),
+  and `FrameStack::close` settles that bracket by its own outcome: a `Success`
+  merges the staged swaps into the parent frame, a non-success moves them to the
+  reverted sink. So `CaptureDrain::committed` holds committed frames only, and
+  `CaptureDrain::reverted` is the divergence diagnostic that distinguishes "the
+  hop never committed" from "the bracket misclassified a commit".
 
-The `SwapEventBuffer` carries the recorded evidence for both rules in its doc
-comment: the reverted-frame over-capture surfaced at block 25615015 tx[0] (8
-reverted-frame logs against 22 receipt commits), and the V2/V3 byte-exact
-capture at block 25612576. The `swap_capture_correctness` mainnet probe binary
-that produced those numbers retired with the revm lab cluster; the recorded
-numbers remain the reference, and the offline `tier3_*_pool_swap_vs_reference_bytecode`
-suites in `degenbot-simulation/tests/` gate the same claim against the
-reference pool bytecode without needing RPC.
+Both rules are the ones the capture was built to satisfy, and the recorded
+evidence is what motivated them: the reverted-frame over-capture surfaced at
+block 25615015 tx[0] (8 reverted-frame logs against 22 receipt commits), and the
+V2/V3 byte-exact capture held at block 25612576. The `swap_capture_correctness`
+mainnet probe binary that produced those numbers retired with the revm lab
+cluster; the recorded numbers remain the reference, and the offline
+`tier3_*_pool_swap_vs_reference_bytecode` suites in `degenbot-simulation/tests/`
+gate the same claim against the reference pool bytecode without needing RPC.
 
 ## Consumers
 
@@ -251,10 +281,10 @@ listed so a reader arriving from older notes can map them onto the evm2 stack.
 
 | Retired | Current reality |
 | --- | --- |
-| `SimInspector`, a nested tuple `(AccessListCollector, (CallTraceInspector, SwapEventCaptureInspector))` type parameter on `BlockEvm` — the nesting was forced by revm's 2-tuple blanket `Inspector` impl | `Evm2SimInspector`, one struct implementing `Inspector<BaseEvmTypes>` over three shared buffers |
+| `SimInspector`, a nested tuple `(AccessListCollector, (CallTraceInspector, SwapEventCaptureInspector))` type parameter on `BlockEvm` — the nesting was forced by revm's 2-tuple blanket `Inspector` impl | `Evm2SimInspector`, one struct implementing `Inspector<BaseEvmTypes>` over one shared `FrameStack` and slot set |
 | revm `Inspector::log_full` for LOG opcodes (`log` fired only on the frame-init value-transfer path) | evm2's single `log` hook fires at LOG emission |
 | revm `frame_start`/`frame_end` driving the swap frame stack | evm2 `call`/`create` and `call_end`/`create_end` drive it |
-| `Rc<RefCell<…>>` inspector handles drained through `AccessListHandle`/`CallTraceHandle`/`SwapEventCaptureHandle` | typed retrieval: `inspector_mut()` + `NonStaticAny` downcast + the `take_*` verbs |
+| `Rc<RefCell<…>>` inspector handles drained through `AccessListHandle`/`CallTraceHandle`/`SwapEventCaptureHandle` | typed retrieval: `inspector_mut()` + `NonStaticAny` downcast + `drain() -> CaptureDrain`, beside `take_access_list()` |
 | `sim::evm::simulator::BlockSimHandle` and its `sim::evm` module | `sim::evm2::handle::Evm2BlockSimHandle` |
 | `WrapDatabaseAsync<AlloyDB>` as the production cold-miss adapter | `BlockingAsyncDb` over `AlloyAsyncDb` |
 | `format_sim_diag_line` in the Python oracle scripts | `simulation/render.rs` dict records + `_render.py` |

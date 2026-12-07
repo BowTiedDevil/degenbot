@@ -285,7 +285,124 @@ pub struct StartingWriter<'db> {
     terminal_error: Option<String>,
 }
 
+/// How an attempt to end a run ended.
+///
+/// One value states the three policies every caller had been spelling for itself:
+/// `Recorded` is the propagate-as-success path, `Refused` is the log-or-propagate
+/// path, and `AlreadyTerminal` is the write-nothing path a bounded budget's own
+/// terminal write leaves behind.
+#[derive(Debug)]
+pub enum ClosedOutcome {
+    /// The terminal outcome committed and the fence is released.
+    Recorded(StopOutcome),
+    /// The run already held a terminal lifecycle: its record states the outcome,
+    /// so this door wrote nothing and nothing needed releasing.
+    AlreadyTerminal {
+        /// The terminal lifecycle the run held.
+        held: Lifecycle,
+    },
+    /// The stop edge or the terminal write was refused; the fence is the caller's.
+    Refused(WriterError),
+}
+
+impl ClosedOutcome {
+    /// The committed stop, or the refusal that stands in its place.
+    ///
+    /// # Errors
+    ///
+    /// The writer's own refusal: a terminal record owes no stop to finish, and a
+    /// refused stop or write hands its error back unchanged.
+    pub fn into_stop(self) -> Result<StopOutcome, WriterError> {
+        match self {
+            Self::Recorded(stop) => Ok(stop),
+            Self::AlreadyTerminal { held } => Err(WriterError::Driver(DriverError::NotStopping {
+                lifecycle: held,
+            })),
+            Self::Refused(error) => Err(error),
+        }
+    }
+}
+
+/// The writer states that hold a run's fence and can close its terminal record.
+pub trait ClosesRun: Sized {
+    /// The lifecycle the run holds right now.
+    fn held_lifecycle(&self) -> Lifecycle;
+
+    /// Request the stop: an ordinary reason enters `Stopping`, where no unit or
+    /// round is admitted until the finish; a failure-class reason lands terminal
+    /// and is persisted at once.
+    ///
+    /// # Errors
+    ///
+    /// The writer's own `request_stop` refusals.
+    fn stop_requested(
+        &mut self,
+        reason: StopReason,
+        last_error: Option<String>,
+        now_ms: i64,
+    ) -> Result<RoundOutcome, WriterError>;
+
+    /// Finish a requested stop: the terminal write, then the fence release.
+    ///
+    /// # Errors
+    ///
+    /// The writer's own `finish` refusals.
+    fn finished(self, now_ms: i64) -> Result<StopOutcome, WriterError>;
+}
+
+/// End a run: one terminal record and one fence release, exactly once, whichever
+/// door asked.
+///
+/// A run whose record already holds a terminal outcome writes nothing — that is
+/// the fact `FollowEnd::Recorded` used to re-encode in the runner.
+pub fn terminate<W: ClosesRun>(
+    mut writer: W,
+    reason: StopReason,
+    last_error: Option<String>,
+    now_ms: i64,
+) -> ClosedOutcome {
+    let held = writer.held_lifecycle();
+    if held.is_terminal() {
+        return ClosedOutcome::AlreadyTerminal { held };
+    }
+    match writer.stop_requested(reason, last_error, now_ms) {
+        Ok(outcome) => match outcome.stop() {
+            Some(stop) => ClosedOutcome::Recorded(stop),
+            None => match writer.finished(now_ms) {
+                Ok(stop) => ClosedOutcome::Recorded(stop),
+                Err(refusal) => ClosedOutcome::Refused(refusal),
+            },
+        },
+        Err(refusal) => ClosedOutcome::Refused(refusal),
+    }
+}
+
+impl ClosesRun for StartingWriter<'_> {
+    fn held_lifecycle(&self) -> Lifecycle {
+        Self::held_lifecycle(self)
+    }
+
+    fn stop_requested(
+        &mut self,
+        reason: StopReason,
+        last_error: Option<String>,
+        now_ms: i64,
+    ) -> Result<RoundOutcome, WriterError> {
+        Self::request_stop(self, reason, last_error, now_ms)
+    }
+
+    fn finished(self, now_ms: i64) -> Result<StopOutcome, WriterError> {
+        Self::finish(self, now_ms)
+    }
+}
+
 impl<'db> StartingWriter<'db> {
+    /// The lifecycle the run holds right now.
+    #[must_use]
+    pub fn held_lifecycle(&self) -> Lifecycle {
+        self.driver.lifecycle()
+    }
+
     /// Acquire one market's continuous run: a run admitted by one transaction
     /// over the guard's single Aave market scope, with a driver whose run
     /// identity is that record's.

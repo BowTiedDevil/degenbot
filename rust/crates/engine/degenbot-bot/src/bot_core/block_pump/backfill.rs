@@ -1,6 +1,6 @@
 use super::{
     op_error, op_info, op_warn, BlockMetadata, BlockPump, HashMap, Log, LogDecision, Ordering,
-    StageMachine, RELEVANT_TOPICS,
+    StageMachine, TombstoneScope, RELEVANT_TOPICS,
 };
 use degenbot_substrate::concentrated_liquidity_orchestration::{
     validate_backfill_blocks, MalformedBackfillLog,
@@ -76,8 +76,17 @@ impl BlockPump {
             for log in &block_logs {
                 match fsm.on_log(block, log.removed) {
                     LogDecision::TombstonePrevious(prev) => {
-                        let prev_meta = fsm.block_metadata_for(prev).unwrap_or_default();
-                        self.drive_finalize(fsm, fsm.context_for(prev, prev_meta));
+                        // The authoritative catch-up delivered `prev`, so its state
+                        // is final without closing the live delivery cutoff.
+                        let no_span = tracing::Span::none();
+                        self.execute_tombstone(
+                            fsm,
+                            prev,
+                            TombstoneScope::StateOnly,
+                            &no_span,
+                            None,
+                        )
+                        .await;
                         self.bot.dispatch_log(log);
                         fsm.on_log_applied(block);
                     }

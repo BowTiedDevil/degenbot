@@ -253,5 +253,55 @@ def test_max_chunks_caps_loop_at_n_committed_chunks(tmp_path: Path) -> None:
     assert report["to_block"] == 1002, ("to_block must reflect the cap", report)
 
 
+def test_a_cancelled_run_raises_and_stores_the_cancel_cause(tmp_path: Path) -> None:
+    """The operator flag is the ONE cancel: the seam raises, and the run record
+    states the cancelled cause (a cap states an administrative stop)."""
+    db_path = tmp_path / "cancelled.db"
+    _seed_cold_boot_db(db_path, last_update_block=1000)
+    logs = [
+        _make_proxy_created_log(
+            proxy_id=_POOL_ID,
+            proxy_address=POOL_ADDRESS,
+            implementation_address=_POOL_IMPL,
+            block=1001,
+            log_index=0,
+        ),
+        _make_proxy_created_log(
+            proxy_id=_POOL_CONFIGURATOR_ID,
+            proxy_address=POOL_CONFIGURATOR_ADDRESS,
+            implementation_address=_CONFIGURATOR_IMPL,
+            block=1001,
+            log_index=1,
+        ),
+    ]
+    eth_calls = {
+        POOL_REVISION_SELECTOR: _u256(1),
+        CONFIGURATOR_REVISION_SELECTOR: _u256(1),
+    }
+    handle = CancelHandle()
+    handle.cancel()
+    with (
+        mock_rpc_server(logs=logs, block_number=1009, eth_call_responses=eth_calls) as rpc_url,
+        pytest.raises(RuntimeError, match="cancelled by cancel flag"),
+    ):
+        run_aave_update(
+            database_path=str(db_path),
+            chain_id=1,
+            market_id=1,
+            to_block=1009,
+            chunk_size=2,
+            rpc_url=rpc_url,
+            cancel_handle=handle,
+        )
+    with sqlite_connection(db_path) as connection:
+        recorded = [
+            row[0]
+            for row in connection.execute(
+                "SELECT stop_reason FROM updater_run_registry WHERE stop_reason IS NOT NULL"
+            )
+        ]
+    assert recorded == ["cancelled"], recorded
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

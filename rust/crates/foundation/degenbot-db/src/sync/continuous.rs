@@ -103,10 +103,11 @@ pub use recovery::{
 };
 pub use retained::RetainedEvidence;
 pub use writer::{
-    BaselineError, BaselineRefusal, ContinuousChunkApply, ContinuousChunkOutcome,
-    ContinuousChunkTx, ContinuousCommittedChunk, ContinuousRecoveryApply, ContinuousWriter,
-    IdleReapReport, RecoveryError, RecoveryOutcome, RecoveryRefusal, ResumeVerdict, StartingWriter,
-    StartupError, StartupObservation, StartupOutcome, StartupRefusal, WriterError, WriterRefusal,
+    terminate, BaselineError, BaselineRefusal, ClosedOutcome, ClosesRun, ContinuousChunkApply,
+    ContinuousChunkOutcome, ContinuousChunkTx, ContinuousCommittedChunk, ContinuousRecoveryApply,
+    ContinuousWriter, IdleReapReport, RecoveryError, RecoveryOutcome, RecoveryRefusal,
+    ResumeVerdict, StartingWriter, StartupError, StartupObservation, StartupOutcome,
+    StartupRefusal, WriterError, WriterRefusal,
 };
 
 /// How long a paused run waits before it retries its observation round: one

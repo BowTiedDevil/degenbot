@@ -1,7 +1,20 @@
 use super::{
-    ms_to_secs, op_error, op_warn, wall_ms, BlockPump, Epoch, Finalize, HeaderReceipts, Publish,
-    Resolve, Solve, StageDecision, StageMachine, BACKFILL_TIMEOUT_SECS,
+    ms_to_secs, op_error, op_warn, wall_ms, BlockMetadata, BlockPump, CompletenessDecision, Epoch,
+    Finalize, HeaderReceipts, Publish, Resolve, Solve, StageDecision, StageMachine,
+    BACKFILL_TIMEOUT_SECS,
 };
+use tracing::Instrument;
+
+/// Which part of the shared completion state a tombstone verdict closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TombstoneScope {
+    /// The live WS answered for the block: the shared delivery cutoff closes
+    /// and the WS delivery is cross-checked against `eth_getLogs`.
+    Delivery,
+    /// An authoritative backfill delivered the block: its state is final, and
+    /// the delivery cutoff is not this path's to close.
+    StateOnly,
+}
 
 impl BlockPump {
     /// Shared strictly-synchronous solve execution for the drained-settle
@@ -173,6 +186,56 @@ impl BlockPump {
         }) {
             op_error!(domain = pump, %error, "stage Publish failed — batch not delivered");
         }
+    }
+
+    /// Execute block `prev`'s tombstone verdict — the ONE completion operation
+    /// both drivers run; [`TombstoneScope`] is their only difference.
+    ///
+    /// The operation owns the delivery cutoff, the live-WS completeness
+    /// cross-check, the epoch's tombstone record, and the Finalized row. The
+    /// per-block tombstoned mark itself belongs to the FSM decision that named
+    /// `prev` (`LogDecision::TombstonePrevious`), so no caller can half-execute
+    /// a verdict.
+    pub(super) async fn execute_tombstone(
+        &self,
+        fsm: &mut StageMachine,
+        prev: u64,
+        scope: TombstoneScope,
+        parent: &tracing::Span,
+        stage_tel: Option<&mut crate::bot_core::stage_telemetry::StageTelemetry>,
+    ) {
+        if scope == TombstoneScope::Delivery {
+            self.bot
+                .state_arc()
+                .write_at(degenbot_substrate::state_lock::LockSite::Pump)
+                .concentrated_liquidity_mut()
+                .advance_pump_complete_cutoff(prev);
+            if self.ws_completeness_enabled {
+                match fsm.completeness_decision(prev) {
+                    CompletenessDecision::Verify {
+                        block,
+                        delivered_log_indices,
+                    } => {
+                        self.assert_ws_block_complete(block, delivered_log_indices)
+                            .instrument(parent.clone())
+                            .await;
+                    }
+                    CompletenessDecision::BackfillOwned => {}
+                }
+            }
+        }
+        if let Some(stage_tel) = stage_tel {
+            stage_tel.on_tombstone(parent, Epoch::with_generation(prev, fsm.rewind_seq()));
+        }
+        // A delivery tombstone's block was tracked through its own header, so
+        // the last header's metadata is the closest identity a metadata-less
+        // predecessor has; a state-only tombstone is a historical block whose
+        // own header the backfill fetched (or none at all).
+        let metadata = fsm.block_metadata_for(prev).unwrap_or(match scope {
+            TombstoneScope::Delivery => fsm.current_metadata(),
+            TombstoneScope::StateOnly => BlockMetadata::default(),
+        });
+        self.drive_finalize(fsm, fsm.context_for(prev, metadata));
     }
 
     /// Drive the Finalized row: the tombstone boundary catch:

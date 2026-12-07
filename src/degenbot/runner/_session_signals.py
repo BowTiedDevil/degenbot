@@ -10,11 +10,11 @@ only when ``find_paths`` finally returned did the deferred exception unwind to
 ``close()`` and stop the pump. The Rust DFS releases the GIL via ``py.detach()``,
 so a handler bound this way *can* run even mid-DFS.
 
-:class:`SignalGuard` owns the whole process-global half of that: whether the
-handler is installed, the disposition it replaced, and the stop seam it fires.
-Its subject is one question — who owns the process SIGINT disposition while this
-session runs — answered from a stop callable alone, which is why it is a
-collaborator the session composes instead of a section of its class.
+:class:`SignalGuard` owns the whole process-global half of that: the disposition
+it replaced and the stop seam it fires. Its subject is one question — who owns
+the process SIGINT disposition while this session runs — answered from a stop
+callable alone, which is why it is a collaborator the session composes instead
+of a section of its class.
 
 The handler is a bound method rather than a closure so the funnel stays a named,
 testable seam.
@@ -24,55 +24,63 @@ from __future__ import annotations
 
 import contextlib
 import signal
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+
+@dataclass(frozen=True)
+class _Bound:
+    """One binding: the stop seam a handler fires and the disposition it replaced.
+
+    The two facts travel together because neither is meaningful alone: the seam
+    exists to fire while the handler is bound, and the replaced disposition
+    exists to be put back when it is not.
+    """
+
+    stop: Callable[[], None]
+    previous: Any
 
 
 @dataclass
 class SignalGuard:
     """The process SIGINT disposition of one session's run.
 
-    Installed once per session (idempotent: a second install is a no-op), and
-    restored to the disposition it replaced. The stop seam is taken at install
-    time, so a guard that was never installed has nothing to fire and nothing to
-    restore — the restore is a no-op rather than a clobber of whatever handler a
-    later owner bound.
+    The state IS :attr:`bound`: bound (both facts) or unbound (neither). The
+    payload is assigned only after the handler is in place, so a refused bind
+    leaves the guard unbound rather than half-bound, and the restore's
+    precondition is the payload's absence rather than a flag to cross-check.
     """
 
-    #: The stop funnel the handler fires (``None`` = uninstalled, or installed
-    #: without a stop seam: there was nothing to stop).
-    stop: Callable[[], None] | None = None
-    #: Whether this guard bound the handler (its own restore precondition).
-    installed: bool = False
-    #: The disposition that was in place before this guard bound its handler.
-    previous: object = field(default=signal.SIG_DFL)
+    #: The binding this guard holds (``None`` = unbound: nothing to fire and
+    #: nothing to restore).
+    bound: _Bound | None = None
 
-    def install(self, stop: Callable[[], None] | None) -> None:
+    def install(self, stop: Callable[[], None]) -> None:
         """Bind the guard's handler to SIGINT, firing ``stop`` when it arrives.
 
-        A ``None`` stop seam (no started session to stop) and an already-bound
-        guard are both no-ops, so the install is safe to re-enter from every
-        construction path. ``signal.signal`` only works on the main thread; when
-        it refuses, nothing is bound and the caller falls back to the ordinary
-        teardown.
+        An already-bound guard is a no-op, so the install is safe to re-enter
+        from every construction path. The disposition in place is captured
+        first, and a guard that cannot read it binds nothing.
+
+        ``signal.signal`` only works on the main thread, and its refusal
+        PROPAGATES: there is no fallback handler and there is no half-bound
+        guard, because the payload is assigned only once the bind answered.
 
         Args:
-            stop: The stop funnel to fire on the signal, or ``None`` when there
-                is nothing to stop.
+            stop: The stop funnel to fire on the signal.
 
         """
-        if self.installed or stop is None:
+        if self.bound is not None:
             return
         try:
-            self.previous = signal.getsignal(signal.SIGINT)
+            previous = signal.getsignal(signal.SIGINT)
         except ValueError:
             return
-        self.stop = stop
         signal.signal(signal.SIGINT, self.handle)
-        self.installed = True
+        self.bound = _Bound(stop=stop, previous=previous)
 
     def handle(self, _signum: int, _frame: object) -> None:
         """Stop through the funnel the instant the signal arrives, then re-raise.
@@ -86,16 +94,14 @@ class SignalGuard:
                 unwinds through the session's teardown.
 
         """
-        stop = self.stop
-        if stop is not None:
-            stop()
+        bound = self.bound
+        if bound is not None:
+            bound.stop()
         raise KeyboardInterrupt
 
     def restore(self) -> None:
         """Restore the disposition this guard replaced (a no-op when unbound)."""
-        if not self.installed:
-            return
-        with contextlib.suppress(ValueError, TypeError):
-            signal.signal(signal.SIGINT, cast("Any", self.previous))
-        self.installed = False
-        self.stop = None
+        bound, self.bound = self.bound, None
+        if bound is not None:
+            with contextlib.suppress(ValueError, TypeError):
+                signal.signal(signal.SIGINT, bound.previous)

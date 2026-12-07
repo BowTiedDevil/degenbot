@@ -24,10 +24,10 @@ use crate::sync::continuous::{
     StartupObservation,
 };
 use crate::sync::error::{ChunkRefusal, SyncError};
-use crate::sync::registry::{ContinuousObservation, RunOutcome, RunRecord, RunRegistry, RunStart};
+use crate::sync::registry::{ContinuousObservation, RunRecord, RunRegistry, RunStart};
 use crate::sync::{
-    ContinuousEligibility, CursorOrigin, Lifecycle, Mode, ProjectionId, ProjectionWriterGuard,
-    StopReason, TerminalDisposition,
+    terminate, ContinuousEligibility, CursorOrigin, Lifecycle, Mode, ProjectionId,
+    ProjectionWriterGuard, StopReason, TerminalDisposition,
 };
 use crate::DbError;
 
@@ -842,25 +842,18 @@ fn a_clean_terminal_stop_lands_the_outcome_and_releases_the_fence() {
         .commit(|_conn| Ok(()), 1_500)
         .unwrap();
 
-    let records = writer
-        .stop(
-            RunOutcome {
-                reason: StopReason::TargetComplete,
-                last_error: None,
-            },
-            3_000,
-        )
-        .unwrap();
+    let stop = terminate(writer, StopReason::TargetComplete, None, 3_000)
+        .into_stop()
+        .expect("a clean terminal stop records its outcome");
 
-    assert_eq!(records.len(), 1);
-    let stopped = &records[0];
+    assert_eq!(stop.reason(), StopReason::TargetComplete);
+    let stopped = record(&registry, &conn, &db, 1);
     assert_eq!(stopped.lifecycle, Lifecycle::Stopped);
     assert_eq!(stopped.stop_reason, Some(StopReason::TargetComplete));
     assert_eq!(stopped.disposition, TerminalDisposition::Clean);
     assert_eq!(stopped.stopped_at_ms, Some(3_000));
     assert_eq!(stopped.cursor, Some(110));
     assert_eq!(stopped.cursor_origin, Some(CursorOrigin::Forward));
-    assert_eq!(record(&registry, &conn, &db, 1), *stopped);
     assert_eq!(cursor_row(&conn, 1).0, Some(110), "a stop moves no cursor");
 
     ProjectionWriterGuard::acquire_with_retry(&db, &[market(&db, 1)], Duration::ZERO)

@@ -1171,6 +1171,7 @@ fn header_receipts_resolve_the_drained_blocks_own_header() {
 
 mod backfill;
 mod canonical_head_edge;
+mod completion;
 mod liveness;
 mod quiesce;
 mod reorg;

@@ -23,11 +23,15 @@ use ::evm2::evm::{AccountInfo, Bal, BalContext, DynDatabase, InMemoryDB};
 use ::evm2::interpreter::Word;
 use alloy::primitives::{address, keccak256, Address, Bytes, TxKind, B256, U256};
 use degenbot_simulation::sim::evm2::async_account_db::AsyncAccountDb;
+use degenbot_simulation::sim::evm2::async_fanout::{
+    AsyncFanoutSlot, FanoutEngineConfig, InstalledSlot,
+};
 use degenbot_simulation::sim::evm2::build_block_evm2;
+use degenbot_simulation::sim::evm2::handle_block_env;
 use degenbot_simulation::sim::evm2::session::{
     Evm2CaptureMode, Evm2SimError, Evm2SimRun, Evm2SimSequence, Evm2SimSession, Evm2SimStep,
 };
-use degenbot_simulation::sim::RunVerdict;
+use degenbot_simulation::sim::{RunVerdict, SimulationOverrideParams};
 
 const SENDER: Address = address!("0x3333333333333333333333333333333333333333");
 const DUAL: Address = address!("0x4444444444444444444444444444444444444444");
@@ -48,6 +52,22 @@ const VALUE: u64 = 500_000_000_000_000_000;
 /// The fixture contract's write slot, and the value its write branch stores.
 const SLOT: u8 = 5;
 const STORED: u8 = 0x2A;
+
+/// The block env this file's sequences replay under.
+fn block_env() -> ::evm2::env::BlockEnvExt {
+    handle_block_env(BASE_FEE_GWEI, BLOCK, TIMESTAMP)
+}
+
+/// A slot installed over `database` under the production engine policy — the
+/// phase the in-place verb exists on (the fan-out's own reuse path).
+fn installed_slot(database: impl DynDatabase + 'static) -> InstalledSlot<'static> {
+    AsyncFanoutSlot::build(
+        0,
+        &FanoutEngineConfig::production(block_env()),
+        database,
+        &SimulationOverrideParams::default(),
+    )
+}
 
 /// The V2 `Swap` amounts the emit branch commits: 500 of token1 paid in, 1000
 /// of token0 paid out — the signed-delta convention the capture reports.
@@ -642,24 +662,21 @@ async fn a_balance_read_after_a_value_move_observes_the_accepted_overlay() {
 #[tokio::test]
 async fn a_strict_bal_uncovered_balance_read_refuses_without_a_database_read() {
     let suspensions = Arc::new(AtomicUsize::new(0));
-    let mut evm = build_block_evm2(
-        AsyncAccountDb::new(DelayedDb::new(seeded(), Arc::clone(&suspensions))),
-        BASE_FEE_GWEI,
-        BLOCK,
-        TIMESTAMP,
-    );
-    evm.overlay_db_mut().bal_context = BalContext::new()
+    let mut installed = installed_slot(AsyncAccountDb::new(DelayedDb::new(
+        seeded(),
+        Arc::clone(&suspensions),
+    )));
+    installed.evm_mut().overlay_db_mut().bal_context = BalContext::new()
         .with_bal(Arc::new(Bal::new()))
         .with_allow_db_fallback(false);
-    let mut session = Evm2SimSession::new(&mut evm);
 
-    let refusal = session
+    let (_slot, refusal) = installed
         .run_sequence_async_in_place(
             &[Evm2SimStep::ReadNativeBalance(COLD)],
             Evm2CaptureMode::Seam,
         )
-        .await
-        .expect_err("an uncovered strict BAL account refuses the read");
+        .await;
+    let refusal = refusal.expect_err("an uncovered strict BAL account refuses the read");
 
     assert!(
         matches!(
@@ -747,19 +764,14 @@ async fn the_in_place_driver_matches_the_throwaway_driver_and_owns_its_reset() {
         "the throwaway driver's accumulated state dies with its throwaway EVM"
     );
 
-    let mut slot_evm = build_block_evm2(
-        AsyncAccountDb::new(DelayedDb::new(seeded(), Arc::clone(&suspensions))),
-        BASE_FEE_GWEI,
-        BLOCK,
-        TIMESTAMP,
-    );
-    let in_place = {
-        let mut session = Evm2SimSession::new(&mut slot_evm);
-        session
-            .run_sequence_async_in_place(&steps, Evm2CaptureMode::Seam)
-            .await
-            .expect("the in-place driver settles")
-    };
+    let installed = installed_slot(AsyncAccountDb::new(DelayedDb::new(
+        seeded(),
+        Arc::clone(&suspensions),
+    )));
+    let (mut slot, in_place) = installed
+        .run_sequence_async_in_place(&steps, Evm2CaptureMode::Seam)
+        .await;
+    let in_place = in_place.expect("the in-place driver settles");
 
     assert_driver_parity(&throwaway, &in_place);
     assert!(
@@ -767,19 +779,20 @@ async fn the_in_place_driver_matches_the_throwaway_driver_and_owns_its_reset() {
         "the in-place driver suspended on the same delayed reads as the throwaway driver"
     );
     assert_eq!(
-        slot_evm
+        slot.evm_mut()
             .state_mut()
             .storage_slot_untracked(&DUAL, &Word::from(SLOT))
             .expect("the in-memory database answers"),
         U256::from(STORED),
-        "the in-place driver ran the sequence on the caller's EVM, so its accepted write is in the slot"
+        "the in-place driver ran the sequence on the slot's own EVM, so its accepted write is in the slot"
     );
 
-    // The owner's reset is what a slot does between candidates: install the next
-    // candidate's own state layer.
-    slot_evm.set_database(seeded());
+    // The owner's reset is what a slot does between candidates: the install IS
+    // the transition into the next candidate's installed phase.
+    let mut reset = slot.install(seeded(), &SimulationOverrideParams::default());
     assert_eq!(
-        slot_evm
+        reset
+            .evm_mut()
             .state_mut()
             .storage_slot_untracked(&DUAL, &Word::from(SLOT))
             .expect("the installed in-memory database answers"),
@@ -787,11 +800,11 @@ async fn the_in_place_driver_matches_the_throwaway_driver_and_owns_its_reset() {
         "the slot owner's reset clears the accepted write between candidates"
     );
     assert!(
-        slot_evm.state_mut().logs().is_empty(),
+        reset.evm_mut().state_mut().logs().is_empty(),
         "the slot owner's reset clears the sequence's committed logs too"
     );
     assert!(
-        slot_evm.state_mut().journal().is_empty(),
+        reset.evm_mut().state_mut().journal().is_empty(),
         "the slot owner's reset clears the sequence's journal too"
     );
 }

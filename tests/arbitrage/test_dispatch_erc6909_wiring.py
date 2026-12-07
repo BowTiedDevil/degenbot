@@ -65,12 +65,12 @@ def _cfg() -> ArbitrageConfig:
     )
 
 
-def _session(engine: Any, cfg: ArbitrageConfig) -> Session:
+def _session(engine: Any, cfg: ArbitrageConfig, *, with_sim_ctx: bool = True) -> Session:
     return session_for_test(
         cfg=cfg,
         engine_registry=engine,
         async_w3=_FakeW3(),
-        sim_ctx=_ctx(),
+        sim_ctx=_ctx() if with_sim_ctx else None,
         dispatcher=Dispatcher.for_block(0),
     )
 
@@ -110,8 +110,7 @@ async def test_a_session_without_a_sim_context_refuses_construction() -> None:
     """The pinned loud refusal survives the cut-over (the pre-cut-over
     ``_run_sim`` tripwire)."""
     engine_registry = type("R", (), {"engine": "engine"})()
-    session = _session(engine_registry, _cfg())
-    session.sim_ctx = None  # type: ignore[assignment]
+    session = _session(engine_registry, _cfg(), with_sim_ctx=False)
     with pytest.raises(RuntimeError, match="SimulateContext is required"):
         await build_executor_for(session)
 

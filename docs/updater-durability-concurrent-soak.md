@@ -12,6 +12,10 @@ committed, curated copy with its reproduction.
 ## Reproduce
 
 ```bash
+# the capture is a pre-v16 file: restamp it through the production upgrade path
+# (maintenance fence + operator consent) before the soak opens it
+degenbot database upgrade --force --database /tmp/m26a/lprxio-probe.db
+
 just concurrent-soak                                   # the recipe's default capture
 just concurrent-soak -- --seed 7 --blocks 128 --soak-seconds 30
 just concurrent-soak -- --database /tmp/m26a/lprxio-probe.db  # this run's source capture
@@ -245,7 +249,7 @@ One database copy, one production market (`aave-market:1`), every lane at once:
 |---|---|---|
 | following_plus_live_admits_and_pins | PASS | admitted pin at head 18351073, snapshot Some(18351071) |
 | backup_runs_and_maintenance_excludes_participants | PASS | backup landed at 10612736 bytes; maintenance while writers and participants hold: Some("another maintenance operation holds /workspaces/degenbot/rust/target/concurrent-soak/soak.db.maintenance.lock") |
-| administrative_stop_is_terminal_and_blocks_new_work | PASS | the runner reported AdministrativeStop; record stopped / Some("administrative_stop"); gate refuses with Stopped |
+| administrative_stop_is_terminal_and_blocks_new_work | PASS (expected-from-assertion) | the soak's own assertion (`facade/degenbot/src/soak.rs`) expects the runner to report Cancelled, the record stopped / Some("cancelled"), and the gate to refuse with Stopped; this cell was not regenerated against v16 — the probe name is unchanged |
 | maintenance_admits_after_the_participants_stop | PASS | the exclusive hold acquired once the run released participation |
 | health_loss_blocks_new_work_and_keeps_the_pin | PASS | refused with Paused (aave-market:1 on /workspaces/degenbot/rust/target/concurrent-soak/soak.db does not admit the requested read: lifecycle is paused, not following); the in-flight pin still anchors 18351073 at snapshot Some(18351072) |
 | recovery_back_to_following_without_a_new_run | PASS | run 7870234880347187896 resumed under the same identity; admission Ok(18351081) |

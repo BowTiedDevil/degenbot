@@ -107,7 +107,7 @@ pub enum CensusEvent {
         reconnects: u64,
     },
     /// One frame reached its terminal decision; `reason` is empty for a
-    /// plain `bid` (the pipeline's closed `Decision` reason set).
+    /// plain `bid` (the pipeline's closed `ObserveReason` label set).
     BackrunFrameDecided {
         decision: &'static str,
         reason: &'static str,

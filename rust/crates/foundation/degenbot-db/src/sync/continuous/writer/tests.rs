@@ -15,8 +15,8 @@ use super::test_support::{
 use crate::aave_updater::AaveUpdaterDb;
 use crate::read_session::Observation;
 use crate::sync::continuous::{
-    CanonicalRound, DriverError, ObservationRound, RoundOutcome, StartingWriter, WriterError,
-    RETRY_DELAY_MS,
+    terminate, CanonicalRound, ClosedOutcome, DriverError, ObservationRound, RoundOutcome,
+    StartingWriter, WriterError, RETRY_DELAY_MS,
 };
 use crate::sync::error::SyncError;
 use crate::sync::registry::RunRegistry;
@@ -317,6 +317,95 @@ fn a_registry_transition_refusal_leaves_both_sides_unchanged() {
         "the in-memory driver did not move"
     );
     assert_eq!(record(&db), injected, "the persisted record did not move");
+}
+
+/// The one door: a clean stop writes the terminal record once and frees the fence.
+#[test]
+fn termination_records_exactly_one_outcome_then_releases_the_fence() {
+    let dir = TempDir::new().unwrap();
+    let (db, _conn) = fixture(dir.path());
+    let registry = RunRegistry::new(&db).unwrap();
+    let handle = updater(&db);
+    let writer = acquire(&handle, &registry, &db, NOW_MS);
+
+    let ClosedOutcome::Recorded(stop) = terminate(writer, StopReason::TargetComplete, None, 2_000)
+    else {
+        panic!("a clean stop records its outcome");
+    };
+    assert_eq!(stop.reason(), StopReason::TargetComplete);
+
+    let persisted = record(&db);
+    assert_eq!(persisted.stop_reason, Some(StopReason::TargetComplete));
+    assert_eq!(persisted.lifecycle, Lifecycle::Stopped);
+    assert_eq!(persisted.stopped_at_ms, Some(2_000));
+    assert!(!persisted.is_active(), "the run is closed");
+
+    let _successor = acquire(&handle, &registry, &db, 3_000);
+}
+
+/// A run whose record already states its end owes no second write: the third
+/// strike's own terminal write is the only one.
+#[test]
+fn a_third_strike_records_its_outcome_without_a_second_finish() {
+    let dir = TempDir::new().unwrap();
+    let (db, _conn) = fixture(dir.path());
+    let registry = RunRegistry::new(&db).unwrap();
+    let handle = updater(&db);
+    let mut writer = acquire(&handle, &registry, &db, NOW_MS);
+
+    let stop = failed(
+        writer
+            .request_stop(
+                StopReason::FenceCompromised,
+                Some("a lost fence".to_string()),
+                2_000,
+            )
+            .unwrap(),
+    );
+    assert_eq!(stop.reason(), StopReason::FenceCompromised);
+    let struck = record(&db);
+    assert_eq!(struck.lifecycle, Lifecycle::Failed);
+
+    assert!(matches!(
+        terminate(
+            writer,
+            StopReason::FenceCompromised,
+            Some("the same strike again".to_string()),
+            3_000
+        ),
+        ClosedOutcome::AlreadyTerminal {
+            held: Lifecycle::Failed
+        }
+    ));
+    assert_eq!(record(&db), struck, "the terminal fact is written once");
+}
+
+/// A stop whose terminal write is refused reports the refusal as a value instead
+/// of swallowing it, and writes nothing.
+#[test]
+fn a_clean_stop_whose_record_fails_is_reported_not_swallowed() {
+    let dir = TempDir::new().unwrap();
+    let (db, conn) = fixture(dir.path());
+    let registry = RunRegistry::new(&db).unwrap();
+    let handle = updater(&db);
+    let mut writer = acquire(&handle, &registry, &db, NOW_MS);
+    writer.advance(following(), 2_000).unwrap();
+    conn.execute(
+        "UPDATE updater_run_registry SET run_id = 424242, writer_epoch = 424242",
+        [],
+    )
+    .unwrap();
+    let successor = record(&db);
+
+    match terminate(writer, StopReason::TargetComplete, None, 3_000) {
+        ClosedOutcome::Refused(WriterError::Sync(SyncError::StaleWriter { .. })) => {}
+        other => panic!("a refused terminal write is a refused outcome, got {other:?}"),
+    }
+    assert_eq!(
+        record(&db),
+        successor,
+        "a refused terminal write writes nothing"
+    );
 }
 
 #[test]

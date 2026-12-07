@@ -194,7 +194,7 @@ pub(crate) trait HostDiscipline {
 /// guard. For the solve host this is provably a no-op:
 /// `FleetHost::posture_admits_role` is `posture.admits_lease(role.
 /// cordon_class())`, and `admits_lease` blocks ONLY the
-/// `(FleetPosture::Cordoned, CordonClass::Deferrable)` pair
+/// `(FleetPosture::Cordoned(_), CordonClass::Deferrable)` pair
 /// (`degenbot_workers::posture`), while `WorkerRole::Solver.cordon_class()`
 /// is `CordonClass::Never` (`degenbot_workers::role`) — so the consult is
 /// constant-true for Solver and the guard reduces to the cap-only check
@@ -577,7 +577,7 @@ mod tests {
     use degenbot_workers::budget::BudgetOverrides;
     use degenbot_workers::dispatcher::{FleetBoot, FleetHost, Grant, GrantKind, Unit};
     use degenbot_workers::posture::{
-        FleetPosture, PostureCause, PostureOwner, PosturePolicy, ThrottleSample,
+        CordonCause, FleetPosture, PostureOwner, PosturePolicy, ThrottleSample,
     };
     use degenbot_workers::role::WorkerRole;
     use proptest::prelude::*;
@@ -605,7 +605,7 @@ mod tests {
                 elapsed_usec: 100_000,
             },
         );
-        assert_eq!(owner.current(), FleetPosture::Cordoned);
+        assert!(owner.current().is_cordoned());
     }
     /// Feed the full clean hysteresis (10 s of virtual clean ticks since
     /// the dirty sample at now = 0) — the lift.
@@ -2012,9 +2012,12 @@ mod tests {
     }
     /// T6: force the STICKY lane-death latch (not a throttle cordon).
     fn force_lane_death(owner: &'static PostureOwner) {
-        owner.observe_cause(PostureCause::LaneDeath);
-        assert_eq!(owner.current(), FleetPosture::Cordoned);
-        assert!(owner.lane_death_held(), "the lane-death latch is sticky");
+        owner.observe_cause(CordonCause::LaneDeath);
+        assert_eq!(
+            owner.current(),
+            FleetPosture::Cordoned(CordonCause::LaneDeath)
+        );
+        assert!(owner.lane_death_held(), "the lane-death answer is sticky");
     }
     /// T6: forced lane death with a non-empty backlog -> Faulted resolves ALL
     /// held units with the typed terminal record; no infinite ticking.
@@ -2097,7 +2100,7 @@ mod tests {
         // A second delivery of the SAME lane death is Held, and re-pumping a
         // Faulted host must not overwrite the first record.
         assert_eq!(
-            owner.observe_cause(PostureCause::LaneDeath),
+            owner.observe_cause(CordonCause::LaneDeath),
             degenbot_workers::posture::PostureChange::Held
         );
         driven.pump_handle().pump();
@@ -2377,7 +2380,7 @@ mod tests {
                 (0, 0)
             }
             Sym::Lift => {
-                if owner.current() == FleetPosture::Cordoned {
+                if owner.current().is_cordoned() {
                     lift_cordon(owner);
                 }
                 driven.pump_handle().pump();

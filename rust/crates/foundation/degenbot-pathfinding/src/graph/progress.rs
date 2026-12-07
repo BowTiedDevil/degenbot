@@ -18,6 +18,16 @@
 
 use std::time::{Duration, Instant};
 
+use super::SweepEnd;
+
+/// The terminal line's label for a sweep that ended for `cause`.
+pub(crate) const fn finish_label(cause: SweepEnd) -> &'static str {
+    match cause {
+        SweepEnd::Completed => "discovery complete",
+        SweepEnd::Cancelled => "discovery cancelled",
+    }
+}
+
 /// Minimum elapsed wall-clock between discovery heartbeat emissions.
 ///
 /// ~10s keeps a long search quiet but surfaces a hang within the ~5-min
@@ -146,18 +156,21 @@ impl ProgressReporter {
         }
     }
 
-    /// Emit a final discovery-complete line so the operator sees the total at
-    /// search end (cheap; covers the common fast-search case that never
-    /// tripped the throttled heartbeat).
-    pub(crate) fn finish(&self) {
+    /// Emit the sweep's final line so the operator sees the total at search
+    /// end (cheap; covers the common fast-search case that never tripped the
+    /// throttled heartbeat). `cause` decides the wording: a cancelled sweep
+    /// reports cancellation, never completion.
+    pub(crate) fn finish(&self, cause: SweepEnd) {
         let elapsed = self.search_started.elapsed();
         // Low-frequency stderr diagnostic on a zero-dependency leaf (no
-        // logging crate available); one line at discovery completion.
+        // logging crate available); one line at search end.
         #[expect(clippy::print_stderr)]
         {
             eprintln!(
-                "discovery complete: elapsed={elapsed:?} paths_yielded={} max_stack_depth={}",
-                self.paths_yielded, self.max_stack_depth
+                "{}: elapsed={elapsed:?} paths_yielded={} max_stack_depth={}",
+                finish_label(cause),
+                self.paths_yielded,
+                self.max_stack_depth
             );
         }
     }

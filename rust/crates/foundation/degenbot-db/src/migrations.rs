@@ -227,6 +227,11 @@ pub const RUST_MIGRATIONS: &[MigrationStep] = &[
         name: "liquidity_verification_passes",
         body: MigrationBody::Sql(crate::verification::VERIFICATION_PASSES_DDL),
     },
+    MigrationStep {
+        version: 16,
+        name: "cancelled_stop_reason",
+        body: MigrationBody::Sql(CANCELLED_STOP_REASON_DDL),
+    },
 ];
 
 /// The v4 → v5 step: the per-market relational Projection checkpoint — the exact
@@ -505,6 +510,75 @@ CREATE TABLE IF NOT EXISTS updater_run_registry (
 	CHECK ((clear_ack_at_ms IS NULL) = (clear_ack_record_version IS NULL)),
 	CHECK (clear_ack_record_origin IS NULL OR clear_ack_record_origin IN ('run_owned', 'diagnostic'))
 );";
+
+/// The v15 → v16 step: the operator's cancel gets its own stored discriminator,
+/// so a run that stopped on a cancel and a run whose chunk cap landed short state
+/// different causes instead of sharing `administrative_stop`.
+///
+/// SQLite cannot widen a `CHECK`, so the registry is rebuilt under the head's own
+/// DDL and the rows are copied across verbatim: the terminal fact of every run a
+/// v15 file recorded survives the upgrade untouched.
+const CANCELLED_STOP_REASON_DDL: &str = "\
+ALTER TABLE updater_run_registry RENAME TO updater_run_registry_v15;
+CREATE TABLE IF NOT EXISTS updater_run_registry (
+	projection_key TEXT NOT NULL,
+	database_identity TEXT NOT NULL,
+	run_id INTEGER,
+	writer_epoch INTEGER,
+	process_id INTEGER,
+	mode TEXT,
+	fence_device INTEGER,
+	fence_inode INTEGER,
+	lifecycle TEXT NOT NULL,
+	stop_reason TEXT,
+	cursor INTEGER,
+	cursor_hash TEXT,
+	cursor_origin TEXT,
+	observed_head INTEGER,
+	observed_finalized INTEGER,
+	heartbeat_at_ms INTEGER,
+	started_at_ms INTEGER,
+	stopped_at_ms INTEGER,
+	evidence_rows INTEGER,
+	evidence_bytes INTEGER,
+	checkpoint_identity TEXT,
+	continuous_eligibility TEXT,
+	continuous_observed_finalized INTEGER,
+	continuous_observed_at_ms INTEGER,
+	last_error TEXT,
+	disposition TEXT NOT NULL,
+	record_origin TEXT NOT NULL,
+	predecessor_run_id INTEGER,
+	superseded_origin TEXT,
+	record_version INTEGER NOT NULL,
+	clear_ack_at_ms INTEGER,
+	clear_ack_reason TEXT,
+	clear_ack_record_version INTEGER,
+	clear_ack_predecessor_run_id INTEGER,
+	clear_ack_record_origin TEXT,
+	refused_target_spec TEXT,
+	refused_family TEXT,
+	PRIMARY KEY (projection_key),
+	CHECK (length(projection_key) > 0 AND length(database_identity) > 0),
+	CHECK (mode IS NULL OR mode IN ('backfill', 'continuous')),
+	CHECK ((run_id IS NULL) = (writer_epoch IS NULL)),
+	CHECK (run_id IS NULL OR (process_id IS NOT NULL AND mode IS NOT NULL)),
+	CHECK ((fence_device IS NULL) = (fence_inode IS NULL)),
+	CHECK (record_origin IN ('run_owned', 'diagnostic')),
+	CHECK (record_origin = 'run_owned' OR (run_id IS NULL AND process_id IS NULL AND mode IS NULL)),
+	CHECK (lifecycle IN ('starting', 'catching_up', 'following', 'recovering', 'paused', 'stopping', 'stopped', 'failed')),
+	CHECK (stop_reason IS NULL OR stop_reason IN ('target_complete', 'already_advanced', 'cancelled', 'administrative_stop', 'observation_exhausted', 'finalized_observation_failed', 'anchor_unavailable', 'continuous_reset_required', 'target_above_allowed_ceiling', 'mode_mismatch', 'reset_required', 'cursor_moved', 'finalized_unsupported', 'observation_unavailable', 'fence_compromised', 'internal_failure', 'follow_phase_owed')),
+	CHECK (cursor_origin IS NULL OR cursor_origin IN ('cold_boot', 'forward', 'continuous', 'unknown')),
+	CHECK (continuous_eligibility IS NULL OR continuous_eligibility IN ('not_evaluated', 'eligible', 'continuous_reset_required')),
+	CHECK (disposition IN ('clean', 'retryable', 'operator_action_required', 'intervention_required')),
+	CHECK (superseded_origin IS NULL OR superseded_origin IN ('run_owned', 'diagnostic')),
+	CHECK (record_version >= 1),
+	CHECK ((clear_ack_at_ms IS NULL) = (clear_ack_reason IS NULL)),
+	CHECK ((clear_ack_at_ms IS NULL) = (clear_ack_record_version IS NULL)),
+	CHECK (clear_ack_record_origin IS NULL OR clear_ack_record_origin IN ('run_owned', 'diagnostic'))
+);
+INSERT INTO updater_run_registry SELECT * FROM updater_run_registry_v15;
+DROP TABLE updater_run_registry_v15;";
 
 /// The v3 → v4 step: the per-market Projection cursor, the canonical delta
 /// journal, the generation relationships, and the block/transaction identities
@@ -1271,6 +1345,11 @@ mod tests {
         .unwrap()
     }
 
+    /// The v15 registry as that release shipped it: `RUN_REGISTRY_DDL`'s
+    /// `stop_reason` CHECK carries no `cancelled`, so a fixture that installs it
+    /// makes the v16 step prove its rebuild instead of finding a head-shaped table.
+    const RUN_REGISTRY_V15_DROP: &str = "DROP TABLE IF EXISTS updater_run_registry;";
+
     /// The continuous-evidence relations a genuine v11 file does not carry: the
     /// v12 step creates them, so the fixture drops the head's copies.
     const CONTINUOUS_EVIDENCE_DROP: &str = "\
@@ -1290,6 +1369,96 @@ DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
             .collect()
     }
 
+    /// A v15 file stated an operator's cancel and a chunk cap that landed short
+    /// identically. The v16 step widens the registry's vocabulary without touching
+    /// a row: every terminal fact a v15 file recorded survives, and only then can
+    /// the cancel state its own cause.
+    #[test]
+    fn a_v15_registry_admits_the_cancelled_stop_reason_after_the_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v15.db");
+        crate::ops::create_new_database(&path).unwrap();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(&format!(
+                "DROP TABLE updater_run_registry;\n{RUN_REGISTRY_DDL}\n\
+                 DELETE FROM {SCHEMA_VERSION_TABLE};\n\
+                 INSERT INTO {SCHEMA_VERSION_TABLE} (schema_version) VALUES (15);"
+            ))
+            .unwrap();
+            conn.execute(
+                "INSERT INTO updater_run_registry (projection_key, database_identity, \
+                 lifecycle, stop_reason, disposition, record_origin, record_version, \
+                 stopped_at_ms) VALUES ('aave-market:1', '/db/degenbot.db', 'stopped', \
+                 'administrative_stop', 'clean', 'run_owned', 3, 2000)",
+                [],
+            )
+            .unwrap();
+            assert!(
+                conn.execute(
+                    "UPDATE updater_run_registry SET stop_reason = 'cancelled'",
+                    [],
+                )
+                .is_err(),
+                "a v15 registry cannot store the cancel's own discriminator"
+            );
+        }
+
+        let maintenance = MaintenanceGuard::acquire(&path).unwrap();
+        assert_eq!(
+            upgrade_database(&maintenance).unwrap(),
+            UpgradeOutcome::Migrated {
+                from: 15,
+                to: RUST_SCHEMA_VERSION
+            }
+        );
+        drop(maintenance);
+
+        let conn = Connection::open(&path).unwrap();
+        let survived: (String, String, i64, i64) = conn
+            .query_row(
+                "SELECT stop_reason, lifecycle, record_version, stopped_at_ms \
+                 FROM updater_run_registry WHERE projection_key = 'aave-market:1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                survived.0.as_str(),
+                survived.1.as_str(),
+                survived.2,
+                survived.3
+            ),
+            ("administrative_stop", "stopped", 3, 2_000),
+            "the rebuild copies every recorded terminal fact verbatim"
+        );
+
+        let fresh_path = dir.path().join("fresh.db");
+        crate::ops::create_new_database(&fresh_path).unwrap();
+        let fresh = Connection::open(&fresh_path).unwrap();
+        assert_eq!(
+            table_sql(&conn, table::UPDATER_RUN_REGISTRY),
+            table_sql(&fresh, table::UPDATER_RUN_REGISTRY),
+            "the rebuilt registry states the head's own DDL"
+        );
+
+        conn.execute(
+            "UPDATE updater_run_registry SET stop_reason = 'cancelled'",
+            [],
+        )
+        .unwrap();
+        let stored: String = conn
+            .query_row("SELECT stop_reason FROM updater_run_registry", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            stored, "cancelled",
+            "the upgraded registry stores the cancel's own cause"
+        );
+    }
+
     #[test]
     fn every_old_version_fixture_upgrades_to_the_head_schema() {
         let dir = tempfile::tempdir().unwrap();
@@ -1298,7 +1467,7 @@ DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
         let fresh = Connection::open(&fresh_path).unwrap();
         let head_tables = table_names(&fresh);
 
-        let fixtures: [(u32, &[&str]); 6] = [
+        let fixtures: [(u32, &[&str]); 7] = [
             (3, &[]),
             (4, &[PROJECTION_PERSISTENCE_DDL]),
             (5, &[PROJECTION_PERSISTENCE_DDL, PROJECTION_CHECKPOINTS_DDL]),
@@ -1313,6 +1482,7 @@ DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
             ),
             (10, &[]),
             (11, &[]),
+            (15, &[RUN_REGISTRY_V15_DROP, RUN_REGISTRY_DDL]),
         ];
         for (stamp, legacy) in fixtures {
             let path = dir.path().join(format!("v{stamp}.db"));
@@ -1320,7 +1490,16 @@ DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
             let conn = Connection::open(&path).unwrap();
             if stamp == 11 {
                 conn.execute_batch(CONTINUOUS_EVIDENCE_DROP).unwrap();
-            } else if legacy.is_empty() {
+            } else if stamp == 15 {
+                conn.execute(
+                    "INSERT INTO updater_run_registry (projection_key, database_identity, \
+                     lifecycle, stop_reason, disposition, record_origin, record_version, \
+                     stopped_at_ms) VALUES ('aave-market:1', '/db/degenbot.db', 'stopped', \
+                     'administrative_stop', 'clean', 'run_owned', 3, 2000)",
+                    [],
+                )
+                .unwrap();
+            } else if legacy.is_empty() && stamp < 12 {
                 install_legacy_projection_schema(&conn).unwrap();
             }
             drop(conn);
@@ -1351,6 +1530,21 @@ DROP TABLE IF EXISTS aave_v3_continuous_checkpoints;";
                 assert!(
                     !head_tables.contains(&retired),
                     "{retired} is retired and must not be in the head"
+                );
+            }
+            if stamp == 15 {
+                let survived: (String, i64) = conn
+                    .query_row(
+                        "SELECT stop_reason, record_version FROM updater_run_registry \
+                         WHERE projection_key = 'aave-market:1'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    (survived.0.as_str(), survived.1),
+                    ("administrative_stop", 3),
+                    "the v15 row survives the registry rebuild verbatim"
                 );
             }
         }

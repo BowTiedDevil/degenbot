@@ -205,7 +205,7 @@ fn a_very_late_frame_is_never_dropped_for_age_or_pool_absence() {
         let out = q.poll(SENDER, 28, &[]);
         assert!(matches!(out[0].1, QuarantineDecision::StillWaiting { .. }));
     }
-    assert_eq!(q.state(frame_hash), Some(FrameState::Tracked));
+    assert!(q.is_tracked(frame_hash));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -479,7 +479,7 @@ fn degraded_migrated_park_boot_folds_tracked_and_dies_by_chain_proof() {
     let frame_hash = frame.hash();
     let mut q = Quarantine::new();
     q.push(frame);
-    assert_eq!(q.state(frame_hash), Some(FrameState::Tracked));
+    assert!(q.is_tracked(frame_hash));
 
     // Frontier (count == claim): a degraded frame has no wire to replay, so
     // it must never rescue into the funnel.
@@ -490,7 +490,7 @@ fn degraded_migrated_park_boot_folds_tracked_and_dies_by_chain_proof() {
             .all(|(_, decision)| !matches!(decision, QuarantineDecision::Rescue { .. })),
         "no rescue for a degraded frame"
     );
-    assert_eq!(q.state(frame_hash), Some(FrameState::Tracked));
+    assert!(q.is_tracked(frame_hash));
 
     // Head advances past the claim: the consumption classification begins.
     let consumed = q.poll(SENDER, 13, &[]);

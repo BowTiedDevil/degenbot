@@ -115,10 +115,6 @@ prometheus = [
     "degenbot-bot/hotpath-prometheus",
 ]
 
-# The JIT-composition probe: does the production capture (access-list slots +
-# swap events) survive OFF the `Inspector` hook, so compiled execution can
-# carry it? It needs the runner type, so it is a `required-features` target and
-# a default check skips it deliberately.
 # The parent-linked BAL carry-forward live probe: EVERY canonical block of the
 # captured corpus range advanced through the production decode/advance pipeline
 # (`ReadHubCache::advance_bal`) against a live node, with every candidate
@@ -243,6 +239,10 @@ path = "src/bin/bal_dispatch_scaling_probe/main.rs"
 name = "bal_live_acquisition_probe"
 path = "src/bin/bal_live_acquisition_probe/main.rs"
 
+# The JIT-composition probe: does the production capture (access-list slots +
+# swap events) survive OFF the `Inspector` hook, so compiled execution can
+# carry it? It needs the runner type, so it is a `required-features` target and
+# a default check skips it deliberately.
 [[bin]]
 name = "capture_seam_probe"
 path = "src/bin/capture_seam_probe/main.rs"

@@ -25,7 +25,7 @@
 //! decoded. A frame evaluated end-to-end here is actionable by construction,
 //! so the downstream `decide()` stage gates on bid economics alone — and
 //! carries TRUTHFUL observe reasons via
-//! [`FrameArtifacts::decision`]: `replay_failed`, `reverted`,
+//! [`FrameArtifacts::product`]: `replay_failed`, `reverted`,
 //! `v4_unsupported`, and `no_candidate` are distinct and mutually exclusive.
 //!
 //! # Connector admission state source
@@ -71,7 +71,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::anchored_dfs::NON_WETH_CYCLE;
-use crate::backrun::{gate_mined_target, BackrunConfig, Decision, ObserveReason};
+use crate::backrun::{gate_mined_target, BackrunConfig, ObserveReason};
 use crate::backrun_engine::BackrunSolver;
 use crate::backrun_engine::PathReject;
 use crate::backrun_strategy::SolveStats;
@@ -450,11 +450,31 @@ impl PipelineConfig {
     }
 }
 
+/// The one next-block base fee this lane bids at, with the head that proved
+/// it.
+///
+/// Produced only by the driver's head-advance price gate, which is total over
+/// every read outcome: a fresh fee, a block the chain proves pre-EIP-1559, or a
+/// typed refusal. A bid's `SubmitCandidate::base_fee_next` is this value and
+/// nothing else, so a fee that was never proven prices no bid.
+///
+/// The frame's bundle sim prices its simulated leg at the same value, so the
+/// gate's validity check and the bid's `maxFeePerGas` read one price.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PricedHead {
+    /// The head number the price was proven at.
+    pub number: u64,
+    /// The base fee the NEXT block prices at (wei per gas).
+    pub base_fee_next: u128,
+}
+
+pub use crate::pending_tx::FrameProduct;
+
 /// A bid's wallet economics, carried to the bin's submit path so
 /// `SubmitCandidate` reports gross/net/gas HONESTLY (the struct's own doc
 /// contract; the arm used to fill both profit fields with the bid and
 /// a hardcoded 300k gas).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BidEconomics {
     /// The solved gross on-chain profit (wei).
     pub gross_profit_wei: u128,
@@ -462,8 +482,6 @@ pub struct BidEconomics {
     pub wallet_gas_cost_wei: u128,
     /// The bips the recomposed config word speaks.
     pub bribe_bips: u16,
-    /// The on-chain bribe (wei), `bribe_bips` of gross.
-    pub bid_wei: U256,
 }
 
 /// Per-stage wall times (µs) of one processed frame.
@@ -494,43 +512,43 @@ impl StageTimings {
     }
 }
 
-/// Everything the bin needs after one frame: the gate decision (with a
-/// TRUTHFUL observe reason), the bid request, the composed artifact, and
-/// the stage timings for the JSONL trace.
+/// Everything the bin needs after one frame: the product the frame owns (with
+/// a TRUTHFUL observe reason or its own park payload) and the stage timings for
+/// the JSONL trace.
 #[derive(Debug, Clone)]
 pub struct FrameArtifacts {
-    pub decision: Decision,
-    pub requested_bid: U256,
-    pub submit_calldata: Option<Bytes>,
-    /// The bid's wallet economics, present only when a sim-passed candidate
-    /// cleared the net-of-gas gate and composed a bid-able artifact.
-    pub economics: Option<BidEconomics>,
+    /// The one outcome arm, with every field it carries.
+    pub product: FrameProduct,
     pub stages: StageTimings,
-    /// The typed replay failure when the frame died at the replay seam
-    /// (`Decision::Observe { reason }` mirrors `replay_observe_reason`).
-    pub replay_frame_error: Option<ReplayFrameError>,
 }
 
 impl FrameArtifacts {
-    fn observe(reason: ObserveReason, stages: StageTimings) -> Self {
-        Self::observe_with_replay_error(reason, stages, None)
-    }
-
-    fn observe_with_replay_error(
-        reason: ObserveReason,
-        stages: StageTimings,
-        replay_frame_error: Option<ReplayFrameError>,
-    ) -> Self {
+    fn observed(reason: ObserveReason, stages: StageTimings) -> Self {
         // The frame never composed a bid-able artifact: observe it with the
         // reason the STAGE produced, never a generic sim-gate label.
         Self {
-            decision: Decision::Observe { reason },
-            requested_bid: U256::ZERO,
-            submit_calldata: None,
-            economics: None,
+            product: FrameProduct::Observed { reason },
             stages,
-            replay_frame_error,
         }
+    }
+
+    /// The frame died at the replay seam: a gap carries its claim and expected
+    /// nonce (the park and the probe read this one fact), any other failure is
+    /// an observation.
+    fn from_replay_failure(
+        reason: ObserveReason,
+        stages: StageTimings,
+        replay_frame_error: Option<&ReplayFrameError>,
+    ) -> Self {
+        let product = match replay_frame_error {
+            Some(ReplayFrameError::GapPending { claimed, expected }) => FrameProduct::Parked {
+                reason,
+                claim: *claimed,
+                expected: *expected,
+            },
+            _ => FrameProduct::Observed { reason },
+        };
+        Self { product, stages }
     }
 }
 
@@ -889,6 +907,22 @@ impl BundleSimShape {
     /// on its first frame — never one per candidate.
     const PROBE_ORDER: [Self; 2] = [Self::DocObject, Self::MevGethList];
 
+    /// The trace label this envelope is reported by: the refusal evidence a
+    /// dropped candidate names.
+    const fn label(self) -> &'static str {
+        match self {
+            Self::DocObject => "doc_object",
+            Self::MevGethList => "mev_geth_list",
+        }
+    }
+
+    /// The envelope the probe order tries after this one, or `None` when this
+    /// one is the last: the probe cursor `Refused` carries.
+    fn successor(self) -> Option<Self> {
+        let index = Self::PROBE_ORDER.iter().position(|probe| *probe == self)?;
+        Self::PROBE_ORDER.get(index + 1).copied()
+    }
+
     /// The JSON-RPC `params` for this envelope. The bundle object and the state
     /// context come from the submission crate's bundle-sim builder — the one
     /// authority for both wire facts — so the list shape only re-wraps the
@@ -1015,6 +1049,19 @@ fn classify_result(result: &serde_json::Value) -> BundleSimAnswer {
     }
 }
 
+/// Which question one `eth_callMany` attempt answers. The SAME `-32602` means
+/// two different things depending on it: while the envelope is being
+/// negotiated the params ARE the envelope, so a refusal is shape evidence; on
+/// an envelope the endpoint already proved the params are this candidate's, so
+/// a refusal settles nothing about the endpoint and must not latch the gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttemptScope {
+    /// The attempt exists to settle (or re-settle) the endpoint's envelope.
+    Negotiation,
+    /// The candidate rides a shape the endpoint already proved.
+    Candidate,
+}
+
 /// Read a FAILED `eth_callMany` request: an envelope refusal is the only
 /// negotiation evidence, an EVM revert is the bundle's verdict (the envelope
 /// parsed far enough to execute it), and every other failure is the endpoint
@@ -1025,50 +1072,98 @@ fn classify_result(result: &serde_json::Value) -> BundleSimAnswer {
 /// cannot drift from the rest of the workspace about what a node means when it
 /// says it does not serve a method. The params half stays here because it is the
 /// envelope's own question: `-32602` says the params this shape carried were
-/// refused, which the typed method classifier deliberately reads as per-request.
-fn classify_error(error: &ProviderError) -> BundleSimAnswer {
+/// refused, which the typed method classifier deliberately reads as per-request
+/// — so it is shape evidence only under [`AttemptScope::Negotiation`].
+fn classify_error(error: &ProviderError, scope: AttemptScope) -> BundleSimAnswer {
     match error {
-        ProviderError::RpcError { code, .. } if *code == INVALID_PARAMS_CODE => {
-            BundleSimAnswer::ShapeRefused
-        }
+        ProviderError::RpcError { code, .. } if *code == INVALID_PARAMS_CODE => match scope {
+            AttemptScope::Negotiation => BundleSimAnswer::ShapeRefused,
+            AttemptScope::Candidate => BundleSimAnswer::Unusable,
+        },
         _ if is_unsupported_method(error) => BundleSimAnswer::ShapeRefused,
         ProviderError::ExecutionReverted { .. } => BundleSimAnswer::Reverted,
         _ => BundleSimAnswer::Unusable,
     }
 }
 
+/// What one endpoint has proven about its `eth_callMany` envelope.
+///
+/// Refusal is EVIDENCE and it persists: `skip` used to carry it as a transient
+/// call parameter, so an endpoint that refused both envelopes was re-probed on
+/// every later candidate. `last_attempt` is the furthest refusal in probe
+/// order, which is all a probe cursor needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Envelope {
+    /// No attempt has settled the endpoint.
+    Unnegotiated,
+    /// This envelope executed a bundle: the only one this endpoint is asked.
+    Proven(BundleSimShape),
+    /// Refusal evidence: every envelope up to `last_attempt` was refused.
+    Refused { last_attempt: BundleSimShape },
+}
+
+impl Envelope {
+    /// The envelope to send now, or `None` when the endpoint refused every one.
+    fn attempt(self) -> Option<BundleSimShape> {
+        match self {
+            Self::Unnegotiated => BundleSimShape::PROBE_ORDER.first().copied(),
+            Self::Proven(shape) => Some(shape),
+            Self::Refused { last_attempt } => last_attempt.successor(),
+        }
+    }
+
+    /// Fold one attempt's answer into the endpoint's envelope state. ONE door:
+    /// a probe and a candidate's own attempt land here alike, so no caller can
+    /// invent a state the endpoint never proved.
+    fn apply_answer(self, shape: BundleSimShape, answer: BundleSimAnswer) -> Self {
+        match answer {
+            BundleSimAnswer::Passed | BundleSimAnswer::Reverted => Self::Proven(shape),
+            BundleSimAnswer::ShapeRefused => Self::Refused {
+                last_attempt: shape,
+            },
+            // The endpoint failed: no evidence about the envelope, so the state
+            // it holds stands (a refused envelope is never laundered into one).
+            BundleSimAnswer::Unusable => self,
+        }
+    }
+}
+
 /// One endpoint's envelope negotiation state.
 struct EndpointShape {
-    /// The envelope that proved itself by executing a bundle.
-    shape: ParkingMutex<Option<BundleSimShape>>,
+    envelope: ParkingMutex<Envelope>,
     /// Single-flight: one prober per endpoint. The permit serializes PROBES,
-    /// never cache reads — the shape and memo locks are released before a
-    /// request is awaited — so a slow endpoint stalls only the frames already
-    /// waiting for its verdict, and concurrent first frames cannot each send a
-    /// probe pair.
+    /// never cache reads — the envelope lock is released before a request is
+    /// awaited — so a slow endpoint stalls only the frames already waiting for
+    /// its verdict, and concurrent first frames cannot each send a probe pair.
     probe: tokio::sync::Mutex<()>,
 }
 
 impl Default for EndpointShape {
     fn default() -> Self {
         Self {
-            shape: ParkingMutex::new(None),
+            envelope: ParkingMutex::new(Envelope::Unnegotiated),
             probe: tokio::sync::Mutex::new(()),
         }
     }
 }
 
 impl EndpointShape {
-    fn negotiated(&self) -> Option<BundleSimShape> {
-        *self.shape.lock()
+    fn envelope(&self) -> Envelope {
+        *self.envelope.lock()
     }
 
-    fn settle(&self, shape: BundleSimShape) {
-        *self.shape.lock() = Some(shape);
-    }
-
-    fn forget(&self) {
-        *self.shape.lock() = None;
+    /// Send one attempt in `shape` and fold its answer into the state: the
+    /// endpoint's evidence and this attempt's verdict are the same write.
+    async fn attempt(
+        &self,
+        provider: &AlloyProvider,
+        shape: BundleSimShape,
+        transactions: &[serde_json::Value],
+        scope: AttemptScope,
+    ) -> BundleSimAnswer {
+        let answer = send_bundle_sim(provider, shape, transactions, scope).await;
+        *self.envelope.lock() = self.envelope().apply_answer(shape, answer);
+        answer
     }
 }
 
@@ -1111,6 +1206,7 @@ fn sim_transactions(
     exec: Address,
     owner: Address,
     cd: &Bytes,
+    base_fee_next: u128,
 ) -> Vec<serde_json::Value> {
     let target_call = serde_json::json!({
         "from": format!("0x{}", alloy::hex::encode(ev.from)),
@@ -1121,7 +1217,7 @@ fn sim_transactions(
         "gasPrice": format!("0x{:x}", ev.max_fee_per_gas.max(1)),
     });
     let backrun_call =
-        degenbot_submission::bundle::backrun_sim_call(owner, exec, cd, 900_000, 30_000_000_000);
+        degenbot_submission::bundle::backrun_sim_call(owner, exec, cd, 900_000, base_fee_next);
     vec![target_call, backrun_call]
 }
 
@@ -1130,88 +1226,90 @@ async fn send_bundle_sim(
     provider: &AlloyProvider,
     shape: BundleSimShape,
     transactions: &[serde_json::Value],
+    scope: AttemptScope,
 ) -> BundleSimAnswer {
     match provider
         .make_request("eth_callMany", shape.params(transactions, "latest"))
         .await
     {
         Ok(result) => classify_result(&result),
-        Err(error) => classify_error(&error),
+        Err(error) => classify_error(&error, scope),
     }
 }
 
-/// Probe this endpoint's envelopes until one answers with more than a shape
-/// refusal, memoizing the envelope that proves itself.
-///
-/// A waiting frame re-reads the memo after taking the permit, so it spends at
-/// most one request on the verdict the prober ahead of it settled. `skip` is the
-/// envelope this call already saw refused (the stale-memo path): that refusal is
-/// fresh evidence, so it is not re-probed here.
-async fn negotiate_shape(
+/// Probe this endpoint's remaining envelopes until one answers with more than
+/// a shape refusal. Refusals settled by a caller ahead of this one are re-read
+/// under the permit, so a waiting frame spends at most one request on that
+/// verdict; an endpoint that refused every envelope spends none.
+async fn negotiate_envelope(
     endpoint: &EndpointShape,
     provider: &AlloyProvider,
     transactions: &[serde_json::Value],
-    skip: Option<BundleSimShape>,
 ) -> bool {
     let _flight = endpoint.probe.lock().await;
-    let shapes: Vec<BundleSimShape> = match endpoint.negotiated() {
-        Some(shape) => vec![shape],
-        None => BundleSimShape::PROBE_ORDER
-            .iter()
-            .copied()
-            .filter(|shape| Some(*shape) != skip)
-            .collect(),
-    };
-    for shape in shapes {
-        match send_bundle_sim(provider, shape, transactions).await {
-            BundleSimAnswer::Passed => {
-                endpoint.settle(shape);
-                return true;
-            }
-            BundleSimAnswer::Reverted => {
-                endpoint.settle(shape);
-                return false;
-            }
-            BundleSimAnswer::Unusable => return false,
+    loop {
+        let Some(shape) = endpoint.envelope().attempt() else {
+            trace_jsonl(
+                "sim_refused",
+                serde_json::json!({
+                    "endpoint": provider.rpc_url(),
+                    "refused": BundleSimShape::PROBE_ORDER
+                        .iter()
+                        .map(|probe| probe.label())
+                        .collect::<Vec<_>>(),
+                }),
+            );
+            return false;
+        };
+        match endpoint
+            .attempt(provider, shape, transactions, AttemptScope::Negotiation)
+            .await
+        {
+            BundleSimAnswer::Passed => return true,
+            BundleSimAnswer::Reverted | BundleSimAnswer::Unusable => return false,
             BundleSimAnswer::ShapeRefused => {}
         }
     }
-    false
 }
 
 /// Does `[target, backrun]` survive as one bundle? (read/sim only.)
 ///
-/// The gate negotiates the endpoint's `eth_callMany` envelope ONCE, then issues
-/// one request per candidate in the shape that endpoint proved it parses. A
-/// shape refusal is the only answer worth another envelope; a bundle revert is
-/// the candidate's verdict and an endpoint failure is the endpoint's. Neither
-/// reads as "the bundle reverted", and neither is re-probed.
+/// The gate holds one envelope state per endpoint: a proven envelope costs ONE
+/// request per candidate, a refused pair costs none, and a shape refusal is the
+/// only answer that buys another probe. A bundle revert is the candidate's
+/// verdict and an endpoint failure is the endpoint's; neither reads as "the
+/// bundle reverted", and neither is re-probed.
+///
+/// The simulated leg prices at `base_fee_next`, the same proven value the bid's
+/// `maxFeePerGas` derives from: the node checks a call object's `gasPrice`
+/// against the block's base fee, so a sim priced at a constant drops every
+/// candidate on a head the constant does not clear.
 pub async fn simulate_candidate(
     sim_provider: &AlloyProvider,
     ev: &PendingTx,
     exec: Address,
     owner: Address,
     cd: &Bytes,
+    base_fee_next: u128,
 ) -> bool {
-    let transactions = sim_transactions(ev, exec, owner, cd);
+    let transactions = sim_transactions(ev, exec, owner, cd, base_fee_next);
     let endpoint = BundleSimCaps::shared().endpoint(sim_provider.rpc_url());
 
-    // The negotiated path: ONE request per candidate.
-    if let Some(shape) = endpoint.negotiated() {
-        match send_bundle_sim(sim_provider, shape, &transactions).await {
+    // The proven path: ONE request per candidate, no permit.
+    if let Envelope::Proven(shape) = endpoint.envelope() {
+        match endpoint
+            .attempt(sim_provider, shape, &transactions, AttemptScope::Candidate)
+            .await
+        {
             BundleSimAnswer::Passed => return true,
             BundleSimAnswer::Reverted | BundleSimAnswer::Unusable => return false,
-            // The endpoint refused an envelope it accepted before: the memo is
-            // stale (an operator repointed the url, the tier changed). Drop it
-            // and probe the REMAINING envelope under the single-flight gate —
-            // never the one that just refused this call.
-            BundleSimAnswer::ShapeRefused => {
-                endpoint.forget();
-                return negotiate_shape(&endpoint, sim_provider, &transactions, Some(shape)).await;
-            }
+            // The endpoint refused an envelope it proved before, so the state is
+            // now that refusal (an operator repointed the url, the tier
+            // changed): the remaining envelope is the only one left to ask.
+            BundleSimAnswer::ShapeRefused => {}
         }
     }
-    negotiate_shape(&endpoint, sim_provider, &transactions, None).await
+    negotiate_envelope(&endpoint, sim_provider, &transactions).await
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -1266,10 +1364,10 @@ pub struct FrameSubmit<'a> {
 /// authority blocked never left the process: the candidate is blocked, not
 /// dead, so it rides [`Self::SubmitBlocked`] into the frame's park and its next
 /// frontier pass re-solves and re-signs against a freshly stamped nonce.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FrameDispatch {
-    /// The pass concluded with this decision.
-    Decided(Decision),
+    /// The pass concluded with this product.
+    Decided(FrameProduct),
     /// The lane declined the nonce stamp: the bid waits for the slot.
     SubmitBlocked,
 }
@@ -1300,7 +1398,9 @@ pub fn nonce_blocked(outcome: &SubmitOutcome) -> bool {
 
 /// The frame's submit ordering: liveness probe on the target → the
 /// mined-target gate → the candidate build → channel dispatch → spent
-/// accounting. A mined target can never be backrun — observe
+/// accounting. The bid prices at `priced`, the head-advance gate's proven
+/// next base fee: this arm reads no block of its own, so a price the gate
+/// refused cannot reappear here. A mined target can never be backrun — observe
 /// `already_settled`. A probe failure carries no positive evidence, so it
 /// never kills the bid; the `MEVBlocker` bundle's block anchoring is the
 /// final backstop. Returns the post-gate verdict the driver routes on: a bid the
@@ -1320,12 +1420,13 @@ pub async fn dispatch_frame(
     pl: &PipelineConfig,
     ev: &PendingTx,
     head: u64,
+    priced: PricedHead,
     artifacts: FrameArtifacts,
     submit: FrameSubmit<'_>,
     spent: &mut U256,
 ) -> FrameDispatch {
     let provider = submit.provider;
-    let target_mined = if matches!(artifacts.decision, Decision::Bid { .. }) {
+    let target_mined = if matches!(artifacts.product, FrameProduct::Bidding { .. }) {
         FrameProbe {
             provider: Arc::clone(provider),
         }
@@ -1345,42 +1446,29 @@ pub async fn dispatch_frame(
             }),
         );
     }
-    match gate_mined_target(artifacts.decision, target_mined) {
-        Decision::Bid { bid_wei } => {
+    let product = gate_mined_target(artifacts.product, target_mined);
+    match product.clone() {
+        FrameProduct::Bidding {
+            calldata,
+            economics,
+            requested_bid: _,
+            bid_wei,
+        } => {
             let Some(s) = submit.signer else {
                 tracing::warn!("bid decided without a signer loaded - skipping");
-                return FrameDispatch::Decided(Decision::Bid { bid_wei });
+                return FrameDispatch::Decided(product);
             };
-            // A Bid can only be decided on a positive recomposed net bid,
-            // so this refusal keeps a bare-sweep bid out of the auction even
-            // if a future refactor reintroduces a zero-bid fallback.
-            let Some(cd) = artifacts.submit_calldata.clone() else {
-                tracing::warn!(
-                    tx = %ev.hash,
-                    "bid decided without a composed candidate - refusing"
-                );
-                return FrameDispatch::Decided(Decision::Bid { bid_wei });
-            };
-            let base_fee_next = provider
-                .get_block(head)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|b| b.header.base_fee_per_gas)
-                .map_or(30_000_000_000u128, |x| u128::from(x) * 12 / 10);
+            let base_fee_next = priced.base_fee_next;
             let priority_fee: u128 = priority_fee_wei(cfg);
             // Honest economics per `SubmitCandidate`'s own contract: gross
             // is the solved profit, net subtracts the wallet's gas burn,
             // gas_used is the estimate (never a placeholder).
-            let gross_profit = U256::from(
-                artifacts
-                    .economics
-                    .as_ref()
-                    .map_or(0u128, |e| e.gross_profit_wei),
+            let gross_profit = U256::from(economics.gross_profit_wei);
+            let net_profit = U256::from(
+                economics
+                    .gross_profit_wei
+                    .saturating_sub(economics.wallet_gas_cost_wei),
             );
-            let net_profit = U256::from(artifacts.economics.as_ref().map_or(0u128, |e| {
-                e.gross_profit_wei.saturating_sub(e.wallet_gas_cost_wei)
-            }));
             let candidate = SubmitCandidate {
                 #[expect(
                     clippy::expect_used,
@@ -1395,7 +1483,7 @@ pub async fn dispatch_frame(
                 gas_used: cfg.bundle_gas_est,
                 priority_fee,
                 base_fee_next,
-                execute_calldata: cd,
+                execute_calldata: calldata,
                 // A backrun transaction funds nothing: the pending target pays
                 // its own gas and the backrun call sends no native value.
                 value: U256::ZERO,
@@ -1417,7 +1505,7 @@ pub async fn dispatch_frame(
                     tx = %ev.hash,
                     "builder-relay slot without the target raw signed bytes - refusing"
                 );
-                return FrameDispatch::Decided(Decision::Bid { bid_wei });
+                return FrameDispatch::Decided(product);
             };
             match dispatch_and_submit(
                 vec![candidate],
@@ -1441,12 +1529,7 @@ pub async fn dispatch_frame(
                         // The wallet's true outflow per dispatched bid is
                         // the GAS (the bribe comes from flash proceeds); the
                         // budget tracks what the bank can actually lose.
-                        *spent += U256::from(
-                            artifacts
-                                .economics
-                                .as_ref()
-                                .map_or(0u128, |e| e.wallet_gas_cost_wei),
-                        );
+                        *spent += U256::from(economics.wallet_gas_cost_wei);
                     }
                     if nonce_blocked(&outcome) {
                         // The candidate never reached a channel: the lane
@@ -1480,15 +1563,19 @@ pub async fn dispatch_frame(
                 }
                 Err(e) => tracing::warn!(tx = %ev.hash, error = %e, "bid dispatch failed"),
             }
-            FrameDispatch::Decided(Decision::Bid { bid_wei })
+            FrameDispatch::Decided(product)
         }
-        Decision::Observe { reason } => {
+        other @ FrameProduct::Observed { reason } => {
             tracing::info!(tx = %ev.hash, reason = reason.as_str(), "observe");
-            FrameDispatch::Decided(Decision::Observe { reason })
+            FrameDispatch::Decided(other)
         }
-        Decision::Drop { reason } => {
+        other @ FrameProduct::Parked { reason, .. } => {
+            tracing::info!(tx = %ev.hash, reason = reason.as_str(), "parked");
+            FrameDispatch::Decided(other)
+        }
+        other @ FrameProduct::Dropped { reason } => {
             tracing::debug!(tx = %ev.hash, reason = reason.as_str(), "drop");
-            FrameDispatch::Decided(Decision::Drop { reason })
+            FrameDispatch::Decided(other)
         }
     }
 }
@@ -1614,8 +1701,9 @@ pub fn predecessor_observe_reason(e: &ReplayFrameError) -> ObserveReason {
 
 /// Process ONE feed frame: replay → extract → admit → discover → evaluate →
 /// compose → sim gate → decision. The bin drives this per drained event and
-/// owns dispatch/submit; the returned [`FrameArtifacts::decision`] already
-/// carries the truthful observe reason when nothing composed.
+/// owns dispatch/submit; the returned [`FrameArtifacts::product`] carries the
+/// truthful observe reason when nothing composed and the park's own payload
+/// when the frame died on a nonce gap.
 ///
 /// The feed path replays against the head state with an empty predecessor
 /// prefix — [`process_frame_with_prefix`] is the rescue path that executes a
@@ -1638,6 +1726,7 @@ pub async fn process_frame<S: PendingTxReaction>(
     handle: &mut Option<Evm2BlockSimHandle<'_>>,
     ev: &PendingTx,
     head: u64,
+    priced: PricedHead,
     spent: U256,
 ) -> FrameArtifacts {
     process_frame_with_prefix(
@@ -1651,6 +1740,7 @@ pub async fn process_frame<S: PendingTxReaction>(
         ev,
         &[],
         head,
+        priced,
         spent,
         None,
     )
@@ -1678,6 +1768,7 @@ pub async fn process_frame_with_prefix<S: PendingTxReaction>(
     ev: &PendingTx,
     prefix: &[ReplayableTx],
     head: u64,
+    priced: PricedHead,
     spent: U256,
     aave_state: Option<&crate::aave_state::PinnedAaveState>,
 ) -> FrameArtifacts {
@@ -1686,10 +1777,10 @@ pub async fn process_frame_with_prefix<S: PendingTxReaction>(
 
     // ── stage: replay (the classifier never participates) ────────────────
     let Some(handle_ref) = handle.as_mut() else {
-        return FrameArtifacts::observe(ObserveReason::ReplayUnavailable, stages);
+        return FrameArtifacts::observed(ObserveReason::ReplayUnavailable, stages);
     };
     let Some(scratch) = handle_ref.scratch_evm() else {
-        return FrameArtifacts::observe(ObserveReason::ReplayUnavailable, stages);
+        return FrameArtifacts::observed(ObserveReason::ReplayUnavailable, stages);
     };
     let t = Instant::now();
     let replayable = ReplayableTx {
@@ -1718,7 +1809,7 @@ pub async fn process_frame_with_prefix<S: PendingTxReaction>(
             stages.replay_us = u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
             // A predecessor's failure is never the frame's: the frame never
             // ran, so its quarantine life cannot be resolved on this evidence
-            // (no `replay_frame_error`, hence no inline park). The observe
+            // (no parked product, hence no inline park). The observe
             // reason carries the class the rescue router owns.
             let (reason, mut evidence, frame_error) = match &e {
                 SequenceReplayError::Frame(frame_error) => {
@@ -1741,7 +1832,7 @@ pub async fn process_frame_with_prefix<S: PendingTxReaction>(
             }
             payload["observe_reason"] = serde_json::Value::String(reason.as_str().to_string());
             trace_jsonl("replay", payload);
-            return FrameArtifacts::observe_with_replay_error(reason, stages, frame_error);
+            return FrameArtifacts::from_replay_failure(reason, stages, frame_error.as_ref());
         }
     };
     stages.replay_us = u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -1769,7 +1860,7 @@ pub async fn process_frame_with_prefix<S: PendingTxReaction>(
         }),
     );
     if !matches!(outcome.status, RunVerdict::Success) {
-        return FrameArtifacts::observe(ObserveReason::Reverted, stages);
+        return FrameArtifacts::observed(ObserveReason::Reverted, stages);
     }
 
     // ── stage: extract (journal post-states; descriptors from the index) ──
@@ -1829,7 +1920,7 @@ pub async fn process_frame_with_prefix<S: PendingTxReaction>(
         }),
     );
     if all_unsupported || extracted.is_empty() {
-        return FrameArtifacts::observe(empty_frame_observe_reason(&descriptors), stages);
+        return FrameArtifacts::observed(empty_frame_observe_reason(&descriptors), stages);
     }
 
     // The frame's stage context: the per-driver config and per-frame identity
@@ -1855,7 +1946,7 @@ pub async fn process_frame_with_prefix<S: PendingTxReaction>(
     stages.admit_us = u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
     cx.trace.render(&tx_hex);
     if S::affected_is_empty(&affected) {
-        return FrameArtifacts::observe(ObserveReason::NoCandidate, stages);
+        return FrameArtifacts::observed(ObserveReason::NoCandidate, stages);
     }
 
     // ── stage: discovery (per-frame; strategy-owned) ─────────────────────
@@ -1899,6 +1990,7 @@ pub async fn process_frame_with_prefix<S: PendingTxReaction>(
                 pl.execution.executor(),
                 pl.owner,
                 &c.sim_calldata,
+                priced.base_fee_next,
             )
             .await;
             stages.sim_us = u64::try_from(t.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -1927,19 +2019,112 @@ pub async fn process_frame_with_prefix<S: PendingTxReaction>(
     let decided = strategy.decide(&mut cx, &gate);
     cx.trace.render(&tx_hex);
     FrameArtifacts {
-        decision: decided.decision,
-        requested_bid: decided.requested_bid,
-        submit_calldata: decided.submit_calldata,
-        economics: decided.economics,
+        product: decided,
         stages,
-        replay_frame_error: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_frame_line;
+    use super::{parse_frame_line, FrameArtifacts, FrameProduct, StageTimings};
+    use crate::backrun::ObserveReason;
     use crate::backrun_strategy::net_bid;
+    use degenbot_simulation::sim::frame_replay::ReplayFrameError;
+
+    /// An observed frame carries the reason and nothing else: the arm has no bid
+    /// payload to leave half-filled, so an observer can never be mistaken for a
+    /// bid.
+    #[test]
+    fn an_observed_frame_carries_no_bid_payload() {
+        let artifacts =
+            FrameArtifacts::observed(ObserveReason::NoCandidate, StageTimings::default());
+        assert_eq!(
+            artifacts.product,
+            FrameProduct::Observed {
+                reason: ObserveReason::NoCandidate
+            }
+        );
+    }
+
+    /// The park owns its claim and expected nonce, minted once at the replay
+    /// seam: the park decision and the gap probe read that one fact.
+    #[test]
+    fn a_parked_frame_carries_its_claim_and_expected() {
+        let error = ReplayFrameError::GapPending {
+            claimed: 12,
+            expected: 10,
+        };
+        let artifacts = FrameArtifacts::from_replay_failure(
+            ObserveReason::GapPending,
+            StageTimings::default(),
+            Some(&error),
+        );
+        assert_eq!(
+            artifacts.product,
+            FrameProduct::Parked {
+                reason: ObserveReason::GapPending,
+                claim: 12,
+                expected: 10,
+            }
+        );
+    }
+
+    /// The park's nonce pair is one fact: the park decision and the gap probe
+    /// read it through the same accessor, so the two can never derive it
+    /// differently.
+    #[test]
+    fn gap_pending_parks_and_probes_from_one_fact() {
+        let parked = FrameProduct::Parked {
+            reason: ObserveReason::GapPending,
+            claim: 12,
+            expected: 10,
+        };
+        assert_eq!(parked.park_payload(), Some((12, 10)));
+        for observed in [
+            FrameProduct::Observed {
+                reason: ObserveReason::GapPending,
+            },
+            FrameProduct::Dropped {
+                reason: ObserveReason::KillSwitch,
+            },
+            FrameProduct::Bidding {
+                calldata: alloy::primitives::Bytes::from(vec![0x01]),
+                economics: super::BidEconomics {
+                    gross_profit_wei: 1,
+                    wallet_gas_cost_wei: 0,
+                    bribe_bips: 0,
+                },
+                requested_bid: alloy::primitives::U256::from(1),
+                bid_wei: alloy::primitives::U256::from(1),
+            },
+        ] {
+            assert_eq!(
+                observed.park_payload(),
+                None,
+                "only the parked arm carries a park payload: {observed:?}"
+            );
+        }
+    }
+
+    /// A non-gap replay failure is an observation, never a park: only the gap
+    /// class carries a nonce to wait for.
+    #[test]
+    fn a_non_gap_replay_failure_never_parks() {
+        let error = ReplayFrameError::MalformedTransaction {
+            raw: String::from("0x"),
+        };
+        let artifacts = FrameArtifacts::from_replay_failure(
+            ObserveReason::MalformedTransaction,
+            StageTimings::default(),
+            Some(&error),
+        );
+        assert_eq!(
+            artifacts.product,
+            FrameProduct::Observed {
+                reason: ObserveReason::MalformedTransaction
+            }
+        );
+    }
 
     /// The capture mixes quantity encodings across eras — JSON numbers,
     /// decimal strings, and `0x` strings — and every one must read to the
@@ -2203,6 +2388,9 @@ mod tests {
         (provider, log)
     }
 
+    /// The proven next base fee the gate tests price their sim leg at.
+    const SIM_BASE_FEE_WEI: u128 = 12_000_000_000;
+
     /// One gate call, one candidate.
     async fn gate(provider: &AlloyProvider) -> bool {
         simulate_candidate(
@@ -2211,6 +2399,7 @@ mod tests {
             Address::repeat_byte(0x44),
             Address::repeat_byte(0x55),
             &Bytes::from(vec![0x01, 0x02]),
+            SIM_BASE_FEE_WEI,
         )
         .await
     }
@@ -2306,6 +2495,118 @@ mod tests {
         );
     }
 
+    /// Refusal is evidence that persists: an endpoint that refused both
+    /// envelopes is not re-probed on the next candidate, and the refusal is
+    /// reported rather than only implied by a dropped candidate.
+    #[tokio::test]
+    async fn both_shapes_refused_is_stored_and_not_reprobed() {
+        let dir = tempfile::tempdir();
+        assert!(dir.is_ok(), "temp dir");
+        let Ok(dir) = dir else { return };
+        let (provider, log) = gate_fixture(dir.path(), |_params| {
+            Err((-32601, "Method not found".to_string()))
+        })
+        .await;
+
+        assert!(!gate(&provider).await, "the first candidate is dropped");
+        assert_eq!(
+            sent(&log).len(),
+            2,
+            "the first candidate pays the one probe pair: {:?}",
+            sent(&log)
+        );
+
+        assert!(
+            !gate(&provider).await,
+            "a later candidate is dropped on the stored refusal"
+        );
+        assert_eq!(
+            sent(&log).len(),
+            2,
+            "the stored refusal spends no second probe pair: {:?}",
+            sent(&log)
+        );
+    }
+
+    /// A params refusal on an envelope the endpoint already proved is THIS
+    /// candidate's failure, never evidence about the shape: the endpoint keeps
+    /// serving the memoized envelope, so one malformed candidate cannot switch the
+    /// bundle-sim gate off for the life of the process.
+    #[tokio::test]
+    async fn a_candidate_params_refusal_never_latches_the_envelope() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir();
+        assert!(dir.is_ok(), "temp dir");
+        let Ok(dir) = dir else { return };
+        let refused = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&refused);
+        let (provider, log) = gate_fixture(dir.path(), move |params| {
+            if !is_doc_shape(params) {
+                return Err((-32602, "invalid type: sequence, expected a map".to_string()));
+            }
+            if flag.load(Ordering::Relaxed) {
+                return Err((-32602, "invalid type: integer, expected a bool".to_string()));
+            }
+            Ok(serde_json::json!([[{"value": "0x"}]]))
+        })
+        .await;
+
+        assert!(
+            gate(&provider).await,
+            "the doc shape admits the first candidate"
+        );
+        refused.store(true, Ordering::Relaxed);
+        assert!(
+            !gate(&provider).await,
+            "the refused candidate is its own verdict"
+        );
+        refused.store(false, Ordering::Relaxed);
+        assert!(
+            gate(&provider).await,
+            "a later candidate is not latched out by one request's invalid params"
+        );
+
+        let requests = sent(&log);
+        assert_eq!(
+            requests.len(),
+            3,
+            "one request per candidate and no fallback probe spent: {requests:?}"
+        );
+        assert!(
+            requests.iter().all(is_doc_shape),
+            "the endpoint's proven envelope is the only one asked: {requests:?}"
+        );
+    }
+
+    /// An endpoint failure proves nothing about the envelope: it is never
+    /// laundered into refusal evidence, so the next candidate still negotiates.
+    #[tokio::test]
+    async fn unusable_is_not_stored_as_a_refusal() {
+        let dir = tempfile::tempdir();
+        assert!(dir.is_ok(), "temp dir");
+        let Ok(dir) = dir else { return };
+        let (provider, log) = gate_fixture(dir.path(), |_params| {
+            Err((-32000, "node overloaded".to_string()))
+        })
+        .await;
+
+        assert!(!gate(&provider).await);
+        assert_eq!(
+            sent(&log).len(),
+            1,
+            "an unusable answer spends one request and no fallback: {:?}",
+            sent(&log)
+        );
+        assert!(!gate(&provider).await);
+        assert_eq!(
+            sent(&log).len(),
+            2,
+            "the endpoint's failure is retried, never stored as a refusal: {:?}",
+            sent(&log)
+        );
+    }
+
     /// Order is pinned: a doc-shape endpoint that accepts on the first
     /// attempt must receive EXACTLY ONE request, so a future "always try
     /// both" change cannot double sim traffic.
@@ -2377,7 +2678,7 @@ mod tests {
     // envelope. The classifier cases drive the reader with no I/O; the socket
     // cases pin what actually goes on the wire, across calls.
 
-    use super::{classify_error, classify_result, BundleSimAnswer, BundleSimShape};
+    use super::{classify_error, classify_result, AttemptScope, BundleSimAnswer, BundleSimShape};
 
     /// Each envelope is its own documented wire form, built from the submission
     /// crate's one bundle-sim params authority.
@@ -2407,6 +2708,38 @@ mod tests {
         assert_eq!(
             doc[1], list[1],
             "both envelopes carry the same state context"
+        );
+    }
+
+    /// The simulated leg prices at the frame's proven next base fee — the same
+    /// value the bid's `maxFeePerGas` derives from — so the node's base-fee check
+    /// reads one price whether it is judging the sim or the bid, and no constant
+    /// decides whether a candidate can be simulated at all.
+    #[test]
+    fn the_simulated_leg_prices_at_the_proven_base_fee() {
+        let ev = sim_frame();
+        let transactions = super::sim_transactions(
+            &ev,
+            Address::repeat_byte(0x44),
+            Address::repeat_byte(0x55),
+            &Bytes::from(vec![0x01, 0x02]),
+            77_000_000_000,
+        );
+
+        let leg_price = transactions[1]["gasPrice"]
+            .as_str()
+            .and_then(|price| u128::from_str_radix(price.trim_start_matches("0x"), 16).ok());
+        assert_eq!(
+            leg_price,
+            Some(77_000_000_000),
+            "the simulated leg prices at the proven base fee: {:?}",
+            transactions[1]["gasPrice"]
+        );
+        let target_price = format!("0x{:x}", ev.max_fee_per_gas.max(1));
+        assert_eq!(
+            transactions[0]["gasPrice"].as_str(),
+            Some(target_price.as_str()),
+            "the target leg keeps the frame's own fee, untouched"
         );
     }
 
@@ -2497,31 +2830,47 @@ mod tests {
         };
 
         assert_eq!(
-            classify_error(&rpc(-32601, "Method not found")),
+            classify_error(&rpc(-32601, "Method not found"), AttemptScope::Negotiation),
             BundleSimAnswer::ShapeRefused,
             "a method-missing endpoint is the negotiation candidate"
         );
         assert_eq!(
-            classify_error(&rpc(-32602, "Invalid params")),
+            classify_error(&rpc(-32602, "Invalid params"), AttemptScope::Negotiation),
             BundleSimAnswer::ShapeRefused,
             "reth's answer to the object shape"
         );
         assert_eq!(
-            classify_error(&ProviderError::ExecutionReverted {
-                code: -32000,
-                message: "execution reverted".to_string(),
-            }),
+            classify_error(&rpc(-32602, "Invalid params"), AttemptScope::Candidate),
+            BundleSimAnswer::Unusable,
+            "on a PROVEN envelope the params are this request's, so the shape stands"
+        );
+        assert_eq!(
+            classify_error(&rpc(-32601, "Method not found"), AttemptScope::Candidate),
+            BundleSimAnswer::ShapeRefused,
+            "the method verdict is the endpoint's own, whichever question asked it"
+        );
+        assert_eq!(
+            classify_error(
+                &ProviderError::ExecutionReverted {
+                    code: -32000,
+                    message: "execution reverted".to_string(),
+                },
+                AttemptScope::Candidate
+            ),
             BundleSimAnswer::Reverted,
             "a method-level revert is the bundle's failure, not a shape refusal"
         );
         assert_eq!(
-            classify_error(&rpc(-32000, "nonce too low")),
+            classify_error(&rpc(-32000, "nonce too low"), AttemptScope::Negotiation),
             BundleSimAnswer::Unusable
         );
         assert_eq!(
-            classify_error(&ProviderError::Timeout {
-                message: "timed out".to_string(),
-            }),
+            classify_error(
+                &ProviderError::Timeout {
+                    message: "timed out".to_string(),
+                },
+                AttemptScope::Negotiation
+            ),
             BundleSimAnswer::Unusable
         );
     }
@@ -2543,20 +2892,29 @@ mod tests {
         };
 
         assert_eq!(
-            classify_error(&rpc(-32004, "method not supported")),
+            classify_error(
+                &rpc(-32004, "method not supported"),
+                AttemptScope::Negotiation
+            ),
             BundleSimAnswer::ShapeRefused,
             "EIP-1474's method-not-supported is the same refusal as method-not-found"
         );
         assert_eq!(
-            classify_error(&rpc(-32000, "the method eth_callMany does not exist")),
+            classify_error(
+                &rpc(-32000, "the method eth_callMany does not exist"),
+                AttemptScope::Negotiation
+            ),
             BundleSimAnswer::ShapeRefused,
             "a code with no disposition whose message names the method as missing              is the typed fallback's own reading, not a second classifier's"
         );
         assert_eq!(
-            classify_error(&rpc(
-                -32603,
-                "internal error: the method eth_callMany does not exist"
-            )),
+            classify_error(
+                &rpc(
+                    -32603,
+                    "internal error: the method eth_callMany does not exist"
+                ),
+                AttemptScope::Negotiation
+            ),
             BundleSimAnswer::Unusable,
             "a request disposition is that request's failure, never envelope evidence"
         );

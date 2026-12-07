@@ -476,7 +476,7 @@ mod tests {
                 elapsed_usec: 100_000,
             },
         );
-        assert_eq!(owner.current(), FleetPosture::Cordoned);
+        assert!(owner.current().is_cordoned());
         let (tx, rx) = mpsc::channel::<u64>();
         let tx1 = tx.clone();
         executor.spawn(move || {

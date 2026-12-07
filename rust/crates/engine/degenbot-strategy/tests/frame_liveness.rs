@@ -79,13 +79,13 @@ fn unrelated_pool_tx_does_not_re_arm_a_futile_rescue() {
     // The rescue re-parked on the same boundary; the caller records the guard
     // with the predecessors' content identity.
     let content = [(10, hash(0xa1)), (11, hash(0xa2))];
+    q.push(frame(12, 10));
     q.record_repark_guard_with_content(
         frame(12, 10).hash(),
         &[10, 11],
         &[content[0].1, content[1].1],
         10,
     );
-    q.push(frame(12, 10));
     assert_eq!(
         q.poll_with_content(SENDER, 10, &[10, 11], &content)[0].1,
         QuarantineDecision::StillWaiting {
@@ -133,7 +133,7 @@ fn frontier_rescues_with_an_empty_prefix_and_leaves_the_fsm() {
     q.push(g);
     let out = q.poll(SENDER, 13, &[]);
     assert_eq!(out[0].1, QuarantineDecision::NonceConsumed);
-    assert_eq!(q.state(h), Some(FrameState::Tracked));
+    assert!(q.is_tracked(h));
     assert!(q.enter_tentative(
         h,
         NonceConsumed::MinedAt {
@@ -183,7 +183,7 @@ fn same_head_rescue_is_not_refired_but_a_later_boundary_waits() {
             unknown: vec![12, 13, 14]
         }
     );
-    assert_eq!(q.state(hash(2)), Some(FrameState::Tracked));
+    assert!(q.is_tracked(hash(2)));
 }
 
 #[test]
@@ -238,7 +238,7 @@ fn reorg_revives_on_hash_mismatch_but_not_on_match() {
     assert_eq!(q.tentative_count(), 1);
     let revived = q.check_reorg(100, Some(hash(8)));
     assert_eq!(revived.len(), 1);
-    assert_eq!(q.state(h), Some(FrameState::Tracked));
+    assert!(q.is_tracked(h));
     q.enter_tentative(
         h,
         NonceConsumed::MinedAt {
@@ -247,7 +247,7 @@ fn reorg_revives_on_hash_mismatch_but_not_on_match() {
         },
     );
     assert_eq!(q.check_reorg(101, None).len(), 1);
-    assert_eq!(q.state(h), Some(FrameState::Tracked));
+    assert!(q.is_tracked(h));
 }
 
 #[test]
@@ -279,7 +279,7 @@ fn no_pool_absence_ever_evicts() {
         let out = q.poll(SENDER, 10, &[]);
         assert!(matches!(out[0].1, QuarantineDecision::StillWaiting { .. }));
     }
-    assert_eq!(q.state(h), Some(FrameState::Tracked));
+    assert!(q.is_tracked(h));
 }
 
 /// A legacy park migrated into a tracked frame outlives pool absence: the
@@ -314,9 +314,8 @@ fn legacy_migrated_park_reenters_the_fsm_as_tracked() {
             "a degraded frame never rescues without a wire"
         );
     }
-    assert_eq!(
-        q.state(frame_hash),
-        Some(FrameState::Tracked),
+    assert!(
+        q.is_tracked(frame_hash),
         "a migrated legacy frame never dies without chain proof"
     );
 
@@ -367,7 +366,7 @@ fn transient_reentry_failure_keeps_the_frame_tracked_and_unresolved() {
     let f = frame(12, 10).with_hash(hash(21));
     q.push(f.clone());
 
-    assert_eq!(q.state(f.hash()), Some(FrameState::Tracked));
+    assert!(q.is_tracked(f.hash()));
     let read = read_pending(&path).expect("read");
     assert_eq!(read.pending.len(), 1, "no resolve tombstone was written");
     assert_eq!(read.pending[0].expected_nonce, 10, "original boundary");
@@ -403,7 +402,7 @@ fn rescue_with_predecessors_then_transient_failure_keeps_the_frame_tracked() {
     // The hydration failed transiently: the caller re-parks the ORIGINAL frame
     // and writes no resolve (the journal router's Transient arm).
     q.push(f.clone());
-    assert_eq!(q.state(f.hash()), Some(FrameState::Tracked));
+    assert!(q.is_tracked(f.hash()));
 
     let read = read_pending(&path).expect("read");
     assert_eq!(read.pending.len(), 1, "no resolve tombstone was written");
@@ -597,8 +596,8 @@ fn two_predecessor_rescue_executes_ascending_before_the_frame() {
 #[test]
 fn content_replaced_predecessor_re_arms_a_guarded_rescue() {
     let mut q = Quarantine::new();
-    q.record_repark_guard_with_content(hash(1), &[10, 11], &[hash(0xa1), hash(0xa2)], 10);
     q.push(frame(12, 10));
+    q.record_repark_guard_with_content(hash(1), &[10, 11], &[hash(0xa1), hash(0xa2)], 10);
 
     let same = q.poll_with_content(SENDER, 10, &[10, 11], &[(10, hash(0xa1)), (11, hash(0xa2))]);
     assert_eq!(

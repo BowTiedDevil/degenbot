@@ -88,11 +88,14 @@ fn a_fourteen_stamped_file_upgrades_to_the_verification_relation() {
     drop(maintenance);
     assert_eq!(
         outcome,
-        UpgradeOutcome::Migrated { from: 14, to: 15 },
-        "the pre-bump file proves the 14 -> 15 chain"
+        UpgradeOutcome::Migrated {
+            from: 14,
+            to: RUST_SCHEMA_VERSION
+        },
+        "the pre-bump file proves the pending chain from 14 to the head"
     );
     let conn = Connection::open(&path).unwrap();
-    assert_eq!(stamp(&conn), 15);
+    assert_eq!(stamp(&conn), i64::from(RUST_SCHEMA_VERSION));
     assert!(
         table_exists(&conn, "liquidity_verification_passes"),
         "the upgraded file carries the relation the head DDL states"

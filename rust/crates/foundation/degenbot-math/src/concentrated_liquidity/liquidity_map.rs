@@ -263,8 +263,9 @@ impl PendingDelta {
 /// The map's phase: which feeder owns its advance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapPhase {
-    /// No canonical state yet. Neither feeder may advance it; only a seed
-    /// establishes one.
+    /// No canonical state yet: no stamp, so a live delta has no baseline to
+    /// advance. The historical feeder may still advance it, and its first
+    /// canonical delta establishes the head.
     Cold,
     /// A catch-up in progress toward `target_block`. The historical feeder owns
     /// the advance; the map becomes [`MapPhase::Live`] when a delta at or past
@@ -338,11 +339,6 @@ pub enum MapRefusal {
         /// The map's current stamp.
         stamp: ChainPosition,
     },
-    /// A seed was attempted on a map that already carries a stamp.
-    AlreadySeeded {
-        /// The stamp the map already carries.
-        stamp: ChainPosition,
-    },
 }
 
 impl std::fmt::Display for MapRefusal {
@@ -359,12 +355,6 @@ impl std::fmt::Display for MapRefusal {
                 stamp.block(),
                 stamp.log_index()
             ),
-            Self::AlreadySeeded { stamp } => write!(
-                f,
-                "map already carries the stamp at block {} log {:?}",
-                stamp.block(),
-                stamp.log_index()
-            ),
         }
     }
 }
@@ -374,8 +364,8 @@ impl std::error::Error for MapRefusal {}
 /// The one map: a pool's tick liquidity at a chain position, with a phase.
 ///
 /// The fields are private and the only mutations are this type's own doors
-/// ([`Self::seed`], [`Self::apply_canonical`], [`Self::begin_catch_up`]), so
-/// every writer of the map routes through the module.
+/// ([`Self::apply_canonical`], [`Self::begin_catch_up`]), so every writer of
+/// the map routes through the module.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiquidityMap {
     tick_data: HashMap<i32, LiquidityAtTick>,
@@ -385,34 +375,20 @@ pub struct LiquidityMap {
 }
 
 impl LiquidityMap {
-    /// A cold map for a pool with `tick_spacing`: no canonical state.
-    #[must_use]
-    pub fn cold(tick_spacing: i32) -> Self {
-        Self {
-            tick_data: HashMap::new(),
-            tick_spacing,
-            stamp: None,
-            phase: MapPhase::Cold,
-        }
-    }
-
     /// Rebuild a map from a persisted read: its tick rows and its stamp.
     ///
-    /// A map with no stamp is cold. A map whose stamp is below
-    /// `catch_up_target` is inside a catch-up; one at or past it is at the head.
+    /// A map with no stamp is cold; one with a stamp is at the head. A catch-up
+    /// is a pose only [`Self::begin_catch_up`] establishes, because nothing
+    /// persists a catch-up target to restore.
     #[must_use]
     pub fn restored(
         tick_spacing: i32,
         tick_data: HashMap<i32, LiquidityAtTick>,
         stamp: Option<ChainPosition>,
-        catch_up_target: Option<u64>,
     ) -> Self {
-        let phase = match (stamp, catch_up_target) {
-            (None, _) => MapPhase::Cold,
-            (Some(stamp), Some(target)) if stamp.block() < target => MapPhase::Historical {
-                target_block: target,
-            },
-            (Some(_), _) => MapPhase::Live,
+        let phase = match stamp {
+            None => MapPhase::Cold,
+            Some(_) => MapPhase::Live,
         };
         Self {
             tick_data,
@@ -466,25 +442,6 @@ impl LiquidityMap {
             });
         }
         self.phase = MapPhase::Historical { target_block };
-        Ok(())
-    }
-
-    /// Seed the map's first canonical state: the rows a reader already holds,
-    /// at the stamp they are exact at. The one write that carries no delta.
-    ///
-    /// # Errors
-    ///
-    /// [`MapRefusal::AlreadySeeded`] when the map already carries a stamp.
-    pub fn seed(
-        &mut self,
-        tick_data: HashMap<i32, LiquidityAtTick>,
-        stamp: ChainPosition,
-    ) -> Result<(), MapRefusal> {
-        if let Some(stamp) = self.stamp {
-            return Err(MapRefusal::AlreadySeeded { stamp });
-        }
-        self.tick_data = tick_data;
-        self.stamp = Some(stamp);
         Ok(())
     }
 
@@ -748,15 +705,12 @@ mod tests {
         )
     }
 
-    fn seeded_map() -> LiquidityMap {
-        let mut map = LiquidityMap::cold(10);
-        map.seed(HashMap::new(), ChainPosition::at_block(100))
-            .expect("a cold map seeds once");
-        map
+    fn cold_map() -> LiquidityMap {
+        LiquidityMap::restored(10, HashMap::new(), None)
     }
 
     fn live_map() -> LiquidityMap {
-        let mut map = seeded_map();
+        let mut map = cold_map();
         map.begin_catch_up(101).expect("a cold map may catch up");
         map.apply_canonical(&mint(101, 1, -100, 100, 1_000), Feeder::Historical)
             .expect("a historical delta at the target block");
@@ -766,7 +720,7 @@ mod tests {
 
     #[test]
     fn a_cold_map_refuses_the_live_feeder() {
-        let mut map = LiquidityMap::cold(10);
+        let mut map = cold_map();
         let delta = mint(101, 1, -100, 100, 1_000);
         assert_eq!(
             map.apply_canonical(&delta, Feeder::Live),
@@ -781,7 +735,7 @@ mod tests {
 
     #[test]
     fn the_first_historical_delta_puts_a_cold_map_at_the_head() {
-        let mut map = LiquidityMap::cold(10);
+        let mut map = cold_map();
         map.apply_canonical(&mint(101, 1, -100, 100, 1_000), Feeder::Historical)
             .expect("a cold map admits the historical feeder");
         assert_eq!(map.phase(), MapPhase::Live);
@@ -791,7 +745,7 @@ mod tests {
 
     #[test]
     fn a_historical_map_refuses_the_live_feeder() {
-        let mut map = seeded_map();
+        let mut map = cold_map();
         map.begin_catch_up(200).expect("a cold map may catch up");
         assert_eq!(
             map.apply_canonical(&mint(150, 1, -100, 100, 500), Feeder::Live),
@@ -804,7 +758,7 @@ mod tests {
 
     #[test]
     fn reaching_the_catch_up_target_moves_the_map_live() {
-        let mut map = seeded_map();
+        let mut map = cold_map();
         map.begin_catch_up(150).expect("a cold map may catch up");
         map.apply_canonical(&mint(120, 1, -100, 100, 500), Feeder::Historical)
             .expect("a delta inside the catch-up range");
@@ -844,17 +798,6 @@ mod tests {
     }
 
     #[test]
-    fn a_seeded_map_refuses_a_second_seed() {
-        let mut map = seeded_map();
-        assert_eq!(
-            map.seed(HashMap::new(), ChainPosition::at_block(200)),
-            Err(MapRefusal::AlreadySeeded {
-                stamp: ChainPosition::at_block(100),
-            })
-        );
-    }
-
-    #[test]
     fn a_live_map_refuses_to_begin_a_catch_up() {
         let mut map = live_map();
         assert_eq!(
@@ -868,20 +811,28 @@ mod tests {
 
     #[test]
     fn a_restored_map_takes_its_phase_from_its_stamp() {
-        let warm =
-            LiquidityMap::restored(10, HashMap::new(), Some(ChainPosition::at_block(500)), None);
-        assert_eq!(warm.phase(), MapPhase::Live);
+        let head = LiquidityMap::restored(10, HashMap::new(), Some(ChainPosition::at_block(500)));
+        assert_eq!(head.phase(), MapPhase::Live);
 
-        let behind = LiquidityMap::restored(
-            10,
-            HashMap::new(),
-            Some(ChainPosition::at_block(400)),
-            Some(500),
-        );
-        assert_eq!(behind.phase(), MapPhase::Historical { target_block: 500 });
-
-        let cold = LiquidityMap::restored(10, HashMap::new(), None, Some(500));
+        let cold = LiquidityMap::restored(10, HashMap::new(), None);
         assert_eq!(cold.phase(), MapPhase::Cold);
+    }
+
+    /// Nothing persists a catch-up target, so a restored map is never
+    /// mid-catch-up: it lands at the head, and [`LiquidityMap::begin_catch_up`]
+    /// is the only door to the historical phase.
+    #[test]
+    fn a_restored_map_is_never_mid_catch_up() {
+        let mut map =
+            LiquidityMap::restored(10, HashMap::new(), Some(ChainPosition::at_block(400)));
+        assert_eq!(map.phase(), MapPhase::Live);
+        assert_eq!(
+            map.begin_catch_up(500),
+            Err(MapRefusal::Phase {
+                phase: MapPhase::Live,
+                feeder: Feeder::Historical,
+            })
+        );
     }
 
     #[test]
@@ -897,7 +848,7 @@ mod tests {
             ),
         ];
 
-        let mut historical = seeded_map();
+        let mut historical = cold_map();
         historical
             .begin_catch_up(103)
             .expect("a cold map may catch up");
@@ -909,7 +860,7 @@ mod tests {
         }
         assert_eq!(historical.phase(), MapPhase::Live);
 
-        let mut live = seeded_map();
+        let mut live = cold_map();
         live.begin_catch_up(101).expect("a cold map may catch up");
         let mut live_feeder = LiveFeeder::new();
         live_feeder.overlay_mut().push(PendingDelta::new(

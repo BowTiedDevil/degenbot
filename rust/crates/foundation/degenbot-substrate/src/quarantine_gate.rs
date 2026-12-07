@@ -54,8 +54,8 @@ impl BotState {
         self.pools.quarantined_count()
     }
 
-    /// Re-publish the quarantine gauge after a transition.
-    fn publish_quarantine_depth(&self) {
+    /// Re-publish the quarantine gauge after a transition or a retirement.
+    pub(crate) fn publish_quarantine_depth(&self) {
         if let Some(p) = crate::telemetry_port::pipeline() {
             p.set_quarantined_pools(self.pools.quarantined_count());
         }

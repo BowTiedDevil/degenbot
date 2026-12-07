@@ -29,6 +29,7 @@ use super::ResultBatch;
 #[cfg(test)]
 use degenbot_core::channel_lifecycle::ChannelDecline;
 use degenbot_core::channel_lifecycle::{ChannelPhase, SendOutcome};
+use degenbot_core::op_warn;
 #[cfg(test)]
 use tokio::sync::mpsc;
 
@@ -102,11 +103,91 @@ impl DeliveryLifecycle {
     }
 
     /// Send a result batch as the stream's `Batch` arm, reporting which way it
-    /// did (or did not) go out. After [`Self::close`] this is
-    /// [`SendOutcome::Closed`], never a panic; a vanished receiver reports
-    /// [`SendOutcome::ReceiverGone`] and latches the stream closed.
-    pub(crate) fn send_batch(&self, batch: ResultBatch) -> SendOutcome {
-        self.source.send(SessionEvent::Batch(Box::new(batch)))
+    /// did (or did not) go out AND naming the terminal facts a discarded batch
+    /// carried. After [`Self::close`] this is [`BatchSend::Closed`], never a
+    /// panic; a vanished receiver is [`BatchSend::ReceiverGone`] and latches the
+    /// stream closed.
+    ///
+    /// The report happens HERE, at the door: the batch is gone with the closed
+    /// stream, and its removed facts are already marked announced on their rows,
+    /// so a lost one has no second chance to be seen.
+    pub(crate) fn send_batch(&self, batch: ResultBatch) -> BatchSend {
+        let discarded = DiscardedBatch::of(&batch);
+        let outcome = match self.source.send(SessionEvent::Batch(Box::new(batch))) {
+            SendOutcome::Delivered => BatchSend::Delivered,
+            SendOutcome::NotAttached => BatchSend::NotAttached,
+            SendOutcome::Closed => BatchSend::Closed(discarded),
+            SendOutcome::ReceiverGone => BatchSend::ReceiverGone(discarded),
+        };
+        if let Some(discarded) = outcome.discarded() {
+            discarded.report();
+        }
+        outcome
+    }
+}
+
+/// What one batch send produced, naming the delivery facts the transport could
+/// not carry.
+///
+/// A closed channel is TERMINAL — [`DeliveryLifecycle::close`] is absorbing and
+/// the end-of-stream contract means no reader exists behind it — so a batch that
+/// meets it is discarded with it. This type is the REPORT of that loss, not a
+/// queue for it: the removed ids ride the outcome because they are the batch's
+/// exactly-once terminal facts (the row is already `Removed { announced: true }`,
+/// so no later publish repeats them); every other arm is re-derivable from the
+/// result store on the next publish.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum BatchSend {
+    /// The batch reached the driver.
+    Delivered,
+    /// No reader was ever attached (a standalone consumer). Nothing was lost:
+    /// there is nobody to lose it for, and the diff's rows advance as ever.
+    NotAttached,
+    /// The end-of-stream contract already closed the channel.
+    Closed(DiscardedBatch),
+    /// The receiver vanished; the stream latched closed.
+    ReceiverGone(DiscardedBatch),
+}
+
+impl BatchSend {
+    /// The delivery facts the transport discarded, when it carried nothing.
+    /// `NotAttached` is `None` — a standalone consumer is not a loss.
+    #[must_use]
+    pub(crate) fn discarded(&self) -> Option<&DiscardedBatch> {
+        match self {
+            Self::Delivered | Self::NotAttached => None,
+            Self::Closed(discarded) | Self::ReceiverGone(discarded) => Some(discarded),
+        }
+    }
+}
+
+/// The terminal delivery facts one discarded batch carried, by id.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct DiscardedBatch {
+    /// Path ids whose deregistration this batch would have announced. The row is
+    /// already announced locally, so losing this batch loses the fact itself.
+    pub(crate) removed: Vec<u64>,
+}
+
+impl DiscardedBatch {
+    fn of(batch: &ResultBatch) -> Self {
+        Self {
+            removed: batch.removed.clone(),
+        }
+    }
+
+    /// Name a discarded batch's terminal facts at the door. After a close there
+    /// is no later publish that can repeat them, so this line is the fact's only
+    /// remaining observation.
+    fn report(&self) {
+        if !self.removed.is_empty() {
+            op_warn!(
+                domain = solver,
+                removed = ?self.removed,
+                "delivery: batch discarded on a closed channel — {} removed fact(s) went with it",
+                self.removed.len(),
+            );
+        }
     }
 }
 
@@ -165,7 +246,12 @@ mod tests {
         let mut lc = DeliveryLifecycle::default();
         lc.attach(tx).expect("a fresh lifecycle attaches");
         lc.close();
-        assert_eq!(lc.send_batch(batch()), SendOutcome::Closed);
+        assert_eq!(
+            lc.send_batch(batch()),
+            BatchSend::Closed(DiscardedBatch {
+                removed: Vec::new()
+            })
+        );
     }
 
     #[test]
@@ -173,7 +259,7 @@ mod tests {
         let (tx, mut rx) = chan();
         let mut lc = DeliveryLifecycle::default();
         lc.attach(tx).expect("a fresh lifecycle attaches");
-        assert_eq!(lc.send_batch(batch()), SendOutcome::Delivered);
+        assert_eq!(lc.send_batch(batch()), BatchSend::Delivered);
         let delivered = rx.try_recv().expect("one event delivered");
         assert!(
             matches!(&delivered, SessionEvent::Batch(batch) if batch.solve_block == 1),
@@ -184,7 +270,7 @@ mod tests {
     #[test]
     fn send_without_a_sender_reports_not_attached() {
         let lc = DeliveryLifecycle::default();
-        assert_eq!(lc.send_batch(batch()), SendOutcome::NotAttached);
+        assert_eq!(lc.send_batch(batch()), BatchSend::NotAttached);
     }
 
     #[test]
@@ -193,10 +279,17 @@ mod tests {
         let mut lc = DeliveryLifecycle::default();
         lc.attach(tx).expect("a fresh lifecycle attaches");
         drop(rx);
-        assert_eq!(lc.send_batch(batch()), SendOutcome::ReceiverGone);
         assert_eq!(
             lc.send_batch(batch()),
-            SendOutcome::Closed,
+            BatchSend::ReceiverGone(DiscardedBatch {
+                removed: Vec::new()
+            })
+        );
+        assert_eq!(
+            lc.send_batch(batch()),
+            BatchSend::Closed(DiscardedBatch {
+                removed: Vec::new()
+            }),
             "a vanished receiver latches the stream closed"
         );
     }

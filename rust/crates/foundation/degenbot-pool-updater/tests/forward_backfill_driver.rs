@@ -943,7 +943,7 @@ fn a_cancelled_run_stops_before_its_first_chunk() {
 
     let report = run_pool_sync(&PoolUpdaterDb::borrow_fixture(&fixture.db), cancelled).unwrap();
 
-    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(report.outcome, StopReason::Cancelled);
     assert_eq!(report.chunks_committed, 0);
     assert_eq!(report.committed_through, None);
     assert!(
@@ -951,7 +951,7 @@ fn a_cancelled_run_stops_before_its_first_chunk() {
         "a cancelled run starts no chunk and reads no target"
     );
     let record = fixture.record(exchange).unwrap();
-    assert_eq!(record.stop_reason, Some(StopReason::AdministrativeStop));
+    assert_eq!(record.stop_reason, Some(StopReason::Cancelled));
     assert_eq!(record.disposition, TerminalDisposition::Clean);
     assert_eq!(
         fixture.cursor_row(exchange),

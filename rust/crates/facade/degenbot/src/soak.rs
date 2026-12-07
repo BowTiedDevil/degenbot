@@ -1027,7 +1027,7 @@ fn drive_engine_run(
             ops.blocks_committed += u64::try_from(report.chunks_committed).unwrap_or(u64::MAX);
             ops.events_applied += u64::try_from(report.total_events_applied).unwrap_or(u64::MAX);
             ops.checkpoints_captured += u64::try_from(report.checkpoints.len()).unwrap_or(u64::MAX);
-            if matches!(report.outcome, StopReason::AdministrativeStop) {
+            if matches!(report.outcome, StopReason::Cancelled) {
                 ops.admin_stops += 1;
             }
         }),
@@ -1583,9 +1583,9 @@ fn phase_following_and_maintenance(s: &mut Scenario<'_>) -> Result<(), String> {
     let stopped_refusal = probe_admit(&shared).expect_err("a stopped run blocks new work");
     s.push(
         "administrative_stop_is_terminal_and_blocks_new_work",
-        matches!(stop_outcome.outcome, StopReason::AdministrativeStop)
+        matches!(stop_outcome.outcome, StopReason::Cancelled)
             && stopped_row.lifecycle == "stopped"
-            && stopped_row.stop_reason.as_deref() == Some("administrative_stop")
+            && stopped_row.stop_reason.as_deref() == Some("cancelled")
             && stopped_refusal.reason == HealthLossReason::Stopped,
         format!(
             "the runner reported {:?}; record {} / {:?}; gate refuses with {:?}",
@@ -1875,7 +1875,7 @@ fn phase_fault_rounds(s: &mut Scenario<'_>) -> Result<(), String> {
         deadline,
         "the fault-round run's administrative stop",
     )?;
-    if !matches!(end.outcome, StopReason::AdministrativeStop) {
+    if !matches!(end.outcome, StopReason::Cancelled) {
         return Err(format!(
             "the fault-round run ended {:?}, not its administrative stop",
             end.outcome

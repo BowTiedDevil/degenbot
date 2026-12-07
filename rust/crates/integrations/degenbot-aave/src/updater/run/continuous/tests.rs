@@ -725,15 +725,14 @@ fn a_cancelled_catch_up_returns_its_writer_and_commits_no_baseline() {
     assert_eq!(fixture.checkpoint_heights().len(), 0);
     assert_eq!(fixture.frame_heights().len(), 0);
 
-    writer
-        .stop(
-            degenbot_db::sync::RunOutcome {
-                reason: degenbot_db::sync::StopReason::AdministrativeStop,
-                last_error: None,
-            },
-            1_000,
-        )
-        .expect("an abandoned catch-up records its terminal outcome and frees its fence");
+    degenbot_db::sync::terminate(
+        writer,
+        degenbot_db::sync::StopReason::AdministrativeStop,
+        None,
+        1_000,
+    )
+    .into_stop()
+    .expect("an abandoned catch-up records its terminal outcome and frees its fence");
 }
 
 #[test]

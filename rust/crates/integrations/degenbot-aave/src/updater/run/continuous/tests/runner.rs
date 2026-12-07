@@ -518,7 +518,7 @@ fn two_unavailable_rounds_pause_and_the_next_canonical_observation_resumes_the_r
     )
     .expect("the canonical observation resumes the run and the cancel stops it clean");
 
-    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(report.outcome, StopReason::Cancelled);
     assert_eq!(
         report.chunks_committed, 2,
         "the resumed run finished its blocks"
@@ -532,7 +532,7 @@ fn two_unavailable_rounds_pause_and_the_next_canonical_observation_resumes_the_r
         Lifecycle::Following,
         "the canonical round resumed the run with both budgets reset"
     );
-    assert_terminal_and_released(&fixture, StopReason::AdministrativeStop, Lifecycle::Stopped);
+    assert_terminal_and_released(&fixture, StopReason::Cancelled, Lifecycle::Stopped);
 }
 
 #[test]
@@ -787,7 +787,7 @@ fn a_discontinuity_recovers_under_a_fresh_observation_and_replaces_the_branch() 
     )
     .expect("the recovery commits the replacement branch and the run stops clean");
 
-    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(report.outcome, StopReason::Cancelled);
     assert_eq!(
         observations.taken(),
         5,
@@ -813,7 +813,7 @@ fn a_discontinuity_recovers_under_a_fresh_observation_and_replaces_the_branch() 
         ],
         "the engine reports each transition only after the writer committed it"
     );
-    assert_terminal_and_released(&fixture, StopReason::AdministrativeStop, Lifecycle::Stopped);
+    assert_terminal_and_released(&fixture, StopReason::Cancelled, Lifecycle::Stopped);
 }
 
 #[test]
@@ -848,9 +848,9 @@ fn a_cancel_during_idle_records_one_disposition_and_releases_the_fence() {
     )
     .expect("a cancelled idle run stops clean");
 
-    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(report.outcome, StopReason::Cancelled);
     assert_eq!(report.chunks_committed, 0);
-    assert_terminal_and_released(&fixture, StopReason::AdministrativeStop, Lifecycle::Stopped);
+    assert_terminal_and_released(&fixture, StopReason::Cancelled, Lifecycle::Stopped);
 }
 
 #[test]
@@ -882,8 +882,8 @@ fn a_cancel_during_catch_up_records_one_disposition() {
     )
     .expect("a cancelled catch-up stops clean");
 
-    assert_eq!(report.outcome, StopReason::AdministrativeStop);
-    assert_terminal_and_released(&fixture, StopReason::AdministrativeStop, Lifecycle::Stopped);
+    assert_eq!(report.outcome, StopReason::Cancelled);
+    assert_terminal_and_released(&fixture, StopReason::Cancelled, Lifecycle::Stopped);
 }
 
 /// A catch-up cancelled between two of its chunks states the branch position it
@@ -906,7 +906,7 @@ fn a_cancelled_catch_up_reports_the_branch_it_started_from_and_the_one_it_stoppe
     )
     .expect("a cancelled catch-up stops clean");
 
-    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(report.outcome, StopReason::Cancelled);
     assert_eq!(
         report.chunks_committed, 1,
         "the first catch-up chunk commits before the cancel lands"
@@ -921,7 +921,7 @@ fn a_cancelled_catch_up_reports_the_branch_it_started_from_and_the_one_it_stoppe
         Some(BASE + 2),
         "the committed chunk end it stopped at"
     );
-    assert_terminal_and_released(&fixture, StopReason::AdministrativeStop, Lifecycle::Stopped);
+    assert_terminal_and_released(&fixture, StopReason::Cancelled, Lifecycle::Stopped);
 }
 
 #[test]
@@ -963,7 +963,7 @@ fn a_cancel_observed_during_recovery_still_records_one_disposition() {
     )
     .expect("the cancelled run stops clean at its next boundary");
 
-    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(report.outcome, StopReason::Cancelled);
     assert_eq!(
         recorder.transitions(),
         vec![
@@ -976,7 +976,7 @@ fn a_cancel_observed_during_recovery_still_records_one_disposition() {
         ],
         "the recovery runs to completion and the cancel lands at the next boundary"
     );
-    assert_terminal_and_released(&fixture, StopReason::AdministrativeStop, Lifecycle::Stopped);
+    assert_terminal_and_released(&fixture, StopReason::Cancelled, Lifecycle::Stopped);
 }
 
 #[test]
@@ -1085,7 +1085,7 @@ fn predecessor_branch(fixture: &Fixture) {
     )
     .expect("the predecessor establishes its baseline and stops clean");
 
-    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(report.outcome, StopReason::Cancelled);
     assert_eq!(
         observations.records()[2].lifecycle,
         Lifecycle::Following,
@@ -1156,7 +1156,7 @@ fn a_canonical_proof_after_a_noncanonical_restart_establishes_the_run_before_it_
     )
     .expect("the canonical proof lets the restarted run idle and stop clean");
 
-    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(report.outcome, StopReason::Cancelled);
     assert_eq!(
         report.chunks_committed, 0,
         "the canonical proof processes no block"
@@ -1211,7 +1211,7 @@ fn a_canonical_proof_after_a_noncanonical_restart_establishes_the_run_before_it_
         predecessor_stamp,
         "the proof moves no cursor"
     );
-    assert_terminal_and_released(&fixture, StopReason::AdministrativeStop, Lifecycle::Stopped);
+    assert_terminal_and_released(&fixture, StopReason::Cancelled, Lifecycle::Stopped);
 }
 
 /// The other arm of the same restart: the chain no longer serves the resumed

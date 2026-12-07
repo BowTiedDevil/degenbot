@@ -21,6 +21,7 @@ use alloy::primitives::U256;
 use degenbot_config::BotConfig;
 use degenbot_substrate::pool_ingress::VerifyLevel;
 
+use crate::pending_tx::FrameProduct;
 use crate::strategy_plane::{Strategy, StrategyName};
 
 /// One ecosystem's submission slot: the half of the strategy composition the
@@ -470,8 +471,9 @@ impl BackrunConfig {
     }
 }
 
-/// Why a frame did not bid: the closed reason vocabulary of
-/// [`Decision::Observe`] and [`Decision::Drop`].
+/// Why a frame did not bid: the closed label vocabulary the payload-free
+/// [`FrameProduct::Observed`], [`FrameProduct::Parked`] and
+/// [`FrameProduct::Dropped`] arms carry.
 ///
 /// The variant set IS the value set of the
 /// `degenbot_backrun_frame_observed{reason}` metric, and [`Self::as_str`] is
@@ -599,28 +601,16 @@ impl std::fmt::Display for ObserveReason {
     }
 }
 
-/// Why a candidate was (or was not) bid. The arm itself carries the kind;
-/// [`ObserveReason`] names the reason.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Decision {
-    /// All gates passed; bid the given wei.
-    Bid { bid_wei: U256 },
-    /// Default mode: journal/publish only, never bid.
-    Observe { reason: ObserveReason },
-    /// Not a bid candidate at all (inert/too old).
-    Drop { reason: ObserveReason },
-}
-
 /// The bid-path liveness gate: a target whose tx already mined cannot be
 /// backrun, so its dispatch is refused with the truthful observe reason. The
 /// receipt probe runs on the bid path (after `decide`, before dispatch); this
-/// pure gate turns its evidence into the final decision. A probe failure
+/// pure gate turns its evidence into the final product. A probe failure
 /// carries no positive evidence, so it must not kill the bid -- the `MEVBlocker`
 /// bundle's block anchoring is the final backstop.
 #[must_use]
-pub fn gate_mined_target(decision: Decision, target_receipt_found: bool) -> Decision {
-    match decision {
-        Decision::Bid { .. } if target_receipt_found => Decision::Observe {
+pub fn gate_mined_target(product: FrameProduct, target_receipt_found: bool) -> FrameProduct {
+    match product {
+        FrameProduct::Bidding { .. } if target_receipt_found => FrameProduct::Observed {
             reason: ObserveReason::AlreadySettled,
         },
         other => other,
@@ -671,32 +661,55 @@ mod tests {
         assert_eq!(c.verify_ticks, VerifyLevel::Strict, "peer facet wired too");
     }
 
+    /// A bid-able product over a fixed bid, for the gate tests: the payload is
+    /// irrelevant to the gate, only the arm is.
+    fn a_bidding_product(bid_wei: U256) -> FrameProduct {
+        FrameProduct::Bidding {
+            calldata: alloy::primitives::Bytes::from(vec![0x01]),
+            economics: crate::frame_pipeline::BidEconomics {
+                gross_profit_wei: 1,
+                wallet_gas_cost_wei: 0,
+                bribe_bips: 0,
+            },
+            requested_bid: bid_wei,
+            bid_wei,
+        }
+    }
+
     #[test]
     fn mined_target_gate_observes_already_settled() {
-        // A mined target can never be backrun: the receipt-gated decision is
-        // `already_settled`, not a Bid, so no dispatch can ever see it.
-        let bid = Decision::Bid {
-            bid_wei: U256::from(9),
-        };
-        assert_eq!(
-            gate_mined_target(bid, true),
-            Decision::Observe {
-                reason: ObserveReason::AlreadySettled
-            }
+        // A mined target can never be backrun: the receipt-gated product is
+        // `already_settled`, not a bid, so no dispatch can ever see it.
+        assert!(
+            matches!(
+                gate_mined_target(a_bidding_product(U256::from(9)), true),
+                FrameProduct::Observed {
+                    reason: ObserveReason::AlreadySettled
+                }
+            ),
+            "a mined target refuses the bid arm"
         );
     }
 
     #[test]
     fn pending_target_gate_lets_a_net_positive_bid_dispatch() {
-        let bid = Decision::Bid {
-            bid_wei: U256::from(9),
-        };
-        assert_eq!(gate_mined_target(bid, false), bid);
-        // An observe decision is untouched either way.
-        let observe = Decision::Observe {
+        assert!(
+            matches!(
+                gate_mined_target(a_bidding_product(U256::from(9)), false),
+                FrameProduct::Bidding { bid_wei, .. } if bid_wei == U256::from(9)
+            ),
+            "an unmined target keeps the bid arm"
+        );
+        // An observed product is untouched either way.
+        let observe = FrameProduct::Observed {
             reason: ObserveReason::ObserveOnly,
         };
-        assert_eq!(gate_mined_target(observe, true), observe);
+        assert!(matches!(
+            gate_mined_target(observe, true),
+            FrameProduct::Observed {
+                reason: ObserveReason::ObserveOnly
+            }
+        ));
     }
 
     /// The reason vocabulary is a closed, reviewed value set: every variant

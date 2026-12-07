@@ -37,7 +37,7 @@ use degenbot_core::canonical_head::ChainAnchor;
 use rusqlite::{named_params, Connection};
 
 use super::proof::{prove_branch, CursorProof};
-use super::StartingWriter;
+use super::{ClosesRun, StartingWriter};
 use crate::error::DbError;
 use crate::read_session::Observation;
 use crate::sync::continuous::catch_up::{
@@ -58,7 +58,7 @@ use crate::sync::continuous::{AaveChunkApply, AavePreparationTx, ChunkPreparatio
 use crate::sync::error::{ChunkRefusal, CursorClaim, SyncError};
 use crate::sync::fence::FenceIdentity;
 use crate::sync::identity::ProjectionId;
-use crate::sync::lifecycle::{ContinuousEligibility, CursorOrigin, StopReason};
+use crate::sync::lifecycle::{ContinuousEligibility, CursorOrigin, Lifecycle, StopReason};
 use crate::sync::registry::{
     ContinuousObservation, RunRecord, RunRegistry, StartedRun, StatusUpdate,
 };
@@ -294,6 +294,12 @@ impl<'db> ContinuousWriter<'db> {
     /// See [`StartingWriter::finish`].
     pub fn finish(self, now_ms: i64) -> Result<StopOutcome, WriterError> {
         self.inner.finish(now_ms)
+    }
+
+    /// The lifecycle the run holds right now.
+    #[must_use]
+    pub fn held_lifecycle(&self) -> Lifecycle {
+        self.inner.held_lifecycle()
     }
 
     /// Run one SYNCHRONOUS preparation phase in its own short transaction: prove
@@ -1174,5 +1180,24 @@ fn refused(projection: &ProjectionId, refusal: ChunkRefusal) -> SyncError {
     SyncError::Refused {
         projection: projection.key(),
         refusal,
+    }
+}
+
+impl ClosesRun for ContinuousWriter<'_> {
+    fn held_lifecycle(&self) -> Lifecycle {
+        Self::held_lifecycle(self)
+    }
+
+    fn stop_requested(
+        &mut self,
+        reason: StopReason,
+        last_error: Option<String>,
+        now_ms: i64,
+    ) -> Result<RoundOutcome, WriterError> {
+        Self::request_stop(self, reason, last_error, now_ms)
+    }
+
+    fn finished(self, now_ms: i64) -> Result<StopOutcome, WriterError> {
+        Self::finish(self, now_ms)
     }
 }

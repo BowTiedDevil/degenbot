@@ -530,7 +530,7 @@ mod tests {
     use degenbot_workers::lane::{
         install_default_escalation_port, EscalationError, EscalationPort, EscalationWork, LaneCtx,
     };
-    use degenbot_workers::posture::{FleetPosture, PostureOwner, PosturePolicy, ThrottleSample};
+    use degenbot_workers::posture::{PostureOwner, PosturePolicy, ThrottleSample};
     use std::collections::BTreeSet;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
@@ -951,7 +951,7 @@ mod tests {
                 elapsed_usec: 1_000,
             },
         );
-        assert_eq!(owner.current(), FleetPosture::Cordoned);
+        assert!(owner.current().is_cordoned());
         std::thread::sleep(std::time::Duration::from_millis(50));
         let done2 = Arc::clone(&cordoned_done);
         executor
@@ -1317,7 +1317,7 @@ mod tests {
             patched, 3,
             "the three still-owed paths get terminal records"
         );
-        assert_eq!(owner.current(), FleetPosture::Cordoned);
+        assert!(owner.current().is_cordoned());
         // The sticky discipline: clean throttle windows NEVER lift a
         // lane-death cordon (the lane is still dead).
         for i in 0..30_u64 {
@@ -1330,9 +1330,8 @@ mod tests {
                 },
             );
         }
-        assert_eq!(
-            owner.current(),
-            FleetPosture::Cordoned,
+        assert!(
+            owner.current().is_cordoned(),
             "a lane-death cordon is sticky across clean windows"
         );
         // The exactness law through the death: delivered + failed ==

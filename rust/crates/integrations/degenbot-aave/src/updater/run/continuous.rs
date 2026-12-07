@@ -713,16 +713,27 @@ impl<'a, 'db: 'a> ContinuousBlockEngine<'a, 'db> {
     /// The lifecycle machine's refusal of the stop edge, and the writer's fence,
     /// supersession, registry, and database refusals.
     pub fn finish(
-        mut self,
+        self,
         reason: StopReason,
         last_error: Option<String>,
         now_ms: i64,
     ) -> Result<degenbot_db::sync::StopOutcome, RunError> {
-        let outcome = self.writer.request_stop(reason, last_error, now_ms)?;
-        if let Some(stop) = outcome.stop() {
-            return Ok(stop);
-        }
-        Ok(self.writer.finish(now_ms)?)
+        self.terminate(reason, last_error, now_ms)
+            .into_stop()
+            .map_err(RunError::from)
+    }
+
+    /// End the run: one terminal record and the fence release, exactly once,
+    /// through the writer's one termination door. A run whose record already
+    /// states its end writes nothing and says so.
+    #[must_use]
+    pub fn terminate(
+        self,
+        reason: StopReason,
+        last_error: Option<String>,
+        now_ms: i64,
+    ) -> degenbot_db::sync::ClosedOutcome {
+        degenbot_db::sync::terminate(self.writer, reason, last_error, now_ms)
     }
 
     /// Refuse an anchor from another chain: an anchor is chain-local evidence.
@@ -976,8 +987,14 @@ async fn run_aave_catch_up_driver<'db>(
             outcome: StopReason::TargetComplete,
         }
     };
-    if progress.outcome != StopReason::TargetComplete {
+    if progress.outcome == StopReason::Cancelled {
         return Err(CatchUpRefusal::new(writer, RunError::Cancelled));
+    }
+    if progress.outcome != StopReason::TargetComplete {
+        return Err(CatchUpRefusal::new(
+            writer,
+            RunError::CapReached(progress.to_block),
+        ));
     }
     let report = CatchUpReport {
         chain_id,

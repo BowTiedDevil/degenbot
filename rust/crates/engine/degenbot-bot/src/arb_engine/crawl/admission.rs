@@ -1453,28 +1453,10 @@ fn replay_denial(denial: PathDenial) -> RegistrationUnitOutcome {
     }
 }
 
-/// The stage that runs after `stage`, or `None` at the terminal register
-/// stage.
-///
-/// The admission's ONE successor chain: [`StageClock`] advances by it, so a
-/// lap's meaning is the stage the clock names rather than a position in a
-/// `StageSplit` array.
-const fn successor(stage: UnitStage) -> Option<UnitStage> {
-    match stage {
-        UnitStage::Memo => Some(UnitStage::Build),
-        UnitStage::Build => Some(UnitStage::Eligibility),
-        UnitStage::Eligibility => Some(UnitStage::Verify),
-        UnitStage::Verify => Some(UnitStage::Register),
-        UnitStage::Register => None,
-    }
-}
-
-/// The candidate's stage clock: the stage now running, and the running mark the
-/// next lap closes.
+/// The candidate's stage clock: the split whose entry count names the stage now
+/// running, and the running mark the next lap closes.
 struct StageClock {
     split: StageSplit,
-    /// The stage the next lap closes, advanced by [`successor`].
-    next: UnitStage,
     mark: Instant,
 }
 
@@ -1482,7 +1464,6 @@ impl StageClock {
     fn new() -> Self {
         Self {
             split: StageSplit::new(),
-            next: UnitStage::Memo,
             mark: Instant::now(),
         }
     }
@@ -1495,23 +1476,15 @@ impl StageClock {
     fn lap(&mut self) {
         let now = Instant::now();
         let ns = u64::try_from(now.duration_since(self.mark).as_nanos()).unwrap_or(u64::MAX);
-        let recorded = self.split.lap(self.next, ns);
+        let stage = self.split.next_stage();
+        let recorded = self.split.lap(stage, ns);
         debug_assert!(
             recorded,
             "the stage clock lapped a stage past {}: a unit runs {} stages",
             UnitStage::Register.name(),
             UnitStage::COUNT,
         );
-        debug_assert_eq!(
-            self.split.len(),
-            self.next.index() + 1,
-            "the stage clock lapped {} while the split named another stage",
-            self.next.name(),
-        );
         self.mark = now;
-        if let Some(next) = successor(self.next) {
-            self.next = next;
-        }
     }
 
     /// Close the answering stage and mint the candidate's receipt.
@@ -1625,8 +1598,9 @@ mod tests {
         let mut clock = StageClock::new();
         for stage in UnitStage::ALL {
             assert_eq!(
-                clock.next, stage,
-                "the stage clock's successor chain left the stage order"
+                clock.split.next_stage(),
+                stage,
+                "the split's entry count names the stage the next lap closes"
             );
             clock.lap();
             assert_eq!(
@@ -1643,20 +1617,20 @@ mod tests {
         );
     }
 
-    /// The successor chain ends at the register stage, so the split's five
-    /// columns are the whole vocabulary a registered unit can fill and a sixth
-    /// lap records nothing.
+    /// The split's five columns are the whole vocabulary a registered unit can
+    /// fill, so the derived stage saturates at register and a sixth lap records
+    /// nothing.
     #[test]
     fn a_stage_clock_cannot_lap_past_the_register_stage() {
         let mut clock = StageClock::new();
         for _ in 0..UnitStage::COUNT {
             clock.lap();
         }
-        assert_eq!(clock.next, UnitStage::Register);
         assert_eq!(clock.split.len(), UnitStage::COUNT);
-        assert!(
-            successor(clock.next).is_none(),
-            "the register stage is the chain's end"
+        assert_eq!(
+            clock.split.next_stage(),
+            UnitStage::Register,
+            "past the register stage the derived stage saturates, so a further lap is refused"
         );
     }
 

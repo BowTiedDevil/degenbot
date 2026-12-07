@@ -1453,11 +1453,12 @@ async fn dry_run_fixture_frames_replay_end_to_end_without_classifier() {
 
     use alloy::primitives::address;
     use alloy::providers::ProviderBuilder;
-    use degenbot_strategy::backrun::{Decision, MevblockerBackrun};
+    use degenbot_strategy::backrun::MevblockerBackrun;
     use degenbot_strategy::backrun_strategy::BackrunStrategy;
     use degenbot_strategy::frame_pipeline::{
-        build_block_handle, load_fixture_frames, process_frame, PipelineConfig,
+        build_block_handle, load_fixture_frames, process_frame, PipelineConfig, PricedHead,
     };
+    use degenbot_strategy::pending_tx::FrameProduct;
     use degenbot_substrate::SimAnchorState;
 
     // Arm the guard for the WHOLE run (this target never calls classify).
@@ -1544,13 +1545,17 @@ async fn dry_run_fixture_frames_replay_end_to_end_without_classifier() {
             &mut handle,
             &frame,
             pin,
+            PricedHead {
+                number: pin,
+                base_fee_next: 12_000_000_000,
+            },
             U256::ZERO,
         )
         .await;
         // Every decision is observe-only and the reason is TRUTHFUL: the
         // un-composed frame never reads as "the sim rejected our work".
-        match &artifacts.decision {
-            Decision::Observe { reason } => {
+        match &artifacts.product {
+            FrameProduct::Observed { reason } => {
                 assert!(
                     matches!(
                         *reason,
@@ -1564,8 +1569,11 @@ async fn dry_run_fixture_frames_replay_end_to_end_without_classifier() {
                     "truthful observe reason, got {reason}"
                 );
             }
-            Decision::Bid { .. } => panic!("dry-run without index/db cannot bid"),
-            Decision::Drop { reason } => {
+            FrameProduct::Bidding { .. } => panic!("dry-run without index/db cannot bid"),
+            FrameProduct::Parked { reason, .. } => {
+                panic!("a valid dry-run frame must never park, got {reason}");
+            }
+            FrameProduct::Dropped { reason } => {
                 panic!("a valid dry-run frame must never drop, got {reason}");
             }
         }
@@ -1783,11 +1791,12 @@ use alloy::transports::mock::{Asserter, MockTransport};
 use degenbot_eventhub::PendingTx;
 use degenbot_execution::{CandidateId, DeploymentId};
 use degenbot_rpc::provider::AlloyProvider;
-use degenbot_strategy::backrun::{BackrunConfig, Decision, SubmissionSlot};
+use degenbot_strategy::backrun::{BackrunConfig, SubmissionSlot};
 use degenbot_strategy::frame_pipeline::{
     dispatch_frame, nonce_blocked, BidEconomics, FrameArtifacts, FrameDispatch, FrameSubmit,
-    StageTimings,
+    PricedHead, StageTimings,
 };
+use degenbot_strategy::pending_tx::FrameProduct;
 use degenbot_submission::dispatcher::Dispatcher;
 use degenbot_submission::signer::TxSigner;
 use degenbot_submission::submission_ledger::SubmissionLedger;
@@ -1796,8 +1805,8 @@ use degenbot_substrate::nonce::{HeldFees, LanePolicy, NonceAuthority, NonceLane}
 use std::sync::Mutex;
 
 /// The node under the dispatch seam: no receipts, no head block, but the
-/// access-list and the raw broadcast succeed. The empty head read exercises
-/// the documented base-fee fallback rather than a fabricated block.
+/// access-list and the raw broadcast succeed. The submit leaf reads no block
+/// at all — it prices at the head the driver already proved.
 fn submit_provider(asserter: &Asserter) -> AlloyProvider {
     let client = ClientBuilder::default().transport(MockTransport::new(asserter.clone()), true);
     let inner = ProviderBuilder::new().connect_client(client).erased();
@@ -1808,7 +1817,6 @@ fn submit_provider(asserter: &Asserter) -> AlloyProvider {
 /// leaf: the mined-target receipt probe and the head/base-fee read.
 fn queue_bid_gate(asserter: &Asserter) {
     asserter.push_success(&serde_json::Value::Null); // eth_getTransactionReceipt
-    asserter.push_success(&serde_json::Value::Null); // eth_getBlockByNumber
 }
 
 /// The public fan-out over the mocked node: no relays, so the read provider
@@ -1882,17 +1890,47 @@ fn submit_pl() -> PipelineConfig {
 /// `dispatch_frame` reaches the submit leaf.
 fn bid_artifacts(bid_wei: U256) -> FrameArtifacts {
     FrameArtifacts {
-        decision: Decision::Bid { bid_wei },
-        requested_bid: bid_wei,
-        submit_calldata: Some(Bytes::from(vec![0x01, 0x02, 0x03])),
-        economics: Some(BidEconomics {
-            gross_profit_wei: FRAME_GAS_WEI * 10,
-            wallet_gas_cost_wei: FRAME_GAS_WEI,
-            bribe_bips: 2_000,
+        product: FrameProduct::Bidding {
+            calldata: Bytes::from(vec![0x01, 0x02, 0x03]),
+            economics: BidEconomics {
+                gross_profit_wei: FRAME_GAS_WEI * 10,
+                wallet_gas_cost_wei: FRAME_GAS_WEI,
+                bribe_bips: 2_000,
+            },
+            requested_bid: bid_wei,
             bid_wei,
-        }),
+        },
         stages: StageTimings::default(),
-        replay_frame_error: None,
+    }
+}
+
+/// A bid frame always carries its calldata and its economics: the arm owns
+/// both, so a bid that is counted but has nothing to submit cannot be built.
+#[test]
+fn a_bid_frame_always_carries_calldata_and_economics() {
+    let bid = U256::from(9);
+    let FrameProduct::Bidding {
+        calldata,
+        economics,
+        requested_bid,
+        bid_wei,
+    } = bid_artifacts(bid).product
+    else {
+        panic!("a bid frame is the bidding arm");
+    };
+    assert!(!calldata.is_empty(), "a bid carries the bytes it submits");
+    assert_eq!(economics.bribe_bips, 2_000);
+    assert!(economics.gross_profit_wei > economics.wallet_gas_cost_wei);
+    assert_eq!(requested_bid, bid);
+    assert_eq!(bid_wei, bid);
+}
+
+/// The head-advance gate's proven price for the frames below: the submit
+/// leaf's bid carries this `base_fee_next` and reads nothing else.
+fn submit_priced_head(number: u64) -> PricedHead {
+    PricedHead {
+        number,
+        base_fee_next: 12_000_000_000,
     }
 }
 
@@ -1954,6 +1992,7 @@ async fn spent_accounting_accumulates_per_submitted_candidate() {
         &pl,
         &submit_event(1, 0),
         100,
+        submit_priced_head(100),
         bid_artifacts(bid),
         FrameSubmit {
             provider: &provider,
@@ -1965,7 +2004,7 @@ async fn spent_accounting_accumulates_per_submitted_candidate() {
     )
     .await;
     assert!(
-        matches!(decided(frame_1), Decision::Bid { bid_wei } if bid_wei == bid),
+        matches!(decided(frame_1), FrameProduct::Bidding { bid_wei, .. } if bid_wei == bid),
         "the driver routes on the post-gate decision"
     );
     assert_eq!(
@@ -1981,6 +2020,7 @@ async fn spent_accounting_accumulates_per_submitted_candidate() {
         &pl,
         &submit_event(2, 1),
         100,
+        submit_priced_head(100),
         bid_artifacts(bid),
         FrameSubmit {
             provider: &provider,
@@ -1991,7 +2031,7 @@ async fn spent_accounting_accumulates_per_submitted_candidate() {
         &mut spent,
     )
     .await;
-    assert!(matches!(decided(frame_2), Decision::Bid { bid_wei } if bid_wei == bid));
+    assert!(matches!(decided(frame_2), FrameProduct::Bidding { bid_wei, .. } if bid_wei == bid));
     assert_eq!(
         spent,
         U256::from(FRAME_GAS_WEI * 2),
@@ -2005,6 +2045,7 @@ async fn spent_accounting_accumulates_per_submitted_candidate() {
         &pl,
         &submit_event(3, 2),
         100,
+        submit_priced_head(100),
         bid_artifacts(bid),
         FrameSubmit {
             provider: &provider,
@@ -2015,7 +2056,7 @@ async fn spent_accounting_accumulates_per_submitted_candidate() {
         &mut spent,
     )
     .await;
-    assert!(matches!(decided(frame_3), Decision::Bid { bid_wei } if bid_wei == bid));
+    assert!(matches!(decided(frame_3), FrameProduct::Bidding { bid_wei, .. } if bid_wei == bid));
     assert_eq!(
         spent,
         U256::from(FRAME_GAS_WEI * 2),
@@ -2029,7 +2070,7 @@ async fn spent_accounting_accumulates_per_submitted_candidate() {
 // nonce contention earns it — every other skip is final by its own logic.
 
 /// The decision one dispatch concluded with; a blocked bid fails the test.
-fn decided(outcome: FrameDispatch) -> Decision {
+fn decided(outcome: FrameDispatch) -> FrameProduct {
     match outcome {
         FrameDispatch::Decided(decision) => decision,
         FrameDispatch::SubmitBlocked => panic!("the bid was blocked, not decided"),
@@ -2167,6 +2208,7 @@ async fn a_blocked_bid_reenters_and_signs_a_fresh_transaction() {
         &pl,
         &event,
         100,
+        submit_priced_head(100),
         bid_artifacts(bid),
         FrameSubmit {
             provider: &provider,
@@ -2201,6 +2243,7 @@ async fn a_blocked_bid_reenters_and_signs_a_fresh_transaction() {
         &pl,
         &event,
         100,
+        submit_priced_head(100),
         bid_artifacts(bid),
         FrameSubmit {
             provider: &provider,
@@ -2211,7 +2254,7 @@ async fn a_blocked_bid_reenters_and_signs_a_fresh_transaction() {
         &mut spent,
     )
     .await;
-    assert!(matches!(decided(reentered), Decision::Bid { bid_wei } if bid_wei == bid));
+    assert!(matches!(decided(reentered), FrameProduct::Bidding { bid_wei, .. } if bid_wei == bid));
     assert_eq!(
         spent,
         U256::from(FRAME_GAS_WEI),
@@ -2258,6 +2301,7 @@ async fn a_reentered_blocked_bid_settles_a_target_that_landed_meanwhile() {
         &pl,
         &event,
         100,
+        submit_priced_head(100),
         bid_artifacts(bid),
         FrameSubmit {
             provider: &provider,
@@ -2276,6 +2320,7 @@ async fn a_reentered_blocked_bid_settles_a_target_that_landed_meanwhile() {
         &pl,
         &event,
         100,
+        submit_priced_head(100),
         bid_artifacts(bid),
         FrameSubmit {
             provider: &provider,
@@ -2288,7 +2333,7 @@ async fn a_reentered_blocked_bid_settles_a_target_that_landed_meanwhile() {
     .await;
     assert_eq!(
         settled,
-        FrameDispatch::Decided(Decision::Observe {
+        FrameDispatch::Decided(FrameProduct::Observed {
             reason: ObserveReason::AlreadySettled,
         }),
         "a target that landed during the park is settled, not re-bid"
@@ -2327,6 +2372,7 @@ async fn a_definitive_broadcast_rejection_stays_terminal() {
         &pl,
         &submit_event(5, 0),
         100,
+        submit_priced_head(100),
         bid_artifacts(bid),
         FrameSubmit {
             provider: &provider,
@@ -2337,9 +2383,11 @@ async fn a_definitive_broadcast_rejection_stays_terminal() {
         &mut spent,
     )
     .await;
-    assert_eq!(
-        decided(outcome),
-        Decision::Bid { bid_wei: bid },
+    assert!(
+        matches!(
+            decided(outcome),
+            FrameProduct::Bidding { bid_wei, .. } if bid_wei == bid
+        ),
         "a rejected candidate is dead by its own logic: the frame is terminal"
     );
     assert_eq!(spent, U256::ZERO, "a rejected candidate never spends");

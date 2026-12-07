@@ -256,6 +256,64 @@ def test_reverting_frame_surfaces_deep_attribution(caplog: pytest.LogCaptureFixt
     assert "fail_idx=" not in line
 
 
+# ── The [sim-trace] frame shape (CallFrame.outcome is non-optional) ──────
+
+#: One frame as the Rust failure record builds it — the seven keys the
+#: ``reverting_frame`` dict carries. ``CallFrame.outcome`` is a plain
+#: ``FrameOutcome``, so the outcome always arrives as ``outcome_kind`` + ``gas_used``
+#: and there is no null arm for the reader to tolerate.
+_REVERTING_FRAME: dict[str, Any] = {
+    "depth": 2,
+    "target": "0x" + "aa" * 20,
+    "selector": "0xdeadbeef",
+    "revert_data": "0xcafebabe",
+    "label": "unknown:0xcafebabe",
+    "outcome_kind": "revert",
+    "gas_used": 21_000,
+}
+
+#: The compact per-frame trace the Rust no-profit renderer emits (ONE string per
+#: closed frame, each naming its outcome).
+_CALL_TRACE: list[str] = [
+    f"d1:{'0x' + 'ab' * 20}:0xab5898e8:ok=g21000",
+    f"d2:{'0x' + 'cd' * 20}:0xdeadbeef:revert=g5000",
+]
+
+
+def test_the_sim_trace_frame_shape_renders_an_always_present_outcome(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The ``[sim-trace]`` reader tolerates ``CallFrame.outcome`` being non-optional.
+
+    Every closed frame carries a concrete outcome, so the record's ``reverting_frame``
+    dict answers ``outcome_kind`` + ``gas_used`` unconditionally and the compact
+    ``call_trace`` carries one rendered line per frame with its outcome in it. The
+    reader renders the frame dict onto the ``[sim-fail]`` line and the frame list onto
+    ``[sim-trace]`` verbatim — no arm of either reads an optional outcome.
+    """
+    failures = [
+        {
+            "candidate": {"path_id": 1, "deployment_id": 1},
+            "bucket": "unknown:0xcafebabe",
+            "fail_index": 0,
+            "revert_data": "0xcafebabe",
+            "reverting_frame": dict(_REVERTING_FRAME),
+            "call_trace": list(_CALL_TRACE),
+        }
+    ]
+    with caplog.at_level("DEBUG", logger="degenbot"):
+        _render(_outcome(failures))
+
+    fail_line = next(r.message for r in caplog.records if r.message.startswith("[sim-fail]"))
+    assert "kind=revert" in fail_line
+    assert "gas=21000" in fail_line
+
+    trace_line = next(r.message for r in caplog.records if r.message.startswith("[sim-trace]"))
+    frames = trace_line.split("frames=", 1)[1].split(";")
+    assert len(frames) == len(_CALL_TRACE)
+    assert all("=g" in frame for frame in frames), "every frame names its outcome and gas"
+
+
 # ── format_failure_breakdown ─────────────────────────────────────────────
 
 

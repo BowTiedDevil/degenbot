@@ -20,7 +20,7 @@ use super::hooked_leg_requote::{
 use super::solve_cycle::clamp_result_with_state;
 use super::solve_cycle::SolveCycleShared;
 use super::{BlockMetadata, HashMap};
-use crate::arb_engine::executor::{SolveClamp, SolveLane, SolveOutcome};
+use crate::arb_engine::executor::{ParkedObligation, SolveClamp, SolveLane, SolveOutcome};
 use crate::arb_engine::inline_sim::{PipelinedSims, SimulatedPathResult};
 use ::degenbot_pools::solve::{ResolvedMixedPath, SolvePathResult};
 use degenbot_core::diag;
@@ -44,7 +44,7 @@ pub(crate) fn clamp_result_in_worker(
     pid: u64,
     result: SolvePathResult,
 ) -> Option<SolveClamp> {
-    if !ctx.worker_clamp || idx >= ctx.pool_refs.len() {
+    if !ctx.posture.drives_worker_clamp() || idx >= ctx.pool_refs.len() {
         // No worker clamp for this bin: the merge finalizes exactly once.
         return Some(SolveClamp::Unfinalized(result));
     }
@@ -85,7 +85,7 @@ pub(crate) fn inline_sim_payload(
     result: &SolvePathResult,
     parent_span: &tracing::Span,
 ) -> Option<crate::arb_engine::inline_sim::SimulatedPathResult> {
-    if !ctx.worker_clamp || idx >= ctx.pool_refs.len() {
+    if !ctx.posture.schedules_sims() || idx >= ctx.pool_refs.len() {
         return None;
     }
     let sim = ctx.inline_sim.as_ref()?;
@@ -308,10 +308,21 @@ pub(crate) fn drive_lane_walk(
             continue;
         }
 
-        if !pending.schedule_one(shared, i, pid, result, solve_span) {
-            // No sim rides this item (no hook / clamp off / refused boot): the
-            // outcome concludes now, payload-less.
-            conclude_solved(lane, stamp_outcome(pid, clamp, None, policy, ws_ctx));
+        // Park the outcome on its path FIRST: the witness is the only key an
+        // in-flight sim can carry, so a row can never name a path the lane did
+        // not park. A refused park mints none — nothing more is owed for it and
+        // nothing rides the wire.
+        let Some(parked) = park_outcome(
+            lane,
+            stamp_outcome(pid, clamp.clone(), None, policy, ws_ctx),
+        ) else {
+            continue;
+        };
+
+        if !pending.schedule_one(shared, i, parked.path_id(), result, solve_span) {
+            // No sim rides this item (no hook / clamp off / under the gas floor
+            // / a refused boot): the parked outcome concludes now, payload-less.
+            deliver_receipt(lane, parked, None);
             continue;
         }
 
@@ -323,14 +334,10 @@ pub(crate) fn drive_lane_walk(
             );
         }
 
-        // Park the outcome on its path: the witness owes exactly this record,
-        // concluded by the scheduled sim's receipt (or by a failure patch).
-        park_outcome(lane, stamp_outcome(pid, clamp, None, policy, ws_ctx));
-
         // Fan while walking: conclude every parked outcome whose sim landed
         // during this iteration's solve.
-        for (done_pid, payload) in pending.drain_ready() {
-            deliver_receipt(lane, done_pid, payload);
+        for (parked, payload) in pending.drain_ready() {
+            deliver_receipt(lane, parked, payload);
         }
     }
 
@@ -338,8 +345,8 @@ pub(crate) fn drive_lane_walk(
     // `join_all` is total — a receipt whose sim never ran (a dead unit's
     // dropped sender) still arrives, as a payload-less record.
     if !pending.is_empty() {
-        for (done_pid, payload) in pending.join_all() {
-            deliver_receipt(lane, done_pid, payload);
+        for (parked, payload) in pending.join_all() {
+            deliver_receipt(lane, parked, payload);
         }
     }
 
@@ -360,26 +367,23 @@ fn conclude_suppressed(lane: &mut SolveLane, pid: u64) {
     );
 }
 
-/// The walk's immediate Solved door (no sim rode the path).
-fn conclude_solved(lane: &mut SolveLane, item: SolveOutcome) {
-    let pid = item.pid;
-    let conclusion = lane.solved(item);
-    debug_assert!(conclusion.is_ok(), "Solved record refused for path {pid}");
-}
-
 /// The walk's park door: the path stays owed the SAME record, concluded by its
-/// sim receipt.
-fn park_outcome(lane: &mut SolveLane, item: SolveOutcome) {
-    let pid = item.pid;
-    let parked = lane.park(item);
-    debug_assert!(parked.is_ok(), "outcome could not park on path {pid}");
+/// sim receipt. `None` is the witness's refusal — the record could not park, so
+/// no in-flight row may name it and the walk has nothing to schedule.
+fn park_outcome(lane: &mut SolveLane, item: SolveOutcome) -> Option<ParkedObligation> {
+    lane.park(item).ok()
 }
 
-/// The walk's receipt door: a sim receipt concludes its parked outcome exactly
-/// once (a late or un-parked receipt is the witness's refusal to make).
-fn deliver_receipt(lane: &mut SolveLane, pid: u64, payload: Option<SimulatedPathResult>) {
-    let conclusion = lane.receipt(pid, payload);
-    debug_assert!(conclusion.is_ok(), "sim receipt refused for path {pid}");
+/// The walk's receipt door: a sim receipt concludes its parked obligation
+/// exactly once. The witness is the only way in, so the refusal this door used
+/// to assert on is the one case the type cannot express — a failure patch that
+/// concluded the path first — and the lane logs that at its own door.
+fn deliver_receipt(
+    lane: &mut SolveLane,
+    parked: ParkedObligation,
+    payload: Option<SimulatedPathResult>,
+) {
+    let _ = lane.receipt(parked, payload);
 }
 
 /// The walk's per-bin plan: the items eligible for solving (aligned to
@@ -577,5 +581,58 @@ mod solve_path_span_tests {
                 .any(|kv| kv.key == opentelemetry::Key::from_static_str("path.id")),
             "path.id must ride as a span attribute"
         );
+    }
+}
+
+#[cfg(test)]
+mod lane_walk_tests {
+    use super::*;
+
+    fn outcome(pid: u64) -> SolveOutcome {
+        SolveOutcome {
+            pid,
+            clamp: SolveClamp::finalized_for_test(SolvePathResult::default()),
+            payload: None,
+            solve_block: 0,
+            metadata: BlockMetadata::default(),
+            cycle_seq: 1,
+            update_stamp: Vec::new(),
+            solve_span: tracing::Span::none(),
+        }
+    }
+
+    /// A lane over `pids` with an inert pipe, so the doors can be driven
+    /// without a seat.
+    fn lane_over(
+        pids: Vec<u64>,
+    ) -> (
+        SolveLane,
+        std::sync::mpsc::Receiver<crate::arb_engine::executor::LaneOutcome>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (SolveLane::new(5, 2, pids, tx, None, None), rx)
+    }
+
+    /// The park door is the ONLY source of an in-flight sim's key: a path the
+    /// lane refuses to park mints no witness, so the walk leaves the loop before
+    /// the scheduler is reached and no row can name that path.
+    #[test]
+    fn a_refused_park_never_leaves_an_in_flight_sim() {
+        let (mut lane, _rx) = lane_over(vec![7]);
+        let parked = park_outcome(&mut lane, outcome(7));
+        assert_eq!(
+            parked.as_ref().map(ParkedObligation::path_id),
+            Some(7),
+            "an open path parks, and the witness names it"
+        );
+        if let Some(parked) = parked {
+            deliver_receipt(&mut lane, parked, None);
+        }
+        assert_eq!(lane.parked(), 0, "the receipt concluded the parked outcome");
+        assert!(
+            park_outcome(&mut lane, outcome(7)).is_none(),
+            "a concluded path cannot park, so the walk has nothing to schedule"
+        );
+        assert_eq!(lane.parked(), 0, "a refused park leaves nothing in flight");
     }
 }

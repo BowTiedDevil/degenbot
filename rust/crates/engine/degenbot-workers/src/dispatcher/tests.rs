@@ -539,7 +539,7 @@ fn cordon_floors_sim_intake_but_never_cancels_in_flight() {
         },
     );
     assert!(matches!(change, crate::posture::PostureChange::Entered(_)));
-    assert_eq!(host.posture(), FleetPosture::Cordoned);
+    assert!(host.posture().is_cordoned());
     // In-flight sims were never cancelled.
     assert_eq!(
         host.slot_states()
@@ -823,9 +823,11 @@ fn the_t7_shed_is_driven_by_the_shared_owner_transition_feed() {
         },
     );
     assert!(matches!(change, crate::posture::PostureChange::Entered(_)));
-    assert_eq!(watch.take_if_changed(), Some(FleetPosture::Cordoned));
+    assert!(watch
+        .take_if_changed()
+        .is_some_and(FleetPosture::is_cordoned));
     assert_eq!(watch.take_if_changed(), None, "one edge per transition");
-    assert_eq!(host.posture(), FleetPosture::Cordoned);
+    assert!(host.posture().is_cordoned());
     assert!(matches!(
         host.slot_state(slot),
         Some(SlotState::Draining {
@@ -842,7 +844,7 @@ fn the_t7_shed_is_driven_by_the_shared_owner_transition_feed() {
     // grant; nothing deferrable is ADMITTED under cordon — the T1
     // ctx already blocks the lease — so the pass is a no-op).
     let mut host2 = FleetHost::boot(boot_with_owner(owner)).expect("8-core boot");
-    assert_eq!(host2.posture(), FleetPosture::Cordoned);
+    assert!(host2.posture().is_cordoned());
     assert_eq!(
         host2.enqueue(Unit::noop(2, WorkerRole::PoolStateUpdater, None)),
         Err(EnqueueError::PostureHeld(WorkerRole::PoolStateUpdater)),
@@ -904,7 +906,7 @@ fn hermetic_owners_are_injected_never_the_process_global() {
         },
     );
     assert!(matches!(change, crate::posture::PostureChange::Entered(_)));
-    assert_eq!(host_a.posture(), FleetPosture::Cordoned);
+    assert!(host_a.posture().is_cordoned());
     assert_eq!(host_b.posture(), FleetPosture::Nominal);
     assert_eq!(
         host_b.posture(),

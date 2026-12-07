@@ -268,6 +268,11 @@ pub enum RunError {
     LogIdentity(#[from] crate::updater::aave_fetch::LogIdentityRefusal),
     #[error("cancelled by cancel flag at chunk boundary")]
     Cancelled,
+    /// The chunk cap the run was given stopped it short of its target: the
+    /// operator's own bound, so an administrative stop — neither a failure nor
+    /// the operator's cancel.
+    #[error("chunk cap reached at block {0}, short of the run's target")]
+    CapReached(u64),
     #[error("market {0} not found")]
     MarketNotFound(i64),
     #[error("market {0} has no last_update_block — bootstrap the stamp before the loop")]
@@ -500,7 +505,8 @@ impl RunError {
             Self::Recovery(error) => error.stop_reason(),
             Self::Segment(_) => StopReason::AnchorUnavailable,
             Self::ResetRequired => StopReason::ResetRequired,
-            Self::Cancelled => StopReason::AdministrativeStop,
+            Self::Cancelled => StopReason::Cancelled,
+            Self::CapReached(_) => StopReason::AdministrativeStop,
             Self::ConfigDispatch(_)
             | Self::ProcessTx(_)
             | Self::Evidence(_)
@@ -545,6 +551,17 @@ impl RunError {
 mod tests {
     use super::*;
     use degenbot_db::fixture::FixtureDb;
+    /// A cap that lands short is the operator's own bound: it stops the run
+    /// administratively, and only the operator's cancel flag states a cancel.
+    #[test]
+    fn a_cap_that_lands_short_is_an_administrative_stop_not_a_cancel() {
+        assert_eq!(
+            RunError::CapReached(1_002).stop_reason(),
+            StopReason::AdministrativeStop
+        );
+        assert_eq!(RunError::Cancelled.stop_reason(), StopReason::Cancelled);
+    }
+
     /// The rollback defaults are written in one place: `from_chunk` keeps the
     /// chunk's identity + fetch time and zeroes everything the committed path
     /// fills in.

@@ -63,7 +63,8 @@
 //!
 //! A reused slot keeps its engine configuration and its EVM — which is the
 //! expensive part — and inherits NOTHING else. [`AsyncFanoutSlot::install`]
-//! replaces the EVM's whole accepted-state layer
+//! hands the slot back in its [`InstalledSlot`] phase, replacing
+//! the EVM's whole accepted-state layer
 //! ([`Evm::set_database`] → `State::set_initial`), which drops the previous
 //! candidate's accepted writes, its journal, its committed logs, its transient
 //! (EIP-1153) storage, its warm sets, and its read caches, and installs the new
@@ -75,21 +76,24 @@
 //! override-injected rows.
 //!
 //! The sequence runs IN the slot EVM, through
-//! [`Evm2SimSession::run_sequence_async_in_place`]: `transact_async` and the
-//! downstream async account read reuse that EVM's own engine configuration and fiber
-//! stack across a candidate's steps AND across every candidate the slot carries,
-//! so a reused slot is one EVM, one fiber stack, and one installation per
-//! candidate. Nothing a slot already has is rebuilt per candidate — no EVM, no
-//! stack, no throwaway — and a sequence's accepted overlay lands in the slot it
-//! ran on.
+//! [`InstalledSlot::run_sequence_async_in_place`]: `transact_async` and the
+//! downstream async account read reuse that EVM's own engine configuration and
+//! fiber stack across a candidate's steps AND across every candidate the slot
+//! carries, so a reused slot is one EVM, one fiber stack, and one installation
+//! per candidate. Nothing a slot already has is rebuilt per candidate — no EVM,
+//! no stack, no throwaway — and a sequence's accepted overlay lands in the slot
+//! it ran on.
 //!
-//! That last fact is the reset contract, and it is the slot owner's:
-//! [`AsyncFanoutSlot::install`] replaces the whole accepted-state layer, so it is
-//! what clears the previous candidate's accepted overlay (and with it the
-//! journal, committed logs, transient storage, warm sets, and read caches) before
-//! the next candidate starts. The fan-out installs before every sequence, so two
-//! candidates that share a slot never share a write; the in-place verb's parity
-//! with the throwaway driver is certified by the session's own tests.
+//! That last fact is why the phase is a TYPE and not a paragraph: the sequence
+//! verb exists only on [`InstalledSlot`], the value `install`/`build` produce,
+//! and running a sequence consumes it and hands back an [`AsyncFanoutSlot`]
+//! carrying the writes. [`AsyncFanoutSlot::install`] is therefore the only way to
+//! reach a sequence again, and it replaces the whole accepted-state layer — the
+//! previous candidate's accepted overlay, journal, committed logs, transient
+//! storage, warm sets, and read caches. The fan-out installs before every
+//! sequence, so two candidates that share a slot never share a write; the
+//! in-place verb's parity with the throwaway driver is certified by the session's
+//! own tests.
 //!
 //! # Queued candidates hold nothing
 //!
@@ -384,6 +388,11 @@ impl FanoutEngineConfig {
 
 /// One reusable EVM slot: an EVM plus the engine configuration it was built
 /// from (see the module docs).
+///
+/// A slot in this shape CARRIES whatever its last candidate left in the EVM. It
+/// has no sequence verb: the only way to reach one is
+/// [`Self::install`], which hands the slot back in its
+/// [`InstalledSlot`] phase.
 pub struct AsyncFanoutSlot<'a> {
     worker: usize,
     config: FanoutEngineConfig,
@@ -391,16 +400,26 @@ pub struct AsyncFanoutSlot<'a> {
     installs: usize,
 }
 
+/// A slot's INSTALLED phase: one candidate's accepted-state starting point is in
+/// the EVM and no sequence has run on it yet.
+///
+/// Produced only by [`AsyncFanoutSlot::build`] and [`AsyncFanoutSlot::install`],
+/// and consumed by [`Self::run_sequence_async_in_place`], which ends the phase —
+/// so no sequence can run on a slot still carrying another candidate's writes.
+#[must_use = "an installed slot exists to run one candidate's sequence"]
+pub struct InstalledSlot<'a> {
+    slot: AsyncFanoutSlot<'a>,
+}
+
 impl<'a> AsyncFanoutSlot<'a> {
     /// Build the slot's EVM over `database` with `overrides` applied, as the
     /// first candidate's installation.
-    #[must_use]
     pub fn build(
         worker: usize,
         config: &FanoutEngineConfig,
         database: impl DynDatabase + 'a,
         overrides: &SimulationOverrideParams,
-    ) -> Self {
+    ) -> InstalledSlot<'a> {
         let mut evm = Evm::new_with_execution_config(
             ExecutionConfig::for_spec_and_version(config.spec, config.version),
             config.spec,
@@ -412,32 +431,37 @@ impl<'a> AsyncFanoutSlot<'a> {
         if let Some(runner) = &config.jit {
             evm.set_shared_interpreter_runner(Arc::clone(runner));
         }
-        Self {
-            worker,
-            config: FanoutEngineConfig {
-                spec: config.spec,
-                version: config.version,
-                block_env: config.block_env,
-                jit: config.jit.clone(),
+        InstalledSlot {
+            slot: Self {
+                worker,
+                config: FanoutEngineConfig {
+                    spec: config.spec,
+                    version: config.version,
+                    block_env: config.block_env,
+                    jit: config.jit.clone(),
+                },
+                evm,
+                installs: 1,
             },
-            evm,
-            installs: 1,
         }
     }
 
-    /// Install one candidate's accepted-state starting point: the EVM's
-    /// accepted overlay, journal, logs, transient storage, warm sets, and read
-    /// caches are all replaced by `database` (with `overrides` applied over it),
-    /// while the engine configuration and the EVM itself are retained. This is
-    /// the whole reuse contract (see the module docs).
+    /// Install one candidate's accepted-state starting point over this slot's
+    /// carried state: the EVM's accepted overlay, journal, logs, transient
+    /// storage, warm sets, and read caches are all replaced by `database` (with
+    /// `overrides` applied over it), while the engine configuration and the EVM
+    /// itself are retained. That reset IS the transition into the installed
+    /// phase (see the module docs).
     pub fn install(
-        &mut self,
+        self,
         database: impl DynDatabase + 'a,
         overrides: &SimulationOverrideParams,
-    ) {
-        self.evm
+    ) -> InstalledSlot<'a> {
+        let mut slot = self;
+        slot.evm
             .set_database(FanoutEngineConfig::armed_state(database, overrides));
-        self.installs += 1;
+        slot.installs += 1;
+        InstalledSlot { slot }
     }
 
     /// The lane that owns this slot.
@@ -447,7 +471,8 @@ impl<'a> AsyncFanoutSlot<'a> {
     }
 
     /// How many candidates have been installed over this slot (1 for the build,
-    /// +1 per [`Self::install`]) — the reuse count.
+    /// +1 per [`Self::install`]) — the reuse count, reported in
+    /// [`FanoutStats::installs`] and never read back by the scheduler.
     #[must_use]
     pub const fn installs(&self) -> usize {
         self.installs
@@ -465,10 +490,73 @@ impl<'a> AsyncFanoutSlot<'a> {
         &self.evm
     }
 
-    /// The slot's EVM, mutably — the seam a test (or a caller holding a slot
-    /// outside the fan-out) drives directly.
+    /// The slot's EVM, mutably — the seam a caller holding a slot outside the
+    /// fan-out drives directly. Whatever it does is the carried state the next
+    /// [`Self::install`] replaces.
     pub const fn evm_mut(&mut self) -> &mut Evm<'a, BaseEvmTypes> {
         &mut self.evm
+    }
+}
+
+impl<'a> InstalledSlot<'a> {
+    /// Run one candidate's sequence on this slot's EVM and hand the slot back
+    /// carrying it — the in-place coroutine driver (see
+    /// [`Evm2SimSession::run_sequence_async_in_place`] and the module docs).
+    ///
+    /// The sequence reuses the EVM's engine configuration, its block env, and its
+    /// OWN fiber stack across steps and sequences; what it accepts lands in this
+    /// slot's overlay, which the next [`AsyncFanoutSlot::install`] replaces.
+    pub async fn run_sequence_async_in_place(
+        self,
+        steps: &[Evm2SimStep],
+        mode: Evm2CaptureMode,
+    ) -> (AsyncFanoutSlot<'a>, Result<Evm2SimSequence, Evm2SimError>) {
+        let mut slot = self.slot;
+        let block_env = *slot.config.block_env();
+        let settled = Evm2SimSession::with_block_env(&mut slot.evm, block_env)
+            .run_sequence_async_in_place(steps, mode)
+            .await;
+        (slot, settled)
+    }
+
+    /// End the installed phase without a sequence: whatever this slot's EVM holds
+    /// is now its carried state, and running again needs an
+    /// [`AsyncFanoutSlot::install`]. The door a caller driving the EVM's own verbs
+    /// (a test, a synchronous sequence) uses to state that it did.
+    #[must_use]
+    pub fn carrying(self) -> AsyncFanoutSlot<'a> {
+        self.slot
+    }
+
+    /// The lane that owns this slot.
+    #[must_use]
+    pub const fn worker(&self) -> usize {
+        self.slot.worker()
+    }
+
+    /// How many candidates have been installed over this slot (see
+    /// [`AsyncFanoutSlot::installs`]).
+    #[must_use]
+    pub const fn installs(&self) -> usize {
+        self.slot.installs()
+    }
+
+    /// The slot's engine configuration.
+    #[must_use]
+    pub const fn config(&self) -> &FanoutEngineConfig {
+        self.slot.config()
+    }
+
+    /// The slot's EVM in its installed phase.
+    #[must_use]
+    pub const fn evm(&self) -> &Evm<'a, BaseEvmTypes> {
+        self.slot.evm()
+    }
+
+    /// The slot's EVM, mutably — the seam a caller (or a test) that installs its
+    /// own starting state drives before running.
+    pub const fn evm_mut(&mut self) -> &mut Evm<'a, BaseEvmTypes> {
+        self.slot.evm_mut()
     }
 }
 
@@ -584,7 +672,8 @@ pub struct FanoutStats {
     /// gauge rather than summed from the lanes' own maxima.
     pub peak_active_slots: usize,
     /// The candidate installations performed (`>= slots_created`; the excess is
-    /// slot reuse).
+    /// slot reuse) — telemetry only: the phase, not this counter, is what makes a
+    /// sequence reachable.
     pub installs: usize,
     /// The read rounds that carried at least one read, summed over the lanes.
     pub rounds_drained: usize,
@@ -930,14 +1019,13 @@ where
     }
 
     /// Install `index` into this lane: draw a free slot (or build the lane's next
-    /// one) and hand the slot to the candidate's future.
+    /// one) and hand the installed phase to the candidate's future.
     fn admit_one(&mut self, index: usize) {
         let job = &self.candidates[index];
         // The source is asked only now — a queued candidate never built one.
         let database = self.state.database(index);
-        let slot = if let Some(mut slot) = self.idle.pop() {
-            slot.install(database, &job.overrides);
-            slot
+        let installed = if let Some(slot) = self.idle.pop() {
+            slot.install(database, &job.overrides)
         } else {
             self.slots_created += 1;
             AsyncFanoutSlot::build(self.worker, self.config, database, &job.overrides)
@@ -945,7 +1033,7 @@ where
         self.installs += 1;
         self.active.push(Active {
             candidate: index,
-            future: slot_future(slot, index, job),
+            future: slot_future(installed, index, job),
         });
         self.gauge.admitted();
     }
@@ -1069,12 +1157,14 @@ fn assemble(
     }
 }
 
-/// Build one candidate's future: install already happened, so this owns the slot
-/// and runs the sequence verb IN PLACE on the slot's own EVM — the same EVM, the
-/// same fiber stack, and the same engine configuration for every candidate the
-/// slot carries (see the module docs).
+/// Build one candidate's future: the installation already happened, so this owns
+/// the slot's INSTALLED phase and runs the sequence verb IN PLACE on the slot's
+/// own EVM — the same EVM, the same fiber stack, and the same engine
+/// configuration for every candidate the slot carries (see the module docs). The
+/// slot comes back carrying this candidate, which is what `idle` holds until the
+/// next `install`.
 fn slot_future<'j, 'a>(
-    mut slot: AsyncFanoutSlot<'a>,
+    installed: InstalledSlot<'a>,
     candidate: usize,
     job: &'j PreparedCandidate,
 ) -> Pin<Box<dyn Future<Output = SlotCompletion<'a>> + 'j>>
@@ -1082,10 +1172,7 @@ where
     'a: 'j,
 {
     Box::pin(async move {
-        // The slot's own block env: the in-place verb runs under the configuration
-        // the slot was built with, and its reset belongs to the next `install`.
-        let block_env = *slot.config().block_env();
-        let settled = Evm2SimSession::with_block_env(slot.evm_mut(), block_env)
+        let (slot, settled) = installed
             .run_sequence_async_in_place(&job.steps, job.mode)
             .await;
         let outcome = match settled {

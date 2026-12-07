@@ -311,7 +311,7 @@ pub(super) fn solve_epoch(
         pool_refs,
         min_profit: ctx.min_profit_floor,
         clamp_margin: ctx.clamp_margin,
-        worker_clamp: ctx.inline_sim_enabled,
+        posture: ctx.posture,
         inline_sim: ctx.inline_sim.clone(),
         hooked_leg_requote: ctx.hooked_leg_requote.clone(),
     });

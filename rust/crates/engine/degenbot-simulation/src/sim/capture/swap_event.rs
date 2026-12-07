@@ -1,9 +1,8 @@
-//! The swap-event capture vocabulary + frame-stack buffer behind the
-//! engine's composite inspector — the V2 `Swap`, V3 `Swap`, and V4 `Swap`
-//! events the pools' own `swap()` functions emit, decoded into
-//! [`CapturedSwap`], plus the tentative-frame [`SwapEventBuffer`] the
-//! inspector drives (committed swaps merge; reverted-frame swaps are kept
-//! separately for the divergence diagnostic).
+//! The swap-event capture vocabulary behind the engine's composite inspector —
+//! the V2 `Swap`, V3 `Swap`, and V4 `Swap` events the pools' own `swap()`
+//! functions emit, decoded into [`CapturedSwap`]. The frame nesting that decides
+//! which of those swaps a committed run keeps lives in
+//! [`FrameStack`](super::call_trace::FrameStack).
 //!
 //! # The onchain-recompute replacement (spike findings Q1)
 //!
@@ -78,12 +77,14 @@ pub enum SwapFamily {
     /// opcode BEFORE the enclosing frame's revert resolves, so a swap emitted
     /// in a reverting sub-call (common in V4's unlock/settle/take callback
     /// flow + router revert-retry) was over-captured vs the committed receipt.
-    /// The frame-stack in `SwapEventBuffer` (begin_frame / end_frame_committed
-    /// / end_frame_reverted, driven by `Inspector::frame_start`/`frame_end`)
-    /// now drops reverted-frame swaps — `take_swaps()` returns only committed
-    /// swaps, matching revm's own journal flattening. The `log_full_count`
-    /// counter is unchanged (it counts hook firings, including reverted-frame
-    /// logs) so the parity tests asserting the hook fires stay green.
+    /// The [`FrameStack`] (open / stage / close, driven by the inspector's
+    /// `call`/`call_end` hooks) now drops reverted-frame swaps — the committed
+    /// sink holds only swaps from frames that closed with a success, matching
+    /// revm's own journal flattening. The `log_full_count` counter is
+    /// unchanged (it counts hook firings, including reverted-frame logs) so the
+    /// parity tests asserting the hook fires stay green.
+    ///
+    /// [`FrameStack`]: super::call_trace::FrameStack
     V4,
 }
 
@@ -228,81 +229,6 @@ fn u256_to_signed_delta(amount_out: U256, amount_in: U256) -> Option<I256> {
     Some(out - inm)
 }
 
-/// The capture buffer the engine's composite inspector drives. The
-/// frame-stack state machine is engine-neutral — the evm2 inspector drives
-/// the same buffer (the hook methods below are a thin delegation layer).
-#[derive(Debug, Default)]
-pub struct SwapEventBuffer {
-    /// Committed swaps — only logs from frames that **committed** (didn't
-    /// revert). Reverted-frame swaps are dropped at `end_frame_reverted` so
-    /// the captured set matches the onchain committed receipt logs (revm's
-    /// own journal pops reverted logs; `log_full` fires pre-revert, so without
-    /// the frame stack the inspector over-captures reverted sub-call swaps —
-    /// a V4-correctness gap surfaced by the `swap_capture_correctness`
-    /// mainnet probe at block 25615015 tx[0], where 8 reverted-frame logs
-    /// were captured against 22 receipt commits).
-    pub swaps: Vec<CapturedSwap>,
-    /// Swaps emitted inside a frame that **reverted** — kept SEPARATE from
-    /// [`swaps`](Self::swaps) (which holds only committed swaps, matching
-    /// revm's committed-receipt notion). The revert-tolerant diagnostic buffer:
-    /// a V4 `unlock` that reverts with `CurrencyNotSettled` drops its inner
-    /// V4/V3 swap events from `swaps`, but they land here so a driver can
-    /// compare the ACTUAL swap output (`out_a'`) to the solver's predicted
-    /// `hop_outputs[0]` — the decisive state-divergence-vs-composer-bug test
-    /// . Drained via [`SwapEventCaptureHandle::take_reverted_swaps`].
-    pub reverted_swaps: Vec<CapturedSwap>,
-    /// Per-frame tentative buffers (top = innermost frame). A swap decoded by
-    /// `log_full` lands in the top buffer; on `frame_end` it's either merged
-    /// into the parent (commit) or moved to `reverted_swaps` (revert) —
-    /// mirroring revm's journal flattening, so only committed swaps reach
-    /// `swaps`, while reverted-frame swaps are preserved (not discarded) in
-    /// `reverted_swaps` for the divergence diagnostic.
-    pub frame_stack: Vec<Vec<CapturedSwap>>,
-    /// Every `log_full` invocation count (diagnostic — includes non-swap logs
-    /// AND reverted-frame logs; counts hook firings, NOT committed swaps).
-    pub log_full_count: usize,
-}
-
-impl SwapEventBuffer {
-    /// Push a fresh tentative buffer for a new execution frame (`LOG`s decoded
-    /// here land in the top buffer until the frame's commit/revert is known).
-    pub fn begin_frame(&mut self) {
-        self.frame_stack.push(Vec::new());
-    }
-
-    /// Decode + stage a `LOG` into the top frame's tentative buffer (or
-    /// directly into the committed `swaps` if no frame is active).
-    pub fn capture_swap_log(&mut self, log: &Log) {
-        let Some(swap) = CapturedSwap::from_log_with_emitter(log) else {
-            return;
-        };
-        match self.frame_stack.last_mut() {
-            Some(frame) => frame.push(swap),
-            None => self.swaps.push(swap),
-        }
-    }
-
-    /// Pop the top frame + merge its tentative swaps into the parent frame
-    /// (or the committed `swaps` sink if this was the root frame).
-    pub fn end_frame_committed(&mut self) {
-        let Some(frame_swaps) = self.frame_stack.pop() else {
-            return;
-        };
-        match self.frame_stack.last_mut() {
-            Some(parent) => parent.extend(frame_swaps),
-            None => self.swaps.extend(frame_swaps),
-        }
-    }
-
-    /// Pop the top frame + move its tentative swaps into `reverted_swaps`
-    /// (NOT discarded — the revert-tolerant diagnostic buffer).
-    pub fn end_frame_reverted(&mut self) {
-        if let Some(frame_swaps) = self.frame_stack.pop() {
-            self.reverted_swaps.extend(frame_swaps);
-        }
-    }
-}
-
 #[expect(clippy::unwrap_used, clippy::expect_used)]
 #[cfg(test)]
 mod tests {
@@ -418,145 +344,5 @@ mod tests {
                 "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822"
             )
         );
-    }
-
-    // =====================================================================
-    // Frame-revert tracking.
-    //
-    // `log_full` fires per LOG opcode BEFORE the enclosing frame's revert is
-    // resolved, so a swap emitted in a reverting sub-call (common in V4's
-    // unlock/settle/take callback flow + router revert-retry) gets captured
-    // though it's absent from the committed receipt logs. The fix: a frame
-    // stack — `begin_frame` pushes a tentative buffer, `log_full` pushes onto
-    // the top buffer, and `end_frame_*` either merges (commit) or drops
-    // (revert) the top buffer back into its parent.
-
-    fn capture_log(pool: Address) -> Log {
-        // A minimal V2 Swap-shaped log (sender=to=pool, all amounts zero) —
-        // the amounts don't matter for the frame-tracking assertions, only
-        // that each is a distinct decode event on the buffer.
-        v2_swap_log(
-            pool,
-            Address::repeat_byte(0x11),
-            Address::repeat_byte(0x22),
-            U256::ZERO,
-            U256::ZERO,
-            U256::ZERO,
-            U256::ZERO,
-        )
-    }
-
-    #[test]
-    fn reverted_subframe_swap_log_is_dropped_not_captured() {
-        // root frame → root-frame swap log → a reverting sub-call emits a swap
-        // → root commits. Only the root-frame swap survives.
-        let mut insp = SwapEventBuffer::default();
-        insp.begin_frame();
-        insp.capture_swap_log(&capture_log(Address::repeat_byte(0xA1)));
-        insp.begin_frame();
-        insp.capture_swap_log(&capture_log(Address::repeat_byte(0xA2)));
-        insp.end_frame_reverted();
-        insp.end_frame_committed();
-        let captured = std::mem::take(&mut insp.swaps);
-        assert_eq!(captured.len(), 1, "reverted sub-frame swap must be dropped");
-        assert_eq!(
-            captured[0].emitter,
-            Address::repeat_byte(0xA1),
-            "only the root-frame committed swap remains"
-        );
-    }
-
-    #[test]
-    fn committed_subframe_swap_log_is_merged_into_parent() {
-        // root + a succeeding sub-call emitting a swap → both kept.
-        let mut insp = SwapEventBuffer::default();
-        insp.begin_frame();
-        insp.capture_swap_log(&capture_log(Address::repeat_byte(0xB1)));
-        insp.begin_frame();
-        insp.capture_swap_log(&capture_log(Address::repeat_byte(0xB2)));
-        insp.end_frame_committed();
-        insp.capture_swap_log(&capture_log(Address::repeat_byte(0xB3)));
-        insp.end_frame_committed();
-        let captured = std::mem::take(&mut insp.swaps);
-        assert_eq!(captured.len(), 3, "all three committed swaps kept");
-    }
-
-    #[test]
-    fn nested_reverted_subframe_drops_only_inner_logs() {
-        // root log + outer-committed-sub log + inner-reverted-sub log → 2 kept.
-        let mut insp = SwapEventBuffer::default();
-        insp.begin_frame();
-        insp.capture_swap_log(&capture_log(Address::repeat_byte(0xC1)));
-        insp.begin_frame(); // outer sub-call (commits)
-        insp.capture_swap_log(&capture_log(Address::repeat_byte(0xC2)));
-        insp.begin_frame(); // inner sub-call (reverts)
-        insp.capture_swap_log(&capture_log(Address::repeat_byte(0xC3)));
-        insp.end_frame_reverted();
-        insp.end_frame_committed();
-        insp.end_frame_committed();
-        let captured = std::mem::take(&mut insp.swaps);
-        assert_eq!(captured.len(), 2, "inner reverted logs dropped, outer kept");
-    }
-
-    #[test]
-    fn reverted_root_frame_drops_all_logs_from_committed_set() {
-        // The whole tx reverted → no committed swaps, even though logs fired.
-        // BUT the reverted-frame swaps are preserved in `reverted_swaps` (the
-        // revert-tolerant diagnostic buffer) — `take_swaps()` returns committed
-        // only (`[]` here), `take_reverted_swaps()` returns the dropped swaps.
-        let mut insp = SwapEventBuffer::default();
-        insp.begin_frame();
-        insp.capture_swap_log(&capture_log(Address::repeat_byte(0xD1)));
-        insp.end_frame_reverted();
-        assert!(
-            insp.swaps.is_empty(),
-            "a reverted root frame drops all swaps from the committed set"
-        );
-        let reverted = std::mem::take(&mut insp.reverted_swaps);
-        assert_eq!(
-            reverted.len(),
-            1,
-            "the reverted swap is preserved separately"
-        );
-        assert_eq!(reverted[0].emitter, Address::repeat_byte(0xD1));
-    }
-
-    #[test]
-    fn reverted_unlock_inner_swaps_capturable_separately() {
-        // The V4-unlock-reverts-CurrencyNotSettled shape: the unlock's INNER
-        // swaps (V4 + V3) committed at their own frame level + merged into
-        // the unlock's tentative buffer, but the unlock frame reverts → the
-        // merged swaps are dropped from `swaps` BUT preserved in
-        // `reverted_swaps` so a driver can compare actual out_a' to
-        // hop_outputs[0] (the state-divergence-vs-composer-bug test).
-        let mut insp = SwapEventBuffer::default();
-        // root (execute) frame.
-        insp.begin_frame();
-        // unlock frame (will revert at the end — CurrencyNotSettled).
-        insp.begin_frame();
-        // V4 swap (inner) — commits at its own level, merges into unlock.
-        insp.begin_frame();
-        insp.capture_swap_log(&capture_log(Address::repeat_byte(0xA1)));
-        insp.end_frame_committed(); // V4 swap OK
-                                    // V3 swap (inner) — commits, merges into unlock.
-        insp.begin_frame();
-        insp.capture_swap_log(&capture_log(Address::repeat_byte(0xA2)));
-        insp.end_frame_committed(); // V3 swap OK
-                                    // unlock reverts (CurrencyNotSettled) → its merged swaps drop to
-                                    // reverted_swaps, NOT swaps.
-        insp.end_frame_reverted();
-        insp.end_frame_committed(); // root (execute) commits
-        assert!(
-            insp.swaps.is_empty(),
-            "the reverted unlock drops its inner swaps from the committed set"
-        );
-        let reverted = std::mem::take(&mut insp.reverted_swaps);
-        assert_eq!(
-            reverted.len(),
-            2,
-            "both inner swaps (V4 + V3) preserved in reverted_swaps"
-        );
-        assert_eq!(reverted[0].emitter, Address::repeat_byte(0xA1));
-        assert_eq!(reverted[1].emitter, Address::repeat_byte(0xA2));
     }
 }

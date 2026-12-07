@@ -39,7 +39,7 @@
 //! out the dead channel's `Sender`, each enqueue's send then fails, and the
 //! lane's send-failure hook lands every stranded outcome on the existing
 //! drain-death accounting (one counted loss per outcome, the sticky
-//! `PostureCause::LaneDeath` cordon, the loud throttled log). The one abort that
+//! `CordonCause::LaneDeath` cordon, the loud throttled log). The one abort that
 //! remains names a pipe that could never be drained at all — the sidecar spawn
 //! failure — and it stays verbatim (the worker-fleet deadlock ledger,
 //! `docs/architecture/worker-fleet.md` §10 — loud-stop discipline, same log

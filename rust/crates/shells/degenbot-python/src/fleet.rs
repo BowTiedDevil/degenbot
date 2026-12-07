@@ -245,7 +245,7 @@ fn policy_changes(old: &PosturePolicy, new: &PosturePolicy) -> String {
 pub const fn posture_name(posture: FleetPosture) -> &'static str {
     match posture {
         FleetPosture::Nominal => "Nominal",
-        FleetPosture::Cordoned => "Cordoned",
+        FleetPosture::Cordoned(_) => "Cordoned",
     }
 }
 

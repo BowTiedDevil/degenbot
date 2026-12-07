@@ -4,9 +4,9 @@
 //! The engine's solve produces a canonical, channel-independent result map
 //! ([`ArbitrageEngine::latest_results`]). This module is the **optional
 //! delivery sink** that consumes that solve output: it filters by the profit
-//! window, tracks what Python has already seen (`delivered`), and batches the
-//! incremental diff over a `tokio` channel. The pub-sub transport, profit
-//! thresholds, and diff bookkeeping live here — NOT fused into the solver.
+//! window, keeps one [`PublishPhase`] row per path, and batches the incremental
+//! diff over a `tokio` channel. The pub-sub transport, profit thresholds, and
+//! the rows live here — NOT fused into the solver.
 //!
 //! # tokio stays a hard dependency of `degenbot-bot`
 //!
@@ -19,10 +19,12 @@
 //! eventually pulled into its own crate (ADR-018 trigger: a second engine
 //! family), `DeliveryPolicy` and its channels can travel intact.
 use super::admission_floor::AdmissionSeam;
-use super::delivery_lifecycle::DeliveryLifecycle;
+use super::delivery_lifecycle::{BatchSend, DeliveryLifecycle};
 #[cfg(test)]
 use super::session_events::SessionEvent;
 use super::{ArbitrageEngine, BlockMetadata, ResultBatch};
+#[cfg(test)]
+use crate::arb_engine::inline_sim::InlineSimPosture;
 use crate::arb_engine::inline_sim::SimulatedPathResult;
 use crate::arb_engine::SolveStamp;
 use ::degenbot_pools::solve::SolvePathResult;
@@ -34,12 +36,12 @@ use hashbrown::{HashMap, HashSet};
 #[cfg(test)]
 use tokio::sync::mpsc;
 /// The delivery policy: filters the engine's solve output by the profit
-/// window, tracks what Python has already received, and pushes an incremental
+/// window, keeps one [`PublishPhase`] row per path, and pushes an incremental
 /// diff over the result channel.
 ///
-/// It is the **only** owner of the diff bookkeeping (`delivered`/`deregistered`)
-/// and the profit thresholds. It does not solve anything — it consumes the
-/// engine's [`ArbitrageEngine::latest_results`] output via
+/// It is the **only** owner of the per-path publish rows and the profit
+/// thresholds. It does not solve anything — it consumes the engine's
+/// [`ArbitrageEngine::latest_results`] output via
 /// [`DeliveryPolicy::diff_and_send`].
 ///
 /// The *transport* half — channel open/send/close and the end-of-stream
@@ -47,27 +49,29 @@ use tokio::sync::mpsc;
 /// the *policy* half (per-engine: thresholds + diff bookkeeping).
 ///
 /// The fields are `pub(crate)` so the in-crate unit tests (`arb_engine/tests.rs`)
-/// can assert on `delivered` directly; no external crate can reach them, and the
-/// engine exposes only the delegating methods below.
+/// can read the rows; no external crate can reach them, and the engine exposes
+/// only the delegating methods below.
 pub(crate) struct DeliveryPolicy {
-    /// The above-threshold results that have been **actually delivered to
-    /// Python** via the result channel. Used to compute incremental diffs.
+    /// One row per path that carries a delivery fact — the figures the driver
+    /// last received, or a deregistration awaiting (then past) its single
+    /// announcement. A path with no row has published nothing since its last
+    /// solve; see [`PublishPhase`] for why that phase stores nothing. The name
+    /// is the set's meaning ("what the driver has been told about this path"),
+    /// not a container of replicas: the rows are the only authority.
     ///
     /// # Invariant
     ///
-    /// `delivered` is advanced **only** by [`DeliveryPolicy::diff_and_send`],
-    /// and only after building a `ResultBatch` for the current above-threshold
-    /// subset of the engine's `results`. It must stay **empty before the first
-    /// pump-driven send** (e.g. during cold-start / `solve_all_paths`), since
-    /// Python has not yet received anything. Advancing it without a live
-    /// channel would poison `fresh`/`expired` computation for the next real
-    /// send.
-    pub(crate) delivered: HashMap<u64, SolvePathResult>,
-    /// Path IDs that have been de-registered since the last batch.
-    /// Drained into the next batch's `removed` field.
-    pub(crate) deregistered: Vec<u64>,
+    /// A row is written **only** by [`DeliveryPolicy::stage_published`] (which
+    /// builds the batch entry it justifies in the same call) and by
+    /// [`DeliveryPolicy::on_path_deregistered`]. The map must stay **empty
+    /// before the first pump-driven send** (e.g. during cold-start /
+    /// `solve_all_paths`), since Python has not yet received anything.
+    /// Advancing a row without a live channel would poison `fresh`/`expired`
+    /// computation for the next real send.
+    pub(crate) delivered: HashMap<u64, PublishPhase>,
     /// Minimum profit (in wei) for a result to appear in the batch channel.
-    /// Paths below this threshold are excluded from `delivered` and batches.
+    /// Paths below this threshold are excluded from the published set and
+    /// batches.
     ///
     /// This is the STATIC half of the window: the effective floor at a block is
     /// [`super::admission_floor::admission_floor`], the static minimum raised by
@@ -80,11 +84,36 @@ pub(crate) struct DeliveryPolicy {
     /// contract (see the type's docs).
     pub(crate) lifecycle: DeliveryLifecycle,
 }
+/// The publish phase of one path: one row owns the key's whole delivery
+/// lifecycle, and every batch entry is a projection of that row.
+///
+/// The pre-first-send phase is the ABSENCE of a row. Its report is authoritative
+/// in the cycle's result store ([`ArbitrageEngine::latest_results`]), so a
+/// stored copy would be the very replica these rows exist to delete. The two
+/// variants below are the facts that are NOT re-derivable from a solve.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PublishPhase {
+    /// The figures the driver last received. They outlive the solve that
+    /// superseded them, which is what makes a changed figure an `updated` entry
+    /// rather than a `fresh` one.
+    Published { report: SolvePathResult },
+    /// Deregistered. Exactly one publish announces it (`announced` records that
+    /// announcement) and the row stays removed afterwards; a re-registered path
+    /// publishes `fresh`, never `updated`.
+    Removed { announced: bool },
+}
+/// The batch entry one staged report earns.
+enum StageOutcome {
+    /// The driver holds no figures for the path: never published, expired, or
+    /// re-registered.
+    Fresh(SolvePathResult),
+    /// The driver holds different figures for the path.
+    Updated(SolvePathResult),
+}
 impl Default for DeliveryPolicy {
     fn default() -> Self {
         Self {
             delivered: HashMap::new(),
-            deregistered: Vec::new(),
             min_profit: U256::ZERO,
             max_profit: U256::MAX,
             lifecycle: DeliveryLifecycle::default(),
@@ -114,7 +143,7 @@ impl DeliveryPolicy {
     ///
     /// Only paths with `profit > min_profit` and `profit <= max_profit`
     /// appear in batch `fresh` / `updated` entries. Paths outside
-    /// this range are excluded from `delivered` and batches.
+    /// this range are excluded from the published set and batches.
     ///
     /// The max bound is inclusive so that `max_profit = U256::MAX` (the
     /// default) opens the cap fully — profits can exceed `u64::MAX` for
@@ -152,21 +181,37 @@ impl DeliveryPolicy {
             metadata.base_fee_per_gas,
         )
     }
-    /// Record a path de-registration in the delivery bookkeeping: drop it from
-    /// `delivered` and (only when it actually existed) queue it for the next
-    /// batch's `removed` field.
+    /// Record a path de-registration: the row becomes the removed fact the next
+    /// publish announces exactly once. A path that never existed keeps no row —
+    /// it has nothing to withdraw, so nothing is announced for it.
     ///
     /// This is the delivery-policy half of `ArbitrageEngine::deregister_path`.
     pub fn on_path_deregistered(&mut self, path_id: u64, existed: bool) {
         self.delivered.remove(&path_id);
         if existed {
-            self.deregistered.push(path_id);
+            self.delivered
+                .insert(path_id, PublishPhase::Removed { announced: false });
         }
     }
+
+    /// The row for one path, `None` for the never-published phase.
+    #[cfg(test)]
+    pub(crate) fn phase(&self, path_id: u64) -> Option<&PublishPhase> {
+        self.delivered.get(&path_id)
+    }
+
+    /// Whether the driver currently holds figures for this path.
+    #[cfg(test)]
+    pub(crate) fn is_published(&self, path_id: u64) -> bool {
+        matches!(
+            self.delivered.get(&path_id),
+            Some(PublishPhase::Published { .. })
+        )
+    }
     /// Compute the incremental diff between the engine's solve output
-    /// (`results` / `results_block`) and what Python has already received
-    /// (`delivered`), advance `delivered` to the above-threshold subset, and
-    /// — if a result channel is attached — send the batch.
+    /// (`results` / `results_block`) and the per-path rows, advance each row to
+    /// the above-threshold subset, and — if a result channel is attached — send
+    /// the batch.
     ///
     /// The solve output is passed in, not read from the policy; the policy is
     /// a pure consumer of the solve (`ArbitrageEngine::latest_results` is the
@@ -193,7 +238,23 @@ impl DeliveryPolicy {
         metadata: &BlockMetadata,
         inline_payloads: &HashMap<u64, SimulatedPathResult>,
         owner: AdmissionSeam,
-    ) {
+    ) -> BatchSend {
+        let batch = self.publish(results, stamp, anchored, metadata, inline_payloads, owner);
+        self.lifecycle.send_batch(batch)
+    }
+    /// The batch projection of the rows: the one pass over this block's solve
+    /// output that classifies each admitted result against its row, expires the
+    /// published rows the block no longer admits, and announces the removals
+    /// still pending.
+    fn publish(
+        &mut self,
+        results: &HashMap<u64, SolvePathResult>,
+        stamp: SolveStamp,
+        anchored: bool,
+        metadata: &BlockMetadata,
+        inline_payloads: &HashMap<u64, SimulatedPathResult>,
+        owner: AdmissionSeam,
+    ) -> ResultBatch {
         let results_block = stamp.block;
         let solve_anchor = stamp.anchor;
         // A non-zero `results_block` is the invariant that a batch's candidates
@@ -205,9 +266,8 @@ impl DeliveryPolicy {
         // registration-time eager solves (`register_and_solve_path`) and
         // backfill (Backfilled-phase invariant: no solve) leave it 0 until the
         // first live `on_drain` solve. Until anchored, publish an EMPTY batch
-        // (metadata only) and do NOT commit these candidates to `delivered` —
-        // they are re-delivered once the first real solve anchors them at a
-        // valid block.
+        // (metadata only) and do NOT advance any row — they are re-delivered
+        // once the first real solve anchors them at a valid block.
         if !anchored && !results.is_empty() {
             op_warn!(
                 domain = solver,
@@ -216,64 +276,55 @@ impl DeliveryPolicy {
                 results.len(),
             );
         }
-        // The admission decision, taken ONCE per result at this block: the
-        // static window raised by the path's own gas floor. Every filter below
-        // (fresh / updated / expired / the `delivered` advance) reads this one
-        // set, so a floored candidate is counted and named once per batch and
-        // `delivered` advances on exactly the set the batch publishes.
-        let admitted: HashSet<u64> = if anchored {
-            results
+        // The removal facts still awaiting their announcement. Announced even at
+        // an un-anchored block: a deregistration is not a candidate, so the
+        // solve-anchor guard has nothing to defer.
+        let removed = self.announce_removals();
+        let mut fresh: Vec<(u64, SolvePathResult)> = Vec::new();
+        let mut updated: Vec<(u64, SolvePathResult)> = Vec::new();
+        let mut expired: Vec<u64> = Vec::new();
+        if anchored {
+            // The admission decision, taken ONCE per result at this block: the
+            // static window raised by the path's own gas floor. The expiry
+            // detection, the row advance and the fresh/updated classification
+            // all read this one set, so a floored candidate is named once per
+            // batch and a row advances on exactly the set the batch publishes.
+            let admitted: HashSet<u64> = results
                 .iter()
                 .filter(|(&id, r)| self.admit(owner, id, r, metadata))
                 .map(|(&id, _)| id)
-                .collect()
-        } else {
-            HashSet::new()
-        };
-
-        // Fresh: admitted in results, not in delivered
-        let fresh: Vec<(u64, SolvePathResult)> = results
-            .iter()
-            .filter(|(&id, _)| admitted.contains(&id))
-            .filter(|(&id, _)| !self.delivered.contains_key(&id))
-            .map(|(&id, r)| (id, r.clone()))
-            .collect();
-        // Updated: admitted in both, values differ
-        let updated: Vec<(u64, SolvePathResult)> = results
-            .iter()
-            .filter(|(&id, _)| admitted.contains(&id))
-            .filter(|(&id, new)| matches!(self.delivered.get(&id), Some(old) if old != *new))
-            .map(|(&id, r)| (id, r.clone()))
-            .collect();
-        // Expired: in delivered but not admitted in results
-        let expired: Vec<u64> = self
-            .delivered
-            .keys()
-            .filter(|&&id| !admitted.contains(&id))
-            .copied()
-            .collect();
-        // Removed: de-registered since last batch
-        let removed: Vec<u64> = std::mem::take(&mut self.deregistered);
-        // Advance `delivered` to the admitted subset of current `results`
-        // (ADR-003: this is what makes reorg `expired` diffs real — a path that
-        // was profitable but rolled back must leave `delivered`).
-        //   1. retain only paths still admitted in current results (drops
-        //      expired entries — `removed` is handled separately via
-        //      `deregistered`);
-        //   2. insert/overwrite current values so `updated` paths stop
-        //      re-firing every batch once their new value is delivered.
-        if anchored {
-            self.delivered.retain(|&id, _| admitted.contains(&id));
-            for (&id, r) in results {
-                if admitted.contains(&id) {
-                    self.delivered.insert(id, r.clone());
+                .collect();
+            // Expiry: a published path this block does not admit gives up its
+            // figures in the same publish (ADR-003: a reorg rolls `expired`
+            // diffs back). The row returns to the never-published phase, so a
+            // later re-admission publishes `fresh` with the CURRENT figures —
+            // never an `updated` carrying superseded ones.
+            expired = self
+                .delivered
+                .iter()
+                .filter(|(&id, row)| {
+                    matches!(row, PublishPhase::Published { .. }) && !admitted.contains(&id)
+                })
+                .map(|(&id, _)| id)
+                .collect();
+            for id in &expired {
+                self.delivered.remove(id);
+            }
+            for (&id, report) in results {
+                if !admitted.contains(&id) {
+                    continue;
+                }
+                match self.stage_published(id, report) {
+                    Some(StageOutcome::Fresh(report)) => fresh.push((id, report)),
+                    Some(StageOutcome::Updated(report)) => updated.push((id, report)),
+                    None => {}
                 }
             }
         }
         // Always send a batch even if empty — Python needs the block
         // metadata and solve_block to drive its main loop. Quiet no-op when
         // no channel is open (standalone consumer) or after close.
-        // Ship the payload for every delivered entry; stale
+        // Ship the payload for every published entry; stale
         // payload ids (expired/removed, or a path that re-solved without a
         // payload) drop here — presence decides per entry Python-side.
         let payloads: HashMap<u64, SimulatedPathResult> = fresh
@@ -286,7 +337,7 @@ impl DeliveryPolicy {
         // block's work (simulate fan-out, verifier, submit) attaches exactly
         // it, never a neighbouring block's trace family.
         let lineage = lineage_for(results_block, solve_anchor);
-        let batch = ResultBatch {
+        ResultBatch {
             solve_block: results_block,
             solve_anchor,
             timestamp: metadata.timestamp,
@@ -299,20 +350,60 @@ impl DeliveryPolicy {
             removed,
             payloads,
             lineage,
+        }
+    }
+    /// Take the removal facts that have not been announced yet, marking each as
+    /// announced in the same pass: one deregistration reaches the driver in
+    /// exactly one batch, and the row stays removed afterwards.
+    fn announce_removals(&mut self) -> Vec<u64> {
+        let mut announced_ids = Vec::new();
+        for (&path_id, row) in &mut self.delivered {
+            if let PublishPhase::Removed { announced } = row {
+                if !*announced {
+                    *announced = true;
+                    announced_ids.push(path_id);
+                }
+            }
+        }
+        announced_ids
+    }
+    /// One path's publish decision and its row update, taken together: the row
+    /// advances only on the entry the batch carries, and the entry's kind is
+    /// read from the row it replaces.
+    ///
+    /// `None` means the row already agrees with this report, or a pending
+    /// removal fact has not been announced yet — the removal wins, so no figures
+    /// are published for the path until the announcing publish runs.
+    fn stage_published(&mut self, path_id: u64, report: &SolvePathResult) -> Option<StageOutcome> {
+        let outcome = match self.delivered.get(&path_id) {
+            Some(PublishPhase::Removed { announced: false }) => return None,
+            Some(PublishPhase::Published { report: published }) if published == report => {
+                return None;
+            }
+            Some(PublishPhase::Published { .. }) => StageOutcome::Updated(report.clone()),
+            Some(PublishPhase::Removed { announced: true }) | None => {
+                StageOutcome::Fresh(report.clone())
+            }
         };
-        self.lifecycle.send_batch(batch);
+        self.delivered.insert(
+            path_id,
+            PublishPhase::Published {
+                report: report.clone(),
+            },
+        );
+        Some(outcome)
     }
 }
 impl DeliveryPolicy {
     /// `DEGENBOT_STREAMING_DELIVERY` — emit ONE above
     /// -threshold result as an immediate single-entry batch, advancing the
-    /// per-entry diff bookkeeping. Per-entry deltas compose with the regular
-    /// debounce sweep (which still owns `expired`/`removed` and the metadata
-    /// -only end-of-cycle batch): a streaming-delivered entry is already in
-    /// `delivered`, so the sweep's fresh/updated filters skip it.
+    /// path's row. Per-entry deltas compose with the regular debounce sweep
+    /// (which still owns `expired`/`removed` and the metadata-only
+    /// end-of-cycle batch): a streamed entry has already published its row, so
+    /// the sweep stages it as unchanged instead of re-shipping it.
     /// Semantics mirror [`Self::diff_and_send`]: anchor gate + profit window
-    /// and up-to-date discrimination. No-op without a live channel and
-    /// after engine close (the lifecycle batch contract).
+    /// and the same [`Self::stage_published`] discrimination. No-op without a
+    /// live channel and after engine close (the lifecycle batch contract).
     pub fn emit_single_result_batch(
         &mut self,
         stamp: SolveStamp,
@@ -321,20 +412,16 @@ impl DeliveryPolicy {
         result: &SolvePathResult,
         payload: Option<&SimulatedPathResult>,
         owner: AdmissionSeam,
-    ) {
+    ) -> BatchSend {
         let results_block = stamp.block;
         let solve_anchor = stamp.anchor;
-        let anchored = results_block != 0;
-        let admitted = self.admit(owner, path_id, result, metadata);
         let mut fresh: Vec<(u64, SolvePathResult)> = Vec::new();
         let mut updated: Vec<(u64, SolvePathResult)> = Vec::new();
-        if anchored && admitted {
-            if !self.delivered.contains_key(&path_id) {
-                fresh.push((path_id, result.clone()));
-                self.delivered.insert(path_id, result.clone());
-            } else if self.delivered.get(&path_id) != Some(result) {
-                updated.push((path_id, result.clone()));
-                self.delivered.insert(path_id, result.clone());
+        if results_block != 0 && self.admit(owner, path_id, result, metadata) {
+            match self.stage_published(path_id, result) {
+                Some(StageOutcome::Fresh(report)) => fresh.push((path_id, report)),
+                Some(StageOutcome::Updated(report)) => updated.push((path_id, report)),
+                None => {}
             }
         }
         // A streamed entry carries its own payload.
@@ -358,7 +445,7 @@ impl DeliveryPolicy {
             payloads,
             lineage,
         };
-        self.lifecycle.send_batch(batch);
+        self.lifecycle.send_batch(batch)
     }
 }
 /// Set the sender for the result batch channel (machine-direct free-function
@@ -419,10 +506,7 @@ pub(crate) fn compute_diff_and_send(engine: &mut ArbitrageEngine, metadata: &Blo
     // The floor's counting seam for this batch: the walk's inline gate owns the
     // count when it is armed — its suppressions are the ones that prevented the
     // sims, and the window's re-floor of those candidates is the same decision.
-    let owner = AdmissionSeam::of_cycle(
-        engine.cycle.inline_sim_enabled,
-        engine.cycle.inline_sim.is_some(),
-    );
+    let owner = AdmissionSeam::of_cycle(engine.cycle.inline_sim_posture());
     let coordinates = engine.cycle.cursor.coordinates();
     engine.delivery.diff_and_send(
         &results_snapshot,
@@ -456,12 +540,12 @@ fn lineage_for(
 ///
 /// Removes the path from the solve state (its registry entry, the
 /// `pool_to_paths` reverse index, `path_resolved`, `results`,
-/// `pending_new_paths`) and hands the delivery bookkeeping (`delivered` /
-/// `deregistered`) to the [`DeliveryPolicy`]. The path's pools are **not**
-/// removed from the sub-engines — other paths may still reference them.
+/// `pending_new_paths`) and hands the path's publish row to the
+/// [`DeliveryPolicy`]. The path's pools are **not** removed from the
+/// sub-engines — other paths may still reference them.
 ///
-/// The de-registered path ID is recorded and included in the next batch's
-/// `removed` field.
+/// The de-registered path ID is recorded and announced in the next batch's
+/// `removed` field, exactly once.
 ///
 /// Returns `true` if the path existed and this call removed it.
 pub(crate) fn deregister_path(engine: &mut ArbitrageEngine, path_id: u64) -> bool {
@@ -499,7 +583,7 @@ mod tests {
     /// Core claim: the delivery policy is a **pure consumer** of the
     /// solve output — feed it a hand-built results map (no `ArbitrageEngine`
     /// involved) and it computes the true incremental diff against what Python
-    /// has already seen, then advances `delivered`.
+    /// has already seen, then advances the rows.
     #[test]
     fn diff_and_send_consumes_solve_output_independent_of_engine() {
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -510,7 +594,12 @@ mod tests {
         results.insert(2, solve_result(0)); // below threshold (min=0 is strict `>`)
         results.insert(3, solve_result(900));
         // Pretend Python already saw path 3 at an older value.
-        policy.delivered.insert(3, solve_result(700));
+        policy.delivered.insert(
+            3,
+            PublishPhase::Published {
+                report: solve_result(700),
+            },
+        );
         policy.diff_and_send(
             &results,
             SolveStamp {
@@ -525,26 +614,26 @@ mod tests {
         let batch = crate::arb_engine::test_harness::expect_batch(rx.try_recv())
             .expect("diff_and_send with a channel sends");
         assert_eq!(batch.solve_block, 42);
-        // 1 is fresh (never delivered); 3 changed → updated (not fresh).
+        // 1 is fresh (never published); 3 changed → updated (not fresh).
         assert!(batch.fresh.iter().any(|(id, _)| *id == 1));
         assert!(batch.updated.iter().any(|(id, _)| *id == 3));
         assert!(
             !batch.fresh.iter().any(|(id, _)| *id == 2),
             "below-threshold profit must be excluded from fresh"
         );
-        // Delivered advances to the above-threshold subset only.
-        assert!(policy.delivered.contains_key(&1));
-        assert!(policy.delivered.contains_key(&3));
+        // The rows advance to the above-threshold subset only.
+        assert!(policy.is_published(1));
+        assert!(policy.is_published(3));
         assert!(
-            !policy.delivered.contains_key(&2),
-            "below-threshold path must not be delivered"
+            !policy.is_published(2),
+            "below-threshold path must not be published"
         );
     }
     /// Standalone contract: with NO `result_tx` attached, `diff_and_send`
-    /// must not panic and must still advance `delivered` — exactly the
+    /// must not panic and must still advance the row — exactly the
     /// engine-without-channel path a standalone Rust consumer exercises.
     #[test]
-    fn diff_and_send_without_channel_advances_delivered_without_sending() {
+    fn diff_and_send_without_channel_publishes_the_row_without_sending() {
         let mut policy = DeliveryPolicy::default();
         let mut results: HashMap<u64, SolvePathResult> = HashMap::new();
         results.insert(1, solve_result(500));
@@ -559,7 +648,7 @@ mod tests {
             &HashMap::default(),
             AdmissionSeam::DeliveryWindow,
         );
-        assert!(policy.delivered.contains_key(&1));
+        assert!(policy.is_published(1));
     }
     /// Solve-anchor guard (`bot_run.log` 0x841820 code-less panic): a batch
     /// whose candidates are published with `solve_block = results_block = 0`
@@ -567,8 +656,8 @@ mod tests {
     /// → Sim DB invariant panic). Registration-time eager solves populate
     /// `results` before any real solve has advanced `results_block`. So a 0
     /// anchor must (a) publish an EMPTY batch — no fresh/updated candidates —
-    /// and (b) NOT commit those candidates to `delivered`, so the first real
-    /// solve re-delivers them at a valid block.
+    /// and (b) NOT advance those candidates' rows, so the first real solve
+    /// re-delivers them at a valid block.
     #[test]
     fn diff_and_send_with_zero_anchor_defers_candidates_and_does_not_commit() {
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -600,11 +689,11 @@ mod tests {
         );
         assert_eq!(batch.solve_block, 0);
         assert!(
-            !policy.delivered.contains_key(&1),
-            "un-anchored candidates must stay pending, not be marked delivered"
+            !policy.is_published(1),
+            "un-anchored candidates must stay pending, not be published"
         );
         // First real solve advances results_block to 42: the deferred candidate
-        // is now delivered as fresh at a valid anchor.
+        // is now published fresh at a valid anchor.
         policy.diff_and_send(
             &results,
             SolveStamp {
@@ -623,20 +712,71 @@ mod tests {
             "candidate re-delivered once anchored"
         );
         assert_eq!(batch.solve_block, 42);
-        assert!(policy.delivered.contains_key(&1));
+        assert!(policy.is_published(1));
     }
-    /// De-registration bookkeeping: drop from `delivered` and queue `removed`
-    /// only for paths that actually existed.
+    /// One deregistration reaches the driver in exactly one batch, and the row
+    /// it leaves behind is terminal: a second publish announces nothing, and a
+    /// path that never existed is never announced at all.
     #[test]
-    fn on_path_deregistered_removes_from_delivered_and_queues_removed() {
+    fn a_removed_path_is_published_once_and_stays_removed() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
         let mut policy = DeliveryPolicy::default();
-        policy.delivered.insert(1, solve_result(500));
+        let _ = policy.set_result_channel(tx);
+        policy.delivered.insert(
+            1,
+            PublishPhase::Published {
+                report: solve_result(500),
+            },
+        );
         policy.on_path_deregistered(1, true);
-        assert!(!policy.delivered.contains_key(&1));
-        assert_eq!(policy.deregistered, vec![1]);
-        // A path that never existed must NOT be queued for `removed`.
-        policy.on_path_deregistered(99, false);
-        assert_eq!(policy.deregistered, vec![1]);
+        assert_eq!(
+            policy.phase(1),
+            Some(&PublishPhase::Removed { announced: false }),
+            "a deregistration replaces the published figures with the removed fact"
+        );
+        publish_sweep(&mut policy, &HashMap::default(), 42);
+        let batch = crate::arb_engine::test_harness::expect_batch(rx.try_recv())
+            .expect("the announcing batch sends");
+        assert_eq!(batch.removed, vec![1], "the removal is announced once");
+        assert!(
+            !batch.expired.contains(&1),
+            "a removed path is not also an expired one"
+        );
+        assert_eq!(
+            policy.phase(1),
+            Some(&PublishPhase::Removed { announced: true })
+        );
+        publish_sweep(&mut policy, &HashMap::default(), 43);
+        let second = crate::arb_engine::test_harness::expect_batch(rx.try_recv())
+            .expect("the next batch still sends");
+        assert!(
+            second.removed.is_empty(),
+            "a removed path stays removed without a second announcement"
+        );
+        assert_eq!(
+            policy.phase(1),
+            Some(&PublishPhase::Removed { announced: true }),
+            "the terminal row is not dropped by the announcement"
+        );
+    }
+    /// The sweep over a block with no candidates, run through the policy's own
+    /// publish door.
+    fn publish_sweep(
+        policy: &mut DeliveryPolicy,
+        results: &HashMap<u64, SolvePathResult>,
+        block: u64,
+    ) {
+        policy.diff_and_send(
+            results,
+            SolveStamp {
+                block,
+                anchor: None,
+            },
+            block != 0,
+            &BlockMetadata::default(),
+            &HashMap::default(),
+            AdmissionSeam::DeliveryWindow,
+        );
     }
 
     /// A solved result that carries the census the floor prices: two V2 hops
@@ -673,7 +813,7 @@ mod tests {
     /// The delivery window with a batch of above/below-floor results ships
     /// exactly the above-floor set: the gas floor (not a static constant) is
     /// what separates them, a result sitting exactly ON the floor is excluded
-    /// (the min bound stays strict), and `delivered` advances to that same
+    /// (the min bound stays strict), and the rows advance to that same
     /// set so the next batch does not re-publish the floored candidate.
     #[test]
     fn the_window_ships_exactly_the_above_floor_set() {
@@ -741,12 +881,12 @@ mod tests {
         );
         assert!(!batch.expired.iter().any(|id| [1, 2].contains(id)));
 
-        // The floored candidates never entered `delivered`; the admitted ones
-        // did, so a second identical batch is a quiet update, not a re-ship.
-        assert!(policy.delivered.contains_key(&3));
-        assert!(policy.delivered.contains_key(&4));
-        assert!(!policy.delivered.contains_key(&1));
-        assert!(!policy.delivered.contains_key(&2));
+        // The floored candidates never entered the published set; the admitted
+        // ones did, so a second identical batch ships nothing.
+        assert!(policy.is_published(3));
+        assert!(policy.is_published(4));
+        assert!(!policy.is_published(1));
+        assert!(!policy.is_published(2));
 
         policy.diff_and_send(
             &results,
@@ -770,9 +910,9 @@ mod tests {
 
     /// The window stays the SECOND GATE when the walk's inline gate owns the
     /// count: a candidate the inline seam already floored is still excluded from
-    /// the batch (the base fee can move between the solve and the publish, and
-    /// `delivered` must not advance on a candidate the batch will not carry) —
-    /// only the COUNT moves upstream, so the window's echo is not counted twice.
+    /// the batch (the base fee can move between the solve and the publish, and a
+    /// row must not advance on a candidate the batch will not carry) — only the
+    /// COUNT moves upstream, so the window's echo is not counted twice.
     #[test]
     fn an_armed_inline_gate_keeps_the_windows_gate() {
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -790,7 +930,7 @@ mod tests {
             2,
             solve_result_with_gas(u64::try_from(floor + U256::ONE).expect("fixture fits")),
         );
-        let owner = AdmissionSeam::of_cycle(true, true);
+        let owner = AdmissionSeam::of_cycle(InlineSimPosture::Armed);
         assert_eq!(owner, AdmissionSeam::InlineSim);
         policy.diff_and_send(
             &results,
@@ -811,10 +951,10 @@ mod tests {
             "the window still excludes the floored candidate"
         );
         assert!(
-            !policy.delivered.contains_key(&1),
-            "a floored candidate never enters the delivered set"
+            !policy.is_published(1),
+            "a floored candidate never enters the published set"
         );
-        assert!(policy.delivered.contains_key(&2));
+        assert!(policy.is_published(2));
     }
 
     /// The floor is PER BLOCK: the same result that ships at a low base fee is
@@ -864,9 +1004,9 @@ mod tests {
         assert_eq!(
             batch.expired,
             vec![7],
-            "the now-floored candidate expires out of the delivered set"
+            "the now-floored candidate expires out of the published set"
         );
-        assert!(!policy.delivered.contains_key(&7));
+        assert!(!policy.is_published(7));
     }
 
     /// A result whose solve reported no hop projection (a family with no
@@ -931,6 +1071,344 @@ mod tests {
         assert!(
             !policy.admit(AdmissionSeam::DeliveryWindow, 1, &result, &metadata),
             "a candidate between the gas floor and the raised static minimum is excluded"
+        );
+    }
+
+    /// The closed channel is terminal, so a batch's Removed facts are discarded
+    /// with it — but the send NAMES them instead of losing them silently. The
+    /// row is already `Removed { announced: true }` when the send runs, so this
+    /// report is the fact's last observation: a later publish does not repeat it.
+    #[test]
+    fn a_removed_fact_landing_on_a_closed_channel_is_reported_not_lost() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut policy = DeliveryPolicy::default();
+        let _ = policy.set_result_channel(tx);
+        policy.delivered.insert(
+            1,
+            PublishPhase::Published {
+                report: solve_result(500),
+            },
+        );
+        policy.on_path_deregistered(1, true);
+        let _ = policy.lifecycle.close();
+
+        let sent = policy.diff_and_send(
+            &HashMap::default(),
+            SolveStamp {
+                block: 42,
+                anchor: None,
+            },
+            true,
+            &BlockMetadata::default(),
+            &HashMap::default(),
+            AdmissionSeam::DeliveryWindow,
+        );
+        assert_eq!(
+            sent,
+            BatchSend::Closed(crate::arb_engine::delivery_lifecycle::DiscardedBatch {
+                removed: vec![1],
+            }),
+            "the discarded batch names the removed fact it carried"
+        );
+        assert!(rx.try_recv().is_err(), "a closed channel carries nothing");
+        assert_eq!(
+            policy.phase(1),
+            Some(&PublishPhase::Removed { announced: true }),
+            "the row is already announced, so the report above is the fact's last chance"
+        );
+
+        // The removal was consumed by that publish: the next one carries no
+        // removed fact, so its discard report is empty rather than a repeat.
+        let next = policy.diff_and_send(
+            &HashMap::default(),
+            SolveStamp {
+                block: 43,
+                anchor: None,
+            },
+            true,
+            &BlockMetadata::default(),
+            &HashMap::default(),
+            AdmissionSeam::DeliveryWindow,
+        );
+        assert_eq!(
+            next.discarded()
+                .map(|discarded| discarded.removed.as_slice()),
+            Some(&[][..]),
+            "a later publish does not repeat the lost fact"
+        );
+    }
+    /// Expiry is a retraction, not a deferred re-send: a published path the
+    /// block stops admitting gives up its figures in that same batch, and a
+    /// later re-admission ships `fresh` with the CURRENT report — never an
+    /// `updated` measured against the superseded one.
+    #[test]
+    fn a_published_path_that_stops_being_admitted_expires_without_a_stale_fresh() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut policy = DeliveryPolicy::default();
+        let _ = policy.set_result_channel(tx);
+        let low = 5_000_000_000u64;
+        let high = 20_000_000_000u64;
+        let low_metadata = metadata_at_base_fee(low);
+        let first_profit = u64::try_from(floor_wei(0, low) + U256::ONE).expect("fixture fits u64");
+
+        let mut first: HashMap<u64, SolvePathResult> = HashMap::new();
+        first.insert(1, solve_result_with_gas(first_profit));
+        policy.diff_and_send(
+            &first,
+            SolveStamp {
+                block: 42,
+                anchor: None,
+            },
+            true,
+            &low_metadata,
+            &HashMap::default(),
+            AdmissionSeam::DeliveryWindow,
+        );
+        let batch = crate::arb_engine::test_harness::expect_batch(rx.try_recv())
+            .expect("the cheap-gas block admits the candidate");
+        assert_eq!(
+            batch.fresh.iter().map(|(id, _)| *id).collect::<Vec<u64>>(),
+            vec![1]
+        );
+        assert_eq!(
+            policy.phase(1),
+            Some(&PublishPhase::Published {
+                report: solve_result_with_gas(first_profit),
+            })
+        );
+
+        policy.diff_and_send(
+            &first,
+            SolveStamp {
+                block: 43,
+                anchor: None,
+            },
+            true,
+            &metadata_at_base_fee(high),
+            &HashMap::default(),
+            AdmissionSeam::DeliveryWindow,
+        );
+        let batch = crate::arb_engine::test_harness::expect_batch(rx.try_recv())
+            .expect("the expensive-gas block still sends");
+        assert_eq!(
+            batch.expired,
+            vec![1],
+            "the now-floored candidate expires out of the published set"
+        );
+        assert!(
+            policy.phase(1).is_none(),
+            "an expired path holds no figures and keeps no row"
+        );
+
+        let second_profit =
+            u64::try_from(floor_wei(0, low) * U256::from(4u64)).expect("fixture fits u64");
+        let mut second: HashMap<u64, SolvePathResult> = HashMap::new();
+        second.insert(1, solve_result_with_gas(second_profit));
+        policy.diff_and_send(
+            &second,
+            SolveStamp {
+                block: 44,
+                anchor: None,
+            },
+            true,
+            &low_metadata,
+            &HashMap::default(),
+            AdmissionSeam::DeliveryWindow,
+        );
+        let batch = crate::arb_engine::test_harness::expect_batch(rx.try_recv())
+            .expect("the re-admitted candidate ships");
+        assert_eq!(
+            batch.fresh,
+            vec![(1, solve_result_with_gas(second_profit))],
+            "the re-admitted path ships fresh with the current figures"
+        );
+        assert!(
+            batch.updated.is_empty(),
+            "no entry is measured against the superseded figures"
+        );
+    }
+
+    /// One row, two writers: the streaming entry and the debounced sweep agree
+    /// on the same key — the sweep that follows a streamed entry finds the row
+    /// already published and ships nothing, and both leave identical rows.
+    #[test]
+    fn streaming_and_debounced_publish_agree_on_one_row() {
+        let base_fee = 12_000_000_000u64;
+        let metadata = metadata_at_base_fee(base_fee);
+        let profit =
+            u64::try_from(floor_wei(0, base_fee) * U256::from(4u64)).expect("fixture fits u64");
+        let report = solve_result_with_gas(profit);
+        let mut results: HashMap<u64, SolvePathResult> = HashMap::new();
+        results.insert(1, report.clone());
+
+        let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
+        let mut streamed = DeliveryPolicy::default();
+        let _ = streamed.set_result_channel(stream_tx);
+        streamed.emit_single_result_batch(
+            SolveStamp {
+                block: 42,
+                anchor: None,
+            },
+            &metadata,
+            1,
+            &report,
+            None,
+            AdmissionSeam::DeliveryWindow,
+        );
+        let batch = crate::arb_engine::test_harness::expect_batch(stream_rx.try_recv())
+            .expect("the streamed entry sends");
+        assert_eq!(
+            batch.fresh.iter().map(|(id, _)| *id).collect::<Vec<u64>>(),
+            vec![1],
+            "the streamed entry is the path's first publish"
+        );
+        streamed.diff_and_send(
+            &results,
+            SolveStamp {
+                block: 42,
+                anchor: None,
+            },
+            true,
+            &metadata,
+            &HashMap::default(),
+            AdmissionSeam::DeliveryWindow,
+        );
+        let batch = crate::arb_engine::test_harness::expect_batch(stream_rx.try_recv())
+            .expect("the debounced sweep still sends its metadata batch");
+        assert!(
+            batch.fresh.is_empty() && batch.updated.is_empty(),
+            "the sweep does not re-ship the streamed figures"
+        );
+
+        let (sweep_tx, mut sweep_rx) = mpsc::unbounded_channel();
+        let mut swept = DeliveryPolicy::default();
+        let _ = swept.set_result_channel(sweep_tx);
+        swept.diff_and_send(
+            &results,
+            SolveStamp {
+                block: 42,
+                anchor: None,
+            },
+            true,
+            &metadata,
+            &HashMap::default(),
+            AdmissionSeam::DeliveryWindow,
+        );
+        let batch = crate::arb_engine::test_harness::expect_batch(sweep_rx.try_recv())
+            .expect("the sweep-only policy sends");
+        assert_eq!(
+            batch.fresh.iter().map(|(id, _)| *id).collect::<Vec<u64>>(),
+            vec![1]
+        );
+
+        assert_eq!(
+            streamed.phase(1),
+            swept.phase(1),
+            "both writers leave the same row behind"
+        );
+        assert_eq!(
+            streamed.phase(1),
+            Some(&PublishPhase::Published { report }),
+            "the row is the figures the driver last received"
+        );
+    }
+
+    /// A re-registration opens a NEW lifecycle on the same key: the row the
+    /// deregistration left behind publishes `fresh` rather than `updated` against
+    /// the withdrawn figures, and a re-registered path this block does not admit
+    /// publishes nothing at all.
+    #[test]
+    fn re_registration_starts_held_not_published() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut policy = DeliveryPolicy::default();
+        let _ = policy.set_result_channel(tx);
+        let base_fee = 12_000_000_000u64;
+        let metadata = metadata_at_base_fee(base_fee);
+        let profit =
+            u64::try_from(floor_wei(0, base_fee) * U256::from(4u64)).expect("fixture fits u64");
+        let mut results: HashMap<u64, SolvePathResult> = HashMap::new();
+        results.insert(1, solve_result_with_gas(profit));
+
+        policy.diff_and_send(
+            &results,
+            SolveStamp {
+                block: 42,
+                anchor: None,
+            },
+            true,
+            &metadata,
+            &HashMap::default(),
+            AdmissionSeam::DeliveryWindow,
+        );
+        let batch = crate::arb_engine::test_harness::expect_batch(rx.try_recv())
+            .expect("the first publish sends");
+        assert_eq!(
+            batch.fresh.iter().map(|(id, _)| *id).collect::<Vec<u64>>(),
+            vec![1]
+        );
+
+        policy.on_path_deregistered(1, true);
+        policy.diff_and_send(
+            &HashMap::default(),
+            SolveStamp {
+                block: 43,
+                anchor: None,
+            },
+            true,
+            &metadata,
+            &HashMap::default(),
+            AdmissionSeam::DeliveryWindow,
+        );
+        let batch = crate::arb_engine::test_harness::expect_batch(rx.try_recv())
+            .expect("the announcing publish sends");
+        assert_eq!(batch.removed, vec![1]);
+
+        let mut floored: HashMap<u64, SolvePathResult> = HashMap::new();
+        floored.insert(1, solve_result_with_gas(1));
+        policy.diff_and_send(
+            &floored,
+            SolveStamp {
+                block: 44,
+                anchor: None,
+            },
+            true,
+            &metadata,
+            &HashMap::default(),
+            AdmissionSeam::DeliveryWindow,
+        );
+        let batch = crate::arb_engine::test_harness::expect_batch(rx.try_recv())
+            .expect("the floored re-registration still sends");
+        assert!(
+            batch.fresh.is_empty(),
+            "a re-registered path under the floor publishes nothing"
+        );
+        assert_eq!(
+            policy.phase(1),
+            Some(&PublishPhase::Removed { announced: true }),
+            "the re-registered path holds no published figures"
+        );
+
+        policy.diff_and_send(
+            &results,
+            SolveStamp {
+                block: 45,
+                anchor: None,
+            },
+            true,
+            &metadata,
+            &HashMap::default(),
+            AdmissionSeam::DeliveryWindow,
+        );
+        let batch = crate::arb_engine::test_harness::expect_batch(rx.try_recv())
+            .expect("the re-admitted re-registration ships");
+        assert_eq!(
+            batch.fresh.iter().map(|(id, _)| *id).collect::<Vec<u64>>(),
+            vec![1],
+            "a re-registered path publishes fresh"
+        );
+        assert!(
+            batch.updated.is_empty(),
+            "a re-registered path is never measured against its withdrawn figures"
         );
     }
 }

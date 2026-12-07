@@ -36,12 +36,13 @@ use degenbot_db::fixture::FixtureDb;
 use degenbot_eventhub::PendingTx;
 use degenbot_executor::composers::ICommandExecutor::executeCall;
 use degenbot_rpc::provider::AlloyProvider;
-use degenbot_strategy::backrun::{BackrunConfig, Decision, MevblockerBackrun, ObserveReason};
+use degenbot_strategy::backrun::{BackrunConfig, MevblockerBackrun, ObserveReason};
 use degenbot_strategy::backrun_strategy::BackrunStrategy;
 use degenbot_strategy::execution_context::ExecutionContext;
 use degenbot_strategy::frame_pipeline::{
-    build_block_handle, process_frame, MarketContext, PipelineConfig,
+    build_block_handle, process_frame, MarketContext, PipelineConfig, PricedHead,
 };
+use degenbot_strategy::pending_tx::FrameProduct;
 use degenbot_substrate::SimAnchorState;
 
 /// Test stand-in for the Db→head backfill transport. The fixtures stamp no
@@ -321,27 +322,28 @@ async fn frame_pipeline_replay_staging_bids_with_composed_calldata() {
         &mut handle,
         &ev,
         head,
+        PricedHead {
+            number: head,
+            base_fee_next: 30_000_000_000,
+        },
         U256::ZERO,
     )
     .await;
 
-    println!("decision: {:?}", artifacts.decision);
-    println!("requested_bid: {}", artifacts.requested_bid);
+    println!("product: {:?}", artifacts.product);
     println!("stages: {}", artifacts.stages.to_json());
 
-    // ── the Bid branch (acceptance: frame in → gate → Decision::Bid) ──
-    let bid_wei = match &artifacts.decision {
-        Decision::Bid { bid_wei } => *bid_wei,
-        other => panic!("expected a replay-staged Bid, got {other:?}"),
+    // ── the Bidding arm (acceptance: frame in → gate → FrameProduct::Bidding) ──
+    let (bid_wei, requested_bid, cd) = match &artifacts.product {
+        FrameProduct::Bidding {
+            bid_wei,
+            requested_bid,
+            calldata,
+            ..
+        } => (*bid_wei, *requested_bid, calldata.clone()),
+        other => panic!("expected a replay-staged bid, got {other:?}"),
     };
-    let cd = artifacts
-        .submit_calldata
-        .clone()
-        .expect("a Bid carries the composed calldata");
-    assert!(
-        artifacts.requested_bid >= U256::from(1),
-        "bids are positive"
-    );
+    assert!(requested_bid >= U256::from(1), "bids are positive");
 
     // The decoded exact-solve profit is the ONLY bid input: the formula
     // b = floor(profit × bribe_bips / 10000) — floor via truncation, the
@@ -394,19 +396,24 @@ async fn frame_pipeline_reverted_target_observes_truthfully() {
         &mut handle,
         &ev,
         head,
+        PricedHead {
+            number: head,
+            base_fee_next: 30_000_000_000,
+        },
         U256::ZERO,
     )
     .await;
 
-    assert_eq!(
-        artifacts.decision,
-        Decision::Observe {
-            reason: ObserveReason::Reverted
-        },
-        "a reverted target observes with the truthful reason"
+    assert!(
+        matches!(
+            artifacts.product,
+            FrameProduct::Observed {
+                reason: ObserveReason::Reverted
+            }
+        ),
+        "a reverted target observes with the truthful reason: {:?}",
+        artifacts.product
     );
-    assert!(artifacts.submit_calldata.is_none());
-    assert!(artifacts.requested_bid.is_zero());
     assert!(
         artifacts.stages.replay_us > 0 || artifacts.stages.extract_us > 0,
         "the frame traversed the pipeline stages"

@@ -8,8 +8,9 @@
 //! the panic). [`PoolTable`] owns the tables instead, and the operations that
 //! change identity are its own: [`PoolTable::allocate`] is the one monotonic
 //! allocation and key binding, [`PoolTable::register`] the one duplicate
-//! refusal, [`PoolTable::quarantine`] / [`PoolTable::release`] the one
-//! transition that dirties a pool's state nonce.
+//! refusal, [`PoolTable::retire`] the one removal (entry, key binding, and
+//! quarantine membership together), and [`PoolTable::quarantine`] /
+//! [`PoolTable::release`] the one transition that dirties a pool's state nonce.
 //!
 //! What stays a read is a read: a family dispatch borrows one entry by id
 //! (`get` / `get_mut`) or resolves one key (`pool_id_by_address`,
@@ -221,10 +222,14 @@ impl PoolTable {
         pool_id
     }
 
-    /// Remove the pool registered under `key` — its entry and its key binding.
-    /// Returns the retired pool id, or `None` when the key names no
-    /// registration. The id is retired, not recycled.
-    pub(crate) fn unregister(&mut self, key: &PoolLookup) -> Option<u64> {
+    /// Retire the pool registered under `key` — its entry, its key binding, and
+    /// its quarantine membership. Returns the retired pool id, or `None` when
+    /// the key names no registration. The id is retired, not recycled.
+    ///
+    /// Every container this table keys by pool id leaves together: the entry
+    /// table, both key indexes, and the ADR-040 set, whose membership then stays
+    /// a subset of live ids (`quarantined_pools ⊆ pools.keys()`).
+    pub(crate) fn retire(&mut self, key: &PoolLookup) -> Option<u64> {
         let pool_id = match key {
             PoolLookup::Address(address) => self.pool_addresses.remove(address)?,
             PoolLookup::V4 {
@@ -232,7 +237,9 @@ impl PoolTable {
                 pool_id,
             } => self.v4_pool_ids.remove(&(*pool_manager, *pool_id))?,
         };
-        self.pools.remove(&pool_id);
+        let removed = self.pools.remove(&pool_id);
+        debug_assert!(removed.is_some(), "a key binding always names a live entry");
+        self.quarantined_pools.remove(&pool_id);
         Some(pool_id)
     }
 
@@ -257,22 +264,28 @@ impl PoolTable {
     /// `state_nonce`. That is why the two directions share this body: a release
     /// that skipped the bump would leave a stale `Invalid(Quarantined)` entry
     /// readable.
+    ///
+    /// The live entry is the membership source for BOTH directions, so an id the
+    /// table does not hold has nothing to quarantine and nothing to release, and
+    /// the nonce bump happens only for an entry that is provably live.
     fn set_quarantined(&mut self, pool_id: u64, quarantined: bool) -> bool {
-        if quarantined && !self.pools.contains_key(&pool_id) {
+        let Self {
+            pools,
+            quarantined_pools,
+            ..
+        } = self;
+        let Some(entry) = pools.get_mut(&pool_id) else {
             return false;
-        }
-        let changed = if quarantined {
-            self.quarantined_pools.insert(pool_id)
-        } else {
-            self.quarantined_pools.remove(&pool_id)
         };
-        if !changed {
-            return false;
-        }
-        if let Some(entry) = self.pools.get_mut(&pool_id) {
+        let changed = if quarantined {
+            quarantined_pools.insert(pool_id)
+        } else {
+            quarantined_pools.remove(&pool_id)
+        };
+        if changed {
             entry.bump_state_nonce();
         }
-        true
+        changed
     }
 
     /// ADR-040: is the pool currently quarantined (excluded from solve)?

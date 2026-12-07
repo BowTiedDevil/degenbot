@@ -11,12 +11,13 @@ use std::sync::{atomic::AtomicU64, Arc};
 
 use alloy::primitives::{address, Address, U256};
 
-use degenbot_strategy::backrun::{Decision, MevblockerBackrun, ObserveReason};
+use degenbot_strategy::backrun::{MevblockerBackrun, ObserveReason};
 use degenbot_strategy::backrun_engine::{BackrunHopRef, LaneCandidate, LaneFamily};
 use degenbot_strategy::backrun_strategy::{BackrunEvaluated, BackrunStrategy};
 use degenbot_strategy::execution_context::{ExecutionContext, ETHEREUM_WETH as WETH};
 use degenbot_strategy::frame_pipeline::{PipelineConfig, StageTrace};
-use degenbot_strategy::pending_tx::{Decided, GateInput, PendingTxReaction};
+use degenbot_strategy::pending_tx::FrameProduct;
+use degenbot_strategy::pending_tx::{GateInput, PendingTxReaction};
 
 const TOK: Address = address!("0000000000000000000000000000000000000aa1");
 const EXECUTOR: Address = address!("00000000000000000000000000000000000000e1");
@@ -99,7 +100,7 @@ impl Harness {
     /// The full production path into the gate: compose the ceiling artifact,
     /// then hand the gate the composed intent, the simulation verdict, and
     /// the spent budget.
-    fn decide(&mut self, evaluated: &BackrunEvaluated, sim_ok: bool, spent: U256) -> Decided {
+    fn decide(&mut self, evaluated: &BackrunEvaluated, sim_ok: bool, spent: U256) -> FrameProduct {
         let mut stage_trace = StageTrace::default();
         let mut cx = degenbot_strategy::pending_tx::FrameContext {
             pl: &self.pipeline,
@@ -130,13 +131,11 @@ fn failed_sim_on_a_composed_candidate_observes_sim_gate_failed() {
     let evaluated = evaluated_with_profit(1_000_000_000);
     let decided = h.decide(&evaluated, false, U256::ZERO);
     assert_eq!(
-        decided.decision,
-        Decision::Observe {
+        decided,
+        FrameProduct::Observed {
             reason: ObserveReason::SimGateFailed
         }
     );
-    assert_eq!(decided.requested_bid, U256::ZERO);
-    assert!(decided.submit_calldata.is_none());
 }
 
 #[test]
@@ -146,8 +145,8 @@ fn observe_only_when_bid_mode_is_off() {
     let evaluated = evaluated_with_profit(1_000_000_000);
     let decided = h.decide(&evaluated, true, U256::ZERO);
     assert_eq!(
-        decided.decision,
-        Decision::Observe {
+        decided,
+        FrameProduct::Observed {
             reason: ObserveReason::ObserveOnly
         }
     );
@@ -161,8 +160,8 @@ fn observe_only_when_budget_is_zero() {
     let evaluated = evaluated_with_profit(1_000_000_000);
     let decided = h.decide(&evaluated, true, U256::ZERO);
     assert_eq!(
-        decided.decision,
-        Decision::Observe {
+        decided,
+        FrameProduct::Observed {
             reason: ObserveReason::ObserveOnly
         }
     );
@@ -176,8 +175,8 @@ fn exhausted_budget_observes_budget_exhausted() {
     // breaches the 1 ETH budget.
     let decided = h.decide(&evaluated, true, U256::from(600_000_000u64));
     assert_eq!(
-        decided.decision,
-        Decision::Observe {
+        decided,
+        FrameProduct::Observed {
             reason: ObserveReason::BudgetExhausted
         }
     );
@@ -189,14 +188,13 @@ fn all_gates_pass_bid_is_capped_at_max_bundle() {
     h.knobs.max_bundle_wei = U256::from(500_000_000u64);
     let evaluated = evaluated_with_profit(1_000_000_000);
     let decided = h.decide(&evaluated, true, U256::ZERO);
-    assert_eq!(
-        decided.decision,
-        Decision::Bid {
-            bid_wei: U256::from(500_000_000u64)
-        }
+    assert!(
+        matches!(
+            decided,
+            FrameProduct::Bidding { bid_wei, .. } if bid_wei == U256::from(500_000_000u64)
+        ),
+        "the bid is capped at the bundle ceiling: {decided:?}"
     );
-    assert!(decided.submit_calldata.is_some());
-    assert!(decided.economics.is_some());
 }
 
 /// The kill switch outranks every economics arm: a present stop file drops
@@ -210,8 +208,8 @@ fn kill_switch_drops_the_frame_before_any_bid() {
     let evaluated = evaluated_with_profit(1_000_000_000);
     let decided = h.decide(&evaluated, true, U256::ZERO);
     assert_eq!(
-        decided.decision,
-        Decision::Drop {
+        decided,
+        FrameProduct::Dropped {
             reason: ObserveReason::KillSwitch
         }
     );
@@ -226,8 +224,8 @@ fn unprofitable_net_observes_net_after_gas() {
     let evaluated = evaluated_with_profit(1_000_000_000);
     let decided = h.decide(&evaluated, true, U256::ZERO);
     assert_eq!(
-        decided.decision,
-        Decision::Observe {
+        decided,
+        FrameProduct::Observed {
             reason: ObserveReason::NetAfterGasUnprofitable
         }
     );
@@ -241,8 +239,8 @@ fn fixture_mode_observes_sim_skipped() {
     let evaluated = evaluated_with_profit(1_000_000_000);
     let decided = h.decide(&evaluated, false, U256::ZERO);
     assert_eq!(
-        decided.decision,
-        Decision::Observe {
+        decided,
+        FrameProduct::Observed {
             reason: ObserveReason::SimSkippedFixtureMode
         }
     );
@@ -258,8 +256,8 @@ fn no_solved_candidate_observes_no_candidate() {
     };
     let decided = h.decide(&evaluated, false, U256::ZERO);
     assert_eq!(
-        decided.decision,
-        Decision::Observe {
+        decided,
+        FrameProduct::Observed {
             reason: ObserveReason::NoCandidate
         }
     );

@@ -357,12 +357,25 @@ fn content_matches(
 
 /// One tracked frame's state. `Tracked` is the default; `Tentative` carries
 /// the consumption evidence until finality or revival.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameState {
-    /// Parked, live, or dormant -- no clock touches this state.
-    Tracked,
+    /// Parked, live, or dormant -- no clock touches this state, and the row owns
+    /// the rescue evidence recorded for it, so the guard dies with the row.
+    Tracked {
+        /// Why a rescue of this frame is known-futile, recorded by the caller
+        /// only AFTER an outcome proved it.
+        guard: Option<RescueGuard>,
+    },
     /// The nonce was consumed in a non-finalized block.
     Tentative(NonceConsumed),
+}
+
+impl FrameState {
+    /// Whether the frame is still parked for a rescue.
+    #[must_use]
+    pub fn is_tracked(&self) -> bool {
+        matches!(self, Self::Tracked { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -372,6 +385,56 @@ struct Entry {
     /// Last head nonce a degraded hold surfaced for, so the quiet hold is
     /// reported once per head advance instead of once per poll.
     last_hold_head: Option<u64>,
+}
+
+impl Entry {
+    /// The rescue evidence this row carries.
+    fn guard(&self) -> Option<&RescueGuard> {
+        match &self.state {
+            FrameState::Tracked { guard } => guard.as_ref(),
+            FrameState::Tentative(_) => None,
+        }
+    }
+
+    /// Attach rescue evidence to a tracked row; a tentative row holds none.
+    fn set_guard(&mut self, evidence: RescueGuard) {
+        if let FrameState::Tracked { guard } = &mut self.state {
+            *guard = Some(evidence);
+        }
+    }
+
+    /// The captured boundary of this row's frame -- the boundary its re-park
+    /// guard is keyed on.
+    fn expected_boundary(&self) -> u64 {
+        self.frame.expected_at_capture()
+    }
+
+    /// Whether this row's own evidence makes a rescue of this exact predecessor
+    /// list, against this row's boundary, known-futile.
+    fn rescue_is_guarded(&self, predecessors: &[u64], content: Option<&[(u64, B256)]>) -> bool {
+        let Some(evidence) = self.guard() else {
+            return false;
+        };
+        let boundary = self.expected_boundary();
+        match evidence {
+            RescueGuard::Reparked {
+                predecessors: guarded,
+                content: guarded_content,
+                boundary: guarded_boundary,
+            } => {
+                guarded.as_slice() == predecessors
+                    && *guarded_boundary == boundary
+                    && content_matches(guarded_content, predecessors, content)
+            }
+            RescueGuard::Unhydratable {
+                predecessors: guarded,
+                content: guarded_content,
+            } => {
+                guarded.as_slice() == predecessors
+                    && content_matches(guarded_content, predecessors, content)
+            }
+        }
+    }
 }
 
 /// What one poll-cycle says about one tracked frame.
@@ -409,7 +472,7 @@ pub enum QuarantineDecision {
 /// empty mined-frontier rescue is a different evidence class and is never
 /// covered by an `Unhydratable` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum RescueGuard {
+pub enum RescueGuard {
     /// A `GapPending` re-park: suppress a repeat only while the exact
     /// predecessor list, content identity, AND captured boundary are all
     /// unchanged.
@@ -436,14 +499,6 @@ enum RescueGuard {
 #[derive(Debug, Default)]
 pub struct Quarantine {
     pending: BTreeMap<Address, Vec<Entry>>,
-    /// Why a rescue for a frame hash is known-futile, recorded by the caller
-    /// AFTER the outcome proved it -- never from the rescue decision itself.
-    /// The key is the exact predecessor list a rescue would hydrate, so an
-    /// unrelated pool transaction that only moves the count lane cannot
-    /// re-arm a futile rescue. A transient hydration failure records nothing
-    /// (an RPC error is retried on the next tick); a fire clears its own
-    /// entry; and every terminal exit drops it.
-    repark_guard: BTreeMap<B256, RescueGuard>,
 }
 
 impl Quarantine {
@@ -453,12 +508,12 @@ impl Quarantine {
         Self::default()
     }
 
-    /// Park a frame as [`FrameState::Tracked`]. Returns the total frame count
-    /// (tracked + tentative) after insert.
+    /// Park a frame as [`FrameState::Tracked`] with no rescue evidence yet.
+    /// Returns the total frame count (tracked + tentative) after insert.
     pub fn push(&mut self, frame: ParkedFrame) -> usize {
         self.pending.entry(frame.from()).or_default().push(Entry {
             frame,
-            state: FrameState::Tracked,
+            state: FrameState::Tracked { guard: None },
             last_hold_head: None,
         });
         self.len()
@@ -492,7 +547,7 @@ impl Quarantine {
         let mut nonces: Vec<u64> = Vec::new();
         if let Some(frames) = self.pending.get(&sender) {
             for entry in frames {
-                if !matches!(entry.state, FrameState::Tracked) || entry.frame.is_degraded() {
+                if !entry.state.is_tracked() || entry.frame.is_degraded() {
                     continue;
                 }
                 let identity = entry.frame.identity();
@@ -515,7 +570,18 @@ impl Quarantine {
             .values()
             .flatten()
             .find(|entry| entry.frame.hash() == hash)
-            .map(|entry| entry.state)
+            .map(|entry| entry.state.clone())
+    }
+
+    /// Whether the frame with `hash` is parked and still waiting for a rescue
+    /// (its phase, without the row's guard payload).
+    #[must_use]
+    pub fn is_tracked(&self, hash: B256) -> bool {
+        self.pending
+            .values()
+            .flatten()
+            .find(|entry| entry.frame.hash() == hash)
+            .is_some_and(|entry| entry.state.is_tracked())
     }
 
     /// Number of tentative frames (the finality/reorg working set).
@@ -547,9 +613,10 @@ impl Quarantine {
     /// `StillWaiting` keep it parked -- the caller classifies a consumed
     /// nonce via [`Self::enter_tentative`]. A Rescue whose exact predecessor
     /// list (and, for a re-park, boundary) was already proved futile is
-    /// suppressed to `StillWaiting` (see `repark_guard`). A degraded frame has
-    /// no wire to replay, so its decision is `WireLost` (once per head advance,
-    /// pegged to the missing-wire reason) and never a rescue.
+    /// suppressed to `StillWaiting` by the row's own [`RescueGuard`]. A
+    /// degraded frame has no wire to replay, so its decision is `WireLost`
+    /// (once per head advance, pegged to the missing-wire reason) and never a
+    /// rescue.
     pub fn poll(
         &mut self,
         sender: Address,
@@ -622,12 +689,7 @@ impl Quarantine {
                 .filter(|n| *n >= head_nonce)
                 .collect();
             if unknown.is_empty() {
-                if self.rescue_is_guarded(
-                    identity.hash,
-                    &preds,
-                    identity.expected_at_capture,
-                    content,
-                ) {
+                if entry.rescue_is_guarded(&preds, content) {
                     // The caller already proved an identical rescue futile
                     // (a same-boundary re-park, or a structural decode
                     // failure). Hold the frame until the predecessor list or
@@ -642,8 +704,7 @@ impl Quarantine {
                     // into the funnel. At the frontier the head sits exactly on
                     // the claim and `preds` is empty: the whole gap is already
                     // mined and replaying against the current head needs no
-                    // prefix.
-                    self.repark_guard.remove(&entry.frame.hash());
+                    // prefix. The row is not kept, so its guard leaves with it.
                     out.push((
                         entry.frame.clone(),
                         QuarantineDecision::Rescue {
@@ -665,35 +726,6 @@ impl Quarantine {
         out
     }
 
-    /// Whether an identical rescue for `hash` was already proved futile.
-    fn rescue_is_guarded(
-        &self,
-        hash: B256,
-        predecessors: &[u64],
-        boundary: u64,
-        content: Option<&[(u64, B256)]>,
-    ) -> bool {
-        match self.repark_guard.get(&hash) {
-            Some(RescueGuard::Reparked {
-                predecessors: guarded,
-                content: guarded_content,
-                boundary: guarded_boundary,
-            }) => {
-                guarded.as_slice() == predecessors
-                    && *guarded_boundary == boundary
-                    && content_matches(guarded_content, predecessors, content)
-            }
-            Some(RescueGuard::Unhydratable {
-                predecessors: guarded,
-                content: guarded_content,
-            }) => {
-                guarded.as_slice() == predecessors
-                    && content_matches(guarded_content, predecessors, content)
-            }
-            None => false,
-        }
-    }
-
     /// Record that a `GapPending` re-park proved a rescue of this exact
     /// predecessor list against this boundary futile. The caller records this
     /// only after observing the re-park, never on the rescue decision itself.
@@ -707,9 +739,9 @@ impl Quarantine {
         content: &[B256],
         boundary: u64,
     ) {
-        self.repark_guard.insert(
+        self.record_guard(
             frame_hash,
-            RescueGuard::Reparked {
+            &RescueGuard::Reparked {
                 predecessors: predecessors.to_vec(),
                 content: content.to_vec(),
                 boundary,
@@ -730,13 +762,23 @@ impl Quarantine {
         predecessors: &[u64],
         content: &[B256],
     ) {
-        self.repark_guard.insert(
+        self.record_guard(
             frame_hash,
-            RescueGuard::Unhydratable {
+            &RescueGuard::Unhydratable {
                 predecessors: predecessors.to_vec(),
                 content: content.to_vec(),
             },
         );
+    }
+
+    /// Attach evidence to the frame's parked rows: the guard lives in the row,
+    /// so a frame with no tracked row records nothing.
+    fn record_guard(&mut self, frame_hash: B256, evidence: &RescueGuard) {
+        for entry in self.pending.values_mut().flatten() {
+            if entry.frame.hash() == frame_hash {
+                entry.set_guard(evidence.clone());
+            }
+        }
     }
 
     /// Whether any tracked frame of `sender` carries a recorded rescue guard.
@@ -744,11 +786,9 @@ impl Quarantine {
     /// before polling, so a content-replaced predecessor can re-arm.
     #[must_use]
     pub fn has_guard_for_sender(&self, sender: Address) -> bool {
-        self.pending.get(&sender).is_some_and(|frames| {
-            frames
-                .iter()
-                .any(|entry| self.repark_guard.contains_key(&entry.frame.hash()))
-        })
+        self.pending
+            .get(&sender)
+            .is_some_and(|frames| frames.iter().any(|entry| entry.guard().is_some()))
     }
 
     /// The captured boundary of the frame with `hash`; keys a re-park guard on
@@ -759,7 +799,7 @@ impl Quarantine {
             .values()
             .flatten()
             .find(|entry| entry.frame.hash() == frame_hash)
-            .map(|entry| entry.frame.expected_at_capture())
+            .map(Entry::expected_boundary)
     }
 
     /// Move a tracked frame into [`FrameState::Tentative`] with the caller's
@@ -767,9 +807,8 @@ impl Quarantine {
     /// already tentative.
     pub fn enter_tentative(&mut self, frame_hash: B256, consumed: NonceConsumed) -> bool {
         for entry in self.pending.values_mut().flatten() {
-            if entry.frame.hash() == frame_hash && entry.state == FrameState::Tracked {
+            if entry.frame.hash() == frame_hash && entry.state.is_tracked() {
                 entry.state = FrameState::Tentative(consumed);
-                self.repark_guard.remove(&frame_hash);
                 return true;
             }
         }
@@ -799,8 +838,7 @@ impl Quarantine {
         for entry in self.pending.values_mut().flatten() {
             if let FrameState::Tentative(consumed) = entry.state {
                 if consumed.block() == block && canonical_hash != Some(consumed.block_hash()) {
-                    entry.state = FrameState::Tracked;
-                    self.repark_guard.remove(&entry.frame.hash());
+                    entry.state = FrameState::Tracked { guard: None };
                     revived.push(entry.frame.clone());
                 }
             }
@@ -825,9 +863,6 @@ impl Quarantine {
             });
         }
         self.pending.retain(|_, entries| !entries.is_empty());
-        for (frame, _) in &dead {
-            self.repark_guard.remove(&frame.hash());
-        }
         dead
     }
 
@@ -841,9 +876,6 @@ impl Quarantine {
             .into_iter()
             .map(|entry| entry.frame)
             .collect();
-        for frame in &frames {
-            self.repark_guard.remove(&frame.hash());
-        }
         frames
     }
 }
@@ -984,13 +1016,13 @@ mod tests {
         // The funnel re-parked on the SAME boundary; the caller records the
         // deterministic-futile signal plus the predecessors' content identity.
         let content = [(10, hash(0xa1)), (11, hash(0xa2))];
+        q.push(frame(12, 10));
         q.record_repark_guard_with_content(
             frame(12, 10).hash(),
             &[10, 11],
             &[content[0].1, content[1].1],
             10,
         );
-        q.push(frame(12, 10));
         assert_eq!(
             q.poll_with_content(SENDER, 10, &[10, 11], &content)[0].1,
             QuarantineDecision::StillWaiting {
@@ -1011,6 +1043,84 @@ mod tests {
         assert!(q.is_empty());
     }
 
+    /// The guard belongs to the row: a frame that leaves the FSM (eviction,
+    /// consumption, finality) drops its evidence with that row, so a later park
+    /// of the same hash starts unguarded and its rescue re-fires.
+    #[test]
+    fn a_guard_dies_with_its_row() {
+        let content = [(10, hash(0xa1)), (11, hash(0xa2))];
+        let hash_of_frame = frame(12, 10).hash();
+        let record = |q: &mut Quarantine| {
+            q.record_repark_guard_with_content(
+                hash_of_frame,
+                &[10, 11],
+                &[content[0].1, content[1].1],
+                10,
+            );
+        };
+
+        let mut evicted = Quarantine::new();
+        evicted.push(frame(12, 10));
+        record(&mut evicted);
+        assert!(evicted.has_guard_for_sender(SENDER));
+        evicted.evict_sender(SENDER);
+        evicted.push(frame(12, 10));
+        assert_eq!(
+            evicted.poll_with_content(SENDER, 10, &[10, 11], &content)[0].1,
+            QuarantineDecision::Rescue {
+                predecessors: vec![10, 11]
+            },
+            "a re-parked frame carries no evidence from the row that died"
+        );
+
+        let mut revived = Quarantine::new();
+        revived.push(frame(12, 10));
+        record(&mut revived);
+        assert!(revived.enter_tentative(
+            hash_of_frame,
+            NonceConsumed::MinedAt {
+                block: 7,
+                block_hash: hash(0x77),
+            },
+        ));
+        assert!(
+            !revived.has_guard_for_sender(SENDER),
+            "a tentative row holds no rescue evidence"
+        );
+        assert_eq!(revived.check_reorg(7, None).len(), 1, "the frame revived");
+        assert_eq!(
+            revived.poll_with_content(SENDER, 10, &[10, 11], &content)[0].1,
+            QuarantineDecision::Rescue {
+                predecessors: vec![10, 11]
+            },
+            "a revived frame re-arms its rescue"
+        );
+    }
+
+    /// Evidence recorded for a frame that holds no parked row is discarded: the
+    /// guard lives in the row, so nothing banks it against a later park of the
+    /// same hash.
+    #[test]
+    fn evidence_for_an_unparked_frame_is_discarded_not_banked() {
+        let content = [(10, hash(0xa1)), (11, hash(0xa2))];
+        let mut q = Quarantine::new();
+        q.record_repark_guard_with_content(
+            frame(12, 10).hash(),
+            &[10, 11],
+            &[content[0].1, content[1].1],
+            10,
+        );
+        q.push(frame(12, 10));
+        assert!(!q.has_guard_for_sender(SENDER));
+        assert_eq!(
+            q.poll_with_content(SENDER, 10, &[10, 11], &content)[0].1,
+            QuarantineDecision::Rescue {
+                predecessors: vec![10, 11]
+            },
+            "the row never held evidence, so its rescue fires"
+        );
+    }
+
     /// A guard needs content on BOTH sides: an empty stored or incoming
     /// content vec cannot prove the predecessors are unchanged, and a false
     /// suppression is a lost rescue, so the rescue re-arms.
@@ -1021,8 +1131,8 @@ mod tests {
 
         // Stored content empty: the incoming content cannot make it match.
         let mut q = Quarantine::new();
-        q.record_unhydratable_guard_with_content(frame(12, 10).hash(), &[10, 11], &[]);
         q.push(frame(12, 10));
+        q.record_unhydratable_guard_with_content(frame(12, 10).hash(), &[10, 11], &[]);
         assert_eq!(
             q.poll_with_content(SENDER, 10, &[10, 11], &[(10, h10), (11, h11)])[0].1,
             QuarantineDecision::Rescue {
@@ -1033,8 +1143,8 @@ mod tests {
 
         // Incoming content empty (or absent): the stored content cannot match.
         let mut q = Quarantine::new();
-        q.record_unhydratable_guard_with_content(frame(12, 10).hash(), &[10, 11], &[h10, h11]);
         q.push(frame(12, 10));
+        q.record_unhydratable_guard_with_content(frame(12, 10).hash(), &[10, 11], &[h10, h11]);
         assert_eq!(
             q.poll_with_content(SENDER, 10, &[10, 11], &[])[0].1,
             QuarantineDecision::Rescue {
@@ -1044,8 +1154,8 @@ mod tests {
         );
 
         let mut q = Quarantine::new();
-        q.record_unhydratable_guard_with_content(frame(12, 10).hash(), &[10, 11], &[h10, h11]);
         q.push(frame(12, 10));
+        q.record_unhydratable_guard_with_content(frame(12, 10).hash(), &[10, 11], &[h10, h11]);
         assert_eq!(
             q.poll(SENDER, 10, &[10, 11])[0].1,
             QuarantineDecision::Rescue {
@@ -1079,12 +1189,12 @@ mod tests {
     fn unhydratable_guard_suppresses_the_pool_pred_list_only() {
         let mut q = Quarantine::new();
         let content = [(10, hash(0xa1)), (11, hash(0xa2))];
+        q.push(frame(12, 10));
         q.record_unhydratable_guard_with_content(
             frame(12, 10).hash(),
             &[10, 11],
             &[content[0].1, content[1].1],
         );
-        q.push(frame(12, 10));
         assert_eq!(
             q.poll_with_content(SENDER, 10, &[10, 11], &content)[0].1,
             QuarantineDecision::StillWaiting {
@@ -1123,7 +1233,7 @@ mod tests {
         // Head past the claim: consumption, classification begins.
         let out = q.poll(SENDER, 13, &[]);
         assert_eq!(out[0].1, QuarantineDecision::NonceConsumed);
-        assert_eq!(q.state(h), Some(FrameState::Tracked));
+        assert!(q.is_tracked(h));
         assert!(q.enter_tentative(
             h,
             NonceConsumed::MinedAt {
@@ -1188,7 +1298,7 @@ mod tests {
         // Mismatch: revived to Tracked.
         let revived = q.check_reorg(100, Some(hash(8)));
         assert_eq!(revived.len(), 1);
-        assert_eq!(q.state(h), Some(FrameState::Tracked));
+        assert!(q.is_tracked(h));
         // A missing block (None) also revives.
         q.enter_tentative(
             h,
@@ -1198,7 +1308,7 @@ mod tests {
             },
         );
         assert_eq!(q.check_reorg(101, None).len(), 1);
-        assert_eq!(q.state(h), Some(FrameState::Tracked));
+        assert!(q.is_tracked(h));
     }
 
     #[test]
@@ -1254,7 +1364,7 @@ mod tests {
         // Head advance: one more hold.
         assert_eq!(q.poll(SENDER, 13, &[12, 13]).len(), 1);
         assert_eq!(q.poll(SENDER, 13, &[12, 13]).len(), 0);
-        assert_eq!(q.state(h), Some(FrameState::Tracked));
+        assert!(q.is_tracked(h));
         // Head past the claim: chain proof, not a rescue.
         let consumed = q.poll(SENDER, 15, &[]);
         assert_eq!(consumed[0].1, QuarantineDecision::NonceConsumed);
@@ -1321,7 +1431,7 @@ mod tests {
         // A reorg revives it exactly like a complete frame: the tombstone had
         // no wire to lose.
         assert_eq!(q.check_reorg(100, Some(hash(8))).len(), 1);
-        assert_eq!(q.state(h), Some(FrameState::Tracked));
+        assert!(q.is_tracked(h));
         assert!(q.enter_tentative(
             h,
             NonceConsumed::MinedAt {
@@ -1348,6 +1458,6 @@ mod tests {
             let out = q.poll(SENDER, 10, &[]);
             assert!(matches!(out[0].1, QuarantineDecision::StillWaiting { .. }));
         }
-        assert_eq!(q.state(h), Some(FrameState::Tracked));
+        assert!(q.is_tracked(h));
     }
 }

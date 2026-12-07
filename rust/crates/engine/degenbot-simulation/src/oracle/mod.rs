@@ -224,12 +224,12 @@ pub fn transact_with_trace(
         Err(e) => {
             return (
                 Verdict::Halted(format!("transact error: {e:?}")),
-                inspector.take_trace(),
+                inspector.drain().trace,
             );
         }
     };
     let result = executed.commit();
-    let trace = inspector.take_trace();
+    let trace = inspector.drain().trace;
     let verdict = if result.status {
         let output = match kind {
             TxKind::Create => Output::Create(result.output, result.created_address),

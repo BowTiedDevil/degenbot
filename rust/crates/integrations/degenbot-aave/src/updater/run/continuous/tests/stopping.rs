@@ -236,7 +236,7 @@ fn an_update_stopped_at_its_target_leaves_the_interrupt_s_record_shape() {
         ),
     )
     .unwrap_or_else(|error| panic!("the interrupted sync stops cleanly: {error}"));
-    assert_eq!(interrupted.outcome, StopReason::AdministrativeStop);
+    assert_eq!(interrupted.outcome, StopReason::Cancelled);
     assert_eq!(interrupted.to_block, Some(target));
     assert_eq!(interrupted.chunks_committed, 3);
 
@@ -261,10 +261,7 @@ fn an_update_stopped_at_its_target_leaves_the_interrupt_s_record_shape() {
         "a target stop and an interrupt leave the same record shape"
     );
     assert_eq!(stopped.stop_reason, Some(StopReason::TargetComplete));
-    assert_eq!(
-        interrupted_record.stop_reason,
-        Some(StopReason::AdministrativeStop)
-    );
+    assert_eq!(interrupted_record.stop_reason, Some(StopReason::Cancelled));
     assert!(!stopped.is_active() && !interrupted_record.is_active());
 
     assert_eq!(

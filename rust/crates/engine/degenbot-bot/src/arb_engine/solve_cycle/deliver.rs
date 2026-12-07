@@ -77,7 +77,7 @@ pub(super) fn deliver_merged_result(
         // The same counting-seam ownership as the batch sweep: an armed inline
         // gate already decided this candidate's floor, so its suppression is
         // counted at that seam and not again here.
-        let seam = AdmissionSeam::of_cycle(ctx.inline_sim_enabled, ctx.inline_sim.is_some());
+        let seam = AdmissionSeam::of_cycle(ctx.posture);
         hotpath::measure_block!("merge.delivery_emit", {
             delivery.emit_single_result_batch(
                 crate::arb_engine::SolveStamp {

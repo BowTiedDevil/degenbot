@@ -132,24 +132,20 @@ class ExecutorInputs:
                 provider or a session that never built one).
 
         """
-        sim_ctx = session.sim_ctx
-        if sim_ctx is None:
+        boot = session.booted
+        if boot.sim_ctx is None:
             msg = (
                 "SimulateContext is required to dispatch "
                 "(non-Alloy provider or sim context unbuilt)"
             )
             raise RuntimeError(msg)
-        actors = session.actors
-        dispatcher = session.dispatcher
-        assert actors is not None, "the executor boundary needs a started session"
-        assert dispatcher is not None, "the executor boundary needs a session dispatcher"
         return cls(
-            sim_ctx=sim_ctx,
-            dispatcher=dispatcher,
-            engine=actors.engine_registry.engine,
-            provider=actors.async_w3,
+            sim_ctx=boot.sim_ctx,
+            dispatcher=boot.dispatcher,
+            engine=boot.actors.engine_registry.engine,
+            provider=boot.actors.async_w3,
             cfg=session.cfg,
-            relay_posture=session.relay_posture,
+            relay_posture=boot.relay_posture,
             relay_fan_out=session.relay_fan_out,
         )
 
@@ -312,8 +308,7 @@ def build_session_consumer(session: Session, executor: BatchExecutor) -> Session
         The attached session consumer (its ``resume`` arms the pump).
 
     """
-    actors = session.actors
-    assert actors is not None, "the session consumer is built by a started session"
+    actors = session.booted.actors
     consumer = SessionConsumer(
         executor,
         allow_quiet_end=False,

@@ -478,7 +478,7 @@ fn synced(report: &AaveReport) -> Synced {
                 *chunks_committed,
                 *total_events_applied,
                 checkpoints.clone(),
-                StopReason::AdministrativeStop,
+                StopReason::Cancelled,
             ),
             AaveUpdateOutcome::Stopped {
                 reason,
@@ -660,7 +660,7 @@ fn sync_follows_an_already_baselined_cursor_block_by_block() {
         checkpoints.is_empty(),
         "the default cadence selects no following block"
     );
-    assert_eq!(*reason, StopReason::AdministrativeStop);
+    assert_eq!(*reason, StopReason::Cancelled);
 
     assert_eq!(
         fixture.frames(),
@@ -685,7 +685,7 @@ fn sync_follows_an_already_baselined_cursor_block_by_block() {
     );
 
     let record = fixture.record();
-    assert_eq!(record.stop_reason, Some(StopReason::AdministrativeStop));
+    assert_eq!(record.stop_reason, Some(StopReason::Cancelled));
     assert_eq!(
         record.disposition,
         degenbot_db::sync::TerminalDisposition::Clean,
@@ -737,7 +737,7 @@ fn sync_catches_up_to_its_finalized_baseline_without_journal_rows() {
         *chunks_committed, 2,
         "the catch-up covers the three blocks in its two chunks and the following loop has none left"
     );
-    assert_eq!(*reason, StopReason::AdministrativeStop);
+    assert_eq!(*reason, StopReason::Cancelled);
 
     assert!(
         fixture.frames().is_empty(),
@@ -755,10 +755,7 @@ fn sync_catches_up_to_its_finalized_baseline_without_journal_rows() {
     );
     assert_eq!(fixture.origin(), "continuous");
     assert_eq!(fixture.stamp(), Some(block_height(BASE + 3)));
-    assert_eq!(
-        fixture.record().stop_reason,
-        Some(StopReason::AdministrativeStop)
-    );
+    assert_eq!(fixture.record().stop_reason, Some(StopReason::Cancelled));
 }
 
 #[test]
@@ -791,10 +788,7 @@ fn sync_refreshes_the_observation_at_the_caught_up_head() {
         3,
         "one observation for startup and one per following round"
     );
-    assert_eq!(
-        fixture.record().stop_reason,
-        Some(StopReason::AdministrativeStop)
-    );
+    assert_eq!(fixture.record().stop_reason, Some(StopReason::Cancelled));
 }
 
 #[test]
@@ -921,7 +915,7 @@ fn sync_recovers_a_restarted_run_from_a_noncanonical_continuous_cursor() {
         *chunks_committed, 2,
         "the two blocks above the recovery base are reprocessed"
     );
-    assert_eq!(*reason, StopReason::AdministrativeStop);
+    assert_eq!(*reason, StopReason::Cancelled);
     assert_eq!(
         fixture.branch(),
         Some((block_height(BASE + 3), rendered(replacement_hash(BASE + 3)))),
@@ -943,7 +937,7 @@ fn sync_recovers_a_restarted_run_from_a_noncanonical_continuous_cursor() {
     );
     assert_eq!(fixture.deltas(), 0, "the scripted blocks are empty");
     let record = fixture.record();
-    assert_eq!(record.stop_reason, Some(StopReason::AdministrativeStop));
+    assert_eq!(record.stop_reason, Some(StopReason::Cancelled));
     assert_eq!(
         record.disposition,
         degenbot_db::sync::TerminalDisposition::Clean
@@ -999,7 +993,7 @@ fn sync_recovers_at_the_finalized_watermark_as_a_valid_base() {
         "the frame at the watermark survived the replay and the replacements followed"
     );
     let record = fixture.record();
-    assert_eq!(record.stop_reason, Some(StopReason::AdministrativeStop));
+    assert_eq!(record.stop_reason, Some(StopReason::Cancelled));
     assert_eq!(
         record.continuous.eligibility,
         degenbot_db::sync::ContinuousEligibility::Eligible,
@@ -1160,10 +1154,7 @@ fn sync_recovers_a_branch_the_observed_head_sits_below() {
         "the frames above the observed head are abandoned"
     );
     assert_eq!(fixture.stamp(), Some(block_height(BASE + 1)));
-    assert_eq!(
-        fixture.record().stop_reason,
-        Some(StopReason::AdministrativeStop)
-    );
+    assert_eq!(fixture.record().stop_reason, Some(StopReason::Cancelled));
 }
 
 #[test]
@@ -1211,7 +1202,7 @@ fn sync_bounds_a_replacement_candidate_by_the_evidence_cap() {
     );
     assert_eq!(
         fixture.record().stop_reason,
-        Some(StopReason::AdministrativeStop),
+        Some(StopReason::Cancelled),
         "cap pressure is not a failure: the operator's cancel ends the run"
     );
 }
@@ -1331,7 +1322,7 @@ fn sync_cancels_cleanly_between_a_recovery_and_its_replacement_blocks() {
         "the cancel is observed before the next replacement candidate"
     );
     let record = fixture.record();
-    assert_eq!(record.stop_reason, Some(StopReason::AdministrativeStop));
+    assert_eq!(record.stop_reason, Some(StopReason::Cancelled));
     assert_eq!(
         record.disposition,
         degenbot_db::sync::TerminalDisposition::Clean
@@ -1464,7 +1455,7 @@ fn a_block_cap_pause_waits_for_a_fresh_observation_and_cancels_clean() {
         "only the block inside the cap commits"
     );
     assert_eq!(*chunks_committed, 1);
-    assert_eq!(*reason, StopReason::AdministrativeStop);
+    assert_eq!(*reason, StopReason::Cancelled);
     assert_eq!(
         fixture.frames(),
         vec![block_height(BASE + 1)],
@@ -1479,7 +1470,7 @@ fn a_block_cap_pause_waits_for_a_fresh_observation_and_cancels_clean() {
     let record = fixture.record();
     assert_eq!(
         record.stop_reason,
-        Some(StopReason::AdministrativeStop),
+        Some(StopReason::Cancelled),
         "cancellation while paused records the operator's stop"
     );
     assert_eq!(
@@ -1521,7 +1512,7 @@ fn a_byte_cap_pause_records_the_observation_and_cancels_clean() {
         *chunks_committed, 0,
         "no candidate commits under a one-byte cap"
     );
-    assert_eq!(*reason, StopReason::AdministrativeStop);
+    assert_eq!(*reason, StopReason::Cancelled);
     assert!(
         fixture.frames().is_empty(),
         "a candidate past the byte bound rolls back whole"
@@ -1533,7 +1524,7 @@ fn a_byte_cap_pause_records_the_observation_and_cancels_clean() {
     );
 
     let record = fixture.record();
-    assert_eq!(record.stop_reason, Some(StopReason::AdministrativeStop));
+    assert_eq!(record.stop_reason, Some(StopReason::Cancelled));
     assert_eq!(
         record.disposition,
         degenbot_db::sync::TerminalDisposition::Clean

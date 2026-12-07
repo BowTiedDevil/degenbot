@@ -656,6 +656,48 @@ impl PathGraph {
     }
 }
 
+/// Why a sweep ended: the terminal cause its one terminal line must state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SweepEnd {
+    /// The walk covered every reachable trail.
+    Completed,
+    /// The cooperative cancel flag stopped the walk early.
+    Cancelled,
+}
+
+/// The sweep's local phase: which of its three positions the search is in.
+///
+/// One value decides every accepted event. `Walking` owns the DFS cursor,
+/// `Emitting` owns a parked expansion and the reversed yield it still owes,
+/// and `Done` owns the terminal cause — so a cancelled sweep can never report
+/// completion.
+enum SweepPhase {
+    /// The bundle DFS is scanning; no expansion is parked.
+    Walking,
+    /// A walk parked at `end` is emitting its ordered assignments.
+    Emitting {
+        /// The parked walk's expansion.
+        expansion: WalkExpansion,
+        /// Whether the previous forward form still owes its reversed yield.
+        reversed_pending: bool,
+    },
+    /// The search ended; `cause` is what the terminal line reports.
+    Done {
+        /// What ended the sweep.
+        cause: SweepEnd,
+    },
+}
+
+impl SweepPhase {
+    /// The cause a terminal line states, once the sweep has ended.
+    const fn ended(&self) -> Option<SweepEnd> {
+        match self {
+            Self::Done { cause } => Some(*cause),
+            Self::Walking | Self::Emitting { .. } => None,
+        }
+    }
+}
+
 /// Outcome of one DFS advance: which path form (if any) is ready to yield.
 #[derive(PartialEq, Eq)]
 enum AdvanceOutcome {
@@ -745,14 +787,11 @@ pub struct BundledSearch<B: Borrow<PathGraph>> {
     /// Flat per-bundle multiplicity (member pool count), copied from the
     /// graph's bundle offsets so the hot capacity check is two flat reads.
     bundle_mult: Vec<u32>,
-    /// Live expansion of the walk currently parked at the `end` token.
-    expansion: Option<WalkExpansion>,
-    /// Whether the reversed form of the most recent yield is still pending
-    /// emission (used only when `include_reverse` is set).
-    pending_reverse: bool,
+    /// The sweep's local phase: the DFS cursor's position plus the terminal
+    /// cause.
+    phase: SweepPhase,
     /// Concrete pool indices of the most recent yield, in walk order.
     emitted: Vec<u32>,
-    done: bool,
     /// Cooperative cancellation flag. When set, [`Self::advance`]
     /// stops the search at its next loop iteration and reports exhaustion.
     /// The async batch iterator's `Drop` impl sets it so a consumer that
@@ -858,16 +897,21 @@ impl<B: Borrow<PathGraph>> BundledSearch<B> {
         let n_bundles = src.bundle_pairs.len();
         let bundle_mult: Vec<u32> = src.bundle_offsets.windows(2).map(|w| w[1] - w[0]).collect();
         let now = Instant::now();
-        let (stack, done) = match boundary {
+        let (stack, phase) = match boundary {
             Boundary::Present { start, .. } => (
                 vec![DfsFrame {
                     node: start,
                     edge_idx: 0,
                     yield_checked: false,
                 }],
-                false,
+                SweepPhase::Walking,
             ),
-            Boundary::Absent => (Vec::new(), true),
+            Boundary::Absent => (
+                Vec::new(),
+                SweepPhase::Done {
+                    cause: SweepEnd::Completed,
+                },
+            ),
         };
 
         Self {
@@ -890,10 +934,8 @@ impl<B: Borrow<PathGraph>> BundledSearch<B> {
             walk_bundles: Vec::with_capacity(16),
             bundle_mult,
             bundle_use: vec![0; n_bundles],
-            expansion: None,
-            pending_reverse: false,
+            phase,
             emitted: Vec::new(),
-            done,
             cancel: None,
             reporter: ProgressReporter::new(now),
         }
@@ -945,14 +987,6 @@ impl<B: Borrow<PathGraph>> BundledSearch<B> {
     /// [`AdvanceOutcome::Exhausted`] when the search is done. Shared DFS
     /// core: `next_path` (materializing `EdgeKey`s) and
     /// `next_path_indices_into` (appending pool indices) dispatch through it.
-    /// Advance the DFS by one yield without materializing the path.
-    ///
-    /// Returns [`AdvanceOutcome::Forward`] when a complete cycle is ready
-    /// (read it from `emitted`), [`AdvanceOutcome::Reversed`] when the
-    /// pending reverse of the previous yield is ready, or
-    /// [`AdvanceOutcome::Exhausted`] when the search is done. Shared DFS
-    /// core: `next_path` (materializing `EdgeKey`s) and
-    /// `next_path_indices_into` (appending pool indices) dispatch through it.
     ///
     /// Two-phase dispatch: [`Self::emit_pending`] drains a parked expansion
     /// first; [`Self::step_walk`] advances the DFS. Cancellation keeps BOTH
@@ -963,9 +997,11 @@ impl<B: Borrow<PathGraph>> BundledSearch<B> {
     /// suppress different things, and the pinned cancel tests depend on
     /// both staying separate.
     fn advance(&mut self) -> AdvanceOutcome {
-        if self.done || self.cancelled() {
-            self.done = true;
+        if self.phase.ended().is_some() {
             return AdvanceOutcome::Exhausted;
+        }
+        if self.cancelled() {
+            return self.conclude(SweepEnd::Cancelled);
         }
 
         loop {
@@ -980,11 +1016,22 @@ impl<B: Borrow<PathGraph>> BundledSearch<B> {
                 continue;
             }
 
-            // Search exhausted (or cancelled) — emit the final status line.
-            self.reporter.finish();
-            self.done = true;
-            return AdvanceOutcome::Exhausted;
+            let cause = if self.cancelled() {
+                SweepEnd::Cancelled
+            } else {
+                SweepEnd::Completed
+            };
+            return self.conclude(cause);
         }
+    }
+
+    /// The sweep's one terminal door: latch the cause and emit the one
+    /// terminal diagnostic line, so a cancelled sweep reports cancellation
+    /// instead of claiming completion.
+    fn conclude(&mut self, cause: SweepEnd) -> AdvanceOutcome {
+        self.phase = SweepPhase::Done { cause };
+        self.reporter.finish(cause);
+        AdvanceOutcome::Exhausted
     }
 
     /// Emit from a live expansion before any further DFS work: forward and
@@ -993,24 +1040,27 @@ impl<B: Borrow<PathGraph>> BundledSearch<B> {
     /// tests. Returns `None` when nothing is pending (no expansion, or the
     /// expansion just exhausted and the walk must resume).
     fn emit_pending(&mut self) -> Option<AdvanceOutcome> {
-        self.expansion.as_ref()?;
-        if self.pending_reverse {
-            self.pending_reverse = false;
+        let SweepPhase::Emitting {
+            expansion,
+            reversed_pending,
+        } = &mut self.phase
+        else {
+            return None;
+        };
+        if *reversed_pending {
+            *reversed_pending = false;
             self.reporter.on_yield();
             return Some(AdvanceOutcome::Reversed);
         }
-        let next_ready = match self.expansion.as_mut() {
-            Some(exp) => exp.next_assignment_into(&mut self.emitted),
-            None => false,
-        };
+        let next_ready = expansion.next_assignment_into(&mut self.emitted);
         if next_ready {
-            self.pending_reverse = self.include_reverse;
+            *reversed_pending = self.include_reverse;
             self.reporter.on_yield();
             return Some(AdvanceOutcome::Forward);
         }
         // Expansion exhausted: resume walking from the end frame (its yield
         // flag is consumed; scanning continues).
-        self.expansion = None;
+        self.phase = SweepPhase::Walking;
         None
     }
 
@@ -1065,7 +1115,10 @@ impl<B: Borrow<PathGraph>> BundledSearch<B> {
                 *yield_checked = true;
                 if Some(*node) == self.end && self.walk_bundles.len() >= self.min_depth {
                     let expansion = self.build_expansion();
-                    self.expansion = Some(expansion);
+                    self.phase = SweepPhase::Emitting {
+                        expansion,
+                        reversed_pending: false,
+                    };
                     break;
                 }
             }
@@ -1176,7 +1229,7 @@ impl<B: Borrow<PathGraph>> BundledSearch<B> {
         // A yield fired mid-walk and parked an expansion on the finder:
         // return to the emission dispatcher at the top of the outer loop
         // instead of exhausting.
-        if self.expansion.is_some() {
+        if matches!(self.phase, SweepPhase::Emitting { .. }) {
             return Some(AdvanceOutcome::Forward);
         }
         None
@@ -1821,6 +1874,113 @@ mod tests {
         assert!(
             finder.next_path().is_none(),
             "a flag set between advances stops the search promptly"
+        );
+    }
+
+    /// One walk's expansion enumerates each ordered pool assignment exactly
+    /// once: the odometer advances per yield and never re-emits the first
+    /// assignment.
+    #[test]
+    fn odometer_first_assignment_is_emitted_once() {
+        let graph = build_fixture_graph();
+        let paths: Vec<Vec<u64>> = graph
+            .find_paths_iter(spec(WETH, WETH, 2, Some(2), false, None), None)
+            .map(|path| edges_to_pool_ids(&path))
+            .collect();
+        let distinct: BTreeSet<Vec<u64>> = paths.iter().cloned().collect();
+        assert_eq!(
+            distinct.len(),
+            paths.len(),
+            "no assignment may be emitted twice: {paths:?}"
+        );
+        assert_eq!(
+            paths.len(),
+            2,
+            "a 2-hop cycle over a 2-pool bundle has exactly two ordered assignments: {paths:?}"
+        );
+        assert!(
+            distinct.contains(&vec![POOL_WETH_A_1, POOL_WETH_A_2])
+                && distinct.contains(&vec![POOL_WETH_A_2, POOL_WETH_A_1]),
+            "both ordered assignments of the parallel bundle: {paths:?}"
+        );
+    }
+
+    /// Exhaustion is absorbing: once the sweep reports it, further advances
+    /// report it again instead of resuming or re-emitting.
+    #[test]
+    fn exhausted_is_absorbing_across_repeated_advances() {
+        let graph = build_fixture_graph();
+        let mut finder = graph.find_paths_iter(spec(WETH, WETH, 2, Some(3), false, None), None);
+        while finder.next_path().is_some() {}
+        for _ in 0..3 {
+            assert!(finder.next_path().is_none(), "exhaustion is absorbing");
+        }
+    }
+
+    /// A sweep the cancel flag stopped reports `Cancelled`, never
+    /// `Completed`: the terminal line must not claim a completed discovery.
+    #[test]
+    fn advance_after_cancel_reports_cancelled_not_complete() {
+        let graph = build_fixture_graph();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut finder = graph
+            .find_paths_iter(spec(WETH, WETH, 2, Some(3), true, None), None)
+            .with_cancel(Arc::clone(&cancel));
+        assert!(
+            finder.next_path().is_some(),
+            "the fixture yields before any cancel"
+        );
+        cancel.store(true, Ordering::Release);
+        assert!(finder.next_path().is_none());
+        assert_eq!(
+            finder.phase.ended(),
+            Some(SweepEnd::Cancelled),
+            "a cancelled sweep must not report completion"
+        );
+        assert_eq!(
+            crate::graph::progress::finish_label(SweepEnd::Cancelled),
+            "discovery cancelled",
+            "the terminal line must name cancellation"
+        );
+        assert_eq!(
+            crate::graph::progress::finish_label(SweepEnd::Completed),
+            "discovery complete"
+        );
+    }
+
+    /// The entry gate suppresses a pending reversed form: a cycle whose
+    /// forward form was already yielded never emits the reverse once the
+    /// flag is set.
+    #[test]
+    fn cancel_suppresses_a_pending_reverse_but_not_a_parked_expansion() {
+        let graph = build_fixture_graph();
+        let search = spec(WETH, WETH, 2, Some(3), true, None);
+        let mut reference = graph.find_paths_iter(search.clone(), None);
+        let forward = reference.next_path().as_deref().map(edges_to_pool_ids);
+        let reversed = reference.next_path().as_deref().map(edges_to_pool_ids);
+        assert!(forward.is_some(), "the fixture must yield");
+        let mut expected_reverse = forward.clone();
+        if let Some(ids) = expected_reverse.as_mut() {
+            ids.reverse();
+        }
+        assert_eq!(
+            reversed, expected_reverse,
+            "the reversed form follows its forward"
+        );
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut finder = graph
+            .find_paths_iter(search, None)
+            .with_cancel(Arc::clone(&cancel));
+        assert_eq!(
+            finder.next_path().as_deref().map(edges_to_pool_ids),
+            forward,
+            "the first emission is the forward form"
+        );
+        cancel.store(true, Ordering::Release);
+        assert!(
+            finder.next_path().is_none(),
+            "the entry gate suppresses the pending reversed form"
         );
     }
 

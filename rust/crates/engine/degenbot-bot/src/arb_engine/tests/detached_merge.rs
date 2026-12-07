@@ -447,9 +447,8 @@ fn a_panicking_merge_becomes_a_typed_record_and_a_sticky_cordon() {
     let tx_after = tx.clone();
     drop(tx);
     detached_merge_sidecar(&engine, rx, Some(owner));
-    assert_eq!(
-        owner.current(),
-        degenbot_workers::posture::FleetPosture::Cordoned,
+    assert!(
+        owner.current().is_cordoned(),
         "a caught merge panic must trip the sticky drain-death cordon"
     );
     assert!(

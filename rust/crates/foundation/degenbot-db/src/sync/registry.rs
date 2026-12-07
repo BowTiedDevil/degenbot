@@ -910,8 +910,7 @@ impl RunRegistry {
     ) -> Result<Vec<RunRecord>, SyncError> {
         Self::write_run_records_on(conn, run, |record, _| {
             apply_status_update(record, update, now_ms)?;
-            apply_outcome(record, outcome, now_ms);
-            Ok(())
+            apply_outcome(record, outcome, now_ms)
         })
     }
 
@@ -1386,13 +1385,33 @@ fn mirrored_claim(record: &RunRecord) -> CursorClaim {
     )
 }
 
-fn apply_outcome(record: &mut RunRecord, outcome: &RunOutcome, now_ms: i64) {
-    record.lifecycle = outcome.reason.terminal_lifecycle();
+/// The machine a record's stored mode governs.
+fn machine_of(record: &RunRecord) -> Result<Machine, SyncError> {
+    match record.mode.as_ref() {
+        Some(RecordedMode::Runnable(_)) => Ok(Machine::Continuous),
+        Some(RecordedMode::Historical(value)) => Err(SyncError::Unknown {
+            field: "mode",
+            value: value.clone(),
+        }),
+        None => Ok(Machine::Manual),
+    }
+}
+
+/// The run's terminal record, written through the machine's one transition door:
+/// a record that already holds a terminal lifecycle admits no second outcome.
+fn apply_outcome(
+    record: &mut RunRecord,
+    outcome: &RunOutcome,
+    now_ms: i64,
+) -> Result<(), SyncError> {
+    record.lifecycle =
+        machine_of(record)?.transition(record.lifecycle, outcome.reason.terminal_lifecycle())?;
     record.stop_reason = Some(outcome.reason);
     record.disposition = outcome.reason.disposition();
     record.stopped_at_ms = Some(now_ms);
     record.heartbeat_at_ms = Some(now_ms);
     record.last_error.clone_from(&outcome.last_error);
+    Ok(())
 }
 
 fn apply_status_update(
@@ -1401,17 +1420,7 @@ fn apply_status_update(
     now_ms: i64,
 ) -> Result<(), SyncError> {
     if let Some(next) = update.lifecycle {
-        let machine = match record.mode.as_ref() {
-            Some(RecordedMode::Runnable(_)) => Machine::Continuous,
-            Some(RecordedMode::Historical(value)) => {
-                return Err(SyncError::Unknown {
-                    field: "mode",
-                    value: value.clone(),
-                });
-            }
-            None => Machine::Manual,
-        };
-        machine.transition(record.lifecycle, next)?;
+        machine_of(record)?.transition(record.lifecycle, next)?;
     }
     record.apply_status(update);
     record.heartbeat_at_ms = Some(now_ms);
@@ -1989,5 +1998,114 @@ mod tests {
         registry
             .start(&mut conn, &guard, request(4_000))
             .expect("the clearance admits the next acquisition");
+    }
+
+    /// A run's terminal outcome is its record's last write. The terminal door
+    /// overwrote the lifecycle directly, so a second terminal write replaced the
+    /// first; the machine's transition is the only door now.
+    #[test]
+    fn a_terminal_record_refuses_a_later_terminal_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = database(dir.path());
+        let mut conn = Connection::open(&database).unwrap();
+        let registry = RunRegistry::new(&database).unwrap();
+        let projection = ProjectionId::aave_market(&database, 1).unwrap();
+        let guard =
+            ProjectionWriterGuard::acquire(&database, std::slice::from_ref(&projection)).unwrap();
+        let started = registry.start(&mut conn, &guard, request(1_000)).unwrap();
+        registry
+            .stop(
+                &mut conn,
+                &started,
+                RunOutcome {
+                    reason: StopReason::TargetComplete,
+                    last_error: None,
+                },
+                2_000,
+            )
+            .expect("the first terminal outcome is the edge's own target");
+
+        let refused = registry
+            .stop(
+                &mut conn,
+                &started,
+                RunOutcome {
+                    reason: StopReason::InternalFailure,
+                    last_error: Some("a later failure".to_string()),
+                },
+                3_000,
+            )
+            .expect_err("a stopped record is not a legal source for a second terminal write");
+        assert!(
+            matches!(
+                refused,
+                SyncError::Transition {
+                    from: Lifecycle::Stopped,
+                    to: Lifecycle::Failed
+                }
+            ),
+            "{refused:?}"
+        );
+    }
+
+    /// The refusal leaves the record stating the outcome that ended the run, not
+    /// the one a later writer tried to replace it with.
+    #[test]
+    fn different_terminal_causes_do_not_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = database(dir.path());
+        let mut conn = Connection::open(&database).unwrap();
+        let registry = RunRegistry::new(&database).unwrap();
+        let projection = ProjectionId::aave_market(&database, 1).unwrap();
+        let guard =
+            ProjectionWriterGuard::acquire(&database, std::slice::from_ref(&projection)).unwrap();
+        let started = registry.start(&mut conn, &guard, request(1_000)).unwrap();
+        registry
+            .stop(
+                &mut conn,
+                &started,
+                RunOutcome {
+                    reason: StopReason::ObservationExhausted,
+                    last_error: None,
+                },
+                2_000,
+            )
+            .expect("the run records the outcome that ended it");
+
+        for reason in [
+            StopReason::FenceCompromised,
+            StopReason::ObservationExhausted,
+        ] {
+            let refused = registry
+                .stop(
+                    &mut conn,
+                    &started,
+                    RunOutcome {
+                        reason,
+                        last_error: Some(format!("{reason:?}")),
+                    },
+                    3_000,
+                )
+                .expect_err("a terminal record refuses every later terminal write");
+            assert!(
+                matches!(
+                    refused,
+                    SyncError::Transition {
+                        from: Lifecycle::Stopped,
+                        to: _
+                    }
+                ),
+                "{reason:?}: {refused:?}"
+            );
+        }
+
+        let record = registry.load(&conn, &projection).unwrap().unwrap();
+        assert_eq!(record.stop_reason, Some(StopReason::ObservationExhausted));
+        assert_eq!(
+            record.disposition,
+            StopReason::ObservationExhausted.disposition()
+        );
+        assert_eq!(record.stopped_at_ms, Some(2_000));
+        assert_eq!(record.last_error, None);
     }
 }

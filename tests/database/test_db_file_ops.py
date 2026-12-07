@@ -191,10 +191,9 @@ def test_heal_round_trips_through_seam(
     tmp_path: pathlib.Path,
     node: FakeHeadNode,
 ) -> None:
-
+    """A legacy-stamped file's rows survive the heal's copy, ids included."""
     db_path = tmp_path / "heal.db"
     db_upgrade_database(str(db_path))
-    _mark_legacy(db_path)
 
     writer = ExchangeConfigWriter(str(db_path))
     row = writer.upsert_exchange(
@@ -204,6 +203,7 @@ def test_heal_round_trips_through_seam(
         deployer=None,
     )
     del writer
+    _mark_legacy(db_path)
     report = db_heal_database(str(db_path))
 
     assert report["old_state"] == "legacy_alembic"
@@ -217,6 +217,41 @@ def test_heal_round_trips_through_seam(
     fetched = _reader(db_path, node).get_exchange_by_name("uniswap_v2")
     assert fetched is not None
     assert fetched.id == row.id
+
+
+def test_the_config_capability_heals_a_legacy_file_before_it_writes(
+    tmp_path: pathlib.Path,
+    node: FakeHeadNode,
+) -> None:
+    """The capability's head-shaped SQL never meets a pre-head file.
+
+    The heal is the capability's own precondition, so a legacy-stamped file is
+    ``rust_owned`` by the time the seam classifies it, and the row it wrote is
+    readable under the head schema.
+    """
+    db_path = tmp_path / "capability_heal.db"
+    db_upgrade_database(str(db_path))
+    _mark_legacy(db_path)
+
+    writer = ExchangeConfigWriter(str(db_path))
+    row = writer.upsert_exchange(
+        chain_id=1,
+        name="uniswap_v2",
+        factory="0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f",
+        deployer=None,
+    )
+    del writer
+
+    assert RUST_STAMP_TABLE in _tables(db_path)
+    assert "alembic_version" not in _tables(db_path)
+    fetched = _reader(db_path, node).get_exchange_by_name("uniswap_v2")
+    assert fetched is not None
+    assert fetched.id == row.id
+    report = db_heal_database(str(db_path))
+    assert report["old_state"] == "rust_owned"
+    assert report["new_state"] == "rust_owned"
+    assert report["rows_copied"] == {}
+    assert report["bak_path"] == str(db_path)
 
 
 def test_console_inspect_renders_legacy_state(tmp_path: pathlib.Path) -> None:

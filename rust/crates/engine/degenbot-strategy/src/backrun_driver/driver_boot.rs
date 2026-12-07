@@ -23,7 +23,11 @@ use degenbot_rpc::observation::AlloyObservationProvider;
 use degenbot_rpc::provider::AlloyProvider;
 use degenbot_rpc::AlloyTickWordSource;
 use degenbot_substrate::connector_index::{OnChainLiquidityRanker, V2ConnectorIndex};
-use degenbot_substrate::driver_spawn::{DriverExit, DriverFuture, DriverSpawnFactory};
+use degenbot_substrate::driver_spawn::{
+    DriverExit, DriverFuture, DriverSpawnFactory, DriverStart, StopLatch, StopPosture,
+};
+
+use super::driver_loop::LoopEnd;
 use degenbot_substrate::held_tick_maps::HeldTickMaps;
 use degenbot_substrate::pool_ingress::{AlloyLiquidityLogSource, AlloySampleVerifier, DbArm};
 use degenbot_substrate::RouteRegistry;
@@ -457,7 +461,7 @@ pub struct BackrunBoot {
 impl BackrunBoot {
     /// The driver's loop future: it drives [`BackrunDriver::start`] to its
     /// terminal return and reports a clean stop to the host.
-    pub fn into_driver_future(self) -> DriverFuture {
+    pub fn into_driver_future(self, stop: StopLatch) -> DriverFuture {
         let Self {
             strategy,
             head_source,
@@ -467,6 +471,7 @@ impl BackrunBoot {
         } = self;
         Box::pin(async move {
             if let Some(error) = strategy.boot_error.clone() {
+                stop.close();
                 return DriverExit::Halted(format!("backrun driver boot refused: {error}"));
             }
             let handle = match BackrunDriver::start(
@@ -475,17 +480,28 @@ impl BackrunBoot {
                 namespace_root,
                 nonce_lane,
                 stream,
+                stop.clone(),
             )
             .await
             {
                 Ok(handle) => handle,
                 Err(error) => {
+                    stop.close();
                     return DriverExit::Halted(format!("backrun driver boot refused: {error}"));
                 }
             };
-            handle.wait().await;
-            DriverExit::Stopped
+            driver_exit(handle.wait().await)
         })
+    }
+}
+
+/// The host's exit vocabulary for one loop end: only a wiring failure leaves
+/// a tombstone, and it names its cause.
+#[must_use]
+pub(super) fn driver_exit(end: LoopEnd) -> DriverExit {
+    match end {
+        LoopEnd::Requested | LoopEnd::Completed => DriverExit::Stopped,
+        LoopEnd::Failed(cause) => DriverExit::Halted(cause),
     }
 }
 
@@ -902,11 +918,13 @@ pub fn backrun_spawn_factory(
     nonce_lane: Arc<NonceLane<SubmissionLedger>>,
     stream: Option<PendingTxStream>,
 ) -> DriverSpawnFactory {
-    Box::new(move |namespace| {
-        let namespace_root = namespace.map(|ns| ns.root().to_path_buf());
+    Box::new(move |start: DriverStart| {
+        let DriverStart { lane, stop } = start;
+        stop.declare(StopPosture::Drained);
+        let namespace_root = lane.map(|ns| ns.root().to_path_buf());
         Box::pin(async move {
             backrun_boot(strategy, head_source, namespace_root, nonce_lane, stream)
-                .into_driver_future()
+                .into_driver_future(stop)
                 .await
         })
     })

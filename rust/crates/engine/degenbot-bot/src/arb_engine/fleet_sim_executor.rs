@@ -136,7 +136,7 @@ mod tests {
     use super::FleetSimExecutor;
     use degenbot_workers::budget::BudgetOverrides;
     use degenbot_workers::dispatcher::FleetBoot;
-    use degenbot_workers::posture::{FleetPosture, PostureOwner, PosturePolicy, ThrottleSample};
+    use degenbot_workers::posture::{PostureOwner, PosturePolicy, ThrottleSample};
     use std::sync::mpsc;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -359,7 +359,7 @@ mod tests {
                 elapsed_usec: 100_000,
             },
         );
-        assert_eq!(owner.current(), FleetPosture::Cordoned);
+        assert!(owner.current().is_cordoned());
         let (tx, rx) = mpsc::channel::<u64>();
         for id in 0..4_u64 {
             let tx = tx.clone();

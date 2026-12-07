@@ -286,7 +286,7 @@ fn every_family_binds_its_key_entry_and_id_in_one_step() {
 
         // Releasing the key retires the entry with it (the bijection holds in
         // the other direction too).
-        assert_eq!(state.pools.unregister(&key), Some(pool_id));
+        assert_eq!(state.pools.retire(&key), Some(pool_id));
         assert!(!state.pools.contains(pool_id), "{family:?}: entry retired");
         assert_eq!(
             state.pools.pool_id_for(&key),
@@ -316,7 +316,7 @@ fn ids_are_monotonic_and_a_retired_id_is_never_reused() {
 
     let first = ids[0];
     let key = PoolLookup::from_address(make_pool_addr());
-    assert_eq!(state.pools.unregister(&key), Some(first));
+    assert_eq!(state.pools.retire(&key), Some(first));
 
     let fresh = register_one(
         &mut state,

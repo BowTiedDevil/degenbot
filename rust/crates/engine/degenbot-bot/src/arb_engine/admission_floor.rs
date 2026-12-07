@@ -53,6 +53,7 @@
 //! The model has no price oracle and invents none.
 
 use super::hooked_leg_requote::HookedLegPlan;
+use super::inline_sim::InlineSimPosture;
 use ::degenbot_pools::solve::{HopGasProfile, SolvePathResult};
 use alloy::primitives::U256;
 use degenbot_core::op_debug;
@@ -69,12 +70,12 @@ pub(crate) enum AdmissionSeam {
 
 impl AdmissionSeam {
     /// The seam that owns the floor's COUNT for a cycle's candidates — the
-    /// inline gate when the walk's stance is on AND the hook is installed, the
-    /// delivery window otherwise (the only gate those candidates meet). See the
+    /// inline gate in an [`InlineSimPosture::Armed`] cycle, the delivery window
+    /// in every other posture (the only gate those candidates meet). See the
     /// module docs: the window's re-floor of an already-floored candidate is
     /// the same decision and must not be counted again.
-    pub(crate) const fn of_cycle(inline_sim_enabled: bool, hook_installed: bool) -> Self {
-        if inline_sim_enabled && hook_installed {
+    pub(crate) const fn of_cycle(posture: InlineSimPosture) -> Self {
+        if posture.schedules_sims() {
             Self::InlineSim
         } else {
             Self::DeliveryWindow
@@ -296,17 +297,17 @@ mod tests {
     #[test]
     fn the_counting_seam_is_one_per_cycle() {
         assert_eq!(
-            AdmissionSeam::of_cycle(true, true),
+            AdmissionSeam::of_cycle(InlineSimPosture::Armed),
             AdmissionSeam::InlineSim,
             "stance on + hook installed → the walk's gate decides"
         );
         assert_eq!(
-            AdmissionSeam::of_cycle(true, false),
+            AdmissionSeam::of_cycle(InlineSimPosture::StanceWithoutHook),
             AdmissionSeam::DeliveryWindow,
             "stance on but no hook → no inline gate runs, the window decides"
         );
         assert_eq!(
-            AdmissionSeam::of_cycle(false, true),
+            AdmissionSeam::of_cycle(InlineSimPosture::Off),
             AdmissionSeam::DeliveryWindow,
             "stance off → the window decides"
         );
@@ -315,13 +316,16 @@ mod tests {
         // The count-once rule: an armed cycle's window suppression is the
         // inline decision re-derived, so the window records nothing; an unarmed
         // cycle's window is the only gate and records itself.
-        assert_eq!(AdmissionSeam::of_cycle(true, true).window_count(), None);
         assert_eq!(
-            AdmissionSeam::of_cycle(false, true).window_count(),
+            AdmissionSeam::of_cycle(InlineSimPosture::Armed).window_count(),
+            None
+        );
+        assert_eq!(
+            AdmissionSeam::of_cycle(InlineSimPosture::Off).window_count(),
             Some(AdmissionSeam::DeliveryWindow)
         );
         assert_eq!(
-            AdmissionSeam::of_cycle(true, false).window_count(),
+            AdmissionSeam::of_cycle(InlineSimPosture::StanceWithoutHook).window_count(),
             Some(AdmissionSeam::DeliveryWindow)
         );
     }
@@ -498,7 +502,7 @@ mod tests {
         // The delivery window derives the same figure from the same result.
         assert!(
             !admit(
-                AdmissionSeam::of_cycle(false, true).window_count(),
+                AdmissionSeam::of_cycle(InlineSimPosture::Off).window_count(),
                 11,
                 &result,
                 U256::ZERO,
@@ -604,7 +608,7 @@ mod tests {
     fn both_seams_derive_the_same_floor() {
         let result =
             priced_result(u64::try_from(two_v2_hop_floor(BASE_FEE) / U256::from(2u64)).unwrap());
-        let owner = AdmissionSeam::of_cycle(true, true);
+        let owner = AdmissionSeam::of_cycle(InlineSimPosture::Armed);
         let inline = admit(
             Some(AdmissionSeam::InlineSim),
             7,

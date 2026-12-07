@@ -14,7 +14,7 @@
 //! spurious, lost, or coalesced hint is therefore benign, and the backstop
 //! tick (T2) keeps the hint from ever being a precondition of progress.
 use crate::arb_engine::seat_host::HostMsg;
-use degenbot_workers::posture::{PostureCause, PostureChange, PostureOwner, ThrottleSample};
+use degenbot_workers::posture::{CordonCause, PostureChange, PostureOwner, ThrottleSample};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, OnceLock};
@@ -56,7 +56,7 @@ pub fn feed_throttle(now_ms: u64, sample: ThrottleSample) {
 /// [`feed_throttle`]'s typed-cause twin against a caller-supplied owner
 /// (`None` selects the process owner). Pairs the feed with the wake so a new
 /// cause site cannot forget the `PostureEdge`.
-pub fn feed_cause(owner: Option<&PostureOwner>, cause: PostureCause) {
+pub fn feed_cause(owner: Option<&PostureOwner>, cause: CordonCause) {
     let change = match owner {
         Some(owner) => owner.observe_cause(cause),
         None => degenbot_workers::posture::process_owner().observe_cause(cause),

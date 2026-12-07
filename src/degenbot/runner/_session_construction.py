@@ -1,8 +1,9 @@
 """A session's construction records: the optional inputs and their one resolution.
 
-The chain has three stages and one direction:
+The chain has four stages and one direction:
 
 ``InjectedActors`` -> ``SessionConstructionGate`` -> ``ResolvedSessionActors``
+-> ``SessionBoot``
 
 :class:`InjectedActors` is the ONLY record whose seams may be ``None`` (a seam
 left unset is built from the typed config, a seam set is adopted verbatim), and
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Coroutine
 
     from degenbot import Bot
+    from degenbot.dispatch import Dispatcher, SimulateContext
     from degenbot.provider import AsyncAlloyProvider
     from degenbot.runner._relay_posture import RelayPosture
     from degenbot.runner.config import ArbitrageConfig
@@ -305,3 +307,30 @@ class ResolvedSessionActors:
 
         """
         return replace(self, bot=None)
+
+
+@dataclass(frozen=True)
+class SessionBoot:
+    """Everything one completed boot resolves, as ONE immutable payload.
+
+    The session assigns this payload once, at the end of a boot that answered
+    every question; a boot refused at any post-actor step assigns nothing and
+    closes the engine it had already subscribed. Its presence is therefore the
+    ONE post-start fact: it is ``None`` exactly while the session has never
+    completed a boot (phase ``New``, or ``Closed`` reached without one), which is
+    what every booted verb reads through
+    :attr:`~degenbot.runner.session.Session.booted`.
+
+    Two fields are genuine optionals: ``sim_ctx`` is ``None`` for a non-Alloy
+    provider, and ``relay_posture`` is ``None`` for a backrun-only or dry-run
+    boot. ``readiness`` is ``None`` only for a
+    :meth:`~degenbot.runner.session.Session.for_test` session, which is built
+    without one: the real boot resolves its readiness before it builds an engine.
+    """
+
+    actors: ResolvedSessionActors
+    dispatcher: Dispatcher
+    sim_ctx: SimulateContext | None
+    readiness: StrategyReadinessView | None
+    settlement_active: bool
+    relay_posture: RelayPosture | None

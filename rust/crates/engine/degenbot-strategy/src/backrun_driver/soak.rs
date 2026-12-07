@@ -34,6 +34,8 @@ use crate::gap_quarantine::Quarantine;
 use crate::market_context::MarketContext;
 use crate::strategy_kit::StrategyKit;
 
+use super::driver_policy::{priced_head_at, HeadEvidence};
+
 /// What one frame pass through the real seam reached.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SoakFrame {
@@ -115,6 +117,12 @@ pub async fn drive_frame(
     let anchor_state = SimAnchorState::default();
     let mut handle =
         build_block_handle(provider, head, &execution, &rt.warm_cache, &anchor_state).await;
+    let Ok(priced) = priced_head_at(provider.as_ref(), head, HeadEvidence::Unread).await else {
+        return SoakFrame {
+            aave_refused: false,
+            terminal: Some("wallet_gas_price_refused"),
+        };
+    };
     let mut spent = U256::ZERO;
     let dispatcher = Arc::new(Mutex::new(Dispatcher::for_block(head)));
     let nonce_lane = lane();
@@ -132,6 +140,7 @@ pub async fn drive_frame(
         &pl,
         &mut handle,
         head,
+        priced,
         &mut spent,
         &dispatcher,
         &nonce_lane,

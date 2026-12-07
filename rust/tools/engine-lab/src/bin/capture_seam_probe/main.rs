@@ -24,8 +24,8 @@
 //!   written*, populated by the host for interpreted and compiled frames
 //!   alike (the step hook's SLOAD/SSTORE coverage, without the hook).
 //! - **swaps** decode from the result's `logs` — the journal already
-//!   scopes logs to committed frames, the same set the swap buffer's
-//!   LIFO scoping reproduces incrementally.
+//!   scopes logs to committed frames, the same set the inspector's
+//!   `FrameStack` bracket scoping reproduces incrementally.
 //!
 //! # Configurations
 //!
@@ -107,8 +107,7 @@ fn run_inspector_config() -> Result<ConfigReport, String> {
         .and_then(|i| i.downcast_mut::<Evm2SimInspector>())
         .ok_or("inspector downcast")?;
     let _ = inspector.take_access_list();
-    let _ = inspector.take_swaps();
-    let _ = inspector.take_trace();
+    let _ = inspector.drain();
     let mut samples = Vec::with_capacity(ITERS);
     let mut reference: Option<(SlotSet, Vec<String>)> = None;
     for _ in 0..ITERS {
@@ -130,7 +129,7 @@ fn run_inspector_config() -> Result<ConfigReport, String> {
         for item in access_list.0 {
             slots.insert(item.address, item.storage_keys.into_iter().collect());
         }
-        let swaps = swap_lines(&inspector.take_swaps());
+        let swaps = swap_lines(&inspector.drain().committed);
         let current = (slots, swaps);
         match &reference {
             None => reference = Some(current),
@@ -389,8 +388,9 @@ fn reverted_subcall_leg() -> Result<(), String> {
         .inspector_mut()
         .and_then(|i| i.downcast_mut::<Evm2SimInspector>())
         .ok_or("inspector downcast")?;
-    let committed = inspector.take_swaps();
-    let reverted_diagnostic = inspector.take_reverted_swaps();
+    let drained = inspector.drain();
+    let committed = drained.committed;
+    let reverted_diagnostic = drained.reverted;
     if !committed.is_empty() {
         return Err(format!(
             "inspector committed buffer captured {} reverted swaps",

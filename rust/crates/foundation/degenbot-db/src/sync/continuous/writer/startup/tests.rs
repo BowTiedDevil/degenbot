@@ -31,10 +31,10 @@ use crate::sync::continuous::{
     ContinuousWriter, ObservationRound, ResumeVerdict, StartingWriter, StartupObservation,
     StartupOutcome,
 };
-use crate::sync::registry::{RunOutcome, RunRegistry};
+use crate::sync::registry::RunRegistry;
 use crate::sync::{
-    ContinuousEligibility, CursorOrigin, Lifecycle, ProjectionWriterGuard, StopOutcome, StopReason,
-    TerminalDisposition, WriterError,
+    terminate, ContinuousEligibility, CursorOrigin, Lifecycle, ProjectionWriterGuard, StopOutcome,
+    StopReason, TerminalDisposition, WriterError,
 };
 
 const OBSERVED_MS: i64 = 990;
@@ -1247,17 +1247,11 @@ fn a_catch_up_that_will_not_baseline_ends_coherently() {
             .unwrap(),
     );
 
-    let records = writer
-        .stop(
-            RunOutcome {
-                reason: StopReason::ResetRequired,
-                last_error: None,
-            },
-            2_000,
-        )
-        .unwrap();
+    let stop = terminate(writer, StopReason::ResetRequired, None, 2_000)
+        .into_stop()
+        .expect("a clean terminal stop records its outcome");
 
-    assert_eq!(records.len(), 1);
+    assert_eq!(stop.reason(), StopReason::ResetRequired);
     let persisted = record(&db);
     assert_eq!(persisted.lifecycle, Lifecycle::Stopped);
     assert_eq!(persisted.stop_reason, Some(StopReason::ResetRequired));

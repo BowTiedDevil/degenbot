@@ -80,6 +80,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::connection::DegenbotDb;
 use crate::error::DbError;
 use crate::maintenance::ParticipantGuard;
+use crate::migrate::SchemaState;
 use crate::ops::canonical_database_path;
 use crate::rows::{ExchangeRow, PoolManagerRow};
 use crate::sync::lifecycle::CursorOrigin;
@@ -179,9 +180,10 @@ pub struct ExchangeConfigWriter {
 impl ExchangeConfigWriter {
     /// Open the configuration capability over `path`.
     ///
-    /// The shared participation hold is taken BEFORE the connection is opened,
-    /// so a database maintenance is reshaping is never opened for a write, and
-    /// the hold lives exactly as long as the capability does.
+    /// A legacy file is healed under the maintenance fence BEFORE the shared
+    /// participation hold is taken, so the capability's head-shaped writes only
+    /// ever meet a healed file; the hold is taken before any capability write,
+    /// and lives exactly as long as the capability does.
     ///
     /// The capability is file-backed by definition: the configuration it writes
     /// is read by another process, so an in-memory target is refused rather than
@@ -203,8 +205,14 @@ impl ExchangeConfigWriter {
                  writes are read by another process",
             )));
         }
-        let participation = ParticipantGuard::acquire(path)?;
         let database = canonical_database_path(path)?;
+        let (probe, state) = DegenbotDb::open(&database)?;
+        drop(probe);
+        if matches!(state, SchemaState::LegacyAlembic) {
+            let (healed, _state) = DegenbotDb::open_with(&database, true, false)?;
+            drop(healed);
+        }
+        let participation = ParticipantGuard::acquire(&database)?;
         let (handle, _state) = DegenbotDb::open_for_writes(&database)?;
         Ok(Self {
             handle,
@@ -1190,6 +1198,53 @@ mod tests {
                 state_view: STATE_VIEW,
             }),
         }
+    }
+
+    /// A legacy Alembic file whose `exchanges` table predates the head's resume
+    /// claim: the capability heals it before it participates, so its own
+    /// head-shaped activation SQL never meets a pre-head table.
+    #[test]
+    fn a_legacy_alembic_file_is_healed_before_the_capability_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        crate::ops::create_new_database(&path).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DROP TABLE exchanges;\n\
+                 CREATE TABLE exchanges (\n\
+                     id INTEGER NOT NULL PRIMARY KEY,\n\
+                     chain_id INTEGER NOT NULL,\n\
+                     name TEXT NOT NULL,\n\
+                     active BOOLEAN NOT NULL,\n\
+                     last_update_block INTEGER,\n\
+                     factory VARCHAR(42) NOT NULL,\n\
+                     deployer VARCHAR(42)\n\
+                 );\n\
+                 DROP TABLE _degenbot_db_schema_version;\n\
+                 CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL);\n\
+                 INSERT INTO alembic_version (version_num) VALUES ('e0aaad8ad486');",
+            )
+            .unwrap();
+        }
+
+        let writer = ExchangeConfigWriter::open(&path).unwrap();
+        let activation = writer
+            .activate(&ExchangeActivationSeed {
+                chain_id: 8453,
+                name: "uniswap_v4",
+                factory: FACTORY,
+                deployer: Some(DEPLOYER),
+                pool_manager: None,
+            })
+            .unwrap();
+
+        assert!(!activation.already_active);
+        assert_eq!(
+            manager_rows_of(&writer),
+            0,
+            "the inactive activation registers no pool manager"
+        );
     }
 
     fn manager_rows_of(writer: &ExchangeConfigWriter) -> i64 {

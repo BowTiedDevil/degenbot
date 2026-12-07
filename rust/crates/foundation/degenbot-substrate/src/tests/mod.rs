@@ -16,6 +16,7 @@ mod pool_table;
 mod quarantine;
 mod registration;
 mod registration_door;
+mod retirement;
 mod route_event_census;
 mod session_path;
 mod session_position;

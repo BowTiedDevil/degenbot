@@ -43,7 +43,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import inspect
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Self, cast
 
 from degenbot.dispatch import (
@@ -63,9 +63,10 @@ from degenbot.runner._run_ritual import RunRitual
 from degenbot.runner._session_construction import (
     InjectedActors,
     ResolvedSessionActors,
+    SessionBoot,
     SessionConstructionGate,
 )
-from degenbot.runner._session_phase import SessionPhase
+from degenbot.runner._session_phase import PhaseError, SessionPhase
 from degenbot.runner._session_signals import SignalGuard
 from degenbot.runner._session_watch import SessionWatch
 from degenbot.runner._sim_submit import ProbeCapital
@@ -80,15 +81,81 @@ if TYPE_CHECKING:
     from degenbot.strategy import StrategyReadinessView
 
 
-@dataclass
+async def _boot_engine(
+    cfg: ArbitrageConfig,
+    actors: ResolvedSessionActors,
+) -> tuple[Dispatcher, SimulateContext | None]:
+    """Fetch the head block and run the engine's pre-resume ritual.
+
+    The snapshot->WS gap is closed automatically inside
+    ``BlockPump::start_from_snapshot`` at resume: ``start()`` only subscribes and
+    sets up the verify config, and resume drives both the backfill and the live
+    loop. The DB snapshot is loaded eagerly at Bot construction via
+    ``Bot::load_snapshot_from_db``, so the seed ``S`` comes from the core
+    ``BotState`` and there are no snapshot kwargs.
+
+    Args:
+        cfg: The session's typed config (the node endpoints the ritual dials).
+        actors: The session's resolved collaborators.
+
+    Returns:
+        The dispatch state seeded at the session's head block, and the sim
+        context (``None`` for a non-Alloy provider).
+
+    Raises:
+        RuntimeError: If the latest-block fetch answers nothing.
+
+    """
+    latest_block = await actors.async_w3.get_block("latest")
+    if latest_block is None:
+        msg = "Failed to fetch the latest block at session start"
+        raise RuntimeError(msg)
+    current_block = latest_block["number"]
+
+    dispatcher = Dispatcher.for_block(current_block)
+    sim_ctx = build_sim_ctx(cfg, actors.async_w3, actors.engine_registry)
+    backfill_target = actors.engine_registry.start(
+        cfg.node_http,
+        cfg.node_ws,
+        verify_state_view=EthereumMainnetUniswapV4.state_view.address,
+    )
+    if backfill_target > current_block:
+        dispatcher.advance_block(backfill_target)
+    return dispatcher, sim_ctx
+
+
+def _close_engine(actors: ResolvedSessionActors) -> None:
+    """Close the engine behind ONE actor record - the session's one stop move.
+
+    Best-effort by contract: a torn-down engine during a partial boot must not
+    mask the in-flight exception, and an injected ``stop_engine`` actor (tests)
+    replaces the registry close while ``None`` (production) closes the real
+    engine.
+
+    Args:
+        actors: The actor record whose engine is closed.
+
+    """
+    if actors.stop_engine is not None:
+        actors.stop_engine()
+        return
+    try:
+        actors.engine_registry.engine.close()
+    except Exception as exc:
+        bot_logger.warning(f"[shutdown] engine.close() failed: {exc!r}")
+
+
+@dataclass  # ruff:ignore[too-many-public-methods] -- the read surface IS the session's API: each boot-payload view is one fact read as data, so folding them into accessors would widen the interface without narrowing the code behind it
 class Session:
     """One pump session: the owner of the cockpit's coordination state.
 
     Built in the ``New`` phase (config + the DI value only), then
-    :meth:`start` fills in the built state exactly once. The ``None`` fields
-    below are phase-dependent, not options: before ``start()`` there is no
-    session state to hold, and ``actors`` is ``None`` exactly while the phase is
-    ``New``.
+    :meth:`start` assigns the frozen
+    :class:`~degenbot.runner._session_construction.SessionBoot` payload once, on
+    success. The payload is the ONE post-start state fact: it is ``None`` exactly
+    while the session has never completed a boot, and a boot refused after the
+    engine subscribed closes that engine at the failure site and assigns nothing,
+    so a retried boot rebuilds from ``New``.
 
     The block clock is NOT a session field: the Rust session consumer advances
     the session's dispatcher, and every reader consults it there (a Python
@@ -114,21 +181,15 @@ class Session:
     injected: InjectedActors = field(default_factory=InjectedActors)
     install_sigint: bool = True
     phase: SessionPhase = SessionPhase.NEW
-    #: The resolved collaborators (``None`` until ``start()`` resolves them; a
-    #: boot refused after that leaves them resolved on a still-``New`` session,
-    #: which is what lets ``shutdown()`` stop a half-started engine).
-    actors: ResolvedSessionActors | None = None
-    #: The dispatch state (``None`` until ``start()``).
-    dispatcher: Dispatcher | None = None
-    #: The sim context; ``None`` for non-Alloy (test) providers, or unbuilt.
-    sim_ctx: SimulateContext | None = None
-    #: The readiness view resolved once at the ``start()`` boundary.
-    readiness: StrategyReadinessView | None = None
-    #: The resolved settlement-arm disposition the run ritual reads.
-    settlement_active: bool = False
-    #: The session's relay posture (where signed bytes broadcast — see
-    #: ``_relay_posture``); ``None`` for a backrun-only or dry-run boot.
-    relay_posture: RelayPosture | None = None
+    #: The ONE booted-state payload: ``None`` exactly while the session has never
+    #: completed a boot. A boot refused after the engine subscribed closes that
+    #: engine at the failure site and assigns nothing here, so every booted verb
+    #: reads this one presence fact through :attr:`booted`.
+    boot: SessionBoot | None = None
+    #: Whether this session already armed the incident-diagnostic harnesses. The
+    #: harnesses are process-global (thread pairs, ``faulthandler``), so a retried
+    #: boot arms them once rather than once per attempt.
+    diagnostics_armed: bool = False
     #: The per-session silent-veto smoke FSM (streak + throttle clock). Built
     #: with the session, so a streak can never leak into the next session.
     submission_smoke: SubmissionSmoke = field(default_factory=SubmissionSmoke)
@@ -161,14 +222,74 @@ class Session:
     #: disposition it replaced on teardown.
     signals: SignalGuard = field(default_factory=SignalGuard, repr=False)
 
+    # ── Booted state ────────────────────────────────────────────────
+    @property
+    def booted(self) -> SessionBoot:
+        """The boot payload — the ONE post-start presence fact.
+
+        Every verb that needs booted state reads it here, so the session has one
+        refusal spelling instead of a guard per field. The phase stays the
+        legality authority (:class:`PhaseError`); this is the same fact read as
+        state rather than as a legality verdict.
+
+        Returns:
+            The session's boot payload.
+
+        Raises:
+            PhaseError: If the session never completed a boot.
+
+        """
+        boot = self.boot
+        if boot is None:
+            msg = "the session has no boot payload: it never completed a boot"
+            raise PhaseError(msg)
+        return boot
+
+    @property
+    def actors(self) -> ResolvedSessionActors | None:
+        """The resolved collaborators (``None`` before a boot completes)."""
+        boot = self.boot
+        return None if boot is None else boot.actors
+
+    @property
+    def dispatcher(self) -> Dispatcher | None:
+        """The dispatch state (``None`` before a boot completes)."""
+        boot = self.boot
+        return None if boot is None else boot.dispatcher
+
+    @property
+    def sim_ctx(self) -> SimulateContext | None:
+        """The sim context (``None`` before a boot, or for a non-Alloy provider)."""
+        boot = self.boot
+        return None if boot is None else boot.sim_ctx
+
+    @property
+    def readiness(self) -> StrategyReadinessView | None:
+        """The readiness view the boot resolved (``None`` before it, or for a test seam)."""
+        boot = self.boot
+        return None if boot is None else boot.readiness
+
+    @property
+    def settlement_active(self) -> bool:
+        """The resolved settlement-arm disposition (``False`` before a boot)."""
+        boot = self.boot
+        return False if boot is None else boot.settlement_active
+
+    @property
+    def relay_posture(self) -> RelayPosture | None:
+        """The relay posture this boot minted (``None`` before a boot, backrun-only, or dry-run)."""
+        boot = self.boot
+        return None if boot is None else boot.relay_posture
+
     # ── Lifecycle ───────────────────────────────────────────────────
     async def start(self) -> Self:
-        """Build the actors and run the engine's pre-resume ritual.
+        """Build the boot payload and run the engine's pre-resume ritual.
 
         The activation gate resolves FIRST, before the actor record — and so
         before the engine that registers the facets — exists: a fleet the gate
         refuses leaves no registered facet and no posture behind. The actors
-        then resolve, and the engine's pre-resume ritual runs over them.
+        then resolve, the engine's pre-resume ritual runs over them, and the
+        resolved state lands as ONE frozen payload assigned once.
 
         Stops at ``subscribed`` — BEFORE ``resume()``. Zero result batches emit
         during this window (the pump isn't running), so ``run()`` can attach the
@@ -176,11 +297,17 @@ class Session:
         Idempotent via the phase alone: re-entry once Started is a no-op;
         Running/Closed re-entry raises :class:`PhaseError`.
 
+        A refusal after the actor record exists (a missing latest block, the
+        engine's pre-resume ritual, a SIGINT bind the process refuses) propagates
+        unchanged, and it closes that engine at the failure site: the boot owns the
+        stop duty for everything it started, so nothing waits on a ``shutdown()`` a
+        failed boot never reaches. The payload assignment, the handler bind, and
+        the phase move are ONE protected region, so a refused bind leaves the
+        phase ``New`` and no payload, and the retry rebuilds from scratch without
+        leaking the engine the refusal closed.
+
         Returns:
             The started session.
-
-        Raises:
-            RuntimeError: If the latest-block fetch fails at session start.
 
         """
         if self.phase is SessionPhase.STARTED:
@@ -188,12 +315,7 @@ class Session:
         next_phase = self.phase.on_start()
 
         cfg = self.cfg
-
-        # Arm the incident-diagnostic harnesses (tracemalloc diff thread,
-        # /proc RSS CSV sampler, faulthandler repeat dump) from the typed
-        # config — every cockpit-driven entrypoint gets them uniformly, and env
-        # reads stay the loader's. Zero-config arms nothing.
-        arm_diagnostics(cfg.diag)
+        self._arm_diagnostics_once()
 
         # ── The activation gate, before any actor exists ──
         # Building the actor record builds the engine, and the engine's
@@ -225,50 +347,50 @@ class Session:
         # ── The one conversion: construction inputs -> the runtime record ──
         built = ResolvedSessionActors.build(cfg, self.injected, gate)
         actors = cast("ResolvedSessionActors", await built) if inspect.isawaitable(built) else built
-        # The resolved record lands on the session once the gate admitted the
-        # boot: a later refusal still reaches its engine, so shutdown() can stop
-        # a subscribed pump.
-        self.actors = actors
 
-        # ── Fetch current block (for the dispatcher + backfill comparison) ──
-        latest_block = await actors.async_w3.get_block("latest")
-        if latest_block is None:
-            msg = "Failed to fetch the latest block at session start"
-            raise RuntimeError(msg)
-        current_block = latest_block["number"]
+        # The resolved record reaches its engine from here, so the boot owns the
+        # stop duty for everything it starts: a refusal below closes that engine
+        # now rather than leaving it to a shutdown() this call never returns to.
+        try:
+            dispatcher, sim_ctx = await _boot_engine(cfg, actors)
+        except BaseException:
+            _close_engine(actors)
+            raise
 
-        # ── Coordination state ──
-        dispatcher = Dispatcher.for_block(current_block)
-        sim_ctx = build_sim_ctx(cfg, actors.async_w3, actors.engine_registry)
-
-        # ── Engine pre-resume ritual (subscribe -> verify) ──
-        # The snapshot->WS gap is closed automatically inside
-        # `BlockPump::start_from_snapshot` at resume. `start()` only
-        # subscribes + sets up verify config; resume drives both the backfill
-        # and the live loop. The DB snapshot is loaded eagerly at Bot
-        # construction via `Bot::load_snapshot_from_db`; `start()` reads the
-        # seed `S` from the core `BotState` (there are no snapshot kwargs).
-        backfill_target = actors.engine_registry.start(
-            cfg.node_http,
-            cfg.node_ws,
-            verify_state_view=EthereumMainnetUniswapV4.state_view.address,
-        )
-        if backfill_target > current_block:
-            current_block = backfill_target
-            dispatcher.advance_block(backfill_target)
-
-        self.dispatcher = dispatcher
-        self.sim_ctx = sim_ctx
-        self.readiness = readiness
-        self.settlement_active = settlement_active
-        self.relay_posture = relay_posture
-        self._install_sigint_handler()
-        self.phase = next_phase
+        try:
+            self.boot = SessionBoot(
+                actors=actors,
+                dispatcher=dispatcher,
+                sim_ctx=sim_ctx,
+                readiness=readiness,
+                settlement_active=settlement_active,
+                relay_posture=relay_posture,
+            )
+            self._install_sigint_handler()
+            self.phase = next_phase
+        except BaseException:
+            self.boot = None
+            _close_engine(actors)
+            raise
         # The inputs are consumed by the resolution they fed: from here the
         # resolved record is the session's only holder of a collaborator, which
         # is what makes the post-registration trim's bot release the real one.
         self.injected = InjectedActors()
         return self
+
+    def _arm_diagnostics_once(self) -> None:
+        """Arm the incident-diagnostic harnesses at the session's first boot attempt.
+
+        The harnesses are process-global (a tracemalloc diff thread pair, the
+        /proc RSS CSV sampler, and faulthandler's repeat dump) and the typed
+        config is the loader's, so the session arms them once: a retried boot
+        must not start a second thread pair. Two sessions in one interpreter
+        still arm independently, which is why the latch is the session's.
+        """
+        if self.diagnostics_armed:
+            return
+        arm_diagnostics(self.cfg.diag)
+        self.diagnostics_armed = True
 
     async def run(self) -> SessionEndVerdict:
         """Run the cockpit main loop until the consumer task ends.
@@ -414,18 +536,13 @@ class Session:
         Raises:
             ValueError: If ``optimal_input`` is not positive, or the path is not
                 registered.
-            RuntimeError: If the session has no resolved actors yet (it never
-                started), or the stage pass refuses the row.
 
         """
         self.phase = self.phase.on_query("probe_path")
         if optimal_input <= 0:
             msg = "probe_path optimal_input must be positive"
             raise ValueError(msg)
-        actors = self.actors
-        if actors is None:
-            msg = "probe_path requires a started sim/submit pipeline"
-            raise RuntimeError(msg)
+        actors = self.booted.actors
         executor = self._probe_executor(actors, capital)
         request = await self._probe_request(
             actors,
@@ -596,8 +713,7 @@ class Session:
             The attached pipeline.
 
         """
-        actors = self.actors
-        assert actors is not None, "the pipeline is built by a started session"
+        actors = self.booted.actors
         built = actors.pipeline_factory(self)
         pipeline = await built if inspect.isawaitable(built) else built
         self.sim_submit_pipeline = cast("BatchExecutor", pipeline)
@@ -619,9 +735,8 @@ class Session:
                 (the consumer needs the executor it enqueues on).
 
         """
-        actors = self.actors
+        actors = self.booted.actors
         pipeline = self.sim_submit_pipeline
-        assert actors is not None, "the consumer is built by a started session"
         if pipeline is None:
             msg = "the session consumer needs the session's attached sim/submit pipeline"
             raise RuntimeError(msg)
@@ -643,13 +758,13 @@ class Session:
                 sim/submit pipeline.
 
         """
-        dispatcher = self.dispatcher
+        boot = self.boot
         pipeline = self.sim_submit_pipeline
-        if dispatcher is None or pipeline is None:
+        if boot is None or pipeline is None:
             msg = "the drain needs a started session with an attached sim/submit pipeline"
             raise RuntimeError(msg)
         return BlockLoop(
-            dispatcher=dispatcher,
+            dispatcher=boot.dispatcher,
             pipeline=pipeline,
             policy=DisplayPolicy.from_cfg(self.cfg),
             smoke=self.submission_smoke,
@@ -667,8 +782,8 @@ class Session:
             exists).
 
         """
-        dispatcher = self.dispatcher
-        return 0 if dispatcher is None else int(dispatcher.current_block)
+        boot = self.boot
+        return 0 if boot is None else int(boot.dispatcher.current_block)
 
     def trim_python_state(self) -> None:
         """Trim redundant Python state once registration is done.
@@ -702,8 +817,7 @@ class Session:
                     "only the registration task may trim its own state"
                 )
                 raise RuntimeError(msg)
-        actors = self.actors
-        assert actors is not None, "the trim runs on a started session"
+        actors = self.booted.actors
         registry = actors.engine_registry
         bot = actors.bot
         if bot is None:
@@ -761,8 +875,7 @@ class Session:
             pump-end detection fact and cancels/reaps an idling consumer.
 
         """
-        actors = self.actors
-        assert actors is not None, "the watchdog runs on a started session"
+        actors = self.booted.actors
         cause = await actors.engine_registry.engine.session_end_future()
         assert isinstance(cause, str), "the core session-end fact is a cause name"
         bot_logger.warning(
@@ -793,9 +906,8 @@ class Session:
         owns the transition (:meth:`ResolvedSessionActors.release_python_bot`),
         so no caller re-assembles the record to move one field.
         """
-        actors = self.actors
-        assert actors is not None, "the trim runs on a started session"
-        self.actors = actors.release_python_bot()
+        boot = self.booted
+        self.boot = replace(boot, actors=boot.actors.release_python_bot())
 
     # ── Test seam ───────────────────────────────────────────────────
     @classmethod
@@ -814,10 +926,10 @@ class Session:
     ) -> Session:
         """Build a started session directly over injected collaborators.
 
-        The one construction seam for the cockpit tests: it resolves the state
-        ``start()`` would build (actors, dispatcher, settlement arm, posture)
-        without the boot I/O, so a test supplies only the collaborators its facet
-        exercises instead of a 13-field DI record.
+        The one construction seam for the cockpit tests: it assembles the frozen
+        boot payload ``start()`` would build (actors, dispatcher, sim context,
+        settlement arm, posture) without the boot I/O, so a test supplies only
+        the collaborators its facet exercises instead of a 13-field DI record.
 
         Args:
             cfg: The session's typed config.
@@ -838,16 +950,14 @@ class Session:
             A session in the ``Started`` phase.
 
         """
-        session = cls(
-            cfg=cfg,
-            phase=SessionPhase.STARTED,
+        session = cls(cfg=cfg, phase=SessionPhase.STARTED, install_sigint=install_sigint)
+        session.boot = SessionBoot(
             actors=actors,
             dispatcher=dispatcher,
             sim_ctx=sim_ctx,
-            settlement_active=settlement_active,
             readiness=readiness,
+            settlement_active=settlement_active,
             relay_posture=relay_posture,
-            install_sigint=install_sigint,
         )
         if session_watch is not None:
             session.session_watch = session_watch
@@ -879,33 +989,24 @@ class Session:
 
         Mirrors the Rust ``close()`` contract: total from every pose, idempotent,
         and shared, so a second call joins the one teardown and reads the same
-        report. Best-effort — a torn-down engine during a partial startup must
-        not mask the in-flight exception. An injected ``stop_engine`` actor
-        (tests) replaces the registry close; ``None`` (production) closes the
-        real engine.
+        report. A session that never completed a boot holds no engine, so the
+        total case is the absent payload.
         """
-        actors = self.actors
-        if actors is None:
-            return
-        if actors.stop_engine is not None:
-            actors.stop_engine()
-            return
-        try:
-            actors.engine_registry.engine.close()
-        except Exception as exc:
-            bot_logger.warning(f"[shutdown] engine.close() failed: {exc!r}")
+        boot = self.boot
+        if boot is not None:
+            _close_engine(boot.actors)
 
     def _install_sigint_handler(self) -> None:
         """Hand the session's stop funnel to the process-signal guard.
 
         The binding policy stays at this call site: only a session that installs
-        the handler, and only once it holds the actors whose engine it stops. The
+        the handler, and only once the boot payload holds the engine it stops. The
         disposition the handler replaces, its idempotence, and its restore are the
         guard's (:class:`~degenbot.runner._session_signals.SignalGuard`).
         """
         if not self.install_sigint:
             return
-        self.signals.install(self._stop_engine if self.actors is not None else None)
+        self.signals.install(self._stop_engine)
 
     def _handle_sigint(self, _signum: int, _frame: object) -> None:
         """Stop the pump through the one funnel the instant SIGINT arrives.

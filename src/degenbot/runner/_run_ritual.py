@@ -87,8 +87,8 @@ class StartupPlan:
         """
         if session.settlement_active:
             return cls(facets=("settlement",), register_paths=True)
-        view = session.readiness
-        assert view is not None, "start() resolved the readiness before run()"
+        view = session.booted.readiness
+        assert view is not None, "the boot resolved the readiness before run()"
         return cls(facets=tuple(view.active_backrun_facets), register_paths=False)
 
 
@@ -163,8 +163,7 @@ class RunRitual:
         bot_logger.info(
             f"[host-arms] hosted facets enabled: {', '.join(facets) if facets else 'NONE'}"
         )
-        actors = session.actors
-        assert actors is not None, "the run ritual drives a started session"
+        actors = session.booted.actors
         consumer = session.consumer
         assert consumer is not None, "the consumer is built before the engine arms"
         engine = actors.engine_registry.engine
@@ -181,8 +180,7 @@ class RunRitual:
 
         """
         session = self._session
-        actors = session.actors
-        assert actors is not None, "the run ritual drives a started session"
+        actors = session.booted.actors
         consumer = session.consumer
         assert consumer is not None, "the consumer is built before the engine arms"
         consumer_task = asyncio.create_task(
@@ -210,8 +208,7 @@ class RunRitual:
         if not plan.register_paths:
             return
         session = self._session
-        actors = session.actors
-        assert actors is not None, "the run ritual drives a started session"
+        actors = session.booted.actors
         registration_context = self._build_registration_surface()
         task = actors.scheduler(
             self._run_registration_background(
@@ -279,8 +276,7 @@ class RunRitual:
 
         """
         session = self._session
-        actors = session.actors
-        assert actors is not None, "the run ritual drives a started session"
+        actors = session.booted.actors
         if actors.path_builder is not build_paths:
             return None
         bot = actors.bot
@@ -322,8 +318,7 @@ class RunRitual:
 
         """
         session = self._session
-        actors = session.actors
-        assert actors is not None, "the run ritual drives a started session"
+        actors = session.booted.actors
         try:
             await path_builder(
                 bot=actors.bot,

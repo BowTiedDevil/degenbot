@@ -18,9 +18,7 @@ use degenbot_aave::{
     run_aave_sync, AaveSyncSpec, CheckpointCadence, ContinuousSyncError, ContinuousSyncReport,
     NoProgress, PollPolicy, RunError,
 };
-use degenbot_db::sync::{
-    EvidenceLimits, StopReason, StoppingPolicy, TargetSpec, TerminalDisposition, WriterError,
-};
+use degenbot_db::sync::{EvidenceLimits, RunStop, StoppingPolicy, TargetSpec, WriterError};
 use degenbot_db::AaveUpdaterDb;
 use degenbot_rpc::observation::AlloyObservationProvider;
 use degenbot_rpc::provider::AlloyProvider;
@@ -227,10 +225,9 @@ pub(crate) fn run_markets(
             now_ms: crate::database::now_ms()?,
         };
         let report = run_aave_sync(&db, spec).map_err(|error| map_failure(error, market.id))?;
-        let outcome = outcome_of(&report, cancel.is_cancelled());
-        let cancelled = matches!(outcome, AaveUpdateOutcome::Cancelled { .. });
-        entries.push(entry(market, outcome));
-        if cancelled {
+        let stop = RunStop::of(report.outcome);
+        entries.push(entry(market, outcome_of(&report, stop)));
+        if stop.is_cancelled() {
             break;
         }
         if policy == Policy::Update {
@@ -289,35 +286,32 @@ fn preview_target(stopping: StoppingPolicy) -> Option<u64> {
 /// A cooperative cancel is a successful stop; a stop the record carries a
 /// disposition for is reported as `Stopped`, so the console's exit code and the
 /// record cannot disagree.
-fn outcome_of(report: &ContinuousSyncReport, cancelled: bool) -> AaveUpdateOutcome {
+fn outcome_of(report: &ContinuousSyncReport, stop: RunStop) -> AaveUpdateOutcome {
     let ContinuousSyncReport {
         from_block,
         to_block,
         chunks_committed,
         total_events_applied,
         checkpoints,
-        outcome,
         ..
     } = report.clone();
-    if outcome == StopReason::AdministrativeStop && cancelled {
-        return AaveUpdateOutcome::Cancelled {
-            from_block,
-            to_block,
-            chunks_committed,
-            total_events_applied,
-            checkpoints,
-        };
-    }
-    match outcome.disposition() {
-        TerminalDisposition::Clean => AaveUpdateOutcome::Advanced {
+    match stop {
+        RunStop::Cancelled => AaveUpdateOutcome::Cancelled {
             from_block,
             to_block,
             chunks_committed,
             total_events_applied,
             checkpoints,
         },
-        _ => AaveUpdateOutcome::Stopped {
-            reason: outcome,
+        RunStop::Completed => AaveUpdateOutcome::Advanced {
+            from_block,
+            to_block,
+            chunks_committed,
+            total_events_applied,
+            checkpoints,
+        },
+        RunStop::Stopped(reason) => AaveUpdateOutcome::Stopped {
+            reason,
             from_block,
             to_block,
             chunks_committed,
@@ -391,6 +385,8 @@ mod tests {
     )]
 
     use std::num::NonZeroU64;
+
+    use degenbot_db::sync::StopReason;
 
     use super::*;
 
@@ -503,7 +499,18 @@ mod tests {
 
     #[test]
     fn a_cancelled_administrative_stop_is_a_cancelled_outcome() {
-        let report = ContinuousSyncReport {
+        let report = ended(StopReason::Cancelled);
+        assert!(matches!(
+            outcome_of(&report, RunStop::of(report.outcome)),
+            AaveUpdateOutcome::Cancelled {
+                chunks_committed: 1,
+                ..
+            }
+        ));
+    }
+
+    fn ended(outcome: StopReason) -> ContinuousSyncReport {
+        ContinuousSyncReport {
             chain_id: 1,
             market_id: 1,
             from_block: Some(100),
@@ -511,18 +518,82 @@ mod tests {
             chunks_committed: 1,
             total_events_applied: 0,
             checkpoints: Vec::new(),
-            outcome: StopReason::AdministrativeStop,
-        };
+            outcome,
+        }
+    }
+
+    /// A chunk cap that landed short is the run's completion, not an operator
+    /// cancel: the store states which cause ended the run, so the cap can no longer
+    /// borrow the cancel's verdict from a process-local latch.
+    #[test]
+    fn administrative_stop_with_the_latch_clear_is_not_cancelled() {
+        assert!(
+            matches!(
+                outcome_of(
+                    &ended(StopReason::AdministrativeStop),
+                    RunStop::of(StopReason::AdministrativeStop)
+                ),
+                AaveUpdateOutcome::Advanced { .. }
+            ),
+            "a cap stop completed its work"
+        );
         assert!(matches!(
-            outcome_of(&report, true),
-            AaveUpdateOutcome::Cancelled {
-                chunks_committed: 1,
-                ..
-            }
+            outcome_of(
+                &ended(StopReason::Cancelled),
+                RunStop::of(StopReason::Cancelled)
+            ),
+            AaveUpdateOutcome::Cancelled { .. }
         ));
-        assert!(matches!(
-            outcome_of(&report, false),
-            AaveUpdateOutcome::Advanced { .. }
-        ));
+    }
+
+    /// The pool door's verdict for the same run, stated through its own report.
+    fn pool_verdict(outcome: StopReason, stop: RunStop) -> bool {
+        matches!(
+            crate::pool::pool_update_report(
+                degenbot_pool_updater::PoolSyncReport {
+                    chain_id: 1,
+                    from_block: 100,
+                    to_block: 101,
+                    deferred_above: None,
+                    committed_through: Some(101),
+                    chunks_committed: 1,
+                    total_pools_written: 0,
+                    total_liquidity_applies: 0,
+                    outcome,
+                },
+                stop,
+                None,
+            ),
+            crate::report::PoolReport::UpdateCancelled { .. }
+        )
+    }
+
+    /// Every door renders the one projection, so a capped run cannot read
+    /// cancelled at one seam and completed at another.
+    #[test]
+    fn a_capped_aave_run_reports_one_verdict_through_every_door() {
+        use degenbot_pool_updater::RunTerminal;
+
+        for outcome in [
+            StopReason::Cancelled,
+            StopReason::AdministrativeStop,
+            StopReason::TargetComplete,
+            StopReason::FollowPhaseOwed,
+            StopReason::FenceCompromised,
+        ] {
+            let stop = RunStop::of(outcome);
+            let aave = matches!(
+                outcome_of(&ended(outcome), stop),
+                AaveUpdateOutcome::Cancelled { .. }
+            );
+            let pool = pool_verdict(outcome, stop);
+            let terminal = matches!(RunTerminal::of(stop), RunTerminal::Cancelled);
+            assert_eq!(
+                (aave, pool, terminal),
+                (aave, aave, aave),
+                "{outcome:?}: the aave door, the pool door, and the terminal report \
+                 state one verdict"
+            );
+        }
     }
 }

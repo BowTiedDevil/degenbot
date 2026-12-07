@@ -504,6 +504,13 @@ The `address(0)` convention by which a Uniswap V4 PoolManager encodes
 input.
 _Avoid_: exposing it as a Curve encoding or a universal token alias.
 
+**Currency bridge**:
+The explicit wrap/unwrap step converting between **NativeToken** and its WETH
+representation at a path boundary whose adjacent hops trade different
+representations. 1:1 and fee-free at the WETH contract; native/WETH is the only
+pair any path may bridge.
+_Avoid_: treating a swap as an implicit conversion; a universal WETH/native alias.
+
 ## Pool construction
 
 **Pool construction**:
@@ -1459,6 +1466,13 @@ The built-in executor's report of one measured execution: gross WETH-equivalent 
 before bribe payment and the actual bribe paid. It is simulation assessment evidence,
 not a value recoverable from an Ethereum transaction receipt.
 _Avoid_: treating zero as an unmeasured result or a sweep balance as arbitrage profit.
+
+**Profit asset**:
+The asset a cycle enters, closes, and declares its profit in — one member of the
+declared profit-asset set. Every member carries its own declared minimum net
+profit and explicit margin; the conceptual **NativeToken** and WETH are both
+valid members.
+_Avoid_: "profit token" (the retired single pin), "base quote", "stake asset".
 
 **Profit mode**:
 The accounting domain used by the built-in executor's non-decrease and minimum-profit

@@ -235,6 +235,7 @@ fn overfed_v4_engine() -> (ArbitrageEngine, u64, Vec<std::sync::Arc<MixedPath>>)
 fn worker_probe_ctx(
     core: Arc<degenbot_substrate::state_lock::StateLock<degenbot_substrate::BotState>>,
     pool_refs: Vec<std::sync::Arc<MixedPath>>,
+    inline_sim: Option<Arc<dyn crate::arb_engine::inline_sim::InlineSimulator>>,
 ) -> Arc<SolveCycleShared> {
     Arc::new(SolveCycleShared::for_test(
         0,
@@ -242,7 +243,7 @@ fn worker_probe_ctx(
         core,
         pool_refs,
         true,
-        None,
+        inline_sim,
     ))
 }
 /// The over-fed two-hop fixture every clamp/merge test shares: a V2 hop
@@ -289,7 +290,7 @@ fn worker_clamp_matches_engine_clamp_bit_for_bit() {
         engine_report.result.consumed_inputs[1] < U256::from(1u128) << 120,
         "premise: the V4 hop input clamp fired"
     );
-    let ctx = worker_probe_ctx(Arc::clone(engine.core()), pool_refs);
+    let ctx = worker_probe_ctx(Arc::clone(engine.core()), pool_refs, None);
     let worker_report =
         expect_finalized(clamp_result_in_worker(&ctx, 0, path_id, overfed_result()));
     assert_eq!(
@@ -508,7 +509,7 @@ fn merge_stores_a_finalized_report_verbatim_and_finalizes_an_unfinalized_one_onc
     let metadata = BlockMetadata::default();
 
     // Worker arm: the clamp commits once; the merge stores the report as-is.
-    let ctx = worker_probe_ctx(Arc::clone(engine.core()), pool_refs);
+    let ctx = worker_probe_ctx(Arc::clone(engine.core()), pool_refs, None);
     let report = expect_finalized(clamp_result_in_worker(&ctx, 0, path_id, overfed_result()));
     assert_eq!(
         report.status,
@@ -689,7 +690,7 @@ fn a_refused_candidate_merges_nothing() {
 #[test]
 fn the_worker_clamp_reports_a_refusal_as_absence() {
     let (engine, path_id, pool_refs) = overfed_v4_engine();
-    let ctx = worker_probe_ctx(Arc::clone(engine.core()), pool_refs);
+    let ctx = worker_probe_ctx(Arc::clone(engine.core()), pool_refs, None);
     let mut caveated = overfed_result();
     caveated.caveats = degenbot_pools::Caveats::HOOKED_POOL;
     assert!(
@@ -840,14 +841,14 @@ fn inline_sim_payload_emits_worker_sim_span_with_verdict() {
     let (provider, tracer) = otel::provider_with_exporter(exporter.clone());
     let subscriber = tracing_subscriber::registry().with(otel::layer(tracer));
     let (engine, path_id, pool_refs) = overfed_v4_engine();
-    let mut ctx = worker_probe_ctx(Arc::clone(engine.core()), pool_refs);
-    // Fresh Arc (refcount 1): install the stub via get_mut.
-    Arc::get_mut(&mut ctx)
-        .expect("probe ctx exclusively owned")
-        .inline_sim = Some(Arc::new(StubSim {
-        fail: false,
-        path_id,
-    }));
+    let ctx = worker_probe_ctx(
+        Arc::clone(engine.core()),
+        pool_refs,
+        Some(Arc::new(StubSim {
+            fail: false,
+            path_id,
+        })),
+    );
     let result = SolvePathResult {
         optimal_input: U256::from(1_000_000_000u64),
         profit: U256::from(1_000u64),

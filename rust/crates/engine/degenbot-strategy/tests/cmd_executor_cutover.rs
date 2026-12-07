@@ -9,12 +9,13 @@ use std::sync::{atomic::AtomicU64, Arc};
 use alloy::primitives::{address, Address, B256};
 
 use degenbot_core::fee::{V2FeePair, V2Fees};
-use degenbot_strategy::backrun::{Decision, MevblockerBackrun};
+use degenbot_strategy::backrun::MevblockerBackrun;
 use degenbot_strategy::backrun_engine::{BackrunHopRef, LaneCandidate, LaneFamily};
 use degenbot_strategy::backrun_strategy::{BackrunEvaluated, BackrunStrategy};
 use degenbot_strategy::cmd_executor_adapter::{CmdExecutorAdapter, CmdExecutorOutcome};
 use degenbot_strategy::execution_context::{ExecutionContext, ETHEREUM_WETH as WETH};
 use degenbot_strategy::frame_pipeline::{PipelineConfig, StageTrace};
+use degenbot_strategy::pending_tx::FrameProduct;
 use degenbot_strategy::pending_tx::{GateInput, PendingTxReaction};
 use degenbot_strategy::project_candidate;
 
@@ -183,16 +184,21 @@ fn wallet_true_net_bid_recomposes_through_the_session_adapter() {
         },
     );
 
-    assert!(matches!(decided.decision, Decision::Bid { .. }));
-    let economics = decided.economics.expect("wallet economics are recorded");
-    assert_eq!(economics.bribe_bips, 8_950);
-    assert_eq!(
-        economics.bid_wei,
-        alloy::primitives::U256::from(895_000_000u64)
+    assert!(
+        matches!(&decided, FrameProduct::Bidding { .. }),
+        "a clearing bid is a payload-owning bid: {decided:?}"
     );
-    let submit = decided
-        .submit_calldata
-        .expect("recomposed calldata submits");
+    let FrameProduct::Bidding {
+        economics,
+        calldata: submit,
+        requested_bid,
+        ..
+    } = decided
+    else {
+        return;
+    };
+    assert_eq!(economics.bribe_bips, 8_950);
+    assert_eq!(requested_bid, alloy::primitives::U256::from(895_000_000u64));
     assert_ne!(
         submit, ceiling.sim_calldata,
         "wallet-true bips replace the ceiling config"

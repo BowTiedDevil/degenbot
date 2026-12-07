@@ -19,11 +19,12 @@ use super::driver_loop::{
     advance_priced_head, decode_predecessor, journal_reentry_outcome, nonce_lane_evidence,
     outcome_for, park_blocked_frame, pool_known_gap_for_tick, predecessor_hash,
     quarantine_journal_path, record_gap_park, reentry_outcome, route_failed_hydration,
-    route_unhydratable_hydration, run_frame, DriverHandle, FrameOutcome, GapParkMemo, LoopDecline,
-    LoopPhase, LoopShared, ReentryOutcome, FEED_PREFIX,
+    route_unhydratable_hydration, run_frame, FrameOutcome, GapParkMemo, LoopEnd, LoopShared,
+    ReentryOutcome, FEED_PREFIX, MISSING_FEED,
 };
 use super::node_capability::NodeCapability;
 use crate::frame_pipeline::{bid_submission_target, build_broadcast_relays};
+use degenbot_substrate::driver_spawn::{DriverStart, DriverStopRefusal, StopLatch};
 
 /// The `(decision, reason)` buckets the installed frame-decision port recorded.
 /// The substrate's port is process-global and installs once, so every assertion
@@ -169,69 +170,225 @@ async fn one_boot_product_shares_db_registry_graph_and_policy_facts() {
     assert_eq!(peer.verify_level(), VerifyLevel::Off);
 }
 
-/// The lifecycle FSM is total and closed: every state answers every verb
-/// with a next state or a typed decline.
+/// The stop latch is one write: a live loop's request arms the flag however
+/// many times it is asked, and the loop's own shared state reads that one fact.
 #[test]
-fn lifecycle_transition_table_is_total_and_closed() {
-    for state in [
-        LoopPhase::Starting,
-        LoopPhase::Running,
-        LoopPhase::Stopping,
-        LoopPhase::Stopped,
-    ] {
-        if state == LoopPhase::Starting {
-            assert_eq!(state.on_running(), Ok(LoopPhase::Running));
-        } else {
-            assert_eq!(state.on_running(), Err(LoopDecline::StartRequiresStarting));
-        }
-
-        if matches!(state, LoopPhase::Starting | LoopPhase::Running) {
-            assert_eq!(state.on_stop(), Ok(LoopPhase::Stopping));
-        } else {
-            assert_eq!(state.on_stop(), Err(LoopDecline::StopRequiresLive));
-        }
-
-        if state == LoopPhase::Stopped {
-            assert_eq!(state.on_stopped(), Err(LoopDecline::StoppedRequiresLive));
-        } else {
-            assert_eq!(state.on_stopped(), Ok(LoopPhase::Stopped));
-        }
-    }
+fn a_stop_request_arms_the_one_latch_and_is_idempotent() {
+    let stop = StopLatch::new();
+    let shared = LoopShared::new(stop.clone());
+    assert!(!shared.stop_requested());
+    assert_eq!(stop.request(), Ok(()));
+    assert_eq!(stop.request(), Ok(()));
+    assert!(shared.stop_requested());
 }
 
-/// A stop request flips a live handle to `Stopping` and arms the loop's
-/// flag; a second request declines, and the loop's return lands `Stopped`.
-#[tokio::test]
-async fn stop_walks_a_live_handle_to_stopping_and_is_idempotent() {
-    let shared = Arc::new(LoopShared::new());
-    let handle = DriverHandle {
-        shared: Arc::clone(&shared),
-        run: Some(Box::pin(async {})),
-    };
-    assert_eq!(handle.state(), LoopPhase::Starting);
-    assert_eq!(handle.stop(), Ok(LoopPhase::Stopping));
-    assert!(shared.stop_requested());
-    assert_eq!(
-        handle.stop(),
-        Err(LoopDecline::StopRequiresLive),
-        "a stopping driver refuses a second stop"
+/// The terminal fact is written once: the first statement of how the loop
+/// ended is the one the handle reports.
+#[test]
+fn the_loop_end_is_written_once_and_the_first_fact_wins() {
+    let shared = LoopShared::new(StopLatch::new());
+    assert_eq!(shared.ended(), None);
+    shared.finish(LoopEnd::Completed);
+    shared.finish(LoopEnd::Failed(String::from("late")));
+    assert_eq!(shared.ended(), Some(LoopEnd::Completed));
+}
+
+/// The boot for the loop-end tests: a default facet over the offline chain,
+/// its head subscription claimed from a fresh hub, and no declared Aave state.
+async fn loop_end_boot(
+    dry_run_jsonl: Option<std::path::PathBuf>,
+) -> (
+    crate::backrun_driver::BackrunStrategyBoot,
+    degenbot_eventhub::Hub,
+) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db_path = dir.path().join("connectors.db");
+    degenbot_db::create_new_database(&db_path).expect("fresh database");
+    let provider = Arc::new(
+        degenbot_rpc::offline::OfflineProvider::from_json_str(
+            &serde_json::json!({
+                "chain_id": 1u64,
+                "block_number": 21_000_000u64,
+                "timestamp": 0u64,
+                "calls": {},
+                "code": {},
+            })
+            .to_string(),
+        )
+        .expect("valid offline JSON")
+        .as_alloy_provider(),
     );
-    shared.mark_stopped();
-    assert_eq!(handle.state(), LoopPhase::Stopped);
-    assert!(handle.state().is_terminal());
+    let mut config = degenbot_config::BotConfig::default();
+    config.logging.dry_run_jsonl = dry_run_jsonl;
+    let resources = crate::backrun_driver::resolve_backrun_boot(
+        Arc::new(config),
+        db_path,
+        crate::backrun_driver::BackrunNodeJoin {
+            rpc_url: String::from("http://offline.invalid"),
+            provider: Arc::clone(&provider),
+            chain_id: 1,
+            capability: Arc::new(crate::backrun_driver::AnyRequestTransport),
+        },
+    )
+    .await;
+    let boot = resources.strategy_boot(crate::backrun_driver::BackrunEcosystem::Mevblocker);
+    let hub = degenbot_eventhub::Hub::new();
+    (boot, hub)
 }
 
-/// A stop requested before the loop's first poll is not resurrected by
-/// `begin_running`: the loop sees the armed flag and drains.
-#[tokio::test]
-async fn begin_running_does_not_resurrect_a_requested_stop() {
-    let shared = LoopShared::new();
-    assert_eq!(shared.request_stop(), Ok(LoopPhase::Stopping));
-    shared.begin_running();
-    assert_eq!(*shared.state.lock(), LoopPhase::Stopping);
-    assert!(shared.stop_requested());
-    shared.mark_stopped();
-    assert_eq!(*shared.state.lock(), LoopPhase::Stopped);
+/// A submission lane the loop-end boots can carry: nothing is ever stamped
+/// through it, so the authority starts at nonce zero.
+fn loop_lane() -> Arc<
+    degenbot_substrate::nonce::NonceLane<degenbot_submission::submission_ledger::SubmissionLedger>,
+> {
+    use degenbot_submission::submission_ledger::SubmissionLedger;
+
+    let authority = Arc::new(degenbot_substrate::nonce::NonceAuthority::new(0));
+    Arc::new(authority.mint_lane(
+        degenbot_substrate::nonce::StrategyId::new("loop-end"),
+        Arc::new(SubmissionLedger::new()),
+        degenbot_substrate::nonce::LanePolicy::default(),
+    ))
+}
+
+/// A live arm that booted without the stream its source kind minted can never
+/// serve a frame: the host reads that as a halt, never as a clean stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loop_that_booted_without_its_feed_reports_failed() {
+    let (boot, hub) = loop_end_boot(None).await;
+    let handle = crate::backrun_driver::BackrunDriver::start(
+        boot,
+        hub.subscribe_head(),
+        None,
+        loop_lane(),
+        None,
+        StopLatch::new(),
+    )
+    .await
+    .expect("the feed-free boot starts");
+
+    assert_eq!(
+        handle.wait().await,
+        LoopEnd::Failed(String::from(MISSING_FEED)),
+        "a feed-free boot is the loop's own wiring failure, not a clean stop"
+    );
+}
+
+/// The host's exit vocabulary is total over the loop's ends: a stop request
+/// and a finished capture are clean stops, a wiring failure is a halt that
+/// carries its cause into the tombstone.
+#[test]
+fn the_loop_ends_reach_the_host_as_a_halt_or_a_clean_stop() {
+    use super::driver_boot::driver_exit;
+    use degenbot_substrate::driver_spawn::DriverExit;
+
+    assert_eq!(
+        driver_exit(LoopEnd::Requested),
+        DriverExit::Stopped,
+        "a requested stop leaves no tombstone"
+    );
+    assert_eq!(
+        driver_exit(LoopEnd::Completed),
+        DriverExit::Stopped,
+        "a finished capture leaves no tombstone"
+    );
+    assert_eq!(
+        driver_exit(LoopEnd::Failed(String::from(MISSING_FEED))),
+        DriverExit::Halted(String::from(MISSING_FEED)),
+        "a wiring failure becomes the tombstone detail"
+    );
+}
+
+/// A dry-run over a capture finishes its work: the end is `Completed`, never
+/// the `Requested` a stop request produces.
+#[tokio::test(flavor = "multi_thread")]
+async fn dry_run_completion_is_not_a_stop_request() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let capture = dir.path().join("frames.jsonl");
+    std::fs::write(&capture, "").expect("an empty capture");
+    let (boot, hub) = loop_end_boot(Some(capture)).await;
+    let host_latch = StopLatch::new();
+    let handle = crate::backrun_driver::BackrunDriver::start(
+        boot,
+        hub.subscribe_head(),
+        None,
+        loop_lane(),
+        None,
+        host_latch.clone(),
+    )
+    .await
+    .expect("the dry-run boot starts");
+
+    assert_eq!(handle.wait().await, LoopEnd::Completed);
+    assert!(
+        host_latch.ended(),
+        "the loop's terminal write closes the latch its host holds"
+    );
+    assert_eq!(
+        host_latch.request(),
+        Err(DriverStopRefusal::AlreadyEnded),
+        "a finished capture is a returned loop, so its latch refuses a stop"
+    );
+    assert!(!host_latch.requested());
+}
+
+/// A spawned loop stops on request: the host's latch is the one the loop
+/// drains on, and the terminal fact names the request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spawned_loop_stops_on_the_hosts_latch() {
+    let (boot, hub) = loop_end_boot(None).await;
+    let (_pump, stream) = degenbot_rpc::pending_tx_stream::PendingTxPump::mint(
+        &hub,
+        degenbot_rpc::pending_tx_stream::PendingTxFeedConfig::Txpool(
+            degenbot_rpc::txpool_feed::TxpoolFeedConfig::defaults(),
+        ),
+    )
+    .expect("one ring per source kind");
+    let host_latch = StopLatch::new();
+    let handle = crate::backrun_driver::BackrunDriver::start(
+        boot,
+        hub.subscribe_head(),
+        None,
+        loop_lane(),
+        Some(stream),
+        host_latch.clone(),
+    )
+    .await
+    .expect("the live boot starts");
+
+    host_latch.request().expect("the spawned loop is live");
+    assert_eq!(handle.wait().await, LoopEnd::Requested);
+    assert!(host_latch.requested());
+    assert!(host_latch.ended());
+}
+
+/// The spawn factory carries the host's latch into the boot future it mints,
+/// and a boot that never reaches a loop still closes it: a refused boot is a
+/// returned lane, so its latch refuses a stop rather than arming a dead one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_spawn_factory_closes_the_latch_a_refused_boot_never_drains() {
+    use degenbot_substrate::driver_spawn::DriverExit;
+
+    let (boot, hub) = loop_end_boot(None).await;
+    let host_latch = StopLatch::new();
+    let spawn =
+        crate::backrun_driver::backrun_spawn_factory(boot, hub.subscribe_head(), loop_lane(), None);
+    let exit = spawn(DriverStart {
+        lane: None,
+        stop: host_latch.clone(),
+    })
+    .await;
+
+    assert!(
+        matches!(exit, DriverExit::Halted(_)),
+        "the offline fixture DB holds no pools, so the boot refuses its connector index: {exit:?}"
+    );
+    assert!(
+        host_latch.ended(),
+        "the factory hands the host's latch to the boot future, which closes it on refusal"
+    );
+    assert_eq!(host_latch.request(), Err(DriverStopRefusal::AlreadyEnded));
+    assert!(!host_latch.requested());
 }
 
 #[tokio::test]
@@ -483,8 +640,6 @@ fn predecessor_failure_classes_route_by_evidence_not_by_death() {
 /// and re-arms on a same-nonce replacement.
 #[test]
 fn predecessor_malformed_parks_with_guard_content_and_rearms_on_replacement() {
-    use crate::gap_quarantine::FrameState;
-
     let (dir, path) = temp_journal("predecessor-malformed");
     let mut journal = QuarantineJournal::open(&path).expect("open");
     let mut q = Quarantine::new();
@@ -498,9 +653,8 @@ fn predecessor_malformed_parks_with_guard_content_and_rearms_on_replacement() {
         &mut q,
         Some(&mut journal),
     );
-    assert_eq!(
-        q.state(f.hash()),
-        Some(FrameState::Tracked),
+    assert!(
+        q.is_tracked(f.hash()),
         "the frame stays parked (un-resolved)"
     );
     assert_eq!(
@@ -599,8 +753,6 @@ fn failed_pending_read_degrades_to_empty_gap_and_frontier_still_rescues() {
 /// re-parked and no resolve is written.
 #[test]
 fn predecessor_hydration_failure_routes_transient_through_the_fold() {
-    use crate::gap_quarantine::FrameState;
-
     assert!(decode_predecessor(Address::ZERO, 10, &serde_json::Value::Null).is_err());
     assert!(decode_predecessor(Address::ZERO, 10, &serde_json::json!({"to": null})).is_err());
     let good = serde_json::json!({
@@ -621,7 +773,7 @@ fn predecessor_hydration_failure_routes_transient_through_the_fold() {
     let mut q = Quarantine::new();
     let f = parked(72);
     route_failed_hydration(&f, &mut q, Some(&mut journal));
-    assert_eq!(q.state(f.hash()), Some(FrameState::Tracked));
+    assert!(q.is_tracked(f.hash()));
     assert_eq!(resolve_count(&path), 0, "a transient writes no resolve");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -826,9 +978,8 @@ fn transient_reentry_failure_reparks_and_leaves_no_resolve() {
     let f = parked(61);
     journal_reentry_outcome(&f, ReentryOutcome::Transient, &mut q, Some(&mut journal));
 
-    assert_eq!(
-        q.state(f.hash()),
-        Some(crate::gap_quarantine::FrameState::Tracked),
+    assert!(
+        q.is_tracked(f.hash()),
         "the original frame is back in quarantine"
     );
     assert_eq!(
@@ -883,8 +1034,6 @@ fn blocked_reentry_does_not_resolve_or_duplicate() {
 /// caller's classification.
 #[test]
 fn a_blocked_bid_parks_at_the_frontier_and_reenters_on_the_next_pass() {
-    use crate::gap_quarantine::FrameState;
-
     let (dir, path) = temp_journal("blocked-park");
     let mut journal = QuarantineJournal::open(&path).expect("open");
     let mut q = Quarantine::new();
@@ -897,9 +1046,8 @@ fn a_blocked_bid_parks_at_the_frontier_and_reenters_on_the_next_pass() {
         1,
         "the blocked frame is parked exactly once"
     );
-    assert_eq!(
-        q.state(f.hash()),
-        Some(FrameState::Tracked),
+    assert!(
+        q.is_tracked(f.hash()),
         "a blocked bid is tracked, never resolved"
     );
     assert_eq!(park_line_count(&path), 1, "the park is durable");
@@ -1697,9 +1845,10 @@ async fn an_undialable_sim_endpoint_is_a_typed_refusal() {
 // reader, never a live node.
 
 use super::driver_policy::{
-    head_evidence, initial_wallet_gas_cost, wallet_gas_cost_at, wallet_gas_cost_for_head,
-    BaseFeeAnswer, BlockFeeFuture, BlockFeeReader, HeadEvidence,
+    head_evidence, initial_priced_head, priced_head_at, priced_head_for_head, wallet_gas_cost,
+    BaseFeeAnswer, BlockFeeFuture, BlockFeeReader, HeadEvidence, LEGACY_NEXT_BASE_FEE_WEI,
 };
+use crate::frame_pipeline::PricedHead;
 use degenbot_eventhub::{ChainAnchor, Head, HeadMetadata};
 
 fn anchor(number: u64) -> ChainAnchor {
@@ -1788,14 +1937,14 @@ fn pricing_cfg() -> crate::backrun::BackrunConfig {
     }
 }
 
-/// A transport refusal prices nothing and carries the transport's own
-/// message: no 30-gwei default can stand in for a read that never happened.
+/// A failed block read prices NOTHING: no priced head exists, so no bid can
+/// carry a fee the chain never proved. The 30-gwei default that stood here was
+/// the bug - it priced a bid at a fee that read failed to produce.
 #[tokio::test]
-async fn rpc_failure_is_no_price_never_the_legacy_default() {
-    let cfg = pricing_cfg();
+async fn a_failed_block_read_never_prices_a_bid() {
     let reader = FakeFeeReader::new(Ok(7), Err(String::from("rpc timeout")));
 
-    let priced = wallet_gas_cost_at(&reader, 7, &cfg, HeadEvidence::Unread).await;
+    let priced = priced_head_at(&reader, 7, HeadEvidence::Unread).await;
     let error = priced.expect_err("a refused read prices nothing");
 
     assert!(
@@ -1812,10 +1961,9 @@ async fn rpc_failure_is_no_price_never_the_legacy_default() {
 /// refusal names the number the node did not have.
 #[tokio::test]
 async fn missing_block_is_no_price_never_block_zero() {
-    let cfg = pricing_cfg();
     let reader = FakeFeeReader::new(Ok(7), Ok(BaseFeeAnswer::MissingBlock));
 
-    let priced = wallet_gas_cost_at(&reader, 7, &cfg, HeadEvidence::Unread).await;
+    let priced = priced_head_at(&reader, 7, HeadEvidence::Unread).await;
     let error = priced.expect_err("a block the node does not have prices nothing");
 
     assert_eq!(
@@ -1828,39 +1976,61 @@ async fn missing_block_is_no_price_never_block_zero() {
 /// post-London header always carries one) and prices ONLY at the explicit
 /// legacy policy: `300_000` gas x (30 gwei next base fee + 2 gwei priority).
 #[tokio::test]
-async fn missing_base_fee_prices_the_explicit_legacy_policy_only() {
+async fn a_proven_legacy_block_prices_at_the_policy_constant() {
     let cfg = pricing_cfg();
     let reader = FakeFeeReader::new(Ok(7), Ok(BaseFeeAnswer::MissingBaseFee));
 
-    let priced = wallet_gas_cost_at(&reader, 7, &cfg, HeadEvidence::Unread).await;
-    let cost = priced.expect("a proven legacy block prices at the explicit policy");
+    let priced = priced_head_at(&reader, 7, HeadEvidence::Unread)
+        .await
+        .expect("a proven legacy block prices at the explicit policy");
 
-    assert_eq!(cost, 9_600_000_000_000_000);
+    assert_eq!(priced.base_fee_next, LEGACY_NEXT_BASE_FEE_WEI);
+    assert_eq!(wallet_gas_cost(priced, &cfg), 9_600_000_000_000_000);
 }
 
-/// A fresh base fee prices the wallet cost at its next-base-fee derivation:
-/// `300_000` gas x (10 gwei x 1.2 next base fee + 2 gwei priority).
+/// The bid's `base_fee_next` is the priced head's own value: one `*12/10`
+/// derivation stands between the block read and the fee the submission sizes
+/// `maxFeePerGas` from.
 #[tokio::test]
-async fn fresh_base_fee_prices_the_wallet_cost() {
+async fn the_bid_carries_the_priced_next_base_fee() {
     let cfg = pricing_cfg();
     let reader = FakeFeeReader::new(Ok(42), Ok(BaseFeeAnswer::Fee(10_000_000_000)));
 
-    let priced = wallet_gas_cost_at(&reader, 42, &cfg, HeadEvidence::Unread).await;
-    let cost = priced.expect("a fresh base fee prices");
+    let priced = priced_head_at(&reader, 42, HeadEvidence::Unread)
+        .await
+        .expect("a fresh base fee prices");
 
-    assert_eq!(cost, 4_200_000_000_000_000);
+    assert_eq!(priced.number, 42, "the price names the head it read");
+    assert_eq!(
+        priced.base_fee_next, 12_000_000_000,
+        "one *12/10 derivation: 10 gwei x 1.2"
+    );
+    assert_eq!(
+        wallet_gas_cost(priced, &cfg),
+        4_200_000_000_000_000,
+        "300_000 gas x (12 gwei next base fee + 2 gwei priority)"
+    );
+    assert_eq!(reader.asked(), Some(42), "the price rides the head it read");
 }
 
-/// The initial price rides the head the node reports, never block zero.
+/// The boot's price rides the head the node reports, never block zero.
 #[tokio::test]
-async fn initial_wallet_gas_cost_prices_at_the_fetched_head_never_zero() {
+async fn the_boot_prices_the_head_it_fetched() {
     let cfg = pricing_cfg();
     let reader = FakeFeeReader::new(Ok(42), Ok(BaseFeeAnswer::Fee(10_000_000_000)));
 
-    let priced = initial_wallet_gas_cost(&reader, &cfg).await;
-    let cost = priced.expect("a fresh base fee prices");
+    let priced = initial_priced_head(&reader)
+        .await
+        .expect("a fresh base fee prices");
 
-    assert_eq!(cost, 4_200_000_000_000_000);
+    assert_eq!(
+        priced,
+        PricedHead {
+            number: 42,
+            base_fee_next: 12_000_000_000,
+        }
+    );
+    assert_eq!(wallet_gas_cost(priced, &cfg), 4_200_000_000_000_000);
     assert_eq!(
         reader.asked(),
         Some(42),
@@ -1872,13 +2042,12 @@ async fn initial_wallet_gas_cost_prices_at_the_fetched_head_never_zero() {
 /// and prices nothing, rather than pricing block zero.
 #[tokio::test]
 async fn head_read_failure_is_no_price_never_block_zero() {
-    let cfg = pricing_cfg();
     let reader = FakeFeeReader::new(
         Err(String::from("connection refused")),
         Ok(BaseFeeAnswer::Fee(10_000_000_000)),
     );
 
-    let priced = initial_wallet_gas_cost(&reader, &cfg).await;
+    let priced = initial_priced_head(&reader).await;
     let error = priced.expect_err("a head that never arrived prices nothing");
 
     assert!(
@@ -1903,7 +2072,7 @@ async fn head_read_failure_is_no_price_never_block_zero() {
 /// previous cost and no state claims a head the gate could not price was
 /// handled.
 #[tokio::test]
-async fn a_failed_gas_price_refresh_leaves_the_head_unhandled() {
+async fn a_head_with_a_transport_failure_is_skipped_not_priced() {
     let cfg = pricing_cfg();
     let reader = FakeFeeReader::new(Ok(42), Err(String::from("rpc timeout")));
     let gate = AtomicU64::new(777);
@@ -1946,7 +2115,15 @@ async fn a_fresh_gas_price_refresh_advances_the_head_and_the_gate() {
 
     let head = head_at(42);
     let advanced = advance_priced_head(&reader, &head, &cfg, &gate, &dispatcher, &mut cursor).await;
-    advanced.expect("a fresh price handles the head");
+    let priced = advanced.expect("a fresh price handles the head");
+    assert_eq!(
+        priced,
+        PricedHead {
+            number: 42,
+            base_fee_next: 12_000_000_000,
+        },
+        "the handled head hands back the one price the bid carries"
+    );
 
     assert_eq!(
         gate.load(Ordering::Relaxed),
@@ -1980,13 +2157,15 @@ async fn a_full_head_prices_at_one_point_two_times_the_header_fee_without_a_refe
         }),
     );
 
-    let cost = wallet_gas_cost_for_head(&reader, &head, &cfg)
+    let priced = priced_head_for_head(&reader, &head)
         .await
         .expect("a full header prices from its own metadata");
 
+    assert_eq!(priced.base_fee_next, 12_000_000_000);
     assert_eq!(
-        cost, 4_200_000_000_000_000,
-        "300_000 gas x (10 gwei x 1.2 next base fee + 2 gwei priority)"
+        wallet_gas_cost(priced, &cfg),
+        4_200_000_000_000_000,
+        "300_000 gas x (12 gwei next base fee + 2 gwei priority)"
     );
     assert_eq!(
         reader.asked(),
@@ -2011,11 +2190,12 @@ async fn a_proven_legacy_head_uses_the_legacy_fee_policy() {
         }),
     );
 
-    let cost = wallet_gas_cost_for_head(&reader, &head, &cfg)
+    let priced = priced_head_for_head(&reader, &head)
         .await
         .expect("a proven legacy header prices at the explicit policy");
 
-    assert_eq!(cost, 9_600_000_000_000_000);
+    assert_eq!(priced.base_fee_next, LEGACY_NEXT_BASE_FEE_WEI);
+    assert_eq!(wallet_gas_cost(priced, &cfg), 9_600_000_000_000_000);
     assert_eq!(
         reader.asked(),
         None,
@@ -2035,11 +2215,12 @@ async fn a_number_only_head_falls_back_to_the_fee_reader() {
     let reader = FakeFeeReader::new(Ok(42), Ok(BaseFeeAnswer::Fee(10_000_000_000)));
     let head = head_at(42);
 
-    let cost = wallet_gas_cost_for_head(&reader, &head, &cfg)
+    let priced = priced_head_for_head(&reader, &head)
         .await
         .expect("a number-only head prices through the reader");
 
-    assert_eq!(cost, 4_200_000_000_000_000);
+    assert_eq!(priced.base_fee_next, 12_000_000_000);
+    assert_eq!(wallet_gas_cost(priced, &cfg), 4_200_000_000_000_000);
     assert_eq!(
         reader.asked(),
         Some(42),
@@ -2286,6 +2467,12 @@ mod aave_admission {
         } else {
             None
         };
+        // This harness carries no money path (its wallet cost is zero): the
+        // passes it drives end at the work-admission seam.
+        let priced = crate::frame_pipeline::PricedHead {
+            number: head,
+            base_fee_next: 0,
+        };
         let mut spent = U256::ZERO;
         let dispatcher = Arc::new(Mutex::new(Dispatcher::for_block(head)));
         let nonce_lane = lane();
@@ -2303,6 +2490,7 @@ mod aave_admission {
             &pl,
             &mut handle,
             head,
+            priced,
             &mut spent,
             &dispatcher,
             &nonce_lane,
@@ -2369,9 +2557,15 @@ mod aave_admission {
         let hub = Hub::new();
         let head_source = hub.subscribe_head();
 
-        let refused =
-            crate::backrun_driver::BackrunDriver::start(boot, head_source, None, lane(), None)
-                .await;
+        let refused = crate::backrun_driver::BackrunDriver::start(
+            boot,
+            head_source,
+            None,
+            lane(),
+            None,
+            StopLatch::new(),
+        )
+        .await;
         let error = refused
             .err()
             .expect("no continuous updater admits the declared markets");

@@ -84,7 +84,7 @@ pub(crate) enum LaneFailure {
     /// The LANE died mid-flight: the seat thread
     /// abandoned its bin before draining its paths — every still-owed
     /// path becomes one of these terminal records. The fleet cordons
-    /// (the sticky [`degenbot_workers::posture::PostureCause::LaneDeath`]
+    /// (the sticky [`degenbot_workers::posture::CordonCause::LaneDeath`]
     /// input) and the process LIVES: the terminal receipts keep the
     /// outcome ledger exact (solved + suppressed + failed == submitted),
     /// never a stranded submitter, never a silent undercount.
@@ -103,6 +103,7 @@ pub(crate) enum LaneFailure {
 /// only re-apply the margin over committed amounts. Without a report (the
 /// stance-off arm) the raw result rides to the merge, which runs that ONE
 /// finalization itself.
+#[derive(Clone)]
 pub(crate) enum SolveClamp {
     /// The worker clamp produced the final figures; the report owns them.
     Finalized(ClampReport),
@@ -256,7 +257,7 @@ pub(crate) fn drain_death_response(
     // the fleet hosts on a real transition — never a raw `observe_cause`.
     crate::arb_engine::fleet_wake::feed_cause(
         owner,
-        degenbot_workers::posture::PostureCause::LaneDeath,
+        degenbot_workers::posture::CordonCause::LaneDeath,
     );
     let occurrence = DRAIN_DEATH_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if occurrence == 1 || occurrence.is_multiple_of(DRAIN_DEATH_LOG_EVERY) {
@@ -282,9 +283,42 @@ pub(crate) enum ObligationRefusal {
     DuplicateSolved { pid: u64 },
     /// A sim receipt arrived for a pid the lane already concluded.
     LateReceipt { pid: u64 },
-    /// A sim receipt arrived for a submitted pid with nothing parked: no sim
-    /// was scheduled for it, or the receipt was already handed back.
+    /// A sim receipt arrived for a submitted pid with nothing parked. The
+    /// witness door makes this unreachable (a receipt cannot be constructed
+    /// without a park); the arm stays the total answer for a submitted
+    /// obligation.
     NothingParked { pid: u64 },
+}
+
+/// The witness one parked outcome earns: the lane's proof that this pid has an
+/// outcome parked on it. [`SolveLane::park`] mints it (a refused park mints
+/// none) and [`SolveLane::receipt`] consumes it, so a sim receipt can only ever
+/// conclude an obligation the lane actually parked — the pairing that used to be
+/// a call-order contract plus a debug guard is now the in-flight row's type.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ParkedObligation(u64);
+
+impl ParkedObligation {
+    /// The parked path's id: the sim request's key and the record's identity.
+    #[must_use]
+    pub(crate) const fn path_id(&self) -> u64 {
+        self.0
+    }
+
+    /// The scheduler's row key: the in-flight sim row re-mints the witness for
+    /// the pid it was handed. The walk only ever hands it a `path_id()` read
+    /// off the witness the park minted, so a row exists exactly when an
+    /// obligation was parked for it.
+    #[must_use]
+    pub(crate) const fn of_path(pid: u64) -> Self {
+        Self(pid)
+    }
+}
+
+impl PartialEq<u64> for ParkedObligation {
+    fn eq(&self, other: &u64) -> bool {
+        self.0 == *other
+    }
 }
 
 /// One submitted path's obligation — the witness's per-pid state, and the ONE
@@ -367,6 +401,12 @@ impl SolveLane {
     }
 
     /// Conclude one path with the worker's `Some` arm, for a path no sim rode.
+    ///
+    /// Test-only: the walk parks every clamp-committed outcome and concludes it
+    /// through the receipt door, so no production path can reach this one — the
+    /// obligation table's direct-conclusion arm survives for the witness tests
+    /// that exercise the table itself.
+    #[cfg(test)]
     pub(crate) fn solved(&mut self, item: SolveOutcome) -> Result<(), ObligationRefusal> {
         let pid = item.pid;
         self.open(pid)?;
@@ -384,24 +424,34 @@ impl SolveLane {
     /// Park a clamp-committed outcome on its path: the path stays owed that
     /// SAME record, concluded by its scheduled sim's receipt (or by a failure
     /// patch). A second outcome for one path is refused rather than overwriting
-    /// the one already in flight.
-    pub(crate) fn park(&mut self, item: SolveOutcome) -> Result<(), ObligationRefusal> {
+    /// the one already in flight — and a refusal mints no witness, so the sim
+    /// scheduler is never handed one.
+    pub(crate) fn park(
+        &mut self,
+        item: SolveOutcome,
+    ) -> Result<ParkedObligation, ObligationRefusal> {
         let pid = item.pid;
         self.open(pid)?;
         self.obligations.insert(pid, Obligation::Parked(item));
-        Ok(())
+        Ok(ParkedObligation(pid))
     }
 
     /// Deliver one scheduled sim's receipt: it concludes the path's parked
-    /// outcome, attaching the payload the sim produced. A receipt for a path
-    /// with nothing parked (no sim was scheduled for it, or the receipt was
-    /// already handed back) and a receipt arriving after the path's terminal
-    /// record are both refusals — a receipt is never silently dropped.
+    /// outcome, attaching the payload the sim produced. The receipt consumes the
+    /// [`ParkedObligation`] the park minted, so it can only name an obligation
+    /// that really was parked; a receipt arriving after the path's terminal
+    /// record (a failure patch got there first) is refused, never silently
+    /// dropped.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "taking the witness by value is the consumption proof; a reference would let a caller reuse it"
+    )]
     pub(crate) fn receipt(
         &mut self,
-        pid: u64,
+        parked: ParkedObligation,
         payload: Option<SimulatedPathResult>,
     ) -> Result<(), ObligationRefusal> {
+        let ParkedObligation(pid) = parked;
         let Some((_, obligation)) = self.obligations.remove_entry(&pid) else {
             return Err(self.refuse(ObligationRefusal::UnknownPid { pid }));
         };
@@ -517,7 +567,7 @@ impl SolveLane {
 /// mid-flight (its seat thread abandoned the bin before draining its
 /// paths) gets TERMINAL RECEIPTS — every still-owed path patched onto
 /// the pipe as exactly one typed `Failed(LaneFailure::LaneDeath)`
-/// record — the cordoned posture (the sticky `PostureCause::LaneDeath`
+/// record — the cordoned posture (the sticky `CordonCause::LaneDeath`
 /// input; `owner` overrides the process owner for hermetic tests), and
 /// a LIVE process: this never aborts. Returns the patched record count.
 pub(crate) fn lane_death_response(
@@ -531,7 +581,7 @@ pub(crate) fn lane_death_response(
     // the fleet hosts on a real transition — never a raw `observe_cause`.
     crate::arb_engine::fleet_wake::feed_cause(
         owner,
-        degenbot_workers::posture::PostureCause::LaneDeath,
+        degenbot_workers::posture::CordonCause::LaneDeath,
     );
     op_error!(domain = exec, unit,
         seat,
@@ -643,7 +693,7 @@ mod tests {
     use super::*;
     use degenbot_pools::solve::SolvePathResult;
     use degenbot_workers::dispatcher::SeatSurvivesPolicy;
-    use degenbot_workers::posture::{FleetPosture, PostureOwner, PosturePolicy, ThrottleSample};
+    use degenbot_workers::posture::{PostureOwner, PosturePolicy, ThrottleSample};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex as StdMutex};
     fn solved(pid: u64) -> SolveOutcome {
@@ -716,7 +766,7 @@ mod tests {
             },
             Some(owner),
         );
-        assert_eq!(owner.current(), FleetPosture::Cordoned);
+        assert!(owner.current().is_cordoned());
         for i in 0..30_u64 {
             owner.observe_throttle(
                 10_000 + i * 1_000,
@@ -727,9 +777,8 @@ mod tests {
                 },
             );
         }
-        assert_eq!(
-            owner.current(),
-            FleetPosture::Cordoned,
+        assert!(
+            owner.current().is_cordoned(),
             "a merge-drain death cordon is sticky across clean windows"
         );
     }
@@ -806,9 +855,9 @@ mod tests {
             "a Solved record for an unsubmitted path is refused"
         );
         assert_eq!(
-            lane.receipt(99, None),
+            lane.park(solved(99)),
             Err(ObligationRefusal::UnknownPid { pid: 99 }),
-            "a sim receipt for an unsubmitted path is refused"
+            "an outcome for an unsubmitted path cannot park, so it mints no witness"
         );
         assert_eq!(
             lane.owed(),
@@ -820,27 +869,30 @@ mod tests {
     }
 
     /// The solved outcome parks on its path until the scheduled sim's receipt
-    /// lands; the receipt concludes it ONCE, carrying the payload — and a
-    /// second, late receipt after the terminal record is refused rather than
-    /// silently dropped.
+    /// lands; the receipt consumes the witness the park minted and concludes that
+    /// obligation ONCE, carrying the payload.
     #[test]
-    fn a_late_sim_receipt_after_emission_is_refused() {
+    fn a_receipt_concludes_exactly_the_parked_obligation() {
         let (mut lane, rx) = lane_with(vec![13]);
-        lane.park(solved(13))
+        let parked = lane
+            .park(solved(13))
             .expect("a clamp-committed outcome parks on its path");
+        assert_eq!(parked.path_id(), 13, "the witness names the parked path");
         assert_eq!(lane.parked(), 1, "the parked outcome is in flight");
         assert_eq!(
             lane.owed(),
             vec![13],
             "a parked path is still owed its terminal record"
         );
-        lane.receipt(13, Some(payload(13)))
+        lane.receipt(parked, Some(payload(13)))
             .expect("the parked outcome's receipt concludes it");
         assert_eq!(lane.parked(), 0, "the receipt concluded the parked outcome");
+        // The witness left with the receipt, so no second receipt for this path
+        // can be built; the lane refuses a second park instead.
         assert_eq!(
-            lane.receipt(13, Some(payload(13))),
-            Err(ObligationRefusal::LateReceipt { pid: 13 }),
-            "a receipt arriving after the terminal record is refused"
+            lane.park(solved(13)),
+            Err(ObligationRefusal::DuplicateTerminal { pid: 13 }),
+            "a concluded path cannot park again"
         );
         drop(lane);
         let records: Vec<LaneOutcome> = rx.into_iter().collect();
@@ -859,26 +911,35 @@ mod tests {
         );
     }
 
-    /// A receipt for a path with no parked outcome — the walk scheduled no sim
-    /// for it, or the receipt was already handed back — is refused, and a park
-    /// cannot follow a path's terminal record.
+    /// The park door is the only witness minter: an open path mints exactly one,
+    /// a path already parked, an unsubmitted path, and a concluded path mint
+    /// none — so the sim scheduler can only ever be handed a real obligation.
     #[test]
-    fn a_sim_receipt_with_nothing_parked_is_refused() {
-        let (mut lane, rx) = lane_with(vec![17]);
-        assert_eq!(
-            lane.receipt(17, None),
-            Err(ObligationRefusal::NothingParked { pid: 17 }),
-            "a submitted path with nothing parked cannot take a receipt"
-        );
-        lane.solved(solved(17))
-            .expect("the path concludes on its own solve");
+    fn the_park_door_mints_one_witness_per_open_path() {
+        let (mut lane, rx) = lane_with(vec![17, 18]);
+        let parked = lane.park(solved(17)).expect("an open path parks");
+        assert_eq!(parked.path_id(), 17);
         assert_eq!(
             lane.park(solved(17)),
-            Err(ObligationRefusal::DuplicateTerminal { pid: 17 }),
-            "a parked outcome cannot follow the path's terminal record"
+            Err(ObligationRefusal::DuplicateSolved { pid: 17 }),
+            "a second outcome for a parked path is refused, so no second witness exists"
         );
+        assert_eq!(
+            lane.park(solved(19)),
+            Err(ObligationRefusal::UnknownPid { pid: 19 }),
+            "a path this bin never submitted cannot park"
+        );
+        lane.solved(solved(18))
+            .expect("the untouched path concludes on its own solve");
+        assert_eq!(
+            lane.park(solved(18)),
+            Err(ObligationRefusal::DuplicateTerminal { pid: 18 }),
+            "a concluded path cannot park"
+        );
+        lane.receipt(parked, None)
+            .expect("the witness still concludes its own path");
         drop(lane);
-        assert_eq!(rx.into_iter().count(), 1);
+        assert_eq!(rx.into_iter().count(), 2, "one record per submitted path");
     }
 
     /// Lane death pays every still-owed path exactly once — a Submitted path AND
@@ -891,7 +952,8 @@ mod tests {
         let (mut lane, rx) = lane_with(vec![20, 21, 22]);
         lane.suppressed(20)
             .expect("the first path concludes on its own solve");
-        lane.park(solved(21))
+        let parked = lane
+            .park(solved(21))
             .expect("the second path parks on its sim receipt");
         assert_eq!(
             lane_death_response(&mut lane, Some(owner)),
@@ -903,9 +965,9 @@ mod tests {
             0,
             "a second death response patches nothing: every path is concluded"
         );
-        assert_eq!(owner.current(), FleetPosture::Cordoned);
+        assert!(owner.current().is_cordoned());
         assert_eq!(
-            lane.receipt(21, Some(payload(21))),
+            lane.receipt(parked, Some(payload(21))),
             Err(ObligationRefusal::LateReceipt { pid: 21 }),
             "the parked outcome's receipt arrives after its terminal record"
         );
@@ -933,11 +995,14 @@ mod tests {
     #[expect(clippy::panic)]
     fn a_seat_panic_concludes_a_parked_path_exactly_once() {
         let (mut lane, rx) = lane_with(vec![30, 31]);
+        let mut parked: Option<ParkedObligation> = None;
         run_solve_lane(&mut lane, &SeatSurvivesPolicy, |lane| {
             lane.suppressed(30)
                 .expect("the first path concludes on its own solve");
-            lane.park(solved(31))
-                .expect("the second path parks on its sim receipt");
+            parked = Some(
+                lane.park(solved(31))
+                    .expect("the second path parks on its sim receipt"),
+            );
             panic!("bin panics with one path parked (obligation harness)");
         });
         assert!(
@@ -945,7 +1010,10 @@ mod tests {
             "the panic patch covers every path (the parked one included)"
         );
         assert_eq!(
-            lane.receipt(31, None),
+            lane.receipt(
+                parked.expect("the parked path's witness outlives the panic"),
+                None
+            ),
             Err(ObligationRefusal::LateReceipt { pid: 31 }),
             "the parked outcome's receipt arrives after the panic patch"
         );

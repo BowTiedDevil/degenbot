@@ -400,7 +400,7 @@ async fn reorg_contiguous_chunk_closes_on_first_forward_and_continues() {
     };
 
     // Drive 5 -> 7 (forward sync at 7) -> tombstone 7 via a forward sync
-    // at 8 (advance_to_drained(7) follows the tombstone).
+    // at 8.
     let (mut pump, _sink, shutdown) = pump_for_test_with_bot(Arc::clone(&bot), Some(5));
     let s7 = make_v2_sync_log(pool_addr, U256::from(1_500), U256::from(2_500), 7, false);
     let s8 = make_v2_sync_log(pool_addr, U256::from(1_600), U256::from(2_600), 8, false);

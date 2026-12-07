@@ -334,6 +334,7 @@ mod run_loop;
 mod stages;
 
 pub(crate) use liveness::LivenessPhase;
+pub(crate) use stages::TombstoneScope;
 
 #[cfg(any(test, feature = "test-fixtures"))]
 impl BlockPump {

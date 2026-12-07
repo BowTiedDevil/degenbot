@@ -2017,7 +2017,6 @@ impl WindowWait {
             (Self::Silent, None) => Ok(WaitStep {
                 pose: Self::Silent,
                 bound: clocks.idle,
-                clock: WaitClock::Silence,
                 edge: WaitEdge::Steady,
             }),
             // A hold just began. Its budget starts HERE, and this is the one
@@ -2025,14 +2024,12 @@ impl WindowWait {
             (Self::Silent, Some(hold)) => Ok(WaitStep {
                 pose: Self::Held { since: now },
                 bound: clocks.hold.min(HOLD_RECHECK),
-                clock: WaitClock::Hold,
                 edge: WaitEdge::HoldOnset(hold),
             }),
             // The hold lifted: the mask is over and silence is measured again.
             (Self::Held { .. }, None) => Ok(WaitStep {
                 pose: Self::Silent,
                 bound: clocks.idle,
-                clock: WaitClock::Silence,
                 edge: WaitEdge::HoldLifted,
             }),
             // The same hold, still up: no edge, no second announcement, and the
@@ -2049,7 +2046,6 @@ impl WindowWait {
                 Ok(WaitStep {
                     pose: Self::Held { since },
                     bound: clocks.hold.saturating_sub(elapsed).min(HOLD_RECHECK),
-                    clock: WaitClock::Hold,
                     edge: WaitEdge::Steady,
                 })
             }
@@ -2069,16 +2065,6 @@ struct WaitClocks {
     hold: Duration,
 }
 
-/// Which clock a step's bound came from — what the step's expiry is read
-/// against.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WaitClock {
-    /// The idle deadline: the step measured silence.
-    Silence,
-    /// The hold budget: a cordon is up, and nothing is stuck.
-    Hold,
-}
-
 /// The edge one observation of the seat crossed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WaitEdge {
@@ -2091,12 +2077,12 @@ enum WaitEdge {
 }
 
 /// One step of the window's wait: the pose to wait in, the bound it waits for,
-/// the clock that bound came from, and the edge its observation crossed.
+/// and the edge its observation crossed. The pose is what its expiry is read
+/// against, so the bound never needs a second copy of that fact.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WaitStep {
     pose: WindowWait,
     bound: Duration,
-    clock: WaitClock,
     edge: WaitEdge,
 }
 
@@ -2104,14 +2090,14 @@ impl WaitStep {
     /// What this step's timeout means, read against the seat's answer at that
     /// moment.
     ///
-    /// An expiry is SILENCE only when the step measured the idle deadline and the
-    /// seat answers no hold now: a step that measured a hold just ended a hold's
-    /// tick, and a hold that onsets during a silent step is caught by the next
-    /// observation as the onset it is — never as a park.
+    /// An expiry is SILENCE only when the step's pose measured silence and the
+    /// seat answers no hold now: a held step just ended a hold's tick, and a hold
+    /// that onsets during a silent step is caught by the next observation as the
+    /// onset it is — never as a park.
     const fn expired(self, hold: Option<SeatHold>) -> WaitExpiry {
-        match (self.clock, hold) {
-            (WaitClock::Silence, None) => WaitExpiry::Stalled,
-            (WaitClock::Silence | WaitClock::Hold, _) => WaitExpiry::Wait,
+        match (self.pose, hold) {
+            (WindowWait::Silent, None) => WaitExpiry::Stalled,
+            (WindowWait::Silent | WindowWait::Held { .. }, _) => WaitExpiry::Wait,
         }
     }
 }

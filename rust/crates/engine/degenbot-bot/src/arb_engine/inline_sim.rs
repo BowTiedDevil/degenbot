@@ -70,6 +70,48 @@ use degenbot_core::op_error;
 // once-flag so a refused boot cannot spam the per-block cadence.
 static SIM_BOOT_REFUSAL_LOGGED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+/// The cycle's inline-sim posture: the ONE value the walk's clamp/sim gates, the
+/// admission floor's counting seam, and the delivery window's seam read.
+///
+/// The middle state is live, not a shape guard: the stance is a construction-time
+/// engine value, while the hook starts `None` and is installed only from the
+/// `PyO3` shell (`EngineStages::set_inline_simulator`), so a pure-Rust operator runs
+/// every cycle with the stance on and no hook. In that state the walk still
+/// clamps in the worker (the merge-site clamp moves off the merge), no sim can
+/// land, and the delivery window owns the floor's count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InlineSimPosture {
+    /// The stance is off: no worker clamp, no sim.
+    Off,
+    /// The stance is on and no hook is installed: clamp only.
+    StanceWithoutHook,
+    /// The stance is on and the hook is installed: clamp + inline sim.
+    Armed,
+}
+
+impl InlineSimPosture {
+    /// The one derivation: the stance and the hook's presence in, the posture
+    /// out. Both inputs are engine instance values, so no process static can
+    /// move this.
+    pub(crate) const fn of_cycle(inline_sim_enabled: bool, hook_installed: bool) -> Self {
+        match (inline_sim_enabled, hook_installed) {
+            (false, _) => Self::Off,
+            (true, false) => Self::StanceWithoutHook,
+            (true, true) => Self::Armed,
+        }
+    }
+
+    /// Whether the walk drives the merge-site clamp in the worker. `Off` leaves
+    /// that finalization to the merge; both on-stance phases clamp in the walk.
+    pub(crate) const fn drives_worker_clamp(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Whether a scheduled sim can land at all — only an installed hook answers.
+    pub(crate) const fn schedules_sims(self) -> bool {
+        matches!(self, Self::Armed)
+    }
+}
 /// The engine → simulator request for ONE clamp-admitted path.
 ///
 /// Primitive by design: `hops` are the to_solve-aligned
@@ -362,12 +404,23 @@ pub(crate) fn run_inline_sim(
     payload
 }
 
-/// One scheduled sim: pid + the receipt the worker polls/joins.
+/// One scheduled sim: the parked obligation whose record the sim concludes, plus
+/// the receipt the worker polls/joins. The row's key IS the lane's
+/// [`ParkedObligation`] witness, so an in-flight sim cannot exist without an
+/// obligation parked on it — a refused park leaves no row at all.
 #[derive(Default)]
 pub(crate) struct PipelinedSims {
-    pending: Vec<(u64, PendingSim)>,
+    pending: Vec<(crate::arb_engine::executor::ParkedObligation, PendingSim)>,
 }
 impl PipelinedSims {
+    /// Schedule ONE sim for a parked path and hold its receipt, keyed by the
+    /// witness the receipt will consume.
+    ///
+    /// `false` = no sim rides the item (stance or hook off, no pool ref for the
+    /// bin, under the gas floor, a refused fleet boot): the caller concludes the
+    /// parked obligation immediately instead of waiting on a receipt that can
+    /// never arrive. A caller that could not park has nothing to hand this door,
+    /// so no row can name an un-parked path.
     pub(crate) fn schedule_one(
         &mut self,
         ctx: &SolveCycleShared,
@@ -379,7 +432,7 @@ impl PipelinedSims {
         // No hook / clamp stance off: no sim can ever land, so the caller
         // must flush the item immediately (payload None) — otherwise the
         // held item would wait on a receipt that never exists.
-        if !ctx.worker_clamp || idx >= ctx.pool_refs.len() {
+        if !ctx.posture.schedules_sims() || idx >= ctx.pool_refs.len() {
             return false;
         }
         let Some(sim) = ctx.inline_sim.as_ref() else {
@@ -474,38 +527,47 @@ impl PipelinedSims {
                 return false;
             }
         }
-        self.pending.push((pid, PendingSim::new(rx)));
+        self.pending.push((
+            crate::arb_engine::executor::ParkedObligation::of_path(pid),
+            PendingSim::new(rx),
+        ));
         true
     }
     /// Non-blocking sweep: hand back every sim that finished while the bin
-    /// kept walking. Each pid surfaces exactly once.
+    /// kept walking, each with the witness its receipt will consume. Every
+    /// parked witness surfaces exactly once.
     pub(crate) fn drain_ready(
         &mut self,
     ) -> Vec<(
-        u64,
+        crate::arb_engine::executor::ParkedObligation,
         Option<crate::arb_engine::inline_sim::SimulatedPathResult>,
     )> {
         let mut ready = Vec::new();
         let mut still = Vec::with_capacity(self.pending.len());
-        for (pid, ps) in self.pending.drain(..) {
+        for (parked, ps) in self.pending.drain(..) {
             match ps.try_result() {
-                SimPoll::Ready(payload) => ready.push((pid, payload.map(|b| *b))),
-                SimPoll::InFlight => still.push((pid, ps)),
+                SimPoll::Ready(payload) => ready.push((parked, payload.map(|b| *b))),
+                SimPoll::InFlight => still.push((parked, ps)),
             }
         }
         self.pending = still;
         ready
     }
-    /// Bin-tail join: block for every outstanding sim. Order preserved.
+    /// Bin-tail join: block for every outstanding sim. Order preserved, and
+    /// every parked witness comes back exactly once — the receipt read is
+    /// total, so a sim whose unit died still yields its witness (a
+    /// payload-less receipt).
     pub(crate) fn join_all(
         self,
     ) -> impl Iterator<
         Item = (
-            u64,
+            crate::arb_engine::executor::ParkedObligation,
             Option<crate::arb_engine::inline_sim::SimulatedPathResult>,
         ),
     > {
-        self.pending.into_iter().map(|(pid, p)| (pid, p.result()))
+        self.pending
+            .into_iter()
+            .map(|(parked, p)| (parked, p.result()))
     }
     pub(crate) fn is_empty(&self) -> bool {
         self.pending.is_empty()
@@ -514,6 +576,7 @@ impl PipelinedSims {
 #[cfg(test)]
 mod inline_sim_tests {
     use super::*;
+    use crate::arb_engine::admission_floor::AdmissionSeam;
     use crate::arb_engine::lifecycle::register_path;
     use crate::arb_engine::solve_cycle::SolveCycleShared;
     use alloy::primitives::U256;
@@ -768,6 +831,234 @@ mod inline_sim_tests {
         ))
     }
 
+    /// The posture is ONE value: the walk's clamp, the sim scheduler and the
+    /// admission floor's counting seam all read it, so no second derivation can
+    /// disagree about whether this cycle is armed.
+    #[test]
+    fn posture_is_one_derivation_for_walk_window_and_merge() {
+        for (stance, hook, expected, clamps, schedules, seam) in [
+            (
+                false,
+                false,
+                InlineSimPosture::Off,
+                false,
+                false,
+                AdmissionSeam::DeliveryWindow,
+            ),
+            (
+                false,
+                true,
+                InlineSimPosture::Off,
+                false,
+                false,
+                AdmissionSeam::DeliveryWindow,
+            ),
+            (
+                true,
+                false,
+                InlineSimPosture::StanceWithoutHook,
+                true,
+                false,
+                AdmissionSeam::DeliveryWindow,
+            ),
+            (
+                true,
+                true,
+                InlineSimPosture::Armed,
+                true,
+                true,
+                AdmissionSeam::InlineSim,
+            ),
+        ] {
+            let ctx = posture_ctx(stance, hook);
+            assert_eq!(
+                ctx.posture, expected,
+                "the cycle seam derives the posture from the stance and the hook"
+            );
+            assert_eq!(ctx.posture, InlineSimPosture::of_cycle(stance, hook));
+            assert_eq!(ctx.posture.drives_worker_clamp(), clamps);
+            assert_eq!(ctx.posture.schedules_sims(), schedules);
+            assert_eq!(
+                AdmissionSeam::of_cycle(ctx.posture),
+                seam,
+                "the counting seam is a projection of the same value"
+            );
+        }
+    }
+
+    /// The middle state is live for a pure-Rust operator: stance on, hook not
+    /// installed. The walk still clamps in the worker, no sim can land (the item
+    /// is flushed with no payload instead of parking on a receipt that can never
+    /// exist), and the delivery window owns the floor's count.
+    #[test]
+    fn stance_without_hook_counts_at_the_window_not_the_walk() {
+        let ctx = posture_ctx(true, false);
+        assert_eq!(ctx.posture, InlineSimPosture::StanceWithoutHook);
+        assert!(
+            ctx.posture.drives_worker_clamp(),
+            "the clamp still runs in the worker"
+        );
+        assert!(
+            !ctx.posture.schedules_sims(),
+            "no hook is installed, so no sim can answer"
+        );
+        let seam = AdmissionSeam::of_cycle(ctx.posture);
+        assert_eq!(
+            seam,
+            AdmissionSeam::DeliveryWindow,
+            "the window is the only gate that runs"
+        );
+        assert_eq!(
+            seam.window_count(),
+            Some(AdmissionSeam::DeliveryWindow),
+            "and it counts its own suppression"
+        );
+        let mut pending = PipelinedSims::default();
+        assert!(
+            !schedule(
+                &ctx,
+                &mut pending,
+                0,
+                7,
+                &priced_result(2, U256::from(u128::MAX)),
+            ),
+            "a stance without a hook schedules nothing"
+        );
+        assert!(pending.is_empty(), "nothing is parked on a receipt");
+    }
+
+    /// The install is the only transition into the armed phase, and it cannot be
+    /// undone: the hook field's sole writer is `set_inline_simulator` (a
+    /// construction-time install), so the posture never leaves `Armed` again.
+    #[test]
+    fn posture_never_changes_after_install() {
+        let mut engine = ArbitrageEngine::new();
+        engine.cycle.inline_sim_enabled = true;
+        assert_eq!(
+            engine.cycle.inline_sim_posture(),
+            InlineSimPosture::StanceWithoutHook,
+            "the stance is on and no hook has been installed yet"
+        );
+        let hook: Arc<dyn InlineSimulator> = recording_sim();
+        engine.cycle.inline_sim = Some(hook);
+        assert_eq!(engine.cycle.inline_sim_posture(), InlineSimPosture::Armed);
+        let second: Arc<dyn InlineSimulator> = recording_sim();
+        engine.cycle.inline_sim = Some(second);
+        assert_eq!(
+            engine.cycle.inline_sim_posture(),
+            InlineSimPosture::Armed,
+            "the armed phase is absorbing"
+        );
+    }
+
+    /// A cycle-seam context with the given stance and hook presence, one
+    /// two-hop path so a sim gate is decided by the posture and not by an empty
+    /// pool list.
+    fn posture_ctx(stance: bool, hook: bool) -> Arc<SolveCycleShared> {
+        let hook: Option<Arc<dyn InlineSimulator>> =
+            if hook { Some(recording_sim()) } else { None };
+        Arc::new(SolveCycleShared::for_test(
+            42,
+            BlockMetadata {
+                base_fee_per_gas: Some(SEAM_BASE_FEE),
+                ..BlockMetadata::default()
+            },
+            Arc::new(degenbot_substrate::state_lock::StateLock::new(
+                degenbot_substrate::BotState::new(),
+            )),
+            vec![Arc::new(degenbot_pools::solve::MixedPath {
+                pools: vec![
+                    degenbot_pools::solve::MixedPoolRef {
+                        hop_type: HopType::V2,
+                        pool_key: 1,
+                        zero_for_one: true,
+                    },
+                    degenbot_pools::solve::MixedPoolRef {
+                        hop_type: HopType::V2,
+                        pool_key: 2,
+                        zero_for_one: false,
+                    },
+                ],
+            })],
+            stance,
+            hook,
+        ))
+    }
+
+    /// A lane over `pids` with an inert pipe: the tail-join test reads the
+    /// concluded records back off the receiver.
+    fn lane_over(
+        pids: Vec<u64>,
+    ) -> (
+        crate::arb_engine::executor::SolveLane,
+        std::sync::mpsc::Receiver<crate::arb_engine::executor::LaneOutcome>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (
+            crate::arb_engine::executor::SolveLane::new(5, 2, pids, tx, None, None),
+            rx,
+        )
+    }
+
+    /// A clamp-committed outcome for `pid` (the walk stamps this from the
+    /// worker clamp; the obligation tests only need the identity).
+    fn outcome(pid: u64) -> crate::arb_engine::executor::SolveOutcome {
+        crate::arb_engine::executor::SolveOutcome {
+            pid,
+            clamp: crate::arb_engine::executor::SolveClamp::finalized_for_test(
+                SolvePathResult::default(),
+            ),
+            payload: None,
+            solve_block: 42,
+            metadata: BlockMetadata::default(),
+            cycle_seq: 1,
+            update_stamp: Vec::new(),
+            solve_span: tracing::Span::none(),
+        }
+    }
+
+    /// The tail join is total and the witness is the only way to conclude a
+    /// parked obligation: every parked sim comes back exactly once with the
+    /// witness its receipt consumes, so the bin's tail leaves no path stranded.
+    #[test]
+    fn tail_join_concludes_every_parked_sim_once() {
+        install_sim_boot();
+        let sim = recording_sim();
+        let ctx = seam_ctx(sim.clone(), 2, SEAM_BASE_FEE);
+        let floor = priced_floor(2, SEAM_BASE_FEE);
+        let candidate = priced_result(2, floor + U256::ONE);
+        let (mut lane, rx) = lane_over(vec![7, 8]);
+        let mut pending = PipelinedSims::default();
+
+        assert!(lane.park(outcome(7)).is_ok(), "path 7 parks on its sim");
+        assert!(schedule(&ctx, &mut pending, 0, 7, &candidate));
+        assert!(lane.park(outcome(8)).is_ok(), "path 8 parks on its sim");
+        assert!(schedule(&ctx, &mut pending, 0, 8, &candidate));
+        assert_eq!(lane.parked(), 2, "both outcomes are parked on their sims");
+
+        let joined: Vec<_> = pending.join_all().collect();
+        assert_eq!(joined.len(), 2, "every in-flight sim comes back");
+        for (parked, payload) in joined {
+            assert!(payload.is_some(), "the hook answered every admitted sim");
+            assert!(
+                lane.receipt(parked, payload).is_ok(),
+                "each witness concludes its own parked obligation"
+            );
+        }
+        assert_eq!(
+            lane.parked(),
+            0,
+            "no path is left parked after the tail join"
+        );
+        assert!(
+            lane.owed().is_empty(),
+            "every obligation concluded exactly once"
+        );
+        drop(lane);
+        let pids: Vec<u64> = rx.into_iter().map(|record| record.pid()).collect();
+        assert_eq!(pids, vec![7, 8], "one record per submitted path");
+        assert_eq!(sim.requests.lock().len(), 2, "one sim per parked path");
+    }
     /// A clamp-committed result carrying the census the floor prices: `hops`
     /// flat V2 legs and the given margin.
     fn priced_result(hops: usize, profit: U256) -> SolvePathResult {
@@ -780,6 +1071,20 @@ mod inline_sim_tests {
             gas_hops: vec![degenbot_pools::solve::HopGasProfile::V2; hops],
             ..Default::default()
         }
+    }
+
+    /// Schedule through the production door for `pid`: these tests exercise the
+    /// scheduler, not the lane, so the pending row mints its own row key. `false`
+    /// reads as "no sim rides this item", which is what the walk concludes
+    /// immediately with the witness it parked.
+    fn schedule(
+        ctx: &Arc<SolveCycleShared>,
+        pending: &mut PipelinedSims,
+        idx: usize,
+        pid: u64,
+        result: &SolvePathResult,
+    ) -> bool {
+        pending.schedule_one(ctx, idx, pid, result, &tracing::Span::none())
     }
 
     #[expect(clippy::expect_used)]
@@ -811,7 +1116,7 @@ mod inline_sim_tests {
         let below_floor = priced_result(2, floor / U256::from(2u64));
         let mut pending = PipelinedSims::default();
         assert!(
-            !pending.schedule_one(&ctx, 0, 7, &below_floor, &tracing::Span::none()),
+            !schedule(&ctx, &mut pending, 0, 7, &below_floor),
             "a sub-gas candidate earns no simulation"
         );
         assert!(pending.is_empty(), "nothing is parked on a receipt");
@@ -833,21 +1138,25 @@ mod inline_sim_tests {
         let floor = priced_floor(2, SEAM_BASE_FEE);
         let mut pending = PipelinedSims::default();
         assert!(
-            !pending.schedule_one(&ctx, 0, 7, &priced_result(2, floor), &tracing::Span::none()),
+            !schedule(&ctx, &mut pending, 0, 7, &priced_result(2, floor)),
             "a margin exactly ON the floor is excluded"
         );
         assert!(pending.is_empty());
-        assert!(pending.schedule_one(
+        assert!(schedule(
             &ctx,
+            &mut pending,
             0,
             8,
             &priced_result(2, floor + U256::ONE),
-            &tracing::Span::none()
         ));
         assert!(!pending.is_empty(), "the admitted sim is in flight");
         let joined: Vec<_> = pending.join_all().collect();
         assert_eq!(joined.len(), 1, "one receipt per admitted candidate");
-        assert_eq!(joined[0].0, 8, "the receipt carries its request's pid");
+        assert_eq!(
+            joined[0].0.path_id(),
+            8,
+            "the receipt carries its request's pid"
+        );
         assert!(joined[0].1.is_some(), "the admitted sim returned a payload");
         assert_eq!(
             sim.requests.lock().len(),
@@ -878,7 +1187,7 @@ mod inline_sim_tests {
         );
         let mut pending = PipelinedSims::default();
         assert!(
-            pending.schedule_one(&ctx, 0, 9, &unpriced, &tracing::Span::none()),
+            schedule(&ctx, &mut pending, 0, 9, &unpriced),
             "an unpriced candidate is admitted on the static window alone"
         );
         let joined: Vec<_> = pending.join_all().collect();
@@ -906,12 +1215,12 @@ mod inline_sim_tests {
                 "corpus margin {margin} wei must sit under the anchor floor {floor}"
             );
             assert!(
-                !pending.schedule_one(
+                !schedule(
                     &ctx,
+                    &mut pending,
                     0,
                     u64::try_from(idx).expect("fixture pid"),
                     &candidate,
-                    &tracing::Span::none()
                 ),
                 "corpus candidate {idx} (margin {margin} wei) must not schedule"
             );
@@ -927,18 +1236,18 @@ mod inline_sim_tests {
         // gas) whose margin clears the floor is scheduled.
         let leg_floor = priced_floor(1, ANCHOR_BASE_FEE);
         assert!(
-            pending.schedule_one(
+            schedule(
                 &ctx,
+                &mut pending,
                 1,
                 100,
                 &priced_result(1, leg_floor + U256::ONE),
-                &tracing::Span::none()
             ),
             "a leg that pays its own gas is scheduled"
         );
         let joined: Vec<_> = pending.join_all().collect();
         assert_eq!(joined.len(), 1);
-        assert_eq!(joined[0].0, 100);
+        assert_eq!(joined[0].0.path_id(), 100);
         assert_eq!(sim.requests.lock().len(), 1, "only the profitable leg ran");
     }
 

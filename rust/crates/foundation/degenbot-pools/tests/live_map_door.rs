@@ -45,12 +45,7 @@ fn live_pool() -> V3PoolState {
 /// The pool's registration seed: an empty row set stamped at the seed block,
 /// which is the state a live pool starts from.
 fn seeded_map() -> LiquidityMap {
-    LiquidityMap::restored(
-        SPACING,
-        HashMap::new(),
-        Some(ChainPosition::at_block(0)),
-        None,
-    )
+    LiquidityMap::restored(SPACING, HashMap::new(), Some(ChainPosition::at_block(0)))
 }
 
 fn movement(block: u64, tick_lower: i32, tick_upper: i32, amount: i64) -> LiquidityDelta {

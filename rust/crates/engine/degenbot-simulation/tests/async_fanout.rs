@@ -23,8 +23,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use ::evm2::evm::r#async::AsyncDatabase;
-use ::evm2::evm::{AccountInfo, DynDatabase, InMemoryDB};
+use ::evm2::evm::{AccountInfo, DynDatabase, Evm, InMemoryDB};
 use ::evm2::interpreter::Word;
+use ::evm2::BaseEvmTypes;
 use alloy::primitives::{address, keccak256, Address, Bytes, TxKind, B256, U256};
 use alloy::providers::RootProvider;
 use alloy::rpc::client::ClientBuilder;
@@ -163,18 +164,16 @@ fn owner_funding() -> U256 {
     U256::from(OWNER_FUND_ETH) * U256::from(1_000_000_000_000_000_000_u64)
 }
 
-/// The account read through the slot's accepted overlay and database.
-fn account_balance(slot: &mut AsyncFanoutSlot<'_>, address: Address) -> Option<U256> {
-    slot.evm_mut()
-        .read_account_info(&address)
+/// The account read through a slot's accepted overlay and database.
+fn account_balance(evm: &mut Evm<'_, BaseEvmTypes>, address: Address) -> Option<U256> {
+    evm.read_account_info(&address)
         .expect("the in-memory database answers an account read")
         .map(|info| info.balance)
 }
 
-/// The storage word read through the slot's accepted overlay and database.
-fn read_slot_word(slot: &mut AsyncFanoutSlot<'_>, address: Address) -> U256 {
-    slot.evm_mut()
-        .state_mut()
+/// The storage word read through a slot's accepted overlay and database.
+fn read_slot_word(evm: &mut Evm<'_, BaseEvmTypes>, address: Address) -> U256 {
+    evm.state_mut()
         .storage_slot_untracked(&address, &Word::from(SLOT))
         .expect("the in-memory database answers a storage read")
 }
@@ -186,53 +185,60 @@ fn read_slot_word(slot: &mut AsyncFanoutSlot<'_>, address: Address) -> U256 {
 #[test]
 fn same_slot_reuse_clears_the_previous_candidates_state() {
     let config = FanoutEngineConfig::production(block_env());
-    let mut slot = AsyncFanoutSlot::build(0, &config, candidate_a_db(), &candidate_a_overrides());
-    assert_eq!(slot.installs(), 1);
-    assert_eq!(slot.worker(), 0);
+    let mut installed =
+        AsyncFanoutSlot::build(0, &config, candidate_a_db(), &candidate_a_overrides());
+    assert_eq!(installed.installs(), 1);
+    assert_eq!(installed.worker(), 0);
     assert_eq!(
-        read_slot_word(&mut slot, DUAL),
+        read_slot_word(installed.evm_mut(), DUAL),
         U256::from(SEEDED_A),
         "the slot starts from candidate A's own database"
     );
 
     // Candidate A's work on the slot: a committed transaction that accepted a
     // write, plus the scratch a parked candidate leaves behind (a committed
-    // log and a transient-storage word).
-    let _settled = slot
+    // log and a transient-storage word). Driving the EVM directly is what
+    // `InstalledSlot::carrying` states: the phase ends with writes in the slot.
+    let _settled = installed
         .evm_mut()
         .transact(&call_tx(DUAL, &[]))
         .expect("candidate A's write step executes")
         .commit();
-    slot.evm_mut()
+    installed
+        .evm_mut()
         .state_mut()
         .logs_mut()
         .push(alloy::primitives::Log::default());
-    slot.evm_mut()
+    installed
+        .evm_mut()
         .state_mut()
         .tstore(&DUAL, &TRANSIENT_KEY, &Word::from(TRANSIENT_VALUE));
 
     assert_eq!(
-        read_slot_word(&mut slot, DUAL),
+        read_slot_word(installed.evm_mut(), DUAL),
         U256::from(STORED_BY_A),
         "candidate A's accepted write is visible in the slot"
     );
     assert_eq!(
-        account_balance(&mut slot, OWNER_A),
+        account_balance(installed.evm_mut(), OWNER_A),
         Some(owner_funding()),
         "candidate A's owner funding is installed"
     );
-    assert_eq!(slot.evm_mut().state_mut().logs().len(), 1);
+    assert_eq!(installed.evm_mut().state_mut().logs().len(), 1);
     assert_eq!(
-        slot.evm_mut().state_mut().tload(&DUAL, &TRANSIENT_KEY),
+        installed.evm_mut().state_mut().tload(&DUAL, &TRANSIENT_KEY),
         Word::from(TRANSIENT_VALUE)
     );
 
-    // Candidate B is installed over the same slot.
-    slot.install(candidate_b_db(), &candidate_b_overrides());
+    // Candidate B is installed over the same slot: the install IS the reset, and
+    // it hands back the installed phase candidate B runs in.
+    let mut slot = installed
+        .carrying()
+        .install(candidate_b_db(), &candidate_b_overrides());
     assert_eq!(slot.installs(), 2);
 
     assert_eq!(
-        read_slot_word(&mut slot, DUAL),
+        read_slot_word(slot.evm_mut(), DUAL),
         U256::from(SEEDED_B),
         "the accepted write is gone and candidate B's database is installed"
     );
@@ -250,17 +256,17 @@ fn same_slot_reuse_clears_the_previous_candidates_state() {
         "the previous candidate's transient storage is cleared"
     );
     assert_eq!(
-        account_balance(&mut slot, OWNER_A),
+        account_balance(slot.evm_mut(), OWNER_A),
         None,
         "candidate A's owner funding does not survive into candidate B"
     );
     assert_eq!(
-        account_balance(&mut slot, DUAL),
+        account_balance(slot.evm_mut(), DUAL),
         None,
         "candidate A's declared code override does not survive into candidate B"
     );
     assert_eq!(
-        account_balance(&mut slot, OWNER_B),
+        account_balance(slot.evm_mut(), OWNER_B),
         Some(owner_funding()),
         "candidate B's own overrides are the ones installed"
     );
@@ -268,6 +274,16 @@ fn same_slot_reuse_clears_the_previous_candidates_state() {
         slot.config().spec(),
         config.spec(),
         "the slot retains the engine configuration it was built from"
+    );
+    assert_eq!(
+        *slot.config().block_env(),
+        *config.block_env(),
+        "and the block env, the other half of the retained engine configuration"
+    );
+    assert_eq!(
+        slot.config().jit().is_some(),
+        config.jit().is_some(),
+        "and the interpreter runner the slot was built with"
     );
 }
 

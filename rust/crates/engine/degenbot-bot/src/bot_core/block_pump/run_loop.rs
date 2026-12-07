@@ -1,9 +1,8 @@
 use super::{
     feed_executor_throttle_sample, op_error, op_info, op_warn, stream, us_to_secs, wall_ms,
-    BlockMetadata, BlockPump, CompletenessDecision, Duration, Epoch, GateOutcome, HashSet,
-    HeaderReceipts, Instrument, LivenessPhase, LogDecision, Ordering, PreSolveGapTrack,
-    PumpControl, StageDecision, StageMachine, StreamExt, WsEvent, B256, BACKFILL_TIMEOUT_SECS,
-    RELEVANT_TOPICS,
+    BlockMetadata, BlockPump, Duration, Epoch, GateOutcome, HashSet, HeaderReceipts, Instrument,
+    LivenessPhase, LogDecision, Ordering, PreSolveGapTrack, PumpControl, StageDecision,
+    StageMachine, StreamExt, TombstoneScope, WsEvent, B256, BACKFILL_TIMEOUT_SECS, RELEVANT_TOPICS,
 };
 
 use super::liveness::LoopLiveness;
@@ -166,8 +165,9 @@ impl BlockPump {
     //   (1) hotpath guards + timed-exit pruning (hotpath_guard / timed_exit_tick);
     //   (2) allocator purge control (allocator_ctrl::on_header_observed, header
     //       branch @1136; init_from_env_at_pump_start @527);
-    //   (3) WS-completeness cross-check (CompletenessDecision Verify @1591 /
-    //       BackfillOwned @1603, behind ws_completeness_enabled);
+    //   (3) WS-completeness cross-check (execute_tombstone's
+    //       CompletenessDecision Verify / BackfillOwned, behind
+    //       ws_completeness_enabled);
     //   (4) posture telemetry on the executor seam (feed_executor_throttle_sample
     //       header-cadence feed @1159);
     //   (5) backfill/rewind re-anchoring (fsm.record_backfill @619 + the header
@@ -401,10 +401,10 @@ impl BlockPump {
         // duplicates by construction).
 
         // ADR-008 per-block state machine. The clock is the authority for
-        // block completeness (the tombstone) and the cursor; the pump loop is
+        // block completeness (the per-block tombstoned mark); the pump loop is
         // a thin async driver translating its decisions into stage-hook
-        // calls + backfill + shutdown. A header alone NEVER advances the cursor —
-        // only `advance_to_drained` (after the tombstone) does.
+        // calls + backfill + shutdown. A header alone NEVER tombstones a block —
+        // only the first log of its successor does.
 
         // Per-block metadata, snapshotted from each block's header. A block's
         // tombstone (first log for N+1) may arrive AFTER header N+1 overwrote
@@ -1484,71 +1484,26 @@ impl BlockPump {
                             // moved the cursor to `new_head` in `on_log`).
                         }
                         LogDecision::TombstonePrevious(prev) => {
-                            // This tombstone verdict is the
-                            // pump's single writer of the delivery cutoff — `BotState`
-                            // owns the value and the driver mirrors the verdict on
-                            // execution (the same decision-execution pattern as the
-                            // `set_last_solved_block` steps).
-                            self.bot
-                                .state_arc()
-                                .write_at(degenbot_substrate::state_lock::LockSite::Pump)
-                                .concentrated_liquidity_mut()
-                                .advance_pump_complete_cutoff(prev);
-                            // First removed:false log for N+1 → tombstone N.
-                            // Finalize N with N's OWN metadata (snapshotted
-                            // when N's header arrived), not fsm.current_metadata
-                            // which may now hold N+1's. The terminal
-                            // publish (finalize_block) supersedes any pending
-                            // quiesce publish for the open block.
-                            //
-                            // the tombstone is the ADR-008 D1 signal
-                            // that block `prev` is FULLY delivered — every log
-                            // for `prev` has been buffered. Mark the V3/V4
-                            // pump-buffer completeness marker so the
-                            // registration drain+pin cannot capture a
-                            // half-delivered `prev` (the rolling-start race
-                            // where a later same-block log lands after the pin).
-                            // No explicit `mark_pump_blocks_complete`
-                            // here — the fsm's own `tombstone(prev)` (inside
-                            // `on_log`) already advanced the shared cutoff
-                            // the registration drain reads.
-                            // LOUD WS-completeness check: block `prev` is now
-                            // confirmed complete (tombstoned by the first log of
-                            // N+1). The FSM owns the whole accountability policy
-                            // (single-writer ownership included): `Verify` means
-                            // the live WS is answerable for this block — fetch
-                            // `eth_getLogs` and abort on a real drop;
-                            // `BackfillOwned` means an authoritative catch-up
-                            // delivered it, so the cross-check is vacuous.
-                            if ws_completeness_enabled {
-                                match fsm.completeness_decision(prev) {
-                                    CompletenessDecision::Verify {
-                                        block,
-                                        delivered_log_indices,
-                                    } => {
-                                        self.assert_ws_block_complete(block, delivered_log_indices)
-                                            .instrument(
-                                                block_span
-                                                    .clone()
-                                                    .unwrap_or_else(tracing::Span::none),
-                                            )
-                                            .await;
-                                    }
-                                    CompletenessDecision::BackfillOwned => {}
-                                }
-                            }
-                            let prev_meta = fsm
-                                .block_metadata_for(prev)
-                                .unwrap_or(fsm.current_metadata());
+                            // The live WS answered for `prev`, so this verdict is
+                            // the pump's one writer of the delivery cutoff: the
+                            // tombstone is the ADR-008 D1 signal that `prev` is
+                            // FULLY delivered, so the shared completion operation
+                            // closes the cutoff the registration drain gates on,
+                            // cross-checks the WS delivery, records the epoch's
+                            // Finalize row, and finalizes the block with its OWN
+                            // metadata (snapshotted when its header arrived, not
+                            // `fsm.current_metadata()`, which may now hold N+1's).
+                            // The terminal publish supersedes any pending quiesce
+                            // publish for the open block.
                             let _ctx = block_span.as_ref().map(tracing::Span::enter);
-                            // the tombstone is the Finalize row of the
-                            // EPOCH `prev` (the machine's coordinate, stamped
-                            // with the current rewind generation).
-                            stage_tel.on_tombstone(
+                            self.execute_tombstone(
+                                &mut fsm,
+                                prev,
+                                TombstoneScope::Delivery,
                                 block_parent.as_ref().unwrap_or(&tracing::Span::none()),
-                                Epoch::with_generation(prev, fsm.rewind_seq()),
-                            );
-                            self.drive_finalize(&fsm, fsm.context_for(prev, prev_meta));
+                                Some(&mut stage_tel),
+                            )
+                            .await;
                         }
                         LogDecision::DispatchForward => {}
                         LogDecision::LateForward(b) => {

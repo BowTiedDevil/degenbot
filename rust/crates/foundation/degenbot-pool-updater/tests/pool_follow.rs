@@ -355,7 +355,7 @@ fn a_restart_adopts_the_stored_marker_and_never_declares_the_pool_reset() {
     let report = follow(&fixture, scripted(WATERMARK, HEAD, None), 2)
         .expect("the restart adopts the stored claim instead of refusing it");
 
-    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(report.outcome, StopReason::Cancelled);
     assert_eq!(report.committed_through, Some(HEAD));
     assert_eq!(
         anchor(&fixture),
@@ -400,7 +400,7 @@ fn a_stored_forward_marker_beside_a_stale_anchor_adopts_at_its_marker() {
     let report = follow(&fixture, scripted(WATERMARK, HEAD, None), 3)
         .expect("the stored marker adopts through the canonical check at its own height");
 
-    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(report.outcome, StopReason::Cancelled);
     assert_eq!(report.committed_through, Some(HEAD));
     assert_eq!(
         anchor(&fixture),
@@ -434,7 +434,7 @@ fn a_sync_run_follows_live_blocks_past_the_watermark() {
     let report =
         follow(&fixture, scripted(WATERMARK, HEAD, None), 3).expect("sync follows the head");
 
-    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(report.outcome, StopReason::Cancelled);
     assert_eq!(report.chunks_committed, 3, "one frame per followed block");
     assert_eq!(report.committed_through, Some(HEAD));
     assert_eq!(
@@ -465,11 +465,11 @@ fn an_interrupt_mid_follow_is_the_one_clean_stop_and_never_owes_the_tail() {
     let report =
         follow(&fixture, scripted(WATERMARK, HEAD, None), 1).expect("a cancelled follow is clean");
 
-    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(report.outcome, StopReason::Cancelled);
     assert_eq!(report.chunks_committed, 1);
     let record = record(&fixture);
     assert_eq!(record.lifecycle, Lifecycle::Stopped);
-    assert_eq!(record.stop_reason, Some(StopReason::AdministrativeStop));
+    assert_eq!(record.stop_reason, Some(StopReason::Cancelled));
     assert_eq!(record.disposition, TerminalDisposition::Clean);
     assert_ne!(
         record.stop_reason,
@@ -504,7 +504,7 @@ fn a_branch_discontinuity_rewinds_the_loop_and_continues_without_a_reset() {
     )
     .expect("a discontinuity recovers through the retained evidence, not a reset");
 
-    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(report.outcome, StopReason::Cancelled);
     assert_eq!(report.committed_through, Some(head));
     assert_eq!(
         anchor(&fixture),
@@ -700,7 +700,7 @@ fn a_multi_exchange_sync_run_passes_catch_up_into_following() {
     )
     .expect("a run that holds every scope passes catch-up into follow");
 
-    assert_eq!(report.outcome, StopReason::AdministrativeStop);
+    assert_eq!(report.outcome, StopReason::Cancelled);
     assert_eq!(
         report.chunks_committed, 4,
         "the watermark's own chunk, then one per followed block"
@@ -746,7 +746,7 @@ fn a_multi_exchange_sync_run_passes_catch_up_into_following() {
         let record =
             forward::run_record(&fixture.path, CHAIN, exchange_id).expect("the scope's run record");
         assert_eq!(record.lifecycle, Lifecycle::Stopped);
-        assert_eq!(record.stop_reason, Some(StopReason::AdministrativeStop));
+        assert_eq!(record.stop_reason, Some(StopReason::Cancelled));
         assert_eq!(record.disposition, TerminalDisposition::Clean);
     }
     let seen = sink.seen.lock().expect("the observation lock").clone();

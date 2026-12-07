@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 
-use crate::backrun::{Decision, ObserveReason};
+use crate::backrun::ObserveReason;
 use crate::backrun_engine::{BackrunHopRef, BackrunSolver, LaneCandidate, LaneFamily, PathReject};
 use crate::cmd_executor_adapter::{CmdExecutorAdapter, CmdExecutorOutcome};
 use crate::execution_context::ExecutionContext;
@@ -35,7 +35,7 @@ use hashbrown::HashMap as HbMap;
 use crate::anchored_dfs::{resolve_hop, AnchorPool, DfsCycle, ResolvedHop};
 use crate::frame_pipeline::{BidEconomics, DiscoverTrace, SolveTrace, StageEvent, StageTrace};
 use crate::market_context::MarketContext;
-use crate::pending_tx::{ComposedIntent, Decided, FrameContext, GateInput, PendingTxReaction};
+use crate::pending_tx::{ComposedIntent, FrameContext, FrameProduct, GateInput, PendingTxReaction};
 
 use crate::execution_context::ETHEREUM_WETH as WETH;
 
@@ -948,14 +948,21 @@ async fn cycle_chain(
 /// the frame produced, and why it may have produced nothing.
 #[derive(Default)]
 struct NetArtifact {
-    requested_bid: U256,
-    submit_calldata: Option<Bytes>,
-    economics: Option<BidEconomics>,
+    bid: Option<NetBidArtifact>,
     /// The solved gross could not cover the wallet's gas plus margin.
     net_gated: bool,
     /// Fixture mode: the frame answered the would-it-bid question without
     /// a live sim.
     fixture_composed: bool,
+}
+
+/// A bid-able artifact: the composed bytes, their wallet economics, and the net
+/// bid the recompose requested. One value, so no consumer re-checks that the
+/// bytes and their economics arrived together.
+struct NetBidArtifact {
+    calldata: Bytes,
+    economics: BidEconomics,
+    requested_bid: U256,
 }
 
 /// One strategy that reacts to observed pending transactions by backrunning
@@ -1027,13 +1034,14 @@ impl BackrunStrategy {
                 .compose(&path, &result, backrun_encode_options(nb.bribe_bips));
         match cmd_executor_bytes(outcome, cx.trace) {
             Some(cd_net) => NetArtifact {
-                requested_bid: nb.bid_wei.max(U256::from(1)),
-                submit_calldata: Some(cd_net),
-                economics: Some(BidEconomics {
-                    gross_profit_wei: best.profit,
-                    wallet_gas_cost_wei: wallet_gas_cost,
-                    bribe_bips: nb.bribe_bips,
-                    bid_wei: nb.bid_wei,
+                bid: Some(NetBidArtifact {
+                    calldata: cd_net,
+                    economics: BidEconomics {
+                        gross_profit_wei: best.profit,
+                        wallet_gas_cost_wei: wallet_gas_cost,
+                        bribe_bips: nb.bribe_bips,
+                    },
+                    requested_bid: nb.bid_wei.max(U256::from(1)),
                 }),
                 net_gated: false,
                 fixture_composed: false,
@@ -1275,7 +1283,11 @@ impl PendingTxReaction for BackrunStrategy {
         })
     }
 
-    fn decide(&self, cx: &mut FrameContext<'_>, gate: &GateInput<'_, Self::Evaluated>) -> Decided {
+    fn decide(
+        &self,
+        cx: &mut FrameContext<'_>,
+        gate: &GateInput<'_, Self::Evaluated>,
+    ) -> FrameProduct {
         let knobs = cx.knobs;
         let pl = cx.pl;
         let GateInput {
@@ -1299,63 +1311,50 @@ impl PendingTxReaction for BackrunStrategy {
         // The kill switch outranks every economics arm: a present stop file
         // drops the frame before any bid is sized.
         if knobs.stop_file.exists() {
-            return Decided {
-                decision: Decision::Drop {
-                    reason: ObserveReason::KillSwitch,
-                },
-                requested_bid: net.requested_bid,
-                submit_calldata: net.submit_calldata,
-                economics: net.economics,
+            return FrameProduct::Dropped {
+                reason: ObserveReason::KillSwitch,
             };
         }
         // The gate reads only inputs born in this stage: the recomposed net
-        // artifact, the driver's real simulation verdict, and the live knobs.
-        // No target classification exists here — a frame that reached the
+        // bid, the driver's real simulation verdict, and the live knobs. No
+        // target classification exists here — a frame that reached the
         // decision stage is actionable by construction.
-        let decision = if net.submit_calldata.is_some() {
-            if knobs.bid_mode_legal() {
-                let bind = net.requested_bid.min(knobs.max_bundle_wei);
-                if spent + bind > knobs.budget_wei {
-                    Decision::Observe {
-                        reason: ObserveReason::BudgetExhausted,
-                    }
-                } else {
-                    Decision::Bid { bid_wei: bind }
-                }
+        let Some(bid) = net.bid else {
+            let reason = if net.net_gated {
+                ObserveReason::NetAfterGasUnprofitable
+            } else if net.fixture_composed {
+                ObserveReason::SimSkippedFixtureMode
+            } else if composed.is_some() {
+                // A composed candidate the bundle sim rejected: forward the
+                // real verdict instead of masking it as "no candidate".
+                ObserveReason::SimGateFailed
             } else {
-                Decision::Observe {
-                    reason: ObserveReason::ObserveOnly,
-                }
-            }
-        } else if net.net_gated {
-            Decision::Observe {
-                reason: ObserveReason::NetAfterGasUnprofitable,
-            }
-        } else if net.fixture_composed {
-            Decision::Observe {
-                reason: ObserveReason::SimSkippedFixtureMode,
-            }
-        } else if composed.is_some() {
-            // A composed candidate the bundle sim rejected: forward the real
-            // verdict instead of masking it as "no candidate".
-            Decision::Observe {
-                reason: ObserveReason::SimGateFailed,
-            }
-        } else {
-            // The observe label tells the truth: a frame that never composed
-            // a candidate must not read as "the sim rejected our work".
-            Decision::Observe {
-                reason: ObserveReason::NoCandidate.honest(
+                // The observe label tells the truth: a frame that never
+                // composed a candidate must not read as "the sim rejected our
+                // work".
+                ObserveReason::NoCandidate.honest(
                     evaluated.stats.non_base_quote_dropped,
                     evaluated.stats.best.is_some(),
-                ),
-            }
+                )
+            };
+            return FrameProduct::Observed { reason };
         };
-        Decided {
-            decision,
-            requested_bid: net.requested_bid,
-            submit_calldata: net.submit_calldata,
-            economics: net.economics,
+        if !knobs.bid_mode_legal() {
+            return FrameProduct::Observed {
+                reason: ObserveReason::ObserveOnly,
+            };
+        }
+        let bid_wei = bid.requested_bid.min(knobs.max_bundle_wei);
+        if spent + bid_wei > knobs.budget_wei {
+            return FrameProduct::Observed {
+                reason: ObserveReason::BudgetExhausted,
+            };
+        }
+        FrameProduct::Bidding {
+            calldata: bid.calldata,
+            economics: bid.economics,
+            requested_bid: bid.requested_bid,
+            bid_wei,
         }
     }
 }

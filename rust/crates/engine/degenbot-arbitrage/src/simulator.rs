@@ -1566,8 +1566,9 @@ fn frame_pool_id(calldata: &[u8]) -> Option<B256> {
 /// captured calldata names.
 fn traced_revert_frame(frame: &degenbot_simulation::CallFrame) -> RevertingFrame {
     let revert_data = match &frame.outcome {
-        Some(degenbot_simulation::FrameOutcome::Revert { data, .. }) => data.clone(),
-        _ => alloy::primitives::Bytes::new(),
+        degenbot_simulation::FrameOutcome::Revert { data, .. } => data.clone(),
+        degenbot_simulation::FrameOutcome::Success { .. }
+        | degenbot_simulation::FrameOutcome::Halt { .. } => alloy::primitives::Bytes::new(),
     };
     let label = degenbot_decoders::revert::classify_revert(&revert_data);
     RevertingFrame {
@@ -1578,18 +1579,15 @@ fn traced_revert_frame(frame: &degenbot_simulation::CallFrame) -> RevertingFrame
         revert_data,
         label,
         outcome_kind: match &frame.outcome {
-            Some(degenbot_simulation::FrameOutcome::Revert { .. }) => "revert",
-            Some(degenbot_simulation::FrameOutcome::Success { .. }) => "success-unexpected",
-            _ => "halt",
+            degenbot_simulation::FrameOutcome::Revert { .. } => "revert",
+            degenbot_simulation::FrameOutcome::Success { .. } => "success-unexpected",
+            degenbot_simulation::FrameOutcome::Halt { .. } => "halt",
         },
-        gas_used: frame.outcome.as_ref().map_or(0, |outcome| {
-            use degenbot_simulation::FrameOutcome;
-            match outcome {
-                FrameOutcome::Revert { gas_used, .. }
-                | FrameOutcome::Halt { gas_used, .. }
-                | FrameOutcome::Success { gas_used, .. } => *gas_used,
-            }
-        }),
+        gas_used: match &frame.outcome {
+            degenbot_simulation::FrameOutcome::Revert { gas_used, .. }
+            | degenbot_simulation::FrameOutcome::Halt { gas_used, .. }
+            | degenbot_simulation::FrameOutcome::Success { gas_used, .. } => *gas_used,
+        },
     }
 }
 
@@ -1702,15 +1700,15 @@ fn record_no_profit(
         .iter()
         .map(|frame| {
             let kind = match &frame.outcome {
-                Some(FO::Revert { .. }) => "revert",
-                Some(FO::Success { .. }) => "ok",
-                _ => "halt",
+                FO::Revert { .. } => "revert",
+                FO::Success { .. } => "ok",
+                FO::Halt { .. } => "halt",
             };
-            let gas = frame.outcome.as_ref().map_or(0, |outcome| match outcome {
+            let gas = match &frame.outcome {
                 FO::Revert { gas_used, .. }
                 | FO::Halt { gas_used, .. }
                 | FO::Success { gas_used, .. } => *gas_used,
-            });
+            };
             format!(
                 "d{}:{:#x}:0x{}:{}=g{}",
                 frame.depth,
@@ -2495,10 +2493,10 @@ mod tests {
             selector: [0xf3, 0xcd, 0x91, 0x4c],
             gas_limit: 1_000_000,
             data: v4_swap_calldata(),
-            outcome: Some(degenbot_simulation::FrameOutcome::Revert {
+            outcome: degenbot_simulation::FrameOutcome::Revert {
                 gas_used: 42,
                 data: Bytes::new(),
-            }),
+            },
         };
 
         let frame = traced_revert_frame(&call);
@@ -2553,10 +2551,10 @@ mod tests {
             selector: [0xf3, 0xcd, 0x91, 0x4d],
             gas_limit: 1_000_000,
             data: Bytes::from(calldata),
-            outcome: Some(degenbot_simulation::FrameOutcome::Revert {
+            outcome: degenbot_simulation::FrameOutcome::Revert {
                 gas_used: 7,
                 data: Bytes::new(),
-            }),
+            },
         };
 
         assert!(traced_revert_frame(&call).pool_id.is_none());

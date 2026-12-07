@@ -5,68 +5,51 @@
 //! inspector stays in the EVM across runs and the caller drains through a
 //! downcast.
 //!
-//! Every captured type and every piece of frame-stack/LIFO logic is the
-//! SHARED engine-neutral shape from `sim::evm` — this module is hook
-//! bindings only, so a divergence between engines is an engine bug, not a
-//! port skew:
+//! Every captured type and the whole frame-nesting protocol is the SHARED
+//! engine-neutral shape from `sim::capture` — this module is hook bindings only,
+//! so a divergence between engines is an engine bug, not a port skew:
 //!
-//! - swap capture — `SwapEventBuffer`'s tentative-frame stack, driven by
-//!   evm2's `log` (fires at LOG emission, like revm's `log_full`) +
-//!   `call`/`create` + `call_end`/`create_end` frame brackets.
-//! - call trace — `CallFrame`/`CallTrace` with `pair_lifo` outcome pairing;
-//!   the outcome maps from evm2's `InstrStop` (`is_success` is the same
-//!   three-variant set as revm's).
+//! - swap capture + call trace — ONE [`FrameStack`]: the `call`/`create` hooks
+//!   open a bracket, the `log` hook stages a decoded swap in the innermost open
+//!   one, and `call_end`/`create_end` closes it with the frame's `InstrStop` (`is_success`
+//!   is the same three-variant set as revm's). Only closed frames reach the
+//!   trace, and a frame's swaps follow its outcome into one sink.
 //! - access list — `CollectedSlots`, driven by the `step` hook on
 //!   `SLOAD`/`SSTORE` (the slot is the stack top, same as revm).
 
-use alloy::primitives::{Address, Bytes, B256};
+use alloy::primitives::B256;
 use alloy::rpc::types::eth::AccessList;
 
 use ::evm2::interpreter::{op, Interpreter, Message, MessageResult};
 use ::evm2::{BaseEvmTypes, Inspector};
 
-use crate::sim::capture::pair_lifo;
 use crate::sim::capture::CollectedSlots;
-use crate::sim::capture::{CallFrame, CallTrace, CallTraceBuffer, FrameOutcome};
-use crate::sim::capture::{CapturedSwap, SwapEventBuffer};
+use crate::sim::capture::{CaptureDrain, CapturedSwap, FrameCall, FrameOutcome, FrameStack};
 
 /// The evm2 composite inspector (see the module doc). `Default` — set into
-/// the EVM once at build; drained after runs via the `take_*` verbs.
+/// the EVM once at build; drained after runs via [`Self::drain`].
 #[derive(Debug, Default)]
 pub struct Evm2SimInspector {
-    swaps: SwapEventBuffer,
-    trace: CallTraceBuffer,
+    frames: FrameStack,
     slots: CollectedSlots,
+    log_count: usize,
 }
 
 impl Evm2SimInspector {
-    /// Drain the committed swaps + reset for the next run (see
-    /// `SwapEventCaptureHandle::take_swaps`).
-    pub fn take_swaps(&mut self) -> Vec<CapturedSwap> {
-        let swaps = std::mem::take(&mut self.swaps.swaps);
-        self.swaps.frame_stack.clear();
-        self.swaps.log_full_count = 0;
-        swaps
+    /// Take everything one run captured — the closed frames, both swap sinks,
+    /// the log-hook count, and whatever was still open — in ONE move, so the trace
+    /// and the swaps can never describe different runs.
+    pub fn drain(&mut self) -> CaptureDrain {
+        let mut drained = self.frames.drain();
+        drained.log_full_count = std::mem::take(&mut self.log_count);
+        drained
     }
 
-    /// Drain the reverted-frame swaps (see
-    /// `SwapEventCaptureHandle::take_reverted_swaps`).
-    pub fn take_reverted_swaps(&mut self) -> Vec<CapturedSwap> {
-        std::mem::take(&mut self.swaps.reverted_swaps)
-    }
-
-    /// Every `log` hook invocation count (diagnostic — includes non-swap
-    /// logs and reverted-frame logs; the revm-side `log_full_count` analog).
+    /// Every `log` hook invocation count (diagnostic — includes non-swap logs and
+    /// reverted-frame logs; the revm-side `log_full_count` analog).
     #[must_use]
     pub fn log_count(&self) -> usize {
-        self.swaps.log_full_count
-    }
-
-    /// Drain the captured call trace + reset (see `CallTraceHandle::take_trace`).
-    pub fn take_trace(&mut self) -> CallTrace {
-        let frames = std::mem::take(&mut self.trace.frames);
-        self.trace.depth = 0;
-        CallTrace { frames }
+        self.log_count
     }
 
     /// Drain the collected slot set into an EIP-2930 access list + reset
@@ -122,11 +105,12 @@ impl Inspector<BaseEvmTypes> for Evm2SimInspector {
     }
 
     /// Fires at LOG emission (evm2's single unified hook — the revm-side
-    /// `log_full` analog). The decoded swap lands in the top frame's
-    /// tentative buffer.
+    /// `log_full` analog). A decoded swap is staged in the innermost open frame.
     fn log(&mut self, log: &alloy::primitives::Log, _host: &mut ::evm2::Evm<'_, BaseEvmTypes>) {
-        self.swaps.log_full_count += 1;
-        self.swaps.capture_swap_log(log);
+        self.log_count += 1;
+        if let Some(swap) = CapturedSwap::from_log_with_emitter(log) {
+            self.frames.stage(swap);
+        }
     }
 
     fn call(
@@ -134,16 +118,12 @@ impl Inspector<BaseEvmTypes> for Evm2SimInspector {
         interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
         message: &mut Message<BaseEvmTypes>,
     ) -> Option<MessageResult<BaseEvmTypes>> {
-        self.swaps.begin_frame();
-        self.trace.depth += 1;
-        self.trace.frames.push(CallFrame {
-            depth: self.trace.depth,
+        self.frames.open(FrameCall {
             caller: message.caller,
             target: message.destination,
             selector: selector_of(message.input.as_bytes(interp.memory())),
             gas_limit: message.gas_limit,
             data: message.input.to_bytes(interp.memory()),
-            outcome: None,
         });
         None
     }
@@ -154,13 +134,7 @@ impl Inspector<BaseEvmTypes> for Evm2SimInspector {
         _message: &Message<BaseEvmTypes>,
         result: &mut MessageResult<BaseEvmTypes>,
     ) {
-        pair_lifo(&mut self.trace.frames, outcome_of(result));
-        self.trace.depth = self.trace.depth.saturating_sub(1);
-        if result.stop.is_success() {
-            self.swaps.end_frame_committed();
-        } else {
-            self.swaps.end_frame_reverted();
-        }
+        let _unmatched = self.frames.close(outcome_of(result));
     }
 
     fn create(
@@ -168,18 +142,14 @@ impl Inspector<BaseEvmTypes> for Evm2SimInspector {
         _interp: &mut Interpreter<'_, '_, BaseEvmTypes>,
         message: &mut Message<BaseEvmTypes>,
     ) -> Option<MessageResult<BaseEvmTypes>> {
-        self.swaps.begin_frame();
-        self.trace.depth += 1;
-        self.trace.frames.push(CallFrame {
-            depth: self.trace.depth,
+        self.frames.open(FrameCall {
             caller: message.caller,
             // Mirrors the revm prototype: `execute()` uses CALLs, not CREATEs,
             // so the derived address stays unresolved here.
-            target: Address::ZERO,
+            target: alloy::primitives::Address::ZERO,
             selector: [0u8; 4],
             gas_limit: message.gas_limit,
-            data: Bytes::new(),
-            outcome: None,
+            data: alloy::primitives::Bytes::new(),
         });
         None
     }
@@ -190,12 +160,6 @@ impl Inspector<BaseEvmTypes> for Evm2SimInspector {
         _message: &Message<BaseEvmTypes>,
         result: &mut MessageResult<BaseEvmTypes>,
     ) {
-        pair_lifo(&mut self.trace.frames, outcome_of(result));
-        self.trace.depth = self.trace.depth.saturating_sub(1);
-        if result.stop.is_success() {
-            self.swaps.end_frame_committed();
-        } else {
-            self.swaps.end_frame_reverted();
-        }
+        let _unmatched = self.frames.close(outcome_of(result));
     }
 }

@@ -167,7 +167,7 @@ impl ForwardLoop<'_> {
 
         while let Some(chunk) = target.next_chunk(working_start, self.chunk_size) {
             if self.cancelled() {
-                progress.outcome = StopReason::AdministrativeStop;
+                progress.outcome = StopReason::Cancelled;
                 return Ok(progress);
             }
             let outcome = self

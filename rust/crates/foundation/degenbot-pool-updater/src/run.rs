@@ -72,7 +72,7 @@ use std::time::{Duration, Instant};
 
 use alloy::primitives::{Address, B256};
 use degenbot_core::errors::ProviderError;
-use degenbot_db::sync::{PoolChunkApply, StopReason, StoppingPolicy, SyncError};
+use degenbot_db::sync::{PoolChunkApply, RunStop, StoppingPolicy, SyncError};
 use degenbot_db::{
     derive_liquidity_delta_from_computed, ComputedLiquidityUpdate, DegenbotDb, LiquidityDelta,
     LiquidityWriteSet, PoolUpdaterDb, V2PoolRowInput, V3PoolRowInput, V4PoolRowInput,
@@ -940,6 +940,16 @@ pub enum RunTerminal {
 }
 
 impl RunTerminal {
+    /// The pool shell's rendering of one [`RunStop`]. Only an operator's cancel is
+    /// distinguishable at this seam, so every other stop is the run's completion.
+    #[must_use]
+    pub const fn of(stop: RunStop) -> Self {
+        match stop {
+            RunStop::Cancelled => Self::Cancelled,
+            RunStop::Completed | RunStop::Stopped(_) => Self::Completed,
+        }
+    }
+
     /// The wire spelling (`completed` / `cancelled`) the shell seams report.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -1164,22 +1174,18 @@ pub fn run_pool_update(
         checkpoint_cadence: 0,
     };
     let report = crate::backfill::run_pool_sync(db, spec)?;
-    Ok(update_report(report))
+    let stop = RunStop::of(report.outcome);
+    Ok(update_report(report, stop))
 }
 
 /// The report shape the provider-injected entry points carry, stated from one
 /// forward run.
-fn update_report(report: PoolSyncReport) -> UpdateReport {
+fn update_report(report: PoolSyncReport, stop: RunStop) -> UpdateReport {
     UpdateReport {
         chain_id: report.chain_id,
         from_block: report.from_block,
         to_block: report.to_block,
-        terminal: match report.outcome {
-            // This entry point states no chunk cap, so the only administrative
-            // stop it can report is the operator's own cancel.
-            StopReason::AdministrativeStop => RunTerminal::Cancelled,
-            _ => RunTerminal::Completed,
-        },
+        terminal: RunTerminal::of(stop),
         committed_through: report.committed_through.unwrap_or(0),
         chunks_committed: report.chunks_committed,
         total_pools_written: report.total_pools_written,

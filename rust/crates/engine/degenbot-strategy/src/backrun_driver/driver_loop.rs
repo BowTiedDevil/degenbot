@@ -3,10 +3,11 @@
 //!
 //! Invariant surface: the loop is the only writer of the quarantine FSM and
 //! the per-frame funnel's spent budget. It consumes the host-minted hub,
-//! registry, and node join without owning them, and `LoopPhase` is the
-//! loop's own protocol run state, driven through `DriverHandle`. The frame feed and the
-//! quarantine rescue re-enter through the same `run_frame` argument list, so
-//! a signature drift on either call site is a compile error.
+//! registry, and node join without owning them. The loop's one terminal fact
+//! is a [`LoopEnd`], written once and handed back through
+//! `DriverHandle::wait`. The frame feed and the quarantine rescue re-enter
+//! through the same `run_frame` argument list, so a signature drift on either
+//! call site is a compile error.
 
 #![expect(
     clippy::expect_used,
@@ -16,11 +17,11 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::backrun::{BackrunConfig, Decision, ObserveReason};
+use crate::backrun::{BackrunConfig, ObserveReason};
 use alloy::primitives::{Address, Bytes, B256, U256};
 use degenbot_eventhub::{Head, HeadSubscription};
 use degenbot_rpc::pending_tx_stream::PendingTxStream;
@@ -32,7 +33,8 @@ use parking_lot::Mutex as ParkingMutex;
 use crate::backrun_strategy::BackrunStrategy;
 use crate::frame_pipeline::{
     build_block_handle, dispatch_frame, load_fixture_frames, process_frame_with_prefix,
-    trace_jsonl, FrameDispatch, FrameSubmit, MarketContext, PipelineConfig,
+    trace_jsonl, FrameDispatch, FrameProduct, FrameSubmit, MarketContext, PipelineConfig,
+    PricedHead,
 };
 use crate::gap_quarantine::{NonceConsumed, ParkedFrame, Quarantine, QuarantineDecision};
 use crate::gap_quarantine_journal::{
@@ -41,10 +43,13 @@ use crate::gap_quarantine_journal::{
 use degenbot_submission::dispatcher::Dispatcher;
 use degenbot_submission::signer::TxSigner;
 use degenbot_submission::submission_ledger::SubmissionLedger;
+use degenbot_substrate::driver_spawn::{DriverStopRefusal, StopLatch, StopPosture};
 use degenbot_substrate::nonce::NonceLane;
 
 use super::driver_boot::{BackrunBootError, BackrunStrategyBoot};
-use super::driver_policy::{initial_wallet_gas_cost, wallet_gas_cost_for_head, BlockFeeReader};
+use super::driver_policy::{
+    initial_priced_head, priced_head_for_head, wallet_gas_cost, BlockFeeReader,
+};
 use super::node_capability::NodeCapability;
 
 /// How long the live loop waits on the head watch before servicing the frame
@@ -52,6 +57,11 @@ use super::node_capability::NodeCapability;
 /// healthy watch leaves this to time out most iterations; the bound is loop
 /// latency, not head latency.
 pub(super) const HEAD_WATCH_WAIT: Duration = Duration::from_secs(2);
+
+/// The wiring failure a feed-free live boot ends at: the arm mints its stream
+/// with its source kind at boot, so a boot without one can never serve a frame.
+pub(super) const MISSING_FEED: &str =
+    "live backrun arm booted without its hosted pending-tx stream";
 
 /// The terminal class of one funnel pass, as the rescue router consumes it.
 ///
@@ -304,6 +314,7 @@ pub(super) async fn run_frame(
     pl: &PipelineConfig,
     handle: &mut Option<Evm2BlockSimHandle<'_>>,
     head: u64,
+    priced: PricedHead,
     spent: &mut U256,
     dispatcher: &Arc<Mutex<Dispatcher>>,
     nonce_lane: &Arc<NonceLane<SubmissionLedger>>,
@@ -400,6 +411,7 @@ pub(super) async fn run_frame(
         ev,
         prefix,
         head,
+        priced,
         *spent,
         aave_state.as_ref(),
     )
@@ -420,10 +432,16 @@ pub(super) async fn run_frame(
     );
     // The decision + its inputs, offline-review readable: the tracing line
     // alone leaves the funnel's last stage out of the JSONL.
-    let (decision_kind, decision_reason, decision_bid) = match &artifacts.decision {
-        Decision::Bid { bid_wei } => ("bid", None, Some(bid_wei.to_string())),
-        Decision::Observe { reason } => ("observe", Some(*reason), None),
-        Decision::Drop { reason } => ("drop", Some(*reason), None),
+    let (decision_kind, decision_reason, decision_bid, requested_bid) = match &artifacts.product {
+        FrameProduct::Bidding {
+            bid_wei,
+            requested_bid,
+            ..
+        } => ("bid", None, Some(bid_wei.to_string()), *requested_bid),
+        FrameProduct::Observed { reason } | FrameProduct::Parked { reason, .. } => {
+            ("observe", Some(*reason), None, U256::ZERO)
+        }
+        FrameProduct::Dropped { reason } => ("drop", Some(*reason), None, U256::ZERO),
     };
     trace_jsonl(
         "decide",
@@ -432,25 +450,21 @@ pub(super) async fn run_frame(
             "decision": decision_kind,
             "reason": decision_reason.map(ObserveReason::as_str),
             "bid_wei": decision_bid,
-            "composed_any": artifacts.submit_calldata.is_some(),
-            "requested_bid": artifacts.requested_bid.to_string(),
+            "composed_any": matches!(artifacts.product, FrameProduct::Bidding { .. }),
+            "requested_bid": requested_bid.to_string(),
             "spent": spent.to_string(),
             "stop_file": cfg.stop_file.exists(),
         }),
     );
     record_frame_decision(ev.hash, decision_kind, decision_reason);
-    if let Some(degenbot_simulation::sim::frame_replay::ReplayFrameError::GapPending {
-        claimed,
-        expected,
-    }) = &artifacts.replay_frame_error
-    {
-        let parked_count = quarantine.push(ParkedFrame::from_event(ev, *expected));
-        let record = ParkRecord::new(ev, *expected, now_unix_ms());
+    if let Some((claim, expected)) = artifacts.product.park_payload() {
+        let parked_count = quarantine.push(ParkedFrame::from_event(ev, expected));
+        let record = ParkRecord::new(ev, expected, now_unix_ms());
         if !record_gap_park(
             journal.as_deref_mut(),
             &record,
             ev.hash,
-            *expected,
+            expected,
             gap_park_memo,
         ) {
             trace_jsonl(
@@ -467,18 +481,15 @@ pub(super) async fn run_frame(
             serde_json::json!({
                 "action": "park",
                 "tx": ev.hash.to_string(),
-                "claimed_nonce": claimed,
+                "claimed_nonce": claim,
                 "expected_nonce": expected,
                 "parked": parked_count,
-                "gap": claimed - expected,
+                "gap": claim - expected,
             }),
         );
     }
 
-    if let Decision::Observe {
-        reason: ObserveReason::GapPending,
-    } = &artifacts.decision
-    {
+    if artifacts.product.park_payload().is_some() {
         let probe_out = gap_probe.probe_gap(ev.from, ev.nonce).await;
         trace_jsonl(
             "gap_probe",
@@ -499,6 +510,7 @@ pub(super) async fn run_frame(
         pl,
         ev,
         head,
+        priced,
         artifacts,
         FrameSubmit {
             provider,
@@ -519,9 +531,13 @@ pub(super) async fn run_frame(
             );
             FrameOutcome::SubmitBlocked
         }
-        FrameDispatch::Decided(Decision::Bid { .. }) => FrameOutcome::Bid,
-        FrameDispatch::Decided(Decision::Observe { reason }) => outcome_for(reason),
-        FrameDispatch::Decided(Decision::Drop { reason }) => FrameOutcome::Terminal(reason),
+        FrameDispatch::Decided(product) => match product {
+            FrameProduct::Bidding { .. } => FrameOutcome::Bid,
+            FrameProduct::Observed { reason } | FrameProduct::Parked { reason, .. } => {
+                outcome_for(reason)
+            }
+            FrameProduct::Dropped { reason } => FrameOutcome::Terminal(reason),
+        },
     }
 }
 
@@ -747,8 +763,8 @@ pub(super) fn route_unhydratable_hydration(
     quarantine: &mut Quarantine,
     journal: Option<&mut QuarantineJournal>,
 ) {
-    quarantine.record_unhydratable_guard_with_content(frame.hash(), predecessors, content);
     journal_reentry_outcome(frame, ReentryOutcome::Transient, quarantine, journal);
+    quarantine.record_unhydratable_guard_with_content(frame.hash(), predecessors, content);
     trace_jsonl(
         "quarantine",
         serde_json::json!({
@@ -919,121 +935,52 @@ fn reload_quarantine(
     QuarantineJournal::open(&path).ok()
 }
 
-/// The protocol run phase a running driver loop walks. `Stopped` is
-/// terminal; the operator-facing pose lives on the host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoopPhase {
-    /// Boot is in flight; the loop has not been polled.
-    Starting,
-    /// The loop is polling.
-    Running,
-    /// A stop was requested; the loop is draining.
-    Stopping,
-    /// Terminal: the loop has returned.
-    Stopped,
-}
-
-impl LoopPhase {
-    /// Whether the driver has returned and can never run again.
-    #[must_use]
-    pub const fn is_terminal(self) -> bool {
-        matches!(self, Self::Stopped)
-    }
-
-    /// Boot finished: `Starting -> Running`.
-    ///
-    /// # Errors
-    ///
-    /// [`LoopDecline::StartRequiresStarting`] from any other state.
-    pub const fn on_running(self) -> Result<Self, LoopDecline> {
-        if matches!(self, Self::Starting) {
-            Ok(Self::Running)
-        } else {
-            Err(LoopDecline::StartRequiresStarting)
-        }
-    }
-
-    /// A stop request: a live driver -> `Stopping`.
-    ///
-    /// # Errors
-    ///
-    /// [`LoopDecline::StopRequiresLive`] from a stopping or stopped driver.
-    pub const fn on_stop(self) -> Result<Self, LoopDecline> {
-        if matches!(self, Self::Starting | Self::Running) {
-            Ok(Self::Stopping)
-        } else {
-            Err(LoopDecline::StopRequiresLive)
-        }
-    }
-
-    /// The loop returned: any non-terminal state -> `Stopped`.
-    ///
-    /// # Errors
-    ///
-    /// [`LoopDecline::StoppedRequiresLive`] from a stopped driver.
-    pub const fn on_stopped(self) -> Result<Self, LoopDecline> {
-        if self.is_terminal() {
-            Err(LoopDecline::StoppedRequiresLive)
-        } else {
-            Ok(Self::Stopped)
-        }
-    }
-}
-
-/// Why a lifecycle move was refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum LoopDecline {
-    /// `running` is only legal from [`LoopPhase::Starting`].
-    #[error("running requires the Starting state")]
-    StartRequiresStarting,
-    /// `stop` is only legal from a live state.
-    #[error("stop requires a live (Starting or Running) state")]
-    StopRequiresLive,
-    /// `stopped` refuses the terminal state.
-    #[error("stopped refuses an already-terminal driver")]
-    StoppedRequiresLive,
+/// Why the driver loop returned: the one terminal fact, total over every
+/// exit the loop has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoopEnd {
+    /// A stop request (or the kill switch) ended the loop.
+    Requested,
+    /// The loop finished the work it booted with — a dry-run over a capture.
+    Completed,
+    /// The loop could not run: the wiring failure that ended it, which the
+    /// host records as its tombstone.
+    Failed(String),
 }
 
 #[derive(Debug)]
 pub(super) struct LoopShared {
-    pub(super) state: ParkingMutex<LoopPhase>,
-    pub(super) stop: AtomicBool,
+    stop: StopLatch,
+    end: ParkingMutex<Option<LoopEnd>>,
 }
 
 impl LoopShared {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(stop: StopLatch) -> Self {
+        stop.declare(StopPosture::Drained);
         Self {
-            state: ParkingMutex::new(LoopPhase::Starting),
-            stop: AtomicBool::new(false),
+            stop,
+            end: ParkingMutex::new(None),
         }
     }
 
-    /// Record that the loop is live. A stop requested before the first poll
-    /// keeps the `Stopping` state so the loop can drain instead of resurrecting.
-    pub(super) fn begin_running(&self) {
-        let mut state = self.state.lock();
-        if let Ok(next) = state.on_running() {
-            *state = next;
+    /// Record the loop's terminal fact exactly once and close its stop latch, so
+    /// a request after the return is refused instead of resurrecting the loop.
+    /// Both writes are this one door, which is why the reported end and the
+    /// stop refusal can never disagree.
+    pub(super) fn finish(&self, end: LoopEnd) {
+        self.stop.close();
+        let mut slot = self.end.lock();
+        if slot.is_none() {
+            *slot = Some(end);
         }
     }
 
-    pub(super) fn request_stop(&self) -> Result<LoopPhase, LoopDecline> {
-        let mut state = self.state.lock();
-        let next = state.on_stop()?;
-        *state = next;
-        self.stop.store(true, Ordering::Relaxed);
-        Ok(next)
-    }
-
-    pub(super) fn mark_stopped(&self) {
-        let mut state = self.state.lock();
-        if let Ok(next) = state.on_stopped() {
-            *state = next;
-        }
+    pub(super) fn ended(&self) -> Option<LoopEnd> {
+        self.end.lock().clone()
     }
 
     pub(super) fn stop_requested(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+        self.stop.requested()
     }
 }
 
@@ -1041,39 +988,37 @@ impl LoopShared {
 /// bin naming the driver's generic stack. Deliberately NOT `Send`: the loop's
 /// replay stack holds `Rc`-backed buffers, so a host drives it on a dedicated
 /// single-thread runtime (a standalone boot polls it inline).
-type RunFuture = Pin<Box<dyn Future<Output = ()> + 'static>>;
+type RunFuture = Pin<Box<dyn Future<Output = LoopEnd> + 'static>>;
 
-/// A started driver loop. [`wait`](Self::wait) drives it to completion;
-/// [`stop`](Self::stop) requests an early exit.
+/// A started driver loop. [`wait`](Self::wait) drives it to its terminal
+/// fact; [`stop`](Self::stop) requests an early exit.
 pub struct DriverHandle {
     pub(super) shared: Arc<LoopShared>,
-    pub(super) run: Option<RunFuture>,
+    pub(super) run: RunFuture,
 }
 
 impl DriverHandle {
-    /// The driver's current lifecycle state.
+    /// How the loop ended, once it has returned.
     #[must_use]
-    pub fn state(&self) -> LoopPhase {
-        *self.shared.state.lock()
+    pub fn ended(&self) -> Option<LoopEnd> {
+        self.shared.ended()
     }
 
-    /// Request the loop stop. The flag stays armed across repeated calls,
-    /// but only the first live request succeeds.
+    /// Request the loop stop. The flag stays armed across repeated calls;
+    /// only a loop that has already returned refuses.
     ///
     /// # Errors
     ///
-    /// [`LoopDecline::StopRequiresLive`] once the driver is already
-    /// stopping or stopped.
-    pub fn stop(&self) -> Result<LoopPhase, LoopDecline> {
-        self.shared.request_stop()
+    /// [`DriverStopRefusal::AlreadyEnded`] once the loop has returned.
+    pub fn stop(&self) -> Result<(), DriverStopRefusal> {
+        self.shared.stop.request()
     }
 
-    /// Drive the driver loop to completion. Polled inline by the bin, so a driver
-    /// panic unwinds the caller rather than being swallowed by a task boundary.
-    pub async fn wait(mut self) {
-        if let Some(run) = self.run.take() {
-            run.await;
-        }
+    /// Drive the driver loop to completion and hand back how it ended. Polled
+    /// inline by the bin, so a driver panic unwinds the caller rather than
+    /// being swallowed by a task boundary.
+    pub async fn wait(self) -> LoopEnd {
+        self.run.await
     }
 }
 
@@ -1096,6 +1041,9 @@ struct LoopBoot {
     /// arm's own source kind's hub ring, minted by the process's hosted
     /// sources at boot. `None` keeps a dry-run-only boot feed-free.
     stream: Option<PendingTxStream>,
+    /// The price the boot proved at its head: the loop's first bid price,
+    /// replaced by every head advance.
+    priced: PricedHead,
 }
 
 /// The backrun driver entry point.
@@ -1138,6 +1086,7 @@ impl BackrunDriver {
         namespace_root: Option<PathBuf>,
         nonce_lane: Arc<NonceLane<SubmissionLedger>>,
         stream: Option<PendingTxStream>,
+        stop: StopLatch,
     ) -> Result<DriverHandle, BackrunBootError> {
         let BackrunStrategyBoot {
             cfg,
@@ -1219,9 +1168,9 @@ impl BackrunDriver {
             .operator
             .parse()
             .expect("the facet's operator is a valid address");
+        let boot_priced = initial_priced_head(provider.as_ref()).await?;
         let wallet_gas_cost_wei = Arc::new(std::sync::atomic::AtomicU64::new(
-            u64::try_from(initial_wallet_gas_cost(provider.as_ref(), &cfg).await?)
-                .unwrap_or(u64::MAX),
+            u64::try_from(wallet_gas_cost(boot_priced, &cfg)).unwrap_or(u64::MAX),
         ));
         let pl = PipelineConfig {
             execution,
@@ -1272,13 +1221,16 @@ impl BackrunDriver {
             fixture_frames,
             namespace_root,
             stream,
+            priced: boot_priced,
         };
-        let shared = Arc::new(LoopShared::new());
-        let run = Box::pin(drive(cfg, head_source, boot, Arc::clone(&shared)));
-        Ok(DriverHandle {
-            shared,
-            run: Some(run),
-        })
+        let shared = Arc::new(LoopShared::new(stop));
+        let run_shared = Arc::clone(&shared);
+        let run = Box::pin(async move {
+            let end = drive(cfg, head_source, boot, Arc::clone(&run_shared)).await;
+            run_shared.finish(end.clone());
+            end
+        });
+        Ok(DriverHandle { shared, run })
     }
 }
 
@@ -1310,11 +1262,12 @@ async fn bundle_sim_provider(
 
 /// The head-advance price gate: `head` becomes handled - dispatcher
 /// advanced, the loop's cursor moved, the compose gate committed - only
-/// when its wallet cost priced fresh. A failed refresh hands the typed
-/// refusal back with nothing touched, so the caller skips that head and
-/// nothing at it composes at the previous cost. A full header prices from its
-/// own metadata, so the gate needs no second read; a number-only poll reads
-/// the block instead.
+/// when its price was proven fresh, and the proven `PricedHead` is what the
+/// frames at that head bid at. A failed refresh hands the typed refusal back
+/// with nothing touched, so the caller skips that head and nothing at it
+/// composes at the previous cost. A full header prices from its own metadata,
+/// so the gate needs no second read; a number-only poll reads the block
+/// instead.
 pub(super) async fn advance_priced_head<R: BlockFeeReader + ?Sized>(
     reader: &R,
     head: &Head,
@@ -1322,18 +1275,18 @@ pub(super) async fn advance_priced_head<R: BlockFeeReader + ?Sized>(
     wallet_gas_cost_wei: &AtomicU64,
     dispatcher: &Mutex<Dispatcher>,
     current_block: &mut u64,
-) -> Result<(), BackrunBootError> {
-    let wallet_gas_cost = wallet_gas_cost_for_head(reader, head, cfg).await?;
+) -> Result<PricedHead, BackrunBootError> {
+    let proven = priced_head_for_head(reader, head).await?;
     wallet_gas_cost_wei.store(
-        u64::try_from(wallet_gas_cost).unwrap_or(u64::MAX),
+        u64::try_from(wallet_gas_cost(proven, cfg)).unwrap_or(u64::MAX),
         Ordering::Relaxed,
     );
     dispatcher
         .lock()
         .expect("dispatcher mutex poisoned")
-        .advance_block(head.number());
-    *current_block = head.number();
-    Ok(())
+        .advance_block(proven.number);
+    *current_block = proven.number;
+    Ok(proven)
 }
 
 /// The loop's head step: the next observed head advance, or one paced
@@ -1364,7 +1317,7 @@ async fn drive(
     mut head_source: HeadSubscription,
     boot: LoopBoot,
     shared: Arc<LoopShared>,
-) {
+) -> LoopEnd {
     let LoopBoot {
         provider,
         execution,
@@ -1379,8 +1332,8 @@ async fn drive(
         fixture_frames,
         namespace_root,
         stream,
+        mut priced,
     } = boot;
-    shared.begin_running();
     // The per-block replay handle: rebuilt whenever the observed head
     // advances (the scratch stack pins the head's own exact anchor — the hash
     // of the header the rebuild reads — and frames run in the NEXT block's env).
@@ -1423,7 +1376,7 @@ async fn drive(
         for ev in &frames {
             if cfg.stop_file.exists() || shared.stop_requested() {
                 tracing::info!("kill switch present - halting dry-run");
-                break;
+                return LoopEnd::Requested;
             }
             // No age gate exists: a captured frame (by definition old) runs
             // the full funnel exactly like a fresh one.
@@ -1438,6 +1391,7 @@ async fn drive(
                 &pl,
                 &mut handle,
                 current_block,
+                priced,
                 &mut spent,
                 &dispatcher,
                 &nonce_lane,
@@ -1450,8 +1404,7 @@ async fn drive(
             .await;
         }
         tracing::info!("dry-run fixture complete - halting");
-        shared.mark_stopped();
-        return;
+        return LoopEnd::Completed;
     }
 
     // Reload the durable quarantine before servicing any frame, so a restart
@@ -1463,9 +1416,8 @@ async fn drive(
     // feed's ring or the txpool feed's, never a merged corpus. The frame
     // pipeline stays feed-agnostic over the same typed events.
     let Some(feed) = stream else {
-        tracing::error!("live backrun arm booted without its hosted pending-tx stream - halting");
-        shared.mark_stopped();
-        return;
+        tracing::error!("{MISSING_FEED} - halting");
+        return LoopEnd::Failed(String::from(MISSING_FEED));
     };
 
     // The head clock is hosted too: the session claimed the hub's one head
@@ -1489,7 +1441,7 @@ async fn drive(
                 // A failed gas-price refresh is no price evidence: the head
                 // is skipped unprocessed, so nothing at it composes at the
                 // previous cost and no state claims it was handled.
-                if let Err(error) = advance_priced_head(
+                match advance_priced_head(
                     provider.as_ref(),
                     &head,
                     &cfg,
@@ -1499,11 +1451,14 @@ async fn drive(
                 )
                 .await
                 {
-                    tracing::warn!(
-                        "gas-price refresh failed - head {} skipped: {error}",
-                        head.number()
-                    );
-                    continue;
+                    Ok(proven) => priced = proven,
+                    Err(error) => {
+                        tracing::warn!(
+                            "gas-price refresh failed - head {} skipped: {error}",
+                            head.number()
+                        );
+                        continue;
+                    }
                 }
                 match build_block_handle(
                     &provider,
@@ -1720,6 +1675,7 @@ async fn drive(
                                     &pl,
                                     &mut handle,
                                     current_block,
+                                    priced,
                                     &mut spent,
                                     &dispatcher,
                                     &nonce_lane,
@@ -1892,6 +1848,7 @@ async fn drive(
                 &pl,
                 &mut handle,
                 current_block,
+                priced,
                 &mut spent,
                 &dispatcher,
                 &nonce_lane,
@@ -1904,5 +1861,5 @@ async fn drive(
             .await;
         }
     }
-    shared.mark_stopped();
+    LoopEnd::Requested
 }

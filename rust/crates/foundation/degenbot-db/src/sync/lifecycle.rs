@@ -191,6 +191,10 @@ pub enum Machine {
 
 impl Machine {
     /// Whether `from -> to` is an edge of this machine.
+    ///
+    /// Every active state admits both terminal states: the outcome that ended a
+    /// run lands on the lifecycle the run held at that moment, never through an
+    /// intermediate `Stopping`.
     #[must_use]
     pub const fn admits(self, from: Lifecycle, to: Lifecycle) -> bool {
         match self {
@@ -213,6 +217,7 @@ impl Machine {
                         | Lifecycle::Recovering
                         | Lifecycle::Paused
                         | Lifecycle::Stopping
+                        | Lifecycle::Stopped
                         | Lifecycle::Failed
                 ),
                 Lifecycle::CatchingUp | Lifecycle::Following => matches!(
@@ -222,14 +227,16 @@ impl Machine {
                         | Lifecycle::Recovering
                         | Lifecycle::Paused
                         | Lifecycle::Stopping
+                        | Lifecycle::Stopped
                         | Lifecycle::Failed
                 ),
                 Lifecycle::Recovering => matches!(
                     to,
                     Lifecycle::CatchingUp
                         | Lifecycle::Paused
-                        | Lifecycle::Failed
                         | Lifecycle::Stopping
+                        | Lifecycle::Stopped
+                        | Lifecycle::Failed
                 ),
                 Lifecycle::Paused => matches!(
                     to,
@@ -237,6 +244,7 @@ impl Machine {
                         | Lifecycle::Following
                         | Lifecycle::Recovering
                         | Lifecycle::Stopping
+                        | Lifecycle::Stopped
                         | Lifecycle::Failed
                 ),
                 Lifecycle::Stopping => matches!(to, Lifecycle::Stopped | Lifecycle::Failed),
@@ -268,7 +276,10 @@ pub enum StopReason {
     TargetComplete,
     /// The target is at or below the numeric cursor.
     AlreadyAdvanced,
-    /// An administrative stop before the target completed.
+    /// The operator cancelled the run cooperatively.
+    Cancelled,
+    /// An administrative stop before the target completed: a chunk cap that
+    /// landed short of the request, or a cursor the run could not continue from.
     AdministrativeStop,
     /// The provider's observation budget was exhausted.
     ObservationExhausted,
@@ -304,6 +315,7 @@ impl StopReason {
     pub const ALL: &'static [Self] = &[
         Self::TargetComplete,
         Self::AlreadyAdvanced,
+        Self::Cancelled,
         Self::AdministrativeStop,
         Self::ObservationExhausted,
         Self::FinalizedObservationFailed,
@@ -326,6 +338,7 @@ impl StopReason {
         match self {
             Self::TargetComplete => "target_complete",
             Self::AlreadyAdvanced => "already_advanced",
+            Self::Cancelled => "cancelled",
             Self::AdministrativeStop => "administrative_stop",
             Self::ObservationExhausted => "observation_exhausted",
             Self::FinalizedObservationFailed => "finalized_observation_failed",
@@ -365,6 +378,7 @@ impl StopReason {
         match self {
             Self::TargetComplete
             | Self::AlreadyAdvanced
+            | Self::Cancelled
             | Self::AdministrativeStop
             | Self::FollowPhaseOwed => TerminalDisposition::Clean,
             Self::ObservationExhausted
@@ -484,6 +498,58 @@ impl TerminalDisposition {
 impl fmt::Display for TerminalDisposition {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
+    }
+}
+
+/// How a run ended, as every console door renders it.
+///
+/// One projection, not a formula per door: the record states the terminal
+/// [`StopReason`], the caller's cancel latch says whether an operator asked for
+/// the stop, and `pool update`, `pool sync`, `aave update`, the run's
+/// `RunTerminal` report, and the Python seam all render this value instead of
+/// re-deriving the same verdict five times.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RunStop {
+    /// The operator's cooperative cancel ended the run.
+    Cancelled,
+    /// The run finished the work its own target named.
+    Completed,
+    /// The run stopped for a named reason that is not completion.
+    Stopped(StopReason),
+}
+
+impl RunStop {
+    /// Project a finished run's recorded outcome.
+    ///
+    /// The record states the cause, so no console consults a process-local latch
+    /// to find out whether an operator asked for the stop. A clean disposition is
+    /// completion: the run committed its work and owes nothing further.
+    /// Everything else is the named stop it recorded.
+    #[must_use]
+    pub const fn of(outcome: StopReason) -> Self {
+        match outcome {
+            StopReason::Cancelled => Self::Cancelled,
+            reason => match reason.disposition() {
+                TerminalDisposition::Clean => Self::Completed,
+                _ => Self::Stopped(reason),
+            },
+        }
+    }
+
+    /// Whether an operator's cancel ended the run.
+    #[must_use]
+    pub const fn is_cancelled(self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+}
+
+impl fmt::Display for RunStop {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cancelled => formatter.write_str("cancelled"),
+            Self::Completed => formatter.write_str("completed"),
+            Self::Stopped(reason) => reason.fmt(formatter),
+        }
     }
 }
 
@@ -702,4 +768,76 @@ pub enum Health {
 #[must_use]
 pub const fn require_current_admits(lifecycle: Lifecycle, health: Health) -> bool {
     matches!((lifecycle, health), (Lifecycle::Following, Health::Live))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The terminal edge is the one edge no intermediate state gates: every active
+    /// state lands on the state the recorded outcome names.
+    #[test]
+    fn every_active_state_admits_both_terminal_states() {
+        for from in Lifecycle::ALL
+            .iter()
+            .copied()
+            .filter(|state| !state.is_terminal())
+        {
+            for to in [Lifecycle::Stopped, Lifecycle::Failed] {
+                assert!(
+                    Machine::Continuous.admits(from, to),
+                    "continuous: {from} -> {to}"
+                );
+            }
+        }
+        for from in [
+            Lifecycle::Starting,
+            Lifecycle::CatchingUp,
+            Lifecycle::Stopping,
+        ] {
+            for to in [Lifecycle::Stopped, Lifecycle::Failed] {
+                assert!(Machine::Manual.admits(from, to), "manual: {from} -> {to}");
+            }
+        }
+        for terminal in [Lifecycle::Stopped, Lifecycle::Failed] {
+            for to in Lifecycle::ALL {
+                assert!(
+                    !Machine::Continuous.admits(terminal, *to),
+                    "{terminal} is terminal, so it admits no {to} edge"
+                );
+            }
+        }
+    }
+
+    /// The recorded cause is the verdict: a cancel states itself, and a chunk cap
+    /// that landed short is never mistaken for one.
+    #[test]
+    fn only_a_cancelled_reason_is_the_cancelled_verdict() {
+        assert!(RunStop::of(StopReason::Cancelled).is_cancelled());
+        for reason in [
+            StopReason::AdministrativeStop,
+            StopReason::TargetComplete,
+            StopReason::AlreadyAdvanced,
+            StopReason::FollowPhaseOwed,
+        ] {
+            assert_eq!(
+                RunStop::of(reason),
+                RunStop::Completed,
+                "{reason} completed its own work"
+            );
+        }
+    }
+
+    /// A stop the disposition ladder refuses to call clean keeps its own name
+    /// instead of being flattened into completion.
+    #[test]
+    fn an_unclean_stop_carries_its_reason() {
+        for reason in StopReason::ALL
+            .iter()
+            .copied()
+            .filter(|reason| reason.disposition() != TerminalDisposition::Clean)
+        {
+            assert_eq!(RunStop::of(reason), RunStop::Stopped(reason));
+        }
+    }
 }

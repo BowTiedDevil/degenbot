@@ -433,6 +433,7 @@ impl<'db> CatchUpWriter<'db> {
             mut holder,
             driver,
             startup,
+            ..
         } = self;
         let baseline = match commit_baseline(&holder, &startup, now_ms) {
             Ok(baseline) => baseline,

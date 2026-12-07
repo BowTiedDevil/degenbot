@@ -7,11 +7,11 @@
 //! driver owns the substrate around these stages (replay, extraction, the
 //! bundle simulation, submission).
 //!
-//! [`ComposedIntent`] and [`Decided`] are the strategy-neutral artifacts the
-//! driver threads between the stages; the trait itself names no strategy
+//! [`ComposedIntent`] and [`FrameProduct`] are the strategy-neutral artifacts
+//! the driver threads between the stages; the trait itself names no strategy
 //! identity.
 
-use crate::backrun::BackrunConfig;
+use crate::backrun::{BackrunConfig, ObserveReason};
 use crate::backrun_engine::BackrunSolver;
 use alloy::primitives::{Bytes, U256};
 use degenbot_rpc::provider::AlloyProvider;
@@ -34,13 +34,63 @@ pub struct ComposedIntent {
     pub optimal_input_wei: u128,
 }
 
-/// The strategy's decided outcome for one frame: the gate decision plus the
-/// bid-able artifact the driver submits when one exists.
-pub struct Decided {
-    pub decision: crate::backrun::Decision,
-    pub requested_bid: U256,
-    pub submit_calldata: Option<Bytes>,
-    pub economics: Option<BidEconomics>,
+/// What one processed frame produced: one arm, owning every field it carries.
+///
+/// The payload enum makes a bid that carries nothing to submit unrepresentable,
+/// so no consumer re-checks an arm's fields before using them. Two payload-free
+/// arms exist because the driver routes them differently: `Observed` rides the
+/// reason's own outcome class, `Dropped` is terminal without a park or a probe.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FrameProduct {
+    /// The frame produced no bid; the truthful reason its stage answered.
+    Observed {
+        /// Why the frame observed.
+        reason: ObserveReason,
+    },
+    /// The frame was not a candidate at all (the kill switch): terminal, never
+    /// parked and never probed.
+    Dropped {
+        /// Why the frame was dropped.
+        reason: ObserveReason,
+    },
+    /// The frame died at the replay seam with an unfillable nonce gap: the park
+    /// owns its claim and its expected nonce, which is also the one fact the
+    /// gap probe reads.
+    Parked {
+        /// Why the frame is parked (always the gap class).
+        reason: ObserveReason,
+        /// The nonce the frame claimed.
+        claim: u64,
+        /// The nonce the chain's state says the frame must wait for.
+        expected: u64,
+    },
+    /// The frame composed a bid-able artifact: the bytes to submit, their
+    /// wallet economics, the bid the frame requested, and the bid the budget
+    /// bound it to.
+    Bidding {
+        /// The composed execute calldata.
+        calldata: Bytes,
+        /// The bid's wallet economics.
+        economics: BidEconomics,
+        /// The net bid the recompose requested (wei).
+        requested_bid: U256,
+        /// The bid the budget bound the request to (wei).
+        bid_wei: U256,
+    },
+}
+
+impl FrameProduct {
+    /// The park's own nonce pair, when the frame is parked: the one fact the
+    /// park decision and the gap probe both read.
+    #[must_use]
+    pub fn park_payload(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Parked {
+                claim, expected, ..
+            } => Some((*claim, *expected)),
+            Self::Observed { .. } | Self::Dropped { .. } | Self::Bidding { .. } => None,
+        }
+    }
 }
 
 /// The frame's production context: the per-driver configuration and the
@@ -144,5 +194,9 @@ pub trait PendingTxReaction {
 
     /// The final gate over the composed artifact and the driver's simulation
     /// verdict; returns the decision plus the submit artifact.
-    fn decide(&self, cx: &mut FrameContext<'_>, gate: &GateInput<'_, Self::Evaluated>) -> Decided;
+    fn decide(
+        &self,
+        cx: &mut FrameContext<'_>,
+        gate: &GateInput<'_, Self::Evaluated>,
+    ) -> FrameProduct;
 }

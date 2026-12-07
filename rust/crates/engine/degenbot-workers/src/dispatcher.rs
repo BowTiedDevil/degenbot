@@ -281,7 +281,7 @@ pub enum EnqueueError {
 /// The submit-seam refusal (LW-T5, Seam E): typed AT the submit surface —
 /// admission-side only (a cordon never preempts a running unit: the
 /// never-yield mid-unit; the slot FSM itself stays untouched).
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum SubmitError {
     /// The posture holds this role's intake. The payload is intact and the
     /// caller owns the retry/fallback decision (the serial arm is LW-T7).
@@ -819,7 +819,7 @@ impl FleetHost {
             .posture_watch
             .take_if_changed()
             .unwrap_or_else(|| self.posture.current());
-        if matches!(posture, FleetPosture::Cordoned) {
+        if posture.is_cordoned() {
             for slot in 0..self.slots.len() {
                 let slot = u64::try_from(slot).unwrap_or(SlotId::MAX);
                 let Some(state) = self.slot_state(slot) else {

@@ -1060,8 +1060,7 @@ fn backfill_liquidity_map(
     if events.is_empty() {
         return Ok(map);
     }
-    let mut liquidity_map =
-        Map::restored(tick_spacing, db_ticks_to_apply(map.tick_data), None, None);
+    let mut liquidity_map = Map::restored(tick_spacing, db_ticks_to_apply(map.tick_data), None);
     for delta in events {
         liquidity_map
             .apply_canonical(delta, MapFeeder::Historical)

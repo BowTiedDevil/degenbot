@@ -5,15 +5,20 @@
 //! the dispatch) lives in the frame module.
 //!
 //! A failed read prices NOTHING: a transport refusal or an absent block
-//! propagates through the driver's error channel, so no read failure can move
-//! the wallet cost. The one value the policy invents is the explicit legacy
-//! next base fee, and only a block the chain proves pre-EIP-1559 prices at it.
+//! propagates through the driver's error channel, so no read failure prices a
+//! bid or moves the wallet cost. The one value the policy invents is the
+//! explicit legacy next base fee, and only a block the chain proves
+//! pre-EIP-1559 prices at it.
+//!
+//! One fact, one writer: every price this module derives is a
+//! [`PricedHead`], and the bid's `base_fee_next` is that value — there is no
+//! second read of the same head and no default for a read that failed.
 
 use std::future::Future;
 use std::pin::Pin;
 
 use crate::backrun::BackrunConfig;
-use crate::frame_pipeline::priority_fee_wei;
+use crate::frame_pipeline::{priority_fee_wei, PricedHead};
 use degenbot_eventhub::{Head, HeadMetadata};
 use degenbot_rpc::provider::AlloyProvider;
 
@@ -125,24 +130,23 @@ fn transport_refusal(read: &str, reason: &str) -> BackrunBootError {
     BackrunBootError::WalletGasPriceTransport(format!("{read}: {reason}"))
 }
 
-/// The wallet's gas burn for one composed bundle at `head`:
-/// estimate x (next base fee x 1.2 + priority). Read on head advances so
-/// the compose gate always prices at a fresh base fee.
+/// The price one head proves: its number and the next block's base fee. The
+/// ONLY derivation of the bid's `base_fee_next`, total over every read
+/// outcome.
 ///
 /// # Errors
 ///
 /// [`BackrunBootError::WalletGasPriceTransport`] when the read fails at the
 /// transport before the node answers anything, and
 /// [`BackrunBootError::WalletGasPriceMissingBlock`] when the node has no
-/// block at `head`. Both price nothing: a read failure can never move the
-/// wallet cost through a default. A head whose metadata carries its fee
-/// prices with no read at all.
-pub(super) async fn wallet_gas_cost_at<R: BlockFeeReader + ?Sized>(
+/// block at `head`. Both price nothing: no `PricedHead` exists, so no bid
+/// can carry a fee the chain never proved. A head whose metadata carries its
+/// fee prices with no read at all.
+pub(super) async fn priced_head_at<R: BlockFeeReader + ?Sized>(
     reader: &R,
     head: u64,
-    cfg: &BackrunConfig,
     evidence: HeadEvidence,
-) -> Result<u128, BackrunBootError> {
+) -> Result<PricedHead, BackrunBootError> {
     let answer = match evidence {
         HeadEvidence::Observed(answer) => answer,
         HeadEvidence::Unread => {
@@ -160,38 +164,45 @@ pub(super) async fn wallet_gas_cost_at<R: BlockFeeReader + ?Sized>(
             return Err(BackrunBootError::WalletGasPriceMissingBlock(head));
         }
     };
-    let wallet_gas_cost = u128::from(cfg.bundle_gas_est)
-        .saturating_mul(base_fee_next.saturating_add(priority_fee_wei(cfg)));
-    Ok(wallet_gas_cost)
+    Ok(PricedHead {
+        number: head,
+        base_fee_next,
+    })
 }
 
-/// The wallet cost priced at the head the node reports, for the boot's
-/// initial gate value.
+/// The price one OBSERVED head proves: a full header prices from its own
+/// metadata, a number-only poll falls back to the block read.
+///
+/// # Errors
+///
+/// Every refusal [`priced_head_at`] carries.
+pub(super) async fn priced_head_for_head<R: BlockFeeReader + ?Sized>(
+    reader: &R,
+    head: &Head,
+) -> Result<PricedHead, BackrunBootError> {
+    priced_head_at(reader, head.number(), head_evidence(head.metadata())).await
+}
+
+/// The price at the head the node reports, for the boot's first bid.
 ///
 /// # Errors
 ///
 /// [`BackrunBootError::WalletGasPriceTransport`] when the head read fails at
 /// the transport - nothing is priced at block zero - plus every refusal
-/// [`wallet_gas_cost_at`] carries.
-pub(super) async fn initial_wallet_gas_cost<R: BlockFeeReader + ?Sized>(
+/// [`priced_head_at`] carries.
+pub(super) async fn initial_priced_head<R: BlockFeeReader + ?Sized>(
     reader: &R,
-    cfg: &BackrunConfig,
-) -> Result<u128, BackrunBootError> {
+) -> Result<PricedHead, BackrunBootError> {
     let head_read = reader.head_number().await;
     let head = head_read.map_err(|reason| transport_refusal("head number", &reason))?;
-    wallet_gas_cost_at(reader, head, cfg, HeadEvidence::Unread).await
+    priced_head_at(reader, head, HeadEvidence::Unread).await
 }
 
-/// The wallet cost for one OBSERVED head: a full header prices from its own
-/// metadata, a number-only poll falls back to the block read.
-///
-/// # Errors
-///
-/// Every refusal [`wallet_gas_cost_at`] carries.
-pub(super) async fn wallet_gas_cost_for_head<R: BlockFeeReader + ?Sized>(
-    reader: &R,
-    head: &Head,
-    cfg: &BackrunConfig,
-) -> Result<u128, BackrunBootError> {
-    wallet_gas_cost_at(reader, head.number(), cfg, head_evidence(head.metadata())).await
+/// The wallet's gas burn for one composed bundle at `priced`: estimate x
+/// (next base fee + priority). Read on head advances so the compose gate
+/// prices at the same next base fee the bid carries.
+#[must_use]
+pub(super) fn wallet_gas_cost(priced: PricedHead, cfg: &BackrunConfig) -> u128 {
+    u128::from(cfg.bundle_gas_est)
+        .saturating_mul(priced.base_fee_next.saturating_add(priority_fee_wei(cfg)))
 }

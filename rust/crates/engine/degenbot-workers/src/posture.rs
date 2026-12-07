@@ -26,19 +26,33 @@ use crate::role::CordonClass;
 
 /// Process-level fleet posture. NOT a slot state (worker-fleet.md §3.2): it
 /// gates lease transitions, it never sheds a running unit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FleetPosture {
     /// Normal operation: every dispatchable role leases freely.
     Nominal,
-    /// Under cgroup throttling: no new leases for cordon-deferrable roles,
-    /// sim intake floored; in-flight units COMPLETE (T7/T8), pins are never
-    /// shed, the merge pin and ambient I/O are never cordoned.
-    Cordoned,
+    /// Under the cordon, carrying WHY: no new leases for cordon-deferrable
+    /// roles, sim intake floored; in-flight units COMPLETE (T7/T8), pins are
+    /// never shed, the merge pin and ambient I/O are never cordoned.
+    Cordoned(CordonCause),
 }
 
-/// Why the posture entered cordon (exported as the transition's cause).
+impl FleetPosture {
+    /// Whether the fleet is cordoned — whose cordon it is is the caller's
+    /// business; the sticky question is
+    /// [`PostureStateMachine::lane_death_held`].
+    #[must_use]
+    pub const fn is_cordoned(self) -> bool {
+        matches!(self, Self::Cordoned(_))
+    }
+}
+
+/// Why the fleet is cordoned — ONE encoding for both the exported cause
+/// and the state it names: a sticky lane-death cordon is a
+/// [`FleetPosture::Cordoned`]`(`[`CordonCause::LaneDeath`]`)`, never a bool
+/// beside the posture. The taxonomy stays CLOSED (ADR-040's per-bucket
+/// reactions): a new cause is a new variant, not a new field.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum EnterReason {
+pub enum CordonCause {
     /// ≥ `enter_events` throttle events within the rolling enter window.
     EventBurst {
         /// The events observed in the window.
@@ -49,18 +63,6 @@ pub enum EnterReason {
         /// Measured duty percent.
         duty_percent: f64,
     },
-    /// A lane died mid-flight (the DECIDED option (a)
-    /// input). Entered with its OWN exit discipline: see
-    /// [`PostureCause::LaneDeath`].
-    LaneDeath,
-}
-
-/// A typed non-throttle posture cause (the DECIDED
-/// option (a): the input is typed AT the posture owner, not a sample
-/// it has to infer from; the failure taxonomy stays CLOSED per
-/// ADR-040's per-bucket reactions).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PostureCause {
     /// A lane died mid-flight: enter the cordon IMMEDIATELY (no sample
     /// hysteresis — the fleet is degraded NOW) with its OWN exit
     /// discipline: the clean window NEVER lifts a lane-death cordon
@@ -77,7 +79,13 @@ pub enum PostureChange {
     /// No transition (the FSM does not re-enter while already cordoned).
     Held,
     /// Nominal → Cordoned (loud: log at warn + counter).
-    Entered(EnterReason),
+    Entered(CordonCause),
+    /// Cordoned(cause) → Cordoned(other cause): the cordon was already up
+    /// and the CAUSE changed — the lane-death upgrade of a throttle cordon.
+    /// A real transition (loud: log at warn + counter + published edge),
+    /// because it changes the exit rule: a cordon that could exit after its
+    /// clean window can no longer exit at all.
+    Upgraded(CordonCause),
     /// Cordoned → Nominal after the clean-window hysteresis (log at info).
     Exited,
 }
@@ -329,13 +337,6 @@ pub struct PostureStateMachine {
     samples: VecDeque<Sample>,
     last_unclean_ms: Option<u64>,
     counters: PostureCounters,
-    /// A lane-death cordon is STICKY: once set, the clean-window
-    /// exit refuses to lift the cordon — the lane is still dead. Only
-    /// a fresh process clears it (the operator restart path); there is
-    /// deliberately no in-process clear API (a sticky cordon that
-    /// silently un-sticks is exactly the silent-narrow class worker-fleet.md §10
-    /// forbids).
-    lane_death_hold: bool,
 }
 
 impl PostureStateMachine {
@@ -348,7 +349,6 @@ impl PostureStateMachine {
             samples: VecDeque::new(),
             last_unclean_ms: None,
             counters: PostureCounters::default(),
-            lane_death_hold: false,
         }
     }
 
@@ -364,12 +364,14 @@ impl PostureStateMachine {
         &self.counters
     }
 
-    /// The sticky lane-death hold: once set, no clean window can
-    /// ever lift it — the `FleetHost` Faulted transition keys on
-    /// THIS typed latch, never on elapsed cordon time.
+    /// The sticky lane-death hold, PROJECTED from the posture: a
+    /// [`FleetPosture::Cordoned`]`(`[`CordonCause::LaneDeath`]`)` can never be
+    /// lifted by a clean window, so the `FleetHost` Faulted transition keys
+    /// on the cause the state already names — never on a separate latch,
+    /// never on elapsed cordon time.
     #[must_use]
     pub const fn lane_death_held(&self) -> bool {
-        self.lane_death_hold
+        matches!(self.state, FleetPosture::Cordoned(CordonCause::LaneDeath))
     }
 
     /// The active policy (operator-channel re-tune reads it through here).
@@ -398,37 +400,34 @@ impl PostureStateMachine {
 
         match self.state {
             FleetPosture::Nominal => self.maybe_enter(now_ms),
-            FleetPosture::Cordoned => self.maybe_exit(now_ms),
+            FleetPosture::Cordoned(_) => self.maybe_exit(now_ms),
         }
     }
 
-    /// Feed one typed non-throttle cause (the DECIDED
-    /// option (a) input). A [`PostureCause::LaneDeath`] enters the
-    /// cordon from ANY state with its OWN exit discipline: the cordon
-    /// is sticky (the clean window never lifts it — see
+    /// Feed one typed non-throttle cause. A [`CordonCause::LaneDeath`]
+    /// enters the cordon from ANY state with its OWN exit discipline: the
+    /// cordon is sticky (the clean window never lifts it — see
     /// [`Self::maybe_exit`]), in-flight paths get terminal receipts at
     /// the detection site, and the process stays alive under the worker-fleet.md §6
-    /// cordon effects. Idempotent while the hold is already set (the
-    /// counter still counts every cause).
-    pub fn observe_cause(&mut self, cause: PostureCause) -> PostureChange {
-        match cause {
-            PostureCause::LaneDeath => {
-                self.counters.lane_deaths += 1;
-                if self.lane_death_hold {
-                    return PostureChange::Held;
-                }
-                self.lane_death_hold = true;
-                if self.state == FleetPosture::Cordoned {
-                    // An existing (throttle) cordon UPGRADES to the
-                    // sticky hold: no state transition, but the cause
-                    // is new and loud.
-                    op_warn!(domain = pump, lane_deaths = self.counters.lane_deaths,
-                        "lane-death HOLD upgrades an existing cordon — sticky, clean-window exit disabled"
-                    );
-                    return PostureChange::Held;
-                }
-                self.enter(EnterReason::LaneDeath)
+    /// cordon effects. Idempotent while THAT cause already holds the cordon
+    /// (the counter still counts every cause); a different cause on an
+    /// existing cordon is an UPGRADE, a real transition because it changes
+    /// the exit rule. A sticky cordon is never downgraded.
+    pub fn observe_cause(&mut self, cause: CordonCause) -> PostureChange {
+        if cause == CordonCause::LaneDeath {
+            self.counters.lane_deaths += 1;
+        }
+        match self.state {
+            FleetPosture::Cordoned(current) if current == cause => PostureChange::Held,
+            FleetPosture::Cordoned(CordonCause::LaneDeath) => PostureChange::Held,
+            FleetPosture::Cordoned(_) => {
+                self.state = FleetPosture::Cordoned(cause);
+                op_warn!(domain = pump, cause = ?cause, lane_deaths = self.counters.lane_deaths,
+                    "cordon UPGRADE — a new cause owns the exit rule; clean-window exit follows it"
+                );
+                PostureChange::Upgraded(cause)
             }
+            FleetPosture::Nominal => self.enter(cause),
         }
     }
 
@@ -445,7 +444,7 @@ impl PostureStateMachine {
     pub const fn admits_lease(&self, class: CordonClass) -> bool {
         !matches!(
             (self.state, class),
-            (FleetPosture::Cordoned, CordonClass::Deferrable)
+            (FleetPosture::Cordoned(_), CordonClass::Deferrable)
         )
     }
 
@@ -454,10 +453,13 @@ impl PostureStateMachine {
     pub fn sim_intake_cap(&self, slot_cap: usize) -> usize {
         match self.state {
             FleetPosture::Nominal => slot_cap,
-            FleetPosture::Cordoned => self.policy.sim_intake_cap(slot_cap),
+            FleetPosture::Cordoned(_) => self.policy.sim_intake_cap(slot_cap),
         }
     }
 
+    /// Drop samples no trigger can still read: a STORAGE bound only. Each
+    /// trigger's evidence horizon is the policy key [`Self::evidence`] filters
+    /// by, never this retention.
     fn prune(&mut self, now_ms: u64) {
         let window = self.policy.duty_window_ms.max(self.policy.enter_window_ms);
         while let Some(front) = self.samples.front() {
@@ -469,61 +471,70 @@ impl PostureStateMachine {
         }
     }
 
-    fn maybe_enter(&mut self, now_ms: u64) -> PostureChange {
-        // Trigger (a): event burst inside the enter window.
+    /// The enter triggers' evidence at `now_ms`: the burst counts events
+    /// inside `enter_window_ms`, the duty is the throttled-time ratio inside
+    /// `duty_window_ms`. Each term filters by ITS OWN key — retention
+    /// ([`Self::prune`]) is a storage bound and must never widen an evidence
+    /// horizon.
+    fn evidence(&self, now_ms: u64) -> (u64, f64) {
         let burst: u64 = self
             .samples
             .iter()
             .filter(|s| now_ms.saturating_sub(s.now_ms) <= self.policy.enter_window_ms)
             .map(|s| s.sample.events)
             .sum();
-        if burst >= u64::try_from(self.policy.enter_events.max(1)).unwrap_or(1) {
-            return self.enter(EnterReason::EventBurst { events: burst });
+        let (throttled_usec, elapsed_usec) = self
+            .samples
+            .iter()
+            .filter(|s| now_ms.saturating_sub(s.now_ms) <= self.policy.duty_window_ms)
+            .fold(
+                (0_u64, 0_u64),
+                |(throttled, elapsed), Sample { sample, .. }| {
+                    (
+                        throttled + sample.throttled_usec,
+                        elapsed + sample.elapsed_usec,
+                    )
+                },
+            );
+        if elapsed_usec == 0 {
+            return (burst, 0.0);
         }
-        // Trigger (b): duty percent over the trailing duty window.
-        let (events, throttled_usec, elapsed_usec) = self.duty_window_totals();
-        let _ = events;
-        if elapsed_usec > 0 {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "duty percent is an f64 metric by definition (µs/µs ratio)"
-            )]
-            let duty_percent = throttled_usec as f64 / elapsed_usec as f64 * 100.0;
-            if duty_percent > self.policy.duty_percent {
-                return self.enter(EnterReason::DutySpike { duty_percent });
-            }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "duty percent is an f64 metric by definition (µs/µs ratio)"
+        )]
+        let duty_pct = throttled_usec as f64 / elapsed_usec as f64 * 100.0;
+        (burst, duty_pct)
+    }
+
+    fn maybe_enter(&mut self, now_ms: u64) -> PostureChange {
+        let (burst, duty_pct) = self.evidence(now_ms);
+        if burst >= u64::try_from(self.policy.enter_events.max(1)).unwrap_or(1) {
+            return self.enter(CordonCause::EventBurst { events: burst });
+        }
+        if duty_pct > self.policy.duty_percent {
+            return self.enter(CordonCause::DutySpike {
+                duty_percent: duty_pct,
+            });
         }
         PostureChange::Held
     }
 
-    fn duty_window_totals(&self) -> (u64, u64, u64) {
-        self.samples
-            .iter()
-            .fold((0, 0, 0), |(ev, th, el), Sample { sample, .. }| {
-                (
-                    ev + sample.events,
-                    th + sample.throttled_usec,
-                    el + sample.elapsed_usec,
-                )
-            })
-    }
-
-    fn enter(&mut self, reason: EnterReason) -> PostureChange {
-        self.state = FleetPosture::Cordoned;
+    fn enter(&mut self, cause: CordonCause) -> PostureChange {
+        self.state = FleetPosture::Cordoned(cause);
         self.counters.entered += 1;
-        op_warn!(domain = pump, reason = ?reason,
+        op_warn!(domain = pump, reason = ?cause,
             entered = self.counters.entered,
             "cordon ENTER — deferrable intake held, sim intake floored; in-flight units complete"
         );
-        PostureChange::Entered(reason)
+        PostureChange::Entered(cause)
     }
 
     fn maybe_exit(&mut self, now_ms: u64) -> PostureChange {
-        // The lane-death hold is STICKY: the clean window never
-        // lifts it — the lane is still dead. Throttle samples keep
-        // feeding the machine (harmless bookkeeping); only a fresh
-        // process clears the hold.
-        if self.lane_death_hold {
+        // A lane-death cordon is STICKY: the clean window never lifts
+        // it — the lane is still dead. Throttle samples keep feeding the
+        // machine (harmless bookkeeping); only a fresh process clears it.
+        if self.lane_death_held() {
             return PostureChange::Held;
         }
         // Exit: `exit_clean_ms` of clean time since the last dirty sample
@@ -659,17 +670,19 @@ impl PostureOwner {
         change
     }
 
-    /// Feed one typed non-throttle cause . Publishes to
-    /// the feed on a real transition like [`Self::observe_throttle`]
-    /// (an idempotent hold-upgrade returns `Held` and stays silent —
-    /// the detection site owns the loud lane-death log).
+    /// Feed one typed non-throttle cause. Publishes to the feed on a real
+    /// transition like [`Self::observe_throttle`] — including the lane-death
+    /// UPGRADE of an existing throttle cordon, whose cause edge the hosts
+    /// must see (the exit rule changed; nothing else announces it).
+    /// An idempotent re-feed of the holding cause returns `Held` and stays
+    /// silent.
     ///
     /// # Feeder-site contract (ADR-044)
     /// A BOT-side caller of this method MUST also wake the fleet hosts on a
     /// non-`Held` change; see [`Self::observe_throttle`]. On the lane-death
     /// (`Faulted`) arm the wake still fires, and the host drains its held
     /// receipts terminally instead of parking them.
-    pub fn observe_cause(&self, cause: PostureCause) -> PostureChange {
+    pub fn observe_cause(&self, cause: CordonCause) -> PostureChange {
         let (change, posture) = {
             let mut machine = self.machine.lock();
             let change = machine.observe_cause(cause);
@@ -831,16 +844,16 @@ mod tests {
         assert_eq!(sm().state(), FleetPosture::Nominal);
     }
 
-    /// The DECIDED option (a): a typed `PostureCause`
-    /// enters the cordon IMMEDIATELY (no sample hysteresis).
+    /// A typed `CordonCause` enters the cordon IMMEDIATELY (no sample
+    /// hysteresis) and the state carries it.
     #[test]
     fn a_lane_death_cordons_immediately() {
         let mut m = sm();
         assert_eq!(
-            m.observe_cause(PostureCause::LaneDeath),
-            PostureChange::Entered(EnterReason::LaneDeath)
+            m.observe_cause(CordonCause::LaneDeath),
+            PostureChange::Entered(CordonCause::LaneDeath)
         );
-        assert_eq!(m.state(), FleetPosture::Cordoned);
+        assert_eq!(m.state(), FleetPosture::Cordoned(CordonCause::LaneDeath));
         assert_eq!(m.counters().lane_deaths, 1);
         assert_eq!(m.counters().entered, 1);
     }
@@ -851,7 +864,7 @@ mod tests {
     #[test]
     fn the_lane_death_cordon_is_sticky_across_clean_windows() {
         let mut m = sm();
-        m.observe_cause(PostureCause::LaneDeath);
+        m.observe_cause(CordonCause::LaneDeath);
         // A long run of clean samples past the full exit window: the
         // throttle hysteresis would EXIT here — the lane-death hold
         // refuses (never a silent un-cordon).
@@ -862,33 +875,37 @@ mod tests {
                 "a clean window must never lift a lane-death cordon"
             );
         }
-        assert_eq!(m.state(), FleetPosture::Cordoned);
+        assert!(m.state().is_cordoned());
         assert_eq!(m.counters().exited, 0, "the sticky cordon never exits");
     }
 
-    /// A lane death UPGRADES an existing throttle cordon: no state
-    /// transition (already Cordoned), but the hold turns sticky and the
-    /// cause is counted — loud, never silent.
+    /// A lane death UPGRADES an existing throttle cordon: the state stays
+    /// cordoned but its CAUSE changes, which is a real transition — the
+    /// exit rule turns sticky, so the change is reported and published.
     #[test]
     fn a_lane_death_upgrades_a_throttle_cordon_to_sticky() {
         let mut m = sm();
         // Enter via the throttle hysteresis first.
         m.observe(100, sample(2, 0, 1_000_000));
-        assert_eq!(m.state(), FleetPosture::Cordoned);
-        assert_eq!(m.counters().entered, 1);
-        // The lane death upgrades the hold.
         assert_eq!(
-            m.observe_cause(PostureCause::LaneDeath),
-            PostureChange::Held,
-            "no state transition — the cordon was already up"
+            m.state(),
+            FleetPosture::Cordoned(CordonCause::EventBurst { events: 2 })
         );
+        assert_eq!(m.counters().entered, 1);
+        // The lane death upgrades the cause.
+        assert_eq!(
+            m.observe_cause(CordonCause::LaneDeath),
+            PostureChange::Upgraded(CordonCause::LaneDeath),
+            "the cause changed — that is a transition"
+        );
+        assert_eq!(m.state(), FleetPosture::Cordoned(CordonCause::LaneDeath));
         assert_eq!(m.counters().lane_deaths, 1);
         assert_eq!(m.counters().entered, 1, "no second enter counted");
         // And the upgrade is sticky: clean windows no longer lift it.
         for t in (0..30_u64).map(|i| 10_000 + i * 1_000) {
             m.observe(t, sample(0, 0, 1_000_000));
         }
-        assert_eq!(m.state(), FleetPosture::Cordoned);
+        assert!(m.state().is_cordoned());
         assert_eq!(m.counters().exited, 0);
     }
 
@@ -896,12 +913,9 @@ mod tests {
     #[test]
     fn repeated_lane_deaths_count_but_do_not_re_enter() {
         let mut m = sm();
-        m.observe_cause(PostureCause::LaneDeath);
+        m.observe_cause(CordonCause::LaneDeath);
         for _ in 0..3 {
-            assert_eq!(
-                m.observe_cause(PostureCause::LaneDeath),
-                PostureChange::Held
-            );
+            assert_eq!(m.observe_cause(CordonCause::LaneDeath), PostureChange::Held);
         }
         assert_eq!(m.counters().lane_deaths, 4);
         assert_eq!(m.counters().entered, 1);
@@ -913,7 +927,7 @@ mod tests {
     #[test]
     fn lane_death_cordon_effects_match_the_throttle_vocabulary() {
         let mut m = sm();
-        m.observe_cause(PostureCause::LaneDeath);
+        m.observe_cause(CordonCause::LaneDeath);
         assert!(!m.admits_lease(CordonClass::Deferrable));
         assert!(m.admits_lease(CordonClass::Never));
         assert!(m.admits_lease(CordonClass::SimPool));
@@ -929,9 +943,44 @@ mod tests {
         let owner = PostureOwner::new(policy());
         let watch = owner.subscribe();
         assert_eq!(watch.current(), FleetPosture::Nominal);
-        owner.observe_cause(PostureCause::LaneDeath);
-        assert_eq!(watch.current(), FleetPosture::Cordoned);
-        assert_eq!(owner.current(), FleetPosture::Cordoned);
+        owner.observe_cause(CordonCause::LaneDeath);
+        assert_eq!(
+            watch.current(),
+            FleetPosture::Cordoned(CordonCause::LaneDeath)
+        );
+        assert_eq!(
+            owner.current(),
+            FleetPosture::Cordoned(CordonCause::LaneDeath)
+        );
+    }
+    /// An upgrade of an existing throttle cordon is a REAL transition: the
+    /// exit rule turns sticky, so the machine reports a cause edge and the
+    /// owner publishes it — a subscriber sees the new cause instead of the
+    /// silent no-transition a Held answer used to be.
+    #[test]
+    fn lane_death_upgrade_publishes_a_cause_edge() {
+        let owner = PostureOwner::new(policy());
+        let watch = owner.subscribe();
+        assert_eq!(
+            owner.observe_throttle(100, sample(2, 0, 1_000_000)),
+            PostureChange::Entered(CordonCause::EventBurst { events: 2 })
+        );
+        assert_eq!(
+            watch.take_if_changed(),
+            Some(FleetPosture::Cordoned(CordonCause::EventBurst {
+                events: 2
+            }))
+        );
+        assert_eq!(
+            owner.observe_cause(CordonCause::LaneDeath),
+            PostureChange::Upgraded(CordonCause::LaneDeath)
+        );
+        assert_eq!(
+            watch.take_if_changed(),
+            Some(FleetPosture::Cordoned(CordonCause::LaneDeath)),
+            "the upgrade publishes the new cause"
+        );
+        assert!(!watch.has_changed(), "an upgrade is one edge, not two");
     }
 
     #[test]
@@ -944,9 +993,9 @@ mod tests {
         let change = m.observe(600, sample(1, 0, 500_000));
         assert_eq!(
             change,
-            PostureChange::Entered(EnterReason::EventBurst { events: 2 })
+            PostureChange::Entered(CordonCause::EventBurst { events: 2 })
         );
-        assert_eq!(m.state(), FleetPosture::Cordoned);
+        assert!(m.state().is_cordoned());
         assert_eq!(m.counters().entered, 1);
         // Already cordoned: further dirty samples do not re-enter.
         assert!(matches!(
@@ -975,9 +1024,9 @@ mod tests {
         let change = m.observe(1_000, sample(0, 500_000, 1_000_000));
         assert!(matches!(
             change,
-            PostureChange::Entered(EnterReason::DutySpike { .. })
+            PostureChange::Entered(CordonCause::DutySpike { .. })
         ));
-        assert_eq!(m.state(), FleetPosture::Cordoned);
+        assert!(m.state().is_cordoned());
         assert_eq!(m.counters().entered, 1);
     }
 
@@ -995,7 +1044,7 @@ mod tests {
         let change = m.observe(5_000, sample(0, 5_000_000, 1_000_000));
         assert!(matches!(
             change,
-            PostureChange::Entered(EnterReason::DutySpike { .. })
+            PostureChange::Entered(CordonCause::DutySpike { .. })
         ));
     }
 
@@ -1008,19 +1057,86 @@ mod tests {
         }
         assert_eq!(m.state(), FleetPosture::Nominal);
     }
+    /// A retuned policy whose enter window is WIDER than its duty window.
+    fn narrow_duty_policy() -> PosturePolicy {
+        PosturePolicy {
+            enter_events: 100,
+            enter_window_ms: 60_000,
+            duty_window_ms: 1_000,
+            ..policy()
+        }
+    }
+
+    /// The duty evidence horizon is `duty_window_ms` ALONE. Five clean polls
+    /// sit in the wider enter-window retention, so a retention-wide fold of
+    /// the samples reads 0.52% and hides the 3.125% the duty window actually
+    /// measured — the spike the documented key promises is missed.
+    #[test]
+    fn duty_trigger_ignores_samples_older_than_the_duty_window() {
+        let mut m = PostureStateMachine::new(narrow_duty_policy());
+        for t in 0..5_u64 {
+            assert_eq!(
+                m.observe(t * 500, sample(0, 0, 500_000)),
+                PostureChange::Held
+            );
+        }
+        assert_eq!(
+            m.observe(10_000, sample(0, 31_250, 1_000_000)),
+            PostureChange::Entered(CordonCause::DutySpike {
+                duty_percent: 3.125
+            }),
+            "a 3.125% duty inside its own window is duty, whatever the retained tail reads"
+        );
+    }
+
+    /// The card's reachability story, through the production door: a legal
+    /// retune with `enter_window_ms > duty_window_ms` must not turn the
+    /// retention tail into duty evidence.
+    #[test]
+    fn retune_with_a_narrow_duty_window_does_not_widen_the_duty_evidence() {
+        let owner = PostureOwner::new(policy());
+        owner.retune(narrow_duty_policy());
+        for t in 0..5_u64 {
+            assert_eq!(
+                owner.observe_throttle(t * 500, sample(0, 0, 500_000)),
+                PostureChange::Held
+            );
+        }
+        assert_eq!(
+            owner.observe_throttle(10_000, sample(0, 31_250, 1_000_000)),
+            PostureChange::Entered(CordonCause::DutySpike {
+                duty_percent: 3.125
+            }),
+            "a retune must not widen the duty evidence to the retention horizon"
+        );
+        assert!(owner.current().is_cordoned());
+    }
+
+    /// The burst evidence horizon is `enter_window_ms` ALONE.
+    #[test]
+    fn burst_trigger_ignores_samples_older_than_the_enter_window() {
+        let mut m = sm();
+        assert_eq!(m.observe(0, sample(1, 0, 1_000_000)), PostureChange::Held);
+        assert_eq!(
+            m.observe(1_001, sample(1, 0, 1_000_000)),
+            PostureChange::Held,
+            "the lone event is outside the 1 s enter window"
+        );
+        assert_eq!(m.state(), FleetPosture::Nominal);
+    }
 
     #[test]
     fn exits_only_after_the_full_clean_hysteresis() {
         let mut m = sm();
         m.observe(100, sample(2, 0, 100_000)); // burst enter
-        assert_eq!(m.state(), FleetPosture::Cordoned);
+        assert!(m.state().is_cordoned());
         // Clean time below the hysteresis keeps the cordon.
         let mut t = 200;
         while t < 10_000 {
             assert_eq!(m.observe(t, sample(0, 0, 1_000_000)), PostureChange::Held);
             t += 1_000;
         }
-        assert_eq!(m.state(), FleetPosture::Cordoned);
+        assert!(m.state().is_cordoned());
         // Past 10 s clean: exit.
         let change = m.observe(10_200, sample(0, 0, 100_000));
         assert_eq!(change, PostureChange::Exited);
@@ -1039,13 +1155,13 @@ mod tests {
         }
         // A lone dirty sample resets the clean-window clock.
         m.observe(9_000, sample(1, 0, 100_000));
-        assert_eq!(m.state(), FleetPosture::Cordoned);
+        assert!(m.state().is_cordoned());
         let mut t = 10_000;
         while t < 18_000 {
             m.observe(t, sample(0, 0, 1_000_000));
             t += 1_000;
         }
-        assert_eq!(m.state(), FleetPosture::Cordoned, "only 9 s clean");
+        assert!(m.state().is_cordoned(), "only 9 s clean");
         m.observe(19_100, sample(0, 0, 100_000));
         assert_eq!(
             m.state(),
@@ -1064,7 +1180,7 @@ mod tests {
         assert!(m.admits_lease(CordonClass::Deferrable));
 
         m.observe(0, sample(2, 0, 100_000));
-        assert_eq!(m.state(), FleetPosture::Cordoned);
+        assert!(m.state().is_cordoned());
         // Cordon: deferrable held, sim floored at half the cap, Never free.
         assert!(!m.admits_lease(CordonClass::Deferrable));
         assert!(m.admits_lease(CordonClass::SimPool));
@@ -1125,12 +1241,14 @@ mod tests {
         // consumes it (exactly-once per transition).
         owner.observe_throttle(600, sample(1, 0, 500_000));
         assert!(watch.has_changed());
-        assert_eq!(watch.take_if_changed(), Some(FleetPosture::Cordoned));
+        assert!(watch
+            .take_if_changed()
+            .is_some_and(FleetPosture::is_cordoned));
         assert_eq!(watch.take_if_changed(), None, "one edge per transition");
         // Already cordoned: dirty ticks are Held — never re-published.
         owner.observe_throttle(700, sample(1, 0, 100_000));
         assert!(!watch.has_changed());
-        assert_eq!(watch.current(), FleetPosture::Cordoned);
+        assert!(watch.current().is_cordoned());
     }
 
     #[test]
@@ -1138,7 +1256,7 @@ mod tests {
         let owner = PostureOwner::new(policy());
         assert_eq!(owner.current(), FleetPosture::Nominal);
         owner.observe_throttle(0, sample(3, 0, 1_000));
-        assert_eq!(owner.current(), FleetPosture::Cordoned);
+        assert!(owner.current().is_cordoned());
         assert_eq!(owner.counters().entered, 1);
         // The full clean hysteresis lifts the cordon (10 s of clean ticks).
         let mut now = 1_000;
@@ -1188,8 +1306,10 @@ mod tests {
         assert_eq!(owner.policy().enter_events, 1, "the retune swapped");
         assert!(!watch.has_changed(), "a no-effect retune is not an edge");
         owner.observe_throttle(2_000, sample(1, 0, 100_000));
-        assert_eq!(owner.current(), FleetPosture::Cordoned);
-        assert_eq!(watch.take_if_changed(), Some(FleetPosture::Cordoned));
+        assert!(owner.current().is_cordoned());
+        assert!(watch
+            .take_if_changed()
+            .is_some_and(FleetPosture::is_cordoned));
     }
 
     #[test]
@@ -1200,9 +1320,11 @@ mod tests {
         let watch_b = b.subscribe();
         // A cordons; b never hears about it.
         a.observe_throttle(0, sample(3, 0, 1_000));
-        assert_eq!(a.current(), FleetPosture::Cordoned);
+        assert!(a.current().is_cordoned());
         assert_eq!(b.current(), FleetPosture::Nominal);
-        assert_eq!(watch_a.take_if_changed(), Some(FleetPosture::Cordoned));
+        assert!(watch_a
+            .take_if_changed()
+            .is_some_and(FleetPosture::is_cordoned));
         assert_eq!(
             watch_b.take_if_changed(),
             None,

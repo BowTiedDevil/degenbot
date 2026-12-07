@@ -5,9 +5,7 @@
 //! [`Evm2SimSession::run`] is `transact` + `discard` — the run's writes
 //! leave in the returned value's account changes and the shared DB keeps
 //! READ caches only, so a run is invisible to the next run and to view
-//! reads. The escape hatch ([`Evm2SimSession::evm_mut`]) hands out the raw
-//! EVM for bundles that need journaled accumulation across calls; its
-//! caller owns the same contract the revm side documents.
+//! reads.
 //!
 //! # Execution verbs
 //!
@@ -22,8 +20,11 @@
 //!   accumulation dies with it.
 //! - [`Evm2SimSession::run_sequence_async_in_place`] is the same coroutine
 //!   driver on the caller's OWN EVM: the steps reuse that EVM's engine
-//!   configuration and fiber stack instead of a per-call one, and the caller
-//!   owns the reset of the accepted overlay the sequence leaves behind.
+//!   configuration and fiber stack instead of a per-call one, and the accepted
+//!   overlay the sequence leaves behind stays in that EVM. It is crate-internal:
+//!   the one door to it is
+//!   [`InstalledSlot::run_sequence_async_in_place`](super::async_fanout::InstalledSlot::run_sequence_async_in_place),
+//!   whose phase owns the reset.
 //!
 //! All three feed the same settlement + capture accumulation
 //! (`SequenceAccumulator`; the two async verbs share
@@ -489,25 +490,19 @@ impl<'h, 'a> Evm2SimSession<'h, 'a> {
     /// caller's own EVM, so the sequence reuses that EVM's engine configuration,
     /// its block env, and its OWN fiber stack across steps and across sequences.
     ///
-    /// # Reset ownership
-    ///
-    /// Because the steps commit into the caller's EVM, its accepted overlay
-    /// carries the sequence's writes, journal, logs, and transient storage when
-    /// the call returns. That is the trade: the caller owns the reset. A slot
-    /// owner installs the next candidate's state (`Evm::set_database` → the
-    /// whole accepted-state layer replaced), which is exactly the isolation
-    /// `run_sequence_async` gets by dropping its throwaway — see
-    /// [`AsyncFanoutSlot::install`](super::async_fanout::AsyncFanoutSlot::install),
-    /// the caller that relies on it. A caller that keeps reading the EVM after
-    /// the sequence (view reads, a second sequence without a reset) observes the
-    /// candidate's writes rather than the block's state.
+    /// The steps commit into the caller's EVM, so its accepted overlay carries
+    /// the sequence's writes, journal, logs, and transient storage when the call
+    /// returns. That is why this verb is crate-internal: the phase that owns the
+    /// reset is
+    /// [`InstalledSlot`](super::async_fanout::InstalledSlot), the only value that
+    /// can reach it, and running a sequence ends that phase.
     ///
     /// # Errors
     ///
     /// [`Evm2SimError::Sequence`] carrying the refusing step's index, and
     /// [`Evm2SimError::AsyncInspectorUnsupported`] when `mode` is
     /// [`Evm2CaptureMode::Inspector`] — refused before any step runs.
-    pub async fn run_sequence_async_in_place(
+    pub(crate) async fn run_sequence_async_in_place(
         &mut self,
         steps: &[Evm2SimStep],
         mode: Evm2CaptureMode,
@@ -564,11 +559,6 @@ impl<'h, 'a> Evm2SimSession<'h, 'a> {
     #[must_use]
     pub const fn block_env(&self) -> &::evm2::env::BlockEnvExt {
         &self.block_env
-    }
-
-    /// The raw evm2 EVM — the documented escape hatch (see the module doc).
-    pub fn evm_mut(&mut self) -> &mut Evm<'a, BaseEvmTypes> {
-        self.evm
     }
 
     /// Build the THROWAWAY EVM one sequence accumulates in — the shared DB by
@@ -757,14 +747,17 @@ fn settle_capture(
 ) -> Evm2SequenceCapture {
     let log_count = logs.len();
     match mode {
-        Evm2CaptureMode::Inspector => Evm2SequenceCapture {
-            trace: inspected.take_trace(),
-            logs,
-            swaps: inspected.take_swaps(),
-            reverted_swaps: inspected.take_reverted_swaps(),
-            log_count: inspected.log_count(),
-            access_list: inspected.take_access_list(),
-        },
+        Evm2CaptureMode::Inspector => {
+            let drained = inspected.drain();
+            Evm2SequenceCapture {
+                trace: drained.trace,
+                logs,
+                swaps: drained.committed,
+                reverted_swaps: drained.reverted,
+                log_count: drained.log_full_count,
+                access_list: inspected.take_access_list(),
+            }
+        }
         Evm2CaptureMode::Seam => Evm2SequenceCapture {
             trace: crate::sim::capture::CallTrace::default(),
             logs,

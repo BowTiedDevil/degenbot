@@ -77,6 +77,12 @@
 //! identity queues a fresh round instead of waiting on a fetch that will never
 //! answer.
 //!
+//! A batch that answers FEWER members than the round dispatched refuses the tail
+//! it never answered ([`ReadHubError::ShortBatch`]) instead of leaving it in
+//! flight: the round owns no member once it settles, so a read of a tail
+//! identity queues a fresh round rather than waiting for an answer that will
+//! never come.
+//!
 //! # The account memo's scope and its limits
 //!
 //! The account memo is per anchor, not cross-block: it holds the same
@@ -186,6 +192,7 @@ use futures_util::future::join;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::hash::Hash;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -209,6 +216,16 @@ pub enum ReadHubError {
     /// settled, and its in-flight entry was cleared for a later retry.
     #[error("the read was abandoned before its round settled")]
     Abandoned,
+    /// The batch answered fewer members than the round dispatched, so this
+    /// identity is one the batch never answered. It is refused here rather than
+    /// left in flight, so a later read queues a fresh round.
+    #[error("the batch answered {answered} of the {dispatched} dispatched members")]
+    ShortBatch {
+        /// Identities the round dispatched.
+        dispatched: usize,
+        /// Member outcomes the batch answered.
+        answered: usize,
+    },
 }
 
 /// Cumulative hub counters — the read lane's own profile.
@@ -297,29 +314,75 @@ impl<T> Future for ReadFuture<T> {
 /// A storage read identity: one word of one account at the hub's anchor.
 type Slot = (Address, U256);
 
-/// One read identity's requesters, and whether a round already owns its fetch.
-struct Pending<T> {
-    /// A drained round is fetching this identity (its waiters are served by that
-    /// round, not by the next drain).
-    dispatched: bool,
-    /// Every requester's answer channel, in registration order.
-    waiters: Vec<oneshot::Sender<Result<T, ReadHubError>>>,
+/// One requester's answer channel.
+type Waiter<T> = oneshot::Sender<Result<T, ReadHubError>>;
+
+/// One read identity's requesters, and the phase that decides who answers them.
+enum Pending<T> {
+    /// No round owns the identity: the next drain batches it.
+    Queued {
+        /// Every requester's answer channel, in registration order.
+        waiters: Vec<Waiter<T>>,
+    },
+    /// A drained round owns the identity's fetch: that round answers its
+    /// waiters and removes the entry, so a later drain steps past it.
+    InFlight {
+        /// Every requester's answer channel, in registration order — the ones
+        /// registered before the drain and the ones that joined during it.
+        waiters: Vec<Waiter<T>>,
+    },
 }
 
 impl<T> Pending<T> {
-    fn queued(waiter: oneshot::Sender<Result<T, ReadHubError>>) -> Self {
-        Self {
-            dispatched: false,
+    fn queued(waiter: Waiter<T>) -> Self {
+        Self::Queued {
             waiters: vec![waiter],
         }
     }
+
     /// A BAL read-only identity: queued for the next round's batch with no
     /// waiter of its own — requesters that join it before the drain coalesce
     /// onto it exactly as they would onto any queued identity.
     fn prefetched() -> Self {
-        Self {
-            dispatched: false,
+        Self::Queued {
             waiters: Vec::new(),
+        }
+    }
+
+    /// Register one more requester: a queued identity and one a drained round
+    /// already owns answer from the same single fetch.
+    fn join(&mut self, waiter: Waiter<T>) {
+        self.waiters_mut().push(waiter);
+    }
+
+    fn waiters_mut(&mut self) -> &mut Vec<Waiter<T>> {
+        match self {
+            Self::Queued { waiters } | Self::InFlight { waiters } => waiters,
+        }
+    }
+
+    /// Whether a drained round already owns this identity's fetch.
+    fn in_flight(&self) -> bool {
+        matches!(self, Self::InFlight { .. })
+    }
+
+    /// Take a drained round's ownership of a queued identity, carrying its
+    /// waiters across the phase. `false` when a round already owns it: that
+    /// round's fetch answers it, not this one's.
+    fn begin_flight(&mut self) -> bool {
+        if self.in_flight() {
+            return false;
+        }
+        let waiters = std::mem::take(self.waiters_mut());
+        *self = Self::InFlight { waiters };
+        true
+    }
+
+    /// Every waiter this identity's outcome answers — none for an identity only
+    /// a BAL prefetch registered.
+    fn into_waiters(self) -> Vec<Waiter<T>> {
+        match self {
+            Self::Queued { waiters } | Self::InFlight { waiters } => waiters,
         }
     }
 }
@@ -339,6 +402,25 @@ struct HubState {
     /// Account identities queued or in flight at this anchor.
     account_pending: HashMap<Address, Pending<AccountRead>>,
     stats: ReadHubStats,
+}
+
+impl HubState {
+    /// Take a drained round's ownership of every queued identity, so the round
+    /// is exactly the queue that existed when it started; an identity an earlier
+    /// round already owns stays that round's.
+    fn take_round(&mut self) -> (Vec<Slot>, Vec<Address>) {
+        let storage = self
+            .storage_pending
+            .iter_mut()
+            .filter_map(|(key, pending)| pending.begin_flight().then_some(*key))
+            .collect();
+        let accounts = self
+            .account_pending
+            .iter_mut()
+            .filter_map(|(key, pending)| pending.begin_flight().then_some(*key))
+            .collect();
+        (storage, accounts)
+    }
 }
 
 /// The anchor-scoped async read hub (see the module docs).
@@ -417,17 +499,13 @@ impl ReadHub {
             let _ = tx.send(Ok(value));
             return ReadFuture::new(rx);
         }
-        let coalesced = if let Some(pending) = state.storage_pending.get_mut(&(address, index)) {
-            pending.waiters.push(tx);
-            true
+        if let Some(pending) = state.storage_pending.get_mut(&(address, index)) {
+            pending.join(tx);
+            state.stats.coalesced += 1;
         } else {
             state
                 .storage_pending
                 .insert((address, index), Pending::queued(tx));
-            false
-        };
-        if coalesced {
-            state.stats.coalesced += 1;
         }
         ReadFuture::new(rx)
     }
@@ -443,15 +521,11 @@ impl ReadHub {
             let _ = tx.send(Ok(read));
             return ReadFuture::new(rx);
         }
-        let coalesced = if let Some(pending) = state.account_pending.get_mut(&address) {
-            pending.waiters.push(tx);
-            true
+        if let Some(pending) = state.account_pending.get_mut(&address) {
+            pending.join(tx);
+            state.stats.coalesced += 1;
         } else {
             state.account_pending.insert(address, Pending::queued(tx));
-            false
-        };
-        if coalesced {
-            state.stats.coalesced += 1;
         }
         ReadFuture::new(rx)
     }
@@ -464,24 +538,30 @@ impl ReadHub {
     /// Returns an empty [`RoundReport`] when nothing was queued (every pending
     /// identity is already owned by another in-flight round).
     pub async fn drain_round(&self) -> RoundReport {
-        let (storage_keys, account_keys) = self.take_queued();
-        if storage_keys.is_empty() && account_keys.is_empty() {
+        let Some(round) = self.begin_round() else {
             return RoundReport::default();
-        }
-        // The guard abandons this round's in-flight entries if the future is
-        // dropped before it settles, so a cancelled drain never strands a read.
-        let round = RoundGuard {
-            hub: self,
-            storage: &storage_keys,
-            accounts: &account_keys,
-            settled: false,
         };
         let (storage, accounts) = join(
-            self.fetch_storage(&storage_keys),
-            self.fetch_accounts(&account_keys),
+            self.fetch_storage(&round.storage),
+            self.fetch_accounts(&round.accounts),
         )
         .await;
         round.settle(storage, accounts)
+    }
+
+    /// Take the round that every identity queued since the last drain becomes —
+    /// the ownership transition, before any fetch. `None` when another drain
+    /// already owns every pending identity.
+    fn begin_round(&self) -> Option<Round<'_>> {
+        let (storage, accounts) = self.state.lock().take_round();
+        if storage.is_empty() && accounts.is_empty() {
+            return None;
+        }
+        Some(Round {
+            hub: self,
+            storage,
+            accounts,
+        })
     }
 
     /// Seed one decoded BAL's assistance into this anchor's hub: every final
@@ -503,23 +583,20 @@ impl ReadHub {
                 report.writes_already_known += 1;
                 continue;
             }
-            if let Some(pending) = state.storage_pending.remove(&key) {
-                if pending.dispatched {
-                    // The in-flight round owns this identity and will settle it
-                    // with the same anchor value; touching it here could only
-                    // duplicate or displace that settlement.
-                    report.writes_ignored_in_flight += 1;
-                    state.storage_pending.insert(key, pending);
-                    continue;
-                }
-                state.storage_values.insert(key, value);
-                report.writes_seeded += 1;
-                // The lock is held across the sends only (see `RoundGuard::settle`).
-                deliver(pending.waiters, &Ok(value));
+            if state
+                .storage_pending
+                .get(&key)
+                .is_some_and(Pending::in_flight)
+            {
+                // The in-flight round owns this identity and settles it with the
+                // same anchor value, so a seed here could only displace that
+                // settlement.
+                report.writes_ignored_in_flight += 1;
                 continue;
             }
             state.storage_values.insert(key, value);
             report.writes_seeded += 1;
+            deliver(take_waiters(&mut state.storage_pending, &key), &Ok(value));
         }
         for &(address, slot) in &seed.reads {
             let key = (address, slot);
@@ -629,33 +706,9 @@ impl ReadHub {
         }
     }
 
-    /// Mark every queued identity as dispatched and return it, so the round takes
-    /// exactly the queue that existed when it started.
-    fn take_queued(&self) -> (Vec<Slot>, Vec<Address>) {
-        let mut state = self.state.lock();
-        let mut storage = Vec::new();
-        for (key, pending) in &mut state.storage_pending {
-            if !pending.dispatched {
-                pending.dispatched = true;
-                storage.push(*key);
-            }
-        }
-        let mut accounts = Vec::new();
-        for (key, pending) in &mut state.account_pending {
-            if !pending.dispatched {
-                pending.dispatched = true;
-                accounts.push(*key);
-            }
-        }
-        (storage, accounts)
-    }
-
     /// One storage batch at the anchor, one member outcome per slot (empty queue
     /// dispatches nothing).
-    async fn fetch_storage(
-        &self,
-        keys: &[Slot],
-    ) -> ProviderResult<Vec<ProviderResult<StorageValue>>> {
+    async fn fetch_storage(&self, keys: &[Slot]) -> Outcome<StorageValue> {
         if keys.is_empty() {
             return Ok(Vec::new());
         }
@@ -665,10 +718,7 @@ impl ReadHub {
     }
 
     /// One multi-account batch at the anchor, one member outcome per address.
-    async fn fetch_accounts(
-        &self,
-        addresses: &[Address],
-    ) -> ProviderResult<Vec<ProviderResult<AccountRead>>> {
+    async fn fetch_accounts(&self, addresses: &[Address]) -> Outcome<AccountRead> {
         if addresses.is_empty() {
             return Ok(Vec::new());
         }
@@ -682,107 +732,70 @@ impl ReadHub {
     fn abandon(&self, storage: &[Slot], accounts: &[Address]) {
         let mut state = self.state.lock();
         for key in storage {
-            if let Some(pending) = state.storage_pending.remove(key) {
-                deliver(pending.waiters, &Err(ReadHubError::Abandoned));
-            }
+            deliver(
+                take_waiters(&mut state.storage_pending, key),
+                &Err(ReadHubError::Abandoned),
+            );
         }
         for address in accounts {
-            if let Some(pending) = state.account_pending.remove(address) {
-                deliver(pending.waiters, &Err(ReadHubError::Abandoned));
-            }
+            deliver(
+                take_waiters(&mut state.account_pending, address),
+                &Err(ReadHubError::Abandoned),
+            );
         }
     }
 }
 
-/// The in-flight ownership of one drained round, and the settlement that ends it.
-struct RoundGuard<'a> {
+/// One batch's outcome: the round's own failure, or one member outcome per
+/// identity the round dispatched.
+type Outcome<T> = ProviderResult<Vec<ProviderResult<T>>>;
+
+/// One drained round's ownership — the identities it is fetching — and the
+/// settlement that ends that ownership.
+///
+/// The type is the ownership: a settled round keeps no identity (see
+/// [`Self::owns_nothing`]), and a round dropped instead of settled abandons every
+/// identity it still owns, so a cancelled drain never strands a read.
+struct Round<'a> {
     hub: &'a ReadHub,
-    storage: &'a [Slot],
-    accounts: &'a [Address],
-    settled: bool,
+    storage: Vec<Slot>,
+    accounts: Vec<Address>,
 }
 
-impl Drop for RoundGuard<'_> {
+impl Drop for Round<'_> {
     fn drop(&mut self) {
-        if !self.settled {
-            self.hub.abandon(self.storage, self.accounts);
+        if self.owns_nothing() {
+            return;
         }
+        self.hub.abandon(&self.storage, &self.accounts);
     }
 }
 
-impl RoundGuard<'_> {
-    /// Hand each identity its outcome: memoize the values and answer every
-    /// waiter, or fail the identities the round could not answer.
+impl Round<'_> {
+    fn owns_nothing(&self) -> bool {
+        self.storage.is_empty() && self.accounts.is_empty()
+    }
+
+    /// Conclude the round: every identity it owns is answered, memoized, or
+    /// refused, and leaves the hub's pending maps either way.
     fn settle(
         mut self,
-        storage: ProviderResult<Vec<ProviderResult<StorageValue>>>,
-        accounts: ProviderResult<Vec<ProviderResult<AccountRead>>>,
+        storage: Outcome<StorageValue>,
+        accounts: Outcome<AccountRead>,
     ) -> RoundReport {
-        self.settled = true;
+        let storage_keys = std::mem::take(&mut self.storage);
+        let account_keys = std::mem::take(&mut self.accounts);
         let mut report = RoundReport {
-            storage_members: self.storage.len(),
-            account_members: self.accounts.len(),
+            storage_members: storage_keys.len(),
+            account_members: account_keys.len(),
             storage_member_errors: 0,
             account_member_errors: 0,
         };
         // The lock is held across the sends only: waking a waiter schedules it,
         // it never runs hub code inline, and no await crosses this scope.
         let mut state = self.hub.state.lock();
-        match storage {
-            Ok(values) => {
-                for (key, value) in self.storage.iter().zip(values) {
-                    let Some(pending) = state.storage_pending.remove(key) else {
-                        continue;
-                    };
-                    // One slot's member settles here: a value joins the anchor
-                    // memo and answers its waiters, a refusal fails only them
-                    // and leaves the identity readable for a later round.
-                    match value {
-                        Ok(value) => {
-                            state.storage_values.insert(*key, value);
-                            deliver(pending.waiters, &Ok(value));
-                        }
-                        Err(error) => {
-                            report.storage_member_errors += 1;
-                            deliver(pending.waiters, &Err(ReadHubError::Rpc(error)));
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                for key in self.storage {
-                    if let Some(pending) = state.storage_pending.remove(key) {
-                        deliver(pending.waiters, &Err(ReadHubError::Rpc(error.clone())));
-                    }
-                }
-            }
-        }
-        match accounts {
-            Ok(reads) => {
-                for (address, read) in self.accounts.iter().zip(reads) {
-                    let Some(pending) = state.account_pending.remove(address) else {
-                        continue;
-                    };
-                    match read {
-                        Ok(read) => {
-                            state.account_values.insert(*address, read.clone());
-                            deliver(pending.waiters, &Ok(read));
-                        }
-                        Err(error) => {
-                            report.account_member_errors += 1;
-                            deliver(pending.waiters, &Err(ReadHubError::Rpc(error)));
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                for address in self.accounts {
-                    if let Some(pending) = state.account_pending.remove(address) {
-                        deliver(pending.waiters, &Err(ReadHubError::Rpc(error.clone())));
-                    }
-                }
-            }
-        }
+        report.storage_member_errors = conclude_storage(&mut state, &storage_keys, storage);
+        report.account_member_errors = conclude_accounts(&mut state, &account_keys, accounts);
         state.stats.rounds += 1;
         state.stats.storage_members += count_u64(report.storage_members);
         state.stats.account_members += count_u64(report.account_members);
@@ -792,13 +805,111 @@ impl RoundGuard<'_> {
     }
 }
 
+/// Hand every storage identity the round owns its outcome, returning how many
+/// the batch refused. A value joins the anchor memo and answers its waiters, a
+/// refusal fails only them, and a member the batch never answered is refused
+/// too: the round owns none of them afterwards, so a later read queues a fresh
+/// round instead of waiting for an answer that never comes.
+fn conclude_storage(state: &mut HubState, keys: &[Slot], outcomes: Outcome<StorageValue>) -> usize {
+    let mut refused = 0;
+    match outcomes {
+        Ok(values) => {
+            for (index, key) in keys.iter().enumerate() {
+                let waiters = take_waiters(&mut state.storage_pending, key);
+                match answer_member(waiters, values.get(index), keys.len(), values.len()) {
+                    Some(value) => {
+                        state.storage_values.insert(*key, value);
+                    }
+                    None => refused += 1,
+                }
+            }
+        }
+        Err(error) => {
+            for key in keys {
+                deliver(
+                    take_waiters(&mut state.storage_pending, key),
+                    &Err(ReadHubError::Rpc(error.clone())),
+                );
+            }
+        }
+    }
+    refused
+}
+
+/// The account batch's shape of [`conclude_storage`]: one row per address, a
+/// value memoized and answered, a refusal or a missing member failed.
+fn conclude_accounts(
+    state: &mut HubState,
+    keys: &[Address],
+    outcomes: Outcome<AccountRead>,
+) -> usize {
+    let mut refused = 0;
+    match outcomes {
+        Ok(reads) => {
+            for (index, address) in keys.iter().enumerate() {
+                let waiters = take_waiters(&mut state.account_pending, address);
+                match answer_member(waiters, reads.get(index), keys.len(), reads.len()) {
+                    Some(read) => {
+                        state.account_values.insert(*address, read);
+                    }
+                    None => refused += 1,
+                }
+            }
+        }
+        Err(error) => {
+            for address in keys {
+                deliver(
+                    take_waiters(&mut state.account_pending, address),
+                    &Err(ReadHubError::Rpc(error.clone())),
+                );
+            }
+        }
+    }
+    refused
+}
+
+/// Answer one identity's waiters from its member outcome, returning the value a
+/// memo keeps. `None` is a refusal: the member failed, or the batch answered
+/// fewer members than the round dispatched.
+fn answer_member<T: Clone>(
+    waiters: Vec<Waiter<T>>,
+    outcome: Option<&ProviderResult<T>>,
+    dispatched: usize,
+    answered: usize,
+) -> Option<T> {
+    match outcome {
+        Some(Ok(value)) => {
+            deliver(waiters, &Ok(value.clone()));
+            Some(value.clone())
+        }
+        Some(Err(error)) => {
+            deliver(waiters, &Err(ReadHubError::Rpc(error.clone())));
+            None
+        }
+        None => {
+            deliver(
+                waiters,
+                &Err(ReadHubError::ShortBatch {
+                    dispatched,
+                    answered,
+                }),
+            );
+            None
+        }
+    }
+}
+
+/// The waiters of the identity a round just concluded. The round's ownership is
+/// that pending entry, so the entry leaves the map however the member was
+/// answered — and an identity the round owns always has one.
+fn take_waiters<K: Eq + Hash, T>(map: &mut HashMap<K, Pending<T>>, key: &K) -> Vec<Waiter<T>> {
+    map.remove(key).map_or_else(Vec::new, Pending::into_waiters)
+}
+
 /// Hand one outcome to every requester of an identity. A dropped receiver is a
 /// requester that went away with its read future; the outcome is still the
 /// round's, so a failed send is not an error.
-fn deliver<T: Clone>(
-    waiters: Vec<oneshot::Sender<Result<T, ReadHubError>>>,
-    outcome: &Result<T, ReadHubError>,
-) {
+fn deliver<T: Clone>(waiters: Vec<Waiter<T>>, outcome: &Result<T, ReadHubError>) {
     for waiter in waiters {
         let _ = waiter.send(outcome.clone());
     }
@@ -1209,5 +1320,207 @@ impl ReadHubCache {
     #[must_use]
     pub fn anchor(&self) -> Option<ReadAnchor> {
         self.current.lock().as_ref().map(|(anchor, _)| *anchor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::providers::RootProvider;
+    use alloy::rpc::client::ClientBuilder;
+    use alloy::rpc::json_rpc::{RequestPacket, ResponsePacket};
+    use alloy::transports::{TransportError, TransportErrorKind, TransportFut};
+    use std::task::{Context, Poll};
+
+    const HEIGHT: u64 = 100;
+
+    /// A transport no test in this module reaches: what these tests drive is the
+    /// round's own ownership transition, and the batch outcomes are supplied
+    /// directly — the public provider seam always answers one member per
+    /// dispatched identity, so a short batch is representable only here.
+    #[derive(Debug, Clone, Copy)]
+    struct Unreachable;
+
+    impl tower::Service<RequestPacket> for Unreachable {
+        type Response = ResponsePacket;
+        type Error = TransportError;
+        type Future = TransportFut<'static>;
+
+        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, _req: RequestPacket) -> Self::Future {
+            Box::pin(async {
+                Err(TransportErrorKind::custom_str(
+                    "a round's outcome is supplied by the test",
+                ))
+            })
+        }
+    }
+
+    fn offline_provider() -> AlloyProvider {
+        let client = ClientBuilder::default().transport(Unreachable, true);
+        let root: RootProvider = RootProvider::new(client);
+        AlloyProvider::from_provider(Arc::new(root))
+    }
+
+    fn hub(provider: &AlloyProvider) -> ReadHub {
+        ReadHub::new(provider, ReadAnchor::unresolved(HEIGHT))
+    }
+
+    /// Whether the hub owns no identity: no queued read left to dispatch, and no
+    /// in-flight one whose answer will never arrive.
+    fn owns_no_identity(hub: &ReadHub) -> bool {
+        let state = hub.state.lock();
+        state.storage_pending.is_empty() && state.account_pending.is_empty()
+    }
+
+    /// A batch that answers fewer members than the round dispatched refuses the
+    /// tail it never answered, and the identity is readable again afterwards.
+    #[tokio::test]
+    async fn a_short_member_batch_refuses_its_tail_instead_of_stranding_it() {
+        let provider = offline_provider();
+        let hub = hub(&provider);
+        let answered = (Address::new([0x11; 20]), U256::from(1u64));
+        let tail = (Address::new([0x22; 20]), U256::from(2u64));
+        let answered_read = hub.read_storage(answered.0, answered.1);
+        let tail_read = hub.read_storage(tail.0, tail.1);
+
+        let value = StorageValue::from(42u64);
+        let round = hub.begin_round();
+        assert!(round.is_some(), "the drain owns both queued identities");
+        let Some(round) = round else { return };
+        assert_eq!(
+            round.storage.len(),
+            2,
+            "the round owns both queued identities"
+        );
+        // Member outcomes are positional: the first identity in the round's own
+        // order is the one member the batch answered.
+        let answered_leads = round.storage.first() == Some(&answered);
+        let report = round.settle(Ok(vec![Ok(value)]), Ok(Vec::new()));
+        let (answered_member, refused_member, refused_key) = if answered_leads {
+            (answered_read, tail_read, tail)
+        } else {
+            (tail_read, answered_read, answered)
+        };
+
+        assert_eq!(report.storage_members, 2, "{report:?}");
+        assert_eq!(
+            report.storage_member_errors, 1,
+            "the unanswered tail is refused, not counted as answered: {report:?}"
+        );
+        assert!(matches!(answered_member.await, Ok(read) if read == value));
+        assert!(
+            matches!(
+                refused_member.await,
+                Err(ReadHubError::ShortBatch {
+                    dispatched: 2,
+                    answered: 1
+                })
+            ),
+            "the tail learns the batch never answered it"
+        );
+        assert!(owns_no_identity(&hub), "no identity stayed in flight");
+
+        let retried = hub.read_storage(refused_key.0, refused_key.1);
+        let round = hub.begin_round();
+        assert_eq!(
+            round.as_ref().map(|round| round.storage.as_slice()),
+            Some([refused_key].as_slice()),
+            "the retry is that tail alone"
+        );
+        drop(round);
+        assert!(matches!(retried.await, Err(ReadHubError::Abandoned)));
+    }
+
+    /// Every identity a round dispatches reaches exactly one terminal fact — an
+    /// answer, a member refusal, a round failure, a short batch, or an explicit
+    /// abandonment — and the hub owns none of them afterwards.
+    #[tokio::test]
+    async fn every_dispatched_identity_settles_or_is_explicitly_abandoned() {
+        let provider = offline_provider();
+        let hub = hub(&provider);
+        let value = StorageValue::from(42u64);
+
+        let answered = (Address::new([0x11; 20]), U256::from(1u64));
+        let read = hub.read_storage(answered.0, answered.1);
+        let round = hub.begin_round();
+        assert!(round.is_some(), "the queued read is the round's");
+        if let Some(round) = round {
+            round.settle(Ok(vec![Ok(value)]), Ok(Vec::new()));
+        }
+        assert_eq!(read.await.ok(), Some(value), "the member answers");
+        assert!(owns_no_identity(&hub));
+
+        let refused = (Address::new([0x22; 20]), U256::from(2u64));
+        let read = hub.read_storage(refused.0, refused.1);
+        let round = hub.begin_round();
+        assert!(round.is_some(), "the queued read is the round's");
+        if let Some(round) = round {
+            round.settle(
+                Ok(vec![Err(ProviderError::RpcError {
+                    code: -32_000,
+                    message: "missing trie node".to_string(),
+                })]),
+                Ok(Vec::new()),
+            );
+        }
+        assert!(matches!(read.await, Err(ReadHubError::Rpc(_))));
+        assert!(owns_no_identity(&hub));
+        let retried = hub.read_storage(refused.0, refused.1);
+        let round = hub.begin_round();
+        assert_eq!(
+            round.as_ref().map(|round| round.storage.as_slice()),
+            Some([refused].as_slice()),
+            "the retry is that member alone"
+        );
+        drop(round);
+        assert!(matches!(retried.await, Err(ReadHubError::Abandoned)));
+
+        let failed = (Address::new([0x33; 20]), U256::from(3u64));
+        let read = hub.read_storage(failed.0, failed.1);
+        let round = hub.begin_round();
+        assert!(round.is_some(), "the queued read is the round's");
+        if let Some(round) = round {
+            round.settle(
+                Err(ProviderError::ConnectionFailed {
+                    message: "stub transport down".to_string(),
+                }),
+                Ok(Vec::new()),
+            );
+        }
+        assert!(matches!(read.await, Err(ReadHubError::Rpc(_))));
+        assert!(owns_no_identity(&hub));
+
+        let short = (Address::new([0x44; 20]), U256::from(4u64));
+        let read = hub.read_storage(short.0, short.1);
+        let round = hub.begin_round();
+        assert!(round.is_some(), "the queued read is the round's");
+        if let Some(round) = round {
+            round.settle(Ok(Vec::new()), Ok(Vec::new()));
+        }
+        assert!(matches!(read.await, Err(ReadHubError::ShortBatch { .. })));
+        assert!(owns_no_identity(&hub));
+
+        let cancelled = (Address::new([0x55; 20]), U256::from(5u64));
+        let read = hub.read_storage(cancelled.0, cancelled.1);
+        assert!(
+            hub.begin_round().is_some(),
+            "the queued read is the round's"
+        );
+        assert!(matches!(read.await, Err(ReadHubError::Abandoned)));
+        assert!(owns_no_identity(&hub));
+
+        let account = Address::new([0x66; 20]);
+        let read = hub.read_account(account);
+        let round = hub.begin_round();
+        assert!(round.is_some(), "the queued account read is the round's");
+        if let Some(round) = round {
+            round.settle(Ok(Vec::new()), Ok(Vec::new()));
+        }
+        assert!(matches!(read.await, Err(ReadHubError::ShortBatch { .. })));
+        assert!(owns_no_identity(&hub));
     }
 }

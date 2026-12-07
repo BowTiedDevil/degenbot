@@ -1132,8 +1132,8 @@ impl PipelineInstruments {
     }
 
     /// Count one frame's terminal decision. `reason` is empty for a plain
-    /// `bid`; the label vocabulary is the pipeline's closed `Decision`
-    /// reason set (`no_candidate`, `v4_unsupported`, `reverted`, ...).
+    /// `bid`; the label vocabulary is the pipeline's closed `ObserveReason`
+    /// label set (`no_candidate`, `v4_unsupported`, `reverted`, ...).
     pub fn count_backrun_frame(&self, decision: &str, reason: &str) {
         self.backrun_frame_observed.add(
             1,

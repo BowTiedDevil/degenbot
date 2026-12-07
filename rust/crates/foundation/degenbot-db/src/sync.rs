@@ -75,6 +75,7 @@ pub use continuous::{
     AAVE_MARKET_CHECKPOINT_VERSION, DEFAULT_MAX_EVIDENCE_BYTES, DEFAULT_MAX_UNFINALIZED_BLOCKS,
     FINALIZED_UNSUPPORTED_STRIKES, OBSERVATION_UNAVAILABLE_STRIKES, RETRY_DELAY_MS,
 };
+pub use continuous::{terminate, ClosedOutcome, ClosesRun};
 pub use continuous::{AaveChunkApply, AavePreparationTx, ChunkPreparationError};
 #[cfg(any(test, feature = "writer"))]
 pub use continuous::{
@@ -90,7 +91,8 @@ pub use fence::{
 pub use identity::{ProjectionFamily, ProjectionId, RunId, WriterEpoch};
 pub use lifecycle::{
     require_current_admits, ContinuousEligibility, CursorOrigin, DeclaredClear, Health, Lifecycle,
-    Machine, Mode, PendingAction, RecordOrigin, RecordedMode, StopReason, TerminalDisposition,
+    Machine, Mode, PendingAction, RecordOrigin, RecordedMode, RunStop, StopReason,
+    TerminalDisposition,
 };
 pub use pool_chunk::{
     run_pool_chunk, PoolChunkApply, PoolChunkCompletion, PoolChunkError, PoolChunkEvidence,

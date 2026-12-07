@@ -34,9 +34,9 @@ use std::time::{Duration, Instant};
 use degenbot_core::errors::ProviderError;
 use degenbot_db::read_session::{Observation, ObservationError, ObservationProvider};
 use degenbot_db::sync::{
-    CanonicalRound, CatchUpWriter, ContinuousWriter, Lifecycle, ObservationRound, ResetRequired,
-    RoundOutcome, RunOutcome, StartingWriter, StartupError, StartupObservation, StartupOutcome,
-    StopReason, StopRefusal, WriterError, RETRY_DELAY_MS,
+    terminate, CanonicalRound, CatchUpWriter, ClosedOutcome, ClosesRun, ContinuousWriter,
+    Lifecycle, ObservationRound, ResetRequired, RoundOutcome, StartingWriter, StartupError,
+    StartupObservation, StartupOutcome, StopReason, StopRefusal, WriterError, RETRY_DELAY_MS,
 };
 use degenbot_db::AaveUpdaterDb;
 use degenbot_rpc::chain_evidence::resolve_anchor_at;
@@ -291,11 +291,11 @@ impl<'a, 'db: 'a> ContinuousSyncRunner<'a, 'db> {
         let now_ms = spec.now_ms;
         let startup = match startup_observation(&spec, &starting).await {
             Ok(startup) => startup,
-            Err(error) => return Err(record_starting_failure(starting, error, now_ms)),
+            Err(error) => return Err(close_run(starting, error, now_ms)),
         };
         let stop = match resolved_stop(stopping, &startup) {
             Ok(stop) => stop,
-            Err(error) => return Err(record_starting_failure(starting, error, now_ms)),
+            Err(error) => return Err(close_run(starting, error, now_ms)),
         };
         // A bounded policy never stops above the finalized watermark: the blocks
         // above it are deferred work a later observation owns, so the block the run's
@@ -311,11 +311,7 @@ impl<'a, 'db: 'a> ContinuousSyncRunner<'a, 'db> {
             Ok(outcome) => outcome,
             Err(refusal) => {
                 let (writer, error) = refusal.into_parts();
-                return Err(record_starting_failure(
-                    writer,
-                    startup_failure(error),
-                    now_ms,
-                ));
+                return Err(close_run(writer, startup_failure(error), now_ms));
             }
         };
         match outcome {
@@ -342,7 +338,7 @@ impl<'a, 'db: 'a> ContinuousSyncRunner<'a, 'db> {
                     Err((writer, error)) => {
                         let reason = error.stop_reason();
                         let error = ContinuousSyncError::Run { reason, error };
-                        return Err(record_continuous_stop(writer, error, now_ms));
+                        return Err(close_run(writer, error, now_ms));
                     }
                 };
                 follow_and_finish(
@@ -408,16 +404,12 @@ fn finish_bounded(
 ) -> Result<ContinuousSyncReport, ContinuousSyncError> {
     let committed = writer.cursor().height();
     let stopped_ms = wall_ms(started, spec.now_ms);
-    if let Err(refusal) = writer.stop(
-        RunOutcome {
-            reason: StopReason::TargetComplete,
-            last_error: None,
-        },
-        stopped_ms,
-    ) {
+    if let Err(refusal) =
+        terminate(writer, StopReason::TargetComplete, None, stopped_ms).into_stop()
+    {
         return Err(ContinuousSyncError::Run {
             reason: StopReason::InternalFailure,
-            error: RunError::Sync(refusal),
+            error: RunError::ContinuousWriter(refusal),
         });
     }
     Ok(ContinuousSyncReport {
@@ -543,57 +535,23 @@ fn startup_failure(error: WriterError) -> ContinuousSyncError {
     }
 }
 
-/// Record the failure a starting writer still holds the fence for: one terminal
-/// disposition, then the fence release, then the failure itself.
-fn record_starting_failure(
-    mut writer: StartingWriter<'_>,
+/// Record the failure a fenced writer still holds: one terminal outcome through
+/// the runner's one termination door, then the failure itself.
+///
+/// A refusal is logged rather than swallowed — this path exists only to state the
+/// run's end, and the fence it leaves behind is exactly what an operator's next
+/// admission reports.
+fn close_run<W: ClosesRun>(
+    writer: W,
     error: ContinuousSyncError,
     now_ms: i64,
 ) -> ContinuousSyncError {
     let reason = error.reason();
-    match writer.request_stop(reason, Some(error.to_string()), now_ms) {
-        Ok(outcome) if outcome.stop().is_some() => return error,
-        Ok(_) => {}
-        Err(refusal) => {
-            tracing::error!(
-                error = %refusal,
-                "could not record the continuous run's terminal outcome"
-            );
-            return error;
-        }
-    }
-    if let Err(refusal) = writer.finish(now_ms) {
+    let message = error.to_string();
+    if let ClosedOutcome::Refused(refusal) = terminate(writer, reason, Some(message), now_ms) {
         tracing::error!(
             error = %refusal,
-            "could not release the continuous run's fence with its terminal outcome"
-        );
-    }
-    error
-}
-
-/// Record a refused engine construction's terminal outcome through the writer
-/// that still holds the fence.
-fn record_continuous_stop(
-    mut writer: ContinuousWriter<'_>,
-    error: ContinuousSyncError,
-    now_ms: i64,
-) -> ContinuousSyncError {
-    let reason = error.reason();
-    match writer.request_stop(reason, Some(error.to_string()), now_ms) {
-        Ok(outcome) if outcome.stop().is_some() => return error,
-        Ok(_) => {}
-        Err(refusal) => {
-            tracing::error!(
-                error = %refusal,
-                "could not record the continuous run's terminal outcome"
-            );
-            return error;
-        }
-    }
-    if let Err(refusal) = writer.finish(now_ms) {
-        tracing::error!(
-            error = %refusal,
-            "could not release the continuous run's fence with its terminal outcome"
+            "could not record the continuous run's terminal outcome"
         );
     }
     error
@@ -622,9 +580,10 @@ async fn build_engine<'a, 'db>(
 }
 
 /// Drive the journal-free catch-up to its finalized baseline, then follow from
-/// the writer its baseline mints. A cancelled catch-up is a clean report over the
-/// chunks it committed; every other refusal records one terminal outcome and
-/// releases the fence.
+/// the writer its baseline mints. A cancelled or administratively stopped
+/// catch-up (including a max-chunks cap landing short) is a clean report over
+/// the chunks it committed; every other refusal records one terminal outcome
+/// and releases the fence.
 async fn catch_up_to_baseline<'db>(
     db: &AaveUpdaterDb<'db>,
     writer: CatchUpWriter<'db>,
@@ -656,22 +615,13 @@ async fn catch_up_to_baseline<'db>(
         Err(refusal) => {
             let (writer, error) = refusal.into_parts();
             let reason = error.stop_reason();
-            let message = error.to_string();
             let committed = writer.cursor().height();
             let now_ms = wall_ms(started, spec.now_ms);
-            if let Err(refusal) = writer.stop(
-                RunOutcome {
-                    reason,
-                    last_error: Some(message),
-                },
-                now_ms,
+            let closed = close_run(writer, ContinuousSyncError::Run { reason, error }, now_ms);
+            if matches!(
+                reason,
+                StopReason::Cancelled | StopReason::AdministrativeStop
             ) {
-                tracing::error!(
-                    error = %refusal,
-                    "could not record the abandoned catch-up's terminal outcome"
-                );
-            }
-            if reason == StopReason::AdministrativeStop {
                 return Ok(ContinuousSyncReport {
                     chain_id,
                     market_id,
@@ -683,7 +633,7 @@ async fn catch_up_to_baseline<'db>(
                     outcome: reason,
                 });
             }
-            return Err(ContinuousSyncError::Run { reason, error });
+            return Err(closed);
         }
     };
     let baseline = match baseline {
@@ -697,11 +647,7 @@ async fn catch_up_to_baseline<'db>(
         Err((writer, error)) => {
             let reason = error.stop_reason();
             let error = ContinuousSyncError::Run { reason, error };
-            return Err(record_continuous_stop(
-                writer,
-                error,
-                wall_ms(started, spec.now_ms),
-            ));
+            return Err(close_run(writer, error, wall_ms(started, spec.now_ms)));
         }
     };
     follow_and_finish(
@@ -811,12 +757,6 @@ enum FollowEnd {
         /// The refusal to surface.
         error: Box<ContinuousSyncError>,
     },
-    /// A bounded observation budget already recorded the terminal outcome; the
-    /// epilogue surfaces the error and ends with the fence released.
-    Recorded {
-        /// The refusal to surface.
-        error: Box<ContinuousSyncError>,
-    },
 }
 
 /// The loop-carried supervision state the runner owns: the recovery request a
@@ -871,10 +811,17 @@ async fn follow_and_finish(
     let now_ms = wall_ms(started, spec.now_ms);
     match end {
         FollowEnd::Reached(reason) => {
-            let stopped = engine.finish(reason, None, now_ms).map_err(|error| {
-                let reason = error.stop_reason();
-                ContinuousSyncError::Run { reason, error }
-            })?;
+            let outcome = match engine.terminate(reason, None, now_ms) {
+                ClosedOutcome::Recorded(stop) => stop.reason(),
+                ClosedOutcome::AlreadyTerminal { .. } => reason,
+                ClosedOutcome::Refused(refusal) => {
+                    let reason = refusal.stop_reason();
+                    return Err(ContinuousSyncError::Run {
+                        reason,
+                        error: refusal.into(),
+                    });
+                }
+            };
             Ok(ContinuousSyncReport {
                 chain_id,
                 market_id,
@@ -883,11 +830,13 @@ async fn follow_and_finish(
                 chunks_committed: catch_up.chunks + state.tally.blocks,
                 total_events_applied: catch_up.events + state.tally.events,
                 checkpoints: state.tally.checkpoints,
-                outcome: stopped.reason(),
+                outcome,
             })
         }
         FollowEnd::Failure { reason, error } => {
-            if let Err(refusal) = engine.finish(reason, Some(error.to_string()), now_ms) {
+            if let ClosedOutcome::Refused(refusal) =
+                engine.terminate(reason, Some(error.to_string()), now_ms)
+            {
                 tracing::error!(
                     error = %refusal,
                     "could not record the continuous run's terminal outcome"
@@ -895,7 +844,6 @@ async fn follow_and_finish(
             }
             Err(*error)
         }
-        FollowEnd::Recorded { error } => Err(*error),
     }
 }
 
@@ -912,7 +860,7 @@ async fn drive_follow(
 ) -> FollowEnd {
     loop {
         if spec.cancel.load(Ordering::Acquire) {
-            return FollowEnd::Reached(StopReason::AdministrativeStop);
+            return FollowEnd::Reached(StopReason::Cancelled);
         }
         let observation = match spec.observe.acquire().await {
             Ok(observation) => observation,
@@ -992,7 +940,7 @@ async fn drive_follow(
             announce_caught_up(engine, state, head, finalized);
         }
         if !wait_for(spec, spec.poll.idle_poll).await {
-            return FollowEnd::Reached(StopReason::AdministrativeStop);
+            return FollowEnd::Reached(StopReason::Cancelled);
         }
     }
 }
@@ -1012,7 +960,7 @@ async fn drive_span(
     let mut paused = false;
     for number in engine.branch().height().saturating_add(1)..=head {
         if spec.cancel.load(Ordering::Acquire) {
-            return Some(FollowEnd::Reached(StopReason::AdministrativeStop));
+            return Some(FollowEnd::Reached(StopReason::Cancelled));
         }
         let anchor = match resolve_anchor_at(&spec.provider, number).await {
             Ok(anchor) => anchor,
@@ -1078,7 +1026,7 @@ async fn drive_span(
         return None;
     }
     if paused && !wait_for(spec, spec.poll.idle_poll).await {
-        return Some(FollowEnd::Reached(StopReason::AdministrativeStop));
+        return Some(FollowEnd::Reached(StopReason::Cancelled));
     }
     None
 }
@@ -1183,10 +1131,11 @@ async fn strike_round(
             if wait_for(spec, spec.poll.retry_delay).await {
                 Ok(())
             } else {
-                Err(FollowEnd::Reached(StopReason::AdministrativeStop))
+                Err(FollowEnd::Reached(StopReason::Cancelled))
             }
         }
-        RoundOutcome::Stopped(stop) | RoundOutcome::Failed(stop) => Err(FollowEnd::Recorded {
+        RoundOutcome::Stopped(stop) | RoundOutcome::Failed(stop) => Err(FollowEnd::Failure {
+            reason: stop.reason(),
             error: Box::new(ContinuousSyncError::Refused {
                 reason: stop.reason(),
                 message: strike_message(stop.reason()),
@@ -1437,6 +1386,50 @@ mod tests {
     use super::*;
     use degenbot_core::runtime::get_runtime;
     use degenbot_db::sync::{ChunkRefusal, DriverError, SyncError};
+
+    /// A refused terminal record never replaces the failure that ended the run:
+    /// the caller's own error is what surfaces, and the refusal is a log line.
+    #[test]
+    fn a_failed_run_keeps_its_original_error_when_the_record_fails() {
+        struct RefusingFence;
+
+        impl ClosesRun for RefusingFence {
+            fn held_lifecycle(&self) -> Lifecycle {
+                Lifecycle::Following
+            }
+
+            fn stop_requested(
+                &mut self,
+                _reason: StopReason,
+                _last_error: Option<String>,
+                _now_ms: i64,
+            ) -> Result<RoundOutcome, WriterError> {
+                Err(WriterError::Driver(DriverError::NotStopping {
+                    lifecycle: Lifecycle::Following,
+                }))
+            }
+
+            fn finished(self, _now_ms: i64) -> Result<degenbot_db::sync::StopOutcome, WriterError> {
+                unreachable!("a refused stop is never finished")
+            }
+        }
+
+        let original = ContinuousSyncError::Refused {
+            reason: StopReason::AnchorUnavailable,
+            message: "the anchor this run needed".to_string(),
+        };
+        let surfaced = close_run(RefusingFence, original, 1_000);
+        assert!(
+            matches!(
+                surfaced,
+                ContinuousSyncError::Refused {
+                    reason: StopReason::AnchorUnavailable,
+                    ref message
+                } if message == "the anchor this run needed"
+            ),
+            "{surfaced:?}"
+        );
+    }
 
     fn dormant() -> ChunkRefusal {
         ChunkRefusal::Dormant {

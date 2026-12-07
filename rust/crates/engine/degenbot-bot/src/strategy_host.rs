@@ -46,7 +46,9 @@ use degenbot_eventhub::Hub;
 use indexmap::IndexMap;
 use tokio::sync::mpsc::UnboundedSender;
 
-use degenbot_substrate::driver_spawn::{DriverExit, DriverSpawnFactory, LaneNamespace};
+use degenbot_substrate::driver_spawn::{
+    DriverExit, DriverSpawnFactory, DriverStart, DriverStopRefusal, LaneNamespace, StopLatch,
+};
 use degenbot_substrate::nonce::{NonceAuthority, StrategyId};
 use degenbot_substrate::route_registry::RouteRegistry;
 
@@ -665,6 +667,7 @@ pub trait HeadReconciler: Send + Sync {
 pub struct DriverTask {
     id: StrategyId,
     handle: tokio::task::JoinHandle<DriverExit>,
+    stop: StopLatch,
 }
 
 impl DriverTask {
@@ -674,13 +677,39 @@ impl DriverTask {
         &self.id
     }
 
+    /// Request the loop's stop through the latch its boot was handed. This is
+    /// the host's stop door: a booted loop exposes no handle, so the latch the
+    /// driving edge minted is the only way to end it early.
+    ///
+    /// Arming the latch is the whole request: whether the lane's own loop drains
+    /// it is the lane's contract. The backrun loop does, on every iteration. A
+    /// lane whose own end is its only clean exit (the settlement arm, which ends
+    /// on the session's clock) withholds the latch at its driving edge, so this
+    /// door answers `NotDrained` there instead of reporting a stop it cannot
+    /// perform.
+    ///
+    /// # Errors
+    ///
+    /// [`DriverStopRefusal::AlreadyEnded`] once the loop has returned, and
+    /// [`DriverStopRefusal::NotDrained`] for a lane that withheld its latch.
+    pub fn stop(&self) -> Result<(), DriverStopRefusal> {
+        self.stop.request()
+    }
+
     /// Await the loop's terminal exit. A panicked task is a self-halt: the
     /// lane boundary turns the unwinding panic into a tombstone instead of
     /// letting it reach the host process.
+    ///
+    /// The lane's stop latch closes here once the exit is observed, so a lane
+    /// whose boot never drained it (the settlement arm) still answers every later
+    /// request with [`DriverStopRefusal::AlreadyEnded`].
     pub async fn wait(self) -> DriverExit {
-        self.handle
+        let exit = self
+            .handle
             .await
-            .unwrap_or_else(|error| DriverExit::Halted(format!("driver task failed: {error}")))
+            .unwrap_or_else(|error| DriverExit::Halted(format!("driver task failed: {error}")));
+        self.stop.close();
+        exit
     }
 }
 
@@ -1088,6 +1117,11 @@ impl StrategyHost {
         }
         let mut tasks = Vec::with_capacity(booted.len());
         for (id, spawn, lane) in booted {
+            // The driving edge mints one stop latch per driver: a clone travels
+            // into the factory's boot and the host keeps the other, so the task
+            // can end a loop it holds no handle for.
+            let stop = StopLatch::new();
+            let loop_stop = stop.clone();
             // A lane's replay stack is single-threaded, so the loop future is
             // `!Send` and must be polled inline on one thread, never spawned.
             // Drive it under the AMBIENT multi-thread runtime (via `block_on`
@@ -1099,10 +1133,13 @@ impl StrategyHost {
             // handle and forbids block-in-place, so every
             // `Evm2BlockSimHandle::build` would fail.
             let handle = runtime.spawn_blocking(move || {
-                let future = spawn(lane);
+                let future = spawn(DriverStart {
+                    lane,
+                    stop: loop_stop,
+                });
                 runtime.block_on(future)
             });
-            tasks.push(DriverTask { id, handle });
+            tasks.push(DriverTask { id, handle, stop });
         }
         Ok(tasks)
     }
@@ -1265,6 +1302,7 @@ impl fmt::Debug for StrategyHost {
 mod tests {
     use super::*;
     use crate::connector_index::V2ConnectorIndex;
+    use degenbot_substrate::driver_spawn::StopPosture;
     use std::path::Path;
 
     fn sid(name: &str) -> StrategyId {
@@ -1713,9 +1751,9 @@ mod tests {
         let id = register(&mut host, "backrun");
         let seen: Arc<std::sync::Mutex<Option<PathBuf>>> = Arc::new(std::sync::Mutex::new(None));
         let writer = Arc::clone(&seen);
-        let spawn: DriverSpawnFactory = Box::new(move |lane| {
+        let spawn: DriverSpawnFactory = Box::new(move |start: DriverStart| {
             *writer.lock().expect("lane slot") =
-                lane.map(|namespace| namespace.root().to_path_buf());
+                start.lane.map(|namespace| namespace.root().to_path_buf());
             Box::pin(async { DriverExit::Stopped })
         });
         host.attach_spawn(&id, spawn).expect("attach spawn");
@@ -1730,6 +1768,125 @@ mod tests {
             Some(Path::new("/var/state/backrun")),
             "the factory is handed the driver's lane namespace"
         );
+    }
+
+    /// The host's stop door reaches the loop its factory booted: the latch the
+    /// driving edge minted is the one the loop drains, so a loop the host holds
+    /// no handle for still stops on request.
+    #[tokio::test]
+    async fn a_spawned_loop_stops_on_request() {
+        let mut host = host();
+        let id = register(&mut host, "backrun");
+        let (declared, declared_rx) = tokio::sync::oneshot::channel::<()>();
+        let spawn: DriverSpawnFactory = Box::new(move |start: DriverStart| {
+            start.stop.declare(StopPosture::Drained);
+            let _ = declared.send(());
+            Box::pin(async move {
+                while !start.stop.requested() {
+                    tokio::task::yield_now().await;
+                }
+                start.stop.close();
+                DriverExit::Stopped
+            })
+        });
+        host.attach_spawn(&id, spawn).expect("attach spawn");
+        host.enable(&id).expect("enable");
+
+        let tasks = host.start_driving().expect("start driving");
+        let task = tasks.into_iter().next().expect("one driver task");
+        declared_rx
+            .await
+            .expect("the lane declared it drains stops");
+        task.stop().expect("the spawned loop is live");
+        assert_eq!(task.wait().await, DriverExit::Stopped);
+    }
+
+    /// A returned loop refuses a stop: its latch is closed by the loop's own
+    /// terminal write, so the request can never resurrect it.
+    #[tokio::test]
+    async fn stop_is_refused_after_the_loop_returned() {
+        let mut host = host();
+        let id = register(&mut host, "backrun");
+        let (returned, returned_rx) = tokio::sync::oneshot::channel::<()>();
+        let spawn: DriverSpawnFactory = Box::new(move |start: DriverStart| {
+            Box::pin(async move {
+                start.stop.close();
+                let _ = returned.send(());
+                DriverExit::Stopped
+            })
+        });
+        host.attach_spawn(&id, spawn).expect("attach spawn");
+        host.enable(&id).expect("enable");
+
+        let tasks = host.start_driving().expect("start driving");
+        let task = tasks.into_iter().next().expect("one driver task");
+        returned_rx.await.expect("the loop returned");
+        assert_eq!(task.stop(), Err(DriverStopRefusal::AlreadyEnded));
+        assert_eq!(task.wait().await, DriverExit::Stopped);
+    }
+
+    /// A door that cannot stop a lane must not report that it did: a lane whose
+    /// own end is its only clean exit withholds the latch, so the host's stop
+    /// request answers `NotDrained` and leaves the flag unarmed.
+    #[tokio::test]
+    async fn stop_on_a_latch_undrained_lane_is_not_reported_as_honoured() {
+        let mut host = host();
+        let id = register(&mut host, "settlement");
+        let (declared, declared_rx) = tokio::sync::oneshot::channel::<()>();
+        let spawn: DriverSpawnFactory = Box::new(move |start: DriverStart| {
+            start.stop.declare(StopPosture::SessionEndOnly);
+            let _ = declared.send(());
+            Box::pin(async { DriverExit::Stopped })
+        });
+        host.attach_spawn(&id, spawn).expect("attach spawn");
+        host.enable(&id).expect("enable");
+
+        let tasks = host.start_driving().expect("start driving");
+        let task = tasks.into_iter().next().expect("one driver task");
+        declared_rx
+            .await
+            .expect("the lane declares its stop posture at the driving edge");
+        assert_eq!(
+            task.stop(),
+            Err(DriverStopRefusal::NotDrained),
+            "a door that cannot stop this lane never reports that it did"
+        );
+        assert_eq!(task.wait().await, DriverExit::Stopped);
+    }
+
+    /// The boot window is its own answer: until the lane's boot declares a
+    /// posture, the door refuses rather than arming a flag nobody promised to
+    /// drain, so `Ok` always means "this lane serves it".
+    #[tokio::test]
+    async fn stop_before_the_lane_declares_its_posture_is_refused() {
+        let mut host = host();
+        let id = register(&mut host, "backrun");
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (declared, declared_rx) = tokio::sync::oneshot::channel::<()>();
+        let spawn: DriverSpawnFactory = Box::new(move |start: DriverStart| {
+            released.recv().expect("the test releases the boot");
+            start.stop.declare(StopPosture::Drained);
+            let _ = declared.send(());
+            Box::pin(async { DriverExit::Stopped })
+        });
+        host.attach_spawn(&id, spawn).expect("attach spawn");
+        host.enable(&id).expect("enable");
+
+        let tasks = host.start_driving().expect("start driving");
+        let task = tasks.into_iter().next().expect("one driver task");
+        assert_eq!(
+            task.stop(),
+            Err(DriverStopRefusal::NotYetDeclared),
+            "a lane that has not declared its posture cannot be reported as stopped"
+        );
+        release.send(()).expect("release the lane's boot");
+        declared_rx.await.expect("the lane declared its posture");
+        assert_eq!(
+            task.stop(),
+            Ok(()),
+            "a lane that declared it drains the request serves it"
+        );
+        assert_eq!(task.wait().await, DriverExit::Stopped);
     }
 
     /// A hosted lane must observe the multi-thread ambient runtime the

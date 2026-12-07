@@ -298,6 +298,10 @@ pub(crate) trait LiquidityFamily {
     /// Discard any buffered events for a pool that is leaving the registry.
     fn discard_buffered(orch: &mut ConcentratedLiquidityOrchestration, key: &Self::Key);
 
+    /// Drop the engine-witnessed event horizon for a pool that is leaving the
+    /// registry, so a re-registration under the same key starts unwitnessed.
+    fn forget_event_horizon(orch: &mut ConcentratedLiquidityOrchestration, key: &Self::Key);
+
     /// The wholesale state-sync payload this family accepts.
     type Sync;
 
@@ -477,6 +481,10 @@ impl LiquidityFamily for V3Family {
 
     fn discard_buffered(orch: &mut ConcentratedLiquidityOrchestration, key: &Self::Key) {
         orch.v3_buffer.discard_for(key);
+    }
+
+    fn forget_event_horizon(orch: &mut ConcentratedLiquidityOrchestration, key: &Self::Key) {
+        orch.v3_event_horizons.remove(key);
     }
 
     type Sync = V3StateSync;
@@ -664,6 +672,10 @@ impl LiquidityFamily for V4Family {
 
     fn discard_buffered(orch: &mut ConcentratedLiquidityOrchestration, key: &Self::Key) {
         orch.v4_buffer.discard_for(key);
+    }
+
+    fn forget_event_horizon(orch: &mut ConcentratedLiquidityOrchestration, key: &Self::Key) {
+        orch.v4_event_horizons.remove(key);
     }
 
     type Sync = V4StateSync;
@@ -2157,19 +2169,22 @@ impl ConcentratedLiquidityOrchestration {
             coverage: state.coverage,
         })
     }
-    /// Remove a pool's registration and everything buffered for it, for either
-    /// key shape. Returns the pool id that left the registry.
+    /// Retire a pool's registration and every per-key container this owner
+    /// keeps for it, for either key shape. Returns the pool id that left the
+    /// registry.
     ///
     /// The address arm covers every address-keyed family (V2/V3/Aerodrome/
     /// Curve/Balancer as well as concentrated liquidity); discarding the
-    /// concentrated-liquidity buffers for a non-CL address is a no-op.
-    pub(crate) fn unregister_pool<F: LiquidityFamily>(
+    /// concentrated-liquidity buffers and horizon for a non-CL address is a
+    /// no-op. A key that names no registration changes nothing.
+    pub(crate) fn retire_pool<F: LiquidityFamily>(
         &mut self,
         reg: &mut PoolTable,
         key: &F::Key,
     ) -> Option<u64> {
-        let pool_id = reg.unregister(&F::lookup(key))?;
+        let pool_id = reg.retire(&F::lookup(key))?;
         F::discard_buffered(self, key);
+        F::forget_event_horizon(self, key);
         Some(pool_id)
     }
 
@@ -2519,25 +2534,32 @@ impl BotState {
         Ok(())
     }
 
-    /// Remove a pool from the registry, discarding anything buffered for it.
+    /// The ONE retirement door: remove a pool from the registry and drop every
+    /// container that names it — the entry, both key indexes, the ADR-040
+    /// quarantine membership, the family buffers, and the event horizon — then
+    /// republish the quarantine gauge so the excluded set the scrape reports is
+    /// the set that can still be quarantined.
     ///
     /// One effect, either key shape: the address names any address-keyed family,
-    /// the `(pool_manager, pool_id)` pair names a V4 pool. Returns whether a
-    /// the call removed a registration.
+    /// the `(pool_manager, pool_id)` pair names a V4 pool. A key that names no
+    /// registration changes nothing. Returns whether the call removed a
+    /// registration.
     pub fn unregister_pool(&mut self, key: PoolLookup) -> bool {
-        match key {
+        let retired = match key {
             PoolLookup::Address(address) => self
                 .concentrated_liquidity
-                .unregister_pool::<V3Family>(&mut self.pools, &address)
-                .is_some(),
+                .retire_pool::<V3Family>(&mut self.pools, &address),
             PoolLookup::V4 {
                 pool_manager,
                 pool_id,
             } => self
                 .concentrated_liquidity
-                .unregister_pool::<V4Family>(&mut self.pools, &(pool_manager, pool_id))
-                .is_some(),
+                .retire_pool::<V4Family>(&mut self.pools, &(pool_manager, pool_id)),
+        };
+        if retired.is_some() {
+            self.publish_quarantine_depth();
         }
+        retired.is_some()
     }
 
     /// Seed tick rows into a registered V3 pool's tick map.

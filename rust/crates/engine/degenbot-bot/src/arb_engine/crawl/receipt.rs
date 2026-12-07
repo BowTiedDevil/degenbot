@@ -78,10 +78,10 @@ impl UnitStage {
 /// One unit's per-stage wall time in nanoseconds, front-truncated at the stage
 /// that answered it.
 ///
-/// Each lap names the stage it closes and the split holds that name rather
-/// than inferring it from the entry count: a memo refusal holds one delta, a
-/// build refusal two, an eligibility refusal three, and a completed
-/// registration all five. Aggregation only — nothing logs a unit's split.
+/// The entry count is the split's one position: a memo refusal holds one
+/// delta, a build refusal two, an eligibility refusal three, and a completed
+/// registration all five — so the answering stage is the last filled column.
+/// Aggregation only — nothing logs a unit's split.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StageSplit {
     /// Per-stage deltas in [`UnitStage::ALL`] order; entries past `len` are
@@ -89,8 +89,6 @@ pub struct StageSplit {
     ns: [u64; UnitStage::COUNT],
     /// Entries recorded — a count, never a stage name.
     len: usize,
-    /// The stage the last lap closed: the split's one stage authority.
-    answering: Option<UnitStage>,
 }
 
 impl StageSplit {
@@ -100,7 +98,6 @@ impl StageSplit {
         Self {
             ns: [0; UnitStage::COUNT],
             len: 0,
-            answering: None,
         }
     }
 
@@ -119,7 +116,6 @@ impl StageSplit {
         let mut split = Self::new();
         split.ns[..len].copy_from_slice(&ns[..len]);
         split.len = len;
-        split.answering = len.checked_sub(1).map(|last| UnitStage::ALL[last]);
         split
     }
 
@@ -130,7 +126,6 @@ impl StageSplit {
         Self {
             ns,
             len: UnitStage::COUNT,
-            answering: Some(UnitStage::Register),
         }
     }
 
@@ -152,7 +147,6 @@ impl StageSplit {
         }
         self.ns[stage.index()] = ns;
         self.len += 1;
-        self.answering = Some(stage);
         true
     }
 
@@ -174,10 +168,25 @@ impl StageSplit {
         self.len == 0
     }
 
+    /// The stage the next lap closes: the next unfilled column, or
+    /// [`UnitStage::Register`] once every column is filled (a further lap then
+    /// names a stage the lap guard refuses).
+    #[must_use]
+    pub(crate) const fn next_stage(&self) -> UnitStage {
+        if self.len < UnitStage::COUNT {
+            UnitStage::ALL[self.len]
+        } else {
+            UnitStage::Register
+        }
+    }
+
     /// The stage that answered the unit — the last one it ran.
     #[must_use]
     pub const fn answering_stage(&self) -> Option<UnitStage> {
-        self.answering
+        match self.len.checked_sub(1) {
+            Some(last) => Some(UnitStage::ALL[last]),
+            None => None,
+        }
     }
 
     /// One stage's delta; `0` when the unit never reached it.

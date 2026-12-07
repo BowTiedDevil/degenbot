@@ -33,8 +33,7 @@ use super::{
     sweep_halt, transition, CrawlAbort, CrawlConfig, CrawlConfigError, CrawlController, CrawlEvent,
     CrawlHandle, CrawlHost, CrawlRequestError, CrawlState, CrawlStateError, CrawlUnitFuture,
     CrawlUnitSeat, OutcomeMissing, RunFacts, RunFactsWrite, RunOutcome, SeatHold, SnapshotArm,
-    SweepEnd, SweepHalt, WaitClock, WaitClocks, WaitEdge, WaitExpiry, WaitFailure, WindowWait,
-    HOLD_RECHECK,
+    SweepEnd, SweepHalt, WaitClocks, WaitEdge, WaitExpiry, WaitFailure, WindowWait, HOLD_RECHECK,
 };
 use crate::arb_engine::crawl::admission::{DiscoveredHop, RegistrationAdmission};
 use crate::arb_engine::crawl::discovery::{
@@ -2161,7 +2160,6 @@ fn a_silent_step_measures_the_idle_deadline_and_a_hold_onset_announces_itself_on
     // Silence, and the seat answers silence: the idle deadline is the whole step.
     let silent = WindowWait::Silent.observe(None, clocks, now).unwrap();
     assert_eq!(silent.pose, WindowWait::Silent);
-    assert_eq!(silent.clock, WaitClock::Silence);
     assert_eq!(silent.bound, clocks.idle);
     assert_eq!(silent.edge, WaitEdge::Steady);
 
@@ -2172,7 +2170,6 @@ fn a_silent_step_measures_the_idle_deadline_and_a_hold_onset_announces_itself_on
         .unwrap();
     let held = WindowWait::Held { since: now };
     assert_eq!(onset.pose, held, "the hold's own clock starts at the onset");
-    assert_eq!(onset.clock, WaitClock::Hold);
     assert_eq!(
         onset.bound,
         clocks.hold.min(HOLD_RECHECK),
@@ -2200,7 +2197,6 @@ fn a_silent_step_measures_the_idle_deadline_and_a_hold_onset_announces_itself_on
     // The lift: silence is measured again, and the edge says so.
     let lifted = held.observe(None, clocks, later).unwrap();
     assert_eq!(lifted.pose, WindowWait::Silent);
-    assert_eq!(lifted.clock, WaitClock::Silence);
     assert_eq!(lifted.bound, clocks.idle);
     assert_eq!(lifted.edge, WaitEdge::HoldLifted);
 

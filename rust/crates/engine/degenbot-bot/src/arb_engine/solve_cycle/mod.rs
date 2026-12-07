@@ -86,6 +86,7 @@ use super::block_cursor::BlockCursor;
 use super::delivery_policy::DeliveryPolicy;
 use super::detached_cycle::DetachedCycle;
 use super::hooked_leg_requote::HookedLegPlan;
+use super::inline_sim::InlineSimPosture;
 #[cfg(test)]
 use super::inline_sim::InlineSimRequest;
 use super::inline_sim::SimulatedPathResult;
@@ -245,8 +246,9 @@ pub(crate) struct SolveCycleShared {
     /// The cycle's block metadata (Copy) — the inline-sim request's block env
     /// (solve block from `solve_block`; timestamp/base-fee from here).
     pub(crate) metadata: BlockMetadata,
-    /// The worker-side clamp gate (construction-time pack).
-    pub(crate) worker_clamp: bool,
+    /// The cycle's inline-sim posture (construction-time pack): the worker
+    /// clamp, the sim scheduler and the counting seam all read this one value.
+    pub(crate) posture: InlineSimPosture,
     /// The engine's inline-sim hook snapshot. `Some` + stance ON
     /// → the worker resolves the per-path payload right after the clamp (no
     /// engine lock — the same off-lock seam the worker clamp opened).
@@ -274,6 +276,7 @@ impl SolveCycleShared {
         worker_clamp: bool,
         inline_sim: Option<std::sync::Arc<dyn crate::arb_engine::inline_sim::InlineSimulator>>,
     ) -> Self {
+        let posture = InlineSimPosture::of_cycle(worker_clamp, inline_sim.is_some());
         Self {
             solve_block,
             metadata,
@@ -297,7 +300,7 @@ impl SolveCycleShared {
             test_solve_panic: None,
             core,
             pool_refs,
-            worker_clamp,
+            posture,
             inline_sim,
             hooked_leg_requote: None,
         }
@@ -601,8 +604,9 @@ pub(crate) struct EpochContext<'a> {
     pub(crate) min_profit_floor: U256,
     /// The concentrated-liquidity-hop clamp margin (packed instance value).
     pub(crate) clamp_margin: U256,
-    /// The inline-sim stance (instance value).
-    pub(crate) inline_sim_enabled: bool,
+    /// The cycle's inline-sim posture — the one derivation of the stance and
+    /// the hook's presence, computed at this seam.
+    pub(crate) posture: InlineSimPosture,
     /// The engine's inline-sim hook snapshot.
     pub(crate) inline_sim: &'a Option<Arc<dyn super::inline_sim::InlineSimulator>>,
     /// The finalist re-quote tier snapshot (ADR-090 H3).
@@ -801,6 +805,14 @@ fn describe_path_cached_with(
 // stages that call it.
 // ===========================================================================
 impl SolveCycle {
+    /// The cycle's inline-sim posture: the ONE derivation of the stance and the
+    /// hook's presence. Every gate that cares about the inline sim reads this
+    /// value — the walk's clamp and sim scheduler, the admission floor's
+    /// counting seam (walk and delivery window alike).
+    #[must_use]
+    pub(crate) const fn inline_sim_posture(&self) -> InlineSimPosture {
+        InlineSimPosture::of_cycle(self.inline_sim_enabled, self.inline_sim.is_some())
+    }
     /// The CURRENT cycle's dispatch arm: the latency
     /// histograms' `arm` label, read by the caller that observes the cycle.
     /// Backed by the typed `last_arm` latch, not a string stash; the stage
@@ -835,6 +847,7 @@ impl SolveCycle {
         registry: &'a PathRegistry,
         metadata: &'a BlockMetadata,
     ) -> EpochContext<'a> {
+        let posture = self.inline_sim_posture();
         EpochContext {
             path_status: &mut self.path_status,
             path_resolved: &mut self.path_resolved,
@@ -855,7 +868,7 @@ impl SolveCycle {
             path_cost_history: &self.path_cost_history,
             min_profit_floor: self.min_profit_floor,
             clamp_margin: self.clamp_margin,
-            inline_sim_enabled: self.inline_sim_enabled,
+            posture,
             inline_sim: &self.inline_sim,
             hooked_leg_requote: &self.hooked_leg_requote,
             resolve_par_stance: self.resolve_par_stance,
@@ -974,6 +987,7 @@ impl SolveCycle {
         // Every phase reads and mutates THROUGH the context, so the phase
         // bodies live in their own submodules without moving ownership of the
         // cycle's flat state (the engine's lifecycle surface reads it too).
+        let posture = self.inline_sim_posture();
         let mut ctx = EpochContext {
             path_status: &mut self.path_status,
             path_resolved: &mut self.path_resolved,
@@ -994,7 +1008,7 @@ impl SolveCycle {
             path_cost_history: &self.path_cost_history,
             min_profit_floor: self.min_profit_floor,
             clamp_margin: self.clamp_margin,
-            inline_sim_enabled: self.inline_sim_enabled,
+            posture,
             inline_sim: &self.inline_sim,
             hooked_leg_requote: &self.hooked_leg_requote,
             resolve_par_stance: self.resolve_par_stance,
@@ -2263,7 +2277,7 @@ mod epoch_context_seams {
             let _ = &ctx.path_cost_history;
             let _ = &ctx.min_profit_floor;
             let _ = &ctx.clamp_margin;
-            let _ = &ctx.inline_sim_enabled;
+            let _ = &ctx.posture;
             let _ = &ctx.inline_sim;
             let _ = &ctx.resolve_par_stance;
             // phase collaborators (the solve/merge/deliver phases)
