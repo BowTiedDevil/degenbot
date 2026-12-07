@@ -15,6 +15,7 @@
 use crate::conversion::alloy::{extract_python_i256, extract_python_u256};
 use crate::prelude::*;
 use crate::simulation::render::path_info_to_py_dict;
+use crate::submission::params::decode_hex_one_prefix;
 use degenbot_arbitrage::CapturedSwap;
 use degenbot_batch_executor::assembly::{merge_payload_results, AssemblyError, PayloadArm};
 use degenbot_batch_executor::record::FailureDetail;
@@ -258,15 +259,7 @@ pub(crate) fn payload_row_from_dict(entry: &Bound<'_, PyDict>) -> PyResult<Paylo
         _ => None,
     };
 
-    let failure = match entry.get_item("failure")? {
-        Some(fobj) if !fobj.is_none() => {
-            let fdict = fobj
-                .cast::<PyDict>()
-                .map_err(|_| PyValueError::new_err("payload field 'failure' must be a dict"))?;
-            Some(payload_failure_from_dict(fdict)?)
-        }
-        _ => None,
-    };
+    let failure = payload_failure_slot(entry)?;
 
     Ok(PayloadRow {
         candidate_id,
@@ -368,8 +361,12 @@ fn captured_swap_from_dict(row: &Bound<'_, PyAny>) -> PyResult<CapturedSwap> {
 
 /// Parse the payload's access-list rows (the EIP-2930 JSON shape
 /// `result_channel` emits: [{`address`, `storageKeys`: ["0x…32-byte hex", …]}, …])
-/// into the alloy `AccessList` (the same decode the submission seam's
-/// `parse_access_list` applies to `PySubmitCandidate`'s optional rows).
+/// into the alloy `AccessList`.
+///
+/// The storage keys decode through the submission seam's
+/// [`decode_hex_one_prefix`] — the same rule, and now the same function, the
+/// payload's own hex fields and `parse_access_list`'s storage keys apply, so
+/// the two doors cannot disagree about a `0x0x…` spelling.
 fn parse_payload_access_list(v: &Bound<'_, PyAny>) -> PyResult<alloy::rpc::types::AccessList> {
     let entries = v
         .try_iter()?
@@ -420,35 +417,49 @@ fn required_u128(entry: &Bound<'_, PyDict>, key: &str) -> PyResult<u128> {
         .map_err(|_| PyValueError::new_err(format!("payload field '{key}' must be an int")))
 }
 
+/// The payload's `failure` slot: an EXPLICIT null is a successful sim, a dict
+/// is the failure record.
+///
+/// An absent key is REFUSED rather than read as success: a failed payload that
+/// lost its record would be counted as ordinary unprofitable — or submitted, if
+/// the row also carried a passing net — so the verdict would report a
+/// simulation the engine never ran.
+fn payload_failure_slot(entry: &Bound<'_, PyDict>) -> PyResult<Option<PayloadFailure>> {
+    // The family's ONE dispatch row at this site (the central-matcher census
+    // counts it, ADR-073 D2): absent, explicit null, or the failure dict.
+    match entry.get_item("failure")? {
+        None => Err(PyValueError::new_err(
+            "payload dict missing 'failure' (an explicit null is a successful sim; an absent key is not)",
+        )),
+        Some(v) if v.is_none() => Ok(None),
+        Some(v) => {
+            let fdict = v
+                .cast::<PyDict>()
+                .map_err(|_| PyValueError::new_err("payload field 'failure' must be a dict or null"))?;
+            Ok(Some(payload_failure_from_dict(fdict)?))
+        }
+    }
+}
+
 /// Build the crate's payload-failure record from the payload's failure
 /// sub-dict — the FFI failures row keys (`bucket` / `fail_index` /
 /// `revert_data`; the path id rides on the row). The revert bytes stay
 /// `Bytes` here; the Python-facing hex string renders at the getter.
+///
+/// `bucket` and `revert_data` are REQUIRED: both are facts the sim measured,
+/// so a default would report a classification and a revert payload it never
+/// produced. An empty revert is the real answer `"0x"`, never an absent field.
+/// `fail_index`, `reverting_frame`, and `zero_capital` are genuinely optional
+/// (the core records `None` for an orchestration-only bucket), so absence
+/// there reads as absence.
 fn payload_failure_from_dict(failure: &Bound<'_, PyDict>) -> PyResult<PayloadFailure> {
-    let bucket = match failure.get_item("bucket")? {
-        Some(v) if !v.is_none() => v.extract::<String>()?,
-        _ => "inline-fail".to_string(),
-    };
+    let bucket = required_bucket(failure)?;
+    let revert_data = required_revert_data(failure)?;
     let fail_index = match failure.get_item("fail_index")? {
         Some(v) if !v.is_none() => Some(v.extract::<usize>().map_err(|_| {
             PyValueError::new_err("payload field 'fail_index' must be an int or null")
         })?),
         _ => None,
-    };
-    let revert_data = match failure.get_item("revert_data")? {
-        Some(v) if !v.is_none() => {
-            if let Ok(s) = v.extract::<String>() {
-                decode_hex_field(&s).map_err(|e| {
-                    PyValueError::new_err(format!("payload field 'revert_data' is not hex: {e}"))
-                })?
-            } else {
-                let bytes: &[u8] = v.extract().map_err(|_| {
-                    PyValueError::new_err("payload field 'revert_data' must be hex str or bytes")
-                })?;
-                alloy::primitives::Bytes::copy_from_slice(bytes)
-            }
-        }
-        _ => alloy::primitives::Bytes::new(),
     };
     let reverting_frame = match failure.get_item("reverting_frame")? {
         Some(v) if !v.is_none() => {
@@ -468,31 +479,104 @@ fn payload_failure_from_dict(failure: &Bound<'_, PyDict>) -> PyResult<PayloadFai
         }
         _ => None,
     };
+    // The three capture diagnostics: genuinely optional (the seam capture
+    // counts no hooks, classifies no frames, and keeps no trace), so absence
+    // reads as absence and never as a zero count or an empty trace.
+    let log_hook_firings = match failure.get_item("log_hook_firings")? {
+        Some(v) if !v.is_none() => Some(v.extract::<usize>().map_err(|_| {
+            PyValueError::new_err("payload field 'log_hook_firings' must be an int or null")
+        })?),
+        _ => None,
+    };
+    let reverted_swaps = match failure.get_item("reverted_swaps")? {
+        Some(v) if !v.is_none() => Some(
+            v.try_iter()?
+                .map(|row| captured_swap_from_dict(&row?))
+                .collect::<PyResult<Vec<_>>>()?,
+        ),
+        _ => None,
+    };
+    let call_trace = match failure.get_item("call_trace")? {
+        Some(v) if !v.is_none() => Some(
+            v.try_iter()?
+                .map(|line| {
+                    line?.extract::<String>().map_err(|_| {
+                        PyValueError::new_err(
+                            "payload field 'call_trace' must be a list of strings or null",
+                        )
+                    })
+                })
+                .collect::<PyResult<Vec<_>>>()?,
+        ),
+        _ => None,
+    };
     Ok(PayloadFailure {
         bucket,
         fail_index,
         revert_data,
         reverting_frame,
         zero_capital,
+        log_hook_firings,
+        reverted_swaps,
+        call_trace,
     })
 }
 
-/// Decode one payload hex field, accepting at most ONE `0x` prefix.
+/// The failure record's bucket label — REQUIRED, never defaulted.
 ///
-/// `trim_start_matches("0x")` strips every occurrence, so it reads the
-/// malformed `0x0xab` as the valid `ab`. The decoder itself also tolerates one
-/// prefix, so a second strip would let `0x0xab` through again — the body must
-/// be bare hex digits of even length before the decode runs.
-fn decode_hex_field(raw: &str) -> Result<alloy::primitives::Bytes, String> {
-    let body = raw.strip_prefix("0x").unwrap_or(raw);
-    if body.len() % 2 != 0 || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(format!(
-            "`{raw}` is not a hex string with at most one 0x prefix"
+/// The label is the sim's own classification (the core `classify_revert` output,
+/// or the orchestration bucket it recorded), so absence means the dict was built
+/// by something else. The retired default (`inline-fail`) named no engine
+/// producer at all: it reported a classification nothing ever made.
+fn required_bucket(failure: &Bound<'_, PyDict>) -> PyResult<String> {
+    let Some(v) = failure.get_item("bucket")? else {
+        return Err(PyValueError::new_err(
+            "payload failure dict missing 'bucket' (the sim's classification; there is no default)",
+        ));
+    };
+    if v.is_none() {
+        return Err(PyValueError::new_err(
+            "payload field 'bucket' is null (the sim's classification; null is not a bucket)",
         ));
     }
-    alloy::primitives::hex::decode(body)
-        .map(alloy::primitives::Bytes::from)
-        .map_err(|e| e.to_string())
+    let bucket: String = v
+        .extract()
+        .map_err(|_| PyValueError::new_err("payload field 'bucket' must be a string"))?;
+    if bucket.is_empty() {
+        return Err(PyValueError::new_err(
+            "payload field 'bucket' is empty (a bucket label names the failure)",
+        ));
+    }
+    Ok(bucket)
+}
+
+/// The failure record's raw revert bytes — REQUIRED, never defaulted.
+///
+/// An empty revert is the real, frequent answer (an orchestration bucket never
+/// reached the EVM, so nothing reverted): it is spelled `"0x"` or `b""`. A null
+/// or absent field is not that answer — it says the record never stated its
+/// revert bytes, and defaulting it to empty would print an empty revert the sim
+/// never reported.
+fn required_revert_data(failure: &Bound<'_, PyDict>) -> PyResult<alloy::primitives::Bytes> {
+    let Some(v) = failure.get_item("revert_data")? else {
+        return Err(PyValueError::new_err(
+            "payload failure dict missing 'revert_data' (an empty revert is '0x', not an absent field)",
+        ));
+    };
+    if v.is_none() {
+        return Err(PyValueError::new_err(
+            "payload field 'revert_data' is null (an empty revert is '0x', not null)",
+        ));
+    }
+    if let Ok(raw) = v.extract::<String>() {
+        return decode_hex_one_prefix(&raw).map_err(|e| {
+            PyValueError::new_err(format!("payload field 'revert_data' is not hex: {e}"))
+        });
+    }
+    let bytes: &[u8] = v.extract().map_err(|_| {
+        PyValueError::new_err("payload field 'revert_data' must be hex str or bytes")
+    })?;
+    Ok(alloy::primitives::Bytes::copy_from_slice(bytes))
 }
 
 /// One hex string from `frame`, decoded to bytes.
@@ -506,7 +590,7 @@ fn hex_bytes(entry: &Bound<'_, PyDict>, key: &str) -> PyResult<alloy::primitives
                 "payload failure frame '{key}' must be a hex string"
             ))
         })?;
-    decode_hex_field(&raw).map_err(|e| {
+    decode_hex_one_prefix(&raw).map_err(|e| {
         PyValueError::new_err(format!("payload failure frame '{key}' is not hex: {e}"))
     })
 }
@@ -752,6 +836,20 @@ mod tests {
         Ok(frame)
     }
 
+    /// A failure sub-dict whose only interesting field is the frame: the two
+    /// REQUIRED facts (bucket + revert bytes) are stated, so a frame case tests
+    /// the frame rather than tripping the required-field refusals.
+    fn frame_failure<'py>(
+        py: Python<'py>,
+        frame: Bound<'py, PyDict>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let failure = PyDict::new(py);
+        failure.set_item("bucket", "unknown:0x080379a0")?;
+        failure.set_item("revert_data", "0x080379a0")?;
+        failure.set_item("reverting_frame", frame)?;
+        Ok(failure)
+    }
+
     /// The failure sub-dict, optionally carrying the frame.
     fn failure_dict<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let failure = PyDict::new(py);
@@ -825,8 +923,7 @@ mod tests {
             frame
                 .set_item("outcome_kind", "success")
                 .expect("overwrite");
-            let failure = PyDict::new(py);
-            failure.set_item("reverting_frame", frame).expect("nest");
+            let failure = frame_failure(py, frame).expect("failure builds");
             let err = payload_failure_from_dict(&failure).expect_err("refused");
             assert!(
                 err.to_string().contains("is not a frame outcome"),
@@ -842,8 +939,7 @@ mod tests {
         Python::attach(|py| {
             let frame = frame_dict(py).expect("dict builds");
             frame.set_item("selector", "0xcafeba").expect("overwrite");
-            let failure = PyDict::new(py);
-            failure.set_item("reverting_frame", frame).expect("nest");
+            let failure = frame_failure(py, frame).expect("failure builds");
             let err = payload_failure_from_dict(&failure).expect_err("refused");
             assert!(
                 err.to_string().contains("exactly 4 bytes"),
@@ -859,8 +955,7 @@ mod tests {
         Python::attach(|py| {
             let frame = frame_dict(py).expect("dict builds");
             frame.del_item("gas_used").expect("remove one field");
-            let failure = PyDict::new(py);
-            failure.set_item("reverting_frame", frame).expect("nest");
+            let failure = frame_failure(py, frame).expect("failure builds");
             let err = payload_failure_from_dict(&failure).expect_err("refused");
             assert!(
                 err.to_string().contains("missing 'gas_used'"),
@@ -903,17 +998,101 @@ mod tests {
     fn the_hex_door_accepts_exactly_one_prefix() {
         Python::attach(|py| {
             let failure = PyDict::new(py);
+            failure.set_item("bucket", "empty").expect("set");
             failure.set_item("revert_data", "0x0xab").expect("set");
             let err = payload_failure_from_dict(&failure).expect_err("refused");
             assert!(err.to_string().contains("is not hex"), "{err}");
 
             for accepted in ["0xab", "ab"] {
                 let failure = PyDict::new(py);
+                failure.set_item("bucket", "empty").expect("set");
                 failure.set_item("revert_data", accepted).expect("set");
                 let parsed =
                     payload_failure_from_dict(&failure).expect("one prefix or none decodes");
                 assert_eq!(parsed.revert_data.as_ref(), &[0xab], "{accepted}");
             }
+        });
+    }
+
+    /// The payload's `failure` slot is PRESENCE, not a default: an explicit null
+    /// is a successful sim, and an absent key is refused — a failed row that lost
+    /// its record would be counted as ordinary unprofitable (or submitted, if it
+    /// carried a passing net).
+    #[test]
+    fn the_dict_door_refuses_a_payload_without_its_failure_slot() {
+        Python::attach(|py| {
+            let entry = payload_dict(py).expect("dict builds");
+            entry.del_item("failure").expect("remove the slot");
+            let err = payload_row_from_dict(&entry).expect_err("refused");
+            assert!(
+                err.to_string().contains("missing 'failure'"),
+                "the refusal names the absent slot: {err}"
+            );
+
+            entry.set_item("failure", py.None()).expect("explicit null");
+            let row = payload_row_from_dict(&entry).expect("an explicit null is a success");
+            assert!(row.failure.is_none());
+        });
+    }
+
+    /// A failure record's bucket is the sim's OWN classification — required, and
+    /// never the retired `inline-fail` default no engine producer emitted.
+    #[test]
+    fn the_dict_door_requires_the_failure_bucket() {
+        Python::attach(|py| {
+            let failure = PyDict::new(py);
+            failure.set_item("revert_data", "0x").expect("set");
+            let err = payload_failure_from_dict(&failure).expect_err("refused");
+            assert!(
+                err.to_string().contains("missing 'bucket'"),
+                "the refusal names the absent bucket: {err}"
+            );
+
+            failure.set_item("bucket", py.None()).expect("null");
+            let err = payload_failure_from_dict(&failure).expect_err("refused");
+            assert!(err.to_string().contains("is null"), "{err}");
+
+            failure.set_item("bucket", "").expect("blank");
+            let err = payload_failure_from_dict(&failure).expect_err("refused");
+            assert!(err.to_string().contains("is empty"), "{err}");
+
+            failure
+                .set_item("bucket", "unknown:0x080379a0")
+                .expect("the sim's label");
+            let parsed = payload_failure_from_dict(&failure).expect("a stated bucket parses");
+            assert_eq!(parsed.bucket, "unknown:0x080379a0");
+        });
+    }
+
+    /// A failure record's revert bytes are required too: `"0x"` (an
+    /// orchestration bucket never reached the EVM) is the real empty answer, and
+    /// a null or absent field is a record that never stated them.
+    #[test]
+    fn the_dict_door_requires_the_failure_revert_data() {
+        Python::attach(|py| {
+            let failure = PyDict::new(py);
+            failure.set_item("bucket", "int128-overflow").expect("set");
+            let err = payload_failure_from_dict(&failure).expect_err("refused");
+            assert!(
+                err.to_string().contains("missing 'revert_data'"),
+                "the refusal names the absent bytes: {err}"
+            );
+
+            failure.set_item("revert_data", py.None()).expect("null");
+            let err = payload_failure_from_dict(&failure).expect_err("refused");
+            assert!(err.to_string().contains("is null"), "{err}");
+
+            failure
+                .set_item("revert_data", "0x")
+                .expect("the empty revert");
+            let parsed = payload_failure_from_dict(&failure).expect("an empty revert parses");
+            assert_eq!(parsed.revert_data.len(), 0);
+
+            failure
+                .set_item("revert_data", pyo3::types::PyBytes::new(py, &[0xca, 0xfe]))
+                .expect("raw bytes");
+            let parsed = payload_failure_from_dict(&failure).expect("bytes parse");
+            assert_eq!(parsed.revert_data.as_ref(), &[0xca, 0xfe]);
         });
     }
 }

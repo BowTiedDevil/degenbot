@@ -975,8 +975,8 @@ mod tests {
                         captured_swaps: Vec::new(),
                         log_hook_firings: None,
                         reverted_swaps: None,
-                        optimal_input: 0,
-                        hop_outputs: Vec::new(),
+                        optimal_input: None,
+                        hop_outputs: None,
                         call_trace: None,
                         zero_capital: None,
                     };

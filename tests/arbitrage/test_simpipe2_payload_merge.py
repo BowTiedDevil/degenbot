@@ -153,7 +153,12 @@ class TestPayloadSeamArms:
                 inline_sim_payload(v4v2_pid),
                 inline_sim_payload(v2_pid, net=0),
                 inline_sim_payload(
-                    v2_pid, failure={"fail_index": 1, "revert_data": "", "bucket": None}
+                    v2_pid,
+                    failure={
+                        "fail_index": 1,
+                        "revert_data": "",
+                        "bucket": "no-profit",
+                    },
                 ),
             ],
             engine,
@@ -165,7 +170,10 @@ class TestPayloadSeamArms:
         assert len(out.failures) == 1
         rec = out.failures[0]
         assert rec["candidate"] == {"path_id": v2_pid, "deployment_id": 1}
-        assert rec["bucket"] == "inline-fail"  # the Rust default bucket
+        # The sim's OWN bucket, carried verbatim. There is no Rust default: the
+        # retired `inline-fail` named no engine producer, so it reported a
+        # classification nothing ever made.
+        assert rec["bucket"] == "no-profit"
         assert rec["fail_index"] == 1
         assert rec["revert_data"] == "0x"
         # Verdicts carry the Rust categorization as kind strings.
@@ -218,6 +226,88 @@ class TestPayloadSeamArms:
         assert [c.candidate_id.path_id for c in out.candidates] == [v2_pid]
 
 
+# ── the failure record is STATED by the sim or the payload is refused ────
+
+
+class TestPayloadFailureFactsAreStated:
+    """Absence and defaults at the payload door.
+
+    A payload row's ``failure`` slot is presence, its ``bucket`` is the sim's
+    own classification and its ``revert_data`` is the bytes the sim saw — none
+    of the three may be invented at the door:
+
+    - an absent ``failure`` key used to read as success, so a failed row was
+      counted as ordinary unprofitable (or submitted, when it carried a passing
+      net);
+    - an absent ``bucket`` defaulted to ``inline-fail``, a label no engine
+      producer emits;
+    - an absent ``revert_data`` defaulted to empty, printing a revert the sim
+      never reported.
+
+    An explicit ``failure: None`` stays the real success answer, and an empty
+    revert spelled ``"0x"`` stays the real no-revert answer.
+    """
+
+    def test_a_failure_without_a_bucket_is_refused(self, mixed_engine_and_paths) -> None:
+        engine, v2_pid, _v4v2_pid, _v2_pools, _v4v2_pools = mixed_engine_and_paths
+        for defaulted in (
+            {"fail_index": 1, "revert_data": ""},
+            {"fail_index": 1, "revert_data": "", "bucket": None},
+        ):
+            with pytest.raises(ValueError, match="bucket"):
+                merge_payload_results_py(
+                    [inline_sim_payload(v2_pid, failure=defaulted)],
+                    engine,
+                    EXECUTOR,
+                )
+
+    def test_a_failure_without_its_revert_data_is_refused(self, mixed_engine_and_paths) -> None:
+        engine, v2_pid, _v4v2_pid, _v2_pools, _v4v2_pools = mixed_engine_and_paths
+        for defaulted in (
+            {"bucket": "no-profit"},
+            {"bucket": "no-profit", "revert_data": None},
+        ):
+            with pytest.raises(ValueError, match="revert_data"):
+                merge_payload_results_py(
+                    [inline_sim_payload(v2_pid, failure=defaulted)],
+                    engine,
+                    EXECUTOR,
+                )
+
+        # The empty revert is a real answer for an orchestration bucket: nothing
+        # reached the EVM, so nothing reverted. It parses and renders as "0x".
+        out = merge_payload_results_py(
+            [
+                inline_sim_payload(
+                    v2_pid,
+                    failure={"bucket": "int128-overflow", "revert_data": "0x"},
+                )
+            ],
+            engine,
+            EXECUTOR,
+        )
+        assert out.failures[0]["bucket"] == "int128-overflow"
+        assert out.failures[0]["revert_data"] == "0x"
+
+    def test_a_payload_that_lost_its_failure_slot_is_refused(self, mixed_engine_and_paths) -> None:
+        """The row carries a PASSING net, so a door that read the absent slot as
+        success would have submitted it — a sim failure entering the money path.
+        """
+        engine, v2_pid, _v4v2_pid, _v2_pools, _v4v2_pools = mixed_engine_and_paths
+        lost = inline_sim_payload(v2_pid)
+        assert lost["net_profit"] >= 1, "the row must carry a passing net"
+        del lost["failure"]
+        with pytest.raises(ValueError, match="missing 'failure'"):
+            merge_payload_results_py([lost], engine, EXECUTOR)
+
+        # Explicit null is the real success answer: the same row merges.
+        explicit = inline_sim_payload(v2_pid)
+        explicit["failure"] = None
+        out = merge_payload_results_py([explicit], engine, EXECUTOR)
+        assert [c.candidate_id.path_id for c in out.candidates] == [v2_pid]
+        assert out.failures == []
+
+
 # ── the identity contract at the merge boundary ─────────────────────────
 
 
@@ -258,7 +348,12 @@ class TestMergeIdentityContract:
                 inline_sim_payload(v2_pid),
                 inline_sim_payload(v2_pid, net=0),
                 inline_sim_payload(
-                    v2_pid, failure={"fail_index": 1, "revert_data": "", "bucket": None}
+                    v2_pid,
+                    failure={
+                        "fail_index": 1,
+                        "revert_data": "",
+                        "bucket": "no-profit",
+                    },
                 ),
             ],
             engine,

@@ -835,6 +835,9 @@ fn inline_sim_payload_emits_worker_sim_span_with_verdict() {
                         bucket: "test".to_string(),
                         reverting_frame: None,
                         zero_capital: None,
+                        log_hook_firings: None,
+                        reverted_swaps: None,
+                        call_trace: None,
                     }),
             })
         }

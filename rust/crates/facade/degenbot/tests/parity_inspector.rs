@@ -348,6 +348,14 @@ fn inspector_dual_driver_parity_cafebabe_revert() {
 
     // optimal_input + hop_outputs (the solver's EXPECTED amounts — the
     // [sim-diag] classifier's basis).
-    assert_eq!(f.optimal_input, ef.optimal_input, "optimal_input matches");
-    assert_eq!(f.hop_outputs, ef.hop_outputs, "hop_outputs match");
+    assert_eq!(
+        f.optimal_input,
+        Some(ef.optimal_input),
+        "optimal_input matches"
+    );
+    assert_eq!(
+        f.hop_outputs.as_deref(),
+        Some(ef.hop_outputs.as_slice()),
+        "hop_outputs match"
+    );
 }

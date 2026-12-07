@@ -194,11 +194,18 @@ fn smoke_v2_path(path_id: u64) -> SimulatePath {
 /// Returns a dict:
 ///   - `result` (`None`) — the in-process path returns `None` for reverts
 ///     + non-profitable outcomes (the revert is tallied in `failures`).
-///   - `failures` (`list[dict]`) — one entry per failed candidate, each
-///     carrying `candidate` (the nested `path_id` + `deployment_id` identity),
-///     `bucket`, `fail_index`, `revert_data`,
-///     `reverting_frame`, `captured_swaps`, `optimal_input`, `hop_outputs`
-///     (the same shape the batch seam's `FailureDetail.record()` emits).
+///   - `failures` (`list[dict]`) — one entry per failed candidate, carrying
+///     the batch seam's `FailureDetail.record()` shape in full: every one of
+///     the twelve keys is set on every arm (an absent value is `None`, never an
+///     omitted key) — `candidate` (the nested `path_id` + `deployment_id`
+///     identity), `bucket`, `fail_index`, `revert_data`, `reverting_frame`,
+///     `captured_swaps`, `log_hook_firings`, `reverted_swaps`, `call_trace`,
+///     `optimal_input`, `hop_outputs`, `zero_capital`. A present
+///     `reverting_frame` carries its eight keys — `depth`, `target`,
+///     `selector`, `revert_data`, `pool_id`, `label`, `outcome_kind`,
+///     `gas_used` — and every captured-swap row carries `family`, `emitter`,
+///     `amount0`, `amount1`, `sqrt_price_x96`, `liquidity`, `tick`.
+///     `render::sim_failure_to_dict` is that shape's only home.
 ///   - `fail_buckets` (`dict[str, int]`) — the bucket tally.
 ///
 /// No RPC. `CacheDB<EmptyDB>` handles all state reads (empty → zero). The
@@ -285,9 +292,10 @@ pub fn simulate_in_process_revert_probe<'py>(
 /// other fixture detail is hardcoded to mirror the Rust parity test.
 ///
 /// Returns a dict:
-///   - `result` (`dict`) — the `SimResult` as a Python dict (`gross_profit`,
-///     `net_profit`, `gas_used`, `priority_fee`, `base_fee_next`, `captured_swaps`,
-///     `hop_count`) when the path is profitable. KeyError-free.
+///   - `result` (`dict`) — the `SimResult` as a Python dict (`candidate`,
+///     `gross_profit`, `net_profit`, `gas_used`, `priority_fee`, `base_fee_next`,
+///     `hop_count`, `captured_swaps`) when the path is profitable.
+///     KeyError-free.
 ///   - `failures` (`list[dict]`) — empty for the success path (same shape as
 ///     `simulate_in_process_revert_probe` for symmetry).
 ///   - `fail_buckets` (`dict`) — empty for the success path.

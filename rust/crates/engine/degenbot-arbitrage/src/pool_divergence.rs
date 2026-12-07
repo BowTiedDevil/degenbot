@@ -203,13 +203,19 @@ pub fn is_solver_calc_failure(failure: &SimFailure) -> bool {
     if failure.captured_swaps.is_empty() {
         return false;
     }
-    if failure.captured_swaps.len() != failure.hop_outputs.len() {
+    // No request beside the record states no expected per-hop outputs: there is
+    // nothing to compare, so the failure is non-divergent (the same guard a
+    // count mismatch already takes) rather than divergent against an empty set.
+    let Some(hop_outputs) = failure.hop_outputs.as_deref() else {
+        return false;
+    };
+    if failure.captured_swaps.len() != hop_outputs.len() {
         return false;
     }
     failure
         .captured_swaps
         .iter()
-        .zip(failure.hop_outputs.iter())
+        .zip(hop_outputs.iter())
         .any(|(swap, expected)| captured_swap_output(swap) != U256::from(*expected))
 }
 
@@ -233,16 +239,18 @@ pub fn diverging_pool_keys(failure: &SimFailure, hops: &[HopInfo]) -> Vec<PoolDi
     // The classifier's count guard — but this fn is called for the feedback
     // (which only runs when is_solver_calc_failure returned true), so the
     // captured_swaps.len() == hop_outputs.len() invariant holds. The hops
-    // length check is the additional triple-length guard.
-    if failure.captured_swaps.len() != failure.hop_outputs.len()
-        || failure.hop_outputs.len() != hops.len()
-    {
+    // length check is the additional triple-length guard, and an absent
+    // `hop_outputs` derives no keys at all.
+    let Some(hop_outputs) = failure.hop_outputs.as_deref() else {
+        return Vec::new();
+    };
+    if failure.captured_swaps.len() != hop_outputs.len() || hop_outputs.len() != hops.len() {
         return Vec::new();
     }
     failure
         .captured_swaps
         .iter()
-        .zip(failure.hop_outputs.iter())
+        .zip(hop_outputs.iter())
         .zip(hops.iter())
         .filter_map(|((swap, expected), hop)| {
             if captured_swap_output(swap) == U256::from(*expected) {
@@ -345,8 +353,8 @@ mod tests {
             captured_swaps,
             log_hook_firings: None,
             reverted_swaps: None,
-            optimal_input: 1000,
-            hop_outputs,
+            optimal_input: Some(1000),
+            hop_outputs: Some(hop_outputs),
             call_trace: None,
             zero_capital: None,
         }
@@ -505,6 +513,19 @@ mod tests {
             vec![2900],
         );
         assert!(!is_solver_calc_failure(&f));
+    }
+
+    /// An ABSENT request states no expected outputs, and a mismatch needs
+    /// figures to mismatch against: the failure classifies as non-divergent
+    /// rather than divergent against nothing — the same reading the
+    /// count-mismatch guard above takes, stated here so the else-arm cannot be
+    /// re-opened into "absent means divergent".
+    #[test]
+    fn an_absent_request_classifies_as_non_divergent() {
+        let mut f = failure(vec![swap(SwapFamily::V2, -1000, 3000)], vec![2900]);
+        f.hop_outputs = None;
+        assert!(!is_solver_calc_failure(&f));
+        assert!(diverging_pool_keys(&f, &[v2_hop(V2_POOL)]).is_empty());
     }
 
     #[test]

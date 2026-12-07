@@ -443,10 +443,14 @@ mod fleet_sim_stance_tests {
                         fail_index: Some(1),
                         revert_data: vec![0x08, 0xc3, 0x79, 0xa0],
                         bucket: "revert".to_string(),
-                        // The stub carries no attribution and no deficit of its
-                        // own: it has none to supply.
+                        // The stub carries no attribution, no deficit, and no
+                        // capture diagnostics of its own: it ran no inspector,
+                        // so it has none to supply.
                         reverting_frame: None,
                         zero_capital: None,
+                        log_hook_firings: None,
+                        reverted_swaps: None,
+                        call_trace: None,
                     }),
                 });
             }

@@ -416,8 +416,14 @@ Probe (declared pre/post read-calls) and Assess/Fee (built-in sum-of-deltas gate
 `examples/execution_strategy_foreign.py`.
 
 That's it in the common case: a payload function, its target (and value), and
-optionally a probe list — the gate and the fee default to the market-shaped
-behavior.
+optionally a probe list — the gate defaults to the built-in sum-of-deltas
+verdict and the fee to the fixed priority-fee floor (`PRIORITY_FEE_FLOOR_WEI`,
+1 gwei, derived `PRIORITY_FEE_FLOOR_GWEI * WEI_PER_GWEI`, reaching no market
+data at all). Market-aware age-decay sizing is not a default: a deployment
+reaches the strategy's `compute_priority_fee` only by selecting it (the
+built-in settlement binding opts its own deployment in; a foreign one keeps its
+adapter's Assess, or states `FeePolicy { builtin_floor: false,
+override_priority_fee }`).
 
 ### Python — putting that adapter in a session (heterogeneous deployments)
 

@@ -237,7 +237,9 @@ pub struct InlineRevertingFrame {
 /// A failed inline simulation, rendered for the `[sim-fail]` rows (T3's
 /// render contract). `fail_index` is `Some(call idx)` when one specific
 /// simulated call reverted; `revert_data` is the raw revert payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
+// Not `Eq`: the reverted-frame swap rows carry signed amounts (`CapturedSwapRow`
+// is `PartialEq` only), the same standing as the capture mirrors beside it.
+#[derive(Clone, Debug, PartialEq)]
 pub struct InlineSimFailure {
     /// The index of the failing call in the simulated call vector, when
     /// attributable to one call.
@@ -254,6 +256,21 @@ pub struct InlineSimFailure {
     /// The typed capital-policy deficit when this failure is a zero-capital
     /// refusal — `asset` / `required` / `available` as data.
     pub zero_capital: Option<degenbot_execution::ZeroCapitalDeficit>,
+    /// Every `log` hook firing the capture saw during `execute()` (ALL logs,
+    /// incl. non-swap + reverted-frame), or `None` when no inspector ran: the
+    /// seam capture has no hook to count, so the figure is absent rather than
+    /// zero.
+    pub log_hook_firings: Option<usize>,
+    /// Swaps emitted inside REVERTED frames — preserved for the divergence
+    /// diagnostic the EVM pops. `None` when the capture classified no frames at
+    /// all (the seam mechanism); `Some` with no entries when an inspector
+    /// classified frames and none reverted.
+    pub reverted_swaps: Option<Vec<CapturedSwapRow>>,
+    /// Compact per-frame summary of the full EVM call trace captured during
+    /// `execute()` (`depth,target,selector,outcome_kind,gas_used`). `None` when
+    /// the capture collected no trace at all (the seam mechanism), `Some` with
+    /// no lines when every frame was still open when it ended.
+    pub call_trace: Option<Vec<String>>,
 }
 /// The inline simulation result — THE primitive payload (module doc has the
 /// field-parity table against `SimResult`/`SubmitCandidate`). `None` from

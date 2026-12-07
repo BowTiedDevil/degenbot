@@ -822,10 +822,10 @@ pub fn merge_payload_results(
         }
         // The row's own failure record, projected through the ONE detail
         // builder: the payload carries the bucket/frame/deficit and the row
-        // carries the capture, so the record renders what the sim saw. A row
-        // with no request beside it (this arm joins before any solver row is
-        // read) reports `optimal_input: 0` / `hop_outputs: []`, which
-        // `PayloadRow::failure_detail` documents as "no request here".
+        // carries the capture, so the record renders what the sim saw. This arm
+        // joins before any solver row is read, so a failure here reports its
+        // request figures ABSENT (`None` renders `unset`) rather than the
+        // fabricated `0`/`[]` a zero would print as a measurement.
         if let Some(detail) = p.failure_detail(None) {
             merged.failures.push(detail);
             continue;
@@ -1759,6 +1759,9 @@ mod tests {
                         revert_data: alloy::primitives::Bytes::new(),
                         reverting_frame: None,
                         zero_capital: None,
+                        log_hook_firings: None,
+                        reverted_swaps: None,
+                        call_trace: None,
                     }),
                 ),
             ],
@@ -1798,6 +1801,9 @@ mod tests {
                 revert_data: alloy::primitives::Bytes::new(),
                 reverting_frame: None,
                 zero_capital: None,
+                log_hook_firings: None,
+                reverted_swaps: None,
+                call_trace: None,
             }),
             captured_swaps: Vec::new(),
         };
@@ -1835,9 +1841,8 @@ mod tests {
 
     /// A payload FAILURE's detail carries the batch request's real figures
     /// (`optimal_input` + expected `hop_outputs`) and the payload's own captured
-    /// swaps. Without the join the dump renders `optimal_input=0
-    /// hop_outputs=[] captured[]` for every inline failure — an artifact, not
-    /// evidence.
+    /// swaps. The request is the batch's own solver row beside the payload — the
+    /// dump's figures are the ones the sim was issued from, never a constant.
     #[test]
     fn payload_failure_detail_threads_the_request_and_the_capture() {
         use degenbot_arbitrage::CapturedSwap;
@@ -1872,6 +1877,9 @@ mod tests {
                 revert_data: alloy::primitives::Bytes::new(),
                 reverting_frame: None,
                 zero_capital: None,
+                log_hook_firings: None,
+                reverted_swaps: None,
+                call_trace: None,
             }),
             captured_swaps: vec![captured.clone()],
         };
@@ -1889,14 +1897,19 @@ mod tests {
             unreachable!("selected by the Failed predicate above");
         };
         assert_eq!(detail.bucket, "no-profit");
-        assert_eq!(detail.optimal_input, 1_234, "the request's input");
-        assert_eq!(detail.hop_outputs, vec![5_678], "the request's outputs");
+        assert_eq!(detail.optimal_input, Some(1_234), "the request's input");
+        assert_eq!(
+            detail.hop_outputs,
+            Some(vec![5_678]),
+            "the request's outputs"
+        );
         assert_eq!(detail.captured_swaps, vec![captured]);
     }
 
     /// With no request row in the batch beside the payload (the standalone
-    /// payload-only arm), the join is ABSENT rather than wrong: the figures stay
-    /// `0`/`[]` and the captured swaps still ride the record.
+    /// payload-only arm), the figures are ABSENT rather than wrong: `None` for
+    /// both, never a fabricated `0`/`[]` — and the captured swaps still ride the
+    /// record, so the failure is still evidence.
     #[test]
     fn payload_failure_without_a_request_row_still_carries_the_capture() {
         use degenbot_arbitrage::CapturedSwap;
@@ -1929,12 +1942,21 @@ mod tests {
                 revert_data: alloy::primitives::Bytes::from_static(&[0xca, 0xfe]),
                 reverting_frame: None,
                 zero_capital: None,
+                log_hook_firings: None,
+                reverted_swaps: None,
+                call_trace: None,
             }),
             captured_swaps: vec![captured.clone()],
         };
         let detail = payload.failure_detail(None).expect("failure detail");
-        assert_eq!(detail.optimal_input, 0);
-        assert_eq!(detail.hop_outputs, [] as [u128; 0]);
+        assert_eq!(
+            detail.optimal_input, None,
+            "no request beside the row: the input is absent, never a measured 0"
+        );
+        assert_eq!(
+            detail.hop_outputs, None,
+            "no request beside the row: the outputs are absent, never an empty list"
+        );
         assert_eq!(detail.captured_swaps, vec![captured]);
         assert_eq!(detail.revert_data.as_ref(), &[0xca, 0xfe]);
     }
@@ -2155,6 +2177,9 @@ mod tests {
                     revert_data: alloy::primitives::Bytes::new(),
                     reverting_frame: None,
                     zero_capital: None,
+                    log_hook_firings: None,
+                    reverted_swaps: None,
+                    call_trace: None,
                 }),
                 captured_swaps: Vec::new(),
             },

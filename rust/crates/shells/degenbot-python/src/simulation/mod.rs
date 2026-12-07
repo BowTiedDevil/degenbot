@@ -4,9 +4,14 @@
 //! batch of solved arbitrage candidates, runs each through the in-process
 //! evm2 sim (the engine's `Evm2BlockSimHandle` EVM driven by the strategy's
 //! `simulate_path_on_evm`), classifies the outcome
-//! (gas-profitable / unprofitable / revert), computes gross/net profit +
-//! the market-aware age-decay priority fee, and hands the winners to the
-//! submission seam. It is a pyo3-free core leaf (ADR-019 D4/D7, decision R —
+//! (gas-profitable / unprofitable / revert), computes gross/net profit and
+//! prices each survivor through the DEPLOYMENT's fee sizing — the market-aware
+//! age-decay `compute_priority_fee` for a deployment that selected
+//! `FeeSizing::MarketAware` (the built-in `CmdExecutorBinding` opts its own
+//! deployment in), the adapter's own Assess otherwise (a foreign deployment's
+//! default is the fixed `PRIORITY_FEE_FLOOR_WEI`, which reads no market data at
+//! all) — and hands the winners to the submission seam. It is a pyo3-free
+//! core leaf (ADR-019 D4/D7, decision R —
 //! the strategy stays in Rust; ADR-019 retired the legacy `eth_simulateV1`
 //! RPC executor — the in-process evm2 path is the sole executor).
 //!

@@ -125,10 +125,17 @@ fn inline_failure_from_sim(f: &degenbot_arbitrage::SimFailure) -> InlineSimFailu
         fail_index: f.fail_index,
         revert_data: f.revert_data.to_vec(),
         bucket: f.bucket.clone(),
-        // The attribution and the typed deficit ride the payload: a failure
-        // record downstream reports them instead of their absence.
+        // The attribution, the typed deficit, and the three capture diagnostics
+        // ride the payload: a failure record downstream reports them instead of
+        // their absence (each `None` says the capture produced none of it).
         reverting_frame: f.reverting_frame.as_ref().map(inline_reverting_frame),
         zero_capital: f.zero_capital,
+        log_hook_firings: f.log_hook_firings,
+        reverted_swaps: f
+            .reverted_swaps
+            .as_ref()
+            .map(|swaps| captured_swap_rows(swaps)),
+        call_trace: f.call_trace.clone(),
     }
 }
 
@@ -1083,8 +1090,8 @@ mod tests {
             captured_swaps: Vec::<CapturedSwap>::new(),
             log_hook_firings: Some(3),
             reverted_swaps: None,
-            optimal_input: 1_000,
-            hop_outputs: vec![990],
+            optimal_input: Some(1_000),
+            hop_outputs: Some(vec![990]),
             call_trace: None,
             zero_capital: Some(deficit),
         };
@@ -1094,6 +1101,22 @@ mod tests {
         assert_eq!(payload.fail_index, failure.fail_index);
         assert_eq!(payload.revert_data, failure.revert_data.to_vec());
         assert_eq!(payload.bucket, failure.bucket);
+        // The capture diagnostics ride the mirror: the fixture STATES a hook
+        // count, so a mirror that dropped it (with the reverted set and the
+        // trace) would leave the failure dump reasoning from absent evidence.
+        assert_eq!(
+            payload.log_hook_firings,
+            Some(3),
+            "the capture's hook-firing count rides the payload"
+        );
+        assert_eq!(
+            payload.reverted_swaps, None,
+            "the seam capture classifies no frames, so the reverted set stays absent"
+        );
+        assert_eq!(
+            payload.call_trace, None,
+            "the seam capture keeps no trace, so the trace stays absent"
+        );
         let mirrored = payload
             .reverting_frame
             .expect("the attributed frame rides the payload, never None");

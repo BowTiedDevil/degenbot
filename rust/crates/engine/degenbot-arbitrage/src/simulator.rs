@@ -335,14 +335,22 @@ pub struct SimFailure {
     /// so the `[sim-diag]` classifier can emit
     /// the expected-vs-actual comparison without re-deriving it — the
     /// *actual* amount comes from `captured_swaps`.
-    pub optimal_input: u128,
+    ///
+    /// `None` when the record had no solver request beside it (the payload arm
+    /// joining before any request row is read): the figure is ABSENT, never a
+    /// fabricated `0` — a solved candidate never carries a zero input, so a
+    /// synthetic zero is indistinguishable from a measurement.
+    pub optimal_input: Option<u128>,
     /// The solver's per-hop outputs (`path.hop_outputs`). The EXPECTED amount
     /// the solver said each hop would produce; the ACTUAL amount lives on each
     /// `captured_swaps` entry's `amount0`/`amount1` — the gap between them is
     /// the new `SolverCalc` classification basis (replaces the deleted
     /// `recompute.matches_solver`). Empty for orchestration-only buckets where
     /// no hop ran (the int128-overflow guard, the encode-failed guard).
-    pub hop_outputs: Vec<u128>,
+    ///
+    /// `None` when the record had no request beside it: absence, never an
+    /// empty list that reads as "the solver expected no output".
+    pub hop_outputs: Option<Vec<u128>>,
     /// Compact per-frame summary of the full EVM call trace captured during
     /// `execute()` (`depth,target,selector,outcome_kind,gas_used`). Populated
     /// for inspectable calls ([3]) to show hop-entry/completion — e.g. a
@@ -569,8 +577,8 @@ impl FailBuckets {
             captured_swaps: Vec::new(),
             log_hook_firings: None,
             reverted_swaps: None,
-            optimal_input,
-            hop_outputs,
+            optimal_input: Some(optimal_input),
+            hop_outputs: Some(hop_outputs),
             call_trace: None,
             zero_capital: None,
         });
@@ -614,8 +622,8 @@ impl FailBuckets {
             captured_swaps,
             log_hook_firings,
             reverted_swaps,
-            optimal_input,
-            hop_outputs,
+            optimal_input: Some(optimal_input),
+            hop_outputs: Some(hop_outputs),
             call_trace,
             zero_capital: None,
         });
@@ -647,8 +655,8 @@ impl FailBuckets {
             captured_swaps: detail.captured_swaps,
             log_hook_firings: detail.log_hook_firings,
             reverted_swaps: detail.reverted_swaps,
-            optimal_input,
-            hop_outputs,
+            optimal_input: Some(optimal_input),
+            hop_outputs: Some(hop_outputs),
             call_trace: detail.call_trace,
             zero_capital: None,
         });
@@ -684,8 +692,8 @@ impl FailBuckets {
             captured_swaps: detail.captured_swaps,
             log_hook_firings: detail.log_hook_firings,
             reverted_swaps: detail.reverted_swaps,
-            optimal_input,
-            hop_outputs,
+            optimal_input: Some(optimal_input),
+            hop_outputs: Some(hop_outputs),
             call_trace: detail.call_trace,
             zero_capital: None,
         });
@@ -723,8 +731,8 @@ impl FailBuckets {
             captured_swaps: Vec::new(),
             log_hook_firings: None,
             reverted_swaps: None,
-            optimal_input,
-            hop_outputs,
+            optimal_input: Some(optimal_input),
+            hop_outputs: Some(hop_outputs),
             call_trace: None,
             zero_capital: Some(deficit),
         });
@@ -3034,10 +3042,11 @@ mod tests {
             "a seam capture classifies no frames, so the reverted set stays absent"
         );
         assert_eq!(
-            failures[0].optimal_input, 1_000,
+            failures[0].optimal_input,
+            Some(1_000),
             "the request's own figures ride the record"
         );
-        assert_eq!(failures[0].hop_outputs, vec![990]);
+        assert_eq!(failures[0].hop_outputs, Some(vec![990]));
     }
 
     /// The shape discriminator: a zero-gross outcome is named by what the
@@ -3101,8 +3110,8 @@ mod tests {
             assert_eq!(shape.bucket(), bucket);
             // The request's figures and the captured set ride the record —
             // the dump is evidence, not an artifact.
-            assert_eq!(failures[0].optimal_input, 1_000);
-            assert_eq!(failures[0].hop_outputs, vec![990]);
+            assert_eq!(failures[0].optimal_input, Some(1_000));
+            assert_eq!(failures[0].hop_outputs, Some(vec![990]));
         }
     }
 

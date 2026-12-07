@@ -33,6 +33,7 @@ from degenbot.runner._render import (
     hop_fields,
 )
 from tests.helpers import verdict_probe as probe
+from tests.helpers.sim_records import failure_record, reverting_frame
 
 # ── Fixtures ─────────────────────────────────────────────────────────────
 
@@ -258,19 +259,12 @@ def test_reverting_frame_surfaces_deep_attribution(caplog: pytest.LogCaptureFixt
 
 # ── The [sim-trace] frame shape (CallFrame.outcome is non-optional) ──────
 
-#: One frame as the Rust failure record builds it — the seven keys the
-#: ``reverting_frame`` dict carries. ``CallFrame.outcome`` is a plain
+#: One frame as the Rust failure record builds it — the eight keys the
+#: ``reverting_frame`` dict carries (``pool_id`` is ``None`` here: the reverting
+#: frame is the executor, not a pool). ``CallFrame.outcome`` is a plain
 #: ``FrameOutcome``, so the outcome always arrives as ``outcome_kind`` + ``gas_used``
 #: and there is no null arm for the reader to tolerate.
-_REVERTING_FRAME: dict[str, Any] = {
-    "depth": 2,
-    "target": "0x" + "aa" * 20,
-    "selector": "0xdeadbeef",
-    "revert_data": "0xcafebabe",
-    "label": "unknown:0xcafebabe",
-    "outcome_kind": "revert",
-    "gas_used": 21_000,
-}
+_REVERTING_FRAME: dict[str, Any] = reverting_frame()
 
 #: The compact per-frame trace the Rust no-profit renderer emits (ONE string per
 #: closed frame, each naming its outcome).
@@ -292,14 +286,12 @@ def test_the_sim_trace_frame_shape_renders_an_always_present_outcome(
     ``[sim-trace]`` verbatim — no arm of either reads an optional outcome.
     """
     failures = [
-        {
-            "candidate": {"path_id": 1, "deployment_id": 1},
-            "bucket": "unknown:0xcafebabe",
-            "fail_index": 0,
-            "revert_data": "0xcafebabe",
-            "reverting_frame": dict(_REVERTING_FRAME),
-            "call_trace": list(_CALL_TRACE),
-        }
+        failure_record(
+            candidate={"path_id": 1, "deployment_id": 1},
+            fail_index=0,
+            reverting_frame=dict(_REVERTING_FRAME),
+            call_trace=list(_CALL_TRACE),
+        )
     ]
     with caplog.at_level("DEBUG", logger="degenbot"):
         _render(_outcome(failures))

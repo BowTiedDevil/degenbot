@@ -132,6 +132,15 @@ pub struct PayloadFailure {
     /// The typed capital-policy deficit when this failure is a zero-capital
     /// refusal (`asset` / `required` / `available`).
     pub zero_capital: Option<degenbot_execution::ZeroCapitalDeficit>,
+    /// Every `log` hook firing the capture saw during `execute()`, or `None`
+    /// when no inspector ran (the seam capture counts no hooks).
+    pub log_hook_firings: Option<usize>,
+    /// Swaps emitted inside REVERTED frames, or `None` when the capture
+    /// classified no frames at all.
+    pub reverted_swaps: Option<Vec<CapturedSwap>>,
+    /// Compact per-frame EVM call-trace summary, or `None` when the capture
+    /// collected no trace.
+    pub call_trace: Option<Vec<String>>,
 }
 
 impl PayloadRow {
@@ -174,17 +183,16 @@ impl PayloadRow {
     /// batch beside the payload row rather than from the engine's result store,
     /// which a retried or expired candidate has already left.
     ///
-    /// The captured swaps, the attributed failing frame, and the typed capital
-    /// deficit all come from the payload itself (the sim's own record). The
-    /// reverted-swap set and the call trace stay absent: the inline sim runs the
-    /// seam capture, which classifies no frames and keeps no trace, so those two
-    /// are `[sim-diag]` fields only the inspector arm can fill.
+    /// The captured swaps, the attributed failing frame, the typed capital
+    /// deficit, and the three capture diagnostics (hook firings, reverted-frame
+    /// swaps, call trace) all come from the payload itself (the sim's own
+    /// record) — nothing the engine attributed is dropped at this boundary, and
+    /// each stays `None` exactly when the capture produced none of it.
     ///
-    /// A missing request row (`None`) yields `optimal_input: 0` /
-    /// `hop_outputs: []` — the record still emits (dropping a failure record
-    /// would hide the failure outright), and a solved candidate never carries a
-    /// zero input, so the zero is readable as "this row had no request beside
-    /// it" rather than as a measurement.
+    /// A missing request row (`None`) reports the two figures ABSENT (`None`),
+    /// never `0`/`[]`: the record still emits (dropping a failure record would
+    /// hide the failure outright), and the renderer prints absence as `unset`
+    /// instead of a measured zero the sim never produced.
     #[must_use]
     pub fn failure_detail(&self, request: Option<&RawResult>) -> Option<FailureDetail> {
         self.failure.as_ref().map(|f| FailureDetail {
@@ -194,11 +202,11 @@ impl PayloadRow {
             revert_data: f.revert_data.clone(),
             reverting_frame: f.reverting_frame.clone(),
             captured_swaps: self.captured_swaps.clone(),
-            log_hook_firings: None,
-            reverted_swaps: None,
-            optimal_input: request.map_or(0, |r| r.optimal_input),
-            hop_outputs: request.map_or_else(Vec::new, |r| r.hop_outputs.clone()),
-            call_trace: None,
+            log_hook_firings: f.log_hook_firings,
+            reverted_swaps: f.reverted_swaps.clone(),
+            optimal_input: request.map(|r| r.optimal_input),
+            hop_outputs: request.map(|r| r.hop_outputs.clone()),
+            call_trace: f.call_trace.clone(),
             zero_capital: f.zero_capital,
         })
     }

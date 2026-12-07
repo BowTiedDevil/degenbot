@@ -117,6 +117,31 @@ pub fn finalize_fees_py(
     finalize_fees(&mut params.inner, base_fee_next, priority_fee).map_err(Into::<PyErr>::into)
 }
 
+/// Decode one hex string carrying at most ONE `0x` prefix.
+///
+/// The ONE decode both money-path doors apply: this seam's access-list storage
+/// keys and the payload seam's hex fields (`revert_data` + the failure frame's
+/// `selector`/`revert_data`). `trim_start_matches("0x")` strips EVERY repeat, so
+/// it reads the malformed `0x0xab` as the valid `ab`; the alloy decoders also
+/// tolerate one prefix, so a manual strip in front of one accepts two. The body
+/// must be bare hex digits of even length before the decode runs, so neither
+/// spelling can be trimmed into validity.
+///
+/// # Errors
+///
+/// The raw spelling, when its body is not even-length bare hex digits.
+pub(crate) fn decode_hex_one_prefix(raw: &str) -> Result<alloy::primitives::Bytes, String> {
+    let body = raw.strip_prefix("0x").unwrap_or(raw);
+    if !body.len().is_multiple_of(2) || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!(
+            "`{raw}` is not a hex string with at most one 0x prefix"
+        ));
+    }
+    alloy::primitives::hex::decode(body)
+        .map(alloy::primitives::Bytes::from)
+        .map_err(|e| e.to_string())
+}
+
 /// Parse a web3-shape access list (list of ``{"address", "storageKeys"}``
 /// dicts) into alloy's [`alloy::eips::eip2930::AccessList`].
 ///
@@ -145,8 +170,7 @@ pub(crate) fn parse_access_list(
                     .iter()
                     .map(|k| {
                         let s = k.to_string();
-                        let stripped = s.trim_start_matches("0x");
-                        let bytes = alloy::hex::decode(stripped).map_err(|e| {
+                        let bytes = decode_hex_one_prefix(&s).map_err(|e| {
                             PyValueError::new_err(format!("Invalid storage key '{s}': {e}"))
                         })?;
                         if bytes.len() != 32 {
@@ -168,4 +192,63 @@ pub(crate) fn parse_access_list(
         });
     }
     Ok(AccessList(items))
+}
+
+#[cfg(test)]
+#[expect(clippy::expect_used, reason = "tests assert on known-valid inputs")]
+mod tests {
+    use super::parse_access_list;
+    use pyo3::exceptions::PyValueError;
+    use pyo3::prelude::*;
+    use pyo3::types::{PyDict, PyList};
+
+    const ADDRESS: &str = "0x1111111111111111111111111111111111111111";
+    /// 32 bytes of storage key as bare hex — the body both accepted spellings
+    /// decode to, and the key a second prefix must not be trimmed into.
+    const KEY_BODY: &str = "00000000000000000000000000000000000000000000000000000000000000ab";
+
+    fn decode_one_key(key: &str) -> PyResult<alloy::eips::eip2930::AccessList> {
+        Python::attach(|py| {
+            let row = PyDict::new(py);
+            row.set_item("address", ADDRESS)?;
+            row.set_item("storageKeys", PyList::new(py, [key])?)?;
+            let list = PyList::new(py, [row])?;
+            parse_access_list(&list)
+        })
+    }
+
+    /// One prefix, EXACTLY: the access list this seam signs carries the slot the
+    /// caller spelled, or the batch is refused. `trim_start_matches("0x")`
+    /// strips every repeat, so a `0x0x…` storage key decoded as though it were
+    /// well-formed and the signed list carried a slot the caller never named —
+    /// silently, on the submission path, while the payload door's hex fields
+    /// (the same one-prefix rule) refuse it.
+    #[test]
+    fn the_access_list_door_accepts_exactly_one_prefix() {
+        let expected = alloy::primitives::B256::from(
+            <[u8; 32]>::try_from(
+                alloy::hex::decode(KEY_BODY)
+                    .expect("32 bytes of hex")
+                    .as_slice(),
+            )
+            .expect("32 bytes"),
+        );
+        for accepted in [format!("0x{KEY_BODY}"), KEY_BODY.to_string()] {
+            let list = decode_one_key(&accepted).expect("one prefix or none decodes");
+            assert_eq!(list.0[0].storage_keys, vec![expected], "{accepted}");
+        }
+
+        let err = decode_one_key(&format!("0x0x{KEY_BODY}"))
+            .expect_err("a second prefix is malformed, not a key to trim");
+        assert!(
+            err.to_string().contains("Invalid storage key"),
+            "the refusal names the key: {err}"
+        );
+        Python::attach(|py| {
+            assert!(
+                err.is_instance_of::<PyValueError>(py),
+                "the refusal is a ValueError, the door's one refusal type: {err}"
+            );
+        });
+    }
 }

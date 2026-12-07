@@ -1201,8 +1201,8 @@ pub(super) fn solver_calc_failure(
         captured_swaps,
         log_hook_firings: None,
         reverted_swaps: None,
-        optimal_input: 1_000,
-        hop_outputs,
+        optimal_input: Some(1_000),
+        hop_outputs: Some(hop_outputs),
         call_trace: None,
         zero_capital: None,
     }

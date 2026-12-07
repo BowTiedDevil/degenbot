@@ -169,14 +169,26 @@ pub(crate) fn sim_failure_to_dict<'py>(
     // `hop_outputs[i]` and the i-th captured swap's amount is the SolverCalc
     // basis; `optimal_input` is the solver's expected input (context for the
     // expected-vs-actual render).
-    let optimal_input = alloy_py::u256_to_py(py, &U256::from(f.optimal_input))?;
-    dict.set_item("optimal_input", optimal_input)?;
-    let hop_outputs_list = PyList::empty(py);
-    for ho in &f.hop_outputs {
-        let v = alloy_py::u256_to_py(py, &U256::from(*ho))?;
-        hop_outputs_list.append(v)?;
+    //
+    // An ABSENT figure renders `None` (the runner's `unset`), never a measured
+    // `0`/`[]`: both keys stay on every record, so the shape is whole and the
+    // difference between "no request beside this record" and "the solver said 0"
+    // survives the boundary.
+    match f.optimal_input {
+        Some(v) => dict.set_item("optimal_input", alloy_py::u256_to_py(py, &U256::from(v))?)?,
+        None => dict.set_item("optimal_input", py.None())?,
     }
-    dict.set_item("hop_outputs", hop_outputs_list)?;
+    match &f.hop_outputs {
+        Some(hop_outputs) => {
+            let hop_outputs_list = PyList::empty(py);
+            for ho in hop_outputs {
+                let v = alloy_py::u256_to_py(py, &U256::from(*ho))?;
+                hop_outputs_list.append(v)?;
+            }
+            dict.set_item("hop_outputs", hop_outputs_list)?;
+        }
+        None => dict.set_item("hop_outputs", py.None())?,
+    }
     // The typed capital-policy deficit, or `None`: the same three fields the
     // `FailureDetail.zero_capital` getter returns, so the renderer dict and the
     // typed report never disagree about a refusal's data.

@@ -992,6 +992,14 @@ pub fn payload_row(
             revert_data: alloy::primitives::Bytes::from(failure.revert_data.clone()),
             reverting_frame: failure.reverting_frame.as_ref().map(engine_reverting_frame),
             zero_capital: failure.zero_capital,
+            // The capture diagnostics cross with the rest of the record: the
+            // inline arm keeps them, so the dump reasons from measurements.
+            log_hook_firings: failure.log_hook_firings,
+            reverted_swaps: failure
+                .reverted_swaps
+                .as_ref()
+                .map(|swaps| swaps.iter().map(captured_swap).collect()),
+            call_trace: failure.call_trace.clone(),
         }),
         // The sim's own capture rides the row: a failed payload's dump then
         // shows the ACTUAL swap amounts beside the request's expected ones.
@@ -1109,6 +1117,12 @@ fn inline_sim_failure(failure: &PayloadFailure) -> InlineSimFailure {
             .as_ref()
             .map(payload_reverting_frame),
         zero_capital: failure.zero_capital,
+        log_hook_firings: failure.log_hook_firings,
+        reverted_swaps: failure
+            .reverted_swaps
+            .as_ref()
+            .map(|swaps| swaps.iter().map(captured_swap_row).collect()),
+        call_trace: failure.call_trace.clone(),
     }
 }
 
@@ -1441,6 +1455,13 @@ mod tests {
                 bucket: "no-profit".to_string(),
                 reverting_frame: None,
                 zero_capital: None,
+                // The capture diagnostics a seam-capture record carries: an
+                // inspector counted hook firings and traced frames, and swaps
+                // never reverted — so each figure is STATED, not absent. The
+                // round-trip assertion below pins them across the inverse pair.
+                log_hook_firings: Some(7),
+                reverted_swaps: Some(Vec::new()),
+                call_trace: Some(vec!["1,no-profit,0x01020304,success,21000".to_string()]),
             }),
         }
     }
@@ -1469,6 +1490,16 @@ mod tests {
         assert_eq!(failure.bucket, "no-profit");
         assert_eq!(failure.fail_index, Some(3));
         assert_eq!(failure.revert_data.as_ref(), &[0x01, 0x02][..]);
+        // The three capture diagnostics cross too: a hook count, a CLASSIFIED
+        // (empty) reverted set, and a traced frame list — each stated, so a
+        // projection that dropped them would fail here instead of rendering a
+        // failure dump that reasons from absent evidence.
+        assert_eq!(failure.log_hook_firings, Some(7));
+        assert_eq!(failure.reverted_swaps, Some(Vec::new()));
+        assert_eq!(
+            failure.call_trace,
+            Some(vec!["1,no-profit,0x01020304,success,21000".to_string()])
+        );
         assert_eq!(row.captured_swaps.len(), 1);
         assert_eq!(
             row.captured_swaps[0].family,
@@ -1510,6 +1541,9 @@ mod tests {
                     gas_used: 42,
                 }),
                 zero_capital: None,
+                log_hook_firings: None,
+                reverted_swaps: None,
+                call_trace: None,
             }),
             ..inline_sim_result()
         }
@@ -1525,6 +1559,9 @@ mod tests {
                 revert_data: Vec::new(),
                 bucket: "insolvent-zero-capital".to_string(),
                 reverting_frame: None,
+                log_hook_firings: None,
+                reverted_swaps: None,
+                call_trace: None,
                 zero_capital: Some(degenbot_execution::ZeroCapitalDeficit {
                     asset: degenbot_core::address_utils::parse_address(
                         "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
@@ -1591,6 +1628,9 @@ mod tests {
                 bucket: "insolvent-zero-capital".to_string(),
                 reverting_frame: Some(frame.clone()),
                 zero_capital: Some(deficit),
+                log_hook_firings: None,
+                reverted_swaps: None,
+                call_trace: None,
             }),
             ..inline_sim_result()
         };
@@ -1623,7 +1663,8 @@ mod tests {
         assert_eq!(
             simulated_path(&row, sim.hop_count),
             sim,
-            "both new fields cross the boundary in both directions"
+            "the attribution, the deficit, and the capture diagnostics all cross \
+             the boundary in both directions"
         );
     }
 

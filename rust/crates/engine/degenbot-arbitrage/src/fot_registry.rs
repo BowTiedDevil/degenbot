@@ -161,15 +161,16 @@ pub fn fot_suspected_token_from_swap_mismatch(
     if !is_solver_calc_failure(failure) {
         return None;
     }
-    if failure.captured_swaps.len() != failure.hop_outputs.len()
-        || failure.hop_outputs.len() != hops.len()
-    {
+    let Some(hop_outputs) = failure.hop_outputs.as_deref() else {
+        return None;
+    };
+    if failure.captured_swaps.len() != hop_outputs.len() || hop_outputs.len() != hops.len() {
         return None;
     }
     failure
         .captured_swaps
         .iter()
-        .zip(failure.hop_outputs.iter())
+        .zip(hop_outputs.iter())
         .zip(hops.iter())
         .find_map(|((swap, expected), hop)| {
             if captured_swap_output(swap) == U256::from(*expected) {
@@ -620,8 +621,8 @@ mod tests {
             captured_swaps: Vec::new(),
             log_hook_firings: None,
             reverted_swaps: None,
-            optimal_input: 1000,
-            hop_outputs: Vec::new(),
+            optimal_input: Some(1000),
+            hop_outputs: Some(Vec::new()),
             call_trace: None,
             zero_capital: None,
         }
@@ -891,8 +892,8 @@ mod tests {
             captured_swaps: captured,
             log_hook_firings: None,
             reverted_swaps: None,
-            optimal_input: 1000,
-            hop_outputs,
+            optimal_input: Some(1000),
+            hop_outputs: Some(hop_outputs),
             call_trace: None,
             zero_capital: None,
         }
@@ -921,6 +922,31 @@ mod tests {
             vec![3000],
         );
         assert_eq!(fot_suspected_token(&f, &hops), None);
+    }
+
+    /// No expectations cannot WITNESS a mismatch: the swap output has nothing
+    /// to be short against, so this arm attributes nothing. The control beside
+    /// it proves the reading is about the missing figures and not about a swap
+    /// set that could never witness a mismatch.
+    #[test]
+    fn no_expectations_cannot_witness_a_token_mismatch() {
+        let hops = vec![v2_hop_zfo(V2_POOL)];
+        let captured = vec![swap_output_short(degenbot_simulation::SwapFamily::V2, 2950)];
+
+        let witness = failure_with_swap_mismatch(captured.clone(), vec![3000]);
+        assert_eq!(
+            fot_suspected_token_from_swap_mismatch(&witness, &hops),
+            Some((TOKEN_IN, v2_key(V2_POOL))),
+            "control: the same swap set witnesses the mismatch when the figures are stated"
+        );
+
+        let mut absent = failure_with_swap_mismatch(captured, vec![3000]);
+        absent.hop_outputs = None;
+        assert_eq!(
+            fot_suspected_token_from_swap_mismatch(&absent, &hops),
+            None,
+            "no expectations, no witness: the arm attributes nothing"
+        );
     }
 
     #[test]

@@ -221,6 +221,7 @@ fn run_pool_update_injected(
 
 /// The pool identity a verify call is keyed by, resolved from the `family`
 /// argument plus the raw argument strings.
+#[derive(Debug)]
 enum VerifyIdentity {
     /// A V3 pool contract, plus the checksummed key its committed row is
     /// stored under.
@@ -275,7 +276,10 @@ fn parse_verify_identity(
             let pool_manager: Address = address_or_manager
                 .parse()
                 .map_err(|e| PyValueError::new_err(format!("bad pool_manager_address: {e}")))?;
-            let pool_id = B256::from_str(pool_id_hex.strip_prefix("0x").unwrap_or(pool_id_hex))
+            // `B256::from_str` already tolerates exactly ONE `0x` prefix, so a
+            // manual strip in front of it accepted the malformed `0x0x…` — a pool
+            // identity the caller never spelled, keyed into a live verify read.
+            let pool_id = B256::from_str(pool_id_hex)
                 .map_err(|e| PyValueError::new_err(format!("bad pool_id: {e}")))?;
             Ok(VerifyIdentity::V4 {
                 pool_manager,
@@ -513,6 +517,38 @@ mod tests {
 
     /// The V4 `PoolManager` address fake the offline cases carry.
     const V4_MANAGER: &str = "0x0000000000000000000000000000000000000002";
+
+    /// A V4 pool id as BARE hex — what one `0x` prefix, or none, must decode to.
+    const POOL_ID_BODY: &str = "4f88f7c99022eace4740c6898f59ce6a2e798a1e64ce54589720b7153eb224a7";
+
+    /// The pool id a resolved verify identity carries.
+    fn parsed_pool_id(identity: &VerifyIdentity) -> alloy::primitives::B256 {
+        match identity {
+            VerifyIdentity::V4 { pool_id, .. } => *pool_id,
+            other @ VerifyIdentity::V3 { .. } => panic!("expected a v4 identity, got {other:?}"),
+        }
+    }
+
+    /// One prefix, EXACTLY: `B256::from_str` already tolerates one, so a manual
+    /// `strip_prefix("0x")` in front of it accepted the malformed `0x0x…` — a
+    /// pool identity the caller never spelled, silently keyed into the verify
+    /// call instead of refused.
+    #[test]
+    fn the_v4_pool_id_door_accepts_exactly_one_prefix() {
+        let prefixed = parsed_pool_id(
+            &parse_verify_identity("v4", V4_MANAGER, Some(&format!("0x{POOL_ID_BODY}")))
+                .expect("one prefix decodes"),
+        );
+        let bare = parsed_pool_id(
+            &parse_verify_identity("v4", V4_MANAGER, Some(POOL_ID_BODY))
+                .expect("no prefix decodes"),
+        );
+        assert_eq!(bare, prefixed, "both accepted spellings name one pool");
+
+        let err = parse_verify_identity("v4", V4_MANAGER, Some(&format!("0x0x{POOL_ID_BODY}")))
+            .expect_err("a second prefix is malformed, not an id to trim");
+        assert!(err.to_string().contains("bad pool_id"), "{err}");
+    }
 
     /// With NO ambient tokio runtime, the verify seam must fail with the typed
     /// no-ambient-runtime error INSTEAD of building + dropping a per-call
