@@ -47,6 +47,7 @@ use crate::bot::token::{PyErc20Token, PyNativeToken};
 use degenbot_bot::bot_core::BuiltIdentity;
 use degenbot_bot::bot_core::PoolConstruction;
 use degenbot_bot::bot_core::RefusalKind;
+use degenbot_bot::bot_core::RegisteredPool;
 use degenbot_bot::bot_core::{
     Bot, RegisterBalancerStablePoolParams, RegisterBalancerWeightedPoolParams,
     RegisterCurvePoolParams,
@@ -619,6 +620,29 @@ fn fee_ratio_param(gamma_numer: u64, fee_denom: u64) -> PyResult<FeeRatio> {
     })
 }
 
+/// A guarded register verb's answer: the pool id and the name of the identity
+/// standing the family's address guard minted (`"verified"` / `"assumed"`).
+///
+/// The three guarded families (`register_v2_pool`, `register_v3_pool`,
+/// `register_aerodrome_pool`) always mint one; the `RuntimeError` is the seam
+/// refusing to fabricate a name if the core ever answered a family with no
+/// address derivation behind a guarded verb.
+///
+/// # Errors
+/// `RuntimeError` when the core's answer carries no standing.
+fn guarded_registration(registered: RegisteredPool) -> PyResult<(u64, &'static str)> {
+    registered.standing().map_or_else(
+        || {
+            Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "pool {} registered with no address identity standing: the register verb \
+                 dispatched a family whose identity is not address-derived",
+                registered.pool_id()
+            )))
+        },
+        |standing| Ok((registered.pool_id(), standing.as_str())),
+    )
+}
+
 /// A Python `(fee_numer, fee_denom)` CHARGED fraction as a validated [`V2Fee`].
 ///
 /// The Aerodrome door's direction is the opposite of the V2 retained pair; the
@@ -944,7 +968,7 @@ impl PyBot {
         update_block: u64,
         variant: &str,
         stable_swap: bool,
-    ) -> PyResult<u64> {
+    ) -> PyResult<(u64, &'static str)> {
         let addr = parse_address(address)?;
         let t0 = parse_address(token0)?;
         let t1 = parse_address(token1)?;
@@ -972,8 +996,8 @@ impl PyBot {
         // guard is acquired inside the core method; the GIL is released
         // across this py.detach — never hold the GIL while parked on the
         // BotState write.
-        let pool_id = py
-            .detach(|| {
+        let (pool_id, standing) = guarded_registration(
+            py.detach(|| {
                 self.bot
                     .register(PoolRegistration::V2(Box::new(RegisterV2PoolParams {
                         address: addr,
@@ -993,7 +1017,8 @@ impl PyBot {
                         stable_swap,
                     })))
             })
-            .map_err(map_refusal)?;
+            .map_err(map_refusal)?,
+        )?;
         // Telemetry: one Jaeger node per V2 registration (the fresh-build
         // twin lives at the construction door).
         let _reg = tracing::info_span!(
@@ -1005,7 +1030,7 @@ impl PyBot {
             pool.id = pool_id,
         )
         .entered();
-        Ok(pool_id)
+        Ok((pool_id, standing))
     }
 }
 
@@ -2345,7 +2370,7 @@ impl PyBot {
         tick_data_block: Option<u64>,
         slot_layout: Option<&str>,
         known_bitmap_words: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<u64> {
+    ) -> PyResult<(u64, &'static str)> {
         let addr = parse_address(address)?;
         let t0 = parse_address(token0)?;
         let t1 = parse_address(token1)?;
@@ -2392,7 +2417,7 @@ impl PyBot {
             .filter(|f| !f.is_none())
             .map(|f| crate::bot::pool::make_tick_fetcher(f.clone().unbind()));
         let checked_words = extract_checked_bitmap_words(known_bitmap_words, "register_v3_pool")?;
-        py.detach(|| {
+        let registered = py.detach(|| {
             let slot_layout = self.bot.v3_slot_layout_for(fac, slot_override);
             self.bot
                 .register(PoolRegistration::V3(Box::new(RegisterV3PoolParams {
@@ -2415,7 +2440,8 @@ impl PyBot {
                     ..Default::default()
                 })))
                 .map_err(map_refusal)
-        })
+        })?;
+        guarded_registration(registered)
     }
 
     /// Register a V4 pool by `(pool_manager, pool_id)`.
@@ -2563,6 +2589,7 @@ impl PyBot {
         // (`map_refusal`).
         py.detach(|| self.bot.register(PoolRegistration::V4(Box::new(params))))
             .map_err(map_refusal)
+            .map(RegisteredPool::pool_id)
     }
 
     /// Register a Curve `StableSwap` pool by contract address.
@@ -2731,6 +2758,7 @@ impl PyBot {
         // on the BotState write.
         py.detach(|| self.bot.register(PoolRegistration::Curve(Box::new(p))))
             .map_err(map_refusal)
+            .map(RegisteredPool::pool_id)
     }
 
     /// Build + register a Curve `StableSwap` pool through the Rust `PoolBuilder`
@@ -2844,6 +2872,7 @@ impl PyBot {
                 .register(PoolRegistration::BalancerWeighted(Box::new(p)))
         })
         .map_err(map_refusal)
+        .map(RegisteredPool::pool_id)
     }
 
     /// Register a Balancer V2 stable pool.
@@ -2924,6 +2953,7 @@ impl PyBot {
                 .register(PoolRegistration::BalancerStable(Box::new(params)))
         })
         .map_err(map_refusal)
+        .map(RegisteredPool::pool_id)
     }
 
     /// Register an Aerodrome V2 pool by contract address (ADR-005 Aerodrome
@@ -2959,7 +2989,7 @@ impl PyBot {
         reserve0: &Bound<'_, PyAny>,
         reserve1: &Bound<'_, PyAny>,
         update_block: u64,
-    ) -> PyResult<u64> {
+    ) -> PyResult<(u64, &'static str)> {
         let addr = parse_address(address)?;
         let t0 = parse_address(token0)?;
         let t1 = parse_address(token1)?;
@@ -2985,25 +3015,27 @@ impl PyBot {
         // verify (skipped for non-JSON (chain, factory) rows) is core-owned
         // behind it. The GIL is released across this py.detach — never hold
         // the GIL while parked on the BotState write.
-        py.detach(|| {
-            self.bot.register(PoolRegistration::AerodromeV2(Box::new(
-                RegisterAerodromeV2PoolParams {
-                    address: addr,
-                    token0: t0,
-                    token1: t1,
-                    factory: fac,
-                    variant: variant_enum,
-                    stable,
-                    fee,
-                    token0_decimals,
-                    token1_decimals,
-                    reserve0: r0,
-                    reserve1: r1,
-                    update_block,
-                },
-            )))
-        })
-        .map_err(map_refusal)
+        let registered = py
+            .detach(|| {
+                self.bot.register(PoolRegistration::AerodromeV2(Box::new(
+                    RegisterAerodromeV2PoolParams {
+                        address: addr,
+                        token0: t0,
+                        token1: t1,
+                        factory: fac,
+                        variant: variant_enum,
+                        stable,
+                        fee,
+                        token0_decimals,
+                        token1_decimals,
+                        reserve0: r0,
+                        reserve1: r1,
+                        update_block,
+                    },
+                )))
+            })
+            .map_err(map_refusal)?;
+        guarded_registration(registered)
     }
 
     /// Update a V3 pool's state from a Swap event.
@@ -3540,7 +3572,7 @@ mod tests {
             let factory = "0x3333333333333333333333333333333333333333";
             let r0 = pyo3::types::PyInt::new(py, 1000i64);
             let r1 = pyo3::types::PyInt::new(py, 2000i64);
-            let pool_id = bot
+            let (pool_id, standing) = bot
                 .register_v2_pool(
                     py,
                     addr,
@@ -3558,6 +3590,11 @@ mod tests {
                     false,
                 )
                 .expect("test setup: V2 registration");
+            assert_eq!(
+                standing, "assumed",
+                "an ad-hoc factory has no shipped row, so mainnet ADMITS the \
+                 declaration as an assumed identity"
+            );
 
             // No ConstructionIo attached — the registry-of-record pre-check
             // must answer before the io fetch.
@@ -3618,7 +3655,7 @@ mod tests {
     /// pair the echo is cross-checked against.
     fn registered_v2_handle(py: pyo3::Python<'_>) -> (PyBot, PyLiquidityPool) {
         let bot = PyBot::new(1);
-        let pool_id = bot
+        let (pool_id, standing) = bot
             .register_v2_pool(
                 py,
                 V2_ADDRESS,
@@ -3636,6 +3673,10 @@ mod tests {
                 false,
             )
             .expect("test setup: V2 registration");
+        assert_eq!(
+            standing, "verified",
+            "the shipped mainnet factory reproduced the measured pair"
+        );
         let pool = bot.get_pool(py, pool_id).expect("registered handle");
         (bot, pool)
     }

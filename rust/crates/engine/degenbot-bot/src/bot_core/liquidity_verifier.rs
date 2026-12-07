@@ -42,16 +42,32 @@ fn mismatch_message(
 ) -> String {
     let block = block.map_or_else(|| "pending".to_string(), |value| value.to_string());
     match fact {
-        LiquidityMapDivergence::TickPresence { tick, stored, observed } => format!(
+        LiquidityMapDivergence::TickPresence {
+            tick,
+            stored,
+            observed,
+        } => format!(
             "{target} at {phase} block {block}: tick {tick} presence mismatch — snapshot: {stored}, on-chain: {observed}"
         ),
-        LiquidityMapDivergence::TickGross { tick, expected, actual } => format!(
+        LiquidityMapDivergence::TickGross {
+            tick,
+            expected,
+            actual,
+        } => format!(
             "{target} at {phase} block {block}: tick {tick} liquidityGross mismatch — snapshot: {expected}, on-chain: {actual}"
         ),
-        LiquidityMapDivergence::TickNet { tick, expected, actual } => format!(
+        LiquidityMapDivergence::TickNet {
+            tick,
+            expected,
+            actual,
+        } => format!(
             "{target} at {phase} block {block}: tick {tick} liquidityNet mismatch — snapshot: {expected}, on-chain: {actual}"
         ),
-        LiquidityMapDivergence::BitmapWord { word, expected, actual } => format!(
+        LiquidityMapDivergence::BitmapWord {
+            word,
+            expected,
+            actual,
+        } => format!(
             "{target} at {phase} block {block}: bitmap word {word} mismatch — snapshot: {expected}, on-chain: {actual}"
         ),
     }

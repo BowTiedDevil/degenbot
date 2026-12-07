@@ -129,7 +129,7 @@ def make_v2_pool(
         variant if variant is not None else (dex.variant if dex is not None else "uniswap-v2")
     )
 
-    pool_id = py_bot.register_v2_pool(
+    pool_id, _ = py_bot.register_v2_pool(
         address=address,
         token0=token0.address,
         token1=token1.address,

@@ -21,7 +21,7 @@ _TOKEN1 = "0x" + "b" * 40
 
 def _sparse_v3_pool(bot: Bot, *, tick_data_fetcher=None):
     """A sparse V3 pool (empty tick data): the first calc must miss."""
-    pool_id = bot.register_v3_pool(
+    pool_id, _ = bot.register_v3_pool(
         address="0x" + "c" * 40,
         token0=_TOKEN0,
         token1=_TOKEN1,

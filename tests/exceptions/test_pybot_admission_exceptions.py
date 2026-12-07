@@ -44,6 +44,11 @@ from degenbot.exceptions import (
     PoolRegistrationError,
     SpecViolationError,
 )
+from tests.helpers.aerodrome_pool_factory import (
+    AERODROME_V2_BASE_CHAIN_ID,
+    AERODROME_V2_BASE_FACTORY,
+    derive_aerodrome_v2_pool_address,
+)
 from tests.helpers.seam import Bot
 
 # Cross-checked mainnet V2/V3 vectors (see tests/registry/test_registration_verify).
@@ -130,7 +135,7 @@ class TestV2SeamAdmission:
             gamma_numer1=997,
             fee_denom1=1000,
             factory=UNISWAP_V2_FACTORY,
-        )
+        )[0]
 
     def test_duplicate_address_returns_the_existing_handle(self) -> None:
         """Get-or-register: a same-address + same-family + same-identity
@@ -223,8 +228,8 @@ class TestAerodromeSeamAdmission:
         """Get-or-register: the same-address + same-family + same-identity
         re-registration answers the EXISTING Aerodrome handle (no raise)."""
         bot = Bot(chain_id=8453)
-        first = bot.register_aerodrome_pool(**self._kwargs())
-        second = bot.register_aerodrome_pool(**self._kwargs())
+        first, _ = bot.register_aerodrome_pool(**self._kwargs())
+        second, _ = bot.register_aerodrome_pool(**self._kwargs())
         assert second == first
 
     def test_different_family_collision_still_raises(self) -> None:
@@ -267,8 +272,8 @@ class TestV3SeamAdmission:
         """Get-or-register: a same-identity re-registration answers the
         EXISTING V3 pool id (no raise)."""
         bot = Bot(chain_id=1)
-        first = bot.register_v3_pool(**self._in_spec_kwargs())
-        second = bot.register_v3_pool(**self._in_spec_kwargs())
+        first, _ = bot.register_v3_pool(**self._in_spec_kwargs())
+        second, _ = bot.register_v3_pool(**self._in_spec_kwargs())
         assert second == first
 
     def test_out_of_spec_sqrt_price_raises_spec_violation_error(self) -> None:
@@ -460,7 +465,7 @@ class TestV2FeeBoundary:
             gamma_numer1=gamma,
             fee_denom1=denom,
             factory=UNISWAP_V2_FACTORY,
-        )
+        )[0]
 
     @pytest.mark.parametrize(
         ("gamma", "denom"),
@@ -498,18 +503,20 @@ class TestAerodromeFeeBoundary:
     """The Aerodrome door takes a CHARGED fraction (the opposite direction).
 
     The same boundary rule applies: a fraction at or above its denominator is
-    a 100% fee, and it raises rather than registering. The fixture runs on the
-    offline placeholder chain: its factory and pair are synthetic, so the
-    identity is the assumed one that scope admits — the fee boundary is the
-    subject, not the deployment identity.
+    a 100% fee, and it raises rather than registering. The fixture's identity is
+    DERIVED from the shipped Base row for its pair, so the clone door measures it
+    — the fee boundary is the subject, not a declared identity riding an
+    admission.
     """
 
     def _register(self, bot: Bot, fee_numer: int, fee_denom: int) -> int:
         return bot.register_aerodrome_pool(
-            address="0x" + "a1" * 20,
+            address=derive_aerodrome_v2_pool_address(
+                "0x" + "a2" * 20, "0x" + "a3" * 20, stable=False
+            ),
             token0="0x" + "a2" * 20,
             token1="0x" + "a3" * 20,
-            factory="0x" + "a4" * 20,
+            factory=AERODROME_V2_BASE_FACTORY,
             variant="aerodrome-v2-volatile",
             stable=False,
             fee_numer=fee_numer,
@@ -518,10 +525,10 @@ class TestAerodromeFeeBoundary:
             token1_decimals=18,
             reserve0=1,
             reserve1=2,
-        )
+        )[0]
 
     def test_a_total_charged_fee_raises(self) -> None:
-        bot = Bot(chain_id=0)
+        bot = Bot(chain_id=AERODROME_V2_BASE_CHAIN_ID)
 
         with pytest.raises(ValueError, match="unusable fee fraction") as exc_info:
             self._register(bot, 10_000, 10_000)
@@ -529,7 +536,7 @@ class TestAerodromeFeeBoundary:
         assert "unusable fee fraction" in str(exc_info.value)
 
     def test_a_volatile_fee_registers(self) -> None:
-        bot = Bot(chain_id=0)
+        bot = Bot(chain_id=AERODROME_V2_BASE_CHAIN_ID)
 
         pool_id = self._register(bot, 30, 10_000)
         pool = bot.get_pool(pool_id)

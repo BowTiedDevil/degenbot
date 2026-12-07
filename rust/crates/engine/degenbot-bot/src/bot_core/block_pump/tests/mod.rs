@@ -1107,10 +1107,10 @@ mod candidate2_seam_pins {
         pump.run_test_loop(stream::iter(Vec::<WsEvent>::new()).boxed(), 100)
             .await;
         assert_eq!(
-                sink.pump_control_ends(),
-                1,
-                "the WS-streams-ended branch must drive the loud close exactly once through PumpControl"
-            );
+            sink.pump_control_ends(),
+            1,
+            "the WS-streams-ended branch must drive the loud close exactly once through PumpControl"
+        );
         assert_eq!(
             sink.stage_seam_ends(),
             0,

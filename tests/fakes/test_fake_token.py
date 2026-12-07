@@ -178,10 +178,8 @@ class TestCanaryAerodromeV2PoolWithFakeToken:
         token0 = FakeToken(WBTC_ADDRESS, name="Wrapped BTC", symbol="WBTC", decimals=8)
         token1 = FakeToken(WETH_ADDRESS, name="Wrapped Ether", symbol="WETH", decimals=18)
         pool = make_aerodrome_v2_pool(
-            address="0x0000000000000000000000000000000000000001",
             token0=token0,  # type: ignore[arg-type]
             token1=token1,  # type: ignore[arg-type]
-            factory="0x0000000000000000000000000000000000000002",
             fee=Fraction(3, 1000),
             stable=False,
             reserves_token0=1000000,

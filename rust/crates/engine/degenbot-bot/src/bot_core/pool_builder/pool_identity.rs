@@ -589,7 +589,7 @@ pub async fn fetch_balancer_factory(
         {
             Ok(owns) => owns,
             Err(ProviderError::ExecutionReverted { .. } | ProviderError::DecodingError { .. }) => {
-                continue
+                continue;
             }
             Err(err) => return Err(err),
         };

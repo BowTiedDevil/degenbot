@@ -27,7 +27,6 @@ use crate::prelude::*;
 
 use address_utils::{address_to_checksum_string, parse_address};
 use degenbot_uniswap::deployments as core_deployments;
-use degenbot_uniswap::deployments::AddressRefusal;
 
 /// Resolve the CREATE2 init code hash for a ``(chain_id, factory)`` pair from
 /// the embedded canonical `deployments.json`.
@@ -93,6 +92,10 @@ fn resolve_deployer(chain_id: u64, factory: &str) -> PyResult<String> {
 /// hash; every real other network is refused, because a pool identity must come
 /// from a shipped record. Address lookup is case-insensitive.
 ///
+/// The answer is ``(hash, standing)``: the standing names what stands behind
+/// the hash — ``"verified"`` for a shipped row's measurement, ``"assumed"`` for
+/// the documented mainnet default. A bare hash could not say which it was.
+///
 /// # Errors
 /// ``ValueError`` if `factory` is not a valid hex address, or if the
 /// ``(chain, factory)`` has no verifiable CREATE2 init hash on that chain
@@ -100,16 +103,14 @@ fn resolve_deployer(chain_id: u64, factory: &str) -> PyResult<String> {
 /// identity, i.e. a Balancer row carrying neither an init hash nor a clone
 /// implementation).
 #[pyfunction]
-fn resolve_v3_init_hash(chain_id: u64, factory: &str) -> PyResult<String> {
+fn resolve_v3_init_hash(chain_id: u64, factory: &str) -> PyResult<(String, &'static str)> {
     let addr = parse_address(factory)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-    core_deployments::admit_init_hash(
+    admitted_init_hash(
         chain_id,
         addr,
         core_deployments::resolve_v3_init_hash(chain_id, addr),
     )
-    .map(|init_hash| format!("{init_hash:#x}"))
-    .map_err(|refusal| pyo3::exceptions::PyValueError::new_err(refusal.to_string()))
 }
 
 /// Resolve the CREATE2 init code hash a V2 ``(chain_id, factory)`` registration
@@ -118,6 +119,9 @@ fn resolve_v3_init_hash(chain_id: u64, factory: &str) -> PyResult<String> {
 /// names) on every chain, the documented Uniswap V2 mainnet default (an ASSUMED
 /// hash) for an unshipped ``(chain, factory)`` on chain 1 and the chain-0
 /// placeholder only, and a ``ValueError`` refusal on every real other network.
+/// The answer is ``(hash, standing)``, the V2 twin of ``resolve_v3_init_hash``'s:
+/// ``"verified"`` for a shipped row's measurement, ``"assumed"`` for the
+/// documented mainnet default.
 ///
 /// # Errors
 /// ``ValueError`` if `factory` is not a valid hex address, or if the
@@ -125,16 +129,40 @@ fn resolve_v3_init_hash(chain_id: u64, factory: &str) -> PyResult<String> {
 /// (unshipped off the admitted chains, or a row with no address-derived
 /// identity, i.e. a Balancer row).
 #[pyfunction]
-fn resolve_v2_init_hash(chain_id: u64, factory: &str) -> PyResult<String> {
+fn resolve_v2_init_hash(chain_id: u64, factory: &str) -> PyResult<(String, &'static str)> {
     let addr = parse_address(factory)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-    core_deployments::admit_init_hash(
+    admitted_init_hash(
         chain_id,
         addr,
         core_deployments::resolve_v2_init_hash(chain_id, addr),
     )
-    .map(|init_hash| format!("{init_hash:#x}"))
-    .map_err(|refusal| pyo3::exceptions::PyValueError::new_err(refusal.to_string()))
+}
+
+/// The admitted init hash and the standing its provenance carries: a shipped
+/// row's measurement is ``"verified"``, the documented mainnet default is
+/// ``"assumed"``.
+///
+/// A provenance with no standing (a row carrying neither an init hash nor a
+/// clone implementation) never reaches the admission — [`admit_init_hash`]
+/// refuses it first — so the `RuntimeError` is the seam refusing to render a
+/// hash whose provenance it cannot name.
+fn admitted_init_hash(
+    chain_id: u64,
+    factory: alloy::primitives::Address,
+    provenance: core_deployments::InitHashProvenance,
+) -> PyResult<(String, &'static str)> {
+    let init_hash = core_deployments::admit_init_hash(chain_id, factory, provenance)
+        .map_err(|refusal| pyo3::exceptions::PyValueError::new_err(refusal.to_string()))?;
+    provenance.standing().map_or_else(
+        || {
+            Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "chain {chain_id} factory {factory}: the admitted init hash carries no \
+                 identity standing"
+            )))
+        },
+        |standing| Ok((format!("{init_hash:#x}"), standing.as_str())),
+    )
 }
 
 /// Register the `init_hash_for` / `deployer_for` free functions on the
@@ -150,37 +178,4 @@ pub mod deployments {
     use super::{
         deployer_for, init_hash_for, resolve_deployer, resolve_v2_init_hash, resolve_v3_init_hash,
     };
-}
-
-// Thin `PyResult` wrapper over the pure `degenbot_uniswap::deployments::
-// verify_aerodrome_v3_pool_address` check: before registering, recomputes
-// the CREATE2 address from the JSON-sourced deployer + init hash and rejects
-// a mismatch with a clear `ValueError`.
-
-fn map_refusal(refusal: AddressRefusal) -> pyo3::PyErr {
-    pyo3::exceptions::PyValueError::new_err(refusal.to_string())
-}
-
-/// Verify an Aerodrome V3 (Slipstream) pool registration's declared address
-/// against the JSON-sourced EIP-1167 deployer + implementation address (the
-/// V3 salt includes the `tick_spacing`). `Ok(())` if it matches or is not
-/// applicable; `Err(PyValueError)` on a verified mismatch.
-#[expect(dead_code)]
-pub(crate) fn verify_aerodrome_v3(
-    chain_id: u64,
-    factory: alloy::primitives::Address,
-    expected: alloy::primitives::Address,
-    token0: alloy::primitives::Address,
-    token1: alloy::primitives::Address,
-    tick_spacing: i32,
-) -> PyResult<()> {
-    core_deployments::verify_aerodrome_v3_pool_address(
-        chain_id,
-        factory,
-        expected,
-        token0,
-        token1,
-        tick_spacing,
-    )
-    .map_err(map_refusal)
 }

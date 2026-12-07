@@ -129,7 +129,7 @@ def _register_v3(
     known_bitmap_words: Sequence[int] | None = None,
 ) -> tuple[Pool, UniswapV3Pool]:
     """Register a V3 pool and wrap its handle in the production companion."""
-    pool_id = bot.register_v3_pool(
+    pool_id, _ = bot.register_v3_pool(
         address=_V3_POOL,
         token0=_TOKEN0,
         token1=_TOKEN1,

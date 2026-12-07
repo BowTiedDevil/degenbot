@@ -78,8 +78,8 @@ class TestShippedRowsResolveAsTheRecord:
         factory: str,
         init_hash: str,
     ) -> None:
-        assert resolve_v2_init_hash(chain_id, factory) == init_hash
-        assert resolve_v3_init_hash(chain_id, factory) == init_hash
+        assert resolve_v2_init_hash(chain_id, factory) == (init_hash, "verified")
+        assert resolve_v3_init_hash(chain_id, factory) == (init_hash, "verified")
 
 
 class TestForeignChainRefusesAnUnmeasuredDefault:
@@ -110,17 +110,20 @@ class TestAnEip1167CloneRowResolvesItsCloneHash:
 
     def test_the_aerodrome_v2_row_resolves_its_clone_init_code_hash(self) -> None:
         assert resolve_v2_init_hash(8453, AERODROME_V2_BASE_FACTORY) == (
-            AERODROME_V2_CLONE_INIT_HASH
+            AERODROME_V2_CLONE_INIT_HASH,
+            "verified",
         )
         assert resolve_v3_init_hash(8453, AERODROME_V2_BASE_FACTORY) == (
-            AERODROME_V2_CLONE_INIT_HASH
+            AERODROME_V2_CLONE_INIT_HASH,
+            "verified",
         )
 
     def test_the_clone_row_is_admitted_on_its_own_chain(self) -> None:
         """Measured ⇒ admitted on the chain the row names (no refusal)."""
 
         assert resolve_v2_init_hash(8453, AERODROME_V2_BASE_FACTORY) == (
-            AERODROME_V2_CLONE_INIT_HASH
+            AERODROME_V2_CLONE_INIT_HASH,
+            "verified",
         )
         # The "a measured hash is admitted on every chain" rule is a policy fact
         # pinned by the core test (`an_eip1167_clone_row_resolves_its_clone_init_code_hash`);
@@ -151,11 +154,17 @@ class TestTheAdmittedChainsKeepTheDocumentedAdHocDefault:
 
     @pytest.mark.parametrize("chain_id", [1, PLACEHOLDER_CHAIN_ID])
     def test_unshipped_v2_factory_resolves_the_default(self, chain_id: int) -> None:
-        assert resolve_v2_init_hash(chain_id, UNSHIPPED_FACTORY) == UNISWAP_V2_MAINNET_INIT_HASH
+        assert resolve_v2_init_hash(chain_id, UNSHIPPED_FACTORY) == (
+            UNISWAP_V2_MAINNET_INIT_HASH,
+            "assumed",
+        )
 
     @pytest.mark.parametrize("chain_id", [1, PLACEHOLDER_CHAIN_ID])
     def test_unshipped_v3_factory_resolves_the_default(self, chain_id: int) -> None:
-        assert resolve_v3_init_hash(chain_id, UNSHIPPED_FACTORY) == UNISWAP_V3_MAINNET_INIT_HASH
+        assert resolve_v3_init_hash(chain_id, UNSHIPPED_FACTORY) == (
+            UNISWAP_V3_MAINNET_INIT_HASH,
+            "assumed",
+        )
 
     def test_a_refusal_names_the_chains_that_do_admit(self) -> None:
         """A real network's refusal says where the default belongs."""

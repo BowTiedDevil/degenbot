@@ -46,10 +46,8 @@ def aerodrome_stable_pool():
     fixtures: equal 1e18 reserves, both 18 decimals, fee (3, 10000) = 0.03%.
     """
     return make_aerodrome_handle(
-        address="0x3333333333333333333333333333333333333333",
         token0="0xcccccccccccccccccccccccccccccccccccccccc",
         token1="0xdddddddddddddddddddddddddddddddddddddddd",
-        factory="0x4444444444444444444444444444444444444444",
         stable=True,
         reserve0=10**18,
         reserve1=10**18,

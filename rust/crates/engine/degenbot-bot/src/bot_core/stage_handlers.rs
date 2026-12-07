@@ -756,7 +756,10 @@ mod conformance {
                     write!(f, "stage {stage} driven with no open epoch")
                 }
                 ConformanceError::EpochRegressed { from, to } => {
-                    write!(f, "epoch regressed {from:?} -> {to:?} without a rewind (I2)")
+                    write!(
+                        f,
+                        "epoch regressed {from:?} -> {to:?} without a rewind (I2)"
+                    )
                 }
                 ConformanceError::RewindSeqSkipped { from, to_epoch } => write!(
                     f,
@@ -766,18 +769,34 @@ mod conformance {
                     f,
                     "stale context {held:?} accepted for current epoch {current:?} (I3)"
                 ),
-                ConformanceError::DoubleRewind { in_flight, requested } => write!(
+                ConformanceError::DoubleRewind {
+                    in_flight,
+                    requested,
+                } => write!(
                     f,
                     "second rewind to {requested:?} while {in_flight:?} in flight (I6)"
                 ),
                 ConformanceError::PublishCount { count } => {
-                    write!(f, "a quiesce cycle published {count} times (I5: at most one)")
+                    write!(
+                        f,
+                        "a quiesce cycle published {count} times (I5: at most one)"
+                    )
                 }
                 ConformanceError::CutoffRegressed { previous, stamped } => {
-                    write!(f, "delivery cutoff moved {previous:?} -> {stamped:?} (I7: monotone)")
+                    write!(
+                        f,
+                        "delivery cutoff moved {previous:?} -> {stamped:?} (I7: monotone)"
+                    )
                 }
-                ConformanceError::EpochEchoMismatch { stage, got, expected } => {
-                    write!(f, "hook {stage} echoed {got:?}; the runner held {expected:?}")
+                ConformanceError::EpochEchoMismatch {
+                    stage,
+                    got,
+                    expected,
+                } => {
+                    write!(
+                        f,
+                        "hook {stage} echoed {got:?}; the runner held {expected:?}"
+                    )
                 }
                 ConformanceError::HookFailed { stage, error } => {
                     write!(f, "hook {stage} failed: {error}")

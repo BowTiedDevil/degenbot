@@ -255,9 +255,9 @@ async fn adaptive_quiesce_arms_the_estimator_window() {
     // (3 gaps × 40 ms + anything ≥ the 20 ms window): the fixed-50 ms
     // posture dispatches at ≥ 120 ms.
     assert!(
-            rel_first < Duration::from_millis(120),
-            "adaptive settle dispatched at {rel_first:?}; expected inside the estimator window (< 120 ms fixed-debounce floor)"
-        );
+        rel_first < Duration::from_millis(120),
+        "adaptive settle dispatched at {rel_first:?}; expected inside the estimator window (< 120 ms fixed-debounce floor)"
+    );
     assert!(
         rel_first >= Duration::from_millis(40),
         "adaptive settle must still wait its window; dispatched at {rel_first:?}"

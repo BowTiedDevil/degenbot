@@ -57,7 +57,7 @@ def resolve_deployer(chain_id: SupportsIndex, factory: str) -> str:
     when the ``(chain, factory)`` is not in the shipped JSON.
     """
 
-def resolve_v2_init_hash(chain_id: SupportsIndex, factory: str) -> str:
+def resolve_v2_init_hash(chain_id: SupportsIndex, factory: str) -> tuple[str, str]:
     """
     Resolve the CREATE2 init code hash a V2 ``(chain_id, factory)`` registration
     stores — the V2 twin of ``resolve_v3_init_hash``: a shipped row's measured
@@ -65,6 +65,9 @@ def resolve_v2_init_hash(chain_id: SupportsIndex, factory: str) -> str:
     names) on every chain, the documented Uniswap V2 mainnet default (an ASSUMED
     hash) for an unshipped ``(chain, factory)`` on chain 1 and the chain-0
     placeholder only, and a ``ValueError`` refusal on every real other network.
+    The answer is ``(hash, standing)``, the V2 twin of ``resolve_v3_init_hash``'s:
+    ``"verified"`` for a shipped row's measurement, ``"assumed"`` for the
+    documented mainnet default.
 
     # Errors
     ``ValueError`` if `factory` is not a valid hex address, or if the
@@ -73,7 +76,7 @@ def resolve_v2_init_hash(chain_id: SupportsIndex, factory: str) -> str:
     identity, i.e. a Balancer row).
     """
 
-def resolve_v3_init_hash(chain_id: SupportsIndex, factory: str) -> str:
+def resolve_v3_init_hash(chain_id: SupportsIndex, factory: str) -> tuple[str, str]:
     """
     Resolve the CREATE2 init code hash a V3 ``(chain_id, factory)`` registration
     stores, from the embedded canonical `deployments.json`.
@@ -88,6 +91,10 @@ def resolve_v3_init_hash(chain_id: SupportsIndex, factory: str) -> str:
     under (the ad-hoc/offline path — no network exists there), as an ASSUMED
     hash; every real other network is refused, because a pool identity must come
     from a shipped record. Address lookup is case-insensitive.
+
+    The answer is ``(hash, standing)``: the standing names what stands behind
+    the hash — ``"verified"`` for a shipped row's measurement, ``"assumed"`` for
+    the documented mainnet default. A bare hash could not say which it was.
 
     # Errors
     ``ValueError`` if `factory` is not a valid hex address, or if the

@@ -517,6 +517,15 @@ test-rust-policy-lane package policy='default':
 # changing `#[cfg(debug_assertions)]` block anywhere else, so a wider release
 # build would buy no coverage — only compile time.
 #
+# `degenbot-abi` sits outside the state layer and is here for a different
+# reason: the ABI type seam is what every encode/decode path crosses, and its
+# answers are runtime behavior rather than compile-time types — `uint0` is a
+# refused bit width, never a repair to `uint256`. Its acceptance
+# (`abi_uint_zero_bit_width_is_refused_not_repaired`) is a shipped-profile
+# claim, so it is witnessed under the shipped profile. The crate is pyo3-free
+# and its test binary is one small link, so the widening adds no compile-time
+# family to the leg.
+#
 # `--release` is the whole point (debug-assertions off, overflow-checks off,
 # opt-level 3). The gated feature list narrows to what the selected packages own
 # — `test-rust-nextest`'s rule: a feature naming an unselected package is a
@@ -530,7 +539,8 @@ test-rust-policy-lane package policy='default':
 # JUnit report from this leg; `just test-timing` reads the whole-workspace `ci`
 # profile.
 #
-# Release profile, state layer only — a release-only regression fails here.
+# Release profile, the state layer and the ABI type seam — a release-only
+# regression fails here.
 #
 # `--profile release-tests` carries release's semantics (opt-level,
 # debug_assertions off, codegen-units) and drops only its packaging `lto`/`strip`,
@@ -540,15 +550,16 @@ test-rust-release: check-toolchain
     #!/usr/bin/env bash
     set -euo pipefail
     # No LIBDIR export, unlike `test-rust-nextest`: this selection is
-    # `degenbot-substrate` + `degenbot-simulation`, pyo3-free core crates with
-    # no pyo3 anywhere in their graph, so no test binary links libpython and
+    # `degenbot-substrate` + `degenbot-simulation` + `degenbot-abi`, pyo3-free
+    # core crates with no pyo3 anywhere in their graph, so no test binary links
+    # libpython and
     # there is no LIBDIR to hand the loader. That is why this leg runs with no
     # Python and no `uv` -- the state CI's release-test job is in -- while the
     # whole-workspace lane stays uv-required. Widening the selection to a crate
     # that turns pyo3 on (or a test that drives the binding) reinstates the
     # runtime dependency and the export with it.
     cargo test --locked --manifest-path rust/Cargo.toml --profile release-tests \
-        -p degenbot-substrate -p degenbot-simulation \
+        -p degenbot-substrate -p degenbot-simulation -p degenbot-abi \
         --features degenbot-simulation/test-harness
 
 # Run the binding crate's tests with no domain feature on

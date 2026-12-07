@@ -101,13 +101,10 @@ def _build_aerodrome_v2_io_free(cassette: dict[str, Any], py_bot: Bot) -> Aerodr
         decimals=t1["decimals"],
         chain_id=cassette["chain_id"],
     )
-    pool_address = get_checksum_address(cassette["pool"])
     factory = get_checksum_address(cassette.get("factory", AERODROME_V2_FACTORY_ADDRESS))
-    return make_aerodrome_v2_pool(
-        address=pool_address,
+    pool = make_aerodrome_v2_pool(
         token0=tok0,
         token1=tok1,
-        factory=factory,
         fee=Fraction(cassette["fee_raw"], AerodromeV2Pool.FEE_DENOMINATOR),
         stable=cassette["stable"],
         reserves_token0=cassette["reserves_token0"],
@@ -116,6 +113,10 @@ def _build_aerodrome_v2_io_free(cassette: dict[str, Any], py_bot: Bot) -> Aerodr
         state_block=cassette["block"],
         py_bot=py_bot,
     )
+    assert pool.address == get_checksum_address(cassette["pool"]), (
+        "the shipped Base row's clone derivation reproduces the recorded on-chain pool address"
+    )
+    return pool
 
 
 def _parity_cases(lp: AerodromeV2Pool) -> list[tuple[str, Any, int]]:

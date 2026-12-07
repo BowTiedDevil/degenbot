@@ -257,7 +257,9 @@ impl BlockPump {
             // HARD and immediately. A contained worker-thread panic would
             // leave the bot half-alive (silent-ish), which is itself a failure
             // mode; `std::process::abort` guarantees termination.
-            op_error!(domain = pump, "LIVE WEBSOCKET LOG DROP at block {block}: {} relevant on-chain log(s) missing from WS delivery: log_index {:?}. eth_getLogs={} logs, WS delivered={} logs. The websocket/pump delivery path dropped a relevant event — ABORT. Investigate the subscription/reconnect path; do NOT silence this.",
+            op_error!(
+                domain = pump,
+                "LIVE WEBSOCKET LOG DROP at block {block}: {} relevant on-chain log(s) missing from WS delivery: log_index {:?}. eth_getLogs={} logs, WS delivered={} logs. The websocket/pump delivery path dropped a relevant event — ABORT. Investigate the subscription/reconnect path; do NOT silence this.",
                 missing.len(),
                 missing,
                 onchain.len(),

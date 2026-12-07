@@ -490,7 +490,7 @@ fn provision_hosted(
             Ok(stream) => Some(stream),
             Err(StreamRefusal::NoPump(_)) => None,
             Err(refusal @ StreamRefusal::AlreadyTaken(_)) => {
-                return Err(SessionBootError::Stream(refusal))
+                return Err(SessionBootError::Stream(refusal));
             }
         };
         let spawn = (arm.spawn)(stream, head_subscription.clone());

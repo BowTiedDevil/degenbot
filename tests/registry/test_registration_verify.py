@@ -42,7 +42,7 @@ class TestV2RegistrationVerify:
 
     def test_uniswap_v2_mainnet_correct_address_registers(self) -> None:
         bot = Bot(chain_id=1)
-        pool_id = bot.register_v2_pool(
+        pool_id, _ = bot.register_v2_pool(
             address=V2_DAI_WETH_ADDR,
             token0=WETH,
             token1=DAI,
@@ -73,12 +73,16 @@ class TestV2RegistrationVerify:
                 factory=UNISWAP_V2_FACTORY,
             )
 
-    def test_ad_hoc_factory_skips_verification(self) -> None:
-        """A (chain, factory) not in the shipped JSON → verification skipped."""
+    def test_ad_hoc_factory_registers_no_measurement_stands_behind(self) -> None:
+        """A (chain, factory) not in the shipped JSON: nothing measures it.
+
+        The guard refuses to report a check it never performed, and the
+        deployment table ADMITS the declaration as an assumed identity on the
+        chains the documented mainnet default is truthful on."""
         bot = Bot(chain_id=1)
         # chain 1 mainnet but an unrecognized factory + a fabricated address.
         ad_hoc_factory = "0x" + "12" * 20
-        pool_id = bot.register_v2_pool(
+        pool_id, _ = bot.register_v2_pool(
             address="0x" + "cd" * 20,
             token0=WETH,
             token1=DAI,
@@ -98,7 +102,7 @@ class TestV3RegistrationVerify:
 
     def test_uniswap_v3_mainnet_correct_address_registers(self) -> None:
         bot = Bot(chain_id=1)
-        pool_id = bot.register_v3_pool(
+        pool_id, _ = bot.register_v3_pool(
             address=V3_UNI_USDC_WETH_500_ADDR,
             token0=USDC,
             token1=WETH,
@@ -114,7 +118,7 @@ class TestV3RegistrationVerify:
     def test_pancakeswap_v3_separate_deployer_correct_address_registers(self) -> None:
         """The load-bearing case: the separate-deployer address verifies."""
         bot = Bot(chain_id=1)
-        pool_id = bot.register_v3_pool(
+        pool_id, _ = bot.register_v3_pool(
             address=V3_PCS_USDC_WETH_500_SEPARATE_ADDR,
             token0=USDC,
             token1=WETH,
@@ -164,10 +168,10 @@ class TestV3RegistrationVerify:
                 tick=0,
             )
 
-    def test_ad_hoc_factory_skips_verification(self) -> None:
+    def test_ad_hoc_factory_registers_no_measurement_stands_behind(self) -> None:
         bot = Bot(chain_id=1)
         ad_hoc_factory = "0x" + "34" * 20
-        pool_id = bot.register_v3_pool(
+        pool_id, _ = bot.register_v3_pool(
             address="0x" + "56" * 20,
             token0=USDC,
             token1=WETH,
@@ -181,14 +185,93 @@ class TestV3RegistrationVerify:
         assert pool_id == 1
 
 
-class TestAdHocChainSkipsVerification:
-    """chain_id=0 (the bare fixture default) is not in the JSON → skipped."""
+class TestRegistrationAnswersTheIdentityStanding:
+    """A registration answers ``(pool_id, standing)``.
 
-    def test_chain_zero_does_not_verify(self) -> None:
+    The pool id alone could not say whether a shipped row's measured derivation
+    reproduced the declaration or the deployment table admitted it with no
+    measurement behind it; the standing is that fact, named.
+    """
+
+    def test_a_shipped_row_registration_answers_verified(self) -> None:
+        bot = Bot(chain_id=1)
+        pool_id, standing = bot.register_v2_pool(
+            address=V2_DAI_WETH_ADDR,
+            token0=WETH,
+            token1=DAI,
+            reserve0=1,
+            reserve1=2,
+            gamma_numer0=997,
+            fee_denom0=1000,
+            gamma_numer1=997,
+            fee_denom1=1000,
+            factory=UNISWAP_V2_FACTORY,
+        )
+        assert pool_id == 1
+        assert standing == "verified", "the shipped row's derivation reproduced it"
+
+    def test_a_shipped_row_v3_registration_answers_verified(self) -> None:
+        bot = Bot(chain_id=1)
+        _pool_id, standing = bot.register_v3_pool(
+            address=V3_UNI_USDC_WETH_500_ADDR,
+            token0=USDC,
+            token1=WETH,
+            fee=500,
+            tick_spacing=10,
+            factory=UNISWAP_V3_FACTORY,
+            sqrt_price_x96=1 << 96,
+            liquidity=0,
+            tick=0,
+        )
+        assert standing == "verified", "the V3 guard performed the check"
+
+    def test_an_ad_hoc_factory_registration_answers_assumed(self) -> None:
+        bot = Bot(chain_id=1)
+        _pool_id, standing = bot.register_v2_pool(
+            address="0x" + "cd" * 20,
+            token0=WETH,
+            token1=DAI,
+            reserve0=1,
+            reserve1=2,
+            gamma_numer0=997,
+            fee_denom0=1000,
+            gamma_numer1=997,
+            fee_denom1=1000,
+            factory="0x" + "12" * 20,
+        )
+        assert standing == "assumed", "no measurement stands behind an ad-hoc factory"
+
+    def test_the_reuse_arm_answers_the_same_standing(self) -> None:
+        bot = Bot(chain_id=1)
+        kwargs = {
+            "address": "0x" + "cd" * 20,
+            "token0": WETH,
+            "token1": DAI,
+            "reserve0": 1,
+            "reserve1": 2,
+            "gamma_numer0": 997,
+            "fee_denom0": 1000,
+            "gamma_numer1": 997,
+            "fee_denom1": 1000,
+            "factory": "0x" + "12" * 20,
+        }
+        first_id, first_standing = bot.register_v2_pool(**kwargs)
+        second_id, second_standing = bot.register_v2_pool(**kwargs)
+        assert second_id == first_id, "get-or-register answers the existing pool"
+        assert second_standing == first_standing, "reuse cannot mint a different standing"
+
+
+class TestAdHocChainAdmitsAnAssumedIdentity:
+    """chain_id=0 (the bare fixture default) ships no row.
+
+    No network stands behind a chain-0 identity, so the table admits a
+    declaration no measurement covers as ASSUMED — never as verified."""
+
+    def test_chain_zero_admits_an_assumed_identity(self) -> None:
         bot = Bot()  # chain_id=0 default
         # A fabricated address that would fail on any known chain, but chain 0
-        # isn't a shipped deployment → verification skipped → registers fine.
-        pool_id = bot.register_v2_pool(
+        # is not a shipped deployment, so the declaration rides the assumed door.
+        pool_id, _ = bot.register_v2_pool(
             address="0x" + "00" * 20,
             token0=WETH,
             token1=DAI,

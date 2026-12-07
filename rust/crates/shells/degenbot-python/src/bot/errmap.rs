@@ -74,14 +74,14 @@ pub(crate) fn map_refusal(kind: RefusalKind) -> PyErr {
         RefusalKind::IdentityMismatch { shape, .. } => match shape {
             IdentityMismatchShape::Create2 { detail, .. }
             | IdentityMismatchShape::MintedVsRegistered { detail, .. }
-            | IdentityMismatchShape::Unverifiable { detail, .. } => {
-                PyValueError::new_err(detail)
-            }
+            | IdentityMismatchShape::Unverifiable { detail, .. } => PyValueError::new_err(detail),
         },
         RefusalKind::MissingConstructionIo { .. } => {
             PyRuntimeError::new_err("no ConstructionIo attached (requires an alloy provider)")
         }
-        RefusalKind::UnsupportedFamily { subject, detail, .. } => match subject {
+        RefusalKind::UnsupportedFamily {
+            subject, detail, ..
+        } => match subject {
             UnsupportedSubject::Pool { address } => UnsupportedPoolFamilyError::new_err(format!(
                 "construction route refused pool at {address}: {detail}"
             )),
@@ -93,9 +93,7 @@ pub(crate) fn map_refusal(kind: RefusalKind) -> PyErr {
             )),
         },
         RefusalKind::BuildRefused { failure, .. } => map_build_failure(&failure),
-        RefusalKind::RegisterRefused { family, reason, .. } => {
-            map_register_refusal(family, reason)
-        }
+        RefusalKind::RegisterRefused { family, reason, .. } => map_register_refusal(family, reason),
         RefusalKind::UnreadableIdentity { address, .. } => PyRuntimeError::new_err(format!(
             "build_v3_pool: registry GET answered {address} with no readable V3 identity"
         )),

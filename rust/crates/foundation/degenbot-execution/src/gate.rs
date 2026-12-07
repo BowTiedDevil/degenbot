@@ -228,15 +228,35 @@ impl Default for FeePolicy {
     }
 }
 
+/// Wei in one gwei (10^9) — the unit Ethereum quotations of base fees and
+/// priority fees are stated in, and therefore the unit the built-in floor is
+/// chosen in.
+pub const WEI_PER_GWEI: u128 = 1_000_000_000;
+
+/// The built-in market-percentile priority-fee floor, in gwei.
+///
+/// This is the figure a reader chooses; `WEI_PER_GWEI` performs the unit
+/// conversion into the wei/gas the pricing arithmetic consumes. The value is a
+/// conservative floor rather than a market observation: the real
+/// TARGET_PROFIT_RATIO / age-decay computation is the strategy-side
+/// `compute_priority_fee` (ADR-019 D4), which this value type does not call.
+pub const MARKET_PERCENTILE_FLOOR_GWEI: u128 = 1;
+
+/// The built-in market-percentile priority-fee default (wei/gas), derived as
+/// `MARKET_PERCENTILE_FLOOR_GWEI * WEI_PER_GWEI`.
+pub const MARKET_PERCENTILE_PRIORITY_FEE_FLOOR_WEI: u128 =
+    MARKET_PERCENTILE_FLOOR_GWEI * WEI_PER_GWEI;
+
 impl FeePolicy {
-    /// The built-in market-percentile priority-fee default (wei/gas).
+    /// The built-in market-percentile priority-fee default (wei/gas) —
+    /// `MARKET_PERCENTILE_PRIORITY_FEE_FLOOR_WEI`.
     ///
     /// This is the *constant default* backing the market-percentile policy
     /// (a stand-in for the strategy-side `compute_priority_fee`, which owns
     /// the real TARGET_PROFIT_RATIO / age-decay math — ADR-019 D4).
     #[must_use]
     pub const fn builtin_priority_fee() -> u128 {
-        1_000_000_000 // 1 gwei — conservative market-percentile floor
+        MARKET_PERCENTILE_PRIORITY_FEE_FLOOR_WEI
     }
 
     /// Resolve the effective priority fee (wei/gas) this policy selects.
@@ -373,5 +393,47 @@ impl ExecutionResult {
         } else {
             U256::ZERO
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        FeePolicy, MARKET_PERCENTILE_FLOOR_GWEI, MARKET_PERCENTILE_PRIORITY_FEE_FLOOR_WEI,
+        WEI_PER_GWEI,
+    };
+
+    #[test]
+    fn priority_fee_percentile_is_a_named_constant_with_a_derivation() {
+        let one_gwei_in_wei = 10u128.pow(9);
+        assert_eq!(WEI_PER_GWEI, one_gwei_in_wei, "the gwei unit is 10^9 wei");
+        assert_eq!(
+            MARKET_PERCENTILE_PRIORITY_FEE_FLOOR_WEI, one_gwei_in_wei,
+            "the built-in floor is one gwei, stated in the wei/gas the pricing arithmetic uses"
+        );
+        assert_eq!(
+            MARKET_PERCENTILE_PRIORITY_FEE_FLOOR_WEI,
+            MARKET_PERCENTILE_FLOOR_GWEI * WEI_PER_GWEI,
+            "the wei figure is derived from the gwei figure by the unit conversion"
+        );
+        assert_eq!(
+            FeePolicy::builtin_priority_fee(),
+            MARKET_PERCENTILE_PRIORITY_FEE_FLOOR_WEI,
+            "the builtin accessor reports the named floor rather than a second literal"
+        );
+        assert_eq!(
+            FeePolicy::default().priority_fee(),
+            MARKET_PERCENTILE_PRIORITY_FEE_FLOOR_WEI,
+            "the default market-percentile policy prices against the named floor"
+        );
+        assert_eq!(
+            FeePolicy {
+                market_percentile: false,
+                override_priority_fee: 42,
+            }
+            .priority_fee(),
+            42,
+            "an absolute override replaces the floor rather than being ignored"
+        );
     }
 }

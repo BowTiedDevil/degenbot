@@ -16,7 +16,10 @@ from typing import TYPE_CHECKING
 import pytest
 
 import degenbot.aerodrome.v2_pool_quoter as quoter_mod
-from tests.helpers.aerodrome_pool_factory import make_aerodrome_v2_pool
+from tests.helpers.aerodrome_pool_factory import (
+    AERODROME_V2_BASE_CHAIN_ID,
+    make_aerodrome_v2_pool,
+)
 from tests.helpers.erc20_factory import make_erc20
 from tests.helpers.seam import Bot
 
@@ -52,7 +55,7 @@ POOL_SPECIES = {
 
 def _pool(*, stable: bool) -> AerodromeV2Pool:
     species = POOL_SPECIES[stable]
-    bot = Bot()
+    bot = Bot(AERODROME_V2_BASE_CHAIN_ID)
     tokens = [
         make_erc20(
             bot,
@@ -65,10 +68,8 @@ def _pool(*, stable: bool) -> AerodromeV2Pool:
     ]
     reserves_0, reserves_1 = species["reserves"]
     return make_aerodrome_v2_pool(
-        address="0x" + species["pool_fill"] * 20,
         token0=tokens[0],
         token1=tokens[1],
-        factory="0x" + "ff" * 20,
         fee=Fraction(*FEE),
         stable=stable,
         reserves_token0=reserves_0,

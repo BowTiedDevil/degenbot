@@ -13,9 +13,12 @@ The fixture + expected outputs are loaded from the SHARED file
 parity test (`parity_aerodrome_builder.rs`) ALSO loads — a one-sided fixture
 edit fails BOTH sides mechanically (the shared-fixture contract).
 
-The factory is a fixture (not in any shipped deployments), so the EIP-1167
-CREATE2 verify in `register_aerodrome_pool` skips (ad-hoc path) — this parity
-targets the registration/identity FFI seam, not CREATE2 verification.
+The fixture names the SHIPPED Base Aerodrome V2 row and the clone address it
+derives for (token0, token1, stable), so `register_aerodrome_pool`'s EIP-1167
+guard MEASURES the pair instead of admitting an unmeasured declaration. The
+parity therefore covers the registration/identity FFI seam AND the identity
+door: the Rust consumer registers the same tuple through `BotState` directly,
+the Python consumer through the guarded verb.
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from tests.conftest import BASE_CHAIN_ID
 from tests.helpers.seam import Bot
 
 # ---- the shared canonical fixture (loaded, not copied) ----
@@ -57,7 +61,7 @@ def test_python_consumer_aerodrome_builder_identity_state_matches_fixture() -> N
     + state (reserve0/reserve1/update_block). Divergence = a lossy FFI seam on
     the registration/identity path.
     """
-    py_bot = Bot()
+    py_bot = Bot(chain_id=BASE_CHAIN_ID)
     # ADR-006: pool tokens must be registered in the same Bot as the pool for
     # `get_token0/get_token1` to resolve (names/symbols/decimals are not part
     # of the parity assertion — only the addresses are).
@@ -67,7 +71,7 @@ def test_python_consumer_aerodrome_builder_identity_state_matches_fixture() -> N
     py_bot.register_token(
         address=_TOKEN1, name="Token1", symbol="TK1", decimals=_TOKEN1_DECIMALS, chain_id=1
     )
-    pool_id = py_bot.register_aerodrome_pool(
+    pool_id, _ = py_bot.register_aerodrome_pool(
         address=_POOL,
         token0=_TOKEN0,
         token1=_TOKEN1,

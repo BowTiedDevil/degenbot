@@ -18,7 +18,8 @@
 use alloy::primitives::Address;
 use degenbot_substrate::state_lock::LockSite;
 use degenbot_uniswap::deployments::{
-    admit_identity_standing, AddressMismatch, AddressRefusal, IdentityDerivation, Unverifiable,
+    identity_standing as table_identity_standing, AddressMismatch, AddressRefusal,
+    IdentityDerivation, Unverifiable,
 };
 
 pub use degenbot_uniswap::deployments::IdentityStanding;
@@ -55,18 +56,20 @@ pub enum IdentityDivergence {
     },
 }
 
-/// One deployment-table refusal turned into the parity verdict: the standing the
-/// table granted ([`IdentityStanding::Assumed`] where it carries an assumed
-/// derivation for this door's family, and nowhere else), or the refusal itself.
+/// One guard outcome turned into the parity verdict: the standing the table
+/// granted (VERIFIED for a reproduced derivation, ASSUMED where the table
+/// carries an assumed derivation for this door's family, and nowhere else), or
+/// the refusal itself.
 ///
-/// This module holds NO admission policy: the table answers the question with
-/// [`admit_identity_standing`] and this is the one translation to the parity
-/// vocabulary, so "admitted but only assumed" crosses as a named standing.
+/// This module holds NO admission policy and mints no standing: the table
+/// answers the question with [`table_identity_standing`] and this is the one
+/// translation to the parity vocabulary, so "admitted but only assumed" crosses
+/// as a named standing.
 fn standing_or_refusal(
-    refusal: AddressRefusal,
+    guard: Result<(), AddressRefusal>,
     derivation: IdentityDerivation,
 ) -> Result<IdentityStanding, IdentityDivergence> {
-    admit_identity_standing(refusal, derivation).map_err(IdentityDivergence::from_refusal)
+    table_identity_standing(guard, derivation).map_err(IdentityDivergence::from_refusal)
 }
 
 impl IdentityDivergence {
@@ -98,7 +101,7 @@ impl IdentityDivergence {
 /// the recomputed one. A `(chain_id, factory)` whose resolution answers an
 /// unverified init-hash provenance (no shipped row, or a row with no
 /// address-derived identity) has nothing to check the declared address against:
-/// the deployment table's `admit_identity_standing` decides whether the
+/// the deployment table's `identity_standing` decides whether the
 /// declaration is ADMITTED as an assumed identity (the documented mainnet
 /// default on the chains it is truthful on, and the offline placeholder) or
 /// refused. An EIP-1167 clone row is checked by its own guard
@@ -110,12 +113,12 @@ pub fn verify_v2_create2(
     token0: Address,
     token1: Address,
 ) -> Result<IdentityStanding, IdentityDivergence> {
-    match degenbot_uniswap::deployments::verify_v2_pool_address(
-        chain_id, factory, address, token0, token1,
-    ) {
-        Ok(()) => Ok(IdentityStanding::Verified),
-        Err(refusal) => standing_or_refusal(refusal, IdentityDerivation::V2InitHash),
-    }
+    standing_or_refusal(
+        degenbot_uniswap::deployments::verify_v2_pool_address(
+            chain_id, factory, address, token0, token1,
+        ),
+        IdentityDerivation::V2InitHash,
+    )
 }
 
 /// Recompute the V3 `CREATE2` address (the salt includes the fee) and refuse
@@ -135,22 +138,22 @@ pub fn verify_v3_create2(
     token1: Address,
     fee: u32,
 ) -> Result<IdentityStanding, IdentityDivergence> {
-    match degenbot_uniswap::deployments::verify_v3_pool_address(
-        chain_id, factory, address, token0, token1, fee,
-    ) {
-        Ok(()) => Ok(IdentityStanding::Verified),
-        Err(refusal) => standing_or_refusal(refusal, IdentityDerivation::V3InitHash),
-    }
+    standing_or_refusal(
+        degenbot_uniswap::deployments::verify_v3_pool_address(
+            chain_id, factory, address, token0, token1, fee,
+        ),
+        IdentityDerivation::V3InitHash,
+    )
 }
 
 /// Recompute the Aerodrome V2 EIP-1167 address (deployer + implementation +
 /// the `stable` flag's salt) and refuse a divergence.
 ///
-/// The clone families carry NO assumed derivation: the shipping row is what
-/// names the implementation to clone, so an unshipped `(chain, factory)` has
-/// nothing to derive the declared address from. Off the offline placeholder
-/// (where no network stands behind an identity at all) such a declaration is
-/// refused, never admitted as an assumed identity.
+/// The clone families carry NO assumed derivation on any chain: the shipping
+/// row is what names the implementation to clone, so an unshipped
+/// `(chain, factory)` has nothing to derive the declared address from, and the
+/// declaration is refused — never admitted as an assumed identity, the offline
+/// placeholder included.
 ///
 /// # Errors
 ///
@@ -165,12 +168,12 @@ pub fn verify_aerodrome_v2_create2(
     token1: Address,
     stable: bool,
 ) -> Result<IdentityStanding, IdentityDivergence> {
-    match degenbot_uniswap::deployments::verify_aerodrome_v2_pool_address(
-        chain_id, factory, address, token0, token1, stable,
-    ) {
-        Ok(()) => Ok(IdentityStanding::Verified),
-        Err(refusal) => standing_or_refusal(refusal, IdentityDerivation::AerodromeV2Clone),
-    }
+    standing_or_refusal(
+        degenbot_uniswap::deployments::verify_aerodrome_v2_pool_address(
+            chain_id, factory, address, token0, token1, stable,
+        ),
+        IdentityDerivation::AerodromeV2Clone,
+    )
 }
 
 /// Recompute the V3 EIP-1167 clone address (the `implementation_address` +
@@ -193,17 +196,17 @@ pub fn verify_aerodrome_v3_create2(
     token1: Address,
     tick_spacing: i32,
 ) -> Result<IdentityStanding, IdentityDivergence> {
-    match degenbot_uniswap::deployments::verify_aerodrome_v3_pool_address(
-        chain_id,
-        factory,
-        address,
-        token0,
-        token1,
-        tick_spacing,
-    ) {
-        Ok(()) => Ok(IdentityStanding::Verified),
-        Err(refusal) => standing_or_refusal(refusal, IdentityDerivation::AerodromeV3Clone),
-    }
+    standing_or_refusal(
+        degenbot_uniswap::deployments::verify_aerodrome_v3_pool_address(
+            chain_id,
+            factory,
+            address,
+            token0,
+            token1,
+            tick_spacing,
+        ),
+        IdentityDerivation::AerodromeV3Clone,
+    )
 }
 
 /// The V3 identity check that picks the derivation the row itself names: a
@@ -411,10 +414,11 @@ mod tests {
         );
         // On a chain the assumed default is admitted, the same declaration is
         // ASSUMED — registered, never verified.
-        assert_eq!(
-            verify_v2_create2(1, unshipped_factory, a(1), a(2), a(3)),
-            Ok(IdentityStanding::Assumed),
-            "the assumed-hash door admits the no-row case on the chains it is truthful on"
+        let assumed = verify_v2_create2(1, unshipped_factory, a(1), a(2), a(3))
+            .expect("the assumed-hash door admits the no-row case on the chains it is truthful on");
+        assert!(
+            assumed.is_assumed(),
+            "the no-row case is ASSUMED, never VERIFIED"
         );
     }
 
@@ -451,35 +455,34 @@ mod tests {
         );
     }
 
-    /// The offline placeholder is the ONE chain a clone identity is admitted on:
-    /// no network stands behind a chain-0 identity, so a synthetic declaration
-    /// has no deployment to disagree with. Every real chain refuses one.
+    /// The offline placeholder is NOT a carve-out for the clone families: a
+    /// clone identity derives from the implementation its shipping row names,
+    /// so a chain no row covers has nothing to derive one from — real network or
+    /// synthetic scope alike.
     #[test]
-    fn a_clone_identity_is_assumed_on_the_offline_placeholder_only() {
+    fn a_clone_identity_is_refused_on_the_offline_placeholder_too() {
         let unshipped_factory = a(0xf1);
-        assert_eq!(
-            verify_aerodrome_v2_create2(
-                degenbot_uniswap::deployments::PLACEHOLDER_CHAIN_ID,
-                unshipped_factory,
-                a(1),
-                a(2),
-                a(3),
-                false
+        let placeholder = degenbot_uniswap::deployments::PLACEHOLDER_CHAIN_ID;
+        assert!(
+            matches!(
+                verify_aerodrome_v2_create2(
+                    placeholder,
+                    unshipped_factory,
+                    a(1),
+                    a(2),
+                    a(3),
+                    false
+                ),
+                Err(IdentityDivergence::Unverifiable(_))
             ),
-            Ok(IdentityStanding::Assumed),
-            "the placeholder admits the synthetic declaration as ASSUMED"
+            "the placeholder admits no synthetic V2 clone identity"
         );
-        assert_eq!(
-            verify_aerodrome_v3_create2(
-                degenbot_uniswap::deployments::PLACEHOLDER_CHAIN_ID,
-                unshipped_factory,
-                a(1),
-                a(2),
-                a(3),
-                1
+        assert!(
+            matches!(
+                verify_aerodrome_v3_create2(placeholder, unshipped_factory, a(1), a(2), a(3), 1),
+                Err(IdentityDivergence::Unverifiable(_))
             ),
-            Ok(IdentityStanding::Assumed),
-            "the placeholder admits the synthetic V3 clone declaration as ASSUMED"
+            "the placeholder admits no synthetic V3 clone identity"
         );
     }
 
@@ -502,10 +505,9 @@ mod tests {
                 admitted.is_ok(),
                 "chain {chain_id}: the guard's door and the init-hash admission agree"
             );
-            if standing.is_ok() {
-                assert_eq!(
-                    standing,
-                    Ok(IdentityStanding::Assumed),
+            if let Ok(standing) = standing {
+                assert!(
+                    standing.is_assumed(),
                     "chain {chain_id}: an unchecked declaration is ASSUMED, never VERIFIED"
                 );
             }

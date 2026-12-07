@@ -25,6 +25,7 @@ from degenbot.aerodrome.functions import (
     generate_aerodrome_v3_pool_address,
 )
 from tests.helpers.seam import (
+    Bot,
     compute_aerodrome_v2_pool_address,
     compute_aerodrome_v3_pool_address,
 )
@@ -169,16 +170,14 @@ class TestRegisterTimeVerification:
 
     The Fork-A parity gap for Aerodrome: registering against the real
     Base factory verifies the declared address against the JSON-sourced deployer
-    + implementation. Non-JSON factories skip verification.
+    + implementation, and a factory no shipped row names is REFUSED.
     """
 
     def test_correct_address_accepts(self) -> None:
-        from tests.helpers.seam import Bot
-
         bot = Bot(chain_id=8453)  # Base — where the Aerodrome factory lives
         # The real on-chain BASE_AERO_WETH_V2 volatile pool — recomputed by the
         # Rust verify path from the JSON deployer + implementation.
-        pool_id = bot.register_aerodrome_pool(
+        pool_id, _ = bot.register_aerodrome_pool(
             address="0x7f670f78B17dEC44d5Ef68a48740b6f8849cc2e6",
             token0=BASE_WETH,
             token1=BASE_AERO,
@@ -196,10 +195,6 @@ class TestRegisterTimeVerification:
         assert pool_id >= 0
 
     def test_wrong_address_is_rejected(self) -> None:
-        import pytest
-
-        from tests.helpers.seam import Bot
-
         bot = Bot(chain_id=8453)
         with pytest.raises(ValueError, match="CREATE2"):
             bot.register_aerodrome_pool(
@@ -219,11 +214,10 @@ class TestRegisterTimeVerification:
             )
 
     def test_an_ad_hoc_factory_cannot_be_verified(self) -> None:
-        # No shipped row names an ad-hoc factory, so its identity rides the
-        # assumed-hash door: admitted on the offline placeholder scope, refused
-        # on a real network where no assumed hash is admitted.
-        from tests.helpers.seam import Bot
-
+        # No shipped row names an ad-hoc factory, so there is no implementation
+        # to derive a clone address from: the EIP-1167 door refuses on EVERY
+        # chain. The offline placeholder is not a carve-out — a clone identity
+        # there is as unmeasurable as on a real network.
         def register(bot: Bot) -> int:
             return bot.register_aerodrome_pool(
                 address="0x0000000000000000000000000000000000000001",
@@ -239,8 +233,8 @@ class TestRegisterTimeVerification:
                 reserve0=1,
                 reserve1=1,
                 update_block=0,
-            )
+            )[0]
 
-        assert register(Bot(chain_id=0)) >= 0
-        with pytest.raises(ValueError, match="cannot be verified"):
-            register(Bot(chain_id=8453))
+        for chain_id in (0, 1, 8453):
+            with pytest.raises(ValueError, match="cannot be verified"):
+                register(Bot(chain_id=chain_id))

@@ -128,7 +128,7 @@ def make_v3_pool(
     rust_rows = _tick_data_to_rust_rows(tick_data)
     state_block_int = state_block if state_block is not None else 0
     coverage = "sparse" if (tick_data is None or len(tick_data) == 0) else "tracked"
-    pool_id = bot.register_v3_pool(
+    pool_id, _ = bot.register_v3_pool(
         address=address_checksum,
         token0=token0.address,
         token1=token1.address,

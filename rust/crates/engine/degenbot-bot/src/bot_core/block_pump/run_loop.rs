@@ -1112,7 +1112,9 @@ impl BlockPump {
                                 accepted = true;
                             }
                             other => {
-                                unreachable!("on_header only emits Backfill|SetLastSolved|Notify, got {other:?}")
+                                unreachable!(
+                                    "on_header only emits Backfill|SetLastSolved|Notify, got {other:?}"
+                                )
                             }
                         }
                     }
@@ -1336,7 +1338,9 @@ impl BlockPump {
                                 Epoch::with_generation(log_block, fsm.rewind_seq()),
                                 prev_stage,
                             );
-                            op_warn!(domain = pump, reorg_block,
+                            op_warn!(
+                                domain = pump,
+                                reorg_block,
                                 "BlockPump: chain reorg detected (removed log) — entering unwind path"
                             );
                             // Open the episode span — its OWN
@@ -1642,7 +1646,9 @@ impl BlockPump {
                     // channels) so the Python consumer's block stream ENDS and
                     // the settlement bot aborts loudly instead of idling
                     // forever (the "deadlock" operators observed).
-                    op_error!(domain = pump, "BlockPump: WS subscription streams ended - pump is STOPPED. The bot will no longer process blocks (no reconnect). Check the WS endpoint / restart."
+                    op_error!(
+                        domain = pump,
+                        "BlockPump: WS subscription streams ended - pump is STOPPED. The bot will no longer process blocks (no reconnect). Check the WS endpoint / restart."
                     );
                     // The exit guard publishes the session's pump-exit fact as
                     // this loop unwinds; calling it here too would only warn.

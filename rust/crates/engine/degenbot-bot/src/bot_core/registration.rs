@@ -22,6 +22,7 @@ use degenbot_pools::TickWordSource;
 use degenbot_substrate::state_lock::LockSite;
 use degenbot_substrate::tick_assembly::TickMapAssemblyError;
 use degenbot_substrate::{PoolLookup, PoolRegistration};
+use degenbot_uniswap::deployments::IdentityStanding;
 
 use super::bot::Bot;
 use super::registration_ledger::{RefusalKind, RegisterRefusal, RegistrationPhase};
@@ -88,6 +89,40 @@ pub fn tick_rows(ticks: &hashbrown::HashMap<i32, TickInfo>) -> Vec<TickRow> {
         .collect()
 }
 
+/// What one registration established.
+///
+/// The pool id alone is what a consumer used to receive, so the standing the
+/// address guard minted was dropped at the verb: a caller could not tell an
+/// ASSUMED identity from a VERIFIED one. The answer carries both.
+///
+/// [`Self::standing`] is `None` only for a family whose declared identity is
+/// not address-derived (V4's pool-manager key, Curve/Balancer metadata). No
+/// guard runs for those, so reporting one would be a claim nobody made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegisteredPool {
+    pool_id: u64,
+    standing: Option<IdentityStanding>,
+}
+
+impl RegisteredPool {
+    fn new(pool_id: u64, standing: Option<IdentityStanding>) -> Self {
+        Self { pool_id, standing }
+    }
+
+    /// The auto-assigned pool id.
+    #[must_use]
+    pub fn pool_id(self) -> u64 {
+        self.pool_id
+    }
+
+    /// The identity standing the family's address guard minted, or `None` when
+    /// the family's identity is not address-derived.
+    #[must_use]
+    pub fn standing(self) -> Option<IdentityStanding> {
+        self.standing
+    }
+}
+
 impl Bot {
     // === Registration cluster (moved from the PyO3 shell): ===
     // === the shell keeps only arg parsing + PyErr mapping; the CREATE2    ===
@@ -105,9 +140,14 @@ impl Bot {
     /// refusal crosses as the one [`RegistrationVerdict`] vocabulary and
     /// folds onto [`RefusalKind`] at this seam.
     ///
+    /// The answer is a [`RegisteredPool`]: the pool id AND the standing the
+    /// family's address guard minted, so an ASSUMED identity reaches the
+    /// consumer as itself instead of being dropped at the verb. A family with
+    /// no address derivation answers no standing.
+    ///
     /// # Errors
     /// The family's typed [`RefusalKind`] refusal.
-    pub fn register(&self, registration: PoolRegistration) -> Result<u64, RefusalKind> {
+    pub fn register(&self, registration: PoolRegistration) -> Result<RegisteredPool, RefusalKind> {
         match registration {
             PoolRegistration::V2(params) => self.register_v2_request(*params),
             PoolRegistration::V3(params) => self.register_v3_request(*params),
@@ -128,12 +168,16 @@ impl Bot {
     /// when `(chain, factory)` is not in the shipped deployments JSON,
     /// preserving the manual/ad-hoc path — the derived deployer + init-hash
     /// completion, and the door insert under ONE core write guard.
-    fn register_v2_request(&self, mut params: RegisterV2PoolParams) -> Result<u64, RefusalKind> {
+    fn register_v2_request(
+        &self,
+        mut params: RegisterV2PoolParams,
+    ) -> Result<RegisteredPool, RefusalKind> {
         // get-or-register, family-guarded: the same address + same family +
         // same identity answers the EXISTING pool id (the `route.rs`
         // `registered_address_pool` discipline lifted to the register entry);
         // a different family or a disagreeing identity is wire drift and stays
         // the loud typed `AlreadyRegistered` refusal.
+        let mut reuse = None;
         {
             let core = self.state_arc();
             let registry = core.read_at(LockSite::Orchestrator);
@@ -146,17 +190,21 @@ impl Bot {
                                 && ident.token1 == params.token1
                                 && ident.factory == params.factory
                         });
-                if hit {
-                    return Ok(pool_id);
+                if !hit {
+                    return Err(RefusalKind::from_register_v2_error(
+                        &RegisterV2PoolError::AlreadyRegistered {
+                            address: params.address,
+                        },
+                    ));
                 }
-                return Err(RefusalKind::from_register_v2_error(
-                    &RegisterV2PoolError::AlreadyRegistered {
-                        address: params.address,
-                    },
-                ));
+                reuse = Some(pool_id);
             }
         }
-        parity::verify_v2_create2(
+        // The standing is a pure function of the declaration, so the reuse arm
+        // answers the SAME standing the first registration established: asking
+        // the guard again cannot mint a different one, and answers the truth
+        // about a declaration the registry already holds.
+        let standing = parity::verify_v2_create2(
             self.chain_id(),
             params.factory,
             params.address,
@@ -166,6 +214,9 @@ impl Bot {
         .map_err(|divergence| {
             RefusalKind::from_identity_divergence(Some(RegisteredPoolFamily::V2), &divergence)
         })?;
+        if let Some(pool_id) = reuse {
+            return Ok(RegisteredPool::new(pool_id, Some(standing)));
+        }
         // Derived identity completes at the request interior: the deployer +
         // init hash are a pure function of (chain_id, factory), so a caller
         // never has to carry them (the request's carried values, if any, are
@@ -192,6 +243,7 @@ impl Bot {
                 .write_at(LockSite::Orchestrator)
                 .register_pool(PoolRegistration::V2(Box::new(params))),
         )
+        .map(|pool_id| RegisteredPool::new(pool_id, Some(standing)))
     }
 
     /// Resolve a V3 pool's concrete storage-slot layout for `factory`.
@@ -221,8 +273,12 @@ impl Bot {
     /// request's `slot_layout` is the caller-resolved concrete layout (the
     /// params type carries it as mandatory; [`Self::v3_slot_layout_for`] owns
     /// the deployment-table deferral).
-    fn register_v3_request(&self, mut params: RegisterV3PoolParams) -> Result<u64, RefusalKind> {
+    fn register_v3_request(
+        &self,
+        mut params: RegisterV3PoolParams,
+    ) -> Result<RegisteredPool, RefusalKind> {
         // get-or-register, family-guarded (see `register_v2_request`).
+        let mut reuse = None;
         {
             let core = self.state_arc();
             let registry = core.read_at(LockSite::Orchestrator);
@@ -237,17 +293,19 @@ impl Bot {
                                 && ident.fee == params.fee
                                 && ident.tick_spacing == params.tick_spacing
                         });
-                if hit {
-                    return Ok(pool_id);
+                if !hit {
+                    return Err(RefusalKind::from_register_v3_error(
+                        &RegisterV3PoolError::AlreadyRegistered {
+                            address: params.address,
+                        },
+                    ));
                 }
-                return Err(RefusalKind::from_register_v3_error(
-                    &RegisterV3PoolError::AlreadyRegistered {
-                        address: params.address,
-                    },
-                ));
+                reuse = Some(pool_id);
             }
         }
-        parity::verify_v3_or_clone_create2(
+        // The reuse arm answers the standing the guard mints for this
+        // declaration (see `register_v2_request`).
+        let standing = parity::verify_v3_or_clone_create2(
             self.chain_id(),
             params.factory,
             params.address,
@@ -259,6 +317,9 @@ impl Bot {
         .map_err(|divergence| {
             RefusalKind::from_identity_divergence(Some(RegisteredPoolFamily::V3), &divergence)
         })?;
+        if let Some(pool_id) = reuse {
+            return Ok(RegisteredPool::new(pool_id, Some(standing)));
+        }
         // Derived identity completes at the request interior (see
         // `register_v2_request`).
         params.deployer =
@@ -280,6 +341,7 @@ impl Bot {
                 .write_at(LockSite::Orchestrator)
                 .register_pool(PoolRegistration::V3(Box::new(params))),
         )
+        .map(|pool_id| RegisteredPool::new(pool_id, Some(standing)))
     }
 
     /// The V4 request interior (see [`Self::register`]): the get-or-register
@@ -287,7 +349,10 @@ impl Bot {
     /// core-side: the substrate door's V4 arm refuses every duplicate
     /// `(pool_manager, pool_id)` without the currency-match nuance, so the
     /// reuse rule cannot live behind it.
-    fn register_v4_request(&self, params: RegisterV4PoolParams) -> Result<u64, RefusalKind> {
+    fn register_v4_request(
+        &self,
+        params: RegisterV4PoolParams,
+    ) -> Result<RegisteredPool, RefusalKind> {
         // get-or-register on the `(pool_manager, pool_id)` pair: a matching
         // pool key answers the EXISTING pool id; a disagreeing key (same pair,
         // different currencies) is the loud `AlreadyRegistered`.
@@ -298,7 +363,7 @@ impl Bot {
                 let hit = existing.pool_key.currency0 == params.pool_key.currency0
                     && existing.pool_key.currency1 == params.pool_key.currency1;
                 if hit {
-                    return Ok(existing.pool_id);
+                    return Ok(RegisteredPool::new(existing.pool_id, None));
                 }
                 let refused = RegisterV4PoolError::AlreadyRegistered {
                     pool_manager: params.pool_manager,
@@ -320,11 +385,15 @@ impl Bot {
                 .write_at(LockSite::Orchestrator)
                 .register_pool(PoolRegistration::V4(Box::new(params))),
         )
+        .map(|pool_id| RegisteredPool::new(pool_id, None))
     }
 
     /// The Curve request interior (see [`Self::register`]): the
     /// get-or-register guard and the door insert.
-    fn register_curve_request(&self, params: RegisterCurvePoolParams) -> Result<u64, RefusalKind> {
+    fn register_curve_request(
+        &self,
+        params: RegisterCurvePoolParams,
+    ) -> Result<RegisteredPool, RefusalKind> {
         // get-or-register: a same-address entry with the same coin list reuses
         // the existing pool; a disagreeing entry is refused by the door's
         // typed duplicate-address arm (ADR-078 D1 — the state insert's
@@ -339,7 +408,7 @@ impl Bot {
                     .pool_slice::<degenbot_pools::CurvePoolIdentity>(pool_id)
                     .is_some_and(|ident| ident.tokens.as_ref() == params.tokens.as_slice())
                 {
-                    return Ok(pool_id);
+                    return Ok(RegisteredPool::new(pool_id, None));
                 }
             }
         }
@@ -348,6 +417,7 @@ impl Bot {
                 .write_at(LockSite::Orchestrator)
                 .register_pool(PoolRegistration::Curve(Box::new(params))),
         )
+        .map(|pool_id| RegisteredPool::new(pool_id, None))
     }
 
     /// The Balancer-weighted request interior (see [`Self::register`]): the
@@ -355,7 +425,7 @@ impl Bot {
     fn register_balancer_weighted_request(
         &self,
         params: RegisterBalancerWeightedPoolParams,
-    ) -> Result<u64, RefusalKind> {
+    ) -> Result<RegisteredPool, RefusalKind> {
         // get-or-register: a same-address entry with the same vault + pool id
         // + coin list reuses the existing pool (see `register_curve_request`
         // for the conflict discipline).
@@ -373,7 +443,7 @@ impl Bot {
                             && ident.tokens.as_ref() == params.tokens.as_slice()
                     })
                 {
-                    return Ok(pool_id);
+                    return Ok(RegisteredPool::new(pool_id, None));
                 }
             }
         }
@@ -382,6 +452,7 @@ impl Bot {
                 .write_at(LockSite::Orchestrator)
                 .register_pool(PoolRegistration::BalancerWeighted(Box::new(params))),
         )
+        .map(|pool_id| RegisteredPool::new(pool_id, None))
     }
 
     /// The Balancer-stable request interior (see [`Self::register`]): the
@@ -389,7 +460,7 @@ impl Bot {
     fn register_balancer_stable_request(
         &self,
         params: RegisterBalancerStablePoolParams,
-    ) -> Result<u64, RefusalKind> {
+    ) -> Result<RegisteredPool, RefusalKind> {
         // get-or-register: see `register_balancer_weighted_request`.
         {
             let core = self.state_arc();
@@ -405,7 +476,7 @@ impl Bot {
                             && ident.tokens.as_ref() == params.tokens.as_slice()
                     })
                 {
-                    return Ok(pool_id);
+                    return Ok(RegisteredPool::new(pool_id, None));
                 }
             }
         }
@@ -414,20 +485,26 @@ impl Bot {
                 .write_at(LockSite::Orchestrator)
                 .register_pool(PoolRegistration::BalancerStable(Box::new(params))),
         )
+        .map(|pool_id| RegisteredPool::new(pool_id, None))
     }
 
     /// The Aerodrome request interior (see [`Self::register`]): the
     /// get-or-register family guard, the JSON-sourced EIP-1167
     /// deployer/implementation verification (Fork A follow-on), and the door
     /// insert under ONE core write guard. The clone families have no assumed
-    /// derivation — no shipped row names an implementation to clone — so the
-    /// EIP-1167 guard is their only identity door: a `(chain, factory)` no
-    /// shipped row names is refused, never admitted as an assumed identity.
+    /// derivation on any chain — the shipping row is what names the
+    /// implementation to clone, so an unshipped `(chain, factory)` has nothing
+    /// to derive a clone address from — and the EIP-1167 guard is their only
+    /// identity door: a pair no shipped row names is refused everywhere, the
+    /// offline placeholder included. A test fixture derives the address from
+    /// the shipped row it names (or sets the factory to that row) instead of
+    /// asking this door to admit an unmeasured declaration.
     fn register_aerodrome_request(
         &self,
         params: RegisterAerodromeV2PoolParams,
-    ) -> Result<u64, RefusalKind> {
+    ) -> Result<RegisteredPool, RefusalKind> {
         // get-or-register, family-guarded (see `register_v2_request`).
+        let mut reuse = None;
         {
             let core = self.state_arc();
             let registry = core.read_at(LockSite::Orchestrator);
@@ -440,17 +517,19 @@ impl Bot {
                                 && ident.token1 == params.token1
                                 && ident.factory == params.factory
                         });
-                if hit {
-                    return Ok(pool_id);
+                if !hit {
+                    return Err(RefusalKind::from_register_aerodrome_error(
+                        &RegisterAerodromePoolError::AlreadyRegistered {
+                            address: params.address,
+                        },
+                    ));
                 }
-                return Err(RefusalKind::from_register_aerodrome_error(
-                    &RegisterAerodromePoolError::AlreadyRegistered {
-                        address: params.address,
-                    },
-                ));
+                reuse = Some(pool_id);
             }
         }
-        parity::verify_aerodrome_v2_create2(
+        // The reuse arm answers the standing the guard mints for this
+        // declaration (see `register_v2_request`).
+        let standing = parity::verify_aerodrome_v2_create2(
             self.chain_id(),
             params.factory,
             params.address,
@@ -464,11 +543,15 @@ impl Bot {
                 &divergence,
             )
         })?;
+        if let Some(pool_id) = reuse {
+            return Ok(RegisteredPool::new(pool_id, Some(standing)));
+        }
         RefusalKind::from_registration_verdict(
             self.state_arc()
                 .write_at(LockSite::Orchestrator)
                 .register_pool(PoolRegistration::AerodromeV2(Box::new(params))),
         )
+        .map(|pool_id| RegisteredPool::new(pool_id, Some(standing)))
     }
 
     /// Register a token (the pure-Rust insertion the shell released the GIL
@@ -725,7 +808,11 @@ mod tests {
     /// Register a fixture V2 pool over `address` with `factory` (defaulting
     /// to a factory that is NOT in the shipped deployments JSON — the CREATE2
     /// verify is skipped, the manual/ad-hoc path).
-    fn register_v2(bot: &Bot, address: Address, factory: Address) -> Result<u64, RefusalKind> {
+    fn register_v2(
+        bot: &Bot,
+        address: Address,
+        factory: Address,
+    ) -> Result<RegisteredPool, RefusalKind> {
         bot.register(v2_request(address, Address::from([0x01u8; 20]), factory))
     }
 
@@ -763,7 +850,9 @@ mod tests {
     fn register_v2_pool_through_the_facade_registers_and_journals() {
         let bot = Bot::new(1);
         let (address, factory) = shipped_v2();
-        let pool_id = register_v2(&bot, address, factory).expect("the shipped row verifies");
+        let pool_id = register_v2(&bot, address, factory)
+            .expect("the shipped row verifies")
+            .pool_id();
         assert!(bot.has_pool(pool_id));
         assert_eq!(bot.pool_count(), 1);
         // The V2 genesis delta is journaled (the family contract).
@@ -858,10 +947,12 @@ mod tests {
         let params = curve_params(Address::from([0x71u8; 20]));
         let first = bot
             .register(PoolRegistration::Curve(Box::new(params.clone())))
-            .expect("curve registers");
+            .expect("curve registers")
+            .pool_id();
         let second = bot
             .register(PoolRegistration::Curve(Box::new(params)))
-            .expect("curve reuses");
+            .expect("curve reuses")
+            .pool_id();
         assert_eq!(first, second, "the existing Curve handle answers");
         assert_eq!(bot.pool_count(), 1, "no second Curve pool was created");
     }
@@ -928,7 +1019,8 @@ mod tests {
         let (address, _) = shipped_v3();
         let pool_id = bot
             .register(v3_request(address, tick_data))
-            .expect("the shipped row verifies");
+            .expect("the shipped row verifies")
+            .pool_id();
         assert!(bot.has_pool(pool_id));
     }
 
@@ -939,11 +1031,14 @@ mod tests {
     fn registered_v2_v3_payloads_shape_the_registered_identity() {
         let bot = Bot::new(1);
         let (v2_addr, v2_factory) = shipped_v2();
-        let v2_id = register_v2(&bot, v2_addr, v2_factory).expect("test setup: V2 registration");
+        let v2_id = register_v2(&bot, v2_addr, v2_factory)
+            .expect("test setup: V2 registration")
+            .pool_id();
         let (v3_addr, _) = shipped_v3();
         let v3_id = bot
             .register(v3_request(v3_addr, hashbrown::HashMap::new()))
-            .expect("test setup: V3 registration");
+            .expect("test setup: V3 registration")
+            .pool_id();
 
         let (pid, t0, t1, addr, variant) = bot
             .registered_v2_payload(&v2_addr)
@@ -1002,7 +1097,8 @@ mod tests {
                     update_block: 10,
                 },
             )))
-            .expect("the shipped Aerodrome row verifies");
+            .expect("the shipped Aerodrome row verifies")
+            .pool_id();
         let (family_pool_id, tokens) = bot
             .registered_family_identity(&addr, RegisteredPoolFamily::AerodromeV2)
             .expect("the wanted family answers its identity");
@@ -1094,7 +1190,9 @@ mod tests {
         bot.register_state_view(pm, sv);
 
         let (v2_addr, v2_factory) = shipped_v2();
-        let pool_id = register_v2(&bot, v2_addr, v2_factory).expect("test setup: V2 registration");
+        let pool_id = register_v2(&bot, v2_addr, v2_factory)
+            .expect("test setup: V2 registration")
+            .pool_id();
         assert!(
             bot.unregister_pool(PoolLookup::from_address(v2_addr)),
             "a registered pool unregisters"
@@ -1152,7 +1250,8 @@ mod tests {
                 metapool_underlying_style: MetapoolUnderlyingStyle::Standard,
                 data_provider: None,
             })))
-            .expect("curve registers");
+            .expect("curve registers")
+            .pool_id();
         assert!(bot.has_pool(curve_id));
 
         let weighted_id = bot
@@ -1179,7 +1278,8 @@ mod tests {
                     update_block: 5,
                 },
             )))
-            .expect("weighted registers");
+            .expect("weighted registers")
+            .pool_id();
         assert!(bot.has_pool(weighted_id));
 
         let stable_id = bot
@@ -1205,7 +1305,8 @@ mod tests {
                     rate_provider: None,
                 },
             )))
-            .expect("stable registers");
+            .expect("stable registers")
+            .pool_id();
         assert!(bot.has_pool(stable_id));
     }
 
@@ -1400,7 +1501,8 @@ mod tests {
         for chain_id in [1, degenbot_uniswap::deployments::PLACEHOLDER_CHAIN_ID] {
             let bot = Bot::new(chain_id);
             let pool_id = register_v2(&bot, Address::from([0x11u8; 20]), adhoc_factory())
-                .expect("the ad-hoc path registers on an admitted chain");
+                .expect("the ad-hoc path registers on an admitted chain")
+                .pool_id();
             let core = bot.state_arc();
             let state = core.read_at(LockSite::Core);
             let identity = state
@@ -1430,7 +1532,8 @@ mod tests {
             params.factory = adhoc_factory();
             let pool_id = bot
                 .register(PoolRegistration::V3(params))
-                .expect("the ad-hoc path registers on an admitted chain");
+                .expect("the ad-hoc path registers on an admitted chain")
+                .pool_id();
             let core = bot.state_arc();
             let state = core.read_at(LockSite::Core);
             let identity = state
@@ -1453,19 +1556,17 @@ mod tests {
         let bot = Bot::new(1);
         let factory = adhoc_factory();
         let address = Address::from([0x11u8; 20]);
-        let pool_id = register_v2(&bot, address, factory)
+        let registered = register_v2(&bot, address, factory)
             .expect("the documented ad-hoc door registers on an admitted chain");
-        assert_eq!(
-            crate::bot_core::pool_builder::parity::verify_v2_create2(
-                1,
-                factory,
-                address,
-                Address::from([0x01u8; 20]),
-                Address::from([0x02u8; 20])
-            ),
-            Ok(degenbot_uniswap::deployments::IdentityStanding::Assumed),
-            "the ad-hoc identity is ASSUMED"
-        );
+        let standing = crate::bot_core::pool_builder::parity::verify_v2_create2(
+            1,
+            factory,
+            address,
+            Address::from([0x01u8; 20]),
+            Address::from([0x02u8; 20]),
+        )
+        .expect("the ad-hoc declaration is admitted");
+        assert!(standing.is_assumed(), "the ad-hoc identity is ASSUMED");
         assert!(
             !degenbot_uniswap::deployments::resolve_v2_init_hash(1, factory).is_verified(),
             "nothing claims the assumed identity was verified"
@@ -1473,7 +1574,7 @@ mod tests {
         let core = bot.state_arc();
         let state = core.read_at(LockSite::Core);
         let identity = state
-            .pool_slice::<degenbot_pools::V2PoolIdentity>(pool_id)
+            .pool_slice::<degenbot_pools::V2PoolIdentity>(registered.pool_id())
             .expect("the V2 identity is registered");
         assert_eq!(
             identity.init_hash,
@@ -1482,24 +1583,63 @@ mod tests {
         );
     }
 
-    /// The offline placeholder is the one scope a synthetic clone identity is
-    /// admitted on — the fixture door the whole test suite registers through.
-    /// Nothing there claims verification: no shipped row names the pair.
+    /// The standing the register path minted reaches the caller: an ad-hoc V2
+    /// registration on an admitted chain answers ASSUMED alongside the pool id,
+    /// and a shipped row's registration answers VERIFIED. Dropping it at the
+    /// verb is what left a Python operator unable to tell the two apart.
     #[test]
-    fn register_aerodrome_adhoc_registers_on_the_offline_placeholder() {
+    fn register_answers_the_identity_standing_it_minted() {
+        let bot = Bot::new(1);
+        let assumed = register_v2(&bot, Address::from([0x11u8; 20]), adhoc_factory())
+            .expect("the ad-hoc door registers on an admitted chain");
+        assert!(
+            assumed.standing().is_some_and(IdentityStanding::is_assumed),
+            "an unshipped factory's identity is ASSUMED: {assumed:?}"
+        );
+
+        let (address, factory) = shipped_v2();
+        let verified = register_v2(&bot, address, factory).expect("the shipped row verifies");
+        assert!(
+            verified
+                .standing()
+                .is_some_and(IdentityStanding::is_verified),
+            "a shipped row's measured derivation is VERIFIED: {verified:?}"
+        );
+    }
+
+    /// The offline placeholder is the one scope a synthetic clone identity is
+    /// admitted on either: the shipping row is what names the implementation to
+    /// clone, so an unshipped pair has nothing to derive a clone address from
+    /// and no assumed value can stand in for that measurement. The offline
+    /// placeholder is not a carve-out — a clone identity there is as
+    /// unmeasurable as on mainnet.
+    #[test]
+    #[expect(clippy::panic)] // the refusal shape is the assertion; a wrong arm must stop the test loudly
+    fn register_aerodrome_adhoc_refuses_on_the_offline_placeholder() {
         let bot = Bot::new(degenbot_uniswap::deployments::PLACEHOLDER_CHAIN_ID);
         let factory = adhoc_factory();
-        bot.register(aerodrome_request(Address::from([0xd1u8; 20]), factory))
-            .expect("the offline placeholder admits a synthetic clone identity");
-        assert_eq!(bot.pool_count(), 1, "the synthetic pool registered");
-        assert!(
-            degenbot_uniswap::deployments::lookup(
-                degenbot_uniswap::deployments::PLACEHOLDER_CHAIN_ID,
-                factory
-            )
-            .is_none(),
-            "no shipped row stands behind the admitted identity"
-        );
+        let err = bot
+            .register(aerodrome_request(Address::from([0xd1u8; 20]), factory))
+            .expect_err("the placeholder admits no synthetic clone identity");
+        match err {
+            RefusalKind::IdentityMismatch {
+                shape:
+                    crate::bot_core::IdentityMismatchShape::Unverifiable {
+                        chain_id,
+                        factory: refused,
+                        ..
+                    },
+                ..
+            } => {
+                assert_eq!(
+                    chain_id,
+                    degenbot_uniswap::deployments::PLACEHOLDER_CHAIN_ID
+                );
+                assert_eq!(refused, factory);
+            }
+            other => panic!("expected the unverifiable-identity refusal, got {other:?}"),
+        }
+        assert_eq!(bot.pool_count(), 0, "nothing registered on the refusal");
     }
 
     /// The Aerodrome registration fixture: the volatile variant at an arbitrary

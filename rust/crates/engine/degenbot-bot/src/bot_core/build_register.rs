@@ -367,7 +367,8 @@ mod tests {
                 init_hash: alloy::primitives::B256::ZERO,
                 stable_swap: false,
             })))
-            .expect("test setup: V2 registration");
+            .expect("test setup: V2 registration")
+            .pool_id();
         (pool_id, address)
     }
 
@@ -495,7 +496,8 @@ mod tests {
                 factory: fixture_identity::V3_FACTORY,
                 ..v3_fixture_params()
             })))
-            .expect("test setup: sparse V3 registration");
+            .expect("test setup: sparse V3 registration")
+            .pool_id();
         assert!(matches!(
             bot.calculate_tokens_out(pool_id, true, U256::from(1000u64)),
             Err(SwapOpError::FetchExhausted { .. })
@@ -546,7 +548,8 @@ mod tests {
         };
         let pool_id = bot
             .register(PoolRegistration::Curve(Box::new(params)))
-            .expect("curve registers");
+            .expect("curve registers")
+            .pool_id();
 
         let dy = bot
             .curve_get_dy(
@@ -624,7 +627,8 @@ mod tests {
                 factory: fixture_identity::V3_FACTORY,
                 ..v3_fixture_params()
             })))
-            .expect("test setup: V3 registration");
+            .expect("test setup: V3 registration")
+            .pool_id();
         assert_eq!(bot.v3_journal_len(pool_id), 0);
         bot.update_pool(addr, U256::from(2u128) << 96, 2_000_000, -1, 101);
         assert_eq!(

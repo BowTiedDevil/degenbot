@@ -4312,7 +4312,8 @@ async fn construction_door_v4_answers_a_registered_dynamic_fee_hooked_pool() {
             pool_key: v4_door_key(V4_DYNAMIC_FEE_FLAG, hook),
             ..RegisterV4PoolParams::default()
         })))
-        .expect("a dynamic-fee hooked V4 pool registers (F1 / ADR-037)");
+        .expect("a dynamic-fee hooked V4 pool registers (F1 / ADR-037)")
+        .pool_id();
 
     let verdict = bot
         .construct_pool(

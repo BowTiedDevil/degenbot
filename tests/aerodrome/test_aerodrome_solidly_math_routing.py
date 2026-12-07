@@ -30,14 +30,17 @@ from fractions import Fraction
 import pytest
 
 import degenbot.aerodrome.v2_pool_quoter as quoter_mod
-from tests.helpers.aerodrome_pool_factory import make_aerodrome_v2_pool
+from tests.helpers.aerodrome_pool_factory import (
+    AERODROME_V2_BASE_CHAIN_ID,
+    make_aerodrome_v2_pool,
+)
 from tests.helpers.erc20_factory import make_erc20
 from tests.helpers.seam import Bot
 
 
 @pytest.fixture
 def stable_pool():
-    bot = Bot()
+    bot = Bot(AERODROME_V2_BASE_CHAIN_ID)
     t0 = make_erc20(
         bot,
         address="0x" + "a1" * 20,
@@ -53,10 +56,8 @@ def stable_pool():
         decimals=18,
     )
     return make_aerodrome_v2_pool(
-        address="0x" + "c3" * 20,
         token0=t0,
         token1=t1,
-        factory="0x" + "ff" * 20,
         fee=Fraction(3, 1000),  # 0.3% Solidly fee → retained fraction 997/1000
         stable=True,
         reserves_token0=1_000_000_000_000,  # 1M USDC
@@ -67,7 +68,7 @@ def stable_pool():
 
 @pytest.fixture
 def volatile_pool():
-    bot = Bot()
+    bot = Bot(AERODROME_V2_BASE_CHAIN_ID)
     t0 = make_erc20(
         bot,
         address="0x" + "d4" * 20,
@@ -83,10 +84,8 @@ def volatile_pool():
         decimals=6,
     )
     return make_aerodrome_v2_pool(
-        address="0x" + "f6" * 20,
         token0=t0,
         token1=t1,
-        factory="0x" + "ff" * 20,
         fee=Fraction(3, 1000),
         stable=False,
         reserves_token0=1_000_000_000_000_000_000,  # 1.0 WETH

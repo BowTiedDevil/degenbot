@@ -19,7 +19,7 @@ class TestPyBotV2Pool:
 
     def test_register_v2_pool(self):
         core = Bot()
-        pool_id = core.register_v2_pool(
+        pool_id, _ = core.register_v2_pool(
             address=self.POOL_ADDR,
             token0=self.TOKEN0_ADDR,
             token1=self.TOKEN1_ADDR,
@@ -37,7 +37,7 @@ class TestPyBotV2Pool:
     def test_calculate_tokens_out(self):
         """Verify V2 constant product calculation matches Python reference."""
         core = Bot()
-        pool_id = core.register_v2_pool(
+        pool_id, _ = core.register_v2_pool(
             address=self.POOL_ADDR,
             token0=self.TOKEN0_ADDR,
             token1=self.TOKEN1_ADDR,
@@ -57,7 +57,7 @@ class TestPyBotV2Pool:
     def test_calculate_tokens_out_reverse(self):
         """Verify reverse direction calculation."""
         core = Bot()
-        pool_id = core.register_v2_pool(
+        pool_id, _ = core.register_v2_pool(
             address=self.POOL_ADDR,
             token0=self.TOKEN0_ADDR,
             token1=self.TOKEN1_ADDR,
@@ -78,7 +78,7 @@ class TestPyBotV2Pool:
     def test_update_v2_pool_changes_result(self):
         """Verify that updating reserves changes calculation results."""
         core = Bot()
-        pool_id = core.register_v2_pool(
+        pool_id, _ = core.register_v2_pool(
             address=self.POOL_ADDR,
             token0=self.TOKEN0_ADDR,
             token1=self.TOKEN1_ADDR,
@@ -110,7 +110,7 @@ class TestPyBotV2Pool:
     def test_calculate_tokens_in(self):
         """Verify V2 exact-out calculation matches Python reference."""
         core = Bot()
-        pool_id = core.register_v2_pool(
+        pool_id, _ = core.register_v2_pool(
             address=self.POOL_ADDR,
             token0=self.TOKEN0_ADDR,
             token1=self.TOKEN1_ADDR,
@@ -135,7 +135,7 @@ class TestPyBotV2Pool:
     def test_calculate_tokens_out_large_values(self):
         """Verify calculation with realistic on-chain amounts (uint256 scale)."""
         core = Bot()
-        pool_id = core.register_v2_pool(
+        pool_id, _ = core.register_v2_pool(
             address=self.POOL_ADDR,
             token0=self.TOKEN0_ADDR,
             token1=self.TOKEN1_ADDR,
@@ -160,7 +160,7 @@ class TestPyBotV2Pool:
     def test_zero_amount_in_returns_zero(self):
         """Zero input should return zero output."""
         core = Bot()
-        pool_id = core.register_v2_pool(
+        pool_id, _ = core.register_v2_pool(
             address=self.POOL_ADDR,
             token0=self.TOKEN0_ADDR,
             token1=self.TOKEN1_ADDR,
@@ -193,7 +193,7 @@ class TestPoolHandle:
 
     def _make_core_with_pool(self) -> tuple[Bot, int]:
         core = Bot()
-        pool_id = core.register_v2_pool(
+        pool_id, _ = core.register_v2_pool(
             address=self.POOL_ADDR,
             token0=self.TOKEN0_ADDR,
             token1=self.TOKEN1_ADDR,
@@ -271,7 +271,7 @@ class TestPoolHandleState:
 
     def _make_core_with_pool(self) -> tuple[Bot, int]:
         core = Bot()
-        pool_id = core.register_v2_pool(
+        pool_id, _ = core.register_v2_pool(
             address=self.POOL_ADDR,
             token0=self.TOKEN0_ADDR,
             token1=self.TOKEN1_ADDR,
@@ -317,7 +317,7 @@ class TestPoolHandleState:
     def test_pool_snapshot_returns_none_for_v3(self):
         """snapshot() returns None for non-V2 pools (no V2 state to read)."""
         core = Bot()
-        pool_id = core.register_v3_pool(
+        pool_id, _ = core.register_v3_pool(
             address=self.POOL_ADDR,
             token0=self.TOKEN0_ADDR,
             token1=self.TOKEN1_ADDR,
@@ -363,7 +363,7 @@ class TestPoolHandleState:
         )
 
         core2 = Bot()
-        pool_id2 = core2.register_v2_pool(
+        pool_id2, _ = core2.register_v2_pool(
             address=self.POOL_ADDR,
             token0=self.TOKEN0_ADDR,
             token1=self.TOKEN1_ADDR,
@@ -470,7 +470,7 @@ class TestV2SwapEncoding:
 
     def _make_core_with_pool(self) -> tuple[Bot, int]:
         core = Bot()
-        pool_id = core.register_v2_pool(
+        pool_id, _ = core.register_v2_pool(
             address=self.POOL_ADDR,
             token0=self.TOKEN0_ADDR,
             token1=self.TOKEN1_ADDR,
@@ -577,7 +577,7 @@ class TestV2ReorgJournal:
 
     def _make_core_with_pool(self) -> tuple[Bot, int]:
         core = Bot()
-        pool_id = core.register_v2_pool(
+        pool_id, _ = core.register_v2_pool(
             address=self.POOL_ADDR,
             token0=self.TOKEN0_ADDR,
             token1=self.TOKEN1_ADDR,
@@ -637,7 +637,7 @@ class TestV3PoolState:
 
     def _make_core_with_v3_pool(self) -> tuple[Bot, int]:
         core = Bot()
-        pool_id = core.register_v3_pool(
+        pool_id, _ = core.register_v3_pool(
             address=self.POOL_ADDR,
             token0=self.TOKEN0_ADDR,
             token1=self.TOKEN1_ADDR,
@@ -659,7 +659,7 @@ class TestV3PoolState:
     def test_register_v3_and_v2_coexist(self):
         """V2 and V3 pools can coexist in the same Bot."""
         core = Bot()
-        v2_id = core.register_v2_pool(
+        v2_id, _ = core.register_v2_pool(
             address="0x1111111111111111111111111111111111111111",
             token0=self.TOKEN0_ADDR,
             token1=self.TOKEN1_ADDR,
@@ -671,7 +671,7 @@ class TestV3PoolState:
             fee_denom1=1000,
             factory=self.FACTORY_ADDR,
         )
-        v3_id = core.register_v3_pool(
+        v3_id, _ = core.register_v3_pool(
             address=self.POOL_ADDR,
             token0=self.TOKEN0_ADDR,
             token1=self.TOKEN1_ADDR,
@@ -718,7 +718,7 @@ class TestV3PoolState:
             seed_tick: (1_000_000, 1_000_000, 100),
             60: (1_000_000, -1_000_000, 100),
         }
-        pool_id = core.register_v3_pool(
+        pool_id, _ = core.register_v3_pool(
             address=self.POOL_ADDR,
             token0=self.TOKEN0_ADDR,
             token1=self.TOKEN1_ADDR,
@@ -754,7 +754,7 @@ class TestV3PoolState:
         seed_rows: dict[int, tuple[int, int, int]] = {
             0: (1_000_000, 0, 100),
         }
-        pool_id = core.register_v3_pool(
+        pool_id, _ = core.register_v3_pool(
             address=self.POOL_ADDR,
             token0=self.TOKEN0_ADDR,
             token1=self.TOKEN1_ADDR,
@@ -807,7 +807,7 @@ class TestV3PoolState:
     def test_v3_journal_methods_on_v2_pool_return_zero(self):
         """V3 journal methods correctly return 0/None for V2 pools."""
         core = Bot()
-        pool_id = core.register_v2_pool(
+        pool_id, _ = core.register_v2_pool(
             address="0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             token0=self.TOKEN0_ADDR,
             token1=self.TOKEN1_ADDR,
@@ -1069,7 +1069,7 @@ class TestPyBotCalcRefusals:
             gamma_numer1=997,
             fee_denom1=1000,
             factory="0x" + "2" * 40,
-        )
+        )[0]
 
     def _sparse_v3(self, core: Bot, *, tick_data_fetcher=None) -> int:
         return core.register_v3_pool(
@@ -1083,7 +1083,7 @@ class TestPyBotCalcRefusals:
             liquidity=1_000_010_000_000,
             tick=0,
             tick_data_fetcher=tick_data_fetcher,
-        )
+        )[0]
 
     def test_unknown_pool_refuses_in_both_directions(self):
         core = Bot()

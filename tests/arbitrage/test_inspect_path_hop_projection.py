@@ -18,10 +18,12 @@ import pytest
 
 from degenbot.aerodrome.pools import AerodromeV2Pool
 from degenbot.arbitrage.engine_registry import ArbitrageEngine, EngineRegistry
-from degenbot.checksum_cache import get_checksum_address
-from degenbot.constants import ZERO_ADDRESS
 from degenbot.exceptions import UnsupportedCapabilityKind, UnsupportedPathCapabilityError
-from tests.helpers.aerodrome_pool_factory import make_aerodrome_v2_pool
+from degenbot.uniswap.v2_functions import generate_v2_pool_address
+from tests.helpers.aerodrome_pool_factory import (
+    AERODROME_V2_BASE_CHAIN_ID,
+    make_aerodrome_v2_pool,
+)
 from tests.helpers.erc20_factory import make_erc20
 from tests.helpers.seam import Bot
 from tests.helpers.v2_pool_factory import make_v2_pool
@@ -32,9 +34,16 @@ if TYPE_CHECKING:
 
 WETH = "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"
 TOKEN = "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"  # ruff:ignore[hardcoded-password-string]
-V2_POOL = "0x1100000000000000000000000000000000000000"
-AERO_POOL = "0x1200000000000000000000000000000000000000"
-CAMELOT_POOL = "0x1300000000000000000000000000000000000000"
+
+# Every pool below lives in ONE BotState (the engine resolves each hop's key from
+# it), so the chain must be one whose shipped rows can measure both families:
+# the Base chain. A V2-family fixture derives its address from the shipped row
+# it names, and the Aerodrome clone door measures its pair - no fixture here
+# rides an admission that skips measurement.
+UNISWAP_V2_BASE_FACTORY = "0x8909Dc15e40173Ff4699343b6eB8132c65e18eC6"
+UNISWAP_V2_BASE_INIT_HASH = "0x96e8ac4277198ff8b6f785478aa9a39f403cb768dd02cbee326c3e7da348845f"
+SUSHISWAP_V2_BASE_FACTORY = "0x71524B4f93c58fcbF659783284E38825f0622859"
+SUSHISWAP_V2_BASE_INIT_HASH = "0xe18a34eb0e04b04f7a0ac29a6e80748dca96319b42c54d679cb821dca90c6303"
 
 # The 0.3% fee as a Python ``Fraction``; the core stores the retained 997/1000.
 V2_FEE = Fraction(3, 1000)
@@ -45,19 +54,28 @@ CAMELOT_FEE_TOKEN1 = Fraction(5, 1000)
 
 def _pair() -> tuple[Bot, Erc20Token, Erc20Token]:
     """One shared ``Bot`` plus the WETH/TOKEN pair every pool below pairs."""
-    py_bot = Bot()
+    py_bot = Bot(AERODROME_V2_BASE_CHAIN_ID)
     weth = make_erc20(py_bot, WETH, chain_id=1, name="Wrapped Ether", symbol="WETH", decimals=18)
     token = make_erc20(py_bot, TOKEN, chain_id=1, name="A", symbol="A", decimals=18)
     return py_bot, weth, token
 
 
 def _volatile_v2(bot: Bot, weth: Erc20Token, token: Erc20Token) -> UniswapV2Pool:
-    """The unchanged supported-family hop: a plain constant-product V2 pool."""
+    """The unchanged supported-family hop: a plain constant-product V2 pool.
+
+    Its address is the shipped Uniswap V2 Base row's CREATE2 derivation for the
+    pair, so the register-time guard recomputes it instead of admitting a
+    declaration nothing measures.
+    """
     return make_v2_pool(
-        address=V2_POOL,
+        address=generate_v2_pool_address(
+            UNISWAP_V2_BASE_FACTORY,
+            (weth.address, token.address),
+            UNISWAP_V2_BASE_INIT_HASH,
+        ),
         token0=weth,
         token1=token,
-        factory=ZERO_ADDRESS,
+        factory=UNISWAP_V2_BASE_FACTORY,
         fee_token0=V2_FEE,
         fee_token1=V2_FEE,
         reserves_token0=800 * 10**18,
@@ -101,13 +119,13 @@ def test_inspect_path_hops_carry_their_registered_identities() -> None:
     assert hops == [
         {
             "type": "v2",
-            "address": get_checksum_address(V2_POOL),
+            "address": volatile.address,
             "zero_for_one": True,
             "fee": V2_FEE.denominator - V2_FEE.numerator,
         },
         {
             "type": "v2",
-            "address": get_checksum_address(V2_POOL),
+            "address": volatile.address,
             "zero_for_one": False,
             "fee": V2_FEE.denominator - V2_FEE.numerator,
         },
@@ -124,10 +142,8 @@ def test_a_solidly_hop_is_refused_before_it_can_be_inspected() -> None:
     py_bot, weth, token = _pair()
     volatile = _volatile_v2(py_bot, weth, token)
     aero_pool = make_aerodrome_v2_pool(
-        AERO_POOL,
         token0=token,
         token1=weth,
-        factory=ZERO_ADDRESS,
         fee=AERO_FEE,
         stable=True,
         reserves_token0=1_600_000 * 10**18,
@@ -136,10 +152,14 @@ def test_a_solidly_hop_is_refused_before_it_can_be_inspected() -> None:
         py_bot=py_bot,
     )
     camelot = make_v2_pool(
-        address=CAMELOT_POOL,
+        address=generate_v2_pool_address(
+            SUSHISWAP_V2_BASE_FACTORY,
+            (token.address, weth.address),
+            SUSHISWAP_V2_BASE_INIT_HASH,
+        ),
         token0=token,
         token1=weth,
-        factory=ZERO_ADDRESS,
+        factory=SUSHISWAP_V2_BASE_FACTORY,
         fee_token0=CAMELOT_FEE_TOKEN0,
         fee_token1=CAMELOT_FEE_TOKEN1,
         reserves_token0=1_600_000 * 10**18,

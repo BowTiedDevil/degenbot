@@ -88,7 +88,7 @@ def _register_balanced_v2_pair(core: Bot) -> tuple[int, int]:
 
     Returns the (pool_id_a, pool_id_b) pair. The cycle is initially ~balanced.
     """
-    pool_id_a = core.register_v2_pool(
+    pool_id_a, _ = core.register_v2_pool(
         address=V2_POOL_A,
         token0=TOKEN0,
         token1=TOKEN1,
@@ -100,7 +100,7 @@ def _register_balanced_v2_pair(core: Bot) -> tuple[int, int]:
         fee_denom1=1000,
         factory=FACTORY,
     )
-    pool_id_b = core.register_v2_pool(
+    pool_id_b, _ = core.register_v2_pool(
         address=V2_POOL_B,
         token0=TOKEN1,  # reversed token order so the cycle closes
         token1=TOKEN0,
@@ -234,7 +234,7 @@ class TestSharedStateTopologyV3:
         ``reserve0``/``reserve1`` getters.
         """
         core = Bot()
-        pool_id = core.register_v3_pool(
+        pool_id, _ = core.register_v3_pool(
             address=V3_POOL_A,
             token0=TOKEN0,
             token1=TOKEN1,
@@ -269,7 +269,7 @@ class TestSharedStateTopologyV3:
         the V3 family of the V2 ``dispatch_log → reserve0`` contract.
         """
         core = Bot()
-        pool_id = core.register_v3_pool(
+        pool_id, _ = core.register_v3_pool(
             address=V3_POOL_A,
             token0=TOKEN0,
             token1=TOKEN1,
@@ -308,7 +308,7 @@ class TestSharedStateTopologyV3:
         ``BotState`` guard). Matches the V2 ``snapshot()`` atomicity contract.
         """
         core = Bot()
-        pool_id = core.register_v3_pool(
+        pool_id, _ = core.register_v3_pool(
             address=V3_POOL_A,
             token0=TOKEN0,
             token1=TOKEN1,
@@ -333,7 +333,7 @@ class TestSharedStateTopologyV3:
     def test_v3_handle_snapshot_returns_none_for_v2_pool(self) -> None:
         """snapshot_v3() returns None on non-V3/V4 pools (no false data)."""
         core = Bot()
-        v2_pool_id = core.register_v2_pool(
+        v2_pool_id, _ = core.register_v2_pool(
             address=V2_POOL_A,
             token0=TOKEN0,
             token1=TOKEN1,
@@ -359,7 +359,7 @@ class TestSharedStateTopologyV3:
         immediately sees the rolled-back values.
         """
         core = Bot()
-        pool_id = core.register_v3_pool(
+        pool_id, _ = core.register_v3_pool(
             address=V3_POOL_A,
             token0=TOKEN0,
             token1=TOKEN1,
@@ -397,7 +397,7 @@ class TestSharedStateTopologyV3:
         lower/upper tick pair to set up a bounded liquidity range.
         """
         core = Bot()
-        pool_id = core.register_v3_pool(
+        pool_id, _ = core.register_v3_pool(
             address=V3_POOL_A,
             token0=TOKEN0,
             token1=TOKEN1,
@@ -428,7 +428,7 @@ class TestSharedStateTopologyV3:
         # A non-concentrated-liquidity family has no tick state: a Mint log
         # dispatched at a V2 pool is not a concentrated-liquidity event, so the
         # V2 reserves stay untouched.
-        v2_pool_id = core.register_v2_pool(
+        v2_pool_id, _ = core.register_v2_pool(
             address=V2_POOL_B,
             token0=TOKEN0,
             token1=TOKEN1,
@@ -458,7 +458,7 @@ class TestSharedStateTopologyV3:
         ``reserve1`` scalar reads, lifted to the tick_data HashMap.
         """
         core = Bot()
-        pool_id = core.register_v3_pool(
+        pool_id, _ = core.register_v3_pool(
             address=V3_POOL_A,
             token0=TOKEN0,
             token1=TOKEN1,
@@ -505,7 +505,7 @@ class TestSharedStateTopologyV3:
         ticks; uninitialized words are absent.
         """
         core = Bot()
-        pool_id = core.register_v3_pool(
+        pool_id, _ = core.register_v3_pool(
             address=V3_POOL_A,
             token0=TOKEN0,
             token1=TOKEN1,
@@ -976,7 +976,7 @@ class TestSharedStateTopologyCurve:
         must NOT corrupt a V3/V4/V2 pool's state. Mirrors the V4-on-V3 contract.
         """
         core = Bot()
-        v3_pool_id = core.register_v3_pool(
+        v3_pool_id, _ = core.register_v3_pool(
             address=V3_POOL_A,
             token0=TOKEN0,
             token1=TOKEN1,
@@ -998,7 +998,7 @@ class TestSharedStateTopologyCurve:
     def test_curve_snapshot_returns_none_for_v3_pool(self) -> None:
         """``snapshot_curve()`` returns ``None`` on non-Curve pools."""
         core = Bot()
-        v3_pool_id = core.register_v3_pool(
+        v3_pool_id, _ = core.register_v3_pool(
             address=V3_POOL_A,
             token0=TOKEN0,
             token1=TOKEN1,
@@ -1153,7 +1153,7 @@ class TestSharedStateTopologyBalancerWeighted:
         balance-vector companion.
         """
         core = Bot()
-        v3_pool_id = core.register_v3_pool(
+        v3_pool_id, _ = core.register_v3_pool(
             address=V3_POOL_A,
             token0=TOKEN0,
             token1=TOKEN1,
@@ -1366,7 +1366,7 @@ class TestSharedStateTopologyBalancerStable:
         balance-vector companion.
         """
         core = Bot()
-        v3_pool_id = core.register_v3_pool(
+        v3_pool_id, _ = core.register_v3_pool(
             address=V3_POOL_A,
             token0=TOKEN0,
             token1=TOKEN1,

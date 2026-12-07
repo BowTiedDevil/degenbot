@@ -33,7 +33,7 @@ def _register_sparse_v3(bot: Bot, *, tick_data_fetcher=None, known_bitmap_words=
         0,
         tick_data_fetcher=tick_data_fetcher,
         known_bitmap_words=known_bitmap_words,
-    )
+    )[0]
 
 
 def _snapshot(pool: object) -> set[int]:
@@ -87,7 +87,7 @@ def test_sparse_registration_known_bitmap_words_prevent_refetch() -> None:
 def test_tracked_registration_known_bitmap_words_ignored() -> None:
     bot = Bot(chain_id=1)
     rows = {0: (10_000_000_000_000, 5_000_000_000_000, 0)}
-    pool_id = bot.register_v3_pool(
+    pool_id, _ = bot.register_v3_pool(
         _ZERO_ADDRESS,
         _ZERO_ADDRESS,
         _TOKEN1_ADDRESS,

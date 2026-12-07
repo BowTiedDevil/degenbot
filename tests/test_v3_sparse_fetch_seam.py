@@ -51,7 +51,7 @@ def _register_sparse_v3_pool(bot: Bot, *, tick_data_fetcher=None) -> int:
         1_000_010_000_000,  # liquidity (~1e13)
         0,  # tick
         tick_data_fetcher=tick_data_fetcher,
-    )
+    )[0]
 
 
 def test_sparse_pool_miss_without_fetcher_refuses() -> None:

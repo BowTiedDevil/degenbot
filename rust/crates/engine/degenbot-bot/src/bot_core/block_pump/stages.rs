@@ -80,7 +80,9 @@ impl BlockPump {
         let observed_seq = fsm.rewind_seq();
         let epoch = ctx.epoch();
         if epoch.seq() < observed_seq {
-            op_warn!(domain = pump, item_block = epoch.block(),
+            op_warn!(
+                domain = pump,
+                item_block = epoch.block(),
                 item_seq = epoch.seq(),
                 observed_seq,
                 "reorg-flying stage work: stale epoch dropped instead of consuming epoch.block() (I3)"

@@ -131,6 +131,23 @@ impl InitHashProvenance {
     pub fn is_verified(self) -> bool {
         matches!(self, Self::Record(_))
     }
+
+    /// The standing an admitted hash of this provenance carries: a shipped
+    /// row's measurement is VERIFIED, the documented mainnet default is
+    /// ASSUMED, and a row with no CREATE2 identity carries no standing at all
+    /// ([`admit_init_hash`] refuses it, so it never reaches a consumer).
+    ///
+    /// This is the same standing [`identity_standing`] answers for a guard:
+    /// the init-hash provenance and the address derivation it completes are two
+    /// halves of one identity, read off one policy.
+    #[must_use]
+    pub fn standing(self) -> Option<IdentityStanding> {
+        match self {
+            Self::Record(_) => Some(IdentityStanding(Standing::Verified)),
+            Self::AssumedMainnet(_) => Some(IdentityStanding(Standing::Assumed)),
+            Self::NoCreate2 => None,
+        }
+    }
 }
 
 /// A resolved init hash that must not reach a pool identity: the
@@ -217,13 +234,54 @@ pub fn admit_init_hash(
 /// verified. A consumer that needs to know what stands behind a stored identity
 /// asks the table's provenance ([`resolve_v2_init_hash`] /
 /// [`resolve_v3_init_hash`]) or this standing, never a guard's success value.
+///
+/// The variants are private and minted only by [`identity_standing`]: a
+/// consumer reads the standing, and "verified" stays a fact a guard
+/// established rather than a value any caller can construct for itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct IdentityStanding(Standing);
+
+/// [`IdentityStanding`]'s two values, private to this module so the standing
+/// has no constructor outside it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IdentityStanding {
+enum Standing {
     /// A shipped row's measured derivation reproduced the declaration.
     Verified,
     /// No measurement stands behind the declaration: it was ADMITTED as an
-    /// assumed identity by [`admit_identity_standing`].
+    /// assumed identity by [`identity_standing`].
     Assumed,
+}
+
+impl IdentityStanding {
+    /// Whether a shipped row's measured derivation reproduced the declaration.
+    #[must_use]
+    pub fn is_verified(self) -> bool {
+        matches!(self.0, Standing::Verified)
+    }
+
+    /// Whether the declaration was ADMITTED with no measurement behind it.
+    #[must_use]
+    pub fn is_assumed(self) -> bool {
+        matches!(self.0, Standing::Assumed)
+    }
+
+    /// The standing's name — the spelling every consumer surface renders.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self.0 {
+            Standing::Verified => "verified",
+            Standing::Assumed => "assumed",
+        }
+    }
+}
+
+impl std::fmt::Debug for IdentityStanding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0 {
+            Standing::Verified => "Verified",
+            Standing::Assumed => "Assumed",
+        })
+    }
 }
 
 /// Which derivation a declared pool identity was checked against — the
@@ -244,21 +302,20 @@ pub enum IdentityDerivation {
 
 /// The one admission policy for an identity no measurement stands behind:
 /// whether this refusal may be ADMITTED as an assumed identity, for this
-/// derivation. Read through [`admit_identity_standing`], the door that answers
-/// with the standing rather than a yes/no.
+/// derivation. Read through [`identity_standing`], the door that answers with
+/// the standing rather than a yes/no.
 ///
-/// Two grounds, and no third:
-/// - the standard V2/V3 families, where resolution answers the documented
-///   Uniswap mainnet default and [`admit_init_hash`] admits it — the mainnet
-///   those hashes were measured for, and the offline placeholder;
-/// - any derivation on the offline placeholder chain, where no network stands
-///   behind an identity at all, so no real deployment exists for a synthetic
-///   declaration to disagree with.
+/// One ground, and no second: the standard V2/V3 families, where resolution
+/// answers the documented Uniswap mainnet default and [`admit_init_hash`]
+/// admits it — the mainnet those hashes were measured for, and the offline
+/// placeholder the admitted default is truthful on.
 ///
-/// The clone families have NO assumed derivation anywhere a real deployment
-/// lives: the shipping row is what names the implementation to clone, so an
-/// unshipped `(chain, factory)` has nothing to derive a clone address from and
-/// no assumed value can stand in for that measurement.
+/// The clone families have NO assumed derivation on ANY chain, the offline
+/// placeholder included: the shipping row is what names the implementation to
+/// clone, so an unshipped `(chain, factory)` has nothing to derive a clone
+/// address from, and no network — real or synthetic — can stand behind a
+/// measurement that was never taken. Admitting one there would let a synthetic
+/// declaration reach a pool identity with nothing behind it.
 ///
 /// Only the no-shipped-row refusal reaches this door: a row that carries no
 /// derivation at all (Balancer) or that the owning guard must handle (an
@@ -277,38 +334,39 @@ fn admits_assumed_identity(unverifiable: Unverifiable, derivation: IdentityDeriv
             unverifiable,
             resolve_v3_init_hash(unverifiable.chain_id, unverifiable.factory),
         ),
-        IdentityDerivation::AerodromeV2Clone | IdentityDerivation::AerodromeV3Clone => {
-            unverifiable.chain_id == PLACEHOLDER_CHAIN_ID
-        }
+        IdentityDerivation::AerodromeV2Clone | IdentityDerivation::AerodromeV3Clone => false,
     }
 }
 
-/// The one admission door: what standing this refusal earns, if any.
+/// The one standing door: what a guard's outcome earned, as a named value.
 ///
-/// A measured disagreement ([`AddressRefusal::Mismatch`]) is not an admission
-/// question and passes through as the refusal it is. An
-/// [`AddressRefusal::Unverifiable`] declaration is admitted as
-/// [`IdentityStanding::Assumed`] where the table carries an assumed derivation
-/// for `derivation`, and stays the refusal it is everywhere else. "Admitted,
-/// but only assumed" is therefore a value a caller names
-/// ([`IdentityStanding::Assumed`]) — never a `bool` it has to interpret, and
-/// never a claim of verification.
+/// A guard that reproduced a shipped row's measured derivation (`Ok(())`)
+/// earns the VERIFIED standing, minted here and nowhere else — that is what
+/// makes "verified" a fact a guard established rather than a claim a consumer
+/// makes. A measured disagreement ([`AddressRefusal::Mismatch`]) is not an
+/// admission question and passes through as the refusal it is. An
+/// [`AddressRefusal::Unverifiable`] declaration is admitted as ASSUMED where
+/// the table carries an assumed derivation for `derivation`, and stays the
+/// refusal it is everywhere else. "Admitted, but only assumed" is therefore a
+/// value a caller names ([`IdentityStanding`]) — never a `bool` it has to
+/// interpret, and never a claim of verification.
 ///
 /// # Errors
 ///
-/// The refusal itself, unchanged, when no assumed derivation stands in for the
-/// declaration.
-pub fn admit_identity_standing(
-    refusal: AddressRefusal,
+/// The refusal itself, unchanged, when the guard refused and no assumed
+/// derivation stands in for the declaration.
+pub fn identity_standing(
+    guard: Result<(), AddressRefusal>,
     derivation: IdentityDerivation,
 ) -> Result<IdentityStanding, AddressRefusal> {
-    match refusal {
-        AddressRefusal::Mismatch(_) => Err(refusal),
-        AddressRefusal::Unverifiable(unverifiable) => {
+    match guard {
+        Ok(()) => Ok(IdentityStanding(Standing::Verified)),
+        Err(refusal @ AddressRefusal::Mismatch(_)) => Err(refusal),
+        Err(AddressRefusal::Unverifiable(unverifiable)) => {
             if admits_assumed_identity(unverifiable, derivation) {
-                Ok(IdentityStanding::Assumed)
+                Ok(IdentityStanding(Standing::Assumed))
             } else {
-                Err(refusal)
+                Err(AddressRefusal::Unverifiable(unverifiable))
             }
         }
     }
@@ -919,10 +977,11 @@ fn unverifiable(chain_id: u64, factory: Address, reason: UnverifiableReason) -> 
 ///
 /// # Errors
 ///
-/// Returns `Err(AddressMismatch)` only for a standard CREATE2 row whose
-/// recomputed address differs from `expected`. Returns `Ok(())` (no error) for
-/// the unverified cases (no shipped row / no address-derived identity) and for
-/// the EIP-1167 clone rows the clone guard owns.
+/// Returns `Err(AddressRefusal::Mismatch)` for a standard CREATE2 row whose
+/// recomputed address differs from `expected`, and
+/// `Err(AddressRefusal::Unverifiable)` for the cases it cannot check: no
+/// shipped row, a row with no address-derived identity, and the EIP-1167 clone
+/// rows the clone guard owns.
 #[must_use = "the verification result must be checked before registration proceeds"]
 pub fn verify_v2_pool_address(
     chain_id: u64,
@@ -1066,13 +1125,16 @@ pub fn verify_v3_pool_address(
 // `_verified_address` second copy.
 //
 // Semantics:
-// - `Ok(())` if the (chain, factory) resolves to a `Record` init hash AND the
-//   recomputed CREATE2 matches; OR resolution answered an unverified provenance
-//   (not in the JSON — the manual/ad-hoc path — or a row with no address-derived
-//   identity, e.g. Balancer); OR the row is an EIP-1167 clone row, whose address
-//   the clone guard checks instead.
-// - `Err(AddressMismatch)` if resolution answered `Record` for a standard
-//   CREATE2 row but the recomputed address != expected.
+// - `Ok(())` only when the (chain, factory) resolves to a `Record` init hash
+//   AND the recomputed CREATE2 matches. The guard reports a check it performed,
+//   never one it skipped.
+// - `Err(AddressRefusal::Mismatch)` if resolution answered `Record` for a
+//   standard CREATE2 row but the recomputed address != expected.
+// - `Err(AddressRefusal::Unverifiable)` when there is nothing to check the
+//   declaration against: no shipped row, a row with no address-derived identity
+//   (Balancer), or an EIP-1167 clone row the clone guard owns. Whether such a
+//   refusal may still be ADMITTED as an assumed identity is
+//   [`identity_standing`]'s answer, per derivation — never the guard's.
 
 /// Recompute an Aerodrome V2 EIP-1167 clone address for a pool registration
 /// against the JSON-sourced deployer + implementation address. Mirrors
@@ -1091,8 +1153,8 @@ pub fn verify_v3_pool_address(
 /// clone address differs from `expected`, and `Err(AddressRefusal::Unverifiable)`
 /// when no shipped row names the pair (`NoShippedRow`) or the row names no
 /// implementation (`NoCloneIdentity`). The clone derivation has no assumed
-/// stand-in, so [`admits_assumed_identity`] admits a `NoShippedRow` declaration
-/// only on the offline placeholder chain (Fork A follow-on).
+/// stand-in on any chain: [`admits_assumed_identity`] refuses a `NoShippedRow`
+/// declaration everywhere, the offline placeholder included.
 #[must_use = "the verification result must be checked before registration proceeds"]
 pub fn verify_aerodrome_v2_pool_address(
     chain_id: u64,
@@ -1146,8 +1208,8 @@ pub fn verify_aerodrome_v2_pool_address(
 /// clone address differs from `expected`, and `Err(AddressRefusal::Unverifiable)`
 /// when no shipped row names the pair (`NoShippedRow`) or the row names no
 /// implementation (`NoCloneIdentity`). The clone derivation has no assumed
-/// stand-in, so [`admits_assumed_identity`] admits a `NoShippedRow` declaration
-/// only on the offline placeholder chain (Fork A follow-on).
+/// stand-in on any chain: [`admits_assumed_identity`] refuses a `NoShippedRow`
+/// declaration everywhere, the offline placeholder included.
 #[must_use = "the verification result must be checked before registration proceeds"]
 pub fn verify_aerodrome_v3_pool_address(
     chain_id: u64,
@@ -1811,14 +1873,12 @@ mod tests {
             IdentityDerivation::AerodromeV2Clone,
             IdentityDerivation::AerodromeV3Clone,
         ] {
-            assert!(
-                admits_assumed_identity(unshipped(PLACEHOLDER_CHAIN_ID), derivation),
-                "{derivation:?}: the placeholder admits every derivation"
-            );
-            for real_chain in [MAINNET_CHAIN_ID, 8453, BSC] {
+            for chain_id in [MAINNET_CHAIN_ID, 8453, BSC, PLACEHOLDER_CHAIN_ID] {
                 assert!(
-                    !admits_assumed_identity(unshipped(real_chain), derivation),
-                    "{derivation:?}: chain {real_chain} has no assumed clone implementation"
+                    !admits_assumed_identity(unshipped(chain_id), derivation),
+                    "{derivation:?}: chain {chain_id} has no assumed clone implementation — \
+                     the shipping row names the implementation to clone, so an unshipped \
+                     pair has nothing to derive"
                 );
             }
         }
@@ -1848,34 +1908,39 @@ mod tests {
     }
 
     /// The door answers with the standing, not with a yes/no: the SAME
-    /// unverifiable declaration is `Ok(Assumed)` for the standard families on an
+    /// unverifiable declaration is ASSUMED for the standard families on an
     /// admitted chain and the refusal it already was for a clone family there.
     /// A measured disagreement is never an admission question.
     #[test]
-    fn the_admission_door_names_the_standing_it_grants() {
+    fn the_standing_door_names_the_standing_it_grants() {
         let unverifiable = Unverifiable {
             chain_id: MAINNET_CHAIN_ID,
             factory: AD_HOC_FACTORY,
             reason: UnverifiableReason::NoShippedRow,
         };
-        assert_eq!(
-            admit_identity_standing(
-                AddressRefusal::Unverifiable(unverifiable),
-                IdentityDerivation::V2InitHash
-            ),
-            Ok(IdentityStanding::Assumed),
+        let assumed = identity_standing(
+            Err(AddressRefusal::Unverifiable(unverifiable)),
+            IdentityDerivation::V2InitHash,
+        )
+        .expect("the documented mainnet default admits an ASSUMED identity");
+        assert!(
+            assumed.is_assumed(),
             "the documented mainnet default admits an ASSUMED identity, as a named value"
+        );
+        assert!(
+            !assumed.is_verified(),
+            "an admission is never a verification"
         );
         for derivation in [
             IdentityDerivation::V2InitHash,
             IdentityDerivation::V3InitHash,
         ] {
             assert_eq!(
-                admit_identity_standing(
-                    AddressRefusal::Unverifiable(Unverifiable {
+                identity_standing(
+                    Err(AddressRefusal::Unverifiable(Unverifiable {
                         chain_id: BSC,
                         ..unverifiable
-                    }),
+                    })),
                     derivation
                 ),
                 Err(AddressRefusal::Unverifiable(Unverifiable {
@@ -1890,7 +1955,7 @@ mod tests {
             IdentityDerivation::AerodromeV3Clone,
         ] {
             assert_eq!(
-                admit_identity_standing(AddressRefusal::Unverifiable(unverifiable), derivation),
+                identity_standing(Err(AddressRefusal::Unverifiable(unverifiable)), derivation),
                 Err(AddressRefusal::Unverifiable(unverifiable)),
                 "{derivation:?}: the clone family has no assumed derivation on a real network"
             );
@@ -1905,10 +1970,24 @@ mod tests {
             computed: Address::ZERO,
         });
         assert_eq!(
-            admit_identity_standing(mismatch, IdentityDerivation::AerodromeV2Clone),
+            identity_standing(Err(mismatch), IdentityDerivation::AerodromeV2Clone),
             Err(mismatch),
             "a measured disagreement passes through the door untouched"
         );
+    }
+
+    /// The door's other arm: a guard that reproduced a shipped row's measured
+    /// derivation answers VERIFIED, and the standing cannot be minted anywhere
+    /// but this door.
+    #[test]
+    fn the_identity_door_names_verified_for_a_matched_guard() {
+        let standing = identity_standing(Ok(()), IdentityDerivation::V2InitHash)
+            .expect("a matched guard earns a standing");
+        assert!(
+            standing.is_verified(),
+            "a guard that performed the check answered VERIFIED"
+        );
+        assert!(!standing.is_assumed(), "the two standings stay distinct");
     }
 
     /// The two grounds are ONE policy read off the resolution: wherever the

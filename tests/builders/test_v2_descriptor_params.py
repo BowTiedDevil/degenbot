@@ -32,7 +32,7 @@ class _RegisterSpy:
         self._py_bot = py_bot
         self.captured_kwargs: dict | None = None
 
-    def register_v2_pool(self, **kwargs: object) -> int:
+    def register_v2_pool(self, **kwargs: object) -> tuple[int, str]:
         self.captured_kwargs = dict(kwargs)
         return self._py_bot.register_v2_pool(**kwargs)
 

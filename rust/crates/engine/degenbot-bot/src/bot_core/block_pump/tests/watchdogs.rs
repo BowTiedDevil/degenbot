@@ -514,9 +514,9 @@ async fn on_drain_receives_promoted_active_block_not_stalled_header() {
         "dirty sink must fire on_drain each top-of-loop iteration"
     );
     assert!(
-            drained.iter().all(|&b| b == 500),
-            "every on_drain must receive the promoted active_block (pool_state_head 500), got {drained:?}"
-        );
+        drained.iter().all(|&b| b == 500),
+        "every on_drain must receive the promoted active_block (pool_state_head 500), got {drained:?}"
+    );
     assert!(
         drained.iter().all(|&b| b >= 103),
         "no on_drain may lag below the state clock: {drained:?}"

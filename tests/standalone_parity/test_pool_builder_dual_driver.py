@@ -55,7 +55,7 @@ def test_python_consumer_pool_builder_identity_state_matches_fixture() -> None:
     # of the parity assertion — only the addresses are).
     py_bot.register_token(address=_TOKEN0, name="Token0", symbol="TK0", decimals=18, chain_id=1)
     py_bot.register_token(address=_TOKEN1, name="Token1", symbol="TK1", decimals=18, chain_id=1)
-    pool_id = py_bot.register_v3_pool(
+    pool_id, _ = py_bot.register_v3_pool(
         address=_POOL,
         token0=_TOKEN0,
         token1=_TOKEN1,

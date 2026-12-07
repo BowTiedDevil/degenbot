@@ -133,7 +133,7 @@ def test_pool_identity_is_derived_from_the_real_shared_bot_state() -> None:
     bot = _FakeBot(py_bot=Bot())
     registry = EngineRegistry(bot=bot)
     address = "0x00000000000000000000000000000000000000aa"
-    key = bot._py_bot.register_v2_pool(
+    key, _ = bot._py_bot.register_v2_pool(
         address=address,
         token0="0x00000000000000000000000000000000000000b0",
         token1="0x00000000000000000000000000000000000000b1",
@@ -333,10 +333,8 @@ def test_register_path_dispatches_aerodrome_key(py_bot) -> None:
     usdc = _make_usdc(py_bot)
     weth = _make_weth(py_bot)
     aero = make_aerodrome_v2_pool(
-        address="0xAE7FFAe65eC9eA34741B0FbA1E5dBc4F0eC5Ea6F",
         token0=usdc,
         token1=weth,
-        factory="0x9008d19f58aabd9ed0d60971565aa8510560ab41",
         fee=Fraction(3, 1000),
         stable=True,
         reserves_token0=1_000_000 * 10**6,

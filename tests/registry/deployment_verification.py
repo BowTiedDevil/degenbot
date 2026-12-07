@@ -306,9 +306,9 @@ def resolve_runtime_create2_fields(chain_id: int, factory: str, pool_type: str) 
     """
     deployer = resolve_deployer(chain_id, factory)
     if "v3" in pool_type:
-        init_hash = resolve_v3_init_hash(chain_id, factory)
+        init_hash, _standing = resolve_v3_init_hash(chain_id, factory)
     else:
-        init_hash = resolve_v2_init_hash(chain_id, factory)
+        init_hash, _standing = resolve_v2_init_hash(chain_id, factory)
     return deployer, init_hash
 
 

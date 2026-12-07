@@ -634,9 +634,9 @@ async fn recovery_anchor_stale_forward_above_anchor_is_benign_late_admit() {
     run_loop_guarded(&mut pump, combined, 100).await;
 
     assert!(
-            !shutdown.load(Ordering::Relaxed),
-            "a stale forward ABOVE recovery_anchor is counted lateness — the pump keeps running (no-landmine)"
-        );
+        !shutdown.load(Ordering::Relaxed),
+        "a stale forward ABOVE recovery_anchor is counted lateness — the pump keeps running (no-landmine)"
+    );
 }
 
 /// FULL FSM lifecycle on a mocked websocket. One session drives

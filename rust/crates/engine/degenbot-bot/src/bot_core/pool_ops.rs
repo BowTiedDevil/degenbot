@@ -210,7 +210,7 @@ pub fn stage_missing_words(
                 Err(_) => {
                     return Err(SwapOpError::FetchFailed {
                         word: staged_word.word(),
-                    })
+                    });
                 }
             }
         }

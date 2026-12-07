@@ -81,7 +81,7 @@ def _register_canonical_v2_pool(py_bot: Bot) -> int:
         gamma_numer1=997,
         fee_denom1=1000,
         factory=_FACTORY,
-    )
+    )[0]
 
 
 def test_python_consumer_matches_closed_form() -> None:

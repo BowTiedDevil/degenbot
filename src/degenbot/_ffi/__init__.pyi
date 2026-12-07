@@ -1448,7 +1448,7 @@ class Bot:
         reserve0: Any,
         reserve1: Any,
         update_block: SupportsIndex = 0,
-    ) -> int:
+    ) -> tuple[int, str]:
         """
         Register an Aerodrome V2 pool by contract address (ADR-005 Aerodrome
         state port).
@@ -1615,7 +1615,7 @@ class Bot:
         update_block: SupportsIndex = 0,
         variant: str = "uniswap-v2",
         stable_swap: bool = False,
-    ) -> int:
+    ) -> tuple[int, str]:
         """
         Register a V2 pool by contract address.
 
@@ -1640,7 +1640,7 @@ class Bot:
         tick_data_block: SupportsIndex | None = None,
         slot_layout: str | None = None,
         known_bitmap_words: Any | None = None,
-    ) -> int:
+    ) -> tuple[int, str]:
         """
         Register a V3 pool by contract address, optionally seeding `tick_data`
         inline.

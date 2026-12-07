@@ -180,9 +180,15 @@ pub struct Evm2SequenceCapture {
     pub swaps: Vec<crate::sim::CapturedSwap>,
     /// The reverted-frame swap events (the divergence diagnostic).
     pub reverted_swaps: Vec<crate::sim::CapturedSwap>,
-    /// Every `log` hook invocation count (the revm-side `log_full_count`
-    /// analog).
+    /// The committed-log count — `logs.len()`, the same figure under both
+    /// capture mechanisms (a reverted frame's log is not committed, so it is
+    /// not counted).
     pub log_count: usize,
+    /// The `log` hook invocation count (the revm-side `log_full_count`
+    /// analog): every firing, a reverted frame's included. `None` under
+    /// `Seam`, whose state-layer capture has no hook to count — absent, not
+    /// zero.
+    pub log_hook_firings: Option<usize>,
     /// The EIP-2930 access list the sequence touched.
     pub access_list: alloy::rpc::types::eth::AccessList,
 }
@@ -769,7 +775,8 @@ fn settle_capture(
                 logs,
                 swaps: drained.committed,
                 reverted_swaps: drained.reverted,
-                log_count: drained.log_full_count,
+                log_count,
+                log_hook_firings: Some(drained.log_full_count),
                 access_list: inspected.take_access_list(),
             }
         }
@@ -779,6 +786,7 @@ fn settle_capture(
             swaps: seam_swaps,
             reverted_swaps: Vec::new(),
             log_count,
+            log_hook_firings: None,
             access_list: seam_slots.take_access_list(),
         },
     }
@@ -885,5 +893,116 @@ fn verdict_of(result: &TxResult) -> RunVerdict {
         RunVerdict::Reverted
     } else {
         RunVerdict::Halted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![expect(clippy::expect_used)]
+
+    use super::{
+        Evm2CaptureMode, Evm2SequenceCapture, Evm2SimSession, Evm2SimStep, RecoveredTxEnvelope,
+    };
+    use crate::sim::evm2::build_block_evm2;
+    use ::evm2::bytecode::Bytecode;
+    use ::evm2::evm::{AccountInfo, InMemoryDB};
+    use alloy::primitives::{address, keccak256, Address, Bytes, TxKind, B256, U256};
+
+    const SENDER: Address = address!("0x3333333333333333333333333333333333333333");
+    /// Emits one log, then stops: the log commits.
+    const COMMITTING: Address = address!("0x4444444444444444444444444444444444444444");
+    /// Emits one log, then reverts: the log is discarded.
+    const REVERTING: Address = address!("0x5555555555555555555555555555555555555555");
+
+    const BLOCK: u64 = 2050;
+    const TIMESTAMP: u64 = 1_780_000_000;
+    const BASE_FEE_GWEI: u128 = 1_000_000_000;
+    const SENDER_START: u64 = 1_000_000_000_000_000_000;
+
+    fn ping_topic() -> B256 {
+        keccak256("Ping()")
+    }
+
+    /// `LOG1(ping_topic)` then `terminus`: `STOP` commits the log, `REVERT`
+    /// discards it — the `log` hook fires for both.
+    fn emitter_code(terminus: u8) -> Bytes {
+        let mut code = vec![0x7F];
+        code.extend_from_slice(ping_topic().as_slice());
+        code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xA1, terminus]);
+        Bytes::from(code)
+    }
+
+    fn seeded() -> InMemoryDB {
+        let mut db = InMemoryDB::default();
+        db.insert_account_info(
+            &SENDER,
+            AccountInfo::default().with_balance(U256::from(SENDER_START)),
+        );
+        db.insert_account_info(
+            &COMMITTING,
+            AccountInfo::default().with_code(Bytecode::new_raw(emitter_code(0x00))),
+        );
+        db.insert_account_info(
+            &REVERTING,
+            AccountInfo::default().with_code(Bytecode::new_raw(emitter_code(0xFD))),
+        );
+        db
+    }
+
+    fn call(address: Address) -> RecoveredTxEnvelope {
+        use ::evm2::ethereum::TxEnvelope;
+        use alloy::consensus::transaction::Recovered;
+        use alloy::consensus::TxLegacy;
+        Recovered::new_unchecked(
+            TxEnvelope::Legacy(TxLegacy {
+                to: TxKind::Call(address),
+                gas_limit: 200_000,
+                gas_price: BASE_FEE_GWEI,
+                ..Default::default()
+            }),
+            SENDER,
+        )
+    }
+
+    /// One committed log from the stopping step, one discarded log from the
+    /// reverting step.
+    fn capture_fixture(mode: Evm2CaptureMode) -> Evm2SequenceCapture {
+        let steps = [
+            Evm2SimStep::Inspect(call(COMMITTING)),
+            Evm2SimStep::Inspect(call(REVERTING)),
+        ];
+        let mut evm = build_block_evm2(seeded(), BASE_FEE_GWEI, BLOCK, TIMESTAMP);
+        Evm2SimSession::new(&mut evm)
+            .run_sequence(&steps, mode)
+            .expect("the capture sequence settles")
+            .capture
+    }
+
+    #[test]
+    fn log_count_names_one_thing_in_both_capture_modes() {
+        for mode in [Evm2CaptureMode::Seam, Evm2CaptureMode::Inspector] {
+            let capture = capture_fixture(mode);
+            assert_eq!(
+                capture.logs.len(),
+                1,
+                "{mode:?}: only the stopping step's log is committed"
+            );
+            assert_eq!(
+                capture.log_count,
+                capture.logs.len(),
+                "{mode:?}: log_count is the committed-log count"
+            );
+        }
+
+        assert_eq!(
+            capture_fixture(Evm2CaptureMode::Inspector).log_hook_firings,
+            Some(2),
+            "the inspector's log hook fires for the reverted frame's log as well as the committed one"
+        );
+        assert_eq!(
+            capture_fixture(Evm2CaptureMode::Seam).log_hook_firings,
+            None,
+            "the seam mechanism captures from the state layer, so it has no hook-firing count to report"
+        );
     }
 }

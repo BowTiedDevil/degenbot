@@ -78,7 +78,7 @@ def _register_canonical_v3_pool(py_bot: Bot) -> int:
         tick_data=tick_data,
         update_block=0,
         coverage="tracked",
-    )
+    )[0]
 
 
 def test_python_consumer_v3_swap_matches_recorded_constant() -> None:

@@ -39,7 +39,7 @@ def _register_v3(bot: Bot, address: str, factory: str) -> int:
         sqrt_price_x96=1 << 96,
         liquidity=0,
         tick=0,
-    )
+    )[0]
 
 
 UNISWAP_V2_FACTORY = "0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f"
@@ -61,7 +61,7 @@ def _register_v2(bot: Bot, address: str, factory: str) -> int:
         fee_denom1=1000,
         factory=factory,
         variant="uniswap-v2",
-    )
+    )[0]
 
 
 def _py_pool(bot: Bot, pool_id: int):

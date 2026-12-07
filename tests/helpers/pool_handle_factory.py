@@ -23,6 +23,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from tests.helpers.aerodrome_pool_factory import (
+    AERODROME_V2_BASE_CHAIN_ID,
+    AERODROME_V2_BASE_FACTORY,
+    derive_aerodrome_v2_pool_address,
+)
 from tests.helpers.seam import Bot
 
 if TYPE_CHECKING:
@@ -65,24 +70,22 @@ def make_v2_handle(
     unshipped one stores the admitted assumed-mainnet default.
     """
     bot = bot if bot is not None else Bot(1)
-    return _handle(
-        bot,
-        bot.register_v2_pool(
-            address=address,
-            token0=TOKEN0,
-            token1=TOKEN1,
-            reserve0=reserve0,
-            reserve1=reserve1,
-            gamma_numer0=997,
-            fee_denom0=1000,
-            gamma_numer1=997,
-            fee_denom1=1000,
-            factory=factory,
-            update_block=update_block,
-            variant="uniswap-v2",
-            stable_swap=False,
-        ),
+    pool_id, _standing = bot.register_v2_pool(
+        address=address,
+        token0=TOKEN0,
+        token1=TOKEN1,
+        reserve0=reserve0,
+        reserve1=reserve1,
+        gamma_numer0=997,
+        fee_denom0=1000,
+        gamma_numer1=997,
+        fee_denom1=1000,
+        factory=factory,
+        update_block=update_block,
+        variant="uniswap-v2",
+        stable_swap=False,
     )
+    return _handle(bot, pool_id)
 
 
 def make_v3_handle(
@@ -100,23 +103,21 @@ def make_v3_handle(
 ) -> Pool:
     """Register a concentrated-liquidity pool (``uniswap-v3``, tracked coverage)."""
     bot = bot if bot is not None else Bot(1)
-    return _handle(
-        bot,
-        bot.register_v3_pool(
-            address=address,
-            token0=TOKEN0,
-            token1=TOKEN1,
-            fee=fee,
-            tick_spacing=tick_spacing,
-            factory=factory,
-            sqrt_price_x96=sqrt_price_x96,
-            liquidity=liquidity,
-            tick=tick,
-            tick_data=CONCENTRATED_TICK_DATA if tick_data is None else tick_data,
-            update_block=update_block,
-            coverage="tracked",
-        ),
+    pool_id, _standing = bot.register_v3_pool(
+        address=address,
+        token0=TOKEN0,
+        token1=TOKEN1,
+        fee=fee,
+        tick_spacing=tick_spacing,
+        factory=factory,
+        sqrt_price_x96=sqrt_price_x96,
+        liquidity=liquidity,
+        tick=tick,
+        tick_data=CONCENTRATED_TICK_DATA if tick_data is None else tick_data,
+        update_block=update_block,
+        coverage="tracked",
     )
+    return _handle(bot, pool_id)
 
 
 def make_v4_handle(
@@ -162,10 +163,8 @@ def make_v4_handle(
 def make_aerodrome_handle(
     *,
     bot: Bot | None = None,
-    address: str = "0x" + "1" * 40,
     token0: str = TOKEN0,
     token1: str = TOKEN1,
-    factory: str = "0x" + "2" * 40,
     stable: bool = False,
     fee_numer: int = 3,
     fee_denom: int = 10_000,
@@ -177,29 +176,28 @@ def make_aerodrome_handle(
 ) -> Pool:
     """Register an Aerodrome V2 pool; ``stable`` selects the Solidly invariant.
 
-    The default engine is the offline placeholder because the identity is synthetic, not a
-    deployment. Pinned by register_aerodrome_adhoc_registers_on_the_offline_placeholder and
-    test_an_ad_hoc_factory_cannot_be_verified.
+    The identity is DERIVED from the shipped Base row for the fixture's
+    ``(token0, token1, stable)`, so the register-time guard measures it instead
+    of admitting an unmeasured declaration — the clone families have no assumed
+    derivation on any chain.
     """
-    bot = bot if bot is not None else Bot()
-    return _handle(
-        bot,
-        bot.register_aerodrome_pool(
-            address=address,
-            token0=token0,
-            token1=token1,
-            factory=factory,
-            variant="aerodrome-v2-stable" if stable else "aerodrome-v2-volatile",
-            stable=stable,
-            fee_numer=fee_numer,
-            fee_denom=fee_denom,
-            token0_decimals=token0_decimals,
-            token1_decimals=token1_decimals,
-            reserve0=reserve0,
-            reserve1=reserve1,
-            update_block=update_block,
-        ),
+    bot = bot if bot is not None else Bot(AERODROME_V2_BASE_CHAIN_ID)
+    pool_id, _standing = bot.register_aerodrome_pool(
+        address=derive_aerodrome_v2_pool_address(token0, token1, stable=stable),
+        token0=token0,
+        token1=token1,
+        factory=AERODROME_V2_BASE_FACTORY,
+        variant="aerodrome-v2-stable" if stable else "aerodrome-v2-volatile",
+        stable=stable,
+        fee_numer=fee_numer,
+        fee_denom=fee_denom,
+        token0_decimals=token0_decimals,
+        token1_decimals=token1_decimals,
+        reserve0=reserve0,
+        reserve1=reserve1,
+        update_block=update_block,
     )
+    return _handle(bot, pool_id)
 
 
 def make_curve_handle(

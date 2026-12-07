@@ -81,7 +81,8 @@ def _v2_bot(tmp_path: pathlib.Path) -> Bot:
 
 def _derive_v2_pool_address() -> str:
     deployer = resolve_deployer(1, MAINNET_UNISWAP_V2_FACTORY)
-    init_hash = resolve_v2_init_hash(1, MAINNET_UNISWAP_V2_FACTORY)
+    init_hash, standing = resolve_v2_init_hash(1, MAINNET_UNISWAP_V2_FACTORY)
+    assert standing == "verified", "the mainnet row's hash is a measured record"
     return generate_v2_pool_address(
         deployer_address=deployer,
         token_addresses=(MAINNET_WETH, MAINNET_USDC),
@@ -108,7 +109,8 @@ def test_derive_and_build_v2_pool(tmp_path: pathlib.Path) -> None:
 def test_derive_and_build_v3_pool(tmp_path: pathlib.Path) -> None:
     """The V3 pool address derives from the token set + fee, builds, and registers."""
     deployer = resolve_deployer(1, MAINNET_UNISWAP_V3_FACTORY)
-    init_hash = resolve_v3_init_hash(1, MAINNET_UNISWAP_V3_FACTORY)
+    init_hash, standing = resolve_v3_init_hash(1, MAINNET_UNISWAP_V3_FACTORY)
+    assert standing == "verified", "the mainnet row's hash is a measured record"
     pool_address = generate_v3_pool_address(
         deployer_address=deployer,
         token_addresses=sorted((MAINNET_WETH, MAINNET_USDC)),
