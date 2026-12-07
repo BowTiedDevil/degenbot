@@ -200,9 +200,8 @@ pub(crate) trait HostDiscipline {
 /// constant-true for Solver and the guard reduces to the cap-only check
 /// the solve loop had pre-fold. The same proof covers the `try_enqueue`
 /// hand-back arm: `EnqueueError::PostureHeld` fires only for Deferrable
-/// units, never a Solver unit. Do NOT re-add a Solver cordon gate by hand
-/// the consult's unconditional presence here IS the point (one shape,
-/// one consult, class-derived).
+/// units, never a Solver unit — the consult's unconditional presence here is
+/// the point (one shape, one consult, class-derived).
 ///
 /// # Wake discipline (the ratified contract — ADR-044)
 ///
@@ -216,11 +215,6 @@ pub(crate) trait HostDiscipline {
 /// hosts. Both paths re-read the LIVE owner — neither carries a posture
 /// value. A held backlog is therefore drained by the next tick at the
 /// latest, never parked forever and never dropped (§10).
-///
-/// The retired client-fairness assumption (that a steady stream of
-/// submissions would itself re-wake a held backlog) is FALSIFIED by the
-/// driver's bounded submission window (`REG_INTAKE_WINDOW`) and must not be
-/// reintroduced.
 pub(crate) struct HostPump<'a> {
     /// The FSM — exclusively owned by this host thread.
     pub(crate) host: &'a mut FleetHost,
@@ -597,13 +591,14 @@ mod tests {
     /// Force the shared owner Cordoned (the event-burst trigger the
     /// dispatcher fixtures use).
     fn force_cordoned(owner: &'static PostureOwner) {
-        owner.observe_throttle(
+        owner.feed_throttle(
             0,
             ThrottleSample {
                 events: 3,
                 throttled_usec: 0,
                 elapsed_usec: 100_000,
             },
+            crate::arb_engine::fleet_wake::no_hosts_to_wake,
         );
         assert!(owner.current().is_cordoned());
     }
@@ -612,13 +607,14 @@ mod tests {
     fn lift_cordon(owner: &'static PostureOwner) {
         let mut now = 1_000;
         loop {
-            owner.observe_throttle(
+            owner.feed_throttle(
                 now,
                 ThrottleSample {
                     events: 0,
                     throttled_usec: 0,
                     elapsed_usec: 1_000,
                 },
+                crate::arb_engine::fleet_wake::no_hosts_to_wake,
             );
             if owner.current() == FleetPosture::Nominal {
                 break;
@@ -2012,7 +2008,10 @@ mod tests {
     }
     /// T6: force the STICKY lane-death latch (not a throttle cordon).
     fn force_lane_death(owner: &'static PostureOwner) {
-        owner.observe_cause(CordonCause::LaneDeath);
+        owner.feed_cause(
+            CordonCause::LaneDeath,
+            crate::arb_engine::fleet_wake::no_hosts_to_wake,
+        );
         assert_eq!(
             owner.current(),
             FleetPosture::Cordoned(CordonCause::LaneDeath)
@@ -2100,7 +2099,10 @@ mod tests {
         // A second delivery of the SAME lane death is Held, and re-pumping a
         // Faulted host must not overwrite the first record.
         assert_eq!(
-            owner.observe_cause(CordonCause::LaneDeath),
+            owner.feed_cause(
+                CordonCause::LaneDeath,
+                crate::arb_engine::fleet_wake::no_hosts_to_wake
+            ),
             degenbot_workers::posture::PostureChange::Held
         );
         driven.pump_handle().pump();

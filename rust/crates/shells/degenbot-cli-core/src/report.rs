@@ -848,7 +848,7 @@ pub enum StrategyReport {
         key: &'static str,
         outcome: crate::strategy::MutationOutcome,
     },
-    /// `strategy default` / `strategy remove`: the override was dropped so the
+    /// `strategy default`: the override was dropped so the
     /// schema default applies again.
     Defaulted {
         facet: crate::strategy::StrategyFacet,
@@ -1730,7 +1730,7 @@ fn updater_health_line(entry: &UpdaterStatus) -> String {
     if !record.is_active() {
         return format!("{PREFIX}not applicable (no active run)");
     }
-    let heartbeat_age_ms = entry.heartbeat_age_ms().unwrap_or_default();
+    let heartbeat_age_ms = entry.heartbeat_age_ms();
     let verdict = match (entry.health(), entry.fence()) {
         (Health::Compromised, FenceProbe::Missing) => {
             "compromised (no fence file exists while the record says the run is active)".to_string()
@@ -1741,17 +1741,29 @@ fn updater_health_line(entry: &UpdaterStatus) -> String {
         (Health::Stale, FenceProbe::Free(_)) => {
             "stale (the fence is free under an active record)".to_string()
         }
-        (Health::Stale, _) => format!(
-            "stale (heartbeat {heartbeat_age_ms} ms old, past the {HEARTBEAT_STALE_MS} ms grace)"
-        ),
+        (Health::Stale, _) => match heartbeat_age_ms {
+            Some(age) => {
+                format!("stale (heartbeat {age} ms old, past the {HEARTBEAT_STALE_MS} ms grace)")
+            }
+            None => String::from("stale (no heartbeat on the record)"),
+        },
         (Health::Live, _) => format!(
-            "live (fence held, heartbeat {heartbeat_age_ms} ms old; cursor lag not evaluated, \
-             this read takes no chain observation)"
+            "live (fence held, {}; cursor lag not evaluated, this read takes no chain observation)",
+            heartbeat_age_text(heartbeat_age_ms)
         ),
         (Health::Lagging, _) => "lagging (the cursor trails the last observed head)".to_string(),
         (Health::NotApplicable, _) => "not applicable".to_string(),
     };
     format!("{PREFIX}{verdict}")
+}
+
+/// A recorded heartbeat's age, as the health line spells it: a record that
+/// carries no heartbeat says so rather than reading as `0 ms old`.
+fn heartbeat_age_text(heartbeat_age_ms: Option<i64>) -> String {
+    heartbeat_age_ms.map_or_else(
+        || String::from("heartbeat unknown"),
+        |age| format!("heartbeat {age} ms old"),
+    )
 }
 
 /// The `heal` success / no-op text.
@@ -1853,5 +1865,17 @@ pub fn schema_state_label(state: &SchemaState) -> &'static str {
         SchemaState::FreshStandalone { .. } => "fresh_standalone",
         SchemaState::RustOwned { .. } => "rust_owned",
         SchemaState::Unrecognized => "unrecognized",
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_rendering_tests {
+    use super::heartbeat_age_text;
+
+    #[test]
+    fn a_record_with_no_heartbeat_renders_unknown_not_zero_ms() {
+        assert_eq!(heartbeat_age_text(None), "heartbeat unknown");
+        assert_eq!(heartbeat_age_text(Some(0)), "heartbeat 0 ms old");
+        assert_eq!(heartbeat_age_text(Some(250)), "heartbeat 250 ms old");
     }
 }

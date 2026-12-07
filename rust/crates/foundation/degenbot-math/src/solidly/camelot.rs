@@ -64,28 +64,23 @@ pub fn k_camelot(
 ///
 /// Direct port of the Camelot contract's `get_y_camelot`. Uses Solidly's
 /// [`calc_d`] (same `D` analytic) but Camelot's `f_camelot` + a simpler
-/// convergence check (delta <= 1 in either direction). 255-iteration cap, at
-/// which point it returns the last `y` (no revert).
+/// convergence check (delta <= 1 in either direction).
 ///
 /// # Errors
 ///
-/// Only surfaces [`SolidlyMathError::Overflow`] from the inner `calc_d`
-/// zero-division; the loop itself never reverts (returns the final `y`).
-#[must_use]
-pub fn get_y_camelot(x_0: U256, xy: U256, y_seed: U256) -> U256 {
+/// - [`SolidlyMathError::DidNotConverge`] when 255 iterations still leave a
+///   Newton step above 1 wei: the deployed contract reverts ("Failed to
+///   converge on a value for y"), so the last iterate is never a quote.
+/// - [`SolidlyMathError::Overflow`] on the zero-`D` divide-by-zero the
+///   deployed contract reverts on.
+pub fn get_y_camelot(x_0: U256, xy: U256, y_seed: U256) -> Result<U256, SolidlyMathError> {
     let mut y = y_seed;
     for _ in 0..255 {
         let y_prev = y;
         let k = f_camelot(x_0, y);
-        // calc_d's zero case is impossible (we'd never get here with x0==0
-        // since f_camelot would short-circuit). Wrapping div mirrors Solidity
-        // unchecked arithmetic.
         let d = calc_d(x_0, y);
         if d.is_zero() {
-            // A zero `D` is a division-by-zero revert on the deployed Camelot
-            // contract. This leaf returns `y` unchanged instead and leaves the
-            // revert mapping to the seam that drives `calc_exact_in_stable`.
-            return y;
+            return Err(SolidlyMathError::Overflow);
         }
         if k < xy {
             let dy = xy.wrapping_sub(k).wrapping_mul(ONE) / d;
@@ -96,13 +91,13 @@ pub fn get_y_camelot(x_0: U256, xy: U256, y_seed: U256) -> U256 {
         }
         if y > y_prev {
             if y.wrapping_sub(y_prev) <= U256::from(1u64) {
-                return y;
+                return Ok(y);
             }
         } else if y_prev.wrapping_sub(y) <= U256::from(1u64) {
-            return y;
+            return Ok(y);
         }
     }
-    y
+    Err(SolidlyMathError::DidNotConverge)
 }
 
 /// `amountOut` for an exact-input swap to a Camelot stable pool. Pre-baked
@@ -118,6 +113,7 @@ pub fn get_y_camelot(x_0: U256, xy: U256, y_seed: U256) -> U256 {
 /// - [`SolidlyMathError::InvalidTokenIn`] if `token_in` is not 0 or 1.
 /// - [`SolidlyMathError::Overflow`] on divide-by-zero.
 /// - Propagates [`k_camelot`]'s revert on uint256 overflow.
+/// - Propagates [`get_y_camelot`]'s non-convergence and zero-`D` reverts.
 #[expect(clippy::too_many_arguments)]
 pub fn calc_exact_in_stable_camelot(
     amount_in: U256,
@@ -159,7 +155,7 @@ pub fn calc_exact_in_stable_camelot(
         )
     };
 
-    let y_sol = get_y_camelot(amount_in_after_fee.wrapping_add(reserves_a), xy, reserves_b);
+    let y_sol = get_y_camelot(amount_in_after_fee.wrapping_add(reserves_a), xy, reserves_b)?;
     let y = reserves_b.wrapping_sub(y_sol);
     Ok(y.wrapping_mul(out_decimals) / ONE)
 }

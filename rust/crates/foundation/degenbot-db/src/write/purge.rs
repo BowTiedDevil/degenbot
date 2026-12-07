@@ -231,7 +231,7 @@ impl DegenbotDb {
             let removed = conn.execute(&sql, params![market_id])?;
             counts.push(AaveMarketPurgeCount {
                 table: step.table,
-                rows: i64::try_from(removed).unwrap_or(i64::MAX),
+                rows: crate::integer_column::integer_column(removed)?,
             });
         }
         let sql = format!(
@@ -242,7 +242,7 @@ impl DegenbotDb {
         let cleared = conn.execute(&sql, params![chain_id])?;
         counts.push(AaveMarketPurgeCount {
             table: GHO_TABLE,
-            rows: i64::try_from(cleared).unwrap_or(i64::MAX),
+            rows: crate::integer_column::integer_column(cleared)?,
         });
         Ok(counts)
     }
@@ -411,7 +411,7 @@ impl DegenbotDb {
             let removed = conn.execute(&sql, params![exchange_id])?;
             counts.push(PoolExchangePurgeCount {
                 table: step.table,
-                rows: i64::try_from(removed).unwrap_or(i64::MAX),
+                rows: crate::integer_column::integer_column(removed)?,
             });
         }
         Ok(counts)

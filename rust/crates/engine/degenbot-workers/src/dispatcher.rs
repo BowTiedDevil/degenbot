@@ -802,7 +802,31 @@ impl FleetHost {
     /// (the boot-time [`PostureWatch` subscription]), so a transition
     /// published by ANY feeder (this host, the process throttle feed, a
     /// future retune) sheds this host promptly.
-    pub fn observe_throttle(&mut self, now_ms: u64, sample: ThrottleSample) -> PostureChange {
+    ///
+    /// This is the PAIRED door, and the only one a caller outside this crate
+    /// has: `wake` runs exactly on the transitions the feed publishes (never on
+    /// `Held`), so a feeder cannot change the shared posture without stating the
+    /// host wake it owes. The host's own shed happens regardless of the wake.
+    pub fn feed_throttle(
+        &mut self,
+        now_ms: u64,
+        sample: ThrottleSample,
+        wake: impl FnOnce(),
+    ) -> PostureChange {
+        let change = self.observe_throttle(now_ms, sample);
+        if !matches!(change, PostureChange::Held) {
+            wake();
+        }
+        change
+    }
+
+    /// The crate-private feed [`feed_throttle`] pairs with the wake: in-crate
+    /// callers that already own the pairing (a host fixture) use it directly.
+    pub(crate) fn observe_throttle(
+        &mut self,
+        now_ms: u64,
+        sample: ThrottleSample,
+    ) -> PostureChange {
         let change = self.posture.observe_throttle(now_ms, sample);
         self.shed_if_cordoned();
         change

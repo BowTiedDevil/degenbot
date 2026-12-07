@@ -229,10 +229,11 @@ pub struct Measured {
     /// the production-observable commit cost; the continuous-evidence lane owns
     /// the per-block wall-clock measurement.
     pub commit_ms: Vec<f64>,
-    /// Peak sampled WAL bytes.
-    pub wal_max_bytes: u64,
-    /// Peak sampled whole-database bytes (db + wal + shm).
-    pub db_max_bytes: u64,
+    /// Peak sampled WAL bytes, or `None` when no sample could be read: a file
+    /// the sampler never measured is absence, not a zero-byte peak.
+    pub wal_max_bytes: Option<u64>,
+    /// Peak sampled whole-database bytes (db + wal + shm), same absence rule.
+    pub db_max_bytes: Option<u64>,
     /// Peak retained checkpoints observed.
     pub checkpoints_max: usize,
     /// Peak continuous evidence rows observed (frames + deltas).
@@ -244,6 +245,22 @@ pub struct Measured {
 }
 
 impl Measured {
+    /// The sampled growth stayed inside its declared caps. An unread sample
+    /// fails: absence is not evidence that growth stayed bounded.
+    #[must_use]
+    pub fn growth_within(
+        &self,
+        wal_cap_bytes: u64,
+        growth_cap_bytes: u64,
+        initial_bytes: u64,
+    ) -> bool {
+        let wal_ok = self.wal_max_bytes.is_some_and(|peak| peak <= wal_cap_bytes);
+        let growth_ok = self
+            .db_max_bytes
+            .is_some_and(|peak| peak <= initial_bytes.saturating_add(growth_cap_bytes));
+        wal_ok && growth_ok
+    }
+
     /// One pass a valid observation drove: its wall time is the pass's sample.
     fn record_driven_frame(&mut self, elapsed: Duration) {
         self.frame.record_driven(elapsed);
@@ -362,7 +379,8 @@ impl SoakReport {
         let _ = writeln!(
             out,
             "- resources: wal peak {} bytes · db peak {} bytes · checkpoints retained peak {} · evidence rows peak {}",
-            self.measured.wal_max_bytes, self.measured.db_max_bytes,
+            bytes_or_unreadable(self.measured.wal_max_bytes),
+            bytes_or_unreadable(self.measured.db_max_bytes),
             self.measured.checkpoints_max, self.measured.evidence_rows_max
         );
         let _ = writeln!(
@@ -1126,22 +1144,40 @@ fn lifecycle_watch(shared: &Arc<Shared>) {
 /// evidence and checkpoint counts the bounds judge.
 fn resource_watch(shared: &Arc<Shared>, wal: &Path, shm: &Path) {
     while !shared.stop_frames.load(Ordering::SeqCst) {
-        let size = |path: &Path| std::fs::metadata(path).map_or(0, |meta| meta.len());
-        let db = size(&shared.copy);
-        let wal_bytes = size(wal);
-        let shm_bytes = size(shm);
+        let db = sample_size(&shared.copy);
+        let wal_bytes = sample_size(wal);
+        let shm_bytes = sample_size(shm);
         if let Some((frames, deltas, checkpoints)) = evidence_counts(&shared.probe) {
             shared.note_measured(|measured| {
-                measured.wal_max_bytes = measured.wal_max_bytes.max(wal_bytes);
-                measured.db_max_bytes = measured
-                    .db_max_bytes
-                    .max(db.saturating_add(wal_bytes).saturating_add(shm_bytes));
+                if let (Some(db), Some(wal_bytes), Some(shm_bytes)) = (db, wal_bytes, shm_bytes) {
+                    grow(&mut measured.wal_max_bytes, wal_bytes);
+                    grow(
+                        &mut measured.db_max_bytes,
+                        db.saturating_add(wal_bytes).saturating_add(shm_bytes),
+                    );
+                }
                 measured.evidence_rows_max = measured.evidence_rows_max.max(frames + deltas);
                 measured.checkpoints_max = measured.checkpoints_max.max(checkpoints);
             });
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// One resource sample's byte count, or `None` when the file could not be read —
+/// an unread sample, never a zero the bounds would accept.
+fn sample_size(path: &Path) -> Option<u64> {
+    std::fs::metadata(path).ok().map(|meta| meta.len())
+}
+
+fn grow(slot: &mut Option<u64>, sample: u64) {
+    *slot = Some(slot.map_or(sample, |current| current.max(sample)));
+}
+
+/// A sampled byte count as the report spells it: an unread sample says so
+/// rather than rendering a zero the bound would accept.
+fn bytes_or_unreadable(sample: Option<u64>) -> String {
+    sample.map_or_else(|| String::from("unreadable"), |bytes| bytes.to_string())
 }
 
 /// The live-chain pump: the scripted head advances WITH the cursor (latest two
@@ -2269,16 +2305,14 @@ fn concurrent_verdicts(s: &mut Scenario<'_>) -> Result<(), String> {
             measured.checkpoints_max, measured.evidence_rows_max
         ),
     );
-    let wal_ok = measured.wal_max_bytes <= config.wal_cap_bytes;
-    let growth_ok = measured.db_max_bytes <= initial_bytes.saturating_add(config.growth_cap_bytes);
     s.push(
         "wal_and_database_growth_stay_inside_declared_bounds",
-        wal_ok && growth_ok,
+        measured.growth_within(config.wal_cap_bytes, config.growth_cap_bytes, initial_bytes),
         format!(
             "wal peak {} (cap {}) · total peak {} over a {}-byte copy (growth cap {})",
-            measured.wal_max_bytes,
+            bytes_or_unreadable(measured.wal_max_bytes),
             config.wal_cap_bytes,
-            measured.db_max_bytes,
+            bytes_or_unreadable(measured.db_max_bytes),
             initial_bytes,
             config.growth_cap_bytes
         ),
@@ -2523,5 +2557,26 @@ pub fn run(config: SoakConfig) -> Result<SoakReport, SoakFailure> {
     match failure {
         None => Ok(report),
         Some(failure) => Err(SoakFailure { report, failure }),
+    }
+}
+
+#[cfg(test)]
+mod resource_sample_tests {
+    use super::{bytes_or_unreadable, Measured};
+
+    #[test]
+    fn an_unreadable_resource_sample_fails_the_bound_verdict() {
+        let measured = Measured::default();
+        assert_eq!(
+            measured.wal_max_bytes, None,
+            "a sampler that read nothing has no peak, not a zero-byte peak"
+        );
+        assert_eq!(measured.db_max_bytes, None);
+        assert!(
+            !measured.growth_within(1 << 30, 1 << 30, 0),
+            "an unread sample must fail the growth verdict, never satisfy it"
+        );
+        assert_eq!(bytes_or_unreadable(measured.wal_max_bytes), "unreadable");
+        assert_eq!(bytes_or_unreadable(Some(4096)), "4096");
     }
 }

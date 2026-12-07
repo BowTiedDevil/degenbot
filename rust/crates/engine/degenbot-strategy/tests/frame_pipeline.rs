@@ -23,6 +23,7 @@ use alloy::eips::BlockId;
 use alloy::primitives::{address, aliases::U112, Address, B256, U256};
 use degenbot_db::fixture::FixtureDb;
 use degenbot_pools::state::slot_layout;
+use degenbot_pools::ConcentratedLiquiditySlotLayout;
 use degenbot_pools::{
     encode_v4_liquidity_slot, encode_v4_slot0, v4_liquidity_slot, v4_pool_state_base_slot,
     v4_slot0_slot, V4Slot0Parts,
@@ -30,7 +31,7 @@ use degenbot_pools::{
 use degenbot_simulation::sim::evm2::frame_replay::Evm2ReplayOutcome;
 use degenbot_simulation::sim::frame_replay::BaseFeeSource;
 use degenbot_simulation::sim::journal_pools::{
-    PoolFamily, PoolPostKind, TypedPoolPost, V4PoolDescriptor,
+    PoolFamily, PoolPostKind, PoolPostState, TypedPoolPost, V4PoolDescriptor, V4PoolSet,
 };
 use degenbot_simulation::RunVerdict;
 use std::sync::Arc;
@@ -364,6 +365,81 @@ fn golden_frame_extract_admit_solve_compose_end_to_end() {
     // digest evidence for the JSONL extract trace.
     let digest = state_digest(&extracted[0]);
     assert!(digest.starts_with("0x"), "digest {digest}");
+}
+
+/// A half the frame never touched is NOT a zero half: the digest marks each
+/// scalar field's presence, so an unobserved V3/V4 slot cannot collide with a
+/// genuinely observed zero — the sentinel family this boundary otherwise
+/// reintroduces inside itself.
+#[test]
+fn an_unobserved_half_differs_from_an_observed_zero_half() {
+    let family = PoolFamily::V3 {
+        layout: ConcentratedLiquiditySlotLayout::UniswapV3,
+        tick_spacing: 10,
+        current_tick_hint: None,
+    };
+    let address = address!("0x30b28ed8aa581fbc0191c3b532b0697773070e97");
+    let unobserved_v3 = PoolPostState {
+        address,
+        family: family.clone(),
+        kind: PoolPostKind::Typed(TypedPoolPost::V3 {
+            sqrt_price_x96: None,
+            tick: None,
+            liquidity: None,
+            touched_ticks: Vec::new(),
+        }),
+    };
+    let observed_zero_v3 = PoolPostState {
+        address,
+        family: family.clone(),
+        kind: PoolPostKind::Typed(TypedPoolPost::V3 {
+            sqrt_price_x96: Some(U256::ZERO),
+            tick: Some(0),
+            liquidity: Some(0),
+            touched_ticks: Vec::new(),
+        }),
+    };
+    assert_ne!(
+        state_digest(&unobserved_v3),
+        state_digest(&observed_zero_v3),
+        "an unobserved V3 half must not hash as an observed-zero half"
+    );
+    let unobserved_v4 = PoolPostState {
+        address,
+        family: PoolFamily::V4PoolManager {
+            pools: V4PoolSet::new(Vec::new()),
+        },
+        kind: PoolPostKind::Typed(TypedPoolPost::V4 {
+            pool_id: B256::ZERO,
+            sqrt_price_x96: None,
+            tick: None,
+            liquidity: None,
+            touched_ticks: Vec::new(),
+        }),
+    };
+    let observed_zero_v4 = PoolPostState {
+        address,
+        family: PoolFamily::V4PoolManager {
+            pools: V4PoolSet::new(Vec::new()),
+        },
+        kind: PoolPostKind::Typed(TypedPoolPost::V4 {
+            pool_id: B256::ZERO,
+            sqrt_price_x96: Some(U256::ZERO),
+            tick: Some(0),
+            liquidity: Some(0),
+            touched_ticks: Vec::new(),
+        }),
+    };
+    assert_ne!(
+        state_digest(&unobserved_v4),
+        state_digest(&observed_zero_v4),
+        "an unobserved V4 half must not hash as an observed-zero half"
+    );
+    assert_eq!(
+        state_digest(&unobserved_v3),
+        state_digest(&unobserved_v3.clone()),
+        "the digest stays deterministic for the same unobserved state"
+    );
 }
 
 /// The generalized WETH-entry intake reproduces the committed two-hop
@@ -1488,6 +1564,7 @@ async fn dry_run_fixture_frames_replay_end_to_end_without_classifier() {
         build_block_handle(
             &provider,
             pin,
+            12_000_000_000,
             &execution,
             &runtime.warm_cache,
             &anchor_state,

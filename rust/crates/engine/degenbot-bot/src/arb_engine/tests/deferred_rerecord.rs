@@ -39,7 +39,7 @@ fn kjwik5_deferred_future_price(outcome: &CycleOutcome) -> usize {
             deferred_future_price,
             ..
         } => deferred_future_price,
-        CycleArm::Shed { .. } | CycleArm::SkippedEmpty { .. } => 0,
+        CycleArm::Shed { .. } | CycleArm::SkippedEmpty { .. } | CycleArm::Refused => 0,
     }
 }
 

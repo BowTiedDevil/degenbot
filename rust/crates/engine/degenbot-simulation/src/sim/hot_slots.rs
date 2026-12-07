@@ -131,7 +131,16 @@ impl HotSlotStore {
     /// Record a completed capture's access list — the learning path: the
     /// slots the settled candidate actually touched, at the anchor its reads
     /// were pinned to.
-    pub fn record_capture(&self, anchor: u64, access_list: &AccessList) {
+    ///
+    /// `anchor` is the anchor the capture's reads were pinned to, and `None`
+    /// is that anchor being absent: a session with no block to record against
+    /// (a lab EVM, a default block env) learns NOTHING. There is no height to
+    /// invent for a capture that had none — a fabricated anchor keeps its
+    /// slots hot at every future query.
+    pub fn record_capture(&self, anchor: Option<u64>, access_list: &AccessList) {
+        let Some(anchor) = anchor else {
+            return;
+        };
         let mut inner = self.inner.lock();
         for item in &access_list.0 {
             if item.storage_keys.is_empty() {
@@ -256,7 +265,7 @@ mod tests {
     #[test]
     fn a_capture_teaches_its_touched_slots() {
         let store = HotSlotStore::new();
-        store.record_capture(100, &capture(&[(POOL, &[2, 4]), (TOKEN, &[0xbeef])]));
+        store.record_capture(Some(100), &capture(&[(POOL, &[2, 4]), (TOKEN, &[0xbeef])]));
         assert_eq!(
             store.slots_for(100, [POOL, TOKEN]),
             vec![
@@ -269,6 +278,47 @@ mod tests {
         assert!(
             store.slots_for(100, [Address::new([0x09; 20])]).is_empty(),
             "an address no capture touched teaches nothing"
+        );
+    }
+
+    /// A capture whose reads were pinned to no anchor teaches nothing: the
+    /// learning path has no height to record the slots against, so they never
+    /// enter the set — rather than entering it once and staying hot forever.
+    #[test]
+    fn a_capture_with_no_anchor_records_nothing() {
+        let store = HotSlotStore::new();
+        store.record_capture(None, &capture(&[(POOL, &[2, 4]), (TOKEN, &[0xbeef])]));
+        for anchor in [0u64, 1, u64::MAX] {
+            assert!(
+                store.slots_for(anchor, [POOL, TOKEN]).is_empty(),
+                "an anchorless capture is not live at {anchor}"
+            );
+            assert_eq!(
+                store.live_slot_count(anchor),
+                0,
+                "an anchorless capture is never counted at {anchor}"
+            );
+        }
+    }
+
+    /// A captured slot decays against the anchor its capture was recorded at:
+    /// live through `anchor + HOT_SLOT_DECAY_BLOCKS - 1`, gone at
+    /// `anchor + HOT_SLOT_DECAY_BLOCKS`.
+    #[test]
+    fn a_capture_decays_at_the_anchor_it_was_recorded_at() {
+        let store = HotSlotStore::new();
+        let learned_at = 4_000u64;
+        store.record_capture(Some(learned_at), &capture(&[(POOL, &[11])]));
+        assert_eq!(
+            store.slots_for(learned_at + HOT_SLOT_DECAY_BLOCKS - 1, [POOL]),
+            vec![(POOL, U256::from(11u64))],
+            "the last live anchor is the one before the declared window closes"
+        );
+        assert!(
+            store
+                .slots_for(learned_at + HOT_SLOT_DECAY_BLOCKS, [POOL])
+                .is_empty(),
+            "the capture's own anchor, not a fabricated one, closes the window"
         );
     }
 

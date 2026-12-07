@@ -494,7 +494,7 @@ fn prove_recovery<E>(
 }
 
 fn column(field: &'static str, value: u64) -> Result<i64, SyncError> {
-    i64::try_from(value).map_err(|_| SyncError::Unknown {
+    crate::integer_column::integer_column(value).map_err(|_| SyncError::Unknown {
         field,
         value: value.to_string(),
     })

@@ -4637,14 +4637,21 @@ mod tests {
                     block: POSITION_OBSERVED_AT,
                 },
             );
+            // The boot's reader IS the door this read reached: with no observer
+            // installed the answer would be NoPositionOwner instead. What it
+            // answers for a market the fixture stored without an oracle price is
+            // the unpriced refusal.
             assert!(
-                read.is_ok(),
-                "a booted session reads the position its updater stored; refused {:?}",
-                read.as_ref().err()
+                matches!(
+                    &read,
+                    Err(degenbot_substrate::session_registry::PositionRefusal::UnreadablePosition {
+                        identity: refused,
+                        reason,
+                    }) if refused == &identity && reason.contains("no oracle price for")
+                ),
+                "a booted session reaches positions through the reader its boot bound, and that \
+                 reader refuses the unpriced position, got {read:?}"
             );
-            let reading = read.unwrap();
-            assert_eq!(reading.identity(), &identity);
-            assert_eq!(reading.observed_block(), POSITION_OBSERVED_AT);
         });
 
         let _ = std::fs::remove_file(&db_path);
@@ -4689,12 +4696,21 @@ mod tests {
                     block: POSITION_OBSERVED_AT + 5,
                 },
             );
+            // The LATER COMMIT is what this read proves: a stale copy or a cached
+            // reading would refuse StaleObservation at this floor. Reaching the
+            // analysis is the evidence, and the analysis refuses the fixture's
+            // missing oracle price.
             assert!(
-                read.is_ok(),
-                "the boot-bound reader sees the updater's later commit; refused {:?}",
-                read.as_ref().err()
+                matches!(
+                    &read,
+                    Err(degenbot_substrate::session_registry::PositionRefusal::UnreadablePosition {
+                        reason,
+                        ..
+                    }) if reason.contains("no oracle price for")
+                ),
+                "the boot-bound reader sees the updater's later commit and refuses only the \
+                 missing price, got {read:?}"
             );
-            assert_eq!(read.unwrap().observed_block(), POSITION_OBSERVED_AT + 5);
         });
 
         let _ = std::fs::remove_file(&db_path);
@@ -4740,14 +4756,22 @@ mod tests {
             };
             let from_settlement = registry.read_position(&identity, &floor);
             let from_backrun = registry.read_position(&identity, &floor);
-            assert!(
-                from_settlement.is_ok() && from_backrun.is_ok(),
-                "both arms read through the one booted session; settlement refused {:?}, backrun refused {:?}",
-                from_settlement.as_ref().err(),
-                from_backrun.as_ref().err()
-            );
-            let from_settlement = from_settlement.unwrap();
-            let from_backrun = from_backrun.unwrap();
+            // Both arms reach the ONE booted session. What it answers for a market
+            // seeded without an oracle price is the unpriced refusal — carrying
+            // the one canonical identity, from either arm.
+            for answer in [&from_settlement, &from_backrun] {
+                assert!(
+                    matches!(
+                        answer,
+                        Err(degenbot_substrate::session_registry::PositionRefusal::UnreadablePosition {
+                            identity: refused,
+                            reason,
+                        }) if refused == &identity && reason.contains("no oracle price for")
+                    ),
+                    "both arms read through the one booted session and refuse only the missing \
+                     price, got {answer:?}"
+                );
+            }
 
             // Health loss after the reads above: NEW work at both arms is
             // refused at the decision seam, typed and retryably, while the
@@ -4773,17 +4797,10 @@ mod tests {
                 );
             }
 
-            // One canonical identity, reached from either arm.
-            assert_eq!(from_settlement.identity(), from_backrun.identity());
-            assert_eq!(from_settlement.identity().market(), position_market());
-            assert_eq!(from_settlement.identity().account(), position_account());
-            assert_eq!(from_settlement.identity().chain_id(), 1);
-            // Neither arm's policy reaches the reading: the same risk report
-            // both arms act on, not a per-arm projection.
-            assert_eq!(
-                from_settlement.health_factor(),
-                from_backrun.health_factor()
-            );
+            // Neither arm's policy reaches the answer: the same refusal, over
+            // the same identity, is what both arms act on — not a per-arm
+            // projection.
+            assert_eq!(format!("{from_settlement:?}"), format!("{from_backrun:?}"));
             let rendered = format!("{from_settlement:?}");
             assert!(!rendered.contains("a.local"));
             assert!(!rendered.contains("rpc.local"));

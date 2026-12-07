@@ -368,18 +368,22 @@ pub fn value_to_alloy_for_type(
             ))
         }
 
-        (DynSolType::Uint(bits), AbiValue::Uint(n, val_bits)) => {
-            // DynSolType constructed from a parsed AbiType should never have
-            // bit width 0. If it does, that's a bug in the caller.
-            debug_assert!(*bits > 0, "Uint bit width should never be 0");
-            let effective_bits = if *bits > 0 { *bits } else { val_bits.get() };
-            Ok(alloy::dyn_abi::DynSolValue::Uint(*n, effective_bits))
+        (DynSolType::Uint(bits), AbiValue::Uint(n, _)) => {
+            if *bits == 0 {
+                return Err(AbiDecodeError::UnsupportedType(
+                    "uint requires a non-zero bit width, got 0".to_string(),
+                ));
+            }
+            Ok(alloy::dyn_abi::DynSolValue::Uint(*n, *bits))
         }
 
-        (DynSolType::Int(bits), AbiValue::Int(n, val_bits)) => {
-            debug_assert!(*bits > 0, "Int bit width should never be 0");
-            let effective_bits = if *bits > 0 { *bits } else { val_bits.get() };
-            Ok(alloy::dyn_abi::DynSolValue::Int(*n, effective_bits))
+        (DynSolType::Int(bits), AbiValue::Int(n, _)) => {
+            if *bits == 0 {
+                return Err(AbiDecodeError::UnsupportedType(
+                    "int requires a non-zero bit width, got 0".to_string(),
+                ));
+            }
+            Ok(alloy::dyn_abi::DynSolValue::Int(*n, *bits))
         }
 
         // Cross-type coercion: a non-negative Python int is produced by
@@ -388,6 +392,11 @@ pub fn value_to_alloy_for_type(
         // widen the value if it fits, so e.g. `encode(["int128"], [0])` works
         // (mirroring `eth_abi`'s permissive coercion).
         (DynSolType::Int(bits), AbiValue::Uint(n, _)) => {
+            if *bits == 0 {
+                return Err(AbiDecodeError::UnsupportedType(
+                    "int requires a non-zero bit width, got 0".to_string(),
+                ));
+            }
             let signed = alloy::primitives::I256::try_from(*n).map_err(|_| {
                 AbiDecodeError::UnsupportedType(format!("value {n} does not fit in int{bits}"))
             })?;
@@ -602,6 +611,39 @@ mod tests {
         let values = vec![AbiValue::Address([0u8; 20])];
         let result = cached.encode(&values);
         assert!(matches!(result, Err(AbiDecodeError::InvalidLength(_))));
+    }
+
+    /// A zero bit width on the target dynamic type is a caller fault, and the
+    /// conversion refuses it: the value's own width is never substituted for
+    /// the requested one, in any build.
+    #[test]
+    fn test_uint_zero_bit_width_is_refused_not_repaired() {
+        use alloy::dyn_abi::DynSolType;
+
+        for ty in [DynSolType::Uint(0), DynSolType::Int(0)] {
+            let refused =
+                value_to_alloy_for_type(&AbiValue::Uint(U256::from(7u64), BitWidth::BITS_256), &ty);
+            assert!(
+                matches!(
+                    &refused,
+                    Err(AbiDecodeError::UnsupportedType(reason)) if reason.contains("bit width")
+                ),
+                "a zero bit width is refused and the refusal names it, got {refused:?}"
+            );
+        }
+        // -7 sits far inside the i256 range, so the conversion's failure arm
+        // cannot occur here; it is named rather than defaulted.
+        let Ok(negative) = alloy::primitives::I256::try_from(-7i64) else {
+            unreachable!("-7 is representable as an i256")
+        };
+        let refused = value_to_alloy_for_type(
+            &AbiValue::Int(negative, BitWidth::BITS_256),
+            &DynSolType::Int(0),
+        );
+        assert!(
+            matches!(&refused, Err(AbiDecodeError::UnsupportedType(_))),
+            "a signed zero bit width is refused, got {refused:?}"
+        );
     }
 
     #[test]

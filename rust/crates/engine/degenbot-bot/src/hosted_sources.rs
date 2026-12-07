@@ -346,6 +346,13 @@ pub enum HostedStartError {
     /// The owner has been torn down.
     #[error("this hosted-sources owner is torn down")]
     TornDown,
+    /// The boot's clock is a WS watch and nothing provisioned a dedicated runtime
+    /// to host it. `mint` builds that runtime exactly when the clock is a watch,
+    /// so reaching here is a wiring fault: it is refused BY NAME rather than
+    /// reported as a connect failure, which would silently downgrade this owner
+    /// to the poller.
+    #[error("the WS-watch clock has no dedicated pubsub runtime: this boot provisioned none")]
+    WatchHostUnprovisioned,
 }
 
 /// Why a [`HostedSources::take_stream`] was refused: the `stream_taken`
@@ -1062,10 +1069,7 @@ impl HostedSources {
         for pump in self.pumps.lock().iter() {
             pump.stop();
         }
-        // The receiver side may already be gone (a launch that failed after the
-        // sampler spawned, or a task that aborted): a send error is expected and
-        // harmless — a dropped sender ends both actors too.
-        let _ = self.shutdown.send(true);
+        signal_shutdown_best_effort(&self.shutdown);
         let plan = self.lifecycle.lock().teardown();
         drop(plan.head_publisher);
         drop(plan.head_ws_provider);
@@ -1127,12 +1131,26 @@ async fn connect_head_watch(
                 None
             }
         };
-        let _ = result_tx.send(transport);
+        best_effort_send(result_tx.send(transport));
     });
     result_rx.await.unwrap_or_else(|_| {
         tracing::error!("head watch connect task aborted - falling back to 200ms head poll");
         None
     })
+}
+
+/// Ask the head edge and the feed sampler to stop. A send error means no
+/// receiver remains — both actors have already exited — so a closed channel is
+/// the terminal this teardown drives to, not a fault to report.
+fn signal_shutdown_best_effort(shutdown: &watch::Sender<bool>) {
+    let _ = shutdown.send(true);
+}
+
+/// A send whose only failure mode is a vanished receiver: the actor that would
+/// have read the value has already exited, which is the terminal the caller is
+/// driving to. The name carries that verdict, so no call site has to argue it.
+fn best_effort_send<T>(result: Result<(), T>) {
+    let _ = result;
 }
 
 /// The publisher a clock binding carries, when it carries one.
@@ -1222,12 +1240,21 @@ async fn spawn_head_task(
         // The WS connect runs on the DEDICATED runtime, so the alloy pubsub
         // service it spawns lives there too — and is cancelled when teardown
         // drops that runtime; the head watch's driving task spawns on the same
-        // runtime for the same reason. The runtime is `Some` here by
-        // construction: `mint` builds it exactly when the clock is a WS watch.
-        let connected = match pubsub_runtime {
-            Some(runtime) => connect_head_watch(sender.clone(), ws_url, *chain_id, runtime).await,
-            None => None,
+        // runtime for the same reason.
+        let Some(runtime) = pubsub_runtime else {
+            // `mint` provisions the runtime exactly when the clock is a WS watch,
+            // so this is a wiring fault, not a connect failure. Refusing it here
+            // keeps the owner from silently downgrading to the poller on a boot
+            // nobody can explain; the once-only `Stopped` fact is published by
+            // this launch because no edge task will ever exist.
+            head_edge.exited();
+            return HeadEdgeLaunch {
+                publisher: binding_publisher(&clock),
+                transport: head_transport,
+                failure: Some(HostedStartError::WatchHostUnprovisioned),
+            };
         };
+        let connected = connect_head_watch(sender.clone(), ws_url, *chain_id, runtime).await;
         if let Some(transport) = connected {
             head_transport = Some(transport);
             head_edge.watch_connected();
@@ -1271,10 +1298,10 @@ async fn spawn_head_task(
         }
         HostedClockBinding::PumpOwned => None,
     };
-    let mut last_published = source
-        .subscription_mut()
-        .head()
-        .map_or(0, |head| head.number());
+    // The high-water mark is ABSENT until the clock has a head: a hub that has
+    // not delivered one yet is not a hub at block 0, and block 0 is a height a
+    // polled read can never beat.
+    let mut last_published = source.subscription_mut().head().map(|head| head.number());
     // The owner keeps its own publisher and transport clones; the edge keeps
     // these and drops them on exit.
     let owned_publisher = publisher.clone();
@@ -1336,7 +1363,7 @@ async fn head_iteration(
     source: &mut HeadEdgeSource,
     edge: &HeadEdge,
     poll_provider: Option<&Arc<AlloyProvider>>,
-    last_published: u64,
+    last_published: Option<u64>,
 ) -> Option<HeadObservation> {
     match edge.iteration() {
         // The poll is this edge's clock: one polled read per tick, and only a NEW
@@ -1344,7 +1371,9 @@ async fn head_iteration(
         // for a head it already reported.
         HeadIteration::Poll(cause) => {
             let observed = poll_head(poll_provider, PollReason::Clock(cause)).await?;
-            (observed.number() > last_published).then_some(observed)
+            last_published
+                .is_none_or(|last| observed.number() > last)
+                .then_some(observed)
         }
         // Watch (or external-hub) mode: the head edge resolves on a header's
         // arrival; the 2s bound keeps the edge live while the head is quiet.
@@ -1444,17 +1473,20 @@ fn publish_polled(sender: &HeadSender, anchor: &degenbot_core::canonical_head::C
 fn publish_observed(
     sender: Option<&HeadSender>,
     observation: HeadObservation,
-    last_published: u64,
-) -> u64 {
+    last_published: Option<u64>,
+) -> Option<u64> {
     match observation {
-        HeadObservation::Watched(_) => last_published,
+        // The clock's owner published this head, so the edge writes nothing. The
+        // mark still advances — the hub is at least this high — and an absent
+        // mark stays absent: a watched observation is not the edge's own read.
+        HeadObservation::Watched(number) => last_published.map(|last| last.max(number)),
         HeadObservation::Polled { anchor, .. } => {
             let number = anchor.number();
-            if number > last_published {
+            if last_published.is_none_or(|last| number > last) {
                 if let Some(sender) = sender {
                     publish_polled(sender, &anchor);
                 }
-                number
+                Some(number)
             } else {
                 last_published
             }
@@ -1701,7 +1733,7 @@ mod tests {
             Arc::new(move |head| {
                 let tx = tx.clone();
                 Box::pin(async move {
-                    let _ = tx.send(head);
+                    best_effort_send(tx.send(head));
                 })
             })
         };
@@ -2001,7 +2033,9 @@ mod tests {
                 "result": result,
             })
             .to_string();
-            let _ = ws.send(WsMessage::Text(reply.into())).await;
+            if ws.send(WsMessage::Text(reply.into())).await.is_err() {
+                break;
+            }
             if method == "eth_subscribe" {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 break;
@@ -2078,6 +2112,44 @@ mod tests {
             "start must dial both the head watch and the feed pump"
         );
         drop(hosted);
+    }
+
+    /// A WS-watch clock handed to the spawn WITHOUT its dedicated runtime is a
+    /// wiring fault, refused by name: it never becomes a connect failure that
+    /// quietly downgrades the owner to the poller.
+    #[tokio::test]
+    async fn a_watch_clock_without_its_runtime_is_refused_by_name() {
+        let (hub, sender) = claimed_hub();
+        let (_shutdown, shutdown_rx) = watch::channel(false);
+        let edge = Arc::new(HeadEdge::minted());
+        let clock = HostedClockBinding::Watch {
+            ws_url: "ws://127.0.0.1:1".to_string(),
+            provider: dead_loopback_poll_provider().await,
+            sender,
+            chain_id: 1,
+        };
+
+        let launch = spawn_head_task(hub, clock, None, shutdown_rx, Arc::clone(&edge), None).await;
+
+        assert!(
+            matches!(
+                launch.failure,
+                Some(HostedStartError::WatchHostUnprovisioned)
+            ),
+            "the missing runtime is named, not hidden behind a connect failure"
+        );
+        assert!(
+            launch.transport.is_none(),
+            "a refused watch hands back no WS transport"
+        );
+        assert!(
+            edge.mode() == HeadEdgeMode::Stopped,
+            "a refused watch never reports itself live"
+        );
+        assert!(
+            edge.iteration() == HeadIteration::Exit,
+            "the once-only Stopped fact is published by the refused launch"
+        );
     }
 
     /// Dropping a never-started owner is clean: nothing dialed, no actor ever
@@ -3005,7 +3077,7 @@ mod tests {
 
         let mut source = HeadEdgeSource::PumpOwned { subscription: head };
         let started = std::time::Instant::now();
-        let observed = head_iteration(&mut source, &edge, None, 0).await;
+        let observed = head_iteration(&mut source, &edge, None, None).await;
         assert!(
             observed.is_none(),
             "a closed pump-hosted clock observes nothing"
@@ -3054,7 +3126,7 @@ mod tests {
             subscription: head,
         };
         let started = std::time::Instant::now();
-        let observed = head_iteration(&mut source, &edge, None, 0).await;
+        let observed = head_iteration(&mut source, &edge, None, None).await;
         assert!(
             observed.is_none(),
             "the dead loopback provider answers no block"
@@ -3085,9 +3157,13 @@ mod tests {
                 anchor: resolved,
                 reason: PollReason::SourceClosed,
             },
-            0,
+            None,
         );
-        assert_eq!(published, 9, "a polled head advances the high-water mark");
+        assert_eq!(
+            published,
+            Some(9),
+            "a polled head advances the high-water mark"
+        );
         assert_eq!(
             head.borrow_and_update().map(|head| head.number()),
             Some(9),
@@ -3105,7 +3181,11 @@ mod tests {
         );
 
         let published = publish_observed(Some(&sender), HeadObservation::Watched(12), published);
-        assert_eq!(published, 9, "a watched head is not the edge's own read");
+        assert_eq!(
+            published,
+            Some(12),
+            "a watched head advances the mark without being written again"
+        );
         assert_eq!(
             head.borrow_and_update().map(|head| head.number()),
             Some(9),
@@ -3120,7 +3200,11 @@ mod tests {
             },
             published,
         );
-        assert_eq!(published, 9, "a re-read head is deduped, not re-published");
+        assert_eq!(
+            published,
+            Some(12),
+            "a re-read head cannot walk the mark backwards, and is not re-published"
+        );
     }
 
     /// The teardown is ONE ordered plan from EVERY phase: the deferred runtime

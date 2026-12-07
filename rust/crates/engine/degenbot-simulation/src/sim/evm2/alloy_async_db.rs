@@ -67,6 +67,11 @@ pub enum AlloyAsyncDbError {
     /// anchor's ancestry.
     #[error(transparent)]
     Ancestry(#[from] BlockHashError),
+    /// A code-by-hash read this adapter cannot answer: `get_account` eager-loads
+    /// code, and standard JSON-RPC has no code-by-hash method. An invariant
+    /// violation is a typed refusal, never a panic in the operator's build.
+    #[error("no code-by-hash read: get_account eager-loads code at the pinned anchor")]
+    CodeByHashUnsupported,
 }
 
 /// The account-row conversion every async adapter shares: an all-empty row is a
@@ -162,13 +167,17 @@ impl AsyncDatabase for AlloyAsyncDb<'_> {
         Ok(account_info_from_read(&read))
     }
 
-    /// Unreachable: `get_account` eager-loads code, the same invariant the
-    /// revm side relies on (`code_by_hash` is never invoked when `basic`
-    /// returns code inline). Standard JSON-RPC has no code-by-hash read, so
-    /// there is no honest implementation.
-    #[expect(clippy::panic)]
+    /// Unreachable by contract: `get_account` eager-loads code, the same
+    /// invariant the revm side relies on (`code_by_hash` is never invoked when
+    /// `basic` returns code inline). Standard JSON-RPC has no code-by-hash read,
+    /// so there is no honest implementation — a caller that reaches this gets the
+    /// same typed refusal the sibling adapters give, not a panic.
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "the AsyncDatabase trait fixes the signature; this leaf answers without an await"
+    )]
     async fn get_code_by_hash(&mut self, _code_hash: B256) -> Result<Bytecode, Self::Error> {
-        panic!("get_account eager-loads code — get_code_by_hash is never invoked");
+        Err(Self::Error::CodeByHashUnsupported)
     }
 
     /// One storage slot at the pinned anchor.
@@ -326,6 +335,24 @@ mod tests {
             ],
             "the one packet is the three-read batch, in hydration order"
         );
+    }
+
+    /// The code-by-hash leaf this adapter cannot implement answers with its
+    /// typed refusal in the release build the operator runs — never a panic.
+    #[tokio::test]
+    async fn code_by_hash_is_a_typed_refusal() {
+        let stub = ChainStub::serving();
+        let provider = stub.provider();
+        let mut db = AlloyAsyncDb::new(&provider, ReadAnchor::unresolved(0x1234));
+
+        assert!(
+            matches!(
+                db.get_code_by_hash(B256::repeat_byte(0xab)).await,
+                Err(AlloyAsyncDbError::CodeByHashUnsupported)
+            ),
+            "an unreachable contract reads as a refusal, not a panic"
+        );
+        assert!(stub.packets().is_empty(), "the refusal issues no read");
     }
 
     /// The all-empty rule survives the batch: a zero balance, zero nonce, and

@@ -153,9 +153,12 @@ mod tests {
         let busy: i64 = conn
             .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
             .unwrap();
+        let declared = match crate::integer_column::integer_column(BUSY_TIMEOUT_MS) {
+            Ok(declared) => declared,
+            Err(e) => unreachable!("the busy timeout fits an INTEGER column: {e:?}"),
+        };
         assert_eq!(
-            busy,
-            i64::try_from(BUSY_TIMEOUT_MS).unwrap(),
+            busy, declared,
             "the connection grants a competing writer the declared write-window budget"
         );
         let sync: i64 = conn

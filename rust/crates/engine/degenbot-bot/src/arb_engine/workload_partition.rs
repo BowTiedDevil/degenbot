@@ -17,8 +17,11 @@ use degenbot_core::op_info;
 /// worker count. One funnel so the arms can never re-derive the count and
 /// drift apart (a hermetic fleet under machine-derived bins aborts at the
 /// T2 grant — the host-only `just test-rust` failure).
-pub(crate) fn solve_bin_count() -> usize {
-    crate::arb_engine::executor::global_executor().bin_count()
+pub(crate) fn solve_bin_count() -> Result<usize, degenbot_workers::dispatcher::BootError> {
+    // A latched divergent-boot ride refuses the solve token itself: the count
+    // cannot be derived from a fleet booted for another cfg, and the refusal is
+    // the CALLER's to carry — this crate never kills its host process.
+    crate::arb_engine::executor::global_executor().map(|executor| executor.bin_count())
 }
 #[expect(clippy::doc_markdown)]
 /// LPT (longest-processing-time) bin-packing. Sorts items by
@@ -416,11 +419,18 @@ mod direct_seam_tests {
     #[test]
     fn solve_bin_count_delegates_to_the_executor_seat_count() {
         let _engine = ArbitrageEngine::new();
-        let n = solve_bin_count();
+        let n = match solve_bin_count() {
+            Ok(n) => n,
+            Err(err) => {
+                unreachable!("the test's own construction materializes the solve fleet: {err}")
+            }
+        };
         assert!(n >= 1, "the solve arm always owns at least one bin");
         assert_eq!(
             n,
-            crate::arb_engine::executor::global_executor().bin_count(),
+            crate::arb_engine::executor::global_executor()
+                .expect("the test's own construction materializes the solve fleet")
+                .bin_count(),
             "the sizing seam must not re-derive the bin count"
         );
     }

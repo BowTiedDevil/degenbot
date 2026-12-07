@@ -785,8 +785,8 @@ impl DegenbotDb {
                  liquidity_update_log_index = ?2 WHERE pool_id = ?3"
             ),
             rusqlite::params![
-                i64::try_from(block).unwrap_or(i64::MAX),
-                i64::try_from(log_index).unwrap_or(i64::MAX),
+                crate::integer_column::integer_column(block)?,
+                crate::integer_column::integer_column(log_index)?,
                 pool_id
             ],
         )?;
@@ -826,8 +826,8 @@ impl DegenbotDb {
                  liquidity_update_log_index = ?2 WHERE managed_pool_id = ?3"
             ),
             rusqlite::params![
-                i64::try_from(block).unwrap_or(i64::MAX),
-                i64::try_from(log_index).unwrap_or(i64::MAX),
+                crate::integer_column::integer_column(block)?,
+                crate::integer_column::integer_column(log_index)?,
                 managed_pool_id
             ],
         )?;

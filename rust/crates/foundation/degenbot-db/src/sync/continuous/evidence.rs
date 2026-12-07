@@ -126,7 +126,8 @@ fn height_from_column(field: &'static str, value: i64) -> Result<u64, EvidenceEr
 
 /// The stored `INTEGER` column value a chain height or sequence occupies.
 fn stored_column(field: &'static str, value: u64) -> Result<i64, EvidenceError> {
-    i64::try_from(value).map_err(|_| EvidenceError::UnstorableColumn { field, value })
+    crate::integer_column::integer_column(value)
+        .map_err(|_| EvidenceError::UnstorableColumn { field, value })
 }
 
 /// One stored `0x`-prefixed 32-byte hash.

@@ -646,19 +646,44 @@ impl PostureOwner {
         }
     }
 
+    /// Feed one throttle-poll delta, waking the fleet hosts through `wake` on a
+    /// real (non-`Held`) transition: the PAIRED door, and the only one a caller
+    /// outside this crate has. The raw feeds are crate-private, so a BOT-side
+    /// feeder cannot observe a posture change without waking the hosts it owes
+    /// the hint to.
+    ///
+    /// `wake` runs exactly on the transitions the feed publishes (never on
+    /// `Held`), and the transition value comes back unchanged.
+    pub fn feed_throttle(
+        &self,
+        now_ms: u64,
+        sample: ThrottleSample,
+        wake: impl FnOnce(),
+    ) -> PostureChange {
+        let change = self.observe_throttle(now_ms, sample);
+        if !matches!(change, PostureChange::Held) {
+            wake();
+        }
+        change
+    }
+
+    /// [`Self::feed_throttle`]'s typed-cause twin: one cause, one publish, one
+    /// host wake.
+    pub fn feed_cause(&self, cause: CordonCause, wake: impl FnOnce()) -> PostureChange {
+        let change = self.observe_cause(cause);
+        if !matches!(change, PostureChange::Held) {
+            wake();
+        }
+        change
+    }
+
     /// Feed one throttle-poll delta. Publishes to the feed ONLY on a real
     /// transition (`Held` ticks are silent — a subscriber never sees a
-    /// spurious edge).
-    ///
-    /// # Feeder-site contract (ADR-044)
-    /// A BOT-side caller of this method MUST also wake the fleet hosts on a
-    /// non-`Held` change (the degenbot-bot host waker,
-    /// `arb_engine::fleet_wake::wake_hosts`), which emits ONE untrusted,
-    /// seq-stamped `PostureEdge` per host. This crate cannot know about host
-    /// channels (layering), so the wake is the caller's obligation; the
-    /// host's `BackstopTick` bounds the damage if a feeder forgets, and the
-    /// hint never carries a posture value — hosts re-read the live owner.
-    pub fn observe_throttle(&self, now_ms: u64, sample: ThrottleSample) -> PostureChange {
+    /// spurious edge). Crate-private: a caller outside this crate goes through
+    /// [`Self::feed_throttle`], which owes the host wake, because this crate
+    /// cannot know about host channels (layering) and the host's `BackstopTick`
+    /// only bounds the damage of a forgotten wake.
+    pub(crate) fn observe_throttle(&self, now_ms: u64, sample: ThrottleSample) -> PostureChange {
         let (change, posture) = {
             let mut machine = self.machine.lock();
             let change = machine.observe(now_ms, sample);
@@ -677,12 +702,11 @@ impl PostureOwner {
     /// An idempotent re-feed of the holding cause returns `Held` and stays
     /// silent.
     ///
-    /// # Feeder-site contract (ADR-044)
-    /// A BOT-side caller of this method MUST also wake the fleet hosts on a
-    /// non-`Held` change; see [`Self::observe_throttle`]. On the lane-death
-    /// (`Faulted`) arm the wake still fires, and the host drains its held
-    /// receipts terminally instead of parking them.
-    pub fn observe_cause(&self, cause: CordonCause) -> PostureChange {
+    /// Crate-private like [`Self::observe_throttle`]: a caller outside this
+    /// crate goes through [`Self::feed_cause`], which owes the host wake. On the
+    /// lane-death (`Faulted`) arm the wake still fires, and the host drains its
+    /// held receipts terminally instead of parking them.
+    pub(crate) fn observe_cause(&self, cause: CordonCause) -> PostureChange {
         let (change, posture) = {
             let mut machine = self.machine.lock();
             let change = machine.observe_cause(cause);

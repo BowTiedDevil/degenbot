@@ -92,6 +92,7 @@ use ::evm2::ethereum::RecoveredTxEnvelope;
 use ::evm2::evm::{ExecutedTx, TxResult};
 use ::evm2::{BaseEvmTypes, Evm, ExecutionConfig};
 
+use crate::sim::storage_memo::ReadAnchor;
 use crate::sim::RunVerdict;
 
 /// The session's error type — the DB read class and the transact-refusal
@@ -299,6 +300,11 @@ pub struct Evm2SimSession<'h, 'a> {
     /// `None` = this session teaches nothing (a lab EVM with no session
     /// owner).
     hot_slots: Option<std::sync::Arc<crate::sim::hot_slots::HotSlotStore>>,
+    /// The block height this session's reads are pinned to — the anchor every
+    /// capture it completes teaches the hot-slot store. `None` = no anchored
+    /// block (a session opened over a default block env), so captures record
+    /// nothing: the height is absent, and an absent height is not a number.
+    capture_anchor: Option<u64>,
 }
 
 impl<'h, 'a> Evm2SimSession<'h, 'a> {
@@ -321,7 +327,17 @@ impl<'h, 'a> Evm2SimSession<'h, 'a> {
             block_env,
             jit: None,
             hot_slots: None,
+            capture_anchor: None,
         }
+    }
+
+    /// Pin the captures this session completes to `anchor` — the block the
+    /// session's reads are pinned to, projected from the handle that opened it.
+    /// A session without this records nothing into the hot-slot store.
+    #[must_use]
+    pub const fn with_capture_anchor(mut self, anchor: ReadAnchor) -> Self {
+        self.capture_anchor = Some(anchor.number());
+        self
     }
 
     /// Install the process-shared interpreter runner (the JIT spine) —
@@ -597,8 +613,7 @@ impl<'h, 'a> Evm2SimSession<'h, 'a> {
         let Some(hot_slots) = &self.hot_slots else {
             return;
         };
-        let anchor = u64::try_from(self.block_env.number).unwrap_or(u64::MAX);
-        hot_slots.record_capture(anchor, &capture.access_list);
+        hot_slots.record_capture(self.capture_anchor, &capture.access_list);
     }
 }
 

@@ -13,8 +13,15 @@
 
 use rusqlite::{named_params, params, Connection, OptionalExtension};
 
-use super::coverage::{column, hex, CheckpointAnchor};
+use super::coverage::{hex, CheckpointAnchor};
 use super::evidence::BranchCursor;
+
+/// A branch height as its `INTEGER` column value: a height the column cannot
+/// hold is refused rather than stored as a stand-in number.
+fn column(value: u64) -> Result<i64, rusqlite::Error> {
+    crate::integer_column::integer_column(value)
+        .map_err(|range| rusqlite::Error::ToSqlConversionFailure(Box::new(range)))
+}
 use super::recovery::{AbandonedError, AbandonedReport};
 use crate::sync::error::{CursorClaim, SyncError};
 use crate::sync::lifecycle::CursorOrigin;
@@ -152,7 +159,7 @@ pub(super) fn delete_below(
         DELETE_BELOW_IDENTITY_CREATIONS,
         named_params! {
             ":market": market_id,
-            ":base_height": column(base.height()),
+            ":base_height": column(base.height())?,
         },
     )?;
     let deltas = remove(
@@ -160,7 +167,7 @@ pub(super) fn delete_below(
         DELETE_BELOW_DELTAS,
         named_params! {
             ":market": market_id,
-            ":base_height": column(base.height()),
+            ":base_height": column(base.height())?,
         },
     )?;
     let frames = remove(
@@ -168,7 +175,7 @@ pub(super) fn delete_below(
         DELETE_BELOW_FRAMES,
         named_params! {
             ":market": market_id,
-            ":base_height": column(base.height()),
+            ":base_height": column(base.height())?,
         },
     )?;
     let checkpoints = remove(
@@ -176,9 +183,9 @@ pub(super) fn delete_below(
         DELETE_BELOW_CHECKPOINTS,
         named_params! {
             ":market": market_id,
-            ":base_height": column(base.height()),
+            ":base_height": column(base.height())?,
             ":base_hash": hex(base.hash()),
-            ":newest_height": column(newest.height()),
+            ":newest_height": column(newest.height())?,
             ":newest_hash": hex(newest.hash()),
         },
     )?;
@@ -198,12 +205,13 @@ pub(crate) fn delete_above(
     market_id: i64,
     ancestor: BranchCursor,
 ) -> Result<AbandonedReport, AbandonedError> {
+    let ancestor_height = column(ancestor.height()).map_err(AbandonedError::Column)?;
     let creations = connection
         .execute(
             DELETE_ABOVE_IDENTITY_CREATIONS,
             named_params! {
                 ":market": market_id,
-                ":ancestor": column(ancestor.height()),
+                ":ancestor": ancestor_height,
             },
         )
         .map_err(AbandonedError::Creations)?;
@@ -212,7 +220,7 @@ pub(crate) fn delete_above(
             DELETE_ABOVE_DELTAS,
             named_params! {
                 ":market": market_id,
-                ":ancestor": column(ancestor.height()),
+                ":ancestor": ancestor_height,
             },
         )
         .map_err(AbandonedError::Deltas)?;
@@ -221,7 +229,7 @@ pub(crate) fn delete_above(
             DELETE_ABOVE_FRAMES,
             named_params! {
                 ":market": market_id,
-                ":ancestor": column(ancestor.height()),
+                ":ancestor": ancestor_height,
             },
         )
         .map_err(AbandonedError::Frames)?;
@@ -230,7 +238,7 @@ pub(crate) fn delete_above(
             DELETE_ABOVE_CHECKPOINTS,
             named_params! {
                 ":market": market_id,
-                ":ancestor": column(ancestor.height()),
+                ":ancestor": ancestor_height,
                 ":ancestor_hash": hex(ancestor.hash()),
             },
         )

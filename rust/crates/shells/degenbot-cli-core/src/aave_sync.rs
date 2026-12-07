@@ -232,15 +232,23 @@ pub(crate) fn run_markets(
         }
         if policy == Policy::Update {
             crate::aave::cleanup_zero_balance_positions(&database_path, market.id)?;
-            if args.backup {
-                let to_block = report.to_block.unwrap_or_default();
-                let backup = crate::aave::backup_for_block(&database_path, to_block)?;
-                tracing::info!(
+            match (args.backup, report.to_block) {
+                (true, Some(to_block)) => {
+                    let backup = crate::aave::backup_for_block(&database_path, to_block)?;
+                    tracing::info!(
+                        chain_id = chain,
+                        to_block,
+                        backup = %backup.display(),
+                        "created Aave database backup at block"
+                    );
+                }
+                (true, None) => tracing::warn!(
                     chain_id = chain,
-                    to_block,
-                    backup = %backup.display(),
-                    "created Aave database backup at block"
-                );
+                    market = market.id,
+                    "skipped the requested Aave database backup: the run reported no stop \
+                     block, and a backup named for a block the run never reached is not a backup"
+                ),
+                (false, _) => {}
             }
         }
     }

@@ -24,7 +24,7 @@ use degenbot_rpc::provider::AlloyProvider;
 use degenbot_simulation::sim::evm2::frame_replay::{read_view_word, Evm2ScratchEvm};
 use degenbot_simulation::sim::evm2::handle::Evm2ScratchDb;
 use degenbot_simulation::sim::journal_pools::{
-    PoolFamily, PoolPostKind, PoolPostState, TypedPoolPost,
+    PoolFamily, PoolFamilyTag, PoolPostKind, PoolPostState, TypedPoolPost,
 };
 use degenbot_substrate::connector_index::{V2ConnectorIndex, V2Edge, V3Edge};
 use degenbot_substrate::pool_ingress::{
@@ -238,11 +238,16 @@ pub async fn admit_extracted_verified(
     };
     for st in states {
         let PoolPostKind::Typed(tp) = &st.kind else {
-            // A V4 post-state in a frame that also carried typed states: the
-            // V4 half is observed but not admitted (no V4 lane yet). Record
-            // the skip so a mixed frame is never silently empty-armed on the
-            // V4 side.
-            skip(trace, st.address, "v4-half-unobserved");
+            // An untyped post-state is observed but never admitted: a V4 half in
+            // a frame that also carried typed states (no V4 lane yet), or a
+            // family whose own words the frame never touched. The skip NAMES the
+            // family, so a trace never records a V4 cause for a V2 frame.
+            let reason = match st.family.tag() {
+                PoolFamilyTag::V2Pair => "v2-reserves-absent",
+                PoolFamilyTag::V3 => "v3-half-unobserved",
+                PoolFamilyTag::V4PoolManager => "v4-half-unobserved",
+            };
+            skip(trace, st.address, reason);
             continue;
         };
         match &st.family {

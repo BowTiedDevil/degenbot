@@ -102,8 +102,8 @@ impl RetainedEvidence {
     /// and storage the market actually holds, never authoritative.
     pub(crate) fn usage(self) -> EvidenceUsage {
         EvidenceUsage {
-            rows: Some(column(self.rows())),
-            bytes: Some(column(self.bytes)),
+            rows: crate::integer_column::integer_column_absent(self.rows()),
+            bytes: crate::integer_column::integer_column_absent(self.bytes),
             checkpoint: self.checkpoint.map(|(height, hash)| identity(height, hash)),
         }
     }
@@ -199,8 +199,4 @@ fn evidence_b_trees(connection: &Connection) -> Result<Vec<String>, DbError> {
 fn b_tree_bytes(connection: &Connection, b_tree: &str) -> Result<u64, DbError> {
     let bytes: i64 = connection.query_row(B_TREE_BYTES, params![b_tree], |row| row.get(0))?;
     Ok(bytes.cast_unsigned())
-}
-
-fn column(value: u64) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
 }

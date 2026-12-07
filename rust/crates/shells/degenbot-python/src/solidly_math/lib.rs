@@ -202,8 +202,9 @@ pub fn get_y_solidly(
 ///
 /// # Errors
 ///
-/// Never reverts from the loop; surfaces `ValueError` only if the inner
-/// `calc_d` would divide by zero (a revert on the deployed contract).
+/// Raises the deployed contract's own reverts: `ValueError` when the Newton
+/// walk exhausts its 255-iteration cap ("Failed to converge on a value for y"),
+/// and `ZeroDivisionError` when the inner `calc_d` would divide by zero.
 #[pyfunction(signature = (x_0, xy, y))]
 pub fn camelot_get_y_camelot(
     x_0: &Bound<'_, PyAny>,
@@ -215,7 +216,8 @@ pub fn camelot_get_y_camelot(
         extract_u256(x_0)?,
         extract_u256(xy)?,
         extract_u256(y)?,
-    );
+    )
+    .map_err(solidly_err)?;
     u256_to_py_obj(py, result)
 }
 

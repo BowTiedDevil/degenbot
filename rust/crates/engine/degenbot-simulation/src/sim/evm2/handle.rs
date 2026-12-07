@@ -253,6 +253,7 @@ impl<'a> Evm2BlockSimHandle<'a> {
         // provider I/O.
         let hot_slots = self.warm_cache.read().hot_slots();
         Evm2SimSession::with_block_env(&mut self.evm, self.block_env)
+            .with_capture_anchor(self.anchor)
             .with_jit(self.jit.clone())
             .with_hot_slots(hot_slots)
     }

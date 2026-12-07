@@ -37,7 +37,7 @@ fn pure_v2_path_finds_profitable_arb() {
     )
     .unwrap();
     // Solve
-    let results = engine.cycle.solve_all(&engine.registry);
+    let results = engine.cycle.solve_all_ok(&engine.registry);
     // Should find a profitable arbitrage
     assert!(!results.is_empty(), "should find profitable V2-V2 arb");
     let solve_result = results.values().next().unwrap();
@@ -136,7 +136,7 @@ fn pure_v3_path_finds_profitable_arb() {
         ],
     )
     .unwrap();
-    let results = engine.cycle.solve_all(&engine.registry);
+    let results = engine.cycle.solve_all_ok(&engine.registry);
     // V3-V3 arb depends on the exact price divergence — the important thing
     // is that the path resolves and the solver runs without panicking.
     // With a single tick spacing of 60 and 0.6% total fees, the arb may
@@ -202,7 +202,7 @@ fn mixed_v2_to_v3_path_finds_arb() {
     .unwrap();
     // Even if no profit found (depends on exact numbers),
     // solve_all should run without panicking
-    let results = engine.cycle.solve_all(&engine.registry);
+    let results = engine.cycle.solve_all_ok(&engine.registry);
     // Just verify it doesn't crash
     let _ = results;
 }
@@ -432,7 +432,7 @@ fn rebuild_on_v2_update_changes_results() {
     )
     .unwrap();
     // Initial solve
-    let results_before = engine.cycle.solve_all(&engine.registry);
+    let results_before = engine.cycle.solve_all_ok(&engine.registry);
     // Apply V2 update to make pool A even more mispriced
     process_updates(
         &mut engine,
@@ -751,7 +751,7 @@ fn v4_int128_overflow_path_rejected() {
                 .insert(path_id, std::sync::Arc::new(resolved));
         }
     }
-    let results_map = engine.cycle.solve_all(&engine.registry);
+    let results_map = engine.cycle.solve_all_ok(&engine.registry);
     engine.cycle.results.clear();
     for (pid, r) in results_map {
         engine.cycle.results.insert(pid, r);

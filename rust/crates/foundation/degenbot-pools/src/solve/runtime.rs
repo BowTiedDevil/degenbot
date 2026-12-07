@@ -6,7 +6,7 @@
 //! This follows ADR-021: the owner packs every runtime stance at construction
 //! and passes the same configuration to every solve.
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnchorSweep {
     Full,
     CenterOnly,
@@ -18,7 +18,7 @@ pub enum AnchorSweep {
 /// each names one runtime stance (`clippy::struct_excessive_bools` accepted:
 /// a stance pack is the point of the value).
 #[expect(clippy::struct_excessive_bools)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SolveRuntimeConfig {
     /// `DEGENBOT_WALK_EVENT_SOLVER=0` forces legacy grow + bisection
     /// instead of the event solver.

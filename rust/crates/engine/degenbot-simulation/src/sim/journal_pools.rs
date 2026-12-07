@@ -200,10 +200,12 @@ pub enum TypedPoolPost {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PoolPostKind {
     Typed(TypedPoolPost),
-    /// The frame touched ONLY state the extractor cannot decode — a V4
-    /// `PoolManager` whose slots match no known poolId, or an empty known
-    /// set. Skipped upstream with `observe reason="v4_unsupported"`, never
-    /// guessed.
+    /// The frame touched ONLY state the extractor cannot decode, so there is
+    /// no post-state to report: a V2 pair whose reserves word is absent from
+    /// the settled journal (a frame that never reached the pair, or touched
+    /// only another of its slots), a V4 `PoolManager` whose slots match no
+    /// known poolId, or an empty known set. Skipped upstream with
+    /// `observe reason="v4_unsupported"`, never guessed.
     Unsupported,
 }
 
@@ -258,12 +260,12 @@ pub fn extract_pool_post_states(
         }
         let kind = match family {
             PoolFamily::V4PoolManager { .. } => unreachable!("V4 handled above"),
-            PoolFamily::V2Pair => PoolPostKind::Typed(TypedPoolPost::V2 {
-                reserves: journal_word(U256::from(slot_layout::V2_RESERVES_SLOT)).map_or_else(
-                    || slot_layout::decode_v2_reserves_word(U256::ZERO),
-                    slot_layout::decode_v2_reserves_word,
-                ),
-            }),
+            PoolFamily::V2Pair => match journal_word(U256::from(slot_layout::V2_RESERVES_SLOT)) {
+                Some(word) => PoolPostKind::Typed(TypedPoolPost::V2 {
+                    reserves: slot_layout::decode_v2_reserves_word(word),
+                }),
+                None => PoolPostKind::Unsupported,
+            },
             PoolFamily::V3 {
                 layout,
                 tick_spacing,

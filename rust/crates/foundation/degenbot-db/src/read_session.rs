@@ -438,5 +438,8 @@ fn refuse_stale_evidence<P: Policy>(
 }
 
 pub(crate) fn now_ms() -> i64 {
-    i64::try_from(degenbot_core::time::unix_ms()).unwrap_or(i64::MAX)
+    match crate::integer_column::integer_column(degenbot_core::time::unix_ms()) {
+        Ok(now) => now,
+        Err(range) => unreachable!("a wall clock cannot leave the column domain: {range}"),
+    }
 }

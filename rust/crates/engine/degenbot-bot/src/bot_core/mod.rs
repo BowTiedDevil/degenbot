@@ -80,7 +80,7 @@ pub(crate) mod stage_machine;
 pub(crate) mod stage_telemetry;
 
 // The pools/substrate-owned types are home at `degenbot_pools::*` and
-// `degenbot_substrate::*`; do not re-add compat re-exports in this module.
+// `degenbot_substrate::*`.
 pub use balancer_stable_state::{
     BalancerStablePoolIdentity, BalancerStablePoolState, RegisterBalancerStablePoolParams,
 };

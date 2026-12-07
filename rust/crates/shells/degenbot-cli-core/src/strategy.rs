@@ -216,12 +216,6 @@ pub enum StrategyCommand {
         facet: StrategyFacet,
         key: String,
     },
-    /// `strategy remove <facet> <key>`: the `default` verb's traditional
-    /// spelling (`strategy default` reads clearer; both behave identically).
-    Remove {
-        facet: StrategyFacet,
-        key: String,
-    },
 }
 
 impl StrategyCommand {
@@ -309,7 +303,7 @@ pub(crate) fn execute(
                 outcome,
             })
         }
-        StrategyCommand::Default { facet, key } | StrategyCommand::Remove { facet, key } => {
+        StrategyCommand::Default { facet, key } => {
             let file = ctx.resolve_config_file()?;
             let key = facet_lookup(*facet, key)?;
             let loaded = load(&file, ctx)?;
@@ -1000,41 +994,6 @@ mod tests {
                 .mevblocker_backrun
                 .priority_fee_gwei,
             2
-        );
-    }
-
-    #[test]
-    fn remove_is_the_default_verb_alias() {
-        let file = test_file("remove-alias");
-        let env = empty_env();
-        let ctx = ctx_at(&env, &file);
-        execute(
-            &StrategyCommand::Set {
-                facet: StrategyFacet::MevblockerBackrun,
-                key: "bundle_gas_est".to_string(),
-                value: "333000".to_string(),
-            },
-            &ctx,
-            &NoPrompt,
-        )
-        .expect("set executes");
-        execute(
-            &StrategyCommand::Remove {
-                facet: StrategyFacet::MevblockerBackrun,
-                key: "bundle_gas_est".to_string(),
-            },
-            &ctx,
-            &NoPrompt,
-        )
-        .expect("remove executes");
-        let restored = BotConfigLoader::new()
-            .with_config_path(&file)
-            .without_env()
-            .load()
-            .expect("config loads");
-        assert_eq!(
-            restored.config.strategy.mevblocker_backrun.bundle_gas_est,
-            300_000
         );
     }
 

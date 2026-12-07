@@ -99,8 +99,11 @@ pub fn decode_reserve_configuration_bitmap(config_bitmap: U256) -> ReserveConfig
         debt_ceiling,
         liquidation_protocol_fee,
         unbacked_mint_cap,
-        e_mode_category_id: (e_mode_category > 0)
-            .then_some(i64::try_from(e_mode_category).unwrap_or(i64::MAX)),
+        e_mode_category_id: if e_mode_category > 0 {
+            crate::integer_column::integer_column_absent(e_mode_category)
+        } else {
+            None
+        },
         flash_loan_enabled,
         isolation_mode,
         borrowable_in_isolation,
@@ -362,9 +365,9 @@ impl DegenbotDb {
                         debt_ceiling = ?8, e_mode_category_id = ?9 \
                      WHERE asset_id = ?10",
                     params![
-                        i64::try_from(decoded.ltv).unwrap_or(i64::MAX),
-                        i64::try_from(decoded.liquidation_threshold).unwrap_or(i64::MAX),
-                        i64::try_from(decoded.liquidation_bonus).unwrap_or(i64::MAX),
+                        crate::integer_column::integer_column(decoded.ltv)?,
+                        crate::integer_column::integer_column(decoded.liquidation_threshold)?,
+                        crate::integer_column::integer_column(decoded.liquidation_bonus)?,
                         decoded.borrowing_enabled,
                         decoded.flash_loan_enabled,
                         decoded.borrowable_in_isolation,
@@ -390,9 +393,9 @@ impl DegenbotDb {
                     params![
                         id,
                         asset_id,
-                        i64::try_from(decoded.ltv).unwrap_or(i64::MAX),
-                        i64::try_from(decoded.liquidation_threshold).unwrap_or(i64::MAX),
-                        i64::try_from(decoded.liquidation_bonus).unwrap_or(i64::MAX),
+                        crate::integer_column::integer_column(decoded.ltv)?,
+                        crate::integer_column::integer_column(decoded.liquidation_threshold)?,
+                        crate::integer_column::integer_column(decoded.liquidation_bonus)?,
                         decoded.e_mode_category_id,
                         decoded.borrowing_enabled,
                         decoded.flash_loan_enabled,
@@ -445,9 +448,9 @@ impl DegenbotDb {
                      WHERE id = ?6",
                     params![
                         label,
-                        i64::try_from(ltv).unwrap_or(i64::MAX),
-                        i64::try_from(liquidation_threshold).unwrap_or(i64::MAX),
-                        i64::try_from(liquidation_bonus).unwrap_or(i64::MAX),
+                        crate::integer_column::integer_column(ltv)?,
+                        crate::integer_column::integer_column(liquidation_threshold)?,
+                        crate::integer_column::integer_column(liquidation_bonus)?,
                         price_source,
                         id,
                     ],
@@ -465,9 +468,9 @@ impl DegenbotDb {
                         market_id,
                         category_id,
                         label,
-                        i64::try_from(ltv).unwrap_or(i64::MAX),
-                        i64::try_from(liquidation_threshold).unwrap_or(i64::MAX),
-                        i64::try_from(liquidation_bonus).unwrap_or(i64::MAX),
+                        crate::integer_column::integer_column(ltv)?,
+                        crate::integer_column::integer_column(liquidation_threshold)?,
+                        crate::integer_column::integer_column(liquidation_bonus)?,
                         price_source,
                     ],
                 )?;

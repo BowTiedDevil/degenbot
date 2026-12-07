@@ -13,7 +13,16 @@ submission-time chain read before stamping.
 
 from __future__ import annotations
 
-import warnings
+from typing import Never
+
+
+class RelayPostureRefused(RuntimeError):
+    """A retired relay-posture verb was called.
+
+    The retired name stays reachable only so a caller still spelling it meets a
+    typed refusal naming the replacement, rather than a different answer under
+    the same name.
+    """
 
 
 class RelayPostureUnsettled(RuntimeError):
@@ -58,24 +67,21 @@ class RelayPosture:
         return bool(self._relay_urls)
 
     @staticmethod
-    def reserve_base(local_nonce: int, *, size: int) -> int:
-        """Keep the legacy passthrough signature; nonces are issued by the Rust authority.
+    def reserve_base(*_args: object, **_kwargs: object) -> Never:
+        """Retired verb: the relay posture reserves no nonce.
 
-        Retained only so an out-of-tree caller does not silently lose the
-        method. The caller's nonce is returned unchanged and no reservation
-        is recorded: the settlement seam seeds the authority from the chain
-        read and lets the authority lease the nonce.
+        Nonce issuance belongs to the process-wide Rust ``NonceAuthority``, which
+        the settlement seam seeds from the submission-time chain read and leases
+        per transaction. A Python-side reservation would hand the caller a nonce
+        the authority never issued, so the name survives only to refuse.
 
-        Returns:
-            The caller's nonce, unchanged.
+        Raises:
+            RelayPostureRefused: On every call.
 
         """
-        del size  # the reservation range no longer exists
-        warnings.warn(
-            "RelayPosture.reserve_base is retired: nonce issuance moved to the Rust "
-            "NonceAuthority; the relay posture no longer keeps a Python reservation "
-            "table. The caller's nonce is returned unchanged.",
-            DeprecationWarning,
-            stacklevel=2,
+        msg = (
+            "RelayPosture.reserve_base is retired: nonce issuance belongs to the "
+            "Rust NonceAuthority (seeded from the submission-time chain read). No "
+            "nonce is reserved and none is returned."
         )
-        return local_nonce
+        raise RelayPostureRefused(msg)

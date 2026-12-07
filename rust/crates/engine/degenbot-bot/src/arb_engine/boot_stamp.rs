@@ -7,8 +7,15 @@
 //! (`cfg_hash`). The per-role `OnceLock<BootStamp>` statics in the three
 //! fleet executors are now identified COURIERS, not anonymous stance
 //! carriers: the first construction wins the fleet materialization, every
-//! later construction RIDES, and a divergent-cfg ride is counted in prod
-//! (warn log per winner/rider pair) and ILLEGAL in tests (a `panic!`).
+//! later construction RIDES, and a divergent-cfg ride is REFUSED — in every
+//! build — with a typed [`FleetBootMismatch`] carried to the fleet seam.
+//!
+//! The refusal is a process fact, not a build fact. It used to be a `panic!`
+//! behind `#[cfg(test)]` beside a production warn log, so the operator's build
+//! quietly shared one fleet between two divergent boots and only a test build
+//! could see it. [`REFUSED_RIDE`] latches the first refusal for the whole
+//! process and [`crate::arb_engine::fleet_boot::global_executor`] turns it into
+//! the typed boot refusal no fleet submit can miss.
 //!
 //! The `cfg_hash` recipe is FNV-1a over the boot's fields with the f64
 //! quota folded in BIT-EXACTLY via `f64::to_bits` — never a
@@ -20,7 +27,6 @@
 //! DIFFERENT boots would misclassify a divergent rider as identical
 //! (silencing a warn, never firing a false positive); the probability is
 //! about 2^-64 per pair — documented here as the accepted floor.
-use degenbot_core::op_warn;
 use degenbot_workers::dispatcher::FleetBoot;
 use std::sync::atomic::{AtomicU64, Ordering};
 /// The fleet roles a boot stamps (one ledger row per role, first writer
@@ -164,56 +170,88 @@ impl BootStamp {
 /// same boot.
 type Ride = (u64, u64);
 type LedgerRow = (&'static str, u64, u64, Vec<Ride>);
-/// The boot-audit ledger (the honesty molecule): first writer per role
-/// records the BOOT row; every later construction records a RIDE —
-/// silently when byte-identical (a legal rider), counted+warned in prod
-/// and `panic!`-illegal in tests when the cfg hash DIVERGES.
+/// The boot-audit ledger (the honesty molecule): the first writer per role
+/// records the BOOT row and owns the ride list; every later construction
+/// appends itself as a ride under that row. A byte-identical ride is a legal
+/// rider. A DIVERGENT ride is appended too, and additionally latches the
+/// process-wide refusal ([refused_ride]) — nothing panics, nothing aborts.
 static LEDGER: parking_lot::Mutex<Vec<LedgerRow>> = parking_lot::Mutex::new(Vec::new());
+/// A second engine that rode a fleet booted for a DIFFERENT cfg.
+///
+/// First-fleet-wins means the rider cannot be served: the fleet's slots,
+/// queues, and budget describe the winner's boot, so the refusal is the only
+/// answer that keeps one process on one fleet contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "mixed-boot fleet ride refused: engine {rider_engine} rode role {role} booted by engine {winner_engine} (winner cfg {winner_cfg:016x}, rider cfg {rider_cfg:016x})"
+)]
+pub(crate) struct FleetBootMismatch {
+    /// The role whose ledger row the rider diverged from.
+    pub(crate) role: &'static str,
+    /// The engine that installed the winning boot.
+    pub(crate) winner_engine: u64,
+    /// The winning boot's cfg hash.
+    pub(crate) winner_cfg: u64,
+    /// The refused rider's engine id.
+    pub(crate) rider_engine: u64,
+    /// The refused rider's cfg hash.
+    pub(crate) rider_cfg: u64,
+}
+/// The process's FIRST refused ride. Latched by [`record_ride`] the moment a
+/// divergent ride is refused, so the fleet seam answers every submitter with
+/// the same typed refusal instead of materializing a fleet nobody booted for.
+static REFUSED_RIDE: parking_lot::Mutex<Option<FleetBootMismatch>> = parking_lot::Mutex::new(None);
+fn latch() -> parking_lot::MutexGuard<'static, Option<FleetBootMismatch>> {
+    REFUSED_RIDE.lock()
+}
+/// The process's first refused ride, if a construction was refused.
+pub(crate) fn refused_ride() -> Option<FleetBootMismatch> {
+    *latch()
+}
+/// Clear the refusal latch. TEST-ONLY: the latch is a PROCESS fact, so the
+/// canonical single-process test lane (one process per test binary) would carry
+/// one test's refusal into the next. Production never clears it — the first
+/// divergence latches for the life of the process.
+#[cfg(test)]
+pub(crate) fn reset_refused_ride() {
+    *latch() = None;
+}
 /// Record a construction's fleet-boot install for `role` (called at each
-/// `install_boot`'s head). Divergent-cfg rides: prod = count + one warn;
-/// test = ILLEGAL (a `panic!` naming both engine ids + cfg hashes).
-pub(crate) fn record_ride(role: BootRole, stamp: &BootStamp) {
+/// install_boot's head). An identical-cfg rider is a legal, silent ride; a
+/// divergent-cfg rider is refused with the [`FleetBootMismatch`] naming both
+/// engines and both cfg hashes, and latched in [`REFUSED_RIDE`]. A refused
+/// ride is NOT ledgered as a rider: it never rode.
+pub(crate) fn record_ride(role: BootRole, stamp: &BootStamp) -> Result<(), FleetBootMismatch> {
     let mut rows = LEDGER.lock();
     match rows.iter_mut().find(|(r, ..)| *r == role.label()) {
         Some((_, _, winner_cfg, rides)) if *winner_cfg == stamp.cfg_hash => {
-            rides.push((stamp.engine_id, stamp.cfg_hash)); // identical-boot rider: legal, silent
-        }
-        Some((_, winner_engine, winner_cfg, rides)) => {
-            // DIFFERENT-cfg rider: prod = count + one warn per pair; test =
-            // ILLEGAL by construction (the F2 fire drill).
             rides.push((stamp.engine_id, stamp.cfg_hash));
-            op_warn!(
-                domain = solver,
-                role = role.label(),
-                winner_engine = winner_engine,
-                winner_cfg = format_args!("{winner_cfg:016x}"),
-                rider_engine = stamp.engine_id,
-                rider_cfg = format_args!("{:016x}", stamp.cfg_hash),
-                "mixed-boot fleet ride: first-fleet-wins, rider cfg diverges"
-            );
-            #[cfg(test)]
-            panic_mixed_boot_ride_illegal_in_tests(*winner_cfg, stamp);
+            Ok(())
         }
-        None => rows.push((role.label(), stamp.engine_id, stamp.cfg_hash, Vec::new())),
+        Some((_, winner_engine, winner_cfg, _)) => {
+            let mismatch = FleetBootMismatch {
+                role: role.label(),
+                winner_engine: *winner_engine,
+                winner_cfg: *winner_cfg,
+                rider_engine: stamp.engine_id,
+                rider_cfg: stamp.cfg_hash,
+            };
+            let mut latched = latch();
+            latched.get_or_insert(mismatch);
+            Err(mismatch)
+        }
+        None => {
+            rows.push((role.label(), stamp.engine_id, stamp.cfg_hash, Vec::new()));
+            Ok(())
+        }
     }
 }
-/// The test-build arm of the ledger: a divergent-cfg ride is
-/// ILLEGAL in tests by construction — the F2 fire drill. Prod builds never
-/// compile this (the warn + the ledger row carry the whole story there).
-#[cfg(test)]
-#[expect(
-    clippy::panic,
-    reason = "in test builds a mixed-boot ride is ILLEGAL by construction (the F2 fire drill)"
-)]
-fn panic_mixed_boot_ride_illegal_in_tests(winner_cfg: u64, stamp: &BootStamp) {
-    panic!(
-        "Mixed-boot rides are ILLEGAL in tests: engine {} (cfg_hash {winner_cfg:016x} won) rode a fleet booted for a different cfg (rider cfg_hash {:016x})",
-        stamp.engine_id,
-        stamp.cfg_hash
-    );
-}
 #[cfg(all(test, not(miri)))]
-#[expect(clippy::expect_used)]
+#[expect(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a fixture asserting an impossible arm states the invariant in its message; the arm cannot occur"
+)]
 mod tests {
     use super::{fnv1a_boot, BootRole, BootStamp, LEDGER};
     use crate::arb_engine::lifecycle::register_and_solve_path;
@@ -285,9 +323,9 @@ mod tests {
         let c = BootStamp::of(other);
         assert!(!a.same_cfg(&c), "a divergent cfg is NOT a legal ride");
     }
-    /// F2: the mixed-cfg fire drill — a SECOND engine's
-    /// construction with a DIVERGENT cfg must make the ride ILLEGAL in
-    /// tests.
+    /// F2: the mixed-cfg fire drill — a SECOND engine's construction with a
+    /// DIVERGENT cfg must be REFUSED with the typed FleetBootMismatch, in the
+    /// same build the operator runs.
     ///
     /// The divergence knob must diverge on EVERY host tier: a pure
     /// `fleet.quota_cpus` override can hash byte-equal to the default
@@ -306,7 +344,7 @@ mod tests {
     /// divergent value stays a LOCAL construction fact and cannot leak
     /// into any parallel or later construction (R10).
     #[test]
-    fn mixed_cfg_ride_is_illegal_in_tests() {
+    fn a_second_engine_with_a_divergent_boot_is_refused() {
         use degenbot_substrate::state_lock::StateLock;
         use degenbot_substrate::BotState;
         use std::sync::Arc;
@@ -332,33 +370,62 @@ mod tests {
             .load()
             .expect("the divergent cfg must load from explicit sources");
         let cfg_b = Arc::new(loaded.config);
-        // Engine B: constructed DIRECTLY with the local cfg (its
-        // construction's install_boot records a DIVERGENT-cfg ride — in
-        // test builds that is a panic).
+        // Engine B: constructed DIRECTLY with the local cfg. Its construction's
+        // install_boot records a DIVERGENT-cfg ride, which is refused with the
+        // typed error and latched process-wide — no panic, no catch_unwind.
         let cfg_ref = Arc::clone(&cfg_b);
-        let ride = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let core = Arc::new(StateLock::new(BotState::new()));
-            let _engine_b = ArbitrageEngine::with_core_cfg(core, &cfg_ref);
-        }));
+        let core = Arc::new(StateLock::new(BotState::new()));
+        let engine_b = ArbitrageEngine::with_core_cfg(core, &cfg_ref);
         // Non-leak snapshot #2, AFTER the ride.
         let installed_after = degenbot_config::holder::installed();
-        let err = ride.expect_err("a divergent-cfg ride must be ILLEGAL in tests");
-        let msg = err
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| err.downcast_ref::<&str>().copied())
-            .expect("panic payload is the ledger panic");
-        assert!(
-            msg.contains("Mixed-boot rides are ILLEGAL in tests"),
-            "the panic must name the construction rule: {msg}"
+        let Some(mismatch) = crate::arb_engine::boot_stamp::refused_ride() else {
+            panic!("a divergent-cfg ride is refused, and the refusal is latched")
+        };
+        assert_eq!(
+            mismatch.rider_cfg,
+            fleet_boot_stamp(&engine_b,).cfg_hash,
+            "the refusal names the rider's own boot"
         );
+        assert_ne!(
+            mismatch.winner_cfg, mismatch.rider_cfg,
+            "the refusal names two DIFFERENT boots"
+        );
+        assert!(
+            mismatch
+                .to_string()
+                .contains("mixed-boot fleet ride refused"),
+            "the typed refusal states the rule: {mismatch}"
+        );
+        // The fleet seam refuses every submitter: the pooled sim executor
+        // materializes a TYPED boot refusal, never a fleet.
+        let sim = crate::arb_engine::fleet_boot::FleetBootRegistry::process()
+            .sim()
+            .global_executor(crate::arb_engine::fleet_sim_executor::FleetSimExecutor::boot);
+        match sim {
+            Err(degenbot_workers::dispatcher::BootError::Invariant(reason)) => assert!(
+                reason.contains("mixed-boot fleet ride refused"),
+                "the fleet seam states the refused ride: {reason}"
+            ),
+            Err(other) => panic!("the fleet seam refuses with its own invariant arm: {other}"),
+            Ok(_) => panic!("a divergent construction's fleet must be refused, never materialized"),
+        }
         assert_eq!(
             installed_before, installed_after,
             "the divergent cfg must NEVER cross the process-global holder boundary"
         );
-        // White-box (order-independent): ledger rows exist whose recorded
-        // RIDE diverges from their BOOT winner — B's divergent-cfg install
-        // was both recorded AND loud before the panic caught it.
+        // The SOLVE arm refuses too, on the same latch: the pooled sim slot's
+        // typed refusal is not the only door a divergent construction can use.
+        let solve = crate::arb_engine::fleet_solve_executor::global_fleet_solve_executor();
+        match solve {
+            Err(degenbot_workers::dispatcher::BootError::Invariant(reason)) => assert!(
+                reason.contains("mixed-boot fleet ride refused"),
+                "the solve arm states the refused ride: {reason}"
+            ),
+            Err(other) => panic!("the solve arm refuses with its own invariant arm: {other}"),
+            Ok(_) => panic!("a divergent construction must not solve through the fleet"),
+        }
+        // A refused ride never RODE: every admitted rider is byte-identical to
+        // its winner.
         let rows = LEDGER.lock();
         let divergent_rides: usize = rows
             .iter()
@@ -366,9 +433,9 @@ mod tests {
                 rides.iter().filter(|&&(_, h)| h != *winner_cfg).count()
             })
             .sum();
-        assert!(
-            divergent_rides >= 1,
-            "the divergent-cfg ride must be recorded in the ledger before the panic"
+        assert_eq!(
+            divergent_rides, 0,
+            "a refused ride is not an admitted rider"
         );
         assert_eq!(
             fleet_boot_stamp(&engine_a, ).boot(),
@@ -377,6 +444,56 @@ mod tests {
             ),
             "engine A's construction boot is the schema-default boot (the divergent cfg stayed local to B)"
         );
+        // The latch is a PROCESS fact: the canonical single-process test lane
+        // (one process per test binary) would carry this refusal into the next
+        // test, so it is cleared here — after this test's assertions have proved
+        // it latched.
+        crate::arb_engine::boot_stamp::reset_refused_ride();
+    }
+    /// BLOCKER-2 regression: the latch is a process fact, and meeting it can
+    /// only produce a TYPED refusal — a solve seam asked from a concurrent
+    /// thread returns Err and the process lives. The previous shape aborted
+    /// inside the seam, which killed the whole single-process test binary.
+    #[test]
+    fn a_latched_refusal_refuses_a_concurrent_solve_seam_without_killing_the_process() {
+        use degenbot_substrate::state_lock::StateLock;
+        use degenbot_substrate::BotState;
+        use std::sync::Arc;
+        // The canonical single-process lane is sequential, so a latch left by
+        // an earlier test is not concurrent with this one.
+        crate::arb_engine::boot_stamp::reset_refused_ride();
+        let _engine_a = ArbitrageEngine::new();
+        let loaded = BotConfigLoader::new()
+            .without_env()
+            .with_cli("runtime.fleet_profile", "pinned")
+            .load()
+            .expect("the divergent cfg must load from explicit sources");
+        let cfg_b = Arc::new(loaded.config);
+        let core = Arc::new(StateLock::new(BotState::new()));
+        let _engine_b = ArbitrageEngine::with_core_cfg(core, &cfg_b);
+        assert!(
+            crate::arb_engine::boot_stamp::refused_ride().is_some(),
+            "the divergent ride is latched before any seam is asked"
+        );
+        let seam = std::thread::spawn(|| {
+            (
+                crate::arb_engine::fleet_solve_executor::global_fleet_solve_executor().is_err(),
+                crate::arb_engine::executor::global_executor().is_err(),
+                crate::arb_engine::workload_partition::solve_bin_count().is_err(),
+            )
+        });
+        let refused = match seam.join() {
+            Ok(refused) => refused,
+            Err(_) => unreachable!(
+                "the seam thread returns a value; an abort would have killed this harness"
+            ),
+        };
+        assert_eq!(
+            refused,
+            (true, true, true),
+            "every solve seam refuses with its typed error from a concurrent thread"
+        );
+        crate::arb_engine::boot_stamp::reset_refused_ride();
     }
     /// F3: the positive control — a second engine with a
     /// byte-IDENTICAL boot is a legal, silent rider: no panic, the shared
@@ -487,7 +604,8 @@ mod tests {
             &engine_a.registry,
             &mut engine_a.delivery,
         );
-        let handle_after_a = crate::arb_engine::fleet_solve_executor::global_fleet_solve_executor();
+        let handle_after_a = crate::arb_engine::fleet_solve_executor::global_fleet_solve_executor()
+            .expect("engine A's twin construction materializes the shared solve fleet");
         engine_b.cycle.run_epoch(
             crate::arb_engine::test_harness::cycle_ticket(
                 &crate::arb_engine::tests::test_keys::affected_keys(
@@ -501,7 +619,8 @@ mod tests {
             &engine_b.registry,
             &mut engine_b.delivery,
         );
-        let handle_after_b = crate::arb_engine::fleet_solve_executor::global_fleet_solve_executor();
+        let handle_after_b = crate::arb_engine::fleet_solve_executor::global_fleet_solve_executor()
+            .expect("engine B rides engine A's solve fleet");
         assert!(
             std::ptr::eq(handle_after_a, handle_after_b),
             "the fleet must materialize EXACTLY ONCE: engine B must ride the shared executor"

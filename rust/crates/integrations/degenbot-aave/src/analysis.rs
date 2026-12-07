@@ -23,6 +23,38 @@ use std::collections::HashMap;
 use crate::{ray_mul_ceil, ray_mul_floor, WadRayError};
 use alloy::primitives::U256;
 use degenbot_db::aave::{AaveCollateralPositionRecord, AaveDebtPositionRecord, AaveUserRecord};
+use thiserror::Error;
+
+/// A position whose asset the oracle could not price.
+///
+/// The health factor, the totals and every other decision-facing value refuse
+/// on this: pricing an absent oracle entry at 1 reads a liquidatable account as
+/// safe, and no value is better than a false "safe".
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("no oracle price for {asset}")]
+pub struct UnpricedAsset {
+    /// The unpriced underlying's address.
+    pub asset: String,
+}
+
+impl UnpricedAsset {
+    fn of(asset: &str) -> Self {
+        Self {
+            asset: asset.to_string(),
+        }
+    }
+}
+
+/// Why a position analysis could not answer.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum AnalysisError {
+    /// A scaled-balance computation overflowed.
+    #[error(transparent)]
+    WadRay(#[from] WadRayError),
+    /// A position carrying value holds an asset with no oracle price.
+    #[error(transparent)]
+    Unpriced(#[from] UnpricedAsset),
+}
 
 /// Basis points: `10_000` = 100%.
 pub const BASIS_POINTS: i64 = 10_000;
@@ -64,15 +96,13 @@ impl CollateralPositionData {
         }
     }
 
-    /// Balance adjusted by price, in oracle base currency units.
-    /// Returns `actual_balance * price`; if price is `None`, returns
-    /// `actual_balance` (assumes price = 1).
+    /// Balance adjusted by price, in oracle base currency units:
+    /// `actual_balance * price`, or `None` when the asset has no oracle
+    /// price. An unpriced asset has no value to report — the caller refuses
+    /// rather than pricing it at 1.
     #[must_use]
-    pub fn price_adjusted_balance(&self) -> U256 {
-        match self.price {
-            Some(price) => self.actual_balance * price,
-            None => self.actual_balance,
-        }
+    pub fn price_adjusted_balance(&self) -> Option<U256> {
+        self.price.map(|price| self.actual_balance * price)
     }
 }
 
@@ -90,15 +120,13 @@ pub struct DebtPositionData {
 }
 
 impl DebtPositionData {
-    /// Balance adjusted by price, in oracle base currency units.
-    /// Returns `actual_balance * price`; if price is `None`, returns
-    /// `actual_balance` (assumes price = 1).
+    /// Balance adjusted by price, in oracle base currency units:
+    /// `actual_balance * price`, or `None` when the asset has no oracle
+    /// price. An unpriced asset has no value to report — the caller refuses
+    /// rather than pricing it at 1.
     #[must_use]
-    pub fn price_adjusted_balance(&self) -> U256 {
-        match self.price {
-            Some(price) => self.actual_balance * price,
-            None => self.actual_balance,
-        }
+    pub fn price_adjusted_balance(&self) -> Option<U256> {
+        self.price.map(|price| self.actual_balance * price)
     }
 }
 
@@ -354,38 +382,42 @@ pub fn build_debt_position_data(
 ///
 /// `HF = Σ(collateral · price · LT) / (Σ(debt · price) · BASIS_POINTS)`
 ///
-/// Prices are in 8-decimal oracle format. Returns `None` when there is no
-/// debt (or the effective debt is zero). For isolation mode, debt is capped
-/// at the debt ceiling when `isolation_mode_debt > 0`.
+/// Prices are in 8-decimal oracle format. Ok(None) when there is no debt (or
+/// the effective debt is zero). For isolation mode, debt is capped at the debt
+/// ceiling when isolation_mode_debt is non-zero.
 ///
-/// # Panics
+/// # Errors
 ///
-/// Panics if the `BASIS_POINTS` (`10_000`) constant fails its cast to `u64` —
-/// it cannot, `BASIS_POINTS` is a compile-time `const` well within `u64` range.
-#[must_use]
+/// [`UnpricedAsset`] when a position carrying value holds an asset with no
+/// oracle price. The factor refuses: an unpriced leg priced at 1 would report a
+/// fabricated ratio.
 #[expect(clippy::cast_sign_loss)]
 pub fn calculate_health_factor(
     collateral_positions: &[CollateralPositionData],
     debt_positions: &[DebtPositionData],
     isolation_mode_debt: U256,
     isolation_debt_ceiling: Option<U256>,
-) -> Option<f64> {
-    if debt_positions.is_empty() && isolation_mode_debt == U256::ZERO {
-        return None;
-    }
-
+) -> Result<Option<f64>, UnpricedAsset> {
     let mut weighted_collateral = U256::ZERO;
     for collateral_pos in collateral_positions {
-        if collateral_pos.is_enabled_as_collateral && collateral_pos.actual_balance > U256::ZERO {
-            let weighted = collateral_pos.price_adjusted_balance()
-                * U256::from(collateral_pos.effective_liquidation_threshold().max(0) as u64);
-            weighted_collateral += weighted;
+        if !collateral_pos.is_enabled_as_collateral || collateral_pos.actual_balance == U256::ZERO {
+            continue;
         }
+        let priced = collateral_pos
+            .price_adjusted_balance()
+            .ok_or_else(|| UnpricedAsset::of(&collateral_pos.asset_address))?;
+        weighted_collateral +=
+            priced * U256::from(collateral_pos.effective_liquidation_threshold().max(0) as u64);
     }
 
     let mut total_debt = U256::ZERO;
     for debt_pos in debt_positions {
-        total_debt += debt_pos.price_adjusted_balance();
+        if debt_pos.actual_balance == U256::ZERO {
+            continue;
+        }
+        total_debt += debt_pos
+            .price_adjusted_balance()
+            .ok_or_else(|| UnpricedAsset::of(&debt_pos.asset_address))?;
     }
 
     if isolation_mode_debt > U256::ZERO {
@@ -395,24 +427,22 @@ pub fn calculate_health_factor(
     }
 
     if total_debt == U256::ZERO {
-        return None;
+        return Ok(None);
     }
 
     #[expect(clippy::expect_used)] // BASIS_POINTS (10_000) always fits u64
     let denom = total_debt * U256::try_from(BASIS_POINTS).expect("BASIS_POINTS fits u64");
-    Some(u256_to_f64(weighted_collateral) / u256_to_f64(denom))
+    Ok(Some(u256_to_f64(weighted_collateral) / u256_to_f64(denom)))
 }
 
 /// Analyze a single user's position for liquidation risk.
 ///
 /// # Errors
 ///
-/// Returns [`WadRayError`] if any scaled-balance computation overflows.
-///
-/// # Panics
-///
-/// Panics if the `BASIS_POINTS` (`10_000`) constant fails its cast to `u64` —
-/// it cannot, `BASIS_POINTS` is a compile-time `const` well within `u64` range.
+/// [`AnalysisError::WadRay`] if any scaled-balance computation overflows, and
+/// [`AnalysisError::Unpriced`] when a position carrying value holds an asset
+/// the price map does not cover. A partial price map is not a cheaper
+/// analysis: the summary refuses rather than valuing the missing leg at 1.
 #[expect(clippy::cast_sign_loss, clippy::implicit_hasher)]
 pub fn analyze_user_position(
     user: &AaveUserRecord,
@@ -420,7 +450,7 @@ pub fn analyze_user_position(
     debt_positions: &[AaveDebtPositionRecord],
     collateral_config_map: &HashMap<i64, bool>,
     price_map: Option<&HashMap<String, U256>>,
-) -> Result<UserPositionSummary, WadRayError> {
+) -> Result<UserPositionSummary, AnalysisError> {
     let user_emode = user.e_mode;
     let empty_map = HashMap::new();
     let prices = price_map.unwrap_or(&empty_map);
@@ -457,24 +487,27 @@ pub fn analyze_user_position(
         &debt_data,
         isolation_mode_debt,
         user.isolation_debt_ceiling,
-    );
+    )?;
 
-    let total_collateral_value = collateral_data
+    let mut total_collateral_value = U256::ZERO;
+    let mut max_ltv_capacity = U256::ZERO;
+    for position in collateral_data
         .iter()
-        .filter(|p| p.is_enabled_as_collateral)
-        .map(CollateralPositionData::price_adjusted_balance)
-        .sum::<U256>();
+        .filter(|p| p.is_enabled_as_collateral && p.actual_balance > U256::ZERO)
+    {
+        let priced = position
+            .price_adjusted_balance()
+            .ok_or_else(|| UnpricedAsset::of(&position.asset_address))?;
+        total_collateral_value += priced;
+        max_ltv_capacity += priced * U256::from(position.ltv.max(0) as u64);
+    }
 
-    let total_debt_value = debt_data
-        .iter()
-        .map(DebtPositionData::price_adjusted_balance)
-        .sum::<U256>();
-
-    let max_ltv_capacity = collateral_data
-        .iter()
-        .filter(|p| p.is_enabled_as_collateral)
-        .map(|p| p.price_adjusted_balance() * U256::from(p.ltv.max(0) as u64))
-        .sum::<U256>();
+    let mut total_debt_value = U256::ZERO;
+    for position in debt_data.iter().filter(|p| p.actual_balance > U256::ZERO) {
+        total_debt_value += position
+            .price_adjusted_balance()
+            .ok_or_else(|| UnpricedAsset::of(&position.asset_address))?;
+    }
     let total_debt_raw = total_debt_value;
 
     let max_ltv_ratio = if total_debt_raw > U256::ZERO && max_ltv_capacity > U256::ZERO {
@@ -587,6 +620,23 @@ mod tests {
         }
     }
 
+    const UNIT_PRICE: u128 = 1_000_000;
+
+    /// The pure factor over fully priced fixtures.
+    #[expect(
+        clippy::expect_used,
+        reason = "every fixture in this module prices its positions; a refusal here is the fixture's own bug"
+    )]
+    fn factor(
+        collateral: &[CollateralPositionData],
+        debt: &[DebtPositionData],
+        isolation_debt: U256,
+        ceiling: Option<U256>,
+    ) -> Option<f64> {
+        calculate_health_factor(collateral, debt, isolation_debt, ceiling)
+            .expect("every fixture here prices its positions")
+    }
+
     // ── TestHealthFactorPure ──────────────────────────────────────────────
 
     #[test]
@@ -600,9 +650,9 @@ mod tests {
             7500,
             true,
             false,
-            None,
+            Some(UNIT_PRICE),
         );
-        let result = calculate_health_factor(&[collateral], &[], U256::ZERO, None);
+        let result = factor(&[collateral], &[], U256::ZERO, None);
         assert!(result.is_none());
     }
 
@@ -617,10 +667,10 @@ mod tests {
             7500,
             true,
             false,
-            None,
+            Some(UNIT_PRICE),
         );
-        let debt = make_debt_position_data(&addr(1), "USDC", 500, 500, None);
-        let result = calculate_health_factor(&[collateral], &[debt], U256::ZERO, None);
+        let debt = make_debt_position_data(&addr(1), "USDC", 500, 500, Some(UNIT_PRICE));
+        let result = factor(&[collateral], &[debt], U256::ZERO, None);
         assert!(result.is_some());
         assert!(result.unwrap() > 1.0);
     }
@@ -636,10 +686,10 @@ mod tests {
             7500,
             true,
             false,
-            None,
+            Some(UNIT_PRICE),
         );
-        let debt = make_debt_position_data(&addr(1), "USDC", 100, 100, None);
-        let result = calculate_health_factor(&[collateral], &[debt], U256::ZERO, None);
+        let debt = make_debt_position_data(&addr(1), "USDC", 100, 100, Some(UNIT_PRICE));
+        let result = factor(&[collateral], &[debt], U256::ZERO, None);
         assert!(result.is_some());
         assert!(result.unwrap() < 1.0);
     }
@@ -655,10 +705,10 @@ mod tests {
             7500,
             false,
             false,
-            None,
+            Some(UNIT_PRICE),
         );
-        let debt = make_debt_position_data(&addr(1), "USDC", 500, 500, None);
-        let result = calculate_health_factor(&[collateral], &[debt], U256::ZERO, None);
+        let debt = make_debt_position_data(&addr(1), "USDC", 500, 500, Some(UNIT_PRICE));
+        let result = factor(&[collateral], &[debt], U256::ZERO, None);
         assert!(result.is_some());
         assert!((result.unwrap() - 0.0).abs() < 1e-9);
     }
@@ -674,7 +724,7 @@ mod tests {
             7500,
             true,
             false,
-            None,
+            Some(UNIT_PRICE),
         );
         let collateral_b = make_collateral_position_data(
             &addr(2),
@@ -685,11 +735,11 @@ mod tests {
             6500,
             true,
             false,
-            None,
+            Some(UNIT_PRICE),
         );
-        let debt_a = make_debt_position_data(&addr(3), "USDC", 1000, 1000, None);
-        let debt_b = make_debt_position_data(&addr(4), "DAI", 500, 500, None);
-        let result = calculate_health_factor(
+        let debt_a = make_debt_position_data(&addr(3), "USDC", 1000, 1000, Some(UNIT_PRICE));
+        let debt_b = make_debt_position_data(&addr(4), "DAI", 500, 500, Some(UNIT_PRICE));
+        let result = factor(
             &[collateral_a, collateral_b],
             &[debt_a, debt_b],
             U256::ZERO,
@@ -718,7 +768,7 @@ mod tests {
             Some(2_000_000_000), // $2000 in 8 decimals
         );
         let debt = make_debt_position_data(&addr(1), "USDC", 1, 1, Some(1_000_000));
-        let result = calculate_health_factor(&[collateral], &[debt], U256::ZERO, None);
+        let result = factor(&[collateral], &[debt], U256::ZERO, None);
         assert!(result.is_some());
         let got = result.unwrap();
         assert!((got - 1600.0).abs() <= 1600.0 * 1e-6);
@@ -735,17 +785,17 @@ mod tests {
             7500,
             true,
             false,
-            None,
+            Some(UNIT_PRICE),
         );
-        let debt = make_debt_position_data(&addr(1), "USDC", 5_000, 5_000, None);
-        let result_no_isolation = calculate_health_factor(
+        let debt = make_debt_position_data(&addr(1), "USDC", 5_000, 5_000, Some(UNIT_PRICE));
+        let result_no_isolation = factor(
             std::slice::from_ref(&collateral),
             std::slice::from_ref(&debt),
             U256::ZERO,
             None,
         );
         // With isolation ceiling of 1000: effective debt = min(5000, 1000) = 1000
-        let result_isolation = calculate_health_factor(
+        let result_isolation = factor(
             std::slice::from_ref(&collateral),
             std::slice::from_ref(&debt),
             U256::from(5_000u64),
@@ -767,10 +817,10 @@ mod tests {
             7500,
             true,
             false,
-            None,
+            Some(UNIT_PRICE),
         );
-        let debt = make_debt_position_data(&addr(1), "USDC", 100, 100, None);
-        let result = calculate_health_factor(&[collateral], &[debt], U256::ZERO, None);
+        let debt = make_debt_position_data(&addr(1), "USDC", 100, 100, Some(UNIT_PRICE));
+        let result = factor(&[collateral], &[debt], U256::ZERO, None);
         assert!(result.is_some());
         assert!((result.unwrap() - 0.0).abs() < 1e-9);
     }
@@ -809,14 +859,16 @@ mod tests {
         );
         assert_eq!(
             pos.price_adjusted_balance(),
-            U256::from(100u64) * U256::from(2_000_000_000u64)
+            Some(U256::from(100u64) * U256::from(2_000_000_000u64))
         );
     }
 
+    /// An asset the oracle never priced has no priced balance: the answer is
+    /// absence, never the raw balance pretending to be a value in base units.
     #[test]
-    fn price_adjusted_balance_without_price() {
+    fn price_adjusted_balance_without_price_is_absent() {
         let pos = base_collateral_data_with_balance(100);
-        assert_eq!(pos.price_adjusted_balance(), U256::from(100u64));
+        assert_eq!(pos.price_adjusted_balance(), None);
     }
 
     fn base_collateral_data_with_balance(actual_balance: u128) -> CollateralPositionData {
@@ -840,14 +892,64 @@ mod tests {
         let pos = make_debt_position_data(ZERO_ADDR_HEX, "USDC", 0, 500, Some(1_000_000));
         assert_eq!(
             pos.price_adjusted_balance(),
-            U256::from(500u64) * U256::from(1_000_000u64)
+            Some(U256::from(500u64) * U256::from(1_000_000u64))
         );
     }
 
+    /// An unpriced debt asset has no priced balance either: the leg is absent,
+    /// not worth its raw token count.
     #[test]
-    fn debt_price_adjusted_balance_without_price() {
+    fn debt_price_adjusted_balance_without_price_is_absent() {
         let pos = make_debt_position_data(ZERO_ADDR_HEX, "USDC", 0, 500, None);
-        assert_eq!(pos.price_adjusted_balance(), U256::from(500u64));
+        assert_eq!(pos.price_adjusted_balance(), None);
+    }
+
+    /// A contributing position whose asset the oracle never priced refuses the
+    /// factor: pricing the leg at 1 would report a fabricated ratio, and a
+    /// liquidatable account can then read safe.
+    #[test]
+    fn health_factor_refuses_an_unpriced_position() {
+        let collateral = make_collateral_position_data(
+            ZERO_ADDR_HEX,
+            "WETH",
+            1000,
+            1000,
+            8000,
+            7500,
+            true,
+            false,
+            Some(UNIT_PRICE),
+        );
+        let debt = make_debt_position_data(&addr(1), "USDC", 500, 500, None);
+        assert_eq!(
+            calculate_health_factor(&[collateral], &[debt], U256::ZERO, None),
+            Err(UnpricedAsset { asset: addr(1) }),
+            "the unpriced debt leg is named, never unit-priced"
+        );
+    }
+
+    /// The mirror leg: an unpriced collateral position that carries balance
+    /// refuses too, in the same words.
+    #[test]
+    fn health_factor_refuses_an_unpriced_collateral() {
+        let collateral = make_collateral_position_data(
+            ZERO_ADDR_HEX,
+            "WETH",
+            1000,
+            1000,
+            8000,
+            7500,
+            true,
+            false,
+            None,
+        );
+        let debt = make_debt_position_data(&addr(1), "USDC", 500, 500, Some(UNIT_PRICE));
+        assert_eq!(
+            calculate_health_factor(&[collateral], &[debt], U256::ZERO, None),
+            Err(UnpricedAsset {
+                asset: ZERO_ADDR_HEX.to_string(),
+            }),
+        );
     }
 
     // ── TestUserPositionSummaryProperties ─────────────────────────────────
@@ -1052,6 +1154,15 @@ mod tests {
 
     // ── TestAnalyzeUserPosition ──────────────────────────────────────────
 
+    /// The price map the analysis seam consumes: every named underlying at the
+    /// unit price.
+    fn price_map(assets: &[&str]) -> HashMap<String, U256> {
+        assets
+            .iter()
+            .map(|asset| ((*asset).to_string(), U256::from(UNIT_PRICE)))
+            .collect()
+    }
+
     fn make_user(
         id: i64,
         address: &str,
@@ -1086,7 +1197,9 @@ mod tests {
             None,
             None,
         )];
-        let result = analyze_user_position(&user, &collateral, &[], &HashMap::new(), None).unwrap();
+        let prices = price_map(&[&addr(1)]);
+        let result =
+            analyze_user_position(&user, &collateral, &[], &HashMap::new(), Some(&prices)).unwrap();
         assert!(result.health_factor.is_none());
     }
 
@@ -1107,7 +1220,8 @@ mod tests {
         let debt = vec![make_debt_record(2, 500, &addr(2), "USDC", None)];
         let mut cfg = HashMap::new();
         cfg.insert(1i64, true);
-        let result = analyze_user_position(&user, &collateral, &debt, &cfg, None).unwrap();
+        let prices = price_map(&[&addr(1), &addr(2)]);
+        let result = analyze_user_position(&user, &collateral, &debt, &cfg, Some(&prices)).unwrap();
         assert!(result.health_factor.is_some());
         assert!(result.health_factor.unwrap() > 1.0);
     }
@@ -1129,7 +1243,8 @@ mod tests {
         let debt = vec![make_debt_record(2, 500, &addr(2), "USDC", None)];
         let mut cfg = HashMap::new();
         cfg.insert(1i64, false); // disabled
-        let result = analyze_user_position(&user, &collateral, &debt, &cfg, None).unwrap();
+        let prices = price_map(&[&addr(1), &addr(2)]);
+        let result = analyze_user_position(&user, &collateral, &debt, &cfg, Some(&prices)).unwrap();
         assert!(result.health_factor.is_some());
         assert!((result.health_factor.unwrap() - 0.0).abs() < 1e-9);
     }
@@ -1149,10 +1264,39 @@ mod tests {
             None,
         )];
         let debt = vec![make_debt_record(2, 500, &addr(2), "USDC", None)];
+        let prices = price_map(&[&addr(1), &addr(2)]);
         let result =
-            analyze_user_position(&user, &collateral, &debt, &HashMap::new(), None).unwrap();
+            analyze_user_position(&user, &collateral, &debt, &HashMap::new(), Some(&prices))
+                .unwrap();
         assert!(result.is_isolation_mode);
         assert!(result.health_factor.is_some());
+    }
+
+    /// A partial price map is not a cheaper analysis: the missing leg refuses the
+    /// whole summary, so no consumer can read a fabricated ratio off it.
+    #[test]
+    fn analyze_refuses_a_partial_price_map() {
+        let user = make_user(1, &addr(99), 1, 0, false, 0, None);
+        let collateral = vec![make_collateral_record(
+            1,
+            1000,
+            &addr(1),
+            "WETH",
+            None,
+            8000,
+            7500,
+            None,
+            None,
+        )];
+        let debt = vec![make_debt_record(2, 500, &addr(2), "USDC", None)];
+        let mut cfg = HashMap::new();
+        cfg.insert(1i64, true);
+        let prices = price_map(&[&addr(1)]);
+        assert_eq!(
+            analyze_user_position(&user, &collateral, &debt, &cfg, Some(&prices)),
+            Err(AnalysisError::Unpriced(UnpricedAsset { asset: addr(2) })),
+            "the unpriced debt leg refuses the summary"
+        );
     }
 
     #[test]

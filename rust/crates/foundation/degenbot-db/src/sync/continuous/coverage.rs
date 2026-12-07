@@ -250,7 +250,7 @@ pub(super) fn validate_chain_from(
     ensure_no_orphan_deltas(connection, market_id)?;
     let beyond: i64 = connection.query_row(
         FRAME_ABOVE_CURSOR,
-        params![market_id, column(branch.height())],
+        params![market_id, column(branch.height())?],
         |row| row.get(0),
     )?;
     if beyond > 0 {
@@ -401,7 +401,7 @@ fn frame_hash_at(
     height: u64,
 ) -> Result<B256, CoverageError> {
     let stored: Option<String> = connection
-        .query_row(FRAME_HASH, params![market_id, column(height)], |row| {
+        .query_row(FRAME_HASH, params![market_id, column(height)?], |row| {
             row.get(0)
         })
         .optional()?;
@@ -426,7 +426,7 @@ pub(super) fn select_base(
     stored_checkpoint(
         connection,
         CHECKPOINT_BASE,
-        params![market_id, column(ceiling)],
+        params![market_id, column(ceiling)?],
     )
 }
 
@@ -477,7 +477,7 @@ fn frames_between(
     cursor: u64,
 ) -> Result<Vec<FrameRow>, CoverageError> {
     let mut statement = connection.prepare(FRAME_RANGE)?;
-    let rows = statement.query_map(params![market_id, column(base), column(cursor)], |row| {
+    let rows = statement.query_map(params![market_id, column(base)?, column(cursor)?], |row| {
         Ok((
             row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
@@ -535,8 +535,13 @@ pub(super) fn height_of(value: i64) -> Result<u64, CoverageError> {
     })
 }
 
-pub(super) fn column(value: u64) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
+pub(super) fn column(value: u64) -> Result<i64, CoverageError> {
+    crate::integer_column::integer_column(value).map_err(|_| {
+        CoverageError::Evidence(EvidenceError::UnstorableColumn {
+            field: "block height",
+            value,
+        })
+    })
 }
 
 pub(super) fn hex(value: B256) -> String {

@@ -1067,9 +1067,11 @@ pub(super) fn install_recovered_branch(
     terminal: BranchCursor,
     expected: BranchCursor,
 ) -> Result<(), SyncError> {
-    let number = i64::try_from(terminal.height()).map_err(|_| SyncError::Unknown {
-        field: "block height",
-        value: terminal.height().to_string(),
+    let number = crate::integer_column::integer_column(terminal.height()).map_err(|_| {
+        SyncError::Unknown {
+            field: "block height",
+            value: terminal.height().to_string(),
+        }
     })?;
     write_branch(
         conn,
@@ -1128,7 +1130,7 @@ fn captured(
 }
 
 fn finalized_column(finalized: u64) -> Result<i64, SyncError> {
-    i64::try_from(finalized).map_err(|_| SyncError::Unknown {
+    crate::integer_column::integer_column(finalized).map_err(|_| SyncError::Unknown {
         field: "observed_finalized",
         value: finalized.to_string(),
     })

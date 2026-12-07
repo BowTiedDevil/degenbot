@@ -115,14 +115,21 @@ pub async fn drive_frame(
         fixture_mode: false,
     };
     let anchor_state = SimAnchorState::default();
-    let mut handle =
-        build_block_handle(provider, head, &execution, &rt.warm_cache, &anchor_state).await;
     let Ok(priced) = priced_head_at(provider.as_ref(), head, HeadEvidence::Unread).await else {
         return SoakFrame {
             aave_refused: false,
             terminal: Some("wallet_gas_price_refused"),
         };
     };
+    let mut handle = build_block_handle(
+        provider,
+        head,
+        priced.base_fee_next,
+        &execution,
+        &rt.warm_cache,
+        &anchor_state,
+    )
+    .await;
     let mut spent = U256::ZERO;
     let dispatcher = Arc::new(Mutex::new(Dispatcher::for_block(head)));
     let nonce_lane = lane();

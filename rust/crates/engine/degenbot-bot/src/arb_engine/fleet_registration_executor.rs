@@ -468,13 +468,14 @@ mod tests {
             FleetRegistrationExecutor::boot(hermetic_boot_with_owner(owner)).expect("fleet boot");
         // Force the shared owner Cordoned (the event-burst trigger the
         // dispatcher fixtures use) — previously unreachable at this seam.
-        owner.observe_throttle(
+        owner.feed_throttle(
             0,
             ThrottleSample {
                 events: 3,
                 throttled_usec: 0,
                 elapsed_usec: 100_000,
             },
+            crate::arb_engine::fleet_wake::no_hosts_to_wake,
         );
         assert!(owner.current().is_cordoned());
         let (tx, rx) = mpsc::channel::<u64>();
@@ -493,13 +494,14 @@ mod tests {
         // ticks since the dirty sample at now = 0).
         let mut now = 1_000;
         loop {
-            owner.observe_throttle(
+            owner.feed_throttle(
                 now,
                 ThrottleSample {
                     events: 0,
                     throttled_usec: 0,
                     elapsed_usec: 1_000,
                 },
+                crate::arb_engine::fleet_wake::no_hosts_to_wake,
             );
             if owner.current() == FleetPosture::Nominal {
                 break;

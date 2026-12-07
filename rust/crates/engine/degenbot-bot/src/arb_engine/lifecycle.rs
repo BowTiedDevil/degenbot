@@ -27,11 +27,9 @@ pub(crate) fn solve_runtime_config_from_cfg(
         sampled_compose_lines: cfg.solve.envelope_sampled_compose_lines,
         memo_on: cfg.solve.solver_walk_memo,
         memo_stats: cfg.solve.solver_walk_memo_stats,
-        // Loop-19/20/21 experiment stances — schema keys pending in
-        // degenbot-config; the engine pins the measured defaults for now.
-        refine_model_anchor: false,
-        tangent_sample_by_mass: false,
-        envelope_pruned_refine: true,
+        refine_model_anchor: cfg.solve.walk_refine_model_anchor,
+        tangent_sample_by_mass: cfg.solve.walk_tangent_sample_by_mass,
+        envelope_pruned_refine: cfg.solve.walk_envelope_pruned_refine,
     }
 }
 /// The ONE config parse point for the engine's runtime stances —
@@ -46,17 +44,24 @@ pub(crate) fn solve_runtime_config_from_cfg(
 /// the engine derived its own `FleetBoot` from THIS caller cfg and stamped it
 /// (`BootStamp`: engine id + deterministic cfg hash); the per-role fleet
 /// executors courier the identified stamp to the single fleet
-/// materialization, and a divergent-cfg rider is ledgered
+/// materialization, and a divergent-cfg rider is refused
 /// (`boot_stamp::record_ride`) instead of silently winning the fleet.
+///
+/// # Errors
+///
+/// [`FleetBootMismatch`] when this construction's boot diverges from the cfg the
+/// role fleets were booted for. The refusal is latched process-wide by
+/// `record_ride`, so the fleet executors refuse their own materialization even
+/// if a caller ignores this value.
 pub(crate) fn install_engine_stances(
     cfg: &::degenbot_config::BotConfig,
     boot_stamp: &crate::arb_engine::boot_stamp::BootStamp,
-) {
+) -> Result<(), crate::arb_engine::boot_stamp::FleetBootMismatch> {
     // The solve bins ALWAYS ride the fleet-hosted executor; the typed boot
     // descriptor (quota + overrides + posture) is parsed here once. The
     // engine's OWN construction boot is stamped, and each role's install
     // records the identified ride (first-fleet-wins per role).
-    crate::arb_engine::fleet_solve_executor::install_boot(boot_stamp.clone());
+    crate::arb_engine::fleet_solve_executor::install_boot(boot_stamp.clone())?;
     // The two POOLED roles install through the ONE
     // registry. Sim installs BEFORE registration, so the registry's
     // first-wins canonical process boot is sim's (same descriptor value as
@@ -64,14 +69,17 @@ pub(crate) fn install_engine_stances(
     // pool shares the boot descriptor; PRG-3: registration shares it too
     // (duty-counted PoolStateUpdater slots, Deferrable cordon class).
     let registry = crate::arb_engine::fleet_boot::FleetBootRegistry::process();
-    registry.install_boot(
-        crate::arb_engine::boot_stamp::BootRole::Sim,
-        boot_stamp.clone(),
-    );
-    registry.install_boot(
-        crate::arb_engine::boot_stamp::BootRole::Registration,
-        boot_stamp.clone(),
-    );
+    let pooled = registry
+        .install_boot(
+            crate::arb_engine::boot_stamp::BootRole::Sim,
+            boot_stamp.clone(),
+        )
+        .and_then(|()| {
+            registry.install_boot(
+                crate::arb_engine::boot_stamp::BootRole::Registration,
+                boot_stamp.clone(),
+            )
+        });
     // C2: the cycle's stance values are ENGINE instance values now
     // (`SolveCycle::min_profit_floor` / `::inline_sim_enabled`, packed at
     // construction) — no process statics remain for the solve cycle.
@@ -82,6 +90,7 @@ pub(crate) fn install_engine_stances(
     // instance value now — packed per construction from
     // cfg.solve.solve_resolve_par (the construction-stance
     // trajectory); no installer store remains here.
+    pooled
 }
 /// PRG-4: `PathRegistrationError` moved to
 /// [`super::path_registry`] (ADR-045); re-exported here at its old
@@ -263,4 +272,154 @@ pub(crate) fn set_path_cap(engine: &mut ArbitrageEngine, cap: Option<usize>) {
 #[must_use]
 pub(crate) fn path_dedups(engine: &ArbitrageEngine) -> u64 {
     engine.registry.dedups()
+}
+
+#[cfg(test)]
+mod tests {
+    use degenbot_config::{BotConfig, BotConfigLoader};
+    use degenbot_pools::SolveRuntimeConfig;
+
+    use super::solve_runtime_config_from_cfg;
+
+    fn temp_toml(name: &str, body: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "degenbot-bot-solve-stances-{}-{name}.toml",
+            std::process::id()
+        ));
+        if let Err(e) = std::fs::write(&path, body) {
+            unreachable!("temp toml write failed: {e}");
+        }
+        path
+    }
+
+    fn runtime_from_file(name: &str, body: &str) -> SolveRuntimeConfig {
+        let path = temp_toml(name, body);
+        let loaded = match BotConfigLoader::new()
+            .without_env()
+            .with_config_path(&path)
+            .load()
+        {
+            Ok(loaded) => loaded,
+            Err(e) => unreachable!("load constructed to succeed: {e}"),
+        };
+        if std::fs::remove_file(&path).is_err() {}
+        solve_runtime_config_from_cfg(&loaded.config)
+    }
+
+    /// The engine constructs no stance the schema does not name: the default
+    /// config and the solve tree's default are one value, so the stance pack has
+    /// a single home.
+    #[test]
+    fn solve_runtime_config_is_the_single_default_home() {
+        assert_eq!(
+            solve_runtime_config_from_cfg(&BotConfig::default()),
+            SolveRuntimeConfig::default()
+        );
+    }
+
+    /// The two implemented solver refinements that had no key are reachable
+    /// from the operator's file, and the production default stays put.
+    #[test]
+    fn solve_refinement_stances_come_from_config() {
+        let runtime = runtime_from_file(
+            "refine",
+            "[solve]\nwalk_refine_model_anchor = true\nwalk_tangent_sample_by_mass = true\nwalk_envelope_pruned_refine = false\n",
+        );
+        assert!(runtime.refine_model_anchor, "model-anchor refinement");
+        assert!(
+            runtime.tangent_sample_by_mass,
+            "mass-weighted tangent sampling"
+        );
+        assert!(!runtime.envelope_pruned_refine, "envelope pruning OFF");
+    }
+
+    /// Each refinement stance key owns exactly one field: flipping it moves that
+    /// field and nothing else in the pack.
+    #[test]
+    fn each_refinement_stance_key_owns_one_field() {
+        let default = SolveRuntimeConfig::default();
+        let cases: [(&str, &str, SolveRuntimeConfig); 3] = [
+            (
+                "model_anchor",
+                "walk_refine_model_anchor = true\n",
+                SolveRuntimeConfig {
+                    refine_model_anchor: true,
+                    ..default
+                },
+            ),
+            (
+                "by_mass",
+                "walk_tangent_sample_by_mass = true\n",
+                SolveRuntimeConfig {
+                    tangent_sample_by_mass: true,
+                    ..default
+                },
+            ),
+            (
+                "pruned",
+                "walk_envelope_pruned_refine = false\n",
+                SolveRuntimeConfig {
+                    envelope_pruned_refine: false,
+                    ..default
+                },
+            ),
+        ];
+        for (name, body, expected) in cases {
+            assert_eq!(
+                runtime_from_file(name, &format!("[solve]\n{body}")),
+                expected,
+                "solve key in case {name}"
+            );
+        }
+    }
+
+    /// Every field of the stance pack names a schema key, and this module is its
+    /// reader: the exhaustive destructure makes a new stance field a compile
+    /// error here, so a stance cannot land without its key.
+    #[test]
+    fn every_solve_runtime_stance_is_a_schema_key() {
+        let SolveRuntimeConfig {
+            event_solver_legacy,
+            walk_event_census,
+            anchor_sweep,
+            max_tangent_lines,
+            sampled_compose_lines,
+            memo_on,
+            memo_stats,
+            refine_model_anchor,
+            tangent_sample_by_mass,
+            envelope_pruned_refine,
+        } = SolveRuntimeConfig::default();
+        let _ = (
+            event_solver_legacy,
+            walk_event_census,
+            anchor_sweep,
+            max_tangent_lines,
+            sampled_compose_lines,
+            memo_on,
+            memo_stats,
+            refine_model_anchor,
+            tangent_sample_by_mass,
+            envelope_pruned_refine,
+        );
+        let declared = [
+            "solve.walk_event_solver_legacy",
+            "solve.walk_event_census",
+            "solve.walk_anchor_sweep",
+            "solve.envelope_max_tangent_lines",
+            "solve.envelope_sampled_compose_lines",
+            "solve.solver_walk_memo",
+            "solve.solver_walk_memo_stats",
+            "solve.walk_refine_model_anchor",
+            "solve.walk_tangent_sample_by_mass",
+            "solve.walk_envelope_pruned_refine",
+        ];
+        let schema = degenbot_config::SCHEMA;
+        for path in declared {
+            assert!(
+                schema.iter().any(|key| key.toml_path == path),
+                "solve runtime stance {path} is not a schema key"
+            );
+        }
+    }
 }

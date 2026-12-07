@@ -773,7 +773,8 @@ def analyze_aave_user_position(
             shape).
         `collateral_config_map`: A `dict[int, bool]` (`asset_id` -> enabled).
         `price_map`: An optional `dict[str, int]` (address -> oracle price in 8
-            decimals). When `None`, prices are treated as 1.
+            decimals). Every position carrying value must be covered: an asset
+            with no price is REFUSED, never priced at 1.
 
     Returns:
         A `PyUserPositionSummary` with attribute access matching the Python
@@ -781,8 +782,10 @@ def analyze_aave_user_position(
         `collateral_positions`, …).
 
     Raises:
-        `ValueError`: On a missing dict key, a malformed value, or a scaled-
-            balance computation overflow.
+        `ValueError`: On a missing dict key, a malformed value, a scaled-balance
+            computation overflow, or a position carrying value whose asset has no
+            oracle price — an unpriced leg refuses the whole summary, so no
+            health factor is ever reported from a unit price.
     """
 
 def db_advance_pool_cursor(

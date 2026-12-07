@@ -568,6 +568,12 @@ crate::config_schema! {
             doc = "Nested event census counters in the concentrated liquidity walker (`1` enables).";
         walk_anchor_sweep [enum AnchorSweep Off CenterOnly Full] = AnchorSweep::Full, env = "DEGENBOT_WALK_ANCHOR_SWEEP", def = "full",
             doc = "Walk anchor-sweep posture: `off` (0), `center-only` (2), or `full` (default/anything else).";
+        walk_refine_model_anchor [bool] = false, env = "DEGENBOT_WALK_REFINE_MODEL_ANCHOR", def = "false",
+            doc = "Opt-in model-anchor refinement in the concentrated-liquidity active-set walk: brackets the refine ternary around the piece's model anchor when that anchor falls inside the window, saving the ternary-narrowing probes the EVM floor staircase makes unreliable at wei scale. OFF (the default) is the measured production stance.";
+        walk_tangent_sample_by_mass [bool] = false, env = "DEGENBOT_WALK_TANGENT_SAMPLE_BY_MASS", def = "false",
+            doc = "Opt-in mass-weighted tangent sampling: ranks concentrated-liquidity ranges by input capacity (max gross input in range) instead of even index spacing, keeping the high-volume shelves. OFF (the default) is the measured production stance.";
+        walk_envelope_pruned_refine [bool] = true, env = "DEGENBOT_WALK_ENVELOPE_PRUNED_REFINE", def = "true",
+            doc = "Envelope-pruned active-set refinement: each refine window is intersected with the composed envelope bound's undisproved region, so inputs the bound proves cannot beat the walk's best candidate are skipped without a simulation. ON (the default) is the measured production stance; OFF restores the unpruned walk.";
         envelope_max_tangent_lines [usize] = 32, env = "DEGENBOT_ENVELOPE_MAX_TANGENT_LINES", def = "32",
             doc = "Profit-envelope max tangent lines cap.";
         envelope_sampled_compose_lines [usize] = 48, env = "DEGENBOT_ENVELOPE_SAMPLED_COMPOSE_LINES", def = "48",

@@ -630,7 +630,7 @@ fn checkpoint_usage(record: &CheckpointRecord) -> EvidenceUsage {
     let (_, height, hash, version, payload) = record.to_columns();
     EvidenceUsage {
         rows: Some(1),
-        bytes: Some(i64::try_from(version.len() + payload.len()).unwrap_or(i64::MAX)),
+        bytes: crate::integer_column::integer_column_absent(version.len() + payload.len()),
         checkpoint: Some(format!("{height}:{hash}")),
     }
 }
@@ -653,7 +653,7 @@ fn write_market_eligibility(
 }
 
 fn column(field: &'static str, value: u64) -> Result<i64, SyncError> {
-    i64::try_from(value).map_err(|_| SyncError::Unknown {
+    crate::integer_column::integer_column(value).map_err(|_| SyncError::Unknown {
         field,
         value: value.to_string(),
     })

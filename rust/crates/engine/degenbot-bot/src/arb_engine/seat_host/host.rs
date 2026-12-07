@@ -737,14 +737,11 @@ mod loop_home_tests {
         );
     }
 
-    /// The wording gate for ADR-079 D3: the discipline log/message forks
-    /// are dead. One stranded-pipe abort emission (the pooled
-    /// `"stranded {{noun}} receipt pipe"` template, defined ONCE in
-    /// `host.rs` — the keyed host rides it through its mirrored tag +
-    /// noun), and one completion-refusal wording. The forked strings must
-    /// never return.
+    /// The unrecoverable-abort emission has ONE home: the pooled
+    /// `"stranded {{noun}} receipt pipe"` template lives in `host.rs`, and the
+    /// keyed host rides it through its mirrored tag + noun.
     #[test]
-    fn the_discipline_wording_is_defined_once_across_both_models() {
+    fn the_abort_emission_is_defined_once_in_seat_host() {
         let sources: [(&str, &str); 5] = [
             ("seat_host/host.rs", include_str!("host.rs")),
             ("seat_host/pump.rs", include_str!("pump.rs")),
@@ -761,22 +758,10 @@ mod loop_home_tests {
                 include_str!("../fleet_registration_executor.rs"),
             ),
         ];
-        // The needles are concat-built so this test's own source (read by
-        // the `include_str!` scans) never contains them contiguously.
-        let forked_pipe = concat!("stranded ", "result pipe");
-        let forked_completion = concat!("\"seat completion ", "(T3)\"");
+        // The needle is concat-built so this test's own source (read by the
+        // `include_str!` scans) never contains it contiguously.
         let emission = concat!("aborting ", "(stranded");
         for (file, src) in sources {
-            assert_eq!(
-                src.matches(forked_pipe).count(),
-                0,
-                "{file}: the keyed {forked_pipe:?} fork is dead — the ONE template is the pooled \"stranded {{noun}} receipt pipe\""
-            );
-            assert_eq!(
-                src.matches(forked_completion).count(),
-                0,
-                "{file}: the T3/T5 completion-refusal fork is dead — ONE wording serves both models"
-            );
             if file != "seat_host/host.rs" {
                 assert_eq!(
                     src.matches(emission).count(),

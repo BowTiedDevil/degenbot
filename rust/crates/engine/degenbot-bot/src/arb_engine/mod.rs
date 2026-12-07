@@ -459,7 +459,16 @@ impl ArbitrageEngine {
         // construction hand-off carries the caller's value, identified.
         let fleet_boot_stamp =
             BootStamp::of(degenbot_workers::dispatcher::FleetBoot::from_config(cfg));
-        lifecycle::install_engine_stances(cfg, &fleet_boot_stamp);
+        // A divergent-cfg ride is REFUSED, never silently permitted: the refusal
+        // is latched process-wide and the fleet executors answer every submitter
+        // with the typed boot refusal. Construction itself stays total — the
+        // engine exists; the fleet it may not have does not.
+        if let Err(mismatch) = lifecycle::install_engine_stances(cfg, &fleet_boot_stamp) {
+            degenbot_core::op_error!(domain = solver, context = "fleet boot install",
+                error = %mismatch,
+                "engine construction refused its fleet boot: the fleet seam refuses every submit"
+            );
+        }
         let cycle_core = Arc::clone(&core);
         let mut engine = Self {
             cfg: std::sync::Arc::clone(cfg),

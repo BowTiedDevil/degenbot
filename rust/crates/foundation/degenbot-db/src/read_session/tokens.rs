@@ -71,7 +71,7 @@ impl TokenCatalog {
     /// The row a token id names, when the catalog carries it.
     #[must_use]
     pub fn token(&self, token_id: u64) -> Option<&Erc20TokenRow> {
-        let id = i64::try_from(token_id).ok()?;
+        let id = crate::integer_column::integer_column(token_id).ok()?;
         self.tokens
             .binary_search_by_key(&id, |token| token.id)
             .ok()

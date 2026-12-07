@@ -2457,6 +2457,7 @@ mod aave_admission {
                 build_block_handle(
                     provider,
                     CHAIN_HEAD,
+                    LEGACY_NEXT_BASE_FEE_WEI,
                     &execution,
                     &rt.warm_cache,
                     &anchor_state,

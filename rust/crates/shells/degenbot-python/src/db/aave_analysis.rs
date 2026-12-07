@@ -459,7 +459,8 @@ fn missing_key(key: &str) -> PyErr {
 ///         shape).
 ///     `collateral_config_map`: A `dict[int, bool]` (`asset_id` -> enabled).
 ///     `price_map`: An optional `dict[str, int]` (address -> oracle price in 8
-///         decimals). When `None`, prices are treated as 1.
+///         decimals). Every position carrying value must be covered: an asset
+///         with no price is REFUSED, never priced at 1.
 ///
 /// Returns:
 ///     A `PyUserPositionSummary` with attribute access matching the Python
@@ -467,8 +468,10 @@ fn missing_key(key: &str) -> PyErr {
 ///     `collateral_positions`, …).
 ///
 /// Raises:
-///     `ValueError`: On a missing dict key, a malformed value, or a scaled-
-///         balance computation overflow.
+///     `ValueError`: On a missing dict key, a malformed value, a scaled-balance
+///         computation overflow, or a position carrying value whose asset has no
+///         oracle price — an unpriced leg refuses the whole summary, so no
+///         health factor is ever reported from a unit price.
 #[pyfunction]
 #[pyo3(signature = (user, collateral_positions, debt_positions, collateral_config_map, price_map=None))]
 pub(crate) fn analyze_aave_user_position(
@@ -497,9 +500,17 @@ pub(crate) fn analyze_aave_user_position(
 mod tests {
     use super::*;
 
-    #[test]
-    fn round_trip_simple_position() {
-        Python::attach(|py| {
+    /// The one funded fixture both arms share: 1000 WETH at an 80% threshold
+    /// against 500 USDC.
+    fn funded_position(
+        py: Python<'_>,
+    ) -> (
+        Bound<'_, PyDict>,
+        Bound<'_, PyList>,
+        Bound<'_, PyList>,
+        Bound<'_, PyDict>,
+    ) {
+        {
             let user = PyDict::new(py);
             user.set_item("id", 1i64).unwrap();
             user.set_item("address", "0xabc").unwrap();
@@ -536,8 +547,21 @@ mod tests {
             let cfg = PyDict::new(py);
             cfg.set_item(1i64, true).unwrap();
 
+            (user, collateral, debt, cfg)
+        }
+    }
+
+    #[test]
+    fn round_trip_simple_position() {
+        Python::attach(|py| {
+            let (user, collateral, debt, cfg) = funded_position(py);
+            let prices = PyDict::new(py);
+            prices.set_item("0xweth", 2_000_000_000u64).unwrap();
+            prices.set_item("0xusdc", 1_000_000u64).unwrap();
+
             let summary =
-                analyze_aave_user_position(py, &user, &collateral, &debt, &cfg, None).unwrap();
+                analyze_aave_user_position(py, &user, &collateral, &debt, &cfg, Some(&prices))
+                    .unwrap();
 
             let bound = summary.bind(py);
             assert_eq!(
@@ -554,6 +578,22 @@ mod tests {
                 .extract::<Option<f64>>()
                 .unwrap();
             assert!(hf.is_some_and(|f| f > 1.0));
+        });
+    }
+
+    /// A funded position with no price map refuses at the seam: the retired
+    /// price-1 fallback would have reported a ratio nobody priced.
+    #[test]
+    fn an_unpriced_position_is_refused() {
+        Python::attach(|py| {
+            let (user, collateral, debt, cfg) = funded_position(py);
+
+            let refused = analyze_aave_user_position(py, &user, &collateral, &debt, &cfg, None);
+            assert!(
+                matches!(&refused, Err(err) if err.to_string().contains("no oracle price for")),
+                "a funded position with no oracle price refuses, naming the missing price, got \
+                 {refused:?}"
+            );
         });
     }
 }

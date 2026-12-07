@@ -138,39 +138,36 @@ fn identity(account: Address) -> PositionIdentity {
     PositionIdentity::new(CHAIN_ID, pool(), account)
 }
 
-/// A funded, supplied-and-borrowed account reads back as a finite risk ratio at
-/// the market's applied block, and the same identity read twice reports the same
-/// block (the source's cursor) rather than drifting.
+/// A funded, supplied-and-borrowed account is a position whose risk ratio this
+/// observer cannot compute: the market stores no oracle price, and an unpriced
+/// leg is absence, not a unit price. The seam refuses and names the asset.
 #[test]
-fn a_supplied_and_borrowed_account_reads_back_a_finite_risk_ratio() {
+fn a_supplied_and_borrowed_account_refuses_for_want_of_an_oracle_price() {
     let (db, path) = open_write_db("healthy");
     seed_market(&db, Some(APPLIED_AT));
     seed_position(&db, "1000000000000000000000");
     let observer = aave_observer(db.into_handle());
 
-    let reading = observer
+    let refusal = observer
         .read_position(&identity(account()), &Freshness::Any)
-        .expect("a funded account reads");
+        .expect_err("an unpriced position has no ratio to report");
 
-    assert_eq!(reading.identity(), &identity(account()));
-    assert_eq!(reading.observed_block(), APPLIED_AT);
-    // 1000 collateral at an 85% threshold against 1000 debt is a ratio of 0.85,
-    // which is below the protocol's own 1.0 threshold.
-    let HealthFactor::Ratio(ratio) = reading.health_factor() else {
-        panic!(
-            "a borrowed account has a finite ratio, got {:?}",
-            reading.health_factor()
-        );
+    let PositionRefusal::UnreadablePosition {
+        identity: refused,
+        reason,
+    } = &refusal
+    else {
+        panic!("an unpriced position refuses as unreadable, got {refusal:?}");
     };
-    // The analysis reports the health factor as a float, so the seam's
-    // fixed-point ratio carries that float's rounding: the assertion is
-    // "0.85 to within a part in 1e6", not a bit-exact 0.85.
-    let ratio_u64: u64 = ratio.saturating_to();
+    assert_eq!(refused, &identity(account()));
     assert!(
-        (i128::from(ratio_u64) - 850_000_000_000_000_000i128).abs() <= 1_000_000_000i128,
-        "1000 collateral at an 85% threshold against 1000 debt is a ratio of 0.85, got {ratio}"
+        reason.contains("no oracle price for"),
+        "the refusal names the missing price, got {reason}"
     );
-    assert!(reading.health_factor().is_liquidatable());
+    assert!(
+        !refusal.is_retryable(),
+        "a missing oracle price is not a transient fault"
+    );
 
     drop(observer);
     let _ = std::fs::remove_file(&path);
@@ -333,10 +330,16 @@ fn a_contended_read_is_a_typed_retryable_refusal() {
     seed_position(&db, "1000000000000000000000");
     let observer = aave_observer(db.into_handle());
 
+    // The unfaulted read runs the whole read path and stops at the analysis,
+    // which refuses for want of an oracle price: the rows were reached, so a
+    // contention refusal below is the database's and not a row-level fault.
     let before = observer
         .read_position(&identity(account()), &Freshness::Any)
-        .expect("the unfaulted read");
-    assert_eq!(before.observed_block(), APPLIED_AT);
+        .expect_err("the market carries no oracle price");
+    assert!(
+        matches!(&before, PositionRefusal::UnreadablePosition { .. }),
+        "the unfaulted read reaches the analysis, got {before:?}"
+    );
 
     let blocker = Connection::open(&path).expect("a second connection to the same file");
     blocker
@@ -360,8 +363,11 @@ fn a_contended_read_is_a_typed_retryable_refusal() {
         .expect("release the exclusive lock");
     let after = observer
         .read_position(&identity(account()), &Freshness::Any)
-        .expect("the retry after the lock is released reads");
-    assert_eq!(after, before);
+        .expect_err("the retry after the lock is released reads, then refuses the price");
+    assert_eq!(
+        after, before,
+        "the retry answers exactly what the first read did"
+    );
 
     drop(observer);
     let _ = std::fs::remove_file(&path);

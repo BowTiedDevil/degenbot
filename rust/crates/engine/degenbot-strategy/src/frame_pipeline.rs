@@ -561,6 +561,12 @@ impl FrameArtifacts {
 /// (the hash of the header this fetch already returned, so no second identity
 /// read is paid) and its frames run in the NEXT block's env. State overrides are the ZERO set — a foreign frame must
 /// execute against chain state, not the strategy's simulated funding.
+/// `base_fee_next` is the driver's PROVEN next base fee
+/// (`PricedHead::base_fee_next`, the one value the bid's `maxFeePerGas` and the
+/// simulated leg both read). It is threaded in, never derived here: the pricing
+/// policy prices a pre-EIP-1559 block at the explicit legacy fee, and a header
+/// that proves nothing refuses before this point, so a replay can never stand in
+/// a zero base fee the bid would not pay.
 /// `oracle` is the sim DB's membership/observation view — the boot
 /// [`RouteRegistry`](degenbot_substrate::RouteRegistry) (the driver
 /// carries no engine state, so the divergence observer is inert) or a
@@ -572,13 +578,13 @@ impl FrameArtifacts {
 pub async fn build_block_handle<'a>(
     provider: &'a AlloyProvider,
     head: u64,
+    base_fee_next: u128,
     execution: &ExecutionContext,
     warm_cache: &Arc<RwLock<WarmCodeCacheInner>>,
     oracle: &'a dyn SimAnchorOracle,
 ) -> Option<Evm2BlockSimHandle<'a>> {
     let block = provider.get_block(head).await.ok().flatten()?;
     let timestamp = block.header.timestamp;
-    let base_fee = u128::from(block.header.base_fee_per_gas.unwrap_or(0));
     let override_params = SimulationOverrideParams {
         owner: Address::ZERO,
         code: None,
@@ -595,7 +601,7 @@ pub async fn build_block_handle<'a>(
     };
     Evm2BlockSimHandle::build(
         provider,
-        base_fee.saturating_mul(12) / 10,
+        base_fee_next,
         ReadAnchor::identified(head, block.header.hash),
         timestamp,
         &override_params,
@@ -794,8 +800,22 @@ pub fn build_descriptors(
     out
 }
 
+/// One digest field: an OBSERVED value rides an explicit tag and its width; an
+/// UNOBSERVED half rides the absent tag alone, so it can never hash as a zero.
+fn push_field(buf: &mut Vec<u8>, observed: Option<Vec<u8>>) {
+    match observed {
+        Some(bytes) => {
+            buf.push(1);
+            buf.extend_from_slice(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_be_bytes());
+            buf.extend_from_slice(&bytes);
+        }
+        None => buf.push(0),
+    }
+}
+
 /// A stable short digest of one extracted post-state (the JSONL `extract`
-/// event's per-family evidence).
+/// event's per-family evidence). Every scalar field is marked observed or not:
+/// a half the frame never touched cannot collide with a genuinely zero half.
 #[must_use]
 pub fn state_digest(state: &PoolPostState) -> String {
     use alloy::primitives::keccak256;
@@ -815,9 +835,12 @@ pub fn state_digest(state: &PoolPostState) -> String {
             touched_ticks,
         }) => {
             buf.extend_from_slice(&[0x03]);
-            buf.extend_from_slice(&sqrt_price_x96.unwrap_or_default().to_be_bytes::<32>());
-            buf.extend_from_slice(&i64::from(tick.unwrap_or(0)).to_be_bytes());
-            buf.extend_from_slice(&liquidity.unwrap_or(0).to_be_bytes());
+            push_field(
+                &mut buf,
+                sqrt_price_x96.map(|p| p.to_be_bytes::<32>().to_vec()),
+            );
+            push_field(&mut buf, tick.map(|t| i64::from(t).to_be_bytes().to_vec()));
+            push_field(&mut buf, liquidity.map(|l| l.to_be_bytes().to_vec()));
             buf.extend_from_slice(
                 &u64::try_from(touched_ticks.len())
                     .unwrap_or(u64::MAX)
@@ -837,9 +860,12 @@ pub fn state_digest(state: &PoolPostState) -> String {
         }) => {
             buf.extend_from_slice(&[0x04]);
             buf.extend_from_slice(pool_id.as_slice());
-            buf.extend_from_slice(&sqrt_price_x96.unwrap_or_default().to_be_bytes::<32>());
-            buf.extend_from_slice(&i64::from(tick.unwrap_or(0)).to_be_bytes());
-            buf.extend_from_slice(&liquidity.unwrap_or(0).to_be_bytes());
+            push_field(
+                &mut buf,
+                sqrt_price_x96.map(|p| p.to_be_bytes::<32>().to_vec()),
+            );
+            push_field(&mut buf, tick.map(|t| i64::from(t).to_be_bytes().to_vec()));
+            push_field(&mut buf, liquidity.map(|l| l.to_be_bytes().to_vec()));
             buf.extend_from_slice(
                 &u64::try_from(touched_ticks.len())
                     .unwrap_or(u64::MAX)
@@ -2708,6 +2734,35 @@ mod tests {
         assert_eq!(
             doc[1], list[1],
             "both envelopes carry the same state context"
+        );
+    }
+
+    /// A block the chain proves pre-EIP-1559 prices the frame replay at the
+    /// explicit legacy next base fee, never a zero the bid would not pay: the
+    /// value threaded into the handle is the value the simulated leg charges, so
+    /// the node's base-fee check reads one price for the sim and the bid.
+    #[test]
+    fn the_replay_prices_a_legacy_block_at_the_proven_legacy_fee() {
+        let ev = sim_frame();
+        let priced = super::PricedHead {
+            number: 1,
+            base_fee_next: 30_000_000_000,
+        };
+        let transactions = super::sim_transactions(
+            &ev,
+            Address::repeat_byte(0x44),
+            Address::repeat_byte(0x55),
+            &Bytes::from(vec![0x01, 0x02]),
+            priced.base_fee_next,
+        );
+        let leg_price = transactions[1]["gasPrice"]
+            .as_str()
+            .and_then(|price| u128::from_str_radix(price.trim_start_matches("0x"), 16).ok());
+        assert_eq!(
+            leg_price,
+            Some(30_000_000_000),
+            "the replay pays the proven legacy base fee, never zero: {:?}",
+            transactions[1]["gasPrice"]
         );
     }
 

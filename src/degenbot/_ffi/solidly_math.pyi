@@ -149,8 +149,9 @@ def camelot_get_y_camelot(x_0: Any, xy: Any, y: Any) -> Any:
 
     # Errors
 
-    Never reverts from the loop; surfaces `ValueError` only if the inner
-    `calc_d` would divide by zero (a revert on the deployed contract).
+    Raises the deployed contract's own reverts: `ValueError` when the Newton
+    walk exhausts its 255-iteration cap ("Failed to converge on a value for y"),
+    and `ZeroDivisionError` when the inner `calc_d` would divide by zero.
     """
 
 def camelot_k(balance_0: Any, balance_1: Any, decimals_0: Any, decimals_1: Any) -> Any:

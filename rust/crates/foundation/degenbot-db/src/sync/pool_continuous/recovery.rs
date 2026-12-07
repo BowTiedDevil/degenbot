@@ -273,7 +273,7 @@ pub fn plan_pool_recovery(
             cursor,
         });
     }
-    if i64::try_from(anchor.chain_id()).ok() != Some(*chain_id) {
+    if crate::integer_column::integer_column(anchor.chain_id()).ok() != Some(*chain_id) {
         return Err(PoolRecoveryRefusal::WrongChain {
             anchor_chain: anchor.chain_id(),
             exchange_chain: *chain_id,

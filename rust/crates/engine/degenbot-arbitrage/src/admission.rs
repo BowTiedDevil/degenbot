@@ -1080,29 +1080,30 @@ pub fn candidate_is_stale(core: &BotState, candidate: &DispatchCandidate) -> boo
         let Some(step) = candidate.steps.get(i) else {
             return false; // Mismatched lengths — let the sim path handle it.
         };
-        let snapshot_nonce = step.state_nonce;
-        let current_nonce = match hop {
-            HopInfo::V2(h) => core
-                .pool_id_by_address(&h.pool_address)
-                .map_or(0, |pid| core.pool_state_nonce(pid)),
-            HopInfo::V3(h) => core
-                .pool_id_by_address(&h.pool_address)
-                .map_or(0, |pid| core.pool_state_nonce(pid)),
-            HopInfo::V4(h) => match alloy::hex::decode(h.pool_id_hex.trim_start_matches("0x")) {
-                Ok(bytes) if bytes.len() == 32 => {
-                    let mut pid = [0u8; 32];
-                    pid.copy_from_slice(&bytes);
-                    core.pool_id_by_key(h.pool_manager_address, &pid)
-                        .map_or(0, |p| core.pool_state_nonce(p))
-                }
-                _ => 0,
-            },
+        let Some(current_nonce) = hop_state_nonce(core, hop) else {
+            return false; // Identity does not resolve — no rule to judge.
         };
-        if current_nonce != snapshot_nonce {
+        if current_nonce != step.state_nonce {
             return true;
         }
     }
     false
+}
+
+/// The live `state_nonce` of `hop`'s pool, or `None` when the hop's identity
+/// does not resolve on `BotState` — a transient registry miss, never a nonce
+/// value of its own.
+fn hop_state_nonce(core: &BotState, hop: &HopInfo) -> Option<u64> {
+    match hop {
+        HopInfo::V2(h) => core.pool_id_by_address(&h.pool_address),
+        HopInfo::V3(h) => core.pool_id_by_address(&h.pool_address),
+        HopInfo::V4(h) => {
+            let bytes = alloy::hex::decode(h.pool_id_hex.trim_start_matches("0x")).ok()?;
+            let pid: [u8; 32] = bytes.try_into().ok()?;
+            core.pool_id_by_key(h.pool_manager_address, &pid)
+        }
+    }
+    .map(|pid| core.pool_state_nonce(pid))
 }
 
 // -------------------------------------------------------------------------
@@ -1751,6 +1752,20 @@ mod tests {
         assert_eq!(path_ids(&admission), vec![2]);
         assert_eq!(admission.skips.stale, 1);
         assert_eq!(admission.skips.total(), 1);
+    }
+
+    /// A hop whose pool identity does not resolve on `BotState` is a
+    /// transient registry miss, not an advanced nonce: the gate has no rule to
+    /// judge, so the candidate is FRESH.
+    #[test]
+    fn a_candidate_with_an_unresolvable_hop_is_not_stale() {
+        let core = bot_state_with(&[POOL_A]);
+        let unregistered = Address::repeat_byte(0xab);
+        let candidate = candidate_through_pool(5, unregistered, 7);
+        assert!(
+            !candidate_is_stale(&core, &candidate),
+            "an unresolvable hop carries no staleness verdict"
+        );
     }
 
     // -- the cap and the reorder -----------------------------------------

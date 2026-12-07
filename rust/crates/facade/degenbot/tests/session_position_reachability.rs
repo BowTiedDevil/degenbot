@@ -16,9 +16,13 @@
 //!
 //! The fixture is in-memory, which is also the maintenance-participation
 //! contract's in-memory arm: an exploratory position read joins no maintenance
-//! fence and keeps its current success and stale-refusal behavior, while the
-//! current read fails closed on the untracked handle — no run record or
-//! projection fence exists to admit it against.
+//! fence and keeps its stale-refusal behavior, while the current read fails
+//! closed on the untracked handle — no run record or projection fence exists to
+//! admit it against.
+//!
+//! What both doors report for a funded account is the analysis's own refusal:
+//! the fixture market stores no oracle price, and an unpriced leg refuses rather
+//! than pricing the asset at 1. The refusal is the contract, not a gap.
 
 #![expect(clippy::expect_used, reason = "test assertions fail loudly")]
 
@@ -28,7 +32,7 @@ use std::sync::Arc;
 use alloy::primitives::Address;
 use degenbot::{
     aave::{AaveCurrentPositionObserver, AavePositionObserver},
-    Freshness, HealthFactor, PositionObserver, PositionRefusal, SessionObjectRegistry,
+    Freshness, PositionObserver, PositionRefusal, SessionObjectRegistry,
 };
 use degenbot_db::fixture::FixtureDb;
 use degenbot_db::read_session::{
@@ -47,9 +51,11 @@ fn account() -> Address {
 }
 
 /// The consumer's whole wiring: a session, a database handle, one install, and a
-/// read whose freshness requirement the caller states.
+/// read whose freshness requirement the caller states. The read reaches the
+/// analysis and stops there: the seeded market carries no oracle price, so the
+/// account's ratio stays absent.
 #[test]
-fn a_consumer_installs_the_aave_position_reader_on_a_session_and_reads() {
+fn a_consumer_installs_the_reader_and_reads_a_typed_unpriced_refusal() {
     let (db, _state) = FixtureDb::open_in_memory_for_writes().expect("open an Aave DB");
     seed_position(&db);
     let db = db.into_handle();
@@ -74,7 +80,7 @@ fn a_consumer_installs_the_aave_position_reader_on_a_session_and_reads() {
         "the first position observer installed wins"
     );
 
-    let reading = session
+    let refusal = session
         .read_position(
             &identity,
             &Freshness::AtMost {
@@ -82,14 +88,18 @@ fn a_consumer_installs_the_aave_position_reader_on_a_session_and_reads() {
                 head: APPLIED_AT,
             },
         )
-        .expect("the consumer reads its position");
-
-    assert_eq!(reading.identity(), &identity);
-    assert_eq!(reading.observed_block(), APPLIED_AT);
+        .expect_err("an unpriced position has no ratio to report");
     assert!(
-        matches!(reading.health_factor(), HealthFactor::Ratio(_)),
-        "a borrowed account has a finite ratio, got {:?}",
-        reading.health_factor()
+        matches!(
+            &refusal,
+            PositionRefusal::UnreadablePosition { identity: refused, reason }
+                if refused == &identity && reason.contains("no oracle price for")
+        ),
+        "an unpriced position refuses as unreadable, naming the missing price, got {refusal:?}"
+    );
+    assert!(
+        !refusal.is_retryable(),
+        "a missing oracle price is not a transient fault"
     );
 
     // The same read under a requirement the market cannot satisfy is refused as
@@ -114,11 +124,12 @@ fn a_consumer_installs_the_aave_position_reader_on_a_session_and_reads() {
 }
 
 /// The consumer seam's in-memory arms of the maintenance-participation
-/// contract: the exploratory read is unchanged on a handle with no file
-/// identity to fence, and the `RequireCurrent` read fails closed instead of
-/// admitting against a run record that cannot exist in memory.
+/// contract: the exploratory read joins no fence on a handle with no file
+/// identity and refuses at the analysis (no oracle price), and the
+/// `RequireCurrent` read fails closed instead of admitting against a run record
+/// that cannot exist in memory.
 #[test]
-fn an_in_memory_consumer_reads_exploratory_and_refuses_the_current_door() {
+fn an_in_memory_consumer_refuses_the_unpriced_exploratory_and_current_doors() {
     let (db, _state) = FixtureDb::open_in_memory_for_writes().expect("open an Aave DB");
     seed_position(&db);
     let db = db.into_handle();
@@ -130,10 +141,17 @@ fn an_in_memory_consumer_reads_exploratory_and_refuses_the_current_door() {
     let session = SessionObjectRegistry::new(CHAIN_ID);
     let identity = session.position_identity(market(), account());
 
-    let reading = AavePositionObserver::new(Arc::clone(&db))
+    let unpriced = AavePositionObserver::new(Arc::clone(&db))
         .read_position(&identity, &Freshness::Any)
-        .expect("the in-memory exploratory read is unchanged");
-    assert_eq!(reading.observed_block(), APPLIED_AT);
+        .expect_err("the in-memory exploratory read reaches the unpriced analysis");
+    assert!(
+        matches!(
+            &unpriced,
+            PositionRefusal::UnreadablePosition { reason, .. }
+                if reason.contains("no oracle price for")
+        ),
+        "the exploratory read refuses for want of a price, got {unpriced:?}"
+    );
 
     let refused = AaveCurrentPositionObserver::new(Arc::clone(&db), StubProvider)
         .read_position(&identity, &Freshness::Any)

@@ -303,9 +303,16 @@ async fn frame_pipeline_replay_staging_bids_with_composed_calldata() {
     let (cfg, pl) = bid_config();
     let anchor = SimAnchorState::default();
     let mut handle = Some(
-        build_block_handle(&provider, head, &pl.execution, &rt.warm_cache, &anchor)
-            .await
-            .expect("the per-block replay handle builds against the live chain"),
+        build_block_handle(
+            &provider,
+            head,
+            12_000_000_000,
+            &pl.execution,
+            &rt.warm_cache,
+            &anchor,
+        )
+        .await
+        .expect("the per-block replay handle builds against the live chain"),
     );
     let nonce = live_nonce(&provider).await;
     let ev = dislocating_frame(300, nonce);
@@ -378,9 +385,16 @@ async fn frame_pipeline_reverted_target_observes_truthfully() {
     let (cfg, pl) = bid_config();
     let anchor = SimAnchorState::default();
     let mut handle = Some(
-        build_block_handle(&provider, head, &pl.execution, &rt.warm_cache, &anchor)
-            .await
-            .expect("the per-block replay handle builds against the live chain"),
+        build_block_handle(
+            &provider,
+            head,
+            12_000_000_000,
+            &pl.execution,
+            &rt.warm_cache,
+            &anchor,
+        )
+        .await
+        .expect("the per-block replay handle builds against the live chain"),
     );
     let nonce = live_nonce(&provider).await;
     let ev = reverting_frame(nonce);

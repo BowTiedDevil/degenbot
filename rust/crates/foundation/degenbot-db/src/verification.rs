@@ -144,7 +144,7 @@ impl VerificationPass {
 /// [`DbError::Sqlite`] when the insert fails, and [`DbError::Decode`] when a
 /// block number does not fit the stored integer column.
 pub(crate) fn record_on(conn: &Connection, pass: &VerificationPass) -> Result<i64, DbError> {
-    let block = i64::try_from(pass.block_number).map_err(|_| {
+    let block = crate::integer_column::integer_column(pass.block_number).map_err(|_| {
         DbError::Decode(format!(
             "verify block {} does not fit i64",
             pass.block_number

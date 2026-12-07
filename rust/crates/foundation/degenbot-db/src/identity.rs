@@ -786,7 +786,7 @@ pub fn delete_identity_creations_through_on_conn(
     market_id: i64,
     height: u64,
 ) -> Result<usize, DbError> {
-    let height = i64::try_from(height).map_err(|_| {
+    let height = crate::integer_column::integer_column(height).map_err(|_| {
         DbError::Decode(format!(
             "identity-creation prune height {height} is not a chain height"
         ))

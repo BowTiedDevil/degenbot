@@ -1079,14 +1079,14 @@ fn stored_height(height: Option<u64>) -> Result<Option<i64>, SyncError> {
 }
 
 fn stored_column(value: u64, field: &'static str) -> Result<i64, SyncError> {
-    i64::try_from(value).map_err(|_| SyncError::Unknown {
+    crate::integer_column::integer_column(value).map_err(|_| SyncError::Unknown {
         field,
         value: value.to_string(),
     })
 }
 
 pub(crate) fn display_column(value: u64) -> Option<i64> {
-    i64::try_from(value).ok()
+    crate::integer_column::integer_column(value).ok()
 }
 
 pub(crate) fn resumable_cursor(

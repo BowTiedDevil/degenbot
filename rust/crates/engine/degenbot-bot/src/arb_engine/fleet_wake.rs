@@ -14,7 +14,7 @@
 //! spurious, lost, or coalesced hint is therefore benign, and the backstop
 //! tick (T2) keeps the hint from ever being a precondition of progress.
 use crate::arb_engine::seat_host::HostMsg;
-use degenbot_workers::posture::{CordonCause, PostureChange, PostureOwner, ThrottleSample};
+use degenbot_workers::posture::{CordonCause, PostureOwner, ThrottleSample};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, OnceLock};
@@ -45,78 +45,57 @@ pub fn wake_hosts() {
 }
 /// Feed ONE throttle-poll delta to the ONE process-level posture owner and
 /// wake the fleet hosts on a real (non-`Held`) transition. This is the ONLY
-/// bot-side throttle feeder: the pairing is mechanical, asserted
-/// by `production_feeders_go_through_the_wrapper`.
+/// bot-side throttle feeder: the pairing is mechanical, pinned by
+/// `the_feeder_wakes_the_hosts_on_a_real_transition_and_stays_silent_on_held`.
 pub fn feed_throttle(now_ms: u64, sample: ThrottleSample) {
-    let change = degenbot_workers::posture::process_owner().observe_throttle(now_ms, sample);
-    if !matches!(change, PostureChange::Held) {
-        wake_hosts();
-    }
+    degenbot_workers::posture::process_owner().feed_throttle(now_ms, sample, wake_hosts);
 }
+
+/// A feed from a site that owns NO fleet hosts (a hermetic fixture): the wake is
+/// genuinely unnecessary there, and naming it at the call site says so instead of
+/// an anonymous discard.
+#[cfg(test)]
+pub(crate) fn no_hosts_to_wake() {}
 /// [`feed_throttle`]'s typed-cause twin against a caller-supplied owner
 /// (`None` selects the process owner). Pairs the feed with the wake so a new
 /// cause site cannot forget the `PostureEdge`.
 pub fn feed_cause(owner: Option<&PostureOwner>, cause: CordonCause) {
-    let change = match owner {
-        Some(owner) => owner.observe_cause(cause),
-        None => degenbot_workers::posture::process_owner().observe_cause(cause),
+    let owner = match owner {
+        Some(owner) => owner,
+        None => degenbot_workers::posture::process_owner(),
     };
-    if !matches!(change, PostureChange::Held) {
-        wake_hosts();
-    }
+    owner.feed_cause(cause, wake_hosts);
 }
 #[cfg(test)]
 mod tests {
-    use super::{deregister, register, wake_hosts, wakers};
+    use super::{deregister, feed_cause, register, wake_hosts, wakers};
     use crate::arb_engine::seat_host::HostMsg;
+    use degenbot_workers::posture::{CordonCause, PostureOwner, PosturePolicy};
     use std::sync::mpsc;
-    /// every bot-side production feeder MUST go through
-    /// [`super::feed_throttle`]/[`super::feed_cause`], which pair `observe_*`
-    /// with `wake_hosts`. FALSIFICATION: a raw
-    /// `observe_throttle(`/`observe_cause(` in the non-test prefix of any
-    /// other bot source file (test modules conventionally live at the end of
-    /// a file, so the scan stops at the first `#[cfg(test)]`).
+    /// The wake pairing is a BEHAVIOUR, not a source-text scan: the feeder fans
+    /// the untrusted edge out on a real transition and stays silent on `Held`,
+    /// so a feed that lost its wake fails here — in every build, on behaviour.
     #[test]
-    #[expect(clippy::expect_used)]
-    fn production_feeders_go_through_the_wrapper() {
-        fn scan(dir: &std::path::Path, offenders: &mut Vec<String>) {
-            for entry in std::fs::read_dir(dir).expect("read source dir") {
-                let path = entry.expect("dir entry").path();
-                if path.is_dir() {
-                    scan(&path, offenders);
-                    continue;
-                }
-                if path.extension().and_then(|e| e.to_str()) != Some("rs")
-                    || path.file_name().and_then(|n| n.to_str()) == Some("fleet_wake.rs")
-                {
-                    continue;
-                }
-                let text = std::fs::read_to_string(&path).expect("read source file");
-                // Test modules conventionally live at the end of a file; the
-                // scan stops at the first test-gated mod. Feature-gated
-                // islands (`#[cfg(all(test, feature = ...))]`, ADR-084 D3)
-                // count as test modules too, so both markers cut.
-                let cut = text
-                    .find("#[cfg(test)]")
-                    .into_iter()
-                    .chain(text.find("#[cfg(all(test,"))
-                    .min()
-                    .unwrap_or(text.len());
-                let production = &text[..cut];
-                for needle in ["observe_throttle(", "observe_cause("] {
-                    if production.contains(needle) {
-                        offenders.push(format!("{}: {needle}", path.display()));
-                    }
-                }
-            }
-        }
-        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut offenders = Vec::new();
-        scan(&src, &mut offenders);
+    fn the_feeder_wakes_the_hosts_on_a_real_transition_and_stays_silent_on_held() {
+        let owner = PostureOwner::new(PosturePolicy::doc_defaults());
+        let (tx, rx) = mpsc::channel();
+        let token = register(&tx);
+
+        // A lane death is a real transition out of Nominal: the fleet hears it.
+        feed_cause(Some(&owner), CordonCause::LaneDeath);
         assert!(
-            offenders.is_empty(),
-            "raw posture feeds bypass the wake pairing (use feed_throttle/feed_cause): {offenders:?}"
+            matches!(rx.try_recv(), Ok(HostMsg::PostureEdge)),
+            "a real posture transition must wake every registered host"
         );
+
+        // The same cause again is `Held`: no transition, no wake.
+        feed_cause(Some(&owner), CordonCause::LaneDeath);
+        assert!(
+            rx.try_recv().is_err(),
+            "a held posture tick must not wake the fleet"
+        );
+
+        deregister(token);
     }
     #[test]
     fn wake_fans_out_to_registered_hosts_and_prunes_retired_ones() {

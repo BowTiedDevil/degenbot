@@ -209,10 +209,20 @@ fn a_current_position_read_admits_a_following_live_market() {
     let _writer = Writer::following(&path, APPLIED_AT);
     let observer = AavePositionObserver::new(db.into_handle());
 
-    let reading = observer
+    // The policy admits the read; the analysis is what refuses, because the
+    // seeded market carries no oracle price for its assets. Reaching the
+    // analysis is exactly what "following + live admits a current read" means.
+    let refusal = observer
         .read_position_current(&identity(), &Freshness::Any, observation(APPLIED_AT + 1))
-        .expect("following + live admits a current read");
-    assert_eq!(*reading.identity(), identity());
+        .expect_err("the market carries no oracle price for its assets");
+    assert!(
+        matches!(
+            &refusal,
+            PositionRefusal::UnreadablePosition { identity: refused, reason }
+                if refused == &identity() && reason.contains("no oracle price for")
+        ),
+        "the policy admits and the analysis refuses, got {refusal:?}"
+    );
 }
 
 #[test]
@@ -247,8 +257,12 @@ fn a_current_position_read_never_downgrades_to_the_observe_read() {
 
     let observe_answer = observer.read_position(&identity(), &Freshness::Any);
     assert!(
-        observe_answer.is_ok(),
-        "the observe read beside it answers: the refusal below is the policy's, not the rows'"
+        matches!(
+            &observe_answer,
+            Err(PositionRefusal::UnreadablePosition { reason, .. })
+                if reason.contains("no oracle price for")
+        ),
+        "the observe read beside it reaches the analysis: the refusal below is the policy's, not the rows', got {observe_answer:?}"
     );
 
     let refused =

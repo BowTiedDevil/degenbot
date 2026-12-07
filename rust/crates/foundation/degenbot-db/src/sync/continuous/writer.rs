@@ -816,7 +816,7 @@ fn round_status(
 }
 
 fn observed_column(finalized: u64) -> Result<i64, SyncError> {
-    i64::try_from(finalized).map_err(|_| SyncError::Unknown {
+    crate::integer_column::integer_column(finalized).map_err(|_| SyncError::Unknown {
         field: "observed_finalized",
         value: finalized.to_string(),
     })

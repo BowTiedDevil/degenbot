@@ -979,7 +979,7 @@ pub(crate) fn confirm_plan(
             CHECKPOINT_ROW,
             params![
                 plan.market_id,
-                column(metadata.height()),
+                column(metadata.height())?,
                 alloy::hex::encode_prefixed(metadata.hash())
             ],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -1003,7 +1003,7 @@ pub(crate) fn confirm_plan(
                 FRAME_ROW,
                 params![
                     plan.market_id,
-                    column(terminal.number()),
+                    column(terminal.number())?,
                     alloy::hex::encode_prefixed(terminal.hash())
                 ],
                 |row| Ok((row.get(0)?, row.get(1)?)),
@@ -1053,6 +1053,9 @@ pub enum AbandonedError {
     /// The abandoned checkpoints could not be removed.
     #[error("abandoned checkpoints could not be removed: {0}")]
     Checkpoints(rusqlite::Error),
+    /// The abandoned span's own height has no `INTEGER` representation.
+    #[error("the abandoned span's height has no INTEGER representation: {0}")]
+    Column(rusqlite::Error),
 }
 
 impl AbandonedError {
@@ -1181,8 +1184,8 @@ pub fn retained_anchors_between(
     let rows = statement.query_map(
         rusqlite::named_params! {
             ":market": market_id,
-            ":floor": column(floor),
-            ":ceiling": column(ceiling),
+            ":floor": column(floor)?,
+            ":ceiling": column(ceiling)?,
         },
         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
     )?;
@@ -1222,6 +1225,11 @@ impl From<rusqlite::Error> for PlanFailure {
     }
 }
 
-fn column(value: u64) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
+fn column(value: u64) -> Result<i64, RecoveryPlanError> {
+    crate::integer_column::integer_column(value).map_err(|_| {
+        RecoveryPlanError::Evidence(EvidenceError::UnstorableColumn {
+            field: "block height",
+            value,
+        })
+    })
 }

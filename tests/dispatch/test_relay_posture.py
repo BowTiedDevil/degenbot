@@ -5,19 +5,18 @@ only where a live signing surface exists, and a live session never booting
 without a settled endpoint set. The nonce-forwarding contract moved to the
 executor construction boundary (the one chain read seeds the Rust authority's
 lane — see ``tests/dispatch/test_batch_executor_seam.py``); the retired Python
-reservation ledger is a loud deprecation shim only.
+reservation ledger is a typed refusal only.
 """
 
 from __future__ import annotations
 
-import warnings
 from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
 
 from degenbot.runner import ActivationGateRefused, BotRunner
-from degenbot.runner._relay_posture import RelayPosture
+from degenbot.runner._relay_posture import RelayPosture, RelayPostureRefused
 from degenbot.runner.config import ArbitrageConfig
 from degenbot.runner._session_phase import SessionPhase
 from tests.helpers import verdict_probe as probe
@@ -59,7 +58,7 @@ def _runner(
 
 
 class TestRelayPosture:
-    """The posture holder and the deprecated reservation shim."""
+    """The posture holder and the retired reservation verb."""
 
     def test_relay_posture_reads_the_configured_urls(self) -> None:
         posture = RelayPosture(relay_urls=["http://relay-a"])
@@ -72,16 +71,14 @@ class TestRelayPosture:
         with pytest.raises(RuntimeError, match="settled settlement endpoints"):
             RelayPosture(relay_urls=[])
 
-    def test_reserve_base_is_a_loud_passthrough(self) -> None:
-        """Nonce issuance lives in Rust; the shim warns and returns the
-        caller's nonce unchanged rather than booking a reservation."""
+    def test_reserve_base_is_a_typed_refusal(self) -> None:
+        """Nonce issuance lives in Rust; the retired verb refuses every call
+        rather than returning a nonce nothing reserved."""
         posture = RelayPosture(relay_urls=["http://relay-a"])
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            assert posture.reserve_base(42, size=2) == 42
-            assert posture.reserve_base(43, size=1) == 43
-        assert len(caught) == 2
-        assert all(item.category is DeprecationWarning for item in caught)
+        with pytest.raises(RelayPostureRefused, match="Rust NonceAuthority"):
+            posture.reserve_base(42, size=2)
+        with pytest.raises(RelayPostureRefused, match="NonceAuthority"):
+            posture.reserve_base(43, size=1)
 
     def test_relay_urls_survive_mutation(self) -> None:
         posture = RelayPosture(relay_urls=["http://relay-a", "http://relay-b"])

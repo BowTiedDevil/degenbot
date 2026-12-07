@@ -110,8 +110,10 @@ pub struct PoolUpdateFailure {
     /// The chain the run advances.
     pub chain_id: i64,
     /// The first block the run intended to process (the earliest committed
-    /// cursor + 1; mirrors the core's own `initial_start_block`).
-    pub from_block: u64,
+    /// cursor + 1; mirrors the core's own `initial_start_block`), or `None`
+    /// when the pre-run resume read failed: an unreadable cursor is an unknown
+    /// start, never the requested stop wearing a block number.
+    pub from_block: Option<u64>,
     /// The resolved target block the run was advancing to; `None` when the
     /// request named no block (the head the run observed at its start).
     pub to_block: Option<u64>,
@@ -148,11 +150,15 @@ impl PoolUpdateFailure {
     }
 
     /// The range half of the failure line: `A-B`, or the run's own observed
-    /// start head when the request named no block.
+    /// start head when the request named no block. An unreadable pre-run resume
+    /// snapshot renders as an unknown start rather than borrowing the requested
+    /// stop as though it were the committed one.
     fn range_text(&self) -> String {
-        match self.to_block {
-            Some(to) => format!("{}-{}", self.from_block, to),
-            None => format!("{} to the head observed at run start", self.from_block),
+        match (self.from_block, self.to_block) {
+            (Some(from), Some(to)) => format!("{from}-{to}"),
+            (Some(from), None) => format!("{from} to the head observed at run start"),
+            (None, Some(to)) => format!("an unknown start to {to}"),
+            (None, None) => String::from("an unknown start to the head observed at run start"),
         }
     }
 
@@ -673,7 +679,7 @@ mod tests {
             ))),
             rpc_url: "http://reth.local:8545".to_string(),
             chain_id: 8453,
-            from_block: 26_055_206,
+            from_block: Some(26_055_206),
             to_block: Some(26_059_263),
             resume: None,
         };
@@ -694,7 +700,7 @@ mod tests {
             error: PoolRunError::Run(PoolDriverError::Db(DbError::MissingRow("row".to_string()))),
             rpc_url: "http://reth.local:8545".to_string(),
             chain_id: 8453,
-            from_block: 1,
+            from_block: Some(1),
             to_block: Some(100),
             resume: Some(vec![
                 ExchangeResumeState {
@@ -753,7 +759,7 @@ mod tests {
             }),
             rpc_url: "http://reth.local:8545".to_string(),
             chain_id: 8453,
-            from_block: 1,
+            from_block: Some(1),
             to_block: Some(100),
             resume: None,
         };
@@ -940,12 +946,33 @@ mod tests {
             error: PoolRunError::Run(PoolDriverError::Db(DbError::MissingRow("row".to_string()))),
             rpc_url: "http://reth.local:8545".to_string(),
             chain_id: 8453,
-            from_block: 1,
+            from_block: Some(1),
             to_block: Some(100),
             resume: None,
         };
         assert!(failure
             .message()
             .contains("exchange cursor state unavailable"),);
+    }
+
+    #[test]
+    fn an_unreadable_resume_read_leaves_the_start_block_unknown() {
+        let failure = PoolUpdateFailure {
+            error: PoolRunError::Run(PoolDriverError::Db(DbError::MissingRow("row".to_string()))),
+            rpc_url: "http://reth.local:8545".to_string(),
+            chain_id: 8453,
+            from_block: None,
+            to_block: Some(100),
+            resume: None,
+        };
+        let message = failure.message();
+        assert!(
+            message.contains("advancing blocks an unknown start to 100"),
+            "an unread resume read must not render the requested stop as the start: {message}"
+        );
+        assert!(
+            message.contains("exchange cursor state unavailable"),
+            "{message}"
+        );
     }
 }

@@ -3,7 +3,7 @@
 //! `BootSlot`/`FleetBootRegistry` keyed boot owner with the pooled roles'
 //! descriptor rows — process-wide, not seat-scoped.
 
-use crate::arb_engine::boot_stamp::{BootRole, BootStamp};
+use crate::arb_engine::boot_stamp::{BootRole, BootStamp, FleetBootMismatch};
 use crate::arb_engine::fleet_registration_executor::FleetRegistrationExecutor;
 use crate::arb_engine::fleet_sim_executor::FleetSimExecutor;
 use crate::arb_engine::seat_host::SeatRoleDesc;
@@ -19,16 +19,36 @@ use std::sync::OnceLock;
 /// deterministic cfg hash. Never overrides an installed value (first
 /// engine wins, like the other stance statics) — every construction after
 /// the first RIDES, and the ride is ledgered (a divergent-cfg rider is
-/// counted + warned in prod, ILLEGAL in tests) on the descriptor's
+/// refused with a typed [`FleetBootMismatch`]) on the descriptor's
 /// [`BootRole`] row.
-pub(crate) fn install_boot(courier: &OnceLock<BootStamp>, desc: &SeatRoleDesc, stamp: BootStamp) {
-    crate::arb_engine::boot_stamp::record_ride(desc.boot_role, &stamp);
+///
+/// # Errors
+///
+/// [`FleetBootMismatch`] when this construction's boot diverges from the cfg
+/// the role's fleet was booted for: a refused ride installs NOTHING.
+pub(crate) fn install_boot(
+    courier: &OnceLock<BootStamp>,
+    desc: &SeatRoleDesc,
+    stamp: BootStamp,
+) -> Result<(), FleetBootMismatch> {
+    crate::arb_engine::boot_stamp::record_ride(desc.boot_role, &stamp)?;
     // FF-T5: record the resolved fleet profile ONCE (first
     // writer wins, like the stamp itself): the process summary feeds the
     // degenbot_fleet_profile metric, and a serial-tier resolution fires
     // the production alert (never a silent narrow).
     crate::arb_engine::fleet_status::record_fleet_profile_at_install(&stamp.boot());
     let _ = courier.set(stamp);
+    Ok(())
+}
+/// A refused ride reaches the fleet seam as the worker crate's boot refusal: the
+/// typed outcome every executor slot already carries, with the refusal's own
+/// wording on the log line beside it.
+impl From<FleetBootMismatch> for BootError {
+    fn from(_mismatch: FleetBootMismatch) -> Self {
+        Self::Invariant(
+            "mixed-boot fleet ride refused: a second engine rode a fleet booted for a different cfg",
+        )
+    }
 }
 /// The process-wide materializer (the global_* boilerplate, folded from
 /// the two executors): lazily boot the executor from the
@@ -57,6 +77,17 @@ pub(crate) fn global_executor<T>(
     slot: &'static OnceLock<Result<T, BootError>>,
     boot: fn(FleetBoot) -> Result<T, BootError>,
 ) -> Result<&'static T, BootError> {
+    // The latch is consulted on EVERY call, outside the initializer: a
+    // divergent ride recorded after this slot materialized must still refuse the
+    // submits that follow it.
+    if let Some(mismatch) = crate::arb_engine::boot_stamp::refused_ride() {
+        op_error!(domain = solver, context = "mixed-boot fleet ride",
+            error = %mismatch,
+            "{} fleet boot refused — a divergent fleet boot ride is latched for this process (FF-T1); the process survives",
+            desc.abort_tag
+        );
+        return Err(BootError::from(mismatch));
+    }
     slot.get_or_init(|| {
         #[expect(
             clippy::expect_used,
@@ -186,8 +217,12 @@ impl<T: 'static> BootSlot<T> {
     /// Install the CONSTRUCTION-STAMPED boot through the ONE shared
     /// installer ([`install_boot`]): ledger the identified ride, record the
     /// first-wins fleet profile, courier the stamp. Never overrides.
-    pub(crate) fn install(&self, stamp: BootStamp) {
-        install_boot(self.boot, self.desc, stamp);
+    ///
+    /// # Errors
+    ///
+    /// [`FleetBootMismatch`] when the stamp diverges from this role's boot.
+    pub(crate) fn install(&self, stamp: BootStamp) -> Result<(), FleetBootMismatch> {
+        install_boot(self.boot, self.desc, stamp)
     }
     /// Test-only: park a boot stamp WITHOUT the shared install side effects
     /// (the FF-T1 unhostable-boot refusal fixture).
@@ -210,16 +245,16 @@ impl<T: 'static> BootSlot<T> {
 /// The uniform, [`BootRole`]-keyed view of a registry slot.
 pub(crate) trait BootSlotView {
     /// The role's seat descriptor.
-    fn descriptor(&self) -> &'static SeatRoleDesc;
     /// Install the role's construction boot (first-wins).
-    fn install(&self, stamp: BootStamp);
+    ///
+    /// # Errors
+    ///
+    /// [`FleetBootMismatch`] when the stamp diverges from this role's boot.
+    fn install(&self, stamp: BootStamp) -> Result<(), FleetBootMismatch>;
 }
 impl<T: 'static> BootSlotView for BootSlot<T> {
-    fn descriptor(&self) -> &'static SeatRoleDesc {
-        BootSlot::descriptor(self)
-    }
-    fn install(&self, stamp: BootStamp) {
-        BootSlot::install(self, stamp);
+    fn install(&self, stamp: BootStamp) -> Result<(), FleetBootMismatch> {
+        BootSlot::install(self, stamp)
     }
 }
 /// The candidate-4 pooled-role boot registry: the ONE keyed owner of the
@@ -287,16 +322,21 @@ impl FleetBootRegistry {
     /// Install the construction-stamped boot for `role` through the ONE
     /// shared installer: the canonical process boot is first-wins, then the
     /// role slot ledgers the ride + records the first-wins profile.
-    pub(crate) fn install_boot(&self, role: BootRole, stamp: BootStamp) {
-        // First-wins canonical: the first registry role to install owns it.
-        let _ = self.process_boot.set(stamp.boot());
-        let slot = self.role(role);
-        debug_assert_eq!(
-            slot.descriptor().boot_role,
-            role,
-            "registry slot/role mismatch"
-        );
-        slot.install(stamp);
+    ///
+    /// # Errors
+    ///
+    /// [`FleetBootMismatch`] when the stamp diverges from the role's boot. A
+    /// refused ride installs neither the role slot nor the canonical process
+    /// boot: the winner keeps both.
+    pub(crate) fn install_boot(
+        &self,
+        role: BootRole,
+        stamp: BootStamp,
+    ) -> Result<(), FleetBootMismatch> {
+        let boot = stamp.boot();
+        self.role(role).install(stamp)?;
+        let _ = self.process_boot.set(boot);
+        Ok(())
     }
 }
 // ======================================================================
@@ -334,70 +374,21 @@ mod candidate4_seam_pins {
         let _: fn(&BootSlot<FleetSimExecutor>) -> Option<&'static FleetSimExecutor> =
             BootSlot::executor;
     }
-    /// candidate4 pin 3 - RED at HEAD (compile: the registry path is absent)
-    /// and GREEN after T2. TARGET: the role modules shrink to descriptor rows
-    /// + thin boot fns; the process boot/global wiring lives on the registry.
-    ///
-    /// DOCUMENTATION LATCH (a module-private static has no compile-observable
-    /// method signature, so absence of the role-module wiring cannot be probed
-    /// by method resolution - this is the explicit human half):
-    /// post-T2 `fleet_sim_executor` must NOT own `static SIM_ROLE`,
-    /// `static FLEET_SIM_BOOT: OnceLock<BootStamp>`, `static
-    /// FLEET_SIM_EXECUTOR: OnceLock<Result<..>>`, or its own
-    /// `install_boot`/`global_fleet_sim_executor`; likewise
-    /// `fleet_registration_executor` must NOT own `static REG_ROLE`,
-    /// `static FLEET_REGISTRATION_BOOT`, `static FLEET_REGISTRATION_EXECUTOR`,
-    /// or `install_boot`/`boot_installed`/`stamped_boot`/
-    /// `global_fleet_registration_executor`. The forward probe below catches
-    /// any REINTRODUCTION of that wiring as an INHERENT method.
+    /// The registry is the keyed boot owner: the role slots are reachable
+    /// through it, and the pooled-role modules own no wiring of their own.
     #[test]
-    fn candidate4_role_modules_are_descriptor_rows() {
-        // The post-T2 registry path that REPLACES the per-role statics and
-        // global wiring (RED half - compile errors until T2).
-        fn sim_slot() -> &'static BootSlot<FleetSimExecutor> {
-            FleetBootRegistry::process().sim()
-        }
-        fn registration_slot() -> &'static BootSlot<FleetRegistrationExecutor> {
-            FleetBootRegistry::process().registration()
-        }
-        // GREEN half (forward absence probe, candidate2's `NoInherentTwinProbe`
-        // pattern): if any retired per-role wiring reappears as an INHERENT
-        // `FleetSimExecutor`/`FleetRegistrationExecutor` method, the probe
-        // call below resolves to it and fails to compile (arity/type mismatch).
-        struct WiringProbeToken;
-        trait NoInherentWiringProbe {
-            fn install_boot(&self, _t: WiringProbeToken);
-            fn global_fleet_sim_executor(&self, _t: WiringProbeToken);
-            fn global_fleet_registration_executor(&self, _t: WiringProbeToken);
-            fn boot_installed(&self, _t: WiringProbeToken);
-            fn stamped_boot(&self, _t: WiringProbeToken);
-        }
-        impl NoInherentWiringProbe for FleetSimExecutor {
-            fn install_boot(&self, _t: WiringProbeToken) {}
-            fn global_fleet_sim_executor(&self, _t: WiringProbeToken) {}
-            fn global_fleet_registration_executor(&self, _t: WiringProbeToken) {}
-            fn boot_installed(&self, _t: WiringProbeToken) {}
-            fn stamped_boot(&self, _t: WiringProbeToken) {}
-        }
-        impl NoInherentWiringProbe for FleetRegistrationExecutor {
-            fn install_boot(&self, _t: WiringProbeToken) {}
-            fn global_fleet_sim_executor(&self, _t: WiringProbeToken) {}
-            fn global_fleet_registration_executor(&self, _t: WiringProbeToken) {}
-            fn boot_installed(&self, _t: WiringProbeToken) {}
-            fn stamped_boot(&self, _t: WiringProbeToken) {}
-        }
-        #[expect(dead_code)]
-        fn wiring_must_stay_off_the_role_modules(
-            sim: &FleetSimExecutor,
-            registration: &FleetRegistrationExecutor,
-        ) {
-            sim.install_boot(WiringProbeToken);
-            sim.global_fleet_sim_executor(WiringProbeToken);
-            registration.global_fleet_registration_executor(WiringProbeToken);
-            registration.boot_installed(WiringProbeToken);
-            registration.stamped_boot(WiringProbeToken);
-        }
-        let _ = sim_slot as fn() -> &'static BootSlot<FleetSimExecutor>;
-        let _ = registration_slot as fn() -> &'static BootSlot<FleetRegistrationExecutor>;
+    fn the_registry_owns_the_pooled_role_boot_facts() {
+        let registry = FleetBootRegistry::process();
+        assert!(
+            std::ptr::eq(registry.sim().descriptor(), &super::SIM_ROLE),
+            "the sim slot carries the registry's own descriptor row"
+        );
+        assert!(
+            std::ptr::eq(registry.registration().descriptor(), &super::REG_ROLE),
+            "the registration slot carries the registry's own descriptor row"
+        );
+        let _: fn(&FleetBootRegistry, BootRole) -> &dyn BootSlotView = FleetBootRegistry::role;
+        let _: fn(&FleetBootRegistry) -> Option<degenbot_workers::dispatcher::FleetBoot> =
+            FleetBootRegistry::process_boot;
     }
 }

@@ -784,6 +784,10 @@ mod inline_sim_tests {
     /// tests use), so `schedule_one`'s production intake RESOLVES instead of
     /// refusing: a refused boot flushes the item un-simulated, which would make
     /// a scheduling assertion vacuous.
+    #[expect(
+        clippy::expect_used,
+        reason = "the fixture installs this process's own boot, so a divergent ride here is the fixture's own bug"
+    )]
     fn install_sim_boot() {
         let slot = crate::arb_engine::fleet_boot::FleetBootRegistry::process().sim();
         if !slot.boot_installed() {
@@ -791,7 +795,8 @@ mod inline_sim_tests {
                 degenbot_workers::dispatcher::FleetBoot::from_config(
                     degenbot_substrate::stance::config(),
                 ),
-            ));
+            ))
+            .expect("the fixture's boot rides this process's own fleet boot");
         }
     }
 

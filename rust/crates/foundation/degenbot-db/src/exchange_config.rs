@@ -405,15 +405,16 @@ impl ExchangeConfigWriter {
     /// cannot be re-read, [`DbError::Decode`] when the stored triple is not the
     /// one claimed, and [`DbError::Sqlite`] on a query failure.
     pub fn seed_forward_pool(&self, fixture: &PoolForwardFixture<'_>) -> Result<i64, DbError> {
-        let height = i64::try_from(fixture.cursor_height).map_err(|_| {
-            DbError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "the fixture Forward claim's height {} is not a storable block number",
-                    fixture.cursor_height
-                ),
-            ))
-        })?;
+        let height =
+            crate::integer_column::integer_column(fixture.cursor_height).map_err(|_| {
+                DbError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "the fixture Forward claim's height {} is not a storable block number",
+                        fixture.cursor_height
+                    ),
+                ))
+            })?;
         let mut connection = self.handle.lock();
         let transaction = connection.transaction()?;
         let row = DegenbotDb::upsert_exchange_on_conn(

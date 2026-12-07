@@ -28,6 +28,11 @@ pub enum DbError {
     #[error("decode error: {0}")]
     Decode(String),
 
+    /// A fact that has no SQLite `INTEGER` representation, refused rather than
+    /// stored as a stand-in number.
+    #[error("integer column out of range: {0}")]
+    IntegerColumn(#[from] crate::integer_column::IntegerColumnRange),
+
     /// The liquidity map refused a movement delta: the map's phase does not
     /// admit the caller's feeder, or the delta's position is not strictly after
     /// the map's stamp. Nothing was written.
@@ -245,6 +250,7 @@ impl DbError {
                 StopReason::ResetRequired
             }
             Self::LedgerArmed
+            | Self::IntegerColumn(_)
             | Self::Decode(_)
             | Self::LiquidityMap(_)
             | Self::MissingRow(_)

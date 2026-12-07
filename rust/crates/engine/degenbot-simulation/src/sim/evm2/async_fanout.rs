@@ -722,6 +722,15 @@ pub enum FanoutError {
         /// The candidate indices still waiting, in input order.
         waiting: Vec<usize>,
     },
+    /// A candidate has no completion while the run assembles. Every candidate
+    /// settles exactly once, so an absent slot is a scheduling fault: reporting
+    /// it names the missing indices instead of shortening the outcome vector,
+    /// which would attribute every later completion to the wrong candidate.
+    #[error("the fan-out assembled with no completion for candidates {missing:?}")]
+    Incomplete {
+        /// The input indices that reported no completion, ascending.
+        missing: Vec<usize>,
+    },
 }
 
 /// Counts wakes so a driver pass can tell "every fiber parked on a read" from
@@ -1120,7 +1129,7 @@ fn assemble(
     limits: FanoutLimits,
     gauge: &RunGauge,
     rounds_drained: usize,
-) -> FanoutOutcome {
+) -> Result<FanoutOutcome, FanoutError> {
     let mut slots_created = 0;
     let mut installs = 0;
     let mut completions: Vec<(usize, usize, CandidateOutcome)> = Vec::new();
@@ -1137,13 +1146,8 @@ fn assemble(
         settled[index] = Some(outcome);
         completion_order.push(index);
     }
-    let outcomes: Vec<CandidateOutcome> = settled.into_iter().flatten().collect();
-    debug_assert_eq!(
-        outcomes.len(),
-        candidates,
-        "every candidate settles before the run assembles"
-    );
-    FanoutOutcome {
+    let outcomes = index_outcomes(settled)?;
+    Ok(FanoutOutcome {
         outcomes,
         stats: FanoutStats {
             workers: limits.effective_workers(),
@@ -1154,6 +1158,27 @@ fn assemble(
             rounds_drained,
             completion_order,
         },
+    })
+}
+
+/// Fold the index-keyed settled slots into the index-keyed outcome vector, in
+/// one pass. A slot with no completion is an error naming every missing index:
+/// `outcomes[i]` is candidate `i`'s result or the run assembles nothing.
+fn index_outcomes(
+    settled: Vec<Option<CandidateOutcome>>,
+) -> Result<Vec<CandidateOutcome>, FanoutError> {
+    let mut outcomes = Vec::with_capacity(settled.len());
+    let mut missing = Vec::new();
+    for (index, slot) in settled.into_iter().enumerate() {
+        match slot {
+            Some(outcome) => outcomes.push(outcome),
+            None => missing.push(index),
+        }
+    }
+    if missing.is_empty() {
+        Ok(outcomes)
+    } else {
+        Err(FanoutError::Incomplete { missing })
     }
 }
 
@@ -1263,13 +1288,13 @@ impl AsyncEvmFanout {
         let gauge = RunGauge::default();
         let drain = hub.map(|hub| HubDrain::new(hub, self.policy));
         if candidates.is_empty() {
-            return Ok(assemble(
+            return assemble(
                 Vec::new(),
                 candidates.len(),
                 self.limits,
                 &gauge,
                 drain.as_ref().map_or(0, HubDrain::rounds),
-            ));
+            );
         }
         let lanes = if lanes_used == 1 {
             // One lane needs no thread: the caller's task IS the lane.
@@ -1280,13 +1305,13 @@ impl AsyncEvmFanout {
         } else {
             self.drive_on_threads(candidates, state, drain.as_ref(), &gauge, lanes_used)?
         };
-        Ok(assemble(
+        assemble(
             lanes,
             candidates.len(),
             self.limits,
             &gauge,
             drain.as_ref().map_or(0, HubDrain::rounds),
-        ))
+        )
     }
 
     /// Run one lane per OS thread and join them before returning (see the module
@@ -1453,5 +1478,65 @@ impl AsyncDatabase for ReadHubDb<'_> {
                 .await
                 .map_err(Into::into)
         }
+    }
+}
+
+#[cfg(test)]
+mod assembly_tests {
+    #![expect(clippy::expect_used)]
+
+    use super::{assemble, CandidateOutcome, FanoutError, FanoutLimits, LaneOutcome, RunGauge};
+    use crate::sim::evm2::session::Evm2SimError;
+
+    fn refused() -> CandidateOutcome {
+        CandidateOutcome::Refused(Evm2SimError::Transact("fault injection".to_string()))
+    }
+
+    fn assemble_error(lane: LaneOutcome, candidates: usize) -> FanoutError {
+        assemble(
+            vec![lane],
+            candidates,
+            FanoutLimits::new(1, 1),
+            &RunGauge::default(),
+            0,
+        )
+        .expect_err("a dropped completion must refuse, not assemble")
+    }
+
+    #[test]
+    fn an_absent_candidate_outcome_is_a_typed_error_not_a_shifted_index() {
+        let lane = LaneOutcome {
+            completions: vec![(0, 0, refused()), (1, 2, refused())],
+            slots_created: 0,
+            installs: 0,
+        };
+        assert_eq!(
+            assemble_error(lane, 3),
+            FanoutError::Incomplete { missing: vec![1] },
+            "the absent completion is named, never absorbed"
+        );
+    }
+
+    #[test]
+    fn a_fully_settled_run_keys_every_outcome_by_its_own_candidate() {
+        let lane = LaneOutcome {
+            completions: vec![(9, 2, refused()), (0, 0, refused()), (4, 1, refused())],
+            slots_created: 0,
+            installs: 0,
+        };
+        let outcome = assemble(
+            vec![lane],
+            3,
+            FanoutLimits::new(1, 1),
+            &RunGauge::default(),
+            0,
+        )
+        .expect("every candidate settled");
+        assert_eq!(outcome.outcomes.len(), 3, "one outcome per candidate");
+        assert_eq!(
+            outcome.stats.completion_order,
+            vec![0, 1, 2],
+            "the completion order is the stamp order, the outcome order is the input order"
+        );
     }
 }

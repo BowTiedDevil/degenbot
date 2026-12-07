@@ -95,8 +95,9 @@ class OraclePriceFetcher:
 
     Delegating shell over the Rust ``AavePriceOracle`` reader (the
     ``degenbot-price`` core crate, ADR-005). ``getAssetPrice(address)``
-    ``eth_call`` + ``uint256`` decode run in Rust, with the same tolerant
-    per-asset skip-on-error behavior.
+    ``eth_call`` + ``uint256`` decode run in Rust. A per-asset read failure
+    leaves the asset OUT of the map, and the analysis seam then refuses that
+    position: a skipped price is never a unit price.
     """
 
     def __init__(self, provider: AlloyProvider, oracle_address: ChecksummedAddress) -> None:
@@ -199,15 +200,18 @@ def analyze_positions_for_market(
         market_id: The Aave V3 market id.
         health_factor_threshold: The at-risk threshold (default 1.1).
         limit: Optional cap on the number of users analyzed.
-        provider: Optional RPC provider for price fetching (when ``None``,
-            prices are treated as 1 — faster, but HFs are relative).
+        provider: Optional RPC provider for price fetching. Without one — or
+            when the market carries no oracle — the analysis seam refuses every
+            position that carries value: an unpriced asset is absence, never a
+            unit price.
 
     Returns:
         The bucketed analysis result.
 
     Raises:
         ValueError: When a user the market snapshot listed is missing from its
-            account read.
+            account read, and when any position carrying value holds an asset
+            with no oracle price (the seam refuses rather than pricing it at 1).
 
     """
     rpc_url = resolve_http_rpc_uri(resolve_chain_id())
@@ -218,7 +222,9 @@ def analyze_positions_for_market(
     if provider is not None:
         oracle_address = market["oracle_address"]
         if oracle_address is None:
-            logger.warning("Price oracle not found for market, prices will not be applied")
+            logger.warning(
+                "Price oracle not found for market: the analysis seam refuses unpriced positions"
+            )
         else:
             price_map = OraclePriceFetcher(provider, oracle_address).fetch(
                 set(market["asset_addresses"])

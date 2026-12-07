@@ -249,13 +249,11 @@ class TestEndToEndAnalysis:
         })
         expected = _expected()
 
-        result = analyze_positions_for_market(database, expected["market_id"])
-
-        assert isinstance(result, PositionAnalysisResult)
-        assert result.total_users == len(expected["users"])
-        for bucket in (result.safe_users, result.at_risk_users, result.liquidatable_users):
-            for summary in bucket:
-                assert summary.health_factor is not None or not summary.has_debt
+        # The frozen market carries no oracle contract, so the driver resolves
+        # its endpoint, reads the aggregate, and stops at the analysis seam: a
+        # funded position with no oracle price has no ratio to report.
+        with pytest.raises(ValueError, match="no oracle price for"):
+            analyze_positions_for_market(database, expected["market_id"])
 
     def test_the_analysis_seam_consumes_the_account_aggregate(
         self, query: DatabasePositionQuery, market_id: int
@@ -268,12 +266,19 @@ class TestEndToEndAnalysis:
         for user in users:
             account = query.get_account(market_id, user["id"])
             assert account is not None
+            # The seam prices every leg the account actually holds: an unpriced
+            # leg refuses the whole summary, so a fixture that wants a ratio
+            # supplies the price map it owns.
+            prices = {
+                position["underlying_address"]: 10**8
+                for position in (*account["collateral"], *account["debt"])
+            }
             summary = analyze_aave_user_position(
                 account["user"],
                 account["collateral"],
                 account["debt"],
                 account["collateral_config"],
-                None,
+                prices,
             )
             result.categorize(summary)
         result.sort_by_risk()

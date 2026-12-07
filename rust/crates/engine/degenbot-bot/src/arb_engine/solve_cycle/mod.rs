@@ -5,7 +5,9 @@
 //! The data-type seam is ADR-045's `CycleOutcome` / `CycleArm` /
 //! `ResolveCensus` / `Registration` vocabulary, with `CycleArm::label()`
 //! reproducing the ADR-043 `cycle.arm` labels
-//! `"shed" | "skipped_empty" | "detached"` byte-for-byte.
+//! `"shed" | "skipped_empty" | "detached" | "refused"` byte-for-byte. The
+//! fourth label is the typed fleet-boot refusal arm: it reaches no dispatch,
+//! so it is the one arm that reports why the cycle produced nothing.
 //!
 //! [`SolveCycle`] carries the resolve companions, the cycle-transient stash,
 //! the solve output, the admissions stance, the detached-arm collaborator, the
@@ -104,7 +106,7 @@ use ::degenbot_pools::solve::{
 };
 use alloy::primitives::U256;
 use dashmap::DashMap;
-use degenbot_core::diag;
+use degenbot_core::{diag, op_error};
 use degenbot_executor::compose_capability;
 use degenbot_pools::AffectedKey;
 use degenbot_substrate::resolve::resolve_hops;
@@ -704,6 +706,10 @@ pub(crate) enum CycleArm {
         /// Paths deferred because their price clock ran ahead of the anchor.
         deferred_future_price: usize,
     },
+    /// The solve seam refused the epoch: a divergent fleet-boot ride is latched
+    /// for this process, so nothing is staged or submitted and the host
+    /// survives — the refusal is a cycle fact, never a process abort.
+    Refused,
 }
 impl CycleArm {
     /// The ADR-043 `cycle.arm` label, byte-for-byte.
@@ -713,6 +719,7 @@ impl CycleArm {
             Self::Shed { .. } => "shed",
             Self::SkippedEmpty { .. } => "skipped_empty",
             Self::Solved { .. } | Self::Dissolved { .. } => "detached",
+            Self::Refused => "refused",
         }
     }
     /// Whether this arm reached the detached solve dispatch. The shed and
@@ -1119,14 +1126,35 @@ impl SolveCycle {
             deferred,
             bins,
             seq,
-        } = solve::solve_epoch(
+        } = match solve::solve_epoch(
             &mut ctx,
             &affected_path_ids,
             &deferred_paths,
             solve_block,
             cycle_start,
             &solve_span,
-        );
+        ) {
+            Ok(phase) => phase,
+            Err(err) => {
+                op_error!(
+                    domain = solver,
+                    error = %err,
+                    "epoch solve refused — a divergent fleet-boot ride is latched for this process (FF-T1); the cycle publishes no results and the process survives"
+                );
+                let arm = CycleArm::Refused;
+                self.transients.last_arm = Some(arm);
+                return CycleOutcome {
+                    solved_block: solve_block,
+                    census: ResolveCensus {
+                        affected: affected.len() as u64,
+                        resolved: u64::try_from(affected_path_ids.len()).unwrap_or(u64::MAX),
+                        same_state: same_state_total,
+                        projections: projections_total,
+                    },
+                    arm,
+                };
+            }
+        };
         // Test harness: direct `rebuild_and_solve_affected` /
         // `solve_dirty` callers (the resolve/solve unit tests) merge the
         // just-enqueued pipe INLINE through the sidecar's own per-item
@@ -1170,7 +1198,10 @@ impl SolveCycle {
             arm,
         }
     }
-    pub(crate) fn solve_all(&self, registry: &PathRegistry) -> HashMap<u64, ClampReport> {
+    pub(crate) fn solve_all(
+        &self,
+        registry: &PathRegistry,
+    ) -> Result<HashMap<u64, ClampReport>, degenbot_workers::dispatcher::BootError> {
         // same span-context re-entry as rebuild_and_solve_affected:
         // bin jobs re-enter this cycle span per work item, so per-path child
         // spans parent under the cold-start cycle instead of forking roots.
@@ -1194,7 +1225,7 @@ impl SolveCycle {
         // same cost skew as the hot path, so it bins over the structural
         // bin count too — the fleet's Solver seats when fleet-hosted
         // (pins == bins), else solve_worker_count's dedicated-runtime bins.
-        let n_bins = solve_bin_count();
+        let n_bins = solve_bin_count()?;
         // Cold start has no previous-block sims/gate yet: structural proxy only.
         let costs: Vec<usize> = to_solve
             .iter()
@@ -1214,6 +1245,10 @@ impl SolveCycle {
         let min_floor = self.min_profit_floor;
         let clamp_margin = self.clamp_margin;
         let (tx, rx) = std::sync::mpsc::channel::<(u64, ClampReport)>();
+        // ONE refusal point precedes EVERY submit: a latched divergent-boot ride
+        // refuses the whole cycle before any bin dispatches, so the arm's
+        // "publishes no results" claim holds rather than holding so far.
+        let executor = crate::arb_engine::executor::global_executor()?;
         for (bin_idx, bin) in bins.iter().enumerate() {
             let bin = bin.clone();
             let to_solve_bin = to_solve.clone();
@@ -1282,9 +1317,7 @@ impl SolveCycle {
                 }
             };
             // The ONE Executor token submits on both stances.
-            if let Err(err) = crate::arb_engine::executor::global_executor()
-                .submit(bin_idx, Box::new(move |_ctx| run_bin()))
-            {
+            if let Err(err) = executor.submit(bin_idx, Box::new(move |_ctx| run_bin())) {
                 crate::arb_engine::fleet_solve_executor::abort_loud(
                     "bin submission, posture gate",
                     &format!("{err}"),
@@ -1292,7 +1325,16 @@ impl SolveCycle {
             }
         }
         drop(tx);
-        rx.into_iter().collect()
+        Ok(rx.into_iter().collect())
+    }
+    #[cfg(test)]
+    pub(crate) fn solve_all_ok(&self, registry: &PathRegistry) -> HashMap<u64, ClampReport> {
+        match self.solve_all(registry) {
+            Ok(results) => results,
+            Err(err) => unreachable!(
+                "this fixture boots one engine, so no divergent fleet-boot ride is latched: {err}"
+            ),
+        }
     }
     fn derive_hop_type(core: &BotState, pool_id: u64) -> Option<HopType> {
         core.pool_entry(pool_id)
@@ -1540,7 +1582,17 @@ impl SolveCycle {
             }
         }
         // Solve all paths
-        let results = self.solve_all(registry);
+        let results = match self.solve_all(registry) {
+            Ok(results) => results,
+            Err(err) => {
+                op_error!(
+                    domain = solver,
+                    error = %err,
+                    "cold-start sweep refused — a divergent fleet-boot ride is latched for this process (FF-T1); the sweep publishes no results and the process survives"
+                );
+                return;
+            }
+        };
         self.results.clear();
         for (pid, r) in results {
             self.results.insert(pid, r);
@@ -1782,6 +1834,7 @@ mod tests {
             .label(),
             "detached"
         );
+        assert_eq!(CycleArm::Refused.label(), "refused");
     }
     #[test]
     fn cycle_arm_is_dispatch_selects_detached_arms() {
@@ -1792,6 +1845,7 @@ mod tests {
         }
         .is_dispatch());
         assert!(!CycleArm::SkippedEmpty { keys_affected: 0 }.is_dispatch());
+        assert!(!CycleArm::Refused.is_dispatch());
         assert!(CycleArm::Solved {
             seq: 1,
             bins: 4,

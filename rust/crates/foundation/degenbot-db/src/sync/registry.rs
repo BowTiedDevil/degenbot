@@ -285,7 +285,10 @@ impl RunRecord {
             FenceProbe::Free(identity) => (identity, false),
             FenceProbe::Held(identity) => (identity, true),
         };
-        if self.fence.is_some_and(|recorded| recorded != identity) {
+        let Some(recorded) = self.fence else {
+            return Health::Compromised;
+        };
+        if recorded != identity {
             return Health::Compromised;
         }
         if !held {
@@ -1671,8 +1674,8 @@ fn store_on(conn: &Connection, record: &RunRecord) -> Result<(), SyncError> {
     Ok(())
 }
 
-fn stored_id(value: u64) -> i64 {
-    i64::try_from(value).unwrap_or(i64::MAX)
+fn stored_id(value: u64) -> Option<i64> {
+    crate::integer_column::integer_column_absent(value)
 }
 
 fn read_id(value: i64, field: &'static str) -> Result<u64, SyncError> {
@@ -1998,6 +2001,35 @@ mod tests {
         registry
             .start(&mut conn, &guard, request(4_000))
             .expect("the clearance admits the next acquisition");
+    }
+
+    /// An active record whose own fence identity was never recorded has
+    /// nothing to reconcile the held lock against: unverifiable is
+    /// `Compromised`, never `Live`.
+    #[test]
+    fn an_active_record_with_no_fence_identity_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = database(dir.path());
+        let mut conn = Connection::open(&database).unwrap();
+        let registry = RunRegistry::new(&database).unwrap();
+        let projection = ProjectionId::aave_market(&database, 1).unwrap();
+        let guard =
+            ProjectionWriterGuard::acquire(&database, std::slice::from_ref(&projection)).unwrap();
+        registry.start(&mut conn, &guard, request(1_000)).unwrap();
+        let mut record = registry.load(&conn, &projection).unwrap().unwrap();
+        let fence = record.fence.expect("the run recorded its fence");
+        assert!(record.is_active(), "a started run is active");
+        assert_eq!(
+            record.health(FenceProbe::Held(fence), Some(1_000), 1_500),
+            Health::Live,
+            "the same record with its fence identity reconciles to LIVE"
+        );
+        record.fence = None;
+        assert_eq!(
+            record.health(FenceProbe::Held(fence), Some(1_000), 1_500),
+            Health::Compromised,
+            "an active record with no fence identity has no verifiable owner"
+        );
     }
 
     /// A run's terminal outcome is its record's last write. The terminal door

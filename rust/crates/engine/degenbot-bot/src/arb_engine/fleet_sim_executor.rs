@@ -351,13 +351,14 @@ mod tests {
             FleetSimExecutor::boot(hermetic_boot_with_owner(owner)).expect("fleet sim boot");
         // Force the shared owner Cordoned (the event-burst trigger the
         // dispatcher fixtures use).
-        owner.observe_throttle(
+        owner.feed_throttle(
             0,
             ThrottleSample {
                 events: 3,
                 throttled_usec: 0,
                 elapsed_usec: 100_000,
             },
+            crate::arb_engine::fleet_wake::no_hosts_to_wake,
         );
         assert!(owner.current().is_cordoned());
         let (tx, rx) = mpsc::channel::<u64>();
@@ -567,7 +568,8 @@ mod fleet_sim_stance_tests {
                 degenbot_workers::dispatcher::FleetBoot::from_config(
                     degenbot_substrate::stance::config(),
                 ),
-            ));
+            ))
+            .expect("the fixture's boot rides this process's own fleet boot");
         }
     }
 

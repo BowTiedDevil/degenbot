@@ -44,7 +44,6 @@ use degenbot_pools::{
     PoolRefusal, PoolStateUpdate, TickWordMergeTarget, TickWordReader, WordFetchOutcome,
     WordFetchPolicy,
 };
-use degenbot_pools::{ScalarPriors, TickBefore, V3BlockDelta};
 
 use super::apply_telemetry::{
     drain_dbg_log_buf, trace_apply_route_v3, trace_apply_route_v4, trace_apply_swap_v3,
@@ -939,11 +938,11 @@ impl ConcentratedLiquidityOrchestration {
     }
     /// Update a V3 pool's state from a Swap event.
     ///
-    /// Looks up the pool by contract address. No-op if the pool is not registered.
-    /// Stashes scalar "before" values (and any provided per-tick priors) in the
-    /// reorg journal before updating. Kept as the `PyBot` entry; the live
-    /// pump path uses [`BotState::apply_swap`] (which returns the
-    /// affected `pool_id` and overlays `tick_priors` into `tick_data`).
+    /// Looks up the pool by contract address. No-op if the pool is not
+    /// registered. Delegates to the family's one write door
+    /// ([`ConcentratedLiquidityPoolMut::apply_swap`]), so this entry carries no
+    /// clock, nonce or cache policy of its own: a driver-side write and a
+    /// pump-driven write of the same Swap land identically.
     pub(crate) fn update_v3_pool(
         &mut self,
         reg: &mut PoolTable,
@@ -952,45 +951,19 @@ impl ConcentratedLiquidityOrchestration {
         liquidity: u128,
         tick: i32,
         block_number: u64,
-        tick_priors: Vec<(i32, TickBefore)>,
+        tick_priors: &[(i32, TickInfo)],
     ) {
         let Some(pool_id) = reg.pool_id_by_address(&pool_address) else {
             return;
         };
-
         let Some(state) = reg
             .get_mut(pool_id)
             .and_then(PoolEntry::v3_mut)
-            .map(|(_, s)| s)
+            .map(|(_, state)| state)
         else {
             return;
         };
-
-        // A Swap rewrites the slot0 head AND crosses ticks: it advances BOTH
-        // clocks, so record both pre-event clock values for reorg restore, then
-        // advance both monotonic (two-stamp pool state). A backward
-        // stamp outside a reorg panics via the advance helpers.
-        let update_block_before = state.update_block;
-        let tick_data_block_before = state.tick_data_block;
-        // Stash "before" values in the reorg journal before updating
-        state.journal.push_delta(V3BlockDelta {
-            block: block_number,
-            scalar_priors: Some(ScalarPriors {
-                sqrt_price_x96_before: state.sqrt_price_x96,
-                liquidity_before: state.liquidity,
-                tick_before: state.tick,
-            }),
-            update_block_before: Some(update_block_before),
-            tick_data_block_before: Some(tick_data_block_before),
-            tick_priors,
-        });
-
-        state.sqrt_price_x96 = sqrt_price_x96;
-        state.liquidity = liquidity;
-        state.tick = tick;
-        state.advance_update_block(block_number);
-        state.advance_tick_data_block(block_number);
-        state.invalidate_tick_range_cache();
+        state.apply_swap(sqrt_price_x96, liquidity, tick, block_number, tick_priors);
     }
     /// Event-witnessed horizon for an address-registered (V3) pool:
     /// highest block of any routed event for this pool. `0` = none witnessed.
@@ -2611,7 +2584,7 @@ impl BotState {
         liquidity: u128,
         tick: i32,
         block_number: u64,
-        tick_priors: Vec<(i32, TickBefore)>,
+        tick_priors: Vec<(i32, TickInfo)>,
     ) {
         self.concentrated_liquidity.update_v3_pool(
             &mut self.pools,
@@ -2620,7 +2593,7 @@ impl BotState {
             liquidity,
             tick,
             block_number,
-            tick_priors,
+            &tick_priors,
         );
     }
 
@@ -3347,6 +3320,114 @@ mod known_word_dispatcher_tests {
         assert!(
             !state.known_bitmap_words.contains(&word),
             "an apply event must not mark the touched word known"
+        );
+    }
+}
+
+#[cfg(test)]
+mod v3_swap_apply_entry_point_tests {
+    use alloy::primitives::{Address, U128, U256};
+    use degenbot_pools::{PoolTickCoverage, V3PoolState};
+    use hashbrown::HashMap;
+
+    use super::{BotState, RegisterV3PoolParams, TickInfo};
+
+    const SEED_BLOCK: u64 = 100;
+    const TICK_SPACING: i32 = 60;
+
+    fn pool_address() -> Address {
+        Address::from([0x11u8; 20])
+    }
+
+    fn tick_row(liquidity_net: i128) -> TickInfo {
+        TickInfo {
+            liquidity_gross: U128::from(1_000_000u64),
+            liquidity_net,
+            block: SEED_BLOCK,
+        }
+    }
+
+    #[expect(clippy::expect_used)]
+    fn registered_core() -> (BotState, u64) {
+        let mut core = BotState::new();
+        let tick_data = HashMap::from([
+            (-TICK_SPACING, tick_row(1_000_000)),
+            (TICK_SPACING, tick_row(-1_000_000)),
+        ]);
+        let pool_id = core
+            .register_v3_pool(&RegisterV3PoolParams {
+                address: pool_address(),
+                token0: Address::ZERO,
+                token1: Address::from([1u8; 20]),
+                fee: 3000,
+                tick_spacing: TICK_SPACING,
+                factory: Address::ZERO,
+                sqrt_price_x96: U256::from(1u128) << 96,
+                liquidity: 1_000_000,
+                tick: 0,
+                tick_data,
+                update_block: SEED_BLOCK,
+                tick_data_block: None,
+                coverage: PoolTickCoverage::Sparse,
+                fetcher: None,
+                ..Default::default()
+            })
+            .expect("test setup: V3 registration");
+        (core, pool_id)
+    }
+
+    fn state(core: &BotState, pool_id: u64) -> &V3PoolState {
+        let Some(state) = core.pool_slice::<V3PoolState>(pool_id) else {
+            unreachable!(
+                "the fixture registers the pool before any probe: a pool_id that does not \
+                 resolve means the fixture itself is broken"
+            )
+        };
+        state
+    }
+
+    /// Prime the lazy tick-range cache in both directions so an invalidation is
+    /// observable as a state difference rather than an invisible no-op.
+    fn prime_tick_range_cache(core: &BotState, pool_id: u64) {
+        let state = state(core, pool_id);
+        let _ = state.build_int_v3_sequence(TICK_SPACING, 3000, true);
+        let _ = state.build_int_v3_sequence(TICK_SPACING, 3000, false);
+        assert!(
+            !format!("{:?}", *state.cached_tick_ranges.lock()).contains("StillEmpty"),
+            "test setup: both cache directions must be primed"
+        );
+    }
+
+    fn clocks_nonce_and_cache(core: &BotState, pool_id: u64) -> (u64, u64, u64, String) {
+        let state = state(core, pool_id);
+        (
+            state.update_block,
+            state.tick_data_block,
+            state.state_nonce,
+            format!("{:?}", *state.cached_tick_ranges.lock()),
+        )
+    }
+
+    /// The driver entry (`update_pool`) and the family write door
+    /// (`apply_swap`) must land one Swap event identically — including the
+    /// backfill replay the door's own contract sanctions as a monotonic no-op.
+    #[test]
+    fn a_backfill_swap_lands_identically_through_both_entries() {
+        let (mut via_entry, entry_id) = registered_core();
+        let (mut via_door, door_id) = registered_core();
+        prime_tick_range_cache(&via_entry, entry_id);
+        prime_tick_range_cache(&via_door, door_id);
+
+        let sqrt_price_x96 = U256::from(2u128) << 95;
+        via_entry.update_pool(pool_address(), sqrt_price_x96, 1_100_000, 0, 42, vec![]);
+        let applied =
+            via_door.apply_swap_by_pool_id(door_id, sqrt_price_x96, 1_100_000, 0, 42, &[]);
+        assert_eq!(applied, Some(door_id), "test setup: the door must apply");
+
+        assert_eq!(
+            clocks_nonce_and_cache(&via_entry, entry_id),
+            clocks_nonce_and_cache(&via_door, door_id),
+            "one Swap event, one landed state: the entry may not carry its own clock,              nonce or cache policy"
         );
     }
 }

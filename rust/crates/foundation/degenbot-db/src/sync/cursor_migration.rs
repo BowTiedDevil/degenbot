@@ -572,9 +572,11 @@ fn forward_update(
     height: u64,
     terminal_hash: B256,
 ) -> Result<AaveMarketCursorUpdate, CursorCutoverError> {
-    let stored = i64::try_from(height).map_err(|_| CursorCutoverError::IntegerDomain {
-        what: "forward cursor height",
-        value: height,
+    let stored = crate::integer_column::integer_column(height).map_err(|_| {
+        CursorCutoverError::IntegerDomain {
+            what: "forward cursor height",
+            value: height,
+        }
     })?;
     Ok(AaveMarketCursorUpdate {
         market_id,
@@ -593,14 +595,15 @@ fn chain_of(chain_id: i64) -> Option<u64> {
 }
 
 fn chain_column(chain: u64) -> Result<i64, CursorCutoverError> {
-    i64::try_from(chain).map_err(|_| CursorCutoverError::IntegerDomain {
+    crate::integer_column::integer_column(chain).map_err(|_| CursorCutoverError::IntegerDomain {
         what: "chain id",
         value: chain,
     })
 }
 
 fn index_column(value: u64, what: &'static str) -> Result<i64, CursorCutoverError> {
-    i64::try_from(value).map_err(|_| CursorCutoverError::IntegerDomain { what, value })
+    crate::integer_column::integer_column(value)
+        .map_err(|_| CursorCutoverError::IntegerDomain { what, value })
 }
 
 fn rendered(value: B256) -> String {

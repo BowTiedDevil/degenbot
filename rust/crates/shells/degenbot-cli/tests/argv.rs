@@ -703,19 +703,6 @@ fn strategy_arms_round_trip() {
             value: "1".to_string(),
         })
     );
-    assert_eq!(
-        resolve(&[
-            "degenbot",
-            "strategy",
-            "remove",
-            "mevblocker_backrun",
-            "enabled"
-        ]),
-        Command::Strategy(StrategyCommand::Remove {
-            facet: StrategyFacet::MevblockerBackrun,
-            key: "enabled".to_string(),
-        })
-    );
 }
 
 #[test]
@@ -828,15 +815,7 @@ fn group_help_renders_the_leaf_commands() {
         ("path", vec!["add", "discover"]),
         (
             "strategy",
-            vec![
-                "list",
-                "show",
-                "activate",
-                "deactivate",
-                "set",
-                "default",
-                "remove",
-            ],
+            vec!["list", "show", "activate", "deactivate", "set", "default"],
         ),
     ] {
         let sub = command.find_subcommand(group).expect("group present");

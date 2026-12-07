@@ -42,8 +42,15 @@ pub(crate) trait Executor: Send + Sync {
 /// construction installed (`with_core_cfg`). There is NO fallback boot: a
 /// caller that reaches this seam BEFORE any engine construction is a
 /// contract violation and aborts LOUD (`expect` in the materializer).
-pub(crate) fn global_executor() -> &'static dyn Executor {
+///
+/// # Errors
+///
+/// [`BootError`] when a divergent-boot ride is latched for this process: the
+/// solve materializer is the choke point every solve submit passes through, so
+/// the refusal covers the solve path and every submit after it.
+pub(crate) fn global_executor() -> Result<&'static dyn Executor, BootError> {
     crate::arb_engine::fleet_solve_executor::global_fleet_solve_executor()
+        .map(|executor| executor as &'static dyn Executor)
 }
 /// The pooled SIM intake delegate: hands out `fleet_intake`'s
 /// `FleetIntake` port over the fleet sim executor, so the sim dispatch
@@ -768,13 +775,14 @@ mod tests {
         );
         assert!(owner.current().is_cordoned());
         for i in 0..30_u64 {
-            owner.observe_throttle(
+            owner.feed_throttle(
                 10_000 + i * 1_000,
                 ThrottleSample {
                     events: 0,
                     throttled_usec: 0,
                     elapsed_usec: 1_000_000,
                 },
+                crate::arb_engine::fleet_wake::no_hosts_to_wake,
             );
         }
         assert!(

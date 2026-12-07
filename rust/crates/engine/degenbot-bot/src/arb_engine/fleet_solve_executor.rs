@@ -467,22 +467,48 @@ impl HostDiscipline for SolveDiscipline {
     }
 }
 static FLEET_SOLVE_BOOT: OnceLock<BootStamp> = OnceLock::new();
-static FLEET_EXECUTOR: OnceLock<FleetSolveExecutor> = OnceLock::new();
+static FLEET_EXECUTOR: OnceLock<Result<FleetSolveExecutor, BootError>> = OnceLock::new();
 /// Install the CONSTRUCTION-STAMPED boot: the engine's own typed
 /// boot descriptor (fleet quota + overrides + posture) parsed at ITS
 /// construction from the CALLER cfg, stamped with the engine id + a
 /// deterministic cfg hash. Never overrides an installed value (first
 /// engine wins, like the other stance statics) — every construction after
 /// the first RIDES, and the ride is ledgered (a divergent-cfg rider is
-/// counted + warned in prod, ILLEGAL in tests).
-pub(crate) fn install_boot(stamp: BootStamp) {
-    crate::arb_engine::boot_stamp::record_ride(BootRole::Solve, &stamp);
+/// refused with a typed [`FleetBootMismatch`]).
+///
+/// # Errors
+///
+/// [`FleetBootMismatch`] when this construction's boot diverges from the cfg
+/// the solve role's fleet was booted for. The refusal is latched process-wide:
+/// the pooled fleet executors refuse their own materialization, and
+/// [`global_fleet_solve_executor`] refuses every materialization AND every
+/// later submit it is asked for.
+pub(crate) fn install_boot(
+    stamp: BootStamp,
+) -> Result<(), crate::arb_engine::boot_stamp::FleetBootMismatch> {
+    crate::arb_engine::boot_stamp::record_ride(BootRole::Solve, &stamp)?;
     let _ = FLEET_SOLVE_BOOT.set(stamp);
+    Ok(())
 }
 /// The process-wide fleet solve executor, built lazily on the first
 /// fleet-stance solve and persisting for the process lifetime.
-pub(crate) fn global_fleet_solve_executor() -> &'static FleetSolveExecutor {
-    FLEET_EXECUTOR.get_or_init(|| {
+///
+/// # Errors
+///
+/// [`BootError`] when a divergent-boot ride is latched for this process. The
+/// check runs on EVERY call — not only inside the initializer — so a
+/// divergence recorded after this executor materialized still refuses the
+/// submits that follow it, exactly as the pooled roles' slots do.
+pub(crate) fn global_fleet_solve_executor() -> Result<&'static FleetSolveExecutor, BootError> {
+    if let Some(mismatch) = crate::arb_engine::boot_stamp::refused_ride() {
+        degenbot_core::op_error!(domain = solver, context = "mixed-boot fleet ride",
+            error = %mismatch,
+            "[fleet-solve] fleet boot refused — a divergent fleet boot ride is latched for this process (FF-T1); the process survives"
+        );
+        return Err(BootError::from(mismatch));
+    }
+    FLEET_EXECUTOR
+        .get_or_init(|| {
         // the absence window is CLOSED BY CONSTRUCTION — every
         // dispatch path builds on a constructed engine, and construction
         // (with_core_cfg) installs the stamp BEFORE any dispatch can
@@ -498,11 +524,15 @@ pub(crate) fn global_fleet_solve_executor() -> &'static FleetSolveExecutor {
             .expect(
                 "fleet solve boot stamp missing: an engine must construct before the first fleet submit",
             );
-        match FleetSolveExecutor::boot(stamp.boot()) {
-            Ok(executor) => executor,
-            Err(err) => abort_executor("fleet budget boot", &err.to_string()),
-        }
-    })
+            FleetSolveExecutor::boot(stamp.boot()).inspect_err(|err| {
+                degenbot_core::op_error!(domain = solver, context = "fleet budget boot",
+                    error = %err,
+                    "[fleet-solve] fleet boot refused — typed error surfaces to the caller (FF-T1); the process survives"
+                );
+            })
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 // The solve-lane adapter (witness + carrier + ledger) now lives in
 // `crate::arb_engine::executor`: the former provisional
@@ -943,13 +973,14 @@ mod tests {
         // Flip the posture to Cordoned through the SHARED owner (
         // Solver is CordonClass::Never — the cordon must never refuse the
         // bin, and the already-running unit is never shed).
-        owner.observe_throttle(
+        owner.feed_throttle(
             100,
             ThrottleSample {
                 events: 3,
                 throttled_usec: 0,
                 elapsed_usec: 1_000,
             },
+            crate::arb_engine::fleet_wake::no_hosts_to_wake,
         );
         assert!(owner.current().is_cordoned());
         std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1321,13 +1352,14 @@ mod tests {
         // The sticky discipline: clean throttle windows NEVER lift a
         // lane-death cordon (the lane is still dead).
         for i in 0..30_u64 {
-            owner.observe_throttle(
+            owner.feed_throttle(
                 10_000 + i * 1_000,
                 ThrottleSample {
                     events: 0,
                     throttled_usec: 0,
                     elapsed_usec: 1_000_000,
                 },
+                crate::arb_engine::fleet_wake::no_hosts_to_wake,
             );
         }
         assert!(

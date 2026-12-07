@@ -351,7 +351,7 @@ fn clamp_status_is_exact_adjusted_or_unverified() {
     .expect("V2→V2 path registers");
 
     // ── Exact: the solver's own figures already ARE the twins' figures ────
-    let mut solved_all = engine.cycle.solve_all(&engine.registry);
+    let mut solved_all = engine.cycle.solve_all_ok(&engine.registry);
     let solved = solved_all.remove(&path_id).expect("the V2 arb solves");
     assert_eq!(
         solved.status,

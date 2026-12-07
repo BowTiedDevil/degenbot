@@ -138,6 +138,7 @@ pub mod fixture;
 pub mod heal;
 pub mod held_read;
 pub mod identity;
+pub mod integer_column;
 pub mod liquidity_updater;
 pub mod maintenance;
 pub mod metadata;

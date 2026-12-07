@@ -269,11 +269,11 @@ fn v2_pack_is_the_journal_word_and_decode_is_the_engine_state() {
     }
 }
 
-/// A frame that never touches slot 8 surfaces no reserves the engine never
-/// had: decode of the absent word is the all-zero reserves (never
-/// fabricated from anywhere else).
+/// A frame that never touches slot 8 has no reserves post-state to report:
+/// the absent word stays absent, and the extractor says so instead of
+/// admitting an all-zero reserve pair nothing in the journal asserted.
 #[test]
-fn v2_slot_untouched_is_not_fabricated() {
+fn v2_slot_untouched_is_unsupported() {
     let mut scratch = scratch();
     let out = scratch
         .replay(&tx(
@@ -283,19 +283,11 @@ fn v2_slot_untouched_is_not_fabricated() {
         .expect("frame executes");
     let states = extract_pool_post_states(&out, &descriptors([(POOL, PoolFamily::V2Pair)]));
     let state = post(&states, POOL);
-    match &state.kind {
-        PoolPostKind::Typed(TypedPoolPost::V2 { reserves }) => {
-            assert_eq!(
-                reserves,
-                &V2ReservesParts {
-                    reserve0: alloy::primitives::aliases::U112::ZERO,
-                    reserve1: alloy::primitives::aliases::U112::ZERO,
-                    block_timestamp_last: 0,
-                }
-            );
-        }
-        other => panic!("expected V2 typed, got {other:?}"),
-    }
+    assert!(
+        matches!(state.kind, PoolPostKind::Unsupported),
+        "an untouched reserves word is absent, never zero reserves, got {:?}",
+        state.kind
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────

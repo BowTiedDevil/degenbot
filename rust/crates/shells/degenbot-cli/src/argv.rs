@@ -781,14 +781,6 @@ pub enum StrategySub {
         /// The config key name.
         key: String,
     },
-    /// The `default` verb's traditional spelling.
-    Remove {
-        /// The facet to mutate.
-        #[arg(value_enum)]
-        facet: FacetArg,
-        /// The config key name.
-        key: String,
-    },
 }
 
 /// The `config` command group: the read-only view of the operator file.
@@ -1236,10 +1228,6 @@ fn strategy(command: &StrategySub) -> StrategyCommand {
             value: value.clone(),
         },
         StrategySub::Default { facet, key } => StrategyCommand::Default {
-            facet: facet_of(*facet),
-            key: key.clone(),
-        },
-        StrategySub::Remove { facet, key } => StrategyCommand::Remove {
             facet: facet_of(*facet),
             key: key.clone(),
         },

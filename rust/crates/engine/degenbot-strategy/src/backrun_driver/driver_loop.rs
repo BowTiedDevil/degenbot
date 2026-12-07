@@ -1354,6 +1354,7 @@ async fn drive(
     let mut handle: Option<Evm2BlockSimHandle<'_>> = build_block_handle(
         &provider,
         current_block,
+        priced.base_fee_next,
         &execution,
         &runtime.warm_cache,
         oracle,
@@ -1463,6 +1464,7 @@ async fn drive(
                 match build_block_handle(
                     &provider,
                     head.number(),
+                    priced.base_fee_next,
                     &execution,
                     &runtime.warm_cache,
                     oracle,

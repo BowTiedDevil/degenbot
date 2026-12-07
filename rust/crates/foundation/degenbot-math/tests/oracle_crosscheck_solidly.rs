@@ -213,7 +213,7 @@ fn cross_check_get_y_camelot() {
         // The Rust signature drops decimals0/decimals1 (the Python variant
         // accepts them for call-convention alignment only — unused by the
         // Camelot loop). Cross-checks don't read them.
-        let got = get_y_camelot(x_0, xy, y_seed);
+        let got = get_y_camelot(x_0, xy, y_seed).expect("snapshot cases converge");
         let want = expected_u256(&case["result"]);
         assert_eq!(got, want, "get_y_camelot({x_0}, {xy}, {y_seed})");
     }

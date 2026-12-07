@@ -117,7 +117,7 @@ impl AaveForwardCursor {
                 anchor.chain_id()
             )));
         }
-        let height = i64::try_from(anchor.number()).map_err(|_| {
+        let height = crate::integer_column::integer_column(anchor.number()).map_err(|_| {
             unstatable_seed(format!(
                 "the forward claim's height {} is not a storable block number",
                 anchor.number()

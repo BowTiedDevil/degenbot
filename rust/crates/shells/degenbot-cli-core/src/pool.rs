@@ -230,10 +230,14 @@ fn update(
     // The pre-run resume snapshot, for the failure line's requested-range
     // bound: it mirrors the core's own `initial_start_block` (the minimum
     // `last_update_block + 1` across the active exchanges). Read-only, so a
-    // failed diagnostic read must not fail the run — it degrades to the
-    // requested stop.
-    let cursors = read_exchange_cursors(database_path.as_path(), chain).unwrap_or_default();
-    let from_block = initial_run_start_block(&cursors, requested.unwrap_or_default());
+    // failed diagnostic read must not fail the run — and it must not become an
+    // empty cursor set either: the start block stays unknown and the failure
+    // line says so.
+    let cursors = read_exchange_cursors(database_path.as_path(), chain);
+    let from_block = cursors
+        .as_ref()
+        .ok()
+        .map(|rows| initial_run_start_block(rows, requested.unwrap_or_default()));
     // The thin live-provider wrapper (ADR-068 D5): the CLI owns the transport
     // construction — ONE build per run on the shared runtime — and the driver
     // only injects it. A build failure flows through the SAME
@@ -323,7 +327,7 @@ fn pool_failure(
     error: PoolSyncError,
     rpc_url: &str,
     chain_id: i64,
-    from_block: u64,
+    from_block: Option<u64>,
     to_block: Option<u64>,
     database_path: &Path,
 ) -> CliError {
@@ -670,7 +674,7 @@ fn verify(
                     error: PoolSyncError::Run(err),
                     rpc_url: rpc_url.to_string(),
                     chain_id,
-                    from_block: block_number,
+                    from_block: Some(block_number),
                     to_block: Some(block_number),
                     resume: None,
                 }))

@@ -256,9 +256,10 @@ pub(crate) fn write_frame(
         ),
         params![
             exchange_id,
-            i64::try_from(anchor.chain_id())
+            crate::integer_column::integer_column(anchor.chain_id())
                 .map_err(|_| decode_error("the anchor's chain is not a chain id"))?,
-            i64::try_from(anchor.number()).map_err(|_| decode_error("block is not a height"))?,
+            crate::integer_column::integer_column(anchor.number())
+                .map_err(|_| decode_error("block is not a height"))?,
             anchor.hash().to_string(),
             anchor.parent_hash().to_string(),
         ],
@@ -285,7 +286,8 @@ pub(crate) fn write_deltas(
             params![
                 exchange_id,
                 frame_hash,
-                i64::try_from(sequence).map_err(|_| decode_error("delta sequence overflow"))?,
+                crate::integer_column::integer_column(sequence)
+                    .map_err(|_| decode_error("delta sequence overflow"))?,
                 PoolDeltaEncoding::VERSION,
                 encode_snapshot(snapshot),
             ],
@@ -309,7 +311,8 @@ pub(crate) fn write_checkpoint(
         ),
         params![
             exchange_id,
-            i64::try_from(anchor.number()).map_err(|_| decode_error("block is not a height"))?,
+            crate::integer_column::integer_column(anchor.number())
+                .map_err(|_| decode_error("block is not a height"))?,
             anchor.hash().to_string(),
             PoolCheckpointEncoding::VERSION,
             encode_checkpoint(state),
@@ -330,7 +333,8 @@ pub(crate) fn write_exchange_anchor(
          cursor_origin = 'continuous' WHERE id = ?1",
         params![
             exchange_id,
-            i64::try_from(height).map_err(|_| decode_error("block is not a height"))?,
+            crate::integer_column::integer_column(height)
+                .map_err(|_| decode_error("block is not a height"))?,
             hash,
         ],
     )?;
@@ -503,7 +507,8 @@ pub(crate) fn delete_frames_above(
         &format!("DELETE FROM {FRAMES} WHERE exchange_id = ?1 AND block_number > ?2"),
         params![
             exchange_id,
-            i64::try_from(height).map_err(|_| decode_error("block is not a height"))?
+            crate::integer_column::integer_column(height)
+                .map_err(|_| decode_error("block is not a height"))?
         ],
     )?)
 }
@@ -518,7 +523,8 @@ pub(crate) fn delete_frames_at_or_below(
         &format!("DELETE FROM {FRAMES} WHERE exchange_id = ?1 AND block_number <= ?2"),
         params![
             exchange_id,
-            i64::try_from(height).map_err(|_| decode_error("block is not a height"))?
+            crate::integer_column::integer_column(height)
+                .map_err(|_| decode_error("block is not a height"))?
         ],
     )?)
 }
@@ -533,7 +539,8 @@ pub(crate) fn delete_checkpoints_above(
         &format!("DELETE FROM {CHECKPOINTS} WHERE exchange_id = ?1 AND block_number > ?2"),
         params![
             exchange_id,
-            i64::try_from(height).map_err(|_| decode_error("block is not a height"))?
+            crate::integer_column::integer_column(height)
+                .map_err(|_| decode_error("block is not a height"))?
         ],
     )?)
 }
@@ -548,7 +555,8 @@ pub(crate) fn delete_checkpoints_but(
         &format!("DELETE FROM {CHECKPOINTS} WHERE exchange_id = ?1 AND block_number <> ?2"),
         params![
             exchange_id,
-            i64::try_from(height).map_err(|_| decode_error("block is not a height"))?
+            crate::integer_column::integer_column(height)
+                .map_err(|_| decode_error("block is not a height"))?
         ],
     )?)
 }

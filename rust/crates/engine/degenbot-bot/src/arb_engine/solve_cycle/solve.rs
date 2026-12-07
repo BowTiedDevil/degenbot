@@ -103,6 +103,7 @@ pub(super) fn fanout_telemetry(
 pub(super) fn lpt_bins(
     to_solve: &[(u64, std::sync::Arc<ResolvedMixedPath>)],
     shared: &SolveCycleShared,
+    n_threads: usize,
 ) -> Vec<Vec<usize>> {
     // phase span for the LPT bin-pack (shared by both
     // dispatch arms - and the detached arm's identical binning).
@@ -118,7 +119,6 @@ pub(super) fn lpt_bins(
     // Sizing reconciliation: fleet-hosted cycles bin at the
     // fleet's STRUCTURAL seat count — pins and bins are the same
     // number, so every bin owns a warm keyed seat across cycles.
-    let n_threads = solve_bin_count();
     // LW-T7 (Seam F): the bin fan-out goes through the typed runtime
     // fallback decision — a capability narrower than the intended
     // width is a NAMED-AND-LOGGED plan, never a silent narrower bin.
@@ -155,7 +155,12 @@ pub(super) fn solve_epoch(
     solve_block: u64,
     cycle_start: std::time::Instant,
     solve_span: &tracing::Span,
-) -> SolvePhase {
+) -> Result<SolvePhase, degenbot_workers::dispatcher::BootError> {
+    // The typed boot refusal is a PRE-PHASE fact: a fleet booted for another cfg
+    // can neither size nor accept this epoch's bins, and the refusal belongs to
+    // the caller — this crate never kills its host process (FF-T1).
+    let executor = crate::arb_engine::executor::global_executor()?;
+    let n_threads = solve_bin_count()?;
     let solved_bins;
     // Follow (trace f701ccd36f4ecf80d671e798df218fa4, block
     // 25906841): the window between the close of `arb.resolve` and the
@@ -352,7 +357,7 @@ pub(super) fn solve_epoch(
                 })
                 .collect(),
         );
-        let bins = lpt_bins(&to_solve, &shared);
+        let bins = lpt_bins(&to_solve, &shared, n_threads);
         // Copy the cycle metadata out: the 'static bin threads
         // outlive the caller's &BlockMetadata borrow.
         let cycle_metadata = *ctx.metadata;
@@ -473,10 +478,9 @@ pub(super) fn solve_epoch(
             };
             // LW-T8: both arms submit through the ONE Executor
             // token (the fleet has been the sole executor since the
-            // LW-T9 cutover).
-            if let Err(err) =
-                crate::arb_engine::executor::global_executor().submit(bin_idx, Box::new(spawn_job))
-            {
+            // LW-T9 cutover). A latched divergent-boot ride refuses the token
+            // before it submits.
+            if let Err(err) = executor.submit(bin_idx, Box::new(spawn_job)) {
                 crate::arb_engine::fleet_solve_executor::abort_loud(
                     "bin submission, posture gate",
                     &format!("{err}"),
@@ -496,11 +500,11 @@ pub(super) fn solve_epoch(
             "detached cycle enqueued (merge runs on the sidecar)"
         );
     });
-    SolvePhase {
+    Ok(SolvePhase {
         staged: to_solve.len(),
         invalid: invalid_count,
         deferred: deferred_paths.len(),
         bins: solved_bins,
         seq: solved_seq,
-    }
+    })
 }

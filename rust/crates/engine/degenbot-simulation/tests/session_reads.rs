@@ -372,14 +372,29 @@ fn a_completed_capture_teaches_the_session_hot_slot_store() {
         BLOCK,
         TIMESTAMP,
     );
-    let mut session = Evm2SimSession::with_block_env(
-        &mut evm,
-        ::evm2::env::BlockEnvExt {
-            number: U256::from(BLOCK),
-            ..Default::default()
-        },
-    )
-    .with_hot_slots(std::sync::Arc::clone(&hot));
+    let block_env = ::evm2::env::BlockEnvExt {
+        number: U256::from(BLOCK),
+        ..Default::default()
+    };
+
+    // A session opened over a block env with no capture anchor has no height to
+    // attribute a capture to, so it records nothing: an absent anchor is never
+    // a number.
+    {
+        let mut anchorless = Evm2SimSession::with_block_env(&mut evm, block_env)
+            .with_hot_slots(std::sync::Arc::clone(&hot));
+        anchorless
+            .run_sequence(&[Evm2SimStep::Inspect(dual_tx(&[]))], Evm2CaptureMode::Seam)
+            .expect("the inspect step settles");
+    }
+    assert!(
+        hot.slots_for(BLOCK, [DUAL]).is_empty(),
+        "an anchorless session never teaches the store"
+    );
+
+    let mut session = Evm2SimSession::with_block_env(&mut evm, block_env)
+        .with_capture_anchor(degenbot_simulation::sim::ReadAnchor::unresolved(BLOCK))
+        .with_hot_slots(std::sync::Arc::clone(&hot));
 
     // The production capture mechanism (`Seam`): the captured step's slots come
     // back from the state layer — the write path SSTOREs the dual contract's

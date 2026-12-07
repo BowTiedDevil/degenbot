@@ -302,7 +302,7 @@ fn frames_retained(
     let stale: i64 = connection
         .query_row(
             STALE_FRAME,
-            params![market_id, column(base.height())],
+            params![market_id, column(base.height())?],
             |row| row.get(0),
         )
         .map_err(SyncError::from)?;

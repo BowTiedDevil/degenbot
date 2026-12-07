@@ -1261,7 +1261,7 @@ impl PoolChunkTx<'_, '_> {
         .map_err(ChunkCommitError::Apply)?;
         writer.guard.reconcile().map_err(ChunkCommitError::Sync)?;
         if let Some(follows) = &follows {
-            let chain = i64::try_from(writer.chain_id()).map_err(|_| {
+            let chain = crate::integer_column::integer_column(writer.chain_id()).map_err(|_| {
                 ChunkCommitError::Sync(SyncError::Unknown {
                     field: "exchanges.chain_id",
                     value: writer.chain_id().to_string(),
@@ -1475,7 +1475,8 @@ fn mirror_update(cursor: &PoolCursor) -> Result<StatusUpdate, SyncError> {
 /// cannot prove it is current, so it is placed as catching up.
 fn placement(observed_head: Option<u64>, terminal: u64) -> Lifecycle {
     observed_head.map_or(Lifecycle::CatchingUp, |head| {
-        i64::try_from(head.saturating_sub(terminal)).map_or(Lifecycle::CatchingUp, lifecycle_at_lag)
+        crate::integer_column::integer_column(head.saturating_sub(terminal))
+            .map_or(Lifecycle::CatchingUp, lifecycle_at_lag)
     })
 }
 
@@ -1673,14 +1674,14 @@ fn validate_start(
 }
 
 fn stored_column(value: u64, field: &'static str) -> Result<i64, SyncError> {
-    i64::try_from(value).map_err(|_| SyncError::Unknown {
+    crate::integer_column::integer_column(value).map_err(|_| SyncError::Unknown {
         field,
         value: value.to_string(),
     })
 }
 
 fn display_column(value: u64) -> Option<i64> {
-    i64::try_from(value).ok()
+    crate::integer_column::integer_column(value).ok()
 }
 
 fn cursor_moved(
