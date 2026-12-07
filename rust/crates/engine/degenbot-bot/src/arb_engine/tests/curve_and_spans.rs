@@ -849,6 +849,93 @@ fn solve_cycle_skips_expire_spans_when_max_age_unset() {
         "max_age=None expiry is a no-op - must not take the core write; got {expire_spans:?}"
     );
 }
+/// The end-to-end refused epoch (QXLVOY): a latched divergent fleet-boot ride
+/// reaches a REAL affected epoch, so the cycle reports `CycleArm::Refused`
+/// with no results published instead of partially dispatching. The three
+/// seams that refuse are pinned elsewhere; this pins the arm the cycle
+/// actually answers.
+#[test]
+#[expect(clippy::expect_used)]
+fn a_latched_divergent_ride_makes_a_real_epoch_refuse() {
+    use degenbot_config::BotConfigLoader;
+    use hashbrown::HashSet;
+    use std::sync::Arc;
+    let mut engine = ArbitrageEngine::new();
+    let a = engine.register_v2_pool(
+        Address::from([0x11u8; 20]),
+        usdc(1_000_000),
+        weth(500),
+        GAMMA_03,
+        FEE_DENOM_03,
+    );
+    let a2 = engine.register_v2_pool(
+        Address::from([0x13u8; 20]),
+        usdc(1_100_000),
+        weth(510),
+        GAMMA_03,
+        FEE_DENOM_03,
+    );
+    register_path(
+        &mut engine,
+        vec![
+            PoolHop {
+                pool_id: a,
+                zero_for_one: true,
+            },
+            PoolHop {
+                pool_id: a2,
+                zero_for_one: true,
+            },
+        ],
+    )
+    .expect("path registers");
+    // A divergent-cfg construction latches the process refusal.
+    let loaded = BotConfigLoader::new()
+        .without_env()
+        .with_cli("fleet.quota_cpus", "4.0")
+        .with_cli("runtime.fleet_profile", "pinned")
+        .load()
+        .expect("the divergent cfg loads from explicit sources");
+    let cfg = Arc::new(loaded.config);
+    let core = Arc::new(degenbot_substrate::state_lock::StateLock::new(
+        degenbot_substrate::BotState::new(),
+    ));
+    let _rider = ArbitrageEngine::with_core_cfg(core, &cfg);
+    assert!(
+        crate::arb_engine::boot_stamp::refused_ride().is_some(),
+        "the divergent-cfg ride is refused and latched"
+    );
+    let outcome = engine.cycle.run_epoch(
+        crate::arb_engine::test_harness::cycle_ticket(
+            &crate::arb_engine::tests::test_keys::affected_keys(
+                &HashSet::from([a]),
+                &HashSet::new(),
+                &HashSet::new(),
+            ),
+        ),
+        5,
+        &BlockMetadata::default(),
+        &engine.registry,
+        &mut engine.delivery,
+    );
+    // Clear the process latch before asserting: a leaked latch would fail
+    // every later test in this binary.
+    crate::arb_engine::boot_stamp::reset_refused_ride();
+    assert_eq!(
+        outcome.arm.label(),
+        "refused",
+        "a latched divergent ride answers the refused arm"
+    );
+    assert!(
+        !outcome.arm.is_dispatch(),
+        "a refused epoch reaches no solve dispatch"
+    );
+    assert_eq!(
+        outcome.census.affected, 1,
+        "the census still reports the resolve phase that ran"
+    );
+}
+
 /// Resolve->LPT staging trace (f701ccd36f4ecf80d671e798df218fa4, block
 /// 25906841): between the close of `arb.resolve` and the open of
 /// `arb.lpt` sat 647 ms of uninstrumented wall time — the results sweep
