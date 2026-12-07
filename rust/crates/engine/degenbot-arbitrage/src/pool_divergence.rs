@@ -343,11 +343,11 @@ mod tests {
             revert_data: alloy::primitives::Bytes::default(),
             reverting_frame: None,
             captured_swaps,
-            log_full_count: 0,
-            reverted_swaps: Vec::new(),
+            log_hook_firings: None,
+            reverted_swaps: None,
             optimal_input: 1000,
             hop_outputs,
-            call_trace: Vec::new(),
+            call_trace: None,
             zero_capital: None,
         }
     }

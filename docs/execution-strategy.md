@@ -38,7 +38,7 @@ declared data, and one is the defaulted pricing half of assessment.
 | **Encode** | solved path → ONE `{to, data, value}` transaction | a function (Rust trait impl / Python callable) + its target/value binding | the `ExecutionAdapter` / `PayloadComposer` seams |
 | **Probe** | which pre/post reads to snapshot — a contract call with complete calldata, or a native-account balance | declared data | run the reads, warm cache, access list, report readings |
 | **Assess** | typed `ExecutionObservation` → profit + pass/fail | a built-in shape (sum-of-deltas / return-data) **or your own interpreter** | transaction execution, gas, return data, events |
-| **Fee** | priority-fee/gas pricing | defaulted (market-percentile); you may override | `FeePolicy` primitives |
+| **Fee** | priority-fee/gas pricing | defaulted (fixed floor); you may override | `FeePolicy` primitives |
 
 `Fee` is the **defaulted pricing half of Assess** — `net = gross − gas ×
 (base_fee_next + priority_fee)` is *defined in terms of* your pricing policy, so
@@ -411,7 +411,7 @@ adapter = PayloadAdapter(
 ```
 
 Probe (declared pre/post read-calls) and Assess/Fee (built-in sum-of-deltas gate
-+ market-percentile pricing) are supplied as declared data / defaults — you do
++ the fixed priority-fee floor) are supplied as declared data / defaults — you do
 **not** re-implement the gate or the fee. A complete, runnable example is
 `examples/execution_strategy_foreign.py`.
 

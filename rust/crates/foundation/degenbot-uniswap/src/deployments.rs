@@ -127,26 +127,13 @@ impl InitHashProvenance {
     }
 
     /// Whether the hash is the shipped row's measurement (the verified case).
+    ///
+    /// The standing this provenance earns is answered by [`admit_init_hash`]
+    /// alongside the admitted hash: the admission IS the check, so a consumer
+    /// reads the standing off the admitted value instead of naming one here.
     #[must_use]
     pub fn is_verified(self) -> bool {
         matches!(self, Self::Record(_))
-    }
-
-    /// The standing an admitted hash of this provenance carries: a shipped
-    /// row's measurement is VERIFIED, the documented mainnet default is
-    /// ASSUMED, and a row with no CREATE2 identity carries no standing at all
-    /// ([`admit_init_hash`] refuses it, so it never reaches a consumer).
-    ///
-    /// This is the same standing [`identity_standing`] answers for a guard:
-    /// the init-hash provenance and the address derivation it completes are two
-    /// halves of one identity, read off one policy.
-    #[must_use]
-    pub fn standing(self) -> Option<IdentityStanding> {
-        match self {
-            Self::Record(_) => Some(IdentityStanding(Standing::Verified)),
-            Self::AssumedMainnet(_) => Some(IdentityStanding(Standing::Assumed)),
-            Self::NoCreate2 => None,
-        }
     }
 }
 
@@ -212,11 +199,18 @@ pub fn admit_init_hash(
     chain_id: u64,
     factory: Address,
     provenance: InitHashProvenance,
-) -> Result<B256, UnverifiedInitHash> {
+) -> Result<AdmittedInitHash, UnverifiedInitHash> {
+    let standing = |standing: Standing| IdentityStanding::mint(standing);
     match provenance {
-        InitHashProvenance::Record(init_hash) => Ok(init_hash),
+        InitHashProvenance::Record(init_hash) => Ok(AdmittedInitHash {
+            hash: init_hash,
+            standing: standing(Standing::Verified),
+        }),
         InitHashProvenance::AssumedMainnet(init_hash) if admits_assumed_default(chain_id) => {
-            Ok(init_hash)
+            Ok(AdmittedInitHash {
+                hash: init_hash,
+                standing: standing(Standing::Assumed),
+            })
         }
         InitHashProvenance::AssumedMainnet(_) | InitHashProvenance::NoCreate2 => {
             Err(UnverifiedInitHash {
@@ -228,6 +222,34 @@ pub fn admit_init_hash(
     }
 }
 
+/// One admitted CREATE2 init code hash, with the standing its provenance
+/// earned: the shipped row measured it (VERIFIED) or the documented mainnet
+/// default stands in for a deployment no row names (ASSUMED).
+///
+/// The fields are private and this module is the only constructor, so the
+/// standing a consumer reads is always the one the admission established
+/// beside this exact hash: a hash and a standing cannot be paired by hand.
+/// [`admit_init_hash`] is the only door that mints one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdmittedInitHash {
+    hash: B256,
+    standing: IdentityStanding,
+}
+
+impl AdmittedInitHash {
+    /// The admitted init code hash, ready to store on a pool identity.
+    #[must_use]
+    pub fn hash(self) -> B256 {
+        self.hash
+    }
+
+    /// The standing the hash's provenance earned.
+    #[must_use]
+    pub fn standing(self) -> IdentityStanding {
+        self.standing
+    }
+}
+
 /// What one address guard established for a declared pool identity.
 ///
 /// The two stay distinct on purpose: an assumed identity is registered, never
@@ -235,11 +257,21 @@ pub fn admit_init_hash(
 /// asks the table's provenance ([`resolve_v2_init_hash`] /
 /// [`resolve_v3_init_hash`]) or this standing, never a guard's success value.
 ///
-/// The variants are private and minted only by [`identity_standing`]: a
-/// consumer reads the standing, and "verified" stays a fact a guard
-/// established rather than a value any caller can construct for itself.
+/// The variants are private and minted only by [`IdentityStanding::mint`],
+/// reached through the two doors that establish evidence: [`identity_standing`]
+/// (a guard recomputed the declared address) and [`admit_init_hash`] (the
+/// table's provenance for the resolved hash). A consumer reads the standing,
+/// and "verified" stays a fact a check established rather than a value any
+/// caller can construct for itself.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct IdentityStanding(Standing);
+
+/// A declaration a guard RECOMPUTED and reproduced: the only value
+/// [`identity_standing`] accepts as a success. Its field is private and this
+/// module's guards are the only constructors, so a caller cannot hand the door
+/// a success it did not compute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reproduced(());
 
 /// [`IdentityStanding`]'s two values, private to this module so the standing
 /// has no constructor outside it.
@@ -253,6 +285,13 @@ enum Standing {
 }
 
 impl IdentityStanding {
+    /// The one standing mint: every named standing this crate hands out is
+    /// constructed here and nowhere else, from evidence one of the two doors
+    /// established.
+    fn mint(standing: Standing) -> Self {
+        Self(standing)
+    }
+
     /// Whether a shipped row's measured derivation reproduced the declaration.
     #[must_use]
     pub fn is_verified(self) -> bool {
@@ -340,31 +379,33 @@ fn admits_assumed_identity(unverifiable: Unverifiable, derivation: IdentityDeriv
 
 /// The one standing door: what a guard's outcome earned, as a named value.
 ///
-/// A guard that reproduced a shipped row's measured derivation (`Ok(())`)
-/// earns the VERIFIED standing, minted here and nowhere else — that is what
-/// makes "verified" a fact a guard established rather than a claim a consumer
-/// makes. A measured disagreement ([`AddressRefusal::Mismatch`]) is not an
-/// admission question and passes through as the refusal it is. An
-/// [`AddressRefusal::Unverifiable`] declaration is admitted as ASSUMED where
-/// the table carries an assumed derivation for `derivation`, and stays the
-/// refusal it is everywhere else. "Admitted, but only assumed" is therefore a
-/// value a caller names ([`IdentityStanding`]) — never a `bool` it has to
-/// interpret, and never a claim of verification.
+/// A guard that reproduced a shipped row's measured derivation answers
+/// [`Reproduced`] — the sealed success value only a guard in this module can
+/// construct — and that earns the VERIFIED standing. A caller cannot reach
+/// this door with a success it typed itself, so "verified" stays a fact a
+/// guard established rather than a claim a consumer makes. A measured
+/// disagreement ([`AddressRefusal::Mismatch`]) is not an admission question and
+/// passes through as the refusal it is. An [`AddressRefusal::Unverifiable`]
+/// declaration is admitted as ASSUMED where the table carries an assumed
+/// derivation for `derivation`, and stays the refusal it is everywhere else.
+/// "Admitted, but only assumed" is therefore a value a caller names
+/// ([`IdentityStanding`]) — never a `bool` it has to interpret, and never a
+/// claim of verification.
 ///
 /// # Errors
 ///
 /// The refusal itself, unchanged, when the guard refused and no assumed
 /// derivation stands in for the declaration.
 pub fn identity_standing(
-    guard: Result<(), AddressRefusal>,
+    guard: Result<Reproduced, AddressRefusal>,
     derivation: IdentityDerivation,
 ) -> Result<IdentityStanding, AddressRefusal> {
     match guard {
-        Ok(()) => Ok(IdentityStanding(Standing::Verified)),
+        Ok(Reproduced(())) => Ok(IdentityStanding::mint(Standing::Verified)),
         Err(refusal @ AddressRefusal::Mismatch(_)) => Err(refusal),
         Err(AddressRefusal::Unverifiable(unverifiable)) => {
             if admits_assumed_identity(unverifiable, derivation) {
-                Ok(IdentityStanding(Standing::Assumed))
+                Ok(IdentityStanding::mint(Standing::Assumed))
             } else {
                 Err(AddressRefusal::Unverifiable(unverifiable))
             }
@@ -956,9 +997,10 @@ fn unverifiable(chain_id: u64, factory: Address, reason: UnverifiableReason) -> 
 /// Recompute the V2 CREATE2 address for a pool registration against the
 /// JSON-sourced deployer + init hash.
 ///
-/// `Ok(())` only when the row's measured derivation reproduces the declared
-/// address: this guard reports a verification it performed, never a check it
-/// skipped. `Err(AddressRefusal::Unverifiable)` when there is nothing to check
+/// `Ok(Reproduced)` only when the row's measured derivation reproduces the
+/// declared address: this guard reports a verification it performed, never a
+/// check it skipped, and its success value is the sealed [`Reproduced`] only a
+/// guard can construct. `Err(AddressRefusal::Unverifiable)` when there is nothing to check
 /// the declaration against — no shipped row, a row with no address-derived
 /// identity (Balancer), or an EIP-1167 clone row (whose address
 /// [`verify_aerodrome_v2_pool_address`] derives from its
@@ -989,7 +1031,7 @@ pub fn verify_v2_pool_address(
     expected: Address,
     token0: Address,
     token1: Address,
-) -> Result<(), AddressRefusal> {
+) -> Result<Reproduced, AddressRefusal> {
     let init_hash = match resolve_v2_init_hash(chain_id, factory) {
         InitHashProvenance::Record(init_hash) => init_hash,
         InitHashProvenance::AssumedMainnet(_) => {
@@ -1017,7 +1059,7 @@ pub fn verify_v2_pool_address(
     let deployer = resolve_deployer(chain_id, factory);
     let computed = create2::compute_v2_address(deployer, token0, token1, init_hash);
     if computed == expected {
-        Ok(())
+        Ok(Reproduced(()))
     } else {
         Err(AddressRefusal::Mismatch(AddressMismatch {
             chain_id,
@@ -1072,7 +1114,7 @@ pub fn verify_v3_pool_address(
     token0: Address,
     token1: Address,
     fee: u32,
-) -> Result<(), AddressRefusal> {
+) -> Result<Reproduced, AddressRefusal> {
     let init_hash = match resolve_v3_init_hash(chain_id, factory) {
         InitHashProvenance::Record(init_hash) => init_hash,
         InitHashProvenance::AssumedMainnet(_) => {
@@ -1100,7 +1142,7 @@ pub fn verify_v3_pool_address(
     let deployer = resolve_deployer(chain_id, factory);
     let computed = create2::compute_v3_address(deployer, token0, token1, fee, init_hash);
     if computed == expected {
-        Ok(())
+        Ok(Reproduced(()))
     } else {
         Err(AddressRefusal::Mismatch(AddressMismatch {
             chain_id,
@@ -1125,7 +1167,7 @@ pub fn verify_v3_pool_address(
 // `_verified_address` second copy.
 //
 // Semantics:
-// - `Ok(())` only when the (chain, factory) resolves to a `Record` init hash
+// - `Ok(Reproduced)` only when the (chain, factory) resolves to a `Record` init hash
 //   AND the recomputed CREATE2 matches. The guard reports a check it performed,
 //   never one it skipped.
 // - `Err(AddressRefusal::Mismatch)` if resolution answered `Record` for a
@@ -1140,7 +1182,7 @@ pub fn verify_v3_pool_address(
 /// against the JSON-sourced deployer + implementation address. Mirrors
 /// [`verify_v2_pool_address`] with the Aerodrome V2 salt (tokens + `stable`).
 ///
-/// `Ok(())` only on a match (see [`verify_v2_pool_address`]).
+/// `Ok(Reproduced)` only on a match (see [`verify_v2_pool_address`]).
 /// `Err(AddressMismatch)` on a verified mismatch. The reported `init_hash`
 /// field is the CREATE2 init code hash for the EIP-1167 clone —
 /// [`create2::eip1167_init_code_hash`] of the implementation — so the
@@ -1163,7 +1205,7 @@ pub fn verify_aerodrome_v2_pool_address(
     token0: Address,
     token1: Address,
     stable: bool,
-) -> Result<(), AddressRefusal> {
+) -> Result<Reproduced, AddressRefusal> {
     let Some(rec) = lookup(chain_id, factory) else {
         return Err(unverifiable(
             chain_id,
@@ -1183,7 +1225,7 @@ pub fn verify_aerodrome_v2_pool_address(
         create2::compute_aerodrome_v2_address(deployer, token0, token1, stable, implementation);
     let init_hash = create2::eip1167_init_code_hash(implementation);
     if computed == expected {
-        Ok(())
+        Ok(Reproduced(()))
     } else {
         Err(AddressRefusal::Mismatch(AddressMismatch {
             chain_id,
@@ -1218,7 +1260,7 @@ pub fn verify_aerodrome_v3_pool_address(
     token0: Address,
     token1: Address,
     tick_spacing: i32,
-) -> Result<(), AddressRefusal> {
+) -> Result<Reproduced, AddressRefusal> {
     let Some(rec) = lookup(chain_id, factory) else {
         return Err(unverifiable(
             chain_id,
@@ -1243,7 +1285,7 @@ pub fn verify_aerodrome_v3_pool_address(
     );
     let init_hash = create2::eip1167_init_code_hash(implementation);
     if computed == expected {
-        Ok(())
+        Ok(Reproduced(()))
     } else {
         Err(AddressRefusal::Mismatch(AddressMismatch {
             chain_id,
@@ -1776,10 +1818,16 @@ mod tests {
                 "chain {chain_id}"
             );
             assert!(!v2.is_verified(), "chain {chain_id}");
+            let admitted = admit_init_hash(chain_id, AD_HOC_FACTORY, v2)
+                .expect("the assumed default is admitted here");
             assert_eq!(
-                admit_init_hash(chain_id, AD_HOC_FACTORY, v2),
-                Ok(UNISWAP_V2_MAINNET_INIT_HASH),
+                admitted.hash(),
+                UNISWAP_V2_MAINNET_INIT_HASH,
                 "chain {chain_id}"
+            );
+            assert!(
+                admitted.standing().is_assumed(),
+                "chain {chain_id}: the admitted default carries the ASSUMED standing"
             );
 
             let v3 = resolve_v3_init_hash(chain_id, AD_HOC_FACTORY);
@@ -1789,10 +1837,16 @@ mod tests {
                 "chain {chain_id}"
             );
             assert!(!v3.is_verified(), "chain {chain_id}");
+            let admitted = admit_init_hash(chain_id, AD_HOC_FACTORY, v3)
+                .expect("the assumed default is admitted here");
             assert_eq!(
-                admit_init_hash(chain_id, AD_HOC_FACTORY, v3),
-                Ok(UNISWAP_V3_MAINNET_INIT_HASH),
+                admitted.hash(),
+                UNISWAP_V3_MAINNET_INIT_HASH,
                 "chain {chain_id}"
+            );
+            assert!(
+                admitted.standing().is_assumed(),
+                "chain {chain_id}: the admitted default carries the ASSUMED standing"
             );
         }
 
@@ -1977,11 +2031,14 @@ mod tests {
     }
 
     /// The door's other arm: a guard that reproduced a shipped row's measured
-    /// derivation answers VERIFIED, and the standing cannot be minted anywhere
-    /// but this door.
+    /// derivation answers VERIFIED. The success value is sealed, so the only
+    /// way to hold one is to have run a guard.
     #[test]
     fn the_identity_door_names_verified_for_a_matched_guard() {
-        let standing = identity_standing(Ok(()), IdentityDerivation::V2InitHash)
+        let reproduced =
+            verify_v2_pool_address(1, UNISWAP_V2_MAINNET_FACTORY, V2_DAI_WETH_ADDR, WETH, DAI)
+                .expect("the shipped mainnet row reproduces the recorded pair");
+        let standing = identity_standing(Ok(reproduced), IdentityDerivation::V2InitHash)
             .expect("a matched guard earns a standing");
         assert!(
             standing.is_verified(),
@@ -2053,14 +2110,16 @@ mod tests {
 
             // Measured → admitted on every chain, the row's own included.
             for admitted_on in [chain_id, BSC, MAINNET_CHAIN_ID, PLACEHOLDER_CHAIN_ID] {
-                assert_eq!(
-                    admit_init_hash(
-                        admitted_on,
-                        factory,
-                        resolve_v2_init_hash(chain_id, factory)
-                    ),
-                    Ok(expected),
-                    "{where_} on chain {admitted_on}"
+                let admitted = admit_init_hash(
+                    admitted_on,
+                    factory,
+                    resolve_v2_init_hash(chain_id, factory),
+                )
+                .expect("a measured clone hash is admitted");
+                assert_eq!(admitted.hash(), expected, "{where_} on chain {admitted_on}");
+                assert!(
+                    admitted.standing().is_verified(),
+                    "{where_} on chain {admitted_on}: a measured hash is VERIFIED"
                 );
             }
         }
@@ -2119,14 +2178,16 @@ mod tests {
                 InitHashProvenance::Record(init_hash),
                 "{where_}"
             );
-            assert_eq!(
-                admit_init_hash(
-                    record.chain_id,
-                    record.factory,
-                    InitHashProvenance::Record(init_hash)
-                ),
-                Ok(init_hash),
-                "{where_}"
+            let admitted = admit_init_hash(
+                record.chain_id,
+                record.factory,
+                InitHashProvenance::Record(init_hash),
+            )
+            .expect("a shipped row's own hash is admitted on its chain");
+            assert_eq!(admitted.hash(), init_hash, "{where_}");
+            assert!(
+                admitted.standing().is_verified(),
+                "{where_}: a shipped row measures the hash it stores"
             );
             checked += 1;
         }
@@ -2177,7 +2238,7 @@ mod tests {
 
     fn v2_verdict(chain_id: u64, factory: Address) -> VerifyVerdict {
         match verify_v2_pool_address(chain_id, factory, NONSENSE_ADDRESS, WETH, DAI) {
-            Ok(()) => panic!("no derivation produces the nonsense address"),
+            Ok(_) => panic!("no derivation produces the nonsense address"),
             Err(AddressRefusal::Mismatch(_)) => VerifyVerdict::Enforced,
             Err(AddressRefusal::Unverifiable(_)) => VerifyVerdict::Unverifiable,
         }
@@ -2185,7 +2246,7 @@ mod tests {
 
     fn v3_verdict(chain_id: u64, factory: Address) -> VerifyVerdict {
         match verify_v3_pool_address(chain_id, factory, NONSENSE_ADDRESS, WETH, DAI, 500) {
-            Ok(()) => panic!("no derivation produces the nonsense address"),
+            Ok(_) => panic!("no derivation produces the nonsense address"),
             Err(AddressRefusal::Mismatch(_)) => VerifyVerdict::Enforced,
             Err(AddressRefusal::Unverifiable(_)) => VerifyVerdict::Unverifiable,
         }
@@ -2234,11 +2295,17 @@ mod tests {
             );
 
             match admitted {
-                Ok(init_hash) => {
+                Ok(admitted) => {
                     assert_eq!(
-                        Some(init_hash),
+                        Some(admitted.hash()),
                         provenance.init_hash(),
                         "{}: an admitted value is the resolved one",
+                        cell.label
+                    );
+                    assert_eq!(
+                        admitted.standing().is_verified(),
+                        provenance.is_verified(),
+                        "{}: the admitted standing is the resolved provenance's",
                         cell.label
                     );
                     assert!(

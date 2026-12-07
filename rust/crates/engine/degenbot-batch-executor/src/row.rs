@@ -184,11 +184,11 @@ impl PayloadRow {
             revert_data: f.revert_data.clone(),
             reverting_frame: None,
             captured_swaps: self.captured_swaps.clone(),
-            log_full_count: 0,
-            reverted_swaps: Vec::new(),
+            log_hook_firings: None,
+            reverted_swaps: None,
             optimal_input: request.map_or(0, |r| r.optimal_input),
             hop_outputs: request.map_or_else(Vec::new, |r| r.hop_outputs.clone()),
-            call_trace: Vec::new(),
+            call_trace: None,
             // The payload arm runs the inline sim, which composes and measures
             // its own stream: a capital-policy refusal comes from the release
             // encoder (the FFI/fan-out arm), so this record carries no typed

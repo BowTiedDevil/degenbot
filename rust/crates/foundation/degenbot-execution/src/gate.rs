@@ -6,8 +6,9 @@
 //! [`ExecutionObservation`]: economic success, gross profit, and diagnostics.
 //! Fee is the *defaulted pricing half of Assess* — `net = gross −
 //! gas × (base_fee_next + priority_fee)` is defined *in terms of* the pricing
-//! policy, so it is not independently orderable. A built-in market-percentile
-//! default is provided; a foreign searcher may override it.
+//! policy, so it is not independently orderable. The built-in default is a
+//! FIXED priority-fee floor; a foreign searcher may override it with an
+//! absolute fee.
 //!
 //! The built-in assessment shapes ([`AssessRule::SumOfDeltas`] over declared
 //! probe readings, [`AssessRule::ReturnData`] over the transaction's first
@@ -203,26 +204,28 @@ impl AssessOptions {
 /// The **defaulted pricing half of Assess** (ADR-025 D2) — NOT a fifth seam.
 ///
 /// `net = gross − gas×(base_fee_next + priority_fee)` is defined in terms of
-/// the pricing policy, so pricing cannot be ordered independently of Assess. A
-/// built-in market-percentile default is provided; a foreign searcher may
-/// override it with a fixed absolute priority fee.
+/// the pricing policy, so pricing cannot be ordered independently of Assess. The
+/// built-in policy is a FIXED priority-fee floor ([
+/// `PRIORITY_FEE_FLOOR_WEI`], with its derivation recorded beside it); a foreign
+/// searcher may replace it with a fixed absolute priority fee.
 ///
-/// The market-percentile *computation itself* lives strategy-side (ADR-019);
-/// this value type only names *whether* to use that default and what absolute
-/// override (if any) to substitute.
+/// There is no market-percentile pricing here. The TARGET_PROFIT_RATIO /
+/// age-decay computation is the strategy-side `compute_priority_fee`
+/// (ADR-019 D4), which the production adapter calls on its own pricing path;
+/// this value type neither calls it nor stands in for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FeePolicy {
-    /// Use the built-in market-percentile default when `true`.
-    pub market_percentile: bool,
+    /// Select the built-in fixed priority-fee floor when `true`.
+    pub builtin_floor: bool,
     /// A fixed absolute priority-fee override (wei/gas), used when
-    /// `market_percentile == false`.
+    /// `builtin_floor == false`.
     pub override_priority_fee: u128,
 }
 
 impl Default for FeePolicy {
     fn default() -> Self {
         Self {
-            market_percentile: true,
+            builtin_floor: true,
             override_priority_fee: 0,
         }
     }
@@ -233,36 +236,35 @@ impl Default for FeePolicy {
 /// chosen in.
 pub const WEI_PER_GWEI: u128 = 1_000_000_000;
 
-/// The built-in market-percentile priority-fee floor, in gwei.
+/// The built-in priority-fee floor, in gwei.
 ///
 /// This is the figure a reader chooses; `WEI_PER_GWEI` performs the unit
 /// conversion into the wei/gas the pricing arithmetic consumes. The value is a
-/// conservative floor rather than a market observation: the real
-/// TARGET_PROFIT_RATIO / age-decay computation is the strategy-side
-/// `compute_priority_fee` (ADR-019 D4), which this value type does not call.
-pub const MARKET_PERCENTILE_FLOOR_GWEI: u128 = 1;
+/// conservative floor rather than a market observation: the TARGET_PROFIT_RATIO
+/// / age-decay computation is the strategy-side `compute_priority_fee`
+/// (ADR-019 D4), which this value type does not call.
+pub const PRIORITY_FEE_FLOOR_GWEI: u128 = 1;
 
-/// The built-in market-percentile priority-fee default (wei/gas), derived as
-/// `MARKET_PERCENTILE_FLOOR_GWEI * WEI_PER_GWEI`.
-pub const MARKET_PERCENTILE_PRIORITY_FEE_FLOOR_WEI: u128 =
-    MARKET_PERCENTILE_FLOOR_GWEI * WEI_PER_GWEI;
+/// The built-in priority-fee floor (wei/gas), derived as
+/// `PRIORITY_FEE_FLOOR_GWEI * WEI_PER_GWEI`.
+pub const PRIORITY_FEE_FLOOR_WEI: u128 = PRIORITY_FEE_FLOOR_GWEI * WEI_PER_GWEI;
 
 impl FeePolicy {
-    /// The built-in market-percentile priority-fee default (wei/gas) —
-    /// `MARKET_PERCENTILE_PRIORITY_FEE_FLOOR_WEI`.
-    ///
-    /// This is the *constant default* backing the market-percentile policy
-    /// (a stand-in for the strategy-side `compute_priority_fee`, which owns
-    /// the real TARGET_PROFIT_RATIO / age-decay math — ADR-019 D4).
+    /// The built-in priority-fee floor (wei/gas) —
+    /// `PRIORITY_FEE_FLOOR_WEI`: a fixed figure with the derivation recorded
+    /// above, reaching no market data at all.
     #[must_use]
     pub const fn builtin_priority_fee() -> u128 {
-        MARKET_PERCENTILE_PRIORITY_FEE_FLOOR_WEI
+        PRIORITY_FEE_FLOOR_WEI
     }
 
     /// Resolve the effective priority fee (wei/gas) this policy selects.
+    ///
+    /// Exactly two inputs move the answer: whether the built-in floor is
+    /// selected, and the override's value.
     #[must_use]
     pub const fn priority_fee(&self) -> u128 {
-        if self.market_percentile {
+        if self.builtin_floor {
             Self::builtin_priority_fee()
         } else {
             self.override_priority_fee
@@ -398,42 +400,68 @@ impl ExecutionResult {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        FeePolicy, MARKET_PERCENTILE_FLOOR_GWEI, MARKET_PERCENTILE_PRIORITY_FEE_FLOOR_WEI,
-        WEI_PER_GWEI,
-    };
+    use super::{FeePolicy, PRIORITY_FEE_FLOOR_GWEI, PRIORITY_FEE_FLOOR_WEI, WEI_PER_GWEI};
 
     #[test]
-    fn priority_fee_percentile_is_a_named_constant_with_a_derivation() {
+    fn priority_fee_floor_is_a_named_constant_with_a_derivation() {
         let one_gwei_in_wei = 10u128.pow(9);
         assert_eq!(WEI_PER_GWEI, one_gwei_in_wei, "the gwei unit is 10^9 wei");
         assert_eq!(
-            MARKET_PERCENTILE_PRIORITY_FEE_FLOOR_WEI, one_gwei_in_wei,
+            PRIORITY_FEE_FLOOR_WEI, one_gwei_in_wei,
             "the built-in floor is one gwei, stated in the wei/gas the pricing arithmetic uses"
         );
         assert_eq!(
-            MARKET_PERCENTILE_PRIORITY_FEE_FLOOR_WEI,
-            MARKET_PERCENTILE_FLOOR_GWEI * WEI_PER_GWEI,
+            PRIORITY_FEE_FLOOR_WEI,
+            PRIORITY_FEE_FLOOR_GWEI * WEI_PER_GWEI,
             "the wei figure is derived from the gwei figure by the unit conversion"
         );
         assert_eq!(
             FeePolicy::builtin_priority_fee(),
-            MARKET_PERCENTILE_PRIORITY_FEE_FLOOR_WEI,
+            PRIORITY_FEE_FLOOR_WEI,
             "the builtin accessor reports the named floor rather than a second literal"
         );
         assert_eq!(
             FeePolicy::default().priority_fee(),
-            MARKET_PERCENTILE_PRIORITY_FEE_FLOOR_WEI,
-            "the default market-percentile policy prices against the named floor"
+            PRIORITY_FEE_FLOOR_WEI,
+            "the default policy prices against the named floor"
         );
         assert_eq!(
             FeePolicy {
-                market_percentile: false,
+                builtin_floor: false,
                 override_priority_fee: 42,
             }
             .priority_fee(),
             42,
             "an absolute override replaces the floor rather than being ignored"
         );
+    }
+
+    /// The selected fee is moved by exactly two things — whether the built-in
+    /// floor is selected, and the override's value. No market figure enters it,
+    /// because the policy holds no market input at all.
+    #[test]
+    fn what_moves_the_selected_priority_fee_is_the_floor_flag_and_the_override() {
+        let defaulted = FeePolicy::default();
+        assert!(defaulted.builtin_floor, "the default selects the floor");
+        assert_eq!(
+            defaulted.override_priority_fee, 0,
+            "the default substitutes nothing"
+        );
+        assert_eq!(
+            defaulted.priority_fee(),
+            PRIORITY_FEE_FLOOR_WEI,
+            "the floor is a constant: nothing about the block or the market moves it"
+        );
+
+        let overridden = FeePolicy {
+            builtin_floor: false,
+            override_priority_fee: 7_000_000_000,
+        };
+        assert_eq!(
+            overridden.priority_fee(),
+            7_000_000_000,
+            "the override, not the floor, is what the policy then reports"
+        );
+        assert_ne!(overridden.priority_fee(), PRIORITY_FEE_FLOOR_WEI);
     }
 }

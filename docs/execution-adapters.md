@@ -53,7 +53,7 @@ does so inside its own call.
 | `ExecutionObservation` | the evidence the engine captured: the transaction, `status`, `gas_used`, `base_fee_next`, `return_data`, `probe_reads` in declared order, and `events` |
 | `ExecutionResult` | your verdict: `gross_profit`, `net_profit`, `gas_used`, `base_fee_next`, `priority_fee`, `passed`, `deltas` |
 | `AssessOptions` | the built-in assessment shape (`rule`) and the `min_net_profit` a pass requires |
-| `FeePolicy` | priority-fee pricing: the built-in market-percentile default, or an absolute override |
+| `FeePolicy` | priority-fee pricing: the built-in fixed floor, or an absolute override |
 
 A read the engine could not take is **absent** (`None`), never a fabricated
 zero. An assessment that needs absent evidence fails with
@@ -75,7 +75,7 @@ pricing decision.
   `fee_policy()`: `gross = Σ probe deltas` (or `rule:
   AssessRule::ReturnData` for the first 32-byte return word), then `net = gross
   − gas_used × (base_fee_next + priority_fee)`, `passed = net ≥ min_net_profit`.
-- **Fee** — `FeePolicy { market_percentile, override_priority_fee }`. Not a
+- **Fee** — `FeePolicy { builtin_floor, override_priority_fee }`. Not a
   separate part: `net` is defined in terms of the pricing policy, so a custom
   `assess` reuses `ExecutionResult::price(..)` and keeps the same pricing
   arithmetic.
@@ -231,7 +231,7 @@ adapter = PayloadAdapter(
 ```
 
 `value`, `probes`, and `min_net_profit` are optional; the default assessment is
-the built-in sum-of-deltas gate with market-percentile pricing. Python states
+the built-in sum-of-deltas gate with the fixed priority-fee floor. Python states
 policy data — the encoding, the binding, the declared reads, the threshold. A
 custom assessment interpreter is a Rust-side `assess` override.
 

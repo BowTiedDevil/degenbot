@@ -237,7 +237,8 @@ impl Bot {
                 RegistrationPhase::Identity,
                 refusal.to_string(),
             )
-        })?;
+        })?
+        .hash();
         RefusalKind::from_registration_verdict(
             self.state_arc()
                 .write_at(LockSite::Orchestrator)
@@ -335,7 +336,8 @@ impl Bot {
                 RegistrationPhase::Identity,
                 refusal.to_string(),
             )
-        })?;
+        })?
+        .hash();
         RefusalKind::from_registration_verdict(
             self.state_arc()
                 .write_at(LockSite::Orchestrator)

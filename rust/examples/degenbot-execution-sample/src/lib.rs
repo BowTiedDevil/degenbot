@@ -534,7 +534,7 @@ mod tests {
         // Assess — built-in sum-of-deltas + zero min threshold.
         assert_eq!(strat.assess_options, AssessOptions::default());
         // Fee — built-in market-percentile default.
-        assert!(strat.fee_policy.market_percentile);
+        assert!(strat.fee_policy.builtin_floor);
 
         // Built-in assess: gross = Σ deltas, net = gross − gas×fee.
         // gas_cost = 100_000 × (1e9 + 1e9) = 2e14; gross 3e15 clears it.

@@ -26,10 +26,10 @@ fn main() {
     // The foreign strategy for our own `SimpleExecutor` contract.
     let strat = SimpleExecutorStrategy::for_executor(EXECUTOR);
     println!(
-        "foreign strategy: executor={EXECUTOR} probes={} assess={:?} fee_market_percentile={}",
+        "foreign strategy: executor={EXECUTOR} probes={} assess={:?} fee_builtin_floor={}",
         strat.probes.len(),
         strat.assess_options.rule,
-        strat.fee_policy.market_percentile
+        strat.fee_policy.builtin_floor
     );
 
     // A solved path's amounts, sealed into the typed SolveResult view.

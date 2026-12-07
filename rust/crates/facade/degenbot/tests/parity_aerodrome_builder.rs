@@ -88,6 +88,25 @@ fn standalone_rust_consumer_aerodrome_builder_identity_state_matches_fixture() {
     let variant = DexVariant::try_from(fx.fixture.variant.as_str())
         .unwrap_or_else(|err| panic!("unknown variant {}: {err}", fx.fixture.variant));
 
+    // The SHIPPED Base row must derive the fixture's pool from its own
+    // (factory, tokens, stable) identity: a hand-picked address would register
+    // an identity no guard can reproduce.
+    const BASE_CHAIN_ID: u64 = 8453;
+    let implementation =
+        degenbot_uniswap::deployments::implementation_address(BASE_CHAIN_ID, factory)
+            .expect("the shipped Aerodrome V2 Base row names its clone implementation");
+    assert_eq!(
+        degenbot_uniswap::create2::compute_aerodrome_v2_address(
+            degenbot_uniswap::deployments::resolve_deployer(BASE_CHAIN_ID, factory),
+            token0,
+            token1,
+            fx.fixture.stable,
+            implementation,
+        ),
+        pool,
+        "the fixture's pool must be the EIP-1167 clone address its own identity derives"
+    );
+
     let mut bot = BotState::new();
     let pid = bot
         .register_aerodrome_pool(&RegisterAerodromeV2PoolParams {

@@ -144,9 +144,12 @@ impl Inspector<BaseEvmTypes> for Evm2SimInspector {
     ) -> Option<MessageResult<BaseEvmTypes>> {
         self.frames.open(FrameCall {
             caller: message.caller,
-            // Mirrors the revm prototype: `execute()` uses CALLs, not CREATEs,
-            // so the derived address stays unresolved here.
-            target: alloy::primitives::Address::ZERO,
+            // A create message carries the contract address evm2 derived when it
+            // built the message, so the frame names the account its initcode runs
+            // in rather than a stand-in. A create has no calldata: the initcode
+            // rides `message.input`, and `0x00000000` is the documented
+            // no-selector spelling.
+            target: message.destination,
             selector: [0u8; 4],
             gas_limit: message.gas_limit,
             data: alloy::primitives::Bytes::new(),

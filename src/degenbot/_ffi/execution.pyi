@@ -73,9 +73,11 @@ class PayloadAdapter:
     It implements the full core `ExecutionAdapter`: Encode returns the bound
     transaction, Probe is the declared read list, and Assess is the seam's
     default `sum_of_deltas` gate over those readings with the declared minimum
-    net profit and the defaulted market-percentile fee. A custom assessment
-    interpreter is a Rust-side override — Python states policy data, it does not
-    run a second assessment engine.
+    net profit and a fixed priority-fee floor (a constant with its derivation
+    recorded beside it, not a market observation; the TARGET_PROFIT_RATIO /
+    age-decay computation is the strategy-side `compute_priority_fee`). A
+    custom assessment interpreter is a Rust-side override — Python states policy
+    data, it does not run a second assessment engine.
 
     An optional `interface` declaration attaches the core's compiled
     `ContractInterface` to this binding: every encode is then checked against it

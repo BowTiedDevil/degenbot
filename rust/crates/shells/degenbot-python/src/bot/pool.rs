@@ -1474,6 +1474,38 @@ impl PyLiquidityPool {
         Ok(self.family_of(py)?.to_string())
     }
 
+    /// The identity standing the pool's address guard established:
+    /// `"verified"` when a shipped deployment row's measured derivation
+    /// reproduces the registered declaration, `"assumed"` when the documented
+    /// mainnet default was admitted in its place.
+    ///
+    /// `None` for a family whose identity is not address-derived (V4's pool
+    /// key, Curve's coin set, Balancer's Vault pool): no guard exists there, so
+    /// there is no standing to name. Raises if the id is not registered, and an
+    /// identity-mismatch refusal if the registered declaration no longer
+    /// reproduces its own address.
+    #[getter]
+    pub(crate) fn standing(&self, py: Python<'_>) -> PyResult<Option<&'static str>> {
+        self.require_registered(py)?;
+        let core = Arc::clone(&self.core);
+        let (chain_id, pool_id) = (self.chain_id, self.pool_id);
+        py.detach(move || {
+            degenbot_bot::bot_core::registered_standing(
+                core.as_ref(),
+                chain_id,
+                pool_id,
+                degenbot_substrate::state_lock::LockSite::Python,
+            )
+        })
+        .map(|standing| standing.map(degenbot_uniswap::deployments::IdentityStanding::as_str))
+        .map_err(|divergence| {
+            crate::bot::errmap::map_build_refusal(
+                "Pool.standing",
+                degenbot_bot::bot_core::RefusalKind::from_identity_divergence(None, &divergence),
+            )
+        })
+    }
+
     /// Camelot integer fee scaling — the solidly-stable math's denominator,
     /// DERIVED from the identity's retained pair (the pair is the only owner).
     /// `None` for non-Camelot V2 / non-V2.

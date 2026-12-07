@@ -717,11 +717,11 @@ def _render_failure_debug(rec: dict[str, Any], path_id: int) -> None:
         # bucket summary above is the operator-grade line.
         bot_logger.debug(f"[sim-trace] path={path_id} frames={';'.join(str(x) for x in ct)}")
 
-    if rec.get("log_full_count") is not None:
+    if rec.get("log_hook_firings") is not None:
         n_swap = len(rec.get("captured_swaps") or [])
         n_rev = len(rec.get("reverted_swaps") or [])
         bot_logger.debug(
-            f"[sim-logfull] path={path_id} log_full={rec.get('log_full_count')} "
+            f"[sim-logfull] path={path_id} log_full={rec.get('log_hook_firings')} "
             f"captured={n_swap} reverted={n_rev} "
             "(dropped if log_full>captured+reverted)"
         )

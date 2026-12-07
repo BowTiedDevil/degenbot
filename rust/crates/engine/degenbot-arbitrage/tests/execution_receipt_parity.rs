@@ -71,7 +71,7 @@ fn binding() -> CmdExecutorBinding {
 /// the settlement strategy.
 const fn pricing_floor() -> FeePolicy {
     FeePolicy {
-        market_percentile: false,
+        builtin_floor: false,
         override_priority_fee: 0,
     }
 }
@@ -227,7 +227,7 @@ fn market_priced(result: &ExecutionResult, observation: &ExecutionObservation) -
         observation,
         U256::from(MIN_PROFIT_NET),
         &FeePolicy {
-            market_percentile: false,
+            builtin_floor: false,
             override_priority_fee: priority_fee,
         },
     )

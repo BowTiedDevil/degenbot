@@ -407,7 +407,7 @@ impl CmdExecutorSimAdapter {
     /// deployment declares `FeeSizing::MarketAware` — never re-derived here.
     const fn pricing_floor() -> FeePolicy {
         FeePolicy {
-            market_percentile: false,
+            builtin_floor: false,
             override_priority_fee: 0,
         }
     }

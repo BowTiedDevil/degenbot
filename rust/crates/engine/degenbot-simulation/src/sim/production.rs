@@ -164,16 +164,24 @@ pub struct SimulationCapture {
     /// The access list the executed transaction implied.
     pub access_list: alloy::rpc::types::AccessList,
     /// The call trace, when the capture mode collected one (the production
-    /// seam mode derives no trace; the diagnostic inspector mode does).
-    pub trace: CallTrace,
+    /// seam mode derives no trace, so `None`; the diagnostic inspector mode
+    /// answers `Some`, holding no frames when every frame was still open).
+    pub trace: Option<CallTrace>,
     /// The committed swap events, in execution order.
     pub swaps: Vec<CapturedSwap>,
     /// The swap events emitted inside reverted frames (the divergence
-    /// diagnostic).
-    pub reverted_swaps: Vec<CapturedSwap>,
-    /// Every `log` hook invocation the capture saw, including non-swap and
-    /// reverted-frame logs.
+    /// diagnostic) — `None` when no capture mechanism classified frames.
+    pub reverted_swaps: Option<Vec<CapturedSwap>>,
+    /// The committed logs the executed steps emitted, in execution order —
+    /// the same figure as `observation.events`, the event evidence a caller
+    /// reports (a reverted frame's logs are not committed, matching the swap
+    /// capture's scope).
     pub log_count: usize,
+    /// Every `log` hook firing the capture saw, including non-swap and
+    /// reverted-frame logs — `None` when no inspector ran (this leaf drives the
+    /// seam mechanism, which has no hook to count), so an absent count is never
+    /// reported as zero.
+    pub log_hook_firings: Option<usize>,
     /// One reading per executed step, in step order.
     pub steps: Vec<StepReading>,
 }
@@ -203,6 +211,7 @@ impl SimulationCapture {
             swaps: capture.swaps,
             reverted_swaps: capture.reverted_swaps,
             log_count: capture.log_count,
+            log_hook_firings: capture.log_hook_firings,
             steps: calls
                 .iter()
                 .map(|call| StepReading {

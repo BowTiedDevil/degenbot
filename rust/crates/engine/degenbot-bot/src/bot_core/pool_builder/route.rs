@@ -40,6 +40,8 @@ use degenbot_rpc::abi::{ContractRead, IPoolIdentity};
 
 use super::builder::{self, PoolBuilderError, V4BuildResult, V4PoolBuildOverrides};
 use super::construction_door::PoolConstruction;
+use super::parity;
+use super::parity::IdentityStanding;
 use super::tick_source;
 use crate::bot_core::construction_io::ConstructionIo;
 use crate::bot_core::registration_ledger::{tick_assembly_failure, BuildFailure};
@@ -161,6 +163,19 @@ impl BuiltIdentity {
 pub struct ConstructedPool {
     /// The pool's engine `pool_id` in the shared `BotState`.
     pub pool_id: u64,
+    /// The standing the family's address guard established for this
+    /// construction: VERIFIED when a shipped row's measured derivation
+    /// reproduced the declaration, ASSUMED when the documented mainnet default
+    /// was admitted in its place, and `None` only for a family whose identity
+    /// is not address-derived (V4's pool key, Curve's coin set, Balancer's
+    /// Vault pool): no guard exists there, so naming a standing would claim a
+    /// check nobody performed.
+    ///
+    /// A fresh construction answers the standing its own build guard minted;
+    /// the registry-GET half recomputes it from the registered declaration,
+    /// which cannot answer a different one because the standing is a pure
+    /// function of that declaration.
+    pub standing: Option<IdentityStanding>,
     /// The construction's identity. A V4 get half answers the identity the
     /// registration holds (the pool key the build minted), so a repeated V4
     /// build returns exactly the fresh construction's result; the address-keyed
@@ -237,6 +252,25 @@ pub(crate) async fn construct_pool(
     Ok(constructed)
 }
 
+/// The standing a registered address-keyed pool answers, recomputed from the
+/// declaration the registry of record holds.
+///
+/// A registered declaration that no longer reproduces its own address is a
+/// divergence, not a missing answer: the deployment table changed under a live
+/// registration, which the construction door refuses loudly.
+fn registered_standing(
+    bot: &Bot,
+    pool_id: u64,
+) -> Result<Option<IdentityStanding>, ConstructionRefusal> {
+    parity::registered_standing(
+        bot.state_arc().as_ref(),
+        bot.chain_id(),
+        pool_id,
+        degenbot_substrate::state_lock::LockSite::Core,
+    )
+    .map_err(|divergence| ConstructionRefusal::IdentityMismatch(Box::new(divergence)))
+}
+
 /// The address-keyed GET half of get-or-register, family-guarded: an address
 /// registered under a DIFFERENT family is not an answer (the build proceeds
 /// and the registration conflict classifies normally).
@@ -283,6 +317,7 @@ fn registered_v4_construction(
     };
     Ok(Some(ConstructedPool {
         pool_id: registered.pool_id,
+        standing: None,
         built: Some(BuiltIdentity {
             address: pool_manager,
             tokens: vec![registered.pool_key.currency0, registered.pool_key.currency1],
@@ -408,13 +443,16 @@ async fn construct_v2(
         return Ok(ConstructedPool {
             pool_id,
             built: None,
+            standing: registered_standing(bot, pool_id)?,
         });
     }
     // The build consumes the resolved identity's factory (`None` = the build
     // reads it once) — never a second read beside the resolver's.
-    let params = builder::build_v2_with_factory(bot.chain_id(), address, factory, io, block)
+    let built = builder::build_v2_with_factory(bot.chain_id(), address, factory, io, block)
         .await
         .map_err(|err| classify_builder_error(err, address))?;
+    let standing = built.standing;
+    let params = built.params;
     // The minted identity rides the fold; capture it before `params` moves
     // into the write door's request.
     let minted = BuiltIdentity {
@@ -434,6 +472,7 @@ async fn construct_v2(
     Ok(ConstructedPool {
         pool_id,
         built: Some(minted),
+        standing: Some(standing),
     })
 }
 
@@ -457,6 +496,7 @@ async fn construct_v3(
         return Ok(ConstructedPool {
             pool_id,
             built: None,
+            standing: registered_standing(bot, pool_id)?,
         });
     }
     // The rung decision consumes the RESOLVED identity's factory — the
@@ -486,10 +526,12 @@ async fn construct_v3(
             ),
         });
     }
-    let mut params =
+    let built =
         builder::build_v3_with_factory(bot.chain_id(), address, Some(factory), db, io, block)
             .await
             .map_err(|err| classify_builder_error(err, address))?;
+    let standing = built.standing;
+    let mut params = built.params;
     // The live-miss backfill source: the driver's fetcher when it supplies one
     // (the legacy Python path), else the core's own source bound to the identity
     // the build just resolved. A pure-Rust consumer supplies nothing and still
@@ -547,6 +589,7 @@ async fn construct_v3(
     Ok(ConstructedPool {
         pool_id,
         built: Some(minted),
+        standing: Some(standing),
     })
 }
 
@@ -595,6 +638,7 @@ async fn construct_v4(
         fold_registration_verdict(verdict, || registered_v4_pool(bot, pool_manager, &pool_id))?;
     Ok(ConstructedPool {
         pool_id: registered,
+        standing: None,
         built: Some(BuiltIdentity {
             address: pool_manager,
             tokens: vec![identity.currency0, identity.currency1],
@@ -619,14 +663,17 @@ async fn construct_aerodrome_v2(
         return Ok(ConstructedPool {
             pool_id,
             built: None,
+            standing: registered_standing(bot, pool_id)?,
         });
     }
     // The build consumes the resolved identity's factory (`None` = the build
     // reads it once) — never a second read beside the resolver's.
-    let params =
+    let built =
         builder::build_aerodrome_v2_with_factory(bot.chain_id(), address, factory, io, block)
             .await
             .map_err(|err| classify_builder_error(err, address))?;
+    let standing = built.standing;
+    let params = built.params;
     let minted = BuiltIdentity {
         address,
         tokens: vec![params.token0, params.token1],
@@ -644,6 +691,7 @@ async fn construct_aerodrome_v2(
     Ok(ConstructedPool {
         pool_id,
         built: Some(minted),
+        standing: Some(standing),
     })
 }
 
@@ -661,6 +709,7 @@ async fn construct_curve(
         return Ok(ConstructedPool {
             pool_id,
             built: None,
+            standing: None,
         });
     }
     let params = builder::build_curve_pool(bot.chain_id(), address, registries, io, block)
@@ -683,6 +732,7 @@ async fn construct_curve(
     Ok(ConstructedPool {
         pool_id,
         built: Some(minted),
+        standing: None,
     })
 }
 
@@ -702,6 +752,7 @@ async fn construct_balancer_weighted(
         return Ok(ConstructedPool {
             pool_id,
             built: None,
+            standing: None,
         });
     }
     let params = builder::build_balancer_weighted(vault, address, io, block)
@@ -724,6 +775,7 @@ async fn construct_balancer_weighted(
     Ok(ConstructedPool {
         pool_id,
         built: Some(minted),
+        standing: None,
     })
 }
 
@@ -744,6 +796,7 @@ async fn construct_balancer_stable(
         return Ok(ConstructedPool {
             pool_id,
             built: None,
+            standing: None,
         });
     }
     let params = builder::build_balancer_stable(vault, address, io, block, invariant_version)
@@ -766,6 +819,7 @@ async fn construct_balancer_stable(
     Ok(ConstructedPool {
         pool_id,
         built: Some(minted),
+        standing: None,
     })
 }
 

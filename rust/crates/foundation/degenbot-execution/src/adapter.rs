@@ -46,7 +46,7 @@ use crate::transaction::TransactionRequest;
 ///
 /// Only **Encode** and the adapter's own **Assess** interpretation are user
 /// code. **Probe** is declared data; **Assess** and **Fee** have built-in
-/// defaults (sum-of-deltas / return-data gate + market-percentile pricing) a
+/// defaults (sum-of-deltas / return-data gate + a fixed priority-fee floor) a
 /// foreign searcher may override — they are *not* independent fifth seams
 /// (pricing is folded into Assess).
 pub trait ExecutionAdapter {
@@ -106,8 +106,8 @@ pub trait ExecutionAdapter {
 
     /// **Fee** — the defaulted pricing half of Assess (NOT a fifth seam).
     ///
-    /// Defaults to the built-in market-percentile policy; a foreign searcher
-    /// may override it. Pricing folds into [`Self::assess`]:
+    /// Defaults to the built-in fixed priority-fee floor; a foreign searcher
+    /// may override it with an absolute fee. Pricing folds into [`Self::assess`]:
     /// `net = gross − gas×(base_fee_next + priority_fee)` is defined *in terms
     /// of* this policy, so it cannot be ordered independently.
     fn fee_policy(&self) -> FeePolicy {

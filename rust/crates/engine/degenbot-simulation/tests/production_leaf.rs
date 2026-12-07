@@ -629,6 +629,32 @@ fn leaf_captures_the_events_the_transaction_emitted() {
     assert_eq!(events[0].log_index, 0);
 }
 
+/// Pins: the seam capture separates the two log facts it used to carry under
+/// one name — the COMMITTED-log count is reported (it is the event evidence
+/// the observation carries), and the `log` HOOK firing count is absent, because
+/// the seam mechanism keeps no inspector to count firings. A zero here would
+/// claim an inspector measured none.
+#[test]
+fn leaf_reports_committed_logs_and_no_hook_firing_count() {
+    let adapter = ForeignAdapter::prepaying();
+    let simulation = simulate(&adapter);
+    let capture = &simulation.capture;
+
+    assert_eq!(
+        capture.log_count,
+        simulation.observation.events.len(),
+        "the committed-log count is the event evidence the observation reports"
+    );
+    assert_eq!(
+        capture.log_count, 1,
+        "the prepaying transaction commits exactly one log"
+    );
+    assert_eq!(
+        capture.log_hook_firings, None,
+        "the seam capture runs no inspector, so no hook-firing count exists — absent, not zero"
+    );
+}
+
 /// Pins: the reported gas is the engine's own measurement for the sequence it
 /// ran (not a submission-inflated figure and not the transaction's gas limit),
 /// and the reported base fee is the fee the transaction actually ran under.

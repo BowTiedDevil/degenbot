@@ -2853,6 +2853,18 @@ class ConstructionOutcome:
         The auto-assigned pool id.
         """
     @property
+    def standing(self, /) -> str | None:
+        """
+        The identity standing this construction established.
+
+        "verified" when a shipped deployment row's measured derivation
+        reproduced the registration, "assumed" when the documented mainnet
+        default was admitted in its place, and `None` only for a family whose
+        identity is not address-derived (V4's pool key, Curve's coin set,
+        Balancer's Vault pool) — no guard ran there, so there is no standing to
+        report.
+        """
+    @property
     def token0(self, /) -> str:
         """
         Token0 (empty for the multi-token families).
@@ -3905,6 +3917,20 @@ class Pool:
         """
         Camelot solidly-stable strategy flag. `false` for all non-Camelot V2
         and for non-V2 `pool_ids`.
+        """
+    @property
+    def standing(self, /) -> str | None:
+        """
+        The identity standing the pool's address guard established:
+        `"verified"` when a shipped deployment row's measured derivation
+        reproduces the registered declaration, `"assumed"` when the documented
+        mainnet default was admitted in its place.
+
+        `None` for a family whose identity is not address-derived (V4's pool
+        key, Curve's coin set, Balancer's Vault pool): no guard exists there, so
+        there is no standing to name. Raises if the id is not registered, and an
+        identity-mismatch refusal if the registered declaration no longer
+        reproduces its own address.
         """
     @property
     def state_view_address(self, /) -> str:

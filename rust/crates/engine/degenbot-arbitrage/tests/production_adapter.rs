@@ -669,7 +669,7 @@ fn a_foreign_deployment_keeps_its_own_priority_fee_and_net() {
     const FOREIGN_MIN_NET: u128 = 1_000_000_000_000_000;
     let deployment = foreign_deployment_with(ForeignAdapter::with_pricing(
         FeePolicy {
-            market_percentile: false,
+            builtin_floor: false,
             override_priority_fee: FOREIGN_FEE,
         },
         U256::from(FOREIGN_MIN_NET),
@@ -719,7 +719,7 @@ fn a_foreign_deployment_keeps_its_own_priority_fee_and_net() {
 fn a_failed_foreign_assessment_is_never_gas_profitable() {
     let deployment = foreign_deployment_with(ForeignAdapter::with_pricing(
         FeePolicy {
-            market_percentile: false,
+            builtin_floor: false,
             override_priority_fee: 0,
         },
         U256::MAX,

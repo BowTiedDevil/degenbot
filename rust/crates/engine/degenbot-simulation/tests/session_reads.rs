@@ -343,9 +343,11 @@ fn an_inspected_nested_call_captures_the_callers_input_bytes() {
         )
         .expect("the nested inspect step settles");
 
-    let frame = sequence
+    let trace = sequence
         .capture
         .trace
+        .expect("the inspector mode collects a call trace");
+    let frame = trace
         .frames
         .iter()
         .find(|frame| frame.target == DUAL && frame.depth > 1)

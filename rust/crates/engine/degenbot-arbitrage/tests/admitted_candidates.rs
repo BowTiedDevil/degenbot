@@ -109,7 +109,7 @@ impl TargetAdapter {
 
     const fn fee_policy() -> FeePolicy {
         FeePolicy {
-            market_percentile: false,
+            builtin_floor: false,
             override_priority_fee: 0,
         }
     }

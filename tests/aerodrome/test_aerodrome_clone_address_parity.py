@@ -18,12 +18,20 @@ value.
 
 from __future__ import annotations
 
+import pathlib
+
 import pytest
 
+from degenbot.abi import encode as abi_encode
 from degenbot.aerodrome.functions import (
     generate_aerodrome_v2_pool_address,
     generate_aerodrome_v3_pool_address,
 )
+from degenbot.bot import Bot as DriverBot
+from degenbot.builders.construction import PoolConstructionRequest
+from degenbot.provider import OfflineProvider
+from degenbot.provider.call_helpers import encode_function_calldata
+from tests.helpers.erc20_factory import make_erc20
 from tests.helpers.seam import (
     Bot,
     compute_aerodrome_v2_pool_address,
@@ -165,6 +173,30 @@ def test_bytes_inputs_match_hex_inputs() -> None:
     assert from_hex == "0x7f670f78B17dEC44d5Ef68a48740b6f8849cc2e6"
 
 
+#: The real on-chain Base Aerodrome V2 volatile AERO/WETH pair — the clone
+#: address the shipped Base row derives for (BASE_WETH, BASE_AERO, volatile).
+AERODROME_V2_WETH_AERO_POOL = "0x7f670f78B17dEC44d5Ef68a48740b6f8849cc2e6"
+
+
+def _register_weth_aero_v2(bot: Bot) -> tuple[int, str]:
+    """Register the real Base AERO/WETH volatile pair; answer (pool id, standing)."""
+    return bot.register_aerodrome_pool(
+        address=AERODROME_V2_WETH_AERO_POOL,
+        token0=BASE_WETH,
+        token1=BASE_AERO,
+        factory=AERODROME_V2_DEPLOYER,
+        variant="aerodrome-v2-volatile",
+        stable=False,
+        fee_numer=3,
+        fee_denom=1000,
+        token0_decimals=18,
+        token1_decimals=18,
+        reserve0=1,
+        reserve1=1,
+        update_block=0,
+    )
+
+
 class TestRegisterTimeVerification:
     """register_aerodrome_pool recomputes the EIP-1167 address and rejects a mismatch.
 
@@ -177,22 +209,12 @@ class TestRegisterTimeVerification:
         bot = Bot(chain_id=8453)  # Base — where the Aerodrome factory lives
         # The real on-chain BASE_AERO_WETH_V2 volatile pool — recomputed by the
         # Rust verify path from the JSON deployer + implementation.
-        pool_id, _ = bot.register_aerodrome_pool(
-            address="0x7f670f78B17dEC44d5Ef68a48740b6f8849cc2e6",
-            token0=BASE_WETH,
-            token1=BASE_AERO,
-            factory=AERODROME_V2_DEPLOYER,
-            variant="aerodrome-v2-volatile",
-            stable=False,
-            fee_numer=3,
-            fee_denom=1000,
-            token0_decimals=18,
-            token1_decimals=18,
-            reserve0=1,
-            reserve1=1,
-            update_block=0,
-        )
+        pool_id, standing = _register_weth_aero_v2(bot)
         assert pool_id >= 0
+        assert standing == "verified", (
+            "the shipped Base row reproduced the pair, so the guard MEASURED this "
+            f"clone identity; got standing {standing!r}"
+        )
 
     def test_wrong_address_is_rejected(self) -> None:
         bot = Bot(chain_id=8453)
@@ -238,3 +260,112 @@ class TestRegisterTimeVerification:
         for chain_id in (0, 1, 8453):
             with pytest.raises(ValueError, match="cannot be verified"):
                 register(Bot(chain_id=chain_id))
+
+
+def _aerodrome_v2_offline_provider(block: int = 30_000_000) -> OfflineProvider:
+    """A one-block recording serving the Base AERO/WETH volatile pair's reads.
+
+    The core's construction probe (`slot0()` reverts, `getReserves()` answers),
+    the immutable batch, the pool's own `stable()` answer, the factory's fee for
+    it, and both tokens' decimals: exactly what ``Bot.build_pool`` reads for
+    this identity, so the build runs the production path with no network.
+    """
+
+    def call(prototype: str, arguments: list[object] | None = None) -> str:
+        return "0x" + encode_function_calldata(prototype, arguments).hex()
+
+    pool = AERODROME_V2_WETH_AERO_POOL.lower()
+    factory = AERODROME_V2_DEPLOYER.lower()
+    calls = {
+        f"{pool}:{call('factory()')}": abi_encode(
+            types=["address"], args=[AERODROME_V2_DEPLOYER]
+        ).hex(),
+        f"{pool}:{call('token0()')}": abi_encode(types=["address"], args=[BASE_WETH]).hex(),
+        f"{pool}:{call('token1()')}": abi_encode(types=["address"], args=[BASE_AERO]).hex(),
+        f"{pool}:{call('getReserves()')}": abi_encode(
+            types=["uint112", "uint112", "uint32"], args=[10**18, 10**18, 0]
+        ).hex(),
+        f"{pool}:{call('stable()')}": abi_encode(types=["bool"], args=[False]).hex(),
+        f"{pool}:{call('slot0()')}": None,
+        f"{factory}:{call('getFee(address,bool)', [AERODROME_V2_WETH_AERO_POOL, False])}": (
+            abi_encode(types=["uint256"], args=[30]).hex()
+        ),
+    }
+    for token in (BASE_WETH, BASE_AERO):
+        calls[f"{token.lower()}:{call('decimals()')}"] = abi_encode(
+            types=["uint8"], args=[18]
+        ).hex()
+    return OfflineProvider(
+        chain_id=8453,
+        blocks={
+            str(block): {
+                "timestamp": 1_700_000_000,
+                "calls": calls,
+                "code": {},
+            }
+        },
+    )
+
+
+class TestConstructionStanding:
+    """The standing crosses the CONSTRUCTION door, not only the guarded verb.
+
+    A Python-driven bot never calls the register verbs — it builds every pool
+    through `construct_pool`, which runs the same identity guard inside the
+    core builder. The standing that guard minted is the answer to "is this
+    clone MEASURED or admitted", so an operator must be able to read it off the
+    construction answer and off the pool handle. Without it, a measured clone
+    and an assumed identity are the same opaque pool id.
+    """
+
+    def test_a_pool_built_through_the_door_answers_its_standing(self) -> None:
+        bot = Bot(chain_id=8453)  # Base — where the Aerodrome row lives
+        pool_id, verb_standing = _register_weth_aero_v2(bot)
+        assert verb_standing == "verified"
+
+        outcome = bot.construct_pool(
+            PoolConstructionRequest.aerodrome_v2(
+                AERODROME_V2_WETH_AERO_POOL,
+                factory=AERODROME_V2_DEPLOYER,
+            )
+        )
+        assert outcome.pool_id == pool_id, "the door answers the registered pool"
+        assert outcome.standing == "verified", (
+            "the construction door must answer the standing the same guard "
+            f"minted for the register verb; got {outcome.standing!r}"
+        )
+
+        handle = bot.get_pool(pool_id)
+        assert handle.standing == "verified", (
+            f"the pool handle must answer its standing; got {handle.standing!r}"
+        )
+
+    def test_a_pool_built_from_chain_reads_answers_its_standing(
+        self, tmp_path: pathlib.Path
+    ) -> None:
+        """The driver's production build answers the standing, with no network."""
+        bot = DriverBot(
+            database=str(tmp_path / "test.db"),
+            chain_id=8453,
+            provider=_aerodrome_v2_offline_provider(),
+        )
+        for address, symbol in ((BASE_WETH, "WETH"), (BASE_AERO, "AERO")):
+            bot.tokens.add(
+                token_address=address,
+                chain_id=8453,
+                token=make_erc20(
+                    bot._py_bot,
+                    address,
+                    chain_id=8453,
+                    name=symbol,
+                    symbol=symbol,
+                    decimals=18,
+                ),
+            )
+
+        pool = bot.build_pool(AERODROME_V2_WETH_AERO_POOL)
+
+        assert pool._py_pool.standing == "verified", (
+            "a pool BUILT from on-chain reads must answer the standing its guard "
+            f"minted; got {pool._py_pool.standing!r}"
+        )

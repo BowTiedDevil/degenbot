@@ -164,7 +164,7 @@ fn observed(probe_reads: Vec<ProbeReading>) -> ExecutionObservation {
 #[test]
 fn default_assessment_sums_probe_deltas_and_prices_the_market_fee() {
     // Realistic arb scale: gross = Σ deltas = 1 ETH (1e18 wei); default
-    // market-percentile priority fee is 1 gwei; gas = 100k at 10 wei/gas base
+    // priority-fee floor is 1 gwei; gas = 100k at 10 wei/gas base
     // → gas_cost ≈ 1e14 wei ≪ gross, so net > 0 → passes the zero threshold.
     let spec = ProbeSpec::call("WETH", WETH, [0x70, 0xa0, 0x82, 0x31]);
     let observation = observed(vec![

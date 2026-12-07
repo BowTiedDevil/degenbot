@@ -17,9 +17,10 @@
 
 use alloy::primitives::Address;
 use degenbot_substrate::state_lock::LockSite;
+use degenbot_substrate::BotState;
 use degenbot_uniswap::deployments::{
     identity_standing as table_identity_standing, AddressMismatch, AddressRefusal,
-    IdentityDerivation, Unverifiable,
+    IdentityDerivation, Reproduced, Unverifiable,
 };
 
 pub use degenbot_uniswap::deployments::IdentityStanding;
@@ -66,7 +67,7 @@ pub enum IdentityDivergence {
 /// translation to the parity vocabulary, so "admitted but only assumed" crosses
 /// as a named standing.
 fn standing_or_refusal(
-    guard: Result<(), AddressRefusal>,
+    guard: Result<Reproduced, AddressRefusal>,
     derivation: IdentityDerivation,
 ) -> Result<IdentityStanding, IdentityDivergence> {
     table_identity_standing(guard, derivation).map_err(IdentityDivergence::from_refusal)
@@ -321,6 +322,54 @@ pub fn registered_address_identity(bot: &Bot, pool_id: u64) -> Option<AddressIde
             token1: i.token1,
             address: i.address,
         })
+}
+
+/// The standing the registry of record's identity carries for `pool_id`.
+///
+/// A family whose identity IS an address derivation answers the standing its
+/// own guard recomputes from the registered declaration. The standing is a pure
+/// function of that declaration, so asking again cannot mint a different one
+/// (the same rule `Bot::register`'s get-or-register arm states). A family whose
+/// identity is not address-derived (V4's pool key, Curve's coin set, Balancer's
+/// Vault pool) answers `None`: no guard exists to run, so naming a standing
+/// would claim a check nobody performed.
+///
+/// `site` names the acquirer on the read guard, so a GIL-deadlock dump can
+/// tell a core-driven read from a Python-facing one.
+///
+/// # Errors
+///
+/// [`IdentityDivergence`] when the registered declaration no longer reproduces
+/// its own address.
+pub fn registered_standing(
+    state: &degenbot_substrate::state_lock::StateLock<BotState>,
+    chain_id: u64,
+    pool_id: u64,
+    site: LockSite,
+) -> Result<Option<IdentityStanding>, IdentityDivergence> {
+    let core = state.read_at(site);
+    if let Some(i) = core.pool_slice::<degenbot_pools::V2PoolIdentity>(pool_id) {
+        return verify_v2_create2(chain_id, i.factory, i.address, i.token0, i.token1).map(Some);
+    }
+    if let Some(i) = core.pool_slice::<degenbot_pools::V3PoolIdentity>(pool_id) {
+        return verify_v3_or_clone_create2(
+            chain_id,
+            i.factory,
+            i.address,
+            i.token0,
+            i.token1,
+            i.fee,
+            i.tick_spacing,
+        )
+        .map(Some);
+    }
+    if let Some(i) = core.pool_slice::<degenbot_pools::AerodromeV2PoolIdentity>(pool_id) {
+        return verify_aerodrome_v2_create2(
+            chain_id, i.factory, i.address, i.token0, i.token1, i.stable,
+        )
+        .map(Some);
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

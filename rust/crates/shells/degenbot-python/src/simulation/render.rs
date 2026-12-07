@@ -132,19 +132,34 @@ pub(crate) fn sim_failure_to_dict<'py>(
         swaps_list.append(captured_swap_to_dict(py, s)?)?;
     }
     dict.set_item("captured_swaps", swaps_list)?;
-    dict.set_item("log_full_count", f.log_full_count)?;
-    // Swaps emitted inside REVERTED frames (frame-misclassification diag).
-    let rsw = PyList::empty(py);
-    for s in &f.reverted_swaps {
-        rsw.append(captured_swap_to_dict(py, s)?)?;
+    match f.log_hook_firings {
+        Some(firings) => dict.set_item("log_hook_firings", firings)?,
+        None => dict.set_item("log_hook_firings", py.None())?,
     }
-    dict.set_item("reverted_swaps", rsw)?;
-    // Compact per-frame EVM call-trace summary (no-profit diagnostic).
-    let ct_list = PyList::empty(py);
-    for s in &f.call_trace {
-        ct_list.append(s)?;
+    // Swaps emitted inside REVERTED frames (frame-misclassification diag), or
+    // `None` when the capture classified no frames at all.
+    match &f.reverted_swaps {
+        Some(swaps) => {
+            let rsw = PyList::empty(py);
+            for s in swaps {
+                rsw.append(captured_swap_to_dict(py, s)?)?;
+            }
+            dict.set_item("reverted_swaps", rsw)?;
+        }
+        None => dict.set_item("reverted_swaps", py.None())?,
     }
-    dict.set_item("call_trace", ct_list)?;
+    // Compact per-frame EVM call-trace summary (no-profit diagnostic), or
+    // `None` when the capture collected no trace at all.
+    match &f.call_trace {
+        Some(lines) => {
+            let ct_list = PyList::empty(py);
+            for s in lines {
+                ct_list.append(s)?;
+            }
+            dict.set_item("call_trace", ct_list)?;
+        }
+        None => dict.set_item("call_trace", py.None())?,
+    }
     // The solver's expected amounts — the [sim-diag] classifier's EXPECTED
     // half (the ACTUAL half is `captured_swaps`). The gap between
     // `hop_outputs[i]` and the i-th captured swap's amount is the SolverCalc

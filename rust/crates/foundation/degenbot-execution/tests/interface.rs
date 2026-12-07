@@ -661,7 +661,7 @@ fn the_wrapper_forwards_every_assessment_half_unchanged() {
             min_net_profit: U256::from(1_000u64),
         },
         fee: FeePolicy {
-            market_percentile: false,
+            builtin_floor: false,
             override_priority_fee: 7_777,
         },
     };
@@ -683,7 +683,7 @@ fn the_wrapper_forwards_every_assessment_half_unchanged() {
     assert_eq!(
         validated.fee_policy(),
         FeePolicy {
-            market_percentile: false,
+            builtin_floor: false,
             override_priority_fee: 7_777,
         }
     );

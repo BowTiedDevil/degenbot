@@ -1199,11 +1199,11 @@ pub(super) fn solver_calc_failure(
         revert_data: Bytes::new(),
         reverting_frame: None,
         captured_swaps,
-        log_full_count: 0,
-        reverted_swaps: Vec::new(),
+        log_hook_firings: None,
+        reverted_swaps: None,
         optimal_input: 1_000,
         hop_outputs,
-        call_trace: Vec::new(),
+        call_trace: None,
         zero_capital: None,
     }
 }

@@ -312,18 +312,24 @@ pub struct SimFailure {
     /// that blew the price limit). Empty for orchestration-only buckets + the
     /// balance-decode branch (no inspection ran).
     pub captured_swaps: Vec<CapturedSwap>,
-    /// Total `log_full` hook firings during `execute()` (ALL logs, incl.
-    /// non-swap + reverted-frame). Diagnostic: if it exceeds
+    /// Every `log` hook firing the capture saw during `execute()` (ALL logs,
+    /// incl. non-swap + reverted-frame), or `None` when no inspector ran: the
+    /// seam capture has no hook to count, so the figure is absent rather than
+    /// zero. Diagnostic: if it exceeds
     /// `captured_swaps.len() + reverted_swaps.len()`, some swap-side LOGs were
     /// dropped from BOTH buffers (the outermost-committed-swap capture gap).
-    pub log_full_count: usize,
+    pub log_hook_firings: Option<usize>,
     /// Swaps emitted inside REVERTED frames — preserved for the divergence
     /// diagnostic (the EVM pops reverted-fame logs, so they don't reach
     /// [`captured_swaps`](Self::captured_swaps)). For a `no-profit`, if the
     /// outermost V3 hop's Swap appears here and not in `captured_swaps`, the
     /// frame was misclassified as reverted (a frame-stack pairing bug) despite
     /// the executor's WETH balance showing it committed.
-    pub reverted_swaps: Vec<CapturedSwap>,
+    ///
+    /// `None` when the capture collected no reverted-frame swaps at all (the
+    /// seam mechanism, which has no frame classification to report), `Some` with
+    /// no entries when an inspector classified frames and none reverted.
+    pub reverted_swaps: Option<Vec<CapturedSwap>>,
     /// The solver's optimal input for this path (`path.optimal_input`). Carried
     /// so the `[sim-diag]` classifier can emit
     /// the expected-vs-actual comparison without re-deriving it — the
@@ -340,8 +346,10 @@ pub struct SimFailure {
     /// `execute()` (`depth,target,selector,outcome_kind,gas_used`). Populated
     /// for inspectable calls ([3]) to show hop-entry/completion — e.g. a
     /// `no-profit` where hop0 + mid hops emit but the outermost V3 swap does
-    /// not. Empty when no trace was captured.
-    pub call_trace: Vec<String>,
+    /// not. `None` when the capture collected no trace at all (the seam
+    /// mechanism), `Some` with no lines when an inspector traced a run whose
+    /// frames were all still open when it ended.
+    pub call_trace: Option<Vec<String>>,
     /// The **typed capital-policy deficit** when this record is a zero-capital
     /// refusal ([`INSOLVENT_ZERO_CAPITAL_BUCKET`]) rather than a simulation
     /// verdict.
@@ -429,11 +437,15 @@ pub enum NoProfitShape {
 
 impl NoProfitShape {
     /// Classify a zero-gross outcome from its two captured swap sets.
+    ///
+    /// `reverted_swaps` is `None` when the capture collected no reverted-frame
+    /// swaps at all; a source that could not report is not evidence that nothing
+    /// reverted, so it classifies exactly as an empty set does.
     #[must_use]
-    pub fn of(captured_swaps: &[CapturedSwap], reverted_swaps: &[CapturedSwap]) -> Self {
+    pub fn of(captured_swaps: &[CapturedSwap], reverted_swaps: Option<&[CapturedSwap]>) -> Self {
         if !captured_swaps.is_empty() {
             Self::SwapsEmitted
-        } else if !reverted_swaps.is_empty() {
+        } else if reverted_swaps.is_some_and(|swaps| !swaps.is_empty()) {
             Self::SwapsReverted
         } else {
             Self::ExecuteDidNothing
@@ -539,11 +551,11 @@ impl FailBuckets {
             revert_data,
             reverting_frame: None,
             captured_swaps: Vec::new(),
-            log_full_count: 0,
-            reverted_swaps: Vec::new(),
+            log_hook_firings: None,
+            reverted_swaps: None,
             optimal_input,
             hop_outputs,
-            call_trace: Vec::new(),
+            call_trace: None,
             zero_capital: None,
         });
     }
@@ -565,13 +577,13 @@ impl FailBuckets {
         &mut self,
         candidate_id: CandidateId,
         captured_swaps: Vec<CapturedSwap>,
-        reverted_swaps: Vec<CapturedSwap>,
-        log_full_count: usize,
+        reverted_swaps: Option<Vec<CapturedSwap>>,
+        log_hook_firings: Option<usize>,
         optimal_input: u128,
         hop_outputs: Vec<u128>,
-        call_trace: Vec<String>,
+        call_trace: Option<Vec<String>>,
     ) {
-        let bucket = NoProfitShape::of(&captured_swaps, &reverted_swaps).bucket();
+        let bucket = NoProfitShape::of(&captured_swaps, reverted_swaps.as_deref()).bucket();
         self.tally(bucket);
         self.failures.push(SimFailure {
             candidate_id,
@@ -580,7 +592,7 @@ impl FailBuckets {
             revert_data: alloy::primitives::Bytes::new(),
             reverting_frame: None,
             captured_swaps,
-            log_full_count,
+            log_hook_firings,
             reverted_swaps,
             optimal_input,
             hop_outputs,
@@ -601,6 +613,7 @@ impl FailBuckets {
         fail_index: Option<usize>,
         reverting_frame: RevertingFrame,
         captured_swaps: Vec<CapturedSwap>,
+        log_hook_firings: Option<usize>,
         optimal_input: u128,
         hop_outputs: Vec<u128>,
     ) {
@@ -612,11 +625,11 @@ impl FailBuckets {
             revert_data: reverting_frame.revert_data.clone(),
             reverting_frame: Some(reverting_frame),
             captured_swaps,
-            log_full_count: 0,
-            reverted_swaps: Vec::new(),
+            log_hook_firings,
+            reverted_swaps: None,
             optimal_input,
             hop_outputs,
-            call_trace: Vec::new(),
+            call_trace: None,
             zero_capital: None,
         });
     }
@@ -651,11 +664,11 @@ impl FailBuckets {
             revert_data: alloy::primitives::Bytes::new(),
             reverting_frame: None,
             captured_swaps: Vec::new(),
-            log_full_count: 0,
-            reverted_swaps: Vec::new(),
+            log_hook_firings: None,
+            reverted_swaps: None,
             optimal_input,
             hop_outputs,
-            call_trace: Vec::new(),
+            call_trace: None,
             zero_capital: Some(deficit),
         });
     }
@@ -1497,7 +1510,7 @@ fn price_gross(
         ctx.block.block_priority_fees.as_ref(),
     );
     let fee_policy = FeePolicy {
-        market_percentile: false,
+        builtin_floor: false,
         override_priority_fee: priority_fee,
     };
     ExecutionResult::price(
@@ -1650,14 +1663,19 @@ fn record_failed_step(
 
     log_reverted_swaps_vs_hop_outputs(
         path.candidate_id.path_id(),
-        &capture.reverted_swaps,
+        capture.reverted_swaps.as_deref().unwrap_or_default(),
         &path.path_info.hops,
         path.expected_outputs_vec().as_slice(),
     );
 
-    if let Some(frame) = capture.trace.failing_frame() {
+    let traced = capture
+        .trace
+        .as_ref()
+        .and_then(|trace| trace.failing_frame().map(|frame| (trace, frame)));
+
+    if let Some((trace, frame)) = traced {
         diag_trace!(domain = sim, path_id = path.candidate_id.path_id(), first_fail_call = fail_idx,
-            full_call_trace = %capture.trace.render_debug(),
+            full_call_trace = %trace.render_debug(),
             "[sim-trace]"
         );
         let attributed = traced_revert_frame(frame);
@@ -1668,6 +1686,7 @@ fn record_failed_step(
             Some(fail_idx),
             attributed,
             capture.swaps.clone(),
+            capture.log_hook_firings,
             path.optimal_input,
             path.expected_outputs_vec(),
         );
@@ -1691,6 +1710,7 @@ fn record_failed_step(
         Some(fail_idx),
         frame,
         capture.swaps.clone(),
+        capture.log_hook_firings,
         path.optimal_input,
         path.expected_outputs_vec(),
     );
@@ -1705,37 +1725,38 @@ fn record_no_profit(
 ) {
     use degenbot_simulation::FrameOutcome as FO;
 
-    let call_trace: Vec<String> = capture
-        .trace
-        .frames
-        .iter()
-        .map(|frame| {
-            let kind = match &frame.outcome {
-                FO::Revert { .. } => "revert",
-                FO::Success { .. } => "ok",
-                FO::Halt { .. } => "halt",
-            };
-            let gas = match &frame.outcome {
-                FO::Revert { gas_used, .. }
-                | FO::Halt { gas_used, .. }
-                | FO::Success { gas_used, .. } => *gas_used,
-            };
-            format!(
-                "d{}:{:#x}:0x{}:{}=g{}",
-                frame.depth,
-                frame.target,
-                alloy::primitives::hex::encode(frame.selector),
-                kind,
-                gas
-            )
-        })
-        .collect();
+    let call_trace: Option<Vec<String>> = capture.trace.as_ref().map(|trace| {
+        trace
+            .frames
+            .iter()
+            .map(|frame| {
+                let kind = match &frame.outcome {
+                    FO::Revert { .. } => "revert",
+                    FO::Success { .. } => "ok",
+                    FO::Halt { .. } => "halt",
+                };
+                let gas = match &frame.outcome {
+                    FO::Revert { gas_used, .. }
+                    | FO::Halt { gas_used, .. }
+                    | FO::Success { gas_used, .. } => *gas_used,
+                };
+                format!(
+                    "d{}:{:#x}:0x{}:{}=g{}",
+                    frame.depth,
+                    frame.target,
+                    alloy::primitives::hex::encode(frame.selector),
+                    kind,
+                    gas
+                )
+            })
+            .collect()
+    });
 
     fail_buckets.record_no_profit(
         path.candidate_id,
         capture.swaps.clone(),
         capture.reverted_swaps.clone(),
-        capture.log_count,
+        capture.log_hook_firings,
         path.optimal_input,
         path.expected_outputs_vec(),
         call_trace,
@@ -2448,6 +2469,10 @@ mod tests {
                 Some(0),
                 "the execute() call is the sequence's only step"
             );
+            assert_eq!(
+                failure.log_hook_firings, None,
+                "the seam capture runs no inspector, so the revert reports no hook-firing count rather than a fabricated zero"
+            );
             let frame = failure.reverting_frame.as_ref().expect("deep attribution");
             assert_eq!(frame.depth, 1, "the top-level execute() frame");
             assert_eq!(frame.target, SMOKE_EXECUTOR, "the executor reverted");
@@ -2647,6 +2672,58 @@ mod tests {
         assert!(failures[0].fail_index.is_none(), "no read or call to name");
     }
 
+    /// A revert record carries the hook-firing count its capture saw, and
+    /// `None` when no inspector ran — the record never manufactures a figure
+    /// the capture could not supply.
+    #[test]
+    fn a_revert_record_carries_the_capture_hook_firings_or_their_absence() {
+        fn frame() -> RevertingFrame {
+            RevertingFrame {
+                depth: 1,
+                target: SMOKE_EXECUTOR,
+                selector: [0xca, 0xfe, 0xba, 0xbe],
+                pool_id: None,
+                revert_data: Bytes::from_static(&[0xca, 0xfe, 0xba, 0xbe]),
+                label: "unknown:0xcafebabe".to_string(),
+                outcome_kind: "revert",
+                gas_used: 42,
+            }
+        }
+
+        let mut buckets = FailBuckets::new();
+        buckets.record_revert(
+            CandidateId::new(1, smoke_deployment_id()),
+            "unknown:0xcafebabe",
+            Some(0),
+            frame(),
+            Vec::new(),
+            Some(3),
+            1_000,
+            vec![990],
+        );
+        buckets.record_revert(
+            CandidateId::new(2, smoke_deployment_id()),
+            "unknown:0xcafebabe",
+            Some(0),
+            frame(),
+            Vec::new(),
+            None,
+            1_000,
+            vec![990],
+        );
+
+        let failures = buckets.failures();
+        assert_eq!(
+            failures[0].log_hook_firings,
+            Some(3),
+            "the inspector's firing count rides the revert record"
+        );
+        assert_eq!(
+            failures[1].log_hook_firings, None,
+            "no inspector ran, so the count is absent rather than zero"
+        );
+    }
+
     /// The shape discriminator: a zero-gross outcome is named by what the
     /// capture saw, so a no-profit that really swapped never reads as
     /// "execute() did nothing" and a no-op never poses as an economic verdict.
@@ -2691,11 +2768,16 @@ mod tests {
             buckets.record_no_profit(
                 CandidateId::new(3, smoke_deployment_id()),
                 captured,
-                reverted,
-                0,
+                Some(reverted),
+                Some(2),
                 1_000,
                 vec![990],
-                Vec::new(),
+                Some(Vec::new()),
+            );
+            assert_eq!(
+                buckets.failures()[0].log_hook_firings,
+                Some(2),
+                "the capture's hook-firing count rides the record; it is not re-derived"
             );
             assert_eq!(buckets.get(bucket), 1, "tallied under its own shape");
             let failures = buckets.failures();
@@ -2725,8 +2807,24 @@ mod tests {
             tick: 0,
         };
         assert_eq!(
-            super::NoProfitShape::of(std::slice::from_ref(&one), std::slice::from_ref(&one)),
+            super::NoProfitShape::of(std::slice::from_ref(&one), Some(std::slice::from_ref(&one))),
             super::NoProfitShape::SwapsEmitted
+        );
+    }
+
+    /// A capture with no reverted-frame source at all is not evidence that
+    /// nothing reverted, and it is not evidence that the executor did nothing
+    /// either — the committed set is what answers that.
+    #[test]
+    fn no_profit_shape_reads_an_absent_reverted_source_as_no_reverted_swaps() {
+        assert_eq!(
+            super::NoProfitShape::of(&[], None),
+            super::NoProfitShape::ExecuteDidNothing
+        );
+        assert_eq!(
+            super::NoProfitShape::of(&[], Some(&[])),
+            super::NoProfitShape::ExecuteDidNothing,
+            "an empty set from a source that could report reads the same way"
         );
     }
 

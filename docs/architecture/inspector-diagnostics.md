@@ -18,7 +18,7 @@ of the inspector hooks (evm2's frame dispatch is inspector XOR JIT runner) — s
 | Capture vocabulary | `.../src/sim/capture/` | `FrameCall`/`CallFrame`/`CallTrace`/`FrameOutcome`, `FrameStack`, `CaptureDrain`, `CapturedSwap`/`SwapFamily`, `CollectedSlots` |
 | Per-block handle | `.../src/sim/evm2/handle.rs` | `Evm2BlockSimHandle` bakes the inspector into the shared EVM at build |
 | Sequence capture | `.../src/sim/evm2/session.rs` | `Evm2SequenceCapture` (trace, swaps, reverted swaps, log count, access list) |
-| Strategy record | `rust/crates/engine/degenbot-arbitrage/src/simulator.rs` | `SimResult.captured_swaps`; `SimFailure.{reverting_frame, captured_swaps, reverted_swaps, log_full_count, call_trace}`; `RevertingFrame` |
+| Strategy record | `rust/crates/engine/degenbot-arbitrage/src/simulator.rs` | `SimResult.captured_swaps`; `SimFailure.{reverting_frame, captured_swaps, reverted_swaps, log_hook_firings, call_trace}` (the last three absent when no inspector ran); `RevertingFrame` |
 | Retained state read | `rust/crates/engine/degenbot-bot/src/arb_engine/diagnostic.rs` | `DiagnosticPoolState`, `DiagnosticHop`, `DiagnosticPathState`, `FieldDiff`, `compute_field_diffs`, `diagnostic_path_state` |
 | Classifier | `rust/crates/engine/degenbot-arbitrage/src/pool_divergence.rs` | `is_solver_calc_failure`, `diverging_pool_keys` |
 | FFI records | `rust/crates/shells/degenbot-python/src/simulation/render.rs` | plain `dict` records (no pyclass, no dataclass) |
@@ -219,7 +219,7 @@ gate the same claim against the reference pool bytecode without needing RPC.
 - **`SimResult.captured_swaps`** — the success path's per-hop actual amounts.
 - **`SimFailure`** — `reverting_frame`, `captured_swaps` (the swaps seen before
   the failure, which is *why* a partial fill blew a price limit),
-  `reverted_swaps`, `log_full_count`, and `call_trace` (a compact per-frame
+  `reverted_swaps`, `log_hook_firings`, and `call_trace` (a compact per-frame
   `depth,target,selector,outcome_kind,gas_used` summary for the no-profit
   case).
 - **The classifier** — `is_solver_calc_failure` answers the dispatch question:

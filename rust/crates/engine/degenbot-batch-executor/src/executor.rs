@@ -973,11 +973,11 @@ mod tests {
                         revert_data: alloy::primitives::Bytes::new(),
                         reverting_frame: None,
                         captured_swaps: Vec::new(),
-                        log_full_count: 0,
-                        reverted_swaps: Vec::new(),
+                        log_hook_firings: None,
+                        reverted_swaps: None,
                         optimal_input: 0,
                         hop_outputs: Vec::new(),
-                        call_trace: Vec::new(),
+                        call_trace: None,
                         zero_capital: None,
                     };
                     let outcomes = vec![

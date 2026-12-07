@@ -50,6 +50,7 @@ use degenbot_uniswap::dex_identity::{self, DexIdentity, DexVariant};
 
 use super::curve_choreography;
 use super::parity;
+use super::parity::IdentityStanding;
 use crate::bot_core::construction_io::{ConstructionIo, PacedRead};
 use crate::bot_core::curve_data_provider_impl::RpcCurveDataProvider;
 use degenbot_pools::PoolTickCoverage;
@@ -58,6 +59,20 @@ use degenbot_substrate::planning::{TickMapPoolIdentity, TickMapSeed};
 use degenbot_substrate::tick_assembly::{
     chain_arm, reconcile_tracked_rows, resolve_tick_map_arm, seed_row_words, TickMapAssemblyError,
 };
+
+/// One family build's answer: the registration params it assembled plus the
+/// standing its identity guard minted.
+///
+/// The guard runs inside the build, so this is where its verdict can be kept;
+/// the construction route carries it onto the construction answer instead of
+/// dropping it at the builder boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Built<P> {
+    /// The registration params the family's build assembled.
+    pub params: P,
+    /// The standing the build's address guard minted.
+    pub standing: IdentityStanding,
+}
 
 /// Typed builder failure.
 #[derive(Debug, thiserror::Error)]
@@ -785,7 +800,9 @@ pub async fn build_v2(
     io: &ConstructionIo,
     block: Option<u64>,
 ) -> Result<RegisterV2PoolParams, PoolBuilderError> {
-    build_v2_with_factory(chain_id, address, None, io, block).await
+    build_v2_with_factory(chain_id, address, None, io, block)
+        .await
+        .map(|built| built.params)
 }
 
 /// [`build_v2`] over a RESOLVED factory — the construction route's arm: the
@@ -797,7 +814,7 @@ pub(crate) async fn build_v2_with_factory(
     resolved_factory: Option<Address>,
     io: &ConstructionIo,
     block: Option<u64>,
-) -> Result<RegisterV2PoolParams, PoolBuilderError> {
+) -> Result<Built<RegisterV2PoolParams>, PoolBuilderError> {
     let imm = fetch_v2_immutable_data(io, &address, resolved_factory, block).await?;
     let v2 = V2Reserves::read(io, address, block).await?;
     let (r0, r1) = (v2.reserve0, v2.reserve1);
@@ -812,15 +829,17 @@ pub(crate) async fn build_v2_with_factory(
     let reserve1 = spec_bounds::narrow_v2_reserve(r1, "reserve1")
         .map_err(|_| PoolBuilderError::Spec(SpecRefusal::V2Reserve))?;
 
-    parity::verify_v2_create2(chain_id, imm.factory, address, imm.token0, imm.token1)
-        .map_err(|divergence| PoolBuilderError::Identity(Box::new(divergence)))?;
+    let standing =
+        parity::verify_v2_create2(chain_id, imm.factory, address, imm.token0, imm.token1)
+            .map_err(|divergence| PoolBuilderError::Identity(Box::new(divergence)))?;
 
     let deployer = deployments::resolve_deployer(chain_id, imm.factory);
     let init_hash: B256 = deployments::admit_init_hash(
         chain_id,
         imm.factory,
         deployments::resolve_v2_init_hash(chain_id, imm.factory),
-    )?;
+    )?
+    .hash();
 
     let stable_swap = matches!(id.variant, DexVariant::CamelotV2Stable);
     // `stableSwap()` rides the fee read: the species and the fee configuration
@@ -842,20 +861,23 @@ pub(crate) async fn build_v2_with_factory(
         (declared(id.fee_token0)?, declared(id.fee_token1)?)
     };
 
-    Ok(RegisterV2PoolParams {
-        address,
-        token0: imm.token0,
-        token1: imm.token1,
-        reserve0,
-        reserve1,
-        fee_token0,
-        fee_token1,
-        factory: imm.factory,
-        deployer,
-        init_hash,
-        update_block: block.unwrap_or(0),
-        variant: id.variant,
-        stable_swap,
+    Ok(Built {
+        params: RegisterV2PoolParams {
+            address,
+            token0: imm.token0,
+            token1: imm.token1,
+            reserve0,
+            reserve1,
+            fee_token0,
+            fee_token1,
+            factory: imm.factory,
+            deployer,
+            init_hash,
+            update_block: block.unwrap_or(0),
+            variant: id.variant,
+            stable_swap,
+        },
+        standing,
     })
 }
 
@@ -882,7 +904,9 @@ pub async fn build_aerodrome_v2(
     io: &ConstructionIo,
     block: Option<u64>,
 ) -> Result<RegisterAerodromeV2PoolParams, PoolBuilderError> {
-    build_aerodrome_v2_with_factory(chain_id, address, None, io, block).await
+    build_aerodrome_v2_with_factory(chain_id, address, None, io, block)
+        .await
+        .map(|built| built.params)
 }
 
 /// [`build_aerodrome_v2`] over a RESOLVED factory — the construction route's
@@ -894,7 +918,7 @@ pub(crate) async fn build_aerodrome_v2_with_factory(
     resolved_factory: Option<Address>,
     io: &ConstructionIo,
     block: Option<u64>,
-) -> Result<RegisterAerodromeV2PoolParams, PoolBuilderError> {
+) -> Result<Built<RegisterAerodromeV2PoolParams>, PoolBuilderError> {
     let imm = fetch_v2_immutable_data(io, &address, resolved_factory, block).await?;
     let v2 = V2Reserves::read(io, address, block).await?;
     let (r0, r1) = (v2.reserve0, v2.reserve1);
@@ -906,7 +930,7 @@ pub(crate) async fn build_aerodrome_v2_with_factory(
         dex_identity::AERODROME_V2_VOLATILE
     };
 
-    parity::verify_aerodrome_v2_create2(
+    let standing = parity::verify_aerodrome_v2_create2(
         chain_id,
         imm.factory,
         address,
@@ -942,19 +966,22 @@ pub(crate) async fn build_aerodrome_v2_with_factory(
     let fee = V2Fee::new(common.fee_bps, 10_000)
         .map_err(|refusal| PoolBuilderError::AerodromeFee { address, refusal })?;
 
-    Ok(RegisterAerodromeV2PoolParams {
-        address,
-        token0: imm.token0,
-        token1: imm.token1,
-        factory: imm.factory,
-        variant: id.variant,
-        stable: common.stable,
-        fee,
-        token0_decimals: decimals0,
-        token1_decimals: decimals1,
-        reserve0,
-        reserve1,
-        update_block: block.unwrap_or(0),
+    Ok(Built {
+        params: RegisterAerodromeV2PoolParams {
+            address,
+            token0: imm.token0,
+            token1: imm.token1,
+            factory: imm.factory,
+            variant: id.variant,
+            stable: common.stable,
+            fee,
+            token0_decimals: decimals0,
+            token1_decimals: decimals1,
+            reserve0,
+            reserve1,
+            update_block: block.unwrap_or(0),
+        },
+        standing,
     })
 }
 
@@ -1917,7 +1944,9 @@ pub async fn build_v3(
     io: &ConstructionIo,
     block: Option<u64>,
 ) -> Result<RegisterV3PoolParams, PoolBuilderError> {
-    build_v3_with_factory(chain_id, address, None, db, io, block).await
+    build_v3_with_factory(chain_id, address, None, db, io, block)
+        .await
+        .map(|built| built.params)
 }
 
 /// [`build_v3`] over a RESOLVED factory — the construction route's arm: the
@@ -1930,7 +1959,7 @@ pub(crate) async fn build_v3_with_factory(
     db: Option<&dyn TickMapDb>,
     io: &ConstructionIo,
     block: Option<u64>,
-) -> Result<RegisterV3PoolParams, PoolBuilderError> {
+) -> Result<Built<RegisterV3PoolParams>, PoolBuilderError> {
     let imm = fetch_v3_immutable_data(io, &address, resolved_factory, block).await?;
     let slot0 = Slot0Prefix::read(io, address, block).await?;
     let liquidity = io
@@ -1963,7 +1992,7 @@ pub(crate) async fn build_v3_with_factory(
         update_block
     };
 
-    parity::verify_v3_or_clone_create2(
+    let standing = parity::verify_v3_or_clone_create2(
         chain_id,
         imm.factory,
         address,
@@ -1979,7 +2008,8 @@ pub(crate) async fn build_v3_with_factory(
         chain_id,
         imm.factory,
         deployments::resolve_v3_init_hash(chain_id, imm.factory),
-    )?;
+    )?
+    .hash();
     // Family-aware slot layout: the Pancake V3 fork's
     // divergent storage layout (liquidity@5, ticks@6) — resolved from the
     // deployment table; the FFI layer can override for non-JSON pools.
@@ -1989,25 +2019,28 @@ pub(crate) async fn build_v3_with_factory(
         ConcentratedLiquiditySlotLayout::UniswapV3
     };
 
-    Ok(RegisterV3PoolParams {
-        address,
-        token0: imm.token0,
-        token1: imm.token1,
-        fee: imm.fee,
-        tick_spacing: imm.tick_spacing,
-        factory: imm.factory,
-        sqrt_price_x96,
-        liquidity: liquidity.to::<u128>(),
-        tick,
-        tick_data,
-        update_block,
-        tick_data_block: Some(tick_data_block),
-        coverage,
-        fetcher: None,
-        deployer,
-        init_hash,
-        slot_layout,
-        known_bitmap_words: Vec::new(),
+    Ok(Built {
+        params: RegisterV3PoolParams {
+            address,
+            token0: imm.token0,
+            token1: imm.token1,
+            fee: imm.fee,
+            tick_spacing: imm.tick_spacing,
+            factory: imm.factory,
+            sqrt_price_x96,
+            liquidity: liquidity.to::<u128>(),
+            tick,
+            tick_data,
+            update_block,
+            tick_data_block: Some(tick_data_block),
+            coverage,
+            fetcher: None,
+            deployer,
+            init_hash,
+            slot_layout,
+            known_bitmap_words: Vec::new(),
+        },
+        standing,
     })
 }
 

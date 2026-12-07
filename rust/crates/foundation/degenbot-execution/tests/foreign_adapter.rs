@@ -462,7 +462,7 @@ fn reverted_observation_declines_with_a_zero_gross() {
 #[test]
 fn assessment_prices_the_observation_gas_and_fee_policy() {
     let fee = FeePolicy {
-        market_percentile: false,
+        builtin_floor: false,
         override_priority_fee: 2_000_000_000,
     };
     let options = AssessOptions::default();

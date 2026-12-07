@@ -130,7 +130,7 @@ impl ExecutionAdapter for TargetAdapter {
             observation,
             U256::ZERO,
             &FeePolicy {
-                market_percentile: false,
+                builtin_floor: false,
                 override_priority_fee: 0,
             },
         ))

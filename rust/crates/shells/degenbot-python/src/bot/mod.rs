@@ -44,6 +44,7 @@ fn narrow_reserve(
 pub use crate::bot::pool::PyLiquidityPool;
 use crate::bot::pool::TickData;
 use crate::bot::token::{PyErc20Token, PyNativeToken};
+use degenbot_bot::bot_core::registered_standing;
 use degenbot_bot::bot_core::BuiltIdentity;
 use degenbot_bot::bot_core::PoolConstruction;
 use degenbot_bot::bot_core::RefusalKind;
@@ -63,7 +64,9 @@ use degenbot_pools::{
     DVariant, LendingRateStyle, MetapoolRateStyle, MetapoolUnderlyingStyle, RegisterV4PoolParams,
     SwapStyle, V4PoolKey, YDVariant, YVariant,
 };
+use degenbot_substrate::state_lock::LockSite;
 use degenbot_substrate::{PoolLookup, PoolRegistration};
+use degenbot_uniswap::deployments::IdentityStanding;
 use degenbot_uniswap::dex_identity::DexVariant;
 use pyo3::types::{PyDict, PyList};
 use pyo3::Bound;
@@ -349,6 +352,7 @@ impl PyBot {
         py: Python<'_>,
         pool_id: u64,
         built: Option<&BuiltIdentity>,
+        standing: Option<IdentityStanding>,
         pair_echo: bool,
         family: RequestFamily,
         variant: Option<&str>,
@@ -368,10 +372,11 @@ impl PyBot {
                     token1,
                     tokens: built.tokens.iter().map(|t| t.to_checksum(None)).collect(),
                     variant: built.variant.clone(),
+                    standing,
                 })
             }
             None => self
-                .registered_echo(py, family, variant, addr)
+                .registered_echo(py, family, variant, addr)?
                 .ok_or_else(|| {
                     pyo3::exceptions::PyRuntimeError::new_err(format!(
                         "construct_pool: registration answered pool id {pool_id} with no identity"
@@ -514,6 +519,51 @@ impl PyBot {
         family: RequestFamily,
         variant: Option<&str>,
         addr: &Address,
+    ) -> PyResult<Option<ConstructionEcho>> {
+        let Some(mut echo) = self.registered_echo_identity(py, family, variant, addr) else {
+            return Ok(None);
+        };
+        // The registered declaration answers the standing its own guard
+        // recomputes, through the same core read the construction door's
+        // registry-GET half uses.
+        echo.standing = self.registered_standing_of(py, echo.pool_id)?;
+        Ok(Some(echo))
+    }
+
+    /// The standing the registry of record holds for `pool_id`, or `None` for a
+    /// family whose identity is not address-derived. A registered declaration
+    /// that no longer reproduces its own address raises the identity-mismatch
+    /// refusal the construction door raises for the same fact.
+    fn registered_standing_of(
+        &self,
+        py: Python<'_>,
+        pool_id: u64,
+    ) -> PyResult<Option<IdentityStanding>> {
+        let bot = Arc::clone(&self.bot);
+        py.detach(move || {
+            registered_standing(
+                bot.state_arc().as_ref(),
+                bot.chain_id(),
+                pool_id,
+                LockSite::Python,
+            )
+        })
+        .map_err(|divergence| {
+            map_build_refusal(
+                "construct_pool",
+                RefusalKind::from_identity_divergence(None, &divergence),
+            )
+        })
+    }
+
+    /// The registry-of-record identity echo MINUS the standing, for a pool that
+    /// is already registered.
+    fn registered_echo_identity(
+        &self,
+        py: Python<'_>,
+        family: RequestFamily,
+        variant: Option<&str>,
+        addr: &Address,
     ) -> Option<ConstructionEcho> {
         let keyed =
             |pool_id: u64, token0: String, token1: String, tokens: Vec<String>, variant: &str| {
@@ -523,6 +573,7 @@ impl PyBot {
                     token1,
                     tokens,
                     variant: variant.to_string(),
+                    standing: None,
                 }
             };
         match family {
@@ -1167,6 +1218,9 @@ struct ConstructionEcho {
     token1: String,
     tokens: Vec<String>,
     variant: String,
+    /// The standing the family's address guard established, or `None` for a
+    /// family whose identity is not address-derived.
+    standing: Option<IdentityStanding>,
 }
 
 /// The one construction answer (ADR-085 D3).
@@ -1191,6 +1245,10 @@ pub struct PyConstructionOutcome {
     /// The FULL registered token set, canonical order — the companion
     /// loop's iteration source (ADR-085 D5).
     tokens: Vec<String>,
+    /// The identity standing the construction established ("verified" /
+    /// "assumed"), or `None` for a family whose identity is not
+    /// address-derived.
+    standing: Option<&'static str>,
 }
 
 #[pymethods]
@@ -1235,6 +1293,19 @@ impl PyConstructionOutcome {
     #[getter]
     fn tokens(&self) -> Vec<String> {
         self.tokens.clone()
+    }
+
+    /// The identity standing this construction established.
+    ///
+    /// "verified" when a shipped deployment row's measured derivation
+    /// reproduced the registration, "assumed" when the documented mainnet
+    /// default was admitted in its place, and `None` only for a family whose
+    /// identity is not address-derived (V4's pool key, Curve's coin set,
+    /// Balancer's Vault pool) — no guard ran there, so there is no standing to
+    /// report.
+    #[getter]
+    fn standing(&self) -> Option<&'static str> {
+        self.standing
     }
 }
 
@@ -1663,6 +1734,7 @@ impl PyBot {
             token0: echo.token0,
             token1: echo.token1,
             tokens: echo.tokens,
+            standing: echo.standing.map(IdentityStanding::as_str),
         })
     }
 }
@@ -1795,7 +1867,7 @@ impl PyBot {
             // get half (the same typed result as the fresh build, and its
             // admission-gate consult), so the pre-check answers nothing
             // for that family.
-            || Ok(self.registered_echo(py, family, variant, &addr)),
+            || self.registered_echo(py, family, variant, &addr),
             || {
                 // The io fetch is core-owned; the failure maps to the
                 // method-prefixed `RuntimeError`.
@@ -1838,6 +1910,7 @@ impl PyBot {
                     py,
                     pool_id,
                     constructed.built.as_ref(),
+                    constructed.standing,
                     pair_echo,
                     family,
                     variant,
@@ -3608,6 +3681,11 @@ mod tests {
             assert_eq!(outcome.token0.to_lowercase(), t0);
             assert_eq!(outcome.token1.to_lowercase(), t1);
             assert_eq!(outcome.variant, "uniswap-v2");
+            assert_eq!(
+                outcome.standing,
+                Some("assumed"),
+                "the registry-GET half answers the standing the registration established"
+            );
 
             // And the single-flight twin: the peer path (claim window
             // closed) re-answers through the same pre-check.
@@ -3692,6 +3770,89 @@ mod tests {
     const V2_TOKEN0: &str = "0x1111111111111111111111111111111111111111";
     const V2_TOKEN1: &str = "0x2222222222222222222222222222222222222222";
 
+    /// A minimal in-spec Curve registration: a family whose identity is NOT an
+    /// address derivation, so no guard runs and the core answers no standing.
+    fn curve_registration(address: Address) -> PoolRegistration {
+        PoolRegistration::Curve(Box::new(RegisterCurvePoolParams {
+            address,
+            tokens: vec![Address::from([0x01u8; 20]), Address::from([0x02u8; 20])],
+            a_coefficient: 200,
+            a_precision: 100,
+            fee: 4_000_000,
+            admin_fee: 0,
+            rate_multipliers: vec![alloy::primitives::U256::from(1u8); 2],
+            balances: vec![alloy::primitives::U256::from(1_000u64); 2],
+            update_block: 5,
+            swap_style: SwapStyle::Standard,
+            lending_rate_style: LendingRateStyle::None,
+            d_variant: DVariant::Standard,
+            y_variant: YVariant::Standard,
+            yd_variant: YDVariant::Standard,
+            base_pool: None,
+            initial_a_coefficient: None,
+            future_a_coefficient: None,
+            initial_a_coefficient_time: None,
+            future_a_coefficient_time: None,
+            create_timestamp: None,
+            fee_gamma: None,
+            mid_fee: None,
+            offpeg_fee_multiplier: None,
+            out_fee: None,
+            gamma: None,
+            lp_token: None,
+            use_lending: Vec::new(),
+            precision_multipliers: Vec::new(),
+            tokens_underlying: None,
+            metapool_rate_style: MetapoolRateStyle::Standard,
+            metapool_underlying_style: MetapoolUnderlyingStyle::Standard,
+            data_provider: None,
+        }))
+    }
+
+    /// `guarded_registration` never FABRICATES a standing: a guarded verb is
+    /// bound to the three address-derived families, so a core answer carrying
+    /// none is wire drift and raises instead of pairing a pool id with a
+    /// standing nobody established.
+    #[test]
+    fn guarded_registration_raises_when_the_core_answers_no_standing() {
+        let bot = Bot::new(1);
+        let registered = bot
+            .register(curve_registration(Address::from([0x71u8; 20])))
+            .expect("a Curve registration runs no address guard, so nothing refuses it");
+        assert_eq!(
+            registered.standing(),
+            None,
+            "a family whose identity is not address-derived answers no standing"
+        );
+        let pool_id = registered.pool_id();
+        let err = guarded_registration(registered)
+            .expect_err("a guarded verb cannot name a standing the core did not mint");
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains(&pool_id.to_string()),
+            "the refusal names the pool: {rendered}"
+        );
+        assert!(
+            rendered.contains("no address identity standing"),
+            "the refusal names what is missing: {rendered}"
+        );
+    }
+
+    /// The pool handle answers the standing its registration established - the
+    /// operator-facing read for a pool that was BUILT, not registered by hand.
+    #[test]
+    fn the_pool_handle_answers_the_standing_its_registration_established() {
+        pyo3::Python::attach(|py| {
+            let (_bot, pool) = registered_v2_handle(py);
+            assert_eq!(
+                pool.standing(py)
+                    .expect("a registered pool answers its standing"),
+                Some("verified"),
+                "the shipped mainnet row reproduced the registered declaration"
+            );
+        });
+    }
+
     /// The stableswap family's default arm is ONE protocol's math, so a variant
     /// spelling this seam cannot classify refuses at the boundary instead of
     /// silently building the Curve request — the same rule the driver's
@@ -3733,6 +3894,7 @@ mod tests {
             token1: String::from(token1),
             tokens: Vec::new(),
             variant: String::from(variant),
+            standing: None,
         }
     }
 

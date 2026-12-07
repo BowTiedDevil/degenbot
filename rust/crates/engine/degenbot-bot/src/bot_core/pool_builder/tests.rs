@@ -3836,6 +3836,97 @@ async fn construction_door_v3_unserved_factory_refuses_loud() {
     );
 }
 
+/// A V2 construction fixture: the shipped mainnet row's own pair, so the
+/// builder's identity guard MEASURES the declaration instead of refusing it.
+fn v2_route_fake(factory: Address, token0: Address, token1: Address) -> FakeRpc {
+    let mut f = FakeRpc::new();
+    f.set(abi::selector(b"factory()"), addr_word(factory));
+    f.set(abi::selector(b"token0()"), addr_word(token0));
+    f.set(abi::selector(b"token1()"), addr_word(token1));
+    f.set(
+        abi::selector(b"getReserves()"),
+        enc(DynSolValue::Tuple(vec![
+            DynSolValue::Uint(U256::from(1_000u64), 112),
+            DynSolValue::Uint(U256::from(2_000u64), 112),
+            DynSolValue::Uint(U256::ZERO, 32),
+        ])),
+    );
+    f
+}
+
+/// The standing the build's identity guard minted rides the construction
+/// verdict: the documented mainnet default (an unshipped chain/factory pair)
+/// answers ASSUMED, and a shipped row's measured derivation answers VERIFIED.
+/// Neither collapses into the other, and neither is dropped at the door.
+#[tokio::test]
+async fn construction_door_carries_the_standing_the_build_guard_minted() {
+    use crate::bot_core::pool_builder::parity::IdentityStanding;
+
+    let tok0: Address = alloy::primitives::address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+    let tok1: Address = alloy::primitives::address!("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+    let pool = fixture_identity::v2_pool(tok0, tok1);
+    let io = io_with(v2_route_fake(fixture_identity::V2_FACTORY, tok0, tok1));
+    let request = |address| PoolConstruction::V2 {
+        address,
+        factory: Some(fixture_identity::V2_FACTORY),
+    };
+
+    // Mainnet: the shipped Uniswap V2 row reproduces the pair.
+    let mainnet = Bot::new(1);
+    let built = mainnet
+        .construct_pool(
+            &route::ConstructionRoute::generic_only(),
+            request(pool),
+            &io,
+            Some(18_000_000),
+        )
+        .await
+        .into_result()
+        .expect("a shipped row constructs and registers");
+    assert_eq!(
+        built.standing.map(IdentityStanding::as_str),
+        Some("verified"),
+        "a reproduced measured derivation answers VERIFIED"
+    );
+
+    // Get-or-register: the standing is a pure function of the declaration, so
+    // the registry-GET half answers the SAME standing instead of nothing.
+    let again = mainnet
+        .construct_pool(
+            &route::ConstructionRoute::generic_only(),
+            request(pool),
+            &io_with(FakeRpc::new()),
+            Some(18_000_000),
+        )
+        .await
+        .into_result()
+        .expect("a registered pool answers from the registry");
+    assert!(again.built.is_none(), "the GET half re-derives no identity");
+    assert_eq!(
+        again.standing, built.standing,
+        "the GET half answers the standing the registration established"
+    );
+
+    // The offline placeholder: the same identity is ADMITTED with no
+    // measurement behind it, and the door answers that honestly.
+    let placeholder = Bot::new(0);
+    let assumed = placeholder
+        .construct_pool(
+            &route::ConstructionRoute::generic_only(),
+            request(pool),
+            &io,
+            Some(18_000_000),
+        )
+        .await
+        .into_result()
+        .expect("the placeholder admits the documented mainnet default");
+    assert_eq!(
+        assumed.standing.map(IdentityStanding::as_str),
+        Some("assumed"),
+        "an admitted mainnet default answers ASSUMED, never VERIFIED"
+    );
+}
+
 #[tokio::test]
 async fn construction_door_v3_matched_rung_builds_and_registers() {
     // The route walk answers a served factory with a CONSTRUCTED, REGISTERED
@@ -4714,6 +4805,13 @@ async fn construction_door_aerodrome_v2_constructs_registers_and_reuses() {
     assert_eq!(identity.variant, "aerodrome");
     assert_eq!(identity.factory, Some(factory));
     assert_eq!(
+        built
+            .standing
+            .map(crate::bot_core::pool_builder::parity::IdentityStanding::as_str),
+        Some("verified"),
+        "the shipped Base row MEASURED this clone identity"
+    );
+    assert_eq!(
         bot.state_arc()
             .read_at(LockSite::Core)
             .registered_pool_by_address(&pool),
@@ -4735,9 +4833,16 @@ async fn construction_door_aerodrome_v2_constructs_registers_and_reuses() {
         )
         .await;
     assert_eq!(again.pool_id(), door.pool_id());
+    let reused = again
+        .into_result()
+        .expect("the GET half answers the registered pool");
     assert!(
-        matches!(again, ConstructionVerdict::Constructed { pool, .. } if pool.built.is_none()),
-        "the door's GET half re-derives no identity"
+        reused.built.is_none(),
+        "the GET half re-derives no identity"
+    );
+    assert_eq!(
+        reused.standing, built.standing,
+        "the GET half answers the standing the registration established"
     );
 }
 

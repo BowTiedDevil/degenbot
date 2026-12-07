@@ -292,18 +292,32 @@ pub fn simulate_in_process_revert_probe<'py>(
             swaps_list.append(captured_swap_to_dict(py, s)?)?;
         }
         fdict.set_item("captured_swaps", swaps_list)?;
-        fdict.set_item("log_full_count", f.log_full_count)?;
-        let rsw = PyList::empty(py);
-        for s in &f.reverted_swaps {
-            rsw.append(captured_swap_to_dict(py, s)?)?;
+        match f.log_hook_firings {
+            Some(firings) => fdict.set_item("log_hook_firings", firings)?,
+            None => fdict.set_item("log_hook_firings", py.None())?,
         }
-        fdict.set_item("reverted_swaps", rsw)?;
-        // Compact per-frame EVM call-trace summary (no-profit diagnostic).
-        let ct_list = PyList::empty(py);
-        for s in &f.call_trace {
-            ct_list.append(s)?;
+        match &f.reverted_swaps {
+            Some(swaps) => {
+                let rsw = PyList::empty(py);
+                for s in swaps {
+                    rsw.append(captured_swap_to_dict(py, s)?)?;
+                }
+                fdict.set_item("reverted_swaps", rsw)?;
+            }
+            None => fdict.set_item("reverted_swaps", py.None())?,
         }
-        fdict.set_item("call_trace", ct_list)?;
+        // Compact per-frame EVM call-trace summary (no-profit diagnostic), or
+        // `None` when the capture collected no trace at all.
+        match &f.call_trace {
+            Some(lines) => {
+                let ct_list = PyList::empty(py);
+                for s in lines {
+                    ct_list.append(s)?;
+                }
+                fdict.set_item("call_trace", ct_list)?;
+            }
+            None => fdict.set_item("call_trace", py.None())?,
+        }
         // optimal_input + hop_outputs as Python ints (u128 fits in PyLong).
         fdict.set_item("optimal_input", f.optimal_input)?;
         let hop_outputs_list = PyList::empty(py);

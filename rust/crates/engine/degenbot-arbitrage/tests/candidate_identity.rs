@@ -122,7 +122,7 @@ impl ExecutionAdapter for CountingAdapter {
             observation,
             U256::ZERO,
             &FeePolicy {
-                market_percentile: false,
+                builtin_floor: false,
                 override_priority_fee: 0,
             },
         ))

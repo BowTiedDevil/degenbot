@@ -201,7 +201,7 @@ pub use pool_builder::builder::{
 };
 pub use pool_builder::construction_door::{ConstructionVerdict, PoolConstruction};
 pub use pool_builder::curve_choreography::fetch_curve_balances;
-pub use pool_builder::parity::IdentityDivergence;
+pub use pool_builder::parity::{registered_standing, IdentityDivergence};
 /// Pool identity resolution — the ONE core home both consumers resolve
 /// through (the ladder, the kind grammar, the probes, the Balancer
 /// membership walk, and the structured answer).

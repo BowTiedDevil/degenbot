@@ -143,26 +143,21 @@ fn resolve_v2_init_hash(chain_id: u64, factory: &str) -> PyResult<(String, &'sta
 /// row's measurement is ``"verified"``, the documented mainnet default is
 /// ``"assumed"``.
 ///
-/// A provenance with no standing (a row carrying neither an init hash nor a
-/// clone implementation) never reaches the admission — [`admit_init_hash`]
-/// refuses it first — so the `RuntimeError` is the seam refusing to render a
-/// hash whose provenance it cannot name.
+/// The admission answers both values together, so a caller cannot pair a hash
+/// with a standing the admission did not establish for it; a provenance with no
+/// standing (a row carrying neither an init hash nor a clone implementation)
+/// never reaches this seam because [`admit_init_hash`] refuses it first.
 fn admitted_init_hash(
     chain_id: u64,
     factory: alloy::primitives::Address,
     provenance: core_deployments::InitHashProvenance,
 ) -> PyResult<(String, &'static str)> {
-    let init_hash = core_deployments::admit_init_hash(chain_id, factory, provenance)
+    let admitted = core_deployments::admit_init_hash(chain_id, factory, provenance)
         .map_err(|refusal| pyo3::exceptions::PyValueError::new_err(refusal.to_string()))?;
-    provenance.standing().map_or_else(
-        || {
-            Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                "chain {chain_id} factory {factory}: the admitted init hash carries no \
-                 identity standing"
-            )))
-        },
-        |standing| Ok((format!("{init_hash:#x}"), standing.as_str())),
-    )
+    Ok((
+        format!("{:#x}", admitted.hash()),
+        admitted.standing().as_str(),
+    ))
 }
 
 /// Register the `init_hash_for` / `deployer_for` free functions on the

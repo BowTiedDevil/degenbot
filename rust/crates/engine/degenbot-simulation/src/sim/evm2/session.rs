@@ -170,16 +170,21 @@ pub struct Evm2SimRun {
 /// side's handle-drained trio plus the access list).
 #[derive(Debug, Default)]
 pub struct Evm2SequenceCapture {
-    /// The call trace (revert attribution).
-    pub trace: crate::sim::capture::CallTrace,
+    /// The call trace (revert attribution) — `None` under `Seam`, whose
+    /// state-layer capture collects no frames at all (`Some` holding no frames
+    /// means the inspector traced the run and every frame was still open).
+    pub trace: Option<crate::sim::capture::CallTrace>,
     /// The committed logs the captured steps emitted, in execution order — the
     /// event evidence a production observation reports (a reverted frame's logs
     /// are not committed, matching the swap capture's scope).
     pub logs: Vec<alloy::primitives::Log>,
     /// The committed swap events.
     pub swaps: Vec<crate::sim::CapturedSwap>,
-    /// The reverted-frame swap events (the divergence diagnostic).
-    pub reverted_swaps: Vec<crate::sim::CapturedSwap>,
+    /// The reverted-frame swap events (the divergence diagnostic) — `None`
+    /// under `Seam`, which classifies no frames and so has no reverted-frame
+    /// source to report (`Some` holding no swaps means an inspector classified
+    /// frames and none of them reverted).
+    pub reverted_swaps: Option<Vec<crate::sim::CapturedSwap>>,
     /// The committed-log count — `logs.len()`, the same figure under both
     /// capture mechanisms (a reverted frame's log is not committed, so it is
     /// not counted).
@@ -771,20 +776,20 @@ fn settle_capture(
         Evm2CaptureMode::Inspector => {
             let drained = inspected.drain();
             Evm2SequenceCapture {
-                trace: drained.trace,
+                trace: Some(drained.trace),
                 logs,
                 swaps: drained.committed,
-                reverted_swaps: drained.reverted,
+                reverted_swaps: Some(drained.reverted),
                 log_count,
                 log_hook_firings: Some(drained.log_full_count),
                 access_list: inspected.take_access_list(),
             }
         }
         Evm2CaptureMode::Seam => Evm2SequenceCapture {
-            trace: crate::sim::capture::CallTrace::default(),
+            trace: None,
             logs,
             swaps: seam_swaps,
-            reverted_swaps: Vec::new(),
+            reverted_swaps: None,
             log_count,
             log_hook_firings: None,
             access_list: seam_slots.take_access_list(),
@@ -976,6 +981,54 @@ mod tests {
             .run_sequence(&steps, mode)
             .expect("the capture sequence settles")
             .capture
+    }
+
+    /// The CREATE-deploying fixture: memory[0x10] = the child's one-byte init
+    /// code (`STOP`), then `CREATE(0, 0x10, 1)`, then `STOP`.
+    const DEPLOYER: Address = address!("0x6666666666666666666666666666666666666666");
+
+    fn deployer_code() -> Bytes {
+        Bytes::from_static(&[
+            0x60, 0x00, 0x60, 0x10, 0x53, // MSTORE8(0x10, 0)
+            0x60, 0x01, 0x60, 0x10, 0x60, 0x00, 0xF0, // CREATE(0, 0x10, 1)
+            0x50, 0x00, // POP; STOP
+        ])
+    }
+
+    /// A traced CREATE frame names the account the CREATE derived — the
+    /// address the message itself carries — and never a stand-in for it.
+    #[test]
+    fn a_create_frame_names_the_account_the_create_derived() {
+        let mut db = seeded();
+        db.insert_account_info(
+            &DEPLOYER,
+            AccountInfo::default().with_code(Bytecode::new_raw(deployer_code())),
+        );
+        let steps = [Evm2SimStep::Inspect(call(DEPLOYER))];
+        let mut evm = build_block_evm2(db, BASE_FEE_GWEI, BLOCK, TIMESTAMP);
+        let capture = Evm2SimSession::new(&mut evm)
+            .run_sequence(&steps, Evm2CaptureMode::Inspector)
+            .expect("the deploying sequence settles")
+            .capture;
+
+        let trace = capture
+            .trace
+            .expect("the inspector mode collects a call trace");
+        let create = trace
+            .frames
+            .iter()
+            .find(|frame| frame.depth == 2 && frame.selector == [0u8; 4])
+            .expect("the deployer's CREATE frame is traced");
+        assert_eq!(
+            create.target,
+            DEPLOYER.create(0),
+            "the create frame names the account the CREATE derived, not a stand-in"
+        );
+        assert_ne!(
+            create.target,
+            Address::ZERO,
+            "the zero address is never a frame's target"
+        );
     }
 
     #[test]

@@ -31,8 +31,10 @@
 //! - **Fee** — the **defaulted pricing half of Assess** ([`FeePolicy`]), not a
 //!   fifth seam. `net = gross − gas×(base_fee_next + priority_fee)` is defined
 //!   in terms of the pricing policy, so pricing cannot be independently
-//!   ordered; a built-in market-percentile default (TARGET_PROFIT_RATIO /
-//!   age-decay) is provided, overridable by a foreign searcher.
+//!   ordered; the built-in policy is a FIXED priority-fee floor (its derivation
+//!   recorded beside the constant), overridable by a foreign searcher's
+//!   absolute fee. The TARGET_PROFIT_RATIO / age-decay market computation is
+//!   the strategy-side `compute_priority_fee`, not a default here.
 //!
 //! The engine owns simulation mechanics and the production scope is **one
 //! opportunity → one transaction** (ADR-098 D2): this crate carries no

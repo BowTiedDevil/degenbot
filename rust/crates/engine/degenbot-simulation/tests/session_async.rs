@@ -379,11 +379,11 @@ fn assert_capture_facts(sequence: &Evm2SimSequence) {
         "token1 was paid in (negative delta)"
     );
     assert!(
-        sequence.capture.reverted_swaps.is_empty(),
+        sequence.capture.reverted_swaps.is_none(),
         "the seam capture has no reverted-frame source"
     );
     assert!(
-        sequence.capture.trace.frames.is_empty(),
+        sequence.capture.trace.is_none(),
         "the seam capture has no call-trace source"
     );
     assert!(
