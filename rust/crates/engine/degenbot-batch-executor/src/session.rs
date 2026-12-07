@@ -1489,18 +1489,75 @@ mod tests {
         assert!(row.access_list.is_none());
     }
 
+    /// A revert failure carrying an attributed frame — the attribution half the
+    /// inverse pair must keep across both directions.
+    fn inline_sim_result_with_frame() -> degenbot_bot::arb_engine::SimulatedPathResult {
+        use degenbot_bot::arb_engine::InlineRevertingFrame;
+
+        degenbot_bot::arb_engine::SimulatedPathResult {
+            failure: Some(degenbot_bot::arb_engine::InlineSimFailure {
+                fail_index: Some(0),
+                revert_data: vec![0xca, 0xfe, 0xba, 0xbe],
+                bucket: "unknown:0xcafebabe".to_string(),
+                reverting_frame: Some(InlineRevertingFrame {
+                    depth: 2,
+                    target: alloy::primitives::Address::repeat_byte(0x42),
+                    selector: [0xca, 0xfe, 0xba, 0xbe],
+                    pool_id: Some(alloy::primitives::B256::repeat_byte(0x9d)),
+                    revert_data: vec![0xca, 0xfe, 0xba, 0xbe],
+                    label: "unknown:0xcafebabe".to_string(),
+                    outcome_kind: "revert",
+                    gas_used: 42,
+                }),
+                zero_capital: None,
+            }),
+            ..inline_sim_result()
+        }
+    }
+
+    /// A zero-capital refusal carrying its typed deficit — the refusal half the
+    /// inverse pair must keep (a record with neither field would round-trip
+    /// green while both new fields were dropped).
+    fn inline_sim_result_with_deficit() -> degenbot_bot::arb_engine::SimulatedPathResult {
+        degenbot_bot::arb_engine::SimulatedPathResult {
+            failure: Some(degenbot_bot::arb_engine::InlineSimFailure {
+                fail_index: None,
+                revert_data: Vec::new(),
+                bucket: "insolvent-zero-capital".to_string(),
+                reverting_frame: None,
+                zero_capital: Some(degenbot_execution::ZeroCapitalDeficit {
+                    asset: degenbot_core::address_utils::parse_address(
+                        "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+                    )
+                    .unwrap(),
+                    required: 1_000,
+                    available: 250,
+                }),
+            }),
+            ..inline_sim_result()
+        }
+    }
+
     /// The row and the engine value are ONE field list in two directions: the
     /// scripted session door parses a caller's payload dict into the executor's
     /// row and needs the engine's own payload back to feed the loop, so the
     /// pair is pinned inverse — a field added to either shape fails here rather
     /// than crossing one way only.
+    ///
+    /// Both attributed failure shapes are exercised: a frame-carrying revert and
+    /// a deficit-carrying refusal. A fixture with both fields absent would
+    /// round-trip green with either mapping dropped.
     #[test]
     fn the_payload_row_and_the_simulated_path_are_inverse() {
-        let sim = inline_sim_result();
-        assert_eq!(
-            simulated_path(&payload_row(&sim, deployment_id()), sim.hop_count),
-            sim
-        );
+        for sim in [
+            inline_sim_result_with_frame(),
+            inline_sim_result_with_deficit(),
+        ] {
+            assert_eq!(
+                simulated_path(&payload_row(&sim, deployment_id()), sim.hop_count),
+                sim
+            );
+        }
     }
 
     /// An inline failure carries the two facts its sim DID produce — the frame

@@ -22,8 +22,11 @@
           "depth": 1,
           "target": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "selector": "0xab5898e8",
+          "pool_id": null,
           "revert_data": "0xcafebabe",
-          "label": "unknown:0xcafebabe"
+          "label": "unknown:0xcafebabe",
+          "outcome_kind": "revert",
+          "gas_used": 26310
         },
         "captured_swaps": [],
         "optimal_input": 1000000000000000000,

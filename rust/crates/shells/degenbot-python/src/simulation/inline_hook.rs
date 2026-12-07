@@ -117,9 +117,21 @@ fn should_reverify(task_excepted: bool, revert_data: Option<&[u8]>) -> bool {
 /// sim's capture (the survivor's record) and a FAILED sim's capture (the
 /// failure dump) must arrive in the identical shape, or the classifier reads
 /// two different `captured_swaps` formats.
-/// The failing frame the engine attributed, restated in the payload's primitive
-/// mirror — one field per field, so nothing the engine attributed is dropped at
-/// the payload boundary.
+/// The engine's failure record restated in the payload's primitive mirror — one
+/// field per field, so nothing the engine attributed is dropped at the payload
+/// boundary (the attribution and the typed deficit included).
+fn inline_failure_from_sim(f: &degenbot_arbitrage::SimFailure) -> InlineSimFailure {
+    InlineSimFailure {
+        fail_index: f.fail_index,
+        revert_data: f.revert_data.to_vec(),
+        bucket: f.bucket.clone(),
+        // The attribution and the typed deficit ride the payload: a failure
+        // record downstream reports them instead of their absence.
+        reverting_frame: f.reverting_frame.as_ref().map(inline_reverting_frame),
+        zero_capital: f.zero_capital,
+    }
+}
+
 fn inline_reverting_frame(frame: &degenbot_arbitrage::RevertingFrame) -> InlineRevertingFrame {
     InlineRevertingFrame {
         depth: frame.depth,
@@ -767,16 +779,7 @@ impl InlineSimulator for InlineSimHook {
                     // trap exists to capture.
                     captured_swaps: captured_swap_rows(&f.captured_swaps),
                     hop_count,
-                    failure: Some(InlineSimFailure {
-                        fail_index: f.fail_index,
-                        revert_data: f.revert_data.to_vec(),
-                        bucket: f.bucket,
-                        // The attribution and the typed deficit the sim produced
-                        // ride the payload too: the failure record downstream
-                        // reports them instead of their absence.
-                        reverting_frame: f.reverting_frame.as_ref().map(inline_reverting_frame),
-                        zero_capital: f.zero_capital,
-                    }),
+                    failure: Some(inline_failure_from_sim(&f)),
                 })
             }
         }
@@ -1037,6 +1040,78 @@ mod tests {
         ));
         // an excepting sim task is state-suspect even with no revert data
         assert!(super::should_reverify(true, None));
+    }
+
+    /// The engine → payload failure mapping is field-for-field: a failure the
+    /// engine attributed a frame and a typed deficit to reaches the payload with
+    /// them attached. Dropping either here would leave every downstream record
+    /// reporting the attribution as absent, with no test able to tell the
+    /// difference from a failure that had none.
+    #[test]
+    fn inline_failure_from_sim_copies_every_engine_field() {
+        use alloy::primitives::Bytes;
+        use degenbot_arbitrage::{CapturedSwap, RevertingFrame, SimFailure};
+        use degenbot_execution::{CandidateId, DeploymentId, ZeroCapitalDeficit};
+
+        let frame = RevertingFrame {
+            depth: 2,
+            target: degenbot_core::address_utils::parse_address(
+                "0x2222222222222222222222222222222222222222",
+            )
+            .expect("valid fixture address"),
+            selector: [0xca, 0xfe, 0xba, 0xbe],
+            pool_id: None,
+            revert_data: Bytes::from_static(&[0xca, 0xfe, 0xba, 0xbe]),
+            label: "unknown:0xcafebabe".to_string(),
+            outcome_kind: "revert",
+            gas_used: 42,
+        };
+        let deficit = ZeroCapitalDeficit {
+            asset: degenbot_core::address_utils::parse_address(
+                "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+            )
+            .expect("valid fixture address"),
+            required: 1_000,
+            available: 250,
+        };
+        let failure = SimFailure {
+            candidate_id: CandidateId::new(7, DeploymentId::new(1)),
+            bucket: "insolvent-zero-capital".to_string(),
+            fail_index: Some(1),
+            revert_data: Bytes::from_static(&[0xca, 0xfe, 0xba, 0xbe]),
+            reverting_frame: Some(frame.clone()),
+            captured_swaps: Vec::<CapturedSwap>::new(),
+            log_hook_firings: Some(3),
+            reverted_swaps: None,
+            optimal_input: 1_000,
+            hop_outputs: vec![990],
+            call_trace: None,
+            zero_capital: Some(deficit),
+        };
+
+        let payload = super::inline_failure_from_sim(&failure);
+
+        assert_eq!(payload.fail_index, failure.fail_index);
+        assert_eq!(payload.revert_data, failure.revert_data.to_vec());
+        assert_eq!(payload.bucket, failure.bucket);
+        let mirrored = payload
+            .reverting_frame
+            .expect("the attributed frame rides the payload, never None");
+        assert_eq!(mirrored.depth, frame.depth);
+        assert_eq!(mirrored.target, frame.target);
+        assert_eq!(mirrored.selector, frame.selector);
+        assert_eq!(mirrored.pool_id, frame.pool_id);
+        assert_eq!(mirrored.revert_data, frame.revert_data.to_vec());
+        assert_eq!(mirrored.label, frame.label);
+        assert_eq!(mirrored.outcome_kind, frame.outcome_kind);
+        assert_eq!(mirrored.gas_used, frame.gas_used);
+        let mirrored_deficit = payload
+            .zero_capital
+            .expect("the typed deficit rides the payload, never None");
+        assert_eq!(mirrored_deficit, deficit);
+        // The two fields this mirror does not carry (a capture's figures) are
+        // the ROW's, not the failure's — nothing here fabricates them.
+        assert_eq!(failure.captured_swaps.len(), 0);
     }
 
     /// The failure payload carries the sim's captured swap events through the

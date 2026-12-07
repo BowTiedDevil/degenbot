@@ -421,6 +421,12 @@ pub struct RevertingFrame {
 /// discriminator, so the label
 /// derives from the same record it labels and cannot disagree with the evidence
 /// beside it.
+///
+/// An empty committed set has three readings, and the reverted-frame source is
+/// what separates them: reverted swaps were captured, no reverted source exists
+/// at all, or a source classified frames and found none. The middle reading is
+/// not evidence of a no-op, so it gets its own shape rather than borrowing the
+/// orchestration label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoProfitShape {
     /// Committed swaps were captured: the executor traded and the balance delta
@@ -431,25 +437,33 @@ pub enum NoProfitShape {
     /// frame classification disagrees with the balance delta (the pairing bug
     /// `reverted_swaps` exists to expose).
     SwapsReverted,
-    /// No swap captured anywhere: `execute()` did nothing (an empty encode, a
+    /// No swap captured anywhere, from a source that classified frames and
+    /// found no reverted swap: `execute()` did nothing (an empty encode, a
     /// no-op executor) — the only case where that reading is honest.
     ExecuteDidNothing,
+    /// No committed swap captured, and the capture has no reverted-frame source
+    /// at all: whether swaps ran inside a reverted frame was never observed, so
+    /// the outcome is unmeasured rather than a no-op.
+    CaptureUnobserved,
 }
 
 impl NoProfitShape {
     /// Classify a zero-gross outcome from its two captured swap sets.
     ///
-    /// `reverted_swaps` is `None` when the capture collected no reverted-frame
-    /// swaps at all; a source that could not report is not evidence that nothing
-    /// reverted, so it classifies exactly as an empty set does.
+    /// `None` and `Some(empty)` are different facts: `Some(empty)` is a source
+    /// that classified frames and saw none reverted, while `None` is a source
+    /// with no frame classification at all (production's seam capture). Only the
+    /// first licenses the no-op reading; the second is
+    /// [`Self::CaptureUnobserved`].
     #[must_use]
     pub fn of(captured_swaps: &[CapturedSwap], reverted_swaps: Option<&[CapturedSwap]>) -> Self {
         if !captured_swaps.is_empty() {
-            Self::SwapsEmitted
-        } else if reverted_swaps.is_some_and(|swaps| !swaps.is_empty()) {
-            Self::SwapsReverted
-        } else {
-            Self::ExecuteDidNothing
+            return Self::SwapsEmitted;
+        }
+        match reverted_swaps {
+            Some(reverted) if !reverted.is_empty() => Self::SwapsReverted,
+            Some(_) => Self::ExecuteDidNothing,
+            None => Self::CaptureUnobserved,
         }
     }
 
@@ -460,6 +474,7 @@ impl NoProfitShape {
             Self::SwapsEmitted => "no-profit",
             Self::SwapsReverted => "no-profit-reverted",
             Self::ExecuteDidNothing => "execute-no-op",
+            Self::CaptureUnobserved => "execute-unobserved",
         }
     }
 }
@@ -573,6 +588,10 @@ impl FailBuckets {
     /// record as a plain `no-profit`, which downstream reads as "the path
     /// traded and earned nothing" when it means "`execute()` emitted no swap
     /// at all". Callers cannot mislabel a shape they do not name.
+    ///
+    /// Production's seam capture passes `reverted_swaps: None` (it classifies
+    /// no frames), so a zero-gross production outcome with no committed swap
+    /// records as `execute-unobserved` — never as `execute-no-op`.
     #[expect(clippy::too_many_arguments)] // path attribution + swap/trace detail
     pub fn record_no_profit(
         &mut self,
@@ -1783,6 +1802,18 @@ fn record_failed_step(
 
     // Seam-mode attribution (no call trace): synthesize the frame from the failing
     // STEP's own identity — a declared read or the opportunity's transaction.
+    //
+    // The capture handed to `record_revert` below is honest, and under the
+    // production seam it contributes nothing: only an `Inspect` step's logs reach
+    // the seam capture, the opportunity's transaction is the sole `Inspect` step
+    // in this sequence, and a reverting transaction's logs die with the revert.
+    // A production revert record therefore always carries an empty committed set,
+    // no reverted-frame set, and no hook count — guarding these two arguments
+    // would need a production capture mode that classifies frames. Recorded as
+    // the gap-register entry "seam capture cannot observe reverted frames"
+    // (deferred structural fix; alternative rejected: dropping the capture
+    // argument would strip real Inspector-mode reverted-frame data to make a
+    // production test easier).
     let frame = synthesized_step_frame(
         probes,
         observation,
@@ -2672,10 +2703,12 @@ mod tests {
     }
 
     /// The no-profit smoke: the executor returns a `(0, 0)` receipt → the
-    /// assessment prices zero gross → the `execute-no-op` shape. Proves the
-    /// success-path orchestration (the transaction, the assessment, the profit
-    /// arithmetic, the tally) runs end-to-end, and that the no-op shape is
-    /// named for what it is instead of posing as an economic `no-profit`.
+    /// assessment prices zero gross, and the production seam capture (which
+    /// classifies no frames) reports the outcome as `execute-unobserved`.
+    /// Proves the success-path orchestration (the transaction, the assessment,
+    /// the profit arithmetic, the tally) runs end-to-end, and that production's
+    /// silent reverted-frame source is never rendered as "execute() did
+    /// nothing".
     #[test]
     fn simulate_in_process_with_db_no_profit_path_smoke() {
         let asserter = Asserter::new();
@@ -2689,15 +2722,20 @@ mod tests {
         let result = simulate_in_process_with_db(&ctx, cache_db, &path, &mut buckets).unwrap();
         assert!(result.is_none(), "no-profit returns None");
         assert_eq!(
-            buckets.get("execute-no-op"),
+            buckets.get("execute-unobserved"),
             1,
-            "the empty swap set names the no-op shape"
+            "the production seam cannot report reverted frames, so the zero-gross outcome is unobserved"
+        );
+        assert_eq!(
+            buckets.get("execute-no-op"),
+            0,
+            "no frame-classifying capture ran, so nothing licenses the no-op reading"
         );
         assert_eq!(buckets.get("no-profit"), 0, "not an economic no-profit");
         let failures = buckets.failures();
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].candidate_id.path_id(), 11);
-        assert_eq!(failures[0].bucket, "execute-no-op");
+        assert_eq!(failures[0].bucket, "execute-unobserved");
         assert!(failures[0].fail_index.is_none(), "no call reverted");
         // Empty-bytecode executor emits no Swap events; record_no_profit
         // surfaces the (empty) captured swaps instead of hardcoding Vec::new()
@@ -2705,6 +2743,85 @@ mod tests {
         assert!(
             failures[0].captured_swaps.is_empty(),
             "no swap events from the receipt stub"
+        );
+    }
+
+    /// Runtime code emitting one V4 `Swap` log and then `STOP`: the swap
+    /// COMMITS (the seam decodes it into a captured swap) while `execute`
+    /// returns no receipt — the shape that proves a failure record carries the
+    /// capture in scope instead of hardcoding its absence.
+    fn swap_log_stub() -> Bytes {
+        use alloy::primitives::I256;
+
+        let amount0 = I256::try_from(-1_000_i128).expect("an int128 fits");
+        let amount1 = I256::try_from(500_i128).expect("an int128 fits");
+        let tick = I256::try_from(-60_i128).expect("an int24 fits");
+        let words: [B256; 6] = [
+            B256::from(amount0.to_be_bytes::<32>()),
+            B256::from(amount1.to_be_bytes::<32>()),
+            B256::from(U256::from(79_228_162_514_264_337_593_543_950_336_u128).to_be_bytes::<32>()),
+            B256::from(U256::from(1_000_000_u64).to_be_bytes::<32>()),
+            B256::from(tick.to_be_bytes::<32>()),
+            B256::from(U256::from(500_u32).to_be_bytes::<32>()),
+        ];
+        let mut code = Vec::new();
+        for (index, word) in words.iter().enumerate() {
+            code.push(0x7F); // PUSH32 word
+            code.extend_from_slice(word.as_slice());
+            code.push(0x60); // PUSH1 offset
+            code.push(u8::try_from(index * 32).expect("six words fit a byte"));
+            code.push(0x52); // MSTORE
+        }
+        // LOG3 pops offset, size, then the three topics in order — signature
+        // innermost, so the pushes run in reverse.
+        for topic in [
+            SMOKE_OWNER.into_word(),
+            B256::repeat_byte(0x9D),
+            degenbot_decoders::v4_swap_decoder::V4_SWAP_TOPIC,
+        ] {
+            code.push(0x7F); // PUSH32 topic
+            code.extend_from_slice(topic.as_slice());
+        }
+        code.extend_from_slice(&[0x60, 0xC0, 0x60, 0x00, 0xA3, 0x00]);
+        Bytes::from(code)
+    }
+
+    /// The evidence-refusal record is built from the live capture at the
+    /// production call site: a settled transaction that emitted a swap and
+    /// returned no receipt records that swap. Recording it from the plain
+    /// `record()` (which hardcodes an empty capture) would pass every other
+    /// assertion here and silently drop what the sim saw.
+    #[test]
+    fn an_unmeasured_receipt_records_the_swaps_the_seam_saw() {
+        use degenbot_simulation::SwapFamily;
+
+        let asserter = Asserter::new();
+        let provider = smoke_provider(&asserter);
+        let deployment = smoke_deployment(swap_log_stub());
+        let ctx = smoke_ctx(&provider, &deployment);
+        let cache_db = smoke_cache_db(&ctx);
+        let mut buckets = FailBuckets::new();
+
+        let result =
+            simulate_in_process_with_db(&ctx, cache_db, &smoke_v2_path(13), &mut buckets).unwrap();
+
+        assert!(result.is_none(), "no receipt, no verdict");
+        assert_eq!(buckets.get("balance-decode"), 1, "the refusal is recorded");
+        let failures = buckets.failures();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(
+            failures[0].captured_swaps.len(),
+            1,
+            "the swap the settled transaction emitted rides the refusal record"
+        );
+        assert_eq!(failures[0].captured_swaps[0].family, SwapFamily::V4);
+        assert_eq!(
+            failures[0].captured_swaps[0].emitter, SMOKE_EXECUTOR,
+            "the captured emitter is the log's own address"
+        );
+        assert_eq!(
+            failures[0].reverted_swaps, None,
+            "a seam capture classifies no frames"
         );
     }
 
@@ -2726,6 +2843,11 @@ mod tests {
         assert_eq!(buckets.get("balance-decode"), 1, "the refusal is recorded");
         assert_eq!(buckets.get("no-profit"), 0, "not an economic no-profit");
         assert_eq!(buckets.get("execute-no-op"), 0, "not a measured zero");
+        assert_eq!(
+            buckets.get("execute-unobserved"),
+            0,
+            "an evidence refusal is its own bucket, not an unobserved zero"
+        );
         let failures = buckets.failures();
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].candidate_id.path_id(), 12);
@@ -3006,19 +3128,29 @@ mod tests {
         );
     }
 
-    /// A capture with no reverted-frame source at all is not evidence that
-    /// nothing reverted, and it is not evidence that the executor did nothing
-    /// either — the committed set is what answers that.
+    /// An absent reverted-frame source is not evidence that the executor did
+    /// nothing: it is an unmeasured capture, and it must never share the no-op
+    /// label a frame-classifying source earns by reporting an empty set.
     #[test]
-    fn no_profit_shape_reads_an_absent_reverted_source_as_no_reverted_swaps() {
+    fn no_profit_shape_reads_an_absent_reverted_source_as_unobserved() {
         assert_eq!(
             super::NoProfitShape::of(&[], None),
-            super::NoProfitShape::ExecuteDidNothing
+            super::NoProfitShape::CaptureUnobserved,
+            "production's seam capture cannot report reverted frames, so its silence is not a no-op"
+        );
+        assert_ne!(
+            super::NoProfitShape::of(&[], None).bucket(),
+            super::NoProfitShape::ExecuteDidNothing.bucket(),
+            "the unobserved capture keeps its own bucket, never the no-op label"
         );
         assert_eq!(
             super::NoProfitShape::of(&[], Some(&[])),
             super::NoProfitShape::ExecuteDidNothing,
-            "an empty set from a source that could report reads the same way"
+            "a source that classified frames and saw none reads as a no-op"
+        );
+        assert_eq!(
+            super::NoProfitShape::of(&[], Option::<&[CapturedSwap]>::None).bucket(),
+            "execute-unobserved"
         );
     }
 

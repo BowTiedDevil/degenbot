@@ -120,7 +120,9 @@ pub struct SimReceipt {
     /// The simulate's raw `gasUsed` (UN-inflated; the 1.5× margin is applied
     /// at submit time).
     pub gas_used: u64,
-    /// The priority fee the result was priced with: the deployment's own `FeePolicy` fee - the fixed floor by default, the strategy's market sizing when it selects one.
+    /// The priority fee the result was priced with: the deployment's own
+    /// `FeePolicy` fee - the fixed floor by default, the strategy-computed
+    /// market fee when the deployment selects `FeeSizing::MarketAware`.
     pub priority_fee: u128,
 }
 

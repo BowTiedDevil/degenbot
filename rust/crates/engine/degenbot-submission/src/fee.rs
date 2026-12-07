@@ -30,9 +30,13 @@
 //! values are never produced on mainnet (the 1.5× headroom would be roughly
 //! `10^38` wei = `10^29` gwei — impossible).
 //!
-//! The `priority_fee` consumed here is produced by the Simulation leaf
-//! (`degenbot_arbitrage::simulator::compute_priority_fee`, which truncates the
-//! same way) — a cross-module reference, not a crate edge: submission reads the
+//! The `priority_fee` consumed here is the caller's resolved fee, not a value
+//! this crate computes: the deployment's own `FeePolicy` fee — the fixed floor
+//! by default — or, only when the deployment selects `FeeSizing::MarketAware`,
+//! the strategy-computed market fee that
+//! `degenbot_arbitrage::simulator::price_gross` derives from
+//! `degenbot_arbitrage::simulator::compute_priority_fee` (which truncates the
+//! same way). A cross-module reference, not a crate edge: submission reads the
 //! fee off `tx_params`.
 
 use crate::error::{SubmissionError, SubmissionResult};
@@ -51,9 +55,11 @@ pub const MAX_FEE_HEADROOM: f64 = 1.5;
 /// - `tx_params.max_fee_per_gas = trunc(1.5 * base_fee_next) + priority_fee`
 ///
 /// `base_fee_next` is the *next-block* base fee (`next_base_fee`,
-/// already computed — this crate consumes it, no edge). `priority_fee` is
-/// the Simulation leaf's `compute_priority_fee` output (consumed off
-/// `tx_params` — no hard edge; the tests drive it with fixture values).
+/// already computed — this crate consumes it, no edge). `priority_fee` is the
+/// fee the caller resolved (consumed off `tx_params` — no hard edge; the tests
+/// drive it with fixture values): the deployment's own `FeePolicy` fee — the
+/// fixed floor by default — or the strategy-computed market fee when the
+/// deployment selects `FeeSizing::MarketAware`.
 ///
 /// # Errors
 ///

@@ -210,9 +210,12 @@ impl AssessOptions {
 /// searcher may replace it with a fixed absolute priority fee.
 ///
 /// There is no market-percentile pricing here. The TARGET_PROFIT_RATIO /
-/// age-decay computation is the strategy-side `compute_priority_fee`
-/// (ADR-019 D4), which the production adapter calls on its own pricing path;
-/// this value type neither calls it nor stands in for it.
+/// age-decay market fee is the strategy's `compute_priority_fee` (ADR-019 D4),
+/// and the caller that runs it is the simulation's `price_gross`
+/// (`degenbot_arbitrage::simulator`), reached only for a deployment that
+/// selected `FeeSizing::MarketAware` — the built-in `CmdExecutorBinding` opts
+/// its own deployment in (`cmd_executor.rs`), and a foreign deployment keeps
+/// its adapter's Fee. This value type neither calls it nor stands in for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FeePolicy {
     /// Select the built-in fixed priority-fee floor when `true`.

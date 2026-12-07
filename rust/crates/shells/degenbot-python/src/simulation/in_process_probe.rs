@@ -38,7 +38,7 @@ use degenbot_rpc::provider::AlloyProvider;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
-use crate::simulation::render::captured_swap_to_dict;
+use crate::simulation::render::{captured_swap_to_dict, sim_failure_to_dict};
 
 /// The gift contract the success-path fixture SELFDESTRUCTs from: its 1 ETH
 /// balance is the profit (no real pool state exists over `CacheDB<EmptyDB>`).
@@ -253,83 +253,13 @@ pub fn simulate_in_process_revert_probe<'py>(
     out.set_item("result", py.None())?;
     debug_assert!(result.is_none(), "revert-probe fixture expects None result");
 
+    // ONE failure-dict serializer for every arm: the same shape a
+    // `FailureDetail.record()` emits, so the probe's rows and the batch seam's
+    // rows are byte-comparable (a hand-rolled copy here already drifted — it
+    // omitted `zero_capital`).
     let failures_list = PyList::empty(py);
     for f in buckets.failures() {
-        let fdict = PyDict::new(py);
-        fdict.set_item(
-            "candidate",
-            crate::simulation::identity::candidate_id_to_dict(py, &f.candidate_id)?,
-        )?;
-        fdict.set_item("bucket", &f.bucket)?;
-        match f.fail_index {
-            Some(idx) => fdict.set_item("fail_index", idx)?,
-            None => fdict.set_item("fail_index", py.None())?,
-        }
-        let hex_str = alloy::primitives::hex::encode(&f.revert_data);
-        fdict.set_item("revert_data", format!("0x{hex_str}"))?;
-        match &f.reverting_frame {
-            Some(rf) => {
-                let rdict = PyDict::new(py);
-                rdict.set_item("depth", rf.depth)?;
-                rdict.set_item("target", format!("{:#x}", rf.target))?;
-                rdict.set_item(
-                    "selector",
-                    format!("0x{}", alloy::primitives::hex::encode(rf.selector)),
-                )?;
-                rdict.set_item(
-                    "revert_data",
-                    format!("0x{}", alloy::primitives::hex::encode(&rf.revert_data)),
-                )?;
-                match rf.pool_id {
-                    Some(id) => rdict.set_item("pool_id", format!("{id:#x}"))?,
-                    None => rdict.set_item("pool_id", py.None())?,
-                }
-                rdict.set_item("label", &rf.label)?;
-                rdict.set_item("outcome_kind", rf.outcome_kind)?;
-                rdict.set_item("gas_used", rf.gas_used)?;
-                fdict.set_item("reverting_frame", rdict)?;
-            }
-            None => fdict.set_item("reverting_frame", py.None())?,
-        }
-        let swaps_list = PyList::empty(py);
-        for s in &f.captured_swaps {
-            swaps_list.append(captured_swap_to_dict(py, s)?)?;
-        }
-        fdict.set_item("captured_swaps", swaps_list)?;
-        match f.log_hook_firings {
-            Some(firings) => fdict.set_item("log_hook_firings", firings)?,
-            None => fdict.set_item("log_hook_firings", py.None())?,
-        }
-        match &f.reverted_swaps {
-            Some(swaps) => {
-                let rsw = PyList::empty(py);
-                for s in swaps {
-                    rsw.append(captured_swap_to_dict(py, s)?)?;
-                }
-                fdict.set_item("reverted_swaps", rsw)?;
-            }
-            None => fdict.set_item("reverted_swaps", py.None())?,
-        }
-        // Compact per-frame EVM call-trace summary (no-profit diagnostic), or
-        // `None` when the capture collected no trace at all.
-        match &f.call_trace {
-            Some(lines) => {
-                let ct_list = PyList::empty(py);
-                for s in lines {
-                    ct_list.append(s)?;
-                }
-                fdict.set_item("call_trace", ct_list)?;
-            }
-            None => fdict.set_item("call_trace", py.None())?,
-        }
-        // optimal_input + hop_outputs as Python ints (u128 fits in PyLong).
-        fdict.set_item("optimal_input", f.optimal_input)?;
-        let hop_outputs_list = PyList::empty(py);
-        for ho in &f.hop_outputs {
-            hop_outputs_list.append(*ho)?;
-        }
-        fdict.set_item("hop_outputs", hop_outputs_list)?;
-        failures_list.append(fdict)?;
+        failures_list.append(sim_failure_to_dict(py, f)?)?;
     }
     out.set_item("failures", failures_list)?;
 

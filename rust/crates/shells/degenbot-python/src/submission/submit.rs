@@ -76,8 +76,9 @@ impl PySubmitCandidate {
     /// Build a submit candidate from the dispatch fan-out's per-path fields.
     ///
     /// All money fields are wei (`int`). The priority fee is the caller's: the
-    /// fee its deployment's `FeePolicy` resolved (the fixed floor, or the market
-    /// sizing a strategy selects) — passed in, never recomputed here.
+    /// fee its deployment resolved — its own `FeePolicy` fee, the fixed floor by
+    /// default, or the strategy-computed market fee when the deployment selected
+    /// `FeeSizing::MarketAware` — passed in, never recomputed here.
     #[new]
     #[pyo3(signature = (
         candidate_id, gross_profit, net_profit, gas_used, priority_fee,

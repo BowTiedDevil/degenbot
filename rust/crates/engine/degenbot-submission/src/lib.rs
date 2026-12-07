@@ -71,17 +71,20 @@
 //! decode + signer-recovery proptest pins the field-level parity.
 //!
 //! The fee constants (`TARGET_PROFIT_RATIO` / `AGE_DECAY_CONSTANT` /
-//! `MIN_PRIORITY_FEE_PERCENTILE` / `MAX_PRIORITY_FEE_PERCENTILE`) live in
-//! `_compute_priority_fee` (Simulation) — NOT this crate's concern.
-//! The `priority_fee` is CONSUMED off `tx_params` (no hard edge — the
-//! Simulation leaf computes it; submission reads it). For parity-gate testing the fee
-//! is a fixture value.
+//! `MIN_PRIORITY_FEE_PERCENTILE` / `MAX_PRIORITY_FEE_PERCENTILE`) live in the
+//! strategy's simulation module (`degenbot_arbitrage::simulator`, where
+//! `compute_priority_fee` reads them) — NOT this crate's concern. The
+//! `priority_fee` is CONSUMED off `tx_params` (no hard edge): it is the fee the
+//! caller resolved — the deployment's own `FeePolicy` fee, the fixed floor by
+//! default, or the strategy-computed market fee only when the deployment selects
+//! `FeeSizing::MarketAware`. For parity-gate testing the fee is a fixture value.
 //!
 //! # Non-goals
 //!
 //! - `next_base_fee` (consumed via `base_fee_next`).
-//! - `_compute_priority_fee` (the `priority_fee` value) (consumed
-//!   via `tx_params`; for the parity gate it is a fixture).
+//! - `compute_priority_fee` (the market fee a `FeeSizing::MarketAware`
+//!   deployment was priced with) (consumed via `tx_params`; for the parity gate
+//!   it is a fixture).
 //! - Private-key CONFIG load — stays Python (the driver loads the key and
 //!   hands it to the Rust signer ONCE).
 

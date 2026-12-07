@@ -97,8 +97,10 @@ impl PyTxParams {
 /// Args:
 ///     `params`: The `PyTxParams` to finalize fees onto (mutated in place)
 ///     `base_fee_next`: The next-block base fee in wei
-///     `priority_fee`: The priority fee in wei (consumed from the Simulation
-///         leaf's `compute_priority_fee` — submission does not compute it)
+///     `priority_fee`: The priority fee in wei the caller resolved — the
+///         deployment's own `FeePolicy` fee (the fixed floor by default), or the
+///         strategy-computed market fee only when the deployment selected
+///         `FeeSizing::MarketAware`; submission does not compute it
 ///
 /// # Errors
 ///

@@ -105,8 +105,9 @@ use degenbot_submission::{PoolKey, SubmitCandidate};
 use degenbot_substrate::state_lock::StateLock;
 use degenbot_substrate::BotState;
 
+use crate::record::FailureDetail;
 use crate::record::{AssemblyVerdict, BatchOutcome, SimReceipt, SimulateVerdict};
-use crate::row::{PayloadFailure, PayloadRow, RawResult};
+use crate::row::{PayloadRow, RawResult};
 
 /// Resolves a path id to its registered typed hops (the engine registry on
 /// the Python side; a session map on the Rust side).
@@ -751,8 +752,10 @@ pub struct MergedPayloadOutcome {
     pub submits: Vec<SubmitCandidate>,
     /// Valid sims below the net threshold.
     pub unprofitable_count: usize,
-    /// The failure rows (candidate id + the crate failure record).
-    pub failures: Vec<(CandidateId, PayloadFailure)>,
+    /// The failure rows — the same [FailureDetail] record every other entry arm
+    /// renders ([`crate::record::FailureDetail`] is the core fan-out's
+    /// `SimFailure`), so one failure crosses every boundary in one shape.
+    pub failures: Vec<FailureDetail>,
     /// Per-entry verdicts (non-failure entries, in entry order).
     pub verdicts: Vec<(CandidateId, PayloadArm)>,
     /// The resolved path infos, first-appearance over distinct path ids.
@@ -817,8 +820,14 @@ pub fn merge_payload_results(
                 .path_infos
                 .push((p.candidate_id.path_id(), path_info.clone()));
         }
-        if let Some(failure) = &p.failure {
-            merged.failures.push((p.candidate_id, failure.clone()));
+        // The row's own failure record, projected through the ONE detail
+        // builder: the payload carries the bucket/frame/deficit and the row
+        // carries the capture, so the record renders what the sim saw. A row
+        // with no request beside it (this arm joins before any solver row is
+        // read) reports `optimal_input: 0` / `hop_outputs: []`, which
+        // `PayloadRow::failure_detail` documents as "no request here".
+        if let Some(detail) = p.failure_detail(None) {
+            merged.failures.push(detail);
             continue;
         }
         // Only a row that becomes a submit row is joined: an unprofitable
@@ -2170,7 +2179,7 @@ mod tests {
             )
         );
         assert_eq!(merged.failures.len(), 1);
-        assert_eq!(merged.failures[0].0.path_id(), 9);
+        assert_eq!(merged.failures[0].candidate_id.path_id(), 9);
         // Path infos in first-appearance order over DISTINCT ids (including
         // the failure row's — the render source covers it).
         let ids: Vec<u64> = merged.path_infos.iter().map(|(id, _)| *id).collect();

@@ -167,7 +167,7 @@ class TestPayloadSeamArms:
         assert rec["candidate"] == {"path_id": v2_pid, "deployment_id": 1}
         assert rec["bucket"] == "inline-fail"  # the Rust default bucket
         assert rec["fail_index"] == 1
-        assert rec["revert_data"] == ""
+        assert rec["revert_data"] == "0x"
         # Verdicts carry the Rust categorization as kind strings.
         kinds = {(v.candidate_id.path_id, v.kind) for v in out.verdicts}
         assert (v2_pid, "submit") in kinds

@@ -122,8 +122,14 @@ struct ExpectedRevertingFrame {
     depth: usize,
     target: String,
     selector: String,
+    /// The V4 pool the frame's calldata names, or `null` for a call that is not
+    /// a canonical `PoolManager.swap` (this fixture's V2 path names none).
+    pool_id: Option<String>,
     revert_data: String,
     label: String,
+    /// `revert` | `halt` | `success-unexpected` — the frame's own outcome arm.
+    outcome_kind: String,
+    gas_used: u64,
 }
 
 fn load_fixture() -> Fixture {
@@ -298,6 +304,16 @@ fn inspector_dual_driver_parity_cafebabe_revert() {
                 "reverting_frame.revert_data"
             );
             assert_eq!(rf.label, erf.label, "reverting_frame.label");
+            assert_eq!(
+                rf.pool_id.map(|id| format!("{id:#x}")),
+                erf.pool_id,
+                "reverting_frame.pool_id"
+            );
+            assert_eq!(
+                rf.outcome_kind, erf.outcome_kind,
+                "reverting_frame.outcome_kind"
+            );
+            assert_eq!(rf.gas_used, erf.gas_used, "reverting_frame.gas_used");
             // Sanity (non-circular re-derivation): the label is
             // `classify_revert` on the revert_data — so it must contain the
             // revert_data hex (the `0xcafebabe` selector) or be "empty" for

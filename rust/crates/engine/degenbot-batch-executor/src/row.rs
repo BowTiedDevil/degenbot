@@ -93,7 +93,9 @@ pub struct PayloadRow {
     pub net_profit: U256,
     /// The inline sim's raw `gasUsed` (UN-inflated).
     pub gas_used: u64,
-    /// The priority fee the result was priced with: the deployment's own `FeePolicy` fee - the fixed floor by default, the strategy's market sizing when it selects one.
+    /// The priority fee the result was priced with: the deployment's own
+    /// `FeePolicy` fee - the fixed floor by default, the strategy-computed
+    /// market fee when the deployment selects `FeeSizing::MarketAware`.
     pub priority_fee: u128,
     /// The base fee of the next block.
     pub base_fee_next: u128,

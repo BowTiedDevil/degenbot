@@ -270,7 +270,7 @@ pub struct SimulatedPathResult {
     /// The simulate's `gasUsed` for `execute()`, UN-inflated (the 1.5×
     /// safety margin is applied at submit time — the `SimResult` contract).
     pub gas_used: u64,
-    /// The priority fee the result was priced with: the deployment's own `FeePolicy` fee - the fixed floor by default, the strategy's market sizing when it selects one.
+    /// The priority fee the result was priced with: the deployment's own `FeePolicy` fee - the fixed floor by default, the strategy-computed market fee when the deployment selects `FeeSizing::MarketAware`.
     pub priority_fee: u128,
     /// The next block's base fee.
     pub base_fee_next: u128,

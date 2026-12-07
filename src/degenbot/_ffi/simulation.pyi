@@ -387,8 +387,12 @@ class PayloadOutcome:
     @property
     def failures(self, /) -> list:
         """
-        The [sim-fail] rows — list[dict] with the FFI failures row keys
-        (`candidate` / `bucket` / `fail_index` / `revert_data`).
+        The [sim-fail] rows — the ONE failure-record dict shape
+        (`FailureDetail.record()`'s ["sim-fail"]/["sim-diag"] keys: candidate /
+        bucket / fail_index / revert_data / reverting_frame / captured_swaps /
+        log_hook_firings / reverted_swaps / call_trace / optimal_input /
+        hop_outputs / zero_capital), so a renderer reads one shape whichever arm
+        produced the failure.
         """
     @property
     def path_infos(self, /) -> dict:
@@ -690,7 +694,9 @@ class SimReceipt:
     @property
     def priority_fee(self, /) -> int:
         """
-        The priority fee the result was priced with: the deployment's own `FeePolicy` fee - the fixed floor by default, the strategy's market sizing when it selects one.
+        The priority fee the result was priced with: the deployment's own
+        `FeePolicy` fee - the fixed floor by default, the strategy-computed
+        market fee when the deployment selects `FeeSizing::MarketAware`.
         """
 
 @final
