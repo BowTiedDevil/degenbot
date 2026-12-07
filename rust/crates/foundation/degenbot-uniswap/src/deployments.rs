@@ -662,6 +662,127 @@ impl std::fmt::Display for AddressMismatch {
 
 impl std::error::Error for AddressMismatch {}
 
+/// Why an address guard has nothing to recompute a declaration against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnverifiableReason {
+    /// No shipped `deployments.json` row names this `(chain, factory)`: the
+    /// manual path, whose init hash would be the assumed mainnet default
+    /// rather than a measurement of this deployment.
+    NoShippedRow,
+    /// The shipped row carries neither an `init_hash` nor an EIP-1167
+    /// `implementation_address` (the Balancer rows): its pools are not
+    /// address-derived, so there is no identity to recompute.
+    NoCreate2Identity,
+    /// The row deploys pools as EIP-1167 minimal-proxy clones of its
+    /// `implementation_address`: the standard CREATE2 salt cannot derive one
+    /// of them.
+    Eip1167Clone,
+    /// The row is not an EIP-1167 clone row, so the clone derivation has no
+    /// implementation to derive from.
+    NoCloneIdentity,
+}
+
+impl UnverifiableReason {
+    /// The guard that owns a derivation this one cannot perform.
+    #[must_use]
+    pub const fn owning_guard(self) -> Option<&'static str> {
+        match self {
+            Self::Eip1167Clone => {
+                Some("verify_aerodrome_v2_pool_address / verify_aerodrome_v3_pool_address")
+            }
+            Self::NoShippedRow | Self::NoCreate2Identity | Self::NoCloneIdentity => None,
+        }
+    }
+}
+
+impl std::fmt::Display for UnverifiableReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::NoShippedRow => {
+                "no shipped deployment row names this (chain, factory), so the declared address \
+                 has no measured deployment identity to be recomputed from"
+            }
+            Self::NoCreate2Identity => {
+                "the shipped row carries no init hash and no EIP-1167 implementation address, \
+                 so its pools are not address-derived"
+            }
+            Self::Eip1167Clone => {
+                "the shipped row deploys EIP-1167 clones of a measured implementation, which \
+                 the standard CREATE2 salt cannot derive"
+            }
+            Self::NoCloneIdentity => {
+                "the shipped row carries no EIP-1167 implementation address to clone"
+            }
+        };
+        f.write_str(text)
+    }
+}
+
+/// An identity a guard could not check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unverifiable {
+    /// The chain id used for the deployment lookup.
+    pub chain_id: u64,
+    /// The factory looked up.
+    pub factory: Address,
+    /// Why no recomputation was possible.
+    pub reason: UnverifiableReason,
+}
+
+impl std::fmt::Display for Unverifiable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "pool address cannot be verified for chain {} factory {}: {}",
+            self.chain_id, self.factory, self.reason
+        )?;
+        if let Some(guard) = self.reason.owning_guard() {
+            write!(f, " — derive it with {guard}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for Unverifiable {}
+
+/// The refusal one address guard answers: a recomputed identity that
+/// disagrees with the declaration, or the reason nothing could be recomputed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddressRefusal {
+    /// The declared address disagrees with the identity the deployment table
+    /// derives.
+    Mismatch(AddressMismatch),
+    /// The guard has nothing to check the declaration against.
+    Unverifiable(Unverifiable),
+}
+
+impl std::fmt::Display for AddressRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Mismatch(mismatch) => std::fmt::Display::fmt(mismatch, f),
+            Self::Unverifiable(unverifiable) => std::fmt::Display::fmt(unverifiable, f),
+        }
+    }
+}
+
+impl std::error::Error for AddressRefusal {}
+
+impl From<AddressMismatch> for AddressRefusal {
+    fn from(mismatch: AddressMismatch) -> Self {
+        Self::Mismatch(mismatch)
+    }
+}
+
+/// The refusal for one `(chain, factory)` whose identity no derivation in the
+/// table can reproduce.
+fn unverifiable(chain_id: u64, factory: Address, reason: UnverifiableReason) -> AddressRefusal {
+    AddressRefusal::Unverifiable(Unverifiable {
+        chain_id,
+        factory,
+        reason,
+    })
+}
+
 /// Recompute the V2 CREATE2 address for a pool registration against the
 /// JSON-sourced deployer + init hash.
 ///
@@ -695,31 +816,44 @@ pub fn verify_v2_pool_address(
     expected: Address,
     token0: Address,
     token1: Address,
-) -> Result<(), AddressMismatch> {
-    let InitHashProvenance::Record(init_hash) = resolve_v2_init_hash(chain_id, factory) else {
-        // Unverified (no shipped row, or a row with no address-derived
-        // identity): there is nothing to check the declared address against.
-        return Ok(());
+) -> Result<(), AddressRefusal> {
+    let init_hash = match resolve_v2_init_hash(chain_id, factory) {
+        InitHashProvenance::Record(init_hash) => init_hash,
+        InitHashProvenance::AssumedMainnet(_) => {
+            return Err(unverifiable(
+                chain_id,
+                factory,
+                UnverifiableReason::NoShippedRow,
+            ));
+        }
+        InitHashProvenance::NoCreate2 => {
+            return Err(unverifiable(
+                chain_id,
+                factory,
+                UnverifiableReason::NoCreate2Identity,
+            ));
+        }
     };
     if implementation_address(chain_id, factory).is_some() {
-        // An EIP-1167 clone row derives its pool address from its
-        // `implementation_address` rather than the standard V2 salt, so the
-        // clone's own guard ([`verify_aerodrome_v2_pool_address`]) owns it.
-        return Ok(());
+        return Err(unverifiable(
+            chain_id,
+            factory,
+            UnverifiableReason::Eip1167Clone,
+        ));
     }
     let deployer = resolve_deployer(chain_id, factory);
     let computed = create2::compute_v2_address(deployer, token0, token1, init_hash);
     if computed == expected {
         Ok(())
     } else {
-        Err(AddressMismatch {
+        Err(AddressRefusal::Mismatch(AddressMismatch {
             chain_id,
             factory,
             deployer,
             init_hash,
             expected,
             computed,
-        })
+        }))
     }
 }
 
@@ -767,29 +901,44 @@ pub fn verify_v3_pool_address(
     token0: Address,
     token1: Address,
     fee: u32,
-) -> Result<(), AddressMismatch> {
-    let InitHashProvenance::Record(init_hash) = resolve_v3_init_hash(chain_id, factory) else {
-        // Unverified — see `verify_v2_pool_address`.
-        return Ok(());
+) -> Result<(), AddressRefusal> {
+    let init_hash = match resolve_v3_init_hash(chain_id, factory) {
+        InitHashProvenance::Record(init_hash) => init_hash,
+        InitHashProvenance::AssumedMainnet(_) => {
+            return Err(unverifiable(
+                chain_id,
+                factory,
+                UnverifiableReason::NoShippedRow,
+            ));
+        }
+        InitHashProvenance::NoCreate2 => {
+            return Err(unverifiable(
+                chain_id,
+                factory,
+                UnverifiableReason::NoCreate2Identity,
+            ));
+        }
     };
     if implementation_address(chain_id, factory).is_some() {
-        // An EIP-1167 clone row — see `verify_v2_pool_address`; the clone's
-        // own guard ([`verify_aerodrome_v3_pool_address`]) owns the check.
-        return Ok(());
+        return Err(unverifiable(
+            chain_id,
+            factory,
+            UnverifiableReason::Eip1167Clone,
+        ));
     }
     let deployer = resolve_deployer(chain_id, factory);
     let computed = create2::compute_v3_address(deployer, token0, token1, fee, init_hash);
     if computed == expected {
         Ok(())
     } else {
-        Err(AddressMismatch {
+        Err(AddressRefusal::Mismatch(AddressMismatch {
             chain_id,
             factory,
             deployer,
             init_hash,
             expected,
             computed,
-        })
+        }))
     }
 }
 
@@ -837,12 +986,20 @@ pub fn verify_aerodrome_v2_pool_address(
     token0: Address,
     token1: Address,
     stable: bool,
-) -> Result<(), AddressMismatch> {
+) -> Result<(), AddressRefusal> {
     let Some(rec) = lookup(chain_id, factory) else {
-        return Ok(()); // not in JSON → skip (ad-hoc registration preserved)
+        return Err(unverifiable(
+            chain_id,
+            factory,
+            UnverifiableReason::NoShippedRow,
+        ));
     };
     let Some(implementation) = rec.implementation_address else {
-        return Ok(()); // row has no EIP-1167 clone path → skip
+        return Err(unverifiable(
+            chain_id,
+            factory,
+            UnverifiableReason::NoCloneIdentity,
+        ));
     };
     let deployer = rec.effective_deployer();
     let computed =
@@ -851,14 +1008,14 @@ pub fn verify_aerodrome_v2_pool_address(
     if computed == expected {
         Ok(())
     } else {
-        Err(AddressMismatch {
+        Err(AddressRefusal::Mismatch(AddressMismatch {
             chain_id,
             factory,
             deployer,
             init_hash,
             expected,
             computed,
-        })
+        }))
     }
 }
 
@@ -881,12 +1038,20 @@ pub fn verify_aerodrome_v3_pool_address(
     token0: Address,
     token1: Address,
     tick_spacing: i32,
-) -> Result<(), AddressMismatch> {
+) -> Result<(), AddressRefusal> {
     let Some(rec) = lookup(chain_id, factory) else {
-        return Ok(()); // not in JSON → skip (ad-hoc registration preserved)
+        return Err(unverifiable(
+            chain_id,
+            factory,
+            UnverifiableReason::NoShippedRow,
+        ));
     };
     let Some(implementation) = rec.implementation_address else {
-        return Ok(()); // row has no EIP-1167 clone path → skip
+        return Err(unverifiable(
+            chain_id,
+            factory,
+            UnverifiableReason::NoCloneIdentity,
+        ));
     };
     let deployer = rec.effective_deployer();
     let computed = create2::compute_aerodrome_v3_address(
@@ -900,22 +1065,34 @@ pub fn verify_aerodrome_v3_pool_address(
     if computed == expected {
         Ok(())
     } else {
-        Err(AddressMismatch {
+        Err(AddressRefusal::Mismatch(AddressMismatch {
             chain_id,
             factory,
             deployer,
             init_hash,
             expected,
             computed,
-        })
+        }))
     }
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, clippy::expect_used)]
+#[expect(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
     use alloy::primitives::{address, b256};
+
+    /// The mismatch half of a guard's refusal: a test that expects a
+    /// recomputation to disagree with the declaration reads it here rather than
+    /// assuming the refusal kind.
+    fn mismatch(refusal: AddressRefusal) -> AddressMismatch {
+        match refusal {
+            AddressRefusal::Mismatch(mismatch) => mismatch,
+            refusal @ AddressRefusal::Unverifiable(_) => {
+                panic!("expected a CREATE2 mismatch, got {refusal}")
+            }
+        }
+    }
 
     const UNISWAP_V2_MAINNET_FACTORY: Address =
         address!("5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f");
@@ -1107,8 +1284,10 @@ mod tests {
     fn verify_v2_wrong_address_is_rejected() {
         // A deliberately-wrong address must fail registration with a mismatch.
         let wrong = address!("0000000000000000000000000000000000000001");
-        let err = verify_v2_pool_address(1, UNISWAP_V2_MAINNET_FACTORY, wrong, WETH, DAI)
-            .expect_err("wrong V2 address must fail verification");
+        let err = mismatch(
+            verify_v2_pool_address(1, UNISWAP_V2_MAINNET_FACTORY, wrong, WETH, DAI)
+                .expect_err("wrong V2 address must fail verification"),
+        );
         assert_eq!(err.expected, wrong);
         assert_eq!(err.chain_id, 1);
         assert_eq!(err.factory, UNISWAP_V2_MAINNET_FACTORY);
@@ -1144,6 +1323,7 @@ mod tests {
             500,
         )
         .expect_err("the factory-derived address must mismatch the separate-deployer row");
+        let err = mismatch(err);
         assert_eq!(err.computed, V3_PCS_USDC_WETH_500_SEPARATE);
         assert_eq!(err.deployer, PANCAKESWAP_V3_MAINNET_DEPLOYER);
     }
@@ -1162,12 +1342,55 @@ mod tests {
     }
 
     #[test]
-    fn verify_skips_when_factory_not_in_json() {
-        // Ad-hoc / non-JSON registration must still work (verification skipped).
-        let ad_hoc_factory = address!("1234567890123456789012345678901234567890");
-        let ad_hoc_addr = address!("0000000000000000000000000000000000000000");
-        assert!(verify_v2_pool_address(1, ad_hoc_factory, ad_hoc_addr, WETH, DAI).is_ok());
-        assert!(verify_v3_pool_address(1, ad_hoc_factory, ad_hoc_addr, WETH, DAI, 500).is_ok());
+    fn a_guard_with_no_shipped_row_refuses_instead_of_verifying() {
+        let unshipped = address!("1234567890123456789012345678901234567890");
+        assert!(
+            verify_v2_pool_address(1, unshipped, Address::ZERO, WETH, DAI).is_err(),
+            "an unverifiable V2 declaration must be refused, not verified"
+        );
+        assert!(
+            verify_v3_pool_address(1, unshipped, Address::ZERO, WETH, DAI, 500).is_err(),
+            "an unverifiable V3 declaration must be refused, not verified"
+        );
+        assert!(
+            verify_aerodrome_v2_pool_address(
+                8453,
+                unshipped,
+                Address::ZERO,
+                Address::ZERO,
+                Address::ZERO,
+                false
+            )
+            .is_err(),
+            "an unverifiable Aerodrome V2 declaration must be refused, not verified"
+        );
+    }
+
+    #[test]
+    fn a_clone_row_reached_through_the_standard_salt_guard_refuses() {
+        assert!(
+            verify_v2_pool_address(
+                8453,
+                AERODROME_V2_BASE_FACTORY,
+                Address::ZERO,
+                Address::ZERO,
+                Address::ZERO
+            )
+            .is_err(),
+            "a clone row has no standard-salt identity to check"
+        );
+        assert!(
+            verify_v3_pool_address(
+                8453,
+                AERODROME_V3_BASE_FACTORY,
+                Address::ZERO,
+                Address::ZERO,
+                Address::ZERO,
+                500
+            )
+            .is_err(),
+            "a clone row has no standard-salt identity to check"
+        );
     }
 
     #[test]
@@ -1275,6 +1498,7 @@ mod tests {
             false,
         )
         .expect_err("wrong Aerodrome V2 address must fail verification");
+        let err = mismatch(err);
         assert_eq!(err.expected, wrong);
         assert_eq!(err.chain_id, 8453);
         assert_eq!(err.factory, AERODROME_V2_BASE_FACTORY);
@@ -1301,22 +1525,6 @@ mod tests {
             true, // stable flag mismatch
         )
         .is_err());
-    }
-
-    #[test]
-    fn verify_aerodrome_v2_skips_for_non_json_factory() {
-        // A non-JSON Aerodrome factory must skip verification (ad-hoc path).
-        let ad_hoc_factory = address!("1234567890123456789012345678901234567890");
-        let ad_hoc_addr = address!("0000000000000000000000000000000000000000");
-        assert!(verify_aerodrome_v2_pool_address(
-            8453,
-            ad_hoc_factory,
-            ad_hoc_addr,
-            address!("4200000000000000000000000000000000000006"),
-            address!("940181a94a35a4569e4529a3cdfb74e38fd98631"),
-            false,
-        )
-        .is_ok());
     }
 
     // --- init-hash provenance: one resolve/verify/admission policy ---------
@@ -1589,11 +1797,12 @@ mod tests {
 
     /// What the CREATE2 guard did with a deliberately-wrong declared address:
     /// [`VerifyVerdict::Enforced`] means it compared (and refused the nonsense
-    /// address), [`VerifyVerdict::Skipped`] means the address passed untouched.
+    /// address), [`VerifyVerdict::Unverifiable`] means it refused because the
+    /// deployment table holds no derivation for this `(chain, factory)`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum VerifyVerdict {
         Enforced,
-        Skipped,
+        Unverifiable,
     }
 
     /// One cell of the resolve / verify / admission agreement matrix.
@@ -1610,18 +1819,18 @@ mod tests {
     const NONSENSE_ADDRESS: Address = address!("0000000000000000000000000000000000000001");
 
     fn v2_verdict(chain_id: u64, factory: Address) -> VerifyVerdict {
-        if verify_v2_pool_address(chain_id, factory, NONSENSE_ADDRESS, WETH, DAI).is_ok() {
-            VerifyVerdict::Skipped
-        } else {
-            VerifyVerdict::Enforced
+        match verify_v2_pool_address(chain_id, factory, NONSENSE_ADDRESS, WETH, DAI) {
+            Ok(()) => panic!("no derivation produces the nonsense address"),
+            Err(AddressRefusal::Mismatch(_)) => VerifyVerdict::Enforced,
+            Err(AddressRefusal::Unverifiable(_)) => VerifyVerdict::Unverifiable,
         }
     }
 
     fn v3_verdict(chain_id: u64, factory: Address) -> VerifyVerdict {
-        if verify_v3_pool_address(chain_id, factory, NONSENSE_ADDRESS, WETH, DAI, 500).is_ok() {
-            VerifyVerdict::Skipped
-        } else {
-            VerifyVerdict::Enforced
+        match verify_v3_pool_address(chain_id, factory, NONSENSE_ADDRESS, WETH, DAI, 500) {
+            Ok(()) => panic!("no derivation produces the nonsense address"),
+            Err(AddressRefusal::Mismatch(_)) => VerifyVerdict::Enforced,
+            Err(AddressRefusal::Unverifiable(_)) => VerifyVerdict::Unverifiable,
         }
     }
 
@@ -1716,7 +1925,7 @@ mod tests {
                 chain_id: 1,
                 factory: BALANCER_WEIGHTED_FACTORY,
                 provenance: Provenance::NoCreate2,
-                verify: VerifyVerdict::Skipped,
+                verify: VerifyVerdict::Unverifiable,
                 admitted: false,
             },
             AgreementCell {
@@ -1724,7 +1933,7 @@ mod tests {
                 chain_id: 1,
                 factory: AD_HOC_FACTORY,
                 provenance: Provenance::AssumedMainnet,
-                verify: VerifyVerdict::Skipped,
+                verify: VerifyVerdict::Unverifiable,
                 admitted: true,
             },
             AgreementCell {
@@ -1743,7 +1952,7 @@ mod tests {
                 chain_id: 8453,
                 factory: AERODROME_V2_BASE_FACTORY,
                 provenance: Provenance::Record,
-                verify: VerifyVerdict::Skipped,
+                verify: VerifyVerdict::Unverifiable,
                 admitted: true,
             },
             AgreementCell {
@@ -1751,7 +1960,7 @@ mod tests {
                 chain_id: PLACEHOLDER_CHAIN_ID,
                 factory: AD_HOC_FACTORY,
                 provenance: Provenance::AssumedMainnet,
-                verify: VerifyVerdict::Skipped,
+                verify: VerifyVerdict::Unverifiable,
                 admitted: true,
             },
             AgreementCell {
@@ -1759,7 +1968,7 @@ mod tests {
                 chain_id: BSC,
                 factory: AD_HOC_FACTORY,
                 provenance: Provenance::AssumedMainnet,
-                verify: VerifyVerdict::Skipped,
+                verify: VerifyVerdict::Unverifiable,
                 admitted: false,
             },
         ];
@@ -1785,7 +1994,7 @@ mod tests {
                 chain_id: 1,
                 factory: BALANCER_WEIGHTED_FACTORY,
                 provenance: Provenance::NoCreate2,
-                verify: VerifyVerdict::Skipped,
+                verify: VerifyVerdict::Unverifiable,
                 admitted: false,
             },
             AgreementCell {
@@ -1793,7 +2002,7 @@ mod tests {
                 chain_id: 1,
                 factory: AD_HOC_FACTORY,
                 provenance: Provenance::AssumedMainnet,
-                verify: VerifyVerdict::Skipped,
+                verify: VerifyVerdict::Unverifiable,
                 admitted: true,
             },
             AgreementCell {
@@ -1810,7 +2019,7 @@ mod tests {
                 chain_id: 8453,
                 factory: AERODROME_V3_BASE_FACTORY,
                 provenance: Provenance::Record,
-                verify: VerifyVerdict::Skipped,
+                verify: VerifyVerdict::Unverifiable,
                 admitted: true,
             },
             AgreementCell {
@@ -1818,7 +2027,7 @@ mod tests {
                 chain_id: PLACEHOLDER_CHAIN_ID,
                 factory: AD_HOC_FACTORY,
                 provenance: Provenance::AssumedMainnet,
-                verify: VerifyVerdict::Skipped,
+                verify: VerifyVerdict::Unverifiable,
                 admitted: true,
             },
             AgreementCell {
@@ -1826,7 +2035,7 @@ mod tests {
                 chain_id: BSC,
                 factory: AD_HOC_FACTORY,
                 provenance: Provenance::AssumedMainnet,
-                verify: VerifyVerdict::Skipped,
+                verify: VerifyVerdict::Unverifiable,
                 admitted: false,
             },
         ];

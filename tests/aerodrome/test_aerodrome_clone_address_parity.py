@@ -218,26 +218,29 @@ class TestRegisterTimeVerification:
                 update_block=0,
             )
 
-    def test_non_json_factory_skips_verification(self) -> None:
-        # An ad-hoc factory not in deployments.json must skip verification
-        # (manual/ad-hoc registration path preserved).
+    def test_an_ad_hoc_factory_cannot_be_verified(self) -> None:
+        # No shipped row names an ad-hoc factory, so its identity rides the
+        # assumed-hash door: admitted on the offline placeholder scope, refused
+        # on a real network where no assumed hash is admitted.
         from tests.helpers.seam import Bot
 
-        bot = Bot(chain_id=8453)
-        ad_hoc_factory = "0x" + "ab" * 20
-        pool_id = bot.register_aerodrome_pool(
-            address="0x0000000000000000000000000000000000000001",
-            token0=BASE_WETH,
-            token1=BASE_AERO,
-            factory=ad_hoc_factory,
-            variant="aerodrome-v2-volatile",
-            stable=False,
-            fee_numer=3,
-            fee_denom=1000,
-            token0_decimals=18,
-            token1_decimals=18,
-            reserve0=1,
-            reserve1=1,
-            update_block=0,
-        )
-        assert pool_id >= 0
+        def register(bot: Bot) -> int:
+            return bot.register_aerodrome_pool(
+                address="0x0000000000000000000000000000000000000001",
+                token0=BASE_WETH,
+                token1=BASE_AERO,
+                factory="0x" + "ab" * 20,
+                variant="aerodrome-v2-volatile",
+                stable=False,
+                fee_numer=3,
+                fee_denom=1000,
+                token0_decimals=18,
+                token1_decimals=18,
+                reserve0=1,
+                reserve1=1,
+                update_block=0,
+            )
+
+        assert register(Bot(chain_id=0)) >= 0
+        with pytest.raises(ValueError, match="cannot be verified"):
+            register(Bot(chain_id=8453))

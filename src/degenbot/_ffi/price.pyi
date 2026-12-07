@@ -39,18 +39,23 @@ class AavePriceOracle:
         """
     def fetch(self, /, asset_addresses: SupportsGetItem[int, str]) -> dict:
         """
-        Fetch prices for a batch of assets, tolerantly.
+        Fetch prices for a batch of assets.
 
-        Mirrors `OraclePriceFetcher.fetch`: a failure on one asset (contract
-        revert, decode error, or any other RPC failure) is logged and skipped,
-        and the successfully-fetched prices are returned.
+        Every asset must be priced: an asset the oracle refuses (contract revert,
+        decode error, or any other RPC failure) raises `ValueError` naming it,
+        because a partial price map is a valuation that prices the missing leg at
+        nothing.
 
         Args:
             `asset_addresses`: Iterable of token addresses (hex strings)
 
         Returns:
             A dict mapping each checksummed asset address to its price (int).
-            Assets that failed to fetch are omitted.
+
+        Raises:
+            `ValueError`: the oracle priced no such asset (named), or an address
+                is malformed.
+            `RuntimeError`: the read itself failed.
         """
     def get_asset_price(self, /, asset_address: str) -> Any:
         """

@@ -3619,7 +3619,7 @@ mod tests {
                 1000,
                 997,
                 1000,
-                "0x3333333333333333333333333333333333333333",
+                V2_SHIPPED_FACTORY,
                 5,
                 "uniswap-v2",
                 false,
@@ -3629,7 +3629,14 @@ mod tests {
         (bot, pool)
     }
 
-    const V2_ADDRESS: &str = "0xaAaAaAaaAaAaAaaAaAAAAAAAAaaaAaAaAaaAaaAa";
+    /// The real Uniswap V2 mainnet factory: a shipped deployment row, so the
+    /// identity guard can recompute the pool address from a measured pair
+    /// instead of refusing an unverifiable identity.
+    const V2_SHIPPED_FACTORY: &str = "0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f";
+    /// The CREATE2 address of (V2_TOKEN0, V2_TOKEN1) under the shipped mainnet
+    /// factory, so the identity guard recomputes it instead of refusing an
+    /// unverifiable pair. cast create2: salt = keccak(token0 ++ token1).
+    const V2_ADDRESS: &str = "0x312608AC68CBf0b34F26ED9f3B24f9a2EbE0a7aD";
     const V2_TOKEN0: &str = "0x1111111111111111111111111111111111111111";
     const V2_TOKEN1: &str = "0x2222222222222222222222222222222222222222";
 

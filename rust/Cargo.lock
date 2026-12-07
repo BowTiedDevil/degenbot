@@ -2288,6 +2288,7 @@ dependencies = [
  "degenbot-core",
  "degenbot-db",
  "degenbot-decoders",
+ "degenbot-price",
  "degenbot-rpc",
  "futures-util",
  "hotpath",

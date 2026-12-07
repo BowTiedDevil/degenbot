@@ -62,6 +62,18 @@ pub enum PriceError {
     #[error("price-feed decode error: {0}")]
     Decode(String),
 
+    /// The price oracle named no price for these assets.
+    ///
+    /// A batch read reports what it could not price instead of returning a
+    /// shorter map: a missing price is absence, and a valuation that priced the
+    /// absent leg at nothing (or at 1) would read a liquidatable account as
+    /// safe.
+    #[error("no oracle price for {assets:?}")]
+    Unpriced {
+        /// The assets the oracle left unpriceable.
+        assets: Vec<Address>,
+    },
+
     /// The feed answered, but its data cannot be represented as a price.
     ///
     /// Carries the aggregator and the exact on-chain values that produced the
@@ -94,9 +106,10 @@ impl From<PriceError> for PyErr {
             // `ValueError` around a price read therefore handles both halves of
             // "the feed answered something I cannot use", while a transport
             // failure stays a `RuntimeError`.
-            PriceError::Address(_) | PriceError::Decode(_) | PriceError::FeedData { .. } => {
-                PyValueError::new_err(err.to_string())
-            }
+            PriceError::Address(_)
+            | PriceError::Decode(_)
+            | PriceError::Unpriced { .. }
+            | PriceError::FeedData { .. } => PyValueError::new_err(err.to_string()),
             PriceError::Provider(_) => PyRuntimeError::new_err(err.to_string()),
         }
     }

@@ -1962,13 +1962,14 @@ pub(crate) async fn build_v3_with_factory(
         update_block
     };
 
-    parity::verify_v3_create2(
+    parity::verify_v3_or_clone_create2(
         chain_id,
         imm.factory,
         address,
         imm.token0,
         imm.token1,
         imm.fee,
+        imm.tick_spacing,
     )
     .map_err(|divergence| PoolBuilderError::Identity(Box::new(divergence)))?;
 

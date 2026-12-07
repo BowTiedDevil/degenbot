@@ -310,6 +310,7 @@ impl Bot {
 mod tests {
     use super::super::RegisterCurvePoolParams;
     use super::*;
+    use crate::bot_core::fixture_identity;
     use degenbot_pools::PoolTickCoverage;
     use degenbot_pools::RegisterV2PoolParams;
     use degenbot_pools::RegisterV3PoolParams;
@@ -320,8 +321,10 @@ mod tests {
     use degenbot_substrate::PoolRegistration;
 
     /// A non-JSON factory (CREATE2 verify skipped).
-    fn adhoc_factory() -> Address {
-        Address::from([0x33u8; 20])
+    /// The shipped Uniswap V2 mainnet factory the fixture registrations name, so
+    /// the CREATE2 identity they declare is one the deployment table recomputes.
+    fn shipped_v2_factory() -> Address {
+        fixture_identity::V2_FACTORY
     }
 
     /// The V3 fixture geometry the registration fixtures share.
@@ -344,23 +347,28 @@ mod tests {
 
     /// Register a fixture V2 pool (the facade registration; the CREATE2
     /// verify is skipped for the non-JSON factory).
-    fn register_v2_fixture(bot: &Bot, address: Address) -> u64 {
-        bot.register(PoolRegistration::V2(Box::new(RegisterV2PoolParams {
-            address,
-            token0: Address::from([0x01u8; 20]),
-            token1: Address::from([0x02u8; 20]),
-            reserve0: U256::from(1000).to::<alloy::primitives::aliases::U112>(),
-            reserve1: U256::from(2000).to::<alloy::primitives::aliases::U112>(),
-            fee_token0: fee_ratio(997, 1000),
-            fee_token1: fee_ratio(997, 1000),
-            factory: adhoc_factory(),
-            update_block: 10,
-            variant: degenbot_uniswap::dex_identity::DexVariant::UniswapV2,
-            deployer: Address::ZERO,
-            init_hash: alloy::primitives::B256::ZERO,
-            stable_swap: false,
-        })))
-        .expect("test setup: V2 registration")
+    fn register_v2_fixture(bot: &Bot) -> (u64, Address) {
+        let token0 = Address::from([0x01u8; 20]);
+        let token1 = Address::from([0x02u8; 20]);
+        let address = fixture_identity::v2_pool(token0, token1);
+        let pool_id = bot
+            .register(PoolRegistration::V2(Box::new(RegisterV2PoolParams {
+                address,
+                token0,
+                token1,
+                reserve0: U256::from(1000).to::<alloy::primitives::aliases::U112>(),
+                reserve1: U256::from(2000).to::<alloy::primitives::aliases::U112>(),
+                fee_token0: fee_ratio(997, 1000),
+                fee_token1: fee_ratio(997, 1000),
+                factory: shipped_v2_factory(),
+                update_block: 10,
+                variant: degenbot_uniswap::dex_identity::DexVariant::UniswapV2,
+                deployer: Address::ZERO,
+                init_hash: alloy::primitives::B256::ZERO,
+                stable_swap: false,
+            })))
+            .expect("test setup: V2 registration");
+        (pool_id, address)
     }
 
     /// A fresh build with no `ConstructionIo` attached is refused with the
@@ -391,8 +399,7 @@ mod tests {
     #[test]
     fn calculate_tokens_out_through_the_facade() {
         let bot = Bot::new(1);
-        let addr = Address::from([0x11u8; 20]);
-        let pool_id = register_v2_fixture(&bot, addr);
+        let (pool_id, _addr) = register_v2_fixture(&bot);
 
         // 1000 in against (1000, 2000) reserves with the 997/1000 fee:
         // floor(1000*997*2000 / (1000*1000 + 1000*997)) = 998.
@@ -435,8 +442,7 @@ mod tests {
     #[test]
     fn calculate_tokens_in_through_the_facade() {
         let bot = Bot::new(1);
-        let addr = Address::from([0x11u8; 20]);
-        let pool_id = register_v2_fixture(&bot, addr);
+        let (pool_id, _addr) = register_v2_fixture(&bot);
 
         let required = bot
             .calculate_tokens_in(pool_id, true, U256::from(998u64))
@@ -478,11 +484,15 @@ mod tests {
     #[test]
     fn calculate_tokens_out_through_the_facade_types_an_exhausted_recovery() {
         let bot = Bot::new(1);
-        let addr = Address::from([0x22u8; 20]);
+        let addr = fixture_identity::v3_pool(
+            Address::from([0x01u8; 20]),
+            Address::from([0x02u8; 20]),
+            v3_fixture_params().fee,
+        );
         let pool_id = bot
             .register(PoolRegistration::V3(Box::new(RegisterV3PoolParams {
                 address: addr,
-                factory: adhoc_factory(),
+                factory: fixture_identity::V3_FACTORY,
                 ..v3_fixture_params()
             })))
             .expect("test setup: sparse V3 registration");
@@ -576,8 +586,7 @@ mod tests {
     #[test]
     fn update_v2_pool_through_the_facade() {
         let bot = Bot::new(1);
-        let addr = Address::from([0x11u8; 20]);
-        let pool_id = register_v2_fixture(&bot, addr);
+        let (pool_id, addr) = register_v2_fixture(&bot);
 
         // Before: 100 in against (1000, 2000) → 181.
         let before = bot
@@ -604,11 +613,15 @@ mod tests {
     #[test]
     fn update_v3_pool_through_the_facade() {
         let bot = Bot::new(1);
-        let addr = Address::from([0x22u8; 20]);
+        let addr = fixture_identity::v3_pool(
+            Address::from([0x01u8; 20]),
+            Address::from([0x02u8; 20]),
+            v3_fixture_params().fee,
+        );
         let pool_id = bot
             .register(PoolRegistration::V3(Box::new(RegisterV3PoolParams {
                 address: addr,
-                factory: adhoc_factory(),
+                factory: fixture_identity::V3_FACTORY,
                 ..v3_fixture_params()
             })))
             .expect("test setup: V3 registration");

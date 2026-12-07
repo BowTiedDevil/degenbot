@@ -73,7 +73,8 @@ pub(crate) fn map_refusal(kind: RefusalKind) -> PyErr {
         RefusalKind::MalformedInput { detail, .. } => PyValueError::new_err(detail),
         RefusalKind::IdentityMismatch { shape, .. } => match shape {
             IdentityMismatchShape::Create2 { detail, .. }
-            | IdentityMismatchShape::MintedVsRegistered { detail, .. } => {
+            | IdentityMismatchShape::MintedVsRegistered { detail, .. }
+            | IdentityMismatchShape::Unverifiable { detail, .. } => {
                 PyValueError::new_err(detail)
             }
         },

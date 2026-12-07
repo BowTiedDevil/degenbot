@@ -24,6 +24,58 @@ use std::sync::Arc;
 /// `getAssetPrice(address)` → `uint256`.
 const GET_ASSET_PRICE_SIG: &str = "getAssetPrice(address) returns (uint256)";
 
+/// One asset a batch read left unpriceable, with the fault the oracle
+/// answered for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnpricedAsset {
+    /// The asset the oracle did not price.
+    pub asset: Address,
+    /// The oracle's own fault for that asset.
+    pub fault: String,
+}
+
+/// A batch price read's answer: the prices the oracle gave, and the assets it
+/// left unpriceable — named, never dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OraclePriceBatch {
+    prices: HashMap<Address, U256>,
+    unpriced: Vec<UnpricedAsset>,
+}
+
+impl OraclePriceBatch {
+    /// The prices the oracle answered, keyed by asset.
+    #[must_use]
+    pub const fn prices(&self) -> &HashMap<Address, U256> {
+        &self.prices
+    }
+
+    /// The assets the oracle left unpriceable, with their faults.
+    #[must_use]
+    pub fn unpriced(&self) -> &[UnpricedAsset] {
+        &self.unpriced
+    }
+
+    /// The complete price map, or a refusal naming every asset the oracle left
+    /// out.
+    ///
+    /// A valuation reading a partial batch would value the missing leg at
+    /// nothing — which reports a liquidatable account as safe. So the partial
+    /// batch cannot be consumed as if it were whole.
+    ///
+    /// # Errors
+    ///
+    /// [`PriceError::Unpriced`] naming the assets this batch could not price.
+    pub fn complete(self) -> PriceResult<HashMap<Address, U256>> {
+        if self.unpriced.is_empty() {
+            Ok(self.prices)
+        } else {
+            Err(PriceError::Unpriced {
+                assets: self.unpriced.into_iter().map(|entry| entry.asset).collect(),
+            })
+        }
+    }
+}
+
 /// A typed Aave price-oracle reader.
 ///
 /// Constructed with the oracle contract address + the shared RPC provider; the
@@ -85,35 +137,44 @@ impl AavePriceOracle {
         as_uint(&values[0])
     }
 
-    /// Fetch prices for a batch of assets, tolerantly.
+    /// Fetch a batch of prices, keeping every refusal on the record.
     ///
-    /// A failure on one asset (contract revert, decode error, or any other RPC
-    /// failure) is logged and skipped, and the successfully-fetched prices are
-    /// returned: one unpriceable asset must not sink a batch. The per-call
-    /// [`get_asset_price`](Self::get_asset_price) is available for callers
-    /// needing strict, single-asset semantics. Fetches are sequential — one
-    /// `eth_call` per asset, no fan-out; concurrency is a consumer-tier
-    /// concern.
+    /// The answer is the prices the oracle gave *and* every asset it left
+    /// unpriceable, each with the fault it answered — a partial batch is a
+    /// stated fact, never a shorter map that reads as a complete one. Once a
+    /// valuation is reading prices, an asset the batch could not price must
+    /// reach the caller: [`OraclePriceBatch::complete`] refuses such a batch
+    /// naming those assets, so no consumer can value a leg it never priced.
+    ///
+    /// Fetches are sequential — one `eth_call` per asset, no fan-out;
+    /// concurrency is a consumer-tier concern. The per-call
+    /// [`get_asset_price`](Self::get_asset_price) is the strict single-asset
+    /// door.
     pub async fn fetch_prices(
         &self,
         assets: &[Address],
         block_number: Option<u64>,
-    ) -> HashMap<Address, U256> {
+    ) -> OraclePriceBatch {
         let mut prices: HashMap<Address, U256> = HashMap::with_capacity(assets.len());
+        let mut unpriced: Vec<UnpricedAsset> = Vec::new();
         for asset in assets {
             match self.get_asset_price(*asset, block_number).await {
                 Ok(price) => {
                     prices.insert(*asset, price);
                 }
-                Err(e) => {
+                Err(fault) => {
                     op_warn!(domain = aave, asset = %asset.to_checksum(None),
-                        %e,
+                        %fault,
                         "Aave oracle: failed to fetch price"
                     );
+                    unpriced.push(UnpricedAsset {
+                        asset: *asset,
+                        fault: fault.to_string(),
+                    });
                 }
             }
         }
-        prices
+        OraclePriceBatch { prices, unpriced }
     }
 }
 

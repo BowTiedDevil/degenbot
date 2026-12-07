@@ -19,19 +19,160 @@
 //! unchanged. None of them produces a reading, because a caller about to act on
 //! a position cannot tell a fabricated one from a real one.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use alloy::primitives::U256;
+use alloy::primitives::{Address, U256};
 use degenbot_core::address_utils::address_to_checksum_string;
 use degenbot_core::session_positions::{
     Freshness, HealthFactor, PositionIdentity, PositionObserver, PositionReading, PositionRefusal,
 };
 use degenbot_db::read_session::{
-    AavePositionRead, AavePositionReader, Observation, ObservationProvider, Policy, ReadError,
+    AaveAccountSnapshot, AavePositionRead, AavePositionReader, Observation, ObservationProvider,
+    Policy, ReadError,
 };
 use degenbot_db::{DbError, DegenbotDb};
+use degenbot_price::{AavePriceOracle, PriceError};
+use degenbot_rpc::provider::AlloyProvider;
+use thiserror::Error;
 
 use crate::analysis;
+
+/// The price source a position read values its market against.
+///
+/// A price is not a position fact: it belongs to the oracle the market names, at
+/// a block, and it is acquired outside the read transaction — the same shape the
+/// chain observation takes. A reader holding no source answers no prices, and
+/// the analysis refuses the first valuable leg it cannot price, naming the
+/// asset: an unpriceable position is a refusal, never a ratio built on a
+/// made-up unit price.
+pub trait AavePriceSource: Send + Sync {
+    /// Prices for `assets` in the market's own base currency, keyed by the
+    /// stored address strings the analysis keys on, read from the oracle
+    /// `market_id` names at `block`.
+    ///
+    /// # Errors
+    ///
+    /// [`PriceSourceRefusal`] when the market names no oracle, when the oracle
+    /// prices no such asset, or when the read itself failed.
+    fn prices(
+        &self,
+        market_id: i64,
+        assets: &[String],
+        block: u64,
+    ) -> Result<HashMap<String, U256>, PriceSourceRefusal>;
+}
+
+/// Why a price source could not value a position.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PriceSourceRefusal {
+    /// The market registers no price oracle, so nothing can price its assets.
+    #[error("the market names no price oracle")]
+    NoOracle,
+    /// The oracle answered no price for these assets.
+    #[error("no oracle price for {assets:?}")]
+    Unpriced {
+        /// The assets the oracle left unpriceable.
+        assets: Vec<Address>,
+    },
+    /// The read failed: a retry may clear it.
+    #[error("the price source failed: {reason}")]
+    Fault {
+        /// The fault, in the source's own words.
+        reason: String,
+    },
+}
+
+impl PriceSourceRefusal {
+    /// The refusal a caller acts on: an unpriced asset reproduces unchanged,
+    /// while a failed read is the one a retry can clear.
+    fn refuse(self, identity: PositionIdentity) -> PositionRefusal {
+        match self {
+            Self::Fault { reason } => PositionRefusal::TransientRead { identity, reason },
+            other => PositionRefusal::UnreadablePosition {
+                identity,
+                reason: other.to_string(),
+            },
+        }
+    }
+}
+
+/// The market's own price oracle, read at the block the position's reading
+/// reports.
+///
+/// Prices are taken at the reading's own block rather than at the head, so a
+/// valuation cannot value a position at one instant against prices from another.
+/// An endpoint that cannot answer for that block refuses the read instead of
+/// substituting a fresher price.
+pub struct OraclePriceSource {
+    db: Arc<DegenbotDb>,
+    provider: Arc<AlloyProvider>,
+}
+
+impl OraclePriceSource {
+    /// The source over `db`'s registered oracle address, reading through
+    /// `provider`.
+    #[must_use]
+    pub const fn new(db: Arc<DegenbotDb>, provider: Arc<AlloyProvider>) -> Self {
+        Self { db, provider }
+    }
+}
+
+impl AavePriceSource for OraclePriceSource {
+    fn prices(
+        &self,
+        market_id: i64,
+        assets: &[String],
+        block: u64,
+    ) -> Result<HashMap<String, U256>, PriceSourceRefusal> {
+        let oracle_address = self
+            .db
+            .fetch_aave_oracle_address(market_id)
+            .map_err(|error| PriceSourceRefusal::Fault {
+                reason: format!("the market's price oracle could not be read: {error}"),
+            })?
+            .ok_or(PriceSourceRefusal::NoOracle)?;
+        let oracle =
+            AavePriceOracle::new(&oracle_address, Arc::clone(&self.provider)).map_err(|error| {
+                PriceSourceRefusal::Fault {
+                    reason: format!(
+                        "the market's price oracle {oracle_address} is unusable: {error}"
+                    ),
+                }
+            })?;
+        let mut by_address: HashMap<Address, String> = HashMap::with_capacity(assets.len());
+        for asset in assets {
+            let address = asset
+                .parse::<Address>()
+                .map_err(|error| PriceSourceRefusal::Fault {
+                    reason: format!("the stored asset address {asset} is not an address: {error}"),
+                })?;
+            by_address.insert(address, asset.clone());
+        }
+        let requested: Vec<Address> = by_address.keys().copied().collect();
+        let batch = degenbot_core::runtime::get_runtime()
+            .block_on(oracle.fetch_prices(&requested, Some(block)));
+        let prices = match batch.complete() {
+            Ok(prices) => prices,
+            Err(PriceError::Unpriced { assets }) => {
+                return Err(PriceSourceRefusal::Unpriced { assets })
+            }
+            Err(other) => {
+                return Err(PriceSourceRefusal::Fault {
+                    reason: other.to_string(),
+                })
+            }
+        };
+        Ok(prices
+            .into_iter()
+            .filter_map(|(address, price)| {
+                by_address
+                    .get(&address)
+                    .map(|stored| (stored.clone(), price))
+            })
+            .collect())
+    }
+}
 
 /// The decision-facing position reader a position-acting consumer admits
 /// through: every read is a `RequireCurrent` read of the market's Aave state
@@ -48,16 +189,37 @@ use crate::analysis;
 pub struct AaveCurrentPositionObserver<P> {
     reads: AavePositionReader,
     provider: P,
+    prices: Option<Arc<dyn AavePriceSource>>,
 }
 
 impl<P> AaveCurrentPositionObserver<P> {
     /// The current-state observer over `db`'s Aave V3 state, acquiring its
     /// chain evidence from `provider` at every read.
+    ///
+    /// It holds no price source, so every position carrying value refuses for
+    /// want of a price: a reader that cannot price a market reports no ratio
+    /// for it. [`Self::with_price_source`] is the wiring that can.
     #[must_use]
     pub fn new(db: Arc<DegenbotDb>, provider: P) -> Self {
         Self {
             reads: AavePositionReader::new(db),
             provider,
+            prices: None,
+        }
+    }
+
+    /// The same observer, valuing each market against the oracle `prices`
+    /// reads.
+    #[must_use]
+    pub fn with_price_source(
+        db: Arc<DegenbotDb>,
+        provider: P,
+        prices: Arc<dyn AavePriceSource>,
+    ) -> Self {
+        Self {
+            reads: AavePositionReader::new(db),
+            provider,
+            prices: Some(prices),
         }
     }
 }
@@ -81,14 +243,17 @@ impl<P: ObservationProvider + Send + Sync> PositionObserver for AaveCurrentPosit
                     "the current-state chain observation could not be acquired: {error}"
                 ),
             })?;
-        self.reads
+        let cut = self
+            .reads
             .read_current(
                 chain_id,
                 &address_to_checksum_string(&identity.market()),
                 observation,
-                |position| read_in(position, identity, freshness),
+                |position| cut_in(position, identity, freshness),
             )
-            .map_err(|error| classify_current(&error, *identity))?
+            .map_err(|error| classify_current(&error, *identity))??;
+        let prices = price_map(self.prices.as_deref(), &cut, *identity)?;
+        value_position(&cut, &prices, identity)
     }
 }
 
@@ -101,14 +266,28 @@ impl<P: ObservationProvider + Send + Sync> PositionObserver for AaveCurrentPosit
 #[derive(Clone)]
 pub struct AavePositionObserver {
     reads: AavePositionReader,
+    prices: Option<Arc<dyn AavePriceSource>>,
 }
 
 impl AavePositionObserver {
-    /// The observer over `db`'s Aave V3 state.
+    /// The observer over `db`'s Aave V3 state, holding no price source: a
+    /// position carrying value refuses for want of a price.
+    /// [`Self::with_price_source`] is the wiring that can answer one.
     #[must_use]
-    pub const fn new(db: Arc<DegenbotDb>) -> Self {
+    pub fn new(db: Arc<DegenbotDb>) -> Self {
         Self {
             reads: AavePositionReader::new(db),
+            prices: None,
+        }
+    }
+
+    /// The same observer, valuing each market against the oracle `prices`
+    /// reads.
+    #[must_use]
+    pub fn with_price_source(db: Arc<DegenbotDb>, prices: Arc<dyn AavePriceSource>) -> Self {
+        Self {
+            reads: AavePositionReader::new(db),
+            prices: Some(prices),
         }
     }
 }
@@ -129,16 +308,17 @@ impl PositionObserver for AavePositionObserver {
         // One transaction covers the market resolution, the freshness decision,
         // and the account's rows: the reading is one cut of the updater's
         // state, and a read that refuses on freshness never touches an account
-        // row.
-        let answer: Result<PositionReading, PositionRefusal> = self
+        // row. The prices follow the cut, outside it.
+        let cut = self
             .reads
             .read(
                 chain_id,
                 &address_to_checksum_string(&identity.market()),
-                |position| read_in(position, identity, freshness),
+                |position| cut_in(position, identity, freshness),
             )
-            .map_err(|error| classify_read(&error, *identity))?;
-        answer
+            .map_err(|error| classify_read(&error, *identity))??;
+        let prices = price_map(self.prices.as_deref(), &cut, *identity)?;
+        value_position(&cut, &prices, identity)
     }
 }
 
@@ -170,20 +350,21 @@ impl AavePositionObserver {
                 identity: *identity,
             });
         };
-        let answer: Result<PositionReading, PositionRefusal> = self
+        let cut = self
             .reads
             .read_current(
                 chain_id,
                 &address_to_checksum_string(&identity.market()),
                 observation,
-                |position| read_in(position, identity, freshness),
+                |position| cut_in(position, identity, freshness),
             )
-            .map_err(|error| classify_current(&error, *identity))?;
-        answer
+            .map_err(|error| classify_current(&error, *identity))??;
+        let prices = price_map(self.prices.as_deref(), &cut, *identity)?;
+        value_position(&cut, &prices, identity)
     }
 }
 
-/// The one position read, taken inside the observer's read transaction.
+/// The one position cut, taken inside the observer's read transaction.
 ///
 /// The market resolves first, and the freshness decision comes straight after
 /// it: a caller that cannot use this observation should not cost three more
@@ -191,11 +372,11 @@ impl AavePositionObserver {
 /// and collateral configuration — follows. The body is policy-generic because
 /// the exploratory and the current door share it exactly: a file-backed read of
 /// either kind joins shared maintenance participation for its whole closure.
-fn read_in<P: Policy>(
+fn cut_in<P: Policy>(
     position: &AavePositionRead<'_, P>,
     identity: &PositionIdentity,
     freshness: &Freshness,
-) -> Result<Result<PositionReading, PositionRefusal>, ReadError> {
+) -> Result<Result<PositionCut, PositionRefusal>, ReadError> {
     let Some(market) = position.market() else {
         return Ok(Err(PositionRefusal::MarketNotServed {
             identity: *identity,
@@ -220,38 +401,94 @@ fn read_in<P: Policy>(
         }));
     }
 
-    let Some(user) = position.account(&address_to_checksum_string(&identity.account()))? else {
+    let market_id = market.id;
+    let Some(account) = position.account(&address_to_checksum_string(&identity.account()))? else {
         return Ok(Err(PositionRefusal::UnknownPosition {
             identity: *identity,
         }));
     };
+    Ok(Ok(PositionCut {
+        observed_block,
+        market_id,
+        account,
+    }))
+}
 
-    // The same pure analysis the batch path runs, so a per-position reading
-    // and the market-wide report cannot disagree about one account.
-    let summary = match analysis::analyze_user_position(
-        user.user(),
-        user.collateral_positions(),
-        user.debt_positions(),
-        user.collateral_config(),
-        None,
-    ) {
-        Ok(summary) => summary,
-        Err(error) => {
-            return Ok(Err(PositionRefusal::UnreadablePosition {
-                identity: *identity,
-                reason: error.to_string(),
-            }));
-        }
-    };
+/// What one position cut resolved, minus the prices: the block the reading
+/// reports, the market whose oracle must price it, and the account's own rows.
+struct PositionCut {
+    observed_block: u64,
+    market_id: i64,
+    account: AaveAccountSnapshot,
+}
 
-    match health_factor(summary.health_factor, *identity) {
-        Ok(health_factor) => Ok(Ok(PositionReading::new(
-            *identity,
-            observed_block,
-            health_factor,
-        ))),
-        Err(refusal) => Ok(Err(refusal)),
+impl PositionCut {
+    /// The distinct underlying addresses the account's legs name — exactly the
+    /// assets a valuation has to price, and nothing else.
+    fn assets(&self) -> Vec<String> {
+        let mut assets: Vec<String> = self
+            .account
+            .collateral_positions()
+            .iter()
+            .map(|position| position.underlying_address.clone())
+            .chain(
+                self.account
+                    .debt_positions()
+                    .iter()
+                    .map(|position| position.underlying_address.clone()),
+            )
+            .collect();
+        assets.sort_unstable();
+        assets.dedup();
+        assets
     }
+}
+
+/// The prices this read values its cut with, from the configured source.
+///
+/// No source answers an empty map rather than a unit price: the analysis then
+/// refuses the first valuable leg it cannot price, naming the asset.
+fn price_map(
+    source: Option<&dyn AavePriceSource>,
+    cut: &PositionCut,
+    identity: PositionIdentity,
+) -> Result<HashMap<String, U256>, PositionRefusal> {
+    let Some(source) = source else {
+        return Ok(HashMap::new());
+    };
+    source
+        .prices(cut.market_id, &cut.assets(), cut.observed_block)
+        .map_err(|refusal| refusal.refuse(identity))
+}
+
+/// The valuation a caller acts on: the account's own rows against the prices its
+/// market's oracle answered at the reading's block.
+///
+/// This is the same pure analysis the market-wide report runs, so a
+/// per-position reading and the report cannot disagree about one account, and
+/// an unpriced leg refuses here in the same words.
+fn value_position(
+    cut: &PositionCut,
+    prices: &HashMap<String, U256>,
+    identity: &PositionIdentity,
+) -> Result<PositionReading, PositionRefusal> {
+    let summary = analysis::analyze_user_position(
+        cut.account.user(),
+        cut.account.collateral_positions(),
+        cut.account.debt_positions(),
+        cut.account.collateral_config(),
+        Some(prices),
+    )
+    .map_err(|error| PositionRefusal::UnreadablePosition {
+        identity: *identity,
+        reason: error.to_string(),
+    })?;
+    let health_factor = health_factor(summary.health_factor, *identity)?;
+    Ok(PositionReading::new(
+        *identity,
+        cut.observed_block,
+        health_factor,
+    ))
 }
 
 /// Whether a `SQLite` failure is one a retry may clear.

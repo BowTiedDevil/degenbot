@@ -124,10 +124,21 @@ pub const EXECUTE_GAS_ENV: &str = "DEGENBOT_SIM_EXECUTE_GAS";
 pub fn execute_gas_limit() -> u64 {
     // typed schema key `simulation.sim_execute_gas`
     // (`DEGENBOT_SIM_EXECUTE_GAS`); the loader owns the env read.
-    ::degenbot_config::holder::config()
-        .simulation
-        .sim_execute_gas
-        .unwrap_or(INITIAL_EXECUTE_GAS)
+    execute_gas_limit_from(::degenbot_config::holder::config())
+}
+
+/// The `execute()` gas limit one config declares.
+///
+/// A declared zero is the schema's documented fallback, not a limit: a
+/// zero-gas call OOGs on its first instruction, so every simulated candidate
+/// would read as unprofitable — a configuration sentinel wearing the shape of a
+/// verdict.
+#[must_use]
+pub const fn execute_gas_limit_from(cfg: &::degenbot_config::BotConfig) -> u64 {
+    match cfg.simulation.sim_execute_gas {
+        Some(gas) if gas > 0 => gas,
+        _ => INITIAL_EXECUTE_GAS,
+    }
 }
 
 // Production builds `config` through the axis-aware `config_for_options`

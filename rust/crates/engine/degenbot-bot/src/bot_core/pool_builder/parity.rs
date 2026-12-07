@@ -17,7 +17,9 @@
 
 use alloy::primitives::Address;
 use degenbot_substrate::state_lock::LockSite;
-use degenbot_uniswap::deployments::AddressMismatch;
+use degenbot_uniswap::deployments::{
+    admits_assumed_default, AddressMismatch, AddressRefusal, Unverifiable, UnverifiableReason,
+};
 
 use crate::bot_core::Bot;
 
@@ -35,6 +37,11 @@ pub enum IdentityDivergence {
     /// path's historical `ValueError` text is unchanged.
     #[error(transparent)]
     Create2(AddressMismatch),
+    /// The deployment table holds no derivation for this `(chain, factory)`, so
+    /// the declared address could not be checked at all. The guard refuses
+    /// rather than reporting a verification it never performed.
+    #[error(transparent)]
+    Unverifiable(Unverifiable),
     /// A freshly minted construction identity disagreed with the identity the
     /// registry of record holds for the just-registered pool.
     #[error("construction identity parity violated for {address}: {detail}")]
@@ -44,6 +51,61 @@ pub enum IdentityDivergence {
         /// The field-by-field divergence, for the shell's diagnostic message.
         detail: String,
     },
+}
+
+/// What one CREATE2 identity check established for a registration.
+///
+/// [`Self::Verified`] means the deployment table's measured row reproduced the
+/// declared address. [`Self::Assumed`] means no shipped row names the
+/// `(chain, factory)`, so the declaration is left to
+/// [`degenbot_uniswap::deployments::admit_init_hash`] — the one place the
+/// documented mainnet default is admitted, and only on the chains that default
+/// is truthful on. The two stay distinct: an assumed identity is registered,
+/// never verified, and the authority a consumer asks is the table's provenance
+/// (`resolve_v2_init_hash` / `resolve_v3_init_hash`), never a success value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityStanding {
+    /// The shipped row's measured identity reproduced the declaration.
+    Verified,
+    /// No shipped row names the `(chain, factory)`: the assumed default is
+    /// admitted, so the identity is registered but not verified.
+    Assumed,
+}
+
+/// Whether the identity guard's no-row refusal is one the init-hash admission
+/// still decides: no shipped row, on a chain the documented mainnet default is
+/// admitted on. Every other unverifiable case has no door and stays a refusal.
+#[must_use]
+pub fn assumed_identity_admitted(chain_id: u64, unverifiable: &Unverifiable) -> bool {
+    matches!(unverifiable.reason, UnverifiableReason::NoShippedRow)
+        && admits_assumed_default(chain_id)
+}
+
+/// One deployment-table refusal turned into the parity verdict: a divergence,
+/// an admitted assumed identity, or the unverifiable refusal itself.
+fn standing_or_refusal(refusal: AddressRefusal) -> Result<IdentityStanding, IdentityDivergence> {
+    match refusal {
+        AddressRefusal::Mismatch(mismatch) => Err(IdentityDivergence::Create2(mismatch)),
+        AddressRefusal::Unverifiable(unverifiable) => {
+            if assumed_identity_admitted(unverifiable.chain_id, &unverifiable) {
+                Ok(IdentityStanding::Assumed)
+            } else {
+                Err(IdentityDivergence::Unverifiable(unverifiable))
+            }
+        }
+    }
+}
+
+impl IdentityDivergence {
+    /// The one translation from a deployment-table refusal to the parity
+    /// verdict the register path and the build path both consume.
+    #[must_use]
+    pub fn from_refusal(refusal: AddressRefusal) -> Self {
+        match refusal {
+            AddressRefusal::Mismatch(mismatch) => Self::Create2(mismatch),
+            AddressRefusal::Unverifiable(unverifiable) => Self::Unverifiable(unverifiable),
+        }
+    }
 }
 
 // ── The shared `CREATE2` identity verify ────────────────────────────────────
@@ -72,11 +134,13 @@ pub fn verify_v2_create2(
     address: Address,
     token0: Address,
     token1: Address,
-) -> Result<(), IdentityDivergence> {
-    degenbot_uniswap::deployments::verify_v2_pool_address(
+) -> Result<IdentityStanding, IdentityDivergence> {
+    match degenbot_uniswap::deployments::verify_v2_pool_address(
         chain_id, factory, address, token0, token1,
-    )
-    .map_err(IdentityDivergence::Create2)
+    ) {
+        Ok(()) => Ok(IdentityStanding::Verified),
+        Err(refusal) => standing_or_refusal(refusal),
+    }
 }
 
 /// Recompute the V3 `CREATE2` address (the salt includes the fee) and refuse
@@ -92,11 +156,13 @@ pub fn verify_v3_create2(
     token0: Address,
     token1: Address,
     fee: u32,
-) -> Result<(), IdentityDivergence> {
-    degenbot_uniswap::deployments::verify_v3_pool_address(
+) -> Result<IdentityStanding, IdentityDivergence> {
+    match degenbot_uniswap::deployments::verify_v3_pool_address(
         chain_id, factory, address, token0, token1, fee,
-    )
-    .map_err(IdentityDivergence::Create2)
+    ) {
+        Ok(()) => Ok(IdentityStanding::Verified),
+        Err(refusal) => standing_or_refusal(refusal),
+    }
 }
 
 /// Recompute the Aerodrome V2 EIP-1167 address (deployer + implementation +
@@ -112,11 +178,68 @@ pub fn verify_aerodrome_v2_create2(
     token0: Address,
     token1: Address,
     stable: bool,
-) -> Result<(), IdentityDivergence> {
-    degenbot_uniswap::deployments::verify_aerodrome_v2_pool_address(
+) -> Result<IdentityStanding, IdentityDivergence> {
+    match degenbot_uniswap::deployments::verify_aerodrome_v2_pool_address(
         chain_id, factory, address, token0, token1, stable,
-    )
-    .map_err(IdentityDivergence::Create2)
+    ) {
+        Ok(()) => Ok(IdentityStanding::Verified),
+        Err(refusal) => standing_or_refusal(refusal),
+    }
+}
+
+/// Recompute the V3 EIP-1167 clone address (the `implementation_address` +
+/// `tick_spacing` salt the Aerodrome Slipstream rows deploy) and refuse a
+/// divergence.
+///
+/// # Errors
+///
+/// [`IdentityDivergence::Create2`] on a verified mismatch,
+/// [`IdentityDivergence::Unverifiable`] when the row cannot derive one.
+pub fn verify_aerodrome_v3_create2(
+    chain_id: u64,
+    factory: Address,
+    address: Address,
+    token0: Address,
+    token1: Address,
+    tick_spacing: i32,
+) -> Result<IdentityStanding, IdentityDivergence> {
+    match degenbot_uniswap::deployments::verify_aerodrome_v3_pool_address(
+        chain_id,
+        factory,
+        address,
+        token0,
+        token1,
+        tick_spacing,
+    ) {
+        Ok(()) => Ok(IdentityStanding::Verified),
+        Err(refusal) => standing_or_refusal(refusal),
+    }
+}
+
+/// The V3 identity check that picks the derivation the row itself names: a
+/// standard CREATE2 row verifies against the token + fee salt, an EIP-1167
+/// clone row (the Aerodrome Slipstream deployments) against its implementation
+/// + tick-spacing derivation. One entry, so a clone pool is never handed to a
+/// salt its row cannot produce.
+///
+/// # Errors
+///
+/// [`IdentityDivergence`] for a verified mismatch, or when neither derivation
+/// can check the declaration.
+pub fn verify_v3_or_clone_create2(
+    chain_id: u64,
+    factory: Address,
+    address: Address,
+    token0: Address,
+    token1: Address,
+    fee: u32,
+    tick_spacing: i32,
+) -> Result<IdentityStanding, IdentityDivergence> {
+    if degenbot_uniswap::deployments::implementation_address(chain_id, factory).is_some() {
+        verify_aerodrome_v3_create2(chain_id, factory, address, token0, token1, tick_spacing)
+    } else {
+        verify_v3_create2(chain_id, factory, address, token0, token1, fee)
+    }
 }
 
 /// The address-keyed construction identity `(token0, token1, address)` — the
@@ -239,9 +362,7 @@ mod tests {
                 assert_eq!(address, a(3));
                 assert!(detail.contains("minted"), "{detail}");
             }
-            other @ IdentityDivergence::Create2(_) => {
-                panic!("a minted-vs-registered divergence: {other:?}")
-            }
+            other => panic!("a minted-vs-registered divergence: {other:?}"),
         }
     }
 
@@ -264,9 +385,7 @@ mod tests {
         let err = verify_v4_identity(minted, registered).expect_err("divergence refused");
         match err {
             IdentityDivergence::MintedVsRegistered { address, .. } => assert_eq!(address, a(4)),
-            other @ IdentityDivergence::Create2(_) => {
-                panic!("a minted-vs-registered divergence: {other:?}")
-            }
+            other => panic!("a minted-vs-registered divergence: {other:?}"),
         }
     }
 
@@ -286,5 +405,36 @@ mod tests {
         let divergence = IdentityDivergence::Create2(mismatch);
         assert_eq!(divergence.to_string(), mismatch.to_string());
         assert!(divergence.to_string().contains("CREATE2"));
+    }
+
+    #[test]
+    fn a_v2_registration_that_cannot_be_verified_is_refused() {
+        // No shipped row AND no admitted assumed hash (chain 56): no door, so
+        // the registration is refused.
+        let unshipped_factory = a(0xf0);
+        assert!(
+            matches!(
+                verify_v2_create2(56, unshipped_factory, a(1), a(2), a(3)),
+                Err(IdentityDivergence::Unverifiable(_))
+            ),
+            "a V2 registration with no row and no admitted hash must be refused"
+        );
+        // On a chain the assumed default is admitted, the same declaration is
+        // ASSUMED — registered, never verified.
+        assert_eq!(
+            verify_v2_create2(1, unshipped_factory, a(1), a(2), a(3)),
+            Ok(IdentityStanding::Assumed),
+            "the assumed-hash door admits the no-row case on the chains it is truthful on"
+        );
+    }
+
+    #[test]
+    fn a_v3_clone_registration_that_cannot_be_verified_is_refused() {
+        let aerodrome_v3_base_factory: Address =
+            alloy::primitives::address!("5e7BB104d84c7CB9B682AaC2F3d509f5F406809A");
+        assert!(
+            verify_v3_create2(8453, aerodrome_v3_base_factory, a(1), a(2), a(3), 500).is_err(),
+            "a clone row reached through the standard-salt guard must be refused"
+        );
     }
 }

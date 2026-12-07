@@ -498,7 +498,10 @@ class TestAerodromeFeeBoundary:
     """The Aerodrome door takes a CHARGED fraction (the opposite direction).
 
     The same boundary rule applies: a fraction at or above its denominator is
-    a 100% fee, and it raises rather than registering.
+    a 100% fee, and it raises rather than registering. The fixture runs on the
+    offline placeholder chain: its factory and pair are synthetic, so the
+    identity is the assumed one that scope admits — the fee boundary is the
+    subject, not the deployment identity.
     """
 
     def _register(self, bot: Bot, fee_numer: int, fee_denom: int) -> int:
@@ -518,7 +521,7 @@ class TestAerodromeFeeBoundary:
         )
 
     def test_a_total_charged_fee_raises(self) -> None:
-        bot = Bot(chain_id=8453)
+        bot = Bot(chain_id=0)
 
         with pytest.raises(ValueError, match="unusable fee fraction") as exc_info:
             self._register(bot, 10_000, 10_000)
@@ -526,7 +529,7 @@ class TestAerodromeFeeBoundary:
         assert "unusable fee fraction" in str(exc_info.value)
 
     def test_a_volatile_fee_registers(self) -> None:
-        bot = Bot(chain_id=8453)
+        bot = Bot(chain_id=0)
 
         pool_id = self._register(bot, 30, 10_000)
         pool = bot.get_pool(pool_id)

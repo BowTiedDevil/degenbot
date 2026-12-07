@@ -154,8 +154,17 @@ pub fn encode_v4_swap_call(
 }
 
 /// Decode the packed `BalanceDelta` (amount0 in the high 128 bits, amount1 in
-/// the low 128 bits) into (amount0, amount1) absolute magnitudes.
-pub fn decode_balance_delta(out: &[u8]) -> (U256, U256) {
+/// the low 128 bits) into the signed `(amount0, amount1)` the `PoolManager`
+/// answered, each a 128-bit two's-complement word sign-extended into the
+/// 256-bit value.
+///
+/// The sign is half the answer: the two legs of a swap carry opposite signs, and
+/// a magnitude-only reading makes a fill indistinguishable from its mirror —
+/// the opposite-direction swap of the same two amounts decodes to the same pair
+/// of magnitudes. Which side a sign names is the reader's convention to apply
+/// (`tests/tier3_path5000_v4_clamp.rs` pins the one this harness returns); the
+/// decoder's job is to report the answer verbatim.
+pub fn decode_balance_delta(out: &[u8]) -> (I256, I256) {
     let mut w32 = [0u8; 32];
     w32.copy_from_slice(&out[0..32]);
     let packed = U256::from_be_bytes(w32);
@@ -172,17 +181,18 @@ pub fn decode_balance_delta(out: &[u8]) -> (U256, U256) {
         U256::from_be_bytes(arr)
     };
     (
-        I256::from_raw(i128_to_u256(hi_u128 as i128)).unsigned_abs(),
-        I256::from_raw(i128_to_u256(lo_u128 as i128)).unsigned_abs(),
+        I256::from_raw(i128_to_u256(hi_u128 as i128)),
+        I256::from_raw(i128_to_u256(lo_u128 as i128)),
     )
 }
 
 /// Result of driving a swap through the real seeded PoolManager.
 pub struct V4RealSwap {
     pub verdict: Verdict,
-    /// `(amount0, amount1)` absolute magnitudes from the BalanceDelta (only
-    /// meaningful when `verdict` is `Accepted`).
-    pub delta: (U256, U256),
+    /// The signed `(amount0, amount1)` the `PoolManager` answered, absent unless
+    /// the swap was accepted: a refused swap moved nothing, and a zero delta
+    /// reports it as a swap that settled at zero.
+    pub delta: Option<(I256, I256)>,
     pub gas_used: u64,
 }
 
@@ -213,7 +223,7 @@ pub fn drive_real_v4_swap(
         Err(e) => {
             return V4RealSwap {
                 verdict: Verdict::Halted(format!("harness deploy failed: {e}")),
-                delta: (U256::ZERO, U256::ZERO),
+                delta: None,
                 gas_used: 0,
             }
         }
@@ -270,12 +280,57 @@ pub fn drive_real_v4_swap(
         Verdict::Accepted {
             output: oracle::Output::Call(b),
             ..
-        } => decode_balance_delta(b.as_ref()),
-        _ => (U256::ZERO, U256::ZERO),
+        } => Some(decode_balance_delta(b.as_ref())),
+        _ => None,
     };
     V4RealSwap {
         verdict,
         delta,
         gas_used,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_balance_delta;
+    use alloy::primitives::U256;
+
+    /// Pack a `(amount0, amount1)` pair the way a `PoolManager` returns it: each
+    /// amount a 128-bit two's-complement word, amount0 in the high half.
+    fn packed(amount0: i128, amount1: i128) -> [u8; 32] {
+        let mut word = [0u8; 32];
+        word[0..16].copy_from_slice(&amount0.to_be_bytes());
+        word[16..32].copy_from_slice(&amount1.to_be_bytes());
+        word
+    }
+
+    /// A V4 `BalanceDelta` is signed, and the two legs of a swap carry opposite
+    /// signs. A magnitude-only reading reports an opposite-direction fill of the
+    /// same two amounts as the identical answer, which is why the decoder keeps
+    /// the sign the `PoolManager` answered instead of its absolute value.
+    #[test]
+    fn v4_oracle_preserves_delta_sign() {
+        let (paid, received) = decode_balance_delta(&packed(1_000, -950));
+        assert!(!paid.is_negative(), "the positive leg stays positive");
+        assert!(received.is_negative(), "the negative leg stays negative");
+        assert_eq!(paid.unsigned_abs(), U256::from(1_000u64));
+        assert_eq!(received.unsigned_abs(), U256::from(950u64));
+
+        let (mirror_paid, mirror_received) = decode_balance_delta(&packed(-950, 1_000));
+        assert_eq!(mirror_paid.unsigned_abs(), received.unsigned_abs());
+        assert_eq!(mirror_received.unsigned_abs(), paid.unsigned_abs());
+        assert!(
+            mirror_paid.is_negative() && !mirror_received.is_negative(),
+            "the mirror swap pays the other currency, and the signs are the only thing that says so"
+        );
+
+        let (minus_one, zero) = decode_balance_delta(&packed(-1, 0));
+        assert!(minus_one.is_negative());
+        assert_eq!(
+            minus_one.unsigned_abs(),
+            U256::from(1u64),
+            "the 128-bit amount sign-extends into the 256-bit word"
+        );
+        assert_eq!(zero.unsigned_abs(), U256::ZERO);
     }
 }

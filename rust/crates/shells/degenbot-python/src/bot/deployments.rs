@@ -27,7 +27,7 @@ use crate::prelude::*;
 
 use address_utils::{address_to_checksum_string, parse_address};
 use degenbot_uniswap::deployments as core_deployments;
-use degenbot_uniswap::deployments::AddressMismatch;
+use degenbot_uniswap::deployments::AddressRefusal;
 
 /// Resolve the CREATE2 init code hash for a ``(chain_id, factory)`` pair from
 /// the embedded canonical `deployments.json`.
@@ -157,8 +157,8 @@ pub mod deployments {
 // the CREATE2 address from the JSON-sourced deployer + init hash and rejects
 // a mismatch with a clear `ValueError`.
 
-fn map_mismatch(m: AddressMismatch) -> pyo3::PyErr {
-    pyo3::exceptions::PyValueError::new_err(m.to_string())
+fn map_refusal(refusal: AddressRefusal) -> pyo3::PyErr {
+    pyo3::exceptions::PyValueError::new_err(refusal.to_string())
 }
 
 /// Verify an Aerodrome V3 (Slipstream) pool registration's declared address
@@ -182,5 +182,5 @@ pub(crate) fn verify_aerodrome_v3(
         token1,
         tick_spacing,
     )
-    .map_err(map_mismatch)
+    .map_err(map_refusal)
 }

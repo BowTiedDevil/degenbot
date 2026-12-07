@@ -76,6 +76,17 @@ pub enum IdentityMismatchShape {
         /// The field-by-field divergence (log-only).
         detail: String,
     },
+    /// The deployment table holds no derivation for the declared address's
+    /// `(chain, factory)`, so no recomputation was possible: the lookup key and
+    /// the guard's own rendering (log-only) ride here.
+    Unverifiable {
+        /// The chain id used for the deployment lookup.
+        chain_id: u64,
+        /// The factory looked up.
+        factory: Address,
+        /// The guard's rendering (log-only, never a label).
+        detail: String,
+    },
 }
 
 /// Why a persisted snapshot could not be loaded.
@@ -319,7 +330,8 @@ impl RefusalKind {
             | Self::VerifyNotConfigured { detail, .. } => Some(detail),
             Self::IdentityMismatch { shape, .. } => Some(match shape {
                 IdentityMismatchShape::Create2 { detail, .. }
-                | IdentityMismatchShape::MintedVsRegistered { detail, .. } => detail,
+                | IdentityMismatchShape::MintedVsRegistered { detail, .. }
+                | IdentityMismatchShape::Unverifiable { detail, .. } => detail,
             }),
             Self::RegisterRefused { reason, .. } => match reason {
                 RegisterRefusal::AlreadyRegistered { detail, .. }

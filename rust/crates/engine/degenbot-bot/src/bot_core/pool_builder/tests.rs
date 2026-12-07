@@ -1501,11 +1501,16 @@ async fn build_v2_refuses_an_unmeasured_init_hash_off_mainnet() {
     let io = io_with(f);
 
     match builder::build_v2(BSC, pool, &io, Some(18_000_000)).await {
-        Err(builder::PoolBuilderError::UnverifiedInitHash(refusal)) => {
-            assert_eq!(refusal.chain_id, BSC);
-            assert_eq!(refusal.factory, UNISWAP_V2.factory);
-        }
-        other => panic!("expected the unverified-init-hash refusal, got {other:?}"),
+        Err(builder::PoolBuilderError::Identity(divergence)) => match *divergence {
+            crate::bot_core::pool_builder::parity::IdentityDivergence::Unverifiable(
+                unverifiable,
+            ) => {
+                assert_eq!(unverifiable.chain_id, BSC);
+                assert_eq!(unverifiable.factory, UNISWAP_V2.factory);
+            }
+            other => panic!("expected the unverifiable-identity refusal, got {other:?}"),
+        },
+        other => panic!("expected the unverifiable-identity refusal, got {other:?}"),
     }
 }
 
@@ -1518,7 +1523,7 @@ async fn build_v3_refuses_an_unmeasured_init_hash_off_mainnet() {
     const BSC: u64 = 56;
     let tok0: Address = alloy::primitives::address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
     let tok1: Address = alloy::primitives::address!("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
-    let pool: Address = alloy::primitives::address!("0x2222222222222222222222222222222222222222");
+    let pool: Address = fixture_identity::v3_pool(tok0, tok1, 3_000);
 
     let mut f = FakeRpc::new();
     f.set(abi::selector(b"factory()"), addr_word(FACTORY));
@@ -1547,11 +1552,16 @@ async fn build_v3_refuses_an_unmeasured_init_hash_off_mainnet() {
     let io = io_with(f);
 
     match builder::build_v3(BSC, pool, None, &io, Some(9_000_000)).await {
-        Err(builder::PoolBuilderError::UnverifiedInitHash(refusal)) => {
-            assert_eq!(refusal.chain_id, BSC);
-            assert_eq!(refusal.factory, FACTORY);
-        }
-        other => panic!("expected the unverified-init-hash refusal, got {other:?}"),
+        Err(builder::PoolBuilderError::Identity(divergence)) => match *divergence {
+            crate::bot_core::pool_builder::parity::IdentityDivergence::Unverifiable(
+                unverifiable,
+            ) => {
+                assert_eq!(unverifiable.chain_id, BSC);
+                assert_eq!(unverifiable.factory, FACTORY);
+            }
+            other => panic!("expected the unverifiable-identity refusal, got {other:?}"),
+        },
+        other => panic!("expected the unverifiable-identity refusal, got {other:?}"),
     }
 }
 
@@ -1582,11 +1592,10 @@ fn v2_reserve_refusal_names_its_reason() {
 async fn build_v3_assembles_sparse_register_params_from_onchain() {
     use degenbot_pools::PoolTickCoverage;
     // Fake factory NOT in the JSON → CREATE2 verify is skipped (ad-hoc path).
-    let factory: Address =
-        alloy::primitives::address!("0x1111111111111111111111111111111111111111");
+    let factory: Address = fixture_identity::V3_FACTORY;
     let tok0: Address = alloy::primitives::address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
     let tok1: Address = alloy::primitives::address!("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
-    let pool: Address = alloy::primitives::address!("0x2222222222222222222222222222222222222222");
+    let pool: Address = fixture_identity::v3_pool(tok0, tok1, 3_000);
 
     let mut f = FakeRpc::new();
     f.set(abi::selector(b"factory()"), addr_word(factory));
@@ -1869,11 +1878,10 @@ async fn build_v3_db_hit_yields_tracked() {
     use degenbot_pools::PoolTickCoverage;
     use hashbrown::HashMap;
 
-    let factory: Address =
-        alloy::primitives::address!("0x1111111111111111111111111111111111111111");
+    let factory: Address = fixture_identity::V3_FACTORY;
     let tok0: Address = alloy::primitives::address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
     let tok1: Address = alloy::primitives::address!("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
-    let pool: Address = alloy::primitives::address!("0x2222222222222222222222222222222222222222");
+    let pool: Address = fixture_identity::v3_pool(tok0, tok1, 3_000);
 
     let mut f = FakeRpc::new();
     f.set(abi::selector(b"factory()"), addr_word(factory));
@@ -1937,11 +1945,10 @@ async fn build_v3_db_hit_stamps_tick_data_block_at_db_liquidity_update_block() {
     use degenbot_pools::PoolTickCoverage;
     use hashbrown::HashMap;
 
-    let factory: Address =
-        alloy::primitives::address!("0x1111111111111111111111111111111111111111");
+    let factory: Address = fixture_identity::V3_FACTORY;
     let tok0: Address = alloy::primitives::address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
     let tok1: Address = alloy::primitives::address!("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
-    let pool: Address = alloy::primitives::address!("0x2222222222222222222222222222222222222222");
+    let pool: Address = fixture_identity::v3_pool(tok0, tok1, 3_000);
 
     let mut f = FakeRpc::new();
     f.set(abi::selector(b"factory()"), addr_word(factory));
@@ -3651,6 +3658,7 @@ async fn resolve_v4_identity_empty_overrides_is_missing_identity() {
 // over a family-tagged `PoolConstruction` request — the same value the route
 // dispatches on, so the verdict fold is exercised wherever route behavior is.
 
+use crate::bot_core::fixture_identity;
 use crate::bot_core::pool_builder::construction_door::{ConstructionVerdict, PoolConstruction};
 use crate::bot_core::pool_builder::route;
 use crate::bot_core::Bot;
@@ -3782,11 +3790,10 @@ async fn construction_door_v3_unserved_factory_refuses_loud() {
 async fn construction_door_v3_matched_rung_builds_and_registers() {
     // The route walk answers a served factory with a CONSTRUCTED, REGISTERED
     // pool: one immutable batch, the seeded build, one registration.
-    let factory: Address =
-        alloy::primitives::address!("0x1111111111111111111111111111111111111111");
+    let factory: Address = fixture_identity::V3_FACTORY;
     let tok0: Address = alloy::primitives::address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
     let tok1: Address = alloy::primitives::address!("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
-    let pool: Address = alloy::primitives::address!("0x2222222222222222222222222222222222222222");
+    let pool: Address = fixture_identity::v3_pool(tok0, tok1, 3_000);
 
     let io = io_with(v3_route_fake(factory, tok0, tok1));
     let bot = Bot::new(1);
@@ -3813,9 +3820,10 @@ async fn construction_door_v3_matched_rung_builds_and_registers() {
     assert_eq!(identity.address, pool);
     assert_eq!(identity.pair(), Some((tok0, tok1)));
     assert_eq!(identity.factory, Some(factory));
-    // The variant echo is derived core-side from the built factory (the
-    // deployment table's DEX name, "uniswap-v3" for an unknown deployment).
-    assert_eq!(identity.variant, "uniswap-v3");
+    // The variant echo is derived core-side from the built factory: the
+    // shipped Uniswap V3 row's DEX name ("uniswap-v3" is the unknown-deployment
+    // fallback).
+    assert_eq!(identity.variant, "uniswap");
     assert_eq!(
         bot.state_arc()
             .read_at(LockSite::Core)
@@ -3880,23 +3888,14 @@ async fn construction_door_v3_seeds_the_anchor_only_from_a_positive_block() {
     // The seed mirrors the driver's `block is not None and block > 0` gate: a
     // construction with no block (or at genesis) has nothing to anchor to, so
     // the journal stays empty instead of carrying a delta at a made-up block.
-    let factory: Address =
-        alloy::primitives::address!("0x1111111111111111111111111111111111111111");
+    let factory: Address = fixture_identity::V3_FACTORY;
     let tok0: Address = alloy::primitives::address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
     let tok1: Address = alloy::primitives::address!("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
     let io = io_with(v3_route_fake(factory, tok0, tok1));
     let bot = Bot::new(1);
 
-    for (pool, block) in [
-        (
-            alloy::primitives::address!("0x3333333333333333333333333333333333333333"),
-            None,
-        ),
-        (
-            alloy::primitives::address!("0x4444444444444444444444444444444444444444"),
-            Some(0),
-        ),
-    ] {
+    let pool = fixture_identity::v3_pool(tok0, tok1, 3_000);
+    for (_pool, block) in [(pool, None), (pool, Some(0))] {
         let built = bot
             .construct_pool(
                 &route::ConstructionRoute::generic_only(),
@@ -3931,11 +3930,10 @@ async fn construction_identity_parity_guard_reads_registered_identity_and_refuse
     // the address-keyed red path, exercised where the identity is minted.
     use crate::bot_core::pool_builder::parity;
 
-    let factory: Address =
-        alloy::primitives::address!("0x1111111111111111111111111111111111111111");
+    let factory: Address = fixture_identity::V3_FACTORY;
     let tok0: Address = alloy::primitives::address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
     let tok1: Address = alloy::primitives::address!("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
-    let pool: Address = alloy::primitives::address!("0x2222222222222222222222222222222222222222");
+    let pool: Address = fixture_identity::v3_pool(tok0, tok1, 3_000);
 
     let mut f = FakeRpc::new();
     f.set(abi::selector(b"factory()"), addr_word(factory));
@@ -4004,9 +4002,7 @@ async fn construction_identity_parity_guard_reads_registered_identity_and_refuse
         parity::IdentityDivergence::MintedVsRegistered { address, .. } => {
             assert_eq!(address, pool);
         }
-        other @ parity::IdentityDivergence::Create2(_) => {
-            panic!("a minted-vs-registered divergence: {other:?}")
-        }
+        other => panic!("a minted-vs-registered divergence: {other:?}"),
     }
 }
 
@@ -4834,11 +4830,10 @@ async fn construction_door_v3_rides_its_family_only_inputs() {
     // pool — no side request value survives the dispatch.
     use degenbot_db::snapshot::{LiquidityAtTick, LiquidityMap};
 
-    let factory: Address =
-        alloy::primitives::address!("0x1111111111111111111111111111111111111111");
+    let factory: Address = fixture_identity::V3_FACTORY;
     let tok0: Address = alloy::primitives::address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
     let tok1: Address = alloy::primitives::address!("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
-    let pool: Address = alloy::primitives::address!("0x2222222222222222222222222222222222222222");
+    let pool: Address = fixture_identity::v3_pool(tok0, tok1, 3_000);
 
     let mut f = FakeRpc::new();
     f.set(abi::selector(b"factory()"), addr_word(factory));
@@ -4934,11 +4929,10 @@ async fn construction_door_folds_an_admission_race_to_the_winners_pool_id() {
     // every call): the loser's write-door `AlreadyRegistered` is a race
     // artifact, so it folds to the winner's pool id — never a second pool,
     // never a refusal. Only the winner seeds the genesis anchor.
-    let factory: Address =
-        alloy::primitives::address!("0x1111111111111111111111111111111111111111");
+    let factory: Address = fixture_identity::V3_FACTORY;
     let tok0: Address = alloy::primitives::address!("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
     let tok1: Address = alloy::primitives::address!("0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
-    let pool: Address = alloy::primitives::address!("0x2222222222222222222222222222222222222222");
+    let pool: Address = fixture_identity::v3_pool(tok0, tok1, 3_000);
 
     let mut f = v3_route_fake(factory, tok0, tok1);
     f.set_yielding();
@@ -5572,9 +5566,12 @@ async fn construction_consumes_the_resolved_factory_with_no_second_read() {
     // identity module's read is the only one, and the construction route's
     // rung decision and the V3 build both consume the resolved identity
     // instead of issuing their own reads.
-    let pool: Address = alloy::primitives::address!("0x2222222222222222222222222222222222222222");
+    let pool: Address = fixture_identity::v3_pool(T0, T1, 3_000);
     let mut f = FakeRpc::new();
-    f.set(abi::selector(b"factory()"), addr_word(ADHOC_FACTORY));
+    f.set(
+        abi::selector(b"factory()"),
+        addr_word(fixture_identity::V3_FACTORY),
+    );
     f.set(abi::selector(b"token0()"), addr_word(T0));
     f.set(abi::selector(b"token1()"), addr_word(T1));
     f.set(
@@ -5602,7 +5599,7 @@ async fn construction_consumes_the_resolved_factory_with_no_second_read() {
 
     let identity = resolve_pool_identity(1, pool, &io).await.unwrap();
     assert_eq!(identity.family, PoolIdentityFamily::ConcentratedLiquidity);
-    assert_eq!(identity.factory, Some(ADHOC_FACTORY));
+    assert_eq!(identity.factory, Some(fixture_identity::V3_FACTORY));
 
     let bot = Bot::new(1);
     let verdict = bot

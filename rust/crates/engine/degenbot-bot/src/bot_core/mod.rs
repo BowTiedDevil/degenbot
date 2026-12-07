@@ -72,6 +72,8 @@ pub(crate) mod verify_lifecycle;
 pub(crate) mod snapshot_verify;
 pub(crate) mod solve_anchor;
 
+#[cfg(test)]
+pub(crate) mod fixture_identity;
 #[expect(clippy::unwrap_used, clippy::expect_used, clippy::print_stderr)]
 #[cfg(test)]
 mod snapshot_load_tests;

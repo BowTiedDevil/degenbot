@@ -24,7 +24,7 @@ use degenbot_db::rows::{
 use degenbot_pools::BuildFailure;
 use degenbot_rpc::abi;
 use degenbot_substrate::state_lock::LockSite;
-use degenbot_uniswap::create2::compute_v2_address;
+use degenbot_uniswap::create2::{compute_v2_address, compute_v3_address};
 use degenbot_uniswap::dex_identity;
 use hashbrown::HashMap;
 
@@ -50,16 +50,16 @@ const USDC: Address = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
 const WETH: Address = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
 const DAI: Address = address!("6B175474E89094C44Da98b954EedeAC495271d0F");
 const USDT: Address = address!("dAC17F958D2ee523a2206206994597C13D831ec7");
-const V3_FACTORY: Address = address!("1111111111111111111111111111111111111111");
-const V3_POOL: Address = address!("2222222222222222222222222222222222222222");
+const V3_FACTORY: Address = address!("1F98431c8aD98523631AE4a59f267346ea31F984");
 const V4_PM: Address = address!("3333333333333333333333333333333333333333");
 const V4_POOL_ID: [u8; 32] = [0xcd; 32];
-const V3_POOL_DAI: Address = address!("4444444444444444444444444444444444444444");
-const V3_POOL_USDT: Address = address!("5555555555555555555555555555555555555555");
 const BLOCK: u64 = 18_000_000;
 
 /// The fixture chain (mainnet — the presets are mainnet's).
 const CHAIN_ID: u64 = 1;
+
+/// Arbitrum: the chain the Camelot presets' deployment rows are shipped on.
+const CAMELOT_CHAIN: u64 = 42_161;
 
 // ── the ABI encoders ────────────────────────────────────────────────────────
 
@@ -322,8 +322,37 @@ fn sushi_v2_hop() -> DiscoveredHop {
     }
 }
 
+/// The CREATE2 address of a V3 pool for `token0`/`token1` at `fee`, derived
+/// from the shipped Uniswap V3 mainnet row — the V3 twin of [`v2_address`], so
+/// the fixture's pools are identities the registration can actually verify.
+fn v3_address(token0: Address, token1: Address, fee: u32) -> Address {
+    v3_address_on(CHAIN_ID, token0, token1, fee)
+}
+
+/// The same derivation on `chain_id`: Uniswap's V3 factory is shipped at this
+/// address on every chain the fixture world uses.
+fn v3_address_on(chain_id: u64, token0: Address, token1: Address, fee: u32) -> Address {
+    let init_hash = match degenbot_uniswap::deployments::resolve_v3_init_hash(chain_id, V3_FACTORY)
+    {
+        degenbot_uniswap::deployments::InitHashProvenance::Record(init_hash) => init_hash,
+        other => unreachable!("the Uniswap V3 mainnet row carries a measured init hash: {other:?}"),
+    };
+    compute_v3_address(
+        degenbot_uniswap::deployments::resolve_deployer(chain_id, V3_FACTORY),
+        token0,
+        token1,
+        fee,
+        init_hash,
+    )
+}
+
+/// The cycle's V3 pool (USDC/WETH at the fixture fee).
+fn v3_pool() -> Address {
+    v3_address(USDC, WETH, 3_000)
+}
+
 fn v3_hop() -> DiscoveredHop {
-    DiscoveredHop::V3 { address: V3_POOL }
+    DiscoveredHop::V3 { address: v3_pool() }
 }
 
 fn v4_hop() -> DiscoveredHop {
@@ -347,7 +376,13 @@ fn set_v2(rpc: &mut FakeRpc, dex: &dex_identity::DexIdentity, token0: Address, t
 }
 
 /// The V3 concentrated-liquidity reads.
-fn set_v3(rpc: &mut FakeRpc, pool: Address, token0: Address, token1: Address) {
+fn set_v3(rpc: &mut FakeRpc, token0: Address, token1: Address) -> Address {
+    set_v3_on(CHAIN_ID, rpc, token0, token1)
+}
+
+/// The same fixture reads on `chain_id` (see [`v3_address_on`]).
+fn set_v3_on(chain_id: u64, rpc: &mut FakeRpc, token0: Address, token1: Address) -> Address {
+    let pool = v3_address_on(chain_id, token0, token1, 3_000);
     rpc.set(pool, b"factory()", addr_word(V3_FACTORY));
     rpc.set(pool, b"token0()", addr_word(token0));
     rpc.set(pool, b"token1()", addr_word(token1));
@@ -356,6 +391,7 @@ fn set_v3(rpc: &mut FakeRpc, pool: Address, token0: Address, token1: Address) {
     rpc.set(pool, b"slot0()", slot0_word());
     rpc.set(pool, b"liquidity()", uint_word(1_000_000_000, 128));
     rpc.set(pool, b"tickBitmap(int16)", uint_word(0, 256));
+    pool
 }
 
 /// The V4 manager-scoped reads.
@@ -408,9 +444,9 @@ fn camelot_stable_hop() -> DiscoveredHop {
 fn four_hop_rpc() -> FakeRpc {
     let mut rpc = FakeRpc::new();
     set_v2(&mut rpc, &dex_identity::UNISWAP_V2, USDC, WETH);
-    set_v3(&mut rpc, V3_POOL_DAI, WETH, DAI);
+    set_v3(&mut rpc, WETH, DAI);
     set_v2(&mut rpc, &dex_identity::SUSHISWAP_V2, DAI, USDT);
-    set_v3(&mut rpc, V3_POOL_USDT, USDT, USDC);
+    set_v3(&mut rpc, USDT, USDC);
     rpc
 }
 
@@ -420,13 +456,13 @@ fn four_hop_hops() -> Vec<DiscoveredHop> {
             address: v2_address(&dex_identity::UNISWAP_V2, USDC, WETH),
         },
         DiscoveredHop::V3 {
-            address: V3_POOL_DAI,
+            address: v3_address(WETH, DAI, 3_000),
         },
         DiscoveredHop::V2 {
             address: v2_address(&dex_identity::SUSHISWAP_V2, DAI, USDT),
         },
         DiscoveredHop::V3 {
-            address: V3_POOL_USDT,
+            address: v3_address(USDT, USDC, 3_000),
         },
     ]
 }
@@ -435,7 +471,7 @@ fn four_hop_hops() -> Vec<DiscoveredHop> {
 fn cycle_rpc() -> FakeRpc {
     let mut rpc = FakeRpc::new();
     set_v2(&mut rpc, &dex_identity::UNISWAP_V2, USDC, WETH);
-    set_v3(&mut rpc, V3_POOL, USDC, WETH);
+    set_v3(&mut rpc, USDC, WETH);
     rpc
 }
 
@@ -482,6 +518,12 @@ impl Harness {
         Self::with_db(rpc, Arc::new(NoDb))
     }
 
+    /// A harness whose bot runs on `chain_id`: a fixture exercising a preset
+    /// whose deployment row is shipped on another chain declares that chain.
+    fn new_on(chain_id: u64, rpc: FakeRpc) -> Self {
+        Self::with_settings_on(chain_id, rpc, Arc::new(NoDb), default_settings())
+    }
+
     fn with_db(rpc: FakeRpc, db: Arc<dyn DbConstruction + Send + Sync>) -> Self {
         Self::with_settings(rpc, db, default_settings())
     }
@@ -491,8 +533,17 @@ impl Harness {
         db: Arc<dyn DbConstruction + Send + Sync>,
         settings: AdmissionSettings,
     ) -> Self {
+        Self::with_settings_on(CHAIN_ID, rpc, db, settings)
+    }
+
+    fn with_settings_on(
+        chain_id: u64,
+        rpc: FakeRpc,
+        db: Arc<dyn DbConstruction + Send + Sync>,
+        settings: AdmissionSettings,
+    ) -> Self {
         let io = Arc::new(ConstructionIo::new(db, Arc::new(rpc)));
-        let bot = Arc::new(Bot::new(CHAIN_ID));
+        let bot = Arc::new(Bot::new(chain_id));
         let stages = Arc::new(EngineStages::with_core(bot.state_arc(), bot.active_delta()));
         // The fixture's ONE registration store: the verify home settles its
         // standings there and the admission reads them, exactly as the driver
@@ -961,7 +1012,7 @@ async fn the_edge_kind_is_equivalent_to_the_onchain_probe() {
         Some(degenbot_pools::RegisteredPoolFamily::V3)
     );
     assert_eq!(
-        crate::bot_core::probe_pool_type(&harness.io, V3_POOL, Some(BLOCK))
+        crate::bot_core::probe_pool_type(&harness.io, v3_pool(), Some(BLOCK))
             .await
             .unwrap(),
         crate::bot_core::PoolFamily::V3
@@ -1017,10 +1068,22 @@ async fn a_family_level_construction_refusal_aborts_the_crawl() {
 async fn a_direction_invariant_violation_aborts_the_crawl() {
     let mut rpc = FakeRpc::new();
     set_v2(&mut rpc, &dex_identity::UNISWAP_V2, USDC, WETH);
-    // A second pool on a disjoint pair: the chain cannot close.
-    set_v3(&mut rpc, V3_POOL, DAI, USDC);
+    // The hop's pool serves a disjoint pair: the chain cannot close.
+    let mismatched = set_v3(&mut rpc, DAI, USDC);
     let harness = Harness::new(rpc);
-    let err = harness.run(&cycle_unit(0)).await.unwrap_err();
+    let err = harness
+        .run(&CrawlUnit {
+            seq: 0,
+            hops: vec![
+                v2_hop(),
+                DiscoveredHop::V3 {
+                    address: mismatched,
+                },
+            ],
+            directions: None,
+        })
+        .await
+        .unwrap_err();
     assert!(
         matches!(err, CrawlAbort::Direction(_)),
         "an unclosed cycle is a direction invariant violation: {err}"
@@ -1037,7 +1100,7 @@ async fn the_verify_memo_answers_one_lifecycle_per_pool() {
     let mut rpc = FakeRpc::new();
     set_v2(&mut rpc, &dex_identity::UNISWAP_V2, USDC, WETH);
     set_v2(&mut rpc, &dex_identity::SUSHISWAP_V2, USDC, WETH);
-    set_v3(&mut rpc, V3_POOL, USDC, WETH);
+    set_v3(&mut rpc, USDC, WETH);
     let harness = Harness::new(rpc);
 
     let first = CrawlUnit {
@@ -1519,7 +1582,7 @@ async fn the_verify_fact_is_joined_across_the_two_adapters() {
     let mut rpc = FakeRpc::new();
     set_v2(&mut rpc, &dex_identity::UNISWAP_V2, USDC, WETH);
     set_v2(&mut rpc, &dex_identity::SUSHISWAP_V2, USDC, WETH);
-    set_v3(&mut rpc, V3_POOL, USDC, WETH);
+    set_v3(&mut rpc, USDC, WETH);
     let harness = Harness::new(rpc);
 
     let offered = CrawlUnit {
@@ -1560,7 +1623,7 @@ async fn verification_and_admission_settle_one_ledger() {
     let harness = Harness::new(cycle_rpc());
     harness.run_direct(&cycle_unit(0)).await.unwrap();
 
-    let key = PreBuildIdentity::Address(V3_POOL);
+    let key = PreBuildIdentity::Address(v3_pool());
     assert_eq!(
         harness.ledger.pool_standing(&key),
         Some(PoolStanding::Verified),
@@ -1586,7 +1649,7 @@ async fn verification_and_admission_settle_one_ledger() {
 async fn a_registered_verified_pool_is_never_memoized_unregistrable() {
     let harness = Harness::new(cycle_rpc());
     harness.run(&cycle_unit(0)).await.unwrap();
-    let verified = PreBuildIdentity::Address(V3_POOL);
+    let verified = PreBuildIdentity::Address(v3_pool());
     assert_eq!(
         harness.ledger.pool_standing(&verified),
         Some(PoolStanding::Verified)
@@ -1753,13 +1816,13 @@ fn capability_skip(receipt: &CrawlReceipt) -> Option<&Option<String>> {
 async fn an_unsupported_built_family_refuses_before_verify_and_memoizes_the_pool() {
     let mut rpc = FakeRpc::new();
     set_camelot_stable(&mut rpc, USDC, WETH);
-    set_v3(&mut rpc, V3_POOL, USDC, WETH);
-    let harness = Harness::new(rpc);
+    let v3 = set_v3_on(CAMELOT_CHAIN, &mut rpc, USDC, WETH);
+    let harness = Harness::new_on(CAMELOT_CHAIN, rpc);
 
     let receipt = harness
         .run(&CrawlUnit {
             seq: 0,
-            hops: vec![camelot_stable_hop(), v3_hop()],
+            hops: vec![camelot_stable_hop(), DiscoveredHop::V3 { address: v3 }],
             directions: None,
         })
         .await
@@ -1844,8 +1907,8 @@ async fn an_unsupported_built_family_refuses_before_verify_and_memoizes_the_pool
 async fn a_capability_refusal_supersedes_a_verified_standing_and_then_memoizes() {
     let mut rpc = FakeRpc::new();
     set_camelot_stable(&mut rpc, USDC, WETH);
-    set_v3(&mut rpc, V3_POOL, USDC, WETH);
-    let harness = Harness::new(rpc);
+    let v3 = set_v3_on(CAMELOT_CHAIN, &mut rpc, USDC, WETH);
+    let harness = Harness::new_on(CAMELOT_CHAIN, rpc);
 
     let key = PreBuildIdentity::Address(match camelot_stable_hop() {
         DiscoveredHop::V2 { address } => address,
@@ -1861,7 +1924,7 @@ async fn a_capability_refusal_supersedes_a_verified_standing_and_then_memoizes()
     let receipt = harness
         .run(&CrawlUnit {
             seq: 0,
-            hops: vec![camelot_stable_hop(), v3_hop()],
+            hops: vec![camelot_stable_hop(), DiscoveredHop::V3 { address: v3 }],
             directions: None,
         })
         .await
@@ -2205,7 +2268,7 @@ async fn the_gate_replays_the_memo_cause_without_re_evaluating() {
             }),
             true,
         ),
-        (harness.registered_pool_id(V3_POOL), false),
+        (harness.registered_pool_id(v3_pool()), false),
     ];
     assert_eq!(
         harness

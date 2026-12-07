@@ -142,10 +142,16 @@ fn clamped_committed_input_fills_byte_exact_under_5m() {
     );
     match &green.verdict {
         Verdict::Accepted { .. } => {
+            let amount0 = green.delta.map(|(amount0, _)| amount0);
             assert_eq!(
-                green.delta.0,
-                U256::from(RECORDED_V4_OUTPUT),
+                amount0.map(I256::unsigned_abs),
+                Some(U256::from(RECORDED_V4_OUTPUT)),
                 "GREEN: real PoolManager amount0 must be byte-exact to the recorded output"
+            );
+            assert_eq!(
+                amount0.map(|amount0| amount0.is_negative()),
+                Some(false),
+                "amount0 is the leg this buy is credited, and the answer's sign says so"
             );
             // A clean fill (~190k) is orders of magnitude under the 5M ceiling.
             assert!(

@@ -43,6 +43,11 @@ impl RefusalKind {
                     detail: detail.clone(),
                 }
             }
+            IdentityDivergence::Unverifiable(unverifiable) => IdentityMismatchShape::Unverifiable {
+                chain_id: unverifiable.chain_id,
+                factory: unverifiable.factory,
+                detail: unverifiable.to_string(),
+            },
         };
         Self::IdentityMismatch {
             family,

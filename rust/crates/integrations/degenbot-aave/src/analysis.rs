@@ -141,6 +141,11 @@ pub struct UserPositionSummary {
     pub market_id: i64,
     pub emode_category_id: Option<i64>,
     pub is_isolation_mode: bool,
+    /// The market's isolation-mode debt has crossed the isolated asset's debt
+    /// ceiling: the cap the ceiling enforces on that asset's market-wide borrow
+    /// is already breached. A caveat on the reading — the ceiling never reduces
+    /// an account's debt, so it must never raise its ratio.
+    pub isolation_debt_ceiling_exceeded: bool,
     pub collateral_positions: Vec<CollateralPositionData>,
     pub debt_positions: Vec<DebtPositionData>,
     pub total_collateral_value: U256,
@@ -383,8 +388,17 @@ pub fn build_debt_position_data(
 /// `HF = Σ(collateral · price · LT) / (Σ(debt · price) · BASIS_POINTS)`
 ///
 /// Prices are in 8-decimal oracle format. Ok(None) when there is no debt (or
-/// the effective debt is zero). For isolation mode, debt is capped at the debt
-/// ceiling when isolation_mode_debt is non-zero.
+/// the effective debt is zero).
+///
+/// The isolation-mode debt ceiling is deliberately not a term here. It is a
+/// market-level cap on the isolated asset's total borrow, denominated in that
+/// asset's own two-decimal token units, while this ratio's denominators are
+/// base-currency values: clamping one with the other compares two different
+/// quantities and can only shrink the denominator, which reports an account as
+/// SAFER than the debt it owes. Whatever the ceiling means for an account, it
+/// is a caveat on the reading (see
+/// [`UserPositionSummary::isolation_debt_ceiling_exceeded`]), never a discount
+/// on debt.
 ///
 /// # Errors
 ///
@@ -395,8 +409,6 @@ pub fn build_debt_position_data(
 pub fn calculate_health_factor(
     collateral_positions: &[CollateralPositionData],
     debt_positions: &[DebtPositionData],
-    isolation_mode_debt: U256,
-    isolation_debt_ceiling: Option<U256>,
 ) -> Result<Option<f64>, UnpricedAsset> {
     let mut weighted_collateral = U256::ZERO;
     for collateral_pos in collateral_positions {
@@ -418,12 +430,6 @@ pub fn calculate_health_factor(
         total_debt += debt_pos
             .price_adjusted_balance()
             .ok_or_else(|| UnpricedAsset::of(&debt_pos.asset_address))?;
-    }
-
-    if isolation_mode_debt > U256::ZERO {
-        if let Some(ceiling) = isolation_debt_ceiling {
-            total_debt = total_debt.min(ceiling);
-        }
     }
 
     if total_debt == U256::ZERO {
@@ -476,18 +482,12 @@ pub fn analyze_user_position(
         debt_data.push(build_debt_position_data(pos, user_emode, price)?);
     }
 
-    let isolation_mode_debt = if user.is_isolation_mode {
-        user.isolation_mode_debt
-    } else {
-        U256::ZERO
-    };
+    let isolation_debt_ceiling_exceeded = user.is_isolation_mode
+        && user
+            .isolation_debt_ceiling
+            .is_some_and(|ceiling| user.isolation_mode_debt > ceiling);
 
-    let health_factor = calculate_health_factor(
-        &collateral_data,
-        &debt_data,
-        isolation_mode_debt,
-        user.isolation_debt_ceiling,
-    )?;
+    let health_factor = calculate_health_factor(&collateral_data, &debt_data)?;
 
     let mut total_collateral_value = U256::ZERO;
     let mut max_ltv_capacity = U256::ZERO;
@@ -527,6 +527,7 @@ pub fn analyze_user_position(
             None
         },
         is_isolation_mode: user.is_isolation_mode,
+        isolation_debt_ceiling_exceeded,
         collateral_positions: collateral_data,
         debt_positions: debt_data,
         total_collateral_value,
@@ -627,14 +628,8 @@ mod tests {
         clippy::expect_used,
         reason = "every fixture in this module prices its positions; a refusal here is the fixture's own bug"
     )]
-    fn factor(
-        collateral: &[CollateralPositionData],
-        debt: &[DebtPositionData],
-        isolation_debt: U256,
-        ceiling: Option<U256>,
-    ) -> Option<f64> {
-        calculate_health_factor(collateral, debt, isolation_debt, ceiling)
-            .expect("every fixture here prices its positions")
+    fn factor(collateral: &[CollateralPositionData], debt: &[DebtPositionData]) -> Option<f64> {
+        calculate_health_factor(collateral, debt).expect("every fixture here prices its positions")
     }
 
     // ── TestHealthFactorPure ──────────────────────────────────────────────
@@ -652,7 +647,7 @@ mod tests {
             false,
             Some(UNIT_PRICE),
         );
-        let result = factor(&[collateral], &[], U256::ZERO, None);
+        let result = factor(&[collateral], &[]);
         assert!(result.is_none());
     }
 
@@ -670,7 +665,7 @@ mod tests {
             Some(UNIT_PRICE),
         );
         let debt = make_debt_position_data(&addr(1), "USDC", 500, 500, Some(UNIT_PRICE));
-        let result = factor(&[collateral], &[debt], U256::ZERO, None);
+        let result = factor(&[collateral], &[debt]);
         assert!(result.is_some());
         assert!(result.unwrap() > 1.0);
     }
@@ -689,7 +684,7 @@ mod tests {
             Some(UNIT_PRICE),
         );
         let debt = make_debt_position_data(&addr(1), "USDC", 100, 100, Some(UNIT_PRICE));
-        let result = factor(&[collateral], &[debt], U256::ZERO, None);
+        let result = factor(&[collateral], &[debt]);
         assert!(result.is_some());
         assert!(result.unwrap() < 1.0);
     }
@@ -708,7 +703,7 @@ mod tests {
             Some(UNIT_PRICE),
         );
         let debt = make_debt_position_data(&addr(1), "USDC", 500, 500, Some(UNIT_PRICE));
-        let result = factor(&[collateral], &[debt], U256::ZERO, None);
+        let result = factor(&[collateral], &[debt]);
         assert!(result.is_some());
         assert!((result.unwrap() - 0.0).abs() < 1e-9);
     }
@@ -739,12 +734,7 @@ mod tests {
         );
         let debt_a = make_debt_position_data(&addr(3), "USDC", 1000, 1000, Some(UNIT_PRICE));
         let debt_b = make_debt_position_data(&addr(4), "DAI", 500, 500, Some(UNIT_PRICE));
-        let result = factor(
-            &[collateral_a, collateral_b],
-            &[debt_a, debt_b],
-            U256::ZERO,
-            None,
-        );
+        let result = factor(&[collateral_a, collateral_b], &[debt_a, debt_b]);
         // Weighted collateral: (1000*8000) + (2000*7000) = 8M + 14M = 22M
         // Total debt: 1000 + 500 = 1500
         // HF = 22_000_000 / (1500 * 10000) = 22M / 15M ≈ 1.4667
@@ -768,14 +758,18 @@ mod tests {
             Some(2_000_000_000), // $2000 in 8 decimals
         );
         let debt = make_debt_position_data(&addr(1), "USDC", 1, 1, Some(1_000_000));
-        let result = factor(&[collateral], &[debt], U256::ZERO, None);
+        let result = factor(&[collateral], &[debt]);
         assert!(result.is_some());
         let got = result.unwrap();
         assert!((got - 1600.0).abs() <= 1600.0 * 1e-6);
     }
 
+    /// The ceiling a market sets on its isolated asset's total borrow is a
+    /// market fact about that asset's token units. The account's ratio is the
+    /// account's own debt in base currency, so no ceiling can appear in it —
+    /// and no ceiling can be the reason a ratio moves.
     #[test]
-    fn isolation_mode_caps_debt() {
+    fn isolation_mode_ceiling_is_not_a_term_in_the_ratio() {
         let collateral = make_collateral_position_data(
             ZERO_ADDR_HEX,
             "WETH",
@@ -788,22 +782,14 @@ mod tests {
             Some(UNIT_PRICE),
         );
         let debt = make_debt_position_data(&addr(1), "USDC", 5_000, 5_000, Some(UNIT_PRICE));
-        let result_no_isolation = factor(
+        let result = factor(
             std::slice::from_ref(&collateral),
             std::slice::from_ref(&debt),
-            U256::ZERO,
-            None,
         );
-        // With isolation ceiling of 1000: effective debt = min(5000, 1000) = 1000
-        let result_isolation = factor(
-            std::slice::from_ref(&collateral),
-            std::slice::from_ref(&debt),
-            U256::from(5_000u64),
-            Some(U256::from(1_000u64)),
-        );
-        assert!(result_no_isolation.is_some());
-        assert!(result_isolation.is_some());
-        assert!(result_isolation.unwrap() > result_no_isolation.unwrap());
+        assert!(result.is_some());
+        let got = result.unwrap();
+        let want = (10_000.0 * 1_000_000.0 * 8000.0) / (5_000.0 * 1_000_000.0 * 10_000.0);
+        assert!((got - want).abs() <= want.abs() * 1e-9);
     }
 
     #[test]
@@ -820,7 +806,7 @@ mod tests {
             Some(UNIT_PRICE),
         );
         let debt = make_debt_position_data(&addr(1), "USDC", 100, 100, Some(UNIT_PRICE));
-        let result = factor(&[collateral], &[debt], U256::ZERO, None);
+        let result = factor(&[collateral], &[debt]);
         assert!(result.is_some());
         assert!((result.unwrap() - 0.0).abs() < 1e-9);
     }
@@ -922,7 +908,7 @@ mod tests {
         );
         let debt = make_debt_position_data(&addr(1), "USDC", 500, 500, None);
         assert_eq!(
-            calculate_health_factor(&[collateral], &[debt], U256::ZERO, None),
+            calculate_health_factor(&[collateral], &[debt]),
             Err(UnpricedAsset { asset: addr(1) }),
             "the unpriced debt leg is named, never unit-priced"
         );
@@ -945,7 +931,7 @@ mod tests {
         );
         let debt = make_debt_position_data(&addr(1), "USDC", 500, 500, Some(UNIT_PRICE));
         assert_eq!(
-            calculate_health_factor(&[collateral], &[debt], U256::ZERO, None),
+            calculate_health_factor(&[collateral], &[debt]),
             Err(UnpricedAsset {
                 asset: ZERO_ADDR_HEX.to_string(),
             }),
@@ -960,6 +946,7 @@ mod tests {
             market_id: 1,
             emode_category_id: None,
             is_isolation_mode: false,
+            isolation_debt_ceiling_exceeded: false,
             collateral_positions: Vec::new(),
             debt_positions: Vec::new(),
             total_collateral_value: U256::ZERO,
@@ -1004,6 +991,7 @@ mod tests {
             market_id: 1,
             emode_category_id: None,
             is_isolation_mode: false,
+            isolation_debt_ceiling_exceeded: false,
             collateral_positions: Vec::new(),
             debt_positions: vec![make_debt_position_data(
                 ZERO_ADDR_HEX,
@@ -1270,6 +1258,66 @@ mod tests {
                 .unwrap();
         assert!(result.is_isolation_mode);
         assert!(result.health_factor.is_some());
+    }
+
+    /// The isolation-mode debt ceiling is a market-level cap on the isolated
+    /// asset's total borrow, denominated in that asset's own two-decimal token
+    /// units. It is not a term in this account's ratio: clamping a
+    /// base-currency debt total with it compares two different quantities and
+    /// only ever shrinks the health-factor DENOMINATOR, so an isolatable
+    /// account reads SAFER than the debt it owes.
+    #[test]
+    #[expect(
+        clippy::expect_used,
+        reason = "the fixture prices every leg and carries debt, so the analysis reports a ratio"
+    )]
+    fn an_isolatable_account_is_not_read_safer() {
+        let collateral = vec![make_collateral_record(
+            1,
+            1000,
+            &addr(1),
+            "WETH",
+            None,
+            8000,
+            7500,
+            None,
+            None,
+        )];
+        let debt = vec![make_debt_record(2, 500, &addr(2), "USDC", None)];
+        let mut cfg = HashMap::new();
+        cfg.insert(1i64, true);
+        let prices = price_map(&[&addr(1), &addr(2)]);
+
+        let plain = make_user(1, &addr(99), 1, 0, false, 0, None);
+        let plain = analyze_user_position(&plain, &collateral, &debt, &cfg, Some(&prices)).unwrap();
+        let plain_hf = plain
+            .health_factor
+            .expect("a borrowed position has a ratio");
+
+        let crossed = make_user(1, &addr(99), 1, 0, true, 5000, Some(1000));
+        let crossed =
+            analyze_user_position(&crossed, &collateral, &debt, &cfg, Some(&prices)).unwrap();
+        let crossed_hf = crossed
+            .health_factor
+            .expect("isolation mode does not erase the ratio");
+        assert_eq!(
+            crossed_hf, plain_hf,
+            "the market's isolation debt ceiling is not a term in this account's ratio"
+        );
+        assert!(
+            crossed.is_isolation_mode && crossed.isolation_debt_ceiling_exceeded,
+            "a market past its ceiling is a caveat on the reading, never a discount on debt"
+        );
+
+        let within = make_user(1, &addr(99), 1, 0, true, 500, Some(1000));
+        let within =
+            analyze_user_position(&within, &collateral, &debt, &cfg, Some(&prices)).unwrap();
+        assert!(!within.isolation_debt_ceiling_exceeded);
+        assert_eq!(
+            within.health_factor, crossed.health_factor,
+            "a market's own headroom under the ceiling does not change this account's ratio"
+        );
+        assert!(!plain.isolation_debt_ceiling_exceeded);
     }
 
     /// A partial price map is not a cheaper analysis: the missing leg refuses the

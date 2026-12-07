@@ -247,13 +247,14 @@ impl Bot {
                 ));
             }
         }
-        parity::verify_v3_create2(
+        parity::verify_v3_or_clone_create2(
             self.chain_id(),
             params.factory,
             params.address,
             params.token0,
             params.token1,
             params.fee,
+            params.tick_spacing,
         )
         .map_err(|divergence| {
             RefusalKind::from_identity_divergence(Some(RegisteredPoolFamily::V3), &divergence)
@@ -667,6 +668,7 @@ impl Bot {
 mod tests {
     #![expect(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+    use crate::bot_core::fixture_identity;
     use crate::bot_core::registration_ledger::BuildFailure;
     use alloy::primitives::aliases::U112;
     use degenbot_pools::V4PoolKey;
@@ -706,7 +708,7 @@ mod tests {
             token1: Address::from([0x02u8; 20]),
             fee: 3_000,
             tick_spacing: 60,
-            factory: Address::from([0x33u8; 20]),
+            factory: fixture_identity::V3_FACTORY,
             sqrt_price_x96: alloy::primitives::U256::from(1u128) << 96,
             liquidity: 1_000_000,
             tick: 0,
@@ -725,9 +727,31 @@ mod tests {
         bot.register(v2_request(address, Address::from([0x01u8; 20]), factory))
     }
 
-    /// A non-JSON factory (CREATE2 verify skipped).
+    /// A factory no shipped row names.
     fn adhoc_factory() -> Address {
         Address::from([0x33u8; 20])
+    }
+
+    /// The shipped Uniswap V2 mainnet row and the CREATE2 address it derives for
+    /// the fixture's pair: a registration the identity guard verifies.
+    fn shipped_v2() -> (Address, Address) {
+        (
+            fixture_identity::v2_pool(Address::from([0x01u8; 20]), Address::from([0x02u8; 20])),
+            fixture_identity::V2_FACTORY,
+        )
+    }
+
+    /// The shipped Uniswap V3 mainnet row and the CREATE2 address it derives for
+    /// the fixture's pair at the fixture fee.
+    fn shipped_v3() -> (Address, Address) {
+        (
+            fixture_identity::v3_pool(
+                Address::from([0x01u8; 20]),
+                Address::from([0x02u8; 20]),
+                3_000,
+            ),
+            fixture_identity::V3_FACTORY,
+        )
     }
 
     /// The facade `register_v2_pool` resolves the deployer/init-hash, assembles
@@ -736,8 +760,8 @@ mod tests {
     #[test]
     fn register_v2_pool_through_the_facade_registers_and_journals() {
         let bot = Bot::new(1);
-        let pool_id = register_v2(&bot, Address::from([0x11u8; 20]), adhoc_factory())
-            .expect("non-JSON factory registers");
+        let (address, factory) = shipped_v2();
+        let pool_id = register_v2(&bot, address, factory).expect("the shipped row verifies");
         assert!(bot.has_pool(pool_id));
         assert_eq!(bot.pool_count(), 1);
         // The V2 genesis delta is journaled (the family contract).
@@ -768,10 +792,9 @@ mod tests {
     #[test]
     fn register_v2_pool_get_or_register_returns_the_existing_id() {
         let bot = Bot::new(1);
-        let addr = Address::from([0x11u8; 20]);
-        let first = register_v2(&bot, addr, adhoc_factory()).expect("first registration");
-        let second =
-            register_v2(&bot, addr, adhoc_factory()).expect("a same-identity re-registration");
+        let (addr, factory) = shipped_v2();
+        let first = register_v2(&bot, addr, factory).expect("first registration");
+        let second = register_v2(&bot, addr, factory).expect("a same-identity re-registration");
         assert_eq!(first, second, "the existing handle answers");
         assert_eq!(bot.pool_count(), 1, "no second pool was created");
     }
@@ -782,15 +805,11 @@ mod tests {
     #[test]
     fn register_v2_pool_same_address_different_identity_refuses_loudly() {
         let bot = Bot::new(1);
-        let addr = Address::from([0x11u8; 20]);
-        register_v2(&bot, addr, adhoc_factory()).expect("first registration");
+        let (addr, factory) = shipped_v2();
+        register_v2(&bot, addr, factory).expect("first registration");
         // Same address, DIFFERENT token0 — the wire-drift class.
         let err = bot
-            .register(v2_request(
-                addr,
-                Address::from([0x09u8; 20]),
-                adhoc_factory(),
-            ))
+            .register(v2_request(addr, Address::from([0x09u8; 20]), factory))
             .expect_err("a same-family identity mismatch is a loud refusal");
         assert!(
             matches!(
@@ -811,8 +830,8 @@ mod tests {
     #[test]
     fn register_v3_pool_on_a_registered_v2_address_refuses_the_family_collision() {
         let bot = Bot::new(1);
-        let addr = Address::from([0x11u8; 20]);
-        register_v2(&bot, addr, adhoc_factory()).expect("first registration");
+        let (addr, factory) = shipped_v2();
+        register_v2(&bot, addr, factory).expect("first registration");
         let err = bot
             .register(v3_request(addr, hashbrown::HashMap::new()))
             .expect_err("a different-family address is not an answer");
@@ -904,9 +923,10 @@ mod tests {
                 block: 99,
             },
         );
+        let (address, _) = shipped_v3();
         let pool_id = bot
-            .register(v3_request(Address::from([0x22u8; 20]), tick_data))
-            .expect("non-JSON factory registers");
+            .register(v3_request(address, tick_data))
+            .expect("the shipped row verifies");
         assert!(bot.has_pool(pool_id));
     }
 
@@ -916,10 +936,9 @@ mod tests {
     #[test]
     fn registered_v2_v3_payloads_shape_the_registered_identity() {
         let bot = Bot::new(1);
-        let v2_addr = Address::from([0x11u8; 20]);
-        let v2_id =
-            register_v2(&bot, v2_addr, adhoc_factory()).expect("test setup: V2 registration");
-        let v3_addr = Address::from([0x22u8; 20]);
+        let (v2_addr, v2_factory) = shipped_v2();
+        let v2_id = register_v2(&bot, v2_addr, v2_factory).expect("test setup: V2 registration");
+        let (v3_addr, _) = shipped_v3();
         let v3_id = bot
             .register(v3_request(v3_addr, hashbrown::HashMap::new()))
             .expect("test setup: V3 registration");
@@ -947,28 +966,30 @@ mod tests {
             .registered_v2_payload(&Address::from([0xEE; 20]))
             .is_none());
 
-        // The V3 family string falls back to "uniswap-v3" for a non-JSON
-        // factory (the builder's return-surface convention).
+        // The V3 family string is the shipped row's DEX label; the builder's
+        // "uniswap-v3" fallback is reserved for a factory no row names.
         let (pid3, .., family) = bot
             .registered_v3_payload(&v3_addr, 1)
             .expect("registered V3 answers its payload");
         assert_eq!(pid3, v3_id);
-        assert_eq!(family, "uniswap-v3");
+        assert_eq!(family, "uniswap");
     }
 
     /// `registered_family_pool_id` answers only the wanted family — the
     /// Aerodrome/Balancer build pre-check contract.
     #[test]
     fn registered_family_pool_id_checks_the_family() {
-        let bot = Bot::new(8453);
-        let addr = Address::from([0x44u8; 20]);
+        let bot = Bot::new(fixture_identity::BASE_CHAIN_ID);
+        let token0 = Address::from([0x01u8; 20]);
+        let token1 = Address::from([0x02u8; 20]);
+        let addr = fixture_identity::aerodrome_v2_pool(token0, token1, false);
         let pool_id = bot
             .register(PoolRegistration::AerodromeV2(Box::new(
                 RegisterAerodromeV2PoolParams {
                     address: addr,
-                    token0: Address::from([0x01u8; 20]),
-                    token1: Address::from([0x02u8; 20]),
-                    factory: Address::from([0x33u8; 20]),
+                    token0,
+                    token1,
+                    factory: fixture_identity::AERODROME_V2_FACTORY,
                     variant: degenbot_uniswap::dex_identity::DexVariant::AerodromeV2Volatile,
                     stable: false,
                     fee: fee_fraction(30, 10_000),
@@ -979,7 +1000,7 @@ mod tests {
                     update_block: 10,
                 },
             )))
-            .expect("non-JSON factory registers (CREATE2 verify skipped)");
+            .expect("the shipped Aerodrome row verifies");
         let (family_pool_id, tokens) = bot
             .registered_family_identity(&addr, RegisteredPoolFamily::AerodromeV2)
             .expect("the wanted family answers its identity");
@@ -1070,9 +1091,8 @@ mod tests {
         let sv = Address::from([0x60u8; 20]);
         bot.register_state_view(pm, sv);
 
-        let v2_addr = Address::from([0x11u8; 20]);
-        let pool_id =
-            register_v2(&bot, v2_addr, adhoc_factory()).expect("test setup: V2 registration");
+        let (v2_addr, v2_factory) = shipped_v2();
+        let pool_id = register_v2(&bot, v2_addr, v2_factory).expect("test setup: V2 registration");
         assert!(
             bot.unregister_pool(PoolLookup::from_address(v2_addr)),
             "a registered pool unregisters"
@@ -1316,54 +1336,51 @@ mod tests {
     /// carrying the Uniswap mainnet default onto a foreign chain.
     #[test]
     #[expect(clippy::panic)] // the refusal shape is the assertion; a wrong arm must stop the test loudly
-    fn register_v2_refuses_an_unmeasured_init_hash_off_mainnet() {
+    fn register_v2_refuses_an_unverifiable_identity_off_mainnet() {
         let bot = Bot::new(BSC);
         let err = register_v2(&bot, Address::from([0x11u8; 20]), adhoc_factory())
-            .expect_err("chain 56 has no measured init hash for an unshipped factory");
+            .expect_err("chain 56 has no shipped row for this factory");
         let detail = match err {
-            RefusalKind::VerifyFailed {
-                family,
-                phase,
-                fatal,
-                origin,
-                detail,
+            RefusalKind::IdentityMismatch {
+                shape:
+                    crate::bot_core::IdentityMismatchShape::Unverifiable {
+                        chain_id,
+                        factory,
+                        detail,
+                    },
+                ..
             } => {
-                assert_eq!(family, Some(RegisteredPoolFamily::V2));
-                assert_eq!(phase, RegistrationPhase::Identity);
-                assert!(fatal, "an unmeasured identity is permanent, not retryable");
-                assert_eq!(origin, crate::bot_core::VerifyOrigin::Other);
+                assert_eq!(chain_id, BSC);
+                assert_eq!(factory, adhoc_factory());
                 detail
             }
-            other => panic!("expected the unverified-init-hash refusal, got {other:?}"),
+            other => panic!("expected the unverifiable-identity refusal, got {other:?}"),
         };
         assert!(
             detail.contains("56"),
             "the refusal names the chain: {detail}"
-        );
-        assert!(
-            detail.contains(&adhoc_factory().to_string()),
-            "the refusal names the factory: {detail}"
         );
         assert_eq!(bot.pool_count(), 0, "nothing registered on refusal");
     }
 
     /// The V3 twin of the chain-56 refusal.
     #[test]
-    fn register_v3_refuses_an_unmeasured_init_hash_off_mainnet() {
+    fn register_v3_refuses_an_unverifiable_identity_off_mainnet() {
         let bot = Bot::new(BSC);
         let err = bot
             .register(v3_request(
                 Address::from([0x11u8; 20]),
                 hashbrown::HashMap::new(),
             ))
-            .expect_err("chain 56 has no measured init hash for an unshipped factory");
+            .expect_err("chain 56 has no shipped row for the V3 factory");
         assert!(
             matches!(
                 err,
-                RefusalKind::VerifyFailed {
-                    family: Some(RegisteredPoolFamily::V3),
-                    phase: RegistrationPhase::Identity,
-                    fatal: true,
+                RefusalKind::IdentityMismatch {
+                    shape: crate::bot_core::IdentityMismatchShape::Unverifiable {
+                        chain_id: BSC,
+                        ..
+                    },
                     ..
                 }
             ),
@@ -1375,7 +1392,7 @@ mod tests {
     /// The other direction of the same policy: on mainnet and on the offline
     /// placeholder the documented Uniswap mainnet default IS admitted for an
     /// ad-hoc factory, and the request's carried (zeroed) value is overwritten
-    /// by the resolution.
+    /// by the resolution. The identity is ASSUMED, never verified.
     #[test]
     fn register_v2_adhoc_stores_the_admitted_mainnet_default_on_both_admitted_chains() {
         for chain_id in [1, degenbot_uniswap::deployments::PLACEHOLDER_CHAIN_ID] {
@@ -1396,16 +1413,21 @@ mod tests {
         }
     }
 
-    /// The V3 twin: the same two chains admit the V3 mainnet default.
+    /// The V3 twin: the same two chains admit the V3 mainnet default for an
+    /// ad-hoc factory, and the registered identity carries it as ASSUMED.
     #[test]
+    #[expect(clippy::panic)] // the fixture's request shape is an assertion; a wrong arm must stop the test loudly
     fn register_v3_adhoc_stores_the_admitted_mainnet_default_on_both_admitted_chains() {
         for chain_id in [1, degenbot_uniswap::deployments::PLACEHOLDER_CHAIN_ID] {
             let bot = Bot::new(chain_id);
+            let mut params =
+                match v3_request(Address::from([0x11u8; 20]), hashbrown::HashMap::new()) {
+                    PoolRegistration::V3(params) => params,
+                    other => panic!("the fixture builds a V3 request: {other:?}"),
+                };
+            params.factory = adhoc_factory();
             let pool_id = bot
-                .register(v3_request(
-                    Address::from([0x11u8; 20]),
-                    hashbrown::HashMap::new(),
-                ))
+                .register(PoolRegistration::V3(params))
                 .expect("the ad-hoc path registers on an admitted chain");
             let core = bot.state_arc();
             let state = core.read_at(LockSite::Core);

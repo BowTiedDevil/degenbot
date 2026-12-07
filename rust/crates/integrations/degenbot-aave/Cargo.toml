@@ -21,6 +21,9 @@ degenbot-config.workspace = true
 # never do.
 degenbot-db = { workspace = true, features = ["writer"] }
 degenbot-decoders.workspace = true
+# The position reader values a market against the price oracle that market names
+# (`AavePriceOracle`); the reader owns no price mechanism of its own.
+degenbot-price.workspace = true
 degenbot-rpc.workspace = true
 # The refresh's independent parent-block reads fan out with a bounded width
 # (`buffered`), the same declaration the header acquisition in `degenbot-rpc`

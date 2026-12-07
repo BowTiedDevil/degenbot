@@ -34,13 +34,21 @@ fn camelot_rpc() -> FakeRpc {
         b"factory()",
         addr_word(dex_identity::UNISWAP_V2.factory),
     );
-    set_v3(&mut rpc, V3_POOL, USDC, WETH);
+    set_v3_on(CAMELOT_CHAIN, &mut rpc, USDC, WETH);
     rpc
 }
 
 fn camelot_hop() -> DiscoveredHop {
     DiscoveredHop::V2 {
         address: v2_address(&dex_identity::CAMELOT_V2_STABLE, USDC, WETH),
+    }
+}
+
+/// The V3 pool on the Camelot chain (the fixture's Uniswap V3 row is shipped
+/// there too).
+fn camelot_v3_hop() -> DiscoveredHop {
+    DiscoveredHop::V3 {
+        address: v3_address_on(CAMELOT_CHAIN, USDC, WETH, 3_000),
     }
 }
 
@@ -93,13 +101,13 @@ fn report(tag: &str, out: &[String]) {
 
 #[tokio::test]
 async fn crawl_admission_replay_solve_only_family() {
-    let harness = Harness::new(camelot_rpc());
+    let harness = Harness::new_on(CAMELOT_CHAIN, camelot_rpc());
     let mut out: Vec<String> = Vec::new();
 
     let first = harness
         .run(&CrawlUnit {
             seq: 0,
-            hops: vec![camelot_hop(), v3_hop()],
+            hops: vec![camelot_hop(), camelot_v3_hop()],
             directions: None,
         })
         .await
@@ -130,7 +138,7 @@ async fn crawl_admission_replay_solve_only_family() {
     let resight = harness
         .run(&CrawlUnit {
             seq: 1,
-            hops: vec![v3_hop(), camelot_hop()],
+            hops: vec![camelot_v3_hop(), camelot_hop()],
             directions: None,
         })
         .await

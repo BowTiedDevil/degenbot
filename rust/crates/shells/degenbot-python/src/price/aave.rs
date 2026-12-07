@@ -3,8 +3,9 @@
 //!
 //! Python companion shell `OraclePriceFetcher`
 //! (:mod:`degenbot.aave.analysis.orchestrator`) delegates `fetch` to this. The
-//! tolerant per-asset skip-on-error behavior (matching the Python
-//! `ContractLogicError` / `ValueError` catch) lives in the Rust core.
+//! refusal semantics live in the Rust core: a batch that could not price an
+//! asset is refused naming that asset, so no caller can value a leg the oracle
+//! never priced.
 
 use crate::prelude::*;
 use crate::rpc::provider::PyAlloyProvider;
@@ -12,7 +13,6 @@ use degenbot_price::AavePriceOracle;
 use pyo3::exceptions::PyValueError;
 use pyo3::types::PyDict;
 use runtime::get_runtime;
-use std::collections::HashMap;
 
 /// A typed Aave price-oracle reader.
 ///
@@ -67,18 +67,23 @@ impl PyAavePriceOracle {
         crate::conversion::alloy::u256_to_py(py, &price)
     }
 
-    /// Fetch prices for a batch of assets, tolerantly.
+    /// Fetch prices for a batch of assets.
     ///
-    /// Mirrors `OraclePriceFetcher.fetch`: a failure on one asset (contract
-    /// revert, decode error, or any other RPC failure) is logged and skipped,
-    /// and the successfully-fetched prices are returned.
+    /// Every asset must be priced: an asset the oracle refuses (contract revert,
+    /// decode error, or any other RPC failure) raises `ValueError` naming it,
+    /// because a partial price map is a valuation that prices the missing leg at
+    /// nothing.
     ///
     /// Args:
     ///     `asset_addresses`: Iterable of token addresses (hex strings)
     ///
     /// Returns:
     ///     A dict mapping each checksummed asset address to its price (int).
-    ///     Assets that failed to fetch are omitted.
+    ///
+    /// Raises:
+    ///     `ValueError`: the oracle priced no such asset (named), or an address
+    ///         is malformed.
+    ///     `RuntimeError`: the read itself failed.
     #[pyo3(signature = (asset_addresses,))]
     fn fetch<'py>(
         &self,
@@ -95,17 +100,19 @@ impl PyAavePriceOracle {
             .collect::<PyResult<Vec<_>>>()?;
 
         let oracle = self.oracle.clone();
-        let prices: HashMap<alloy::primitives::Address, alloy::primitives::U256> =
-            py.detach(|| {
-                get_runtime().block_on(async {
-                    let assets: Vec<alloy::primitives::Address> =
-                        parsed.iter().map(|(_, a)| *a).collect();
-                    oracle.fetch_prices(&assets, None).await
-                })
-            });
+        let batch = py.detach(|| {
+            get_runtime().block_on(async {
+                let assets: Vec<alloy::primitives::Address> =
+                    parsed.iter().map(|(_, a)| *a).collect();
+                oracle.fetch_prices(&assets, None).await
+            })
+        });
 
-        // Failed assets are omitted here; the core logged a warning per
-        // failure.
+        // The batch is consumed as a whole: an asset the oracle left unpriceable
+        // reaches the caller as a refusal naming it, never as an absent key that
+        // a valuation downstream would read as worth nothing.
+        let prices = batch.complete().map_err(Into::<PyErr>::into)?;
+
         let result = PyDict::new(py);
         for (checksum, addr) in parsed {
             if let Some(price) = prices.get(&addr) {
