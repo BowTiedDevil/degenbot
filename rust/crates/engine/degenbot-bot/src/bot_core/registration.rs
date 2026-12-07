@@ -418,9 +418,11 @@ impl Bot {
 
     /// The Aerodrome request interior (see [`Self::register`]): the
     /// get-or-register family guard, the JSON-sourced EIP-1167
-    /// deployer/implementation verification (Fork A follow-on; skipped for
-    /// non-JSON `(chain, factory)` rows), and the door insert under ONE core
-    /// write guard.
+    /// deployer/implementation verification (Fork A follow-on), and the door
+    /// insert under ONE core write guard. The clone families have no assumed
+    /// derivation — no shipped row names an implementation to clone — so the
+    /// EIP-1167 guard is their only identity door: a `(chain, factory)` no
+    /// shipped row names is refused, never admitted as an assumed identity.
     fn register_aerodrome_request(
         &self,
         params: RegisterAerodromeV2PoolParams,
@@ -1440,5 +1442,117 @@ mod tests {
                 "chain {chain_id}"
             );
         }
+    }
+
+    /// The documented ad-hoc door, end to end at the consumer: an unshipped V2
+    /// factory on an admitted chain REGISTERS, the guard names the identity
+    /// ASSUMED, and the authority a consumer asks still says NOT verified — the
+    /// distinction survives as a fact, not as a success value.
+    #[test]
+    fn register_v2_adhoc_registers_an_assumed_identity_that_nothing_claims_verified() {
+        let bot = Bot::new(1);
+        let factory = adhoc_factory();
+        let address = Address::from([0x11u8; 20]);
+        let pool_id = register_v2(&bot, address, factory)
+            .expect("the documented ad-hoc door registers on an admitted chain");
+        assert_eq!(
+            crate::bot_core::pool_builder::parity::verify_v2_create2(
+                1,
+                factory,
+                address,
+                Address::from([0x01u8; 20]),
+                Address::from([0x02u8; 20])
+            ),
+            Ok(degenbot_uniswap::deployments::IdentityStanding::Assumed),
+            "the ad-hoc identity is ASSUMED"
+        );
+        assert!(
+            !degenbot_uniswap::deployments::resolve_v2_init_hash(1, factory).is_verified(),
+            "nothing claims the assumed identity was verified"
+        );
+        let core = bot.state_arc();
+        let state = core.read_at(LockSite::Core);
+        let identity = state
+            .pool_slice::<degenbot_pools::V2PoolIdentity>(pool_id)
+            .expect("the V2 identity is registered");
+        assert_eq!(
+            identity.init_hash,
+            degenbot_uniswap::deployments::UNISWAP_V2_MAINNET_INIT_HASH,
+            "the stored hash is the ASSUMED mainnet default"
+        );
+    }
+
+    /// The offline placeholder is the one scope a synthetic clone identity is
+    /// admitted on — the fixture door the whole test suite registers through.
+    /// Nothing there claims verification: no shipped row names the pair.
+    #[test]
+    fn register_aerodrome_adhoc_registers_on_the_offline_placeholder() {
+        let bot = Bot::new(degenbot_uniswap::deployments::PLACEHOLDER_CHAIN_ID);
+        let factory = adhoc_factory();
+        bot.register(aerodrome_request(Address::from([0xd1u8; 20]), factory))
+            .expect("the offline placeholder admits a synthetic clone identity");
+        assert_eq!(bot.pool_count(), 1, "the synthetic pool registered");
+        assert!(
+            degenbot_uniswap::deployments::lookup(
+                degenbot_uniswap::deployments::PLACEHOLDER_CHAIN_ID,
+                factory
+            )
+            .is_none(),
+            "no shipped row stands behind the admitted identity"
+        );
+    }
+
+    /// The Aerodrome registration fixture: the volatile variant at an arbitrary
+    /// declared address over `factory`.
+    fn aerodrome_request(address: Address, factory: Address) -> PoolRegistration {
+        PoolRegistration::AerodromeV2(Box::new(RegisterAerodromeV2PoolParams {
+            address,
+            token0: Address::from([0x01u8; 20]),
+            token1: Address::from([0x02u8; 20]),
+            factory,
+            variant: degenbot_uniswap::dex_identity::DexVariant::AerodromeV2Volatile,
+            stable: false,
+            fee: fee_fraction(30, 10_000),
+            token0_decimals: 18,
+            token1_decimals: 18,
+            reserve0: U112::from(1000),
+            reserve1: U112::from(2000),
+            update_block: 10,
+        }))
+    }
+
+    /// The chain-1 Aerodrome bypass: an unshipped factory plus an arbitrary
+    /// address was ADMITTED as an assumed identity on a real network. The clone
+    /// families have no assumed derivation — no shipped row names an
+    /// implementation to clone, never mind an assumed one — so the registration
+    /// is refused before the registry write.
+    #[test]
+    #[expect(clippy::panic)] // the refusal shape is the assertion; a wrong arm must stop the test loudly
+    fn register_aerodrome_refuses_an_unshipped_factory_on_mainnet() {
+        let bot = Bot::new(1);
+        let factory = adhoc_factory();
+        let err = bot
+            .register(aerodrome_request(Address::from([0xd1u8; 20]), factory))
+            .expect_err("an unshipped Aerodrome factory has no assumed clone derivation");
+        match err {
+            RefusalKind::IdentityMismatch {
+                shape:
+                    crate::bot_core::IdentityMismatchShape::Unverifiable {
+                        chain_id,
+                        factory: refused,
+                        detail,
+                    },
+                ..
+            } => {
+                assert_eq!(chain_id, 1);
+                assert_eq!(refused, factory);
+                assert!(
+                    detail.contains("no shipped deployment row"),
+                    "the refusal names what is missing: {detail}"
+                );
+            }
+            other => panic!("expected the unverifiable-identity refusal, got {other:?}"),
+        }
+        assert_eq!(bot.pool_count(), 0, "nothing registered on the refusal");
     }
 }

@@ -874,7 +874,8 @@ pub(crate) async fn build_v2_with_factory(
 /// Returns [`PoolBuilderError::Rpc`] on an RPC/decode failure,
 /// [`PoolBuilderError::Spec`] with [`SpecRefusal::V2Reserve`] on an out-of-u112
 /// bounds reserve, or [`PoolBuilderError::Identity`] on an EIP-1167 address
-/// mismatch.
+/// mismatch or on a `(chain, factory)` no shipped row names: the clone
+/// derivation has no assumed stand-in off the offline placeholder.
 pub async fn build_aerodrome_v2(
     chain_id: u64,
     address: Address,

@@ -24,14 +24,22 @@
 //! the fixture market stores no oracle price, and an unpriced leg refuses rather
 //! than pricing the asset at 1. The refusal is the contract, not a gap.
 
-#![expect(clippy::expect_used, reason = "test assertions fail loudly")]
+#![expect(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::panic_in_result_fn,
+    reason = "test assertions fail loudly"
+)]
 
+use std::collections::HashMap;
 use std::future::{ready, Ready};
 use std::sync::Arc;
 
-use alloy::primitives::Address;
+use alloy::primitives::{Address, U256};
 use degenbot::{
-    aave::{AaveCurrentPositionObserver, AavePositionObserver},
+    aave::{
+        AaveCurrentPositionObserver, AavePositionObserver, AavePriceSource, PriceSourceRefusal,
+    },
     Freshness, PositionObserver, PositionRefusal, SessionObjectRegistry,
 };
 use degenbot_db::fixture::FixtureDb;
@@ -153,9 +161,13 @@ fn an_in_memory_consumer_refuses_the_unpriced_exploratory_and_current_doors() {
         "the exploratory read refuses for want of a price, got {unpriced:?}"
     );
 
-    let refused = AaveCurrentPositionObserver::new(Arc::clone(&db), StubProvider)
-        .read_position(&identity, &Freshness::Any)
-        .expect_err("an in-memory handle admits no current read");
+    let refused = AaveCurrentPositionObserver::with_price_source(
+        Arc::clone(&db),
+        StubProvider,
+        Arc::new(NeverPricing),
+    )
+    .read_position(&identity, &Freshness::Any)
+    .expect_err("an in-memory handle admits no current read");
     assert!(
         matches!(
             &refused,
@@ -192,6 +204,27 @@ impl ObservationProvider for StubProvider {
         ready(Err(ObservationError::Provider {
             fault: "the in-memory current read refuses before any finalized proof".to_string(),
         }))
+    }
+}
+
+/// The price source a decision-facing observer now always holds. This read
+/// refuses at admission — an in-memory handle carries no run record or fence to
+/// admit it against — so no price is ever asked for. A call here would mean
+/// pricing was reached on a handle that cannot be admitted, and it says so
+/// rather than answering a price nothing priced.
+struct NeverPricing;
+
+impl AavePriceSource for NeverPricing {
+    fn prices(
+        &self,
+        _oracle_address: &str,
+        _assets: &[String],
+        _block: u64,
+    ) -> Result<HashMap<String, U256>, PriceSourceRefusal> {
+        panic!(
+            "an_in_memory_consumer_refuses_the_unpriced_exploratory_and_current_doors reached its \
+             price source: the in-memory current read must refuse at admission, before pricing"
+        );
     }
 }
 

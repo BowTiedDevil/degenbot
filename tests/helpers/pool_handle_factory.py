@@ -175,8 +175,13 @@ def make_aerodrome_handle(
     reserve1: int = 2_000_000_000,
     update_block: int = 100,
 ) -> Pool:
-    """Register an Aerodrome V2 pool; ``stable`` selects the Solidly invariant."""
-    bot = bot if bot is not None else Bot(1)
+    """Register an Aerodrome V2 pool; ``stable`` selects the Solidly invariant.
+
+    The default engine is the offline placeholder because the identity is synthetic, not a
+    deployment. Pinned by register_aerodrome_adhoc_registers_on_the_offline_placeholder and
+    test_an_ad_hoc_factory_cannot_be_verified.
+    """
+    bot = bot if bot is not None else Bot()
     return _handle(
         bot,
         bot.register_aerodrome_pool(

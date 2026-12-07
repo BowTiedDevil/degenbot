@@ -36,7 +36,7 @@ import json
 import pathlib
 from contextlib import AbstractContextManager
 from fractions import Fraction
-from typing import TYPE_CHECKING, Any, Self
+from typing import Any, Self
 
 import pytest
 
@@ -52,10 +52,8 @@ from tests.golden.oracle import (
 from tests.helpers.aerodrome_pool_factory import make_aerodrome_v2_pool
 from tests.helpers.contract_compat import make_contract
 from tests.helpers.erc20_factory import make_erc20
+from tests.helpers.seam import Bot
 from tests.helpers.swap_amount_multipliers import ONCHAIN_PARITY_TOKEN_AMOUNT_MULTIPLIERS
-
-if TYPE_CHECKING:
-    from tests.helpers.seam import Bot
 
 AERODROME_V2_PARITY_BLOCK = 46_875_151
 AERODROME_V2_FACTORY_ADDRESS = get_checksum_address(
@@ -186,13 +184,12 @@ def _get_amount_out_callable(contract: Any, amount: int, token_in: str) -> Any:
 
 
 def _run_parity(
-    py_bot: Bot,
     golden_factory,
     cassette_path: pathlib.Path,
 ) -> None:
     golden = golden_factory(chain_id=8453, block_number=AERODROME_V2_PARITY_BLOCK)
     cassette = _load_cassette(cassette_path)
-    lp = _build_aerodrome_v2_io_free(cassette, py_bot)
+    lp = _build_aerodrome_v2_io_free(cassette, Bot(chain_id=BASE_CHAIN_ID))
     cases = _parity_cases(lp)
 
     with _RecordFork(recording=golden.is_recording) as ctx:
@@ -215,15 +212,15 @@ def _run_parity(
 
 
 @pytest.mark.onchain_oracle
-def test_aerodrome_v2_volatile_get_amount_out(golden_factory, py_bot) -> None:
+def test_aerodrome_v2_volatile_get_amount_out(golden_factory) -> None:
     """Aerodrome V2 volatile (tBTC v2/WETH): local calc == golden(getAmountOut)."""
-    _run_parity(py_bot, golden_factory, _VOLATILE_CASSETTE)
+    _run_parity(golden_factory, _VOLATILE_CASSETTE)
 
 
 @pytest.mark.onchain_oracle
-def test_aerodrome_v2_stable_get_amount_out(golden_factory, py_bot) -> None:
+def test_aerodrome_v2_stable_get_amount_out(golden_factory) -> None:
     """Aerodrome V2 stable (DOLA/USDbC): local calc == golden(getAmountOut)."""
-    _run_parity(py_bot, golden_factory, _STABLE_CASSETTE)
+    _run_parity(golden_factory, _STABLE_CASSETTE)
 
 
 @pytest.mark.parametrize(
@@ -235,7 +232,6 @@ def test_aerodrome_v2_stable_get_amount_out(golden_factory, py_bot) -> None:
 )
 def test_golden_keys_exactly_match_the_oracle_surface(
     request: pytest.FixtureRequest,
-    py_bot,
     test_name: str,
     cassette_path: pathlib.Path,
 ) -> None:
@@ -244,6 +240,9 @@ def test_golden_keys_exactly_match_the_oracle_surface(
     Replay fails loud on a missing key but stays silent on a stale extra one —
     nothing looks it up. Set-equality against the recorded file closes that
     drift: a shrunken case list cannot leave orphaned oracle entries behind."""
-    lp = _build_aerodrome_v2_io_free(_load_cassette(cassette_path), py_bot)
+    lp = _build_aerodrome_v2_io_free(
+        _load_cassette(cassette_path),
+        Bot(chain_id=BASE_CHAIN_ID),
+    )
     expected = {key for key, *_rest in _parity_cases(lp)}
     assert_golden_keys_exact(request, test_name, expected)

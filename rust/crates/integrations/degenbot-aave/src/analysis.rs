@@ -12,15 +12,18 @@
 //!
 //! # Float discipline
 //!
-//! Index arithmetic is integer-exact (`U256`); the final health-factor +
-//! max-LTV ratios are `f64` (`int / int → float` division). `u256_to_f64`
-//! converts via a lossy limb sum — exact for
-//! values ≤ `2^53` and within `rel-1e-6` for all realistic magnitudes (the
-//! tolerance the committed Python gold fixture pins).
+//! Index arithmetic is integer-exact (`U256`), and so is the health factor a
+//! caller acts on: [`calculate_health_factor_value`] divides the weighted
+//! collateral by the debt in integers and scales the quotient by `1e18`, so
+//! the ratio it carries is a `U256` no float ever rounded. The `f64` beside
+//! it is the rendered form — a lossy limb sum (`u256_to_f64`, exact up to
+//! `2^53` and within `rel-1e-6` above it, the tolerance the committed Python
+//! gold fixture pins) for threshold comparison and display, never a value a
+//! caller re-derives fixed point from. The max-LTV ratio is `f64` only.
 
 use std::collections::HashMap;
 
-use crate::{ray_mul_ceil, ray_mul_floor, WadRayError};
+use crate::{ray_mul_ceil, ray_mul_floor, WadRayError, WAD};
 use alloy::primitives::U256;
 use degenbot_db::aave::{AaveCollateralPositionRecord, AaveDebtPositionRecord, AaveUserRecord};
 use thiserror::Error;
@@ -150,6 +153,13 @@ pub struct UserPositionSummary {
     pub debt_positions: Vec<DebtPositionData>,
     pub total_collateral_value: U256,
     pub total_debt_value: U256,
+    /// The exact health factor in wad (`1e18` is the liquidation threshold),
+    /// computed in integers by [`calculate_health_factor_value`]. This is the
+    /// value a decision carries: re-deriving it from the rendered float would
+    /// reintroduce the float's rounding as if it were the position's.
+    pub health_factor_ratio: Option<U256>,
+    /// The same ratio rendered as a float, for threshold comparison and
+    /// display.
     pub health_factor: Option<f64>,
     pub max_ltv_ratio: Option<f64>,
 }
@@ -383,12 +393,30 @@ pub fn build_debt_position_data(
     })
 }
 
-/// Calculate the health factor for a user position.
+/// One health factor in both forms a caller needs, from one integer
+/// computation: the exact wad ratio a decision acts on, and the float a display
+/// renders.
 ///
-/// `HF = Σ(collateral · price · LT) / (Σ(debt · price) · BASIS_POINTS)`
+/// The rendered form is a projection of the exact one rather than a second
+/// estimation of the position, so the two can only differ by the float's own
+/// rounding.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HealthFactorValue {
+    /// `HF · 1e18` floored to an integer: the value a caller compares against
+    /// the liquidation threshold, and the one a fixed-point consumer carries.
+    pub ratio: U256,
+    /// The same ratio as a float, for threshold comparison and rendering.
+    pub rendered: f64,
+}
+
+/// Calculate the health factor for a user position, in both forms.
+///
+/// `HF = Σ(collateral · price · LT) · 1e18 / (Σ(debt · price) · BASIS_POINTS)`
 ///
 /// Prices are in 8-decimal oracle format. Ok(None) when there is no debt (or
-/// the effective debt is zero).
+/// the effective debt is zero). Integer division floors the ratio, so the
+/// carried one is never above the true one: a ratio rounded up could report an
+/// account as safer than it is.
 ///
 /// The isolation-mode debt ceiling is deliberately not a term here. It is a
 /// market-level cap on the isolated asset's total borrow, denominated in that
@@ -405,11 +433,71 @@ pub fn build_debt_position_data(
 /// [`UnpricedAsset`] when a position carrying value holds an asset with no
 /// oracle price. The factor refuses: an unpriced leg priced at 1 would report a
 /// fabricated ratio.
-#[expect(clippy::cast_sign_loss)]
+pub fn calculate_health_factor_value(
+    collateral_positions: &[CollateralPositionData],
+    debt_positions: &[DebtPositionData],
+) -> Result<Option<HealthFactorValue>, UnpricedAsset> {
+    let Some((weighted_collateral, denominator)) =
+        health_factor_terms(collateral_positions, debt_positions)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(HealthFactorValue {
+        ratio: weighted_collateral * WAD / denominator,
+        rendered: u256_to_f64(weighted_collateral) / u256_to_f64(denominator),
+    }))
+}
+
+/// [`calculate_health_factor_value`]'s exact ratio alone: the fixed-point
+/// health factor a decision carries, at the `1e18` wad scale.
+///
+/// # Errors
+///
+/// [`UnpricedAsset`] when a position carrying value holds an asset with no
+/// oracle price.
+pub fn calculate_health_factor_ratio(
+    collateral_positions: &[CollateralPositionData],
+    debt_positions: &[DebtPositionData],
+) -> Result<Option<U256>, UnpricedAsset> {
+    Ok(
+        calculate_health_factor_value(collateral_positions, debt_positions)?
+            .map(|value| value.ratio),
+    )
+}
+
+/// [`calculate_health_factor_value`]'s rendered ratio alone: the float the
+/// risk report buckets and displays.
+///
+/// # Errors
+///
+/// [`UnpricedAsset`] when a position carrying value holds an asset with no
+/// oracle price.
 pub fn calculate_health_factor(
     collateral_positions: &[CollateralPositionData],
     debt_positions: &[DebtPositionData],
 ) -> Result<Option<f64>, UnpricedAsset> {
+    Ok(
+        calculate_health_factor_value(collateral_positions, debt_positions)?
+            .map(|value| value.rendered),
+    )
+}
+
+/// The two integer terms the health factor is a quotient of: the
+/// liquidation-threshold weighted collateral, and the debt scaled by
+/// [`BASIS_POINTS`]. `None` when the account owes nothing.
+///
+/// Both terms are in oracle base-currency units, so their quotient needs no
+/// unit correction beyond the two scales they already carry.
+///
+/// # Errors
+///
+/// [`UnpricedAsset`] when a position carrying value holds an asset with no
+/// oracle price.
+#[expect(clippy::cast_sign_loss)]
+fn health_factor_terms(
+    collateral_positions: &[CollateralPositionData],
+    debt_positions: &[DebtPositionData],
+) -> Result<Option<(U256, U256)>, UnpricedAsset> {
     let mut weighted_collateral = U256::ZERO;
     for collateral_pos in collateral_positions {
         if !collateral_pos.is_enabled_as_collateral || collateral_pos.actual_balance == U256::ZERO {
@@ -437,8 +525,8 @@ pub fn calculate_health_factor(
     }
 
     #[expect(clippy::expect_used)] // BASIS_POINTS (10_000) always fits u64
-    let denom = total_debt * U256::try_from(BASIS_POINTS).expect("BASIS_POINTS fits u64");
-    Ok(Some(u256_to_f64(weighted_collateral) / u256_to_f64(denom)))
+    let basis_points = U256::try_from(BASIS_POINTS).expect("BASIS_POINTS fits u64");
+    Ok(Some((weighted_collateral, total_debt * basis_points)))
 }
 
 /// Analyze a single user's position for liquidation risk.
@@ -487,7 +575,7 @@ pub fn analyze_user_position(
             .isolation_debt_ceiling
             .is_some_and(|ceiling| user.isolation_mode_debt > ceiling);
 
-    let health_factor = calculate_health_factor(&collateral_data, &debt_data)?;
+    let health_factor = calculate_health_factor_value(&collateral_data, &debt_data)?;
 
     let mut total_collateral_value = U256::ZERO;
     let mut max_ltv_capacity = U256::ZERO;
@@ -532,7 +620,8 @@ pub fn analyze_user_position(
         debt_positions: debt_data,
         total_collateral_value,
         total_debt_value,
-        health_factor,
+        health_factor_ratio: health_factor.map(|value| value.ratio),
+        health_factor: health_factor.map(|value| value.rendered),
         max_ltv_ratio,
     })
 }
@@ -938,6 +1027,51 @@ mod tests {
         );
     }
 
+    /// The carried ratio is the integer quotient, and the rendered float is a
+    /// projection of that one computation: for a position whose quotient is not
+    /// representable as an `f64`, rendering the float back into fixed point
+    /// lands on a different number of wei, so a carried value that matched it
+    /// would have come from that round-trip instead of from the position.
+    #[test]
+    fn the_carried_ratio_is_the_integer_quotient_not_a_rendered_float() {
+        let collateral = make_collateral_position_data(
+            ZERO_ADDR_HEX,
+            "WETH",
+            3,
+            3,
+            8500,
+            7500,
+            true,
+            false,
+            Some(1),
+        );
+        let debt = make_debt_position_data(&addr(1), "USDC", 7, 7, Some(1));
+        let weighted = U256::from(3u64) * U256::from(8_500u64);
+        let denominator = U256::from(7u64) * U256::from(10_000u64);
+        let exact = weighted * WAD / denominator;
+
+        assert_eq!(
+            calculate_health_factor_ratio(
+                std::slice::from_ref(&collateral),
+                std::slice::from_ref(&debt)
+            ),
+            Ok(Some(exact)),
+        );
+        let Some(value) = calculate_health_factor_value(&[collateral], &[debt])
+            .ok()
+            .flatten()
+        else {
+            unreachable!("both legs are priced and the account owes a debt")
+        };
+        assert_eq!(value.ratio, exact);
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let round_tripped = U256::from((value.rendered * 1e18).round() as u128);
+        assert_ne!(
+            value.ratio, round_tripped,
+            "an f64 round-trip loses wei the exact quotient keeps"
+        );
+    }
+
     // ── TestUserPositionSummaryProperties ─────────────────────────────────
 
     fn make_summary(health_factor: Option<f64>) -> UserPositionSummary {
@@ -951,9 +1085,18 @@ mod tests {
             debt_positions: Vec::new(),
             total_collateral_value: U256::ZERO,
             total_debt_value: U256::ZERO,
+            health_factor_ratio: health_factor.map(wad_of),
             health_factor,
             max_ltv_ratio: None,
         }
+    }
+
+    /// The wad scale of a threshold fixture's ratio, for the properties that
+    /// read the carried form. These fixtures state a decimal and no decision
+    /// reads it back, so the scale is the fixture's own.
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn wad_of(rendered: f64) -> U256 {
+        U256::from((rendered * 1e18).round() as u128)
     }
 
     #[test]
@@ -1002,6 +1145,7 @@ mod tests {
             )],
             total_collateral_value: U256::ZERO,
             total_debt_value: U256::ZERO,
+            health_factor_ratio: None,
             health_factor: None,
             max_ltv_ratio: None,
         };

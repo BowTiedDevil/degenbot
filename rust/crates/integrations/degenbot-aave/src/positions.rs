@@ -41,23 +41,29 @@ use crate::analysis;
 /// The price source a position read values its market against.
 ///
 /// A price is not a position fact: it belongs to the oracle the market names, at
-/// a block, and it is acquired outside the read transaction — the same shape the
-/// chain observation takes. A reader holding no source answers no prices, and
-/// the analysis refuses the first valuable leg it cannot price, naming the
-/// asset: an unpriceable position is a refusal, never a ratio built on a
-/// made-up unit price.
+/// a block, and the read of it happens outside the read transaction — the same
+/// shape the chain observation takes. WHICH oracle that is, though, is part of
+/// the position's own cut: the address arrives here from the transaction that
+/// read the position, so a `PriceOracleUpdated` committing after it can never
+/// price a position it never reached. A reader holding no source answers no
+/// prices, and the analysis refuses the first valuable leg it cannot price,
+/// naming the asset: an unpriceable position is a refusal, never a ratio built
+/// on a made-up unit price.
 pub trait AavePriceSource: Send + Sync {
     /// Prices for `assets` in the market's own base currency, keyed by the
-    /// stored address strings the analysis keys on, read from the oracle
-    /// `market_id` names at `block`.
+    /// stored address strings the analysis keys on, read from `oracle_address`
+    /// at `block`.
+    ///
+    /// `oracle_address` is the market's registered oracle as the position's own
+    /// read resolved it, never a lookup of the source's own.
     ///
     /// # Errors
     ///
-    /// [`PriceSourceRefusal`] when the market names no oracle, when the oracle
-    /// prices no such asset, or when the read itself failed.
+    /// [`PriceSourceRefusal`] when the oracle prices no such asset, or when the
+    /// read itself failed.
     fn prices(
         &self,
-        market_id: i64,
+        oracle_address: &str,
         assets: &[String],
         block: u64,
     ) -> Result<HashMap<String, U256>, PriceSourceRefusal>;
@@ -67,6 +73,10 @@ pub trait AavePriceSource: Send + Sync {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PriceSourceRefusal {
     /// The market registers no price oracle, so nothing can price its assets.
+    ///
+    /// The reader answers this from the position's own cut, before any source is
+    /// asked: an address is what a source prices against, and this market gives
+    /// it none.
     #[error("the market names no price oracle")]
     NoOracle,
     /// The oracle answered no price for these assets.
@@ -105,35 +115,28 @@ impl PriceSourceRefusal {
 /// An endpoint that cannot answer for that block refuses the read instead of
 /// substituting a fresher price.
 pub struct OraclePriceSource {
-    db: Arc<DegenbotDb>,
     provider: Arc<AlloyProvider>,
 }
 
 impl OraclePriceSource {
-    /// The source over `db`'s registered oracle address, reading through
-    /// `provider`.
+    /// The source reading `provider`'s chain: it prices whichever oracle address
+    /// a position's own read hands it, and holds no database to consult for a
+    /// second opinion that read never saw.
     #[must_use]
-    pub const fn new(db: Arc<DegenbotDb>, provider: Arc<AlloyProvider>) -> Self {
-        Self { db, provider }
+    pub const fn new(provider: Arc<AlloyProvider>) -> Self {
+        Self { provider }
     }
 }
 
 impl AavePriceSource for OraclePriceSource {
     fn prices(
         &self,
-        market_id: i64,
+        oracle_address: &str,
         assets: &[String],
         block: u64,
     ) -> Result<HashMap<String, U256>, PriceSourceRefusal> {
-        let oracle_address = self
-            .db
-            .fetch_aave_oracle_address(market_id)
-            .map_err(|error| PriceSourceRefusal::Fault {
-                reason: format!("the market's price oracle could not be read: {error}"),
-            })?
-            .ok_or(PriceSourceRefusal::NoOracle)?;
         let oracle =
-            AavePriceOracle::new(&oracle_address, Arc::clone(&self.provider)).map_err(|error| {
+            AavePriceOracle::new(oracle_address, Arc::clone(&self.provider)).map_err(|error| {
                 PriceSourceRefusal::Fault {
                     reason: format!(
                         "the market's price oracle {oracle_address} is unusable: {error}"
@@ -189,27 +192,18 @@ impl AavePriceSource for OraclePriceSource {
 pub struct AaveCurrentPositionObserver<P> {
     reads: AavePositionReader,
     provider: P,
-    prices: Option<Arc<dyn AavePriceSource>>,
+    prices: Arc<dyn AavePriceSource>,
 }
 
 impl<P> AaveCurrentPositionObserver<P> {
     /// The current-state observer over `db`'s Aave V3 state, acquiring its
-    /// chain evidence from `provider` at every read.
+    /// chain evidence from `provider` at every read and valuing each market
+    /// against the oracle `prices` reads.
     ///
-    /// It holds no price source, so every position carrying value refuses for
-    /// want of a price: a reader that cannot price a market reports no ratio
-    /// for it. [`Self::with_price_source`] is the wiring that can.
-    #[must_use]
-    pub fn new(db: Arc<DegenbotDb>, provider: P) -> Self {
-        Self {
-            reads: AavePositionReader::new(db),
-            provider,
-            prices: None,
-        }
-    }
-
-    /// The same observer, valuing each market against the oracle `prices`
-    /// reads.
+    /// The source is part of the composition rather than an option on it: work
+    /// that acts on a position needs the ratio, so a decision-facing reader
+    /// that cannot price could only ever refuse. [`AavePositionObserver`] is
+    /// the exploratory door for a reader holding none.
     #[must_use]
     pub fn with_price_source(
         db: Arc<DegenbotDb>,
@@ -219,7 +213,7 @@ impl<P> AaveCurrentPositionObserver<P> {
         Self {
             reads: AavePositionReader::new(db),
             provider,
-            prices: Some(prices),
+            prices,
         }
     }
 }
@@ -252,7 +246,7 @@ impl<P: ObservationProvider + Send + Sync> PositionObserver for AaveCurrentPosit
                 |position| cut_in(position, identity, freshness),
             )
             .map_err(|error| classify_current(&error, *identity))??;
-        let prices = price_map(self.prices.as_deref(), &cut, *identity)?;
+        let prices = price_map(Some(&*self.prices), &cut, *identity)?;
         value_position(&cut, &prices, identity)
     }
 }
@@ -401,7 +395,6 @@ fn cut_in<P: Policy>(
         }));
     }
 
-    let market_id = market.id;
     let Some(account) = position.account(&address_to_checksum_string(&identity.account()))? else {
         return Ok(Err(PositionRefusal::UnknownPosition {
             identity: *identity,
@@ -409,16 +402,21 @@ fn cut_in<P: Policy>(
     };
     Ok(Ok(PositionCut {
         observed_block,
-        market_id,
+        oracle_address: position.oracle_address()?,
         account,
     }))
 }
 
 /// What one position cut resolved, minus the prices: the block the reading
-/// reports, the market whose oracle must price it, and the account's own rows.
+/// reports, the oracle address the market registered at that instant, and the
+/// account's own rows.
+///
+/// The oracle address is a fact of the cut, not a lookup a valuation makes
+/// afterwards: read inside the same transaction as the rows, it cannot be the
+/// oracle a later `PriceOracleUpdated` installed.
 struct PositionCut {
     observed_block: u64,
-    market_id: i64,
+    oracle_address: Option<String>,
     account: AaveAccountSnapshot,
 }
 
@@ -447,7 +445,8 @@ impl PositionCut {
 /// The prices this read values its cut with, from the configured source.
 ///
 /// No source answers an empty map rather than a unit price: the analysis then
-/// refuses the first valuable leg it cannot price, naming the asset.
+/// refuses the first valuable leg it cannot price, naming the asset. A source
+/// with no oracle address to price against refuses here, before it is asked.
 fn price_map(
     source: Option<&dyn AavePriceSource>,
     cut: &PositionCut,
@@ -456,8 +455,11 @@ fn price_map(
     let Some(source) = source else {
         return Ok(HashMap::new());
     };
+    let Some(oracle_address) = cut.oracle_address.as_deref() else {
+        return Err(PriceSourceRefusal::NoOracle.refuse(identity));
+    };
     source
-        .prices(cut.market_id, &cut.assets(), cut.observed_block)
+        .prices(oracle_address, &cut.assets(), cut.observed_block)
         .map_err(|refusal| refusal.refuse(identity))
 }
 
@@ -483,11 +485,10 @@ fn value_position(
         identity: *identity,
         reason: error.to_string(),
     })?;
-    let health_factor = health_factor(summary.health_factor, *identity)?;
     Ok(PositionReading::new(
         *identity,
         cut.observed_block,
-        health_factor,
+        health_factor(summary.health_factor_ratio),
     ))
 }
 
@@ -550,39 +551,23 @@ fn classify(error: &DbError, identity: PositionIdentity) -> PositionRefusal {
     }
 }
 
-/// The fixed-point risk ratio the analysis reports as a float.
+/// The risk ratio the analysis computed, carried exactly as it computed it.
 ///
 /// [`HealthFactor::NoDebt`] is its own variant rather than a zero: the analysis
-/// reports no health factor for an account with no debt, and a zero ratio means
+/// reports no ratio for an account with no debt, and a zero ratio means
 /// LIQUIDATABLE, so collapsing the two would fabricate a liquidation out of an
-/// empty position. A non-finite or negative ratio is refused rather than
-/// rounded, because there is no honest fixed-point value to report for it.
-fn health_factor(
-    health_factor: Option<f64>,
-    identity: PositionIdentity,
-) -> Result<HealthFactor, PositionRefusal> {
-    let Some(health_factor) = health_factor else {
-        return Ok(HealthFactor::NoDebt);
-    };
-    let scaled = health_factor * 1e18;
-    if !scaled.is_finite() || scaled < 0.0 {
-        return Err(PositionRefusal::UnreadablePosition {
-            identity,
-            reason: format!("non-finite health factor {health_factor}"),
-        });
+/// empty position. A ratio the analysis did compute is reported verbatim: a
+/// reading that re-derived it from a rendered float would report the float's
+/// rounding as the position's.
+const fn health_factor(ratio: Option<U256>) -> HealthFactor {
+    match ratio {
+        Some(ratio) => HealthFactor::Ratio(ratio),
+        None => HealthFactor::NoDebt,
     }
-    U256::from_str_radix(&format!("{scaled:.0}"), 10)
-        .map(HealthFactor::Ratio)
-        .map_err(|error| PositionRefusal::UnreadablePosition {
-            identity,
-            reason: format!("health factor {health_factor} is not a representable ratio: {error}"),
-        })
 }
 
 #[cfg(test)]
 mod tests {
-    #![expect(clippy::expect_used)]
-
     use super::is_retryable_sqlite;
     use alloy::primitives::{Address, U256};
     use degenbot_core::session_positions::{HealthFactor, PositionIdentity, PositionRefusal};
@@ -639,28 +624,22 @@ mod tests {
         ));
     }
 
-    /// A risk ratio the analysis could not state as a real number is refused, and
-    /// an account with no debt is `NoDebt` rather than a zero ratio that would
-    /// read as liquidatable.
+    /// The reading reports the ratio the analysis computed, in the analysis's
+    /// own fixed point, and an account with no debt is `NoDebt` rather than a
+    /// zero ratio that would read as liquidatable.
     #[test]
-    fn a_health_factor_is_scaled_or_refused_and_never_invented() {
-        let identity = identity();
+    fn a_health_factor_is_carried_and_no_debt_is_never_a_zero() {
+        let carried = U256::from(1_500_000_000_000_000_001u64);
+        assert_eq!(super::health_factor(None), HealthFactor::NoDebt);
         assert_eq!(
-            super::health_factor(None, identity).expect("no debt is a position"),
-            HealthFactor::NoDebt
+            super::health_factor(Some(carried)),
+            HealthFactor::Ratio(carried)
         );
         assert_eq!(
-            super::health_factor(Some(1.5), identity).expect("a finite ratio scales"),
-            HealthFactor::Ratio(U256::from(1_500_000_000_000_000_000u64))
+            super::health_factor(Some(U256::ZERO)),
+            HealthFactor::Ratio(U256::ZERO)
         );
-        for unrepresentable in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
-            assert!(
-                matches!(
-                    super::health_factor(Some(unrepresentable), identity),
-                    Err(PositionRefusal::UnreadablePosition { .. })
-                ),
-                "a non-finite or negative health factor has no honest fixed-point value"
-            );
-        }
+        assert!(super::health_factor(Some(U256::ZERO)).is_liquidatable());
+        assert!(!super::health_factor(None).is_liquidatable());
     }
 }

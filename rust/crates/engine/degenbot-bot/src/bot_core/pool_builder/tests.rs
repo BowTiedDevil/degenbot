@@ -1565,6 +1565,56 @@ async fn build_v3_refuses_an_unmeasured_init_hash_off_mainnet() {
     }
 }
 
+/// The chain-1 Aerodrome bypass at the BUILD door: an unshipped factory plus an
+/// arbitrary pool address was constructed and registered as an assumed
+/// identity. The clone families have no assumed derivation — no shipped row
+/// names an implementation to clone, never mind an assumed one — so the build
+/// refuses at the identity guard.
+#[tokio::test]
+async fn build_aerodrome_v2_refuses_an_unshipped_factory_on_mainnet() {
+    let factory = Address::from([0xf1u8; 20]);
+    let pool = Address::from([0xd1u8; 20]);
+
+    let mut f = FakeRpc::new();
+    f.set(abi::selector(b"factory()"), addr_word(factory));
+    f.set(abi::selector(b"token0()"), addr_word(T0));
+    f.set(abi::selector(b"token1()"), addr_word(T1));
+    f.set(
+        abi::selector(b"getReserves()"),
+        enc(DynSolValue::Tuple(vec![
+            DynSolValue::Uint(U256::from(1_000u64), 112),
+            DynSolValue::Uint(U256::from(2_000u64), 112),
+            DynSolValue::Uint(U256::ZERO, 32),
+        ])),
+    );
+    f.set(abi::selector(b"stable()"), enc(DynSolValue::Bool(false)));
+    f.set(
+        abi::selector(b"getFee(address,bool)"),
+        enc(DynSolValue::Uint(U256::from(30u64), 256)),
+    );
+    // The pair's decimals ride the assembly AFTER the identity guard, so they
+    // are answered here to keep a passing guard from stopping the test on an
+    // unrelated missing mock.
+    f.set(
+        abi::selector(b"decimals()"),
+        enc(DynSolValue::Uint(U256::from(18), 256)),
+    );
+    let io = io_with(f);
+
+    match builder::build_aerodrome_v2(1, pool, &io, Some(18_000_000)).await {
+        Err(builder::PoolBuilderError::Identity(divergence)) => match *divergence {
+            crate::bot_core::pool_builder::parity::IdentityDivergence::Unverifiable(
+                unverifiable,
+            ) => {
+                assert_eq!(unverifiable.chain_id, 1);
+                assert_eq!(unverifiable.factory, factory);
+            }
+            other => panic!("expected the unverifiable-identity refusal, got {other:?}"),
+        },
+        other => panic!("expected the unverifiable-identity refusal, got {other:?}"),
+    }
+}
+
 /// The V2-reserve refusal names its reason, and it enforces the on-chain
 /// `uint112` bound.
 ///

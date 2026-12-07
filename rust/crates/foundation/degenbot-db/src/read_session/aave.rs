@@ -542,6 +542,34 @@ impl<P: Policy> AavePositionRead<'_, P> {
         self.market.as_ref()
     }
 
+    /// The `PRICE_ORACLE` contract address this market registers, read INSIDE
+    /// this session's one transaction.
+    ///
+    /// A valuation takes its oracle from here rather than from a read of its
+    /// own: a concurrent `PriceOracleUpdated` that commits after this cut is
+    /// invisible to it, so a new oracle can never be paired with a position
+    /// read before it.
+    ///
+    /// `Ok(None)` when this session resolved no market, and when the market
+    /// registers no `PRICE_ORACLE` row. An unreadable oracle row is a
+    /// [`ReadError::Db`] instead: "the row cannot be read" and "the market
+    /// names none" are different facts about a position, and only the second is
+    /// a property of the market.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Db`] when the query fails or the stored column does not
+    /// decode.
+    pub fn oracle_address(&self) -> Result<Option<String>, ReadError> {
+        let Some(market) = self.market.as_ref() else {
+            return Ok(None);
+        };
+        Ok(DegenbotDb::fetch_aave_oracle_address_on_conn(
+            &self.transaction,
+            market.id,
+        )?)
+    }
+
     /// The whole read of the account at `account_address` within this
     /// session's market — its user row, its collateral positions, its debt
     /// positions, and its collateral configuration — from this session's one

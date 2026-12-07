@@ -795,12 +795,23 @@ impl PyBot {
         // they read their own `Observe` handles.
         #[cfg(feature = "aave-updater")]
         if let Some(db) = &db {
+            // The prices a reading values its market against come from the
+            // oracle the market's own record names, read through the endpoint
+            // handle the observation uses. A boot that installed the observer
+            // without a source would install a reader that can only ever refuse
+            // a position carrying value, and a hand-installed test source would
+            // look exactly like that reader.
             let observer: std::sync::Arc<
                 dyn degenbot_substrate::session_registry::PositionObserver,
-            > = std::sync::Arc::new(degenbot_aave::AaveCurrentPositionObserver::new(
-                std::sync::Arc::clone(&db.reads),
-                degenbot_rpc::observation::AlloyObservationProvider::new((*alloy).clone()),
-            ));
+            > = std::sync::Arc::new(
+                degenbot_aave::AaveCurrentPositionObserver::with_price_source(
+                    std::sync::Arc::clone(&db.reads),
+                    degenbot_rpc::observation::AlloyObservationProvider::new((*alloy).clone()),
+                    std::sync::Arc::new(degenbot_aave::OraclePriceSource::new(
+                        std::sync::Arc::clone(&alloy),
+                    )),
+                ),
+            );
             // A refused second install is the registry's to report: it already
             // logs at ERROR and hands the observer back, precisely because it
             // cannot be the site that installs one.
@@ -4430,6 +4441,23 @@ mod tests {
         Address::from([0x8bu8; 20])
     }
 
+    /// The market's registered `PRICE_ORACLE` contract: the oracle a booted
+    /// session prices a position against.
+    #[cfg(feature = "aave-updater")]
+    fn position_oracle() -> Address {
+        Address::from([0x54u8; 20])
+    }
+
+    /// The seeded market's one underlying asset, in the stored
+    /// (`erc20_tokens`) form its rows key on.
+    #[cfg(feature = "aave-updater")]
+    const POSITION_ASSET: &str = "0x0000000000000000000000000000000000000001";
+
+    /// The oracle's answer for [`POSITION_ASSET`]: one base-currency unit in
+    /// the oracle's own 8-decimal scale.
+    #[cfg(feature = "aave-updater")]
+    const POSITION_PRICE: u64 = 100_000_000;
+
     /// A throwaway database path, unique per call so a parallel test run
     /// cannot read another test's rows.
     fn position_db_path(tag: &str) -> std::path::PathBuf {
@@ -4483,6 +4511,13 @@ mod tests {
                 [position_market().to_checksum(None)],
             )
             .expect("seed the market's pool contract");
+        db.lock()
+            .execute(
+                "INSERT INTO aave_v3_contracts (id, market_id, name, address, revision) \
+                 VALUES (2, 1, 'PRICE_ORACLE', ?1, 1)",
+                [position_oracle().to_checksum(None)],
+            )
+            .expect("seed the market's price oracle");
     }
 
     /// The healthy continuous updater the decision-facing reader admits: one
@@ -4600,17 +4635,80 @@ mod tests {
         .into_any()
     }
 
+    /// The same provider shape, with the market's oracle answering
+    /// [`POSITION_PRICE`] for [`POSITION_ASSET`] at the block the market's rows
+    /// were applied at. Every other call, at that address or any other, stays
+    /// unrecorded — the node answers nothing it was not given.
+    #[cfg(feature = "aave-updater")]
+    fn boot_provider_pricing(py: pyo3::Python<'_>) -> pyo3::Bound<'_, pyo3::PyAny> {
+        use degenbot_rpc::offline::OfflineProvider;
+        use serde_json::json;
+
+        use std::fmt::Write as _;
+
+        let selector = alloy::primitives::keccak256("getAssetPrice(address)");
+        let mut data = String::from("0x");
+        for byte in &selector.0[0..4] {
+            let _ = write!(data, "{byte:02x}");
+        }
+        data.push_str(&"0".repeat(24));
+        let asset: Address = POSITION_ASSET
+            .parse()
+            .expect("the seeded asset address parses");
+        for byte in asset.as_slice() {
+            let _ = write!(data, "{byte:02x}");
+        }
+        let calls = std::collections::HashMap::from([(
+            format!(
+                "{}:{data}",
+                position_oracle().to_checksum(None).to_lowercase()
+            ),
+            Some(format!(
+                "{:064x}",
+                alloy::primitives::U256::from(POSITION_PRICE)
+            )),
+        )]);
+        let offline = OfflineProvider::from_json_str(
+            &json!({
+                "chain_id": 1u64,
+                "block_number": POSITION_OBSERVED_AT,
+                "timestamp": 0u64,
+                "calls": calls,
+                "code": {},
+            })
+            .to_string(),
+        )
+        .expect("valid offline JSON")
+        .as_alloy_provider();
+        pyo3::Bound::new(
+            py,
+            crate::rpc::provider::PyAlloyProvider {
+                provider: Arc::new(offline),
+                max_blocks_per_request: 5000,
+            },
+        )
+        .expect("PyAlloyProvider construction")
+        .into_any()
+    }
+
     /// A session booted exactly as `degenbot.bot.Bot.__init__` boots it, with
     /// the given database as the session's own.
     #[cfg(feature = "aave-updater")]
     fn booted_session(py: pyo3::Python<'_>, db_path: &std::path::Path) -> PyBot {
+        booted_session_with(py, db_path, boot_provider(py))
+    }
+
+    /// The same boot over an explicit provider, so a test can hand the boot the
+    /// one node shape its acceptance needs.
+    #[cfg(feature = "aave-updater")]
+    fn booted_session_with(
+        py: pyo3::Python<'_>,
+        db_path: &std::path::Path,
+        provider: pyo3::Bound<'_, pyo3::PyAny>,
+    ) -> PyBot {
         let bot = PyBot::new(1);
-        bot.attach_construction_io(
-            py,
-            boot_provider(py),
-            Some(db_path.to_string_lossy().as_ref()),
-        )
-        .expect("the production boot attaches its construction I/O");
+        bot.attach_construction_io(py, provider, Some(db_path.to_string_lossy().as_ref()))
+            .expect("the production boot attaches its construction I/O");
         bot
     }
 
@@ -4645,9 +4743,9 @@ mod tests {
                 },
             );
             // The boot's reader IS the door this read reached: with no observer
-            // installed the answer would be NoPositionOwner instead. What it
-            // answers for a market the fixture stored without an oracle price is
-            // the unpriced refusal.
+            // installed the answer would be NoPositionOwner instead. The fixture
+            // names an oracle that answers no price for the position's assets, so
+            // the wired source's unpriced refusal is the answer.
             assert!(
                 matches!(
                     &read,
@@ -4658,6 +4756,54 @@ mod tests {
                 ),
                 "a booted session reaches positions through the reader its boot bound, and that \
                  reader refuses the unpriced position, got {read:?}"
+            );
+        });
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// The acceptance that makes the boot a PRICED boot: a session booted by
+    /// the real production path reports a health factor for a funded position,
+    /// from the oracle the market's own record names. Delete the price source
+    /// the boot installs and this reading becomes the unpriced refusal — which
+    /// is exactly what the boot tests beside it prove, with no priced read
+    /// anywhere to notice the difference.
+    #[cfg(feature = "aave-updater")]
+    #[test]
+    fn a_booted_session_prices_a_funded_position_from_the_market_oracle() {
+        use alloy::primitives::U256;
+        use degenbot_core::session_positions::HealthFactor;
+        use degenbot_substrate::session_registry::Freshness;
+
+        let db_path = position_db_path("position_boot_priced");
+        seed_aave_position(&db_path);
+        let _updater = MarketUpdater::following(&db_path);
+
+        pyo3::Python::attach(|py| {
+            let bot = booted_session_with(py, &db_path, boot_provider_pricing(py));
+            let registry = bot.bot.session_registry();
+            let identity = registry.position_identity(position_market(), position_account());
+            let reading = registry
+                .read_position(
+                    &identity,
+                    &Freshness::AtOrAfter {
+                        block: POSITION_OBSERVED_AT,
+                    },
+                )
+                .expect("a market whose oracle answers has a ratio to report");
+
+            assert_eq!(reading.observed_block(), POSITION_OBSERVED_AT);
+            // One unit of collateral shielded at 85% against one unit of debt:
+            // the ratio is 8500/10000, reported EXACTLY. The reading carries the
+            // analysis's integer quotient; no float is re-derived into fixed
+            // point on the way here.
+            assert_eq!(
+                reading.health_factor(),
+                HealthFactor::Ratio(U256::from(850_000_000_000_000_000u64)),
+            );
+            assert!(
+                reading.health_factor().is_liquidatable(),
+                "a ratio under the liquidation threshold says so"
             );
         });
 
@@ -4705,8 +4851,8 @@ mod tests {
             );
             // The LATER COMMIT is what this read proves: a stale copy or a cached
             // reading would refuse StaleObservation at this floor. Reaching the
-            // analysis is the evidence, and the analysis refuses the fixture's
-            // missing oracle price.
+            // price fetch is the evidence, and the fixture's oracle answers no
+            // price for these assets.
             assert!(
                 matches!(
                     &read,
@@ -4764,7 +4910,7 @@ mod tests {
             let from_settlement = registry.read_position(&identity, &floor);
             let from_backrun = registry.read_position(&identity, &floor);
             // Both arms reach the ONE booted session. What it answers for a market
-            // seeded without an oracle price is the unpriced refusal — carrying
+            // whose oracle answers no price is the unpriced refusal — carrying
             // the one canonical identity, from either arm.
             for answer in [&from_settlement, &from_backrun] {
                 assert!(
